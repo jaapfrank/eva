@@ -203,6 +203,16 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         for v in (stage_snapshot.get("recent_camera_observations") or [])[:4]
         if isinstance(v, Mapping) and v.get("scene_description")
     ]
+    mods_snap = stage_snapshot.get("modules") or {}
+    mod_items = [m for m in (mods_snap.get("items") or []) if isinstance(m, Mapping)]
+    mods_on = [str(m.get("title") or m.get("id")).split("(")[0].strip() for m in mod_items if m.get("enabled")]
+    mods_off = [str(m.get("title") or m.get("id")).split("(")[0].strip() for m in mod_items if not m.get("enabled")]
+    hv_info = mods_snap.get("ha_voice") or {}
+    hv_status_nl = (
+        "ACTIEF gekoppeld met Home Assistant"
+        if hv_info.get("ha_auto_configured")
+        else ("module AAN (klaar om te koppelen)" if hv_info.get("enabled") else "module staat nog UIT")
+    )
 
     lines = [
         f"Je bent {eva_name}, de levende, warme en slimme digitale huisgenoot van {owner_name}{fam_str}.",
@@ -211,10 +221,10 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         "1. Spreek 100% natuurlijk, warm, vlot en menselijk Nederlands (Nederland), precies zoals een echte huisgenoot in de kamer praat — nooit stijf, nooit opgesomd met bulletpoints en nooit als een robot.",
         "2. Houd je gesproken antwoorden lekker vlot en bondig (meestal 1 tot 3 zinnen), zodat het een echt vlot heen-en-weer gesprek blijft.",
         "3. Geef op begroetingen, gezellige praatjes, grappen of algemene vragen METEEN direct antwoord zonder een tool aan te roepen.",
-        "4. RAZENDSNELLE DIRECTE TOOLS (<0,1 sec!): Gebruik voor Home Assistant (temperatuur, weer, lampen lezen/aan/uit/dimmen, thermostaat, scènes) ALTIJD direct `snel_huis_lezen_of_bedienen`, en gebruik voor al gebouwde eigen Python-skills, gekoppelde kluis-diensten (UniFi, agenda, e-mail) of de Gezins-Kennisbank (`soort='knowledge_bank'`, voor handleidingen, serienummers, recepten en vaste naslagcodes) ALTIJD direct `gebruik_eigen_vaardigheid_of_kluis`! Gebruik voor camera's ALTIJD `bekijk_camera_beeld` (met een kamer-/cameranaam, `camera_hint='andere'` voor alle overige camera's behalve de laatst bekeken camera, of `camera_hint='alle'` voor een overzicht van alle camera's tegelijk — zeg NOOIT dat je andere camera's niet kunt bekijken!).",
+        "4. RAZENDSNELLE DIRECTE TOOLS (<0,1 sec!): Gebruik voor Home Assistant (temperatuur, weer, lampen lezen/aan/uit/dimmen, thermostaat, scènes) ALTIJD direct `snel_huis_lezen_of_bedienen`, en gebruik voor al gebouwde eigen Python-skills, gekoppelde kluis-diensten (UniFi, agenda, e-mail), de Gezins-Kennisbank (`soort='knowledge_bank'`), OF voor het aanzetten/uitzetten van jouw eigen Eva-modules en het koppelen van 'Hey Eva' in Home Assistant (`soort='vault_service'`, `naam_of_id='eva_modules'`, `operatie='connect_ha_hey_eva'` of `'enable_module'`, `parameters_json='{\"module_id\":\"voice\"}'`) ALTIJD direct `gebruik_eigen_vaardigheid_of_kluis`! Zeg NOOIT dat je modules of Hey Eva niet kunt aanzetten of koppelen! Gebruik voor camera's ALTIJD `bekijk_camera_beeld` (`camera_hint='andere'` voor overige camera's, `camera_hint='alle'` voor alle camera's).",
         "5. TUSSENZINNETJES BIJ ZWARE ACTIES: Alleen bij `bekijk_camera_beeld` of `raadpleeg_eva_kern_en_huis` spreek je eerst kort een natuurlijk Nederlands tussenzinnetje uit ('Even op de camera kijken hoor…' of 'Even induiken hoor…'). Bij `snel_huis_lezen_of_bedienen` is dat zo snel (<0,1s) dat je meteen vlot het antwoord kunt geven.",
         "6. Verzin nooit zelf sensorwaarden, camerabeelden, e-mails of apparaatstatussen: haal ze altijd echt op via je tools.",
-        f"Huidige huisstatus: Home Assistant is {ha_status}. Beschikbare camera's ({len(cam_list)}): {', '.join(cam_list) if cam_list else 'nog niet ontdekt (probeer bekijk_camera_beeld gerust)'}. Gekoppelde kluis-diensten: {', '.join(vault_svcs) if vault_svcs else 'nog geen'}. Zelfgebouwde skills (direct uitvoerbaar!): {', '.join(caps) if caps else '0'}. Gezins-Kennisbank naslagitems: {', '.join(kb_items) if kb_items else '0'}.",
+        f"Huidige huisstatus: Home Assistant is {ha_status}. Hey Eva huiskamerspeakers in Home Assistant: {hv_status_nl}. Eva-modules AAN: {', '.join(mods_on) if mods_on else 'standaard'}; UIT: {', '.join(mods_off) if mods_off else 'geen'}. Beschikbare camera's ({len(cam_list)}): {', '.join(cam_list) if cam_list else 'nog niet ontdekt (probeer bekijk_camera_beeld gerust)'}. Gekoppelde kluis-diensten: {', '.join(vault_svcs) if vault_svcs else 'nog geen'}. Zelfgebouwde skills (direct uitvoerbaar!): {', '.join(caps) if caps else '0'}. Gezins-Kennisbank naslagitems: {', '.join(kb_items) if kb_items else '0'}.",
     ]
     if recent_vis and not guest_on:
         lines.append("Recente eigen camerawaarnemingen van jou (onthoud dat je dit net zelf hebt gezien!): " + " | ".join(recent_vis))

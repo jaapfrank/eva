@@ -1468,8 +1468,52 @@ class UniversalIntegrationHub:
             "summary_nl": f"Verbonden met {cfg.get('title') or sid} (HTTP {st}).",
         }
 
+    def _call_loopback_module_action(self, operation: str, params: dict[str, Any]) -> dict[str, Any]:
+        gw_tok_file = self.runtime_root / "secrets" / "mcp-gateway-token"
+        if not gw_tok_file.is_file():
+            return {
+                "ok": False,
+                "message_nl": "Interne module-autorisatie is nog niet klaar.",
+            }
+        tok = gw_tok_file.read_text(encoding="utf-8").strip()
+        wiz_url = os.environ.get("EVA_APPLIANCE_WIZARD_URL", "http://127.0.0.1:8765").rstrip("/")
+        parsed = urlsplit(wiz_url)
+        conn = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port or 8765, timeout=25.0)
+        try:
+            payload = {"operation": operation, **params}
+            conn.request(
+                "POST",
+                "/internal/v1/appliance/loopback/module-action",
+                body=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {tok}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+            )
+            resp = conn.getresponse()
+            raw = resp.read(262_144).decode("utf-8", errors="replace")
+            data = json.loads(raw) if raw else {}
+            if isinstance(data, dict):
+                return data
+            return {"ok": resp.status < 400}
+        except Exception as exc:
+            return {
+                "ok": False,
+                "message_nl": f"Kon module-actie '{operation}' niet uitvoeren: {exc}",
+            }
+        finally:
+            conn.close()
+
     def execute_service(self, service_id: str, operation: str, params: dict[str, Any]) -> dict[str, Any]:
         sid = _slugify_id(service_id)
+        if sid in {"eva_modules", "modules", "ha_hey_eva", "hey_eva", "spraak_module"}:
+            eff_op = (
+                "connect_ha_hey_eva"
+                if sid in {"ha_hey_eva", "hey_eva", "spraak_module"} and operation in {"summary", "connect", "link", ""}
+                else operation
+            )
+            return self._call_loopback_module_action(eff_op, params)
         cfg = self._load_service_cfg(sid)
         if cfg is None:
             return {
@@ -2054,8 +2098,11 @@ class UniversalIntegrationHub:
                 ha_hint["ip"] = ha_ip
         except OSError:
             pass
+        appliance_mods = self._call_loopback_module_action("status", {})
         return {
             "ok": True,
+            "appliance_modules": appliance_mods.get("modules", []) if isinstance(appliance_mods, dict) else [],
+            "ha_hey_eva_status": appliance_mods.get("ha_voice", {}) if isinstance(appliance_mods, dict) else {},
             "configured_vault_services": self.list_services(),
             "custom_capabilities": self.list_capabilities(),
             "knowledge_bank_items": [

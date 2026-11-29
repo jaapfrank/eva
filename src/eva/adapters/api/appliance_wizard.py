@@ -1628,6 +1628,85 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
         _require_same_origin(request)
         return await _acall(service.connect_smart_home, await _read_json(request))
 
+    @app.post("/internal/v1/appliance/living/modules/{module_id}/toggle")
+    async def post_living_module_toggle(request: Request, module_id: str) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        body = await _read_json(request)
+        return await _acall(
+            service.toggle_stage_module,
+            module_id,
+            body,
+            base_origin=_request_origin(request),
+        )
+
+    @app.post("/internal/v1/appliance/living/ha-voice/connect")
+    async def post_living_ha_voice_connect(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        body = await _read_json(request)
+        return await _acall(
+            service.connect_ha_hey_eva,
+            body,
+            base_origin=_request_origin(request),
+        )
+
+    @app.get("/internal/v1/appliance/ha-voice/eva2_voice.zip")
+    def get_eva2_voice_zip(request: Request) -> Response:
+        _require_session(request)
+        try:
+            zip_bytes = service.build_eva2_voice_component_zip()
+        except Exception as exc:
+            status_code = getattr(exc, "status_code", 500)
+            raise HTTPException(status_code=int(status_code), detail=str(exc)) from exc
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={
+                **_SECURITY_HEADERS,
+                "Content-Disposition": 'attachment; filename="eva2_voice_home_assistant.zip"',
+            },
+        )
+
+    @app.post("/internal/v1/appliance/loopback/module-action")
+    async def post_loopback_module_action(request: Request) -> JSONResponse:
+        host = request.client.host if request.client else ""
+        if host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+            raise HTTPException(status_code=403, detail="alleen lokaal toegestaan")
+        body = await _read_json(request)
+        return await _acall(
+            service.handle_loopback_module_action,
+            body,
+            auth_header=request.headers.get("authorization"),
+        )
+
+    @app.api_route(
+        "/internal/v1/ha-voice/{subpath:path}",
+        methods=["GET", "POST"],
+    )
+    async def proxy_ha_voice(request: Request, subpath: str) -> Response:
+        _require_lan(request)
+        raw = await request.body()
+        if len(raw) > 262_144:
+            raise HTTPException(status_code=413, detail="invoer te groot")
+        try:
+            status_code, resp_headers, body_or_iter = await asyncio.to_thread(
+                service.open_ha_voice_stream,
+                method=request.method,
+                subpath=subpath,
+                query=request.url.query,
+                headers=dict(request.headers),
+                body=raw,
+            )
+        except Exception as exc:
+            err_status = getattr(exc, "status_code", None)
+            if isinstance(err_status, int) and 400 <= err_status < 600:
+                raise HTTPException(status_code=err_status, detail=str(exc)) from exc
+            raise
+        if isinstance(body_or_iter, (bytes, bytearray)):
+            return Response(content=bytes(body_or_iter), status_code=status_code, headers=resp_headers)
+        return StreamingResponse(body_or_iter, status_code=status_code, headers=resp_headers)
+
     @app.post("/internal/v1/appliance/living/integrations/connect")
     async def post_living_integrations_connect(request: Request) -> JSONResponse:
         _require_session(request)

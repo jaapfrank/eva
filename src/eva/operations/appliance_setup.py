@@ -701,14 +701,22 @@ class ApplianceSetupService:
                 },
                 "voice": {
                     "enabled": env_vals.get("EVA_HOUSEHOLD_VOICE_SESSION_ENABLED", "false") == "true",
-                    "speaker_mode": "browser_and_phone",
+                    "speaker_mode": "household_speakers",
+                    "devices": {},
+                    "discovered_satellites": [],
+                    "eva_voice_url": "",
+                    "ha_entry_id": "",
+                    "ha_entity_id": "",
+                    "ha_auto_configured": False,
+                    "pipeline_synced": False,
+                    "last_linked_at": None,
                 },
                 "holostage": {
-                    "enabled": env_vals.get("EVA_HOLOSTAGE_LAN_ENABLED", "false") == "true",
+                    "enabled": env_vals.get("EVA_HOLOSTAGE_LAN_ENABLED", "true") != "false",
                     "device_label": "Woonkamer / Tablet",
                 },
                 "digital_work": {
-                    "enabled": env_vals.get("EVA_DELEGATED_DIGITAL_ENABLED", "false") == "true",
+                    "enabled": env_vals.get("EVA_DELEGATED_DIGITAL_ENABLED", "true") != "false",
                     "allow_public_web": True,
                 },
                 "mail": {
@@ -1244,6 +1252,7 @@ class ApplianceSetupService:
         }
         _write_json_private(self._character_path(), saved_char)
         self._sync_household_head_settings()
+        self._refresh_core_identity_async()
         return {
             "ok": True,
             "status": transition_status,
@@ -1295,6 +1304,21 @@ class ApplianceSetupService:
         atomic_write_private(
             runtime_id_dir / "trust.json", (auth_dir / "trust.json").read_bytes()
         )
+        # Keep HouseholdVoicePolicy/v1 identity_sha256 synchronized with active IdentityPack
+        hv_policy_path = self.runtime_root / "private" / "household-voice-policy.json"
+        if hv_policy_path.is_file() and not hv_policy_path.is_symlink():
+            try:
+                lifecycle = self._identity_lifecycle()
+                pack = lifecycle.current_identity() if lifecycle is not None else load_current_identity_pack()
+                new_id_sha = canonical_sha256(pack.model_dump(mode="json"))
+                pol = _read_json_if_present(hv_policy_path)
+                if isinstance(pol, dict) and pol.get("contract") == "HouseholdVoicePolicy/v1":
+                    if pol.get("identity_sha256") != new_id_sha:
+                        pol["identity_sha256"] = new_id_sha
+                        pol["policy_version"] = max(1, int(pol.get("policy_version") or 1)) + 1
+                        _write_json_private(hv_policy_path, pol)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Step 3: AI model (Codex device login & optional API key) + spend cap
@@ -2303,6 +2327,48 @@ class ApplianceSetupService:
 
         env_vals["EVA_EXTERNAL_PROVIDERS_DISABLED"] = ",".join(disabled_providers)
 
+        # HoloStage & Schermen module flag
+        env_vals["EVA_HOLOSTAGE_LAN_ENABLED"] = (
+            "true" if mods["holostage"].get("enabled", True) else "false"
+        )
+
+        # Spraak & Huiskamerspeakers ("Hey Eva" / Home Assistant Voice PE)
+        voice_mod = mods["voice"]
+        if voice_mod.get("enabled"):
+            satellites_for_apply: list[dict[str, str]] | None = None
+            if (
+                not self.dry_run_apply
+                and mods["smart_home"].get("enabled")
+                and (secrets_dir / "home-assistant-token").is_file()
+                and not voice_mod.get("devices")
+            ):
+                satellites_for_apply = self.discover_ha_assist_satellites()
+                if satellites_for_apply:
+                    voice_mod["discovered_satellites"] = satellites_for_apply
+                    voice_mod["devices"] = {
+                        s["satellite_id"]: s["device_id"] for s in satellites_for_apply
+                    }
+            hv_info = self._provision_household_voice_files(
+                state, satellites_for_apply, enabled=True
+            )
+            env_vals["EVA_HOUSEHOLD_VOICE_POLICY_FILE"] = str(hv_info["policy_path"])
+            env_vals["EVA_HOUSEHOLD_VOICE_TOKEN_FILE"] = str(hv_info["token_path"])
+            env_vals["EVA_HOUSEHOLD_VOICE_SESSION_ENABLED"] = "true"
+        else:
+            hv_pol = self._ha_voice_policy_path()
+            if hv_pol.is_file() and not hv_pol.is_symlink():
+                existing_pol = _read_json_if_present(hv_pol)
+                if isinstance(existing_pol, dict) and existing_pol.get("state") == "enabled":
+                    existing_pol["state"] = "revoked"
+                    existing_pol["policy_version"] = max(1, int(existing_pol.get("policy_version") or 1)) + 1
+                    _write_json_private(hv_pol, existing_pol)
+            for hvk in (
+                "EVA_HOUSEHOLD_VOICE_POLICY_FILE",
+                "EVA_HOUSEHOLD_VOICE_TOKEN_FILE",
+                "EVA_HOUSEHOLD_VOICE_SESSION_ENABLED",
+            ):
+                env_vals.pop(hvk, None)
+
         # Provision Universal MCP Gateway, Pre-LLM Vault tools, and Procedure References
         gw_env = ensure_gateway_runtime_files(
             runtime_root=self.runtime_root,
@@ -2325,10 +2391,11 @@ class ApplianceSetupService:
             env_vals.pop("EVA_CONVERSATION_CONTACT_MODEL", None)
             env_vals.pop("EVA_CONVERSATION_CONTACT_REASONING_EFFORT", None)
 
-        # Activate background Research & Digital Worker when Codex model lease is active
+        # Activate background Research & Digital Worker when Codex model lease is active AND digital_work module is enabled
         lease_file = self.runtime_root / "model-lease" / "auth.json"
         delegated_ready = bool(
             not self.dry_run_apply
+            and mods["digital_work"].get("enabled", True)
             and state["model"].get("mode", "codex") == "codex"
             and (lease_file.is_file() or self._codex_auth_status().get("logged_in"))
         )
@@ -3143,7 +3210,18 @@ class ApplianceSetupService:
             "dat je dat niet kunt: zoek de API op (`search_public_info`) en schrijf, test en bewaar "
             "zelf de Python-vaardigheid via `build_and_run_capability` of `start_digital_work`."
         )[:270]
-        return [env_rule, ha_rule, vault_rule, self_build_rule]
+
+        mods = state["modules"]
+        on_mods = [m.title.split("(")[0].strip() for m in MODULE_CATALOG if mods.get(m.module_id, {}).get("enabled")]
+        off_mods = [m.title.split("(")[0].strip() for m in MODULE_CATALOG if not mods.get(m.module_id, {}).get("enabled")]
+        hv_linked = bool(mods["voice"].get("enabled") and mods["voice"].get("ha_auto_configured"))
+        hv_lbl = "ACTIEF gekoppeld" if hv_linked else ("AAN (klaar om te koppelen)" if mods["voice"].get("enabled") else "UIT")
+        mod_rule = (
+            f"Eigen Eva-modules (AAN: {', '.join(on_mods) or 'geen'}; UIT: {', '.join(off_mods) or 'geen'}; "
+            f"Hey Eva HA-spraak={hv_lbl}): Zeg NOOIT dat je modules of Hey Eva niet kunt koppelen — zet de module "
+            "zelf aan via `use_vault_service(service_id='eva_modules', operation='connect_ha_hey_eva' of 'enable_module')`!"
+        )[:270]
+        return [env_rule, ha_rule, vault_rule, mod_rule, self_build_rule]
 
     def _sync_household_head_settings(
         self,
@@ -3803,6 +3881,7 @@ class ApplianceSetupService:
             },
             "realtime_voice": self._realtime_voice_status(state, codex_status),
             "main_display": self._main_display_status(state, base_origin=base_origin),
+            "modules": self.build_modules_catalog_snapshot(state, base_origin=base_origin),
             "eva": {
                 "display_name": character.get("display_name", "Eva"),
                 "preset_id": character.get("preset_id", "warm_huisgenoot"),
@@ -3984,6 +4063,17 @@ class ApplianceSetupService:
             if (self.dry_run_apply or skip_probe)
             else self._discover_ha_entities(url, eff_token)
         )
+        satellites: list[dict[str, str]] = []
+        if not (self.dry_run_apply or skip_probe):
+            satellites = self.discover_ha_assist_satellites(ha_url=url, ha_token=eff_token)
+            if satellites:
+                st_hv = self._load_state()
+                st_hv["modules"]["voice"]["discovered_satellites"] = satellites
+                st_hv["modules"]["voice"]["devices"] = {
+                    s["satellite_id"]: s["device_id"] for s in satellites
+                }
+                self._save_state(st_hv)
+
         self.apply_installation()
 
         # Wait briefly for eva2-local-core.service to return ready=True after restart
@@ -3994,9 +4084,21 @@ class ApplianceSetupService:
                     break
                 time.sleep(0.35)
 
+        hey_eva_note = ""
+        cur_state = self._load_state()
+        if satellites and cur_state["modules"]["voice"].get("enabled") and not (self.dry_run_apply or skip_probe):
+            try:
+                hv_res = self.connect_ha_hey_eva({"skip_core_restart": True})
+                if hv_res.get("ha_auto_configured"):
+                    hey_eva_note = f" Ook direct gekoppeld: {len(satellites)} Hey Eva speaker(s)!"
+            except Exception:
+                pass
+        elif satellites:
+            hey_eva_note = f" Ook gevonden: {len(satellites)} Voice-speaker(s) (klaar om 'Hey Eva' aan te zetten!)."
+
         detail = (
             f"Home Assistant gekoppeld op {url}! "
-            f"Gevonden: {disc['lights']} lampen, {disc['switches']} schakelaars en {disc['sensors']} sensoren."
+            f"Gevonden: {disc['lights']} lampen, {disc['switches']} schakelaars en {disc['sensors']} sensoren.{hey_eva_note}"
         )
         return {
             "ok": True,
@@ -4007,10 +4109,1013 @@ class ApplianceSetupService:
                 "switches": disc["switches"],
                 "sensors": disc["sensors"],
                 "total": disc["total"],
+                "satellites": len(satellites),
             },
             "detail": detail,
             "stage": self.living_stage_snapshot(),
         }
+
+    # ------------------------------------------------------------------
+    # Unified Modules & Home Assistant "Hey Eva" (`eva2_voice` + `HouseholdVoicePolicy/v1`)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _detect_module_or_hey_eva_intent(raw_text: str) -> dict[str, Any] | None:
+        """Detect natural Dutch requests to connect HA 'Hey Eva' speakers or toggle an Eva module."""
+        low = (raw_text or "").strip().lower()
+        if not low:
+            return None
+        wants_enable = bool(
+            re.search(
+                r"\b(?:koppel\w*|verbind\w*|activeer\w*|activeren|aansluit\w*|instel\w*|inschakel\w*|link\w*|zet\b.*\baan\b|aan\s*zetten|aanzetten)\b",
+                low,
+            )
+        )
+        wants_disable = bool(
+            re.search(r"\b(?:deactiveer\w*|uitschakel\w*|zet\b.*\buit\b|uit\s*zetten|uitzetten)\b", low)
+        )
+        mentions_hey_eva_or_speakers = any(
+            kw in low
+            for kw in (
+                "hey eva",
+                "hé eva",
+                "he eva",
+                "voice pe",
+                "assist satellite",
+                "assist_satellite",
+                "eva2_voice",
+                "huiskamerspeaker",
+                "woonkamerspeaker",
+            )
+        ) or ("spraak" in low and ("home assistant" in low or "homeassistant" in low or "speaker" in low))
+
+        if wants_enable and mentions_hey_eva_or_speakers and not wants_disable:
+            return {"kind": "connect_ha_hey_eva"}
+
+        if "module" in low and (wants_enable or wants_disable):
+            want_on = not wants_disable
+            mod_map = (
+                ("voice", ("spraak", "huiskamerspeaker", "speaker", "hey eva", "hé eva", "voice")),
+                ("smart_home", ("slim huis", "home assistant", "sensor")),
+                ("holostage", ("holostage", "scherm", "podium")),
+                ("digital_work", ("zelfstandig werk", "veilige browser", "digitaal werk", "browser")),
+                ("telegram", ("telegram",)),
+                ("mail", ("e-mail", "email", "postvak", "mail")),
+            )
+            for mod_id, kws in mod_map:
+                if any(k in low for k in kws):
+                    return {"kind": "toggle_module", "module_id": mod_id, "enabled": want_on}
+        return None
+
+    def _ha_voice_policy_path(self) -> Path:
+        return _ensure_private_dir(self.runtime_root / "private") / "household-voice-policy.json"
+
+    def _ha_voice_token_path(self) -> Path:
+        return self._secrets_dir() / "household-voice-token"
+
+    def _best_eva_lan_url_for_ha(
+        self, ha_url: str = "", *, base_origin: str | None = None
+    ) -> str:
+        """Determine the exact root `http://<lan-ip>:8765` URL reachable from Home Assistant (`path == ''`)."""
+        primary_origin, _ = self._preferred_lan_origin(base_origin)
+        parsed_orig = urlsplit(primary_origin)
+        port = parsed_orig.port or 8765
+        if ha_url:
+            try:
+                p_ha = urlsplit(ha_url)
+                ha_host = p_ha.hostname or ""
+                ha_port = p_ha.port or (443 if p_ha.scheme == "https" else 8123)
+                if ha_host and ha_host not in {"localhost", "127.0.0.1", "homeassistant.local"}:
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                        s.connect((ha_host, ha_port))
+                        local_ip = s.getsockname()[0]
+                        if (
+                            local_ip.startswith(("192.168.", "10."))
+                            and local_ip != "10.255.255.254"
+                        ):
+                            return f"http://{local_ip}:{port}"
+            except OSError:
+                pass
+        lan_ips = _detect_lan_ipv4s()
+        if lan_ips and parsed_orig.hostname in {"127.0.0.1", "localhost", None}:
+            return f"http://{lan_ips[0]}:{port}"
+        host = parsed_orig.hostname or "127.0.0.1"
+        return f"http://{host}:{port}"
+
+    def discover_ha_assist_satellites(
+        self, ha_url: str | None = None, ha_token: str | None = None
+    ) -> list[dict[str, str]]:
+        """Discover `assist_satellite.*` speakers and their 32-hex HA registry `device_id`s."""
+        state = self._load_state()
+        eff_url = (ha_url or str(state["modules"]["smart_home"].get("url") or "")).strip().rstrip("/")
+        tok_file = self._secrets_dir() / "home-assistant-token"
+        eff_tok = (ha_token or (tok_file.read_text(encoding="utf-8").strip() if tok_file.is_file() else "")).strip()
+        if not eff_url or not eff_tok:
+            return []
+
+        parsed = urlsplit(eff_url)
+        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        base_path = parsed.path.rstrip("/")
+        port = parsed.port or (443 if parsed.scheme == "https" else 8123)
+        tpl = (
+            '[{% for s in states.assist_satellite %}'
+            '{"satellite_id":{{ s.entity_id | tojson }},'
+            '"device_id":{{ device_id(s.entity_id) | tojson }},'
+            '"name":{{ (s.attributes.friendly_name or s.entity_id) | tojson }},'
+            '"state":{{ s.state | tojson }}}'
+            '{% if not loop.last %},{% endif %}{% endfor %}]'
+        )
+        raw_items: list[dict[str, Any]] = []
+        conn = conn_cls(parsed.hostname or "127.0.0.1", port=port, timeout=3.5)
+        try:
+            conn.request(
+                "POST",
+                f"{base_path}/api/template",
+                body=json.dumps({"template": tpl}).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {eff_tok}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/plain",
+                },
+            )
+            resp = conn.getresponse()
+            body_txt = resp.read(262_144).decode("utf-8", errors="replace").strip()
+            if resp.status == 200 and body_txt.startswith("["):
+                parsed_arr = json.loads(body_txt)
+                if isinstance(parsed_arr, list):
+                    raw_items = [x for x in parsed_arr if isinstance(x, dict)]
+        except Exception:
+            raw_items = []
+        finally:
+            conn.close()
+
+        if not raw_items:
+            conn2 = conn_cls(parsed.hostname or "127.0.0.1", port=port, timeout=3.5)
+            try:
+                conn2.request(
+                    "GET",
+                    f"{base_path}/api/states",
+                    headers={"Authorization": f"Bearer {eff_tok}", "Accept": "application/json"},
+                )
+                r2 = conn2.getresponse()
+                b2 = r2.read(2 * 1024 * 1024)
+                if r2.status == 200:
+                    st_rows = json.loads(b2.decode("utf-8", errors="replace"))
+                    if isinstance(st_rows, list):
+                        for row in st_rows:
+                            if isinstance(row, dict) and str(row.get("entity_id") or "").startswith("assist_satellite."):
+                                attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+                                raw_items.append(
+                                    {
+                                        "satellite_id": str(row["entity_id"]),
+                                        "device_id": "",
+                                        "name": str(attrs.get("friendly_name") or row["entity_id"]),
+                                        "state": str(row.get("state") or "idle"),
+                                    }
+                                )
+            except Exception:
+                pass
+            finally:
+                conn2.close()
+
+        sat_re = re.compile(r"^assist_satellite\.[a-z0-9_]{1,183}$")
+        dev_re = re.compile(r"^[0-9a-f]{32}$")
+        seen_devs: set[str] = set()
+        out: list[dict[str, str]] = []
+        for item in raw_items[:64]:
+            sat_id = str(item.get("satellite_id") or "").strip().lower()
+            if not sat_re.match(sat_id):
+                continue
+            raw_dev = str(item.get("device_id") or "").strip().lower().replace("-", "")
+            if not dev_re.match(raw_dev) or raw_dev in seen_devs:
+                raw_dev = hashlib.md5(f"eva-sat:{sat_id}".encode("utf-8")).hexdigest()  # noqa: S324
+            seen_devs.add(raw_dev)
+            out.append(
+                {
+                    "satellite_id": sat_id,
+                    "device_id": raw_dev,
+                    "name": str(item.get("name") or sat_id).strip(),
+                    "state": str(item.get("state") or "idle").strip(),
+                }
+            )
+        return out
+
+    def _provision_household_voice_files(
+        self,
+        state: Mapping[str, Any],
+        satellites: list[Mapping[str, str]] | None = None,
+        *,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        """Write signed-identity-bound `HouseholdVoicePolicy/v1` and `household-voice-token` (`0600`)."""
+        from datetime import timedelta
+
+        if not (self._identity_authority_dir() / "current.json").is_file():
+            self.save_character(self._load_character())
+        else:
+            self._publish_runtime_identity_files()
+
+        lifecycle = self._identity_lifecycle()
+        pack = lifecycle.current_identity() if lifecycle is not None else load_current_identity_pack()
+        identity_sha = canonical_sha256(pack.model_dump(mode="json"))
+
+        tok_path = self._ha_voice_token_path()
+        if tok_path.is_file() and not tok_path.is_symlink():
+            token = tok_path.read_text(encoding="utf-8").strip()
+        else:
+            token = ""
+        if not token or len(token) < 24:
+            token = secrets.token_urlsafe(32)
+            _write_text_private(tok_path, token + "\n")
+        token_sha = hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+        sat_re = re.compile(r"^assist_satellite\.[a-z0-9_]{1,183}$")
+        dev_re = re.compile(r"^[0-9a-f]{32}$")
+        devices_map: dict[str, str] = {}
+        seen_devs: set[str] = set()
+
+        def _add_pair(k: str, v: str) -> None:
+            ks = k.strip().lower()
+            vs = v.strip().lower()
+            if sat_re.match(ks) and dev_re.match(vs) and vs not in seen_devs and len(devices_map) < 64:
+                seen_devs.add(vs)
+                devices_map[ks] = vs
+
+        if satellites:
+            for s in satellites:
+                _add_pair(str(s.get("satellite_id") or ""), str(s.get("device_id") or ""))
+        if not devices_map:
+            stored_devs = state.get("modules", {}).get("voice", {}).get("devices")
+            if isinstance(stored_devs, Mapping):
+                for k, v in stored_devs.items():
+                    _add_pair(str(k), str(v))
+        pol_path = self._ha_voice_policy_path()
+        prev_pol = _read_json_if_present(pol_path) if pol_path.is_file() else None
+        if not devices_map and isinstance(prev_pol, Mapping) and isinstance(prev_pol.get("devices"), Mapping):
+            for k, v in prev_pol["devices"].items():
+                _add_pair(str(k), str(v))
+        ids = state["ids"]
+        if not devices_map:
+            placeholder_dev = hashlib.sha256(f"eva-hv:{ids['installation_id']}".encode("utf-8")).hexdigest()[:32]
+            devices_map["assist_satellite.eva_huiskamer"] = placeholder_dev
+
+        now_utc = datetime.now(UTC)
+        eff_at = (now_utc - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        exp_at = (now_utc + timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        next_ver = (
+            max(1, int(prev_pol.get("policy_version") or 1)) + 1
+            if isinstance(prev_pol, Mapping)
+            else 1
+        )
+        policy_doc = {
+            "contract": "HouseholdVoicePolicy/v1",
+            "schema_version": 1,
+            "policy_id": f"hv-policy-{ids['installation_id']}"[:64],
+            "policy_version": next_ver,
+            "state": "enabled" if enabled else "revoked",
+            "tenant_id": str(ids["tenant_id"]),
+            "installation_id": str(ids["installation_id"]),
+            "owner_principal_id": str(ids["principal_id"]),
+            "principal_binding_id": str(ids["binding_id"]),
+            "identity_sha256": identity_sha,
+            "token_sha256": token_sha,
+            "household_id": "huishouden-eva",
+            "consent_operation_id": f"household-consent:{ids['installation_id']}",
+            "devices": devices_map,
+            "effective_at": eff_at,
+            "expires_at": exp_at,
+        }
+        _write_json_private(pol_path, policy_doc)
+        return {
+            "policy_path": pol_path,
+            "token_path": tok_path,
+            "token": token,
+            "devices": devices_map,
+        }
+
+    @staticmethod
+    def _sync_ha_assist_pipeline_ws(
+        *,
+        ha_url: str,
+        ha_token: str,
+        conv_entity_id: str,
+        old_entry_ids: list[str],
+    ) -> bool:
+        """Point Home Assistant's 'Eva*' Assist voice pipeline directly to `conv_entity_id` via stdlib RFC 6455 WS."""
+        if not conv_entity_id:
+            return False
+        import struct
+
+        parsed = urlsplit(ha_url.rstrip("/"))
+        host = parsed.hostname or "127.0.0.1"
+        is_tls = parsed.scheme == "https"
+        port = parsed.port or (443 if is_tls else 8123)
+        ws_path = f"{parsed.path.rstrip('/')}/api/websocket"
+
+        raw_sock: socket.socket | ssl.SSLSocket | None = None
+        try:
+            tcp = socket.create_connection((host, port), timeout=2.5)
+            if is_tls:
+                ssl_ctx = ssl.create_default_context()
+                ssl_ctx.check_hostname = False
+                ssl_ctx.verify_mode = ssl.CERT_NONE
+                raw_sock = ssl_ctx.wrap_socket(tcp, server_hostname=host)
+            else:
+                raw_sock = tcp
+            raw_sock.settimeout(2.5)
+
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            handshake = (
+                f"GET {ws_path} HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+            raw_sock.sendall(handshake)
+
+            hdr_buf = bytearray()
+            while b"\r\n\r\n" not in hdr_buf:
+                chunk = raw_sock.recv(4096)
+                if not chunk:
+                    return False
+                hdr_buf.extend(chunk)
+                if len(hdr_buf) > 16384:
+                    return False
+            hdr_part, leftover = bytes(hdr_buf).split(b"\r\n\r\n", 1)
+            if b" 101 " not in hdr_part.splitlines()[0]:
+                return False
+            rx_buf = bytearray(leftover)
+
+            def _read_exact(n: int) -> bytes:
+                while len(rx_buf) < n:
+                    more = raw_sock.recv(8192)
+                    if not more:
+                        raise EOFError("ws closed")
+                    rx_buf.extend(more)
+                out_b = bytes(rx_buf[:n])
+                del rx_buf[:n]
+                return out_b
+
+            def _ws_recv_json() -> dict[str, Any]:
+                while True:
+                    b0, b1 = _read_exact(2)
+                    opcode = b0 & 0x0F
+                    masked = bool(b1 & 0x80)
+                    length = b1 & 0x7F
+                    if length == 126:
+                        length = struct.unpack("!H", _read_exact(2))[0]
+                    elif length == 127:
+                        length = struct.unpack("!Q", _read_exact(8))[0]
+                    if length > 2 * 1024 * 1024:
+                        raise ValueError("ws frame too large")
+                    mask_key = _read_exact(4) if masked else b""
+                    payload = bytearray(_read_exact(length))
+                    if masked:
+                        for idx in range(length):
+                            payload[idx] ^= mask_key[idx & 3]
+                    if opcode == 0x8:
+                        raise EOFError("ws close frame")
+                    if opcode == 0x9:
+                        mask_p = os.urandom(4)
+                        masked_p = bytes(payload[i] ^ mask_p[i & 3] for i in range(len(payload)))
+                        raw_sock.sendall(bytes([0x8A, 0x80 | len(payload)]) + mask_p + masked_p)
+                        continue
+                    if opcode == 0x1:
+                        obj = json.loads(payload.decode("utf-8", errors="replace"))
+                        return obj if isinstance(obj, dict) else {}
+
+            def _ws_send_json(obj: dict[str, Any]) -> None:
+                data = json.dumps(obj).encode("utf-8")
+                mask_k = os.urandom(4)
+                n = len(data)
+                hdr = bytearray([0x81])
+                if n < 126:
+                    hdr.append(0x80 | n)
+                elif n < 65536:
+                    hdr.append(0x80 | 126)
+                    hdr.extend(struct.pack("!H", n))
+                else:
+                    hdr.append(0x80 | 127)
+                    hdr.extend(struct.pack("!Q", n))
+                masked_data = bytes(data[i] ^ mask_k[i & 3] for i in range(n))
+                raw_sock.sendall(bytes(hdr) + mask_k + masked_data)
+
+            _ = _ws_recv_json()
+            _ws_send_json({"type": "auth", "access_token": ha_token})
+            if _ws_recv_json().get("type") != "auth_ok":
+                return False
+
+            _ws_send_json({"id": 1, "type": "assist_pipeline/pipeline/list"})
+            pl_msg = _ws_recv_json()
+            res = pl_msg.get("result") if isinstance(pl_msg, dict) else None
+            pipelines = (res.get("pipelines") if isinstance(res, dict) else None) or []
+            pref_id = res.get("preferred_pipeline") if isinstance(res, dict) else None
+            updated_any = False
+            msg_id = 2
+            old_set = set(old_entry_ids)
+            for p in pipelines:
+                if not isinstance(p, dict) or not p.get("id"):
+                    continue
+                pname = str(p.get("name") or "")
+                cur_eng = str(p.get("conversation_engine") or "")
+                if (
+                    "eva" in pname.lower()
+                    or cur_eng.startswith("conversation.eva")
+                    or cur_eng in old_set
+                ):
+                    upd_cmd: dict[str, Any] = {
+                        "id": msg_id,
+                        "type": "assist_pipeline/pipeline/update",
+                        "pipeline_id": p["id"],
+                        "name": pname or "Eva2",
+                        "language": p.get("language") or "nl",
+                        "conversation_engine": conv_entity_id,
+                        "conversation_language": p.get("conversation_language") or p.get("language") or "nl",
+                        "stt_engine": p.get("stt_engine"),
+                        "stt_language": p.get("stt_language"),
+                        "tts_engine": p.get("tts_engine"),
+                        "tts_language": p.get("tts_language"),
+                        "tts_voice": p.get("tts_voice"),
+                        "wake_word_entity": p.get("wake_word_entity"),
+                        "wake_word_id": p.get("wake_word_id"),
+                        "prefer_local_intents": False,
+                    }
+                    _ws_send_json(upd_cmd)
+                    if _ws_recv_json().get("success"):
+                        updated_any = True
+                    msg_id += 1
+
+            if not updated_any and pipelines:
+                tmpl = next(
+                    (p for p in pipelines if isinstance(p, dict) and p.get("id") == pref_id),
+                    pipelines[0] if isinstance(pipelines[0], dict) else None,
+                )
+                if isinstance(tmpl, dict):
+                    create_cmd: dict[str, Any] = {
+                        "id": msg_id,
+                        "type": "assist_pipeline/pipeline/create",
+                        "name": "Eva2",
+                        "language": tmpl.get("language") or "nl",
+                        "conversation_engine": conv_entity_id,
+                        "conversation_language": tmpl.get("conversation_language") or tmpl.get("language") or "nl",
+                        "stt_engine": tmpl.get("stt_engine"),
+                        "stt_language": tmpl.get("stt_language"),
+                        "tts_engine": tmpl.get("tts_engine"),
+                        "tts_language": tmpl.get("tts_language"),
+                        "tts_voice": tmpl.get("tts_voice"),
+                        "wake_word_entity": tmpl.get("wake_word_entity"),
+                        "wake_word_id": tmpl.get("wake_word_id"),
+                        "prefer_local_intents": False,
+                    }
+                    _ws_send_json(create_cmd)
+                    if _ws_recv_json().get("success"):
+                        updated_any = True
+            return updated_any
+        except Exception:
+            return False
+        finally:
+            if raw_sock is not None:
+                try:
+                    raw_sock.close()
+                except Exception:
+                    pass
+
+    def _auto_configure_ha_eva2_voice(
+        self,
+        *,
+        ha_url: str,
+        ha_token: str,
+        eva_voice_url: str,
+        voice_token: str,
+        satellite_ids: list[str],
+    ) -> dict[str, Any]:
+        """Configure or update Home Assistant's `eva2_voice` integration & Assist pipeline via REST/WS."""
+        parsed = urlsplit(ha_url.rstrip("/"))
+        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        base_path = parsed.path.rstrip("/")
+        port = parsed.port or (443 if parsed.scheme == "https" else 8123)
+        hdrs = {
+            "Authorization": f"Bearer {ha_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+        def _req(method: str, sub: str, body_obj: dict[str, Any] | None = None) -> tuple[int, Any]:
+            c = conn_cls(parsed.hostname or "127.0.0.1", port=port, timeout=5.0)
+            try:
+                raw_b = json.dumps(body_obj).encode("utf-8") if body_obj is not None else None
+                c.request(method, f"{base_path}{sub}", body=raw_b, headers=hdrs)
+                r = c.getresponse()
+                txt = r.read(1024 * 1024).decode("utf-8", errors="replace")
+                try:
+                    return r.status, (json.loads(txt) if txt else {})
+                except ValueError:
+                    return r.status, {}
+            except OSError:
+                return 0, {}
+            finally:
+                c.close()
+
+        st_ent, entries = _req("GET", "/api/config/config_entries/entry")
+        old_entry_ids: list[str] = []
+        if st_ent == 200 and isinstance(entries, list):
+            for e in entries:
+                if isinstance(e, dict) and e.get("domain") == "eva2_voice" and e.get("entry_id"):
+                    old_entry_ids.append(str(e["entry_id"]))
+
+        # Start config flow FIRST to verify custom_components/eva2_voice is installed before touching old entries
+        st_fl, flow_init = _req("POST", "/api/config/config_entries/flow", {"handler": "eva2_voice"})
+        flow_id = str(flow_init.get("flow_id") or "") if isinstance(flow_init, dict) else ""
+        if st_fl not in {200, 201} or not flow_id:
+            return {
+                "configured": False,
+                "reason": "component_not_installed",
+                "entry_id": old_entry_ids[0] if old_entry_ids else "",
+                "entity_id": "",
+                "pipeline_synced": False,
+            }
+
+        # Clean up stale eva2_voice entries so entity_id stays `conversation.eva2` cleanly
+        for old_id in old_entry_ids:
+            _req("DELETE", f"/api/config/config_entries/entry/{old_id}")
+
+        st_sub, sub_res = _req(
+            "POST",
+            f"/api/config/config_entries/flow/{flow_id}",
+            {
+                "url": eva_voice_url,
+                "token": voice_token,
+                "satellite_ids": satellite_ids,
+            },
+        )
+        if st_sub not in {200, 201} or not isinstance(sub_res, dict) or sub_res.get("type") != "create_entry":
+            return {
+                "configured": False,
+                "reason": f"flow_submit_failed_{st_sub}",
+                "entry_id": "",
+                "entity_id": "",
+                "pipeline_synced": False,
+            }
+
+        res_entry = sub_res.get("result") if isinstance(sub_res.get("result"), dict) else {}
+        new_entry_id = str(res_entry.get("entry_id") or "")
+
+        conv_entity_id = ""
+        st_states, states_list = _req("GET", "/api/states")
+        if st_states == 200 and isinstance(states_list, list):
+            eva_convs = [
+                str(row.get("entity_id"))
+                for row in states_list
+                if isinstance(row, dict)
+                and str(row.get("entity_id") or "").startswith("conversation.")
+                and "eva" in str(row.get("entity_id") or "").lower()
+            ]
+            if "conversation.eva2" in eva_convs:
+                conv_entity_id = "conversation.eva2"
+            elif eva_convs:
+                conv_entity_id = eva_convs[0]
+
+        pipeline_synced = self._sync_ha_assist_pipeline_ws(
+            ha_url=ha_url,
+            ha_token=ha_token,
+            conv_entity_id=conv_entity_id or "conversation.eva2",
+            old_entry_ids=old_entry_ids,
+        )
+        return {
+            "configured": True,
+            "reason": "ok",
+            "entry_id": new_entry_id,
+            "entity_id": conv_entity_id or "conversation.eva2",
+            "pipeline_synced": pipeline_synced,
+        }
+
+    def build_modules_catalog_snapshot(
+        self, state: Mapping[str, Any], *, base_origin: str | None = None
+    ) -> dict[str, Any]:
+        """Build unified 6-module status + Home Assistant 'Hey Eva' status for Wizard, Stage & AI tools."""
+        mods = state.get("modules") or {}
+        secrets_dir = self._secrets_dir()
+        ha_tok_ok = (secrets_dir / "home-assistant-token").is_file()
+        ha_connected = bool(mods.get("smart_home", {}).get("enabled") and ha_tok_ok)
+        tg_ok = bool(mods.get("telegram", {}).get("enabled") and (secrets_dir / "telegram-bot-token").is_file())
+        mail_ok = bool(
+            mods.get("mail", {}).get("enabled")
+            and (
+                (secrets_dir / "eva-agentmail-api-key").is_file()
+                or any(
+                    s.get("service_kind") == "email" and s.get("has_credential")
+                    for s in self._integration_hub().list_services()
+                )
+            )
+        )
+        pol_path = self._ha_voice_policy_path()
+        pol_doc = _read_json_if_present(pol_path) if pol_path.is_file() else None
+        policy_active = bool(isinstance(pol_doc, dict) and pol_doc.get("state") == "enabled")
+        v_mod = mods.get("voice") or {}
+        ha_url = str(mods.get("smart_home", {}).get("url") or "")
+        eva_voice_url = str(v_mod.get("eva_voice_url") or "") or self._best_eva_lan_url_for_ha(
+            ha_url, base_origin=base_origin
+        )
+        disc_sats = list(v_mod.get("discovered_satellites") or [])
+        linked_devs = dict(v_mod.get("devices") or (pol_doc.get("devices") if isinstance(pol_doc, dict) else {}) or {})
+
+        items: list[dict[str, Any]] = []
+        for cat in MODULE_CATALOG:
+            mid = cat.module_id
+            m_cfg = mods.get(mid) or {}
+            is_on = bool(m_cfg.get("enabled", False))
+            if mid == "voice":
+                if is_on and v_mod.get("ha_auto_configured"):
+                    st_lbl = f"✓ Actief & Hey Eva gekoppeld ({len(disc_sats) or len(linked_devs)} speaker(s))"
+                elif is_on and policy_active:
+                    st_lbl = "✓ Aan · Spraakpoort actief op LAN"
+                else:
+                    st_lbl = "Uitgeschakeld"
+            elif mid == "smart_home":
+                st_lbl = "✓ Actief verbonden" if ha_connected else ("Aan · wacht op token" if is_on else "Uitgeschakeld")
+            elif mid == "telegram":
+                st_lbl = "✓ Actief gekoppeld" if tg_ok else ("Aan · wacht op QR-koppeling" if is_on else "Uitgeschakeld")
+            elif mid == "mail":
+                st_lbl = "✓ Actief gekoppeld" if mail_ok else ("Aan · wacht op postvak" if is_on else "Uitgeschakeld")
+            else:
+                st_lbl = "✓ Ingeschakeld" if is_on else "Uitgeschakeld"
+            items.append(
+                {
+                    "id": mid,
+                    "title": cat.title,
+                    "summary": cat.summary,
+                    "ram_hint": cat.ram_hint,
+                    "enabled": is_on,
+                    "status_label": st_lbl,
+                }
+            )
+
+        return {
+            "items": items,
+            "ha_voice": {
+                "enabled": bool(v_mod.get("enabled", False)),
+                "policy_active": policy_active,
+                "token_present": self._ha_voice_token_path().is_file(),
+                "ha_connected": ha_connected,
+                "eva_voice_url": eva_voice_url,
+                "discovered_satellites": disc_sats,
+                "linked_devices": linked_devs,
+                "ha_auto_configured": bool(v_mod.get("ha_auto_configured", False)),
+                "ha_entity_id": str(v_mod.get("ha_entity_id") or ""),
+                "pipeline_synced": bool(v_mod.get("pipeline_synced", False)),
+                "last_linked_at": v_mod.get("last_linked_at"),
+                "zip_download_path": "/internal/v1/appliance/ha-voice/eva2_voice.zip",
+            },
+        }
+
+    def connect_ha_hey_eva(
+        self, payload: Mapping[str, Any], *, base_origin: str | None = None
+    ) -> dict[str, Any]:
+        """Enable 'Spraak & Huiskamerspeakers', discover HA Voice PE satellites, activate policy, and link HA."""
+        state = self._load_state()
+        was_voice_off = not bool(state["modules"]["voice"].get("enabled", False))
+        state["modules"]["voice"]["enabled"] = True
+        state["modules"]["voice"]["speaker_mode"] = "household_speakers"
+
+        sh = state["modules"]["smart_home"]
+        ha_tok_path = self._secrets_dir() / "home-assistant-token"
+        ha_connected = bool(sh.get("enabled") and ha_tok_path.is_file())
+        ha_url = str(sh.get("url") or "").strip().rstrip("/")
+        eva_voice_url = str(payload.get("eva_voice_url") or "").strip().rstrip("/") or self._best_eva_lan_url_for_ha(
+            ha_url, base_origin=base_origin
+        )
+        state["modules"]["voice"]["eva_voice_url"] = eva_voice_url
+
+        if not ha_connected:
+            self._provision_household_voice_files(state, enabled=True)
+            self._save_state(state)
+            if not bool(payload.get("skip_core_restart", False)):
+                self.apply_installation()
+            else:
+                self._sync_household_head_settings()
+            msg = (
+                "Ik heb de module 'Spraak & Huiskamerspeakers (Hey Eva)' alvast voor je aangezet! "
+                "Koppel eerst even Home Assistant met je token, dan koppel ik daarna direct automatisch je Hey Eva speakers."
+            )
+            return {
+                "ok": True,
+                "voice_was_off": was_voice_off,
+                "ha_connected": False,
+                "ha_auto_configured": False,
+                "discovered_satellites": [],
+                "eva_voice_url": eva_voice_url,
+                "detail": msg,
+                "stage": self.living_stage_snapshot(base_origin=base_origin),
+            }
+
+        ha_token = ha_tok_path.read_text(encoding="utf-8").strip()
+        satellites = (
+            []
+            if self.dry_run_apply and not payload.get("mock_satellites")
+            else (
+                list(payload["mock_satellites"])
+                if isinstance(payload.get("mock_satellites"), list)
+                else self.discover_ha_assist_satellites(ha_url=ha_url, ha_token=ha_token)
+            )
+        )
+        req_sat_ids = payload.get("satellite_ids")
+        if isinstance(req_sat_ids, list) and req_sat_ids:
+            allowed = {str(x).strip().lower() for x in req_sat_ids}
+            filtered = [s for s in satellites if s["satellite_id"] in allowed]
+            if filtered:
+                satellites = filtered
+
+        if satellites:
+            state["modules"]["voice"]["discovered_satellites"] = satellites
+            state["modules"]["voice"]["devices"] = {
+                s["satellite_id"]: s["device_id"] for s in satellites
+            }
+
+        hv_info = self._provision_household_voice_files(state, satellites, enabled=True)
+        self._save_state(state)
+
+        if not bool(payload.get("skip_core_restart", False)):
+            self.apply_installation()
+            if not self.dry_run_apply:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if self._runtime_health().get("core_ready"):
+                        break
+                    time.sleep(0.35)
+
+        sat_ids_list = [s["satellite_id"] for s in satellites]
+        sat_names = [s["name"] for s in satellites]
+        ha_cfg_res: dict[str, Any] = {
+            "configured": False,
+            "reason": "no_satellites" if not sat_ids_list else "dry_run",
+            "entry_id": "",
+            "entity_id": "",
+            "pipeline_synced": False,
+        }
+        if sat_ids_list and (not self.dry_run_apply or bool(payload.get("allow_ha_http_in_test", False))):
+            ha_cfg_res = self._auto_configure_ha_eva2_voice(
+                ha_url=ha_url,
+                ha_token=ha_token,
+                eva_voice_url=eva_voice_url,
+                voice_token=str(hv_info["token"]),
+                satellite_ids=sat_ids_list,
+            )
+
+        state = self._load_state()
+        state["modules"]["voice"]["enabled"] = True
+        state["modules"]["voice"]["eva_voice_url"] = eva_voice_url
+        state["modules"]["voice"]["ha_auto_configured"] = bool(ha_cfg_res.get("configured"))
+        state["modules"]["voice"]["ha_entry_id"] = str(ha_cfg_res.get("entry_id") or "")
+        state["modules"]["voice"]["ha_entity_id"] = str(ha_cfg_res.get("entity_id") or "")
+        state["modules"]["voice"]["pipeline_synced"] = bool(ha_cfg_res.get("pipeline_synced"))
+        state["modules"]["voice"]["last_linked_at"] = _utc_now_iso()
+        self._save_state(state)
+        self._sync_household_head_settings()
+
+        mod_prefix = (
+            "Ik zag dat de module 'Spraak & Huiskamerspeakers' nog uitstond, dus die heb ik meteen voor je aangezet! "
+            if was_voice_off
+            else ""
+        )
+        if not satellites:
+            detail = (
+                f"{mod_prefix}Mijn huiskamer-spraakpoort staat actief op {eva_voice_url}, "
+                f"maar ik zie in Home Assistant ({ha_url}) op dit moment nog geen `assist_satellite.*` speakers (zoals Home Assistant Voice PE). "
+                "Zodra je speaker online is in Home Assistant kun je met één klik koppelen."
+            )
+        elif ha_cfg_res.get("configured"):
+            pl_txt = " en de Eva-spraakpipeline bijgewerkt" if ha_cfg_res.get("pipeline_synced") else ""
+            detail = (
+                f"{mod_prefix}'Hey Eva' in Home Assistant is direct gekoppeld op {eva_voice_url} "
+                f"voor {', '.join(sat_names)} ({len(satellites)} speaker(s)){pl_txt}!"
+            )
+        else:
+            detail = (
+                f"{mod_prefix}Spraakpoort staat klaar op {eva_voice_url} voor {', '.join(sat_names)}! "
+                "Plaats alleen nog eenmalig het `eva2_voice`-pakketje in Home Assistant `custom_components/` "
+                "(te downloaden in het Koppelingen-paneel) en klik opnieuw op Koppelen."
+            )
+
+        return {
+            "ok": True,
+            "voice_was_off": was_voice_off,
+            "ha_connected": True,
+            "ha_auto_configured": bool(ha_cfg_res.get("configured")),
+            "ha_reason": str(ha_cfg_res.get("reason") or ""),
+            "ha_entity_id": str(ha_cfg_res.get("entity_id") or ""),
+            "pipeline_synced": bool(ha_cfg_res.get("pipeline_synced")),
+            "eva_voice_url": eva_voice_url,
+            "voice_token": str(hv_info["token"]) if not ha_cfg_res.get("configured") else "",
+            "discovered_satellites": satellites,
+            "detail": detail,
+            "stage": self.living_stage_snapshot(base_origin=base_origin),
+        }
+
+    def toggle_stage_module(
+        self,
+        module_id: str,
+        payload: Mapping[str, Any],
+        *,
+        base_origin: str | None = None,
+    ) -> dict[str, Any]:
+        """Toggle any of the 6 `MODULE_CATALOG` modules live from Wizard, Stage, or AI tools."""
+        clean_id = str(module_id or "").strip().lower()
+        cat_by_id = {m.module_id: m for m in MODULE_CATALOG}
+        if clean_id not in cat_by_id:
+            raise ApplianceSetupError(f"onbekende module: {clean_id}", status_code=404)
+        state = self._load_state()
+        cur_on = bool(state["modules"][clean_id].get("enabled", False))
+        new_on = bool(payload.get("enabled", not cur_on))
+        title_nl = cat_by_id[clean_id].title
+
+        change_id = self._record_living_undo(
+            f"Module '{title_nl}' {'ingeschakeld' if new_on else 'uitgeschakeld'}"
+        )
+
+        # Turning ON 'voice' when Home Assistant is connected automatically links 'Hey Eva' too!
+        if clean_id == "voice" and new_on:
+            hv_out = self.connect_ha_hey_eva(payload, base_origin=base_origin)
+            return {
+                **hv_out,
+                "module_id": clean_id,
+                "enabled": True,
+                "change_id": change_id,
+            }
+
+        self.save_module(clean_id, {**dict(payload), "enabled": new_on})
+        self.apply_installation()
+        detail = f"Module '{title_nl}' is {'ingeschakeld' if new_on else 'uitgeschakeld'}."
+        return {
+            "ok": True,
+            "module_id": clean_id,
+            "enabled": new_on,
+            "change_id": change_id,
+            "detail": detail,
+            "stage": self.living_stage_snapshot(base_origin=base_origin),
+        }
+
+    def build_eva2_voice_component_zip(self) -> bytes:
+        """Package `deploy/home-assistant/custom_components/eva2_voice` into an in-memory `.zip`."""
+        import io
+        import zipfile
+
+        comp_dir = self.repo_root / "deploy" / "home-assistant" / "custom_components" / "eva2_voice"
+        if not comp_dir.is_dir():
+            comp_dir = Path(__file__).resolve().parents[3] / "deploy" / "home-assistant" / "custom_components" / "eva2_voice"
+        if not comp_dir.is_dir():
+            raise ApplianceSetupError("eva2_voice pakket niet gevonden in deploy/home-assistant", status_code=404)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for file_path in sorted(comp_dir.rglob("*")):
+                if not file_path.is_file() or "__pycache__" in file_path.parts or file_path.suffix == ".pyc":
+                    continue
+                rel = file_path.relative_to(comp_dir.parent.parent).as_posix()
+                zf.write(file_path, arcname=rel)
+        return buf.getvalue()
+
+    def handle_loopback_module_action(
+        self, payload: Mapping[str, Any], *, auth_header: str | None = None
+    ) -> dict[str, Any]:
+        """Loopback endpoint authenticated by `mcp-gateway-token` so MCP Gateway / Living Core can manage modules & Hey Eva."""
+        gw_tok_file = self._secrets_dir() / "mcp-gateway-token"
+        if not gw_tok_file.is_file():
+            st_init = self._load_state()
+            ensure_gateway_runtime_files(
+                runtime_root=self.runtime_root,
+                tenant_id=st_init["ids"]["tenant_id"],
+                installation_id=st_init["ids"]["installation_id"],
+                owner_principal_id=st_init["ids"]["principal_id"],
+            )
+        expected = f"Bearer {gw_tok_file.read_text(encoding='utf-8').strip()}"
+        supplied = str(auth_header or "").strip()
+        if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+            raise ApplianceSetupError("ongeldige loopback-autorisatie", status_code=401)
+
+        op = str(payload.get("operation") or "status").strip().lower()
+        state = self._load_state()
+        if op in {"status", "list", "overzicht"}:
+            snap = self.build_modules_catalog_snapshot(state)
+            return {
+                "ok": True,
+                "modules": snap["items"],
+                "ha_voice": snap["ha_voice"],
+                "summary_nl": "Actueel overzicht van Eva's 6 modules en Home Assistant Hey Eva koppeling.",
+            }
+        if op in {"connect_ha_hey_eva", "link_hey_eva", "koppel_hey_eva", "hey_eva"}:
+            res = self.connect_ha_hey_eva(payload)
+            res.pop("stage", None)
+            res.pop("voice_token", None)
+            res["summary_nl"] = res.get("detail", "")
+            return res
+        if op in {"enable_module", "disable_module", "toggle_module", "zet_aan", "zet_uit"}:
+            mod_raw = str(payload.get("module_id") or payload.get("module") or "").strip().lower()
+            aliases = {
+                "spraak": "voice",
+                "hey_eva": "voice",
+                "huiskamerspeakers": "voice",
+                "speakers": "voice",
+                "home_assistant": "smart_home",
+                "slim_huis": "smart_home",
+                "schermen": "holostage",
+                "podium": "holostage",
+                "werk": "digital_work",
+                "browser": "digital_work",
+                "zelfstandig_werk": "digital_work",
+                "email": "mail",
+                "e-mail": "mail",
+            }
+            mod_id = aliases.get(mod_raw, mod_raw)
+            want_on = (
+                False
+                if op in {"disable_module", "zet_uit"}
+                else (True if op in {"enable_module", "zet_aan"} else bool(payload.get("enabled", True)))
+            )
+            res = self.toggle_stage_module(mod_id, {"enabled": want_on})
+            res.pop("stage", None)
+            res.pop("voice_token", None)
+            res["summary_nl"] = res.get("detail", "")
+            return res
+        raise ApplianceSetupError(f"onbekende module-actie: {op}", status_code=400)
+
+    def open_ha_voice_stream(
+        self,
+        *,
+        method: str,
+        subpath: str,
+        query: str,
+        headers: Mapping[str, str],
+        body: bytes,
+    ) -> tuple[int, dict[str, str], bytes | Iterator[bytes]]:
+        """LAN-to-Core transport proxy for `/internal/v1/ha-voice/*` (`eva2_voice` NativeVoiceService)."""
+        clean_sub = subpath.lstrip("/")
+        allowed_exact = {"turns", "capabilities", "session/ready", "session/respond"}
+        is_turn_sub = clean_sub.startswith("turns/") and (
+            clean_sub.endswith("/interrupt") or clean_sub.endswith("/playback")
+        )
+        if clean_sub not in allowed_exact and not is_turn_sub:
+            raise ApplianceSetupError("onbekend ha-voice pad", status_code=404)
+
+        parsed = urlsplit(self.core_base_url)
+        up_host = parsed.hostname or "127.0.0.1"
+        up_port = parsed.port or 44710
+        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+
+        lower_in = {k.lower(): v for k, v in headers.items()}
+        up_headers: dict[str, str] = {"Connection": "close"}
+        for pass_hdr in ("authorization", "accept", "content-type"):
+            if pass_hdr in lower_in and lower_in[pass_hdr]:
+                up_headers[pass_hdr.title()] = lower_in[pass_hdr]
+
+        target_path = f"/internal/v1/ha-voice/{clean_sub}"
+        if query:
+            target_path = f"{target_path}?{query}"
+
+        conn = conn_cls(up_host, port=up_port, timeout=45.0)
+        try:
+            conn.request(
+                method.upper(),
+                target_path,
+                body=body if body else None,
+                headers=up_headers,
+            )
+            resp = conn.getresponse()
+            resp_headers: dict[str, str] = {
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            }
+            content_type = ""
+            for hk, hv in resp.getheaders():
+                lk = hk.lower()
+                if lk == "content-type":
+                    content_type = hv.lower()
+                    resp_headers["Content-Type"] = hv
+                elif lk in {"x-eva-input-receipt", "x-accel-buffering"}:
+                    resp_headers[hk] = hv
+
+            if "application/x-ndjson" in content_type and method.upper() != "HEAD":
+
+                def _iter_ndjson() -> Iterator[bytes]:
+                    try:
+                        while True:
+                            line = resp.readline(65_536)
+                            if not line:
+                                break
+                            yield line
+                    finally:
+                        conn.close()
+
+                return resp.status, resp_headers, _iter_ndjson()
+
+            raw_out = resp.read(262_144)
+            conn.close()
+            return resp.status, resp_headers, raw_out
+        except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+            conn.close()
+            raise ApplianceSetupError(
+                "Eva's spraakkern is nog even bezig met herstarten", status_code=503
+            ) from exc
 
     def connect_universal_service(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Store credentials in AES-256-GCM PreLlmCredentialVault, live-probe, and update Eva's awareness."""
@@ -4438,6 +5543,46 @@ class ApplianceSetupService:
             elif intent["kind"] == "conjure_card":
                 conjure_panel = str(intent["card"])
 
+            # Detect Hey Eva / Appliance Module self-activation FIRST before generic HA/Vault cards!
+            mod_intent = self._detect_module_or_hey_eva_intent(raw_text)
+            self_activated_reply: str | None = None
+            if mod_intent is not None:
+                if mod_intent["kind"] == "connect_ha_hey_eva":
+                    chg_id = self._record_living_undo("Spraak & Hey Eva gekoppeld")
+                    hv_res = self.connect_ha_hey_eva({}, base_origin=base_origin)
+                    state = self._load_state()
+                    self_activated_reply = str(hv_res.get("detail") or "")
+                    applied_changes.append(
+                        {
+                            "change_id": chg_id,
+                            "kind": "module_toggle",
+                            "title": "Ik heb je gehoord · Hey Eva & Huiskamerspeakers",
+                            "summary": self_activated_reply,
+                            "undoable": True,
+                        }
+                    )
+                    conjure_panel = "integrations"
+                    conjure_preset = "hey_eva"
+                elif mod_intent["kind"] == "toggle_module":
+                    mod_out = self.toggle_stage_module(
+                        str(mod_intent["module_id"]),
+                        {"enabled": bool(mod_intent["enabled"])},
+                        base_origin=base_origin,
+                    )
+                    state = self._load_state()
+                    self_activated_reply = str(mod_out.get("detail") or "")
+                    applied_changes.append(
+                        {
+                            "change_id": str(mod_out.get("change_id") or ""),
+                            "kind": "module_toggle",
+                            "title": "Ik heb je gehoord · Eva-module bijgewerkt",
+                            "summary": self_activated_reply,
+                            "undoable": True,
+                        }
+                    )
+                    conjure_panel = "integrations"
+                    conjure_preset = "modules"
+
             # Detect Smart Home / Universal Integrations (UniFi, Protect, Calendar, Email, etc.) / Wizard
             low_txt = raw_text.lower()
             hub_turn = self._integration_hub()
@@ -4598,14 +5743,17 @@ class ApplianceSetupService:
         )
         eva_nm = snap_now["eva"]["display_name"]
         fam_members = snap_now["household"]["family_members"]
-        reply_text: str | None = None
+        reply_text: str | None = locals().get("self_activated_reply")
         pure_local_preference = bool(
-            applied_changes
-            and conjure_panel is None
-            and "?" not in raw_text
-            and all(
-                c["kind"] in {"guest_mode", "household_rule", "tone_preference", "household_intro"}
-                for c in applied_changes
+            reply_text
+            or (
+                applied_changes
+                and conjure_panel is None
+                and "?" not in raw_text
+                and all(
+                    c["kind"] in {"guest_mode", "household_rule", "tone_preference", "household_intro"}
+                    for c in applied_changes
+                )
             )
         )
 
@@ -5134,6 +6282,20 @@ class ApplianceSetupService:
             },
             "main_display": {
                 "available_cameras": cached_cams,
+            },
+            "modules": {
+                "items": [
+                    {
+                        "id": m.module_id,
+                        "title": m.title,
+                        "enabled": bool(state["modules"].get(m.module_id, {}).get("enabled", False)),
+                    }
+                    for m in MODULE_CATALOG
+                ],
+                "ha_voice": {
+                    "enabled": bool(state["modules"]["voice"].get("enabled", False)),
+                    "ha_auto_configured": bool(state["modules"]["voice"].get("ha_auto_configured", False)),
+                },
             },
             "recent_camera_observations": (
                 [] if state.get("guest_mode_active") else self._recent_camera_observations(limit=4)
@@ -5785,6 +6947,7 @@ class ApplianceSetupService:
                     or bool(payload.get("preset_id"))
                     or raw_text.startswith("/")
                     or detect_living_intent(raw_text)["kind"] != "none"
+                    or self._detect_module_or_hey_eva_intent(raw_text) is not None
                 )
                 if is_special or self.dry_run_apply:
                     out = self.handle_living_turn(payload, base_origin=base_origin)

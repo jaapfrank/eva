@@ -2133,9 +2133,110 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
     let selectedIntegrationPreset = 'auto';
 
+    function buildHeyEvaSectionHtml() {
+      const hv = stage.modules?.ha_voice || {};
+      const sh = stage.channels?.smart_home || {};
+      const haOk = !!(sh.enabled && sh.secret_present);
+      const sats = hv.discovered_satellites || [];
+      const linkedCount = sats.length || Object.keys(hv.linked_devices || {}).length;
+      const badge = hv.ha_auto_configured
+        ? `<span class="badge-ok">✓ Gekoppeld (${linkedCount || 1} speaker${linkedCount === 1 ? '' : 's'})</span>`
+        : (hv.enabled
+            ? '<span class="badge-info">🔊 Module AAN · Klaar om te koppelen</span>'
+            : '<span style="font-size:0.76rem; color:var(--gold);">Module staat nog uit (wordt automatisch aangezet)</span>');
+
+      const satsHtml = sats.length
+        ? `<div style="margin:8px 0 10px; display:flex; flex-wrap:wrap; gap:6px;">
+             ${sats.map(s => `<span class="badge-info" style="font-size:0.75rem;">🔊 ${escapeHtml(s.name || s.satellite_id)} <span style="opacity:0.7;">(${escapeHtml(s.satellite_id)})</span></span>`).join('')}
+           </div>`
+        : `<div style="font-size:0.78rem; color:var(--muted); margin:6px 0 10px;">
+             ${haOk
+               ? 'Klik hieronder om je Home Assistant Voice PE / Assist-satellieten automatisch te vinden en direct met Eva te koppelen.'
+               : 'Koppel eerst hierboven Home Assistant met je token — daarna koppelt Eva automatisch je Voice PE / Hey Eva speakers!'}
+           </div>`;
+
+      return `
+        <div class="card-sec" style="border-color:rgba(56,189,248,0.42);">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
+            <strong style="font-size:0.92rem;">🔊 Home Assistant "Hey Eva" &amp; Huiskamerspeakers</strong>
+            ${badge}
+          </div>
+          <div style="font-size:0.79rem; color:var(--muted); line-height:1.45;">
+            Zet automatisch de module <strong>Spraak &amp; Huiskamerspeakers</strong> aan, ontdekt je <code>assist_satellite.*</code> speakers (zoals Home Assistant Voice PE) en koppelt de <strong>Eva2</strong>-spraakpipeline in Home Assistant rechtstreeks aan deze Eva op <code>${escapeHtml(hv.eva_voice_url || stage.primary_origin || 'http://127.0.0.1:8765')}</code>.
+          </div>
+          ${satsHtml}
+          <button type="button" class="btn-primary" id="btn-connect-hey-eva" style="margin-top:4px;">
+            🔗 ${hv.ha_auto_configured ? 'Hercontroleer &amp; Synchroniseer "Hey Eva" in Home Assistant' : 'Zet Spraakmodule Aan &amp; Koppel "Hey Eva" in Home Assistant'}
+          </button>
+          <div id="hey-eva-status-msg" style="margin-top:8px; font-size:0.81rem; line-height:1.44;"></div>
+          <details style="margin-top:8px;">
+            <summary style="font-size:0.76rem; color:var(--muted); cursor:pointer;">Geavanceerd / Nieuw Home Assistant systeem zonder eva2_voice component…</summary>
+            <div style="margin-top:7px; font-size:0.76rem; color:#cbd5e1; line-height:1.45;">
+              <div>Eva spraak-URL voor Home Assistant: <code>${escapeHtml(hv.eva_voice_url || stage.primary_origin || '')}</code></div>
+              <div style="margin-top:5px;">
+                Staat <code>custom_components/eva2_voice</code> nog niet op een nieuwe Home Assistant installatie?
+                <a href="${escapeHtml(hv.zip_download_path || '/internal/v1/appliance/ha-voice/eva2_voice.zip')}" download="eva2_voice_home_assistant.zip" style="color:#38bdf8; font-weight:600;">Download eva2_voice.zip ↗</a>,
+                pak uit in <code>/config/custom_components/eva2_voice</code>, herstart Home Assistant één keer en klik hierboven op koppelen.
+              </div>
+            </div>
+          </details>
+        </div>
+      `;
+    }
+
+    function buildEvaModulesCardHtml() {
+      const defaultCatalog = [
+        { id: 'voice', title: 'Spraak & Huiskamerspeakers (Hey Eva)', summary: 'Spreek met Eva via Home Assistant Voice PE speakers, telefoon en browser.', ram_hint: '+0 MB extra', enabled: false, status_label: 'Uitgeschakeld' },
+        { id: 'smart_home', title: 'Slim Huis & Sensoren (Home Assistant)', summary: 'Lees sensoren en bedien verlichting, scènes en klimaat lokaal.', ram_hint: '+0 MB extra', enabled: false, status_label: 'Uitgeschakeld' },
+        { id: 'holostage', title: 'HoloStage & Schermen (3D Podium & Pocket)', summary: '3D Eva-weergave en live gezinskaarten op wandpaneel, tv en telefoon.', ram_hint: '+0 MB extra', enabled: true, status_label: '✓ Ingeschakeld' },
+        { id: 'digital_work', title: 'Zelfstandig Werk & Veilige Browser', summary: 'Laat Eva op de achtergrond informatie uitzoeken en eigen Python-skills bouwen.', ram_hint: '+250 MB tijdens taak', enabled: true, status_label: '✓ Ingeschakeld' },
+        { id: 'telegram', title: 'Telegram (Privé & Gezin)', summary: 'Chat onderweg veilig met Eva vanaf je telefoon zonder gebruikers-ID.', ram_hint: '+35 MB RAM', enabled: false, status_label: 'Uitgeschakeld' },
+        { id: 'mail', title: 'E-mail & Postvak', summary: 'Geef Eva een eigen postvak of koppel IMAP/SMTP in de kluis.', ram_hint: '+0 MB extra', enabled: false, status_label: 'Uitgeschakeld' }
+      ];
+      const items = (stage.modules?.items && stage.modules.items.length) ? stage.modules.items : defaultCatalog;
+      const icons = {
+        voice: '🔊',
+        smart_home: '🏡',
+        holostage: '✨',
+        digital_work: '🛠️',
+        telegram: '✈️',
+        mail: '✉️'
+      };
+      return `
+        <div class="card-sec">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
+            <strong style="font-size:0.93rem;">🧩 Eva Modules Kiezen (Aan / Uit)</strong>
+            <span class="badge-info">${items.filter(m => m.enabled).length} van ${items.length} actief</span>
+          </div>
+          <div style="font-size:0.78rem; color:var(--muted); margin-bottom:10px; line-height:1.42;">
+            Kies precies welke onderdelen van Eva je wilt gebruiken (je kunt dit ook altijd gewoon aan Eva zelf vragen!). Zet <strong>Spraak &amp; Huiskamerspeakers</strong> aan om direct met Home Assistant <em>"Hey Eva"</em> te koppelen.
+          </div>
+          <div style="display:flex; flex-direction:column; gap:7px;">
+            ${items.map(m => `
+              <div class="list-item" style="align-items:center; gap:10px; padding:9px 11px; border-radius:11px; background:${m.enabled ? 'rgba(14,65,102,0.34)' : 'rgba(2,6,23,0.48)'}; border:1px solid ${m.enabled ? 'rgba(56,189,248,0.42)' : 'rgba(148,163,184,0.16)'};">
+                <div style="flex:1; min-width:0;">
+                  <div style="font-weight:700; font-size:0.84rem; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <span>${icons[m.id] || '⚙️'} ${escapeHtml(m.title)}</span>
+                    <span style="font-size:0.7rem; font-weight:600; color:${m.enabled ? '#6ee7b7' : '#94a3b8'};">${escapeHtml(m.status_label || (m.enabled ? 'Ingeschakeld' : 'Uit'))}</span>
+                  </div>
+                  <div style="font-size:0.74rem; color:var(--muted); line-height:1.36; margin-top:2px;">${escapeHtml(m.summary || '')} <span style="opacity:0.7;">(${escapeHtml(m.ram_hint || '')})</span></div>
+                </div>
+                <button type="button" class="${m.enabled ? 'btn-primary' : 'btn-ghost'}" data-toggle-mod="${escapeHtml(m.id)}" data-mod-next="${m.enabled ? '0' : '1'}" style="width:auto; min-width:86px; padding:7px 12px; font-size:0.78rem; white-space:nowrap;">
+                  ${m.enabled ? '✓ Aan' : 'Zet aan'}
+                </button>
+              </div>
+            `).join('')}
+          </div>
+          <div id="eva-modules-msg" style="margin-top:7px; font-size:0.8rem;"></div>
+        </div>
+      `;
+    }
+
     function getIntegrationPresets(unifiUrl) {
       return {
         home_assistant: { label: '🏡 Home Assistant' },
+        hey_eva: { label: '🔊 Hey Eva Speakers' },
+        modules: { label: '🧩 Modules (6)' },
         unifi_network: {
           label: '📡 UniFi Netwerk',
           service_id: 'unifi_network',
@@ -2224,7 +2325,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       let formHtml = '';
       if (activeKey === 'home_assistant') {
-        formHtml = buildSmartHomeSectionHtml(sh);
+        formHtml = buildSmartHomeSectionHtml(sh) + buildHeyEvaSectionHtml();
+      } else if (activeKey === 'hey_eva') {
+        formHtml = buildHeyEvaSectionHtml();
+      } else if (activeKey === 'modules') {
+        formHtml = buildEvaModulesCardHtml();
       } else {
         const p = presets[activeKey] || presets.rest_api;
         const usePending = !!(pending && pending.service_kind === activeKey);
@@ -2388,7 +2493,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     }
 
     function wireUniversalIntegrationsHandlers(rerenderFn) {
-      wireSmartHomeHandlers();
+      wireSmartHomeHandlers(rerenderFn);
       const body = $('drawer-body');
       body.querySelectorAll('[data-integ-tab]').forEach(b => {
         b.onclick = () => {
@@ -2396,6 +2501,95 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           rerenderFn();
         };
       });
+
+      body.querySelectorAll('[data-toggle-mod]').forEach(btn => {
+        btn.onclick = async () => {
+          userUnlockedAudio = true;
+          const modId = btn.dataset.toggleMod;
+          const wantOn = btn.dataset.modNext === '1';
+          const msg = $('eva-modules-msg');
+          btn.disabled = true;
+          btn.textContent = '⏳ Bezig…';
+          if (msg) {
+            msg.style.color = '#bae6fd';
+            msg.textContent = modId === 'voice' && wantOn
+              ? 'Spraakmodule aanzetten & Home Assistant Hey Eva speakers koppelen…'
+              : 'Module bijwerken en Eva’s kern synchroniseren…';
+          }
+          try {
+            const r = await fetch(`/internal/v1/appliance/living/modules/${encodeURIComponent(modId)}/toggle`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ enabled: wantOn })
+            });
+            const d = await r.json();
+            if (!r.ok) {
+              if (msg) { msg.style.color = '#fb7185'; msg.textContent = d.detail || 'Kon module niet wijzigen.'; }
+              return;
+            }
+            if (d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
+            rerenderFn();
+            const msgAfter = $('eva-modules-msg');
+            if (msgAfter) { msgAfter.style.color = '#6ee7b7'; msgAfter.textContent = '✓ ' + (d.detail || 'Bijgewerkt'); }
+            pushHeardCard({
+              title: '🧩 Module bijgewerkt',
+              summary: d.detail || 'Instelling opgeslagen',
+              change_id: d.change_id || '',
+              undoable: !!d.change_id
+            });
+            if (d.detail) await speakDutch(d.detail);
+          } finally {
+            btn.disabled = false;
+          }
+        };
+      });
+
+      const heyBtn = $('btn-connect-hey-eva');
+      if (heyBtn) {
+        heyBtn.onclick = async () => {
+          userUnlockedAudio = true;
+          const msg = $('hey-eva-status-msg');
+          heyBtn.disabled = true;
+          heyBtn.textContent = '⏳ Spraakmodule aanzetten & Hey Eva speakers koppelen…';
+          if (msg) {
+            msg.style.color = '#bae6fd';
+            msg.textContent = 'Zoeken naar assist_satellite speakers in Home Assistant en spraakbeleid activeren…';
+          }
+          setBackgroundStatusBanner('🔊 Eva zet Spraak & Huiskamerspeakers aan en koppelt "Hey Eva" in Home Assistant…');
+          try {
+            const r = await fetch('/internal/v1/appliance/living/ha-voice/connect', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({})
+            });
+            const d = await r.json();
+            if (!r.ok) {
+              setBackgroundStatusBanner('');
+              if (msg) { msg.style.color = '#fb7185'; msg.textContent = d.detail || 'Koppelen mislukt.'; }
+              return;
+            }
+            setBackgroundStatusBanner('✅ Spraak & Hey Eva bijgewerkt!', { isDone: true });
+            setTimeout(() => { if (!bgApplyRunning) setBackgroundStatusBanner(''); }, 4000);
+            if (d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
+            rerenderFn();
+            const msgAfter = $('hey-eva-status-msg');
+            if (msgAfter) {
+              msgAfter.style.color = d.ha_auto_configured ? '#6ee7b7' : '#fde68a';
+              msgAfter.textContent = (d.ha_auto_configured ? '✓ ' : 'ℹ️ ') + (d.detail || '');
+            }
+            pushHeardCard({
+              title: '🔊 Hey Eva & Huiskamerspeakers',
+              summary: d.detail || 'Spraakpoort geactiveerd',
+              undoable: false
+            });
+            if (d.detail) await speakDutch(d.detail);
+          } finally {
+            if ($('btn-connect-hey-eva')) {
+              $('btn-connect-hey-eva').disabled = false;
+            }
+          }
+        };
+      }
 
       const authSel = $('uv-auth');
       if (authSel) {
@@ -2506,7 +2700,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
     }
 
-    function wireSmartHomeHandlers() {
+    function wireSmartHomeHandlers(rerenderFn) {
       const urlIn = $('ha-url-in');
       const secLink = $('btn-ha-open-sec');
       if (urlIn && secLink) {
@@ -2554,6 +2748,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           setBackgroundStatusBanner('✅ Home Assistant actief gekoppeld!', { isDone: true });
           setTimeout(() => { if (!bgApplyRunning) setBackgroundStatusBanner(''); }, 4000);
           if (d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
+          if (typeof rerenderFn === 'function') rerenderFn();
           pushHeardCard({
             title: 'Home Assistant actief!',
             summary: d.detail,
@@ -2579,7 +2774,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       $('drawer-title').textContent = `🪄 Kennismaking · Stap ${wizardStep} van 6`;
       $('wiz-hud-label').textContent = stage.wizard_completed ? 'Wizard' : `Kennismaking (${wizardStep}/6)`;
 
-      const labels = ['1. Brein', '2. Jij', '3. Stem', '4. Sfeer', '5. Huis', '6. Klaar'];
+      const labels = ['1. Brein', '2. Jij', '3. Stem', '4. Sfeer', '5. Modules & Huis', '6. Klaar'];
       const stepperHtml = `<div class="wiz-steps">${labels.map((lbl, idx) => {
         const s = idx + 1;
         const cls = s === wizardStep ? 'active' : (s < wizardStep ? 'done' : '');
@@ -2736,12 +2931,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           <div class="wiz-nav">
             <button type="button" class="btn-ghost" data-go-step="3">← Terug</button>
             <button type="button" class="btn-primary" data-go-step="5" style="width:auto; padding:11px 20px;">
-              Volgende: Slim Huis &amp; Kanalen →
+              Volgende: Modules &amp; Huis →
             </button>
           </div>
         `;
       } else if (wizardStep === 5) {
         contentHtml = `
+          ${buildEvaModulesCardHtml()}
           ${buildUniversalIntegrationsHtml()}
 
           <div class="card-sec">
@@ -2784,6 +2980,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         `;
       } else {
         const haOk = !!(sh.enabled && sh.secret_present);
+        const modItems = stage.modules?.items || [];
+        const activeModCount = modItems.filter(m => m.enabled).length;
+        const hv = stage.modules?.ha_voice || {};
+        const hvOk = !!(hv.enabled && (hv.ha_auto_configured || hv.policy_active));
         contentHtml = `
           <div class="card-sec">
             <strong style="display:block; font-size:0.98rem; margin-bottom:10px;">🚀 Stap 6 — Klaar voor Levend Contact!</strong>
@@ -2791,7 +2991,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             <div class="list-item"><span>👨‍👩‍👧 Gezin</span><strong>${escapeHtml(hh.owner_name || 'Jaap')}${(hh.family_members || []).length ? ' &amp; ' + escapeHtml(hh.family_members.join(', ')) : ''}</strong></div>
             <div class="list-item"><span>🎙️ Jouw stemherkenning</span><strong style="color:${ownerMember.voice_enrolled ? '#6ee7b7' : '#f59e0b'};">${ownerMember.voice_enrolled ? '✓ Ingeleerd (lokaal)' : 'Nog niet opgenomen'}</strong></div>
             <div class="list-item"><span>✨ Karakter &amp; Regels</span><strong>${escapeHtml(eva.display_name || 'Eva')} (${(hh.custom_rules || []).length} afspraken)</strong></div>
+            <div class="list-item"><span>🧩 Actieve Modules</span><strong style="color:#6ee7b7;">${activeModCount} van ${modItems.length || 6} ingeschakeld</strong></div>
             <div class="list-item"><span>🏡 Home Assistant</span><strong style="color:${haOk ? '#6ee7b7' : '#94a3b8'};">${haOk ? '✓ Actief verbonden' : 'Optioneel'}</strong></div>
+            <div class="list-item"><span>🔊 Hey Eva Huiskamerspeakers</span><strong style="color:${hvOk ? '#6ee7b7' : '#94a3b8'};">${hv.ha_auto_configured ? '✓ Gekoppeld in Home Assistant' : (hv.enabled ? '✓ Spraakmodule aan' : 'Optioneel')}</strong></div>
             <p style="font-size:0.81rem; color:var(--muted); line-height:1.45; margin:10px 0 0;">
               Je kunt deze wizard op elk moment weer openen via <strong>🪄 Kennismaking / Wizard</strong> linksboven, of gewoon hardop tegen Eva zeggen wat je wilt aanpassen.
             </p>

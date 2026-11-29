@@ -1186,6 +1186,243 @@ def test_multi_camera_vision_other_cameras_and_core_memory_continuity(tmp_path: 
     assert "oprit" in joined_ctx or "achtertuin" in joined_ctx
 
 
+def test_wizard_modules_and_self_activating_ha_hey_eva_link(tmp_path: Path) -> None:
+    """Verify 3D Wizard exposes all 6 modules, and asking Eva to link 'Hey Eva' self-enables 'voice' & links HA."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import io
+    import threading
+    import zipfile
+    from eva.bootstrap.household_voice import HouseholdVoicePolicy
+    from eva.contracts.canonical_json import canonical_sha256
+
+    ha_calls: list[tuple[str, str, dict[str, object]]] = []
+    core_voice_calls: list[tuple[str, str, str]] = []
+
+    class _MockHaHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:  # noqa: ARG002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/api/config/config_entries/entry":
+                body = json.dumps([{"domain": "eva2_voice", "entry_id": "stale_entry_1", "title": "Eva2"}]).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/api/states":
+                body = json.dumps([{"entity_id": "conversation.eva2", "state": "unknown", "attributes": {}}]).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"message":"API running."}')
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            ha_calls.append(("DELETE", self.path, {}))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"require_restart":false}')
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length") or "0")
+            raw = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            ha_calls.append(("POST", self.path, raw))
+            if self.path == "/api/template":
+                sats = [
+                    {
+                        "satellite_id": "assist_satellite.woonkamer",
+                        "device_id": "81f70fae82f3ce6d631fe651511e85ce",
+                        "name": "Voice PE Woonkamer",
+                        "state": "idle",
+                    },
+                    {
+                        "satellite_id": "assist_satellite.overkapping",
+                        "device_id": "0ff67e201a1bb4693a29a6e2fd6b2f68",
+                        "name": "Voice PE Overkapping",
+                        "state": "idle",
+                    },
+                ]
+                out = json.dumps(sats).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(out)
+                return
+            if self.path == "/api/config/config_entries/flow":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"flow_id":"flow_eva_123","type":"form"}')
+                return
+            if self.path == "/api/config/config_entries/flow/flow_eva_123":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"type":"create_entry","result":{"entry_id":"entry_eva_new"}}')
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    class _MockCoreVoiceHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:  # noqa: ARG002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(n)
+            core_voice_calls.append(
+                (
+                    self.path,
+                    self.headers.get("Authorization") or "",
+                    self.headers.get("Accept") or "",
+                )
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("X-Eva-Input-Receipt", "accepted")
+            self.end_headers()
+            self.wfile.write(b'{"type":"delta","request_id":"r1","text":"Hoi "}\n')
+            self.wfile.write(b'{"type":"final","request_id":"r1","reply":"Hoi Jaap!","continue_conversation":false}\n')
+
+    ha_srv = HTTPServer(("127.0.0.1", 0), _MockHaHandler)
+    core_srv = HTTPServer(("127.0.0.1", 0), _MockCoreVoiceHandler)
+    threading.Thread(target=ha_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=core_srv.serve_forever, daemon=True).start()
+
+    try:
+        svc = _service(tmp_path)
+        svc.core_base_url = f"http://127.0.0.1:{core_srv.server_port}"
+        client = _paired_client(svc)
+
+        # 1. Stage HTML & living state expose all 6 unified modules + Hey Eva UI
+        html_res = client.get("/")
+        assert html_res.status_code == 200
+        assert "5. Modules & Huis" in html_res.text
+        assert "buildEvaModulesCardHtml" in html_res.text
+        assert "buildHeyEvaSectionHtml" in html_res.text
+
+        st_init = client.get("/internal/v1/appliance/living/state").json()
+        mod_ids = [m["id"] for m in st_init["modules"]["items"]]
+        assert mod_ids == ["telegram", "smart_home", "voice", "holostage", "digital_work", "mail"]
+        voice_mod_before = next(m for m in st_init["modules"]["items"] if m["id"] == "voice")
+        assert voice_mod_before["enabled"] is False
+
+        # 2. Toggling a module (digital_work) from Wizard/Stage updates state + runtime.env
+        tog_res = client.post("/internal/v1/appliance/living/modules/digital_work/toggle", json={"enabled": False})
+        assert tog_res.status_code == 200
+        assert tog_res.json()["enabled"] is False
+        assert tog_res.json()["change_id"]
+
+        # 3. Connect Home Assistant on mock server; keep 'voice' module OFF initially
+        ha_url = f"http://127.0.0.1:{ha_srv.server_port}"
+        svc.save_module(
+            "smart_home",
+            {
+                "enabled": True,
+                "url": ha_url,
+                "token": "ha_secret_long_lived_token_123456",
+                "allow_effects": True,
+            },
+        )
+        # Allow connect_ha_hey_eva to exercise the mock local HA server even while dry_run_apply=True
+        orig_connect = svc.connect_ha_hey_eva
+        svc.connect_ha_hey_eva = lambda payload, **kw: orig_connect(  # type: ignore[method-assign]
+            {
+                **dict(payload),
+                "allow_ha_http_in_test": True,
+                "mock_satellites": svc.discover_ha_assist_satellites(
+                    ha_url=ha_url, ha_token="ha_secret_long_lived_token_123456"
+                ),
+            },
+            **kw,
+        )
+
+        # 4. Ask Eva in Dutch to link 'Hey Eva' in Home Assistant while 'voice' module is OFF!
+        turn_res = client.post(
+            "/internal/v1/appliance/living/turn",
+            json={"text": "Kun je de hey eva in home assistant koppelen met jezelf?"},
+        )
+        assert turn_res.status_code == 200
+        tdata = turn_res.json()
+        assert "Spraak & Huiskamerspeakers" in tdata["reply_text"]
+        assert "Voice PE Woonkamer" in tdata["reply_text"]
+        assert "Voice PE Overkapping" in tdata["reply_text"]
+        assert tdata["conjure_panel"] == "integrations"
+        assert tdata["conjure_preset"] == "hey_eva"
+
+        hv_after = tdata["stage"]["modules"]["ha_voice"]
+        assert hv_after["enabled"] is True
+        assert hv_after["policy_active"] is True
+        assert hv_after["ha_auto_configured"] is True
+        assert len(hv_after["discovered_satellites"]) == 2
+
+        # Verify stale HA config entry was deleted & new flow submitted with both satellites
+        assert any(m == "DELETE" and p.endswith("/stale_entry_1") for m, p, _ in ha_calls)
+        flow_submits = [b for m, p, b in ha_calls if m == "POST" and p.endswith("/flow_eva_123")]
+        assert len(flow_submits) == 1
+        assert flow_submits[0]["satellite_ids"] == [
+            "assist_satellite.woonkamer",
+            "assist_satellite.overkapping",
+        ]
+
+        # 5. Verify HouseholdVoicePolicy/v1 schema + automatic identity_sha256 sync when character changes!
+        pol_path = tmp_path / "runtime" / "private" / "household-voice-policy.json"
+        tok_path = tmp_path / "runtime" / "secrets" / "household-voice-token"
+        pol = HouseholdVoicePolicy.model_validate_json(pol_path.read_bytes())
+        assert pol.state == "enabled"
+        assert set(pol.devices.keys()) == {"assist_satellite.woonkamer", "assist_satellite.overkapping"}
+
+        svc.save_character({"preset_id": "nuchter_direct", "display_name": "Eva"})
+        pol_updated = HouseholdVoicePolicy.model_validate_json(pol_path.read_bytes())
+        lifecycle = svc._identity_lifecycle()
+        assert lifecycle is not None
+        cur_pack = lifecycle.current_identity()
+        assert pol_updated.identity_sha256 == canonical_sha256(cur_pack.model_dump(mode="json"))
+
+        # 6. Verify LAN `/internal/v1/ha-voice/turns` NDJSON streaming proxy (no browser cookie required!)
+        ha_voice_client = TestClient(create_appliance_wizard_app(svc))
+        voice_tok = tok_path.read_text(encoding="utf-8").strip()
+        proxy_res = ha_voice_client.post(
+            "/internal/v1/ha-voice/turns",
+            json={
+                "request_id": "r1",
+                "satellite_id": "assist_satellite.woonkamer",
+                "device_id": "81f70fae82f3ce6d631fe651511e85ce",
+                "conversation_id": "c1",
+                "text": "Hoi Eva",
+                "language": "nl",
+            },
+            headers={
+                "Authorization": f"Bearer {voice_tok}",
+                "Accept": "application/x-ndjson",
+            },
+        )
+        assert proxy_res.status_code == 200
+        assert proxy_res.headers.get("x-eva-input-receipt") == "accepted"
+        assert '"reply":"Hoi Jaap!"' in proxy_res.text
+        assert core_voice_calls == [
+            ("/internal/v1/ha-voice/turns", f"Bearer {voice_tok}", "application/x-ndjson")
+        ]
+
+        # 7. Verify downloadable `eva2_voice.zip` bundle
+        zip_res = client.get("/internal/v1/appliance/ha-voice/eva2_voice.zip")
+        assert zip_res.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(zip_res.content)) as zf:
+            names = set(zf.namelist())
+            assert "custom_components/eva2_voice/manifest.json" in names
+            assert "custom_components/eva2_voice/config_flow.py" in names
+    finally:
+        ha_srv.shutdown()
+        core_srv.shutdown()
+
+
+
 
 
 

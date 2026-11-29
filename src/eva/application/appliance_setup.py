@@ -493,6 +493,30 @@ class ApplianceSetupPort(Protocol):
 
     def connect_smart_home(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
 
+    def toggle_stage_module(
+        self, module_id: str, payload: Mapping[str, Any], *, base_origin: str | None = None
+    ) -> dict[str, Any]: ...
+
+    def connect_ha_hey_eva(
+        self, payload: Mapping[str, Any], *, base_origin: str | None = None
+    ) -> dict[str, Any]: ...
+
+    def build_eva2_voice_component_zip(self) -> bytes: ...
+
+    def handle_loopback_module_action(
+        self, payload: Mapping[str, Any], *, auth_header: str | None = None
+    ) -> dict[str, Any]: ...
+
+    def open_ha_voice_stream(
+        self,
+        *,
+        method: str,
+        subpath: str,
+        query: str,
+        headers: Mapping[str, str],
+        body: bytes,
+    ) -> tuple[int, dict[str, str], bytes | Iterator[bytes]]: ...
+
     def connect_universal_service(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
 
     def remove_universal_service(self, service_id: str) -> dict[str, Any]: ...
