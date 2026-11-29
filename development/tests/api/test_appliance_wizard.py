@@ -1047,14 +1047,14 @@ def test_realtime_voice_models_vault_keys_and_turn_streaming_fillers(tmp_path: P
     # Switch back to gpt-realtime-2.1-mini and verify stage persistence across reload
     mini_res = client.post(
         "/internal/v1/appliance/living/realtime/config",
-        json={"model": "gpt-realtime-2.1-mini", "voice": "coral"},
+        json={"model": "gpt-realtime-2.1-mini", "voice": "sol"},
     )
     assert mini_res.status_code == 200
     assert mini_res.json()["realtime_voice"]["selected_model"] == "gpt-realtime-2.1-mini"
-    assert mini_res.json()["realtime_voice"]["selected_voice"] == "coral"
+    assert mini_res.json()["realtime_voice"]["selected_voice"] == "sol"
     reloaded_st = client.get("/internal/v1/appliance/living/state").json()
     assert reloaded_st["realtime_voice"]["selected_model"] == "gpt-realtime-2.1-mini"
-    assert reloaded_st["realtime_voice"]["selected_voice"] == "coral"
+    assert reloaded_st["realtime_voice"]["selected_voice"] == "sol"
 
     # 3. Streaming NDJSON turn returns speech clauses + final payload cleanly
     stream_res = client.post(
@@ -1829,6 +1829,26 @@ def test_codex_v3_voice_bridge_protocol_and_local_stt(tmp_path: Path) -> None:
     assert stt_res.status_code == 200
     assert stt_res.json()["ok"] is True
     assert stt_res.json()["transcript"] == ""
+
+    # 4. Unified single-voice contract: default voice is Codex v3 `juniper`,
+    # literal speech rule is present, and Stage HTML reuses one shared WebRTC wire + replaceTrack
+    from eva.adapters.api.immersive_stage_html import IMMERSIVE_STAGE_HTML
+    from eva.operations.appliance_realtime_voice import (
+        REALTIME_MODEL_CATALOG,
+        build_codex_v3_eva_instructions,
+    )
+
+    assert REALTIME_MODEL_CATALOG[0]["default_voice"] == "juniper"
+    instr = build_codex_v3_eva_instructions({"household": {"owner_name": "Jaap"}})
+    assert "Spreek exact uit:" in instr
+    for marker in (
+        "canUseUnifiedCodexVoice",
+        "ensureUnifiedVoiceWire",
+        "createSilentAudioTrack",
+        "audioSender.replaceTrack",
+        "closeUnifiedVoiceWire",
+    ):
+        assert marker in IMMERSIVE_STAGE_HTML, f"missing unified voice marker: {marker}"
 
 
 

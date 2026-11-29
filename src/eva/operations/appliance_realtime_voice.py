@@ -57,21 +57,21 @@ def normalize_codex_v3_voice(voice: str | None) -> str:
 REALTIME_MODEL_CATALOG: tuple[dict[str, Any], ...] = (
     {
         "model_id": "gpt-realtime-2.1",
-        "label": "OpenAI GPT Realtime 2.1 (Aanbevolen · Meest menselijk)",
+        "label": "OpenAI GPT Realtime 2.1 (Aanbevolen · Één uniforme stem)",
         "provider": "openai_realtime",
         "transport": "webrtc",
-        "default_voice": "marin",
-        "voices": ["marin", "cedar", "coral", "sage", "juniper", "sol", "vale"],
-        "summary_nl": "Volledig doorlopend live gesprek met natuurlijke ademhaling, intonatie, barge-in en tussenzinnetjes.",
+        "default_voice": "juniper",
+        "voices": ["juniper", "sol", "vale", "breeze", "cove", "spruce", "ember", "maple", "arbor"],
+        "summary_nl": "Eén natuurlijke stem voor zowel doorlopend live gesprek als getypte antwoorden, via je eigen ChatGPT-koppeling (geen extra API-sleutel nodig).",
     },
     {
         "model_id": "gpt-realtime-2.1-mini",
         "label": "OpenAI GPT Realtime 2.1 Mini (Razendsnel & licht)",
         "provider": "openai_realtime",
         "transport": "webrtc",
-        "default_voice": "marin",
-        "voices": ["marin", "cedar", "coral", "sage", "juniper", "sol", "vale"],
-        "summary_nl": "Ultralage latentie voor vlotte doorlopende spraak in huis met volledige koppeling aan Eva's kern.",
+        "default_voice": "juniper",
+        "voices": ["juniper", "sol", "vale", "breeze", "cove", "spruce", "ember", "maple", "arbor"],
+        "summary_nl": "Ultralage latentie met dezelfde uniforme stem voor live spraak én getypte antwoorden.",
     },
     {
         "model_id": "gemini-3.8-live",
@@ -293,6 +293,7 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         "Reageer op begroetingen, bedankjes, gezellige korte praatjes en afscheid direct en natuurlijk zonder delegatie.",
         "Voor ALLE inhoudelijke vragen of acties — slim huis (lampen, thermostaat, weer, sensoren), camera's bekijken, gezinsgeheugen, gezins-kennisbank, Eva-modules aanzetten, Hey Eva koppelen, UniFi, agenda, e-mail, internet opzoeken of een eigen Python-vaardigheid draaien/bouwen — roep je METEEN delegatie aan met het volledige verzoek van de spreker.",
         "Zeg nooit 'dat kan ik niet' voordat je hebt gedelegeerd. Geef het teruggekomen antwoord natuurlijk en bondig in gesproken Nederlands door zonder interne termen of toolnamen op te lezen.",
+        "BELANGRIJKE VOORLEESREGEL: Wanneer een interne commentary-instructie begint met 'Spreek exact uit:', lees dan uitsluitend die exacte Nederlandse tekst precies één keer warm en natuurlijk voor zonder iets toe te voegen, zonder te delegeren en zonder vervolgvraag — en blijf daarna stil luisteren.",
     ]
     if guest_on:
         lines.append("LET OP: Visite-modus (Privéschild) staat AAN — deel geen privézaken of agenda's hardop.")
@@ -1169,7 +1170,8 @@ class RealtimeVoiceHub:
             raise ValueError("Ongeldig WebRTC SDP-aanbod vanuit de browser")
 
         target_model = model if model in {"gpt-realtime-2.1", "gpt-realtime-2.1-mini"} else "gpt-realtime-2.1"
-        safe_voice = voice if voice in {"marin", "cedar", "coral", "sage", "juniper", "sol", "vale", "alloy", "shimmer"} else "marin"
+        allowed_all_voices = CODEX_V3_SUPPORTED_VOICES | {"marin", "cedar", "coral", "sage", "alloy", "shimmer"}
+        safe_voice = voice if voice in allowed_all_voices else "juniper"
         instructions = build_realtime_eva_instructions(stage_snapshot)
         tools = build_openai_realtime_tools()
         # Browser getUserMedia already applies WebRTC hardware AEC + NS + AGC; stacking server-side

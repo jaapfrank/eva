@@ -742,11 +742,743 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       animate();
     }
 
-    // --- 2. Neural Clause Queue + Full-Duplex Realtime Live Call (gpt-realtime-2.1 / gemini-3.8-live) ---
+    // --- 2. Unified Single-Voice Engine (Shared ChatGPT/Codex v3 WebRTC Wire + Fallback Neural Clause Queue) ---
     let currentTtsAbort = null;
     let speechQueue = [];
     let speechQueueDraining = false;
     let speechGen = 0;
+
+    let sharedVoiceWire = null;
+    let sharedVoiceWireConnecting = null;
+    let sharedVoiceWireConnectingKey = '';
+    let sharedVoiceWireFailed = false;
+    let unifiedSpeechQueue = [];
+    let unifiedSpeechDraining = false;
+
+    function unlockWebAudioOnGesture() {
+      userUnlockedAudio = true;
+      if (currentAudioCtx && currentAudioCtx.state === 'suspended') {
+        currentAudioCtx.resume().catch(() => {});
+      }
+      const audioEl = $('rt-remote-audio');
+      if (audioEl && audioEl.srcObject && audioEl.paused && audioEnabled) {
+        audioEl.play().catch(() => {});
+      }
+    }
+    window.addEventListener('pointerdown', unlockWebAudioOnGesture, { passive: true });
+    window.addEventListener('keydown', unlockWebAudioOnGesture, { passive: true });
+
+    function canUseUnifiedCodexVoice() {
+      if (sharedVoiceWireFailed) return false;
+      const rt = stage?.realtime_voice || {};
+      const model = rt.selected_model || 'gpt-realtime-2.1';
+      if (model.startsWith('gemini')) return false;
+      return !!(rt.ready && (rt.codex_webrtc_ready || rt.has_openai_key));
+    }
+
+    function clearSharedWireIdleTimer(wire) {
+      if (wire?.idleTimer) {
+        clearTimeout(wire.idleTimer);
+        wire.idleTimer = null;
+      }
+    }
+
+    function touchSharedWireIdleTimer(wire) {
+      if (!wire || wire.micActive) return;
+      clearSharedWireIdleTimer(wire);
+      // Keep the shared single-voice WebRTC wire warm for 12 minutes of inactivity so both typing and Live Gesprek stay instant!
+      wire.idleTimer = setTimeout(() => {
+        if (sharedVoiceWire === wire && !wire.micActive) {
+          closeUnifiedVoiceWire();
+        }
+      }, 12 * 60 * 1000);
+    }
+
+    function createSilentAudioTrack() {
+      const ctx = ensureAudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      gain.gain.value = 0;
+      const dest = ctx.createMediaStreamDestination();
+      osc.connect(gain);
+      gain.connect(dest);
+      try { osc.start(); } catch (_e) {}
+      const track = dest.stream.getAudioTracks()[0];
+      return {
+        track,
+        stream: dest.stream,
+        stop() {
+          try { osc.stop(); } catch (_e) {}
+          try { osc.disconnect(); } catch (_e) {}
+          try { gain.disconnect(); } catch (_e) {}
+          try { dest.stream.getTracks().forEach(t => t.stop()); } catch (_e) {}
+        }
+      };
+    }
+
+    function closeUnifiedVoiceWire(useKeepalive = false) {
+      const wire = sharedVoiceWire;
+      sharedVoiceWire = null;
+      if (!wire) return;
+      clearSharedWireIdleTimer(wire);
+      if (wire.connectTimer) { clearTimeout(wire.connectTimer); wire.connectTimer = null; }
+      if (wire.ttsDoneResolve) {
+        const fn = wire.ttsDoneResolve;
+        wire.ttsDoneResolve = null;
+        try { fn(); } catch (_e) {}
+      }
+      wire.micActive = false;
+      wire.liveSess = null;
+      try { wire.dc?.close(); } catch (_e) {}
+      try { wire.pc?.close(); } catch (_e) {}
+      try { wire.remoteSrc?.disconnect(); } catch (_e) {}
+      try { wire.silent?.stop(); } catch (_e) {}
+      const audioEl = $('rt-remote-audio');
+      if (audioEl && !liveCallSession) {
+        try { audioEl.pause(); audioEl.srcObject = null; } catch (_e) {}
+      }
+      if (wire.sessionId) {
+        const body = JSON.stringify({ session_id: wire.sessionId });
+        if (useKeepalive && navigator.sendBeacon) {
+          try {
+            navigator.sendBeacon(
+              '/internal/v1/appliance/living/realtime/stop',
+              new Blob([body], { type: 'application/json' })
+            );
+          } catch (_e) {}
+        }
+        fetch('/internal/v1/appliance/living/realtime/stop', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+          keepalive: true
+        }).catch(() => {});
+      }
+    }
+
+    function syncSpokenTurnMemory(spokenUser, finishedEva) {
+      const cleanEva = String(finishedEva || '').trim();
+      const cleanUser = String(spokenUser || '').trim();
+      if (!cleanEva && !cleanUser) return;
+      fetch('/internal/v1/appliance/living/memory-sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          channel: 'Live Spraak',
+          user_text: cleanUser,
+          eva_reply: cleanEva
+        })
+      }).catch(() => {});
+    }
+
+    async function ensureUnifiedVoiceWire({ model = '', voice = '', forceReopen = false } = {}) {
+      const rt = stage?.realtime_voice || {};
+      const wantModel = model || rt.selected_model || 'gpt-realtime-2.1';
+      const wantVoice = voice || rt.selected_voice || 'juniper';
+      const key = `${wantModel}::${wantVoice}`;
+
+      if (
+        !forceReopen &&
+        sharedVoiceWire &&
+        sharedVoiceWire.requestedKey === key &&
+        sharedVoiceWire.pc &&
+        !['failed', 'closed'].includes(sharedVoiceWire.pc.connectionState) &&
+        sharedVoiceWire.dc &&
+        ['open', 'connecting'].includes(sharedVoiceWire.dc.readyState)
+      ) {
+        await sharedVoiceWire.readyPromise;
+        return sharedVoiceWire;
+      }
+
+      if (!forceReopen && sharedVoiceWireConnecting && sharedVoiceWireConnectingKey === key) {
+        return await sharedVoiceWireConnecting;
+      }
+
+      closeUnifiedVoiceWire();
+
+      const connectPromise = (async () => {
+        const ctx = ensureAudioCtx();
+        const silent = createSilentAudioTrack();
+        // OpenAI / Codex Realtime uses `a=ice-lite` with public UDP edge candidates:
+        // zero external STUN servers avoids slow STUN timeouts and cuts offer prep to <15ms!
+        const pc = new RTCPeerConnection({ iceServers: [] });
+        const audioSender = pc.addTrack(silent.track, silent.stream);
+        const dc = pc.createDataChannel('oai-events');
+
+        let resolveReady = null;
+        let rejectReady = null;
+        let readySettled = false;
+        const readyPromise = new Promise((res, rej) => {
+          resolveReady = () => {
+            if (readySettled) return;
+            readySettled = true;
+            if (wire.connectTimer) { clearTimeout(wire.connectTimer); wire.connectTimer = null; }
+            wire.ready = true;
+            res(wire);
+          };
+          rejectReady = err => {
+            if (readySettled) return;
+            readySettled = true;
+            if (wire.connectTimer) { clearTimeout(wire.connectTimer); wire.connectTimer = null; }
+            rej(err);
+          };
+        });
+
+        const wire = {
+          requestedKey: key,
+          model: wantModel,
+          voice: wantVoice,
+          protocol: 'codex_v3',
+          sessionId: null,
+          data: null,
+          pc,
+          dc,
+          audioSender,
+          silent,
+          remoteSrc: null,
+          micActive: false,
+          liveSess: null,
+          ready: false,
+          v3Started: false,
+          activeSchema: 'ga',
+          sentAltSchema: false,
+          sentFallbackUpdate: false,
+          evaTranscriptBuf: '',
+          inFlightAssistantTurn: false,
+          awaitingNewAssistantTurn: false,
+          mutedByStop: false,
+          ttsDoneResolve: null,
+          connectTimer: null,
+          idleTimer: null,
+          readyPromise
+        };
+        sharedVoiceWire = wire;
+
+        pc.ontrack = ev => {
+          if (sharedVoiceWire !== wire) return;
+          const remoteStream = ev.streams[0] || new MediaStream([ev.track]);
+          const audioEl = $('rt-remote-audio');
+          if (audioEl) {
+            audioEl.srcObject = remoteStream;
+            audioEl.muted = !audioEnabled || wire.mutedByStop;
+            audioEl.play().then(() => {
+              userUnlockedAudio = true;
+              $('first-voice-unlock').hidden = true;
+            }).catch(() => {
+              if (!userUnlockedAudio) $('first-voice-unlock').hidden = false;
+            });
+          }
+          try {
+            const remSrc = ctx.createMediaStreamSource(remoteStream);
+            wire.remoteSrc = remSrc;
+            remSrc.connect(activeAnalyser);
+          } catch (_e) {}
+        };
+
+        const handleWireDrop = (reason = 'webrtc_dropped') => {
+          if (sharedVoiceWire !== wire) return;
+          const activeSess = (wire.micActive && wire.liveSess && liveCallSession === wire.liveSess) ? wire.liveSess : null;
+          if (!wire.ready) {
+            sharedVoiceWireFailed = true;
+            rejectReady(new Error(reason));
+            closeUnifiedVoiceWire();
+            if (activeSess && liveCallSession === activeSess) {
+              startHybridContinuousVoiceSession(activeSess);
+            }
+            return;
+          }
+          closeUnifiedVoiceWire();
+          if (activeSess && liveCallSession === activeSess && activeSess.transport === 'webrtc') {
+            if (activeSess.preferHybridFallback || !activeSess.connected) {
+              sharedVoiceWireFailed = true;
+              startHybridContinuousVoiceSession(activeSess);
+            } else {
+              scheduleLiveCallReconnect();
+            }
+          }
+        };
+
+        pc.onconnectionstatechange = () => {
+          if (sharedVoiceWire !== wire) return;
+          if (['failed', 'disconnected'].includes(pc.connectionState)) {
+            handleWireDrop(`pc_${pc.connectionState}`);
+          } else if (pc.connectionState === 'connected') {
+            liveReconnectAttempts = 0;
+            if (wire.liveSess) wire.liveSess.connected = true;
+          }
+        };
+        pc.oniceconnectionstatechange = () => {
+          if (sharedVoiceWire !== wire) return;
+          if (pc.iceConnectionState === 'failed') {
+            handleWireDrop('ice_failed');
+          }
+        };
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        // With iceServers=[], local host candidates gather in ~5-35ms (120ms max cap).
+        if (pc.iceGatheringState !== 'complete') {
+          await new Promise(resolve => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(tmr);
+              pc.removeEventListener('icegatheringstatechange', onGather);
+              pc.removeEventListener('icecandidate', onCand);
+              resolve();
+            };
+            const onGather = () => { if (pc.iceGatheringState === 'complete') finish(); };
+            const onCand = ev => {
+              if (!ev.candidate) { finish(); return; }
+              if (ev.candidate.candidate) setTimeout(finish, 30);
+            };
+            const tmr = setTimeout(finish, 120);
+            pc.addEventListener('icegatheringstatechange', onGather);
+            pc.addEventListener('icecandidate', onCand);
+          });
+        }
+
+        const fullOfferSdp = pc.localDescription?.sdp || offer.sdp;
+        const res = await fetch('/internal/v1/appliance/living/realtime/webrtc', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            offer_sdp: fullOfferSdp,
+            model: wantModel,
+            voice: wantVoice
+          })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.answer_sdp) {
+          sharedVoiceWireFailed = true;
+          const err = new Error(data.detail || `WebRTC fout (${res.status})`);
+          rejectReady(err);
+          closeUnifiedVoiceWire();
+          throw err;
+        }
+        if (sharedVoiceWire !== wire) {
+          throw new Error('voice_wire_superseded');
+        }
+
+        wire.sessionId = data.session_id || null;
+        wire.data = data;
+        wire.model = data.model || wantModel;
+        wire.voice = data.voice || wantVoice;
+        const isCodexV3 = data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc';
+        wire.protocol = isCodexV3 ? 'codex_v3' : 'openai_realtime';
+
+        // Watchdog: if UDP is blocked by firewall/VPN and DataChannel doesn't open in 5.5s, fall back cleanly!
+        wire.connectTimer = setTimeout(() => {
+          if (sharedVoiceWire === wire && !wire.ready) {
+            handleWireDrop('webrtc_timeout');
+          }
+        }, 5500);
+
+        dc.onopen = () => {
+          if (sharedVoiceWire !== wire) return;
+          liveReconnectAttempts = 0;
+          if (isCodexV3) {
+            // Codex v3 prompt/voice are already configured in `thread/realtime/start`; wait cleanly for `session.started` (or 900ms fallback).
+            setTimeout(() => {
+              if (sharedVoiceWire === wire && dc.readyState === 'open' && !wire.ready) {
+                resolveReady();
+              }
+            }, 900);
+            return;
+          }
+          if (data.session_update) {
+            wire.activeSchema = data.session_update.session?.type === 'realtime' ? 'ga' : 'beta';
+            dc.send(JSON.stringify(data.session_update));
+          }
+          resolveReady();
+        };
+
+        dc.onmessage = async msgEv => {
+          if (sharedVoiceWire !== wire) return;
+          let ev;
+          try { ev = JSON.parse(msgEv.data); } catch (_e) { return; }
+          const t = ev.type || '';
+          const sess = (wire.micActive && wire.liveSess && liveCallSession === wire.liveSess) ? wire.liveSess : null;
+
+          // --- A. Codex v3 FramelessBidi WebRTC protocol ---
+          if (isCodexV3) {
+            if (t === 'session.started') {
+              wire.v3Started = true;
+              resolveReady();
+              if (sess) {
+                touchConversationActivity();
+                syncLiveCallUi(`🟢 Doorlopend gesprek actief (${wire.model}) — praat maar!`);
+                sess.triggerInitialTurnOnce?.();
+              }
+              return;
+            }
+            if (t === 'turn.created') {
+              const role = ev.turn?.role || '';
+              if (role === 'user') {
+                if (sess) {
+                  touchConversationActivity();
+                  stopSpeaking();
+                  wire.evaTranscriptBuf = '';
+                  $('eva-subtitle').textContent = '🟢 Eva hoort je…';
+                }
+              } else if (role === 'assistant') {
+                wire.inFlightAssistantTurn = true;
+                wire.awaitingNewAssistantTurn = false;
+                wire.mutedByStop = false;
+                const audioEl = $('rt-remote-audio');
+                if (audioEl) audioEl.muted = !audioEnabled;
+                ttsSpeaking = true;
+                wire.evaTranscriptBuf = '';
+                if (sess) touchConversationActivity();
+              }
+              return;
+            }
+            if (t === 'input_transcript.added') {
+              if (sess) {
+                touchConversationActivity();
+                const piece = String(ev.transcript || ev.delta || ev.text || '').trim();
+                if (piece) $('eva-subtitle').textContent = `🎙️ Jij: "${piece}"`;
+              }
+              return;
+            }
+            if (t === 'output_transcript.added') {
+              const piece = String(ev.delta || ev.transcript || ev.text || '');
+              if (piece) {
+                if (!wire.mutedByStop) ttsSpeaking = true;
+                wire.evaTranscriptBuf += piece;
+                if (sess) {
+                  touchConversationActivity();
+                  $('eva-subtitle').textContent = wire.evaTranscriptBuf.trim();
+                }
+              }
+              return;
+            }
+            if (t === 'delegation.created') {
+              if (sess) {
+                touchConversationActivity();
+                $('eva-subtitle').textContent = '🧠 Eva kijkt even in huis & geheugen…';
+              }
+              return;
+            }
+            if (t === 'turn.done') {
+              const role = ev.turn?.role || '';
+              const finalText = String(ev.turn?.transcript || '').trim();
+              if (role === 'user') {
+                if (sess && finalText) {
+                  touchConversationActivity();
+                  sess.lastUserTranscript = finalText;
+                  $('eva-subtitle').textContent = `🎙️ Jij: "${finalText}"`;
+                  if (wakeSentinelEnabled && GOODBYE_PHRASE_RE.test(finalText)) {
+                    sess.sleepAfterReply = true;
+                  }
+                }
+              } else if (role === 'assistant') {
+                wire.inFlightAssistantTurn = false;
+                ttsSpeaking = false;
+                const finishedEva = finalText || wire.evaTranscriptBuf.trim();
+                wire.evaTranscriptBuf = '';
+                if (!wire.awaitingNewAssistantTurn && wire.ttsDoneResolve) {
+                  const doneFn = wire.ttsDoneResolve;
+                  wire.ttsDoneResolve = null;
+                  doneFn();
+                }
+                if (sess) {
+                  touchConversationActivity();
+                  if (finishedEva) {
+                    $('eva-subtitle').textContent = finishedEva;
+                    const spokenUser = (sess.lastUserTranscript || '').trim();
+                    sess.lastUserTranscript = '';
+                    syncSpokenTurnMemory(spokenUser, finishedEva);
+                  }
+                  if (sess.sleepAfterReply) {
+                    setTimeout(() => {
+                      if (liveCallSession === sess) {
+                        stopRealtimeLiveCall('💤 Tot zo! Ik luister op de achtergrond weer lokaal naar "Hé Eva".');
+                      }
+                    }, 900);
+                  }
+                }
+              }
+              return;
+            }
+            if (t === 'error' || t === 'session.closed') {
+              console.warn('[Eva Codex v3 voice]', t, ev);
+              if (!wire.v3Started || t === 'session.closed') {
+                handleWireDrop(ev.message || t);
+              }
+              return;
+            }
+            return;
+          }
+
+          // --- B. Direct OpenAI Platform `/v1/realtime` WebRTC protocol ---
+          if (t === 'session.created' && dc.readyState === 'open') {
+            const serverIsGa = ev.session?.type === 'realtime' || !!ev.session?.audio;
+            if (serverIsGa && wire.activeSchema !== 'ga' && data.session_update_ga) {
+              wire.activeSchema = 'ga';
+              dc.send(JSON.stringify(data.session_update_ga));
+            } else if (!serverIsGa && wire.activeSchema !== 'beta' && data.session_update_beta) {
+              wire.activeSchema = 'beta';
+              dc.send(JSON.stringify(data.session_update_beta));
+            }
+            return;
+          }
+          if (t === 'error') {
+            console.warn('[Eva OpenAI Realtime error]', ev);
+            if (!wire.sentAltSchema && dc.readyState === 'open') {
+              wire.sentAltSchema = true;
+              const alt = wire.activeSchema === 'ga' ? data.session_update_beta : data.session_update_ga;
+              if (alt) { dc.send(JSON.stringify(alt)); return; }
+            }
+            if (!wire.sentFallbackUpdate && data.session_update_fallback && dc.readyState === 'open') {
+              wire.sentFallbackUpdate = true;
+              dc.send(JSON.stringify(data.session_update_fallback));
+            }
+            return;
+          }
+          if (t === 'response.created') {
+            wire.inFlightAssistantTurn = true;
+            wire.awaitingNewAssistantTurn = false;
+            wire.mutedByStop = false;
+            const audioEl = $('rt-remote-audio');
+            if (audioEl) audioEl.muted = !audioEnabled;
+          } else if (t === 'input_audio_buffer.speech_started') {
+            if (sess) {
+              touchConversationActivity();
+              stopSpeaking();
+              wire.evaTranscriptBuf = '';
+              $('eva-subtitle').textContent = '🟢 Eva luistert…';
+            }
+          } else if (t === 'conversation.item.input_audio_transcription.completed' && ev.transcript) {
+            if (sess) {
+              touchConversationActivity();
+              const cleanTr = ev.transcript.trim();
+              sess.lastUserTranscript = cleanTr;
+              $('eva-subtitle').textContent = `🎙️ Jij: "${cleanTr}"`;
+              if (wakeSentinelEnabled && GOODBYE_PHRASE_RE.test(cleanTr)) {
+                sess.sleepAfterReply = true;
+              }
+            }
+          } else if ((t === 'response.audio_transcript.delta' || t === 'response.output_audio_transcript.delta') && ev.delta) {
+            if (!wire.mutedByStop) ttsSpeaking = true;
+            wire.evaTranscriptBuf += ev.delta;
+            if (sess) {
+              touchConversationActivity();
+              $('eva-subtitle').textContent = wire.evaTranscriptBuf;
+            }
+          } else if (t === 'response.audio.done' || t === 'response.output_audio.done' || t === 'response.done') {
+            wire.inFlightAssistantTurn = false;
+            ttsSpeaking = false;
+            if (!wire.awaitingNewAssistantTurn && wire.ttsDoneResolve && (t === 'response.done' || t === 'response.output_audio.done' || t === 'response.audio.done')) {
+              const doneFn = wire.ttsDoneResolve;
+              wire.ttsDoneResolve = null;
+              doneFn();
+            }
+            const finishedEva = (wire.evaTranscriptBuf || '').trim();
+            if (sess) {
+              touchConversationActivity();
+              if (finishedEva) {
+                const spokenUser = (sess.lastUserTranscript || '').trim();
+                sess.lastUserTranscript = '';
+                syncSpokenTurnMemory(spokenUser, finishedEva);
+              }
+              if (sess.sleepAfterReply && t === 'response.done') {
+                setTimeout(() => {
+                  if (liveCallSession === sess) {
+                    stopRealtimeLiveCall('💤 Tot zo! Ik luister op de achtergrond weer lokaal naar "Hé Eva".');
+                  }
+                }, 900);
+              }
+            }
+            wire.evaTranscriptBuf = '';
+          } else if (t === 'response.function_call_arguments.done') {
+            if (sess) touchConversationActivity();
+            const fnName = ev.name || '';
+            const callId = ev.call_id || '';
+            let args = {};
+            try { args = JSON.parse(ev.arguments || '{}'); } catch (_e) {}
+
+            let outputObj = { ok: true };
+            if (fnName === 'snel_huis_lezen_of_bedienen' || fnName === 'gebruik_eigen_vaardigheid_of_kluis') {
+              const r = await fetch('/internal/v1/appliance/living/fast-action', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ tool: fnName, args })
+              });
+              const d = await r.json();
+              if (d?.stage) applyStageState(d.stage, { preserveDrawerInputs: activeDrawer === 'wizard' });
+              outputObj = d;
+            } else if (fnName === 'open_scherm_paneel') {
+              const p = args.paneel || 'integrations';
+              openDrawer(p);
+              outputObj = { ok: true, geopend: p };
+            } else if (fnName === 'zet_visite_modus') {
+              const r = await fetch('/internal/v1/appliance/living/guest-mode', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: !!args.actief })
+              });
+              const d = await r.json();
+              if (r.ok && d.stage) applyStageState(d.stage);
+              outputObj = { ok: true, visite_modus: !!args.actief };
+            } else if (fnName === 'bekijk_camera_beeld') {
+              const visRes = await captureOrFetchVisionLook(args.camera_hint || '', args.vraag || 'Beschrijf wat of wie je ziet.');
+              outputObj = visRes.ok
+                ? { camera: visRes.camera_label, waarneming_nl: visRes.summary_nl }
+                : { fout: visRes.detail || 'Kon camerabeeld niet ophalen.' };
+            } else {
+              const verzoek = String(args.verzoek || '').trim() || 'Kijk even in huis';
+              const r = await fetch('/internal/v1/appliance/living/turn', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ text: verzoek })
+              });
+              const d = await r.json();
+              if (r.ok) {
+                if (d.stage) applyStageState(d.stage, { preserveDrawerInputs: activeDrawer === 'wizard' });
+                if (Array.isArray(d.applied_changes)) d.applied_changes.forEach(pushHeardCard);
+                if (d.conjure_preset) selectedIntegrationPreset = d.conjure_preset;
+                if (d.conjure_panel && (activeDrawer !== 'wizard' || d.conjure_panel === 'wizard')) {
+                  openDrawer(d.conjure_panel, null, d.conjure_preset || null);
+                }
+                outputObj = { geverifieerd_resultaat_uit_eva_kern: d.reply_text || 'Uitgevoerd.' };
+              } else {
+                outputObj = { fout: d.detail || 'Kon actie niet uitvoeren.' };
+              }
+            }
+
+            if (dc.readyState === 'open' && callId) {
+              dc.send(JSON.stringify({
+                type: 'conversation.item.create',
+                item: {
+                  type: 'function_call_output',
+                  call_id: callId,
+                  output: JSON.stringify(outputObj)
+                }
+              }));
+              dc.send(JSON.stringify({ type: 'response.create' }));
+            }
+          }
+        };
+
+        await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
+        await readyPromise;
+        if (!wire.micActive) touchSharedWireIdleTimer(wire);
+        return wire;
+      })();
+
+      sharedVoiceWireConnecting = connectPromise;
+      sharedVoiceWireConnectingKey = key;
+      try {
+        return await connectPromise;
+      } finally {
+        if (sharedVoiceWireConnecting === connectPromise) {
+          sharedVoiceWireConnecting = null;
+          sharedVoiceWireConnectingKey = '';
+        }
+      }
+    }
+
+    async function speakTextOverSharedWire(wire, text, gen) {
+      if (!wire || !wire.dc || wire.dc.readyState !== 'open' || gen !== speechGen || !audioEnabled) return;
+      const clean = String(text || '').trim();
+      if (!clean) return;
+      touchSharedWireIdleTimer(wire);
+
+      const audioEl = $('rt-remote-audio');
+      if (audioEl) {
+        if (!wire.inFlightAssistantTurn) {
+          wire.mutedByStop = false;
+          audioEl.muted = !audioEnabled;
+        }
+        try {
+          await audioEl.play();
+          userUnlockedAudio = true;
+          $('first-voice-unlock').hidden = true;
+        } catch (_playErr) {
+          if (!userUnlockedAudio) {
+            $('first-voice-unlock').hidden = false;
+            return;
+          }
+        }
+      }
+      if (gen !== speechGen || wire.dc.readyState !== 'open') return;
+
+      wire.awaitingNewAssistantTurn = true;
+      await new Promise(resolve => {
+        let finished = false;
+        const done = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(safetyTimer);
+          if (wire.ttsDoneResolve === done) wire.ttsDoneResolve = null;
+          resolve();
+        };
+        wire.ttsDoneResolve = done;
+        const safetyMs = Math.max(4500, Math.min(30000, clean.length * 120 + 4000));
+        const safetyTimer = setTimeout(done, safetyMs);
+        try {
+          if (wire.protocol === 'codex_v3') {
+            wire.dc.send(JSON.stringify({
+              type: 'session.context.append',
+              channel: 'commentary',
+              content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(clean)}` }]
+            }));
+            wire.dc.send(JSON.stringify({
+              type: 'session.context.append',
+              channel: 'speakable',
+              content: [{ type: 'input_text', text: clean }]
+            }));
+          } else {
+            wire.dc.send(JSON.stringify({
+              type: 'response.create',
+              response: {
+                instructions: `Spreek deze Nederlandse tekst precies één keer warm en vloeiend uit zonder iets toe te voegen of weg te laten: ${JSON.stringify(clean)}`
+              }
+            }));
+          }
+        } catch (_sendErr) {
+          done();
+        }
+      });
+    }
+
+    async function drainUnifiedSpeechQueue() {
+      if (unifiedSpeechDraining) return;
+      unifiedSpeechDraining = true;
+      try {
+        while (unifiedSpeechQueue.length > 0) {
+          const item = unifiedSpeechQueue.shift();
+          if (item.gen !== speechGen || !audioEnabled) continue;
+          if (liveCallSession && liveCallSession.transport !== 'hybrid_https') continue;
+          if (!canUseUnifiedCodexVoice()) {
+            const bufPromise = fetchNeuralBuffer(item.text, item.gen);
+            speechQueue.push({ gen: item.gen, text: item.text, bufPromise });
+            drainSpeechQueue();
+            continue;
+          }
+          try {
+            const wire = await ensureUnifiedVoiceWire();
+            if (item.gen !== speechGen || !audioEnabled) continue;
+            if (liveCallSession && liveCallSession.transport !== 'hybrid_https') continue;
+            await speakTextOverSharedWire(wire, item.text, item.gen);
+          } catch (_err) {
+            if (item.gen === speechGen && audioEnabled) {
+              const bufPromise = fetchNeuralBuffer(item.text, item.gen);
+              speechQueue.push({ gen: item.gen, text: item.text, bufPromise });
+              drainSpeechQueue();
+            }
+          }
+        }
+      } finally {
+        unifiedSpeechDraining = false;
+        if (unifiedSpeechQueue.length === 0 && speechQueue.length === 0 && !liveCallSession) {
+          ttsSpeaking = false;
+        }
+      }
+    }
 
     function ensureAudioCtx() {
       if (!currentAudioCtx) currentAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -783,10 +1515,26 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     function stopSpeaking() {
       speechGen += 1;
       speechQueue = [];
+      unifiedSpeechQueue = [];
       ttsSpeaking = false;
       if (currentTtsAbort) {
         try { currentTtsAbort.abort(); } catch (_e) {}
         currentTtsAbort = null;
+      }
+      if (sharedVoiceWire && !sharedVoiceWire.micActive) {
+        if (sharedVoiceWire.inFlightAssistantTurn) {
+          sharedVoiceWire.mutedByStop = true;
+          const audioEl = $('rt-remote-audio');
+          if (audioEl) audioEl.muted = true;
+          if (sharedVoiceWire.protocol === 'openai_realtime' && sharedVoiceWire.dc?.readyState === 'open') {
+            try { sharedVoiceWire.dc.send(JSON.stringify({ type: 'response.cancel' })); } catch (_e) {}
+          }
+        }
+        if (sharedVoiceWire.ttsDoneResolve) {
+          const fn = sharedVoiceWire.ttsDoneResolve;
+          sharedVoiceWire.ttsDoneResolve = null;
+          try { fn(); } catch (_e) {}
+        }
       }
       try { window.speechSynthesis?.cancel(); } catch (_e) {}
       if (currentSource) {
@@ -824,7 +1572,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if (!audioEnabled || (liveCallSession && liveCallSession.transport !== 'hybrid_https')) return;
       if (reset) stopSpeaking();
       const gen = speechGen;
-      // Start fetching & decoding immediately in parallel so sentence N+1 is ready before sentence N ends!
+      if (canUseUnifiedCodexVoice()) {
+        unifiedSpeechQueue.push({ gen, text: clean });
+        drainUnifiedSpeechQueue();
+        return;
+      }
+      // Fallback neural clause queue (only when ChatGPT/Codex Realtime is unavailable or UDP is blocked)
       const bufPromise = fetchNeuralBuffer(clean, gen);
       speechQueue.push({ gen, text: clean, bufPromise });
       drainSpeechQueue();
@@ -833,6 +1586,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     function prefetchSpeech(text) {
       const clean = String(text || '').trim();
       if (!clean || !audioEnabled) return;
+      if (canUseUnifiedCodexVoice()) {
+        ensureUnifiedVoiceWire().catch(() => {});
+        return;
+      }
       fetch('/internal/v1/appliance/living/speech', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -894,7 +1651,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             const src = ctx.createBufferSource();
             src.buffer = decoded;
             src.connect(activeAnalyser);
-            activeAnalyser.connect(ctx.destination);
+            src.connect(ctx.destination);
             currentSource = src;
             ttsSpeaking = true;
             userUnlockedAudio = true;
@@ -1288,8 +2045,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       ttsSpeaking = false;
       if ($('btn-mic')) $('btn-mic').style.boxShadow = '';
       syncLiveCallUi(reasonMsg);
+      const keepSharedWire = !!(sess?.wire && sess.wire === sharedVoiceWire && !keepIntent && !sharedVoiceWireFailed);
       const audioEl = $('rt-remote-audio');
-      if (audioEl) {
+      if (audioEl && !keepSharedWire) {
         try { audioEl.pause(); audioEl.srcObject = null; } catch (_e) {}
       }
       if (sess) {
@@ -1304,8 +2062,31 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             sess.hybridSr.abort?.();
           } catch (_e) {}
         }
-        try { sess.dc?.close(); } catch (_e) {}
-        try { sess.pc?.close(); } catch (_e) {}
+        if (keepSharedWire) {
+          // Keep the shared Codex/OpenAI WebRTC voice wire warmly connected on digital silence
+          // so typed replies stay in the exact same voice and the next Live Gesprek starts in <50ms!
+          const wire = sess.wire;
+          wire.micActive = false;
+          wire.liveSess = null;
+          if (wire.audioSender && wire.silent?.track && wire.silent.track.readyState === 'live') {
+            wire.audioSender.replaceTrack(wire.silent.track).catch(() => {});
+          }
+          touchSharedWireIdleTimer(wire);
+        } else if (sess.wire && sess.wire === sharedVoiceWire) {
+          closeUnifiedVoiceWire();
+        } else {
+          try { sess.dc?.close(); } catch (_e) {}
+          try { sess.pc?.close(); } catch (_e) {}
+          try { sess.remoteSrc?.disconnect(); } catch (_e) {}
+          if (sess.sessionId) {
+            fetch('/internal/v1/appliance/living/realtime/stop', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ session_id: sess.sessionId }),
+              keepalive: true
+            }).catch(() => {});
+          }
+        }
         try {
           if (sess.ws && sess.ws.readyState === WebSocket.OPEN) {
             sess.ws.send(JSON.stringify({ type: 'stop' }));
@@ -1314,17 +2095,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         } catch (_e) {}
         try { sess.proc?.disconnect(); } catch (_e) {}
         try { sess.micSrc?.disconnect(); } catch (_e) {}
-        try { sess.remoteSrc?.disconnect(); } catch (_e) {}
         for (const t of (sess.stream?.getTracks() || [])) {
           try { t.stop(); } catch (_e) {}
-        }
-        if (sess.sessionId) {
-          fetch('/internal/v1/appliance/living/realtime/stop', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ session_id: sess.sessionId }),
-            keepalive: true
-          }).catch(() => {});
         }
       }
       // Automatically return to zero-cost local "Hé Eva" watch when sentinel mode is enabled!
@@ -1380,7 +2152,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       stopSpeaking();
       const rtCfg = stage?.realtime_voice || {};
       const selModel = rtCfg.selected_model || 'gpt-realtime-2.1';
-      const selVoice = rtCfg.selected_voice || (selModel.startsWith('gemini') ? 'Aoede' : 'marin');
+      const selVoice = rtCfg.selected_voice || (selModel.startsWith('gemini') ? 'Aoede' : 'juniper');
 
       if (selModel.startsWith('gemini') && !rtCfg.has_gemini_key) {
         openDrawer('voice_engine');
@@ -1501,8 +2273,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     function startHybridContinuousVoiceSession(sess) {
       if (!sess || liveCallSession !== sess) return;
       if (sess.connectTimer) { clearTimeout(sess.connectTimer); sess.connectTimer = null; }
-      try { sess.dc?.close(); } catch (_e) {}
-      try { sess.pc?.close(); } catch (_e) {}
+      sharedVoiceWireFailed = true;
+      if (sess.wire && sess.wire === sharedVoiceWire) {
+        closeUnifiedVoiceWire();
+      } else {
+        try { sess.dc?.close(); } catch (_e) {}
+        try { sess.pc?.close(); } catch (_e) {}
+      }
+      sess.wire = null;
       sess.dc = null;
       sess.pc = null;
       sess.transport = 'hybrid_https';
@@ -1717,140 +2495,65 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
     }
 
-    async function startOpenAiOrCodexWebrtcSession(sess, ctx) {
+    async function startOpenAiOrCodexWebrtcSession(sess, _ctx) {
       try {
-        // OpenAI / Codex Realtime uses `a=ice-lite` with public UDP edge candidates:
-        // zero external STUN servers avoids slow STUN timeouts and cuts offer prep to <15ms!
-        const pc = new RTCPeerConnection({ iceServers: [] });
-        sess.pc = pc;
-        pc.addTrack(sess.stream.getAudioTracks()[0], sess.stream);
-
-        pc.ontrack = ev => {
-          if (liveCallSession !== sess) return;
-          const remoteStream = ev.streams[0] || new MediaStream([ev.track]);
-          const audioEl = $('rt-remote-audio');
-          audioEl.srcObject = remoteStream;
-          audioEl.muted = !audioEnabled;
-          audioEl.play().catch(() => {});
-          try {
-            const remSrc = ctx.createMediaStreamSource(remoteStream);
-            sess.remoteSrc = remSrc;
-            remSrc.connect(activeAnalyser);
-          } catch (_e) {}
-        };
-
-        const handleConnDrop = () => {
-          if (liveCallSession !== sess || sess.transport !== 'webrtc') return;
-          if (sess.preferHybridFallback || !sess.connected) {
-            startHybridContinuousVoiceSession(sess);
-          } else {
-            scheduleLiveCallReconnect();
-          }
-        };
-
-        pc.onconnectionstatechange = () => {
-          if (liveCallSession !== sess || sess.transport !== 'webrtc') return;
-          if (['failed', 'disconnected'].includes(pc.connectionState)) {
-            handleConnDrop();
-          } else if (pc.connectionState === 'connected') {
-            sess.connected = true;
-            liveReconnectAttempts = 0;
-          }
-        };
-        pc.oniceconnectionstatechange = () => {
-          if (liveCallSession !== sess || sess.transport !== 'webrtc') return;
-          if (pc.iceConnectionState === 'failed') {
-            handleConnDrop();
-          }
-        };
-
-        const dc = pc.createDataChannel('oai-events');
-        sess.dc = dc;
-        let evaTranscriptBuf = '';
-
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-
-        // With iceServers=[], local host candidates gather in ~5-35ms (120ms max cap).
-        if (pc.iceGatheringState !== 'complete') {
-          await new Promise(resolve => {
-            let done = false;
-            const finish = () => {
-              if (done) return;
-              done = true;
-              clearTimeout(tmr);
-              pc.removeEventListener('icegatheringstatechange', onGather);
-              pc.removeEventListener('icecandidate', onCand);
-              resolve();
-            };
-            const onGather = () => { if (pc.iceGatheringState === 'complete') finish(); };
-            const onCand = ev => {
-              if (!ev.candidate) { finish(); return; }
-              if (ev.candidate.candidate) {
-                setTimeout(finish, 30);
-              }
-            };
-            const tmr = setTimeout(finish, 120);
-            pc.addEventListener('icegatheringstatechange', onGather);
-            pc.addEventListener('icecandidate', onCand);
-          });
-        }
-
-        const fullOfferSdp = pc.localDescription?.sdp || offer.sdp;
-        const res = await fetch('/internal/v1/appliance/living/realtime/webrtc', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            offer_sdp: fullOfferSdp,
-            model: sess.model,
-            voice: sess.voice
-          })
+        // Reuse the SAME shared Codex/OpenAI WebRTC voice wire used for typed replies & greetings!
+        // When already warm, swapping silentTrack -> live micTrack via replaceTrack() is instant (<50ms)
+        // and guarantees 100% the exact same Eva voice across the entire UI!
+        sharedVoiceWireFailed = false;
+        const wire = await ensureUnifiedVoiceWire({
+          model: sess.model,
+          voice: sess.voice,
+          forceReopen: !!sess.isReconnect
         });
-        const data = await res.json();
-        if (!res.ok) {
+        if (liveCallSession !== sess) return;
+
+        const micTrack = sess.stream?.getAudioTracks?.()[0];
+        if (!micTrack || !wire.audioSender) {
           startHybridContinuousVoiceSession(sess);
           return;
         }
-        if (liveCallSession !== sess) return;
-        sess.sessionId = data.session_id;
-        const isCodexV3 = data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc';
-        sess.protocol = isCodexV3 ? 'codex_v3' : 'openai_realtime';
-
-        // Watchdog: if UDP/3478 is blocked by firewall/VPN and DataChannel doesn't open in 3.5s, switch to Hybrid/Vosk!
-        sess.connectTimer = setTimeout(() => {
-          if (liveCallSession === sess && sess.transport === 'webrtc' && dc.readyState !== 'open') {
-            startHybridContinuousVoiceSession(sess);
+        await wire.audioSender.replaceTrack(micTrack);
+        if (liveCallSession !== sess) {
+          if (wire.silent?.track && wire.silent.track.readyState === 'live') {
+            wire.audioSender.replaceTrack(wire.silent.track).catch(() => {});
           }
-        }, 3500);
+          return;
+        }
 
-        const syncSpokenTurnMemory = (spokenUser, finishedEva) => {
-          const cleanEva = String(finishedEva || '').trim();
-          const cleanUser = String(spokenUser || '').trim();
-          if (!cleanEva && !cleanUser) return;
-          fetch('/internal/v1/appliance/living/memory-sync', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              channel: 'Live Spraak',
-              user_text: cleanUser,
-              eva_reply: cleanEva
-            })
-          }).catch(() => {});
-        };
+        clearSharedWireIdleTimer(wire);
+        wire.micActive = true;
+        wire.liveSess = sess;
+        wire.mutedByStop = false;
+        wire.awaitingNewAssistantTurn = false;
 
+        sess.wire = wire;
+        sess.pc = wire.pc;
+        sess.dc = wire.dc;
+        sess.sessionId = wire.sessionId;
+        sess.protocol = wire.protocol;
+        sess.connected = true;
+        liveReconnectAttempts = 0;
+
+        const audioEl = $('rt-remote-audio');
+        if (audioEl) {
+          audioEl.muted = !audioEnabled;
+          audioEl.play().catch(() => {});
+        }
+
+        const isCodexV3 = wire.protocol === 'codex_v3';
         const triggerInitialTurnOnce = () => {
-          if (sess.initialTurnSent || sess.isReconnect || dc.readyState !== 'open') return;
+          if (sess.initialTurnSent || sess.isReconnect || wire.dc.readyState !== 'open') return;
           sess.initialTurnSent = true;
           if (isCodexV3) {
             const ownerName = stage?.household?.owner_name || 'Jaap';
             if (sess.initialUserPrompt) {
-              // Forward the spoken wake remainder as a user request to Codex v3
-              dc.send(JSON.stringify({
+              wire.dc.send(JSON.stringify({
                 type: 'session.context.append',
                 channel: 'commentary',
                 content: [{ type: 'input_text', text: `De spreker vroeg net: ${sess.initialUserPrompt}. Beantwoord dit direct of delegeer direct als het om huis/geheugen/tools gaat.` }]
               }));
-              dc.send(JSON.stringify({
+              wire.dc.send(JSON.stringify({
                 type: 'session.context.append',
                 channel: 'speakable',
                 content: [{ type: 'input_text', text: sess.initialUserPrompt }]
@@ -1859,12 +2562,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               const greetLine = sess.wokenByVoice
                 ? `Ja ${ownerName}, zeg het eens!`
                 : `Hoi ${ownerName}, ik luister live met je mee!`;
-              dc.send(JSON.stringify({
+              wire.dc.send(JSON.stringify({
                 type: 'session.context.append',
                 channel: 'commentary',
-                content: [{ type: 'input_text', text: `Spreek deze korte Nederlandse begroeting precies één keer warm uit en luister daarna: ${JSON.stringify(greetLine)}` }]
+                content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(greetLine)}` }]
               }));
-              dc.send(JSON.stringify({
+              wire.dc.send(JSON.stringify({
                 type: 'session.context.append',
                 channel: 'speakable',
                 content: [{ type: 'input_text', text: greetLine }]
@@ -1873,278 +2576,31 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             return;
           }
           if (sess.initialUserPrompt) {
-            dc.send(JSON.stringify({
+            wire.dc.send(JSON.stringify({
               type: 'conversation.item.create',
               item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: sess.initialUserPrompt }] }
             }));
-            dc.send(JSON.stringify({ type: 'response.create' }));
+            wire.dc.send(JSON.stringify({ type: 'response.create' }));
           } else {
             const greetInstr = sess.wokenByVoice
               ? `Je bent net gewekt met 'Hé Eva'. Reageer heel kort, warm en natuurlijk in het Nederlands (bijv. 'Ja ${stage?.household?.owner_name || 'Jaap'}, zeg het eens!').`
               : `Zeg in één heel korte, vlotte Nederlandse zin gedag tegen ${stage?.household?.owner_name || 'Jaap'} (bijv. 'Hoi ${stage?.household?.owner_name || 'Jaap'}, ik luister mee!').`;
-            dc.send(JSON.stringify({
+            wire.dc.send(JSON.stringify({
               type: 'response.create',
               response: { instructions: greetInstr }
             }));
           }
         };
+        sess.triggerInitialTurnOnce = triggerInitialTurnOnce;
 
-        dc.onopen = () => {
-          if (liveCallSession !== sess) return;
-          if (sess.connectTimer) { clearTimeout(sess.connectTimer); sess.connectTimer = null; }
-          sess.connected = true;
-          liveReconnectAttempts = 0;
-          touchConversationActivity();
-          if (isCodexV3) {
-            // Codex v3 prompt/voice are already configured in `thread/realtime/start`; wait cleanly for `session.started`!
-            syncLiveCallUi(`🟢 Doorlopend gesprek actief (${data.model}) — ik luister mee!`);
-            waveUntil = performance.now() + 2000;
-            // Fallback greeting only if `session.started` already arrived or doesn't arrive within 900ms
-            setTimeout(() => {
-              if (liveCallSession === sess && dc.readyState === 'open' && !sess.initialTurnSent) {
-                triggerInitialTurnOnce();
-              }
-            }, 900);
-            return;
-          }
-          if (data.session_update) {
-            sess.activeSchema = data.session_update.session?.type === 'realtime' ? 'ga' : 'beta';
-            dc.send(JSON.stringify(data.session_update));
-          }
-          syncLiveCallUi(`🟢 Doorlopend gesprek actief (${data.model}) — praat gewoon wanneer je wilt!`);
-          waveUntil = performance.now() + 2000;
-          triggerInitialTurnOnce();
-        };
-
-        dc.onmessage = async msgEv => {
-          if (liveCallSession !== sess) return;
-          let ev;
-          try { ev = JSON.parse(msgEv.data); } catch (_e) { return; }
-          const t = ev.type || '';
-
-          // --- A. Codex v3 FramelessBidi WebRTC protocol ---
-          if (isCodexV3) {
-            if (t === 'session.started') {
-              touchConversationActivity();
-              sess.v3Started = true;
-              syncLiveCallUi(`🟢 Doorlopend gesprek actief (${data.model}) — praat maar!`);
-              triggerInitialTurnOnce();
-              return;
-            }
-            if (t === 'turn.created') {
-              touchConversationActivity();
-              const role = ev.turn?.role || '';
-              if (role === 'user') {
-                stopSpeaking();
-                evaTranscriptBuf = '';
-                $('eva-subtitle').textContent = '🟢 Eva hoort je…';
-              } else if (role === 'assistant') {
-                ttsSpeaking = true;
-                evaTranscriptBuf = '';
-              }
-              return;
-            }
-            if (t === 'input_transcript.added') {
-              touchConversationActivity();
-              const piece = String(ev.transcript || ev.delta || ev.text || '').trim();
-              if (piece) $('eva-subtitle').textContent = `🎙️ Jij: "${piece}"`;
-              return;
-            }
-            if (t === 'output_transcript.added') {
-              touchConversationActivity();
-              const piece = String(ev.delta || ev.transcript || ev.text || '');
-              if (piece) {
-                ttsSpeaking = true;
-                evaTranscriptBuf += piece;
-                $('eva-subtitle').textContent = evaTranscriptBuf.trim();
-              }
-              return;
-            }
-            if (t === 'delegation.created') {
-              touchConversationActivity();
-              $('eva-subtitle').textContent = '🧠 Eva kijkt even in huis & geheugen…';
-              return;
-            }
-            if (t === 'turn.done') {
-              touchConversationActivity();
-              const role = ev.turn?.role || '';
-              const finalText = String(ev.turn?.transcript || '').trim();
-              if (role === 'user') {
-                if (finalText) {
-                  sess.lastUserTranscript = finalText;
-                  $('eva-subtitle').textContent = `🎙️ Jij: "${finalText}"`;
-                  if (wakeSentinelEnabled && GOODBYE_PHRASE_RE.test(finalText)) {
-                    sess.sleepAfterReply = true;
-                  }
-                }
-              } else if (role === 'assistant') {
-                ttsSpeaking = false;
-                const finishedEva = finalText || evaTranscriptBuf.trim();
-                if (finishedEva) {
-                  $('eva-subtitle').textContent = finishedEva;
-                  const spokenUser = (sess.lastUserTranscript || '').trim();
-                  sess.lastUserTranscript = '';
-                  syncSpokenTurnMemory(spokenUser, finishedEva);
-                }
-                evaTranscriptBuf = '';
-                if (sess.sleepAfterReply) {
-                  setTimeout(() => {
-                    if (liveCallSession === sess) {
-                      stopRealtimeLiveCall('💤 Tot zo! Ik luister op de achtergrond weer lokaal naar "Hé Eva".');
-                    }
-                  }, 900);
-                }
-              }
-              return;
-            }
-            if (t === 'error' || t === 'session.closed') {
-              console.warn('[Eva Codex v3 voice]', t, ev);
-              if (!sess.v3Started || t === 'session.closed') {
-                startHybridContinuousVoiceSession(sess);
-              }
-              return;
-            }
-            return;
-          }
-
-          // --- B. Direct OpenAI Platform `/v1/realtime` WebRTC protocol ---
-          if (t === 'session.created' && dc.readyState === 'open') {
-            const serverIsGa = ev.session?.type === 'realtime' || !!ev.session?.audio;
-            if (serverIsGa && sess.activeSchema !== 'ga' && data.session_update_ga) {
-              sess.activeSchema = 'ga';
-              dc.send(JSON.stringify(data.session_update_ga));
-            } else if (!serverIsGa && sess.activeSchema !== 'beta' && data.session_update_beta) {
-              sess.activeSchema = 'beta';
-              dc.send(JSON.stringify(data.session_update_beta));
-            }
-            return;
-          }
-
-          if (t === 'error') {
-            console.warn('[Eva OpenAI Realtime error]', ev);
-            if (!sess.sentAltSchema && dc.readyState === 'open') {
-              sess.sentAltSchema = true;
-              const alt = sess.activeSchema === 'ga' ? data.session_update_beta : data.session_update_ga;
-              if (alt) {
-                dc.send(JSON.stringify(alt));
-                return;
-              }
-            }
-            if (!sess.sentFallbackUpdate && data.session_update_fallback && dc.readyState === 'open') {
-              sess.sentFallbackUpdate = true;
-              dc.send(JSON.stringify(data.session_update_fallback));
-            }
-            return;
-          }
-
-          if (t === 'input_audio_buffer.speech_started') {
-            touchConversationActivity();
-            stopSpeaking();
-            evaTranscriptBuf = '';
-            $('eva-subtitle').textContent = '🟢 Eva luistert…';
-          } else if (t === 'conversation.item.input_audio_transcription.completed' && ev.transcript) {
-            touchConversationActivity();
-            const cleanTr = ev.transcript.trim();
-            sess.lastUserTranscript = cleanTr;
-            $('eva-subtitle').textContent = `🎙️ Jij: "${cleanTr}"`;
-            if (wakeSentinelEnabled && GOODBYE_PHRASE_RE.test(cleanTr)) {
-              sess.sleepAfterReply = true;
-            }
-          } else if ((t === 'response.audio_transcript.delta' || t === 'response.output_audio_transcript.delta') && ev.delta) {
-            touchConversationActivity();
-            ttsSpeaking = true;
-            evaTranscriptBuf += ev.delta;
-            $('eva-subtitle').textContent = evaTranscriptBuf;
-          } else if (t === 'response.audio.done' || t === 'response.output_audio.done' || t === 'response.done') {
-            touchConversationActivity();
-            ttsSpeaking = false;
-            const finishedEva = (evaTranscriptBuf || '').trim();
-            if (finishedEva && (t === 'response.done' || t === 'response.audio.done' || t === 'response.output_audio.done')) {
-              const spokenUser = (sess.lastUserTranscript || '').trim();
-              sess.lastUserTranscript = '';
-              syncSpokenTurnMemory(spokenUser, finishedEva);
-            }
-            evaTranscriptBuf = '';
-            if (sess.sleepAfterReply && t === 'response.done') {
-              setTimeout(() => {
-                if (liveCallSession === sess) {
-                  stopRealtimeLiveCall('💤 Tot zo! Ik luister op de achtergrond weer lokaal naar "Hé Eva".');
-                }
-              }, 900);
-            }
-          } else if (t === 'response.function_call_arguments.done') {
-            touchConversationActivity();
-            const fnName = ev.name || '';
-            const callId = ev.call_id || '';
-            let args = {};
-            try { args = JSON.parse(ev.arguments || '{}'); } catch (_e) {}
-
-            let outputObj = { ok: true };
-            if (fnName === 'snel_huis_lezen_of_bedienen' || fnName === 'gebruik_eigen_vaardigheid_of_kluis') {
-              const r = await fetch('/internal/v1/appliance/living/fast-action', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ tool: fnName, args })
-              });
-              const d = await r.json();
-              if (d?.stage) applyStageState(d.stage, { preserveDrawerInputs: activeDrawer === 'wizard' });
-              outputObj = d;
-            } else if (fnName === 'open_scherm_paneel') {
-              const p = args.paneel || 'integrations';
-              openDrawer(p);
-              outputObj = { ok: true, geopend: p };
-            } else if (fnName === 'zet_visite_modus') {
-              const r = await fetch('/internal/v1/appliance/living/guest-mode', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ enabled: !!args.actief })
-              });
-              const d = await r.json();
-              if (r.ok && d.stage) applyStageState(d.stage);
-              outputObj = { ok: true, visite_modus: !!args.actief };
-            } else if (fnName === 'bekijk_camera_beeld') {
-              const visRes = await captureOrFetchVisionLook(args.camera_hint || '', args.vraag || 'Beschrijf wat of wie je ziet.');
-              outputObj = visRes.ok
-                ? { camera: visRes.camera_label, waarneming_nl: visRes.summary_nl }
-                : { fout: visRes.detail || 'Kon camerabeeld niet ophalen.' };
-            } else {
-              const verzoek = String(args.verzoek || '').trim() || 'Kijk even in huis';
-              const r = await fetch('/internal/v1/appliance/living/turn', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text: verzoek })
-              });
-              const d = await r.json();
-              if (r.ok) {
-                if (d.stage) applyStageState(d.stage, { preserveDrawerInputs: activeDrawer === 'wizard' });
-                if (Array.isArray(d.applied_changes)) d.applied_changes.forEach(pushHeardCard);
-                if (d.conjure_preset) selectedIntegrationPreset = d.conjure_preset;
-                if (d.conjure_panel && (activeDrawer !== 'wizard' || d.conjure_panel === 'wizard')) {
-                  openDrawer(d.conjure_panel, null, d.conjure_preset || null);
-                }
-                outputObj = { geverifieerd_resultaat_uit_eva_kern: d.reply_text || 'Uitgevoerd.' };
-              } else {
-                outputObj = { fout: d.detail || 'Kon actie niet uitvoeren.' };
-              }
-            }
-
-            if (dc.readyState === 'open' && callId) {
-              dc.send(JSON.stringify({
-                type: 'conversation.item.create',
-                item: {
-                  type: 'function_call_output',
-                  call_id: callId,
-                  output: JSON.stringify(outputObj)
-                }
-              }));
-              dc.send(JSON.stringify({ type: 'response.create' }));
-            }
-          }
-        };
-
-        await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
-      } catch (err) {
-        await stopRealtimeLiveCall(`⚠️ ${err.message || 'Kon live spraak niet starten.'}`);
+        touchConversationActivity();
+        syncLiveCallUi(`🟢 Doorlopend gesprek actief (${wire.model}) — praat maar!`);
+        waveUntil = performance.now() + 2000;
+        triggerInitialTurnOnce();
+      } catch (_err) {
+        if (liveCallSession === sess) {
+          startHybridContinuousVoiceSession(sess);
+        }
       }
     }
 
@@ -2312,11 +2768,24 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       // If user is already in a live WebRTC/Gemini call and typed text, send straight into the live session!
       if (liveCallSession && payload.text && !payload.preset_id && !payload.text.startsWith('/')) {
         if (liveCallSession.dc && liveCallSession.dc.readyState === 'open') {
-          liveCallSession.dc.send(JSON.stringify({
-            type: 'conversation.item.create',
-            item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: payload.text }] }
-          }));
-          liveCallSession.dc.send(JSON.stringify({ type: 'response.create' }));
+          if (liveCallSession.protocol === 'codex_v3') {
+            liveCallSession.dc.send(JSON.stringify({
+              type: 'session.context.append',
+              channel: 'commentary',
+              content: [{ type: 'input_text', text: `De gebruiker typte zojuist tijdens ons live gesprek: ${payload.text}. Reageer direct en natuurlijk in het Nederlands (of delegeer direct als het om huis, geheugen of tools gaat).` }]
+            }));
+            liveCallSession.dc.send(JSON.stringify({
+              type: 'session.context.append',
+              channel: 'speakable',
+              content: [{ type: 'input_text', text: payload.text }]
+            }));
+          } else {
+            liveCallSession.dc.send(JSON.stringify({
+              type: 'conversation.item.create',
+              item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: payload.text }] }
+            }));
+            liveCallSession.dc.send(JSON.stringify({ type: 'response.create' }));
+          }
           return;
         }
         if (liveCallSession.ws && liveCallSession.ws.readyState === WebSocket.OPEN) {
@@ -2327,6 +2796,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       $('btn-send').disabled = true;
       stopSpeaking();
+      const useUnifiedVoice = canUseUnifiedCodexVoice();
+      if (useUnifiedVoice && audioEnabled) {
+        // Pre-warm the shared single-voice WebRTC wire in parallel while Eva thinks!
+        ensureUnifiedVoiceWire().catch(() => {});
+      }
       $('eva-subtitle').textContent = `${stage?.eva?.display_name || 'Eva'} luistert…`;
       try {
         const res = await fetch('/internal/v1/appliance/living/turn-stream', {
@@ -2355,13 +2829,19 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             let ev;
             try { ev = JSON.parse(line); } catch (_e) { continue; }
             if (ev.type === 'filler' && ev.text) {
-              enqueueSpeechClause(ev.text, { reset: true, updateSubtitle: true });
+              if (useUnifiedVoice) {
+                $('eva-subtitle').textContent = ev.text;
+              } else {
+                enqueueSpeechClause(ev.text, { reset: true, updateSubtitle: true });
+              }
             } else if (ev.type === 'delta' && ev.text) {
               draftText += ev.text;
               $('eva-subtitle').textContent = draftText;
             } else if (ev.type === 'speech_clause' && ev.text) {
-              clauseCount += 1;
-              enqueueSpeechClause(ev.text, { reset: false, updateSubtitle: !draftText });
+              if (!useUnifiedVoice) {
+                clauseCount += 1;
+                enqueueSpeechClause(ev.text, { reset: false, updateSubtitle: !draftText });
+              }
             } else if (ev.type === 'final') {
               if (ev.stage) applyStageState(ev.stage, { preserveDrawerInputs: activeDrawer === 'wizard' });
               if (Array.isArray(ev.applied_changes)) ev.applied_changes.forEach(pushHeardCard);
@@ -2372,7 +2852,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               waveUntil = performance.now() + 1800;
               if (ev.reply_text) {
                 $('eva-subtitle').textContent = ev.reply_text;
-                if (clauseCount === 0) enqueueSpeechClause(ev.reply_text, { reset: false, updateSubtitle: false });
+                if (useUnifiedVoice || clauseCount === 0) {
+                  enqueueSpeechClause(ev.reply_text, { reset: useUnifiedVoice, updateSubtitle: false });
+                }
               }
             } else if (ev.type === 'error') {
               $('eva-subtitle').textContent = ev.detail || 'Er ging iets mis.';
@@ -3667,8 +4149,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const rt = stage.realtime_voice || {};
       const models = rt.models || [];
       const selModel = rt.selected_model || 'gpt-realtime-2.1';
-      const curSpec = models.find(m => m.model_id === selModel) || models[0] || { voices: ['marin'], provider: 'openai_realtime' };
-      const selVoice = rt.selected_voice || curSpec.default_voice || 'marin';
+      const curSpec = models.find(m => m.model_id === selModel) || models[0] || { voices: ['juniper'], provider: 'openai_realtime' };
+      const selVoice = rt.selected_voice || curSpec.default_voice || 'juniper';
       const isGemini = selModel.startsWith('gemini');
       const readyOk = isGemini ? !!rt.has_gemini_key : !!(rt.has_openai_key || rt.codex_webrtc_ready);
       const statusBadge = readyOk
@@ -3678,11 +4160,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       return `
         <div class="card-sec" style="border-color:rgba(16,185,129,0.45);">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
-            <strong style="font-size:0.9rem;">⚡ Doorlopende Realtime Spraak (Geen robotstem!)</strong>
+            <strong style="font-size:0.9rem;">⚡ Eén Warme Eva-Stem (Typen + Live Gesprek)</strong>
             ${statusBadge}
           </div>
           <p style="margin:0 0 10px; font-size:0.79rem; color:var(--muted); line-height:1.44;">
-            Praat echt vlot heen-en-weer met menselijke intonatie, directe onderbreking (barge-in) en natuurlijke Nederlandse tussenzinnetjes terwijl Eva in je huis of kluis kijkt.
+            Eva gebruikt één en dezelfde warme stem voor zowel getypte antwoorden, begroetingen als doorlopend Live Gesprek — direct via jouw gekoppelde ChatGPT-login (geen aparte API-sleutel nodig).
           </p>
           <div class="field">
             <label>Realtime Spraakmodel</label>
@@ -3693,7 +4175,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           <div class="field">
             <label>Stemklank</label>
             <select id="rt-voice-sel">
-              ${(curSpec.voices || ['marin']).map(v => `<option value="${escapeHtml(v)}" ${v === selVoice ? 'selected' : ''}>${escapeHtml(v)}</option>`).join('')}
+              ${(curSpec.voices || ['juniper']).map(v => `<option value="${escapeHtml(v)}" ${v === selVoice ? 'selected' : ''}>${escapeHtml(v)}</option>`).join('')}
             </select>
           </div>
           <div class="field">
@@ -3730,7 +4212,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const picked = models.find(m => m.model_id === mSel.value) || models[0];
         const vSel = $('rt-voice-sel');
         if (vSel && picked) {
-          const voices = picked.voices || ['marin'];
+          const voices = picked.voices || ['juniper'];
           const defV = picked.default_voice || voices[0];
           vSel.innerHTML = voices.map(v => `<option value="${escapeHtml(v)}" ${v === defV ? 'selected' : ''}>${escapeHtml(v)}</option>`).join('');
         }
@@ -3753,6 +4235,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const d = await r.json();
         if (r.ok && d.stage) {
           applyStageState(d.stage, { preserveDrawerInputs: true });
+          sharedVoiceWireFailed = false;
+          if (!liveCallSession) closeUnifiedVoiceWire();
         }
       };
       mSel.addEventListener('change', onModelPick);
@@ -3776,10 +4260,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         }
         if ($('rt-key-in')) $('rt-key-in').value = '';
         if (d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
+        sharedVoiceWireFailed = false;
+        if (!liveCallSession) closeUnifiedVoiceWire();
         rerenderFn();
         if ($('rt-save-msg')) {
           $('rt-save-msg').style.color = '#6ee7b7';
-          $('rt-save-msg').textContent = `✓ Realtime spraak ingesteld op ${d.realtime_voice?.selected_model} (${d.realtime_voice?.selected_voice})!`;
+          $('rt-save-msg').textContent = `✓ Eva-stem overal ingesteld op ${d.realtime_voice?.selected_model} (${d.realtime_voice?.selected_voice})!`;
         }
         return true;
       };
@@ -4146,21 +4632,39 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     $('btn-live-call').onclick = () => toggleRealtimeLiveCall();
     $('btn-cam-look').onclick = async () => {
       userUnlockedAudio = true;
-      enqueueSpeechClause('Even op de camera kijken hoor…', { reset: true, updateSubtitle: true });
+      if (canUseUnifiedCodexVoice()) {
+        $('eva-subtitle').textContent = 'Even op de camera kijken hoor…';
+      } else {
+        enqueueSpeechClause('Even op de camera kijken hoor…', { reset: true, updateSubtitle: true });
+      }
       const d = await captureOrFetchVisionLook('', $('talk-input').value.trim() || 'Vertel warm en vlot in 1 of 2 Nederlandse zinnen wat je op het beeld ziet.');
       if (d.ok && d.summary_nl) {
         $('eva-subtitle').textContent = `📷 (${d.camera_label || 'Camera'}): ${d.summary_nl}`;
         if (liveCallSession?.dc?.readyState === 'open') {
-          liveCallSession.dc.send(JSON.stringify({
-            type: 'conversation.item.create',
-            item: {
-              type: 'message',
-              role: 'assistant',
-              content: [{ type: 'text', text: `[Eigen camerawaarneming op ${d.camera_label || 'camera'}]: ${d.summary_nl}` }]
-            }
-          }));
+          if (liveCallSession.protocol === 'codex_v3') {
+            liveCallSession.dc.send(JSON.stringify({
+              type: 'session.context.append',
+              channel: 'commentary',
+              content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(d.summary_nl)}` }]
+            }));
+            liveCallSession.dc.send(JSON.stringify({
+              type: 'session.context.append',
+              channel: 'speakable',
+              content: [{ type: 'input_text', text: d.summary_nl }]
+            }));
+          } else {
+            liveCallSession.dc.send(JSON.stringify({
+              type: 'conversation.item.create',
+              item: {
+                type: 'message',
+                role: 'assistant',
+                content: [{ type: 'text', text: `[Eigen camerawaarneming op ${d.camera_label || 'camera'}]: ${d.summary_nl}` }]
+              }
+            }));
+          }
+        } else {
+          enqueueSpeechClause(d.summary_nl, { reset: true, updateSubtitle: false });
         }
-        enqueueSpeechClause(d.summary_nl, { reset: false, updateSubtitle: false });
       } else {
         $('eva-subtitle').textContent = d.detail || 'Kon geen camerabeeld ophalen.';
       }
@@ -4281,18 +4785,34 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         });
         waveUntil = performance.now() + 2400;
         if (liveCallSession?.dc?.readyState === 'open') {
-          liveCallSession.dc.send(JSON.stringify({
-            type: 'response.create',
-            response: {
-              instructions: `Vertel kort en enthousiast in het Nederlands dat je net op de achtergrond klaar bent met een opdracht: "${cleanSummary.slice(0, 220)}"`
-            }
-          }));
+          const announceTxt = `Ik ben klaar op de achtergrond! ${cleanSummary.slice(0, 200)}`;
+          if (liveCallSession.protocol === 'codex_v3') {
+            liveCallSession.dc.send(JSON.stringify({
+              type: 'session.context.append',
+              channel: 'commentary',
+              content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(announceTxt)}` }]
+            }));
+            liveCallSession.dc.send(JSON.stringify({
+              type: 'session.context.append',
+              channel: 'speakable',
+              content: [{ type: 'input_text', text: announceTxt }]
+            }));
+          } else {
+            liveCallSession.dc.send(JSON.stringify({
+              type: 'response.create',
+              response: {
+                instructions: `Vertel kort en enthousiast in het Nederlands dat je net op de achtergrond klaar bent met een opdracht: "${cleanSummary.slice(0, 220)}"`
+              }
+            }));
+          }
         } else if (!ttsSpeaking) {
           $('eva-subtitle').textContent = `✨ Klaar: ${cleanSummary}`;
           enqueueSpeechClause(`Ik ben klaar op de achtergrond! ${cleanSummary.slice(0, 200)}`, { reset: false, updateSubtitle: false });
         }
       } catch (_e) {}
     }
+
+    window.addEventListener('pagehide', () => closeUnifiedVoiceWire(true));
 
     async function boot() {
       boot3DEva();
