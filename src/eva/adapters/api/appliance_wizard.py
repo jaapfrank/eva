@@ -1961,15 +1961,15 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
         is_holostage_subpath = path == "/internal/v1/dashboard/holostage" or path.startswith(
             "/internal/v1/dashboard/holostage/"
         )
-        # Unify owner HoloStage navigation: redirect legacy `/internal/v1/dashboard/holostage` cockpit & owner pocket straight to `/`!
+        # Unify owner HoloStage navigation: redirect legacy `/internal/v1/dashboard/holostage` cockpit, pocket & kiosk straight to `/`!
         req_mode = request.query_params.get("mode", "cockpit")
         if (
             request.method == "GET"
             and path in {"/internal/v1/dashboard/holostage", "/internal/v1/dashboard/holostage/"}
             and is_owner
-            and req_mode in {"", "cockpit", "pocket"}
+            and req_mode in {"", "cockpit", "pocket", "unifi_screen"}
         ):
-            target_url = "/?pocket=1" if req_mode == "pocket" else "/"
+            target_url = "/?pocket=1" if req_mode == "pocket" else ("/?kiosk=1" if req_mode == "unifi_screen" else "/")
             return RedirectResponse(url=target_url, status_code=302, headers=_SECURITY_HEADERS)
         # Serve warm Dutch neural voice (`nl-NL-FennaNeural`) for paired HoloStage Pocket / TV Cast speech too!
         if (

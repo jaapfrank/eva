@@ -1830,8 +1830,11 @@ def test_codex_v3_voice_bridge_protocol_and_local_stt(tmp_path: Path) -> None:
     assert stt_res.json()["ok"] is True
     assert stt_res.json()["transcript"] == ""
 
-    # 4. Unified single-voice contract: default voice is Codex v3 `juniper`,
-    # literal speech rule is present, and Stage HTML reuses one shared WebRTC wire + replaceTrack
+    # 4. Unified single-voice + native hardware mic contract:
+    # default voice is Codex v3 `juniper`, literal speech rule is present, Stage HTML attaches real mic natively
+    # via `pc.addTrack(micStream...)` (never Chromium's buggy WebAudio->mic replaceTrack), and HoloStage has
+    # native WebRTC + offline Vosk STT fallback when LiveKit is absent.
+    from eva.adapters.api.dashboard_holostage import HOLOSTAGE_HTML
     from eva.adapters.api.immersive_stage_html import IMMERSIVE_STAGE_HTML
     from eva.operations.appliance_realtime_voice import (
         REALTIME_MODEL_CATALOG,
@@ -1845,10 +1848,23 @@ def test_codex_v3_voice_bridge_protocol_and_local_stt(tmp_path: Path) -> None:
         "canUseUnifiedCodexVoice",
         "ensureUnifiedVoiceWire",
         "createSilentAudioTrack",
-        "audioSender.replaceTrack",
+        "pc.addTrack(micStream.getAudioTracks()[0], micStream)",
         "closeUnifiedVoiceWire",
     ):
         assert marker in IMMERSIVE_STAGE_HTML, f"missing unified voice marker: {marker}"
+    assert "audioSender.replaceTrack" not in IMMERSIVE_STAGE_HTML
+    for holo_marker in (
+        "acquireStageMicStream",
+        "tryNativeCodexWebrtcVoice",
+        "startContinuousLocalVoice",
+        "/internal/v1/dashboard/holostage/stt",
+    ):
+        assert holo_marker in HOLOSTAGE_HTML, f"missing HoloStage mic marker: {holo_marker}"
+
+    # Paired owner visiting `/internal/v1/dashboard/holostage?mode=unifi_screen` redirects to `/?kiosk=1`
+    redir_kiosk = client.get("/internal/v1/dashboard/holostage?mode=unifi_screen", follow_redirects=False)
+    assert redir_kiosk.status_code == 302
+    assert redir_kiosk.headers["location"] == "/?kiosk=1"
 
 
 

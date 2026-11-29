@@ -243,7 +243,7 @@ button:disabled{opacity:.55;cursor:default}
   <h1 id="hdr">🔒 Apparaat nog niet gekoppeld</h1>
   <p id="msg">Dit publieke adres is beveiligd zodat vreemden op internet niet bij Eva kunnen. Koppel deze browser eenmalig (blijft 30 dagen bewaard).</p>
   <div class="hint" id="pc-hint">
-    💻 <strong>Zit je op je eigen pc?</strong> Open daar rechtstreeks de <a href="http://localhost:44711/internal/v1/dashboard/holostage">Gezinshoofd Cockpit (localhost:44711)</a> — zonder koppelingslink.
+    💻 <strong>Zit je op je eigen pc?</strong> Open daar rechtstreeks <a href="http://127.0.0.1:8765/">Eva 3D Stage (127.0.0.1:8765)</a> — direct met microfoon en één warme stem.
   </div>
   <form id="pair-form">
     <input id="pair-in" type="password" autocomplete="off" placeholder="Plak je #stg_ link of koppelcode…" />
@@ -1800,6 +1800,28 @@ HOLOSTAGE_HTML = """<!doctype html>
       setVoicePill(reasonText, false);
       $('remote-audio').replaceChildren();
       if (!attempt) return;
+      if (attempt.connectTimer) clearTimeout(attempt.connectTimer);
+      if (attempt.sr) {
+        try {
+          attempt.sr.onend = null;
+          attempt.sr.onresult = null;
+          attempt.sr.onerror = null;
+          attempt.sr.stop?.();
+          attempt.sr.abort?.();
+        } catch (_e) {}
+      }
+      try { attempt.proc?.disconnect(); } catch (_e) {}
+      try { attempt.micSrc?.disconnect(); } catch (_e) {}
+      try { attempt.dc?.close(); } catch (_e) {}
+      try { attempt.pc?.close(); } catch (_e) {}
+      if (attempt.webrtcSessionId) {
+        fetch('/internal/v1/appliance/living/realtime/stop', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ session_id: attempt.webrtcSessionId }),
+          keepalive: true
+        }).catch(() => {});
+      }
       if (attempt.connection?.room && !attempt.closedServer) {
         attempt.closedServer = true;
         fetch(`${VOICE_BASE}/session/end/${encodeURIComponent(attempt.connection.room)}`, {
@@ -1814,238 +1836,563 @@ HOLOSTAGE_HTML = """<!doctype html>
       }
     }
 
-    let fallbackRecognition = null;
-    function startBrowserDutchVoiceFallback() {
-      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!SR) {
-        setVoicePill('⚠️ Live spraak gebruikt nu tekst + Nederlandse stem — typ gerust hieronder of open de 3D Stage op /', false);
+    function pcm16ChunksToB64(chunks, total) {
+      const merged = new Int16Array(total);
+      let off = 0;
+      for (const c of chunks) { merged.set(c, off); off += c.length; }
+      const bytes = new Uint8Array(merged.buffer);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      }
+      return btoa(bin);
+    }
+
+    async function acquireStageMicStream() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        const secureUrl = `https://${location.hostname}:8766/`;
+        setVoicePill(`⚠️ Microfoon vereist HTTPS (${secureUrl}) of http://127.0.0.1:8765/`, false);
+        return null;
+      }
+      try {
+        try {
+          return await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            video: false
+          });
+        } catch (constraintErr) {
+          if (constraintErr?.name === 'NotAllowedError' || constraintErr?.name === 'SecurityError') throw constraintErr;
+          return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        }
+      } catch (micErr) {
+        setVoicePill(`⚠️ Microfoon niet bereikbaar (${micErr?.name || 'geweigerd'}) — geef toestemming in je browser`, false);
+        return null;
+      }
+    }
+
+    async function tryNativeCodexWebrtcVoice(attempt) {
+      if (liveSession !== attempt || !attempt.stream) return false;
+      const micTrack = attempt.stream.getAudioTracks()[0];
+      if (!micTrack || typeof RTCPeerConnection === 'undefined') return false;
+      let pc = null;
+      let dc = null;
+      try {
+        pc = new RTCPeerConnection({
+          iceServers: [
+            { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }
+          ]
+        });
+        attempt.pc = pc;
+        pc.addTrack(micTrack, attempt.stream);
+        dc = pc.createDataChannel('oai-events');
+        attempt.dc = dc;
+
+        pc.ontrack = ev => {
+          if (liveSession !== attempt) return;
+          const remoteStream = ev.streams[0] || new MediaStream([ev.track]);
+          const el = document.createElement('audio');
+          el.autoplay = true;
+          el.playsInline = true;
+          el.srcObject = remoteStream;
+          $('remote-audio').replaceChildren(el);
+          el.play().catch(() => {});
+          if (ev.track) attachStreamAnalyser(ev.track);
+        };
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        if (pc.iceGatheringState !== 'complete') {
+          await new Promise(resolve => {
+            let done = false;
+            let hostTmr = null;
+            const fin = () => { if (!done) { done = true; clearTimeout(tmr); if (hostTmr) clearTimeout(hostTmr); resolve(); } };
+            const tmr = setTimeout(fin, 380);
+            pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') fin(); }, { once: true });
+            pc.addEventListener('icecandidate', ev => {
+              if (!ev.candidate) { fin(); return; }
+              const c = ev.candidate.candidate || '';
+              if (c.includes('typ srflx')) setTimeout(fin, 60);
+              else if (c && !hostTmr) hostTmr = setTimeout(fin, 260);
+            });
+          });
+        }
+        const res = await fetch('/internal/v1/appliance/living/realtime/webrtc', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            offer_sdp: pc.localDescription?.sdp || offer.sdp,
+            model: 'gpt-realtime-2.1',
+            voice: 'juniper'
+          })
+        });
+        if (!res.ok) {
+          try { dc.close(); } catch (_e) {}
+          try { pc.close(); } catch (_e) {}
+          attempt.dc = null;
+          attempt.pc = null;
+          return false;
+        }
+        const data = await res.json();
+        if (!data?.answer_sdp || liveSession !== attempt) {
+          try { dc.close(); } catch (_e) {}
+          try { pc.close(); } catch (_e) {}
+          attempt.dc = null;
+          attempt.pc = null;
+          return false;
+        }
+        attempt.webrtcSessionId = data.session_id || null;
+        const isCodexV3 = data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc';
+        attempt.webrtcProtocol = isCodexV3 ? 'codex_v3' : 'openai_realtime';
+        let evaBuf = '';
+        let evaTurnId = '';
+        let readyResolve = null;
+        let readyReject = null;
+        const readyPromise = new Promise((r, j) => { readyResolve = r; readyReject = j; });
+        attempt.connectTimer = setTimeout(() => { if (readyReject) readyReject(new Error('webrtc_timeout')); }, 4500);
+
+        dc.onopen = () => {
+          if (liveSession !== attempt) return;
+          if (!isCodexV3) {
+            if (data.session_update) dc.send(JSON.stringify(data.session_update));
+            if (attempt.connectTimer) { clearTimeout(attempt.connectTimer); attempt.connectTimer = null; }
+            if (readyResolve) readyResolve();
+          } else {
+            setTimeout(() => {
+              if (liveSession === attempt && dc.readyState === 'open' && readyResolve) {
+                if (attempt.connectTimer) { clearTimeout(attempt.connectTimer); attempt.connectTimer = null; }
+                readyResolve();
+              }
+            }, 900);
+          }
+        };
+        dc.onmessage = msgEv => {
+          if (liveSession !== attempt) return;
+          let ev;
+          try { ev = JSON.parse(msgEv.data); } catch (_e) { return; }
+          const t = ev.type || '';
+          if (isCodexV3) {
+            if (t === 'session.started') {
+              if (attempt.connectTimer) { clearTimeout(attempt.connectTimer); attempt.connectTimer = null; }
+              if (readyResolve) readyResolve();
+              liveVoiceState = 'listening';
+              setVoicePill('🟢 Eva luistert (Live Spraak) — praat gerust door', true);
+              if (!attempt.greetSent && dc.readyState === 'open') {
+                attempt.greetSent = true;
+                const g = 'Hoi, ik luister live met je mee!';
+                dc.send(JSON.stringify({ type: 'session.context.append', channel: 'commentary', content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(g)}` }] }));
+                dc.send(JSON.stringify({ type: 'session.context.append', channel: 'speakable', content: [{ type: 'input_text', text: g }] }));
+              }
+            } else if (t === 'turn.created') {
+              if (ev.turn?.role === 'user') {
+                userVoiceState = 'speaking';
+                setVoicePill('👂 Eva hoort je…', true);
+              } else if (ev.turn?.role === 'assistant') {
+                liveVoiceState = 'speaking';
+                evaBuf = '';
+                evaTurnId = 'cdx-' + Date.now();
+                setVoicePill('🗣️ Eva spreekt — je kunt haar gewoon onderbreken', true);
+              }
+            } else if (t === 'input_transcript.added') {
+              const p = String(ev.transcript || ev.delta || ev.text || '').trim();
+              if (p) upsertTranscript('u-live', 'user', p);
+            } else if (t === 'output_transcript.added') {
+              const p = String(ev.delta || ev.transcript || ev.text || '');
+              if (p) { evaBuf += p; upsertTranscript(evaTurnId || 'e-live', 'eva', evaBuf.trim()); }
+            } else if (t === 'turn.done') {
+              const txt = String(ev.turn?.transcript || '').trim();
+              if (ev.turn?.role === 'user') {
+                userVoiceState = 'listening';
+                if (txt) {
+                  upsertTranscript('u-' + Date.now(), 'user', txt);
+                  postAction({ action: 'spoken_side_effects', text: txt }, true).catch(() => {});
+                }
+              } else if (ev.turn?.role === 'assistant') {
+                liveVoiceState = 'listening';
+                if (txt || evaBuf.trim()) upsertTranscript(evaTurnId || ('e-' + Date.now()), 'eva', txt || evaBuf.trim());
+                evaBuf = '';
+                setVoicePill('🟢 Eva luistert — praat gerust, microfoon blijft open', true);
+                refreshState();
+              }
+            }
+          }
+        };
+        pc.onconnectionstatechange = () => {
+          if (liveSession === attempt && ['failed', 'disconnected'].includes(pc.connectionState)) {
+            startContinuousLocalVoice(attempt);
+          }
+        };
+        await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
+        await readyPromise;
+        if (liveSession !== attempt) return false;
+        liveVoiceState = 'listening';
+        setVoicePill('🟢 Eva luistert (Live Spraak) — praat gerust, microfoon blijft open', true);
+        return true;
+      } catch (_e) {
+        if (attempt.connectTimer) { clearTimeout(attempt.connectTimer); attempt.connectTimer = null; }
+        try { dc?.close(); } catch (_err) {}
+        try { pc?.close(); } catch (_err) {}
+        attempt.dc = null;
+        attempt.pc = null;
         return false;
       }
-      if (fallbackRecognition) {
-        try { fallbackRecognition.stop(); } catch (_e) {}
-        fallbackRecognition = null;
-        setVoicePill('🔇 Microfoon gepauzeerd', false);
-        return true;
-      }
-      stopNeuralSpeechQueue();
+    }
+
+    function startContinuousLocalVoice(attempt) {
+      if (liveSession !== attempt || !attempt.stream || attempt.localVoiceActive) return;
+      attempt.localVoiceActive = true;
+      try { attempt.dc?.close(); } catch (_e) {}
+      try { attempt.pc?.close(); } catch (_e) {}
+      attempt.dc = null;
+      attempt.pc = null;
       unlockStageAudio();
-      const rec = new SR();
-      rec.lang = 'nl-NL';
-      rec.continuous = false;
-      rec.interimResults = false;
-      fallbackRecognition = rec;
-      setVoicePill('🎙️ Luisteren in het Nederlands…', true);
-      rec.onresult = ev => {
-        const spoken = Array.from(ev.results || []).map(r => r[0]?.transcript || '').join(' ').trim();
-        fallbackRecognition = null;
-        if (spoken) {
-          setVoicePill('🧠 Eva denkt even mee…', true);
+
+      let turnBusy = false;
+      const submitSpoken = async rawText => {
+        const spoken = String(rawText || '').trim();
+        if (!spoken || turnBusy || liveSession !== attempt) return;
+        turnBusy = true;
+        userVoiceState = 'listening';
+        liveVoiceState = 'thinking';
+        setVoicePill('💭 Eva denkt even na…', true);
+        try {
           const inp = $('chat-input');
           if (inp) {
             inp.value = spoken;
             $('chat-form')?.requestSubmit?.();
           }
-        } else {
-          setVoicePill('🎙️ Tik om opnieuw te spreken', false);
+        } finally {
+          setTimeout(() => {
+            turnBusy = false;
+            if (liveSession === attempt) {
+              liveVoiceState = 'listening';
+              setVoicePill('🟢 Eva luistert — praat gerust door', true);
+            }
+          }, 900);
         }
       };
-      rec.onerror = () => {
-        fallbackRecognition = null;
-        setVoicePill('⚠️ Spraakherkenning gestopt — tik opnieuw of typ hieronder', false);
+
+      const startLocalVoskLoop = () => {
+        if (liveSession !== attempt || attempt.voskActive) return;
+        attempt.voskActive = true;
+        if (attempt.sr) {
+          try { attempt.sr.onend = null; attempt.sr.onresult = null; attempt.sr.onerror = null; attempt.sr.stop?.(); } catch (_e) {}
+          attempt.sr = null;
+        }
+        const ctx = ensureAudioContext();
+        if (!ctx) {
+          setVoicePill('⚠️ AudioContext niet beschikbaar in deze browser', false);
+          return;
+        }
+        if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+        const micSrc = ctx.createMediaStreamSource(attempt.stream);
+        const proc = ctx.createScriptProcessor(4096, 1, 1);
+        const silentGain = ctx.createGain();
+        silentGain.gain.value = 0;
+        attempt.micSrc = micSrc;
+        attempt.proc = proc;
+
+        const inRate = ctx.sampleRate || 48000;
+        let preRoll = [], speechChunks = [], speechSamples = 0, inSpeech = false, silenceFrames = 0, noiseFloor = 0.008, sttBusy = false;
+        proc.onaudioprocess = ev => {
+          if (liveSession !== attempt) return;
+          if (ttsSpeaking || turnBusy) {
+            inSpeech = false; speechChunks = []; speechSamples = 0; silenceFrames = 0;
+            return;
+          }
+          const inp = ev.inputBuffer.getChannelData(0);
+          let sumSq = 0;
+          for (let i = 0; i < inp.length; i += 4) sumSq += inp[i] * inp[i];
+          const rms = Math.sqrt(sumSq / (inp.length / 4));
+          const ratio = inRate / 16000;
+          const outLen = Math.floor(inp.length / ratio);
+          const int16 = new Int16Array(outLen);
+          for (let i = 0; i < outLen; i++) {
+            const s = Math.max(-1, Math.min(1, inp[Math.floor(i * ratio)]));
+            int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+          }
+          if (!inSpeech) noiseFloor = noiseFloor * 0.96 + Math.min(rms, 0.045) * 0.04;
+          const threshold = Math.max(0.014, noiseFloor * 2.5);
+          if (rms > threshold) {
+            if (!inSpeech) {
+              inSpeech = true;
+              userVoiceState = 'speaking';
+              speechChunks = [...preRoll];
+              speechSamples = speechChunks.reduce((a, c) => a + c.length, 0);
+              setVoicePill('👂 Eva luistert naar je…', true);
+            }
+            silenceFrames = 0;
+            speechChunks.push(int16);
+            speechSamples += outLen;
+          } else if (inSpeech) {
+            speechChunks.push(int16);
+            speechSamples += outLen;
+            silenceFrames += 1;
+          } else {
+            preRoll.push(int16);
+            if (preRoll.length > 4) preRoll.shift();
+          }
+          if (inSpeech && (silenceFrames >= 5 || speechSamples >= 128000)) {
+            const captured = speechChunks;
+            const totalSmp = speechSamples;
+            inSpeech = false; speechChunks = []; speechSamples = 0; silenceFrames = 0;
+            userVoiceState = 'listening';
+            if (!sttBusy && totalSmp >= 5600) {
+              sttBusy = true;
+              setVoicePill('🧠 Even verstaan…', true);
+              const b64 = pcm16ChunksToB64(captured, totalSmp);
+              fetch('/internal/v1/dashboard/holostage/stt', {
+                method: 'POST',
+                headers: hdrs,
+                body: JSON.stringify({ audio_pcm_b64: b64 })
+              }).then(r => r.json()).then(async d => {
+                const tr = String(d?.transcript || '').trim();
+                if (tr) await submitSpoken(tr);
+                else if (liveSession === attempt) setVoicePill('🟢 Eva luistert (Lokale Spraak) — zeg gerust iets!', true);
+              }).catch(() => {
+                if (liveSession === attempt) setVoicePill('🟢 Eva luistert — probeer nog een keer', true);
+              }).finally(() => { sttBusy = false; });
+            }
+          }
+        };
+        micSrc.connect(proc);
+        proc.connect(silentGain);
+        silentGain.connect(ctx.destination);
+        liveVoiceState = 'listening';
+        setVoicePill('🟢 Eva luistert (Lokale Nederlandse Spraak) — praat gerust door', true);
       };
-      rec.onend = () => {
-        if (fallbackRecognition === rec) {
-          fallbackRecognition = null;
-          setVoicePill('🎙️ Tik om te spreken (Nederlandse stem actief)', false);
+
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) {
+        startLocalVoskLoop();
+        return;
+      }
+      const sr = new SR();
+      sr.lang = 'nl-NL';
+      sr.continuous = true;
+      sr.interimResults = true;
+      sr.maxAlternatives = 1;
+      attempt.sr = sr;
+      let srHealthy = false, srErrors = 0, interimTimer = null, latestInterim = '';
+      sr.onstart = () => { srHealthy = true; srErrors = 0; };
+      sr.onresult = async ev => {
+        if (liveSession !== attempt || attempt.voskActive) return;
+        srHealthy = true;
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+          const txt = String(ev.results[i][0]?.transcript || '').trim();
+          if (!txt) continue;
+          if (!ev.results[i].isFinal) {
+            if (!ttsSpeaking && !turnBusy) {
+              latestInterim = txt;
+              userVoiceState = 'speaking';
+              setVoicePill(`🎙️ Jij: "${txt}…"`, true);
+              if (interimTimer) clearTimeout(interimTimer);
+              interimTimer = setTimeout(() => {
+                if (latestInterim && !turnBusy && !ttsSpeaking && !attempt.voskActive) {
+                  const commit = latestInterim; latestInterim = '';
+                  submitSpoken(commit);
+                }
+              }, 950);
+            }
+          } else if (!turnBusy && !ttsSpeaking) {
+            if (interimTimer) { clearTimeout(interimTimer); interimTimer = null; }
+            latestInterim = '';
+            await submitSpoken(txt);
+          }
+        }
+      };
+      sr.onerror = ev => {
+        if (liveSession !== attempt || attempt.voskActive) return;
+        const code = String(ev?.error || '');
+        if (code === 'no-speech' || code === 'aborted') return;
+        srErrors += 1;
+        if (['network', 'service-not-allowed', 'language-not-supported', 'audio-capture'].includes(code) || srErrors >= 2) {
+          startLocalVoskLoop();
+        }
+      };
+      sr.onend = () => {
+        if (liveSession === attempt && !attempt.voskActive) {
+          if (!srHealthy && srErrors > 0) { startLocalVoskLoop(); return; }
+          setTimeout(() => {
+            if (liveSession === attempt && !attempt.voskActive) {
+              try { sr.start(); } catch (_e) { startLocalVoskLoop(); }
+            }
+          }, 140);
         }
       };
       try {
-        rec.start();
-        return true;
+        sr.start();
+        liveVoiceState = 'listening';
+        setVoicePill('🟢 Eva luistert — praat gerust, microfoon blijft open', true);
       } catch (_e) {
-        fallbackRecognition = null;
-        return false;
+        startLocalVoskLoop();
       }
     }
 
     async function startLiveVoice() {
       if (liveSession) return;
-      if (stageState?.viewer?.can_use_owner_voice === false) {
-        startBrowserDutchVoiceFallback();
-        return;
-      }
-      if (!window.LivekitClient) {
-        startBrowserDutchVoiceFallback();
-        return;
-      }
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        setVoicePill('⚠️ Microfoon vereist een beveiligde HTTPS-link (Tailscale Funnel) of localhost', false);
-        return;
-      }
-
       stopNeuralSpeechQueue();
       ensureAudioContext();
-      const attempt = { closedServer: false };
+      unlockStageAudio();
+
+      // Request real microphone upfront inside the user click gesture!
+      const micStream = await acquireStageMicStream();
+      if (!micStream) return;
+
+      const attempt = { closedServer: false, stream: micStream };
       liveSession = attempt;
       syncVoiceButtons();
       setVoicePill('⏳ Spraakverbinding openen…', true);
 
-      try {
-        const room = attempt.room = new window.LivekitClient.Room({ adaptiveStream: true, dynacast: true });
-        // Unlock mobile Safari/Chrome WebAudio synchronously inside user tap gesture
-        room.startAudio().catch(() => {});
+      // 1. If LiveKit client is loaded AND owner voice is permitted, try LiveKit first
+      if (window.LivekitClient && stageState?.viewer?.can_use_owner_voice !== false) {
+        try {
+          const room = attempt.room = new window.LivekitClient.Room({ adaptiveStream: true, dynacast: true });
+          room.startAudio().catch(() => {});
+          const res = await fetch(`${VOICE_BASE}/session`, { method: 'POST' });
+          if (res.ok) {
+            const connection = attempt.connection = await res.json();
+            if (liveSession !== attempt) {
+              await endLiveVoice();
+              return;
+            }
+            room.on(window.LivekitClient.RoomEvent.TrackSubscribed, track => {
+              if (liveSession !== attempt || track.kind !== 'audio') return;
+              activeRemoteTrack = track;
+              const el = track.attach();
+              el.autoplay = true;
+              el.playsInline = true;
+              $('remote-audio').append(el);
+              if (typeof el.play === 'function') el.play().catch(() => {});
+              if (track.mediaStreamTrack) attachStreamAnalyser(track.mediaStreamTrack);
+            });
 
-        // Request mic upfront while user gesture is active
-        attempt.stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          video: false
-        });
-        if (liveSession !== attempt) {
-          for (const tr of attempt.stream.getTracks()) tr.stop();
-          return;
-        }
-
-        const res = await fetch(`${VOICE_BASE}/session`, { method: 'POST' });
-        if (!res.ok) {
-          if (res.status === 404 || res.status === 501 || res.status === 502 || res.status === 503) {
-            await endLiveVoice();
-            startBrowserDutchVoiceFallback();
-            return;
-          }
-          const errData = await res.json().catch(() => ({}));
-          throw new Error(errData.detail || 'Kon Eva spraaksessie niet openen.');
-        }
-        const connection = attempt.connection = await res.json();
-        if (liveSession !== attempt) {
-          await endLiveVoice();
-          return;
-        }
-
-        room.on(window.LivekitClient.RoomEvent.TrackSubscribed, track => {
-          if (liveSession !== attempt || track.kind !== 'audio') return;
-          activeRemoteTrack = track;
-          const el = track.attach();
-          el.autoplay = true;
-          el.playsInline = true;
-          $('remote-audio').append(el);
-          if (typeof el.play === 'function') el.play().catch(() => {});
-          if (track.mediaStreamTrack) attachStreamAnalyser(track.mediaStreamTrack);
-        });
-
-        function applyEvaAgentState(rawState, fromRtcInference = false) {
-          const mapped = rawState === 'initializing' ? 'listening' : (rawState || 'listening');
-          const prev = liveVoiceState;
-          liveVoiceState = mapped;
-          rtcInferredSpeaking = (mapped === 'speaking' && fromRtcInference);
-          if (mapped === 'speaking') userVoiceState = 'listening';
-          const labels = {
-            listening: '🟢 Eva luistert — praat gewoon door',
-            thinking: '💭 Eva denkt even na…',
-            speaking: '🗣️ Eva spreekt — je kunt haar gewoon onderbreken'
-          };
-          setVoicePill(labels[mapped] || '🟢 Gesprek actief', true);
-          if ((prev === 'thinking' && mapped === 'speaking') || (prev === 'speaking' && mapped === 'listening')) {
-            refreshState();
-          }
-        }
-
-        room.on(window.LivekitClient.RoomEvent.TranscriptionReceived, (segments, participant) => {
-          if (liveSession !== attempt) return;
-          const isEva = participant?.identity === 'eva';
-          for (const seg of segments) {
-            upsertTranscript(seg.id, isEva ? 'eva' : 'user', seg.text);
-            if (seg.final && seg.text && !seenFinalSegments.has(seg.id)) {
-              seenFinalSegments.add(seg.id);
-              if (!isEva) {
-                postAction({ action: 'spoken_side_effects', text: seg.text }, true).catch(() => {});
-              } else {
+            function applyEvaAgentState(rawState, fromRtcInference = false) {
+              const mapped = rawState === 'initializing' ? 'listening' : (rawState || 'listening');
+              const prev = liveVoiceState;
+              liveVoiceState = mapped;
+              rtcInferredSpeaking = (mapped === 'speaking' && fromRtcInference);
+              if (mapped === 'speaking') userVoiceState = 'listening';
+              const labels = {
+                listening: '🟢 Eva luistert — praat gewoon door',
+                thinking: '💭 Eva denkt even na…',
+                speaking: '🗣️ Eva spreekt — je kunt haar gewoon onderbreken'
+              };
+              setVoicePill(labels[mapped] || '🟢 Gesprek actief', true);
+              if ((prev === 'thinking' && mapped === 'speaking') || (prev === 'speaking' && mapped === 'listening')) {
                 refreshState();
               }
             }
-          }
-        });
 
-        if (window.LivekitClient.RoomEvent.ParticipantAttributesChanged) {
-          room.on(window.LivekitClient.RoomEvent.ParticipantAttributesChanged, (changed, participant) => {
-            if (liveSession !== attempt || participant?.identity !== 'eva') return;
-            const lkState = changed?.['lk.agent.state'] || participant?.attributes?.['lk.agent.state'];
-            if (lkState) applyEvaAgentState(lkState, false);
-          });
-        }
-
-        if (window.LivekitClient.RoomEvent.ActiveSpeakersChanged) {
-          room.on(window.LivekitClient.RoomEvent.ActiveSpeakersChanged, speakers => {
-            if (liveSession !== attempt || !Array.isArray(speakers)) return;
-            const evaActive = speakers.some(p => p?.identity === 'eva');
-            const localActive = speakers.some(p => p?.isLocal || (p?.identity && p.identity === room.localParticipant?.identity));
-            userVoiceState = localActive ? 'speaking' : 'listening';
-            if (evaActive && liveVoiceState !== 'speaking') {
-              applyEvaAgentState('speaking', true);
-            } else if (!evaActive && rtcInferredSpeaking && liveVoiceState === 'speaking') {
-              applyEvaAgentState('listening', false);
-            } else if (localActive && !evaActive && liveVoiceState === 'listening') {
-              setVoicePill('👂 Eva luistert naar je…', true);
-            } else if (!localActive && !evaActive && liveVoiceState === 'listening') {
-              setVoicePill('🟢 Eva luistert — praat gewoon door', true);
-            }
-          });
-        }
-
-        room.on(window.LivekitClient.RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
-          if (liveSession !== attempt || topic !== 'eva.work' || participant?.identity !== 'eva') return;
-          try {
-            const ev = JSON.parse(new TextDecoder().decode(payload));
-            if (ev.type === 'voice_state') {
-              applyEvaAgentState(ev.state || 'listening');
-            } else if (ev.type === 'user_voice_state') {
-              userVoiceState = ev.state || 'listening';
-              if (userVoiceState === 'speaking') {
-                setVoicePill('👂 Eva luistert naar je…', true);
+            room.on(window.LivekitClient.RoomEvent.TranscriptionReceived, (segments, participant) => {
+              if (liveSession !== attempt) return;
+              const isEva = participant?.identity === 'eva';
+              for (const seg of segments) {
+                upsertTranscript(seg.id, isEva ? 'eva' : 'user', seg.text);
+                if (seg.final && seg.text && !seenFinalSegments.has(seg.id)) {
+                  seenFinalSegments.add(seg.id);
+                  if (!isEva) {
+                    postAction({ action: 'spoken_side_effects', text: seg.text }, true).catch(() => {});
+                  } else {
+                    refreshState();
+                  }
+                }
               }
-            } else if (ev.type === 'stt_final' || ev.type === 'work_started') {
-              if (liveVoiceState !== 'speaking') {
-                applyEvaAgentState('thinking');
-              }
-            } else if (ev.type === 'work_finished') {
-              refreshState();
+            });
+
+            if (window.LivekitClient.RoomEvent.ParticipantAttributesChanged) {
+              room.on(window.LivekitClient.RoomEvent.ParticipantAttributesChanged, (changed, participant) => {
+                if (liveSession !== attempt || participant?.identity !== 'eva') return;
+                const lkState = changed?.['lk.agent.state'] || participant?.attributes?.['lk.agent.state'];
+                if (lkState) applyEvaAgentState(lkState, false);
+              });
             }
-          } catch (_e) {}
-        });
 
-        if (window.LivekitClient.RoomEvent.Reconnecting) {
-          room.on(window.LivekitClient.RoomEvent.Reconnecting, () => {
-            if (liveSession === attempt) setVoicePill('🔄 Verbinding even herstellen…', true);
-          });
-        }
-        if (window.LivekitClient.RoomEvent.Reconnected) {
-          room.on(window.LivekitClient.RoomEvent.Reconnected, () => {
-            if (liveSession === attempt) setVoicePill('🟢 Verbinding hersteld — praat gerust verder', true);
-          });
-        }
-        room.on(window.LivekitClient.RoomEvent.ParticipantDisconnected, p => {
-          if (liveSession === attempt && p?.identity === 'eva') {
-            endLiveVoice('De stemverbinding met Eva is gesloten.');
+            if (window.LivekitClient.RoomEvent.ActiveSpeakersChanged) {
+              room.on(window.LivekitClient.RoomEvent.ActiveSpeakersChanged, speakers => {
+                if (liveSession !== attempt || !Array.isArray(speakers)) return;
+                const evaActive = speakers.some(p => p?.identity === 'eva');
+                const localActive = speakers.some(p => p?.isLocal || (p?.identity && p.identity === room.localParticipant?.identity));
+                userVoiceState = localActive ? 'speaking' : 'listening';
+                if (evaActive && liveVoiceState !== 'speaking') {
+                  applyEvaAgentState('speaking', true);
+                } else if (!evaActive && rtcInferredSpeaking && liveVoiceState === 'speaking') {
+                  applyEvaAgentState('listening', false);
+                } else if (localActive && !evaActive && liveVoiceState === 'listening') {
+                  setVoicePill('👂 Eva luistert naar je…', true);
+                } else if (!localActive && !evaActive && liveVoiceState === 'listening') {
+                  setVoicePill('🟢 Eva luistert — praat gewoon door', true);
+                }
+              });
+            }
+
+            room.on(window.LivekitClient.RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
+              if (liveSession !== attempt || topic !== 'eva.work' || participant?.identity !== 'eva') return;
+              try {
+                const ev = JSON.parse(new TextDecoder().decode(payload));
+                if (ev.type === 'voice_state') {
+                  applyEvaAgentState(ev.state || 'listening');
+                } else if (ev.type === 'user_voice_state') {
+                  userVoiceState = ev.state || 'listening';
+                  if (userVoiceState === 'speaking') {
+                    setVoicePill('👂 Eva luistert naar je…', true);
+                  }
+                } else if (ev.type === 'stt_final' || ev.type === 'work_started') {
+                  if (liveVoiceState !== 'speaking') {
+                    applyEvaAgentState('thinking');
+                  }
+                } else if (ev.type === 'work_finished') {
+                  refreshState();
+                }
+              } catch (_e) {}
+            });
+
+            if (window.LivekitClient.RoomEvent.Reconnecting) {
+              room.on(window.LivekitClient.RoomEvent.Reconnecting, () => {
+                if (liveSession === attempt) setVoicePill('🔄 Verbinding even herstellen…', true);
+              });
+            }
+            if (window.LivekitClient.RoomEvent.Reconnected) {
+              room.on(window.LivekitClient.RoomEvent.Reconnected, () => {
+                if (liveSession === attempt) setVoicePill('🟢 Verbinding hersteld — praat gerust verder', true);
+              });
+            }
+            room.on(window.LivekitClient.RoomEvent.ParticipantDisconnected, p => {
+              if (liveSession === attempt && p?.identity === 'eva') {
+                endLiveVoice('De stemverbinding met Eva is gesloten.');
+              }
+            });
+            room.on(window.LivekitClient.RoomEvent.Disconnected, () => {
+              if (liveSession === attempt) endLiveVoice();
+            });
+
+            await room.connect(connection.url, connection.token, { rtcConfig: connection.rtc_config || {} });
+            if (liveSession !== attempt) return;
+            await room.startAudio().catch(() => {});
+            if (liveSession !== attempt) return;
+            await room.localParticipant.publishTrack(attempt.stream.getAudioTracks()[0], {
+              source: window.LivekitClient.Track.Source.Microphone
+            });
+            if (liveSession !== attempt) return;
+
+            liveVoiceState = 'listening';
+            setVoicePill('🟢 Eva luistert — praat gerust, microfoon blijft open', true);
+            return;
           }
-        });
-        room.on(window.LivekitClient.RoomEvent.Disconnected, () => {
-          if (liveSession === attempt) endLiveVoice();
-        });
-
-        await room.connect(connection.url, connection.token, { rtcConfig: connection.rtc_config || {} });
-        if (liveSession !== attempt) return;
-        await room.startAudio().catch(() => {});
-        if (liveSession !== attempt) return;
-        await room.localParticipant.publishTrack(attempt.stream.getAudioTracks()[0], {
-          source: window.LivekitClient.Track.Source.Microphone
-        });
-        if (liveSession !== attempt) return;
-
-        liveVoiceState = 'listening';
-        setVoicePill('🟢 Eva luistert — praat gerust, microfoon blijft open', true);
-      } catch (err) {
-        if (liveSession === attempt) {
-          await endLiveVoice('⚠️ ' + (err?.message || 'Spraakverbinding mislukt'));
+          attempt.room = null;
+        } catch (_lkErr) {
+          attempt.room = null;
         }
+      }
+
+      // 2. Try native Codex v3 / OpenAI Realtime WebRTC (single Eva voice + real hardware mic!)
+      if (liveSession === attempt) {
+        const rtcOk = await tryNativeCodexWebrtcVoice(attempt);
+        if (rtcOk) return;
+      }
+
+      // 3. Always fall back cleanly to Continuous Local Dutch Voice (WebAudio VAD + offline Vosk STT / SpeechRecognition)
+      if (liveSession === attempt) {
+        startContinuousLocalVoice(attempt);
       }
     }
 
@@ -2463,6 +2810,29 @@ HOLOSTAGE_HTML = """<!doctype html>
           await liveSession.room.localParticipant.sendText(text, { topic: 'lk.chat' });
         } catch (_e) {
           setVoicePill('⚠️ Kon bericht niet meesturen in actief gesprek', true);
+        }
+        return;
+      }
+      if (liveSession?.dc?.readyState === 'open') {
+        upsertTranscript('txt-' + Date.now(), 'user', text);
+        postAction({ action: 'spoken_side_effects', text }, true).catch(() => {});
+        if (liveSession.webrtcProtocol === 'codex_v3') {
+          liveSession.dc.send(JSON.stringify({
+            type: 'session.context.append',
+            channel: 'commentary',
+            content: [{ type: 'input_text', text: `De gebruiker typte zojuist tijdens ons gesprek: ${text}. Beantwoord dit direct of delegeer direct.` }]
+          }));
+          liveSession.dc.send(JSON.stringify({
+            type: 'session.context.append',
+            channel: 'speakable',
+            content: [{ type: 'input_text', text }]
+          }));
+        } else {
+          liveSession.dc.send(JSON.stringify({
+            type: 'conversation.item.create',
+            item: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] }
+          }));
+          liveSession.dc.send(JSON.stringify({ type: 'response.create' }));
         }
         return;
       }
@@ -2977,6 +3347,35 @@ def install_dashboard_holostage(
         return Response(
             content=audio_bytes,
             media_type=mime_type,
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.post("/internal/v1/dashboard/holostage/stt")
+    async def holostage_local_stt(request: Request) -> JSONResponse:
+        """Offline local Dutch Vosk STT for HoloStage microphone capture when LiveKit/WebRTC is unavailable."""
+        mgr = _resolve_holostage_manager(runtime)
+        viewer = _authenticate_stage_viewer(request, access=access, runtime=runtime, mgr=mgr)
+        _enforce_post_csrf_and_framing(request, used_cookie=viewer.used_cookie)
+        payload = await read_small_json_request(request, 524_288, "holostage_stt")
+        pcm_b64 = str(payload.get("audio_pcm_b64") or "").strip() if isinstance(payload, dict) else ""
+        if not pcm_b64:
+            return JSONResponse(
+                {"ok": True, "transcript": ""},
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            )
+        stt_daemon = getattr(runtime, "_holostage_local_stt", None)
+        if stt_daemon is None:
+            from eva.operations.appliance_fastpath import LocalDutchWakeWordDaemon
+
+            rt_dir = Path(os.environ.get("EVA_RUNTIME_ROOT", "/var/lib/eva2-local"))
+            stt_daemon = LocalDutchWakeWordDaemon(rt_dir, auto_warm=False)
+            try:
+                setattr(runtime, "_holostage_local_stt", stt_daemon)
+            except Exception:
+                pass
+        result = await asyncio.to_thread(stt_daemon.transcribe_pcm16_b64, pcm_b64)
+        return JSONResponse(
+            result,
             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
         )
 

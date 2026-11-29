@@ -920,6 +920,8 @@ class _LoopbackEvaVoiceBridge:
 class RealtimeVoiceHub:
     """Negotiates WebRTC (`gpt-realtime-2.1`, `gpt-realtime-2.1-mini`, Codex OAuth) & Gemini 3.8 Live WebSockets."""
 
+    _STANDBY_POOL_TARGET = 2
+
     def __init__(
         self,
         runtime_root: Path,
@@ -929,10 +931,9 @@ class RealtimeVoiceHub:
         self.runtime_root = Path(runtime_root)
         self._lock = threading.Lock()
         self._codex_sessions: dict[str, _CodexWebrtcProcessSession] = {}
-        self._standby_worker: _WarmCodexWorker | None = None
-        self._warming_in_progress = False
-        self._warm_done = threading.Event()
-        self._warm_done.set()
+        self._standby_pool: list[_WarmCodexWorker] = []
+        self._warming_count = 0
+        self._warm_cond = threading.Condition(self._lock)
         self._delegation_bridge = (
             _LoopbackEvaVoiceBridge(delegated_turn_handler) if delegated_turn_handler is not None else None
         )
@@ -1114,44 +1115,65 @@ class RealtimeVoiceHub:
         self,
         codex_lease_path: Path,
         codex_fallback_auth_path: Path | None = None,
+        *,
+        target_count: int | None = None,
     ) -> None:
-        """Pre-warm one standby `codex app-server` thread in the background so WebRTC connects in ~1s."""
+        """Keep a pool of 2 pre-warmed `codex app-server` workers ready so BOTH typed speech & Live Gesprek connect in ~1s."""
         acc_tok, acc_id = self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)
         if not acc_tok or not acc_id:
             return
         import hashlib
 
         tok_sha = hashlib.sha256(f"{acc_id}:{acc_tok}".encode("utf-8")).hexdigest()[:24]
+        goal = max(1, int(target_count if target_count is not None else self._STANDBY_POOL_TARGET))
+        stale_to_close: list[_WarmCodexWorker] = []
+        to_spawn = 0
         with self._lock:
-            if self._warming_in_progress:
-                return
-            if self._standby_worker is not None and self._standby_worker.is_usable(tok_sha):
-                return
-            self._warming_in_progress = True
-            self._warm_done.clear()
+            usable: list[_WarmCodexWorker] = []
+            for w in self._standby_pool:
+                if w.is_usable(tok_sha):
+                    usable.append(w)
+                else:
+                    stale_to_close.append(w)
+            self._standby_pool = usable
+            deficit = goal - (len(self._standby_pool) + self._warming_count)
+            if deficit > 0:
+                to_spawn = deficit
+                self._warming_count += to_spawn
+        for sw in stale_to_close:
+            sw.close()
 
-        def _bg() -> None:
-            new_worker: _WarmCodexWorker | None = None
-            try:
-                new_worker = self._spawn_warm_codex_worker(
-                    codex_lease_path=codex_lease_path,
-                    codex_fallback_auth_path=codex_fallback_auth_path,
-                )
-                with self._lock:
-                    old = self._standby_worker
-                    self._standby_worker = new_worker
-                    new_worker = None
-                if old is not None:
-                    old.close()
-            except Exception:
-                if new_worker is not None:
-                    new_worker.close()
-            finally:
-                with self._lock:
-                    self._warming_in_progress = False
-                    self._warm_done.set()
+        for slot_idx in range(to_spawn):
+            def _bg() -> None:
+                new_worker: _WarmCodexWorker | None = None
+                try:
+                    new_worker = self._spawn_warm_codex_worker(
+                        codex_lease_path=codex_lease_path,
+                        codex_fallback_auth_path=codex_fallback_auth_path,
+                    )
+                    overflow: _WarmCodexWorker | None = None
+                    with self._lock:
+                        if len(self._standby_pool) < self._STANDBY_POOL_TARGET:
+                            self._standby_pool.append(new_worker)
+                            new_worker = None
+                        else:
+                            overflow = new_worker
+                            new_worker = None
+                    if overflow is not None:
+                        overflow.close()
+                except Exception:
+                    if new_worker is not None:
+                        new_worker.close()
+                finally:
+                    with self._warm_cond:
+                        self._warming_count = max(0, self._warming_count - 1)
+                        self._warm_cond.notify_all()
 
-        threading.Thread(target=_bg, daemon=True, name="eva-rt-standby-warm").start()
+            threading.Thread(
+                target=_bg,
+                daemon=True,
+                name=f"eva-rt-standby-warm-{slot_idx}",
+            ).start()
 
     def negotiate_openai_or_codex_webrtc(
         self,
@@ -1335,25 +1357,26 @@ class RealtimeVoiceHub:
 
         tok_sha = hashlib.sha256(f"{account_id}:{access_token}".encode("utf-8")).hexdigest()[:24]
 
-        # Wait for an already-warming standby worker instead of spawning a competing cold duplicate!
-        with self._lock:
-            wait_for_warm = self._standby_worker is None and self._warming_in_progress
-        if wait_for_warm:
-            self._warm_done.wait(timeout=8.0)
-
-        # Claim pre-warmed standby worker if ready (~0.0s boot!), otherwise spawn fresh
+        # Claim a pre-warmed standby worker immediately (~0.0s boot!), or wait briefly if one is already mid-boot
         worker: _WarmCodexWorker | None = None
-        stale_worker: _WarmCodexWorker | None = None
-        with self._lock:
-            if self._standby_worker is not None:
-                if self._standby_worker.is_usable(tok_sha):
-                    worker = self._standby_worker
-                    self._standby_worker = None
-                else:
-                    stale_worker = self._standby_worker
-                    self._standby_worker = None
-        if stale_worker is not None:
-            stale_worker.close()
+        stale_workers: list[_WarmCodexWorker] = []
+        with self._warm_cond:
+            wait_deadline = time.monotonic() + 7.5
+            while True:
+                while self._standby_pool:
+                    cand = self._standby_pool.pop(0)
+                    if cand.is_usable(tok_sha):
+                        worker = cand
+                        break
+                    stale_workers.append(cand)
+                if worker is not None or self._warming_count <= 0:
+                    break
+                rem = wait_deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._warm_cond.wait(timeout=rem)
+        for sw in stale_workers:
+            sw.close()
 
         if worker is None:
             worker = self._spawn_warm_codex_worker(
@@ -1361,7 +1384,7 @@ class RealtimeVoiceHub:
                 codex_fallback_auth_path=codex_fallback_auth_path,
             )
 
-        # Immediately warm the NEXT standby worker in the background so future calls are <1.2s too!
+        # Immediately replenish the 2-worker standby pool in the background so the next Live Gesprek is <1.2s!
         self.warm_standby_async(codex_lease_path, codex_fallback_auth_path)
 
         from queue import Empty
@@ -1444,9 +1467,12 @@ class RealtimeVoiceHub:
 
             with self._lock:
                 self._cleanup_expired_unlocked()
-                for old in list(self._codex_sessions.values()):
-                    old.close()
-                self._codex_sessions.clear()
+                # Keep up to 4 concurrent sessions (so multiple tabs/devices don't kill each other); evict oldest only above cap.
+                while len(self._codex_sessions) >= 4:
+                    oldest_sid = min(self._codex_sessions, key=lambda k: self._codex_sessions[k].created_at)
+                    old = self._codex_sessions.pop(oldest_sid, None)
+                    if old is not None:
+                        old.close()
                 self._codex_sessions[session_id] = _CodexWebrtcProcessSession(
                     session_id=session_id,
                     proc=worker.proc,

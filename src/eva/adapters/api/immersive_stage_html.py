@@ -752,6 +752,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     let sharedVoiceWireConnecting = null;
     let sharedVoiceWireConnectingKey = '';
     let sharedVoiceWireFailed = false;
+    let sharedVoiceWireRetryAfter = 0;
     let unifiedSpeechQueue = [];
     let unifiedSpeechDraining = false;
 
@@ -769,7 +770,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     window.addEventListener('keydown', unlockWebAudioOnGesture, { passive: true });
 
     function canUseUnifiedCodexVoice() {
-      if (sharedVoiceWireFailed) return false;
+      if (sharedVoiceWireFailed && Date.now() < sharedVoiceWireRetryAfter) return false;
       const rt = stage?.realtime_voice || {};
       const model = rt.selected_model || 'gpt-realtime-2.1';
       if (model.startsWith('gemini')) return false;
@@ -871,14 +872,16 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }).catch(() => {});
     }
 
-    async function ensureUnifiedVoiceWire({ model = '', voice = '', forceReopen = false } = {}) {
+    async function ensureUnifiedVoiceWire({ model = '', voice = '', micStream = null, liveSess = null, forceReopen = false } = {}) {
       const rt = stage?.realtime_voice || {};
       const wantModel = model || rt.selected_model || 'gpt-realtime-2.1';
       const wantVoice = voice || rt.selected_voice || 'juniper';
-      const key = `${wantModel}::${wantVoice}`;
+      const wantMic = !!(micStream && micStream.getAudioTracks?.().length);
+      const key = `${wantModel}::${wantVoice}::${wantMic ? 'mic' : 'tts'}`;
 
       if (
         !forceReopen &&
+        !wantMic &&
         sharedVoiceWire &&
         sharedVoiceWire.requestedKey === key &&
         sharedVoiceWire.pc &&
@@ -890,7 +893,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         return sharedVoiceWire;
       }
 
-      if (!forceReopen && sharedVoiceWireConnecting && sharedVoiceWireConnectingKey === key) {
+      if (!forceReopen && !wantMic && sharedVoiceWireConnecting && sharedVoiceWireConnectingKey === key) {
         return await sharedVoiceWireConnecting;
       }
 
@@ -898,11 +901,20 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       const connectPromise = (async () => {
         const ctx = ensureAudioCtx();
-        const silent = createSilentAudioTrack();
-        // OpenAI / Codex Realtime uses `a=ice-lite` with public UDP edge candidates:
-        // zero external STUN servers avoids slow STUN timeouts and cuts offer prep to <15ms!
-        const pc = new RTCPeerConnection({ iceServers: [] });
-        const audioSender = pc.addTrack(silent.track, silent.stream);
+        // For Live Gesprek, attach the real hardware microphone track NATIVELY via pc.addTrack()
+        // before createOffer() (avoids Chromium's replaceTrack WebAudio->hardware-mic silent bug!).
+        // For passive typed replies & greetings, use a digital-silence track (zero mic prompt!).
+        const silent = wantMic ? null : createSilentAudioTrack();
+        // Include fast public STUN servers so real Chrome (including mDNS-masked pre-mic sessions
+        // and home NAT routers) always gathers a routable `typ srflx` UDP candidate within ~150-350ms!
+        const pc = new RTCPeerConnection({
+          iceServers: [
+            { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }
+          ]
+        });
+        const audioSender = wantMic
+          ? pc.addTrack(micStream.getAudioTracks()[0], micStream)
+          : pc.addTrack(silent.track, silent.stream);
         const dc = pc.createDataChannel('oai-events');
 
         let resolveReady = null;
@@ -936,8 +948,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           audioSender,
           silent,
           remoteSrc: null,
-          micActive: false,
-          liveSess: null,
+          micActive: wantMic,
+          liveSess: liveSess,
           ready: false,
           v3Started: false,
           activeSchema: 'ga',
@@ -980,10 +992,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           const activeSess = (wire.micActive && wire.liveSess && liveCallSession === wire.liveSess) ? wire.liveSess : null;
           if (!wire.ready) {
             sharedVoiceWireFailed = true;
+            sharedVoiceWireRetryAfter = Date.now() + 20000;
             rejectReady(new Error(reason));
             closeUnifiedVoiceWire();
             if (activeSess && liveCallSession === activeSess) {
-              startHybridContinuousVoiceSession(activeSess);
+              startHybridContinuousVoiceSession(activeSess, reason);
             }
             return;
           }
@@ -991,7 +1004,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           if (activeSess && liveCallSession === activeSess && activeSess.transport === 'webrtc') {
             if (activeSess.preferHybridFallback || !activeSess.connected) {
               sharedVoiceWireFailed = true;
-              startHybridContinuousVoiceSession(activeSess);
+              sharedVoiceWireRetryAfter = Date.now() + 20000;
+              startHybridContinuousVoiceSession(activeSess, reason);
             } else {
               scheduleLiveCallReconnect();
             }
@@ -1017,14 +1031,16 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
 
-        // With iceServers=[], local host candidates gather in ~5-35ms (120ms max cap).
+        // Gather public `typ srflx` STUN + host ICE candidates cleanly (60ms after first srflx, 380ms max cap).
         if (pc.iceGatheringState !== 'complete') {
           await new Promise(resolve => {
             let done = false;
+            let hostFallbackTmr = null;
             const finish = () => {
               if (done) return;
               done = true;
               clearTimeout(tmr);
+              if (hostFallbackTmr) clearTimeout(hostFallbackTmr);
               pc.removeEventListener('icegatheringstatechange', onGather);
               pc.removeEventListener('icecandidate', onCand);
               resolve();
@@ -1032,9 +1048,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             const onGather = () => { if (pc.iceGatheringState === 'complete') finish(); };
             const onCand = ev => {
               if (!ev.candidate) { finish(); return; }
-              if (ev.candidate.candidate) setTimeout(finish, 30);
+              const c = ev.candidate.candidate || '';
+              if (c.includes('typ srflx')) {
+                setTimeout(finish, 60);
+              } else if (c && !hostFallbackTmr) {
+                hostFallbackTmr = setTimeout(finish, 260);
+              }
             };
-            const tmr = setTimeout(finish, 120);
+            const tmr = setTimeout(finish, 380);
             pc.addEventListener('icegatheringstatechange', onGather);
             pc.addEventListener('icecandidate', onCand);
           });
@@ -1053,6 +1074,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.answer_sdp) {
           sharedVoiceWireFailed = true;
+          sharedVoiceWireRetryAfter = Date.now() + 20000;
           const err = new Error(data.detail || `WebRTC fout (${res.status})`);
           rejectReady(err);
           closeUnifiedVoiceWire();
@@ -1069,12 +1091,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const isCodexV3 = data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc';
         wire.protocol = isCodexV3 ? 'codex_v3' : 'openai_realtime';
 
-        // Watchdog: if UDP is blocked by firewall/VPN and DataChannel doesn't open in 5.5s, fall back cleanly!
+        // Watchdog: give home routers/NAT up to 8.5s after SDP answer for ICE+DTLS DataChannel open!
         wire.connectTimer = setTimeout(() => {
           if (sharedVoiceWire === wire && !wire.ready) {
             handleWireDrop('webrtc_timeout');
           }
-        }, 5500);
+        }, 8500);
 
         dc.onopen = () => {
           if (sharedVoiceWire !== wire) return;
@@ -1780,11 +1802,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       try { obj.proc?.disconnect(); } catch (_e) {}
       try { obj.filter?.disconnect(); } catch (_e) {}
       try { obj.src?.disconnect(); } catch (_e) {}
+      const hadTracks = (obj.stream?.getTracks() || []).length > 0;
       for (const t of (obj.stream?.getTracks() || [])) {
         try { t.stop(); } catch (_e) {}
       }
-      if (hadSr) {
-        await new Promise(r => setTimeout(r, 180));
+      if (hadSr || hadTracks) {
+        await new Promise(r => setTimeout(r, hadSr ? 180 : 80));
       }
     }
 
@@ -1808,6 +1831,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
 
       const ctx = ensureAudioCtx();
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
       const stateObj = { stream, stopped: false, webSpeechHealthy: false };
       wakeSentinelActiveObj = stateObj;
       syncWakeSentinelUi();
@@ -2045,9 +2069,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       ttsSpeaking = false;
       if ($('btn-mic')) $('btn-mic').style.boxShadow = '';
       syncLiveCallUi(reasonMsg);
-      const keepSharedWire = !!(sess?.wire && sess.wire === sharedVoiceWire && !keepIntent && !sharedVoiceWireFailed);
       const audioEl = $('rt-remote-audio');
-      if (audioEl && !keepSharedWire) {
+      if (audioEl) {
         try { audioEl.pause(); audioEl.srcObject = null; } catch (_e) {}
       }
       if (sess) {
@@ -2062,17 +2085,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             sess.hybridSr.abort?.();
           } catch (_e) {}
         }
-        if (keepSharedWire) {
-          // Keep the shared Codex/OpenAI WebRTC voice wire warmly connected on digital silence
-          // so typed replies stay in the exact same voice and the next Live Gesprek starts in <50ms!
-          const wire = sess.wire;
-          wire.micActive = false;
-          wire.liveSess = null;
-          if (wire.audioSender && wire.silent?.track && wire.silent.track.readyState === 'live') {
-            wire.audioSender.replaceTrack(wire.silent.track).catch(() => {});
-          }
-          touchSharedWireIdleTimer(wire);
-        } else if (sess.wire && sess.wire === sharedVoiceWire) {
+        if (sess.wire && sess.wire === sharedVoiceWire) {
+          // Close the live mic WebRTC wire cleanly so the hardware microphone releases immediately;
+          // the next typed reply pre-warms passive sharedVoiceWire in parallel with Eva's exact same voice.
           closeUnifiedVoiceWire();
         } else {
           try { sess.dc?.close(); } catch (_e) {}
@@ -2095,6 +2110,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         } catch (_e) {}
         try { sess.proc?.disconnect(); } catch (_e) {}
         try { sess.micSrc?.disconnect(); } catch (_e) {}
+        for (const t of (sess.bioStream?.getTracks() || [])) {
+          try { t.stop(); } catch (_e) {}
+        }
         for (const t of (sess.stream?.getTracks() || [])) {
           try { t.stop(); } catch (_e) {}
         }
@@ -2169,10 +2187,15 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       let stream;
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          video: false
-        });
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            video: false
+          });
+        } catch (constraintErr) {
+          if (constraintErr?.name === 'NotAllowedError' || constraintErr?.name === 'SecurityError') throw constraintErr;
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        }
       } catch (micErr) {
         $('eva-subtitle').textContent = `⚠️ Microfoon niet bereikbaar (${micErr?.name || 'geweigerd'}). Geef microfoontoestemming in je browser en probeer opnieuw.`;
         return;
@@ -2197,9 +2220,15 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       startIdleSleepWatchdog();
       syncLiveCallUi(`🎙️ Microfoon actief — live verbinding openen met ${selModel}…`);
 
-      // Background local 64-D speaker verification (100% local, identifies Jaap vs Lola vs visitor!)
+      // Background local 64-D speaker verification + mic level glow on a CLONED track
+      // so the primary hardware `stream` handed to WebRTC `pc.addTrack()` stays 100% untouched!
       try {
-        const micSrc = ctx.createMediaStreamSource(stream);
+        const rawMicTrack = stream.getAudioTracks()[0];
+        const bioStream = rawMicTrack && typeof rawMicTrack.clone === 'function'
+          ? new MediaStream([rawMicTrack.clone()])
+          : stream;
+        sess.bioStream = bioStream !== stream ? bioStream : null;
+        const micSrc = ctx.createMediaStreamSource(bioStream);
         const bioProc = ctx.createScriptProcessor(4096, 1, 1);
         sess.micSrc = micSrc;
         sess.proc = bioProc;
@@ -2270,10 +2299,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
     }
 
-    function startHybridContinuousVoiceSession(sess) {
+    function startHybridContinuousVoiceSession(sess, reason = '') {
       if (!sess || liveCallSession !== sess) return;
       if (sess.connectTimer) { clearTimeout(sess.connectTimer); sess.connectTimer = null; }
       sharedVoiceWireFailed = true;
+      sharedVoiceWireRetryAfter = Date.now() + 20000;
+      sess.fallbackReason = String(reason || '').trim();
       if (sess.wire && sess.wire === sharedVoiceWire) {
         closeUnifiedVoiceWire();
       } else {
@@ -2325,7 +2356,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           } catch (_e) {}
           sess.hybridSr = null;
         }
-        syncLiveCallUi('🟢 Doorlopend gesprek actief (Lokale Nederlandse Spraak · Vosk) — praat gewoon tegen Eva!');
+        const why = sess.fallbackReason ? ` · ${sess.fallbackReason}` : '';
+        syncLiveCallUi(`🟢 Doorlopend gesprek actief (Lokale Spraak · Vosk${why}) — praat gewoon tegen Eva!`);
         waveUntil = performance.now() + 2000;
 
         let preRoll = [];
@@ -2407,7 +2439,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if (!SR) {
         startLocalVoskVoiceLoop();
       } else {
-        syncLiveCallUi('🟢 Doorlopend gesprek actief (Hybride Spraak) — praat gewoon tegen Eva!');
+        const whyH = sess.fallbackReason ? ` · ${sess.fallbackReason}` : '';
+        syncLiveCallUi(`🟢 Doorlopend gesprek actief (Hybride Spraak${whyH}) — praat gewoon tegen Eva!`);
         waveUntil = performance.now() + 2200;
 
         const sr = new SR();
@@ -2497,27 +2530,27 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
     async function startOpenAiOrCodexWebrtcSession(sess, _ctx) {
       try {
-        // Reuse the SAME shared Codex/OpenAI WebRTC voice wire used for typed replies & greetings!
-        // When already warm, swapping silentTrack -> live micTrack via replaceTrack() is instant (<50ms)
-        // and guarantees 100% the exact same Eva voice across the entire UI!
+        // Open Live Gesprek with the real hardware microphone track NATIVELY attached via pc.addTrack()
+        // before createOffer() (no replaceTrack WebAudio->hardware-mic swap!), using the exact same
+        // Codex v3 / OpenAI Realtime voice (`juniper`) as typed replies & greetings!
         sharedVoiceWireFailed = false;
-        const wire = await ensureUnifiedVoiceWire({
-          model: sess.model,
-          voice: sess.voice,
-          forceReopen: !!sess.isReconnect
-        });
-        if (liveCallSession !== sess) return;
-
+        sharedVoiceWireRetryAfter = 0;
         const micTrack = sess.stream?.getAudioTracks?.()[0];
-        if (!micTrack || !wire.audioSender) {
+        if (!micTrack) {
           startHybridContinuousVoiceSession(sess);
           return;
         }
-        await wire.audioSender.replaceTrack(micTrack);
+        micTrack.enabled = true;
+
+        const wire = await ensureUnifiedVoiceWire({
+          model: sess.model,
+          voice: sess.voice,
+          micStream: sess.stream,
+          liveSess: sess,
+          forceReopen: true
+        });
         if (liveCallSession !== sess) {
-          if (wire.silent?.track && wire.silent.track.readyState === 'live') {
-            wire.audioSender.replaceTrack(wire.silent.track).catch(() => {});
-          }
+          closeUnifiedVoiceWire();
           return;
         }
 
@@ -2597,9 +2630,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         syncLiveCallUi(`🟢 Doorlopend gesprek actief (${wire.model}) — praat maar!`);
         waveUntil = performance.now() + 2000;
         triggerInitialTurnOnce();
-      } catch (_err) {
+      } catch (err) {
         if (liveCallSession === sess) {
-          startHybridContinuousVoiceSession(sess);
+          startHybridContinuousVoiceSession(sess, err?.message || 'webrtc_fout');
         }
       }
     }
@@ -4236,6 +4269,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         if (r.ok && d.stage) {
           applyStageState(d.stage, { preserveDrawerInputs: true });
           sharedVoiceWireFailed = false;
+        sharedVoiceWireRetryAfter = 0;
           if (!liveCallSession) closeUnifiedVoiceWire();
         }
       };
@@ -4261,6 +4295,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         if ($('rt-key-in')) $('rt-key-in').value = '';
         if (d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
         sharedVoiceWireFailed = false;
+        sharedVoiceWireRetryAfter = 0;
         if (!liveCallSession) closeUnifiedVoiceWire();
         rerenderFn();
         if ($('rt-save-msg')) {
