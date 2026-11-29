@@ -95,32 +95,20 @@ def synthesize_neural_dutch_mp3(text: str, *, voice: str = "nl-NL-FennaNeural") 
             _NEURAL_TTS_CACHE.move_to_end(cache_key)
             return cached, "audio/mpeg"
 
-    with tempfile.TemporaryDirectory(prefix="eva-neural-tts-") as tmp_dir:
-        out_mp3 = Path(tmp_dir) / "speech.mp3"
-        try:
-            proc = subprocess.run(  # noqa: S603 - pinned Python interpreter running installed edge_tts module
-                [
-                    sys.executable,
-                    "-m",
-                    "edge_tts",
-                    "--voice",
-                    voice,
-                    "--rate=+4%",
-                    "--text",
-                    clean,
-                    "--write-media",
-                    str(out_mp3),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=15.0,
-                check=False,
-            )
-            if proc.returncode != 0 or not out_mp3.is_file():
-                return None
-            audio_bytes = out_mp3.read_bytes()
-        except Exception:
-            return None
+    try:
+        import edge_tts
+
+        async def _synth_bytes() -> bytes:
+            comm = edge_tts.Communicate(clean, voice=voice, rate="+4%")
+            chunks: list[bytes] = []
+            async for chunk in comm.stream():
+                if chunk.get("type") == "audio" and chunk.get("data"):
+                    chunks.append(chunk["data"])
+            return b"".join(chunks)
+
+        audio_bytes = asyncio.run(_synth_bytes())
+    except Exception:
+        return None
     if len(audio_bytes) < 256:
         return None
 
@@ -204,6 +192,17 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         for k in (integ.get("knowledge_bank") or [])[:12]
         if isinstance(k, Mapping)
     ]
+    md = stage_snapshot.get("main_display") or {}
+    cam_list = [
+        f"{c.get('label') or c.get('entity_id')} ({c.get('entity_id')})"
+        for c in (md.get("available_cameras") or [])[:16]
+        if isinstance(c, Mapping)
+    ]
+    recent_vis = [
+        f"{v.get('camera_label') or v.get('camera_entity_id')}: {v.get('scene_description')}"
+        for v in (stage_snapshot.get("recent_camera_observations") or [])[:4]
+        if isinstance(v, Mapping) and v.get("scene_description")
+    ]
 
     lines = [
         f"Je bent {eva_name}, de levende, warme en slimme digitale huisgenoot van {owner_name}{fam_str}.",
@@ -212,11 +211,13 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         "1. Spreek 100% natuurlijk, warm, vlot en menselijk Nederlands (Nederland), precies zoals een echte huisgenoot in de kamer praat — nooit stijf, nooit opgesomd met bulletpoints en nooit als een robot.",
         "2. Houd je gesproken antwoorden lekker vlot en bondig (meestal 1 tot 3 zinnen), zodat het een echt vlot heen-en-weer gesprek blijft.",
         "3. Geef op begroetingen, gezellige praatjes, grappen of algemene vragen METEEN direct antwoord zonder een tool aan te roepen.",
-        "4. RAZENDSNELLE DIRECTE TOOLS (<0,1 sec!): Gebruik voor Home Assistant (temperatuur, weer, lampen lezen/aan/uit/dimmen, thermostaat, scènes) ALTIJD direct `snel_huis_lezen_of_bedienen`, en gebruik voor al gebouwde eigen Python-skills, gekoppelde kluis-diensten (UniFi, agenda, e-mail) of de Gezins-Kennisbank (`soort='knowledge_bank'`, voor handleidingen, serienummers, recepten en vaste naslagcodes) ALTIJD direct `gebruik_eigen_vaardigheid_of_kluis`! Gebruik `raadpleeg_eva_kern_en_huis` alleen voor persoonlijke langetermijnherinneringen, web-onderzoek of wanneer je een GLOEDNIEUWE vaardigheid moet programmeren die nog niet bestaat.",
+        "4. RAZENDSNELLE DIRECTE TOOLS (<0,1 sec!): Gebruik voor Home Assistant (temperatuur, weer, lampen lezen/aan/uit/dimmen, thermostaat, scènes) ALTIJD direct `snel_huis_lezen_of_bedienen`, en gebruik voor al gebouwde eigen Python-skills, gekoppelde kluis-diensten (UniFi, agenda, e-mail) of de Gezins-Kennisbank (`soort='knowledge_bank'`, voor handleidingen, serienummers, recepten en vaste naslagcodes) ALTIJD direct `gebruik_eigen_vaardigheid_of_kluis`! Gebruik voor camera's ALTIJD `bekijk_camera_beeld` (met een kamer-/cameranaam, `camera_hint='andere'` voor alle overige camera's behalve de laatst bekeken camera, of `camera_hint='alle'` voor een overzicht van alle camera's tegelijk — zeg NOOIT dat je andere camera's niet kunt bekijken!).",
         "5. TUSSENZINNETJES BIJ ZWARE ACTIES: Alleen bij `bekijk_camera_beeld` of `raadpleeg_eva_kern_en_huis` spreek je eerst kort een natuurlijk Nederlands tussenzinnetje uit ('Even op de camera kijken hoor…' of 'Even induiken hoor…'). Bij `snel_huis_lezen_of_bedienen` is dat zo snel (<0,1s) dat je meteen vlot het antwoord kunt geven.",
         "6. Verzin nooit zelf sensorwaarden, camerabeelden, e-mails of apparaatstatussen: haal ze altijd echt op via je tools.",
-        f"Huidige huisstatus: Home Assistant is {ha_status}. Gekoppelde kluis-diensten: {', '.join(vault_svcs) if vault_svcs else 'nog geen'}. Zelfgebouwde skills (direct uitvoerbaar!): {', '.join(caps) if caps else '0'}. Gezins-Kennisbank naslagitems: {', '.join(kb_items) if kb_items else '0'}.",
+        f"Huidige huisstatus: Home Assistant is {ha_status}. Beschikbare camera's ({len(cam_list)}): {', '.join(cam_list) if cam_list else 'nog niet ontdekt (probeer bekijk_camera_beeld gerust)'}. Gekoppelde kluis-diensten: {', '.join(vault_svcs) if vault_svcs else 'nog geen'}. Zelfgebouwde skills (direct uitvoerbaar!): {', '.join(caps) if caps else '0'}. Gezins-Kennisbank naslagitems: {', '.join(kb_items) if kb_items else '0'}.",
     ]
+    if recent_vis and not guest_on:
+        lines.append("Recente eigen camerawaarnemingen van jou (onthoud dat je dit net zelf hebt gezien!): " + " | ".join(recent_vis))
     if guest_on:
         lines.append(
             "LET OP: Visite-modus (Privéschild) staat NU AAN. Deel geen privé-agenda's of vertrouwelijke gezinszaken hardop."
@@ -334,8 +335,9 @@ def build_openai_realtime_tools() -> list[dict[str, Any]]:
             "type": "function",
             "name": "bekijk_camera_beeld",
             "description": (
-                "Kijk live mee via de camera van het Hoofdscherm of een Home Assistant / UniFi Protect camera "
-                "(bijv. keuken, voordeur/deurbel, tuin, garage) en analyseer wat of wie er te zien is. "
+                "Kijk live mee via één of ALLE gekoppelde Home Assistant / UniFi Protect / Hoofdscherm camera's "
+                "(bijv. keuken, voordeur/deurbel, tuin, oprit, garage, of geef camera_hint='andere' voor alle overige "
+                "camera's behalve de laatst bekeken camera, of camera_hint='alle' voor een volledig overzicht van alle camera's). "
                 "Zeg altijd eerst hardop 'Even op de camera kijken hoor…' voordat je deze tool aanroept!"
             ),
             "parameters": {
@@ -343,7 +345,7 @@ def build_openai_realtime_tools() -> list[dict[str, Any]]:
                 "properties": {
                     "camera_hint": {
                         "type": "string",
-                        "description": "Optioneel: welke camera (bijv. 'keuken', 'voordeur', 'deurbel', 'tuin', 'garage' of leeg voor het hoofdscherm).",
+                        "description": "Welke camera: bijv. 'keuken', 'voordeur', 'deurbel', 'tuin', 'oprit', 'andere' (overige camera's), 'alle' (alle camera's), of '' voor standaard.",
                     },
                     "vraag": {
                         "type": "string",
@@ -461,15 +463,15 @@ def build_gemini_live_tools() -> list[dict[str, Any]]:
                 {
                     "name": "bekijk_camera_beeld",
                     "description": (
-                        "Kijk live mee via de camera van het Hoofdscherm of een Home Assistant / UniFi Protect camera "
-                        "(bijv. keuken, voordeur, deurbel, tuin, garage). Zeg eerst hardop een kort tussenzinnetje."
+                        "Kijk live mee via één camera, de overige camera's (camera_hint='andere') of alle camera's tegelijk (camera_hint='alle'). "
+                        "Zeg eerst hardop een kort tussenzinnetje."
                     ),
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
                             "camera_hint": {
                                 "type": "STRING",
-                                "description": "Welke camera (bijv. keuken, voordeur, tuin, garage of leeg voor hoofdscherm).",
+                                "description": "Welke camera (bijv. keuken, voordeur, tuin, garage, 'andere', 'alle', of leeg).",
                             },
                             "vraag": {
                                 "type": "STRING",
@@ -520,6 +522,147 @@ class _CodexWebrtcProcessSession:
             pass
 
 
+class _WarmCodexWorker:
+    """Pre-initialized `codex app-server` process with live keepalive reader & open thread for `<1.3s` WebRTC SDP."""
+
+    def __init__(
+        self,
+        *,
+        proc: subprocess.Popen[str],
+        temp_dir: tempfile.TemporaryDirectory[str],
+        token_sha: str,
+        token_loader: Callable[[], tuple[str, str]],
+    ) -> None:
+        from queue import SimpleQueue
+
+        self.proc = proc
+        self.temp_dir = temp_dir
+        self.token_sha = token_sha
+        self._token_loader = token_loader
+        self._write_lock = threading.Lock()
+        self.inbox: SimpleQueue[dict[str, Any] | None] = SimpleQueue()
+        self.capturing_inbox = True
+        self.thread_id = ""
+        self.seq = 0
+        self.created_at = time.monotonic()
+        self._closed = False
+        threading.Thread(
+            target=self._reader_loop,
+            daemon=True,
+            name="eva-codex-rt-reader",
+        ).start()
+
+    def send_obj(self, obj: dict[str, Any]) -> None:
+        with self._write_lock:
+            if self.proc.stdin is None or self.proc.poll() is not None:
+                raise RuntimeError("Codex realtime proces is gesloten")
+            self.proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            self.proc.stdin.flush()
+
+    def _reader_loop(self) -> None:
+        try:
+            assert self.proc.stdout is not None
+            while not self._closed:
+                raw_line = self.proc.stdout.readline()
+                if not raw_line:
+                    break
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                if "id" in msg and "method" in msg:
+                    if msg["method"] == "account/chatgptAuthTokens/refresh":
+                        f_tok, f_acc = self._token_loader()
+                        try:
+                            self.send_obj(
+                                {
+                                    "id": msg["id"],
+                                    "result": {
+                                        "accessToken": f_tok,
+                                        "chatgptAccountId": f_acc,
+                                    },
+                                }
+                            )
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            self.send_obj(
+                                {"id": msg["id"], "error": {"code": -32601, "message": "Disallowed"}}
+                            )
+                        except Exception:
+                            pass
+                    continue
+                if self.capturing_inbox:
+                    self.inbox.put(msg)
+        except Exception:
+            pass
+        finally:
+            self.inbox.put(None)
+
+    def set_capturing(self, enabled: bool) -> None:
+        from queue import Empty
+
+        self.capturing_inbox = enabled
+        if not enabled:
+            while True:
+                try:
+                    self.inbox.get_nowait()
+                except Empty:
+                    break
+
+    def wait_for_rpc_id(self, target_id: int, timeout_s: float = 10.0) -> dict[str, Any]:
+        from queue import Empty
+
+        deadline = time.monotonic() + timeout_s
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("Codex realtime aanvraag duurde te lang")
+            try:
+                msg = self.inbox.get(timeout=min(rem, 1.0))
+            except Empty:
+                if self.proc.poll() is not None:
+                    raise RuntimeError("Codex realtime proces onverwacht gestopt")
+                continue
+            if msg is None:
+                raise RuntimeError("Codex realtime proces onverwacht gestopt")
+            if msg.get("id") == target_id:
+                if "error" in msg:
+                    err_msg = (msg["error"] or {}).get("message") or "Realtime fout"
+                    raise RuntimeError(str(err_msg))
+                return dict(msg.get("result") or {})
+
+    def is_usable(self, expected_token_sha: str) -> bool:
+        return (
+            not self._closed
+            and bool(self.thread_id)
+            and self.proc.poll() is None
+            and self.token_sha == expected_token_sha
+            and (time.monotonic() - self.created_at) < 900.0
+        )
+
+    def close(self) -> None:
+        self._closed = True
+        self.capturing_inbox = False
+        try:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+        except Exception:
+            pass
+        try:
+            self.temp_dir.cleanup()
+        except Exception:
+            pass
+
+
 class RealtimeVoiceHub:
     """Negotiates WebRTC (`gpt-realtime-2.1`, `gpt-realtime-2.1-mini`, Codex OAuth) & Gemini 3.8 Live WebSockets."""
 
@@ -527,6 +670,8 @@ class RealtimeVoiceHub:
         self.runtime_root = Path(runtime_root)
         self._lock = threading.Lock()
         self._codex_sessions: dict[str, _CodexWebrtcProcessSession] = {}
+        self._standby_worker: _WarmCodexWorker | None = None
+        self._warming_in_progress = False
 
     def _cleanup_expired_unlocked(self) -> None:
         now = time.monotonic()
@@ -571,6 +716,139 @@ class RealtimeVoiceHub:
                 continue
         return "", ""
 
+    def _spawn_warm_codex_worker(
+        self,
+        *,
+        codex_lease_path: Path,
+        codex_fallback_auth_path: Path | None = None,
+    ) -> _WarmCodexWorker:
+        codex_bin = shutil.which("codex") or "/usr/local/bin/codex"
+        if not Path(codex_bin).is_file():
+            raise RuntimeError("Codex CLI is niet geïnstalleerd voor ChatGPT Live WebRTC")
+        access_token, account_id = self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)
+        if not access_token or not account_id:
+            raise RuntimeError("ChatGPT/Codex sessie is verlopen; koppel opnieuw in Stap 1.")
+        import hashlib
+
+        token_sha = hashlib.sha256(f"{account_id}:{access_token}".encode("utf-8")).hexdigest()[:24]
+        temp_dir = tempfile.TemporaryDirectory(prefix="eva-rt-webrtc-", ignore_cleanup_errors=True)
+        proc = subprocess.Popen(  # noqa: S603 - pinned local codex binary with isolated CODEX_HOME
+            [codex_bin, "app-server", "--listen", "stdio://"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            env={
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "HOME": temp_dir.name,
+                "CODEX_HOME": temp_dir.name,
+            },
+        )
+        worker = _WarmCodexWorker(
+            proc=proc,
+            temp_dir=temp_dir,
+            token_sha=token_sha,
+            token_loader=lambda: (
+                self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)[0] or access_token,
+                self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)[1] or account_id,
+            ),
+        )
+        try:
+            worker.seq += 1
+            worker.send_obj(
+                {
+                    "id": worker.seq,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": {"name": "eva_stage_realtime", "version": "1.0.0"},
+                        "capabilities": {"experimentalApi": True},
+                    },
+                }
+            )
+            worker.wait_for_rpc_id(worker.seq, timeout_s=20.0)
+            worker.send_obj({"method": "initialized"})
+
+            worker.seq += 1
+            worker.send_obj(
+                {
+                    "id": worker.seq,
+                    "method": "account/login/start",
+                    "params": {
+                        "type": "chatgptAuthTokens",
+                        "accessToken": access_token,
+                        "chatgptAccountId": account_id,
+                    },
+                }
+            )
+            worker.wait_for_rpc_id(worker.seq, timeout_s=20.0)
+
+            worker.seq += 1
+            worker.send_obj(
+                {
+                    "id": worker.seq,
+                    "method": "thread/start",
+                    "params": {
+                        "ephemeral": True,
+                        "cwd": temp_dir.name,
+                        "approvalPolicy": "never",
+                        "sandbox": "read-only",
+                    },
+                }
+            )
+            th_res = worker.wait_for_rpc_id(worker.seq, timeout_s=20.0)
+            thread_id = str((th_res.get("thread") or {}).get("id") or "")
+            if not thread_id:
+                raise RuntimeError("Kon geen realtime spraaksessie-thread openen")
+            worker.thread_id = thread_id
+            # Drain notifications while parked in standby (auth refresh stays live!)
+            worker.set_capturing(False)
+            return worker
+        except Exception:
+            worker.close()
+            raise
+
+    def warm_standby_async(
+        self,
+        codex_lease_path: Path,
+        codex_fallback_auth_path: Path | None = None,
+    ) -> None:
+        """Pre-warm one standby `codex app-server` thread in the background so WebRTC connects in ~1s."""
+        acc_tok, acc_id = self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)
+        if not acc_tok or not acc_id:
+            return
+        import hashlib
+
+        tok_sha = hashlib.sha256(f"{acc_id}:{acc_tok}".encode("utf-8")).hexdigest()[:24]
+        with self._lock:
+            if self._warming_in_progress:
+                return
+            if self._standby_worker is not None and self._standby_worker.is_usable(tok_sha):
+                return
+            self._warming_in_progress = True
+
+        def _bg() -> None:
+            new_worker: _WarmCodexWorker | None = None
+            try:
+                new_worker = self._spawn_warm_codex_worker(
+                    codex_lease_path=codex_lease_path,
+                    codex_fallback_auth_path=codex_fallback_auth_path,
+                )
+                with self._lock:
+                    old = self._standby_worker
+                    self._standby_worker = new_worker
+                    new_worker = None
+                if old is not None:
+                    old.close()
+            except Exception:
+                if new_worker is not None:
+                    new_worker.close()
+            finally:
+                with self._lock:
+                    self._warming_in_progress = False
+
+        threading.Thread(target=_bg, daemon=True, name="eva-rt-standby-warm").start()
+
     def negotiate_openai_or_codex_webrtc(
         self,
         *,
@@ -581,7 +859,7 @@ class RealtimeVoiceHub:
         openai_api_key: str | None,
         codex_lease_path: Path,
         codex_fallback_auth_path: Path | None = None,
-        noise_reduction: str = "far_field",
+        noise_reduction: str | None = None,
     ) -> dict[str, Any]:
         """Exchange browser WebRTC SDP offer for remote SDP answer using OpenAI Realtime API or ChatGPT/Codex OAuth."""
         if not offer_sdp or not offer_sdp.lstrip().startswith("v=0") or len(offer_sdp) > 131_072:
@@ -591,25 +869,48 @@ class RealtimeVoiceHub:
         safe_voice = voice if voice in {"marin", "cedar", "coral", "sage", "juniper", "sol", "vale", "alloy", "shimmer"} else "marin"
         instructions = build_realtime_eva_instructions(stage_snapshot)
         tools = build_openai_realtime_tools()
+        # Browser getUserMedia already applies WebRTC hardware AEC + NS + AGC; stacking server-side
+        # far_field NR on top clips soft laptop speech so utterances get dropped!
         nr_cfg = (
             {"type": noise_reduction}
             if noise_reduction in {"far_field", "near_field"}
             else None
         )
+        fast_vad = {
+            "type": "server_vad",
+            "threshold": 0.42,
+            "prefix_padding_ms": 280,
+            "silence_duration_ms": 420,
+            "create_response": True,
+            "interrupt_response": True,
+        }
 
-        session_update_payload = {
+        # OpenAI Realtime GA schema (used by Codex `v3` WebRTC)
+        session_update_ga = {
+            "type": "session.update",
+            "session": {
+                "type": "realtime",
+                "instructions": instructions,
+                "audio": {
+                    "input": {
+                        "noise_reduction": nr_cfg,
+                        "transcription": {"model": "gpt-4o-mini-transcribe", "language": "nl"},
+                        "turn_detection": fast_vad,
+                    }
+                },
+                "tools": tools,
+                "tool_choice": "auto",
+            },
+        }
+        # OpenAI Realtime Beta schema (used by `/v1/realtime` with `OpenAI-Beta: realtime=v1`)
+        session_update_beta = {
             "type": "session.update",
             "session": {
                 "instructions": instructions,
                 "voice": safe_voice,
                 "input_audio_noise_reduction": nr_cfg,
                 "input_audio_transcription": {"model": "gpt-4o-mini-transcribe", "language": "nl"},
-                "turn_detection": {
-                    "type": "semantic_vad",
-                    "eagerness": "low",
-                    "create_response": True,
-                    "interrupt_response": True,
-                },
+                "turn_detection": fast_vad,
                 "tools": tools,
                 "tool_choice": "auto",
             },
@@ -617,6 +918,7 @@ class RealtimeVoiceHub:
         session_update_fallback = {
             "type": "session.update",
             "session": {
+                "type": "realtime",
                 "instructions": instructions,
                 "tools": tools,
                 "tool_choice": "auto",
@@ -641,40 +943,31 @@ class RealtimeVoiceHub:
                 "model": resolved_model,
                 "voice": safe_voice,
                 "answer_sdp": answer_sdp,
-                "session_update": session_update_payload,
+                "session_update": session_update_beta,
+                "session_update_ga": session_update_ga,
+                "session_update_beta": session_update_beta,
                 "session_update_fallback": session_update_fallback,
             }
 
         # 2. Zero-extra-key ChatGPT / Codex OAuth WebRTC (`codex app-server` `thread/realtime/start`)
         acc_tok, acc_id = self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)
         if acc_tok and acc_id:
-            # Codex v3 already sets `voice` and `prompt` at thread/realtime/start; omit `voice` in session.update
-            # because Realtime GA rejects mutating `voice` once an audio track is negotiated.
-            codex_session_update = {
-                "type": "session.update",
-                "session": {
-                    "instructions": instructions,
-                    "input_audio_noise_reduction": nr_cfg,
-                    "input_audio_transcription": {"model": "gpt-4o-mini-transcribe", "language": "nl"},
-                    "turn_detection": {
-                        "type": "semantic_vad",
-                        "eagerness": "low",
-                        "create_response": True,
-                        "interrupt_response": True,
-                    },
-                    "tools": tools,
-                    "tool_choice": "auto",
-                },
-            }
             res_cdx = self._negotiate_codex_oauth_webrtc(
                 offer_sdp=offer_sdp,
                 requested_model=target_model,
                 voice=safe_voice,
                 instructions=instructions,
-                session_update_payload=codex_session_update,
+                session_update_payload=session_update_ga,
                 codex_lease_path=codex_lease_path,
                 codex_fallback_auth_path=codex_fallback_auth_path,
             )
+            res_cdx["session_update_ga"] = session_update_ga
+            res_cdx["session_update_beta"] = {
+                "type": "session.update",
+                "session": {
+                    k: v for k, v in session_update_beta["session"].items() if k != "voice"
+                },
+            }
             res_cdx["session_update_fallback"] = session_update_fallback
             return res_cdx
 
@@ -736,117 +1029,42 @@ class RealtimeVoiceHub:
         codex_lease_path: Path,
         codex_fallback_auth_path: Path | None = None,
     ) -> dict[str, Any]:
-        codex_bin = shutil.which("codex") or "/usr/local/bin/codex"
-        if not Path(codex_bin).is_file():
-            raise RuntimeError("Codex CLI is niet geïnstalleerd voor ChatGPT Live WebRTC")
-
         access_token, account_id = self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)
         if not access_token or not account_id:
             raise RuntimeError("ChatGPT/Codex sessie is verlopen; koppel opnieuw in Stap 1.")
+        import hashlib
 
-        temp_dir = tempfile.TemporaryDirectory(prefix="eva-rt-webrtc-", ignore_cleanup_errors=True)
-        proc = subprocess.Popen(  # noqa: S603 - pinned local codex binary with isolated CODEX_HOME
-            [codex_bin, "app-server", "--listen", "stdio://"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            bufsize=1,
-            env={
-                "PATH": "/usr/local/bin:/usr/bin:/bin",
-                "HOME": temp_dir.name,
-                "CODEX_HOME": temp_dir.name,
-            },
-        )
+        tok_sha = hashlib.sha256(f"{account_id}:{access_token}".encode("utf-8")).hexdigest()[:24]
+
+        # Claim pre-warmed standby worker if ready (~0.0s boot!), otherwise spawn fresh
+        worker: _WarmCodexWorker | None = None
+        stale_worker: _WarmCodexWorker | None = None
+        with self._lock:
+            if self._standby_worker is not None:
+                if self._standby_worker.is_usable(tok_sha):
+                    worker = self._standby_worker
+                    self._standby_worker = None
+                else:
+                    stale_worker = self._standby_worker
+                    self._standby_worker = None
+        if stale_worker is not None:
+            stale_worker.close()
+
+        if worker is None:
+            worker = self._spawn_warm_codex_worker(
+                codex_lease_path=codex_lease_path,
+                codex_fallback_auth_path=codex_fallback_auth_path,
+            )
+
+        # Immediately warm the NEXT standby worker in the background so future calls are <1.2s too!
+        self.warm_standby_async(codex_lease_path, codex_fallback_auth_path)
+
+        from queue import Empty
+
+        thread_id = worker.thread_id
+        worker.set_capturing(True)
 
         try:
-            assert proc.stdin is not None and proc.stdout is not None
-            seq = 0
-
-            def send_obj(obj: dict[str, Any]) -> None:
-                assert proc.stdin is not None
-                proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
-                proc.stdin.flush()
-
-            def _reply_auth_refresh(req_id: Any) -> None:
-                f_tok, f_acc = self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)
-                send_obj(
-                    {
-                        "id": req_id,
-                        "result": {
-                            "accessToken": f_tok or access_token,
-                            "chatgptAccountId": f_acc or account_id,
-                        },
-                    }
-                )
-
-            def read_until_id(target_id: int, timeout_s: float = 12.0) -> dict[str, Any]:
-                deadline = time.monotonic() + timeout_s
-                while time.monotonic() < deadline:
-                    assert proc.stdout is not None
-                    line = proc.stdout.readline()
-                    if not line:
-                        raise RuntimeError("Codex realtime proces onverwacht gestopt")
-                    msg = json.loads(line)
-                    if "id" in msg and "method" in msg:
-                        if msg["method"] == "account/chatgptAuthTokens/refresh":
-                            _reply_auth_refresh(msg["id"])
-                        else:
-                            send_obj({"id": msg["id"], "error": {"code": -32601, "message": "Disallowed"}})
-                        continue
-                    if msg.get("id") == target_id:
-                        if "error" in msg:
-                            err_msg = (msg["error"] or {}).get("message") or "Realtime fout"
-                            raise RuntimeError(str(err_msg))
-                        return dict(msg.get("result") or {})
-                raise TimeoutError("Codex realtime start duurde te lang")
-
-            seq += 1
-            send_obj(
-                {
-                    "id": seq,
-                    "method": "initialize",
-                    "params": {
-                        "clientInfo": {"name": "eva_stage_realtime", "version": "1.0.0"},
-                        "capabilities": {"experimentalApi": True},
-                    },
-                }
-            )
-            read_until_id(seq, timeout_s=8.0)
-            send_obj({"method": "initialized"})
-
-            seq += 1
-            send_obj(
-                {
-                    "id": seq,
-                    "method": "account/login/start",
-                    "params": {
-                        "type": "chatgptAuthTokens",
-                        "accessToken": access_token,
-                        "chatgptAccountId": account_id,
-                    },
-                }
-            )
-            read_until_id(seq, timeout_s=8.0)
-
-            seq += 1
-            send_obj(
-                {
-                    "id": seq,
-                    "method": "thread/start",
-                    "params": {
-                        "ephemeral": True,
-                        "cwd": temp_dir.name,
-                        "approvalPolicy": "never",
-                        "sandbox": "read-only",
-                    },
-                }
-            )
-            th_res = read_until_id(seq, timeout_s=10.0)
-            thread_id = str((th_res.get("thread") or {}).get("id") or "")
-            if not thread_id:
-                raise RuntimeError("Kon geen realtime spraaksessie-thread openen")
-
             # Try requested model (gpt-realtime-2.1 / gpt-realtime-2.1-mini) first, then ChatGPT's gpt-live-1-codex alias
             model_candidates = [requested_model]
             if "gpt-live-1-codex" not in model_candidates:
@@ -855,10 +1073,10 @@ class RealtimeVoiceHub:
             answer_sdp = ""
             resolved_model = requested_model
             for cand_model in model_candidates:
-                seq += 1
-                send_obj(
+                worker.seq += 1
+                worker.send_obj(
                     {
-                        "id": seq,
+                        "id": worker.seq,
                         "method": "thread/realtime/start",
                         "params": {
                             "threadId": thread_id,
@@ -874,23 +1092,26 @@ class RealtimeVoiceHub:
                     }
                 )
                 try:
-                    read_until_id(seq, timeout_s=12.0)
+                    worker.wait_for_rpc_id(worker.seq, timeout_s=8.0)
                 except RuntimeError:
                     continue
 
-                deadline = time.monotonic() + 14.0
+                deadline = time.monotonic() + 10.0
                 got_error = False
                 while time.monotonic() < deadline:
-                    line = proc.stdout.readline()
-                    if not line:
+                    rem = max(0.05, min(1.0, deadline - time.monotonic()))
+                    try:
+                        ev = worker.inbox.get(timeout=rem)
+                    except Empty:
+                        if worker.proc.poll() is not None:
+                            got_error = True
+                            break
+                        continue
+                    if ev is None:
                         got_error = True
                         break
-                    ev = json.loads(line)
                     method = ev.get("method")
                     params = ev.get("params") or {}
-                    if method == "account/chatgptAuthTokens/refresh" and "id" in ev:
-                        _reply_auth_refresh(ev["id"])
-                        continue
                     if params.get("threadId") != thread_id:
                         continue
                     if method in {"thread/realtime/error", "thread/realtime/closed"}:
@@ -908,22 +1129,9 @@ class RealtimeVoiceHub:
                     "ChatGPT Live WebRTC gaf geen SDP-antwoord. Zet eventueel in Koppelingen & Kluis een directe OpenAI of Gemini Live sleutel."
                 )
 
+            # Switch back to drain-only mode (worker's _reader_loop keeps answering auth refresh during the call!)
+            worker.set_capturing(False)
             session_id = f"rt_cdx_{secrets.token_hex(8)}"
-            # Keep background drain thread so stdout pipe never blocks during long conversations
-            def _drain_stdout() -> None:
-                try:
-                    assert proc.stdout is not None
-                    for raw_line in proc.stdout:
-                        try:
-                            ev = json.loads(raw_line)
-                            if ev.get("method") == "account/chatgptAuthTokens/refresh" and "id" in ev:
-                                _reply_auth_refresh(ev["id"])
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-
-            threading.Thread(target=_drain_stdout, daemon=True, name=f"eva-rt-{session_id}").start()
 
             with self._lock:
                 self._cleanup_expired_unlocked()
@@ -932,8 +1140,8 @@ class RealtimeVoiceHub:
                 self._codex_sessions.clear()
                 self._codex_sessions[session_id] = _CodexWebrtcProcessSession(
                     session_id=session_id,
-                    proc=proc,
-                    temp_dir=temp_dir,
+                    proc=worker.proc,
+                    temp_dir=worker.temp_dir,
                 )
 
             return {
@@ -948,11 +1156,7 @@ class RealtimeVoiceHub:
                 "session_update": session_update_payload,
             }
         except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            temp_dir.cleanup()
+            worker.close()
             raise
 
 

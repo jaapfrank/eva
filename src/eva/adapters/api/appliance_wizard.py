@@ -1845,7 +1845,8 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
         if len(raw) > 10 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="invoer te groot")
         try:
-            status_code, resp_headers, body_or_iter = service.open_dashboard_stream(
+            status_code, resp_headers, body_or_iter = await asyncio.to_thread(
+                service.open_dashboard_stream,
                 method=request.method,
                 path=path,
                 query=request.url.query,

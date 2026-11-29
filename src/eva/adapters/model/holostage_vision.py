@@ -413,34 +413,9 @@ class HoloStageVisionBridge:
         prompt_nl: str,
     ) -> tuple[str, int | None, int | None, int | None]:
         assert self._credential_loader is not None
-        is_gpt62 = self._codex_model.startswith("gpt-6.2")
-        user_msg: dict[str, Any] = {
-            "type": "message",
-            "role": "user",
-            "content": [
-                {"type": "input_text", "text": prompt_nl},
-                {"type": "input_image", "image_url": data_uri},
-            ],
-        }
-        input_msgs: list[dict[str, Any]] = (
-            [
-                {
-                    "type": "message",
-                    "role": "developer",
-                    "content": _VISUAL_PERCEPTION_INSTRUCTIONS,
-                },
-                user_msg,
-            ]
-            if is_gpt62
-            else [user_msg]
-        )
         req_body: dict[str, Any] = {
             "model": self._codex_model,
-            "instructions": (
-                "Volg de leidende developer-instructies nauwkeurig."
-                if is_gpt62
-                else _VISUAL_PERCEPTION_INSTRUCTIONS
-            ),
+            "instructions": _VISUAL_PERCEPTION_INSTRUCTIONS,
             "store": False,
             "stream": True,
             "parallel_tool_calls": False,
@@ -448,7 +423,16 @@ class HoloStageVisionBridge:
             "tools": [],
             "reasoning": {"effort": "low"},
             "prompt_cache_key": "eva-holostage-vision-v2",
-            "input": input_msgs,
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": prompt_nl},
+                        {"type": "input_image", "image_url": data_uri},
+                    ],
+                }
+            ],
         }
         deltas: list[str] = []
         in_tok: int | None = None

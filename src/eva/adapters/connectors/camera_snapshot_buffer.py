@@ -9,8 +9,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import UTC, datetime
-import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -18,6 +18,12 @@ import re
 import secrets
 import threading
 from typing import Any, Iterator
+from urllib.parse import urlsplit
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows local test fallback
+    fcntl = None  # type: ignore[assignment]
 
 from eva.adapters.connectors.camera_observer import HomeAssistantCameraDiscovery
 from eva.adapters.connectors.home_assistant_camera import CameraSnapshot, HomeAssistantCameraSource
@@ -54,6 +60,10 @@ class CameraSnapshotRingBuffer:
             raw_dir: str | Path = directory
         elif os.environ.get("EVA_CAMERA_SNAPSHOT_DIR", "").strip():
             raw_dir = os.environ["EVA_CAMERA_SNAPSHOT_DIR"].strip()
+        elif os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip():
+            raw_dir = Path(os.environ["EVA_MODEL_PROVIDER_DIRECTORY"].strip()) / "camera-snapshots"
+        elif os.access("/var/lib/eva2-local/work", os.W_OK) or os.path.isdir("/var/lib/eva2-local/work/model-providers"):
+            raw_dir = "/var/lib/eva2-local/work/model-providers/camera-snapshots"
         elif os.access("/var/lib/eva/work", os.W_OK) or os.path.isdir("/var/lib/eva/work/camera-snapshots"):
             raw_dir = "/var/lib/eva/work/camera-snapshots"
         else:
@@ -76,6 +86,9 @@ class CameraSnapshotRingBuffer:
     def _locked(self) -> Iterator[None]:
         with self._lock:
             self._ensure_dir()
+            if fcntl is None:
+                yield
+                return
             fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
@@ -178,6 +191,7 @@ class CameraSnapshotRingBuffer:
         snapshot: CameraSnapshot,
         *,
         area_id: str = "",
+        camera_label: str = "",
         event_occurred_at: str | None = None,
         scene_description: str | None = None,
         source_kind: str = "motion_event",
@@ -192,6 +206,7 @@ class CameraSnapshotRingBuffer:
             "snapshot_id": snap_id,
             "image_sha256": digest,
             "camera_entity_id": snapshot.entity_id,
+            "camera_label": str(camera_label or area_id or snapshot.entity_id).strip()[:100],
             "area_id": str(area_id or "").strip()[:80],
             "content_type": snapshot.content_type,
             "filename": filename,
@@ -201,7 +216,7 @@ class CameraSnapshotRingBuffer:
                 "+00:00", "Z"
             ),
             "source_kind": source_kind,
-            "scene_description": (str(scene_description).strip()[:400] if scene_description else None),
+            "scene_description": (str(scene_description).strip()[:900] if scene_description else None),
         }
         with self._locked():
             existing = self._load_entries_unlocked(now=ts)
@@ -293,6 +308,54 @@ class CameraSnapshotRingBuffer:
         return meta, raw_bytes
 
 
+_CAM_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "voordeur": ("voordeur", "deurbel", "doorbell", "entree", "voor"),
+    "deurbel": ("voordeur", "deurbel", "doorbell", "entree"),
+    "tuin": ("tuin", "achtertuin", "garden", "achter", "overkapping", "terras"),
+    "achtertuin": ("tuin", "achtertuin", "garden", "achter", "overkapping"),
+    "oprit": ("oprit", "driveway", "garage", "voorzijde", "straat"),
+    "garage": ("garage", "oprit", "schuur", "berging"),
+    "schuur": ("schuur", "berging", "garage"),
+    "keuken": ("keuken", "kitchen", "eettafel"),
+    "woonkamer": ("woonkamer", "huiskamer", "living", "beneden"),
+}
+
+
+def _fetch_ha_state_cameras(base_url: str, token: str) -> dict[str, str]:
+    parsed = urlsplit(base_url.rstrip("/"))
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    port = parsed.port or (443 if parsed.scheme == "https" else 8123)
+    base_path = parsed.path.rstrip("/")
+    conn = conn_cls(parsed.hostname or "127.0.0.1", port, timeout=3.5)
+    labels: dict[str, str] = {}
+    try:
+        conn.request(
+            "GET",
+            f"{base_path}/api/states",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        )
+        resp = conn.getresponse()
+        raw = resp.read(2 * 1024 * 1024)
+        if resp.status == 200 and raw:
+            rows = json.loads(raw.decode("utf-8", errors="replace"))
+            if isinstance(rows, list):
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    eid = str(row.get("entity_id") or "")
+                    if not eid.startswith("camera.") or "valetudo" in eid or "low_resolution" in eid:
+                        continue
+                    if str(row.get("state") or "") == "unavailable":
+                        continue
+                    attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+                    labels[eid] = str(attrs.get("friendly_name") or eid)
+    except Exception:
+        pass
+    finally:
+        conn.close()
+    return labels
+
+
 def discover_configured_cameras() -> list[dict[str, Any]]:
     base_url = os.environ.get("EVA_HOME_ASSISTANT_URL", "").strip()
     token_file = os.environ.get("EVA_HOME_ASSISTANT_TOKEN_FILE", "").strip()
@@ -302,17 +365,62 @@ def discover_configured_cameras() -> list[dict[str, Any]]:
         token = _read_secret_file(token_file)
         if not token:
             return []
-        inv = HomeAssistantCameraDiscovery(base_url=base_url, token=token).discover()
-        return [
-            {
-                "camera_entity_id": d.camera_entity_id,
-                "area_id": d.area_id,
-                "integration": d.integration,
-            }
-            for d in inv.devices
-        ]
+        state_labels = _fetch_ha_state_cameras(base_url, token)
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        try:
+            inv = HomeAssistantCameraDiscovery(base_url=base_url, token=token).discover()
+            for d in inv.devices:
+                seen.add(d.camera_entity_id)
+                out.append(
+                    {
+                        "camera_entity_id": d.camera_entity_id,
+                        "label": state_labels.get(d.camera_entity_id, d.area_id or d.camera_entity_id),
+                        "area_id": d.area_id,
+                        "integration": d.integration,
+                    }
+                )
+        except Exception:
+            pass
+        for eid, fname in state_labels.items():
+            if eid not in seen:
+                out.append(
+                    {
+                        "camera_entity_id": eid,
+                        "label": fname,
+                        "area_id": fname,
+                        "integration": "home_assistant",
+                    }
+                )
+        return out
     except Exception:
         return []
+
+
+def _match_camera_entry(cams: list[dict[str, Any]], target_cam: str, target_area: str) -> dict[str, Any] | None:
+    if target_cam.startswith("camera."):
+        exact = next(
+            (c for c in cams if str(c.get("camera_entity_id", "")).casefold() == target_cam.casefold()),
+            None,
+        )
+        if exact is not None:
+            return exact
+    needle = (target_cam or target_area).strip().casefold()
+    if not needle:
+        return cams[0] if cams else None
+    terms: list[str] = [needle]
+    for key, syns in _CAM_SYNONYMS.items():
+        if key in needle:
+            terms.extend(syns)
+    words = [w for w in re.split(r"\W+", needle) if len(w) >= 3 and w not in {"camera", "cameras", "beeld", "kijk", "naar", "bij", "van"}]
+    terms.extend(words)
+    best: tuple[int, dict[str, Any]] | None = None
+    for c in cams:
+        hay = f"{c.get('camera_entity_id', '')} {c.get('label', '')} {c.get('area_id', '')}".casefold()
+        score = sum(20 if t == hay.strip() else (10 if t in hay else 0) for t in dict.fromkeys(terms))
+        if score > 0 and (best is None or score > best[0]):
+            best = (score, c)
+    return best[1] if best is not None else None
 
 
 def capture_live_configured_camera(
@@ -330,27 +438,11 @@ def capture_live_configured_camera(
         raise RuntimeError("no configured cameras discovered")
     target_cam = (camera_entity_id or "").strip()
     target_area = (area_or_hint or "").strip()
-    if target_cam.startswith("camera."):
-        matched = next(
-            (c for c in cams if str(c.get("camera_entity_id", "")).casefold() == target_cam.casefold()),
-            None,
-        )
-    else:
-        needle = (target_cam or target_area).casefold()
-        matched = next(
-            (
-                c
-                for c in cams
-                if not needle
-                or needle in str(c.get("camera_entity_id", "")).casefold()
-                or needle in str(c.get("area_id", "")).casefold()
-            ),
-            cams[0] if not needle else None,
-        )
+    matched = _match_camera_entry(cams, target_cam, target_area)
     if matched is None:
         raise RuntimeError("no matching configured camera discovered")
     resolved_cam = str(matched["camera_entity_id"])
-    resolved_area = str(matched.get("area_id") or target_area)
+    resolved_area = str(matched.get("label") or matched.get("area_id") or target_area)
     snap = HomeAssistantCameraSource(base_url=base_url, token=token).snapshot(resolved_cam)
     return snap, resolved_area
 

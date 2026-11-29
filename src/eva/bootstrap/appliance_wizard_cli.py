@@ -62,12 +62,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.https_port and 1024 <= args.https_port <= 65535 and args.https_port != args.port:
         try:
             cert_path, key_path = service.ensure_lan_tls_cert()
+            https_app = create_appliance_wizard_app(service)
 
             def _serve_https() -> None:
                 cfg = uvicorn.Config(
-                    app,
+                    https_app,
                     host=args.host,
                     port=args.https_port,
+                    loop="asyncio",
                     log_level="warning",
                     ssl_certfile=str(cert_path),
                     ssl_keyfile=str(key_path),
@@ -79,7 +81,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"Let op: kon HTTPS poort {args.https_port} niet starten: {exc}", file=sys.stderr)
 
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    uvicorn.run(app, host=args.host, port=args.port, loop="asyncio", log_level="warning")
     return 0
 
 

@@ -1217,10 +1217,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           touchConversationActivity();
           return;
         }
-        if (Date.now() - lastConversationActivityAt >= AUTO_SLEEP_IDLE_MS) {
-          stopRealtimeLiveCall('💤 Gesprek rustig afgerond — ik luister weer lokaal naar "Hé Eva" (0 cloudverbruik).');
+        // Keep active room conversation open for 5 full minutes (300s) of silence so you never wait to speak!
+        if (Date.now() - lastConversationActivityAt >= 300000) {
+          stopRealtimeLiveCall('💤 Na 5 minuten stilte rustig gepauzeerd — zeg "Hé Eva" of klik op 🎙️ om direct verder te praten.');
         }
-      }, 2000);
+      }, 3000);
     }
 
     function syncLiveCallUi(stateText = null) {
@@ -1473,6 +1474,32 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       sr.maxAlternatives = 1;
       sess.hybridSr = sr;
       let turnBusy = false;
+      let interimDebounce = null;
+      let latestInterim = '';
+
+      const dispatchUtterance = async rawUtterance => {
+        const text = String(rawUtterance || '').trim();
+        if (!text || turnBusy || liveCallSession !== sess) return;
+        if (interimDebounce) { clearTimeout(interimDebounce); interimDebounce = null; }
+        latestInterim = '';
+        turnBusy = true;
+        stopSpeaking();
+        $('eva-subtitle').textContent = `🎙️ Jij: "${text}"`;
+        if (wakeSentinelEnabled && GOODBYE_PHRASE_RE.test(text)) {
+          await speakDutch('Tot zo! Ik luister op de achtergrond weer lokaal naar Hé Eva.');
+          setTimeout(() => {
+            if (liveCallSession === sess) stopRealtimeLiveCall('💤 Ik luister weer lokaal naar "Hé Eva".');
+          }, 2200);
+          turnBusy = false;
+          return;
+        }
+        try {
+          await sendLivingTurn({ text });
+        } finally {
+          turnBusy = false;
+          touchConversationActivity();
+        }
+      };
 
       sr.onresult = async ev => {
         if (liveCallSession !== sess) return;
@@ -1481,37 +1508,32 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           const text = String(ev.results[i][0]?.transcript || '').trim();
           if (!text) continue;
           if (!ev.results[i].isFinal) {
-            if (ttsSpeaking && text.split(/\\s+/).length >= 2) stopSpeaking();
-            $('eva-subtitle').textContent = `🎙️ Jij: "${text}…"`;
-          } else if (!turnBusy) {
-            turnBusy = true;
-            stopSpeaking();
-            $('eva-subtitle').textContent = `🎙️ Jij: "${text}"`;
-            if (wakeSentinelEnabled && GOODBYE_PHRASE_RE.test(text)) {
-              await speakDutch('Tot zo! Ik luister op de achtergrond weer lokaal naar Hé Eva.');
-              setTimeout(() => {
-                if (liveCallSession === sess) stopRealtimeLiveCall('💤 Ik luister weer lokaal naar "Hé Eva".');
-              }, 2200);
-              turnBusy = false;
-              return;
+            if (ttsSpeaking && text.split(/\\s+/).length >= 3) stopSpeaking();
+            if (!ttsSpeaking && !turnBusy) {
+              latestInterim = text;
+              $('eva-subtitle').textContent = `🎙️ Jij: "${text}…"`;
+              if (interimDebounce) clearTimeout(interimDebounce);
+              // Chrome sometimes stalls before emitting isFinal on short Dutch phrases; commit cleanly after 1.05s pause!
+              interimDebounce = setTimeout(() => {
+                if (latestInterim && !turnBusy && !ttsSpeaking) {
+                  dispatchUtterance(latestInterim);
+                }
+              }, 1050);
             }
-            try {
-              await sendLivingTurn({ text });
-            } finally {
-              turnBusy = false;
-              touchConversationActivity();
-            }
+          } else if (!turnBusy && !ttsSpeaking) {
+            await dispatchUtterance(text);
           }
         }
       };
 
+      sr.onerror = () => {};
       sr.onend = () => {
         if (liveCallSession === sess && sess.transport === 'hybrid_https') {
           setTimeout(() => {
             if (liveCallSession === sess) {
               try { sr.start(); } catch (_e) {}
             }
-          }, 220);
+          }, 120);
         }
       };
 
@@ -1534,7 +1556,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       try {
         const pc = new RTCPeerConnection({
           iceServers: [
-            { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }
+            { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }
           ]
         });
         sess.pc = pc;
@@ -1575,7 +1597,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
 
-        // Gather STUN/host ICE candidates BEFORE sending non-trickle HTTP SDP offer!
+        // OpenAI Realtime uses `a=ice-lite`: finish ~60ms after the first local candidate (260ms max cap)!
         if (pc.iceGatheringState !== 'complete') {
           await new Promise(resolve => {
             let done = false;
@@ -1590,11 +1612,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             const onGather = () => { if (pc.iceGatheringState === 'complete') finish(); };
             const onCand = ev => {
               if (!ev.candidate) { finish(); return; }
-              if (ev.candidate.candidate && ev.candidate.candidate.includes('typ srflx')) {
-                setTimeout(finish, 180);
+              if (ev.candidate.candidate) {
+                setTimeout(finish, 60);
               }
             };
-            const tmr = setTimeout(finish, 1600);
+            const tmr = setTimeout(finish, 260);
             pc.addEventListener('icegatheringstatechange', onGather);
             pc.addEventListener('icecandidate', onCand);
           });
@@ -1621,12 +1643,32 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         if (liveCallSession !== sess) return;
         sess.sessionId = data.session_id;
 
-        // Watchdog: if UDP/STUN is blocked by router/VPN and DataChannel doesn't open in 9s, fall back seamlessly!
+        // Watchdog: if UDP/STUN is blocked by router/VPN and DataChannel doesn't open in 4.5s, fall back seamlessly!
         sess.connectTimer = setTimeout(() => {
           if (liveCallSession === sess && sess.transport === 'webrtc' && dc.readyState !== 'open') {
             startHybridContinuousVoiceSession(sess);
           }
-        }, 9000);
+        }, 4500);
+
+        const triggerInitialTurnOnce = () => {
+          if (sess.initialTurnSent || sess.isReconnect || dc.readyState !== 'open') return;
+          sess.initialTurnSent = true;
+          if (sess.initialUserPrompt) {
+            dc.send(JSON.stringify({
+              type: 'conversation.item.create',
+              item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: sess.initialUserPrompt }] }
+            }));
+            dc.send(JSON.stringify({ type: 'response.create' }));
+          } else {
+            const greetInstr = sess.wokenByVoice
+              ? `Je bent net gewekt met 'Hé Eva'. Reageer heel kort, warm en natuurlijk in het Nederlands (bijv. 'Ja ${stage?.household?.owner_name || 'Jaap'}, zeg het eens!').`
+              : `Zeg in één heel korte, vlotte Nederlandse zin gedag tegen ${stage?.household?.owner_name || 'Jaap'} (bijv. 'Hoi ${stage?.household?.owner_name || 'Jaap'}, ik luister mee!').`;
+            dc.send(JSON.stringify({
+              type: 'response.create',
+              response: { instructions: greetInstr }
+            }));
+          }
+        };
 
         dc.onopen = () => {
           if (liveCallSession !== sess) return;
@@ -1635,27 +1677,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           liveReconnectAttempts = 0;
           touchConversationActivity();
           if (data.session_update) {
+            sess.activeSchema = data.session_update.session?.type === 'realtime' ? 'ga' : 'beta';
             dc.send(JSON.stringify(data.session_update));
           }
-          syncLiveCallUi(`🟢 Doorlopend gesprek actief (${data.model}) — praat gewoon tegen Eva!`);
-          waveUntil = performance.now() + 2200;
-          if (!sess.isReconnect) {
-            if (sess.initialUserPrompt) {
-              dc.send(JSON.stringify({
-                type: 'conversation.item.create',
-                item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: sess.initialUserPrompt }] }
-              }));
-              dc.send(JSON.stringify({ type: 'response.create' }));
-            } else {
-              const greetInstr = sess.wokenByVoice
-                ? `Je bent net gewekt met 'Hé Eva'. Reageer heel kort, warm en natuurlijk in het Nederlands (bijv. 'Ja ${stage?.household?.owner_name || 'Jaap'}, zeg het eens!' of 'Hoi! Waar kan ik mee helpen?').`
-                : `Begroet ${stage?.household?.owner_name || 'Jaap'} kort, warm en enthousiast in één vlotte Nederlandse zin en laat weten dat jullie nu rechtstreeks doorlopend kunnen praten zonder op knoppen te klikken.`;
-              dc.send(JSON.stringify({
-                type: 'response.create',
-                response: { instructions: greetInstr }
-              }));
-            }
-          }
+          syncLiveCallUi(`🟢 Doorlopend gesprek actief (${data.model}) — praat gewoon wanneer je wilt!`);
+          waveUntil = performance.now() + 2000;
+          triggerInitialTurnOnce();
         };
 
         dc.onmessage = async msgEv => {
@@ -1664,7 +1691,27 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           try { ev = JSON.parse(msgEv.data); } catch (_e) { return; }
           const t = ev.type || '';
 
+          if (t === 'session.created' && dc.readyState === 'open') {
+            const serverIsGa = ev.session?.type === 'realtime' || !!ev.session?.audio;
+            if (serverIsGa && sess.activeSchema !== 'ga' && data.session_update_ga) {
+              sess.activeSchema = 'ga';
+              dc.send(JSON.stringify(data.session_update_ga));
+            } else if (!serverIsGa && sess.activeSchema !== 'beta' && data.session_update_beta) {
+              sess.activeSchema = 'beta';
+              dc.send(JSON.stringify(data.session_update_beta));
+            }
+            return;
+          }
+
           if (t === 'error') {
+            if (!sess.sentAltSchema && dc.readyState === 'open') {
+              sess.sentAltSchema = true;
+              const alt = sess.activeSchema === 'ga' ? data.session_update_beta : data.session_update_ga;
+              if (alt) {
+                dc.send(JSON.stringify(alt));
+                return;
+              }
+            }
             if (!sess.sentFallbackUpdate && data.session_update_fallback && dc.readyState === 'open') {
               sess.sentFallbackUpdate = true;
               dc.send(JSON.stringify(data.session_update_fallback));
@@ -3414,7 +3461,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     async function captureOrFetchVisionLook(cameraHint = '', promptText = '') {
       let localB64 = '';
       const configuredHaCam = stage?.main_display?.camera_entity_id || '';
-      if (!cameraHint && !configuredHaCam && navigator.mediaDevices?.getUserMedia) {
+      const hasNetworkCams = (stage?.main_display?.available_cameras || []).length > 0;
+      const multiOrSpecificRe = /\b(?:andere|overige|alle|allemaal|overzicht|voordeur|deurbel|tuin|achter|oprit|garage|schuur|keuken|woonkamer|slaapkamer|kantoor)\b/i;
+      if (!cameraHint && !configuredHaCam && !hasNetworkCams && !multiOrSpecificRe.test(promptText || '') && navigator.mediaDevices?.getUserMedia) {
         try {
           const vStream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 960 }, height: { ideal: 540 } }, audio: false });
           const vid = document.createElement('video');
@@ -3461,6 +3510,16 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const d = await captureOrFetchVisionLook('', $('talk-input').value.trim() || 'Vertel warm en vlot in 1 of 2 Nederlandse zinnen wat je op het beeld ziet.');
       if (d.ok && d.summary_nl) {
         $('eva-subtitle').textContent = `📷 (${d.camera_label || 'Camera'}): ${d.summary_nl}`;
+        if (liveCallSession?.dc?.readyState === 'open') {
+          liveCallSession.dc.send(JSON.stringify({
+            type: 'conversation.item.create',
+            item: {
+              type: 'message',
+              role: 'assistant',
+              content: [{ type: 'text', text: `[Eigen camerawaarneming op ${d.camera_label || 'camera'}]: ${d.summary_nl}` }]
+            }
+          }));
+        }
         enqueueSpeechClause(d.summary_nl, { reset: false, updateSubtitle: false });
       } else {
         $('eva-subtitle').textContent = d.detail || 'Kon geen camerabeeld ophalen.';

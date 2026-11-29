@@ -1099,6 +1099,94 @@ def test_realtime_voice_models_vault_keys_and_turn_streaming_fillers(tmp_path: P
     assert "Max-Age=31536000" in pair_kiosk.headers.get("set-cookie", "")
 
 
+def test_multi_camera_vision_other_cameras_and_core_memory_continuity(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from eva.adapters.connectors.camera_snapshot_buffer import CameraSnapshotRingBuffer
+    from eva.adapters.model.holostage_vision import HoloStageVisionBridge
+    from eva.application.conversation import ConversationActionCall, ConversationTurn
+    from eva.bootstrap.camera_photo_runtime import CameraPhotoConversationActions
+
+    service = _service(tmp_path)
+    client = _paired_client(service)
+
+    fake_cams = [
+        {"entity_id": "camera.keuken", "label": "Keuken", "state": "idle", "source": "ha"},
+        {"entity_id": "camera.voordeur", "label": "Voordeur", "state": "idle", "source": "ha"},
+        {"entity_id": "camera.achtertuin", "label": "Achtertuin", "state": "idle", "source": "ha"},
+    ]
+    service._ha_cam_cache = (999999999.0, {"cameras": fake_cams, "display_entities": []})
+    fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00" + (b"\x11" * 600) + b"\xff\xd9"
+
+    monkeypatch.setattr(
+        ApplianceSetupService,
+        "_fetch_single_camera_bytes",
+        lambda self, cid, _st: (fake_jpeg + cid.encode("ascii"), "image/jpeg"),
+    )
+    monkeypatch.setattr(
+        HoloStageVisionBridge,
+        "from_runtime_settings",
+        classmethod(
+            lambda cls, *_a, **_kw: SimpleNamespace(
+                analyze_frame=lambda raw, **_k: SimpleNamespace(
+                    summary_nl=(
+                        "De eettafel in de keuken is netjes opgeruimd."
+                        if b"camera.keuken" in raw
+                        else (
+                            "De oprit bij de voordeur is rustig."
+                            if b"camera.voordeur" in raw
+                            else "De achtertuin ligt er zonnig bij."
+                        )
+                    ),
+                    latency_ms=42,
+                    model="gpt-6.2-astra",
+                )
+            )
+        ),
+    )
+
+    # 1. First look inspects default camera (Keuken) and persists observation to shared CameraSnapshotRingBuffer
+    r1 = client.post("/internal/v1/appliance/living/vision-look", json={"camera_hint": "", "prompt": "Wat zie je?"})
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["camera_label"] == "Keuken"
+    assert "eettafel" in d1["summary_nl"]
+
+    # 2. Follow-up asking for "andere camera's" inspects Voordeur & Achtertuin (excluding Keuken!)
+    r2 = client.post(
+        "/internal/v1/appliance/living/vision-look",
+        json={"camera_hint": "andere", "prompt": "Kun je de andere camera's bekijken?"},
+    )
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert "Voordeur" in d2["camera_label"] and "Achtertuin" in d2["camera_label"]
+    assert "Keuken" not in d2["camera_label"]
+    assert "oprit" in d2["summary_nl"] and "achtertuin" in d2["summary_nl"]
+
+    # 3. Living Core's CameraPhotoConversationActions sees ALL recent Stage camera observations in active_context!
+    shared_buf = CameraSnapshotRingBuffer(tmp_path / "runtime" / "work" / "model-providers" / "camera-snapshots")
+    runtime = SimpleNamespace(
+        _dashboard_owner_principal_id="owner-jaap",
+        _delegated_work_owner_service=None,
+        _holostage_vision=HoloStageVisionBridge.from_runtime_settings(),
+    )
+    actions = CameraPhotoConversationActions(lambda: runtime, buffer_factory=lambda: shared_buf)
+    from datetime import UTC, datetime
+    owner_turn = ConversationTurn.private(
+        tenant_id="tenant:test",
+        installation_id="install:test",
+        principal_id="owner-jaap",
+        conversation_id="dashboard:owner",
+        message_id="msg-cam-ctx",
+        text="Dat heb je net ook gedaan!",
+        occurred_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    ctx_lines = actions.active_context(owner_turn)
+    joined_ctx = "\n".join(str(x) for x in ctx_lines)
+    assert "Keuken" in joined_ctx or "Voordeur" in joined_ctx or "Achtertuin" in joined_ctx
+    assert "oprit" in joined_ctx or "achtertuin" in joined_ctx
+
+
+
 
 
 

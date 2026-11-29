@@ -303,6 +303,7 @@ fi
 
 cat > "$EVA_RUNTIME_ROOT/hindsight-starter.py" << 'EOF'
 from pathlib import Path
+import socket
 import subprocess
 import time
 
@@ -318,8 +319,15 @@ while True:
     try:
         check_codex_consumer_auth(AUTH_TARGET)
     except ModelCredentialLeaseError:
-        time.sleep(3)
+        time.sleep(5)
         continue
+    # Fast 0.1ms TCP check avoids spawning a heavy 'docker inspect' subprocess when Hindsight is already up.
+    try:
+        with socket.create_connection(("127.0.0.1", 44672), timeout=1.0):
+            time.sleep(20)
+            continue
+    except OSError:
+        pass
     res = subprocess.run(
         ["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER],
         capture_output=True,
@@ -328,7 +336,7 @@ while True:
     )
     if res.returncode == 0 and res.stdout.strip() != "true":
         subprocess.run(["docker", "start", CONTAINER], check=False)
-    time.sleep(3)
+    time.sleep(15)
 EOF
 chown "$EVA_UID:$EVA_GID" "$EVA_RUNTIME_ROOT/hindsight-starter.py"
 chmod 0755 "$EVA_RUNTIME_ROOT/hindsight-starter.py"
@@ -347,7 +355,7 @@ User=$EVA_USER
 Group=$EVA_GROUP_NAME
 SupplementaryGroups=eva-runtime
 WorkingDirectory=$EVA_REPO_DIR
-ExecStart=$VENV_PY -m eva.operations.model_credentials --source $EVA_HOME/.codex/auth.json --target $EVA_RUNTIME_ROOT/model-lease/auth.json
+ExecStart=$VENV_PY -m eva.operations.model_credentials --interval-seconds 5.0 --source $EVA_HOME/.codex/auth.json --target $EVA_RUNTIME_ROOT/model-lease/auth.json
 Restart=always
 RestartSec=3
 
@@ -365,7 +373,7 @@ StartLimitIntervalSec=0
 User=$EVA_USER
 Group=$EVA_GROUP_NAME
 WorkingDirectory=$EVA_REPO_DIR
-ExecStart=$VENV_PY -m eva.operations.model_credentials --format codex-consumer --source $EVA_HOME/.codex/auth.json --target $EVA_RUNTIME_ROOT/hindsight-access/auth.json
+ExecStart=$VENV_PY -m eva.operations.model_credentials --format codex-consumer --interval-seconds 5.0 --source $EVA_HOME/.codex/auth.json --target $EVA_RUNTIME_ROOT/hindsight-access/auth.json
 Restart=always
 RestartSec=3
 

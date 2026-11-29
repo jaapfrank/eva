@@ -430,6 +430,10 @@ class ApplianceSetupService:
         self._ensure_pairing_record()
         self._load_persisted_sessions()
         if not dry_run_apply and os.name != "nt":
+            self._realtime_hub.warm_standby_async(
+                self.runtime_root / "model-lease" / "auth.json",
+                self.codex_auth_file,
+            )
             threading.Thread(
                 target=self._prewarm_wizard_tts_cache,
                 daemon=True,
@@ -1053,7 +1057,32 @@ class ApplianceSetupService:
         self._save_state(state)
         self._write_budget_file(state)
         self._sync_household_head_settings()
+        self._refresh_core_identity_async()
         return {"ok": True, "profile": state["profile"], "hardware": state["hardware"]}
+
+    def _refresh_core_identity_async(self) -> None:
+        """Fast (~1.5s) background sync of runtime.env identity & Core restart after profile/character edits."""
+        if self.dry_run_apply or os.name == "nt":
+            return
+        env_path = self.runtime_root / "runtime.env"
+        if not env_path.is_file():
+            return
+
+        def _bg() -> None:
+            try:
+                state = self._load_state()
+                character = self._load_character()
+                self._publish_runtime_identity_files()
+                env_vals = _parse_env_file(env_path)
+                env_vals["TZ"] = state["profile"].get("time_zone", "Europe/Amsterdam")
+                env_vals["EVA_IDENTITY_NAME"] = character["display_name"]
+                env_vals["EVA_IDENTITY_DESCRIPTION"] = self._build_identity_description(state, character)
+                _write_env_file(env_path, env_vals)
+                self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg, daemon=True, name="eva-core-identity-sync").start()
 
     def _write_budget_file(self, state: Mapping[str, Any]) -> RuntimeResourceBudget:
         priv = _ensure_private_dir(self.runtime_root / "private")
@@ -1247,6 +1276,7 @@ class ApplianceSetupService:
         stored.pop("can_rollback", None)
         _write_json_private(self._character_path(), stored)
         self._sync_household_head_settings()
+        self._refresh_core_identity_async()
         return {"ok": True, "status": res.status, "character": self._load_character()}
 
     def export_soul_markdown(self) -> str:
@@ -2003,9 +2033,9 @@ class ApplianceSetupService:
                 "      - eva2-local-postgres:/var/lib/postgresql/data",
                 "    healthcheck:",
                 '      test: ["CMD-SHELL", "pg_isready -U postgres -d eva2"]',
-                "      interval: 3s",
+                "      interval: 30s",
                 "      timeout: 3s",
-                "      retries: 30",
+                "      retries: 20",
                 "      start_period: 10s",
                 "",
                 "  hindsight:",
@@ -2013,23 +2043,31 @@ class ApplianceSetupService:
                 "    container_name: eva2-local-hindsight",
                 "    restart: unless-stopped",
                 "    init: true",
+                '    command: ["hindsight-api"]',
                 "    ports:",
                 '      - "127.0.0.1:44672:8888"',
                 "    environment:",
                 f'      TZ: "{state["profile"].get("time_zone", "Europe/Amsterdam")}"',
                 '      HINDSIGHT_ENABLE_CP: "false"',
+                '      HINDSIGHT_API_MODEL_INIT_TIMEOUT: "900"',
+                '      HINDSIGHT_API_SKIP_LLM_VERIFICATION: "true"',
                 "      HINDSIGHT_API_LLM_PROVIDER: openai-codex",
                 "      HINDSIGHT_API_LLM_MODEL: gpt-6.2-astra",
                 "      HINDSIGHT_API_LLM_REASONING_EFFORT: medium",
                 '      HINDSIGHT_API_RECENCY_ALPHA: "0.25"',
-                "      HINDSIGHT_API_EMBEDDINGS_PROVIDER: local",
-                '      HINDSIGHT_API_EMBEDDINGS_LOCAL_FORCE_CPU: "true"',
-                '      HINDSIGHT_API_RERANKER_LOCAL_FORCE_CPU: "true"',
-                '      HINDSIGHT_API_RERANKER_LOCAL_FP16: "false"',
+                "      HINDSIGHT_API_EMBEDDINGS_PROVIDER: onnx",
+                "      HINDSIGHT_API_EMBEDDINGS_ONNX_MODEL_ID: BAAI/bge-small-en-v1.5",
+                "      HINDSIGHT_API_EMBEDDINGS_ONNX_POOLING: cls",
+                '      HINDSIGHT_API_EMBEDDINGS_ONNX_NORMALIZE: "true"',
+                '      HINDSIGHT_API_EMBEDDINGS_ONNX_QUERY_PREFIX: ""',
+                '      HINDSIGHT_API_EMBEDDINGS_ONNX_PASSAGE_PREFIX: ""',
+                '      HINDSIGHT_API_EMBEDDINGS_ONNX_DIMENSIONS: "384"',
+                "      HINDSIGHT_API_EMBEDDINGS_ONNX_DEVICE: cpu",
+                '      TOKENIZERS_PARALLELISM: "false"',
+                "      HINDSIGHT_API_RERANKER_PROVIDER: rrf",
+                '      HINDSIGHT_API_ENABLE_RERANKING: "false"',
                 f'      OMP_NUM_THREADS: "{tier_profile.hindsight_threads}"',
                 f'      MKL_NUM_THREADS: "{tier_profile.hindsight_threads}"',
-                '      HINDSIGHT_API_RERANKER_LOCAL_MAX_CONCURRENT: "2"',
-                '      HINDSIGHT_API_RERANKER_MAX_CANDIDATES_LOW: "32"',
                 "      HINDSIGHT_API_WORKER_ID: eva2-local-hindsight",
                 "    volumes:",
                 f"      - {self.runtime_root}/hindsight-access:/home/hindsight/.codex:ro",
@@ -2040,11 +2078,11 @@ class ApplianceSetupService:
                 "        - CMD",
                 "        - python",
                 "        - -c",
-                '        - "import json,urllib.request; assert json.load(urllib.request.urlopen(\'http://127.0.0.1:8888/health\',timeout=2))[\'status\']==\'healthy\'"',
-                "      interval: 5s",
-                "      timeout: 3s",
-                "      retries: 36",
-                "      start_period: 30s",
+                '        - "import json,urllib.request; assert json.load(urllib.request.urlopen(\'http://127.0.0.1:8888/health\',timeout=3))[\'status\']==\'healthy\'"',
+                "      interval: 30s",
+                "      timeout: 5s",
+                "      retries: 20",
+                "      start_period: 120s",
                 "",
                 "volumes:",
                 "  eva2-local-postgres:",
@@ -2300,6 +2338,7 @@ class ApplianceSetupService:
             env_vals["EVA_DELEGATED_DIGITAL_ENABLED"] = "true"
             env_vals["EVA_MODEL_ACCESS_LEASE_FILE"] = str(lease_file)
             env_vals["EVA_DELEGATED_WORKER_ID"] = "eva2-local-worker"
+            env_vals["EVA_DELEGATED_WORK_POLL_SECONDS"] = "2.5"
         else:
             for dk in (
                 "EVA_DELEGATED_WORK_ENABLED",
@@ -2307,6 +2346,7 @@ class ApplianceSetupService:
                 "EVA_DELEGATED_DIGITAL_ENABLED",
                 "EVA_MODEL_ACCESS_LEASE_FILE",
                 "EVA_DELEGATED_WORKER_ID",
+                "EVA_DELEGATED_WORK_POLL_SECONDS",
             ):
                 env_vals.pop(dk, None)
 
@@ -2329,9 +2369,7 @@ class ApplianceSetupService:
             # Ensure PostgreSQL and Hindsight are running when Docker is available.
             pg_secret = self.runtime_root / "pg-secret" / "postgres-password"
             if pg_secret.is_file():
-                compose_main = self.runtime_root / "docker-compose.yml"
-                target_compose = compose_main if compose_main.is_file() else compose_path
-                up_res = self._run(["docker", "compose", "-f", str(target_compose), "up", "-d"])
+                up_res = self._run(["docker", "compose", "-f", str(compose_path), "up", "-d"])
                 steps.append(
                     {
                         "step": "containers",
@@ -2465,6 +2503,11 @@ class ApplianceSetupService:
         state["last_applied_at"] = _utc_now_iso()
         self._save_state(state)
         self._sync_household_head_settings()
+        if not self.dry_run_apply and os.name != "nt":
+            self._realtime_hub.warm_standby_async(
+                self.runtime_root / "model-lease" / "auth.json",
+                self.codex_auth_file,
+            )
         return {
             "ok": True,
             "applied_at": state["last_applied_at"],
@@ -5059,9 +5102,53 @@ class ApplianceSetupService:
             "stage": self.living_stage_snapshot(),
         }
 
+    def _fast_realtime_stage_snapshot(self, state: Mapping[str, Any]) -> dict[str, Any]:
+        """Build `<3ms` local stage context for WebRTC startup without running slow LAN socket probes."""
+        character = self._load_character()
+        preset = get_character_preset(str(character.get("preset_id") or "warm_huisgenoot"))
+        hh_view = self._read_household_view()
+        all_rules = [str(r) for r in (hh_view.get("eva_profile", {}).get("household_rules") or [])]
+        user_rules = [r for r in all_rules if not self._is_core_safety_rule(r)]
+        sh_mod = state["modules"]["smart_home"]
+        hub = self._integration_hub()
+        cached_cams = self._ha_cam_cache[1]["cameras"] if self._ha_cam_cache is not None else []
+        return {
+            "eva": {
+                "display_name": str(character.get("display_name") or "Eva"),
+                "temperament": list(character.get("temperament") or preset.temperament),
+                "humour": str(character.get("humour") or preset.humour),
+            },
+            "household": {
+                "owner_name": str(state["profile"].get("owner_name") or "Jaap"),
+                "family_members": list(state["profile"].get("family_members") or []),
+                "custom_rules": user_rules,
+                "guest_mode_active": bool(state.get("guest_mode_active", False)),
+            },
+            "channels": {
+                "smart_home": {
+                    "enabled": bool(sh_mod.get("enabled")),
+                    "url": str(sh_mod.get("url") or "http://homeassistant.local:8123"),
+                    "secret_present": (self._secrets_dir() / "home-assistant-token").is_file(),
+                    "lan_detected": {"reachable": False},
+                }
+            },
+            "main_display": {
+                "available_cameras": cached_cams,
+            },
+            "recent_camera_observations": (
+                [] if state.get("guest_mode_active") else self._recent_camera_observations(limit=4)
+            ),
+            "integrations": {
+                "services": hub.list_services(),
+                "capabilities": hub.list_capabilities(),
+                "knowledge_bank": hub.list_knowledge_bank_items(),
+            },
+        }
+
     def start_realtime_webrtc_session(
         self, payload: Mapping[str, Any], *, base_origin: str | None = None
     ) -> dict[str, Any]:
+        _ = base_origin
         offer_sdp = str(payload.get("offer_sdp") or "")
         state = self._load_state()
         rt_cfg = state.get("realtime_voice") if isinstance(state.get("realtime_voice"), Mapping) else {}
@@ -5069,7 +5156,7 @@ class ApplianceSetupService:
         if req_model not in {"gpt-realtime-2.1", "gpt-realtime-2.1-mini"}:
             req_model = "gpt-realtime-2.1"
         req_voice = str(payload.get("voice") or rt_cfg.get("voice") or "marin")
-        snap = self.living_stage_snapshot(base_origin=base_origin)
+        snap = self._fast_realtime_stage_snapshot(state)
         lease_path = self.runtime_root / "model-lease" / "auth.json"
         try:
             return self._realtime_hub.negotiate_openai_or_codex_webrtc(
@@ -5203,44 +5290,155 @@ class ApplianceSetupService:
         state = self._load_state()
         ha_url = str(state["modules"]["smart_home"].get("url") or "").strip().rstrip("/")
         tok_path = self._secrets_dir() / "home-assistant-token"
-        if not ha_url or not tok_path.is_file():
-            self._ha_cam_cache = (now_m, out)
-            return out
-
-        try:
-            token = tok_path.read_text(encoding="utf-8").strip()
-            parsed = urlsplit(ha_url)
-            conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-            conn = conn_cls(parsed.hostname or "127.0.0.1", parsed.port or (443 if parsed.scheme == "https" else 8123), timeout=3.0)
+        if ha_url and tok_path.is_file():
             try:
-                conn.request("GET", "/api/states", headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
-                resp = conn.getresponse()
-                raw = resp.read(2 * 1024 * 1024)
-                if resp.status == 200:
-                    items = json.loads(raw.decode("utf-8", errors="replace"))
-                    if isinstance(items, list):
-                        for row in items:
-                            if not isinstance(row, dict):
+                token = tok_path.read_text(encoding="utf-8").strip()
+                parsed = urlsplit(ha_url)
+                conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+                base_path = parsed.path.rstrip("/")
+                conn = conn_cls(parsed.hostname or "127.0.0.1", parsed.port or (443 if parsed.scheme == "https" else 8123), timeout=3.0)
+                try:
+                    conn.request("GET", f"{base_path}/api/states", headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
+                    resp = conn.getresponse()
+                    raw = resp.read(2 * 1024 * 1024)
+                    if resp.status == 200:
+                        items = json.loads(raw.decode("utf-8", errors="replace"))
+                        if isinstance(items, list):
+                            for row in items:
+                                if not isinstance(row, dict):
+                                    continue
+                                eid = str(row.get("entity_id") or "")
+                                st = str(row.get("state") or "")
+                                attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+                                fname = str(attrs.get("friendly_name") or eid)
+                                if eid.startswith("camera.") and "valetudo" not in eid and "low_resolution" not in eid and st != "unavailable":
+                                    out["cameras"].append({"entity_id": eid, "label": fname, "state": st, "source": "ha"})
+                                low_comb = f"{eid} {fname}".lower()
+                                if (
+                                    eid.startswith(("notify.", "switch."))
+                                    and any(k in low_comb for k in ("unifi_display", "uc_display", "keuken_scherm", "connect_display", "display"))
+                                ):
+                                    out["display_entities"].append({"entity_id": eid, "label": fname, "state": st})
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+        # Also discover vaulted UniFi Protect cameras when not already exposed via Home Assistant
+        if not self.dry_run_apply:
+            try:
+                hub = self._integration_hub()
+                existing_labels = {str(c.get("label") or "").lower() for c in out["cameras"]}
+                for svc in hub.list_services():
+                    if svc.get("service_kind") == "unifi_protect" and svc.get("has_credential"):
+                        sid = str(svc["service_id"])
+                        prot_res = hub.execute_service(sid, "summary", {})
+                        for pc in prot_res.get("cameras") or []:
+                            if not isinstance(pc, dict) or not pc.get("id"):
                                 continue
-                            eid = str(row.get("entity_id") or "")
-                            st = str(row.get("state") or "")
-                            attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
-                            fname = str(attrs.get("friendly_name") or eid)
-                            if eid.startswith("camera.") and "valetudo" not in eid and "low_resolution" not in eid:
-                                out["cameras"].append({"entity_id": eid, "label": fname, "state": st})
-                            low_comb = f"{eid} {fname}".lower()
-                            if (
-                                eid.startswith(("notify.", "switch."))
-                                and any(k in low_comb for k in ("unifi_display", "uc_display", "keuken_scherm", "connect_display", "display"))
-                            ):
-                                out["display_entities"].append({"entity_id": eid, "label": fname, "state": st})
-            finally:
-                conn.close()
-        except Exception:
-            pass
+                            pname = str(pc.get("name") or pc["id"])
+                            if pname.lower() in existing_labels:
+                                continue
+                            out["cameras"].append(
+                                {
+                                    "entity_id": f"protect:{sid}:{pc['id']}",
+                                    "label": pname,
+                                    "state": str(pc.get("state") or "CONNECTED"),
+                                    "source": "unifi_protect",
+                                }
+                            )
+            except Exception:
+                pass
 
         self._ha_cam_cache = (now_m, out)
         return out
+
+    def _camera_snapshot_buffer(self) -> Any:
+        from eva.adapters.connectors.camera_snapshot_buffer import CameraSnapshotRingBuffer
+
+        return CameraSnapshotRingBuffer(self._model_providers_dir() / "camera-snapshots")
+
+    def _recent_camera_observations(self, *, limit: int = 6) -> list[dict[str, Any]]:
+        try:
+            return self._camera_snapshot_buffer().list_recent(limit=limit)
+        except Exception:
+            return []
+
+    def _record_camera_observation(
+        self,
+        *,
+        entity_id: str,
+        camera_label: str,
+        img_bytes: bytes,
+        media_type: str,
+        summary_nl: str,
+    ) -> None:
+        try:
+            from eva.adapters.connectors.home_assistant_camera import CameraSnapshot
+
+            safe_eid = entity_id if entity_id.startswith("camera.") else f"camera.{re.sub(r'[^a-z0-9_]+', '_', entity_id.lower()).strip('_') or 'stage'}"
+            ct = media_type if media_type in ("image/jpeg", "image/png", "image/webp") else "image/jpeg"
+            snap = CameraSnapshot(safe_eid, ct, img_bytes, datetime.now(UTC))
+            self._camera_snapshot_buffer().record_snapshot(
+                snap,
+                area_id=camera_label,
+                camera_label=camera_label,
+                scene_description=summary_nl,
+                source_kind="stage_vision_look",
+            )
+        except Exception:
+            pass
+
+    def _fetch_single_camera_bytes(
+        self, chosen_id: str, state: Mapping[str, Any]
+    ) -> tuple[bytes | None, str]:
+        if chosen_id.startswith("protect:"):
+            parts = chosen_id.split(":", 2)
+            if len(parts) == 3:
+                _, sid, cam_uuid = parts
+                hub = self._integration_hub()
+                cfg = hub._load_service_cfg(sid)
+                if cfg:
+                    user, secret = hub._get_credentials(sid)
+                    hdrs = hub._unifi_headers(cfg, user, secret)
+                    hdrs["Accept"] = "image/jpeg, */*"
+                    base_url = str(cfg["base_url"]).rstrip("/")
+                    verify_tls = bool(cfg.get("verify_tls", False))
+                    for p in (
+                        f"/proxy/protect/integration/v1/cameras/{cam_uuid}/snapshot",
+                        f"/proxy/protect/api/cameras/{cam_uuid}/snapshot?force=true",
+                    ):
+                        try:
+                            st, r_hdrs, raw = hub._http_request(base_url, "GET", p, headers=hdrs, verify_tls=verify_tls)
+                            if st == 200 and len(raw) > 512:
+                                ct = (r_hdrs.get("content-type") or "image/jpeg").split(";", 1)[0].strip()
+                                return raw, ct or "image/jpeg"
+                        except Exception:
+                            continue
+            return None, "image/jpeg"
+
+        ha_url = str(state["modules"]["smart_home"].get("url") or "").strip().rstrip("/")
+        tok_path = self._secrets_dir() / "home-assistant-token"
+        if chosen_id and ha_url and tok_path.is_file():
+            token = tok_path.read_text(encoding="utf-8").strip()
+            parsed = urlsplit(ha_url)
+            base_path = parsed.path.rstrip("/")
+            conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+            conn = conn_cls(parsed.hostname or "127.0.0.1", parsed.port or (443 if parsed.scheme == "https" else 8123), timeout=6.0)
+            try:
+                conn.request(
+                    "GET",
+                    f"{base_path}/api/camera_proxy/{chosen_id}",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                resp = conn.getresponse()
+                fetched = resp.read(5 * 1024 * 1024)
+                if resp.status == 200 and len(fetched) > 512:
+                    ct = resp.getheader("Content-Type") or "image/jpeg"
+                    return fetched, (ct.split(";", 1)[0].strip() or "image/jpeg")
+            finally:
+                conn.close()
+        return None, "image/jpeg"
 
     def _main_display_status(self, state: Mapping[str, Any], *, base_origin: str | None = None) -> dict[str, Any]:
         md = dict(state.get("main_display") or {})
@@ -5365,16 +5563,35 @@ class ApplianceSetupService:
         }
 
     def handle_vision_look(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Analyze either a browser/USB camera JPEG or a live Home Assistant / UniFi Protect camera snapshot."""
+        """Analyze a browser/USB camera JPEG, one network camera, 'andere' (other) cameras, or 'alle' cameras."""
+        from concurrent.futures import ThreadPoolExecutor
         from eva.adapters.model.holostage_vision import HoloStageVisionBridge, HoloStageVisionError
 
         raw_b64 = str(payload.get("image_jpeg_b64") or "").strip()
         cam_hint = str(payload.get("camera_hint") or "").strip().lower()
         prompt_q = str(payload.get("prompt") or "Beschrijf vlot en warm in het Nederlands wat of wie je ziet.").strip()[:280]
 
+        lease_path = self.runtime_root / "model-lease" / "auth.json"
+        if not lease_path.is_file() and self.codex_auth_file.is_file():
+            lease_path = self.codex_auth_file
+
+        def _analyze_bytes(frame_bytes: bytes, mime: str) -> Any:
+            old_auth_env = os.environ.get("EVA_CONVERSATION_AUTH_FILE")
+            try:
+                if lease_path.is_file():
+                    os.environ["EVA_CONVERSATION_AUTH_FILE"] = str(lease_path)
+                bridge = HoloStageVisionBridge.from_runtime_settings()
+                return bridge.analyze_frame(frame_bytes, media_type=mime, focus_hint=prompt_q)
+            finally:
+                if old_auth_env is None:
+                    os.environ.pop("EVA_CONVERSATION_AUTH_FILE", None)
+                else:
+                    os.environ["EVA_CONVERSATION_AUTH_FILE"] = old_auth_env
+
         img_bytes: bytes | None = None
         media_type = "image/jpeg"
         cam_label = "Lokale camera"
+        chosen_id = str(payload.get("camera_entity_id") or "").strip()
 
         if raw_b64:
             if "," in raw_b64 and raw_b64.startswith("data:"):
@@ -5387,85 +5604,158 @@ class ApplianceSetupService:
         if not img_bytes:
             state = self._load_state()
             md_status = self._main_display_status(state)
-            cams = md_status["available_cameras"]
-            chosen_id = str(payload.get("camera_entity_id") or "").strip()
+            cams = list(md_status["available_cameras"])
+            combined_q = f"{cam_hint} {prompt_q.lower()}"
+            wants_other = bool(
+                re.search(r"\b(?:andere|overige|rest|nog\s+meer)\b", cam_hint)
+                or re.search(r"\b(?:andere\s+camera|overige\s+camera|rest\s+van\s+de\s+camera)\b", combined_q)
+            )
+            wants_all = bool(
+                re.search(r"\b(?:alle|allemaal|overzicht|elke|rondje)\b", cam_hint)
+                or re.search(r"\b(?:alle\s+camera|overzicht\s+van\s+(?:de\s+|alle\s+)?camera)\b", combined_q)
+            )
+
+            if (wants_other or wants_all) and cams:
+                targets = list(cams)
+                if wants_other:
+                    if len(cams) == 1:
+                        only_lbl = str(cams[0].get("label") or cams[0].get("entity_id"))
+                        return {
+                            "ok": True,
+                            "camera_label": only_lbl,
+                            "summary_nl": (
+                                f"Ik zie op dit moment alleen camera '{only_lbl}' gekoppeld staan; "
+                                "er zijn nog geen andere camera's zichtbaar in Home Assistant of UniFi Protect."
+                            ),
+                            "latency_ms": 1,
+                            "model": "local",
+                        }
+                    recent_obs = self._recent_camera_observations(limit=3)
+                    if recent_obs:
+                        last_eid = str(recent_obs[0].get("camera_entity_id") or "")
+                        last_lbl = str(recent_obs[0].get("camera_label") or "").lower()
+                        filtered = [
+                            c
+                            for c in cams
+                            if str(c.get("entity_id")) != last_eid
+                            and str(c.get("label") or "").lower() != last_lbl
+                        ]
+                        if filtered:
+                            targets = filtered
+                targets = targets[:5]
+                t_multi = time.monotonic()
+
+                def _inspect_cam(c_item: dict[str, Any]) -> dict[str, Any] | None:
+                    cid = str(c_item["entity_id"])
+                    clbl = str(c_item.get("label") or cid)
+                    b_raw, b_ct = self._fetch_single_camera_bytes(cid, state)
+                    if not b_raw:
+                        return None
+                    rec = _analyze_bytes(b_raw, b_ct)
+                    self._record_camera_observation(
+                        entity_id=cid,
+                        camera_label=clbl,
+                        img_bytes=b_raw,
+                        media_type=b_ct,
+                        summary_nl=rec.summary_nl,
+                    )
+                    return {"entity_id": cid, "label": clbl, "summary_nl": rec.summary_nl, "model": rec.model}
+
+                try:
+                    with ThreadPoolExecutor(max_workers=min(4, max(1, len(targets)))) as pool:
+                        results = [r for r in pool.map(_inspect_cam, targets) if r is not None]
+                except HoloStageVisionError as exc:
+                    raise ApplianceSetupError(str(exc), status_code=502) from exc
+
+                if not results:
+                    raise ApplianceSetupError("Kon geen actuele snapshots ophalen van de gekoppelde camera's.")
+                combined_summary = " ".join(f"Op {r['label']}: {r['summary_nl']}" for r in results)
+                label_hdr = "Overige camera's" if wants_other else f"Alle camera's ({len(results)})"
+                return {
+                    "ok": True,
+                    "camera_label": f"{label_hdr}: {', '.join(r['label'] for r in results)}",
+                    "summary_nl": combined_summary,
+                    "observations": results,
+                    "latency_ms": max(1, round((time.monotonic() - t_multi) * 1000)),
+                    "model": results[0]["model"],
+                }
+
             if not chosen_id and cam_hint and cams:
                 aliases = {
-                    "voordeur": ("doorbell", "deurbel", "voordeur"),
-                    "deurbel": ("doorbell", "deurbel", "voordeur"),
-                    "tuin": ("tuin", "garden", "achter"),
-                    "garage": ("garage", "oprit"),
+                    "voordeur": ("doorbell", "deurbel", "voordeur", "entree"),
+                    "deurbel": ("doorbell", "deurbel", "voordeur", "entree"),
+                    "tuin": ("tuin", "achtertuin", "garden", "achter", "overkapping", "terras"),
+                    "achter": ("achtertuin", "achter", "tuin", "overkapping"),
+                    "oprit": ("oprit", "driveway", "garage", "voorzijde", "straat"),
+                    "garage": ("garage", "oprit", "schuur", "berging"),
+                    "schuur": ("schuur", "berging", "garage"),
                     "keuken": ("keuken", "kitchen"),
+                    "woonkamer": ("woonkamer", "huiskamer", "living", "beneden"),
+                    "kantoor": ("kantoor", "werkkamer"),
+                    "lola": ("lola",),
                 }
-                search_terms: tuple[str, ...] = (cam_hint,)
+                terms: list[str] = [cam_hint]
                 for key, vals in aliases.items():
                     if key in cam_hint:
-                        search_terms = vals
-                        break
+                        terms.extend(vals)
+                terms.extend(
+                    w for w in re.split(r"\W+", cam_hint) if len(w) >= 3 and w not in {"camera", "beeld", "van", "bij"}
+                )
                 matched = next(
                     (
                         c
                         for c in cams
-                        if any(t in f"{c['entity_id']} {c['label']}".lower() for t in search_terms)
+                        if any(t in f"{c['entity_id']} {c['label']}".lower() for t in dict.fromkeys(terms))
                     ),
                     None,
                 )
                 if matched:
                     chosen_id = str(matched["entity_id"])
                     cam_label = str(matched["label"])
+                else:
+                    avail_names = ", ".join(str(c.get("label") or c.get("entity_id")) for c in cams)
+                    return {
+                        "ok": True,
+                        "camera_label": "Beschikbare camera's",
+                        "summary_nl": (
+                            f"Ik zie geen camera met de naam '{cam_hint}'. "
+                            f"De gekoppelde camera's waar ik op kan kijken zijn: {avail_names}."
+                        ),
+                        "latency_ms": 1,
+                        "model": "local",
+                    }
 
             if not chosen_id:
-                chosen_id = str(md_status["camera_entity_id"] or "")
+                chosen_id = str(md_status["camera_entity_id"] or (cams[0]["entity_id"] if cams else ""))
                 match_def = next((c for c in cams if c["entity_id"] == chosen_id), None)
                 if match_def:
                     cam_label = str(match_def["label"])
 
-            ha_url = str(state["modules"]["smart_home"].get("url") or "").strip().rstrip("/")
-            tok_path = self._secrets_dir() / "home-assistant-token"
-            if chosen_id and ha_url and tok_path.is_file():
-                token = tok_path.read_text(encoding="utf-8").strip()
-                parsed = urlsplit(ha_url)
-                conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-                conn = conn_cls(parsed.hostname or "127.0.0.1", parsed.port or (443 if parsed.scheme == "https" else 8123), timeout=6.0)
-                try:
-                    conn.request(
-                        "GET",
-                        f"/api/camera_proxy/{chosen_id}",
-                        headers={"Authorization": f"Bearer {token}"},
-                    )
-                    resp = conn.getresponse()
-                    fetched = resp.read(5 * 1024 * 1024)
-                    if resp.status == 200 and len(fetched) > 512:
-                        img_bytes = fetched
-                        ct = resp.getheader("Content-Type") or "image/jpeg"
-                        media_type = ct.split(";", 1)[0].strip() or "image/jpeg"
-                        if cam_label == "Lokale camera":
-                            cam_label = chosen_id
-                finally:
-                    conn.close()
+            if chosen_id:
+                fetched, fetched_ct = self._fetch_single_camera_bytes(chosen_id, state)
+                if fetched:
+                    img_bytes = fetched
+                    media_type = fetched_ct
+                    if cam_label == "Lokale camera":
+                        cam_label = chosen_id
 
         if not img_bytes:
             raise ApplianceSetupError(
                 "Geen camerabeeld beschikbaar. Kies bij 🖥️ Hoofdscherm een Home Assistant / UniFi Protect camera of geef cameratoestemming."
             )
 
-        lease_path = self.runtime_root / "model-lease" / "auth.json"
-        if not lease_path.is_file() and self.codex_auth_file.is_file():
-            lease_path = self.codex_auth_file
-
-        old_auth_env = os.environ.get("EVA_CONVERSATION_AUTH_FILE")
         try:
-            if lease_path.is_file():
-                os.environ["EVA_CONVERSATION_AUTH_FILE"] = str(lease_path)
-            bridge = HoloStageVisionBridge.from_runtime_settings()
-            receipt = bridge.analyze_frame(img_bytes, media_type=media_type, focus_hint=prompt_q)
+            receipt = _analyze_bytes(img_bytes, media_type)
         except HoloStageVisionError as exc:
             raise ApplianceSetupError(str(exc), status_code=502) from exc
-        finally:
-            if old_auth_env is None:
-                os.environ.pop("EVA_CONVERSATION_AUTH_FILE", None)
-            else:
-                os.environ["EVA_CONVERSATION_AUTH_FILE"] = old_auth_env
+
+        self._record_camera_observation(
+            entity_id=chosen_id or "camera.stage_lokaal",
+            camera_label=cam_label,
+            img_bytes=img_bytes,
+            media_type=media_type,
+            summary_nl=receipt.summary_nl,
+        )
 
         return {
             "ok": True,
