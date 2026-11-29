@@ -117,8 +117,10 @@ _PAIR_HTML = """<!doctype html>
       body: JSON.stringify({code})
     });
     if (res.ok) {
-      const goKiosk = new URLSearchParams(location.search).get('kiosk') === '1' || String(code).startsWith('EVA-DISP-');
-      location.replace(goKiosk ? '/?kiosk=1' : '/');
+      const sp = new URLSearchParams(location.search);
+      const goKiosk = sp.get('kiosk') === '1' || String(code).startsWith('EVA-DISP-');
+      const goPocket = sp.get('pocket') === '1' || String(code).startsWith('EVA-PKT-');
+      location.replace(goKiosk ? '/?kiosk=1' : (goPocket ? '/?pocket=1' : '/'));
       return;
     }
     let detail = 'Koppelcode geweigerd.';
@@ -448,7 +450,8 @@ _APP_HTML = """<!doctype html>
         <div class="field">
           <label for="dev-mode">Soort scherm / apparaat</label>
           <select id="dev-mode">
-            <option value="pocket">Mijn Telefoon — Eva Pocket (spraak, camera &amp; privékaarten)</option>
+            <option value="owner_pocket">Mijn Telefoon — Eva Pocket (3D Live Spraak &amp; volledige toegang op /)</option>
+            <option value="pocket">Gezinstelefoon — Eva Pocket (beperkte gezinskaarten &amp; Nederlandse spraak)</option>
             <option value="unifi_screen">Wandtablet / Keukenscherm (altijd-aan kamerportaal)</option>
             <option value="tv_cast">Woonkamer TV / Scherm (gedeeld gezichtspunt)</option>
             <option value="owner_browser">Tweede Laptop / Telefoon — Volledig Eigenaar-Beheer</option>
@@ -1307,6 +1310,23 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
             return HTMLResponse(_PAIR_HTML, status_code=401, headers=_SECURITY_HEADERS)
         return HTMLResponse(_APP_HTML, headers=_SECURITY_HEADERS)
 
+    @app.get("/internal/v1/appliance/pocket-manifest.json")
+    def get_pocket_manifest(request: Request) -> JSONResponse:
+        _require_lan(request)
+        return JSONResponse(
+            {
+                "name": "Eva Pocket — Digitale Huisgenoot",
+                "short_name": "Eva Pocket",
+                "start_url": "/?pocket=1",
+                "scope": "/",
+                "display": "standalone",
+                "background_color": "#050914",
+                "theme_color": "#050914",
+                "lang": "nl-NL",
+            },
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
     @app.get("/internal/v1/appliance/stage-assets/{asset_name}")
     def get_stage_asset(request: Request, asset_name: str) -> Response:
         _require_lan(request)
@@ -1365,7 +1385,13 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
             status_code = getattr(exc, "status_code", 401)
             raise HTTPException(status_code=status_code, detail=str(exc)) from exc
         response = Response(status_code=204, headers=_SECURITY_HEADERS)
-        cookie_ttl = (365 * 86400) if code.strip().startswith("EVA-DISP-") else (12 * 3600)
+        clean_code = code.strip()
+        if clean_code.startswith("EVA-DISP-"):
+            cookie_ttl = 365 * 86400
+        elif clean_code.startswith("EVA-PKT-"):
+            cookie_ttl = 30 * 86400
+        else:
+            cookie_ttl = 12 * 3600
         response.set_cookie(
             key=_SESSION_COOKIE,
             value=session_id,
@@ -1928,14 +1954,16 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
         is_holostage_subpath = path == "/internal/v1/dashboard/holostage" or path.startswith(
             "/internal/v1/dashboard/holostage/"
         )
-        # Unify owner HoloStage navigation: redirect legacy `/internal/v1/dashboard/holostage` cockpit straight to `/`!
+        # Unify owner HoloStage navigation: redirect legacy `/internal/v1/dashboard/holostage` cockpit & owner pocket straight to `/`!
+        req_mode = request.query_params.get("mode", "cockpit")
         if (
             request.method == "GET"
             and path in {"/internal/v1/dashboard/holostage", "/internal/v1/dashboard/holostage/"}
             and is_owner
-            and request.query_params.get("mode", "cockpit") in {"", "cockpit"}
+            and req_mode in {"", "cockpit", "pocket"}
         ):
-            return RedirectResponse(url="/", status_code=302, headers=_SECURITY_HEADERS)
+            target_url = "/?pocket=1" if req_mode == "pocket" else "/"
+            return RedirectResponse(url=target_url, status_code=302, headers=_SECURITY_HEADERS)
         # Serve warm Dutch neural voice (`nl-NL-FennaNeural`) for paired HoloStage Pocket / TV Cast speech too!
         if (
             request.method == "POST"

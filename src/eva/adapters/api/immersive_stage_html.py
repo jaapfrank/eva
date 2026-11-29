@@ -8,6 +8,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#050914" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Eva Pocket" />
+  <link rel="manifest" href="/internal/v1/appliance/pocket-manifest.json" />
   <title>Eva — Kennismaking &amp; Levend Contact</title>
   <script type="importmap">
     {
@@ -350,6 +354,27 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     }
     body.kiosk-mode .mic-btn {
       width: 48px; height: 48px; font-size: 1.25rem;
+    }
+
+    /* Unified Eva Pocket Mobile Mode (/?pocket=1) */
+    body.pocket-mode #btn-main-display,
+    body.pocket-mode a[href="/beheer"] {
+      display: none !important;
+    }
+    body.pocket-mode .top-hud {
+      gap: 4px;
+    }
+    body.pocket-mode .pill {
+      padding: 6px 10px; font-size: 0.76rem;
+    }
+    body.pocket-mode .mic-btn {
+      width: 52px; height: 52px; font-size: 1.3rem;
+    }
+    body.pocket-mode .stage-drawer {
+      left: 8px; right: 8px; width: auto;
+      top: calc(52px + env(safe-area-inset-top, 0px));
+      bottom: calc(118px + env(safe-area-inset-bottom, 0px));
+      padding: 15px;
     }
   </style>
 </head>
@@ -3305,11 +3330,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           const r = await fetch('/internal/v1/appliance/contact/device', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ mode: 'pocket', label: `${hh.owner_name || 'Jaap'} Telefoon`, allow_private: true, allow_owner_voice: true })
+            body: JSON.stringify({ mode: 'owner_pocket', label: `${hh.owner_name || 'Jaap'} Telefoon (Eva Pocket)` })
           });
           const d = await r.json();
           if (r.ok) {
-            $('wiz-owner-qr-out').innerHTML = `<div class="qr-box">${d.qr_svg}<div style="font-weight:700; margin-top:6px;">Jouw Eva Pocket</div></div>`;
+            $('wiz-owner-qr-out').innerHTML = `<div class="qr-box">${d.qr_svg}<div style="font-weight:700; margin-top:6px;">Jouw Eva Pocket (3D Live Spraak)</div><div style="font-size:0.72rem; word-break:break-all; color:#475569;">${escapeHtml(d.url || '')}</div></div>`;
           }
         };
         $('btn-wiz-tg-qr').onclick = async () => {
@@ -3860,6 +3885,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     };
 
     const isKioskMode = new URLSearchParams(location.search).get('kiosk') === '1';
+    const isPocketMode = new URLSearchParams(location.search).get('pocket') === '1';
+    if (isPocketMode) {
+      document.body.classList.add('pocket-mode');
+    }
     if (isKioskMode) {
       document.body.classList.add('kiosk-mode');
       const clk = $('kiosk-clock');

@@ -73,6 +73,7 @@ from eva.operations.appliance_fastpath import (
     ApplianceFastPathEngine,
     LocalDutchWakeWordDaemon,
 )
+from eva.adapters.connectors.home_assistant_rooms import ha_http_request
 from eva.operations.appliance_mcp_gateway import (
     UniversalIntegrationHub,
     detect_local_unifi_console,
@@ -630,7 +631,12 @@ class ApplianceSetupService:
                 raise ApplianceSetupError("koppelcode is onjuist", status_code=401)
 
             self._failed_attempts.pop(client_key, None)
-            ttl = (365 * 86400) if candidate.startswith("EVA-DISP-") else _SESSION_TTL_SECONDS
+            if candidate.startswith("EVA-DISP-"):
+                ttl = 365 * 86400
+            elif candidate.startswith("EVA-PKT-"):
+                ttl = 30 * 86400
+            else:
+                ttl = _SESSION_TTL_SECONDS
             return self._issue_session_unlocked(now, ttl_seconds=ttl)
 
     # ------------------------------------------------------------------
@@ -1474,6 +1480,7 @@ class ApplianceSetupService:
         state["model"]["mode"] = "api"
         state["model"]["selected_api_id"] = conn_id
         self._save_state(state)
+        self._sync_model_selection_files(state)
         return {"ok": True, "connection_id": conn_id, "detail": detail}
 
     @staticmethod
@@ -1524,7 +1531,46 @@ class ApplianceSetupService:
             state["model"]["reasoning_effort"] = payload["reasoning_effort"]
         self._save_state(state)
         self._write_budget_file(state)
+        self._sync_model_selection_files(state)
         return {"ok": True, "hardware": state["hardware"], "model": state["model"]}
+
+    def _sync_model_selection_files(self, state: Mapping[str, Any]) -> None:
+        """Keep `appliance-state.json`, `settings.json`, and `subscription-llm-state.json` in lockstep."""
+        mp_dir = self._model_providers_dir()
+        model_cfg = state.get("model") if isinstance(state.get("model"), Mapping) else {}
+        mode = str(model_cfg.get("mode") or "codex").strip().lower()
+        selected_api_id = str(model_cfg.get("selected_api_id") or "").strip()
+
+        # 1. Sync ModelProviderSettings (`settings.json`)
+        try:
+            settings = ModelProviderSettings(mp_dir)
+            cur = settings.read()
+            if mode == "codex" and cur.get("selected_id") is not None:
+                settings.select(None)
+            elif mode == "api" and selected_api_id and selected_api_id in (cur.get("connections") or {}):
+                if cur.get("selected_id") != selected_api_id:
+                    settings.select(selected_api_id)
+        except Exception:
+            pass
+
+        # 2. Sync `subscription-llm-state.json` so Cortex, Core & background memory read one file
+        try:
+            sub_path = mp_dir / "subscription-llm-state.json"
+            existing = _read_json_if_present(sub_path) or {}
+            selected_provider = str(existing.get("selected_provider") or "openai_codex")
+            if selected_provider not in {"gemini_argon", "claude_subscription", "openai_codex"}:
+                selected_provider = "openai_codex"
+            if mode == "codex":
+                selected_provider = "openai_codex"
+            sub_payload = {
+                "selected_provider": selected_provider,
+                "auto_fallback": bool(existing.get("auto_fallback", True)),
+                "appliance_model_mode": mode,
+                "updated_at": _utc_now_iso(),
+            }
+            _write_json_private(sub_path, sub_payload)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Step 4: Modules & direct connection tests
@@ -2200,6 +2246,7 @@ class ApplianceSetupService:
         dashboard_token = tok_file.read_text(encoding="utf-8").strip()
 
         self._write_budget_file(state)
+        self._sync_model_selection_files(state)
         if not (self._identity_authority_dir() / "current.json").is_file():
             self.save_character(character)
         else:
@@ -2240,6 +2287,9 @@ class ApplianceSetupService:
                 ),
                 "EVA_MODEL_PROVIDER_DIRECTORY": str(
                     self.runtime_root / "work" / "model-providers"
+                ),
+                "EVA_SUBSCRIPTION_LLM_STATE_FILE": str(
+                    self.runtime_root / "work" / "model-providers" / "subscription-llm-state.json"
                 ),
                 "EVA_LIVING_CORE_URL": self.core_base_url,
                 "EVA_FILE_BATCH_ROOT": str(self.runtime_root / "work"),
@@ -2714,18 +2764,20 @@ class ApplianceSetupService:
         if not label:
             label = "Mijn Telefoon"
 
-        if mode == "owner_browser":
+        if mode in {"owner_browser", "owner_pocket"}:
             alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-            code = "EVA-DEV-" + "".join(secrets.choice(alphabet) for _ in range(10))
+            prefix = "EVA-PKT-" if mode == "owner_pocket" else "EVA-DEV-"
+            code = prefix + "".join(secrets.choice(alphabet) for _ in range(10))
             with self._lock:
                 self._device_invites[code] = self._clock() + 900.0
-            url = f"{primary_origin}/pair#{code}"
+            suffix = f"/pair?pocket=1#{code}" if mode == "owner_pocket" else f"/pair#{code}"
+            url = f"{primary_origin}{suffix}"
             return {
                 "ok": True,
-                "mode": "owner_browser",
+                "mode": mode,
                 "label": label,
                 "url": url,
-                "alternate_urls": [f"{orig}/pair#{code}" for orig in all_origins],
+                "alternate_urls": [f"{orig}{suffix}" for orig in all_origins],
                 "qr_svg": render_qr_svg(url),
                 "expires_in_minutes": 15,
             }
@@ -3113,6 +3165,8 @@ class ApplianceSetupService:
             or low.startswith("home assistant:")
             or low.startswith("koppelingen & kluis:")
             or low.startswith("zelfbouw & onderzoek:")
+            or low.startswith("los-het-zelf-op keten")
+            or low.startswith("eigen eva-modules")
         )
 
     def _integration_hub(self) -> UniversalIntegrationHub:
@@ -3159,21 +3213,16 @@ class ApplianceSetupService:
     def _discover_ha_entities(url: str, token: str) -> dict[str, Any]:
         """Fetch /api/states from Home Assistant to build valid light/switch allowlist and summary."""
         fallback = ["switch.eva_appliance:turn_on", "switch.eva_appliance:turn_off"]
-        parsed = urlsplit(url.rstrip("/"))
-        conn_cls = (
-            http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-        )
-        base_path = parsed.path.rstrip("/")
-        conn = conn_cls(parsed.hostname or "", port=parsed.port, timeout=4.5)
         try:
-            conn.request(
+            status, _, raw = ha_http_request(
+                url,
+                token,
                 "GET",
-                f"{base_path}/api/states",
-                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                "/api/states",
+                timeout=4.5,
+                max_bytes=4_194_304,
             )
-            resp = conn.getresponse()
-            raw = resp.read(4_194_304)
-            if resp.status != 200:
+            if status != 200 or not raw:
                 return {"lights": 0, "switches": 0, "sensors": 0, "total": 0, "allowlist": fallback}
             rows = json.loads(raw.decode("utf-8", errors="replace"))
             if not isinstance(rows, list):
@@ -3211,8 +3260,6 @@ class ApplianceSetupService:
             }
         except Exception:
             return {"lights": 0, "switches": 0, "sensors": 0, "total": 0, "allowlist": fallback}
-        finally:
-            conn.close()
 
     def _self_awareness_rules(self, state: Mapping[str, Any]) -> list[str]:
         hw = _detect_host_hardware()
@@ -3364,21 +3411,23 @@ class ApplianceSetupService:
             base_tone = f"Praat natuurlijk en menselijk Nederlands ({voice_str}). {humour_str}"
             if tone_override:
                 base_tone = f"{base_tone} {tone_override}"
-            elif existing_tone and tone_override is None and len(existing_tone) <= 560:
-                # Keep custom spoken guideline cues if previously added
-                pass
+            elif existing_tone:
+                if existing_tone.startswith(base_tone) and len(existing_tone) > len(base_tone):
+                    base_tone = existing_tone
+                elif not existing_tone.startswith("Praat natuurlijk en menselijk Nederlands ("):
+                    base_tone = f"{base_tone} {existing_tone}"
             tone_guidelines = re.sub(r"\s+", " ", base_tone).strip()[:580]
 
-            preserved_member_rules = [
+            preserved_existing_rules = [
                 str(r).strip()
                 for r in (refreshed_snap.get("eva_profile", {}).get("household_rules") or [])
-                if str(r).strip().startswith("Voorkeur van ")
+                if str(r).strip() and not self._is_core_safety_rule(str(r))
             ]
             merged_rules: list[str] = [
                 *self._base_safety_rules(owner_name, effective_family),
                 *self._self_awareness_rules(state),
             ]
-            for candidate in [*custom_lines, *(extra_rules or []), *preserved_member_rules]:
+            for candidate in [*custom_lines, *(extra_rules or []), *preserved_existing_rules]:
                 clean_r = re.sub(r"\s+", " ", str(candidate or "")).strip()[:275]
                 if (
                     clean_r
@@ -3464,16 +3513,16 @@ class ApplianceSetupService:
             str(m["display_name"]) for m in members if m.get("role") == "gezin" and m.get("status") == "active"
         ]
         fam_clause = f" en {', '.join(eff_fam)}" if eff_fam else ""
-        preserved_member_rules = [
+        preserved_existing_rules = [
             str(r).strip()
             for r in (raw.get("eva_profile", {}).get("household_rules") or [])
-            if str(r).strip().startswith("Voorkeur van ")
+            if str(r).strip() and not self._is_core_safety_rule(str(r))
         ]
         merged_rules = [
             *self._base_safety_rules(owner_name, eff_fam),
             *self._self_awareness_rules(state),
         ]
-        for candidate in [*custom_lines, *(extra_rules or []), *preserved_member_rules]:
+        for candidate in [*custom_lines, *(extra_rules or []), *preserved_existing_rules]:
             clean_r = re.sub(r"\s+", " ", str(candidate or "")).strip()[:275]
             if (
                 clean_r
@@ -3483,9 +3532,15 @@ class ApplianceSetupService:
                 merged_rules.append(clean_r)
             if len(merged_rules) >= 24:
                 break
+        existing_tone_win = str(raw.get("eva_profile", {}).get("tone_guidelines") or "").strip()
         tone_base = f"Praat natuurlijk en menselijk Nederlands ({voice_str}). {humour_str}"
         if tone_override:
             tone_base = f"{tone_base} {tone_override}"
+        elif existing_tone_win:
+            if existing_tone_win.startswith(tone_base) and len(existing_tone_win) > len(tone_base):
+                tone_base = existing_tone_win
+            elif not existing_tone_win.startswith("Praat natuurlijk en menselijk Nederlands ("):
+                tone_base = f"{tone_base} {existing_tone_win}"
         raw["eva_profile"] = {
             "display_name": eva_name[:40],
             "persona_summary": (
@@ -4259,10 +4314,6 @@ class ApplianceSetupService:
         if not eff_url or not eff_tok:
             return []
 
-        parsed = urlsplit(eff_url)
-        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-        base_path = parsed.path.rstrip("/")
-        port = parsed.port or (443 if parsed.scheme == "https" else 8123)
         tpl = (
             '[{% for s in states.assist_satellite %}'
             '{"satellite_id":{{ s.entity_id | tojson }},'
@@ -4272,40 +4323,31 @@ class ApplianceSetupService:
             '{% if not loop.last %},{% endif %}{% endfor %}]'
         )
         raw_items: list[dict[str, Any]] = []
-        conn = conn_cls(parsed.hostname or "127.0.0.1", port=port, timeout=3.5)
         try:
-            conn.request(
+            st_tpl, _, raw_tpl = ha_http_request(
+                eff_url,
+                eff_tok,
                 "POST",
-                f"{base_path}/api/template",
-                body=json.dumps({"template": tpl}).encode("utf-8"),
-                headers={
-                    "Authorization": f"Bearer {eff_tok}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json, text/plain",
-                },
+                "/api/template",
+                body={"template": tpl},
+                timeout=3.5,
+                max_bytes=262_144,
+                extra_headers={"Accept": "application/json, text/plain"},
             )
-            resp = conn.getresponse()
-            body_txt = resp.read(262_144).decode("utf-8", errors="replace").strip()
-            if resp.status == 200 and body_txt.startswith("["):
+            body_txt = raw_tpl.decode("utf-8", errors="replace").strip()
+            if st_tpl == 200 and body_txt.startswith("["):
                 parsed_arr = json.loads(body_txt)
                 if isinstance(parsed_arr, list):
                     raw_items = [x for x in parsed_arr if isinstance(x, dict)]
         except Exception:
             raw_items = []
-        finally:
-            conn.close()
 
         if not raw_items:
-            conn2 = conn_cls(parsed.hostname or "127.0.0.1", port=port, timeout=3.5)
             try:
-                conn2.request(
-                    "GET",
-                    f"{base_path}/api/states",
-                    headers={"Authorization": f"Bearer {eff_tok}", "Accept": "application/json"},
+                st_rows_code, _, b2 = ha_http_request(
+                    eff_url, eff_tok, "GET", "/api/states", timeout=3.5, max_bytes=2 * 1024 * 1024
                 )
-                r2 = conn2.getresponse()
-                b2 = r2.read(2 * 1024 * 1024)
-                if r2.status == 200:
+                if st_rows_code == 200 and b2:
                     st_rows = json.loads(b2.decode("utf-8", errors="replace"))
                     if isinstance(st_rows, list):
                         for row in st_rows:
@@ -4321,8 +4363,6 @@ class ApplianceSetupService:
                                 )
             except Exception:
                 pass
-            finally:
-                conn2.close()
 
         sat_re = re.compile(r"^assist_satellite\.[a-z0-9_]{1,183}$")
         dev_re = re.compile(r"^[0-9a-f]{32}$")
@@ -4727,31 +4767,22 @@ class ApplianceSetupService:
         satellite_ids: list[str],
     ) -> dict[str, Any]:
         """Configure or update Home Assistant's `eva2_voice` integration & Assist pipeline via REST/WS."""
-        parsed = urlsplit(ha_url.rstrip("/"))
-        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-        base_path = parsed.path.rstrip("/")
-        port = parsed.port or (443 if parsed.scheme == "https" else 8123)
-        hdrs = {
-            "Authorization": f"Bearer {ha_token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        }
 
         def _req(method: str, sub: str, body_obj: dict[str, Any] | None = None) -> tuple[int, Any]:
-            c = conn_cls(parsed.hostname or "127.0.0.1", port=port, timeout=5.0)
+            st_r, _, raw_r = ha_http_request(
+                ha_url,
+                ha_token,
+                method,
+                sub,
+                body=body_obj,
+                timeout=5.0,
+                max_bytes=1024 * 1024,
+            )
+            txt = raw_r.decode("utf-8", errors="replace")
             try:
-                raw_b = json.dumps(body_obj).encode("utf-8") if body_obj is not None else None
-                c.request(method, f"{base_path}{sub}", body=raw_b, headers=hdrs)
-                r = c.getresponse()
-                txt = r.read(1024 * 1024).decode("utf-8", errors="replace")
-                try:
-                    return r.status, (json.loads(txt) if txt else {})
-                except ValueError:
-                    return r.status, {}
-            except OSError:
-                return 0, {}
-            finally:
-                c.close()
+                return st_r, (json.loads(txt) if txt else {})
+            except ValueError:
+                return st_r, {}
 
         st_ent, entries = _req("GET", "/api/config/config_entries/entry")
         old_entry_ids: list[str] = []
@@ -6755,34 +6786,27 @@ class ApplianceSetupService:
         if ha_url and tok_path.is_file():
             try:
                 token = tok_path.read_text(encoding="utf-8").strip()
-                parsed = urlsplit(ha_url)
-                conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-                base_path = parsed.path.rstrip("/")
-                conn = conn_cls(parsed.hostname or "127.0.0.1", parsed.port or (443 if parsed.scheme == "https" else 8123), timeout=3.0)
-                try:
-                    conn.request("GET", f"{base_path}/api/states", headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
-                    resp = conn.getresponse()
-                    raw = resp.read(2 * 1024 * 1024)
-                    if resp.status == 200:
-                        items = json.loads(raw.decode("utf-8", errors="replace"))
-                        if isinstance(items, list):
-                            for row in items:
-                                if not isinstance(row, dict):
-                                    continue
-                                eid = str(row.get("entity_id") or "")
-                                st = str(row.get("state") or "")
-                                attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
-                                fname = str(attrs.get("friendly_name") or eid)
-                                if eid.startswith("camera.") and "valetudo" not in eid and "low_resolution" not in eid and st != "unavailable":
-                                    out["cameras"].append({"entity_id": eid, "label": fname, "state": st, "source": "ha"})
-                                low_comb = f"{eid} {fname}".lower()
-                                if (
-                                    eid.startswith(("notify.", "switch."))
-                                    and any(k in low_comb for k in ("unifi_display", "uc_display", "keuken_scherm", "connect_display", "display"))
-                                ):
-                                    out["display_entities"].append({"entity_id": eid, "label": fname, "state": st})
-                finally:
-                    conn.close()
+                st_cam, _, raw = ha_http_request(
+                    ha_url, token, "GET", "/api/states", timeout=3.0, max_bytes=2 * 1024 * 1024
+                )
+                if st_cam == 200 and raw:
+                    items = json.loads(raw.decode("utf-8", errors="replace"))
+                    if isinstance(items, list):
+                        for row in items:
+                            if not isinstance(row, dict):
+                                continue
+                            eid = str(row.get("entity_id") or "")
+                            st = str(row.get("state") or "")
+                            attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+                            fname = str(attrs.get("friendly_name") or eid)
+                            if eid.startswith("camera.") and "valetudo" not in eid and "low_resolution" not in eid and st != "unavailable":
+                                out["cameras"].append({"entity_id": eid, "label": fname, "state": st, "source": "ha"})
+                            low_comb = f"{eid} {fname}".lower()
+                            if (
+                                eid.startswith(("notify.", "switch."))
+                                and any(k in low_comb for k in ("unifi_display", "uc_display", "keuken_scherm", "connect_display", "display"))
+                            ):
+                                out["display_entities"].append({"entity_id": eid, "label": fname, "state": st})
             except Exception:
                 pass
 
@@ -6883,23 +6907,18 @@ class ApplianceSetupService:
         tok_path = self._secrets_dir() / "home-assistant-token"
         if chosen_id and ha_url and tok_path.is_file():
             token = tok_path.read_text(encoding="utf-8").strip()
-            parsed = urlsplit(ha_url)
-            base_path = parsed.path.rstrip("/")
-            conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-            conn = conn_cls(parsed.hostname or "127.0.0.1", parsed.port or (443 if parsed.scheme == "https" else 8123), timeout=6.0)
-            try:
-                conn.request(
-                    "GET",
-                    f"{base_path}/api/camera_proxy/{chosen_id}",
-                    headers={"Authorization": f"Bearer {token}"},
-                )
-                resp = conn.getresponse()
-                fetched = resp.read(5 * 1024 * 1024)
-                if resp.status == 200 and len(fetched) > 512:
-                    ct = resp.getheader("Content-Type") or "image/jpeg"
-                    return fetched, (ct.split(";", 1)[0].strip() or "image/jpeg")
-            finally:
-                conn.close()
+            st_px, hdrs_px, fetched = ha_http_request(
+                ha_url,
+                token,
+                "GET",
+                f"/api/camera_proxy/{chosen_id}",
+                timeout=6.0,
+                max_bytes=5 * 1024 * 1024,
+                extra_headers={"Accept": "image/jpeg, */*"},
+            )
+            if st_px == 200 and len(fetched) > 512:
+                ct = hdrs_px.get("content-type") or "image/jpeg"
+                return fetched, (ct.split(";", 1)[0].strip() or "image/jpeg")
         return None, "image/jpeg"
 
     def _main_display_status(self, state: Mapping[str, Any], *, base_origin: str | None = None) -> dict[str, Any]:
@@ -6986,33 +7005,20 @@ class ApplianceSetupService:
             targets.append("notify.unifi_display_for_arm64")
 
         token = tok_path.read_text(encoding="utf-8").strip()
-        parsed = urlsplit(ha_url)
-        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
         triggered: list[str] = []
         for target in targets:
-            conn = conn_cls(parsed.hostname or "127.0.0.1", parsed.port or (443 if parsed.scheme == "https" else 8123), timeout=4.0)
-            try:
-                if target.startswith("switch."):
-                    svc_path = "/api/services/switch/turn_on"
-                    body = json.dumps({"entity_id": target}).encode("utf-8")
-                else:
-                    svc_name = target.split(".", 1)[1] if "." in target else target
-                    svc_path = f"/api/services/notify/{svc_name}"
-                    body = json.dumps({"message": "command_screen_on"}).encode("utf-8")
-                conn.request(
-                    "POST",
-                    svc_path,
-                    body=body,
-                    headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-                )
-                resp = conn.getresponse()
-                resp.read(16_384)
-                if 200 <= resp.status < 300:
-                    triggered.append(target)
-            except OSError:
-                continue
-            finally:
-                conn.close()
+            if target.startswith("switch."):
+                svc_path = "/api/services/switch/turn_on"
+                body_obj: dict[str, Any] = {"entity_id": target}
+            else:
+                svc_name = target.split(".", 1)[1] if "." in target else target
+                svc_path = f"/api/services/notify/{svc_name}"
+                body_obj = {"message": "command_screen_on"}
+            st_wk, _, _ = ha_http_request(
+                ha_url, token, "POST", svc_path, body=body_obj, timeout=4.0, max_bytes=16_384
+            )
+            if 200 <= st_wk < 300:
+                triggered.append(target)
 
         return {
             "ok": bool(triggered),

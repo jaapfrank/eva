@@ -592,12 +592,16 @@ class SemanticMemoryColdPathWorker:
                     return
                 continue  # A completed previous stop may have left its sentinel queued.
             if job.document.retention_mode == "dream":
+                mp_dir_env = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
+                sub_state_exists = (
+                    (bool(mp_dir_env) and (Path(mp_dir_env) / "subscription-llm-state.json").exists())
+                    or Path("/var/lib/eva2-local/work/model-providers/subscription-llm-state.json").exists()
+                    or Path("/var/lib/eva/work/model-providers/subscription-llm-state.json").exists()
+                    or Path("/var/lib/eva/work/subscription-llm-state.json").exists()
+                )
                 if (
                     os.environ.get("EVA_NATIVE_WORK_INPUTS_ROOT") == "/var/lib/eva/work/native-task-inputs"
-                    and (
-                        Path("/var/lib/eva/work/model-providers/subscription-llm-state.json").exists()
-                        or Path("/var/lib/eva/work/subscription-llm-state.json").exists()
-                    )
+                    and sub_state_exists
                 ):
                     with self._retention_fence, self._durable_retention_guard():
                         self._settle_subscription_dream_job(job)

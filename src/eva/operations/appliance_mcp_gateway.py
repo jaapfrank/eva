@@ -271,12 +271,17 @@ def validate_capability_python_ast(source_code: str) -> ast.Module:
 
 _ISOLATED_CAPABILITY_RUNNER = """
 import base64
+import collections
+import csv
 import datetime
+import decimal
 import hashlib
 import hmac
+import itertools
 import json
 import math
 import re
+import statistics
 import sys
 import types
 import urllib.parse
@@ -309,6 +314,15 @@ _SAFE_MODULES = {
     "datetime": types.SimpleNamespace(datetime=datetime.datetime, timedelta=datetime.timedelta, timezone=datetime.timezone),
     "urllib.parse": types.SimpleNamespace(urlencode=urllib.parse.urlencode, quote=urllib.parse.quote, urlsplit=urllib.parse.urlsplit),
     "xml.etree.ElementTree": types.SimpleNamespace(fromstring=ET.fromstring, tostring=ET.tostring, Element=ET.Element),
+    "csv": types.SimpleNamespace(reader=csv.reader, DictReader=csv.DictReader),
+    "statistics": types.SimpleNamespace(
+        mean=statistics.mean, median=statistics.median, stdev=statistics.stdev, fmean=statistics.fmean
+    ),
+    "decimal": types.SimpleNamespace(Decimal=decimal.Decimal, ROUND_HALF_UP=decimal.ROUND_HALF_UP),
+    "collections": types.SimpleNamespace(Counter=collections.Counter, defaultdict=collections.defaultdict),
+    "itertools": types.SimpleNamespace(
+        islice=itertools.islice, chain=itertools.chain, groupby=itertools.groupby, product=itertools.product
+    ),
 }
 
 def _safe_import(name, globals_=None, locals_=None, fromlist=(), level=0):
@@ -707,7 +721,36 @@ class UniversalIntegrationHub:
         self.capability_state_dir = _ensure_private_dir(self.mp_dir / "capability-state")
         self.knowledge_bank_file = self.mp_dir / "knowledge-bank.json"
         self.gateways_file = self.mp_dir / "mcp-registered-gateways.json"
+        self.skills_index_file = self.mp_dir / "skills-index.json"
         self._lock = threading.Lock()
+
+    def _sync_unified_skills_index(self) -> None:
+        """Keep one lightweight `skills-index.json` catalog synced for Core, FastPath & Live Voice."""
+        try:
+            kb_raw = _read_private_json(self.knowledge_bank_file, {"items": {}})
+            kb_items = kb_raw.get("items") if isinstance(kb_raw.get("items"), dict) else {}
+            payload = {
+                "contract": "EvaUnifiedSkillsIndex/v1",
+                "updated_at": _utc_now_iso(),
+                "custom_capabilities": self.list_capabilities(),
+                "vault_services": [
+                    {
+                        "service_id": s["service_id"],
+                        "title": s["title"],
+                        "service_kind": s["service_kind"],
+                        "has_credential": s["has_credential"],
+                    }
+                    for s in self.list_services()
+                ],
+                "knowledge_bank_titles": [
+                    str(v.get("title") or "")
+                    for v in kb_items.values()
+                    if isinstance(v, dict) and v.get("title")
+                ][:40],
+            }
+            _write_private_json(self.skills_index_file, payload)
+        except Exception:
+            pass
 
     def list_services(self) -> list[dict[str, Any]]:
         raw = _read_private_json(self.services_file, {"services": {}})
@@ -1711,6 +1754,7 @@ class UniversalIntegrationHub:
         if action == "delete":
             if cap_file.is_file():
                 cap_file.unlink()
+            self._sync_unified_skills_index()
             return {"ok": True, "deleted": cid}
 
         try:
@@ -1752,6 +1796,7 @@ class UniversalIntegrationHub:
                 "updated_at": now_iso,
             }
             _write_private_json(cap_file, record)
+            self._sync_unified_skills_index()
             return {
                 "ok": True,
                 "status": "created_and_verified",

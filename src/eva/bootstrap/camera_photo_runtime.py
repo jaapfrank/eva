@@ -327,7 +327,36 @@ class CameraPhotoConversationActions:
         except Exception:
             pass
 
-        return tuple(lines[:10])
+        # 4. Verified saved custom skills (`custom-capabilities/*.json`) bridged into Living Core awareness
+        try:
+            import json
+
+            caps_dir = mp_dir / "custom-capabilities"
+            if caps_dir.is_dir():
+                cap_summaries: list[str] = []
+                for cap_path in sorted(caps_dir.glob("*.json"))[:12]:
+                    if cap_path.is_symlink():
+                        continue
+                    try:
+                        rec = json.loads(cap_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    if not isinstance(rec, dict) or not rec.get("capability_id") or not rec.get("verified"):
+                        continue
+                    cid = str(rec["capability_id"]).strip()
+                    title = str(rec.get("title") or cid).strip()[:60]
+                    desc = str(rec.get("description") or "").strip()[:90]
+                    cap_summaries.append(f"{cid} ({title}{': ' + desc if desc else ''})")
+                if cap_summaries:
+                    lines.append(
+                        "Eigen opgeslagen Python-vaardigheden (direct uitvoerbaar via "
+                        "`build_and_run_capability(action='run', capability_id=...)` — hergebruik ze zonder opnieuw te bouwen): "
+                        + " ; ".join(cap_summaries[:8])
+                    )
+        except Exception:
+            pass
+
+        return tuple(lines[:12])
 
     def conversation_instructions(self, turn: Any, available_names: tuple[str, ...]) -> tuple[str, ...]:
         if SEND_CAMERA_PHOTO.name not in available_names or not self.available_for(turn):

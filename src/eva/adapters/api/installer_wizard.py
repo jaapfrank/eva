@@ -1,4 +1,9 @@
-"""Temporary loopback-only entry page for Eva's future installer wizard."""
+"""Legacy Managed-B loopback installer wizard (kept for release-proof & restore compatibility).
+
+NOTE: The active Eva Appliance runtime (`eva2-appliance-wizard.service` on `:8765`) serves the
+unified 3D Stage & 6-Step Wizard from `eva.adapters.api.appliance_wizard` (`/` and `/beheer`).
+Do not launch both on port `8765` simultaneously.
+"""
 
 from __future__ import annotations
 

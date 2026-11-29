@@ -1,0 +1,194 @@
+"""Single source of truth for Home Assistant room synonyms, entity ranking, and stdlib LAN HTTP calls.
+
+Shared across Core (`eva.providers.smart_home_fast_actions`), Stage/Realtime FastPath
+(`eva.operations.appliance_fastpath`), and Appliance Setup (`eva.operations.appliance_setup`)
+so room recognition, entity matching, and HA REST transport behave identically on every channel.
+"""
+from __future__ import annotations
+
+import http.client
+import json
+import re
+import ssl
+from typing import Any, Mapping
+from urllib.parse import urlsplit
+
+ROOM_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "woonkamer": ("woonkamer", "huiskamer", "beneden", "living", "zithoek", "pui", "stalamp", "ledsteip"),
+    "keuken": ("keuken", "kookeiland", "eettafel"),
+    "badkamer": ("badkamer", "douche", "bk1", "bk2", "bk3"),
+    "kantoor": ("kantoor", "werkkamer", "bureau"),
+    "lola": ("lola", "sk_lola", "slaapkamer_lola", "sk lola"),
+    "slaapkamer": ("master", "slaapkamer", "mb"),
+    "gang": ("gang", "hal", "achterdeur", "voordeur"),
+    "buiten": ("buiten", "tuin", "overkapping", "schutting", "palmboom", "oprit"),
+    "schuur": ("schuur", "berging", "garage"),
+    "wc": ("wc", "toilet"),
+}
+
+ROOM_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "de",
+        "het",
+        "een",
+        "in",
+        "op",
+        "van",
+        "lamp",
+        "lampen",
+        "licht",
+        "lichten",
+        "verlichting",
+        "temperatuur",
+        "thermostaat",
+        "kamer",
+    }
+)
+
+_ALL_SCOPE_WORDS: frozenset[str] = frozenset({"alles", "alle", "huis", "thuis", "binnen", "overzicht", "all"})
+
+
+def normalize_room_tokens(target: str | None) -> tuple[str, str, tuple[str, ...]]:
+    """Return `(raw_needle, canonical_room, expanded_tokens)` for a Dutch room/device query."""
+    raw = (target or "").strip().casefold()
+    if not raw or raw in _ALL_SCOPE_WORDS:
+        return "", "", ()
+    words = [w for w in re.split(r"\W+", raw) if len(w) >= 2 and w not in ROOM_STOP_WORDS]
+    expanded: list[str] = [raw, *words]
+    canonical_room = raw
+    for canonical, syns in ROOM_SYNONYMS.items():
+        if raw == canonical or any(w in syns for w in words) or any(s in raw for s in syns):
+            if canonical_room == raw:
+                canonical_room = canonical
+            expanded.extend(syns)
+    return raw, canonical_room, tuple(dict.fromkeys(t for t in expanded if t))
+
+
+def detect_room_in_text(text_lower: str) -> str:
+    """Detect the first canonical household room mentioned in a lowercased Dutch utterance."""
+    low = (text_lower or "").casefold()
+    for room, syns in ROOM_SYNONYMS.items():
+        if any(re.search(rf"\b{re.escape(s)}\b", low) for s in syns):
+            return room
+    return ""
+
+
+def score_entity_match(
+    row: Mapping[str, Any],
+    raw_needle: str,
+    tokens: tuple[str, ...],
+    *,
+    canonical_room: str = "",
+) -> int:
+    """Score how closely a Home Assistant entity state row matches a room/device query."""
+    if not raw_needle and not canonical_room and not tokens:
+        return 1
+    eid = str(row.get("entity_id") or "").casefold()
+    attrs = row.get("attributes") if isinstance(row.get("attributes"), Mapping) else {}
+    friendly = str(attrs.get("friendly_name") or "").casefold()
+    hay = f"{eid} {friendly}"
+    if raw_needle and (eid == raw_needle or friendly == raw_needle):
+        return 100
+    if canonical_room and (eid == canonical_room or friendly == canonical_room):
+        return 100
+    if raw_needle and raw_needle in hay:
+        return 60
+    if canonical_room and canonical_room in hay:
+        return 60
+    return sum(1 for tok in tokens if tok in hay) * 15
+
+
+def rank_ha_entities(
+    states: list[dict[str, Any]],
+    domain_prefix: str,
+    target: str | None,
+    *,
+    exclude_unavailable: bool = False,
+    exclude_unknown: bool = False,
+    deprioritize_climate_home: bool = False,
+) -> list[dict[str, Any]]:
+    """Filter and rank Home Assistant state rows for a domain prefix and Dutch room/device query."""
+    raw_needle, canonical_room, tokens = normalize_room_tokens(target)
+    blocked_states: set[str] = set()
+    if exclude_unavailable:
+        blocked_states.add("unavailable")
+    if exclude_unknown:
+        blocked_states.add("unknown")
+
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for row in states:
+        eid = str(row.get("entity_id") or "")
+        if not eid.startswith(domain_prefix):
+            continue
+        if blocked_states and str(row.get("state") or "") in blocked_states:
+            continue
+        score = score_entity_match(row, raw_needle, tokens, canonical_room=canonical_room)
+        if score > 0:
+            scored.append((score, row))
+
+    if deprioritize_climate_home:
+        scored.sort(key=lambda x: (-x[0], 1 if str(x[1].get("entity_id") or "") == "climate.home" else 0))
+    else:
+        scored.sort(key=lambda x: -x[0])
+    return [row for _, row in scored]
+
+
+def ha_http_request(
+    base_url: str,
+    token: str,
+    method: str,
+    path: str,
+    *,
+    body: Mapping[str, Any] | bytes | None = None,
+    timeout: float = 5.0,
+    max_bytes: int = 2 * 1024 * 1024,
+    extra_headers: Mapping[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    """Perform one clean stdlib HTTP/HTTPS request against a Home Assistant REST endpoint."""
+    parsed = urlsplit((base_url or "").strip().rstrip("/"))
+    host = parsed.hostname or "127.0.0.1"
+    is_https = parsed.scheme == "https"
+    port = parsed.port or (443 if is_https else 8123)
+    base_path = parsed.path.rstrip("/")
+    rel_path = path if path.startswith("/") else f"/{path}"
+    full_path = f"{base_path}{rel_path}"
+
+    headers: dict[str, str] = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
+    raw_body: bytes | None = None
+    if isinstance(body, (bytes, bytearray)):
+        raw_body = bytes(body)
+    elif body is not None:
+        raw_body = json.dumps(dict(body)).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if extra_headers:
+        headers.update({str(k): str(v) for k, v in extra_headers.items()})
+
+    conn = (
+        http.client.HTTPSConnection(host, port=port, timeout=timeout)
+        if is_https
+        else http.client.HTTPConnection(host, port=port, timeout=timeout)
+    )
+    try:
+        conn.request(method.upper(), full_path, body=raw_body, headers=headers)
+        resp = conn.getresponse()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        payload = resp.read(max_bytes)
+        return resp.status, resp_headers, payload
+    except (OSError, ssl.SSLError, http.client.HTTPException):
+        return 0, {}, b""
+    finally:
+        conn.close()
+
+
+__all__ = [
+    "ROOM_STOP_WORDS",
+    "ROOM_SYNONYMS",
+    "detect_room_in_text",
+    "ha_http_request",
+    "normalize_room_tokens",
+    "rank_ha_entities",
+    "score_entity_match",
+]

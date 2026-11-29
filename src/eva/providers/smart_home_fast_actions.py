@@ -13,6 +13,13 @@ import re
 from typing import TYPE_CHECKING, Any
 from urllib import error, parse, request as urllib_request
 
+from eva.adapters.connectors.home_assistant_rooms import (
+    ROOM_STOP_WORDS as _STOP_WORDS,
+    ROOM_SYNONYMS as _ROOM_SYNONYMS,
+    normalize_room_tokens as _normalize_room_tokens,
+    rank_ha_entities as _rank_ha_entities,
+    score_entity_match as _score_entity_match,
+)
 from eva.application.conversation import (
     ConversationActionInputRejected,
     ConversationActionReceipt,
@@ -88,50 +95,26 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
     ),
 )
 
-_ROOM_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "woonkamer": ("woonkamer", "huiskamer", "beneden", "living", "zithoek", "pui", "stalamp", "ledsteip"),
-    "keuken": ("keuken", "kookeiland", "eettafel"),
-    "badkamer": ("badkamer", "douche", "bk1", "bk2", "bk3"),
-    "kantoor": ("kantoor", "werkkamer", "bureau"),
-    "lola": ("lola", "sk_lola", "slaapkamer_lola", "sk lola"),
-    "slaapkamer": ("master", "slaapkamer", "mb"),
-    "gang": ("gang", "hal", "achterdeur", "voordeur"),
-    "buiten": ("buiten", "tuin", "overkapping", "schutting", "palmboom"),
-    "schuur": ("schuur", "berging"),
-    "wc": ("wc", "toilet"),
-}
-_STOP_WORDS = frozenset({"de", "het", "een", "in", "op", "van", "lamp", "lampen", "licht", "lichten", "temperatuur", "thermostaat", "kamer"})
-
-
 def _normalize_tokens(target: str | None) -> tuple[str, tuple[str, ...]]:
-    raw = (target or "").strip().casefold()
-    if not raw or raw in {"alles", "alle", "huis", "thuis", "overzicht", "all"}:
-        return "", ()
-    words = [w for w in re.split(r"\W+", raw) if len(w) >= 2 and w not in _STOP_WORDS]
-    expanded: list[str] = [raw, *words]
-    for canonical, syns in _ROOM_SYNONYMS.items():
-        if raw == canonical or any(w in syns for w in words) or any(s in raw for s in syns):
-            expanded.extend(syns)
-    return raw, tuple(dict.fromkeys(t for t in expanded if t))
+    raw, _, tokens = _normalize_room_tokens(target)
+    return raw, tokens
 
 
 def _matches_entity(row: dict[str, Any], raw_needle: str, tokens: tuple[str, ...]) -> int:
-    if not raw_needle and not tokens:
-        return 1
-    eid = str(row.get("entity_id") or "").casefold()
-    attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
-    friendly = str(attrs.get("friendly_name") or "").casefold()
-    hay = f"{eid} {friendly}"
-    if raw_needle and (eid == raw_needle or friendly == raw_needle):
-        return 100
-    if raw_needle and raw_needle in hay:
-        return 60
-    return sum(1 for tok in tokens if tok in hay) * 15
+    return _score_entity_match(row, raw_needle, tokens)
 
 
 def _rank_domain(states: list[dict[str, Any]], prefix: str, raw_needle: str, tokens: tuple[str, ...], *, exclude_unavailable: bool = False) -> list[dict[str, Any]]:
+    if raw_needle or not tokens:
+        return _rank_ha_entities(
+            states,
+            prefix,
+            raw_needle,
+            exclude_unavailable=exclude_unavailable,
+            deprioritize_climate_home=True,
+        )
     scored = [
-        (_matches_entity(r, raw_needle, tokens), r)
+        (_score_entity_match(r, raw_needle, tokens), r)
         for r in states
         if str(r["entity_id"]).startswith(prefix)
         and (not exclude_unavailable or str(r.get("state") or "") != "unavailable")

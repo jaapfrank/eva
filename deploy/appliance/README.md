@@ -39,3 +39,16 @@ Genereer de hybride UEFI+GPT autoinstall-ISO (let op: deze optie wist de doel-pc
 powershell -ExecutionPolicy Bypass -File .\deploy\appliance\build-eva-usb.ps1 -DownloadUbuntuIso
 ```
 Schrijf `deploy\appliance\eva-usb-output\eva2-hp-mini-autoinstall.iso` met **Rufus** naar een USB-stick en gebruik **[`Zoek-Eva.cmd`](../../Zoek-Eva.cmd)** om het kastje op je thuisnetwerk automatisch te vinden.
+
+---
+
+## C. Actieve poorten & één uniforme architectuur (Appliance)
+
+| Service | Poort | Rol |
+| :--- | :--- | :--- |
+| `eva2-appliance-wizard.service` | `:8765` (HTTP LAN) / `:8766` (HTTPS Kiosk) | Enig actief 3D Hoofdscherm (`/`), `Eva Pocket` (`/?pocket=1`), 6-staps Wizard, `/beheer` en 1-klik updater |
+| `eva2-local-core.service` | `:44710` (loopback) | Eva Living Core (gesprekken, geheugen, tools, `"Hey Eva"` spraak) |
+| `eva2-local-gateway.service` | `:44712` (loopback) | Universele MCP- & Kluis-gateway (`discover_network_and_vault`, `use_vault_service`, `build_and_run_capability`, `beheer_gezins_kennisbank`) |
+| `eva2-local-hindsight` (Docker) | `:44672` (loopback) | Langetermijngeheugen (Hindsight) |
+
+*Oudere Managed-B/LiveKit-modules (`start-installer.py`, `installer_wizard.py`, `eva.voice_service`, `deploy/dashboard/holostage-lan.mjs`) blijven alleen staan voor historische release-bewijzen en worden door de appliance-services niet gestart.*

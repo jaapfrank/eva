@@ -1814,14 +1814,68 @@ HOLOSTAGE_HTML = """<!doctype html>
       }
     }
 
+    let fallbackRecognition = null;
+    function startBrowserDutchVoiceFallback() {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) {
+        setVoicePill('⚠️ Live spraak gebruikt nu tekst + Nederlandse stem — typ gerust hieronder of open de 3D Stage op /', false);
+        return false;
+      }
+      if (fallbackRecognition) {
+        try { fallbackRecognition.stop(); } catch (_e) {}
+        fallbackRecognition = null;
+        setVoicePill('🔇 Microfoon gepauzeerd', false);
+        return true;
+      }
+      stopNeuralSpeechQueue();
+      unlockStageAudio();
+      const rec = new SR();
+      rec.lang = 'nl-NL';
+      rec.continuous = false;
+      rec.interimResults = false;
+      fallbackRecognition = rec;
+      setVoicePill('🎙️ Luisteren in het Nederlands…', true);
+      rec.onresult = ev => {
+        const spoken = Array.from(ev.results || []).map(r => r[0]?.transcript || '').join(' ').trim();
+        fallbackRecognition = null;
+        if (spoken) {
+          setVoicePill('🧠 Eva denkt even mee…', true);
+          const inp = $('chat-input');
+          if (inp) {
+            inp.value = spoken;
+            $('chat-form')?.requestSubmit?.();
+          }
+        } else {
+          setVoicePill('🎙️ Tik om opnieuw te spreken', false);
+        }
+      };
+      rec.onerror = () => {
+        fallbackRecognition = null;
+        setVoicePill('⚠️ Spraakherkenning gestopt — tik opnieuw of typ hieronder', false);
+      };
+      rec.onend = () => {
+        if (fallbackRecognition === rec) {
+          fallbackRecognition = null;
+          setVoicePill('🎙️ Tik om te spreken (Nederlandse stem actief)', false);
+        }
+      };
+      try {
+        rec.start();
+        return true;
+      } catch (_e) {
+        fallbackRecognition = null;
+        return false;
+      }
+    }
+
     async function startLiveVoice() {
       if (liveSession) return;
       if (stageState?.viewer?.can_use_owner_voice === false) {
-        setVoicePill('⚠️ Live spraak staat uit op deze schermkoppeling — zet Spraak aan in ⚙️ Beheer', false);
+        startBrowserDutchVoiceFallback();
         return;
       }
       if (!window.LivekitClient) {
-        setVoicePill('⚠️ Spraakbibliotheek laadt nog of deze schermkoppeling heeft geen microfoontoegang', false);
+        startBrowserDutchVoiceFallback();
         return;
       }
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -1853,6 +1907,11 @@ HOLOSTAGE_HTML = """<!doctype html>
 
         const res = await fetch(`${VOICE_BASE}/session`, { method: 'POST' });
         if (!res.ok) {
+          if (res.status === 404 || res.status === 501 || res.status === 502 || res.status === 503) {
+            await endLiveVoice();
+            startBrowserDutchVoiceFallback();
+            return;
+          }
           const errData = await res.json().catch(() => ({}));
           throw new Error(errData.detail || 'Kon Eva spraaksessie niet openen.');
         }

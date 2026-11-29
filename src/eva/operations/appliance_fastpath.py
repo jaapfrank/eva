@@ -29,21 +29,16 @@ import urllib.request
 from urllib.parse import urlsplit
 import zipfile
 
+from eva.adapters.connectors.home_assistant_rooms import (
+    ROOM_SYNONYMS as _ROOM_SYNONYMS,
+    detect_room_in_text,
+    ha_http_request,
+    normalize_room_tokens,
+    rank_ha_entities,
+)
 from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
 
 _FORBIDDEN_HA_DOMAINS = frozenset({"lock", "alarm_control_panel", "script", "shell_command"})
-_ROOM_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "woonkamer": ("woonkamer", "huiskamer", "beneden", "living", "zithoek", "pui", "stalamp"),
-    "keuken": ("keuken", "kookeiland", "eettafel"),
-    "badkamer": ("badkamer", "douche", "bk1", "bk2", "bk3"),
-    "kantoor": ("kantoor", "werkkamer", "bureau"),
-    "lola": ("lola", "sk_lola", "slaapkamer_lola", "sk lola"),
-    "slaapkamer": ("master", "slaapkamer", "mb"),
-    "gang": ("gang", "hal", "achterdeur", "voordeur"),
-    "buiten": ("buiten", "tuin", "overkapping", "schutting", "oprit"),
-    "schuur": ("schuur", "berging", "garage"),
-    "wc": ("wc", "toilet"),
-}
 
 _WEATHER_STATE_NL: dict[str, str] = {
     "clear-night": "helder",
@@ -347,27 +342,24 @@ class ApplianceFastPathEngine:
     def _ha_request(
         self, url: str, token: str, method: str, path: str, body: dict[str, Any] | None = None
     ) -> tuple[int, Any]:
-        parsed = urlsplit(url)
-        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-        port = parsed.port or (443 if parsed.scheme == "https" else 8123)
-        conn = conn_cls(parsed.hostname or "127.0.0.1", port, timeout=3.5)
-        try:
-            headers = {
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/json",
-            }
-            payload_bytes: bytes | None = None
-            if body is not None:
-                headers["Content-Type"] = "application/json"
-                payload_bytes = json.dumps(body).encode("utf-8")
-            conn.request(method, path, body=payload_bytes, headers=headers)
-            resp = conn.getresponse()
-            raw = resp.read(2 * 1024 * 1024)
-            if 200 <= resp.status < 300 and raw:
-                return resp.status, json.loads(raw.decode("utf-8", errors="replace"))
-            return resp.status, None
-        finally:
-            conn.close()
+        status, _, raw = ha_http_request(url, token, method, path, body=body, timeout=3.5)
+        if 200 <= status < 300 and raw:
+            try:
+                return status, json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError:
+                return status, None
+        return status, None
+
+    def _readback_entity_states(
+        self, url: str, token: str, entity_ids: list[str]
+    ) -> list[dict[str, Any]]:
+        """Read back live Home Assistant states after a write effect to verify actual outcome."""
+        rows: list[dict[str, Any]] = []
+        for eid in entity_ids[:4]:
+            st, data = self._ha_request(url, token, "GET", f"/api/states/{eid}")
+            if st == 200 and isinstance(data, dict):
+                rows.append(data)
+        return rows
 
     def _fetch_ha_states(self, url: str, token: str, *, force_fresh: bool = False) -> list[dict[str, Any]]:
         now = time.monotonic()
@@ -382,48 +374,20 @@ class ApplianceFastPathEngine:
 
     @staticmethod
     def _match_room_tokens(target: str) -> tuple[str, tuple[str, ...]]:
-        raw = (target or "").strip().lower()
-        if not raw or raw in {"alles", "alle", "huis", "thuis", "binnen", "overzicht"}:
-            return "", ()
-        words = [w for w in re.split(r"\W+", raw) if len(w) >= 2 and w not in {"de", "het", "een", "in", "op", "van", "lamp", "lampen", "licht", "lichten", "kamer"}]
-        expanded: list[str] = [raw, *words]
-        canonical_room = raw
-        for room, syns in _ROOM_SYNONYMS.items():
-            if raw == room or any(w in syns for w in words) or any(s in raw for s in syns):
-                canonical_room = room
-                expanded.extend(syns)
-                break
-        return canonical_room, tuple(dict.fromkeys(x for x in expanded if x))
+        _, canonical_room, tokens = normalize_room_tokens(target)
+        return canonical_room, tokens
 
     @classmethod
     def _rank_entities(
         cls, states: list[dict[str, Any]], domain_prefix: str, target: str
     ) -> list[dict[str, Any]]:
-        room, tokens = cls._match_room_tokens(target)
-        scored: list[tuple[int, dict[str, Any]]] = []
-        for row in states:
-            eid = str(row.get("entity_id") or "")
-            if not eid.startswith(domain_prefix):
-                continue
-            st = str(row.get("state") or "")
-            if st in {"unavailable", "unknown"}:
-                continue
-            if not room and not tokens:
-                scored.append((10, row))
-                continue
-            attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
-            fname = str(attrs.get("friendly_name") or "")
-            hay = f"{eid} {fname}".lower()
-            if eid.lower() == room or fname.lower() == room:
-                score = 100
-            elif room and room in hay:
-                score = 65
-            else:
-                score = sum(15 for t in tokens if t in hay)
-            if score > 0:
-                scored.append((score, row))
-        scored.sort(key=lambda item: -item[0])
-        return [r for _, r in scored]
+        return rank_ha_entities(
+            states,
+            domain_prefix,
+            target,
+            exclude_unavailable=True,
+            exclude_unknown=True,
+        )
 
     # ------------------------------------------------------------------
     # 1. Explicit Fast Tool Executor for Realtime Voice (`<120ms`)
@@ -532,8 +496,22 @@ class ApplianceFastPathEngine:
             self._states_cache = None
             if not (200 <= st_code < 300):
                 return {"ok": False, "fout_nl": f"Home Assistant weigerde lichtactie (HTTP {st_code})."}
+            expected_state = "off" if actie == "lampen_uit" else "on"
+            readback_rows = self._readback_entity_states(url, token, eids)
+            verified_states = [
+                {"entity_id": str(r.get("entity_id") or ""), "state": str(r.get("state") or "")}
+                for r in readback_rows
+            ]
+            verified = bool(readback_rows) and all(str(r.get("state") or "") == expected_state for r in readback_rows)
             names = [str((r.get("attributes") or {}).get("friendly_name") or r["entity_id"]) for r in lights[:4]]
-            return {"ok": True, "uitgevoerd": svc, "lampen": names, "aantal": len(eids)}
+            return {
+                "ok": True,
+                "uitgevoerd": svc,
+                "lampen": names,
+                "aantal": len(eids),
+                "verified": verified,
+                "readback_states": verified_states,
+            }
 
         if actie == "stel_thermostaat_in":
             if not allow_effects:
@@ -552,10 +530,17 @@ class ApplianceFastPathEngine:
                 url, token, "POST", "/api/services/climate/set_temperature", {"entity_id": eid, "temperature": temp_c}
             )
             self._states_cache = None
+            if not (200 <= st_code < 300):
+                return {"ok": False, "fout_nl": f"Home Assistant weigerde thermostaatactie (HTTP {st_code})."}
+            rb = self._readback_entity_states(url, token, [eid])
+            rb_temp = (rb[0].get("attributes") or {}).get("temperature") if rb else None
+            verified = isinstance(rb_temp, (int, float)) and abs(float(rb_temp) - temp_c) <= 0.25
             return {
-                "ok": 200 <= st_code < 300,
+                "ok": True,
                 "thermostaat": (climates[0].get("attributes") or {}).get("friendly_name") or eid,
                 "ingesteld_op_c": temp_c,
+                "verified": verified,
+                "readback_target_c": rb_temp,
             }
 
         if actie == "activeer_scene":
@@ -850,12 +835,8 @@ class ApplianceFastPathEngine:
         url, token, allow_effects = ha
         t0 = time.monotonic()
 
-        # Detect target room if mentioned
-        detected_room = ""
-        for room, syns in _ROOM_SYNONYMS.items():
-            if any(re.search(rf"\b{re.escape(s)}\b", low) for s in syns):
-                detected_room = room
-                break
+        # Detect target room if mentioned (shared canonical synonyms across Core & FastPath)
+        detected_room = detect_room_in_text(low)
 
         # 1. Direct outdoor weather / temperature question
         if re.search(r"\b(?:hoe\s+(?:koud|warm)\s+is\s+het\s+buiten|wat\s+is\s+de\s+buitentemperatuur|hoe\s+is\s+het\s+weer\s+(?:nu|buiten|thuis))\b", low):
@@ -949,9 +930,16 @@ class ApplianceFastPathEngine:
                     }
                 )
                 if res.get("ok"):
+                    if res.get("verified") is True:
+                        reply_nl = f"Geregeld, het licht in de {detected_room} staat {desired} (geverifieerd)."
+                    elif res.get("readback_states"):
+                        reply_nl = f"Ik heb het schakelcommando voor de {detected_room} naar Home Assistant gestuurd, maar de terugleesstatus bevestigde '{desired}' nog niet helemaal."
+                    else:
+                        reply_nl = f"Geregeld, het licht in de {detected_room} is geschakeld ({desired})."
                     return {
-                        "reply_text": f"Geregeld, het licht in de {detected_room} staat {desired}!",
+                        "reply_text": reply_nl,
                         "fastpath_kind": "ha_lights_control",
+                        "verified": bool(res.get("verified", False)),
                         "latency_ms": round((time.monotonic() - t0) * 1000),
                     }
 

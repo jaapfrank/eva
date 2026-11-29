@@ -1604,6 +1604,161 @@ def test_phase1_phase2_universal_tools_memory_and_privacy_shield(tmp_path: Path)
     assert "Privéschild" in vis_blocked.json()["summary_nl"]
 
 
+def test_phase3_phase4_unified_ha_skills_settings_and_pocket(tmp_path: Path) -> None:
+    """Fase 3 & 4 regression check: shared HA rooms + readback, bridged skills, settings sync & unified Eva Pocket."""
+    import json
+    import os
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from eva.adapters.api.dashboard_cortex import _subscription_state_file
+    from eva.adapters.connectors.camera_snapshot_buffer import CameraSnapshotRingBuffer
+    from eva.adapters.connectors.home_assistant_rooms import ROOM_SYNONYMS, detect_room_in_text
+    from eva.application.conversation import ConversationTurn
+    from eva.bootstrap.camera_photo_runtime import CameraPhotoConversationActions
+    from eva.operations.appliance_fastpath import ApplianceFastPathEngine
+    from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
+    from eva.providers import smart_home_fast_actions as sh_fast
+
+    # 1. Single source of truth for HA room synonyms across Core & FastPath
+    assert sh_fast._ROOM_SYNONYMS is ROOM_SYNONYMS
+    assert detect_room_in_text("zet het licht op de oprit aan") == "buiten"
+    assert detect_room_in_text("zet de ledsteip in de zithoek aan") == "woonkamer"
+    assert detect_room_in_text("lamp in de garage uit") == "schuur"
+
+    # 2. FastPath performs real post-write readback verification (both verified & mismatch cases)
+    service = _service(tmp_path)
+    fp = ApplianceFastPathEngine(
+        runtime_root=service.runtime_root,
+        ha_config_loader=lambda: {"enabled": True, "url": "http://127.0.0.1:8123", "allow_effects": True},
+    )
+    (service.runtime_root / "secrets").mkdir(parents=True, exist_ok=True)
+    (service.runtime_root / "secrets" / "home-assistant-token").write_text("ha-test-tok", encoding="utf-8")
+
+    readback_state = {"light.woonkamer_pui": "on"}
+
+    def _fake_ha_req(url: str, token: str, method: str, path: str, body: dict | None = None):
+        if method == "GET" and path == "/api/states":
+            return 200, [
+                {"entity_id": "light.woonkamer_pui", "state": "off", "attributes": {"friendly_name": "Woonkamer Pui"}},
+            ]
+        if method == "POST" and path == "/api/services/light/turn_on":
+            return 200, []
+        if method == "GET" and path == "/api/states/light.woonkamer_pui":
+            return 200, {"entity_id": "light.woonkamer_pui", "state": readback_state["light.woonkamer_pui"]}
+        return 404, None
+
+    fp._ha_request = _fake_ha_req  # type: ignore[method-assign]
+    ok_res = fp.execute_fast_tool(
+        {"tool": "snel_huis_lezen_of_bedienen", "args": {"actie": "lampen_aan", "kamer_of_apparaat": "woonkamer"}}
+    )
+    assert ok_res["ok"] is True
+    assert ok_res["verified"] is True
+
+    readback_state["light.woonkamer_pui"] = "off"
+    mismatch_res = fp.execute_fast_tool(
+        {"tool": "snel_huis_lezen_of_bedienen", "args": {"actie": "lampen_aan", "kamer_of_apparaat": "woonkamer"}}
+    )
+    assert mismatch_res["ok"] is True
+    assert mismatch_res["verified"] is False
+
+    # 3. Custom capabilities bridge into unified skills-index.json AND Living Core active_context
+    hub = UniversalIntegrationHub(service.runtime_root)
+    cap_res = hub.handle_capability_tool(
+        {
+            "action": "create_or_update",
+            "capability_id": "energie_rekenaar",
+            "title": "Energie rekenaar",
+            "description": "Rekent stroomkosten per dag uit",
+            "python_code": (
+                "import statistics\n"
+                "def run_capability(ctx, params):\n"
+                "    avg_w = statistics.mean([float(params.get('watt', 100)), float(params.get('watt', 100))])\n"
+                "    return {'euro_per_dag': round(avg_w * 0.024 * 0.30, 2)}\n"
+            ),
+            "params_json": '{"watt": 200}',
+        }
+    )
+    assert cap_res["ok"] is True, cap_res
+    assert (hub.mp_dir / "skills-index.json").is_file()
+    idx_data = json.loads((hub.mp_dir / "skills-index.json").read_text(encoding="utf-8"))
+    assert any(c["capability_id"] == "energie_rekenaar" for c in idx_data["custom_capabilities"])
+
+    shared_buf = CameraSnapshotRingBuffer(hub.mp_dir / "camera-snapshots")
+    rt_stub = SimpleNamespace(_dashboard_owner_principal_id="owner-jaap", _delegated_work_owner_service=None)
+    actions = CameraPhotoConversationActions(lambda: rt_stub, buffer_factory=lambda: shared_buf)
+    old_mp = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY")
+    try:
+        os.environ["EVA_MODEL_PROVIDER_DIRECTORY"] = str(hub.mp_dir)
+        owner_turn = ConversationTurn.private(
+            tenant_id="tenant:test",
+            installation_id="install:test",
+            principal_id="owner-jaap",
+            conversation_id="dashboard:owner",
+            message_id="msg-cap-bridge",
+            text="Reken even uit wat 200 watt kost",
+            occurred_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        ctx_text = "\n".join(str(x) for x in actions.active_context(owner_turn))
+        assert "energie_rekenaar" in ctx_text
+        assert "build_and_run_capability" in ctx_text
+        assert _subscription_state_file() == hub.mp_dir / "subscription-llm-state.json"
+    finally:
+        if old_mp is None:
+            os.environ.pop("EVA_MODEL_PROVIDER_DIRECTORY", None)
+        else:
+            os.environ["EVA_MODEL_PROVIDER_DIRECTORY"] = old_mp
+
+    # 4. Character & household-head sync preserves external household rules & custom tone cues
+    service._sync_household_head_settings(
+        extra_rules=["Na 22:00 geen meldingen op de woonkamerspeaker"],
+        tone_override="Houd het 's avonds lekker rustig.",
+    )
+    # Re-syncing without extra_rules/tone_override must NOT silently wipe them
+    resynced = service._sync_household_head_settings()
+    hh_rules = resynced["eva_profile"]["household_rules"]
+    assert any("Na 22:00 geen meldingen" in r for r in hh_rules)
+    assert "lekker rustig" in resynced["eva_profile"]["tone_guidelines"]
+
+    # 5. Model selection files stay synchronized
+    service.save_model_budget({"monthly_spend_eur": 25, "mode": "codex", "reasoning_effort": "medium"})
+    sub_file = hub.mp_dir / "subscription-llm-state.json"
+    assert sub_file.is_file()
+    sub_json = json.loads(sub_file.read_text(encoding="utf-8"))
+    assert sub_json["selected_provider"] == "openai_codex"
+    assert sub_json["appliance_model_mode"] == "codex"
+
+    # 6. Unified Eva Pocket QR (`owner_pocket`), PWA manifest, and owner HoloStage Pocket redirect
+    client = _paired_client(service)
+    manifest_res = client.get("/internal/v1/appliance/pocket-manifest.json")
+    assert manifest_res.status_code == 200
+    assert manifest_res.json()["start_url"] == "/?pocket=1"
+
+    pkt_dev = client.post(
+        "/internal/v1/appliance/contact/device",
+        json={"mode": "owner_pocket", "label": "iPhone van Jaap"},
+    )
+    assert pkt_dev.status_code == 200
+    pkt_url = pkt_dev.json()["url"]
+    assert "/pair?pocket=1#EVA-PKT-" in pkt_url
+    pkt_code = pkt_url.split("#", 1)[1]
+
+    phone_client = TestClient(
+        create_appliance_wizard_app(service),
+        headers={"host": "127.0.0.1:8765", "origin": "http://127.0.0.1:8765"},
+        client=("192.168.1.77", 52222),
+    )
+    pair_pkt = phone_client.post("/internal/v1/appliance/pair", json={"code": pkt_code})
+    assert pair_pkt.status_code == 204
+    assert "Max-Age=2592000" in (pair_pkt.headers.get("set-cookie") or "")
+
+    # Paired owner visiting legacy /internal/v1/dashboard/holostage?mode=pocket redirects cleanly to /?pocket=1
+    redir_pkt = client.get("/internal/v1/dashboard/holostage?mode=pocket", follow_redirects=False)
+    assert redir_pkt.status_code == 302
+    assert redir_pkt.headers["location"] == "/?pocket=1"
+
+
+
 
 
 
