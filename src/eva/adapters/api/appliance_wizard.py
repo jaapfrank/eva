@@ -1849,6 +1849,13 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
         body = await _read_json(request, max_bytes=262_144)
         return await _acall(service.check_wake_audio, body)
 
+    @app.post("/internal/v1/appliance/living/stt")
+    async def post_living_stt(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        body = await _read_json(request, max_bytes=900_000)
+        return await _acall(service.transcribe_speech_audio, body)
+
     @app.post("/internal/v1/appliance/living/fast-action")
     async def post_living_fast_action(request: Request) -> JSONResponse:
         _require_session(request)

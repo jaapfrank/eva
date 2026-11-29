@@ -112,6 +112,15 @@ for raw_line in sys.stdin:
     try:
         req = json.loads(line)
         pcm = base64.b64decode(req.get("pcm_b64") or "")
+        if req.get("mode") == "transcribe":
+            rec_full.Reset()
+            rec_full.AcceptWaveform(pcm)
+            full_res = json.loads(rec_full.FinalResult() or "{}")
+            full_text = (full_res.get("text") or "").strip()
+            sys.stdout.write(json.dumps({"ok": True, "full_text": full_text}) + "\n")
+            sys.stdout.flush()
+            continue
+
         rec_gram.Reset()
         rec_gram.AcceptWaveform(pcm)
         gram_res = json.loads(rec_gram.FinalResult() or "{}")
@@ -312,6 +321,48 @@ class LocalDutchWakeWordDaemon:
             "remainder_nl": remainder,
             "sleep_requested": False,
             "latency_ms": latency_ms,
+        }
+
+    def transcribe_pcm16_b64(self, audio_pcm_b64: str) -> dict[str, Any]:
+        """Transcribe a Dutch 16 kHz mono PCM16 utterance locally via offline Vosk NL (`<60ms`)."""
+        t0 = time.monotonic()
+        clean_b64 = (audio_pcm_b64 or "").strip()
+        if not clean_b64:
+            return {"ok": True, "transcript": "", "latency_ms": 0}
+        try:
+            raw_pcm = base64.b64decode(clean_b64, validate=False)
+        except Exception:
+            return {"ok": False, "transcript": "", "latency_ms": 0}
+        if len(raw_pcm) < 3200 or len(raw_pcm) > 512_000:
+            return {"ok": True, "transcript": "", "latency_ms": 0}
+
+        with self._lock:
+            proc = self._ensure_worker_locked()
+            if proc is None or proc.stdin is None or proc.stdout is None:
+                return {
+                    "ok": False,
+                    "transcript": "",
+                    "warming_up": not (self.model_dir / "conf").is_dir(),
+                    "latency_ms": round((time.monotonic() - t0) * 1000),
+                }
+            try:
+                proc.stdin.write(json.dumps({"mode": "transcribe", "pcm_b64": clean_b64}) + "\n")
+                proc.stdin.flush()
+                resp_line = proc.stdout.readline().strip()
+                res = json.loads(resp_line) if resp_line else {}
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                self._proc = None
+                return {"ok": False, "transcript": "", "latency_ms": round((time.monotonic() - t0) * 1000)}
+
+        transcript = re.sub(r"\s+", " ", str(res.get("full_text") or "")).strip()
+        return {
+            "ok": bool(res.get("ok", True)),
+            "transcript": transcript,
+            "latency_ms": round((time.monotonic() - t0) * 1000),
         }
 
 

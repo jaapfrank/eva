@@ -1758,6 +1758,80 @@ def test_phase3_phase4_unified_ha_skills_settings_and_pocket(tmp_path: Path) -> 
     assert redir_pkt.headers["location"] == "/?pocket=1"
 
 
+def test_codex_v3_voice_bridge_protocol_and_local_stt(tmp_path: Path) -> None:
+    """Verify Codex v3 voice normalization, loopback delegation SSE bridge, and local STT route."""
+    import http.client
+    import json
+    from urllib.parse import urlsplit
+
+    from eva.operations.appliance_realtime_voice import (
+        _LoopbackEvaVoiceBridge,
+        normalize_codex_v3_voice,
+    )
+
+    # 1. Unsupported UI voice names map cleanly to valid Codex v3 voices
+    assert normalize_codex_v3_voice("marin") == "juniper"
+    assert normalize_codex_v3_voice("cedar") == "cove"
+    assert normalize_codex_v3_voice("sol") == "sol"
+
+    # 2. Loopback Eva voice bridge parses <realtime_delegation> and streams valid Responses SSE
+    seen_inputs: list[str] = []
+    bridge = _LoopbackEvaVoiceBridge(lambda text: (seen_inputs.append(text), f"Gezien: {text}")[1])
+    base_url = bridge.ensure_started()
+    parsed = urlsplit(base_url)
+
+    # Missing secret -> 401
+    conn = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port or 80, timeout=5.0)
+    try:
+        conn.request("POST", "/v1/responses", body=b"{}", headers={"Content-Type": "application/json"})
+        assert conn.getresponse().status == 401
+    finally:
+        conn.close()
+
+    # Valid secret + <realtime_delegation> -> 200 text/event-stream with response.completed
+    body = json.dumps(
+        {
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "<realtime_delegation><input>Zet de lamp in de woonkamer aan</input></realtime_delegation>",
+                        }
+                    ],
+                }
+            ]
+        }
+    ).encode("utf-8")
+    conn2 = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port or 80, timeout=5.0)
+    try:
+        conn2.request(
+            "POST",
+            "/v1/responses",
+            body=body,
+            headers={"Content-Type": "application/json", "X-Eva-Voice-Bridge": bridge.secret},
+        )
+        resp = conn2.getresponse()
+        raw_sse = resp.read().decode("utf-8")
+        assert resp.status == 200
+        assert "text/event-stream" in (resp.getheader("Content-Type") or "")
+        assert "event: response.completed" in raw_sse
+        assert "Gezien: Zet de lamp in de woonkamer aan" in raw_sse
+        assert seen_inputs == ["Zet de lamp in de woonkamer aan"]
+    finally:
+        conn2.close()
+
+    # 3. Local STT route `/internal/v1/appliance/living/stt` works cleanly
+    service = _service(tmp_path)
+    client = _paired_client(service)
+    stt_res = client.post("/internal/v1/appliance/living/stt", json={"audio_pcm_b64": ""})
+    assert stt_res.status_code == 200
+    assert stt_res.json()["ok"] is True
+    assert stt_res.json()["transcript"] == ""
+
+
+
 
 
 

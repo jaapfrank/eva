@@ -899,12 +899,18 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             ttsSpeaking = true;
             userUnlockedAudio = true;
             $('first-voice-unlock').hidden = true;
-            src.onended = () => {
+            let finished = false;
+            const done = () => {
+              if (finished) return;
+              finished = true;
+              clearTimeout(safetyTimer);
               if (currentSource === src) currentSource = null;
               if (speechQueue.length === 0) ttsSpeaking = false;
               resolve();
             };
-            src.start(0);
+            const safetyTimer = setTimeout(done, Math.max(2500, Math.round((decoded.duration || 3) * 1000) + 1800));
+            src.onended = done;
+            try { src.start(0); } catch (_e) { done(); }
           });
         }
       } finally {
@@ -1280,12 +1286,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const sess = liveCallSession;
       liveCallSession = null;
       ttsSpeaking = false;
+      if ($('btn-mic')) $('btn-mic').style.boxShadow = '';
       syncLiveCallUi(reasonMsg);
       const audioEl = $('rt-remote-audio');
       if (audioEl) {
         try { audioEl.pause(); audioEl.srcObject = null; } catch (_e) {}
       }
       if (sess) {
+        sess.onPcm16Chunk = null;
         if (sess.connectTimer) clearTimeout(sess.connectTimer);
         if (sess.bioTimer) clearInterval(sess.bioTimer);
         if (sess.hybridSr) {
@@ -1380,14 +1388,21 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         return;
       }
 
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        const httpsPort = stage?.main_display?.https_port || 8766;
+        const secureUrl = `https://${location.hostname}:${httpsPort}/`;
+        $('eva-subtitle').innerHTML = `⚠️ Je browser blokkeert de microfoon op onbeveiligde HTTP. Open Eva via <a href="${escapeHtml(secureUrl)}" style="color:#38bdf8; text-decoration:underline;">${escapeHtml(secureUrl)}</a> of op <code>http://127.0.0.1:8765</code>.`;
+        return;
+      }
+
       let stream;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
           video: false
         });
-      } catch (_e) {
-        $('eva-subtitle').textContent = 'Geef je browser toestemming voor de microfoon om handsfree met Eva te praten.';
+      } catch (micErr) {
+        $('eva-subtitle').textContent = `⚠️ Microfoon niet bereikbaar (${micErr?.name || 'geweigerd'}). Geef microfoontoestemming in je browser en probeer opnieuw.`;
         return;
       }
 
@@ -1408,7 +1423,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       };
       liveCallSession = sess;
       startIdleSleepWatchdog();
-      syncLiveCallUi(`⏳ Live verbinding openen met ${selModel}…`);
+      syncLiveCallUi(`🎙️ Microfoon actief — live verbinding openen met ${selModel}…`);
 
       // Background local 64-D speaker verification (100% local, identifies Jaap vs Lola vs visitor!)
       try {
@@ -1424,6 +1439,15 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           let sumSq = 0;
           for (let i = 0; i < inp.length; i += 4) sumSq += inp[i] * inp[i];
           const rms = Math.sqrt(sumSq / (inp.length / 4));
+          const micEl = $('btn-mic');
+          if (micEl) {
+            if (!ttsSpeaking && rms > 0.016) {
+              const glow = Math.min(28, Math.round(rms * 240));
+              micEl.style.boxShadow = `0 0 ${glow}px rgba(16, 185, 129, 0.9)`;
+            } else {
+              micEl.style.boxShadow = '';
+            }
+          }
           const ratio = inRate / 16000;
           const outLen = Math.floor(inp.length / ratio);
           const int16 = new Int16Array(outLen);
@@ -1486,30 +1510,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       liveReconnectAttempts = 0;
       touchConversationActivity();
 
-      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!SR) {
-        stopRealtimeLiveCall('⚠️ WebRTC UDP wordt geblokkeerd door het netwerk/de firewall. Typ onderaan of gebruik Chrome/Edge voor doorlopende spraak.');
-        return;
-      }
-
-      syncLiveCallUi('🟢 Doorlopend gesprek actief (Hybride HTTPS-spraak) — praat gewoon tegen Eva!');
-      waveUntil = performance.now() + 2200;
-
-      const sr = new SR();
-      sr.lang = 'nl-NL';
-      sr.continuous = true;
-      sr.interimResults = true;
-      sr.maxAlternatives = 1;
-      sess.hybridSr = sr;
       let turnBusy = false;
-      let interimDebounce = null;
-      let latestInterim = '';
-
       const dispatchUtterance = async rawUtterance => {
         const text = String(rawUtterance || '').trim();
         if (!text || turnBusy || liveCallSession !== sess) return;
-        if (interimDebounce) { clearTimeout(interimDebounce); interimDebounce = null; }
-        latestInterim = '';
         turnBusy = true;
         stopSpeaking();
         $('eva-subtitle').textContent = `🎙️ Jij: "${text}"`;
@@ -1529,43 +1533,176 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         }
       };
 
-      sr.onresult = async ev => {
-        if (liveCallSession !== sess) return;
-        touchConversationActivity();
-        for (let i = ev.resultIndex; i < ev.results.length; i++) {
-          const text = String(ev.results[i][0]?.transcript || '').trim();
-          if (!text) continue;
-          if (!ev.results[i].isFinal) {
-            if (ttsSpeaking && text.split(/\\s+/).length >= 3) stopSpeaking();
-            if (!ttsSpeaking && !turnBusy) {
-              latestInterim = text;
-              $('eva-subtitle').textContent = `🎙️ Jij: "${text}…"`;
-              if (interimDebounce) clearTimeout(interimDebounce);
-              // Chrome sometimes stalls before emitting isFinal on short Dutch phrases; commit cleanly after 1.05s pause!
-              interimDebounce = setTimeout(() => {
-                if (latestInterim && !turnBusy && !ttsSpeaking) {
-                  dispatchUtterance(latestInterim);
-                }
-              }, 1050);
-            }
-          } else if (!turnBusy && !ttsSpeaking) {
-            await dispatchUtterance(text);
+      // Engine B: 100% Local Offline Dutch Vosk STT over WebAudio VAD (works on Ubuntu Chromium, Firefox, Brave & offline LAN!)
+      const startLocalVoskVoiceLoop = () => {
+        if (liveCallSession !== sess || sess.voskFallbackActive) return;
+        sess.voskFallbackActive = true;
+        if (sess.hybridSr) {
+          try {
+            sess.hybridSr.onend = null;
+            sess.hybridSr.onresult = null;
+            sess.hybridSr.onerror = null;
+            sess.hybridSr.stop?.();
+            sess.hybridSr.abort?.();
+          } catch (_e) {}
+          sess.hybridSr = null;
+        }
+        syncLiveCallUi('🟢 Doorlopend gesprek actief (Lokale Nederlandse Spraak · Vosk) — praat gewoon tegen Eva!');
+        waveUntil = performance.now() + 2000;
+
+        let preRoll = [];
+        let speechChunks = [];
+        let speechSamples = 0;
+        let inSpeech = false;
+        let silenceFrames = 0;
+        let noiseFloor = 0.008;
+        let sttBusy = false;
+
+        sess.onPcm16Chunk = (int16, rms) => {
+          if (liveCallSession !== sess || !sess.voskFallbackActive) return;
+          if (ttsSpeaking || turnBusy) {
+            inSpeech = false;
+            speechChunks = [];
+            speechSamples = 0;
+            silenceFrames = 0;
+            return;
           }
-        }
-      };
-
-      sr.onerror = () => {};
-      sr.onend = () => {
-        if (liveCallSession === sess && sess.transport === 'hybrid_https') {
-          setTimeout(() => {
-            if (liveCallSession === sess) {
-              try { sr.start(); } catch (_e) {}
+          if (!inSpeech) {
+            noiseFloor = noiseFloor * 0.96 + Math.min(rms, 0.045) * 0.04;
+          }
+          const threshold = Math.max(0.014, noiseFloor * 2.5);
+          if (rms > threshold) {
+            if (!inSpeech) {
+              inSpeech = true;
+              speechChunks = [...preRoll];
+              speechSamples = speechChunks.reduce((acc, c) => acc + c.length, 0);
+              $('eva-subtitle').textContent = '🟢 Eva luistert…';
             }
-          }, 120);
-        }
+            silenceFrames = 0;
+            speechChunks.push(int16);
+            speechSamples += int16.length;
+          } else if (inSpeech) {
+            speechChunks.push(int16);
+            speechSamples += int16.length;
+            silenceFrames += 1;
+          } else {
+            preRoll.push(int16);
+            if (preRoll.length > 4) preRoll.shift();
+          }
+
+          // Commit spoken Dutch phrase after ~0.55s silence (5 frames @ 4096/48kHz) or max 8s
+          if (inSpeech && (silenceFrames >= 5 || speechSamples >= 128000)) {
+            const captured = speechChunks;
+            const totalSmp = speechSamples;
+            inSpeech = false;
+            speechChunks = [];
+            speechSamples = 0;
+            silenceFrames = 0;
+            if (!sttBusy && totalSmp >= 5600) {
+              sttBusy = true;
+              $('eva-subtitle').textContent = '🧠 Even verstaan…';
+              const b64 = floatTo16BitPcmB64(captured, totalSmp);
+              fetch('/internal/v1/appliance/living/stt', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ audio_pcm_b64: b64 })
+              }).then(r => r.json()).then(async d => {
+                const tr = String(d?.transcript || '').trim();
+                if (tr) {
+                  await dispatchUtterance(tr);
+                } else if (liveCallSession === sess) {
+                  $('eva-subtitle').textContent = '🟢 Eva luistert (Lokale Spraak) — zeg gerust iets!';
+                }
+              }).catch(() => {
+                if (liveCallSession === sess) {
+                  $('eva-subtitle').textContent = '🟢 Eva luistert (Lokale Spraak) — probeer nog een keer.';
+                }
+              }).finally(() => {
+                sttBusy = false;
+              });
+            }
+          }
+        };
       };
 
-      try { sr.start(); } catch (_e) {}
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) {
+        startLocalVoskVoiceLoop();
+      } else {
+        syncLiveCallUi('🟢 Doorlopend gesprek actief (Hybride Spraak) — praat gewoon tegen Eva!');
+        waveUntil = performance.now() + 2200;
+
+        const sr = new SR();
+        sr.lang = 'nl-NL';
+        sr.continuous = true;
+        sr.interimResults = true;
+        sr.maxAlternatives = 1;
+        sess.hybridSr = sr;
+        let interimDebounce = null;
+        let latestInterim = '';
+        let srHealthy = false;
+        let srErrorCount = 0;
+
+        sr.onstart = () => { srHealthy = true; srErrorCount = 0; };
+        sr.onresult = async ev => {
+          if (liveCallSession !== sess || sess.voskFallbackActive) return;
+          touchConversationActivity();
+          srHealthy = true;
+          for (let i = ev.resultIndex; i < ev.results.length; i++) {
+            const text = String(ev.results[i][0]?.transcript || '').trim();
+            if (!text) continue;
+            if (!ev.results[i].isFinal) {
+              if (ttsSpeaking && text.split(/\\s+/).length >= 3) stopSpeaking();
+              if (!ttsSpeaking && !turnBusy) {
+                latestInterim = text;
+                $('eva-subtitle').textContent = `🎙️ Jij: "${text}…"`;
+                if (interimDebounce) clearTimeout(interimDebounce);
+                interimDebounce = setTimeout(() => {
+                  if (latestInterim && !turnBusy && !ttsSpeaking && !sess.voskFallbackActive) {
+                    const commitTxt = latestInterim;
+                    latestInterim = '';
+                    dispatchUtterance(commitTxt);
+                  }
+                }, 950);
+              }
+            } else if (!turnBusy && !ttsSpeaking) {
+              if (interimDebounce) { clearTimeout(interimDebounce); interimDebounce = null; }
+              latestInterim = '';
+              await dispatchUtterance(text);
+            }
+          }
+        };
+
+        sr.onerror = ev => {
+          if (liveCallSession !== sess || sess.voskFallbackActive) return;
+          const code = String(ev?.error || '');
+          if (code === 'no-speech' || code === 'aborted') return;
+          srErrorCount += 1;
+          // Ubuntu Chromium / Brave / offline browsers reject Google SpeechRecognition with network/service-not-allowed!
+          if (['network', 'service-not-allowed', 'language-not-supported', 'audio-capture'].includes(code) || srErrorCount >= 2) {
+            startLocalVoskVoiceLoop();
+          }
+        };
+        sr.onend = () => {
+          if (liveCallSession === sess && sess.transport === 'hybrid_https' && !sess.voskFallbackActive) {
+            if (!srHealthy && srErrorCount > 0) {
+              startLocalVoskVoiceLoop();
+              return;
+            }
+            setTimeout(() => {
+              if (liveCallSession === sess && !sess.voskFallbackActive) {
+                try { sr.start(); } catch (_e) { startLocalVoskVoiceLoop(); }
+              }
+            }, 140);
+          }
+        };
+
+        try {
+          sr.start();
+        } catch (_e) {
+          startLocalVoskVoiceLoop();
+        }
+      }
 
       if (sess.initialUserPrompt) {
         const initP = sess.initialUserPrompt;
@@ -1575,18 +1712,16 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         speakDutch(
           sess.wokenByVoice
             ? `Ja ${stage?.household?.owner_name || 'Jaap'}, zeg het eens!`
-            : `Ik luister live met je mee, ${stage?.household?.owner_name || 'Jaap'}! Praat gewoon tegen me zonder op knoppen te klikken.`
+            : `Ik luister live met je mee, ${stage?.household?.owner_name || 'Jaap'}! Praat maar gewoon.`
         );
       }
     }
 
     async function startOpenAiOrCodexWebrtcSession(sess, ctx) {
       try {
-        const pc = new RTCPeerConnection({
-          iceServers: [
-            { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }
-          ]
-        });
+        // OpenAI / Codex Realtime uses `a=ice-lite` with public UDP edge candidates:
+        // zero external STUN servers avoids slow STUN timeouts and cuts offer prep to <15ms!
+        const pc = new RTCPeerConnection({ iceServers: [] });
         sess.pc = pc;
         pc.addTrack(sess.stream.getAudioTracks()[0], sess.stream);
 
@@ -1604,17 +1739,28 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           } catch (_e) {}
         };
 
+        const handleConnDrop = () => {
+          if (liveCallSession !== sess || sess.transport !== 'webrtc') return;
+          if (sess.preferHybridFallback || !sess.connected) {
+            startHybridContinuousVoiceSession(sess);
+          } else {
+            scheduleLiveCallReconnect();
+          }
+        };
+
         pc.onconnectionstatechange = () => {
           if (liveCallSession !== sess || sess.transport !== 'webrtc') return;
           if (['failed', 'disconnected'].includes(pc.connectionState)) {
-            if (sess.preferHybridFallback || !sess.connected) {
-              startHybridContinuousVoiceSession(sess);
-            } else {
-              scheduleLiveCallReconnect();
-            }
+            handleConnDrop();
           } else if (pc.connectionState === 'connected') {
             sess.connected = true;
             liveReconnectAttempts = 0;
+          }
+        };
+        pc.oniceconnectionstatechange = () => {
+          if (liveCallSession !== sess || sess.transport !== 'webrtc') return;
+          if (pc.iceConnectionState === 'failed') {
+            handleConnDrop();
           }
         };
 
@@ -1625,7 +1771,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
 
-        // OpenAI Realtime uses `a=ice-lite`: finish ~60ms after the first local candidate (260ms max cap)!
+        // With iceServers=[], local host candidates gather in ~5-35ms (120ms max cap).
         if (pc.iceGatheringState !== 'complete') {
           await new Promise(resolve => {
             let done = false;
@@ -1641,10 +1787,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             const onCand = ev => {
               if (!ev.candidate) { finish(); return; }
               if (ev.candidate.candidate) {
-                setTimeout(finish, 60);
+                setTimeout(finish, 30);
               }
             };
-            const tmr = setTimeout(finish, 260);
+            const tmr = setTimeout(finish, 120);
             pc.addEventListener('icegatheringstatechange', onGather);
             pc.addEventListener('icecandidate', onCand);
           });
@@ -1662,25 +1808,70 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         });
         const data = await res.json();
         if (!res.ok) {
-          if (window.SpeechRecognition || window.webkitSpeechRecognition) {
-            startHybridContinuousVoiceSession(sess);
-            return;
-          }
-          throw new Error(data.detail || 'Kon GPT Realtime sessie niet starten.');
+          startHybridContinuousVoiceSession(sess);
+          return;
         }
         if (liveCallSession !== sess) return;
         sess.sessionId = data.session_id;
+        const isCodexV3 = data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc';
+        sess.protocol = isCodexV3 ? 'codex_v3' : 'openai_realtime';
 
-        // Watchdog: if UDP/STUN is blocked by router/VPN and DataChannel doesn't open in 4.5s, fall back seamlessly!
+        // Watchdog: if UDP/3478 is blocked by firewall/VPN and DataChannel doesn't open in 3.5s, switch to Hybrid/Vosk!
         sess.connectTimer = setTimeout(() => {
           if (liveCallSession === sess && sess.transport === 'webrtc' && dc.readyState !== 'open') {
             startHybridContinuousVoiceSession(sess);
           }
-        }, 4500);
+        }, 3500);
+
+        const syncSpokenTurnMemory = (spokenUser, finishedEva) => {
+          const cleanEva = String(finishedEva || '').trim();
+          const cleanUser = String(spokenUser || '').trim();
+          if (!cleanEva && !cleanUser) return;
+          fetch('/internal/v1/appliance/living/memory-sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              channel: 'Live Spraak',
+              user_text: cleanUser,
+              eva_reply: cleanEva
+            })
+          }).catch(() => {});
+        };
 
         const triggerInitialTurnOnce = () => {
           if (sess.initialTurnSent || sess.isReconnect || dc.readyState !== 'open') return;
           sess.initialTurnSent = true;
+          if (isCodexV3) {
+            const ownerName = stage?.household?.owner_name || 'Jaap';
+            if (sess.initialUserPrompt) {
+              // Forward the spoken wake remainder as a user request to Codex v3
+              dc.send(JSON.stringify({
+                type: 'session.context.append',
+                channel: 'commentary',
+                content: [{ type: 'input_text', text: `De spreker vroeg net: ${sess.initialUserPrompt}. Beantwoord dit direct of delegeer direct als het om huis/geheugen/tools gaat.` }]
+              }));
+              dc.send(JSON.stringify({
+                type: 'session.context.append',
+                channel: 'speakable',
+                content: [{ type: 'input_text', text: sess.initialUserPrompt }]
+              }));
+            } else {
+              const greetLine = sess.wokenByVoice
+                ? `Ja ${ownerName}, zeg het eens!`
+                : `Hoi ${ownerName}, ik luister live met je mee!`;
+              dc.send(JSON.stringify({
+                type: 'session.context.append',
+                channel: 'commentary',
+                content: [{ type: 'input_text', text: `Spreek deze korte Nederlandse begroeting precies één keer warm uit en luister daarna: ${JSON.stringify(greetLine)}` }]
+              }));
+              dc.send(JSON.stringify({
+                type: 'session.context.append',
+                channel: 'speakable',
+                content: [{ type: 'input_text', text: greetLine }]
+              }));
+            }
+            return;
+          }
           if (sess.initialUserPrompt) {
             dc.send(JSON.stringify({
               type: 'conversation.item.create',
@@ -1704,6 +1895,18 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           sess.connected = true;
           liveReconnectAttempts = 0;
           touchConversationActivity();
+          if (isCodexV3) {
+            // Codex v3 prompt/voice are already configured in `thread/realtime/start`; wait cleanly for `session.started`!
+            syncLiveCallUi(`🟢 Doorlopend gesprek actief (${data.model}) — ik luister mee!`);
+            waveUntil = performance.now() + 2000;
+            // Fallback greeting only if `session.started` already arrived or doesn't arrive within 900ms
+            setTimeout(() => {
+              if (liveCallSession === sess && dc.readyState === 'open' && !sess.initialTurnSent) {
+                triggerInitialTurnOnce();
+              }
+            }, 900);
+            return;
+          }
           if (data.session_update) {
             sess.activeSchema = data.session_update.session?.type === 'realtime' ? 'ga' : 'beta';
             dc.send(JSON.stringify(data.session_update));
@@ -1719,6 +1922,92 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           try { ev = JSON.parse(msgEv.data); } catch (_e) { return; }
           const t = ev.type || '';
 
+          // --- A. Codex v3 FramelessBidi WebRTC protocol ---
+          if (isCodexV3) {
+            if (t === 'session.started') {
+              touchConversationActivity();
+              sess.v3Started = true;
+              syncLiveCallUi(`🟢 Doorlopend gesprek actief (${data.model}) — praat maar!`);
+              triggerInitialTurnOnce();
+              return;
+            }
+            if (t === 'turn.created') {
+              touchConversationActivity();
+              const role = ev.turn?.role || '';
+              if (role === 'user') {
+                stopSpeaking();
+                evaTranscriptBuf = '';
+                $('eva-subtitle').textContent = '🟢 Eva hoort je…';
+              } else if (role === 'assistant') {
+                ttsSpeaking = true;
+                evaTranscriptBuf = '';
+              }
+              return;
+            }
+            if (t === 'input_transcript.added') {
+              touchConversationActivity();
+              const piece = String(ev.transcript || ev.delta || ev.text || '').trim();
+              if (piece) $('eva-subtitle').textContent = `🎙️ Jij: "${piece}"`;
+              return;
+            }
+            if (t === 'output_transcript.added') {
+              touchConversationActivity();
+              const piece = String(ev.delta || ev.transcript || ev.text || '');
+              if (piece) {
+                ttsSpeaking = true;
+                evaTranscriptBuf += piece;
+                $('eva-subtitle').textContent = evaTranscriptBuf.trim();
+              }
+              return;
+            }
+            if (t === 'delegation.created') {
+              touchConversationActivity();
+              $('eva-subtitle').textContent = '🧠 Eva kijkt even in huis & geheugen…';
+              return;
+            }
+            if (t === 'turn.done') {
+              touchConversationActivity();
+              const role = ev.turn?.role || '';
+              const finalText = String(ev.turn?.transcript || '').trim();
+              if (role === 'user') {
+                if (finalText) {
+                  sess.lastUserTranscript = finalText;
+                  $('eva-subtitle').textContent = `🎙️ Jij: "${finalText}"`;
+                  if (wakeSentinelEnabled && GOODBYE_PHRASE_RE.test(finalText)) {
+                    sess.sleepAfterReply = true;
+                  }
+                }
+              } else if (role === 'assistant') {
+                ttsSpeaking = false;
+                const finishedEva = finalText || evaTranscriptBuf.trim();
+                if (finishedEva) {
+                  $('eva-subtitle').textContent = finishedEva;
+                  const spokenUser = (sess.lastUserTranscript || '').trim();
+                  sess.lastUserTranscript = '';
+                  syncSpokenTurnMemory(spokenUser, finishedEva);
+                }
+                evaTranscriptBuf = '';
+                if (sess.sleepAfterReply) {
+                  setTimeout(() => {
+                    if (liveCallSession === sess) {
+                      stopRealtimeLiveCall('💤 Tot zo! Ik luister op de achtergrond weer lokaal naar "Hé Eva".');
+                    }
+                  }, 900);
+                }
+              }
+              return;
+            }
+            if (t === 'error' || t === 'session.closed') {
+              console.warn('[Eva Codex v3 voice]', t, ev);
+              if (!sess.v3Started || t === 'session.closed') {
+                startHybridContinuousVoiceSession(sess);
+              }
+              return;
+            }
+            return;
+          }
+
+          // --- B. Direct OpenAI Platform `/v1/realtime` WebRTC protocol ---
           if (t === 'session.created' && dc.readyState === 'open') {
             const serverIsGa = ev.session?.type === 'realtime' || !!ev.session?.audio;
             if (serverIsGa && sess.activeSchema !== 'ga' && data.session_update_ga) {
@@ -1732,6 +2021,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           }
 
           if (t === 'error') {
+            console.warn('[Eva OpenAI Realtime error]', ev);
             if (!sess.sentAltSchema && dc.readyState === 'open') {
               sess.sentAltSchema = true;
               const alt = sess.activeSchema === 'ga' ? data.session_update_beta : data.session_update_ga;
@@ -1772,15 +2062,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             if (finishedEva && (t === 'response.done' || t === 'response.audio.done' || t === 'response.output_audio.done')) {
               const spokenUser = (sess.lastUserTranscript || '').trim();
               sess.lastUserTranscript = '';
-              fetch('/internal/v1/appliance/living/memory-sync', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  channel: 'Live Spraak',
-                  user_text: spokenUser,
-                  eva_reply: finishedEva
-                })
-              }).catch(() => {});
+              syncSpokenTurnMemory(spokenUser, finishedEva);
             }
             evaTranscriptBuf = '';
             if (sess.sleepAfterReply && t === 'response.done') {

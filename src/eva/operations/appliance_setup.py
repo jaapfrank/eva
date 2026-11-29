@@ -419,7 +419,10 @@ class ApplianceSetupService:
         self._codex_login: _CodexLoginProcess | None = None
         self._telegram_magic: _TelegramMagicLinkSession | None = None
         self._pairing_code_plain: str | None = None
-        self._realtime_hub = RealtimeVoiceHub(self.runtime_root)
+        self._realtime_hub = RealtimeVoiceHub(
+            self.runtime_root,
+            delegated_turn_handler=self._execute_codex_voice_delegation,
+        )
         self._wake_daemon = LocalDutchWakeWordDaemon(
             self.runtime_root, auto_warm=not dry_run_apply
         )
@@ -6629,10 +6632,23 @@ class ApplianceSetupService:
         sid = str(payload.get("session_id") or "").strip() or None
         return self._realtime_hub.stop_session(sid)
 
+    def _execute_codex_voice_delegation(self, text: str) -> str:
+        """Bridge Codex v3 WebRTC voice delegation directly into Eva's FastPath + Living Core."""
+        clean = str(text or "").strip()
+        if not clean:
+            return "Sorry, ik verstond je net niet helemaal. Kun je dat nog eens zeggen?"
+        res = self.handle_living_turn({"text": clean[:900]})
+        return str(res.get("reply_text") or "Geregeld!").strip()
+
     def check_wake_audio(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Verify a short local speech burst for 'Hé Eva' offline via Vosk NL (`0` cloud tokens)."""
         pcm_b64 = str(payload.get("audio_pcm_b64") or "")
         return self._wake_daemon.check_pcm16_b64(pcm_b64)
+
+    def transcribe_speech_audio(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Transcribe a short Dutch speech utterance offline via local Vosk NL (`0` cloud tokens)."""
+        pcm_b64 = str(payload.get("audio_pcm_b64") or "")
+        return self._wake_daemon.transcribe_pcm16_b64(pcm_b64)
 
     def execute_fast_action(
         self, payload: Mapping[str, Any], *, base_origin: str | None = None

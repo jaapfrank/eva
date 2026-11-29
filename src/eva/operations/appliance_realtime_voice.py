@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+import hmac
 import http.client
+import http.server
 import json
 from pathlib import Path
 import re
@@ -28,6 +30,28 @@ import time
 from typing import Any, Callable, Mapping
 from urllib.parse import quote
 from uuid import uuid4
+import xml.etree.ElementTree as ET
+
+
+CODEX_V3_SUPPORTED_VOICES: frozenset[str] = frozenset(
+    {"juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol", "cove"}
+)
+_CODEX_V3_VOICE_ALIASES: dict[str, str] = {
+    "marin": "juniper",
+    "coral": "breeze",
+    "cedar": "cove",
+    "sage": "spruce",
+    "alloy": "vale",
+    "shimmer": "maple",
+}
+
+
+def normalize_codex_v3_voice(voice: str | None) -> str:
+    """Map UI voice choices to a voice accepted by Codex `version='v3'` WebRTC."""
+    raw = (voice or "").strip().lower()
+    if raw in CODEX_V3_SUPPORTED_VOICES:
+        return raw
+    return _CODEX_V3_VOICE_ALIASES.get(raw, "juniper")
 
 
 REALTIME_MODEL_CATALOG: tuple[dict[str, Any], ...] = (
@@ -243,6 +267,35 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         lines.append(
             "LET OP: Visite-modus (Privéschild) staat NU AAN. Deel geen privé-agenda's of vertrouwelijke gezinszaken hardop."
         )
+    if rules:
+        lines.append("Actieve huisafspraken: " + "; ".join(rules))
+    return "\n".join(lines)
+
+
+def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
+    """Build concise Dutch instructions tailored to Codex `v3` WebRTC internal delegation."""
+    eva = stage_snapshot.get("eva") or {}
+    hh = stage_snapshot.get("household") or {}
+    eva_name = str(eva.get("display_name") or "Eva")
+    owner_name = str(hh.get("owner_name") or "Jaap")
+    family = [str(x) for x in (hh.get("family_members") or []) if str(x).strip()]
+    fam_str = f" en {', '.join(family)}" if family else ""
+    temperament = ", ".join(str(x) for x in (eva.get("temperament") or ["warm", "betrokken", "nuchter"]))
+    humour = str(eva.get("humour") or "subtiele, warme Nederlandse humor")
+    rules = [str(r) for r in (hh.get("custom_rules") or [])[:8]]
+    guest_on = bool(hh.get("guest_mode_active", False))
+
+    lines = [
+        f"Je bent {eva_name}, de warme, vlotte digitale huisgenoot van {owner_name}{fam_str}.",
+        f"Karakter: {temperament}. Humor: {humour}.",
+        "Spreek altijd natuurlijk, warm, bondig Nederlands (Nederland) in de ik-vorm, zonder robottoon of opsommingen.",
+        "Je gekoppelde backend is jouw eigen brein, geheugen, Home Assistant, camera's, kluis, modules en zelfbouw-vaardigheden — nooit een andere assistent.",
+        "Reageer op begroetingen, bedankjes, gezellige korte praatjes en afscheid direct en natuurlijk zonder delegatie.",
+        "Voor ALLE inhoudelijke vragen of acties — slim huis (lampen, thermostaat, weer, sensoren), camera's bekijken, gezinsgeheugen, gezins-kennisbank, Eva-modules aanzetten, Hey Eva koppelen, UniFi, agenda, e-mail, internet opzoeken of een eigen Python-vaardigheid draaien/bouwen — roep je METEEN delegatie aan met het volledige verzoek van de spreker.",
+        "Zeg nooit 'dat kan ik niet' voordat je hebt gedelegeerd. Geef het teruggekomen antwoord natuurlijk en bondig in gesproken Nederlands door zonder interne termen of toolnamen op te lezen.",
+    ]
+    if guest_on:
+        lines.append("LET OP: Visite-modus (Privéschild) staat AAN — deel geen privézaken of agenda's hardop.")
     if rules:
         lines.append("Actieve huisafspraken: " + "; ".join(rules))
     return "\n".join(lines)
@@ -684,15 +737,204 @@ class _WarmCodexWorker:
             pass
 
 
+class _LoopbackEvaVoiceBridge:
+    """Tiny stdlib loopback Responses SSE endpoint so Codex `v3` WebRTC delegates directly to Eva's Core/FastPath."""
+
+    def __init__(self, handler_fn: Callable[[str], str]) -> None:
+        self._handler_fn = handler_fn
+        self.secret = secrets.token_urlsafe(32)
+        self._server: http.server.ThreadingHTTPServer | None = None
+        self.base_url: str = ""
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _extract_delegation_text(body: Mapping[str, Any]) -> str:
+        items = body.get("input")
+        if not isinstance(items, list):
+            return ""
+        users = [it for it in items if isinstance(it, Mapping) and it.get("role") == "user"]
+        if not users:
+            return ""
+        content = users[-1].get("content")
+        if isinstance(content, str):
+            raw = content.strip()
+        elif isinstance(content, list):
+            texts = [
+                str(c.get("text") or "").strip()
+                for c in content
+                if isinstance(c, Mapping) and c.get("type") in {"input_text", "text"} and str(c.get("text") or "").strip()
+            ]
+            deleg = [t for t in texts if t.startswith("<realtime_delegation>")]
+            raw = deleg[-1] if deleg else (texts[-1] if texts else "")
+        else:
+            raw = ""
+        if raw.startswith("<realtime_delegation>"):
+            try:
+                root = ET.fromstring(raw)
+                inner = (root.findtext("input") or "").strip()
+                if inner:
+                    return inner[:4096]
+            except ET.ParseError:
+                pass
+        return raw[:4096]
+
+    @staticmethod
+    def _build_sse_payload(reply_text: str, req_id: str) -> bytes:
+        msg = {
+            "id": f"msg_{req_id}",
+            "type": "message",
+            "role": "assistant",
+            "phase": "final_answer",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": reply_text, "annotations": []}],
+        }
+        resp_obj = {
+            "id": f"resp_{req_id}",
+            "object": "response",
+            "status": "completed",
+            "output": [msg],
+            "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+        }
+        events = [
+            {"type": "response.created", "response": {**resp_obj, "status": "in_progress", "output": []}},
+            {"type": "response.output_item.added", "output_index": 0, "item": {**msg, "status": "in_progress", "content": []}},
+            {
+                "type": "response.content_part.added",
+                "item_id": msg["id"],
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": "", "annotations": []},
+            },
+            {
+                "type": "response.output_text.delta",
+                "item_id": msg["id"],
+                "output_index": 0,
+                "content_index": 0,
+                "delta": reply_text,
+            },
+            {
+                "type": "response.output_text.done",
+                "item_id": msg["id"],
+                "output_index": 0,
+                "content_index": 0,
+                "text": reply_text,
+            },
+            {"type": "response.output_item.done", "output_index": 0, "item": msg},
+            {"type": "response.completed", "response": resp_obj},
+        ]
+        chunks: list[bytes] = []
+        for seq, ev in enumerate(events):
+            ev["sequence_number"] = seq
+            chunks.append(f"event: {ev['type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8"))
+        return b"".join(chunks)
+
+    def ensure_started(self) -> str:
+        with self._lock:
+            if self._server is not None and self.base_url:
+                return self.base_url
+            bridge = self
+
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                    return
+
+                def do_POST(self) -> None:  # noqa: N802
+                    if self.path.split("?", 1)[0] != "/v1/responses":
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    hdr_secret = self.headers.get("X-Eva-Voice-Bridge") or ""
+                    if not hmac.compare_digest(hdr_secret, bridge.secret):
+                        self.send_response(401)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    try:
+                        clen = min(2 * 1024 * 1024, max(0, int(self.headers.get("Content-Length") or "0")))
+                        raw_body = self.rfile.read(clen) if clen else b"{}"
+                        body = json.loads(raw_body.decode("utf-8", errors="replace"))
+                        user_text = bridge._extract_delegation_text(body) if isinstance(body, dict) else ""
+                    except Exception:
+                        self.send_response(400)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if not user_text:
+                        reply = "Sorry, ik verstond je net niet helemaal. Kun je dat nog eens zeggen?"
+                    else:
+                        try:
+                            reply = str(bridge._handler_fn(user_text) or "").strip() or "Geregeld!"
+                        except Exception:
+                            reply = "Sorry, er ging even iets mis bij het ophalen. Probeer het gerust nog een keer."
+                    payload = bridge._build_sse_payload(reply, uuid4().hex[:16])
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            srv.daemon_threads = True
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True, name="eva-codex-voice-bridge").start()
+            self._server = srv
+            self.base_url = f"http://127.0.0.1:{port}/v1"
+            return self.base_url
+
+    def config_toml_text(self) -> str:
+        url = self.ensure_started()
+        return "\n".join(
+            [
+                'model_provider = "eva_voice"',
+                'model = "gpt-6.1-sol"',
+                'experimental_realtime_webrtc_call_base_url = "https://chatgpt.com/backend-api/codex"',
+                'web_search = "disabled"',
+                "",
+                "[features]",
+                "shell_tool = false",
+                "apps = false",
+                "plugins = false",
+                "remote_plugin = false",
+                "",
+                "[model_providers.eva_voice]",
+                'name = "EVA voice bridge"',
+                f"base_url = {json.dumps(url)}",
+                'wire_api = "responses"',
+                "requires_openai_auth = true",
+                "supports_websockets = false",
+                "request_max_retries = 0",
+                "stream_max_retries = 0",
+                "",
+                "[model_providers.eva_voice.http_headers]",
+                f'"X-Eva-Voice-Bridge" = {json.dumps(self.secret)}',
+                "",
+            ]
+        )
+
+
 class RealtimeVoiceHub:
     """Negotiates WebRTC (`gpt-realtime-2.1`, `gpt-realtime-2.1-mini`, Codex OAuth) & Gemini 3.8 Live WebSockets."""
 
-    def __init__(self, runtime_root: Path) -> None:
+    def __init__(
+        self,
+        runtime_root: Path,
+        *,
+        delegated_turn_handler: Callable[[str], str] | None = None,
+    ) -> None:
         self.runtime_root = Path(runtime_root)
         self._lock = threading.Lock()
         self._codex_sessions: dict[str, _CodexWebrtcProcessSession] = {}
         self._standby_worker: _WarmCodexWorker | None = None
         self._warming_in_progress = False
+        self._warm_done = threading.Event()
+        self._warm_done.set()
+        self._delegation_bridge = (
+            _LoopbackEvaVoiceBridge(delegated_turn_handler) if delegated_turn_handler is not None else None
+        )
 
     def _cleanup_expired_unlocked(self) -> None:
         now = time.monotonic()
@@ -753,6 +995,33 @@ class RealtimeVoiceHub:
 
         token_sha = hashlib.sha256(f"{account_id}:{access_token}".encode("utf-8")).hexdigest()[:24]
         temp_dir = tempfile.TemporaryDirectory(prefix="eva-rt-webrtc-", ignore_cleanup_errors=True)
+        # Write lean config.toml disabling extraneous MCP apps/plugins (~1s faster boot)
+        # and wiring loopback Eva delegation bridge when attached.
+        cfg_path = Path(temp_dir.name) / "config.toml"
+        if self._delegation_bridge is not None:
+            cfg_path.write_text(self._delegation_bridge.config_toml_text(), encoding="utf-8")
+        else:
+            cfg_path.write_text(
+                "\n".join(
+                    [
+                        'experimental_realtime_webrtc_call_base_url = "https://chatgpt.com/backend-api/codex"',
+                        'web_search = "disabled"',
+                        "",
+                        "[features]",
+                        "shell_tool = false",
+                        "apps = false",
+                        "plugins = false",
+                        "remote_plugin = false",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+        try:
+            cfg_path.chmod(0o600)
+        except OSError:
+            pass
+
         proc = subprocess.Popen(  # noqa: S603 - pinned local codex binary with isolated CODEX_HOME
             [codex_bin, "app-server", "--listen", "stdio://"],
             stdin=subprocess.PIPE,
@@ -760,6 +1029,7 @@ class RealtimeVoiceHub:
             stderr=subprocess.DEVNULL,
             text=True,
             bufsize=1,
+            cwd=temp_dir.name,
             env={
                 "PATH": "/usr/local/bin:/usr/bin:/bin",
                 "HOME": temp_dir.name,
@@ -804,17 +1074,27 @@ class RealtimeVoiceHub:
             )
             worker.wait_for_rpc_id(worker.seq, timeout_s=20.0)
 
+            thread_params: dict[str, Any] = {
+                "ephemeral": True,
+                "cwd": temp_dir.name,
+                "approvalPolicy": "never",
+                "sandbox": "read-only",
+                "environments": [],
+                "dynamicTools": [],
+            }
+            if self._delegation_bridge is not None:
+                thread_params["model"] = "gpt-6.1-sol"
+                thread_params["modelProvider"] = "eva_voice"
+                thread_params["baseInstructions"] = (
+                    "EVA owns all reasoning and actions through the configured local provider. Do not use tools."
+                )
+
             worker.seq += 1
             worker.send_obj(
                 {
                     "id": worker.seq,
                     "method": "thread/start",
-                    "params": {
-                        "ephemeral": True,
-                        "cwd": temp_dir.name,
-                        "approvalPolicy": "never",
-                        "sandbox": "read-only",
-                    },
+                    "params": thread_params,
                 }
             )
             th_res = worker.wait_for_rpc_id(worker.seq, timeout_s=20.0)
@@ -847,6 +1127,7 @@ class RealtimeVoiceHub:
             if self._standby_worker is not None and self._standby_worker.is_usable(tok_sha):
                 return
             self._warming_in_progress = True
+            self._warm_done.clear()
 
         def _bg() -> None:
             new_worker: _WarmCodexWorker | None = None
@@ -867,6 +1148,7 @@ class RealtimeVoiceHub:
             finally:
                 with self._lock:
                     self._warming_in_progress = False
+                    self._warm_done.set()
 
         threading.Thread(target=_bg, daemon=True, name="eva-rt-standby-warm").start()
 
@@ -960,6 +1242,7 @@ class RealtimeVoiceHub:
                 "ok": True,
                 "session_id": f"rt_oai_{uuid4().hex[:16]}",
                 "transport": "webrtc",
+                "protocol": "openai_realtime",
                 "backend": "openai_realtime_api",
                 "model": resolved_model,
                 "voice": safe_voice,
@@ -970,27 +1253,20 @@ class RealtimeVoiceHub:
                 "session_update_fallback": session_update_fallback,
             }
 
-        # 2. Zero-extra-key ChatGPT / Codex OAuth WebRTC (`codex app-server` `thread/realtime/start`)
+        # 2. Zero-extra-key ChatGPT / Codex OAuth WebRTC (`codex app-server` `thread/realtime/start` v3)
         acc_tok, acc_id = self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)
         if acc_tok and acc_id:
-            res_cdx = self._negotiate_codex_oauth_webrtc(
+            v3_instructions = build_codex_v3_eva_instructions(stage_snapshot)
+            v3_voice = normalize_codex_v3_voice(safe_voice)
+            return self._negotiate_codex_oauth_webrtc(
                 offer_sdp=offer_sdp,
                 requested_model=target_model,
-                voice=safe_voice,
-                instructions=instructions,
-                session_update_payload=session_update_ga,
+                voice=v3_voice,
+                instructions=v3_instructions,
+                session_update_payload=None,
                 codex_lease_path=codex_lease_path,
                 codex_fallback_auth_path=codex_fallback_auth_path,
             )
-            res_cdx["session_update_ga"] = session_update_ga
-            res_cdx["session_update_beta"] = {
-                "type": "session.update",
-                "session": {
-                    k: v for k, v in session_update_beta["session"].items() if k != "voice"
-                },
-            }
-            res_cdx["session_update_fallback"] = session_update_fallback
-            return res_cdx
 
         raise RuntimeError(
             "Log eerst in met je ChatGPT-account (Stap 1) of zet een OpenAI API-sleutel in Eva's Kluis voor GPT Realtime 2.1."
@@ -1046,7 +1322,7 @@ class RealtimeVoiceHub:
         requested_model: str,
         voice: str,
         instructions: str,
-        session_update_payload: dict[str, Any],
+        session_update_payload: dict[str, Any] | None,
         codex_lease_path: Path,
         codex_fallback_auth_path: Path | None = None,
     ) -> dict[str, Any]:
@@ -1056,6 +1332,12 @@ class RealtimeVoiceHub:
         import hashlib
 
         tok_sha = hashlib.sha256(f"{account_id}:{access_token}".encode("utf-8")).hexdigest()[:24]
+
+        # Wait for an already-warming standby worker instead of spawning a competing cold duplicate!
+        with self._lock:
+            wait_for_warm = self._standby_worker is None and self._warming_in_progress
+        if wait_for_warm:
+            self._warm_done.wait(timeout=8.0)
 
         # Claim pre-warmed standby worker if ready (~0.0s boot!), otherwise spawn fresh
         worker: _WarmCodexWorker | None = None
@@ -1084,6 +1366,8 @@ class RealtimeVoiceHub:
 
         thread_id = worker.thread_id
         worker.set_capturing(True)
+        v3_voice = normalize_codex_v3_voice(voice)
+        use_loopback_delegation = self._delegation_bridge is not None
 
         try:
             # Try requested model (gpt-realtime-2.1 / gpt-realtime-2.1-mini) first, then ChatGPT's gpt-live-1-codex alias
@@ -1104,9 +1388,11 @@ class RealtimeVoiceHub:
                             "outputModality": "audio",
                             "version": "v3",
                             "transport": {"type": "webrtc", "sdp": offer_sdp},
-                            "clientManagedHandoffs": True,
+                            "clientManagedHandoffs": not use_loopback_delegation,
+                            "delegationAckFiller": False,
+                            "codexResponseHandoffMode": "commentary",
                             "model": cand_model,
-                            "voice": voice,
+                            "voice": v3_voice,
                             "includeStartupContext": False,
                             "prompt": instructions,
                         },
@@ -1169,10 +1455,11 @@ class RealtimeVoiceHub:
                 "ok": True,
                 "session_id": session_id,
                 "transport": "webrtc",
+                "protocol": "codex_v3",
                 "backend": "chatgpt_codex_webrtc",
                 "model": resolved_model,
                 "requested_model": requested_model,
-                "voice": voice,
+                "voice": v3_voice,
                 "answer_sdp": answer_sdp,
                 "session_update": session_update_payload,
             }
