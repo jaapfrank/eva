@@ -12,45 +12,66 @@ for arg in "$@"; do
   fi
 done
 
+REPO_URL="${EVA_REPO_URL:-https://github.com/jaapfrank/eva.git}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO="$(cd "$SCRIPT_DIR/../.." 2>/dev/null && pwd || echo /opt/eva2)"
 
-if [ -n "$CUSTOM_REPO" ] && [ -d "$CUSTOM_REPO/.git" ]; then
-  EVA_REPO_DIR="$CUSTOM_REPO"
-elif [ -d "/opt/eva2/.git" ]; then
-  EVA_REPO_DIR="/opt/eva2"
-else
-  EVA_REPO_DIR="$DEFAULT_REPO"
-fi
-
-echo "==> Eva bijwerken in $EVA_REPO_DIR..."
-
-# Bepaal de actieve Eva-systeemgebruiker uit eva2-appliance-wizard.service
+# Detecteer uit de draaiende systemd-service uit welke map Eva écht draait (/opt/eva2 vs /mnt/c/...)
+SVC_REPO=""
 EVA_USER="root"
 if [ -f /etc/systemd/system/eva2-appliance-wizard.service ]; then
   SVC_USER="$(grep -E '^User=' /etc/systemd/system/eva2-appliance-wizard.service | head -n1 | cut -d= -f2 | tr -d ' \r' || true)"
   if [ -n "$SVC_USER" ]; then
     EVA_USER="$SVC_USER"
   fi
+  SVC_WD="$(grep -E '^WorkingDirectory=' /etc/systemd/system/eva2-appliance-wizard.service | head -n1 | cut -d= -f2 | tr -d ' \r' || true)"
+  if [ -n "$SVC_WD" ] && [ -d "$SVC_WD" ]; then
+    SVC_REPO="$SVC_WD"
+  fi
 fi
 EVA_GROUP="$(id -gn "$EVA_USER" 2>/dev/null || echo "$EVA_USER")"
 
-git config --global --add safe.directory "$EVA_REPO_DIR" 2>/dev/null || true
-git -C "$EVA_REPO_DIR" fetch origin main --quiet
-BEFORE_SHA="$(git -C "$EVA_REPO_DIR" rev-parse --short HEAD)"
-git -C "$EVA_REPO_DIR" merge --ff-only origin/main
-AFTER_SHA="$(git -C "$EVA_REPO_DIR" rev-parse --short HEAD)"
+if [ -n "$SVC_REPO" ]; then
+  EVA_REPO_DIR="$SVC_REPO"
+elif [ -d "/opt/eva2" ]; then
+  EVA_REPO_DIR="/opt/eva2"
+elif [ -n "$CUSTOM_REPO" ] && [ -d "$CUSTOM_REPO" ]; then
+  EVA_REPO_DIR="$CUSTOM_REPO"
+else
+  EVA_REPO_DIR="$DEFAULT_REPO"
+fi
 
-# Op native Linux (/opt/eva2): normaliseer eventuele CRLF en herstel eigenaarschap zodat de wizard zelf git-status kan lezen
+echo "==> Eva bijwerken in $EVA_REPO_DIR..."
+
+git config --global --add safe.directory "$EVA_REPO_DIR" 2>/dev/null || true
+
+# Herstel oudere /opt/eva2-installaties zonder .git (van eerdere git-archive installaties) automatisch naar een echte git-repo
+if [ ! -d "$EVA_REPO_DIR/.git" ]; then
+  echo "==> $EVA_REPO_DIR miste .git; git-koppeling automatisch herstellen..."
+  git -C "$EVA_REPO_DIR" init -q
+  git -C "$EVA_REPO_DIR" config core.autocrlf false
+  git -C "$EVA_REPO_DIR" remote add origin "$REPO_URL" 2>/dev/null || git -C "$EVA_REPO_DIR" remote set-url origin "$REPO_URL"
+fi
+
+BEFORE_SHA="$(git -C "$EVA_REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo 'onbekend')"
+git -C "$EVA_REPO_DIR" fetch origin main --quiet
+
+# Op /opt/eva2 (appliance-kopie): altijd schoon gelijkzetten aan origin/main zodat CRLF/rechten nooit blokkeren
 case "$EVA_REPO_DIR" in
-  /mnt/*) ;;
+  /mnt/*)
+    git -C "$EVA_REPO_DIR" merge --ff-only origin/main
+    ;;
   *)
+    git -C "$EVA_REPO_DIR" config core.autocrlf false
+    git -C "$EVA_REPO_DIR" checkout -f -B main origin/main --quiet
+    git -C "$EVA_REPO_DIR" reset --hard origin/main --quiet
     find "$EVA_REPO_DIR" -type f \( -name '*.py' -o -name '*.sh' -o -name '*.mjs' -o -name '*.js' -o -name '*.cjs' -o -name '*.html' -o -name '*.css' -o -name '*.json' -o -name '*.sql' -o -name '*.txt' -o -name '*.md' \) -exec sed -i 's/\r$//' {} + 2>/dev/null || true
     if [ "$(id -u)" -eq 0 ] && [ "$EVA_USER" != "root" ]; then
       chown -R "$EVA_USER:$EVA_GROUP" "$EVA_REPO_DIR" 2>/dev/null || true
     fi
     ;;
 esac
+AFTER_SHA="$(git -C "$EVA_REPO_DIR" rev-parse --short HEAD)"
 
 # Installeer/ververs /usr/local/bin/update-eva en sudoers wanneer we als root draaien
 if [ "$(id -u)" -eq 0 ]; then

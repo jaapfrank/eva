@@ -124,15 +124,20 @@ $wslRepoPath = (& $wslExe -d $DistroName -u root -- wslpath -a ($RepoRoot -repla
 
 $syncScript = @'
 set -euo pipefail
+if ! command -v git >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update && apt-get install -y git
+fi
 rm -rf /opt/eva2
 mkdir -p /opt/eva2
 if [ -d "__WSL_REPO__/.git" ]; then
-  if ! command -v git >/dev/null 2>&1; then
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update && apt-get install -y git
-  fi
-  # Pak rechtstreeks uit de Git commit-database uit zodat Windows core.autocrlf NOOIT hashes (zoals dashboard_static) verandert!
-  git -c safe.directory='*' -C "__WSL_REPO__" archive HEAD | tar -C /opt/eva2 -xf -
+  # Kloon als echte Linux-git-repo met core.autocrlf=false zodat /opt/eva2/.git blijft bestaan
+  # voor de 1-klik 🔄 Update-knop én sudo update-eva, zonder Windows CRLF-hashfouten!
+  ORIGIN_URL="$(git -c safe.directory='*' -C "__WSL_REPO__" remote get-url origin 2>/dev/null || echo 'https://github.com/jaapfrank/eva.git')"
+  git -c safe.directory='*' clone --no-hardlinks --config core.autocrlf=false "__WSL_REPO__" /opt/eva2
+  git -c safe.directory='*' -C /opt/eva2 remote set-url origin "$ORIGIN_URL"
+  git -c safe.directory='*' -C /opt/eva2 config core.autocrlf false
+  git -c safe.directory='*' -C /opt/eva2 checkout -B main HEAD
 else
   tar -C "__WSL_REPO__" \
     --exclude='.git' \
@@ -150,6 +155,9 @@ find /opt/eva2 -type f \( \
   -o -path '*/tokenizer_data/*' \
 \) -exec sed -i 's/\r$//' {} +
 chmod +x /opt/eva2/deploy/appliance/firstboot-install-eva.sh
+if [ -f /opt/eva2/deploy/appliance/update-eva.sh ]; then
+  install -m 0755 /opt/eva2/deploy/appliance/update-eva.sh /usr/local/bin/update-eva
+fi
 '@.Replace("__WSL_REPO__", $wslRepoPath).Replace("`r`n", "`n")
 $syncB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($syncScript))
 & $wslExe -d $DistroName -u root -- bash -lc "echo $syncB64 | base64 -d | tr -d '\r' | bash"
