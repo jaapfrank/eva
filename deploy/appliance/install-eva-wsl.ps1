@@ -114,9 +114,33 @@ if ($pid1 -ne "systemd" -or $wslConfigChanged) {
     Start-Sleep -Seconds 3
 }
 
-# Houd WSL2 op de achtergrond wakker (naast vmIdleTimeout=-1 in .wslconfig), zonder VBScript popup!
+# Houd WSL2 op de achtergrond wakker (naast vmIdleTimeout=-1 in .wslconfig), zonder VBScript popup of dubbele processen!
 Remove-Item -Force (Join-Path $env:TEMP "eva-wsl-keepalive.vbs") -ErrorAction SilentlyContinue
-Start-Process -WindowStyle Hidden -FilePath $wslExe -ArgumentList @("-d", $DistroName, "-u", "root", "--", "sleep", "infinity") | Out-Null
+$hasKeepalive = Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match "sleep\s+infinity" }
+if (-not $hasKeepalive) {
+    Start-Process -WindowStyle Hidden -FilePath $wslExe -ArgumentList @("-d", $DistroName, "-u", "root", "--", "sleep", "infinity") | Out-Null
+}
+
+# 4b. Zorg dat de Windows Eva-map zelf op de nieuwste origin/main staat (als er geen lokale dev-wijzigingen zijn)
+$winGit = Get-Command git -ErrorAction SilentlyContinue
+if ($winGit -and (Test-Path (Join-Path $RepoRoot ".git"))) {
+    Push-Location $RepoRoot
+    try {
+        & git fetch origin main 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            $dirtyWin = & git status --porcelain --untracked-files=no
+            if (-not $dirtyWin) {
+                & git merge --ff-only origin/main 2>$null
+                if ($LASTEXITCODE -ne 0) {
+                    & git checkout -f -B main origin/main 2>$null
+                }
+            }
+        }
+    } finally {
+        Pop-Location
+    }
+}
 
 # 5. Synchroniseer Eva-map naar /opt/eva2 (ext4), strip altijd CRLF (\r) en draai firstboot-install-eva.sh
 Write-Host "[3/5] Eva-broncode klaarzetten in snelle Linux-opslag (/opt/eva2)..." -ForegroundColor Cyan
@@ -132,13 +156,21 @@ rm -rf /opt/eva2
 mkdir -p /opt/eva2
 if [ -d "__WSL_REPO__/.git" ]; then
   # Kloon als echte Linux-git-repo met core.autocrlf=false zodat /opt/eva2/.git blijft bestaan
-  # voor de 1-klik 🔄 Update-knop én sudo update-eva, zonder Windows CRLF-hashfouten!
+  # voor de 1-klik Update-knop én sudo update-eva, zonder Windows CRLF-hashfouten!
   ORIGIN_URL="$(git -c safe.directory='*' -C "__WSL_REPO__" remote get-url origin 2>/dev/null || echo 'https://github.com/jaapfrank/eva.git')"
   git -c safe.directory='*' clone --no-hardlinks --config core.autocrlf=false "__WSL_REPO__" /opt/eva2
   git -c safe.directory='*' -C /opt/eva2 remote set-url origin "$ORIGIN_URL"
   git -c safe.directory='*' -C /opt/eva2 config core.autocrlf false
   git -c safe.directory='*' -C /opt/eva2 checkout -B main HEAD
+  # Als GitHub bereikbaar is en origin/main nieuwer is dan deze lokale kopie, trek direct origin/main binnen!
+  if git -c safe.directory='*' -C /opt/eva2 fetch origin main --quiet 2>/dev/null; then
+    if git -c safe.directory='*' -C /opt/eva2 merge-base --is-ancestor HEAD origin/main 2>/dev/null; then
+      git -c safe.directory='*' -C /opt/eva2 checkout -f -B main origin/main --quiet
+    fi
+  fi
+  echo "      Geinstalleerde Eva-versie in /opt/eva2: $(git -c safe.directory='*' -C /opt/eva2 log -1 --oneline)"
 else
+  git clone --branch main --config core.autocrlf=false https://github.com/jaapfrank/eva.git /opt/eva2 || \
   tar -C "__WSL_REPO__" \
     --exclude='.git' \
     --exclude='deploy/appliance/eva-usb-output' \

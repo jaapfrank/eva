@@ -59,7 +59,8 @@ git -C "$EVA_REPO_DIR" fetch origin main --quiet
 # Op /opt/eva2 (appliance-kopie): altijd schoon gelijkzetten aan origin/main zodat CRLF/rechten nooit blokkeren
 case "$EVA_REPO_DIR" in
   /mnt/*)
-    git -C "$EVA_REPO_DIR" merge --ff-only origin/main
+    git -C "$EVA_REPO_DIR" merge --ff-only origin/main 2>/dev/null || \
+      echo "      Let op: /mnt-map had lokale wijzigingen; services worden wel herstart op de huidige werkmap."
     ;;
   *)
     git -C "$EVA_REPO_DIR" config core.autocrlf false

@@ -239,6 +239,7 @@ uv pip install --python "$HOME/.venvs/eva/bin/python" -r "$REQ_FILE"
 uv pip install --python "$HOME/.venvs/eva/bin/python" openai==3.46.0 pydantic-ai-slim==2.66.0 pydantic-graph==2.66.0 genai-prices==0.2.1
 rm -f "$REQ_FILE"
 SITE_PKGS=$("$HOME/.venvs/eva/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+rm -rf "$SITE_PKGS/eva" "$SITE_PKGS/eva2_living_core-"*.dist-info 2>/dev/null || true
 printf '%s/src\n%s\n' "$EVA_REPO_DIR" "$EVA_REPO_DIR" > "$SITE_PKGS/eva2_local.pth"
 EOVENV
 chmod 0755 /tmp/eva-venv-setup.sh
@@ -568,6 +569,11 @@ systemctl restart \
   eva2-local-hindsight-starter.service \
   eva2-local-gateway.service \
   eva2-appliance-wizard.service
+for extra_svc in eva2-local-core.service eva2-local-owner.service eva2-local-worker.service; do
+  if systemctl is-enabled --quiet "$extra_svc" 2>/dev/null || systemctl is-active --quiet "$extra_svc" 2>/dev/null; then
+    systemctl restart "$extra_svc" 2>/dev/null || true
+  fi
+done
 
 WIZARD_UP=0
 for _ in $(seq 1 30); do
