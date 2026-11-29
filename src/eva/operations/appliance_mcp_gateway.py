@@ -64,6 +64,11 @@ _SAFE_SKILL_IMPORTS = frozenset(
         "hashlib",
         "hmac",
         "datetime",
+        "csv",
+        "statistics",
+        "decimal",
+        "collections",
+        "itertools",
         "urllib.parse",
         "xml.etree.ElementTree",
     }
@@ -941,7 +946,7 @@ class UniversalIntegrationHub:
                 req_hdrs.update(headers)
             conn.request(method.upper(), req_path, body=body_bytes, headers=req_hdrs)
             resp = conn.getresponse()
-            raw = resp.read(524_288)
+            raw = resp.read(5 * 1024 * 1024)
             out_hdrs = {k.lower(): v for k, v in resp.getheaders()}
             return resp.status, out_hdrs, raw
         finally:

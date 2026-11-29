@@ -205,9 +205,10 @@ class CameraPhotoConversationActions:
         if self._is_privacy_shield_active(runtime, now):
             return ()
         lines: list[str] = []
+        # 1. Recent camera observations across Stage / Core
         try:
             recent = self._buffer_factory().list_recent(limit=6, now=now)
-            for row in recent:
+            for row in recent[:3]:
                 desc = str(row.get("scene_description") or "").strip()
                 if not desc:
                     continue
@@ -228,7 +229,105 @@ class CameraPhotoConversationActions:
                 )
         except Exception:
             pass
-        return tuple(lines[:4])
+
+        # Resolve shared model-providers directory for cross-channel stage turns & Gezins-Kennisbank
+        mp_dir_raw = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
+        mp_dir = Path(mp_dir_raw) if mp_dir_raw else Path("/var/lib/eva2-local/work/model-providers")
+        if not mp_dir.is_dir():
+            try:
+                buf_parent = Path(self._buffer_factory()._storage_dir).parent
+                if buf_parent.is_dir():
+                    mp_dir = buf_parent
+            except Exception:
+                pass
+
+        # 2. Recent Live Voice / FastPath exchanges so Dashboard, Stage & Telegram share seamless continuity
+        try:
+            import json
+
+            turns_file = mp_dir / "stage-recent-turns.json"
+            if turns_file.is_file() and not turns_file.is_symlink():
+                raw_turns = json.loads(turns_file.read_text(encoding="utf-8"))
+                rows_t = raw_turns.get("turns") if isinstance(raw_turns, dict) else None
+                if isinstance(rows_t, list):
+                    for item in rows_t[-4:]:
+                        if not isinstance(item, dict):
+                            continue
+                        occ_raw = str(item.get("occurred_at") or "").strip()
+                        age_s = 0
+                        if occ_raw:
+                            try:
+                                occ_dt = datetime.fromisoformat(occ_raw.replace("Z", "+00:00"))
+                                age_s = max(0, int((now - occ_dt).total_seconds()))
+                            except Exception:
+                                age_s = 0
+                        if age_s > 2700:
+                            continue
+                        ch_lbl = str(item.get("channel") or "Live Spraak")[:32]
+                        u_txt = str(item.get("user_text") or "").strip()[:220]
+                        e_txt = str(item.get("eva_reply") or "").strip()[:260]
+                        if u_txt or e_txt:
+                            age_lbl = f"{age_s}s" if age_s < 120 else f"{max(1, age_s // 60)} min"
+                            lines.append(
+                                f"Recent {ch_lbl}-gesprek ({age_lbl} geleden) — Eigenaar: '{u_txt}' | Eva: '{e_txt}'"
+                            )
+        except Exception:
+            pass
+
+        # 3. Direct verbatim recall from Gezins-Kennisbank (`knowledge-bank.json`)
+        try:
+            import json
+
+            kb_file = mp_dir / "knowledge-bank.json"
+            if kb_file.is_file() and not kb_file.is_symlink():
+                kb_raw = json.loads(kb_file.read_text(encoding="utf-8"))
+                kb_items = kb_raw.get("items") if isinstance(kb_raw, dict) else None
+                if isinstance(kb_items, dict) and kb_items:
+                    turn_txt = str(getattr(turn, "text", "") or "").lower()
+                    q_tokens = [
+                        w
+                        for w in re.split(r"\W+", turn_txt)
+                        if len(w) >= 3
+                        and w
+                        not in {
+                            "het", "een", "van", "voor", "wat", "waar", "hoe", "wie", "kan",
+                            "kun", "mijn", "onze", "ons", "met", "naar", "over", "even", "eva",
+                            "wil", "heb", "hebt", "zijn", "niet", "wel", "ook", "nog", "dan",
+                        }
+                    ]
+                    scored_kb: list[tuple[int, dict[str, Any]]] = []
+                    all_titles: list[str] = []
+                    for rec in kb_items.values():
+                        if not isinstance(rec, dict):
+                            continue
+                        title = str(rec.get("title") or "").strip()
+                        content = str(rec.get("content") or "").strip()
+                        cat = str(rec.get("category") or "huisinfo").strip()
+                        if title:
+                            all_titles.append(title)
+                        if not q_tokens:
+                            continue
+                        hay = f"{title} {cat} {content}".lower()
+                        score = sum(15 for tok in q_tokens if tok in hay)
+                        if title and title.lower() in turn_txt:
+                            score += 60
+                        if score >= 15:
+                            scored_kb.append((score, rec))
+                    scored_kb.sort(key=lambda pair: -pair[0])
+                    for _, rec in scored_kb[:3]:
+                        lines.append(
+                            f"Gezins-Kennisbank ({rec.get('category', 'huisinfo')} · {rec.get('title')}): "
+                            f"{str(rec.get('content') or '')[:420]}"
+                        )
+                    if all_titles and not scored_kb:
+                        lines.append(
+                            "Beschikbare items in Gezins-Kennisbank (direct opvraagbaar met `beheer_gezins_kennisbank`): "
+                            + ", ".join(all_titles[:12])
+                        )
+        except Exception:
+            pass
+
+        return tuple(lines[:10])
 
     def conversation_instructions(self, turn: Any, available_names: tuple[str, ...]) -> tuple[str, ...]:
         if SEND_CAMERA_PHOTO.name not in available_names or not self.available_for(turn):

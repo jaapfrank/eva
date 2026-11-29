@@ -1730,6 +1730,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           } else if (t === 'conversation.item.input_audio_transcription.completed' && ev.transcript) {
             touchConversationActivity();
             const cleanTr = ev.transcript.trim();
+            sess.lastUserTranscript = cleanTr;
             $('eva-subtitle').textContent = `🎙️ Jij: "${cleanTr}"`;
             if (wakeSentinelEnabled && GOODBYE_PHRASE_RE.test(cleanTr)) {
               sess.sleepAfterReply = true;
@@ -1742,6 +1743,20 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           } else if (t === 'response.audio.done' || t === 'response.output_audio.done' || t === 'response.done') {
             touchConversationActivity();
             ttsSpeaking = false;
+            const finishedEva = (evaTranscriptBuf || '').trim();
+            if (finishedEva && (t === 'response.done' || t === 'response.audio.done' || t === 'response.output_audio.done')) {
+              const spokenUser = (sess.lastUserTranscript || '').trim();
+              sess.lastUserTranscript = '';
+              fetch('/internal/v1/appliance/living/memory-sync', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  channel: 'Live Spraak',
+                  user_text: spokenUser,
+                  eva_reply: finishedEva
+                })
+              }).catch(() => {});
+            }
             evaTranscriptBuf = '';
             if (sess.sleepAfterReply && t === 'response.done') {
               setTimeout(() => {

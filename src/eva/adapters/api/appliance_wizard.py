@@ -1786,6 +1786,13 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
         body = await _read_json(request, max_bytes=4 * 1024 * 1024)
         return await _acall(service.handle_vision_look, body)
 
+    @app.post("/internal/v1/appliance/living/memory-sync")
+    async def post_living_memory_sync(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        body = await _read_json(request, max_bytes=16_384)
+        return await _acall(service.record_stage_recent_turn, body)
+
     @app.post("/internal/v1/appliance/living/realtime/config")
     async def post_living_realtime_config(request: Request) -> JSONResponse:
         _require_session(request)

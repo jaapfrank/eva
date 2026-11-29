@@ -1499,6 +1499,112 @@ def test_unified_holostage_dutch_voice_and_appliance_updater(tmp_path: Path) -> 
     assert upd_ap.json()["ok"] is True
 
 
+def test_phase1_phase2_universal_tools_memory_and_privacy_shield(tmp_path: Path) -> None:
+    """Verify 5 universal tools stay visible on contact_model Turn 1, HA voice devices get HA allowlist,
+    Live Voice + Gezins-Kennisbank feed Living Core active_context, and vision respects guest mode."""
+    from datetime import UTC, datetime
+    import hashlib
+    import os
+    from types import SimpleNamespace
+
+    from eva.adapters.connectors.camera_snapshot_buffer import CameraSnapshotRingBuffer
+    from eva.application.conversation import ConversationTurn
+    from eva.bootstrap.camera_photo_runtime import CameraPhotoConversationActions
+    from eva.bootstrap.contact_catalog import discoverable_contact_actions
+
+    # 1. Contact catalog keeps all 5 universal appliance tools directly visible on Turn 1
+    gw = SimpleNamespace(
+        specs=(
+            SimpleNamespace(descriptor=SimpleNamespace(name="build_and_run_capability")),
+            SimpleNamespace(descriptor=SimpleNamespace(name="use_vault_service")),
+            SimpleNamespace(descriptor=SimpleNamespace(name="discover_network_and_vault")),
+            SimpleNamespace(descriptor=SimpleNamespace(name="request_owner_connection")),
+            SimpleNamespace(descriptor=SimpleNamespace(name="beheer_gezins_kennisbank")),
+            SimpleNamespace(descriptor=SimpleNamespace(name="read_file")),
+        )
+    )
+    aut = SimpleNamespace(configured_catalog=gw)
+    prov_settings = SimpleNamespace(
+        providers=(
+            SimpleNamespace(provider_id="mcp_gateway", settings=gw),
+            SimpleNamespace(provider_id="mcp_autonomy", settings=aut),
+        )
+    )
+    assert discoverable_contact_actions(prov_settings) == ("read_file",)
+
+    # 2. Enabling HA + Voice authorizes `household-device:<dev_id>` in EVA_HOME_ASSISTANT_EFFECT_PRINCIPAL_SHA256_ALLOWLIST
+    svc = _service(tmp_path)
+    client = _paired_client(svc)
+    dev_hex = "81f70fae82f3ce6d631fe651511e85ce"
+    svc.save_module(
+        "smart_home",
+        {"enabled": True, "url": "http://10.0.20.74:8123", "token": "ha_long_lived_token_1234567890", "allow_effects": True},
+    )
+    st = svc._load_state()
+    st["modules"]["voice"]["enabled"] = True
+    st["modules"]["voice"]["devices"] = {"assist_satellite.woonkamer": dev_hex}
+    svc._save_state(st)
+    svc.apply_installation()
+    env_txt = (tmp_path / "runtime" / "runtime.env").read_text(encoding="utf-8")
+    expected_dev_sha = hashlib.sha256(f"household-device:{dev_hex}".encode("utf-8")).hexdigest()
+    assert expected_dev_sha in env_txt
+
+    # 3. Live Voice memory-sync + Gezins-Kennisbank flow straight into Living Core active_context!
+    sync_r = client.post(
+        "/internal/v1/appliance/living/memory-sync",
+        json={
+            "channel": "Live Spraak",
+            "user_text": "Zet de sfeerlamp aan en onthoud dat de warmtepomp filter F7 gebruikt",
+            "eva_reply": "Geregeld Jaap, ik heb de sfeerlamp aangezet!",
+        },
+    )
+    assert sync_r.status_code == 200
+    assert sync_r.json()["stored"] is True
+
+    kb_r = client.post(
+        "/internal/v1/appliance/living/knowledge-bank",
+        json={
+            "title": "Warmtepomp filtermaat",
+            "category": "handleiding",
+            "content": "Exacte filtermaat is F7 480x240mm, elke 6 maanden vervangen.",
+        },
+    )
+    assert kb_r.status_code == 200
+
+    mp_dir = tmp_path / "runtime" / "work" / "model-providers"
+    shared_buf = CameraSnapshotRingBuffer(mp_dir / "camera-snapshots")
+    rt_stub = SimpleNamespace(_dashboard_owner_principal_id="owner-jaap", _delegated_work_owner_service=None)
+    actions = CameraPhotoConversationActions(lambda: rt_stub, buffer_factory=lambda: shared_buf)
+    old_mp = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY")
+    try:
+        os.environ["EVA_MODEL_PROVIDER_DIRECTORY"] = str(mp_dir)
+        owner_turn = ConversationTurn.private(
+            tenant_id="tenant:test",
+            installation_id="install:test",
+            principal_id="owner-jaap",
+            conversation_id="dashboard:owner",
+            message_id="msg-kb-sync",
+            text="Welke filtermaat heeft de warmtepomp ook alweer?",
+            occurred_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        ctx = "\n".join(str(x) for x in actions.active_context(owner_turn))
+        assert "Live Spraak" in ctx and "sfeerlamp" in ctx
+        assert "F7 480x240mm" in ctx
+    finally:
+        if old_mp is None:
+            os.environ.pop("EVA_MODEL_PROVIDER_DIRECTORY", None)
+        else:
+            os.environ["EVA_MODEL_PROVIDER_DIRECTORY"] = old_mp
+
+    # 4. Vision look respects guest mode (privacy shield) cleanly without leaking cameras
+    gm_on = client.post("/internal/v1/appliance/living/guest-mode", json={"enabled": True})
+    assert gm_on.status_code == 200
+    vis_blocked = client.post("/internal/v1/appliance/living/vision-look", json={"camera_hint": "keuken", "prompt": "Wat zie je?"})
+    assert vis_blocked.status_code == 200
+    assert "Privéschild" in vis_blocked.json()["summary_nl"]
+
+
+
 
 
 

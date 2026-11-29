@@ -555,6 +555,8 @@ class ApplianceSetupPort(Protocol):
 
     def handle_vision_look(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
 
+    def record_stage_recent_turn(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+
     def proxy_dashboard_request(
         self,
         *,

@@ -140,7 +140,9 @@ class PostgresOwnerMemorySources:
         dashboard = f"dashboard:{self._binding}"
         private = turn.audience.kind == "private_person"
         admitted = ((turn.principal_id == owner and
-                     (turn.conversation_id == dashboard or turn.conversation_id.startswith("voice:")))
+                     (turn.conversation_id == dashboard
+                      or turn.conversation_id.startswith("voice:")
+                      or (alias is not None and turn.conversation_id == alias)))
                     or (alias is not None and turn.principal_id == alias
                         and turn.conversation_id == alias))
         if (turn.tenant_id != self._tenant or turn.installation_id != self._installation
@@ -175,7 +177,9 @@ class PostgresOwnerMemorySources:
             principal_id=owner, principal_binding_id=self._binding)
         dashboard = f"dashboard:{self._binding}"
         admitted = ((turn.principal_id == owner and
-                     (turn.conversation_id == dashboard or turn.conversation_id.startswith("voice:")))
+                     (turn.conversation_id == dashboard
+                      or turn.conversation_id.startswith("voice:")
+                      or (alias is not None and turn.conversation_id == alias)))
                     or (alias is not None and turn.principal_id == alias
                         and turn.conversation_id == alias))
         if (turn.tenant_id != self._tenant or turn.installation_id != self._installation
@@ -455,9 +459,16 @@ class PostgresOwnerMemorySources:
                 if _recent_private_exchanges:
                     # The canonical owner and its current private bridge are the
                     # only admitted channels. Shared devices never become aliases.
-                    channels = sa.and_(data["principal_id"].astext == str(self._owner),
-                        sa.or_(data["conversation_id"].astext == f"dashboard:{self._binding}",
-                               data["conversation_id"].astext.startswith("voice:")))
+                    owner_convs = [
+                        data["conversation_id"].astext == f"dashboard:{self._binding}",
+                        data["conversation_id"].astext.startswith("voice:"),
+                    ]
+                    if alias:
+                        owner_convs.append(data["conversation_id"].astext == alias)
+                    channels = sa.and_(
+                        data["principal_id"].astext == str(self._owner),
+                        sa.or_(*owner_convs),
+                    )
                     if alias is not None:
                         channels = sa.or_(channels, sa.and_(
                             data["principal_id"].astext == alias,

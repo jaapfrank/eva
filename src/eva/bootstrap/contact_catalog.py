@@ -1,5 +1,18 @@
 """Choose duplicate schemas that the contact model can discover on demand."""
 
+# Eva's 5 universal appliance tools MUST stay directly visible on Turn 1 of `contact_model`
+# so Eva can always inspect/enable modules, read/use her vault, query the family knowledge bank,
+# and write/run custom Python skills without saying "ik kan dat niet".
+_ALWAYS_VISIBLE_APPLIANCE_TOOLS = frozenset(
+    {
+        "discover_network_and_vault",
+        "request_owner_connection",
+        "use_vault_service",
+        "build_and_run_capability",
+        "beheer_gezins_kennisbank",
+    }
+)
+
 
 def discoverable_contact_actions(provider_settings):
     """Defer only the exact gateway catalog exposed by the connector registry.
@@ -15,4 +28,8 @@ def discoverable_contact_actions(provider_settings):
     autonomy = providers.get("mcp_autonomy")
     if gateway is None or getattr(autonomy, "configured_catalog", None) != gateway:
         return ()
-    return tuple(spec.descriptor.name for spec in gateway.specs)
+    return tuple(
+        spec.descriptor.name
+        for spec in gateway.specs
+        if spec.descriptor.name not in _ALWAYS_VISIBLE_APPLIANCE_TOOLS
+    )

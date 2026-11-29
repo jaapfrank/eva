@@ -1317,6 +1317,12 @@ class ApplianceSetupService:
                         pol["identity_sha256"] = new_id_sha
                         pol["policy_version"] = max(1, int(pol.get("policy_version") or 1)) + 1
                         _write_json_private(hv_policy_path, pol)
+                        hr_policy_path = self.runtime_root / "private" / "household-research-policy.json"
+                        if hr_policy_path.is_file() and not hr_policy_path.is_symlink():
+                            hr_pol = _read_json_if_present(hr_policy_path)
+                            if isinstance(hr_pol, dict) and hr_pol.get("contract") == "HouseholdResearchPolicy/v1":
+                                hr_pol["household_policy_sha256"] = canonical_sha256(pol)
+                                _write_json_private(hr_policy_path, hr_pol)
             except Exception:
                 pass
 
@@ -2288,6 +2294,21 @@ class ApplianceSetupService:
                     principal_hashes.append(
                         hashlib.sha256(str(tg_c["principal_id"]).encode("utf-8")).hexdigest()
                     )
+            # Authorize linked Home Assistant "Hey Eva" Voice PE satellites (`household-device:<device_id>`)
+            hv_devices_map: dict[str, str] = {}
+            if isinstance(mods.get("voice", {}).get("devices"), Mapping):
+                hv_devices_map.update(
+                    {str(k): str(v) for k, v in mods["voice"]["devices"].items() if v}
+                )
+            hv_pol_existing = _read_json_if_present(self._ha_voice_policy_path())
+            if isinstance(hv_pol_existing, Mapping) and isinstance(hv_pol_existing.get("devices"), Mapping):
+                for k, v in hv_pol_existing["devices"].items():
+                    if v:
+                        hv_devices_map.setdefault(str(k), str(v))
+            for dev_id in hv_devices_map.values():
+                principal_hashes.append(
+                    hashlib.sha256(f"household-device:{dev_id}".encode("utf-8")).hexdigest()
+                )
             env_vals["EVA_HOME_ASSISTANT_EFFECT_PRINCIPAL_SHA256_ALLOWLIST"] = ",".join(
                 sorted(set(principal_hashes))
             )
@@ -2354,6 +2375,20 @@ class ApplianceSetupService:
             env_vals["EVA_HOUSEHOLD_VOICE_POLICY_FILE"] = str(hv_info["policy_path"])
             env_vals["EVA_HOUSEHOLD_VOICE_TOKEN_FILE"] = str(hv_info["token_path"])
             env_vals["EVA_HOUSEHOLD_VOICE_SESSION_ENABLED"] = "true"
+            # Re-add newly provisioned voice devices into HA effect principal allowlist when HA is enabled
+            if sh_mod.get("enabled") and sh_tok_file.is_file():
+                cur_allow = [
+                    h.strip()
+                    for h in str(env_vals.get("EVA_HOME_ASSISTANT_EFFECT_PRINCIPAL_SHA256_ALLOWLIST") or "").split(",")
+                    if h.strip()
+                ]
+                for dev_id in hv_info.get("devices", {}).values():
+                    cur_allow.append(
+                        hashlib.sha256(f"household-device:{dev_id}".encode("utf-8")).hexdigest()
+                    )
+                env_vals["EVA_HOME_ASSISTANT_EFFECT_PRINCIPAL_SHA256_ALLOWLIST"] = ",".join(
+                    sorted(set(cur_allow))
+                )
         else:
             hv_pol = self._ha_voice_policy_path()
             if hv_pol.is_file() and not hv_pol.is_symlink():
@@ -2366,6 +2401,7 @@ class ApplianceSetupService:
                 "EVA_HOUSEHOLD_VOICE_POLICY_FILE",
                 "EVA_HOUSEHOLD_VOICE_TOKEN_FILE",
                 "EVA_HOUSEHOLD_VOICE_SESSION_ENABLED",
+                "EVA_HOUSEHOLD_WORK_CONFIG_FILE",
             ):
                 env_vals.pop(hvk, None)
 
@@ -2406,6 +2442,14 @@ class ApplianceSetupService:
             env_vals["EVA_MODEL_ACCESS_LEASE_FILE"] = str(lease_file)
             env_vals["EVA_DELEGATED_WORKER_ID"] = "eva2-local-worker"
             env_vals["EVA_DELEGATED_WORK_POLL_SECONDS"] = "2.5"
+            if voice_mod.get("enabled") and lease_file.is_file():
+                hw_cfg_path = self._provision_household_work_files(state, lease_file=lease_file)
+                if hw_cfg_path is not None:
+                    env_vals["EVA_HOUSEHOLD_WORK_CONFIG_FILE"] = str(hw_cfg_path)
+                else:
+                    env_vals.pop("EVA_HOUSEHOLD_WORK_CONFIG_FILE", None)
+            else:
+                env_vals.pop("EVA_HOUSEHOLD_WORK_CONFIG_FILE", None)
         else:
             for dk in (
                 "EVA_DELEGATED_WORK_ENABLED",
@@ -2414,6 +2458,7 @@ class ApplianceSetupService:
                 "EVA_MODEL_ACCESS_LEASE_FILE",
                 "EVA_DELEGATED_WORKER_ID",
                 "EVA_DELEGATED_WORK_POLL_SECONDS",
+                "EVA_HOUSEHOLD_WORK_CONFIG_FILE",
             ):
                 env_vals.pop(dk, None)
 
@@ -3153,7 +3198,7 @@ class ApplianceSetupService:
                 if (
                     dom in {"light", "switch"}
                     and all(c in "abcdefghijklmnopqrstuvwxyz0123456789_" for c in obj_id)
-                    and len(allow) < 400
+                    and len(allow) < 8000
                 ):
                     allow.append(f"{eid}:turn_on")
                     allow.append(f"{eid}:turn_off")
@@ -3206,9 +3251,10 @@ class ApplianceSetupService:
         caps = hub.list_capabilities()
         cap_lbl = f" ({len(caps)} eigen skills actief)" if caps else ""
         self_build_rule = (
-            f"Zelfbouw & Onderzoek{cap_lbl}: Kun je iets nog niet of ontbreekt een integratie? Zeg NOOIT "
-            "dat je dat niet kunt: zoek de API op (`search_public_info`) en schrijf, test en bewaar "
-            "zelf de Python-vaardigheid via `build_and_run_capability` of `start_digital_work`."
+            f"Los-het-zelf-op keten{cap_lbl}: Zeg NOOIT zomaar 'dat kan ik niet'. "
+            "Check eerst tools/kluis/kennisbank (`discover_network_and_vault`, `beheer_gezins_kennisbank`), "
+            "zet uitgeschakelde modules zelf aan (`eva_modules`), open bij ontbrekende sleutel het kluisvak "
+            "(`request_owner_connection`), of zoek de API op en bouw+draai direct een skill (`build_and_run_capability`)."
         )[:270]
 
         mods = state["modules"]
@@ -3938,13 +3984,13 @@ class ApplianceSetupService:
             },
         }
 
-    def _try_core_conversation_turn(self, prompt_text: str) -> str | None:
+    def _try_core_conversation_turn(self, prompt_text: str) -> tuple[str | None, str | None]:
         try:
             res = self.test_live_contact({"text": prompt_text[:980]})
             reply = str(res.get("reply_text") or "").strip()
-            return reply or None
-        except Exception:
-            return None
+            return (reply or None), None
+        except Exception as exc:
+            return None, str(exc)
 
     def _observe_speaker_pcm_if_valid(self, audio_pcm_b64: str) -> dict[str, Any] | None:
         raw_b64 = (audio_pcm_b64 or "").strip()
@@ -4392,6 +4438,95 @@ class ApplianceSetupService:
             "token": token,
             "devices": devices_map,
         }
+
+    def _provision_household_work_files(
+        self,
+        state: Mapping[str, Any],
+        *,
+        lease_file: Path,
+    ) -> Path | None:
+        """Provision `HouseholdResearchPolicy/v1` and `HouseholdWorkConfiguration/v1` so 'Hey Eva' Voice PE speakers get public lookup & continuity."""
+        try:
+            from eva.adapters.model.pydantic_conversation import PydanticConversationModel
+            from eva.contracts.runtime_budget import RuntimeResourceBudget
+
+            pol_path = self._ha_voice_policy_path()
+            tok_path = self._ha_voice_token_path()
+            budget_path = self.runtime_root / "private" / "runtime-budget.json"
+            id_path = self.runtime_root / "identity" / "current.json"
+            trust_path = self.runtime_root / "identity" / "trust.json"
+            if not (
+                pol_path.is_file()
+                and tok_path.is_file()
+                and budget_path.is_file()
+                and id_path.is_file()
+                and trust_path.is_file()
+                and lease_file.is_file()
+            ):
+                return None
+            voice_pol = _read_json_if_present(pol_path)
+            if not isinstance(voice_pol, dict) or voice_pol.get("state") != "enabled":
+                return None
+            ids = state["ids"]
+            budget = RuntimeResourceBudget.from_bytes(
+                budget_path.read_bytes(),
+                expected_tenant_id=str(ids["tenant_id"]),
+                expected_installation_id=str(ids["installation_id"]),
+            )
+            model = PydanticConversationModel(
+                auth_file=lease_file,
+                model="gpt-6.2-astra",
+                endpoint="https://chatgpt.com/backend-api/codex/responses",
+                reasoning_effort="medium",
+                timeout_seconds=60,
+                research_timeout_seconds=60,
+                research_maximum_tool_calls=3,
+                resource_budget=budget,
+            )
+            provider_cfg_sha = model.research_configuration_sha256()
+            hr_path = self.runtime_root / "private" / "household-research-policy.json"
+            hr_doc = {
+                "contract": "HouseholdResearchPolicy/v1",
+                "schema_version": 1,
+                "policy_id": f"hr-policy-{ids['installation_id']}"[:64],
+                "state": "enabled",
+                "tenant_id": str(voice_pol["tenant_id"]),
+                "installation_id": str(voice_pol["installation_id"]),
+                "household_id": str(voice_pol["household_id"]),
+                "owner_principal_id": str(voice_pol["owner_principal_id"]),
+                "principal_binding_id": str(voice_pol["principal_binding_id"]),
+                "household_policy_id": str(voice_pol["policy_id"]),
+                "household_policy_sha256": canonical_sha256(voice_pol),
+                "consent_operation_id": str(voice_pol["consent_operation_id"]),
+                "devices": dict(voice_pol["devices"]),
+                "capability": "research.public_sources",
+                "result_scope": "originating_household_session",
+                "provider_configuration_sha256": provider_cfg_sha,
+                "resource_budget_sha256": canonical_sha256(budget.to_payload()),
+                "retained_read_spec_sha256": [],
+                "maximum_retention_days": 7,
+                "effective_at": str(voice_pol["effective_at"]),
+                "expires_at": str(voice_pol["expires_at"]),
+            }
+            _write_json_private(hr_path, hr_doc)
+
+            cfg_path = self.runtime_root / "private" / "household-work-config.json"
+            cfg_doc = {
+                "contract": "HouseholdWorkConfiguration/v1",
+                "schema_version": 1,
+                "task_tenant_id": str(ids["tenant_id"]),
+                "task_installation_id": str(ids["installation_id"]),
+                "research_policy_file": str(hr_path),
+                "voice_policy_file": str(pol_path),
+                "voice_token_file": str(tok_path),
+                "identity_file": str(id_path),
+                "identity_trust_file": str(trust_path),
+                "budget_file": str(budget_path),
+            }
+            _write_json_private(cfg_path, cfg_doc)
+            return cfg_path
+        except Exception:
+            return None
 
     @staticmethod
     def _sync_ha_assist_pipeline_ws(
@@ -5906,8 +6041,16 @@ class ApplianceSetupService:
             )
             if fast_hit is not None and fast_hit.get("reply_text"):
                 reply_text = str(fast_hit["reply_text"])
+                self.record_stage_recent_turn(
+                    {
+                        "channel": "3D-Podium",
+                        "user_text": raw_text,
+                        "eva_reply": reply_text,
+                    }
+                )
                 snap_now = self.living_stage_snapshot(base_origin=base_origin)
 
+        core_error_detail: str | None = None
         if not reply_text and raw_text and snap_now["core_ready"] and not pure_local_preference:
             pend_before = self._integration_hub().get_pending_connection()
             prev_req_at = (pend_before or {}).get("requested_at")
@@ -5918,7 +6061,7 @@ class ApplianceSetupService:
                 )
             else:
                 core_prompt = raw_text
-            reply_text = self._try_core_conversation_turn(core_prompt)
+            reply_text, core_error_detail = self._try_core_conversation_turn(core_prompt)
             # If Eva's model invoked `request_owner_connection` during this turn, auto-open the exact tab on the 3D stage!
             pend_after = self._integration_hub().get_pending_connection()
             if pend_after and pend_after.get("requested_at") != prev_req_at:
@@ -5927,7 +6070,12 @@ class ApplianceSetupService:
                 conjure_preset = str(pend_after.get("service_kind") or "auto")
 
         if not reply_text:
-            if applied_changes:
+            if core_error_detail:
+                reply_text = (
+                    f"Mijn diepe kern kon dit verzoek even niet afronden ({core_error_detail[:140]}). "
+                    "Probeer het over een paar seconden gerust nog eens!"
+                )
+            elif applied_changes:
                 top = applied_changes[-1]
                 if top["kind"] == "guest_mode":
                     if snap_now["household"]["guest_mode_active"]:
@@ -6460,9 +6608,48 @@ class ApplianceSetupService:
     ) -> dict[str, Any]:
         """Execute a sub-second Home Assistant or saved Python capability tool call directly."""
         out = self._fastpath.execute_fast_tool(payload)
-        if out.get("ok") and str(payload.get("tool") or "") == "gebruik_eigen_vaardigheid_of_kluis":
+        tool_name = str(payload.get("tool") or "")
+        if out.get("ok"):
+            summary_reply = str(out.get("summary_nl") or out.get("reply_text") or "").strip()
+            if summary_reply:
+                self.record_stage_recent_turn(
+                    {
+                        "channel": "Live Spraak-actie",
+                        "user_text": f"{tool_name}({json.dumps(payload.get('args') or {}, ensure_ascii=False)[:140]})",
+                        "eva_reply": summary_reply,
+                    }
+                )
+        if out.get("ok") and tool_name == "gebruik_eigen_vaardigheid_of_kluis":
             out["stage"] = self.living_stage_snapshot(base_origin=base_origin)
         return out
+
+    def record_stage_recent_turn(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Persist bounded recent Live Voice / FastPath exchanges so Living Core & Telegram keep continuity."""
+        state = self._load_state()
+        if bool(state.get("guest_mode_active", False)):
+            return {"ok": True, "stored": False, "reason": "guest_mode_active"}
+        user_txt = re.sub(r"\s+", " ", str(payload.get("user_text") or "")).strip()[:320]
+        eva_txt = re.sub(r"\s+", " ", str(payload.get("eva_reply") or "")).strip()[:420]
+        channel = re.sub(r"\s+", " ", str(payload.get("channel") or "Live Spraak")).strip()[:40]
+        if not user_txt and not eva_txt:
+            return {"ok": True, "stored": False}
+        turns_path = self._model_providers_dir() / "stage-recent-turns.json"
+        with self._lock:
+            existing = _read_json_if_present(turns_path) or {"contract": "EvaStageRecentTurns/v1", "turns": []}
+            rows = list(existing.get("turns") or []) if isinstance(existing.get("turns"), list) else []
+            rows.append(
+                {
+                    "channel": channel,
+                    "user_text": user_txt,
+                    "eva_reply": eva_txt,
+                    "occurred_at": _utc_now_iso(),
+                }
+            )
+            _write_json_private(
+                turns_path,
+                {"contract": "EvaStageRecentTurns/v1", "turns": rows[-12:]},
+            )
+        return {"ok": True, "stored": True, "count": min(12, len(rows))}
 
     async def bridge_gemini_live_websocket(
         self, websocket: Any, *, model: str, voice: str, base_origin: str | None = None
@@ -6840,7 +7027,21 @@ class ApplianceSetupService:
     def handle_vision_look(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Analyze a browser/USB camera JPEG, one network camera, 'andere' (other) cameras, or 'alle' cameras."""
         from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
         from eva.adapters.model.holostage_vision import HoloStageVisionBridge, HoloStageVisionError
+
+        state_guard = self._load_state()
+        if bool(state_guard.get("guest_mode_active", False)):
+            return {
+                "ok": True,
+                "camera_label": "Privéschild actief",
+                "summary_nl": (
+                    "De visite-modus (Privéschild) staat op dit moment aan, dus ik bekijk geen huiscamera's "
+                    "totdat je het privéschild weer uitzet."
+                ),
+                "latency_ms": 1,
+                "model": "privacy_shield",
+            }
 
         raw_b64 = str(payload.get("image_jpeg_b64") or "").strip()
         cam_hint = str(payload.get("camera_hint") or "").strip().lower()
@@ -6851,17 +7052,13 @@ class ApplianceSetupService:
             lease_path = self.codex_auth_file
 
         def _analyze_bytes(frame_bytes: bytes, mime: str) -> Any:
-            old_auth_env = os.environ.get("EVA_CONVERSATION_AUTH_FILE")
-            try:
-                if lease_path.is_file():
-                    os.environ["EVA_CONVERSATION_AUTH_FILE"] = str(lease_path)
-                bridge = HoloStageVisionBridge.from_runtime_settings()
-                return bridge.analyze_frame(frame_bytes, media_type=mime, focus_hint=prompt_q)
-            finally:
-                if old_auth_env is None:
-                    os.environ.pop("EVA_CONVERSATION_AUTH_FILE", None)
-                else:
-                    os.environ["EVA_CONVERSATION_AUTH_FILE"] = old_auth_env
+            settings_ns = (
+                SimpleNamespace(conversation_auth_file=str(lease_path))
+                if lease_path.is_file()
+                else None
+            )
+            bridge = HoloStageVisionBridge.from_runtime_settings(settings_ns)
+            return bridge.analyze_frame(frame_bytes, media_type=mime, focus_hint=prompt_q)
 
         img_bytes: bytes | None = None
         media_type = "image/jpeg"
@@ -7076,6 +7273,13 @@ class ApplianceSetupService:
                 )
                 if fast_hit is not None and fast_hit.get("reply_text"):
                     reply_fast = str(fast_hit["reply_text"])
+                    self.record_stage_recent_turn(
+                        {
+                            "channel": "3D-Podium",
+                            "user_text": raw_text,
+                            "eva_reply": reply_fast,
+                        }
+                    )
                     q.put({"type": "delta", "text": reply_fast})
                     q.put({"type": "speech_clause", "text": reply_fast})
                     need_stage_refresh = fast_hit.get("fastpath_kind") in {
