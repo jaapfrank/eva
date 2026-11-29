@@ -124,3 +124,58 @@ def test_provider_requires_complete_explicit_opt_in(monkeypatch, tmp_path):
     monkeypatch.setenv("EVA_LOCAL_VISION_MODEL", "fixture")
     monkeypatch.setenv("EVA_LOCAL_VISION_REVISION", "rev1")
     assert HomeAssistantProviderFactory.load_settings().vision_revision == "rev1"
+
+
+def test_provider_uses_stateless_lease_vision_fallback_when_local_vision_unset(monkeypatch) -> None:
+    import hashlib
+    import sqlalchemy as sa
+    from eva.adapters.model.holostage_vision import HoloStageVisionBridge, VisualPerceptionReceipt
+    from eva.providers.home_assistant import HomeAssistantProviderFactory, HomeAssistantProviderSettings
+
+    jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+    seen_hints: list[str] = []
+
+    class FakeBridge:
+        available = True
+
+        def analyze_frame(self, raw_bytes: bytes, *, media_type: str = "image/jpeg", focus_hint: str = ""):
+            seen_hints.append(focus_hint)
+            return VisualPerceptionReceipt(
+                summary_nl="Zonnige achtertuin met open terrasdeur.",
+                image_sha256="a" * 64,
+                media_type=media_type,
+                sanitized_bytes=len(raw_bytes),
+                backend="codex_stateless_vision",
+                model="gpt-6.2-astra",
+                latency_ms=35.0,
+            )
+
+    monkeypatch.setattr(HoloStageVisionBridge, "from_runtime_settings", classmethod(lambda cls, *_a, **_kw: FakeBridge()))
+    settings = HomeAssistantProviderSettings(
+        endpoint_url="http://ha.invalid",
+        credential="fixture",
+        effects_enabled=False,
+        effect_allowlist=(),
+        effect_principal_sha256_allowlist=(hashlib.sha256(b"owner").hexdigest(),),
+        event_domains=("light",),
+        api_enabled=True,
+    )
+    engine = sa.create_engine("sqlite://")
+    try:
+        contribution = HomeAssistantProviderFactory.build(settings, engine)
+        api_port = next(t for t in contribution.external_tools if "home_assistant_request" in t.action_names)
+        api_tool = api_port._planner
+        assert api_tool.vision is not None
+
+        from datetime import UTC, datetime
+        from eva.adapters.connectors.home_assistant_camera import CameraSnapshot
+
+        snap = CameraSnapshot("camera.tuin", "image/jpeg", jpeg, datetime.now(UTC))
+        ev = api_tool.vision.analyze(snap)
+        assert ev.payload["entity_id"] == "camera.tuin"
+        assert ev.payload["description"] == "Zonnige achtertuin met open terrasdeur."
+        assert ev.payload["model_revision"] == "codex_stateless_vision"
+        assert seen_hints == ["camera.tuin"]
+    finally:
+        engine.dispose()
+

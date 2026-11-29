@@ -6,17 +6,17 @@ Overzicht van concrete fouten en observaties uit de live WSL-appliance-installat
 
 ---
 
-## Statusoverzicht tegen `407aed6b`
+## Statusoverzicht op `main`
 
-| # | Bevinding van 28 nov (`3b8ab819`) | Status in code op `407aed6b` |
+| # | Bevinding van 28 nov (`3b8ab819`) | Status in code op `main` |
 | --- | --- | --- |
-| 1a | `home_assistant_request(GET /api/camera_proxy/...)` in Living Core faalt met `local_vision_not_configured` | **Nog open** (`src/eva/adapters/connectors/home_assistant_api.py:225`) |
-| 1b | Gesplitste camera-/gespreksgeschiedenis tussen 3D-stage/fast-path en Living Core | **Deels aangepakt** in `0132c64f` / `a7da38b5` — live verifiëren |
-| 2 | Home Assistant `Hey Eva` (`eva2_voice`) onbereikbaar vanuit HA-speakers | **Code toegevoegd** in `a20b8ce4` (`/internal/v1/ha-voice/*` proxy + `mods["voice"]`) — live module activeren & HA `eva2_voice` koppeling verifiëren |
+| 1a | `home_assistant_request(GET /api/camera_proxy/...)` in Living Core faalt met `local_vision_not_configured` | **Opgelost in code** (`src/eva/providers/home_assistant.py`: automatische stateless `HoloStageVisionBridge`-fallback wanneer `EVA_LOCAL_VISION_URL` leeg is) — live verifiëren na update |
+| 1b | Gesplitste camera-/gespreksgeschiedenis tussen 3D-stage/fast-path en Living Core | **Aangepakt** in `0132c64f` / `a7da38b5` — live verifiëren |
+| 2 | Home Assistant `Hey Eva` (`eva2_voice`) onbereikbaar vanuit HA-speakers | **Code aanwezig** in `a20b8ce4` (`/internal/v1/ha-voice/*` proxy + `mods["voice"]`) — live module activeren & HA `eva2_voice` koppeling verifiëren |
 | 3 | Appliance-module `voice` niet bedraad in `apply_installation()` / onzichtbaar voor Eva | **Aangepakt** in `a20b8ce4` / `a7da38b5` — live activeren en hertoetsen |
-| 4 | Sterk vertraagde teruglevering van `private-work-return` (15–30 min na afronden worker) | **Nog verifiëren** op `407aed6b` |
-| 5a | `eva2-local-worker` heeft `cached_input_tokens: 0` op elke stap (~512k input tokens voor 3 korte taken) | **Nog open** (`openai_codex_provider.py` + worker prefix/cache-key nakijken) |
-| 5b | 45× `invalid authentication` in HA `system_log` vanaf lokale `Python/3.12 websockets/17.4` client | **Nog open** (oude client/token opsporen) |
+| 4 | Sterk vertraagde teruglevering van `private-work-return` (15–30 min na afronden worker) | **Opgelost in code** (`src/eva/adapters/api/immersive_stage_html.py`: pollt ook bij achtergrondtab, batch-drain tot 3 resultaten, `visibilitychange`/`online` trigger en eerlijke fouttitel) |
+| 5a | `eva2-local-worker` heeft `cached_input_tokens: 0` op elke stap (~512k input tokens voor 3 korte taken) | **Opgelost in code** (`src/eva/bootstrap/delegated_digital_runner.py`: dynamische `budget`/`availability` verplaatst ná het >1024-token statische instructieprefix zodat OpenAI Prompt Caching actief blijft) |
+| 5b | 45× `invalid authentication` in HA `system_log` vanaf lokale `Python/3.12 websockets/17.4` client | **Opgelost in code** (`src/eva/adapters/connectors/home_assistant_events.py`: herlaadt gewijzigd `EVA_HOME_ASSISTANT_TOKEN_FILE` of wacht 15 min i.p.v. elke 30s herverbinden) |
 
 ---
 

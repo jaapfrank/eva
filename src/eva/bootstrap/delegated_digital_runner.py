@@ -208,14 +208,17 @@ class _TaskModel:
     def generate(self, *args, self_context=(), **kwargs):
         availability = () if self.browser_context is None else self.browser_context()
         budget = () if self.budget_context is None else (self.budget_context(),)
+        attempt_scope = ()
         if self.attempt_work_id is not None:
-            budget += ("Huidige uitvoerpoging: " + self.attempt_work_id +
+            attempt_scope = ("Huidige uitvoerpoging: " + self.attempt_work_id +
                 ". Voortgang met een ander work_id hoort bij een eerdere poging. "
                 "Beoordeel eerdere blokkades opnieuw met de actuele bevoegdheid, toestand en het "
                 "hier gemelde resterende pogingbudget; een eerdere budgetblokkade bewijst geen "
                 "uitgeput budget in deze poging. Werk de bestaande voortgang bij zodra je verdergaat "
                 "of een actuele blokkade vaststelt. Herhaal geen bevestigde externe handelingen.",)
-        return self.model.generate(*args, self_context=(*self_context, *availability, *budget, *self.owner_corrections, *self.continuation_feedback,
+        # Keep static task instructions before per-step budget/availability so the
+        # >1024-token prefix stays identical across worker steps for prompt caching.
+        return self.model.generate(*args, self_context=(*self_context, *self.owner_corrections, *attempt_scope,
             "Je voert nu deze aangenomen achtergrondopdracht uit: " + self.task,
             "Maak deze opdracht af met de aangeboden tools, controleer de uitkomst en geef "
             "het resultaat terug. Het oorspronkelijke bericht is de context, geen nieuwe "
@@ -287,7 +290,8 @@ class _TaskModel:
             "resultaat via stdout. Geen netwerk of hostbestanden; controleer de uitvoer en bewaar "
             "het resultaat via de documenttool. Een exitcode is geen inhoudelijk bewijs. "
             "Meld alleen een bewaarde of toegepaste werkwijze "
-            "wanneer de bijbehorende toolresultaten dat bevestigen.", *self.repair_context), **kwargs)
+            "wanneer de bijbehorende toolresultaten dat bevestigen.",
+            *self.repair_context, *availability, *self.continuation_feedback, *budget), **kwargs)
 
 
 def _recorded_action_slots(engine, spec, source, *, connection=None):

@@ -2237,3 +2237,38 @@ def test_mcp_gateway_unverified_or_unreachable_maps_to_provider_unavailable_with
     assert outcome.result is None and outcome.retryable is False
     assert len(failures) == expected_failures
 
+
+def test_task_model_keeps_static_prefix_before_dynamic_budget_for_prompt_caching() -> None:
+    from eva.bootstrap.delegated_digital_runner import _TaskModel
+
+    class Capture:
+        def generate(self, *args, self_context=(), **kwargs):
+            return self_context
+
+    step = 0
+
+    def dynamic_budget() -> str:
+        nonlocal step
+        step += 1
+        return f"Resterend budget van deze poging: step={step}"
+
+    model = _TaskModel(
+        Capture(),
+        "Analyseer camerastatus en maak rapport.",
+        browser_context=lambda: ("Browser tijdelijk beschikbaar.",),
+        corrections=({"instruction": "Houd het beknopt.", "work_id": "work:1"},),
+        budget_context=dynamic_budget,
+        attempt_work_id="work:2",
+    )
+    first = model.generate(self_context=("Bestaande context.",))
+    model.continuation_feedback = ("Ga door met open stap.",)
+    second = model.generate(self_context=("Bestaande context.",))
+
+    assert first[0] == "Bestaande context."
+    # All static worker instructions (~3500+ chars) precede dynamic availability/continuation/budget
+    assert first[:-2] == second[:-3]
+    assert sum(len(part) for part in first[:-2]) > 3500
+    assert first[-1].endswith("step=1")
+    assert second[-1].endswith("step=2")
+
+

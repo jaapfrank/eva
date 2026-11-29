@@ -20,6 +20,10 @@ from eva.adapters.connectors.home_assistant import HomeAssistantConfig, HomeAssi
 from eva.contracts.canonical_json import canonical_json_bytes
 
 
+class _HomeAssistantAuthRejected(RuntimeError):
+    """Authentication rejected by Home Assistant; avoid rapid reconnect spam."""
+
+
 class HomeAssistantEventStream:
     def __init__(
         self,
@@ -46,6 +50,7 @@ class HomeAssistantEventStream:
                 "",
             )
         )
+        self._base_url = base_url
         self._token = token
         self._device_context = device_context
         self._domains = frozenset(domains)
@@ -103,6 +108,23 @@ class HomeAssistantEventStream:
             event.source, event.source_event_id, "observation_revalidated", now, payload,
         )
 
+    def _reload_token_if_updated(self) -> bool:
+        import os
+        from pathlib import Path
+
+        token_file = os.environ.get("EVA_HOME_ASSISTANT_TOKEN_FILE", "").strip()
+        if not token_file:
+            return False
+        try:
+            fresh = Path(token_file).read_text(encoding="utf-8").strip()
+        except OSError:
+            return False
+        if not fresh or fresh == self._token:
+            return False
+        self._token = fresh
+        self._states = HomeAssistantToolAdapter(HomeAssistantConfig(self._base_url, fresh))
+        return True
+
     def listen(
         self,
         stop: threading.Event,
@@ -113,6 +135,11 @@ class HomeAssistantEventStream:
             try:
                 self._listen_once(stop, handler)
                 backoff = 1.0
+            except _HomeAssistantAuthRejected:
+                wait_s = 2.0 if self._reload_token_if_updated() else 900.0
+                if stop.wait(wait_s):
+                    return
+                backoff = 30.0
             except Exception:
                 if stop.wait(backoff):
                     return
@@ -135,7 +162,7 @@ class HomeAssistantEventStream:
             socket.send(json.dumps({"access_token": self._token, "type": "auth"}))
             authenticated = self._decode(socket.recv(timeout=5))
             if authenticated.get("type") != "auth_ok":
-                raise RuntimeError("Home Assistant websocket authentication failed")
+                raise _HomeAssistantAuthRejected("Home Assistant websocket authentication failed")
             if self._device_context is not None:
                 def retain(raw):
                     event = self._event_from_frame(raw)

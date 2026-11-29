@@ -4778,74 +4778,96 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
     // Proactive Background Work Return Poller (announces newly built skills & completed research live on 3D Stage!)
     const seenWorkOps = new Set();
+    let workReturnPolling = false;
     async function pollBackgroundWorkReturns() {
-      if (document.hidden || stage?.household?.guest_mode_active) return;
+      if (workReturnPolling || stage?.household?.guest_mode_active) return;
+      workReturnPolling = true;
       try {
-        const res = await fetch('/internal/v1/dashboard/work/return/poll', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: '{}'
-        });
-        if (!res.ok) return;
-        const data = await res.json();
-        if (data?.contract !== 'EvaPrivateWorkReturn/v1' || data.status !== 'claimed' || !data.result) return;
-        const r = data.result;
-        if (!r.work_id || !r.operation_id || !r.output) return;
-        if (crypto?.subtle) {
-          const hashBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(r.output));
-          const hex = Array.from(new Uint8Array(hashBuf), b => b.toString(16).padStart(2, '0')).join('');
-          if (hex !== r.output_sha256) return;
-        }
-        await fetch('/internal/v1/dashboard/work/return/ack', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ work_id: r.work_id, operation_id: r.operation_id })
-        });
-        if (seenWorkOps.has(r.operation_id)) return;
-        seenWorkOps.add(r.operation_id);
-
-        await refreshStage();
-        let readable = r.output;
-        try {
-          const parsed = JSON.parse(r.output);
-          if (typeof parsed?.summary === 'string') readable = parsed.summary;
-        } catch (_e) {}
-        const cleanSummary = String(readable || '').trim().slice(0, 320);
-        pushHeardCard({
-          title: r.title ? `🛠️ Klaar: ${r.title.slice(0, 60)}` : '🛠️ Achtergrondopdracht klaar!',
-          summary: cleanSummary,
-          undoable: false
-        });
-        waveUntil = performance.now() + 2400;
-        if (liveCallSession?.dc?.readyState === 'open') {
-          const announceTxt = `Ik ben klaar op de achtergrond! ${cleanSummary.slice(0, 200)}`;
-          if (liveCallSession.protocol === 'codex_v3') {
-            liveCallSession.dc.send(JSON.stringify({
-              type: 'session.context.append',
-              channel: 'commentary',
-              content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(announceTxt)}` }]
-            }));
-            liveCallSession.dc.send(JSON.stringify({
-              type: 'session.context.append',
-              channel: 'speakable',
-              content: [{ type: 'input_text', text: announceTxt }]
-            }));
-          } else {
-            liveCallSession.dc.send(JSON.stringify({
-              type: 'response.create',
-              response: {
-                instructions: `Vertel kort en enthousiast in het Nederlands dat je net op de achtergrond klaar bent met een opdracht: "${cleanSummary.slice(0, 220)}"`
-              }
-            }));
+        for (let step = 0; step < 3; step++) {
+          const res = await fetch('/internal/v1/dashboard/work/return/poll', {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}'
+          });
+          if (!res.ok) break;
+          const data = await res.json();
+          if (data?.contract !== 'EvaPrivateWorkReturn/v1' || data.status !== 'claimed' || !data.result) break;
+          const r = data.result;
+          if (!r.work_id || !r.operation_id || !r.output) break;
+          if (crypto?.subtle) {
+            const hashBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(r.output));
+            const hex = Array.from(new Uint8Array(hashBuf), b => b.toString(16).padStart(2, '0')).join('');
+            if (hex !== r.output_sha256) break;
           }
-        } else if (!ttsSpeaking) {
-          $('eva-subtitle').textContent = `✨ Klaar: ${cleanSummary}`;
-          enqueueSpeechClause(`Ik ben klaar op de achtergrond! ${cleanSummary.slice(0, 200)}`, { reset: false, updateSubtitle: false });
+          const ackRes = await fetch('/internal/v1/dashboard/work/return/ack', {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ work_id: r.work_id, operation_id: r.operation_id })
+          });
+          if (!ackRes.ok) break;
+          if (seenWorkOps.has(r.operation_id)) continue;
+          seenWorkOps.add(r.operation_id);
+
+          await refreshStage();
+          let readable = r.output;
+          try {
+            const parsed = JSON.parse(r.output);
+            if (typeof parsed?.summary === 'string') readable = parsed.summary;
+          } catch (_e) {}
+          const cleanSummary = String(readable || '').trim().slice(0, 320);
+          const isFailure = ['failed', 'needs_help', 'ambiguous'].includes(r.outcome);
+          pushHeardCard({
+            title: isFailure
+              ? (r.title ? `⚠️ Niet afgerond: ${r.title.slice(0, 56)}` : '⚠️ Achtergrondopdracht niet afgerond')
+              : (r.title ? `🛠️ Klaar: ${r.title.slice(0, 60)}` : '🛠️ Achtergrondopdracht klaar!'),
+            summary: cleanSummary,
+            undoable: false
+          });
+          if (!document.hidden && !stage?.household?.guest_mode_active) {
+            waveUntil = performance.now() + 2400;
+            const announceTxt = isFailure
+              ? `Even een melding van de achtergrond: ${cleanSummary.slice(0, 200)}`
+              : `Ik ben klaar op de achtergrond! ${cleanSummary.slice(0, 200)}`;
+            if (liveCallSession?.dc?.readyState === 'open') {
+              if (liveCallSession.protocol === 'codex_v3') {
+                liveCallSession.dc.send(JSON.stringify({
+                  type: 'session.context.append',
+                  channel: 'commentary',
+                  content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(announceTxt)}` }]
+                }));
+                liveCallSession.dc.send(JSON.stringify({
+                  type: 'session.context.append',
+                  channel: 'speakable',
+                  content: [{ type: 'input_text', text: announceTxt }]
+                }));
+              } else {
+                liveCallSession.dc.send(JSON.stringify({
+                  type: 'response.create',
+                  response: {
+                    instructions: `Vertel kort in het Nederlands deze achtergronduitkomst: "${cleanSummary.slice(0, 220)}"`
+                  }
+                }));
+              }
+            } else if (!ttsSpeaking) {
+              $('eva-subtitle').textContent = `${isFailure ? '⚠️' : '✨'} ${cleanSummary}`;
+              enqueueSpeechClause(announceTxt, { reset: false, updateSubtitle: false });
+            }
+          }
         }
-      } catch (_e) {}
+      } catch (_e) {
+      } finally {
+        workReturnPolling = false;
+      }
     }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) pollBackgroundWorkReturns();
+    });
+    window.addEventListener('online', () => pollBackgroundWorkReturns());
 
     window.addEventListener('pagehide', () => closeUnifiedVoiceWire(true));
 

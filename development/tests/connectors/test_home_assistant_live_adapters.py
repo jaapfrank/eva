@@ -959,3 +959,62 @@ def test_household_details_accepts_inventory_snapshot_and_keeps_state_and_if_log
     assert projected["coverage"]["complete"] is True
     assert projected["configuration"]["conditions"][0]["state"] == "off"
     assert projected["configuration"]["actions"][0]["then"][0]["target"]["entity_id"] == ["light.hall"]
+
+
+def test_event_stream_auth_rejection_reloads_updated_token_or_backs_off_900s(monkeypatch, tmp_path) -> None:
+    import threading
+    from contextlib import contextmanager
+
+    sent_tokens: list[str] = []
+    waits: list[float] = []
+    token_file = tmp_path / "ha-token"
+    token_file.write_text("stale-token\n", encoding="utf-8")
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_TOKEN_FILE", str(token_file))
+
+    class FakeSocket:
+        def __init__(self) -> None:
+            self._step = 0
+
+        def recv(self, timeout=5):
+            self._step += 1
+            if self._step == 1:
+                return json.dumps({"type": "auth_required"})
+            if sent_tokens[-1] == "fresh-token":
+                if self._step == 2:
+                    return json.dumps({"type": "auth_ok"})
+                if self._step == 3:
+                    return json.dumps({"type": "result", "id": 1, "success": True})
+                stop.set()
+                raise TimeoutError()
+            return json.dumps({"type": "auth_invalid", "message": "Invalid access token"})
+
+        def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            if msg.get("type") == "auth":
+                sent_tokens.append(msg["access_token"])
+
+    @contextmanager
+    def fake_connect(*_args, **_kwargs):
+        yield FakeSocket()
+
+    monkeypatch.setattr("eva.adapters.connectors.home_assistant_events.connect", fake_connect)
+    stream = HomeAssistantEventStream(base_url="http://ha.invalid:8123", token="stale-token")
+
+    stop = threading.Event()
+
+    def fake_wait(seconds: float) -> bool:
+        waits.append(seconds)
+        if len(waits) == 1:
+            # Unchanged stale token -> 900s backoff; now rotate token on disk for next retry
+            token_file.write_text("fresh-token\n", encoding="utf-8")
+            return False
+        if len(waits) == 2:
+            # Rotated token detected -> fast 2.0s retry, which then succeeds with auth_ok!
+            return False
+        return True
+
+    monkeypatch.setattr(stop, "wait", fake_wait)
+    stream.listen(stop, lambda _ev: None)
+    assert waits == [900.0, 2.0]
+    assert sent_tokens == ["stale-token", "stale-token", "fresh-token"]
+

@@ -34,12 +34,38 @@ from eva.application.conversation import ConversationExternalToolPort, Conversat
 from eva.providers.home_assistant_advanced_store import PostgresAdvancedTaskStore
 from eva.providers.contracts import ProviderContribution
 from eva.adapters.connectors.home_assistant_api import HomeAssistantApiTool
-from eva.adapters.connectors.local_vision import LocalVisionHttpAnalyzer
+from eva.adapters.connectors.local_vision import LocalVisionHttpAnalyzer, visual_interpretation
 from eva.providers.home_assistant_capabilities import HomeAssistantCapabilityProfile
 from eva.adapters.connectors.home_assistant_context import HomeAssistantDeviceContext
 from eva.providers.home_assistant_command_cache import HomeAssistantCommandCache
 from eva.providers.smart_home_fast_actions import SmartHomeFastActions
 from eva.contracts.canonical_json import canonical_sha256
+
+
+class _StatelessLeaseVisionAnalyzer:
+    """Stateless camera analyzer via Eva's model lease when EVA_LOCAL_VISION_URL is unset."""
+
+    def __init__(self, bridge) -> None:
+        self._bridge = bridge
+
+    def analyze(self, snapshot):
+        import httpx2 as httpx
+        from eva.adapters.model.holostage_vision import HoloStageVisionError
+
+        try:
+            receipt = self._bridge.analyze_frame(
+                snapshot.data, media_type=snapshot.content_type, focus_hint=snapshot.entity_id,
+            )
+        except HoloStageVisionError as exc:
+            if exc.category == "deadline":
+                raise httpx.TimeoutException(exc.detail_nl) from None
+            raise httpx.ConnectError(exc.detail_nl) from None
+        return visual_interpretation(snapshot, {
+            "image_sha256": snapshot.sha256,
+            "model": receipt.model,
+            "revision": receipt.backend,
+            "description": receipt.summary_nl,
+        })
 
 
 def _value(name: str, default: str = "") -> str:
@@ -364,9 +390,15 @@ class HomeAssistantProviderFactory:
                 )
             )
         if settings.api_enabled:
-            vision = (LocalVisionHttpAnalyzer(endpoint=settings.vision_endpoint,
-                      model=settings.vision_model, revision=settings.vision_revision)
-                      if settings.vision_endpoint else None)
+            vision = None
+            if settings.vision_endpoint:
+                vision = LocalVisionHttpAnalyzer(endpoint=settings.vision_endpoint,
+                    model=settings.vision_model, revision=settings.vision_revision)
+            else:
+                from eva.adapters.model.holostage_vision import HoloStageVisionBridge
+                bridge = HoloStageVisionBridge.from_runtime_settings()
+                if bridge.available:
+                    vision = _StatelessLeaseVisionAnalyzer(bridge)
             faces = None
             if settings.face_endpoint:
                 from eva.adapters.connectors.local_face_identity import LocalFaceIdentityHttpAnalyzer
@@ -375,7 +407,7 @@ class HomeAssistantProviderFactory:
             api = HomeAssistantApiTool(base_url=settings.endpoint_url, token=settings.credential,
                 vision=vision, faces=faces, capability_profile=capability_profile)
             api_configuration = home_assistant_read_configuration_sha256(settings.endpoint_url)
-            if vision is not None:
+            if settings.vision_endpoint:
                 api_configuration = canonical_sha256({"home_assistant": api_configuration,
                     "vision_endpoint": settings.vision_endpoint, "vision_model": settings.vision_model,
                     "vision_revision": settings.vision_revision})
