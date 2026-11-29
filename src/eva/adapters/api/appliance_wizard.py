@@ -233,9 +233,9 @@ _APP_HTML = """<!doctype html>
       <span id="pill-mem" class="pill">Geheugen: …</span>
       <span id="pill-model" class="pill">AI-Model: …</span>
       <span id="pill-tg" class="pill" hidden>Telegram: gekoppeld</span>
-      <a class="btn-link" href="/">✨ Levende Eva (3D)</a>
+      <a class="btn-link" href="/">✨ Open 3D Podium</a>
       <a id="open-chat" class="btn-link alt" href="/internal/v1/dashboard/conversation" target="_blank" rel="noopener" hidden>Praat met Eva</a>
-      <a id="open-stage" class="btn-link alt" href="/internal/v1/dashboard/holostage" target="_blank" rel="noopener" hidden>3D HoloStage</a>
+      <a id="open-stage" class="btn-link alt" href="/" hidden style="display:none">3D Podium</a>
       <a id="open-dash" class="btn-link alt" href="/internal/v1/dashboard" target="_blank" rel="noopener" hidden>Dashboard</a>
     </div>
   </div>
@@ -435,7 +435,7 @@ _APP_HTML = """<!doctype html>
       <div id="live-chat-out" class="chat-live muted">Klik op een voorbeeldzin of typ zelf een bericht om direct contact met Eva te testen.</div>
       <div class="btn-row" style="margin-top:.5rem">
         <a class="secondary" style="text-decoration:none;padding:.58rem .95rem;border-radius:9px;border:1px solid var(--border);color:var(--text)" href="/internal/v1/dashboard/conversation" target="_blank" rel="noopener">Open Volledige Chat &amp; Spraak →</a>
-        <a class="secondary" style="text-decoration:none;padding:.58rem .95rem;border-radius:9px;border:1px solid var(--border);color:var(--text)" href="/internal/v1/dashboard/holostage?mode=cockpit" target="_blank" rel="noopener">Open 3D Eva Podium (HoloStage) →</a>
+        <a class="secondary" style="text-decoration:none;padding:.58rem .95rem;border-radius:9px;border:1px solid var(--border);color:var(--text)" href="/">Open 3D Eva Podium →</a>
         <span id="msg-live-chat" class="status-msg"></span>
       </div>
     </div>
@@ -1651,6 +1651,17 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
             base_origin=_request_origin(request),
         )
 
+    @app.get("/internal/v1/appliance/update/status")
+    async def get_appliance_update_status(request: Request) -> JSONResponse:
+        _require_session(request)
+        return await _acall(service.check_appliance_update)
+
+    @app.post("/internal/v1/appliance/update/apply")
+    async def post_appliance_update_apply(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(service.apply_appliance_update)
+
     @app.get("/internal/v1/appliance/ha-voice/eva2_voice.zip")
     def get_eva2_voice_zip(request: Request) -> Response:
         _require_session(request)
@@ -1910,6 +1921,32 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
         is_holostage_subpath = path == "/internal/v1/dashboard/holostage" or path.startswith(
             "/internal/v1/dashboard/holostage/"
         )
+        # Unify owner HoloStage navigation: redirect legacy `/internal/v1/dashboard/holostage` cockpit straight to `/`!
+        if (
+            request.method == "GET"
+            and path in {"/internal/v1/dashboard/holostage", "/internal/v1/dashboard/holostage/"}
+            and is_owner
+            and request.query_params.get("mode", "cockpit") in {"", "cockpit"}
+        ):
+            return RedirectResponse(url="/", status_code=302, headers=_SECURITY_HEADERS)
+        # Serve warm Dutch neural voice (`nl-NL-FennaNeural`) for paired HoloStage Pocket / TV Cast speech too!
+        if (
+            request.method == "POST"
+            and path == "/internal/v1/dashboard/holostage/speech-audio"
+            and (is_owner or bool(request.cookies.get("eva_holostage_session")))
+        ):
+            _require_same_origin(request)
+            body_sp = await _read_json(request, max_bytes=16_384)
+            synth = await asyncio.to_thread(
+                service.synthesize_living_speech, str(body_sp.get("text") or "")
+            )
+            if synth is not None:
+                audio_bytes, media_type = synth
+                return Response(
+                    content=audio_bytes,
+                    media_type=media_type,
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+                )
         if not is_owner and not is_holostage_subpath:
             if request.method == "GET" and path in {
                 "/internal/v1/dashboard",

@@ -1125,7 +1125,7 @@ redelijk energiek, ontspannen</p>
             <span id="presence-status-text">Aanwezig</span>
           </span>
           <span class="badge emerald" id="mood-badge">Sereen &amp; Observerend</span>
-          <a href="/internal/v1/dashboard/holostage" class="presence-status-pill" style="text-decoration:none;border-color:rgba(56,189,248,.45);color:#7dd3fc">✨ HoloStage</a>
+          <a href="/" class="presence-status-pill" style="text-decoration:none;border-color:rgba(56,189,248,.45);color:#7dd3fc">✨ 3D Podium</a>
         </div>
       </div>
 

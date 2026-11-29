@@ -1422,6 +1422,84 @@ def test_wizard_modules_and_self_activating_ha_hey_eva_link(tmp_path: Path) -> N
         core_srv.shutdown()
 
 
+def test_unified_holostage_dutch_voice_and_appliance_updater(tmp_path: Path) -> None:
+    """Verify legacy HoloStage redirects to `/`, never uses English Piper TTS, and 1-click updater works."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    from eva.adapters.connectors.holostage_speech import HoloStageSpeechBridge
+
+    svc = _service(tmp_path)
+    svc.synthesize_living_speech = lambda text: (b"ID3_DUTCH_FENNA_" + text.encode("utf-8"), "audio/mpeg")  # type: ignore[method-assign]
+    client = _paired_client(svc)
+
+    # 1. Owner opening legacy `/internal/v1/dashboard/holostage` or `?mode=cockpit` redirects straight to `/`
+    r_redir = client.get("/internal/v1/dashboard/holostage?mode=cockpit", follow_redirects=False)
+    assert r_redir.status_code == 302
+    assert r_redir.headers["location"] == "/"
+
+    # 2. `/internal/v1/dashboard/holostage/speech-audio` serves Dutch `nl-NL-FennaNeural` voice directly
+    r_sp = client.post("/internal/v1/dashboard/holostage/speech-audio", json={"text": "Goedemorgen Jaap"})
+    assert r_sp.status_code == 200
+    assert r_sp.content.startswith(b"ID3_DUTCH_FENNA_Goedemorgen Jaap")
+
+    # 3. `HoloStageSpeechBridge` refuses English-only `tts.piper` in Home Assistant!
+    tts_calls: list[str] = []
+
+    class _EnglishOnlyPiperHa(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:  # noqa: ARG002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/api/states":
+                body = json.dumps(
+                    [
+                        {
+                            "entity_id": "tts.piper",
+                            "state": "unknown",
+                            "attributes": {"supported_languages": ["en-US", "en-GB"]},
+                        }
+                    ]
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:  # noqa: N802
+            tts_calls.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+    ha_en_srv = HTTPServer(("127.0.0.1", 0), _EnglishOnlyPiperHa)
+    threading.Thread(target=ha_en_srv.serve_forever, daemon=True).start()
+    try:
+        bridge = HoloStageSpeechBridge(
+            endpoint_url=f"http://127.0.0.1:{ha_en_srv.server_port}",
+            credential="ha_tok",
+        )
+        assert bridge.synthesize_speech("Hallo in het Nederlands") is None
+        assert tts_calls == []
+    finally:
+        ha_en_srv.shutdown()
+
+    # 4. 1-click Update status & apply endpoints + HUD button present
+    stage_html = client.get("/").text
+    assert "btn-hud-update" in stage_html
+    assert "Update-Eva.cmd" in stage_html
+
+    upd_st = client.get("/internal/v1/appliance/update/status")
+    assert upd_st.status_code == 200
+    assert upd_st.json()["ok"] is True
+
+    upd_ap = client.post("/internal/v1/appliance/update/apply", json={})
+    assert upd_ap.status_code == 200
+    assert upd_ap.json()["ok"] is True
+
+
+
 
 
 

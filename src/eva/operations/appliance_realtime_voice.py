@@ -95,18 +95,28 @@ def synthesize_neural_dutch_mp3(text: str, *, voice: str = "nl-NL-FennaNeural") 
             _NEURAL_TTS_CACHE.move_to_end(cache_key)
             return cached, "audio/mpeg"
 
+    audio_bytes = b""
     try:
         import edge_tts
 
-        async def _synth_bytes() -> bytes:
-            comm = edge_tts.Communicate(clean, voice=voice, rate="+4%")
-            chunks: list[bytes] = []
-            async for chunk in comm.stream():
-                if chunk.get("type") == "audio" and chunk.get("data"):
-                    chunks.append(chunk["data"])
-            return b"".join(chunks)
+        voices_to_try = [voice]
+        if "nl-NL-ColetteNeural" not in voices_to_try:
+            voices_to_try.append("nl-NL-ColetteNeural")
+        for cand_voice in voices_to_try:
+            try:
+                async def _synth_bytes(v_name: str = cand_voice) -> bytes:
+                    comm = edge_tts.Communicate(clean, voice=v_name, rate="+4%")
+                    chunks: list[bytes] = []
+                    async for chunk in comm.stream():
+                        if chunk.get("type") == "audio" and chunk.get("data"):
+                            chunks.append(chunk["data"])
+                    return b"".join(chunks)
 
-        audio_bytes = asyncio.run(_synth_bytes())
+                audio_bytes = asyncio.run(_synth_bytes())
+                if len(audio_bytes) >= 256:
+                    break
+            except Exception:
+                continue
     except Exception:
         return None
     if len(audio_bytes) < 256:

@@ -894,7 +894,7 @@ class ApplianceSetupService:
             "telegram_ready": tg_ready,
             "dashboard_url": "/internal/v1/dashboard",
             "conversation_url": "/internal/v1/dashboard/conversation",
-            "holostage_url": "/internal/v1/dashboard/holostage",
+            "holostage_url": "/",
         }
 
     def public_ping(self) -> dict[str, Any]:
@@ -4975,6 +4975,147 @@ class ApplianceSetupService:
                 zf.write(file_path, arcname=rel)
         return buf.getvalue()
 
+    def _effective_git_repo_dir(self) -> Path:
+        if (self.repo_root / ".git").exists():
+            return self.repo_root
+        fallback = Path(__file__).resolve().parents[3]
+        if (fallback / ".git").exists():
+            return fallback
+        return self.repo_root
+
+    def check_appliance_update(self) -> dict[str, Any]:
+        """Check local git revision against `origin/main` without modifying working files."""
+        repo_dir = self._effective_git_repo_dir()
+        if self.dry_run_apply and not (repo_dir / ".git").exists():
+            return {
+                "ok": True,
+                "current_commit": "dev0000",
+                "remote_commit": "dev0000",
+                "update_available": False,
+                "behind_count": 0,
+                "commits": [],
+                "checked_at": _utc_now_iso(),
+            }
+        git_bin = shutil.which("git") or "git"
+
+        def _git(args: list[str], timeout_s: float = 6.0) -> tuple[int, str]:
+            try:
+                res = subprocess.run(  # noqa: S603
+                    [git_bin, "-c", f"safe.directory={repo_dir}", "-C", str(repo_dir), *args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=timeout_s,
+                )
+                return res.returncode, (res.stdout or "").strip()
+            except (OSError, subprocess.SubprocessError):
+                return 1, ""
+
+        _, cur_sha = _git(["rev-parse", "--short", "HEAD"], timeout_s=3.0)
+        fetch_rc, _ = _git(["fetch", "origin", "main", "--quiet"], timeout_s=7.0)
+        _, rem_sha = _git(["rev-parse", "--short", "origin/main"], timeout_s=3.0)
+        behind = 0
+        commits: list[str] = []
+        if cur_sha and rem_sha and cur_sha != rem_sha:
+            rc_cnt, cnt_txt = _git(["rev-list", "--count", "HEAD..origin/main"], timeout_s=3.0)
+            if rc_cnt == 0 and cnt_txt.isdigit():
+                behind = int(cnt_txt)
+            if behind > 0:
+                _, log_txt = _git(["log", "--oneline", "-n", "6", "HEAD..origin/main"], timeout_s=3.0)
+                commits = [ln.strip() for ln in log_txt.splitlines() if ln.strip()]
+        return {
+            "ok": True,
+            "current_commit": cur_sha or "onbekend",
+            "remote_commit": rem_sha or cur_sha or "onbekend",
+            "fetch_ok": fetch_rc == 0,
+            "update_available": behind > 0,
+            "behind_count": behind,
+            "commits": commits,
+            "checked_at": _utc_now_iso(),
+        }
+
+    def apply_appliance_update(self) -> dict[str, Any]:
+        """Pull fast-forward updates from `origin/main`, restart Core/Gateway, and schedule clean Wizard restart."""
+        if self.dry_run_apply:
+            return {
+                "ok": True,
+                "previous_commit": "dev0000",
+                "new_commit": "dev0001",
+                "updated": True,
+                "restarting": False,
+                "detail": "Simulatie: Eva is bijgewerkt naar de nieuwste versie.",
+            }
+        repo_dir = self._effective_git_repo_dir()
+        git_bin = shutil.which("git") or "git"
+
+        def _git_rw(args: list[str], timeout_s: float = 18.0) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(  # noqa: S603
+                [git_bin, "-c", f"safe.directory={repo_dir}", "-C", str(repo_dir), *args],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout_s,
+            )
+
+        prev_sha = (_git_rw(["rev-parse", "--short", "HEAD"], timeout_s=3.0).stdout or "").strip()
+        helper_bin = Path("/usr/local/bin/update-eva")
+        used_helper = False
+        if os.name != "nt" and helper_bin.is_file():
+            h_res = subprocess.run(  # noqa: S603
+                ["sudo", "-n", str(helper_bin), "--skip-wizard-restart", str(repo_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=35.0,
+            )
+            if h_res.returncode == 0:
+                used_helper = True
+
+        if not used_helper:
+            f_res = _git_rw(["fetch", "origin", "main"], timeout_s=15.0)
+            if f_res.returncode != 0:
+                raise ApplianceSetupError(
+                    "Kon GitHub niet bereiken of schrijfrechten op de map ontbreken. "
+                    "Gebruik eenmalig `Update-Eva.cmd` (Windows) of `sudo bash /opt/eva2/deploy/appliance/update-eva.sh` (Ubuntu)."
+                )
+            m_res = _git_rw(["merge", "--ff-only", "origin/main"], timeout_s=15.0)
+            if m_res.returncode != 0:
+                err_s = (m_res.stderr or m_res.stdout or "").strip()[:240]
+                raise ApplianceSetupError(f"Kon update niet samenvoegen: {err_s}")
+            if os.name != "nt":
+                self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-gateway.service"])
+                self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
+
+        new_sha = (_git_rw(["rev-parse", "--short", "HEAD"], timeout_s=3.0).stdout or "").strip() or prev_sha
+        restarting = False
+        if os.name != "nt":
+            try:
+                subprocess.Popen(  # noqa: S603
+                    ["/bin/sh", "-c", "sleep 1.2 && sudo -n systemctl restart eva2-appliance-wizard.service >/dev/null 2>&1 || true"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                restarting = True
+            except OSError:
+                restarting = False
+
+        updated = prev_sha != new_sha
+        detail = (
+            f"Eva is bijgewerkt van {prev_sha} naar {new_sha} en herstart nu (~6 sec)!"
+            if updated
+            else f"Eva stond al op de nieuwste versie ({new_sha}); services worden fris herstart."
+        )
+        return {
+            "ok": True,
+            "previous_commit": prev_sha,
+            "new_commit": new_sha,
+            "updated": updated,
+            "restarting": restarting,
+            "detail": detail,
+        }
+
     def handle_loopback_module_action(
         self, payload: Mapping[str, Any], *, auth_header: str | None = None
     ) -> dict[str, Any]:
@@ -6076,50 +6217,22 @@ class ApplianceSetupService:
         if not clean_text:
             return None
 
-        # 1. Primary: Warm Dutch neural female voice (`nl-NL-FennaNeural`, <1ms from LRU RAM cache!)
+        # 1. Primary: Warm Dutch neural female voice (`nl-NL-FennaNeural` / `nl-NL-ColetteNeural`, <1ms from LRU RAM cache!)
         neural = synthesize_neural_dutch_mp3(clean_text, voice="nl-NL-FennaNeural")
         if neural is not None:
             return neural
 
-        # 2. Fallback: Living Core neural speech bridge (/internal/v1/dashboard/holostage/speech-audio)
-        tok_path = self._secrets_dir() / "dashboard-token"
-        if tok_path.is_file():
-            try:
-                status, hdrs, body = self.proxy_dashboard_request(
-                    method="POST",
-                    path="/internal/v1/dashboard/holostage/speech-audio",
-                    query="",
-                    headers={
-                        "Content-Type": "application/json",
-                        "Origin": self.core_base_url,
-                    },
-                    body=json.dumps({"text": clean_text}).encode("utf-8"),
-                )
-                if status == 200 and len(body) > 256:
-                    return body, hdrs.get("Content-Type", "audio/mpeg")
-            except Exception:
-                pass
-
-        # 2. Try direct OpenAI TTS if an active api.openai.com API key is stored
+        # 2. Fallback: Direct OpenAI Nederlandstalige `gpt-4o-mini-tts` (`marin`) if an active api.openai.com key is stored
         try:
-            mp_settings = ModelProviderSettings(self._model_providers_dir())
-            sel_id = mp_settings.read().get("selected_id")
-            if sel_id:
-                row, api_key = mp_settings.connection(sel_id, selected=True)
-            else:
-                row, api_key = {}, ""
-            if (
-                row.get("kind") == "openai_compatible"
-                and "api.openai.com" in str(row.get("endpoint") or "")
-                and api_key
-                and api_key != "eva-local-keyless-endpoint"
-            ):
+            api_key = self._find_realtime_api_key("openai") or ""
+            if api_key:
                 conn = http.client.HTTPSConnection("api.openai.com", timeout=10.0)
                 try:
                     tts_body = json.dumps(
                         {
-                            "model": "tts-1",
-                            "voice": "nova",
+                            "model": "gpt-4o-mini-tts",
+                            "voice": "marin",
+                            "instructions": "Spreek warm, helder en natuurlijk Nederlands (Nederland).",
                             "input": clean_text,
                             "response_format": "mp3",
                         }

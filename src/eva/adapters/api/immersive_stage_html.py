@@ -399,7 +399,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       <button type="button" class="pill active-cyan" id="btn-audio-toggle">
         🔊 <span id="audio-label">Stem aan</span>
       </button>
-      <a href="/beheer" class="pill" title="Klassiek 6-tab systeemoverzicht &amp; back-ups">
+      <button type="button" class="pill" id="btn-hud-update" title="Controleer op nieuwe versie &amp; werk Eva met 1 klik bij">
+        🔄 <span id="hud-update-label">Update</span>
+      </button>
+      <a href="/beheer" class="pill" title="Back-ups &amp; geavanceerd systeemoverzicht">
         ⚙ Motorkap
       </a>
     </div>
@@ -3658,6 +3661,118 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           msg.textContent = d.detail || 'Uitgevoerd.';
         };
       }
+
+      if (kind === 'updater') {
+        $('drawer-title').textContent = '🔄 Eva Bijwerken (1-Klik Update)';
+        body.innerHTML = `
+          <div class="card-sec">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <strong style="font-size:0.93rem;">🔄 Softwareversie &amp; Updates</strong>
+              <span class="badge-info" id="upd-badge">Controleren…</span>
+            </div>
+            <p style="margin:0 0 10px; font-size:0.81rem; color:var(--muted); line-height:1.45;">
+              Haalt met één klik de nieuwste Eva-versie op vanaf GitHub en herstart Eva's services automatisch zonder je instellingen, kluis of geheugen te raken.
+            </p>
+            <div id="upd-info-box" style="font-size:0.81rem; color:#e2e8f0; margin-bottom:12px; padding:10px 12px; border-radius:11px; background:rgba(2,6,23,0.55); border:1px solid var(--border);">
+              ⏳ Controleren of er een nieuwe versie op GitHub klaarstaat…
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" class="btn-primary" id="btn-upd-apply" style="flex:1.5;">
+                ⬆️ Nu bijwerken &amp; herstarten
+              </button>
+              <button type="button" class="btn-ghost" id="btn-upd-check" style="flex:1;">
+                🔍 Opnieuw checken
+              </button>
+            </div>
+            <div id="upd-msg" style="margin-top:9px; font-size:0.81rem; line-height:1.45;"></div>
+          </div>
+          <div class="card-sec">
+            <strong style="display:block; font-size:0.84rem; margin-bottom:4px;">💡 Ook vanaf je bureaublad of terminal</strong>
+            <div style="font-size:0.77rem; color:var(--muted); line-height:1.45;">
+              • Op Windows: dubbelklik in de Eva-map op <code>Update-Eva.cmd</code><br>
+              • Op Ubuntu (<code>/opt/eva2</code>): typ <code>sudo update-eva</code>
+            </div>
+          </div>
+        `;
+
+        const loadUpdateStatus = async () => {
+          const box = $('upd-info-box');
+          const badge = $('upd-badge');
+          const applyBtn = $('btn-upd-apply');
+          if (!box) return;
+          try {
+            const r = await fetch('/internal/v1/appliance/update/status');
+            const d = await r.json();
+            if (!r.ok) {
+              box.textContent = d.detail || 'Kon versiestatus niet ophalen.';
+              return;
+            }
+            if (d.update_available) {
+              if (badge) { badge.className = 'badge-ok'; badge.textContent = `⬆️ ${d.behind_count} update(s) klaar`; }
+              $('hud-update-label').textContent = `Update (${d.behind_count})`;
+              const listHtml = (d.commits || []).map(c => `<li style="margin-bottom:3px;"><code>${escapeHtml(c)}</code></li>`).join('');
+              box.innerHTML = `
+                <div>Huidige versie: <code>${escapeHtml(d.current_commit)}</code> → Nieuwste: <code>${escapeHtml(d.remote_commit)}</code></div>
+                <ul style="margin:7px 0 0; padding-left:18px; font-size:0.76rem; color:#bae6fd;">${listHtml}</ul>
+              `;
+              if (applyBtn) applyBtn.textContent = `⬆️ Installeer ${d.behind_count} update(s) & herstart`;
+            } else {
+              if (badge) { badge.className = 'badge-ok'; badge.textContent = '✓ Helemaal bij'; }
+              $('hud-update-label').textContent = 'Update';
+              box.innerHTML = `✅ Eva draait al op de nieuwste versie (<code>${escapeHtml(d.current_commit)}</code>).`;
+              if (applyBtn) applyBtn.textContent = '🔄 Haal opnieuw op & herstart services';
+            }
+          } catch (_e) {
+            box.textContent = 'Kon verbinding niet controleren.';
+          }
+        };
+
+        loadUpdateStatus();
+        $('btn-upd-check').onclick = loadUpdateStatus;
+        $('btn-upd-apply').onclick = async () => {
+          const applyBtn = $('btn-upd-apply');
+          const msg = $('upd-msg');
+          applyBtn.disabled = true;
+          applyBtn.textContent = '⏳ Eva bijwerken & herstarten…';
+          msg.style.color = '#bae6fd';
+          msg.textContent = 'Nieuwste code binnenhalen en services herstarten (~6-10 sec)…';
+          setBackgroundStatusBanner('🔄 Eva werkt zichzelf bij en herstart haar services…');
+          try {
+            const r = await fetch('/internal/v1/appliance/update/apply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+            const d = await r.json();
+            if (!r.ok) {
+              setBackgroundStatusBanner('');
+              msg.style.color = '#fb7185';
+              msg.textContent = d.detail || 'Bijwerken mislukt.';
+              applyBtn.disabled = false;
+              applyBtn.textContent = '⬆️ Opnieuw proberen';
+              return;
+            }
+            msg.style.color = '#6ee7b7';
+            msg.textContent = '✓ ' + (d.detail || 'Bijgewerkt! Pagina ververst zodra Eva weer klaarstaat…');
+            if (d.restarting) {
+              await new Promise(res => setTimeout(res, 2200));
+              for (let i = 0; i < 25; i++) {
+                try {
+                  const pr = await fetch('/internal/v1/appliance/ping', { cache: 'no-store' });
+                  if (pr.ok) {
+                    location.reload();
+                    return;
+                  }
+                } catch (_e) {}
+                await new Promise(res => setTimeout(res, 900));
+              }
+            }
+            await refreshStage();
+            await loadUpdateStatus();
+            setBackgroundStatusBanner('✅ Eva is bijgewerkt!', { isDone: true });
+            applyBtn.disabled = false;
+          } catch (_e) {
+            await new Promise(res => setTimeout(res, 2500));
+            location.reload();
+          }
+        };
+      }
     }
 
     async function captureOrFetchVisionLook(cameraHint = '', promptText = '') {
@@ -3704,6 +3819,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     $('btn-family').onclick = () => activeDrawer === 'family' ? closeDrawer() : openDrawer('family');
     $('btn-voice-engine').onclick = () => activeDrawer === 'voice_engine' ? closeDrawer() : openDrawer('voice_engine');
     $('btn-main-display').onclick = () => activeDrawer === 'main_display' ? closeDrawer() : openDrawer('main_display');
+    $('btn-hud-update').onclick = () => activeDrawer === 'updater' ? closeDrawer() : openDrawer('updater');
     $('btn-wake-sentinel').onclick = () => toggleWakeSentinel();
     $('btn-live-call').onclick = () => toggleRealtimeLiveCall();
     $('btn-cam-look').onclick = async () => {

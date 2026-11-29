@@ -108,9 +108,44 @@ class HoloStageSpeechBridge:
         if not (self._origin and self._token):
             return None
 
-        # Only local Piper TTS is permitted when `DashboardVoice` policy consent is absent or inactive.
-        tts_specs: tuple[dict[str, Any], ...] = (
-            {"engine_id": "tts.piper", "message": clean, "language": "nl_NL", "cache": False},
+        # Only call a Home Assistant TTS entity when its advertised `supported_languages` explicitly include Dutch (`nl*`),
+        # so an English-only `tts.piper` installation can NEVER read Dutch text with an English voice!
+        dutch_engines: list[tuple[str, str]] = []
+        try:
+            states_req = urllib.request.Request(
+                f"{self._origin}/api/states",
+                method="GET",
+                headers={"Authorization": f"Bearer {self._token}", "Accept": "application/json"},
+            )
+            with _SAFE_OPENER.open(states_req, timeout=3.0) as st_resp:
+                if st_resp.status == 200:
+                    rows = json.loads(st_resp.read(2_097_152).decode("utf-8", errors="replace"))
+                    if isinstance(rows, list):
+                        for row in rows:
+                            if not isinstance(row, dict):
+                                continue
+                            eid = str(row.get("entity_id") or "")
+                            if not eid.startswith("tts.") or row.get("state") == "unavailable":
+                                continue
+                            attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+                            langs = attrs.get("supported_languages") or []
+                            if isinstance(langs, list):
+                                nl_match = next(
+                                    (
+                                        str(lg)
+                                        for lg in langs
+                                        if str(lg).lower().startswith("nl")
+                                    ),
+                                    "",
+                                )
+                                if nl_match:
+                                    dutch_engines.append((eid, nl_match))
+        except Exception:
+            pass
+
+        tts_specs: tuple[dict[str, Any], ...] = tuple(
+            {"engine_id": eng_id, "message": clean, "language": nl_lang, "cache": False}
+            for eng_id, nl_lang in dutch_engines
         )
         for spec in tts_specs:
             try:
