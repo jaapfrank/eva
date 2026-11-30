@@ -858,6 +858,9 @@ def test_persistent_sessions_loopback_auto_pair_universal_vault_and_self_buildin
             "toon_interactieve_kaart",
             "beheer_gezinsbord",
             "lees_webpagina_diep",
+            "bestuur_echte_browser",
+            "maak_en_publiceer_creatie",
+            "beheer_autonome_missies",
         }
 
         # Verify Gezins-Kennisbank save, verbatim search, stage endpoint & delete
@@ -1947,6 +1950,85 @@ def test_spatial_cards_family_board_organism_and_deep_web_ssrf(tmp_path: Path) -
     assert bad_local["ok"] is False
     bad_lan = hub.handle_deep_web_read_tool({"url": "https://10.0.20.1/", "focus_vraag": ""})
     assert bad_lan["ok"] is False
+
+
+def test_atelier_creations_sandbox_csp_autonomous_missions_and_browser_ssrf(tmp_path: Path) -> None:
+    """Verify Eva's Creation Atelier, sandboxed CSP serving, real autonomous missions, GLSL entity & browser SSRF guard."""
+    from eva.adapters.api.immersive_stage_html import IMMERSIVE_STAGE_HTML
+    from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
+
+    service = _service(tmp_path)
+    client = _paired_client(service)
+    unpaired = TestClient(
+        create_appliance_wizard_app(service),
+        headers={"host": "127.0.0.1:8765"},
+        client=("127.0.0.1", 52099),
+    )
+    hub = UniversalIntegrationHub(service.runtime_root)
+
+    # 1. Verify GLSL Volumetric Living Entity & Atelier Studio in IMMERSIVE_STAGE_HTML (zero hardcoded topJarvis)
+    for marker in ("livingEntityGroup", "fluidWave", "atelier-modal", "triggerAutonomousPulse"):
+        assert marker in IMMERSIVE_STAGE_HTML
+    assert "topJarvis" not in IMMERSIVE_STAGE_HTML
+
+    # 2. Publish interactive HTML5 webapp in Atelier & verify strict sandboxed CSP serving
+    pub = hub.handle_creation_tool(
+        {
+            "slug": "lola-studie-quiz",
+            "titel": "Lola's Interactieve Studie-Quiz",
+            "soort": "interactieve_webapp",
+            "samenvatting": "Interactieve oefenapp met scoreteller",
+            "inhoud": "<!doctype html><html><body><h1>Quiz voor Lola</h1><script>window.ok=1;</script></body></html>",
+        }
+    )
+    assert pub["ok"] is True
+    assert pub["live_url"] == "/creaties/lola-studie-quiz"
+
+    # Unpaired requests must be rejected
+    assert unpaired.get("/creaties/lola-studie-quiz").status_code == 401
+
+    app_resp = client.get("/creaties/lola-studie-quiz")
+    assert app_resp.status_code == 200
+    assert "Quiz voor Lola" in app_resp.text
+    csp = app_resp.headers.get("content-security-policy", "")
+    assert "sandbox allow-scripts" in csp
+    assert "allow-same-origin" not in csp
+
+    dl_resp = client.get("/creaties/lola-studie-quiz?download=1")
+    assert dl_resp.status_code == 200
+    assert "attachment;" in dl_resp.headers.get("content-disposition", "")
+
+    # 3. Genuine autonomous missions & thoughts appear in stage["autonomy"] and redact in Guest Mode
+    m_res = hub.handle_missions_tool(
+        {
+            "actie": "start_missie",
+            "missie_id": "studie_hulp_lola",
+            "titel": "Interactieve quiz gebouwd voor Lola",
+            "volgende_stap_of_inzicht": "Quiz staat klaar in het Atelier; straks vragen welk vak ze morgen heeft.",
+            "creatie_slug": "lola-studie-quiz",
+        }
+    )
+    assert m_res["ok"] is True
+
+    st = client.get("/internal/v1/appliance/living/state").json()
+    assert st["autonomy"]["creations"][0]["slug"] == "lola-studie-quiz"
+    assert st["autonomy"]["missions"][0]["missie_id"] == "studie_hulp_lola"
+    assert len(st["autonomy"]["thoughts"]) == 1
+
+    gm_on = client.post("/internal/v1/appliance/living/guest-mode", json={"enabled": True}).json()
+    assert gm_on["stage"]["autonomy"]["creations"] == []
+    assert gm_on["stage"]["autonomy"]["missions"] == []
+    client.post("/internal/v1/appliance/living/guest-mode", json={"enabled": False})
+
+    dis_c = client.post("/internal/v1/appliance/living/creations/lola-studie-quiz/dismiss", json={})
+    assert dis_c.status_code == 200
+    assert dis_c.json()["stage"]["autonomy"]["creations"] == []
+
+    # 4. Headless Chromium browser tool strictly rejects SSRF / private / non-HTTPS targets pre-flight
+    for unsafe_url in ("http://127.0.0.1:8765/", "https://127.0.0.1:8765/", "https://192.168.1.1/", "http://localhost/"):
+        b_res = hub.handle_browser_tool({"actie": "open_en_lees", "url": unsafe_url})
+        assert b_res["ok"] is False
+
 
 
 

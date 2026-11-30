@@ -357,6 +357,51 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       background: rgba(8, 47, 73, 0.65); color: #e0f2fe; font-size: 0.75rem; font-weight: 600; cursor: pointer;
     }
     .sp-act-btn:hover { background: rgba(14, 116, 144, 0.75); color: #fff; }
+    .atelier-inline-frame {
+      width: 100%; height: 228px; border: 1px solid rgba(56, 189, 248, 0.34);
+      border-radius: 14px; background: #060d1f; display: block; margin: 6px 0 8px;
+    }
+    .browser-shot-img {
+      width: 100%; max-height: 186px; object-fit: cover; object-position: top center;
+      border-radius: 13px; border: 1px solid rgba(56, 189, 248, 0.36);
+      background: #040915; display: block; margin: 6px 0 8px; cursor: zoom-in;
+    }
+
+    /* Full-Screen / Split-View Interactive Atelier & Live Browser Studio Modal */
+    .atelier-modal {
+      position: fixed;
+      inset: calc(52px + env(safe-area-inset-top, 0px)) 18px calc(18px + env(safe-area-inset-bottom, 0px)) 18px;
+      z-index: 34;
+      display: flex; flex-direction: column;
+      border-radius: 24px;
+      background: rgba(6, 12, 26, 0.96);
+      border: 1px solid rgba(56, 189, 248, 0.44);
+      backdrop-filter: blur(28px); -webkit-backdrop-filter: blur(28px);
+      box-shadow: 0 32px 90px rgba(0, 0, 0, 0.78);
+      overflow: hidden;
+      animation: slideIn 0.2s ease-out;
+    }
+    .atelier-topbar {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      padding: 11px 16px; border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+      background: rgba(10, 19, 38, 0.9); flex-wrap: wrap;
+    }
+    .atelier-tabs {
+      display: flex; align-items: center; gap: 6px; overflow-x: auto; max-width: 68vw; scrollbar-width: none;
+    }
+    .atelier-tabs::-webkit-scrollbar { display: none; }
+    .atelier-stage-body {
+      flex: 1; position: relative; min-height: 0; background: #050b18;
+      display: flex; flex-direction: column;
+    }
+    .atelier-stage-body iframe {
+      flex: 1; width: 100%; height: 100%; border: none; background: #071022;
+    }
+    .atelier-footbar {
+      display: flex; align-items: center; gap: 8px; padding: 9px 14px;
+      border-top: 1px solid rgba(148, 163, 184, 0.18);
+      background: rgba(10, 19, 38, 0.92);
+    }
 
     /* Expandable Rich Conversation Transcript Panel */
     .transcript-panel {
@@ -572,6 +617,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       <button type="button" class="pill" id="btn-cmd-open-wizard">
         🪄 Setup-Wizard
       </button>
+      <button type="button" class="pill" id="btn-avatar-mode-toggle" title="Wissel tussen de volumetrische Levende Entiteit en de klassieke 3D-avatar">
+        ✨ <span id="avatar-mode-label">Vorm: Entiteit</span>
+      </button>
+      <button type="button" class="pill" id="btn-open-atelier-hub" title="Open Eva's Creatie-Atelier &amp; Eigen Browser op groot scherm">
+        🎨 <span>Creatie-Atelier</span>
+      </button>
       <a href="/beheer" class="pill" title="Back-ups &amp; geavanceerd systeemoverzicht">
         ⚙ Motorkap
       </a>
@@ -579,6 +630,31 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
   </div>
   <audio id="rt-remote-audio" autoplay playsinline hidden></audio>
   <video id="astra-vision-video" autoplay playsinline muted hidden></video>
+
+  <!-- Full-Screen Interactive Atelier & Live Browser Studio Modal -->
+  <section class="atelier-modal" id="atelier-modal" hidden>
+    <div class="atelier-topbar">
+      <div class="atelier-tabs" id="atelier-tabs"></div>
+      <div style="display:flex; align-items:center; gap:7px;">
+        <a href="#" target="_blank" rel="noopener" class="btn-ghost" id="atelier-open-ext" style="padding:5px 10px; font-size:0.76rem;">↗ Nieuw tabblad</a>
+        <a href="#" class="btn-ghost" id="atelier-download-link" style="padding:5px 10px; font-size:0.76rem;">⬇ Download</a>
+        <button type="button" class="close-x" id="btn-close-atelier">Sluit ✕</button>
+      </div>
+    </div>
+    <div class="atelier-stage-body">
+      <iframe id="atelier-modal-iframe" sandbox="allow-scripts allow-forms allow-downloads" title="Eva Creatie-Atelier"></iframe>
+      <div id="atelier-browser-full" hidden style="flex:1; overflow:auto; padding:18px; display:flex; flex-direction:column; gap:12px; align-items:center;">
+        <div id="atelier-browser-meta" style="width:min(1080px,100%); display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;"></div>
+        <img id="atelier-browser-img" alt="Eva Live Chromium Browser" style="max-width:min(1080px,100%); border-radius:16px; border:1px solid rgba(56,189,248,0.4); box-shadow:0 20px 60px rgba(0,0,0,0.65);" />
+        <div id="atelier-browser-summary" style="width:min(1080px,100%); font-size:0.84rem; color:#cbd5e1; line-height:1.52; padding:12px 15px; border-radius:14px; background:rgba(15,23,42,0.78); border:1px solid var(--border); white-space:pre-wrap;"></div>
+      </div>
+    </div>
+    <form class="atelier-footbar" id="atelier-iterate-form">
+      <span style="font-size:0.8rem; color:#7dd3fc; font-weight:700; white-space:nowrap;">✨ Samen doorbouwen:</span>
+      <input type="text" id="atelier-iterate-in" class="talk-input" style="background:rgba(2,6,23,0.78); border:1px solid var(--border); border-radius:999px; padding:7px 13px; font-size:0.84rem;" placeholder="Vraag Eva om deze webapp uit te breiden, aan te passen of iets nieuws in haar browser op te zoeken…" />
+      <button type="submit" class="send-btn" style="padding:7px 14px; font-size:0.8rem;">Pas aan ↵</button>
+    </form>
+  </section>
 
   <!-- Reversible "Ik heb je gehoord" Stack -->
   <section class="heard-stack" id="heard-stack" aria-live="polite"></section>
@@ -622,10 +698,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
   <!-- Astra-Class Multimodal Bottom Dock -->
   <footer class="bottom-dock" id="bottom-dock">
     <div class="chips-row" id="context-chips-row">
-      <button type="button" class="chip" data-say="Eva, denk even mee over onze week met Lola en zet een handig overzicht als interactieve kaart op het scherm.">✨ Week- &amp; Kookplan op kaart</button>
-      <button type="button" class="chip" data-say="Eva, wat staat er nu op ons gezinsbord en welke slimme voorstellen heb je klaarstaan?">🏡 Gezinsbord &amp; Dagpuls</button>
+      <button type="button" class="chip" data-action="autonomy-pulse">⚡ Laat Eva nu zelf iets onderzoeken &amp; bouwen</button>
+      <button type="button" class="chip" data-action="open-atelier">🎨 Open Creatie-Atelier &amp; Browser</button>
+      <button type="button" class="chip" data-say="Eva, open je eigen browser, zoek actuele informatie op die nu nuttig is voor Jaap en Lola, en bouw er direct een interactieve webapp van in je Atelier.">🌐 Zoek live in browser &amp; maak webapp</button>
       <button type="button" class="chip" data-action="screen-copilot">🖥️ Kijk live mee op mijn scherm</button>
-      <button type="button" class="chip" data-panel="organism">🧠 Levend Brein &amp; Hartslag</button>
     </div>
     <form class="input-bar" id="living-form">
       <button type="button" class="mic-btn" id="btn-mic" title="Start of stop een doorlopend live spraakgesprek (juniper WebRTC)">🎙️</button>
@@ -669,6 +745,15 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     let astraMode = '';
     let lastVisionSummary = '';
     let evaThinkingNow = false;
+    let avatarMode = 'entity';
+    try {
+      const savedAv = localStorage.getItem('eva_avatar_mode');
+      if (savedAv === 'classic' || savedAv === 'entity') avatarMode = savedAv;
+    } catch (_e) {}
+    let setEvaAvatarMode = () => {};
+    let lastSpatialSignature = '';
+    let activeAtelierTab = '';
+    let autonomyFastTimer = null;
     const transcriptHistory = [];
 
     // --- 1. Fullscreen 3D Eva Stage ---
@@ -761,36 +846,279 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       scene.add(outerHalo);
 
       // Bioluminescent Neural Aura Particle Field (coupled to Liquid ODE & voice formants)
-      const moteCount = 136;
+      const moteCount = 210;
       const moteBase = new Float32Array(moteCount * 3);
       const motePos = new Float32Array(moteCount * 3);
       for (let i = 0; i < moteCount; i++) {
         const ang = (i / moteCount) * Math.PI * 2 + (i % 7) * 0.41;
-        const rad = 0.48 + (i % 11) * 0.068;
-        const py = 0.16 + ((i * 19) % 100) * 0.0175;
+        const rad = 0.42 + (i % 13) * 0.062;
+        const py = 0.14 + ((i * 19) % 100) * 0.0195;
         moteBase[i * 3] = ang;
         moteBase[i * 3 + 1] = rad;
         moteBase[i * 3 + 2] = py;
         motePos[i * 3] = Math.cos(ang) * rad;
         motePos[i * 3 + 1] = py;
-        motePos[i * 3 + 2] = Math.sin(ang) * rad - 0.12;
+        motePos[i * 3 + 2] = Math.sin(ang) * rad - 0.08;
       }
       const moteGeo = new THREE.BufferGeometry();
       moteGeo.setAttribute('position', new THREE.BufferAttribute(motePos, 3));
       const moteMat = new THREE.PointsMaterial({
         color: 0x7dd3fc,
-        size: 0.022,
+        size: 0.023,
         transparent: true,
-        opacity: 0.56,
+        opacity: 0.62,
         blending: THREE.AdditiveBlending,
         depthWrite: false
       });
       const neuralMotes = new THREE.Points(moteGeo, moteMat);
       scene.add(neuralMotes);
 
+      // --- Volumetric Custom GLSL Iridescent Fluid-Light & Synaptic Living Entity (Default Presence) ---
+      const livingEntityGroup = new THREE.Group();
+      livingEntityGroup.position.set(0, 1.24, 0);
+      scene.add(livingEntityGroup);
+
+      // Soft vertical volumetric light column connecting floor halo to conscious core
+      const beamUniforms = {
+        uColor: { value: new THREE.Color(0x38bdf8) },
+        uPulse: { value: 0.0 }
+      };
+      const beamMat = new THREE.ShaderMaterial({
+        uniforms: beamUniforms,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        vertexShader: `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 uColor;
+          uniform float uPulse;
+          varying vec2 vUv;
+          void main() {
+            float vFade = smoothstep(0.0, 0.25, vUv.y) * smoothstep(1.0, 0.32, vUv.y);
+            float alpha = vFade * (0.065 + uPulse * 0.075);
+            gl_FragColor = vec4(uColor, alpha);
+          }
+        `
+      });
+      const lightColumn = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.50, 1.48, 48, 1, true), beamMat);
+      lightColumn.position.set(0, -0.46, 0);
+      livingEntityGroup.add(lightColumn);
+
+      // Inner Incandescent Conscious Nucleus
+      const nucleusUniforms = {
+        uTime: { value: 0 },
+        uMoodColor: { value: new THREE.Color(0x38bdf8) },
+        uEnergy: { value: 0.2 }
+      };
+      const nucleusMat = new THREE.ShaderMaterial({
+        uniforms: nucleusUniforms,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        vertexShader: `
+          uniform float uTime;
+          uniform float uEnergy;
+          varying vec3 vN;
+          varying vec3 vV;
+          void main() {
+            vec3 d = normalize(position);
+            float pulse = sin(d.x * 6.0 + uTime * 2.6) * cos(d.y * 6.0 - uTime * 2.1) * (0.018 + uEnergy * 0.032);
+            vec4 mv = modelViewMatrix * vec4(position + d * pulse, 1.0);
+            vV = normalize(-mv.xyz);
+            vN = normalize(normalMatrix * d);
+            gl_Position = projectionMatrix * mv;
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 uMoodColor;
+          uniform float uEnergy;
+          varying vec3 vN;
+          varying vec3 vV;
+          void main() {
+            float center = pow(clamp(abs(dot(normalize(vN), normalize(vV))), 0.0, 1.0), 1.35);
+            vec3 whiteHot = vec3(0.94, 0.99, 1.0);
+            vec3 col = mix(uMoodColor, whiteHot, center * (0.62 + uEnergy * 0.35));
+            gl_FragColor = vec4(col * (0.85 + uEnergy * 0.85), clamp(0.45 + center * 0.52, 0.0, 1.0));
+          }
+        `
+      });
+      const coreNucleus = new THREE.Mesh(new THREE.IcosahedronGeometry(0.185, 16), nucleusMat);
+      livingEntityGroup.add(coreNucleus);
+
+      // Attentive Focal Starlight Shimmer (soft Gaussian glow — zero hard geometric bullseye!)
+      const gazePivot = new THREE.Group();
+      livingEntityGroup.add(gazePivot);
+      const gazeUniforms = {
+        uColor: { value: new THREE.Color(0xbae6fd) },
+        uIntensity: { value: 0.75 }
+      };
+      const gazeShimmerMat = new THREE.ShaderMaterial({
+        uniforms: gazeUniforms,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        vertexShader: `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv * 2.0 - 1.0;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 uColor;
+          uniform float uIntensity;
+          varying vec2 vUv;
+          void main() {
+            float r2 = dot(vUv, vUv);
+            float softHalo = exp(-r2 * 4.2) * 0.42;
+            float warmPin = exp(-r2 * 24.0) * 0.68;
+            float a = clamp((softHalo + warmPin) * uIntensity, 0.0, 0.92);
+            vec3 c = mix(uColor, vec3(1.0), clamp(warmPin * 1.1, 0.0, 1.0));
+            gl_FragColor = vec4(c, a);
+          }
+        `
+      });
+      const gazeShimmer = new THREE.Mesh(new THREE.PlaneGeometry(0.24, 0.24), gazeShimmerMat);
+      gazeShimmer.position.set(0, 0.02, 0.25);
+      gazePivot.add(gazeShimmer);
+
+      // Outer Refractive Iridescent Fluid-Plasma Membrane
+      const membraneUniforms = {
+        uTime: { value: 0 },
+        uMoodColor: { value: new THREE.Color(0x38bdf8) },
+        uVoiceLow: { value: 0 },
+        uVoiceMid: { value: 0 },
+        uVoiceHigh: { value: 0 },
+        uVoiceEnergy: { value: 0 },
+        uThinking: { value: 0 },
+        uGaze: { value: new THREE.Vector2(0, 0) }
+      };
+      const membraneMat = new THREE.ShaderMaterial({
+        uniforms: membraneUniforms,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.FrontSide,
+        vertexShader: `
+          uniform float uTime;
+          uniform float uVoiceLow;
+          uniform float uVoiceMid;
+          uniform float uVoiceHigh;
+          uniform float uThinking;
+          uniform vec2 uGaze;
+          varying vec3 vNormalView;
+          varying vec3 vViewDir;
+          varying vec3 vLocalPos;
+          varying float vDisp;
+
+          float fluidWave(vec3 p, float t) {
+            float w1 = sin(p.x * 4.2 + t * 1.45) * cos(p.y * 3.9 - t * 1.15) * sin(p.z * 4.5 + t * 0.95);
+            float w2 = sin((p.x + p.y) * 7.4 - t * 2.15) * cos((p.z - p.y) * 7.0 + t * 1.8) * 0.44;
+            float spiral = sin(atan(p.z, p.x) * 3.0 + p.y * 9.2 - t * (3.1 + uThinking * 3.8)) * (0.20 + uThinking * 0.42);
+            return w1 + w2 + spiral;
+          }
+
+          void main() {
+            vec3 dir = normalize(position);
+            float wave = fluidWave(dir, uTime);
+            float formantAmp = 0.021 + uVoiceLow * 0.082 + uVoiceMid * 0.052 + uThinking * 0.030;
+            float shimmer = sin(dir.y * 22.0 + uTime * 9.2) * uVoiceHigh * 0.016;
+            float gazePull = dot(dir.xy, uGaze) * 0.022;
+            float disp = wave * formantAmp + shimmer + gazePull;
+            vDisp = disp;
+            vLocalPos = dir;
+            vec3 displaced = position + dir * disp;
+            vec4 mvPos = modelViewMatrix * vec4(displaced, 1.0);
+            vViewDir = normalize(-mvPos.xyz);
+            vNormalView = normalize(normalMatrix * normalize(dir + vec3(
+              cos(dir.y * 5.0 + uTime * 1.6) * formantAmp * 1.35,
+              sin(dir.z * 5.0 - uTime * 1.3) * formantAmp * 1.35,
+              cos(dir.x * 5.0 + uTime * 1.5) * formantAmp * 1.35
+            )));
+            gl_Position = projectionMatrix * mvPos;
+          }
+        `,
+        fragmentShader: `
+          uniform float uTime;
+          uniform vec3 uMoodColor;
+          uniform float uVoiceEnergy;
+          uniform float uThinking;
+          varying vec3 vNormalView;
+          varying vec3 vViewDir;
+          varying vec3 vLocalPos;
+          varying float vDisp;
+
+          void main() {
+            vec3 n = normalize(vNormalView);
+            vec3 v = normalize(vViewDir);
+            float fresnel = pow(clamp(1.0 - abs(dot(n, v)), 0.0, 1.0), 2.15);
+            vec3 colEmerald = vec3(0.06, 0.86, 0.66);
+            vec3 colViolet = vec3(0.58, 0.36, 0.98);
+            vec3 colIce = vec3(0.88, 0.97, 1.0);
+
+            float band = sin(vLocalPos.y * 8.2 - uTime * (1.75 + uThinking * 2.5) + vDisp * 18.0) * 0.5 + 0.5;
+            float caustic = pow(abs(sin(vLocalPos.x * 10.5 + vLocalPos.z * 9.0 + uTime * 2.05 + vDisp * 22.0)), 4.0);
+
+            vec3 irid = mix(uMoodColor, colEmerald, band * 0.60);
+            irid = mix(irid, colViolet, clamp(uThinking * 0.62 + fresnel * 0.36, 0.0, 0.86));
+            vec3 col = irid * (0.34 + fresnel * 1.38 + uVoiceEnergy * 0.58);
+            col += colIce * (caustic * (0.28 + uVoiceEnergy * 0.65) + pow(fresnel, 3.5) * 0.74);
+
+            float alpha = clamp(0.24 + fresnel * 0.66 + caustic * 0.22 + uVoiceEnergy * 0.16, 0.0, 0.95);
+            gl_FragColor = vec4(col, alpha);
+          }
+        `
+      });
+      const outerMembrane = new THREE.Mesh(new THREE.IcosahedronGeometry(0.41, 32), membraneMat);
+      livingEntityGroup.add(outerMembrane);
+
+      // 3 Counter-Rotating Synaptic Orbital Filaments + Node Sparks
+      const synapticRings = [];
+      const ringSpecs = [
+        { r: 0.54, tube: 0.0042, col: 0x38bdf8, rx: 1.08, ry: 0.32, speed: 0.42 },
+        { r: 0.63, tube: 0.0034, col: 0x10b981, rx: -0.74, ry: 0.88, speed: -0.31 },
+        { r: 0.72, tube: 0.0028, col: 0xa855f7, rx: 0.42, ry: -1.12, speed: 0.24 }
+      ];
+      for (const sp of ringSpecs) {
+        const rMat = new THREE.MeshBasicMaterial({
+          color: sp.col, transparent: true, opacity: 0.46, blending: THREE.AdditiveBlending, depthWrite: false
+        });
+        const rMesh = new THREE.Mesh(new THREE.TorusGeometry(sp.r, sp.tube, 12, 110), rMat);
+        rMesh.rotation.set(sp.rx, sp.ry, 0);
+        const bead = new THREE.Mesh(
+          new THREE.SphereGeometry(0.015, 12, 12),
+          new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.88, blending: THREE.AdditiveBlending, depthWrite: false })
+        );
+        bead.position.set(sp.r, 0, 0);
+        rMesh.add(bead);
+        livingEntityGroup.add(rMesh);
+        synapticRings.push({ mesh: rMesh, mat: rMat, speed: sp.speed, baseR: sp.r });
+      }
+
       let avatarRoot = null, baseFloorY = 0.04;
       const bones = {}, restQuats = {}, jawMeshes = [];
       let mouthParts = null, pointerX = 0, pointerY = 0;
+
+      const syncAvatarVisibility = () => {
+        const isClassic = avatarMode === 'classic';
+        livingEntityGroup.visible = !isClassic;
+        if (avatarRoot) avatarRoot.visible = isClassic;
+        if ($('avatar-mode-label')) {
+          $('avatar-mode-label').textContent = isClassic ? 'Vorm: Avatar' : 'Vorm: Entiteit';
+        }
+      };
+      setEvaAvatarMode = nextMode => {
+        avatarMode = nextMode === 'classic' ? 'classic' : 'entity';
+        try { localStorage.setItem('eva_avatar_mode', avatarMode); } catch (_e) {}
+        syncAvatarVisibility();
+      };
+      syncAvatarVisibility();
 
       window.addEventListener('pointermove', e => {
         pointerX = ((e.clientX / Math.max(1, window.innerWidth)) - 0.5) * 2;
@@ -831,6 +1159,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         avatarRoot.scale.setScalar(1.68 / Math.max(box.getSize(new THREE.Vector3()).y, 0.01));
         baseFloorY = -new THREE.Box3().setFromObject(avatarRoot).min.y + 0.04;
         avatarRoot.position.y = baseFloorY;
+        avatarRoot.visible = (avatarMode === 'classic');
         scene.add(avatarRoot);
         waveUntil = performance.now() + 2500;
       });
@@ -854,12 +1183,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         b.quaternion.slerp(targetQuat, alpha);
       }
 
-      let mouthOpen = 0, mouthWidth = 1.0, voiceEnergy = 0;
+      let mouthOpen = 0, mouthWidth = 1.0, voiceEnergy = 0, smoothThinking = 0;
       const clock = new THREE.Clock();
       function animate() {
         requestAnimationFrame(animate);
         const dt = Math.min(clock.getDelta(), 0.1), t = clock.elapsedTime;
         const smoothPose = Math.min(1, dt * 6.5);
+        const activeThinking = !!(evaThinkingNow || stage?.autonomy?.running);
+        smoothThinking += ((activeThinking ? 1.0 : 0.0) - smoothThinking) * Math.min(1, dt * 4.5);
 
         moodColor.setHex(evaMoodHex);
         rimLight.color.lerp(moodColor, Math.min(1, dt * 4));
@@ -922,32 +1253,74 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
         const odeVel = Number(stage?.organism?.liquid_ode?.phase_velocity || 0.08);
         const driveEnergy = Number(stage?.organism?.drives?.energy_pct ?? 82) / 100;
-        halo.scale.setScalar(1.0 + voiceEnergy * 0.20 + Math.sin(t * 2.1) * 0.03);
-        outerHalo.scale.setScalar(1.0 + voiceEnergy * 0.32 + Math.cos(t * 1.45) * 0.045 + (evaThinkingNow ? 0.08 : 0));
-        outerHaloMat.opacity = 0.14 + voiceEnergy * 0.28 + (evaThinkingNow ? 0.16 : 0);
+        halo.scale.setScalar(1.0 + voiceEnergy * 0.22 + Math.sin(t * 2.1) * 0.03);
+        outerHalo.scale.setScalar(1.0 + voiceEnergy * 0.34 + Math.cos(t * 1.45) * 0.045 + smoothThinking * 0.10);
+        outerHaloMat.opacity = 0.16 + voiceEnergy * 0.30 + smoothThinking * 0.18;
         heartLight.color.lerp(moodColor, Math.min(1, dt * 5));
-        heartLight.intensity = 0.75 + driveEnergy * 0.45 + voiceEnergy * 1.35 + (evaThinkingNow ? 0.45 * Math.sin(t * 6.0) : 0);
+        heartLight.intensity = 0.85 + driveEnergy * 0.45 + voiceEnergy * 1.45 + smoothThinking * 0.48 * Math.sin(t * 6.0);
+
+        // Animate Volumetric GLSL Living Entity
+        if (livingEntityGroup.visible) {
+          const hoverY = 1.24 + Math.sin(t * 1.35) * 0.032 + Math.cos(t * 0.72) * 0.014;
+          livingEntityGroup.position.y = hoverY;
+          livingEntityGroup.position.x = Math.sin(t * 0.55) * 0.018;
+          membraneUniforms.uTime.value = t;
+          membraneUniforms.uMoodColor.value.lerp(moodColor, Math.min(1, dt * 4.5));
+          membraneUniforms.uVoiceLow.value += (lowFormant - membraneUniforms.uVoiceLow.value) * Math.min(1, dt * 20);
+          membraneUniforms.uVoiceMid.value += (midFormant - membraneUniforms.uVoiceMid.value) * Math.min(1, dt * 20);
+          membraneUniforms.uVoiceHigh.value += (highFormant - membraneUniforms.uVoiceHigh.value) * Math.min(1, dt * 20);
+          membraneUniforms.uVoiceEnergy.value = voiceEnergy;
+          membraneUniforms.uThinking.value = smoothThinking;
+          membraneUniforms.uGaze.value.set(pointerX, -pointerY);
+
+          nucleusUniforms.uTime.value = t;
+          nucleusUniforms.uMoodColor.value.lerp(moodColor, Math.min(1, dt * 4.5));
+          nucleusUniforms.uEnergy.value = Math.min(1.0, voiceEnergy * 1.15 + smoothThinking * 0.55 + driveEnergy * 0.22);
+          const coreScale = 1.0 + voiceEnergy * 0.28 + Math.sin(t * 2.8) * 0.04 + smoothThinking * 0.10;
+          coreNucleus.scale.setScalar(coreScale);
+          outerMembrane.rotation.y = t * 0.14 + pointerX * 0.16 + (rightPanelActive ? 0.12 : 0);
+          outerMembrane.rotation.x = Math.sin(t * 0.48) * 0.08 + pointerY * 0.10;
+
+          beamUniforms.uColor.value.lerp(moodColor, Math.min(1, dt * 4.0));
+          beamUniforms.uPulse.value = Math.min(1.0, voiceEnergy + smoothThinking * 0.65);
+
+          const gazeTargetYaw = pointerX * 0.26 + (rightPanelActive ? 0.14 : 0) + Math.sin(t * 0.68) * 0.03;
+          const gazeTargetPitch = pointerY * 0.18 + (speaking ? -mouthOpen * 0.08 : 0) + Math.cos(t * 0.52) * 0.02;
+          gazePivot.rotation.y += (gazeTargetYaw - gazePivot.rotation.y) * Math.min(1, dt * 6.5);
+          gazePivot.rotation.x += (gazeTargetPitch - gazePivot.rotation.x) * Math.min(1, dt * 6.5);
+          gazeUniforms.uColor.value.lerp(moodColor, Math.min(1, dt * 4.5));
+          gazeUniforms.uIntensity.value = 0.62 + voiceEnergy * 0.55 + smoothThinking * 0.28;
+          gazeShimmer.scale.setScalar(1.0 + voiceEnergy * 0.42 + smoothThinking * 0.16);
+
+          const spinBoost = 1.0 + voiceEnergy * 1.6 + smoothThinking * 2.1;
+          for (let ri = 0; ri < synapticRings.length; ri++) {
+            const sr = synapticRings[ri];
+            sr.mesh.rotation.z += dt * sr.speed * spinBoost;
+            sr.mesh.rotation.y += dt * sr.speed * 0.35 * spinBoost;
+            sr.mat.opacity = 0.34 + voiceEnergy * 0.34 + smoothThinking * 0.24;
+          }
+        }
 
         const pArr = moteGeo.attributes.position.array;
-        const orbitSpeed = 0.22 + odeVel * 1.4 + voiceEnergy * 1.15 + (evaThinkingNow ? 0.65 : 0);
+        const orbitSpeed = 0.22 + odeVel * 1.4 + voiceEnergy * 1.15 + smoothThinking * 0.75;
         for (let i = 0; i < moteCount; i++) {
           const baseAng = moteBase[i * 3] + t * orbitSpeed * (0.55 + (i % 5) * 0.14);
           const baseRad = moteBase[i * 3 + 1] + Math.sin(t * 1.3 + i) * 0.035 + voiceEnergy * 0.09;
-          const baseY = moteBase[i * 3 + 2] + Math.sin(t * 1.7 + i * 0.7) * 0.04;
+          const baseY = moteBase[i * 3 + 2] + Math.sin(t * 1.7 + i * 0.7) * 0.045;
           pArr[i * 3] = Math.cos(baseAng) * baseRad;
           pArr[i * 3 + 1] = baseY;
-          pArr[i * 3 + 2] = Math.sin(baseAng) * baseRad - 0.12;
+          pArr[i * 3 + 2] = Math.sin(baseAng) * baseRad - 0.08;
         }
         moteGeo.attributes.position.needsUpdate = true;
         moteMat.color.lerp(moodColor, Math.min(1, dt * 4));
-        moteMat.opacity = 0.38 + voiceEnergy * 0.42 + (evaThinkingNow ? 0.22 : 0);
+        moteMat.opacity = 0.42 + voiceEnergy * 0.42 + smoothThinking * 0.24;
 
-        if (avatarRoot) {
+        if (avatarRoot && avatarRoot.visible) {
           const breathRate = 1.35 + driveEnergy * 0.45;
           const breath = Math.sin(t * breathRate) * 0.5 + 0.5;
           const sway = Math.sin(t * 0.45) * 0.65 + Math.sin(t * 0.29 + 1.1) * 0.35;
           const saccadeX = Math.sin(t * 0.73) * 0.02 + Math.sin(t * 2.3) * 0.008;
-          const attentiveTilt = (!speaking && (wakeRoomHearing || evaThinkingNow)) ? 0.052 : 0;
+          const attentiveTilt = (!speaking && (wakeRoomHearing || activeThinking)) ? 0.052 : 0;
           avatarRoot.position.x = sway * 0.012;
           avatarRoot.position.y = baseFloorY + breath * 0.0028;
           avatarRoot.rotation.y = sway * 0.03 + pointerX * 0.09 + (rightPanelActive ? 0.09 : 0);
@@ -1827,8 +2200,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
     function stripSpokenMarkdown(raw) {
       return String(raw || '')
-        .replace(/\\[([^\\]]+)\\]\\(https?:\\/\\/[^)]+\\)/g, '$1')
+        .replace(/\\[([^\\]]+)\\]\\([^)]+\\)/g, '$1')
         .replace(/\\(\\s*https?:\\/\\/[^\\s)]+\\s*\\)/g, '')
+        .replace(/\\*\\*([^*]+)\\*\\*/g, '$1')
         .replace(/\\s+([.,!?;:])/g, '$1')
         .trim();
     }
@@ -3033,15 +3407,129 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
     }
 
+    function renderAtelierModal() {
+      const modal = $('atelier-modal');
+      if (!modal || modal.hidden || !stage) return;
+      const auto = stage.autonomy || {};
+      const creations = Array.isArray(auto.creations) ? auto.creations : [];
+      const browser = auto.browser || {};
+      const tabsEl = $('atelier-tabs');
+      const iframe = $('atelier-modal-iframe');
+      const bFull = $('atelier-browser-full');
+      const openExt = $('atelier-open-ext');
+      const dlLink = $('atelier-download-link');
+
+      if (!activeAtelierTab) {
+        activeAtelierTab = creations.length ? creations[0].slug : (browser.active ? '__browser__' : '');
+      }
+      if (activeAtelierTab !== '__browser__' && creations.length && !creations.some(c => c.slug === activeAtelierTab)) {
+        activeAtelierTab = creations[0].slug;
+      }
+
+      const tabButtons = creations.map(c => `
+        <button type="button" class="pill ${activeAtelierTab === c.slug ? 'active-cyan' : ''}" data-at-tab="${escapeHtml(c.slug)}">
+          🎨 ${escapeHtml(c.titel || c.slug)}
+        </button>
+      `);
+      if (browser.active || !creations.length) {
+        tabButtons.push(`
+          <button type="button" class="pill ${activeAtelierTab === '__browser__' ? 'active-cyan' : ''}" data-at-tab="__browser__">
+            🌐 Eigen Browser${browser.title ? ' · ' + escapeHtml(browser.title.slice(0, 28)) : ''}
+          </button>
+        `);
+      }
+      tabsEl.innerHTML = tabButtons.join('');
+      tabsEl.querySelectorAll('[data-at-tab]').forEach(btn => {
+        btn.onclick = () => {
+          activeAtelierTab = btn.dataset.atTab || '';
+          renderAtelierModal();
+        };
+      });
+
+      if (activeAtelierTab === '__browser__' || !creations.length) {
+        iframe.hidden = true;
+        bFull.hidden = false;
+        if (openExt) {
+          openExt.hidden = !browser.url;
+          if (browser.url) openExt.href = browser.url;
+        }
+        if (dlLink) dlLink.hidden = true;
+        $('atelier-browser-meta').innerHTML = browser.active
+          ? `<div><strong style="color:#e0f2fe;font-size:0.92rem;">🌐 ${escapeHtml(browser.title || browser.url)}</strong><div style="font-size:0.76rem;color:#7dd3fc;">${escapeHtml(browser.url || '')}</div></div><span class="badge-ok">Headless Chromium Live</span>`
+          : `<div style="color:var(--muted);font-size:0.86rem;">Eva heeft in deze sessie nog geen website geopend — geef hieronder een opdracht of klik op de autonome puls!</div>`;
+        const bImg = $('atelier-browser-img');
+        if (bImg) {
+          bImg.hidden = !browser.has_screenshot;
+          if (browser.has_screenshot) {
+            bImg.src = `/internal/v1/appliance/living/browser-shot?t=${encodeURIComponent(browser.updated_at || '1')}`;
+          }
+        }
+        $('atelier-browser-summary').textContent = browser.summary_preview || 'Vraag Eva gerust om een website te openen, prijzen/weer/nieuws te vergelijken of er direct een interactieve webapp van te bouwen.';
+      } else {
+        const picked = creations.find(c => c.slug === activeAtelierTab) || creations[0];
+        bFull.hidden = true;
+        iframe.hidden = false;
+        const targetSrc = `/creaties/${encodeURIComponent(picked.slug)}?v=${encodeURIComponent(picked.updated_at || '1')}`;
+        if (iframe.getAttribute('data-loaded-src') !== targetSrc) {
+          iframe.setAttribute('data-loaded-src', targetSrc);
+          iframe.src = targetSrc;
+        }
+        if (openExt) {
+          openExt.hidden = false;
+          openExt.href = `/creaties/${encodeURIComponent(picked.slug)}`;
+        }
+        if (dlLink) {
+          dlLink.hidden = false;
+          dlLink.href = `/creaties/${encodeURIComponent(picked.slug)}?download=1`;
+        }
+      }
+    }
+
+    function openAtelierModal(targetTab = '') {
+      const modal = $('atelier-modal');
+      if (!modal) return;
+      if ($('command-hub-popover')) $('command-hub-popover').hidden = true;
+      if (targetTab) activeAtelierTab = targetTab;
+      modal.hidden = false;
+      renderAtelierModal();
+    }
+
+    function closeAtelierModal() {
+      const modal = $('atelier-modal');
+      if (modal) modal.hidden = true;
+    }
+
+    async function triggerAutonomousPulse(focusHint = '') {
+      userUnlockedAudio = true;
+      spatialVisible = true;
+      if (activeDrawer) closeDrawer();
+      $('eva-subtitle').textContent = '⚡ Eva denkt nu zelf na, opent haar Chromium-browser en bouwt een live creatie in het Atelier…';
+      try {
+        const r = await fetch('/internal/v1/appliance/living/autonomy/pulse', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ async: true, force: true, focus_hint: String(focusHint || '').trim() })
+        });
+        const d = await r.json().catch(() => ({}));
+        if (d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
+        if (d.detail) $('eva-subtitle').textContent = `⚡ ${d.detail}`;
+      } catch (_e) {
+        $('eva-subtitle').textContent = 'Kon autonome puls niet starten.';
+      }
+    }
+
     function renderSpatialStage() {
       const wrap = $('spatial-stage');
       if (!wrap || !stage) return;
       const guestOn = !!(stage.household?.guest_mode_active);
       const sh = stage.channels?.smart_home || {};
-      const org = stage.organism || {};
+      const auto = guestOn ? { running: false, creations: [], missions: [], thoughts: [], browser: {} } : (stage.autonomy || {});
+      const creations = Array.isArray(auto.creations) ? auto.creations : [];
+      const missions = Array.isArray(auto.missions) ? auto.missions : [];
+      const thoughts = Array.isArray(auto.thoughts) ? auto.thoughts : [];
+      const browser = auto.browser || {};
       const spCards = guestOn ? [] : (stage.spatial_cards || []);
       const fb = stage.family_board || { groceries: [], focus_items: [], pinned_note: {} };
-      const jarvis = guestOn ? [] : (org.jarvis_actions || []);
 
       const blocks = [];
 
@@ -3090,7 +3578,113 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         `);
       }
 
-      // 3. Dynamic Generative Spatial Cards conjured by Eva (`toon_interactieve_kaart` & skills)
+      // 3. Eva's Live Creation Atelier (`maak_en_publiceer_creatie`) — Real Interactive Webapps, Dashboards & Tools!
+      if (!guestOn && creations.length > 0) {
+        const topC = creations[0];
+        const isHtmlApp = String(topC.media_type || '').startsWith('text/html');
+        const otherCreations = creations.slice(1, 5);
+        blocks.push(`
+          <div class="spatial-card accent-cyan">
+            <div class="sp-head">
+              <div class="sp-title">🎨 ${escapeHtml(topC.titel || topC.slug)}</div>
+              <div style="display:flex;gap:5px;align-items:center;">
+                <span style="font-size:0.68rem;padding:2px 7px;border-radius:999px;background:rgba(16,185,129,0.22);border:1px solid rgba(16,185,129,0.5);color:#a7f3d0;font-weight:700;">ATELIER LIVE</span>
+                <button type="button" class="close-x" data-dismiss-creation="${escapeHtml(topC.slug)}" title="Verberg uit podium">✕</button>
+              </div>
+            </div>
+            ${topC.samenvatting ? `<div class="sp-sub" style="margin-bottom:6px;">${escapeHtml(topC.samenvatting)}</div>` : ''}
+            ${isHtmlApp ? `
+              <iframe
+                class="atelier-inline-frame"
+                sandbox="allow-scripts allow-forms allow-downloads"
+                src="/creaties/${encodeURIComponent(topC.slug)}?v=${encodeURIComponent(topC.updated_at || '1')}"
+                title="${escapeHtml(topC.titel || topC.slug)}"
+              ></iframe>
+            ` : ''}
+            <div class="sp-actions">
+              <button type="button" class="sp-act-btn" data-open-atelier="${escapeHtml(topC.slug)}">⛶ Open Studio groot</button>
+              <a href="/creaties/${encodeURIComponent(topC.slug)}" target="_blank" rel="noopener" class="sp-act-btn" style="text-decoration:none;">↗ Los openen</a>
+              <a href="/creaties/${encodeURIComponent(topC.slug)}?download=1" class="sp-act-btn" style="text-decoration:none;">⬇ Download</a>
+            </div>
+            ${otherCreations.length ? `
+              <div style="margin-top:8px;padding-top:7px;border-top:1px solid rgba(148,163,184,0.16);display:flex;flex-wrap:wrap;gap:5px;">
+                ${otherCreations.map(oc => `<button type="button" class="close-x" data-open-atelier="${escapeHtml(oc.slug)}" style="font-size:0.72rem;color:#bae6fd;">🎨 ${escapeHtml((oc.titel || oc.slug).slice(0, 28))}</button>`).join('')}
+              </div>
+            ` : ''}
+          </div>
+        `);
+      }
+
+      // 4. Eva's Real Headless Chromium Browser Viewport (`bestuur_echte_browser`)
+      if (!guestOn && browser.active) {
+        let hostBadge = 'Chromium';
+        try { if (browser.url) hostBadge = new URL(browser.url).hostname.replace(/^www\\./, ''); } catch (_e) {}
+        blocks.push(`
+          <div class="spatial-card accent-violet">
+            <div class="sp-head">
+              <div class="sp-title">🌐 ${escapeHtml((browser.title || 'Eva’s Eigen Browser').slice(0, 44))}</div>
+              <span style="font-size:0.69rem;color:#d8b4fe;font-weight:700;">${escapeHtml(hostBadge)}</span>
+            </div>
+            ${browser.has_screenshot ? `
+              <img
+                class="browser-shot-img"
+                src="/internal/v1/appliance/living/browser-shot?t=${encodeURIComponent(browser.updated_at || '1')}"
+                alt="Live Chromium weergave"
+                data-open-atelier="__browser__"
+              />
+            ` : ''}
+            ${browser.summary_preview ? `<div style="font-size:0.75rem;color:#cbd5e1;line-height:1.4;margin-bottom:6px;">${escapeHtml(browser.summary_preview.slice(0, 175))}${browser.summary_preview.length > 175 ? '…' : ''}</div>` : ''}
+            <div class="sp-actions">
+              <button type="button" class="sp-act-btn" data-open-atelier="__browser__">🔍 Bekijk groot</button>
+              ${browser.url ? `<a href="${escapeHtml(browser.url)}" target="_blank" rel="noopener" class="sp-act-btn" style="text-decoration:none;">↗ Open site</a>` : ''}
+            </div>
+          </div>
+        `);
+      }
+
+      // 5. Eva's Genuine Autonomous Mind, Self-Authored Thoughts & Missions (`beheer_autonome_missies`)
+      if (!guestOn && stage.wizard_completed) {
+        const topThought = thoughts[0] || null;
+        const activeMissions = missions.slice(0, 3);
+        blocks.push(`
+          <div class="spatial-card ${auto.running ? 'accent-violet' : 'accent-cyan'}">
+            <div class="sp-head">
+              <div class="sp-title">🧭 Autonome Geest &amp; Eigen Initiatief</div>
+              <span style="font-size:0.7rem;font-weight:700;color:${auto.running ? '#e9d5ff' : '#7dd3fc'};">
+                ${auto.running ? '⚡ Bezig met bouwen…' : (creations.length ? `${creations.length} creatie(s)` : 'Actief')}
+              </span>
+            </div>
+            ${topThought ? `
+              <div style="padding:8px 10px;border-radius:12px;background:rgba(8,47,73,0.46);border:1px solid rgba(56,189,248,0.28);margin-bottom:7px;">
+                <div style="font-size:0.72rem;color:#7dd3fc;font-weight:700;margin-bottom:2px;">💭 Laatste eigen gedachte · ${escapeHtml(topThought.titel || 'Reflectie')}</div>
+                <div style="font-size:0.76rem;color:#e2e8f0;line-height:1.42;">${escapeHtml(topThought.tekst || '')}</div>
+                ${topThought.creatie_slug ? `<button type="button" class="sp-act-btn" data-open-atelier="${escapeHtml(topThought.creatie_slug)}" style="margin-top:6px;padding:4px 9px;font-size:0.71rem;">🎨 Open bijbehorende webapp</button>` : ''}
+              </div>
+            ` : `
+              <div class="sp-sub" style="margin-bottom:7px;">
+                Eva denkt zelfstandig na, opent haar eigen browser voor echte data en bouwt interactieve webapps voor Jaap &amp; Lola.
+              </div>
+            `}
+            ${activeMissions.map(m => `
+              <div style="padding:7px 9px;border-radius:11px;background:rgba(15,23,42,0.62);border:1px solid rgba(148,163,184,0.16);margin-bottom:6px;">
+                <div style="display:flex;justify-content:space-between;gap:6px;font-size:0.77rem;font-weight:700;color:#f1f5f9;">
+                  <span>${m.status === 'afgerond' ? '✓' : '🎯'} ${escapeHtml(m.titel)}</span>
+                  <span style="font-size:0.68rem;color:${m.status === 'afgerond' ? '#6ee7b7' : '#7dd3fc'};">${escapeHtml(m.status || 'actief')}</span>
+                </div>
+                ${m.volgende_stap_of_inzicht ? `<div style="font-size:0.73rem;color:#94a3b8;margin-top:2px;line-height:1.35;">${escapeHtml(m.volgende_stap_of_inzicht.slice(0, 140))}</div>` : ''}
+              </div>
+            `).join('')}
+            <form id="auto-pulse-form" style="display:flex;gap:5px;margin-top:7px;">
+              <input id="auto-focus-in" type="text" placeholder="Optioneel onderwerp (of laat Eva vrij kiezen)…" style="flex:1;min-width:0;padding:6px 9px;border-radius:9px;background:rgba(2,6,23,0.82);border:1px solid var(--border);color:#fff;font-size:0.76rem;" />
+              <button type="submit" class="btn-primary" id="btn-auto-pulse-now" ${auto.running ? 'disabled' : ''} style="width:auto;padding:6px 11px;font-size:0.75rem;white-space:nowrap;">
+                ${auto.running ? '⏳ Bezig…' : '⚡ Onderneem nu'}
+              </button>
+            </form>
+          </div>
+        `);
+      }
+
+      // 6. Dynamic Generative Spatial Cards conjured by Eva (`toon_interactieve_kaart` & skills)
       for (const c of spCards) {
         const acc = ['cyan', 'emerald', 'amber', 'violet'].includes(c.accent) ? c.accent : 'cyan';
         const metrics = Array.isArray(c.metrics) ? c.metrics : [];
@@ -3134,12 +3728,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         `);
       }
 
-      // 4. Shared Persistent Family Board & Proactive Housemate Pulse (Jaap & Lola)
+      // 7. Shared Persistent Family Board (100% Real Jaap & Lola Items — Zero Hardcoded Demo Proposals!)
       if (!guestOn && stage.wizard_completed) {
         const groceries = Array.isArray(fb.groceries) ? fb.groceries : [];
         const focusItems = Array.isArray(fb.focus_items) ? fb.focus_items : [];
         const noteTxt = fb.pinned_note?.text || '';
-        const topJarvis = jarvis.slice(0, 2);
         const anyDone = groceries.some(g => g.done) || focusItems.some(f => f.done);
 
         blocks.push(`
@@ -3149,16 +3742,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               ${anyDone ? '<button type="button" class="close-x" id="btn-fb-clear-done" style="font-size:0.72rem;">Wis klaar</button>' : '<span style="font-size:0.72rem;color:#6ee7b7;">Live</span>'}
             </div>
             ${noteTxt ? `<div style="font-size:0.77rem;color:#a7f3d0;padding:7px 9px;border-radius:10px;background:rgba(6,78,59,0.38);margin-bottom:8px;">📌 ${escapeHtml(noteTxt)}</div>` : ''}
-            ${topJarvis.map(j => `
-              <div style="padding:8px 10px;border-radius:12px;background:rgba(8,47,73,0.44);border:1px solid rgba(56,189,248,0.28);margin-bottom:7px;">
-                <div style="font-size:0.78rem;font-weight:700;color:#bae6fd;">💡 ${escapeHtml(j.title_nl)}</div>
-                <div style="font-size:0.74rem;color:#cbd5e1;margin-top:2px;line-height:1.36;">${escapeHtml(j.summary_nl)}</div>
-                <div style="display:flex;gap:5px;margin-top:6px;">
-                  <button type="button" class="sp-act-btn" data-jarvis-work="${escapeHtml(j.action_id)}" data-jarvis-title="${escapeHtml(j.title_nl)}" style="padding:4px 9px;font-size:0.71rem;">✨ Uitwerken op kaart</button>
-                  <button type="button" class="close-x" data-jarvis-dismiss="${escapeHtml(j.action_id)}" style="font-size:0.71rem;padding:3px 8px;">✕</button>
-                </div>
-              </div>
-            `).join('')}
             ${focusItems.map(f => `
               <div class="sp-item ${f.done ? 'done' : ''}" data-fb-op="toggle_focus" data-fb-id="${escapeHtml(f.id)}">
                 <span class="sp-check">${f.done ? '✓' : ''}</span>
@@ -3191,9 +3774,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
 
       hasActiveSpatialCards = blocks.length > 0;
-      const cardCountBadge = spCards.length + (astraStream ? 1 : 0) + ((sh.health_status === 'auth_invalid' && !guestOn) ? 1 : 0);
+      const cardCountBadge = creations.length + (browser.active ? 1 : 0) + spCards.length + (astraStream ? 1 : 0) + ((sh.health_status === 'auth_invalid' && !guestOn) ? 1 : 0);
       if ($('spatial-hud-label')) {
-        $('spatial-hud-label').textContent = cardCountBadge > 0 ? `Kaarten (${cardCountBadge})` : 'Gezinsbord';
+        $('spatial-hud-label').textContent = cardCountBadge > 0 ? `Atelier & Podium (${cardCountBadge})` : 'Gezinsbord';
       }
       if ($('btn-spatial-toggle')) {
         $('btn-spatial-toggle').classList.toggle('active-cyan', spatialVisible && hasActiveSpatialCards);
@@ -3201,7 +3784,29 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       wrap.hidden = !spatialVisible || !hasActiveSpatialCards || !!activeDrawer;
       document.body.classList.toggle('spatial-open', !wrap.hidden);
-      wrap.innerHTML = blocks.join('');
+
+      const newHtml = blocks.join('');
+      const sig = JSON.stringify({
+        guestOn,
+        shHealth: sh.health_status,
+        astraOn: !!astraStream,
+        lastVisionSummary,
+        creations: creations.map(c => [c.slug, c.updated_at]),
+        browser: [browser.active, browser.updated_at, browser.url],
+        autoRunning: !!auto.running,
+        thoughts: thoughts.slice(0, 1).map(t => t.id),
+        missions: missions.slice(0, 3).map(m => [m.missie_id, m.status, m.updated_at]),
+        spCards,
+        fb
+      });
+      if (sig === lastSpatialSignature && wrap.children.length > 0) {
+        if (astraStream && $('astra-preview-card-video') && !$('astra-preview-card-video').srcObject) {
+          $('astra-preview-card-video').srcObject = astraStream;
+        }
+        return;
+      }
+      lastSpatialSignature = sig;
+      wrap.innerHTML = newHtml;
 
       if (astraStream && $('astra-preview-card-video')) {
         $('astra-preview-card-video').srcObject = astraStream;
@@ -3247,6 +3852,30 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           const q = $('talk-input').value.trim() || 'Beschrijf concreet en behulpzaam wat je op mijn beeld ziet.';
           $('talk-input').value = '';
           await inspectActiveAstraStreamAndSpeak(q);
+        };
+      }
+
+      wrap.querySelectorAll('[data-open-atelier]').forEach(el => {
+        el.onclick = () => openAtelierModal(el.dataset.openAtelier || '');
+      });
+
+      wrap.querySelectorAll('[data-dismiss-creation]').forEach(btn => {
+        btn.onclick = async ev => {
+          ev.stopPropagation();
+          const slug = btn.dataset.dismissCreation;
+          const r = await fetch(`/internal/v1/appliance/living/creations/${encodeURIComponent(slug)}/dismiss`, { method: 'POST' });
+          const d = await r.json();
+          if (r.ok && d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
+        };
+      });
+
+      const autoForm = $('auto-pulse-form');
+      if (autoForm) {
+        autoForm.onsubmit = async ev => {
+          ev.preventDefault();
+          const hint = ($('auto-focus-in')?.value || '').trim();
+          if ($('auto-focus-in')) $('auto-focus-in').value = '';
+          await triggerAutonomousPulse(hint);
         };
       }
 
@@ -3323,34 +3952,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           if (r.ok && d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
         };
       }
-
-      wrap.querySelectorAll('[data-jarvis-dismiss]').forEach(btn => {
-        btn.onclick = async () => {
-          const r = await fetch(`/internal/v1/appliance/living/jarvis-action/${encodeURIComponent(btn.dataset.jarvisDismiss)}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ decision: 'dismiss' })
-          });
-          const d = await r.json();
-          if (r.ok && d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
-        };
-      });
-
-      wrap.querySelectorAll('[data-jarvis-work]').forEach(btn => {
-        btn.onclick = async () => {
-          userUnlockedAudio = true;
-          const aid = btn.dataset.jarvisWork;
-          const title = btn.dataset.jarvisTitle || 'dit voorstel';
-          fetch(`/internal/v1/appliance/living/jarvis-action/${encodeURIComponent(aid)}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ decision: 'confirm' })
-          }).catch(() => {});
-          await sendLivingTurn({
-            text: `Werk jouw proactieve voorstel "${title}" nu concreet voor ons uit en zet het als een interactieve kaart op het scherm.`
-          });
-        };
-      });
     }
 
     function applyStageState(nextStage, { preserveDrawerInputs = false } = {}) {
@@ -3402,6 +4003,22 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
 
       renderSpatialStage();
+      if ($('atelier-modal') && !$('atelier-modal').hidden) {
+        renderAtelierModal();
+      }
+      if (stage.autonomy?.running && !autonomyFastTimer) {
+        autonomyFastTimer = setInterval(async () => {
+          const st = await refreshStage();
+          await pollBackgroundWorkReturns();
+          if (!st?.autonomy?.running && autonomyFastTimer) {
+            clearInterval(autonomyFastTimer);
+            autonomyFastTimer = null;
+          }
+        }, 2500);
+      } else if (!stage.autonomy?.running && autonomyFastTimer) {
+        clearInterval(autonomyFastTimer);
+        autonomyFastTimer = null;
+      }
 
       if (!preserveDrawerInputs && activeDrawer) {
         renderDrawer(activeDrawer);
@@ -4982,8 +5599,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const d = org.drives || {};
         const ode = org.liquid_ode || {};
         const syn = org.synaptic_memory || {};
-        const jarvis = org.jarvis_actions || [];
-        $('drawer-title').textContent = '🧠 Eva’s Levende Bewustzijn & Homeostase';
+        const auto = stage.autonomy || {};
+        const realThoughts = Array.isArray(auto.thoughts) ? auto.thoughts : [];
+        const realMissions = Array.isArray(auto.missions) ? auto.missions : [];
+        const realCreations = Array.isArray(auto.creations) ? auto.creations : [];
+        $('drawer-title').textContent = '🧠 Eva’s Levende Bewustzijn & Autonomie';
         const mkBar = (lbl, val, col) => `
           <div style="margin-bottom:8px;">
             <div style="display:flex;justify-content:space-between;font-size:0.77rem;margin-bottom:3px;">
@@ -5001,8 +5621,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               <strong style="font-size:0.9rem;">✨ Actuele Gemoedstoestand</strong>
               <span class="badge-ok">${escapeHtml(org.mood_label_nl || 'Warm & betrokken')}</span>
             </div>
-            ${org.inner_monologue_nl ? `<div style="font-size:0.82rem;color:#e0f2fe;line-height:1.45;margin-bottom:8px;">"${escapeHtml(org.inner_monologue_nl)}"</div>` : ''}
-            ${org.planned_intent_nl ? `<div style="font-size:0.76rem;color:var(--muted);line-height:1.4;">🎯 <strong>Intentie:</strong> ${escapeHtml(org.planned_intent_nl)}</div>` : ''}
+            ${realThoughts[0] ? `<div style="font-size:0.82rem;color:#e0f2fe;line-height:1.45;margin-bottom:8px;">"${escapeHtml(realThoughts[0].tekst)}"</div>` : ''}
+            <button type="button" class="btn-primary" id="btn-org-pulse-now" ${auto.running ? 'disabled' : ''} style="margin-top:4px;">
+              ${auto.running ? '⏳ Eva onderzoekt & bouwt nu zelfstandig…' : '⚡ Laat Eva nu zelf nadenken, browsen & iets bouwen'}
+            </button>
           </div>
           <div class="card-sec">
             <strong style="display:block;font-size:0.86rem;margin-bottom:9px;">💓 5D Bio-Homeostatische Drijfveren (0 LLM-tokens)</strong>
@@ -5013,31 +5635,36 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             ${mkBar('Overgangs-anticipatie (Ochtend/Avond)', d.anticipation_pct, 'linear-gradient(90deg,#f59e0b,#fbbf24)')}
           </div>
           <div class="card-sec">
-            <strong style="display:block;font-size:0.86rem;margin-bottom:6px;">⚡ Post-LLM Neurale Kern (Liquid ODE &amp; Titans)</strong>
+            <strong style="display:block;font-size:0.86rem;margin-bottom:6px;">⚡ Post-LLM Neurale Kern &amp; Atelier</strong>
             <div style="font-size:0.78rem;color:#cbd5e1;line-height:1.5;">
               <div>• <strong>Liquid Time-Constant dx/dt:</strong> τ = ${escapeHtml(ode.tau_s ?? 1.8)}s · fasesnelheid = ${escapeHtml(ode.phase_velocity ?? 0.08)} ${ode.native_c ? '(Native C/Rust actief)' : ''}</div>
               <div>• <strong>Titans Synaptisch Geheugen:</strong> ${escapeHtml(syn.status_nl || 'Actief')}</div>
-              <div>• <strong>Zelfgebouwde Python-skills:</strong> ${(stage.integrations?.capabilities || []).length} actief · <strong>Kennisbank:</strong> ${(stage.integrations?.knowledge_bank || []).length} items</div>
+              <div>• <strong>Atelier-creaties:</strong> ${realCreations.length} live webapps/rapporten · <strong>Python-skills:</strong> ${(stage.integrations?.capabilities || []).length}</div>
             </div>
           </div>
-          ${jarvis.length ? `
+          ${realMissions.length ? `
             <div class="card-sec" style="border-color:rgba(16,185,129,0.45);">
-              <strong style="display:block;font-size:0.86rem;margin-bottom:8px;">💡 Proactief Klaargezette Voorstellen (${jarvis.length})</strong>
-              ${jarvis.map(j => `
+              <strong style="display:block;font-size:0.86rem;margin-bottom:8px;">🧭 Eva’s Eigen Missies (${realMissions.length})</strong>
+              ${realMissions.map(m => `
                 <div style="padding:9px 10px;border-radius:11px;background:rgba(6,78,59,0.28);border:1px solid rgba(16,185,129,0.3);margin-bottom:7px;">
-                  <div style="font-weight:700;font-size:0.82rem;color:#a7f3d0;">${escapeHtml(j.title_nl)}</div>
-                  <div style="font-size:0.76rem;color:#e2e8f0;margin:3px 0;">${escapeHtml(j.summary_nl)}</div>
-                  <button type="button" class="btn-ghost" data-org-work="${escapeHtml(j.title_nl)}" style="margin-top:4px;padding:5px 10px;font-size:0.75rem;">✨ Laat Eva dit nu uitwerken</button>
+                  <div style="font-weight:700;font-size:0.82rem;color:#a7f3d0;">${escapeHtml(m.titel)} (${escapeHtml(m.status || 'actief')})</div>
+                  <div style="font-size:0.76rem;color:#e2e8f0;margin:3px 0;">${escapeHtml(m.volgende_stap_of_inzicht || '')}</div>
+                  ${m.creatie_slug ? `<button type="button" class="btn-ghost" data-org-open-c="${escapeHtml(m.creatie_slug)}" style="margin-top:4px;padding:5px 10px;font-size:0.75rem;">🎨 Open gebouwde webapp</button>` : ''}
                 </div>
               `).join('')}
             </div>
           ` : ''}
         `;
-        $('drawer-body').querySelectorAll('[data-org-work]').forEach(b => {
-          b.onclick = () => {
-            const t = b.dataset.orgWork;
+        if ($('btn-org-pulse-now')) {
+          $('btn-org-pulse-now').onclick = () => {
             closeDrawer();
-            sendLivingTurn({ text: `Werk jouw voorstel "${t}" nu concreet uit en toon het als interactieve kaart op het scherm.` });
+            triggerAutonomousPulse('');
+          };
+        }
+        $('drawer-body').querySelectorAll('[data-org-open-c]').forEach(b => {
+          b.onclick = () => {
+            closeDrawer();
+            openAtelierModal(b.dataset.orgOpenC || '');
           };
         });
         return;
@@ -5333,7 +5960,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       let localB64 = '';
       const configuredHaCam = stage?.main_display?.camera_entity_id || '';
       const hasNetworkCams = (stage?.main_display?.available_cameras || []).length > 0;
-      const multiOrSpecificRe = /\b(?:andere|overige|alle|allemaal|overzicht|voordeur|deurbel|tuin|achter|oprit|garage|schuur|keuken|woonkamer|slaapkamer|kantoor)\b/i;
+      const multiOrSpecificRe = /\\b(?:andere|overige|alle|allemaal|overzicht|voordeur|deurbel|tuin|achter|oprit|garage|schuur|keuken|woonkamer|slaapkamer|kantoor)\\b/i;
       if (!cameraHint && !configuredHaCam && !hasNetworkCams && !multiOrSpecificRe.test(promptText || '') && navigator.mediaDevices?.getUserMedia) {
         try {
           const vStream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 960 }, height: { ideal: 540 } }, audio: false });
@@ -5456,6 +6083,31 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     if ($('btn-cmd-open-wizard')) {
       $('btn-cmd-open-wizard').onclick = () => openDrawer('wizard');
     }
+    if ($('btn-avatar-mode-toggle')) {
+      $('btn-avatar-mode-toggle').onclick = () => {
+        setEvaAvatarMode(avatarMode === 'classic' ? 'entity' : 'classic');
+      };
+    }
+    if ($('btn-open-atelier-hub')) {
+      $('btn-open-atelier-hub').onclick = () => openAtelierModal('');
+    }
+    if ($('btn-close-atelier')) {
+      $('btn-close-atelier').onclick = () => closeAtelierModal();
+    }
+    if ($('atelier-iterate-form')) {
+      $('atelier-iterate-form').onsubmit = async ev => {
+        ev.preventDefault();
+        userUnlockedAudio = true;
+        const val = ($('atelier-iterate-in')?.value || '').trim();
+        if (!val) return;
+        $('atelier-iterate-in').value = '';
+        const ctxNote = activeAtelierTab && activeAtelierTab !== '__browser__'
+          ? `[Over mijn geopende Atelier-webapp '${activeAtelierTab}']: ${val}`
+          : `[Via Creatie-Atelier / Browser]: ${val}`;
+        closeAtelierModal();
+        await sendLivingTurn({ text: ctxNote });
+      };
+    }
     $('btn-smart-home').onclick = () => (activeDrawer === 'integrations' || activeDrawer === 'smart_home') ? closeDrawer() : openDrawer('integrations');
     $('btn-rules').onclick = () => activeDrawer === 'rules' ? closeDrawer() : openDrawer('rules');
     $('btn-family').onclick = () => activeDrawer === 'family' ? closeDrawer() : openDrawer('family');
@@ -5493,7 +6145,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const pop = $('command-hub-popover');
         if (pop) pop.hidden = !pop.hidden;
       } else if (ev.key === 'Escape') {
-        if ($('command-hub-popover') && !$('command-hub-popover').hidden) {
+        if ($('atelier-modal') && !$('atelier-modal').hidden) {
+          closeAtelierModal();
+        } else if ($('command-hub-popover') && !$('command-hub-popover').hidden) {
           $('command-hub-popover').hidden = true;
         } else if ($('transcript-panel') && !$('transcript-panel').hidden) {
           $('transcript-panel').hidden = true;
@@ -5501,6 +6155,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           closeDrawer();
         }
       }
+    });
+
+    document.querySelectorAll('[data-action="autonomy-pulse"]').forEach(c => {
+      c.onclick = () => triggerAutonomousPulse('');
+    });
+    document.querySelectorAll('[data-action="open-atelier"]').forEach(c => {
+      c.onclick = () => openAtelierModal('');
     });
 
     if ($('btn-transcript-toggle')) {
@@ -5724,7 +6385,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         if (pRes.ok) {
           const pData = await pRes.json();
           for (const msg of (Array.isArray(pData?.messages) ? pData.messages : [])) {
-            const txt = String(msg?.text || '').trim();
+            const rawTxt = String(msg?.text || '').trim();
+            const txt = stripSpokenMarkdown(rawTxt) || rawTxt;
             if (!txt || seenWorkOps.has(msg.id)) continue;
             seenWorkOps.add(msg.id);
             pushHeardCard({

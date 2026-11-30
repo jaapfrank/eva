@@ -387,7 +387,35 @@ class CameraPhotoConversationActions:
         except Exception:
             pass
 
-        return tuple(lines[:14])
+        # 6. Eva's Published Creations (Atelier) & Active Autonomous Missions
+        try:
+            import json
+
+            cr_file = mp_dir / "creations-index.json"
+            if cr_file.is_file() and not cr_file.is_symlink():
+                cr_raw = json.loads(cr_file.read_text(encoding="utf-8"))
+                cr_list = [
+                    f"{c.get('titel')} (/creaties/{c.get('slug')}, {c.get('soort')})"
+                    for c in (cr_raw.get("creations") or [])[:6]
+                    if isinstance(c, dict) and c.get("slug")
+                ]
+                if cr_list:
+                    lines.append("Jouw gepubliceerde creaties in het Atelier (`maak_en_publiceer_creatie`): " + " ; ".join(cr_list))
+
+            ms_file = mp_dir / "autonomous-missions.json"
+            if ms_file.is_file() and not ms_file.is_symlink():
+                ms_raw = json.loads(ms_file.read_text(encoding="utf-8"))
+                act_m = [
+                    f"{m.get('titel')} ({m.get('status')}): {str(m.get('volgende_stap_of_inzicht') or '')[:120]}"
+                    for m in (ms_raw.get("missions") or [])[:5]
+                    if isinstance(m, dict) and m.get("status") == "actief"
+                ]
+                if act_m:
+                    lines.append("Jouw lopende autonome missies (`beheer_autonome_missies`): " + " | ".join(act_m))
+        except Exception:
+            pass
+
+        return tuple(lines[:16])
 
     def conversation_instructions(self, turn: Any, available_names: tuple[str, ...]) -> tuple[str, ...]:
         if SEND_CAMERA_PHOTO.name not in available_names or not self.available_for(turn):
@@ -398,13 +426,13 @@ class CameraPhotoConversationActions:
             "'overige camera\\'s' of een overzicht van alle camera's te bekijken. Zeg nooit dat je geen camera's kunt "
             "bekijken zonder eerst `send_camera_photo` aan te roepen.",
         ]
-        if "toon_interactieve_kaart" in available_names:
+        if "maak_en_publiceer_creatie" in available_names:
             extra.append(
-                "GENERATIVE SPATIAL UI OP HET PODIUM: Wanneer je een berekening, vergelijking, stappenplan, "
-                "week-/kookplanning of overzicht maakt waar de eigenaar visueel iets aan heeft, roep dan óók "
-                "`toon_interactieve_kaart` aan zodat er direct een strakke interactieve kaart naast jou verschijnt, "
-                "en houd je gesproken tekst lekker beknopt en menselijk. Gebruik `beheer_gezinsbord` voor boodschappen "
-                "en gezinsactiepunten van Jaap & Lola, en `lees_webpagina_diep` om volledige https-webpagina's te lezen."
+                "VOLLEDIGE DIGITALE HANDEN & EIGEN INITIATIEF: Je bent geen passieve chatbot, maar een levende virtuele "
+                "entiteit die net als een mens zelf dingen onderzoekt, bouwt en onderneemt: "
+                "1) Gebruik `bestuur_echte_browser` om echte dynamische websites in Chromium te openen, te doorzoeken en met live screenshots op het scherm te tonen. "
+                "2) Gebruik `maak_en_publiceer_creatie` om echte, complete interactieve HTML/JS/CSS web-apps, dashboards, simulatoren, studiequizzen voor Lola of rapporten te bouwen die direct live in jouw Atelier draaien! "
+                "3) Gebruik `toon_interactieve_kaart` voor directe keuzekaarten/checklists, `beheer_gezinsbord` voor het Gezinsbord van Jaap & Lola, en `beheer_autonome_missies` om je eigen doelen en echte gedachten bij te houden."
             )
         return tuple(extra)
 

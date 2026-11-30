@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import re
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -48,7 +49,8 @@ _STAGE_SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
         "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' ws: wss: data: blob:; "
+        "img-src 'self' data: blob:; media-src 'self' data: blob:; frame-src 'self' blob: data:; "
+        "connect-src 'self' ws: wss: data: blob:; "
         "worker-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
     ),
     "Referrer-Policy": "no-referrer",
@@ -1903,6 +1905,69 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
         return await _acall(
             service.decide_stage_jarvis_action,
             action_id,
+            body,
+            base_origin=_request_origin(request),
+        )
+
+    @app.get("/creaties/{slug}")
+    async def get_living_creation_artifact(request: Request, slug: str) -> Response:
+        _require_session(request)
+        try:
+            raw_bytes, media_type, filename = await asyncio.to_thread(
+                service.serve_creation_artifact, slug
+            )
+        except Exception as exc:
+            st_code = getattr(exc, "status_code", 404)
+            raise HTTPException(status_code=int(st_code), detail=str(exc)) from exc
+        force_dl = request.query_params.get("download") == "1" or media_type.startswith(
+            ("text/csv", "text/x-python")
+        )
+        hdrs: dict[str, str] = {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if force_dl:
+            safe_fn = re.sub(r'[^A-Za-z0-9._-]+', '_', filename) or "eva-creatie"
+            hdrs["Content-Disposition"] = f'attachment; filename="{safe_fn}"'
+        elif media_type.startswith("text/html"):
+            hdrs["Content-Security-Policy"] = (
+                "sandbox allow-scripts allow-forms allow-downloads; "
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                "img-src data: blob:; font-src data:; frame-ancestors 'self';"
+            )
+        return Response(content=raw_bytes, media_type=media_type, headers=hdrs)
+
+    @app.post("/internal/v1/appliance/living/creations/{slug}/dismiss")
+    async def post_living_creation_dismiss(request: Request, slug: str) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(
+            service.dismiss_stage_creation,
+            slug,
+            base_origin=_request_origin(request),
+        )
+
+    @app.get("/internal/v1/appliance/living/browser-shot")
+    async def get_living_browser_screenshot(request: Request) -> Response:
+        _require_session(request)
+        try:
+            jpg_bytes = await asyncio.to_thread(service.read_stage_browser_screenshot)
+        except Exception as exc:
+            st_code = getattr(exc, "status_code", 404)
+            raise HTTPException(status_code=int(st_code), detail=str(exc)) from exc
+        return Response(
+            content=jpg_bytes,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.post("/internal/v1/appliance/living/autonomy/pulse")
+    async def post_living_autonomy_pulse(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        body = await _read_json(request, max_bytes=16_384)
+        return await _acall(
+            service.run_autonomous_mind_cycle,
             body,
             base_origin=_request_origin(request),
         )

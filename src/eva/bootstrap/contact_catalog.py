@@ -14,6 +14,9 @@ _ALWAYS_VISIBLE_APPLIANCE_TOOLS = frozenset(
         "toon_interactieve_kaart",
         "beheer_gezinsbord",
         "lees_webpagina_diep",
+        "bestuur_echte_browser",
+        "maak_en_publiceer_creatie",
+        "beheer_autonome_missies",
     }
 )
 

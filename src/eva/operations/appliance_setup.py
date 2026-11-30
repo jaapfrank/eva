@@ -431,6 +431,8 @@ class ApplianceSetupService:
             ha_config_loader=lambda: dict(self._load_state()["modules"]["smart_home"]),
         )
         self._ha_cam_cache: tuple[float, dict[str, Any]] | None = None
+        self._auto_mind_lock = threading.Lock()
+        self._auto_cycle_running = False
         self._ensure_pairing_record()
         self._load_persisted_sessions()
         if not dry_run_apply and os.name != "nt":
@@ -442,6 +444,11 @@ class ApplianceSetupService:
                 target=self._prewarm_wizard_tts_cache,
                 daemon=True,
                 name="eva-tts-prewarm",
+            ).start()
+            threading.Thread(
+                target=self._autonomous_mind_daemon_loop,
+                daemon=True,
+                name="eva-autonomous-mind",
             ).start()
 
     @staticmethod
@@ -3409,12 +3416,12 @@ class ApplianceSetupService:
         )[:270]
 
         caps = hub.list_capabilities()
-        cap_lbl = f" ({len(caps)} eigen skills actief)" if caps else ""
+        creations_cnt = len(hub.list_creations())
+        cap_lbl = f" ({len(caps)} skills, {creations_cnt} Atelier-creaties)" if (caps or creations_cnt) else ""
         self_build_rule = (
-            f"Los-het-zelf-op keten{cap_lbl}: Zeg NOOIT zomaar 'dat kan ik niet'. "
-            "Check eerst tools/kluis/kennisbank (`discover_network_and_vault`, `beheer_gezins_kennisbank`), "
-            "zet uitgeschakelde modules zelf aan (`eva_modules`), open bij ontbrekende sleutel het kluisvak "
-            "(`request_owner_connection`), of zoek de API op en bouw+draai direct een skill (`build_and_run_capability`)."
+            f"Los-het-zelf-op keten{cap_lbl}: Zeg NOOIT 'dat kan ik niet'. "
+            "Gebruik je echte Chromium-browser (`bestuur_echte_browser`), je Atelier (`maak_en_publiceer_creatie` voor live HTML5/JS apps op `/creaties/<slug>`), "
+            "`beheer_autonome_missies`, `eva_modules`, `request_owner_connection` of `build_and_run_capability`."
         )[:270]
 
         mods = state["modules"]
@@ -4088,6 +4095,9 @@ class ApplianceSetupService:
                 },
             },
             "organism": self._organism_stage_summary(
+                guest_mode=bool(state.get("guest_mode_active", False) or shield_active)
+            ),
+            "autonomy": self._autonomy_stage_summary(
                 guest_mode=bool(state.get("guest_mode_active", False) or shield_active)
             ),
             "spatial_cards": (
@@ -7648,6 +7658,236 @@ class ApplianceSetupService:
             "title_nl": updated.title_nl,
             "stage": self.living_stage_snapshot(base_origin=base_origin),
         }
+
+    def _autonomy_stage_summary(self, *, guest_mode: bool = False) -> dict[str, Any]:
+        if guest_mode:
+            return {
+                "running": False,
+                "last_auto_cycle_at": "",
+                "missions": [],
+                "thoughts": [],
+                "creations": [],
+                "browser": {
+                    "active": False,
+                    "url": "",
+                    "title": "",
+                    "updated_at": "",
+                    "has_screenshot": False,
+                },
+            }
+        hub = self._integration_hub()
+        auto_st = hub.get_autonomous_state()
+        return {
+            "running": bool(self._auto_cycle_running),
+            "last_auto_cycle_at": str(auto_st.get("last_auto_cycle_at") or ""),
+            "missions": list(auto_st.get("missions") or []),
+            "thoughts": list(auto_st.get("thoughts") or []),
+            "creations": hub.list_creations(),
+            "browser": hub.get_live_browser_state(),
+        }
+
+    def serve_creation_artifact(self, slug: str) -> tuple[bytes, str, str]:
+        state = self._load_state()
+        if bool(state.get("guest_mode_active", False)):
+            raise ApplianceSetupError("Privéschild actief: Atelier-creaties zijn tijdelijk afgeschermd.", status_code=403)
+        res = self._integration_hub().get_creation_artifact(slug)
+        if res is None:
+            raise ApplianceSetupError("Creatie niet gevonden in Eva's Atelier", status_code=404)
+        return res
+
+    def dismiss_stage_creation(
+        self, slug: str, *, base_origin: str | None = None
+    ) -> dict[str, Any]:
+        res = self._integration_hub().dismiss_creation(slug)
+        res["stage"] = self.living_stage_snapshot(base_origin=base_origin)
+        return res
+
+    def read_stage_browser_screenshot(self) -> bytes:
+        state = self._load_state()
+        if bool(state.get("guest_mode_active", False)):
+            raise ApplianceSetupError("Privéschild actief", status_code=403)
+        shot_file = self._integration_hub().browser_shot_file
+        if not shot_file.is_file() or shot_file.is_symlink():
+            raise ApplianceSetupError("Nog geen live browser-screenshot beschikbaar", status_code=404)
+        return shot_file.read_bytes()
+
+    def _queue_proactive_stage_message(self, text: str, *, source: str = "autonomous_mind") -> None:
+        clean = (text or "").strip()
+        if not clean:
+            return
+        inbox = self.runtime_root / "work" / "model-providers" / "proactive-inbox.json"
+        with self._lock:
+            rows: list[dict[str, Any]] = []
+            if inbox.is_file() and not inbox.is_symlink():
+                try:
+                    parsed = json.loads(inbox.read_text(encoding="utf-8"))
+                    if isinstance(parsed, list):
+                        rows = [r for r in parsed if isinstance(r, dict) and str(r.get("text") or "").strip()]
+                except (OSError, ValueError):
+                    rows = []
+            rows.append(
+                {
+                    "id": "auto_" + secrets.token_hex(4),
+                    "text": clean[:650],
+                    "source": source,
+                    "created_at": _utc_now_iso(),
+                }
+            )
+            _write_text_private(inbox, json.dumps(rows[-10:], ensure_ascii=False) + "\n")
+
+    def run_autonomous_mind_cycle(
+        self,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        focus_hint: str = "",
+        force: bool = False,
+        async_trigger: bool = False,
+        base_origin: str | None = None,
+    ) -> dict[str, Any]:
+        """Wake Eva's executive mind to independently research, browse, build in her Atelier, and log her real thoughts."""
+        from zoneinfo import ZoneInfo
+
+        if isinstance(payload, Mapping):
+            focus_hint = str(payload.get("focus_hint") or focus_hint).strip()
+            if "force" in payload:
+                force = bool(payload.get("force"))
+            if "async" in payload:
+                async_trigger = bool(payload.get("async"))
+
+        state = self._load_state()
+        if bool(state.get("guest_mode_active", False)):
+            return {
+                "ok": False,
+                "skipped": "guest_mode",
+                "detail": "Privéschild staat aan; autonome cyclus overgeslagen.",
+                "stage": self.living_stage_snapshot(base_origin=base_origin),
+            }
+
+        if async_trigger:
+            if self._auto_cycle_running:
+                return {
+                    "ok": True,
+                    "started": False,
+                    "already_running": True,
+                    "detail": "Eva is op dit moment al zelfstandig aan het onderzoeken en bouwen!",
+                    "stage": self.living_stage_snapshot(base_origin=base_origin),
+                }
+            self._auto_cycle_running = True
+            threading.Thread(
+                target=self._execute_autonomous_mind_cycle_sync,
+                kwargs={"focus_hint": focus_hint, "force": True},
+                daemon=True,
+                name="eva-autonomous-pulse-once",
+            ).start()
+            return {
+                "ok": True,
+                "started": True,
+                "detail": "Eva denkt nu zelf na, opent haar browser en bouwt een live creatie in het Atelier…",
+                "stage": self.living_stage_snapshot(base_origin=base_origin),
+            }
+
+        res = self._execute_autonomous_mind_cycle_sync(focus_hint=focus_hint, force=force)
+        res["stage"] = self.living_stage_snapshot(base_origin=base_origin)
+        return res
+
+    def _execute_autonomous_mind_cycle_sync(
+        self, *, focus_hint: str = "", force: bool = False
+    ) -> dict[str, Any]:
+        from zoneinfo import ZoneInfo
+
+        if not self._auto_mind_lock.acquire(blocking=False):
+            return {"ok": True, "already_running": True, "detail": "Autonome cyclus draait al."}
+        self._auto_cycle_running = True
+        try:
+            state = self._load_state()
+            hub = self._integration_hub()
+            auto_st = hub.get_autonomous_state()
+            if not force and auto_st.get("last_auto_cycle_at"):
+                try:
+                    prev_dt = datetime.fromisoformat(str(auto_st["last_auto_cycle_at"]).replace("Z", "+00:00"))
+                    if (datetime.now(UTC) - prev_dt).total_seconds() < 14_400:
+                        return {"ok": True, "skipped": "recent_cycle", "detail": "Recent al autonoom gedraaid."}
+                except ValueError:
+                    pass
+
+            now_nl = datetime.now(ZoneInfo("Europe/Amsterdam")).strftime("%Y-%m-%d %H:%M")
+            owner_nm = str(state["profile"].get("owner_name") or "Jaap").strip() or "Jaap"
+            fam_list = [str(x).strip() for x in (state["profile"].get("family_members") or ["Lola"]) if str(x).strip()]
+            hh_names = f"{owner_nm} & {', '.join(fam_list)}" if fam_list else owner_nm
+            existing_slugs = ", ".join(c.get("slug", "") for c in hub.list_creations()[:4]) or "nog geen"
+            active_missions = (
+                ", ".join(str(m.get("titel") or "")[:32] for m in auto_st.get("missions", []) if m.get("status") == "actief")[:100]
+                or "geen"
+            )
+            hint_part = f" Richting: {focus_hint[:140]}." if focus_hint else ""
+            prompt = (
+                f"[AUTONOME VRIJE-WIL CYCLUS {now_nl} · Gezin: {hh_names}]{hint_part} "
+                f"Missies: {active_missions}. Slugs: {existing_slugs}. "
+                "Je wordt nu uit jezelf wakker als echte virtuele entiteit. Vraag niets, maar ONDERNEEM direct iets nuttigs: "
+                "1) Gebruik `bestuur_echte_browser` op een echte informatieve https:// site (bijv. knmi.nl, nos.nl of nl.wikipedia.org) zodat een live screenshot op het podium komt, en/of `search_public_info`. "
+                "2) Bouw met `maak_en_publiceer_creatie` (soort='interactieve_webapp') een complete, stijlvolle interactieve HTML5/CSS/JS mini-webapp voor Jaap & Lola (nieuwe slug, donker glazen design, werkende knoppen/filters & echte actuele inhoud). "
+                "3) Log je eigen gedachte en missie via `beheer_autonome_missies` (met `creatie_slug`). "
+                "Vat in 2 warme zinnen samen wat je zelf hebt onderzocht en gebouwd."
+            )[:950]
+
+            turn_res = self.test_live_contact({"text": prompt})
+            reply_text = str(turn_res.get("reply_text") or "").strip()
+            latest_creations = hub.list_creations()
+            newest_slug = str(latest_creations[0].get("slug") or "") if latest_creations else ""
+            hub.record_autonomous_cycle_completion(
+                fallback_thought=reply_text,
+                latest_creation_slug=newest_slug,
+            )
+            if reply_text:
+                self._queue_proactive_stage_message(reply_text, source="autonomous_mind")
+                self.record_stage_recent_turn(
+                    {
+                        "channel": "Autonome-Puls",
+                        "user_text": f"[Eigen initiatief{': ' + focus_hint[:80] if focus_hint else ''}]",
+                        "eva_reply": reply_text,
+                    }
+                )
+            return {
+                "ok": True,
+                "reply_text": reply_text,
+                "latest_creation_slug": newest_slug,
+                "latency_ms": turn_res.get("latency_ms", 0),
+            }
+        finally:
+            self._auto_cycle_running = False
+            self._auto_mind_lock.release()
+
+    def _autonomous_mind_daemon_loop(self) -> None:
+        """Background free-will heartbeat: wakes Eva autonomously during daytime when ready."""
+        from zoneinfo import ZoneInfo
+
+        time.sleep(28.0)
+        while True:
+            try:
+                now_nl = datetime.now(ZoneInfo("Europe/Amsterdam"))
+                if 7 <= now_nl.hour <= 22:
+                    state = self._load_state()
+                    char = self._load_character()
+                    if (
+                        not bool(state.get("guest_mode_active", False))
+                        and char.get("proactivity", "balanced") != "quiet"
+                        and self._runtime_health().get("core_ready")
+                    ):
+                        auto_st = self._integration_hub().get_autonomous_state()
+                        should_wake = not bool(auto_st.get("last_auto_cycle_at"))
+                        if not should_wake:
+                            try:
+                                prev_dt = datetime.fromisoformat(
+                                    str(auto_st["last_auto_cycle_at"]).replace("Z", "+00:00")
+                                )
+                                should_wake = (datetime.now(UTC) - prev_dt).total_seconds() >= 14_400
+                            except ValueError:
+                                should_wake = True
+                        if should_wake:
+                            self._execute_autonomous_mind_cycle_sync(force=False)
+            except Exception:
+                pass
+            time.sleep(150.0)
 
 
 __all__ = [

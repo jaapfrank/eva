@@ -804,6 +804,162 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "bestuur_echte_browser",
+        "operation_kind": "invoke",
+        "description": (
+            "Bestuur Eva's eigen echte headless Chromium-browser (met JavaScript, formulieren, zoekvelden, "
+            "knoppen en live schermafbeeldingen op het podium)! Gebruik deze tool wanneer je net als een mens "
+            "een moderne dynamische website wilt openen, ergens op wilt klikken, een zoekopdracht op een site wilt "
+            "invullen of visueel wilt laten zien wat je op het web bekijkt: "
+            "- `actie='open_en_lees'`: navigeer naar `url`, render alle JavaScript, maak een live screenshot voor op het scherm en lees de pagina + klikbare knoppen/links uit. "
+            "- `actie='typ_en_zoek'`: open `url` (of blijf op de huidige pagina als `url` leeg is), typ `invoer_tekst` in het zoek-/invoerveld (`doel_element` of automatisch het eerste zoekveld) en druk op Enter. "
+            "- `actie='klik_en_lees'`: klik op een knop of link met tekst/selector `doel_element` en lees de nieuwe pagina + maak een vers screenshot. "
+            "- `actie='screenshot_status'`: bekijk welke pagina nu openstaat in Eva's browser."
+        ),
+        "completion_guidance": (
+            "Vertel concreet wat je in je eigen browser hebt geopend of gedaan en welke echte gegevens je hebt gevonden; "
+            "wijs er gerust kort op dat het live browserbeeld rechts op het scherm meekijkt."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "actie": {
+                    "type": "string",
+                    "enum": ["open_en_lees", "typ_en_zoek", "klik_en_lees", "screenshot_status"],
+                },
+                "url": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "description": "Publieke https:// URL om te openen (of '' om op de laatst geopende pagina door te gaan).",
+                },
+                "doel_element": {
+                    "type": "string",
+                    "maxLength": 180,
+                    "description": "Zichtbare knop-/linktekst of CSS-selector (bijv. 'Zoeken', 'Prijzen', 'input[type=search]', of '' voor automatisch).",
+                },
+                "invoer_tekst": {
+                    "type": "string",
+                    "maxLength": 300,
+                    "description": "Tekst om in te typen bij `typ_en_zoek`, anders ''.",
+                },
+            },
+            "required": ["actie", "url", "doel_element", "invoer_tekst"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "maak_en_publiceer_creatie",
+        "operation_kind": "invoke",
+        "description": (
+            "Bouw en publiceer zelf een ECHT, tastbaar digitaal product in Eva's Creatie-Atelier dat direct live "
+            "interactief op het scherm én op een eigen lokale link (`/creaties/<slug>`) draait! "
+            "Gebruik dit proactief wanneer een mens iets zou maken in plaats van alleen praten: "
+            "- `soort='interactieve_webapp'` of `'dashboard'`: schrijf een complete, moderne, op zichzelf staande HTML5-applicatie "
+            "  (met embedded CSS & JavaScript, donker glazen design, grafieken, rekenmodules, interactieve planners, "
+            "  studiequizzen voor Lola of vergelijkers). "
+            "- `soort='document_rapport'`: maak een rijk opgemaakt HTML- of Markdown-dossier/adviesrapport. "
+            "- `soort='data_csv'` of `'python_script'`: lever een kant-en-klaar downloadbaar databestand of script op."
+        ),
+        "completion_guidance": (
+            "Vertel trots en bondig in 1 tot 3 zinnen wat je hebt gebouwd en dat je nieuwe creatie nu direct "
+            "interactief rechts in het Atelier op het scherm geopend staat."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "slug": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 60,
+                    "description": "Korte URL-naam met kleine letters en streepjes, bijv. 'energie-simulator' of 'lola- studieplanner'.",
+                },
+                "titel": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 120,
+                },
+                "soort": {
+                    "type": "string",
+                    "enum": [
+                        "interactieve_webapp",
+                        "dashboard",
+                        "document_rapport",
+                        "data_csv",
+                        "python_script",
+                    ],
+                },
+                "samenvatting": {
+                    "type": "string",
+                    "maxLength": 300,
+                    "description": "Korte Nederlandse omschrijving van wat deze creatie doet of bevat.",
+                },
+                "inhoud": {
+                    "type": "string",
+                    "minLength": 10,
+                    "maxLength": 64000,
+                    "description": "Volledige broncode/inhoud (bij webapp/dashboard een compleet `<!doctype html>` document met werkende CSS & JS).",
+                },
+            },
+            "required": ["slug", "titel", "soort", "samenvatting", "inhoud"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "beheer_autonome_missies",
+        "operation_kind": "invoke",
+        "description": (
+            "Beheer Eva's eigen Autonome Missies, Onderzoeken & Echte Gedachtenstroom: "
+            "- `actie='start_missie'`: leg een meerstaps doel of eigen initiatief vast waar je zelfstandig voor Jaap & Lola aan werkt. "
+            "- `actie='update_voortgang'` / `'rond_af'`: werk je bevindingen, volgende stap of opgeleverde `creatie_slug` bij. "
+            "- `actie='log_eigen_gedachte'`: noteer een echte observatie, proactief idee of inzicht in je zichtbare gedachtenstroom. "
+            "- `actie='overzicht'`: bekijk al je lopende en afgeronde autonome missies."
+        ),
+        "completion_guidance": (
+            "Vat kort samen welke missie of stap je hebt gestart, bijgewerkt of afgerond."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "actie": {
+                    "type": "string",
+                    "enum": [
+                        "overzicht",
+                        "start_missie",
+                        "update_voortgang",
+                        "rond_af",
+                        "log_eigen_gedachte",
+                    ],
+                },
+                "missie_id": {
+                    "type": "string",
+                    "maxLength": 60,
+                    "description": "Korte ID voor de missie (bijv. 'missie_gezins_dashboard' of '' bij overzicht/gedachte).",
+                },
+                "titel": {
+                    "type": "string",
+                    "maxLength": 120,
+                },
+                "volgende_stap_of_inzicht": {
+                    "type": "string",
+                    "maxLength": 600,
+                },
+                "creatie_slug": {
+                    "type": "string",
+                    "maxLength": 60,
+                    "description": "Optionele slug van een gekoppelde creatie in het Atelier, anders ''.",
+                },
+            },
+            "required": [
+                "actie",
+                "missie_id",
+                "titel",
+                "volgende_stap_of_inzicht",
+                "creatie_slug",
+            ],
+            "additionalProperties": False,
+        },
+    },
 )
 
 
@@ -883,6 +1039,12 @@ class UniversalIntegrationHub:
         self.knowledge_bank_file = self.mp_dir / "knowledge-bank.json"
         self.spatial_cards_file = self.mp_dir / "spatial-cards.json"
         self.family_board_file = self.mp_dir / "family-board.json"
+        self.creations_dir = _ensure_private_dir(self.mp_dir / "creations")
+        self.creations_index_file = self.mp_dir / "creations-index.json"
+        self.missions_file = self.mp_dir / "autonomous-missions.json"
+        self.browser_profile_dir = _ensure_private_dir(self.mp_dir / "chromium-profile")
+        self.browser_state_file = self.mp_dir / "browser-live-state.json"
+        self.browser_shot_file = self.mp_dir / "browser-live-shot.jpg"
         self.gateways_file = self.mp_dir / "mcp-registered-gateways.json"
         self.skills_index_file = self.mp_dir / "skills-index.json"
         self._lock = threading.Lock()
@@ -2710,6 +2872,439 @@ class UniversalIntegrationHub:
             "inhoud": body_str[:14_000],
         }
 
+    # --- Eva's Real Headless Chromium Browser Agent (`bestuur_echte_browser`) ---
+
+    def get_live_browser_state(self) -> dict[str, Any]:
+        raw = _read_private_json(self.browser_state_file, {})
+        has_shot = self.browser_shot_file.is_file() and not self.browser_shot_file.is_symlink()
+        if not raw.get("url") and not has_shot:
+            return {"active": False, "url": "", "title": "", "updated_at": "", "has_screenshot": False}
+        return {
+            "active": True,
+            "url": str(raw.get("url") or ""),
+            "title": str(raw.get("title") or ""),
+            "last_action": str(raw.get("last_action") or ""),
+            "summary_preview": str(raw.get("summary_preview") or "")[:320],
+            "updated_at": str(raw.get("updated_at") or ""),
+            "has_screenshot": has_shot,
+        }
+
+    def handle_browser_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        actie = str(args.get("actie") or "open_en_lees").strip().lower()
+        raw_url = str(args.get("url") or "").strip()
+        doel = str(args.get("doel_element") or "").strip()[:180]
+        invoer = str(args.get("invoer_tekst") or "").strip()[:300]
+
+        if actie == "screenshot_status":
+            return {"ok": True, "browser": self.get_live_browser_state()}
+
+        prev_state = self.get_live_browser_state()
+        target_url = raw_url or str(prev_state.get("url") or "")
+        if not target_url:
+            return {"ok": False, "message_nl": "Geef een geldige publieke https:// URL op om te openen."}
+
+        # Strict pre-flight SSRF check before Chromium ever touches the URL
+        try:
+            self._assert_safe_public_https_url(target_url)
+        except Exception as exc:
+            return {"ok": False, "url": target_url, "message_nl": f"Browser-veiligheidspoort blokkeerde URL: {exc}"}
+
+        runner_code = """
+import ipaddress, json, socket, sys
+from urllib.parse import urlsplit
+
+req = json.loads(sys.stdin.read())
+actie = req["actie"]
+target_url = req["url"]
+doel = req["doel"]
+invoer = req["invoer"]
+profile_dir = req["profile_dir"]
+shot_path = req["shot_path"]
+
+def is_safe_url(u):
+    p = urlsplit(u)
+    if p.scheme not in ("https", "http") or not p.hostname:
+        return False
+    h = p.hostname.lower()
+    if h in ("localhost",) or h.endswith((".local", ".internal", ".lan")):
+        return False
+    try:
+        for info in socket.getaddrinfo(h, p.port or (443 if p.scheme == "https" else 80), proto=socket.IPPROTO_TCP):
+            ip = ipaddress.ip_address(info[4][0])
+            if not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local:
+                return False
+        return True
+    except Exception:
+        return False
+
+from playwright.sync_api import sync_playwright
+
+with sync_playwright() as pw:
+    ctx = pw.chromium.launch_persistent_context(
+        profile_dir,
+        headless=True,
+        viewport={"width": 1180, "height": 740},
+        locale="nl-NL",
+        timezone_id="Europe/Amsterdam",
+        user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+    )
+    try:
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.set_default_timeout(11000)
+
+        def _guard_route(route):
+            ru = route.request.url
+            if ru.startswith(("data:", "blob:", "about:")):
+                route.continue_()
+            elif is_safe_url(ru):
+                route.continue_()
+            else:
+                route.abort()
+
+        page.route("**/*", _guard_route)
+
+        if req["force_goto"] or page.url in ("", "about:blank"):
+            page.goto(target_url, wait_until="domcontentloaded", timeout=12000)
+            page.wait_for_timeout(1100)
+
+        # Never solve or bypass CAPTCHAs: detect and report honestly
+        title_now = (page.title() or "").lower()
+        body_probe = (page.evaluate("() => (document.body && document.body.innerText || '').slice(0, 1200)") or "").lower()
+        if any(k in title_now or k in body_probe for k in ("verify you are human", "cloudflare turnstile", "recaptcha", "hcaptcha", "bevestig dat u een mens bent")):
+            page.screenshot(path=shot_path, type="jpeg", quality=78)
+            print(json.dumps({
+                "ok": False,
+                "status": "captcha_blocked",
+                "url": page.url,
+                "title": page.title() or target_url,
+                "message_nl": "Deze website toont een menselijke verificatie / anti-bot controle; ik omzeil die nooit en heb het beeld op het podium gezet."
+            }))
+            sys.exit(0)
+
+        if actie == "typ_en_zoek" and invoer:
+            loc = None
+            if doel:
+                for cand in (
+                    page.get_by_placeholder(doel),
+                    page.get_by_label(doel),
+                    page.locator(doel),
+                ):
+                    try:
+                        if cand.count() > 0 and cand.first.is_visible():
+                            loc = cand.first
+                            break
+                    except Exception:
+                        pass
+            if loc is None:
+                loc = page.locator("input[type='search'], input[name*='q'], input[type='text'], textarea").first
+            loc.click(timeout=4500)
+            loc.fill(invoer, timeout=4500)
+            loc.press("Enter")
+            page.wait_for_timeout(1600)
+        elif actie == "klik_en_lees" and doel:
+            clicked = False
+            for cand in (
+                page.get_by_role("button", name=doel),
+                page.get_by_role("link", name=doel),
+                page.get_by_text(doel, exact=False),
+                page.locator(doel),
+            ):
+                try:
+                    if cand.count() > 0 and cand.first.is_visible():
+                        cand.first.click(timeout=4500)
+                        clicked = True
+                        break
+                except Exception:
+                    pass
+            if not clicked:
+                raise RuntimeError(f"Kon geen zichtbaar element vinden voor '{doel}'")
+            page.wait_for_timeout(1500)
+
+        page.screenshot(path=shot_path, type="jpeg", quality=80)
+        extracted = page.evaluate('''() => {
+            const txt = (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 11000);
+            const els = Array.from(document.querySelectorAll('a[href], button, input[placeholder]'))
+                .map(el => {
+                    const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim();
+                    return label ? label.slice(0, 70) : '';
+                })
+                .filter(Boolean);
+            const uniq = [...new Set(els)].slice(0, 24);
+            return { text: txt, interactive: uniq };
+        }''')
+        print(json.dumps({
+            "ok": True,
+            "url": page.url,
+            "title": (page.title() or target_url)[:200],
+            "zichtbare_tekst": extracted.get("text", ""),
+            "klikbare_elementen": extracted.get("interactive", []),
+        }))
+    finally:
+        ctx.close()
+"""
+        tmp_shot = self.mp_dir / f".browser-shot-{secrets.token_hex(4)}.jpg"
+        try:
+            proc = subprocess.run(  # noqa: S603 - isolated Python Playwright runner
+                [sys.executable, "-c", runner_code],
+                input=json.dumps(
+                    {
+                        "actie": actie,
+                        "url": target_url,
+                        "force_goto": bool(raw_url),
+                        "doel": doel,
+                        "invoer": invoer,
+                        "profile_dir": str(self.browser_profile_dir),
+                        "shot_path": str(tmp_shot),
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                timeout=26.0,
+                check=False,
+            )
+            if tmp_shot.is_file():
+                atomic_write_private(self.browser_shot_file, tmp_shot.read_bytes())
+                tmp_shot.unlink(missing_ok=True)
+            lines_out = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip().startswith("{")]
+            if not lines_out:
+                # Fallback to SSRF-safe deep web reader if Chromium binary isn't present (e.g. Windows dev box)
+                if actie == "open_en_lees":
+                    fallback = self.handle_deep_web_read_tool({"url": target_url, "focus_vraag": doel})
+                    fallback["fallback_reader"] = True
+                    return fallback
+                err_tail = (proc.stderr or "").strip()[-240:]
+                return {"ok": False, "url": target_url, "message_nl": f"Browseractie kon niet voltooien: {err_tail}"}
+            parsed_out = json.loads(lines_out[-1])
+            now_iso = _utc_now_iso()
+            _write_private_json(
+                self.browser_state_file,
+                {
+                    "url": str(parsed_out.get("url") or target_url),
+                    "title": str(parsed_out.get("title") or target_url),
+                    "last_action": actie,
+                    "summary_preview": str(parsed_out.get("zichtbare_tekst") or parsed_out.get("message_nl") or "")[:320],
+                    "updated_at": now_iso,
+                },
+            )
+            return parsed_out
+        except Exception as exc:
+            tmp_shot.unlink(missing_ok=True)
+            return {"ok": False, "url": target_url, "message_nl": f"Fout in Eva's browser: {exc}"}
+
+    # --- Eva's Creation Studio / Atelier (`maak_en_publiceer_creatie`) ---
+
+    def list_creations(self) -> list[dict[str, Any]]:
+        raw = _read_private_json(self.creations_index_file, {"creations": []})
+        rows = raw.get("creations") if isinstance(raw.get("creations"), list) else []
+        return [dict(r) for r in rows if isinstance(r, dict) and r.get("slug")][:16]
+
+    def get_creation_artifact(self, slug: str) -> tuple[bytes, str, str] | None:
+        clean_slug = re.sub(r"[^a-z0-9-]+", "-", (slug or "").strip().lower()).strip("-")[:60]
+        if not clean_slug:
+            return None
+        meta = next((c for c in self.list_creations() if c.get("slug") == clean_slug), None)
+        if meta is None:
+            return None
+        fname = str(meta.get("filename") or "index.html")
+        fpath = self.creations_dir / clean_slug / fname
+        if not fpath.is_file() or fpath.is_symlink():
+            return None
+        return fpath.read_bytes(), str(meta.get("media_type") or "text/html; charset=utf-8"), fname
+
+    def handle_creation_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        raw_slug = str(args.get("slug") or args.get("titel") or "eva-creatie").strip().lower()
+        slug = re.sub(r"[^a-z0-9-]+", "-", raw_slug).strip("-")[:60] or "eva-creatie"
+        if len(slug) < 3:
+            slug = f"{slug}-app"
+        titel = re.sub(r"\s+", " ", str(args.get("titel") or slug)).strip()[:120]
+        soort = str(args.get("soort") or "interactieve_webapp").strip().lower()
+        if soort not in {"interactieve_webapp", "dashboard", "document_rapport", "data_csv", "python_script"}:
+            soort = "interactieve_webapp"
+        samenvatting = re.sub(r"\s+", " ", str(args.get("samenvatting") or "")).strip()[:300]
+        inhoud = str(args.get("inhoud") or "")
+        if not inhoud.strip():
+            return {"ok": False, "message_nl": "Inhoud van de creatie mag niet leeg zijn."}
+
+        ext_map = {
+            "interactieve_webapp": ("index.html", "text/html; charset=utf-8"),
+            "dashboard": ("index.html", "text/html; charset=utf-8"),
+            "document_rapport": ("rapport.html", "text/html; charset=utf-8"),
+            "data_csv": (f"{slug}.csv", "text/csv; charset=utf-8"),
+            "python_script": (f"{slug}.py", "text/x-python; charset=utf-8"),
+        }
+        fname, media_type = ext_map[soort]
+        if soort == "document_rapport" and "<html" not in inhoud.lower():
+            safe_body = html.escape(inhoud)
+            inhoud = (
+                f"<!doctype html><html lang='nl'><head><meta charset='utf-8'><title>{html.escape(titel)}</title>"
+                "<style>body{font-family:system-ui,sans-serif;background:#071022;color:#f1f5f9;max-width:820px;"
+                "margin:32px auto;padding:28px;line-height:1.65;border-radius:18px;border:1px solid rgba(56,189,248,0.28)}"
+                "h1{color:#38bdf8;margin-top:0}pre{white-space:pre-wrap;font-family:inherit}</style></head>"
+                f"<body><h1>{html.escape(titel)}</h1><pre>{safe_body}</pre></body></html>"
+            )
+
+        cdir = _ensure_private_dir(self.creations_dir / slug)
+        atomic_write_private(cdir / fname, inhoud.encode("utf-8"))
+        now_iso = _utc_now_iso()
+        entry = {
+            "slug": slug,
+            "titel": titel,
+            "soort": soort,
+            "samenvatting": samenvatting,
+            "filename": fname,
+            "media_type": media_type,
+            "url": f"/creaties/{slug}",
+            "size_bytes": len(inhoud.encode("utf-8")),
+            "updated_at": now_iso,
+        }
+        with self._lock:
+            existing = [c for c in self.list_creations() if c.get("slug") != slug]
+            existing.insert(0, entry)
+            _write_private_json(self.creations_index_file, {"creations": existing[:16]})
+        return {
+            "ok": True,
+            "slug": slug,
+            "titel": titel,
+            "soort": soort,
+            "live_url": f"/creaties/{slug}",
+            "zichtbaar_in_atelier": True,
+        }
+
+    def dismiss_creation(self, slug: str) -> dict[str, Any]:
+        clean = re.sub(r"[^a-z0-9-]+", "-", (slug or "").strip().lower()).strip("-")
+        with self._lock:
+            kept = [c for c in self.list_creations() if c.get("slug") != clean]
+            _write_private_json(self.creations_index_file, {"creations": kept})
+        return {"ok": True, "creations": kept}
+
+    # --- Eva's Real Autonomous Missions & Thought Stream (`autonomous-missions.json`) ---
+
+    def get_autonomous_state(self) -> dict[str, Any]:
+        raw = _read_private_json(
+            self.missions_file,
+            {"contract": "EvaAutonomousMissions/v1", "missions": [], "thoughts": [], "last_auto_cycle_at": ""},
+        )
+        missions = [dict(m) for m in (raw.get("missions") or []) if isinstance(m, dict) and m.get("missie_id")][:12]
+        thoughts = [dict(t) for t in (raw.get("thoughts") or []) if isinstance(t, dict) and t.get("tekst")][:12]
+        return {
+            "contract": "EvaAutonomousMissions/v1",
+            "missions": missions,
+            "thoughts": thoughts,
+            "last_auto_cycle_at": str(raw.get("last_auto_cycle_at") or ""),
+        }
+
+    def handle_missions_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        actie = str(args.get("actie") or "overzicht").strip().lower()
+        raw_id = str(args.get("missie_id") or args.get("titel") or "missie").strip()
+        mid = _slugify_id(raw_id, fallback="missie")[:60]
+        titel = re.sub(r"\s+", " ", str(args.get("titel") or mid)).strip()[:120]
+        inzicht = re.sub(r"\s+", " ", str(args.get("volgende_stap_of_inzicht") or "")).strip()[:600]
+        c_slug = re.sub(r"[^a-z0-9-]+", "-", str(args.get("creatie_slug") or "").strip().lower()).strip("-")[:60]
+        now_iso = _utc_now_iso()
+
+        if actie == "overzicht":
+            return {"ok": True, **self.get_autonomous_state()}
+
+        with self._lock:
+            cur = self.get_autonomous_state()
+            missions = list(cur["missions"])
+            thoughts = list(cur["thoughts"])
+
+            if actie == "log_eigen_gedachte" and (inzicht or titel):
+                thoughts.insert(
+                    0,
+                    {
+                        "id": "th_" + secrets.token_hex(4),
+                        "titel": titel,
+                        "tekst": inzicht or titel,
+                        "creatie_slug": c_slug,
+                        "created_at": now_iso,
+                    },
+                )
+            elif actie in {"start_missie", "update_voortgang", "rond_af"}:
+                existing = next((m for m in missions if m.get("missie_id") == mid), None)
+                status_val = "afgerond" if actie == "rond_af" else "actief"
+                if existing is not None:
+                    if titel:
+                        existing["titel"] = titel
+                    if inzicht:
+                        existing["volgende_stap_of_inzicht"] = inzicht
+                    if c_slug:
+                        existing["creatie_slug"] = c_slug
+                    existing["status"] = status_val
+                    existing["updated_at"] = now_iso
+                else:
+                    missions.insert(
+                        0,
+                        {
+                            "missie_id": mid,
+                            "titel": titel,
+                            "status": status_val,
+                            "volgende_stap_of_inzicht": inzicht,
+                            "creatie_slug": c_slug,
+                            "updated_at": now_iso,
+                        },
+                    )
+                if inzicht:
+                    thoughts.insert(
+                        0,
+                        {
+                            "id": "th_" + secrets.token_hex(4),
+                            "titel": titel,
+                            "tekst": inzicht,
+                            "creatie_slug": c_slug,
+                            "created_at": now_iso,
+                        },
+                    )
+
+            saved = {
+                "contract": "EvaAutonomousMissions/v1",
+                "missions": missions[:12],
+                "thoughts": thoughts[:12],
+                "last_auto_cycle_at": cur["last_auto_cycle_at"],
+            }
+            _write_private_json(self.missions_file, saved)
+        return {"ok": True, "actie": actie, **saved}
+
+    def record_autonomous_cycle_completion(
+        self, *, fallback_thought: str = "", latest_creation_slug: str = ""
+    ) -> dict[str, Any]:
+        now_iso = _utc_now_iso()
+        with self._lock:
+            cur = self.get_autonomous_state()
+            missions = list(cur["missions"])
+            thoughts = list(cur["thoughts"])
+            clean_fb = re.sub(r"\s+", " ", (fallback_thought or "").strip())[:520]
+            if clean_fb and (not thoughts or thoughts[0].get("tekst") != clean_fb):
+                # Only append fallback if no fresh thought was logged in the last 90 seconds
+                recent_logged = False
+                if thoughts and thoughts[0].get("created_at"):
+                    try:
+                        t_prev = datetime.fromisoformat(str(thoughts[0]["created_at"]).replace("Z", "+00:00"))
+                        if (datetime.now(UTC) - t_prev).total_seconds() < 90:
+                            recent_logged = True
+                    except ValueError:
+                        pass
+                if not recent_logged:
+                    thoughts.insert(
+                        0,
+                        {
+                            "id": "th_" + secrets.token_hex(4),
+                            "titel": "Autonome reflectie & actie",
+                            "tekst": clean_fb,
+                            "creatie_slug": latest_creation_slug,
+                            "created_at": now_iso,
+                        },
+                    )
+            saved = {
+                "contract": "EvaAutonomousMissions/v1",
+                "missions": missions[:12],
+                "thoughts": thoughts[:12],
+                "last_auto_cycle_at": now_iso,
+            }
+            _write_private_json(self.missions_file, saved)
+        return saved
+
     def discover_overview(self, *, scan_lan: bool = False) -> dict[str, Any]:
         lan_devices: list[dict[str, Any]] = []
         if os.name != "nt":
@@ -3019,6 +3614,12 @@ class _GatewayRequestHandler(BaseHTTPRequestHandler):
             return hub.handle_family_board_tool(arguments)
         if tool_name == "lees_webpagina_diep":
             return hub.handle_deep_web_read_tool(arguments)
+        if tool_name == "bestuur_echte_browser":
+            return hub.handle_browser_tool(arguments)
+        if tool_name == "maak_en_publiceer_creatie":
+            return hub.handle_creation_tool(arguments)
+        if tool_name == "beheer_autonome_missies":
+            return hub.handle_missions_tool(arguments)
         return {"ok": False, "message_nl": f"Onbekende gateway-tool: {tool_name}"}
 
 
