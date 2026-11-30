@@ -2031,6 +2031,100 @@ def test_atelier_creations_sandbox_csp_autonomous_missions_and_browser_ssrf(tmp_
         assert b_res["ok"] is False
 
 
+def test_hey_eva_maken_on_ha_401_and_multitab_proactive_broadcast(tmp_path: Path) -> None:
+    """Verify 'Hey Eva ... maken' catches HA 401 honestly and multi-tab proactive polling shares callbacks."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    import time
+
+    class _UnauthorizedHaHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:  # noqa: ARG002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(401)
+            self.end_headers()
+            self.wfile.write(b"401: Unauthorized")
+
+        def do_POST(self) -> None:  # noqa: N802
+            self.send_response(401)
+            self.end_headers()
+            self.wfile.write(b"401: Unauthorized")
+
+    ha_srv = HTTPServer(("127.0.0.1", 0), _UnauthorizedHaHandler)
+    threading.Thread(target=ha_srv.serve_forever, daemon=True).start()
+    try:
+        svc = _service(tmp_path)
+        svc._allow_ha_health_probe_in_test = True  # type: ignore[attr-defined]
+        client = _paired_client(svc)
+        ha_url = f"http://127.0.0.1:{ha_srv.server_port}"
+        svc.save_module(
+            "smart_home",
+            {
+                "enabled": True,
+                "url": ha_url,
+                "token": "expired_ha_token_401",
+                "allow_effects": True,
+            },
+        )
+        assert svc._probe_ha_health_cached() == "auth_invalid"
+
+        # 1. Natural Dutch phrasing with "maken" routes to Hey Eva setup, provisions voice policy,
+        # and honestly conjures the Home Assistant token box on HTTP 401 instead of stalling!
+        turn_res = client.post(
+            "/internal/v1/appliance/living/turn",
+            json={"text": "Eva, kun je Hey Eva in Home Assistant maken?"},
+        )
+        assert turn_res.status_code == 200
+        tdata = turn_res.json()
+        assert "HTTP 401" in tdata["reply_text"]
+        assert tdata["conjure_panel"] == "smart_home"
+        assert tdata["conjure_preset"] == "home_assistant"
+        assert tdata["stage"]["modules"]["ha_voice"]["enabled"] is True
+        assert tdata["stage"]["modules"]["ha_voice"]["policy_active"] is True
+
+        # 2. Multi-tab `since_ms` broadcast ring delivers background callbacks to BOTH PC & phone tabs
+        boot_ms = int(time.time() * 1000) - 1000
+        tab_pc = client.post(
+            "/internal/v1/appliance/living/proactive/poll",
+            json={
+                "since_ms": boot_ms,
+                "broadcast_event": {
+                    "id": "wrk_op_phone_sync_1",
+                    "kind": "work_return",
+                    "title": "🛠️ Klaar: Weerbericht",
+                    "text": "De taak is netjes uitgevoerd en teruggekoppeld!",
+                },
+            },
+        )
+        assert tab_pc.status_code == 200
+        pc_ids = [m["id"] for m in tab_pc.json()["messages"]]
+        assert "wrk_op_phone_sync_1" in pc_ids
+
+        tab_phone = client.post(
+            "/internal/v1/appliance/living/proactive/poll",
+            json={"since_ms": boot_ms},
+        )
+        assert tab_phone.status_code == 200
+        phone_msgs = [m for m in tab_phone.json()["messages"] if m["id"] == "wrk_op_phone_sync_1"]
+        assert len(phone_msgs) == 1
+        assert "teruggekoppeld" in phone_msgs[0]["text"]
+
+        # 3. Direct Dutch grocery turn persists immediately onto `family_board.groceries` (<20ms)
+        grc_res = client.post(
+            "/internal/v1/appliance/living/turn",
+            json={"text": "Zet verse bananen op het boodschappenlijstje"},
+        )
+        assert grc_res.status_code == 200
+        gdata = grc_res.json()
+        assert "Verse bananen" in gdata["reply_text"]
+        grc_labels = [g["label"] for g in gdata["stage"]["family_board"]["groceries"]]
+        assert "Verse bananen" in grc_labels
+    finally:
+        ha_srv.shutdown()
+
+
+
 
 
 

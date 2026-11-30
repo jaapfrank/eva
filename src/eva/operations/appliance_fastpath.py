@@ -721,11 +721,127 @@ class ApplianceFastPathEngine:
         if skill_hit is not None:
             return skill_hit
 
-        # B. Check unambiguous local LAN Home Assistant reads & controls
+        # B. Check unambiguous Gezinsbord / Boodschappenlijstje turns (<10ms!)
+        if not guest_mode:
+            fb_hit = self._try_fast_family_board_turn(text, low, owner_name=owner_name)
+            if fb_hit is not None:
+                return fb_hit
+
+        # C. Check unambiguous local LAN Home Assistant reads & controls
         if not guest_mode:
             ha_hit = self._try_fast_home_assistant_turn(text, low, owner_name=owner_name)
             if ha_hit is not None:
                 return ha_hit
+
+        return None
+
+    def _try_fast_family_board_turn(
+        self, text: str, low: str, *, owner_name: str
+    ) -> dict[str, Any] | None:
+        if "boodschap" not in low:
+            return None
+        t0 = time.monotonic()
+        hub = self._hub()
+        who = owner_name if owner_name in {"Jaap", "Lola"} else "Gezin"
+
+        m_add = re.search(
+            r"\b(?:zet|voeg|plaats|schrijf)\s+(.{1,120}?)\s+(?:toe\s+)?(?:op|aan|bij)\s+(?:het\s+|de\s+|ons\s+|onze\s+)?boodschappen(?:lijst(?:je)?)?\b",
+            text,
+            re.IGNORECASE,
+        )
+        if m_add and "?" not in text:
+            raw_items = re.split(r"\s*(?:,|\ben\b)\s*", m_add.group(1))
+            added: list[str] = []
+            for part in raw_items[:8]:
+                cleaned = re.sub(
+                    r"^(?:een|wat|nog|ook|graag|even)\s+",
+                    "",
+                    part.strip(),
+                    flags=re.IGNORECASE,
+                ).strip(" .!?\"'")
+                if 1 < len(cleaned) <= 80:
+                    lbl = cleaned[0].upper() + cleaned[1:]
+                    hub.handle_family_board_tool(
+                        {
+                            "actie": "boodschap_toevoegen",
+                            "tekst": lbl,
+                            "voor_wie": who,
+                            "detail": "",
+                        }
+                    )
+                    added.append(lbl)
+            if added:
+                joined = ", ".join(added)
+                verb = "staan" if len(added) > 1 or added[0].lower().endswith("s") else "staat"
+                return {
+                    "reply_text": f"Geregeld! {joined} {verb} nu op jullie boodschappenlijstje.",
+                    "fastpath_kind": "family_board_grocery_add",
+                    "stage_refresh": True,
+                    "applied_changes": [
+                        {
+                            "change_id": "",
+                            "kind": "family_board",
+                            "title": "🛒 Op het boodschappenlijstje gezet",
+                            "summary": joined,
+                            "undoable": False,
+                        }
+                    ],
+                    "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
+                }
+
+        m_rem = re.search(
+            r"\b(?:haal|verwijder|streep|vink)\s+(.{1,120}?)\s+(?:af\s+)?(?:van|uit|op|door\s+op)\s+(?:het\s+|de\s+|ons\s+|onze\s+)?boodschappen(?:lijst(?:je)?)?\b",
+            text,
+            re.IGNORECASE,
+        )
+        if m_rem and "?" not in text:
+            target_lbl = m_rem.group(1).strip(" .!?\"'")
+            if 1 < len(target_lbl) <= 80:
+                hub.handle_family_board_tool(
+                    {
+                        "actie": "boodschap_afvinken",
+                        "tekst": target_lbl,
+                        "voor_wie": who,
+                        "detail": "",
+                    }
+                )
+                return {
+                    "reply_text": f"Afgevinkt! Ik heb {target_lbl} doorgestreept op het boodschappenlijstje.",
+                    "fastpath_kind": "family_board_grocery_check",
+                    "stage_refresh": True,
+                    "applied_changes": [
+                        {
+                            "change_id": "",
+                            "kind": "family_board",
+                            "title": "✓ Afgevinkt op boodschappenlijst",
+                            "summary": target_lbl,
+                            "undoable": False,
+                        }
+                    ],
+                    "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
+                }
+
+        if re.search(
+            r"\b(?:wat\s+staat\s+er|welke\s+boodschappen(?:\s+staan\s+er)?|lees\s+(?:de\s+|het\s+)?boodschappen)\b",
+            low,
+        ):
+            open_items = [
+                str(g.get("label") or "")
+                for g in hub.get_family_board().get("groceries") or []
+                if not g.get("done") and g.get("label")
+            ]
+            reply_nl = (
+                f"Op jullie boodschappenlijstje staat nu: {', '.join(open_items)}."
+                if open_items
+                else "Jullie boodschappenlijstje is op dit moment helemaal leeg!"
+            )
+            return {
+                "reply_text": reply_nl,
+                "fastpath_kind": "family_board_grocery_read",
+                "stage_refresh": False,
+                "applied_changes": [],
+                "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
+            }
 
         return None
 

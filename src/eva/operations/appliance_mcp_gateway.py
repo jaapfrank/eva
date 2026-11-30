@@ -2586,6 +2586,29 @@ class UniversalIntegrationHub:
             },
         )
         groceries = [dict(x) for x in (raw.get("groceries") or []) if isinstance(x, dict) and x.get("label")][:36]
+        # Two-way sync with HoloStage shopping_list so items added via `manage_holostage` always appear on Gezinsbord!
+        hs_raw = _read_private_json(self.mp_dir / "holostage-state.json", {})
+        seen_labels = {str(g.get("label") or "").strip().casefold() for g in groceries}
+        for hs_item in hs_raw.get("shopping_list") or []:
+            if not isinstance(hs_item, dict):
+                continue
+            lbl = str(hs_item.get("label") or "").strip()
+            if not lbl or lbl.casefold() in seen_labels:
+                continue
+            seen_labels.add(lbl.casefold())
+            added_by_raw = str(hs_item.get("added_by") or "Gezin").strip()
+            for_whom = added_by_raw.capitalize() if added_by_raw.lower() in {"jaap", "lola"} else "Gezin"
+            groceries.append(
+                {
+                    "id": "grc_" + re.sub(r"[^a-z0-9]+", "", str(hs_item.get("item_id") or lbl).lower())[:10],
+                    "label": lbl,
+                    "detail": str(hs_item.get("quantity") or ""),
+                    "for_whom": for_whom,
+                    "done": bool(hs_item.get("checked", False)),
+                    "updated_at": str(hs_item.get("updated_at") or ""),
+                }
+            )
+        groceries = groceries[:36]
         focus_items = [dict(x) for x in (raw.get("focus_items") or []) if isinstance(x, dict) and x.get("label")][:24]
         pinned = raw.get("pinned_note") if isinstance(raw.get("pinned_note"), dict) else {}
         return {
@@ -2650,12 +2673,23 @@ class UniversalIntegrationHub:
                         pass
             elif actie == "boodschap_afvinken" and tekst:
                 norm = tekst.casefold()
+                matched_lbl = tekst
                 for g in groceries:
                     lbl = str(g.get("label") or "").casefold()
                     if g.get("id") == tekst or norm in lbl or lbl in norm:
                         g["done"] = True
                         g["updated_at"] = now_iso
+                        matched_lbl = str(g.get("label") or tekst)
                         break
+                if os.name != "nt":
+                    try:
+                        from eva.application.holostage import HoloStageManager
+
+                        HoloStageManager(self.mp_dir).toggle_or_remove_shopping_item(
+                            target=matched_lbl, action="remove"
+                        )
+                    except Exception:
+                        pass
             elif actie == "focus_toevoegen" and tekst:
                 norm = tekst.casefold()
                 existing_f = next((f for f in focus_items if str(f.get("label") or "").casefold() == norm), None)
@@ -2709,8 +2743,28 @@ class UniversalIntegrationHub:
                     for g in groceries:
                         if g.get("id") == item_id:
                             g["done"] = not bool(g.get("done", False))
+                            if os.name != "nt":
+                                try:
+                                    from eva.application.holostage import HoloStageManager
+
+                                    HoloStageManager(self.mp_dir).toggle_or_remove_shopping_item(
+                                        target=str(g.get("label") or ""), action="toggle"
+                                    )
+                                except Exception:
+                                    pass
                 elif op == "remove_grocery":
+                    removed_lbls = [str(g.get("label") or "") for g in groceries if g.get("id") == item_id]
                     groceries = [g for g in groceries if g.get("id") != item_id]
+                    if os.name != "nt":
+                        for r_lbl in removed_lbls:
+                            try:
+                                from eva.application.holostage import HoloStageManager
+
+                                HoloStageManager(self.mp_dir).toggle_or_remove_shopping_item(
+                                    target=r_lbl, action="remove"
+                                )
+                            except Exception:
+                                pass
                 elif op == "toggle_focus":
                     for f in focus_items:
                         if f.get("id") == item_id:
@@ -2720,6 +2774,15 @@ class UniversalIntegrationHub:
                 elif op == "clear_done":
                     groceries = [g for g in groceries if not g.get("done")]
                     focus_items = [f for f in focus_items if not f.get("done")]
+                    if os.name != "nt":
+                        try:
+                            from eva.application.holostage import HoloStageManager
+
+                            HoloStageManager(self.mp_dir).toggle_or_remove_shopping_item(
+                                target="", action="clear_checked"
+                            )
+                        except Exception:
+                            pass
                 saved = {
                     "contract": "EvaFamilyBoard/v1",
                     "groceries": groceries[:36],

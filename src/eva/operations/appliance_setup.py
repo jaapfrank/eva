@@ -433,6 +433,8 @@ class ApplianceSetupService:
         self._ha_cam_cache: tuple[float, dict[str, Any]] | None = None
         self._auto_mind_lock = threading.Lock()
         self._auto_cycle_running = False
+        self._stage_broadcast_events: list[dict[str, Any]] = []
+        self._deferred_apply_timer: threading.Timer | None = None
         self._ensure_pairing_record()
         self._load_persisted_sessions()
         if not dry_run_apply and os.name != "nt":
@@ -3268,7 +3270,7 @@ class ApplianceSetupService:
         tok_path = self._secrets_dir() / "home-assistant-token"
         if not sh.get("enabled") or not tok_path.is_file():
             return "unconfigured"
-        if self.dry_run_apply:
+        if self.dry_run_apply and not getattr(self, "_allow_ha_health_probe_in_test", False):
             return "ok"
         now_m = time.monotonic()
         cached = getattr(self, "_ha_health_cache", None)
@@ -4375,7 +4377,7 @@ class ApplianceSetupService:
             return None
         wants_enable = bool(
             re.search(
-                r"\b(?:koppel\w*|verbind\w*|activeer\w*|activeren|aansluit\w*|instel\w*|inschakel\w*|link\w*|zet\b.*\baan\b|aan\s*zetten|aanzetten)\b",
+                r"\b(?:koppel\w*|verbind\w*|activeer\w*|activeren|aansluit\w*|instel\w*|inschakel\w*|link\w*|maak\w*|maken|bouw\w*|regel\w*|installeer\w*|configureer\w*|zet\b.*\baan\b|aan\s*zetten|aanzetten)\b",
                 low,
             )
         )
@@ -5098,28 +5100,49 @@ class ApplianceSetupService:
 
         sh = state["modules"]["smart_home"]
         ha_tok_path = self._secrets_dir() / "home-assistant-token"
-        ha_connected = bool(sh.get("enabled") and ha_tok_path.is_file())
+        ha_has_token = bool(sh.get("enabled") and ha_tok_path.is_file())
         ha_url = str(sh.get("url") or "").strip().rstrip("/")
         eva_voice_url = str(payload.get("eva_voice_url") or "").strip().rstrip("/") or self._best_eva_lan_url_for_ha(
             ha_url, base_origin=base_origin
         )
         state["modules"]["voice"]["eva_voice_url"] = eva_voice_url
 
+        ha_health = (
+            self._probe_ha_health_cached()
+            if (ha_has_token and not payload.get("mock_satellites"))
+            else ("ok" if ha_has_token else "unconfigured")
+        )
+        ha_connected = ha_has_token and ha_health != "auth_invalid"
+
         if not ha_connected:
             self._provision_household_voice_files(state, enabled=True)
             self._save_state(state)
-            if not bool(payload.get("skip_core_restart", False)):
+            env_path = self.runtime_root / "runtime.env"
+            env_has_voice_pol = (
+                "EVA_HOUSEHOLD_VOICE_POLICY_FILE=" in env_path.read_text(encoding="utf-8", errors="ignore")
+                if env_path.is_file()
+                else False
+            )
+            if not bool(payload.get("skip_core_restart", False)) and (was_voice_off or not env_has_voice_pol):
                 self.apply_installation()
             else:
                 self._sync_household_head_settings()
-            msg = (
-                "Ik heb de module 'Spraak & Huiskamerspeakers (Hey Eva)' alvast voor je aangezet! "
-                "Koppel eerst even Home Assistant met je token, dan koppel ik daarna direct automatisch je Hey Eva speakers."
-            )
+            if ha_health == "auth_invalid":
+                msg = (
+                    f"Ik heb mijn 'Hey Eva' spraakpoort ({eva_voice_url}) en het eva2_voice-pakket meteen klaargezet! "
+                    f"Alleen weigert Home Assistant op {ha_url or 'http://homeassistant.local:8123'} op dit moment het opgeslagen token (HTTP 401). "
+                    "Plak een vers Long-Lived Access Token in het Home Assistant-herstelvak op je scherm — zodra die klopt, koppel ik je Hey Eva speakers direct automatisch!"
+                )
+            else:
+                msg = (
+                    "Ik heb de module 'Spraak & Huiskamerspeakers (Hey Eva)' alvast voor je aangezet! "
+                    "Koppel eerst even Home Assistant met je token, dan koppel ik daarna direct automatisch je Hey Eva speakers."
+                )
             return {
                 "ok": True,
                 "voice_was_off": was_voice_off,
                 "ha_connected": False,
+                "ha_reason": "ha_auth_invalid" if ha_health == "auth_invalid" else "ha_unconfigured",
                 "ha_auto_configured": False,
                 "discovered_satellites": [],
                 "eva_voice_url": eva_voice_url,
@@ -5261,8 +5284,13 @@ class ApplianceSetupService:
                 "change_id": change_id,
             }
 
-        self.save_module(clean_id, {**dict(payload), "enabled": new_on})
-        self.apply_installation()
+        save_payload = dict(payload)
+        skip_restart = bool(save_payload.pop("skip_core_restart", False))
+        self.save_module(clean_id, {**save_payload, "enabled": new_on})
+        if skip_restart:
+            self._sync_household_head_settings()
+        else:
+            self.apply_installation()
         detail = f"Module '{title_nl}' is {'ingeschakeld' if new_on else 'uitgeschakeld'}."
         return {
             "ok": True,
@@ -5433,6 +5461,28 @@ class ApplianceSetupService:
             "detail": detail,
         }
 
+    def _schedule_deferred_apply(self, delay_s: float = 2.2) -> None:
+        """Schedule `apply_installation()` slightly after an in-flight Core tool call finishes so Core doesn't self-kill."""
+        if self.dry_run_apply:
+            return
+        with self._lock:
+            if self._deferred_apply_timer is not None:
+                try:
+                    self._deferred_apply_timer.cancel()
+                except Exception:
+                    pass
+
+            def _run_deferred() -> None:
+                try:
+                    self.apply_installation()
+                except Exception:
+                    pass
+
+            tmr = threading.Timer(delay_s, _run_deferred)
+            tmr.daemon = True
+            self._deferred_apply_timer = tmr
+            tmr.start()
+
     def handle_loopback_module_action(
         self, payload: Mapping[str, Any], *, auth_header: str | None = None
     ) -> dict[str, Any]:
@@ -5462,7 +5512,8 @@ class ApplianceSetupService:
                 "summary_nl": "Actueel overzicht van Eva's 6 modules en Home Assistant Hey Eva koppeling.",
             }
         if op in {"connect_ha_hey_eva", "link_hey_eva", "koppel_hey_eva", "hey_eva"}:
-            res = self.connect_ha_hey_eva(payload)
+            res = self.connect_ha_hey_eva({**dict(payload), "skip_core_restart": True})
+            self._schedule_deferred_apply(2.2)
             res.pop("stage", None)
             res.pop("voice_token", None)
             res["summary_nl"] = res.get("detail", "")
@@ -5490,7 +5541,8 @@ class ApplianceSetupService:
                 if op in {"disable_module", "zet_uit"}
                 else (True if op in {"enable_module", "zet_aan"} else bool(payload.get("enabled", True)))
             )
-            res = self.toggle_stage_module(mod_id, {"enabled": want_on})
+            res = self.toggle_stage_module(mod_id, {"enabled": want_on, "skip_core_restart": True})
+            self._schedule_deferred_apply(2.2)
             res.pop("stage", None)
             res.pop("voice_token", None)
             res["summary_nl"] = res.get("detail", "")
@@ -6007,7 +6059,9 @@ class ApplianceSetupService:
             if mod_intent is not None:
                 if mod_intent["kind"] == "connect_ha_hey_eva":
                     chg_id = self._record_living_undo("Spraak & Hey Eva gekoppeld")
-                    hv_res = self.connect_ha_hey_eva({}, base_origin=base_origin)
+                    hv_res = self.connect_ha_hey_eva({"skip_core_restart": True}, base_origin=base_origin)
+                    if hv_res.get("voice_was_off"):
+                        self._schedule_deferred_apply(1.5)
                     state = self._load_state()
                     self_activated_reply = str(hv_res.get("detail") or "")
                     applied_changes.append(
@@ -6019,14 +6073,19 @@ class ApplianceSetupService:
                             "undoable": True,
                         }
                     )
-                    conjure_panel = "integrations"
-                    conjure_preset = "hey_eva"
+                    if hv_res.get("ha_reason") in {"ha_auth_invalid", "ha_unconfigured"}:
+                        conjure_panel = "smart_home"
+                        conjure_preset = "home_assistant"
+                    else:
+                        conjure_panel = "integrations"
+                        conjure_preset = "hey_eva"
                 elif mod_intent["kind"] == "toggle_module":
                     mod_out = self.toggle_stage_module(
                         str(mod_intent["module_id"]),
-                        {"enabled": bool(mod_intent["enabled"])},
+                        {"enabled": bool(mod_intent["enabled"]), "skip_core_restart": True},
                         base_origin=base_origin,
                     )
+                    self._schedule_deferred_apply(1.5)
                     state = self._load_state()
                     self_activated_reply = str(mod_out.get("detail") or "")
                     applied_changes.append(
@@ -6223,6 +6282,8 @@ class ApplianceSetupService:
             )
             if fast_hit is not None and fast_hit.get("reply_text"):
                 reply_text = str(fast_hit["reply_text"])
+                if isinstance(fast_hit.get("applied_changes"), list):
+                    applied_changes.extend(fast_hit["applied_changes"])
                 self.record_stage_recent_turn(
                     {
                         "channel": "3D-Podium",
@@ -6780,13 +6841,58 @@ class ApplianceSetupService:
         sid = str(payload.get("session_id") or "").strip() or None
         return self._realtime_hub.stop_session(sid)
 
+    def _append_stage_broadcast_event(self, event: Mapping[str, Any]) -> dict[str, Any]:
+        """Append a completion/action notification to the rolling 10-minute broadcast ring shared across tabs/phones."""
+        now_ms = int(time.time() * 1000)
+        ev_id = str(event.get("id") or f"ev_{now_ms}_{secrets.token_hex(4)}")
+        entry: dict[str, Any] = {
+            "id": ev_id,
+            "created_ms": int(event.get("created_ms") or now_ms),
+            "kind": str(event.get("kind") or "proactive"),
+            "title": str(event.get("title") or ""),
+            "text": str(event.get("text") or ""),
+            "user_text": str(event.get("user_text") or ""),
+            "outcome": str(event.get("outcome") or "succeeded"),
+            "applied_changes": list(event.get("applied_changes") or []),
+            "conjure_panel": event.get("conjure_panel"),
+            "conjure_preset": event.get("conjure_preset"),
+        }
+        cutoff_ms = now_ms - 600_000
+        with self._lock:
+            existing_ids = {str(x.get("id")) for x in self._stage_broadcast_events}
+            if ev_id not in existing_ids:
+                self._stage_broadcast_events.append(entry)
+            self._stage_broadcast_events = [
+                x for x in self._stage_broadcast_events if int(x.get("created_ms") or 0) >= cutoff_ms
+            ][-32:]
+        return entry
+
     def _execute_codex_voice_delegation(self, text: str) -> str:
         """Bridge Codex v3 WebRTC voice delegation directly into Eva's FastPath + Living Core."""
         clean = str(text or "").strip()
         if not clean:
             return "Sorry, ik verstond je net niet helemaal. Kun je dat nog eens zeggen?"
         res = self.handle_living_turn({"text": clean[:900]})
-        return str(res.get("reply_text") or "Geregeld!").strip()
+        reply = str(res.get("reply_text") or "Geregeld!").strip()
+        self.record_stage_recent_turn(
+            {
+                "channel": "Live Spraak-actie",
+                "user_text": clean[:300],
+                "eva_reply": reply[:420],
+            }
+        )
+        self._append_stage_broadcast_event(
+            {
+                "kind": "voice_delegation",
+                "title": "🎙️ Uitgevoerd via Live Gesprek",
+                "user_text": clean[:300],
+                "text": reply,
+                "applied_changes": res.get("applied_changes") or [],
+                "conjure_panel": res.get("conjure_panel"),
+                "conjure_preset": res.get("conjure_preset"),
+            }
+        )
+        return reply
 
     def check_wake_audio(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Verify a short local speech burst for 'Hé Eva' offline via Vosk NL (`0` cloud tokens)."""
@@ -7472,7 +7578,7 @@ class ApplianceSetupService:
                             "reply_text": reply_fast,
                             "fastpath_kind": fast_hit.get("fastpath_kind"),
                             "latency_ms": fast_hit.get("latency_ms"),
-                            "applied_changes": [],
+                            "applied_changes": list(fast_hit.get("applied_changes") or []),
                             "conjure_panel": None,
                             "conjure_preset": None,
                             **(
@@ -7619,22 +7725,54 @@ class ApplianceSetupService:
                 first_speech_seen = True
             yield (json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
 
-    def poll_proactive_stage_messages(self) -> dict[str, Any]:
-        """Atomically pop queued proactive stage messages delivered by Living Core."""
+    def poll_proactive_stage_messages(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Drain proactive inbox into shared multi-device broadcast ring so open PC tabs never steal phone callbacks."""
         inbox = self.runtime_root / "work" / "model-providers" / "proactive-inbox.json"
+        fresh_rows: list[dict[str, Any]] = []
         with self._lock:
-            if not inbox.is_file() or inbox.is_symlink():
-                return {"ok": True, "messages": []}
-            try:
-                parsed = json.loads(inbox.read_text(encoding="utf-8"))
-                rows = [r for r in parsed if isinstance(r, dict) and str(r.get("text") or "").strip()] if isinstance(parsed, list) else []
-            except (OSError, ValueError):
-                rows = []
-            try:
-                _write_text_private(inbox, "[]\n")
-            except OSError:
-                pass
-        return {"ok": True, "messages": rows[:10]}
+            if inbox.is_file() and not inbox.is_symlink():
+                try:
+                    parsed = json.loads(inbox.read_text(encoding="utf-8"))
+                    fresh_rows = (
+                        [r for r in parsed if isinstance(r, dict) and str(r.get("text") or "").strip()]
+                        if isinstance(parsed, list)
+                        else []
+                    )
+                except (OSError, ValueError):
+                    fresh_rows = []
+                if fresh_rows:
+                    try:
+                        _write_text_private(inbox, "[]\n")
+                    except OSError:
+                        pass
+
+        for r in fresh_rows[:10]:
+            self._append_stage_broadcast_event(
+                {
+                    "id": str(r.get("id") or f"pro_{int(time.time() * 1000)}_{secrets.token_hex(3)}"),
+                    "kind": "proactive",
+                    "title": str(r.get("title") or "💡 Eva denkt met je mee"),
+                    "text": str(r.get("text") or "").strip(),
+                }
+            )
+
+        if isinstance(payload, Mapping) and isinstance(payload.get("broadcast_event"), Mapping):
+            be = payload["broadcast_event"]
+            if str(be.get("text") or "").strip():
+                self._append_stage_broadcast_event(be)
+
+        since_ms = int(payload.get("since_ms") or 0) if isinstance(payload, Mapping) else 0
+        if since_ms > 0:
+            now_ms = int(time.time() * 1000)
+            cutoff_ms = now_ms - 600_000
+            with self._lock:
+                recent = [
+                    dict(x)
+                    for x in self._stage_broadcast_events
+                    if int(x.get("created_ms") or 0) >= max(since_ms, cutoff_ms)
+                ]
+            return {"ok": True, "messages": recent[-16:]}
+        return {"ok": True, "messages": fresh_rows[:10]}
 
     def toggle_stage_spatial_card_item(
         self, card_id: str, payload: Mapping[str, Any], *, base_origin: str | None = None

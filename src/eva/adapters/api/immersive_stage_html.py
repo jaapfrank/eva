@@ -557,7 +557,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
       .hud-group { flex-wrap: nowrap; gap: 4px; min-width: 0; }
       .top-hud .pill { padding: 5px 8px; font-size: 0.72rem; }
-      #hud-pulse-tag, #btn-wizard, #btn-wake-sentinel, #btn-audio-toggle { display: none !important; }
+      #hud-pulse-tag, #btn-wizard, #btn-wake-sentinel, #btn-audio-toggle, #hud-speaker-pill, #hud-bg-status { display: none !important; }
       body:not(.guest-mode) #btn-guest-mode { display: none !important; }
       body.guest-mode #cmd-hud-lbl { display: none; }
 
@@ -616,7 +616,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
       .integ-tabs-row::-webkit-scrollbar { display: none; }
 
-      .spatial-seg-bar { align-items: center; gap: 4px; padding: 4px 5px; }
+      .spatial-seg-bar { align-items: center; gap: 4px; padding: 4px 5px; background: rgba(7, 14, 30, 0.97); z-index: 4; }
+      body.drawer-open .heard-stack,
+      body.spatial-open:not(.drawer-open) .heard-stack {
+        top: auto; left: 10px; right: 10px; width: auto;
+        bottom: calc(98px + env(safe-area-inset-bottom, 0px));
+      }
       .spatial-seg-btn { padding: 6px 5px; font-size: 0.70rem; }
       .spatial-close-mob {
         width: 27px; height: 27px; border-radius: 50%; border: 1px solid rgba(148, 163, 184, 0.34);
@@ -1574,6 +1579,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if (!wire) return;
       clearSharedWireIdleTimer(wire);
       if (wire.connectTimer) { clearTimeout(wire.connectTimer); wire.connectTimer = null; }
+      if (wire.delegationWatchdog) { clearTimeout(wire.delegationWatchdog); wire.delegationWatchdog = null; }
       if (wire.ttsDoneResolve) {
         const fn = wire.ttsDoneResolve;
         wire.ttsDoneResolve = null;
@@ -1712,6 +1718,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           mutedByStop: false,
           ttsDoneResolve: null,
           connectTimer: null,
+          delegationWatchdog: null,
+          hadDelegation: false,
           idleTimer: null,
           readyPromise
         };
@@ -1782,7 +1790,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
 
-        // Gather public `typ srflx` STUN + host ICE candidates cleanly (60ms after first srflx, 380ms max cap).
+        // Gather public `typ srflx` STUN + host ICE candidates cleanly (60ms after first srflx, 1200ms max cap for mobile Wi-Fi).
         if (pc.iceGatheringState !== 'complete') {
           await new Promise(resolve => {
             let done = false;
@@ -1803,10 +1811,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               if (c.includes('typ srflx')) {
                 setTimeout(finish, 60);
               } else if (c && !hostFallbackTmr) {
-                hostFallbackTmr = setTimeout(finish, 260);
+                hostFallbackTmr = setTimeout(finish, 650);
               }
             };
-            const tmr = setTimeout(finish, 380);
+            const tmr = setTimeout(finish, 1200);
             pc.addEventListener('icegatheringstatechange', onGather);
             pc.addEventListener('icecandidate', onCand);
           });
@@ -1842,12 +1850,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const isCodexV3 = data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc';
         wire.protocol = isCodexV3 ? 'codex_v3' : 'openai_realtime';
 
-        // Watchdog: give home routers/NAT up to 8.5s after SDP answer for ICE+DTLS DataChannel open!
+        // Watchdog: give home routers/NAT & mobile Wi-Fi up to 10.5s after SDP answer for ICE+DTLS DataChannel open!
         wire.connectTimer = setTimeout(() => {
           if (sharedVoiceWire === wire && !wire.ready) {
             handleWireDrop('webrtc_timeout');
           }
-        }, 8500);
+        }, 10500);
 
         dc.onopen = () => {
           if (sharedVoiceWire !== wire) return;
@@ -1897,6 +1905,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                   $('eva-subtitle').textContent = '🟢 Eva hoort je…';
                 }
               } else if (role === 'assistant') {
+                if (wire.delegationWatchdog) {
+                  clearTimeout(wire.delegationWatchdog);
+                  wire.delegationWatchdog = null;
+                }
                 wire.inFlightAssistantTurn = true;
                 wire.awaitingNewAssistantTurn = false;
                 wire.mutedByStop = false;
@@ -1912,7 +1924,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               if (sess) {
                 touchConversationActivity();
                 const piece = String(ev.transcript || ev.delta || ev.text || '').trim();
-                if (piece) $('eva-subtitle').textContent = `🎙️ Jij: "${piece}"`;
+                if (piece) {
+                  sess.partialUserTranscript = piece;
+                  $('eva-subtitle').textContent = `🎙️ Jij: "${piece}"`;
+                }
               }
               return;
             }
@@ -1931,10 +1946,65 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             if (t === 'delegation.created') {
               wire.hadDelegation = true;
               evaThinkingNow = true;
+              setBackgroundStatusBanner('⏳ Eva voert je opdracht uit…');
               if (sess) {
                 touchConversationActivity();
-                $('eva-subtitle').textContent = '🧠 Eva kijkt even in huis, geheugen & tools…';
+                $('eva-subtitle').textContent = '⏳ Eva voert je opdracht uit in huis, geheugen & tools…';
               }
+              if (wire.delegationWatchdog) clearTimeout(wire.delegationWatchdog);
+              wire.delegationWatchdog = setTimeout(async () => {
+                wire.delegationWatchdog = null;
+                if (sharedVoiceWire !== wire || !wire.hadDelegation || wire.inFlightAssistantTurn) return;
+                wire.hadDelegation = false;
+                evaThinkingNow = false;
+                const fallbackPrompt = String(sess?.lastUserTranscript || sess?.partialUserTranscript || '').trim();
+                if (fallbackPrompt) {
+                  if (sess) {
+                    sess.lastUserTranscript = '';
+                    sess.partialUserTranscript = '';
+                  }
+                  $('eva-subtitle').textContent = '⚙️ Eva rondt je opdracht rechtstreeks af…';
+                  try {
+                    const fbRes = await fetch('/internal/v1/appliance/living/turn', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ text: fallbackPrompt })
+                    });
+                    const fbData = await fbRes.json().catch(() => ({}));
+                    if (fbRes.ok && fbData) {
+                      if (fbData.stage) applyStageState(fbData.stage, { preserveDrawerInputs: activeDrawer === 'wizard' });
+                      if (Array.isArray(fbData.applied_changes)) fbData.applied_changes.forEach(pushHeardCard);
+                      if (fbData.conjure_preset) selectedIntegrationPreset = fbData.conjure_preset;
+                      if (fbData.conjure_panel) openDrawer(fbData.conjure_panel, null, fbData.conjure_preset || null);
+                      setBackgroundStatusBanner('✅ Opdracht afgerond!', { isDone: true });
+                      setTimeout(() => { if (!bgApplyRunning) setBackgroundStatusBanner(''); }, 3200);
+                      const cleanReply = stripSpokenMarkdown(fbData.reply_text || '') || (fbData.reply_text || '');
+                      if (cleanReply) {
+                        $('eva-subtitle').textContent = cleanReply;
+                        appendTranscriptTurn(fallbackPrompt, fbData.reply_text || cleanReply, '🎙️ Live');
+                        if (wire.dc?.readyState === 'open') {
+                          wire.dc.send(JSON.stringify({
+                            type: 'session.context.append',
+                            channel: 'commentary',
+                            content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(cleanReply)}` }]
+                          }));
+                          wire.dc.send(JSON.stringify({
+                            type: 'session.context.append',
+                            channel: 'speakable',
+                            content: [{ type: 'input_text', text: cleanReply }]
+                          }));
+                        } else {
+                          enqueueSpeechClause(cleanReply, { reset: true, updateSubtitle: false });
+                        }
+                        return;
+                      }
+                    }
+                  } catch (_e) {}
+                }
+                setBackgroundStatusBanner('');
+                refreshStage().catch(() => {});
+                pollBackgroundWorkReturns().catch(() => {});
+              }, 22000);
               return;
             }
             if (t === 'turn.done') {
@@ -1944,12 +2014,17 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 if (sess && finalText) {
                   touchConversationActivity();
                   sess.lastUserTranscript = finalText;
+                  sess.partialUserTranscript = '';
                   $('eva-subtitle').textContent = `🎙️ Jij: "${finalText}"`;
                   if (wakeSentinelEnabled && GOODBYE_PHRASE_RE.test(finalText)) {
                     sess.sleepAfterReply = true;
                   }
                 }
               } else if (role === 'assistant') {
+                if (wire.delegationWatchdog) {
+                  clearTimeout(wire.delegationWatchdog);
+                  wire.delegationWatchdog = null;
+                }
                 wire.inFlightAssistantTurn = false;
                 evaThinkingNow = false;
                 ttsSpeaking = false;
@@ -1957,7 +2032,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 wire.evaTranscriptBuf = '';
                 if (wire.hadDelegation) {
                   wire.hadDelegation = false;
+                  setBackgroundStatusBanner('✅ Opdracht uitgevoerd!', { isDone: true });
+                  setTimeout(() => { if (!bgApplyRunning) setBackgroundStatusBanner(''); }, 2800);
                   refreshStage().catch(() => {});
+                  pollBackgroundWorkReturns().catch(() => {});
                 }
                 if (!wire.awaitingNewAssistantTurn && wire.ttsDoneResolve) {
                   const doneFn = wire.ttsDoneResolve;
@@ -3057,14 +3135,48 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 body: JSON.stringify({ audio_pcm_b64: b64 })
               }).then(r => r.json()).then(d => {
                 const sp = d?.match;
-                if (sp && sp.status === 'household_voice_candidate') {
+                if (!sp || liveCallSession !== sess) return;
+                const spKey = `${sp.status}:${sp.display_name || ''}`;
+                if (sp.status === 'household_voice_candidate') {
                   const pill = $('hud-speaker-pill');
                   pill.hidden = false;
                   pill.textContent = `🎙️ Stem herkend: ${sp.display_name} (${sp.similarity_pct}%)`;
-                } else if (sp && sp.status === 'unknown_voice') {
+                  if (window.innerWidth <= 760 && $('live-call-label')) {
+                    $('live-call-label').textContent = `Live · ${sp.display_name}`;
+                  }
+                  if (sess.lastSpeakerKey !== spKey) {
+                    sess.lastSpeakerKey = spKey;
+                    if (sess.dc?.readyState === 'open' && sess.protocol === 'codex_v3') {
+                      sess.dc.send(JSON.stringify({
+                        type: 'session.context.append',
+                        channel: 'commentary',
+                        content: [{
+                          type: 'input_text',
+                          text: `[Lokale 64-D stemherkenning bevestigd: de huidige spreker aan de microfoon is ${sp.display_name} (${sp.similarity_pct}% match). Spreek ${sp.display_name} natuurlijk en persoonlijk aan.]`
+                        }]
+                      }));
+                    }
+                  }
+                } else if (sp.status === 'unknown_voice') {
                   const pill = $('hud-speaker-pill');
                   pill.hidden = false;
                   pill.textContent = '🛡️ Onbekende stem · Privéschild actief';
+                  if (window.innerWidth <= 760 && $('live-call-label')) {
+                    $('live-call-label').textContent = 'Live · 🛡️ Gast';
+                  }
+                  if (sess.lastSpeakerKey !== spKey) {
+                    sess.lastSpeakerKey = spKey;
+                    if (sess.dc?.readyState === 'open' && sess.protocol === 'codex_v3') {
+                      sess.dc.send(JSON.stringify({
+                        type: 'session.context.append',
+                        channel: 'commentary',
+                        content: [{
+                          type: 'input_text',
+                          text: '[Lokale 64-D stemherkenning: onbekende stem gedetecteerd — scherm privézaken van het gezin af.]'
+                        }]
+                      }));
+                    }
+                  }
                 }
               }).catch(() => {});
             }
@@ -3529,10 +3641,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const el = document.createElement('div');
       el.className = 'heard-card';
       el.innerHTML = `
-        <div class="heard-head">✨ ${escapeHtml(change.title || 'Ik heb je gehoord')}</div>
+        <div class="heard-head" style="display:flex;justify-content:space-between;align-items:center;gap:6px;"><span>✨ ${escapeHtml(change.title || 'Ik heb je gehoord')}</span><button type="button" data-close-heard="1" style="background:none;border:none;color:#a7f3d0;font-size:0.78rem;cursor:pointer;padding:0 2px;">✕</button></div>
         <div class="heard-body">${escapeHtml(change.summary || '')}</div>
         ${change.undoable && change.change_id ? `<button type="button" class="undo-btn" data-undo="${escapeHtml(change.change_id)}">↩ Ongedaan maken</button>` : ''}
       `;
+      const cb = el.querySelector('[data-close-heard]');
+      if (cb) cb.onclick = () => el.remove();
       const ub = el.querySelector('[data-undo]');
       if (ub) {
         ub.onclick = async () => {
@@ -4491,7 +4605,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     function buildHeyEvaSectionHtml() {
       const hv = stage.modules?.ha_voice || {};
       const sh = stage.channels?.smart_home || {};
-      const haOk = !!(sh.enabled && sh.secret_present);
+      const haAuthBad = sh.health_status === 'auth_invalid';
+      const haOk = !!(sh.enabled && sh.secret_present && !haAuthBad);
       const sats = hv.discovered_satellites || [];
       const linkedCount = sats.length || Object.keys(hv.linked_devices || {}).length;
       const badge = hv.ha_auto_configured
@@ -4504,11 +4619,15 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         ? `<div style="margin:8px 0 10px; display:flex; flex-wrap:wrap; gap:6px;">
              ${sats.map(s => `<span class="badge-info" style="font-size:0.75rem;">🔊 ${escapeHtml(s.name || s.satellite_id)} <span style="opacity:0.7;">(${escapeHtml(s.satellite_id)})</span></span>`).join('')}
            </div>`
-        : `<div style="font-size:0.78rem; color:var(--muted); margin:6px 0 10px;">
-             ${haOk
-               ? 'Klik hieronder om je Home Assistant Voice PE / Assist-satellieten automatisch te vinden en direct met Eva te koppelen.'
-               : 'Koppel eerst hierboven Home Assistant met je token — daarna koppelt Eva automatisch je Voice PE / Hey Eva speakers!'}
-           </div>`;
+        : (haAuthBad
+            ? `<div style="margin:8px 0 10px; padding:9px 11px; border-radius:11px; background:rgba(120,53,15,0.45); border:1px solid rgba(245,158,11,0.65); font-size:0.78rem; color:#fde68a; line-height:1.44;">
+                 ⚠️ <strong>Home Assistant weigert het huidige token (HTTP 401).</strong> Eva’s spraakpoort staat klaar, maar om jouw <code>assist_satellite.*</code> speakers op te vragen moet je eerst een vers Long-Lived Access Token plakken bij <button type="button" class="btn-ghost" data-integ-tab="home_assistant" style="display:inline-flex; width:auto; padding:2px 8px; font-size:0.74rem; margin-left:3px; border-color:rgba(245,158,11,0.7); color:#fef3c7;">🏡 Home Assistant vernieuwen →</button>
+               </div>`
+            : `<div style="font-size:0.78rem; color:var(--muted); margin:6px 0 10px;">
+                 ${haOk
+                   ? 'Klik hieronder om je Home Assistant Voice PE / Assist-satellieten automatisch te vinden en direct met Eva te koppelen.'
+                   : 'Koppel eerst hierboven Home Assistant met je token — daarna koppelt Eva automatisch je Voice PE / Hey Eva speakers!'}
+               </div>`);
 
       return `
         <div class="card-sec" style="border-color:rgba(56,189,248,0.42);">
@@ -4926,8 +5045,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             setBackgroundStatusBanner('✅ Spraak & Hey Eva bijgewerkt!', { isDone: true });
             setTimeout(() => { if (!bgApplyRunning) setBackgroundStatusBanner(''); }, 4000);
             if (d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
+            if (d.ha_reason === 'ha_auth_invalid') {
+              selectedIntegrationPreset = 'home_assistant';
+            }
             rerenderFn();
-            const msgAfter = $('hey-eva-status-msg');
+            const msgAfter = $('hey-eva-status-msg') || $('ha-status-msg');
             if (msgAfter) {
               msgAfter.style.color = d.ha_auto_configured ? '#6ee7b7' : '#fde68a';
               msgAfter.textContent = (d.ha_auto_configured ? '✓ ' : 'ℹ️ ') + (d.detail || '');
@@ -6589,114 +6711,149 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       return d;
     }
 
-    // Proactive Background Work Return Poller (announces newly built skills & completed research live on 3D Stage!)
+    // Proactive Background Work Return Poller + Multi-Tab / Phone Sync!
+    const pageBootMs = Date.now() - 4000;
     const seenWorkOps = new Set();
     let workReturnPolling = false;
     async function pollBackgroundWorkReturns() {
       if (workReturnPolling || stage?.household?.guest_mode_active) return;
       workReturnPolling = true;
       try {
-        for (let step = 0; step < 3; step++) {
-          const res = await fetch('/internal/v1/dashboard/work/return/poll', {
-            method: 'POST',
-            credentials: 'same-origin',
-            cache: 'no-store',
-            headers: { 'Content-Type': 'application/json' },
-            body: '{}'
-          });
-          if (!res.ok) break;
-          const data = await res.json();
-          if (data?.contract !== 'EvaPrivateWorkReturn/v1' || data.status !== 'claimed' || !data.result) break;
-          const r = data.result;
-          if (!r.work_id || !r.operation_id || !r.output) break;
-          if (crypto?.subtle) {
-            const hashBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(r.output));
-            const hex = Array.from(new Uint8Array(hashBuf), b => b.toString(16).padStart(2, '0')).join('');
-            if (hex !== r.output_sha256) break;
-          }
-          const ackRes = await fetch('/internal/v1/dashboard/work/return/ack', {
-            method: 'POST',
-            credentials: 'same-origin',
-            cache: 'no-store',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ work_id: r.work_id, operation_id: r.operation_id })
-          });
-          if (!ackRes.ok) break;
-          if (seenWorkOps.has(r.operation_id)) continue;
-          seenWorkOps.add(r.operation_id);
+        const pendingBroadcasts = [];
+        // Only claim destructive work-return inbox items from a visible screen so a hidden PC tab never steals phone callbacks!
+        if (!document.hidden) {
+          for (let step = 0; step < 3; step++) {
+            const res = await fetch('/internal/v1/dashboard/work/return/poll', {
+              method: 'POST',
+              credentials: 'same-origin',
+              cache: 'no-store',
+              headers: { 'Content-Type': 'application/json' },
+              body: '{}'
+            });
+            if (!res.ok) break;
+            const data = await res.json();
+            if (data?.contract !== 'EvaPrivateWorkReturn/v1' || data.status !== 'claimed' || !data.result) break;
+            const r = data.result;
+            if (!r.work_id || !r.operation_id || !r.output) break;
+            if (crypto?.subtle) {
+              const hashBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(r.output));
+              const hex = Array.from(new Uint8Array(hashBuf), b => b.toString(16).padStart(2, '0')).join('');
+              if (hex !== r.output_sha256) break;
+            }
+            const ackRes = await fetch('/internal/v1/dashboard/work/return/ack', {
+              method: 'POST',
+              credentials: 'same-origin',
+              cache: 'no-store',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ work_id: r.work_id, operation_id: r.operation_id })
+            });
+            if (!ackRes.ok) break;
+            if (seenWorkOps.has(r.operation_id)) continue;
+            seenWorkOps.add(r.operation_id);
+            seenWorkOps.add('wrk_' + r.operation_id);
 
-          await refreshStage();
-          let readable = r.output;
-          try {
-            const parsed = JSON.parse(r.output);
-            if (typeof parsed?.summary === 'string') readable = parsed.summary;
-          } catch (_e) {}
-          const cleanSummary = String(readable || '').trim().slice(0, 320);
-          const isFailure = ['failed', 'needs_help', 'ambiguous'].includes(r.outcome);
-          pushHeardCard({
-            title: isFailure
+            await refreshStage();
+            let readable = r.output;
+            try {
+              const parsed = JSON.parse(r.output);
+              if (typeof parsed?.summary === 'string') readable = parsed.summary;
+            } catch (_e) {}
+            const cleanSummary = String(readable || '').trim().slice(0, 320);
+            const isFailure = ['failed', 'needs_help', 'ambiguous'].includes(r.outcome);
+            const cardTitle = isFailure
               ? (r.title ? `⚠️ Niet afgerond: ${r.title.slice(0, 56)}` : '⚠️ Achtergrondopdracht niet afgerond')
-              : (r.title ? `🛠️ Klaar: ${r.title.slice(0, 60)}` : '🛠️ Achtergrondopdracht klaar!'),
-            summary: cleanSummary,
-            undoable: false
-          });
-          if (!document.hidden && !stage?.household?.guest_mode_active) {
-            waveUntil = performance.now() + 2400;
-            const announceTxt = isFailure
-              ? `Even een melding van de achtergrond: ${cleanSummary.slice(0, 200)}`
-              : `Ik ben klaar op de achtergrond! ${cleanSummary.slice(0, 200)}`;
-            if (liveCallSession?.dc?.readyState === 'open') {
-              if (liveCallSession.protocol === 'codex_v3') {
-                liveCallSession.dc.send(JSON.stringify({
-                  type: 'session.context.append',
-                  channel: 'commentary',
-                  content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(announceTxt)}` }]
-                }));
-                liveCallSession.dc.send(JSON.stringify({
-                  type: 'session.context.append',
-                  channel: 'speakable',
-                  content: [{ type: 'input_text', text: announceTxt }]
-                }));
-              } else {
-                liveCallSession.dc.send(JSON.stringify({
-                  type: 'response.create',
-                  response: {
-                    instructions: `Vertel kort in het Nederlands deze achtergronduitkomst: "${cleanSummary.slice(0, 220)}"`
-                  }
-                }));
+              : (r.title ? `🛠️ Klaar: ${r.title.slice(0, 60)}` : '🛠️ Achtergrondopdracht klaar!');
+            pushHeardCard({
+              title: cardTitle,
+              summary: cleanSummary,
+              undoable: false
+            });
+            pendingBroadcasts.push({
+              id: 'wrk_' + r.operation_id,
+              kind: 'work_return',
+              title: cardTitle,
+              text: cleanSummary,
+              outcome: r.outcome || 'completed'
+            });
+            if (!stage?.household?.guest_mode_active) {
+              waveUntil = performance.now() + 2400;
+              const announceTxt = isFailure
+                ? `Even een melding van de achtergrond: ${cleanSummary.slice(0, 200)}`
+                : `Ik ben klaar op de achtergrond! ${cleanSummary.slice(0, 200)}`;
+              if (liveCallSession?.dc?.readyState === 'open') {
+                if (liveCallSession.protocol === 'codex_v3') {
+                  liveCallSession.dc.send(JSON.stringify({
+                    type: 'session.context.append',
+                    channel: 'commentary',
+                    content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(announceTxt)}` }]
+                  }));
+                  liveCallSession.dc.send(JSON.stringify({
+                    type: 'session.context.append',
+                    channel: 'speakable',
+                    content: [{ type: 'input_text', text: announceTxt }]
+                  }));
+                } else {
+                  liveCallSession.dc.send(JSON.stringify({
+                    type: 'response.create',
+                    response: {
+                      instructions: `Vertel kort in het Nederlands deze achtergronduitkomst: "${cleanSummary.slice(0, 220)}"`
+                    }
+                  }));
+                }
+              } else if (!ttsSpeaking) {
+                $('eva-subtitle').textContent = `${isFailure ? '⚠️' : '✨'} ${cleanSummary}`;
+                enqueueSpeechClause(announceTxt, { reset: false, updateSubtitle: false });
               }
-            } else if (!ttsSpeaking) {
-              $('eva-subtitle').textContent = `${isFailure ? '⚠️' : '✨'} ${cleanSummary}`;
-              enqueueSpeechClause(announceTxt, { reset: false, updateSubtitle: false });
             }
           }
         }
 
-        // Also drain Eva's proactive house/initiative inbox when Telegram is not configured
-        const pRes = await fetch('/internal/v1/appliance/living/proactive/poll', {
-          method: 'POST',
-          credentials: 'same-origin',
-          cache: 'no-store',
-          headers: { 'Content-Type': 'application/json' },
-          body: '{}'
-        });
-        if (pRes.ok) {
+        // Sync Eva's multi-tab broadcast ring (proactive inbox + voice delegation UI actions + background work returns!)
+        const pollPayloads = pendingBroadcasts.length
+          ? pendingBroadcasts.map(ev => ({ since_ms: pageBootMs, broadcast_event: ev }))
+          : [{ since_ms: pageBootMs }];
+        for (const reqBody of pollPayloads) {
+          const pRes = await fetch('/internal/v1/appliance/living/proactive/poll', {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(reqBody)
+          });
+          if (!pRes.ok) continue;
           const pData = await pRes.json();
+          let needsStageRefresh = false;
           for (const msg of (Array.isArray(pData?.messages) ? pData.messages : [])) {
+            const msgId = String(msg?.id || '');
+            if (!msgId || seenWorkOps.has(msgId)) continue;
+            seenWorkOps.add(msgId);
             const rawTxt = String(msg?.text || '').trim();
             const txt = stripSpokenMarkdown(rawTxt) || rawTxt;
-            if (!txt || seenWorkOps.has(msg.id)) continue;
-            seenWorkOps.add(msg.id);
-            pushHeardCard({
-              title: '💡 Eva denkt met je mee',
-              summary: txt.slice(0, 320),
-              undoable: false
-            });
-            if (!document.hidden && !stage?.household?.guest_mode_active && !ttsSpeaking) {
+            const kind = String(msg?.kind || 'proactive');
+            if (kind === 'voice_delegation' || kind === 'work_return') {
+              needsStageRefresh = true;
+            }
+            if (Array.isArray(msg?.applied_changes) && msg.applied_changes.length) {
+              msg.applied_changes.forEach(pushHeardCard);
+            } else if (txt && kind !== 'voice_delegation') {
+              pushHeardCard({
+                title: msg?.title || '💡 Eva denkt met je mee',
+                summary: txt.slice(0, 320),
+                undoable: false
+              });
+            }
+            if (!document.hidden && msg?.conjure_panel) {
+              if (msg.conjure_preset) selectedIntegrationPreset = msg.conjure_preset;
+              openDrawer(msg.conjure_panel, null, msg.conjure_preset || null);
+            }
+            if (kind !== 'voice_delegation' && txt && !document.hidden && !stage?.household?.guest_mode_active && !ttsSpeaking && !liveCallSession) {
               waveUntil = performance.now() + 2200;
               $('eva-subtitle').textContent = `💡 ${txt.slice(0, 260)}`;
               enqueueSpeechClause(txt.slice(0, 220), { reset: false, updateSubtitle: false });
             }
+          }
+          if (needsStageRefresh) {
+            await refreshStage();
           }
         }
       } catch (_e) {
@@ -6733,6 +6890,21 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       boot3DEva();
       const d = await refreshStage();
       if (!d) return;
+      if (!window.isSecureContext && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) {
+        const httpsPort = d.main_display?.https_port || 8766;
+        const secureHref = `https://${location.hostname}:${httpsPort}${location.pathname}${location.search}`;
+        const stack = $('heard-stack');
+        if (stack) {
+          const card = document.createElement('div');
+          card.className = 'heard-card';
+          card.style.borderColor = 'rgba(56, 189, 248, 0.72)';
+          card.innerHTML = `
+            <div class="heard-head">🔒 Gebruik HTTPS voor Microfoon &amp; Stemprofiel</div>
+            <div class="heard-body">Op onbeveiligde HTTP blokkeert je mobiele browser de microfoon en 64-D stemherkenning. Open <a href="${escapeHtml(secureHref)}" style="color:#7dd3fc; font-weight:700; text-decoration:underline;">${escapeHtml(secureHref)}</a> voor Eva’s volledige live stem!</div>
+          `;
+          stack.prepend(card);
+        }
+      }
       setInterval(pollBackgroundWorkReturns, 6500);
       setTimeout(pollBackgroundWorkReturns, 2500);
 

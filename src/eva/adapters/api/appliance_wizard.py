@@ -1862,7 +1862,8 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
     async def post_living_proactive_poll(request: Request) -> JSONResponse:
         _require_session(request)
         _require_same_origin(request)
-        return await _acall(service.poll_proactive_stage_messages)
+        body = await _read_json(request, max_bytes=32_768)
+        return await _acall(service.poll_proactive_stage_messages, body)
 
     @app.post("/internal/v1/appliance/living/spatial-cards/{card_id}/toggle")
     async def post_living_spatial_card_toggle(request: Request, card_id: str) -> JSONResponse:
@@ -2130,6 +2131,11 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
             )
         except Exception as exc:
             err_status = getattr(exc, "status_code", None)
+            if path == "/internal/v1/dashboard/work/return/poll" and err_status in {502, 503}:
+                return JSONResponse(
+                    {"contract": "EvaPrivateWorkReturn/v1", "status": "empty"},
+                    headers={"Cache-Control": "no-store"},
+                )
             if isinstance(err_status, int) and 400 <= err_status < 600:
                 raise HTTPException(status_code=err_status, detail=str(exc)) from exc
             raise

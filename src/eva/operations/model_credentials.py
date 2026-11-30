@@ -11,8 +11,10 @@ import math
 import os
 from pathlib import Path
 import secrets
+import shutil
 import signal
 import stat
+import subprocess
 import sys
 import time
 
@@ -87,28 +89,128 @@ def _open_lease_directory(
     return descriptor
 
 
+def _jwt_expiry_epoch(access_token: str) -> float | None:
+    parts = access_token.split(".")
+    if len(parts) != 3:
+        return None
+    payload = base64.b64decode(
+        parts[1] + "=" * (-len(parts[1]) % 4), altchars=b"-_", validate=True
+    )
+    claims = json.loads(payload)
+    if not isinstance(claims, dict):
+        raise ValueError("JWT payload must be an object")
+    if "exp" not in claims:
+        return None
+    expires = claims["exp"]
+    if type(expires) not in (int, float) or not math.isfinite(float(expires)):
+        raise ValueError("JWT expiry must be a finite number")
+    return float(expires)
+
+
 def _require_unexpired_access_token(access_token: str) -> None:
     """Reject a declared expired JWT; this does not authenticate its claims."""
 
-    parts = access_token.split(".")
-    if len(parts) != 3:
-        return  # Existing opaque access tokens have no locally known expiry.
     try:
-        payload = base64.b64decode(
-            parts[1] + "=" * (-len(parts[1]) % 4), altchars=b"-_", validate=True
-        )
-        claims = json.loads(payload)
-        if not isinstance(claims, dict):
-            raise ValueError("JWT payload must be an object")
-        if "exp" not in claims:
-            return
-        expires = claims["exp"]
-        if type(expires) not in (int, float) or not math.isfinite(float(expires)):
-            raise ValueError("JWT expiry must be a finite number")
+        expires = _jwt_expiry_epoch(access_token)
     except (ValueError, UnicodeDecodeError, binascii.Error, OverflowError, RecursionError):
         raise ModelCredentialLeaseError("model access token lifetime is invalid") from None
-    if expires <= time.time():
+    if expires is not None and expires <= time.time():
         raise ModelCredentialLeaseError("model access token has expired")
+
+
+def maybe_refresh_codex_authority(source: Path, *, renew_within_seconds: float = 86400.0) -> bool:
+    """Proactively refresh `~/.codex/auth.json` via Codex CLI when expired or within 24h of expiry."""
+
+    if os.name == "nt":
+        return False
+    try:
+        raw = _read_authority_source(source)
+        value = json.loads(raw)
+    except Exception:
+        return False
+    tokens = value.get("tokens") if isinstance(value, dict) else None
+    if not isinstance(tokens, dict) or not tokens.get("refresh_token"):
+        return False
+    access_token = tokens.get("access_token")
+    if not isinstance(access_token, str) or not access_token:
+        return False
+    try:
+        expires = _jwt_expiry_epoch(access_token)
+    except Exception:
+        expires = 0.0
+    if expires is not None and expires > (time.time() + renew_within_seconds):
+        return False
+
+    codex_bin = shutil.which("codex") or "/usr/local/bin/codex"
+    if not Path(codex_bin).is_file():
+        return False
+    codex_home = source.parent
+    owner_home = codex_home.parent if codex_home.name == ".codex" else codex_home
+    proc: subprocess.Popen[str] | None = None
+    try:
+        proc = subprocess.Popen(  # noqa: S603 - pinned local codex binary refreshing owner auth.json
+            [codex_bin, "app-server", "--listen", "stdio://"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            env={
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "HOME": str(owner_home),
+                "CODEX_HOME": str(codex_home),
+            },
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(
+            json.dumps(
+                {
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": {"name": "eva_lease_refresher", "version": "1.0.0"},
+                        "capabilities": {"experimentalApi": True},
+                    },
+                }
+            )
+            + "\n"
+        )
+        proc.stdin.flush()
+        deadline = time.monotonic() + 12.0
+        sent_read = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            line = proc.stdout.readline()
+            if not line:
+                break
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("id") == 1 and not sent_read:
+                sent_read = True
+                proc.stdin.write(json.dumps({"method": "initialized"}) + "\n")
+                proc.stdin.write(
+                    json.dumps({"id": 2, "method": "account/read", "params": {"refreshToken": True}}) + "\n"
+                )
+                proc.stdin.flush()
+            elif msg.get("id") == 2:
+                return "error" not in msg
+        return False
+    except Exception:
+        return False
+    finally:
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
 
 def build_access_lease(source: Path) -> bytes:
@@ -397,8 +499,18 @@ def main() -> int:
         for signum in (signal.SIGTERM, signal.SIGINT):
             previous_handlers[signum] = signal.getsignal(signum)
             signal.signal(signum, request_stop)
+    last_refresh_attempt = -9999.0
     try:
         while not stop_requested:
+            if not arguments.once and (time.monotonic() - last_refresh_attempt) >= 300.0:
+                if maybe_refresh_codex_authority(arguments.source):
+                    last_refresh_attempt = time.monotonic()
+                else:
+                    # Only throttle retries if source actually needed refresh and failed
+                    try:
+                        build_access_lease(arguments.source)
+                    except ModelCredentialLeaseError:
+                        last_refresh_attempt = time.monotonic()
             try:
                 if arguments.format == "codex-consumer":
                     publish_codex_consumer_auth(arguments.source, arguments.target)

@@ -199,6 +199,7 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     family = [str(x) for x in (hh.get("family_members") or []) if str(x).strip()]
     fam_str = f" en zijn gezinsleden ({', '.join(family)})" if family else ""
     temperament = ", ".join(str(x) for x in (eva.get("temperament") or ["warm", "betrokken", "nuchter"]))
+    voice_qualities = ", ".join(str(x) for x in (eva.get("voice_qualities") or ["warm", "natuurlijk", "vlot"]))
     humour = str(eva.get("humour") or "subtiele, warme Nederlandse humor")
     rules = [str(r) for r in (hh.get("custom_rules") or [])[:10]]
     guest_on = bool(hh.get("guest_mode_active", False))
@@ -255,7 +256,7 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
 
     lines = [
         f"Je bent {eva_name}, de levende, warme en slimme digitale huisgenoot van {owner_name}{fam_str}.",
-        f"Karakter & spreekstijl: {temperament}. Humor: {humour}.",
+        f"Karakter & spreekstijl: {temperament}. Stemkwaliteit & klankprofiel: {voice_qualities}. Humor: {humour}.",
         "BELANGRIJKE SPREEKREGELS VOOR DIT DOORLOPENDE LIVE GESPREK:",
         "1. Spreek 100% natuurlijk, warm, vlot en menselijk Nederlands (Nederland), precies zoals een echte huisgenoot in de kamer praat — nooit stijf, nooit opgesomd met bulletpoints en nooit als een robot.",
         "2. Houd je gesproken antwoorden lekker vlot en bondig (meestal 1 tot 3 zinnen), zodat het een echt vlot heen-en-weer gesprek blijft.",
@@ -286,13 +287,14 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     family = [str(x) for x in (hh.get("family_members") or []) if str(x).strip()]
     fam_str = f" en {', '.join(family)}" if family else ""
     temperament = ", ".join(str(x) for x in (eva.get("temperament") or ["warm", "betrokken", "nuchter"]))
+    voice_qualities = ", ".join(str(x) for x in (eva.get("voice_qualities") or ["warm", "natuurlijk", "vlot"]))
     humour = str(eva.get("humour") or "subtiele, warme Nederlandse humor")
     rules = [str(r) for r in (hh.get("custom_rules") or [])[:8]]
     guest_on = bool(hh.get("guest_mode_active", False))
 
     lines = [
         f"Je bent {eva_name}, de warme, vlotte digitale huisgenoot van {owner_name}{fam_str}.",
-        f"Karakter: {temperament}. Humor: {humour}.",
+        f"Karakter: {temperament}. Stemprofiel & klank: {voice_qualities}. Humor: {humour}.",
         "Spreek altijd natuurlijk, warm, bondig Nederlands (Nederland) in de ik-vorm, zonder robottoon of opsommingen.",
         "Je gekoppelde backend is jouw eigen brein, geheugen, Home Assistant, camera's, kluis, modules en zelfbouw-vaardigheden — nooit een andere assistent.",
         "Reageer op begroetingen, bedankjes, gezellige korte praatjes en afscheid direct en natuurlijk zonder delegatie.",
@@ -845,6 +847,25 @@ class _LoopbackEvaVoiceBridge:
 
                 def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                     return
+
+                def do_GET(self) -> None:  # noqa: N802
+                    path_only = self.path.split("?", 1)[0]
+                    if path_only == "/v1/models":
+                        models_payload = json.dumps(
+                            {
+                                "object": "list",
+                                "data": [{"id": "gpt-6.1-sol", "object": "model", "owned_by": "eva"}],
+                            }
+                        ).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(models_payload)))
+                        self.end_headers()
+                        self.wfile.write(models_payload)
+                        return
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
 
                 def do_POST(self) -> None:  # noqa: N802
                     if self.path.split("?", 1)[0] != "/v1/responses":
