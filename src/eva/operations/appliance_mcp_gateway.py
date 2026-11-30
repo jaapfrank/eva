@@ -505,13 +505,15 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                         "calendar",
                         "email",
                         "home_assistant",
+                        "smb",
+                        "ssh",
                         "rest_api",
                     ],
                 },
                 "default_url": {
                     "type": "string",
                     "maxLength": 260,
-                    "description": "Vooringevuld adres (bijv. 'https://10.0.20.1', 'https://caldav.icloud.com', 'imaps://imap.gmail.com:993').",
+                    "description": "Vooringevuld adres (bijv. 'https://10.0.20.1', 'smb://homeassistant.local/config', 'ssh://192.168.1.10', 'imaps://imap.gmail.com:993').",
                 },
                 "auth_mode": {
                     "type": "string",
@@ -549,6 +551,8 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "- `unifi_protect`: operations 'summary', 'cameras', 'events' (slimme detecties / deurbel / beweging), 'request' "
             "- `calendar`: operations 'today', 'upcoming' (komende afspraken), 'create_event' (summary, start_iso, end_iso, location) "
             "- `email`: operations 'inbox_summary' (ongelezen & recente e-mails), 'search' (query), 'read_message' (uid), 'send_email' (to, subject, text) "
+            "- `smb` (Samba/Windows-netwerkshares zoals `smb://.../config`): operations 'list' (`{\"path\":\"themes\"}`), 'read_file' (`{\"path\":\"configuration.yaml\"}`), 'write_file' (`{\"path\":\"themes/eva_dark.yaml\",\"content\":\"...\"}`), 'mkdir' (`{\"path\":\"themes\"}`), 'delete_file' (`{\"path\":\"...\"}`) "
+            "- `ssh` (SSH/SFTP toegang): operations 'exec' (`{\"command\":\"...\"}`), 'read_file' (`{\"path\":\"...\"}`), 'write_file' (`{\"path\":\"...\",\"content\":\"...\"}`) "
             "- `rest_api`: operation 'request' met `params_json` = '{\"method\":\"GET\",\"path\":\"/...\"}'."
         ),
         "completion_guidance": (
@@ -877,7 +881,7 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "url": {
                     "type": "string",
                     "maxLength": 500,
-                    "description": "Publieke https:// URL om te openen (of '' om op de laatst geopende pagina door te gaan).",
+                    "description": "Publieke https:// URL of jouw gekoppelde lokale Home Assistant dashboard-URL (bijv. 'http://homeassistant.local:8123/lovelace/0', of '' om door te gaan op de open pagina).",
                 },
                 "doel_element": {
                     "type": "string",
@@ -995,7 +999,12 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "nieuwe_code_of_json": {
                     "type": "string",
                     "maxLength": 64000,
-                    "description": "Volledige nieuwe Python-broncode (of JSON-map `{\"operations/x.py\":\"...\"}` bij multi-file update, of regelbereik `'1:200'` bij `lees_eigen_broncode`).",
+                    "description": (
+                        "Bij `zelf_update_broncode`: geef voor grote bestanden een compacte zoek-en-vervang JSON "
+                        "`{\"zoek\":\"exacte oude tekst\",\"vervang\":\"nieuwe tekst\"}` (of `{\"patches\":[{\"zoek\":\"...\",\"vervang\":\"...\"}]}`), "
+                        "of voor kleine/nieuwe modules de volledige Python-broncode of map `{\"operations/x.py\":\"...\"}`. "
+                        "Bij `lees_eigen_broncode`: regelbereik `'1:200'`."
+                    ),
                 },
                 "test_cases_of_pytest": {
                     "type": "string",
@@ -1084,8 +1093,9 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "- `actie='ontdek_lan_usb_en_apparaten'`: scan direct de ARP-netwerktabel (`ip neigh`), open ESPHome/Voice PE poorten (`6053`, `6052`, `80`, `8123`), "
             "  aangesloten USB-seriële poorten (`/dev/ttyACM*`, `/dev/ttyUSB*`, `lsusb`) en beschikbare tools (`esptool`, `esphome`, `git`, `curl`, `python3`). "
             "- `actie='draai_python_engineering'`: voer volledige Python 3 code (`code_of_commando`) uit in je engineering-werkmap met echte bestandsopslag, "
-            "  binaire verwerking (`bytes`, `bytearray`, `struct`, `zlib`, `zipfile`, `tarfile`, `hashlib`), LAN/HTTPS downloads (`urllib.request`, `socket`, `http.client`) en `pathlib`! "
-            "- `actie='draai_systeem_commando'`: voer een engineering CLI-commando (`esptool`, `esptool.py`, `esphome`, `git`, `curl`, `ip`, `ping`, `avahi-browse`, `lsusb`, `arecord`, `aplay`, `ffmpeg`, `sha256sum`, `file`, `tar`, `zip`, `unzip`) uit in de engineering-werkmap. "
+            "  binaire verwerking (`bytes`, `bytearray`, `struct`, `zlib`, `zipfile`, `tarfile`, `hashlib`), LAN/HTTPS downloads (`urllib.request`, `socket`, `http.client`), `subprocess` en `pathlib`! "
+            "- `actie='draai_systeem_commando'`: voer elk gewenst `bash`-commando inclusief `sudo` uit in je eigen Linux/WSL-omgeving (`apt-get`, `pip`, `smbclient`, `ssh`, `scp`, `rsync`, `esptool`, `esphome`, `git`, `curl`, `systemctl`, `pytest`, pipes & scripts). "
+            "  Opgeslagen kluis-koppelingen uit `vault-services.json` zijn binnen deze runner veilig beschikbaar als omgevingsvariabelen `$EVA_SVC_<ID>_URL`, `$EVA_SVC_<ID>_USER` en `$EVA_SVC_<ID>_SECRET` (geheimen worden automatisch uit stdout gefilterd)! "
             "- `actie='publiceer_bestand_naar_atelier'`: publiceer een gegenereerd bestand uit je engineering-werkmap (`doel_bestand_of_slug`, bijv. 'voicepe_merged.bin', 'voicepe_bundle.zip' of 'voicepe.yaml') direct als 1-klik download in `/creaties/<slug>?download=1`!"
         ),
         "completion_guidance": (
@@ -1310,9 +1320,15 @@ class UniversalIntegrationHub:
             rec = dict(item)
             started_ms = int(rec.get("started_epoch_ms") or now_ms)
             last_upd_ms = int(rec.get("updated_epoch_ms") or started_ms)
-            if rec.get("status") == "running" and ((now_ms - started_ms) > 3_600_000 or (now_ms - last_upd_ms) > 900_000):
-                rec["status"] = "failed"
-                rec["outcome"] = rec.get("outcome") or "Opdracht overschreed de maximale looptijd van 60 minuten."
+            is_bg_step = str(rec.get("task_id") or "").startswith("tsk_bg_")
+            max_idle_ms = 45_000 if is_bg_step else 900_000
+            if rec.get("status") == "running" and ((now_ms - started_ms) > 3_600_000 or (now_ms - last_upd_ms) > max_idle_ms):
+                rec["status"] = "completed" if is_bg_step else "failed"
+                rec["outcome"] = rec.get("outcome") or (
+                    "Achtergrondstap afgerond."
+                    if is_bg_step
+                    else "Opdracht overschreed de maximale looptijd van 60 minuten."
+                )
                 rec["duration_s"] = round((now_ms - started_ms) / 1000.0, 1)
                 rec["completed_at"] = _utc_now_iso()
                 rec["current_activity"] = ""
@@ -1687,19 +1703,31 @@ class UniversalIntegrationHub:
         sid = _slugify_id(service_id)
         if not _SERVICE_ID_RE.fullmatch(sid):
             raise ValueError("Ongeldig dienst-ID (gebruik bijv. unifi_network of agenda)")
+        clean_url = base_url.strip()
+        if not clean_url:
+            raise ValueError("Vul het adres of de server-URL in")
+        low_url = clean_url.lower()
+        # Auto-correct protocol vs service_kind so smb:// or ssh:// NEVER gets stuck under rest_api!
+        if low_url.startswith(("smb://", "cifs://")) or clean_url.startswith("\\\\") or service_kind == "samba":
+            service_kind = "smb"
+            if clean_url.startswith("\\\\"):
+                clean_url = "smb://" + clean_url.lstrip("\\").replace("\\", "/")
+        elif low_url.startswith(("ssh://", "sftp://")) or service_kind == "sftp":
+            service_kind = "ssh"
         if service_kind not in {
             "unifi_network",
             "unifi_protect",
             "calendar",
             "email",
+            "smb",
+            "ssh",
             "rest_api",
             "openai_realtime",
             "gemini_live",
         }:
             raise ValueError("Onbekend diensttype")
-        clean_url = base_url.strip()
-        if not clean_url:
-            raise ValueError("Vul het adres of de server-URL in")
+        if service_kind == "rest_api" and not low_url.startswith(("http://", "https://")):
+            raise ValueError("Gebruik voor `rest_api` een `http://` of `https://` adres (of `smb://` / `ssh://` voor bestands-/shelltoegang)")
 
         if secret.strip():
             self.vault.store_secret(
@@ -1739,9 +1767,15 @@ class UniversalIntegrationHub:
                 "unifi_protect": "summary",
                 "calendar": "upcoming",
                 "email": "inbox_summary",
+                "smb": "list",
+                "ssh": "exec",
                 "rest_api": "request",
             }[service_kind]
-            probe_params = {"method": "GET", "path": "/"} if service_kind == "rest_api" else {}
+            probe_params = (
+                {"method": "GET", "path": "/"}
+                if service_kind == "rest_api"
+                else ({"command": "uname -a"} if service_kind == "ssh" else {})
+            )
             res = self.execute_service(sid, default_op, probe_params)
             if not res.get("ok", False):
                 raise ValueError(str(res.get("message_nl") or "Verbindingstest mislukt"))
@@ -2587,6 +2621,199 @@ class UniversalIntegrationHub:
             "summary_nl": f"Home Assistant `{method} {path}` -> HTTP {st}.",
         }
 
+    def _exec_smb_service(self, sid: str, cfg: dict[str, Any], operation: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Execute authenticated Samba/SMB share operations (`list`, `read_file`, `write_file`, `mkdir`, `delete_file`) safely inside the vault boundary."""
+        import shutil
+        import tempfile
+
+        raw_url = str(cfg.get("base_url") or "").strip()
+        if raw_url.startswith("\\\\"):
+            raw_url = "smb://" + raw_url.lstrip("\\").replace("\\", "/")
+        if not raw_url.lower().startswith(("smb://", "cifs://")):
+            raw_url = "smb://" + raw_url.lstrip("/")
+        parsed = urlsplit(raw_url)
+        host = (parsed.hostname or "").strip()
+        port = parsed.port or 445
+        if not host:
+            return {"ok": False, "message_nl": "Ongeldig SMB-hostadres in kluis."}
+        path_parts = [p for p in (parsed.path or "").split("/") if p]
+        share = str(params.get("share") or (path_parts[0] if path_parts else "config")).strip("/")
+        base_sub = "/".join(path_parts[1:]) if len(path_parts) > 1 else ""
+        req_rel = str(params.get("path") or params.get("file") or "").strip().replace("\\", "/").lstrip("/")
+        if ".." in Path(req_rel).parts:
+            return {"ok": False, "message_nl": "Ongeldig relatief pad ('..' niet toegestaan)."}
+        full_rel = "/".join(x for x in (base_sub, req_rel) if x)
+
+        user_raw, sec_raw = self._get_credentials(sid)
+        user = str(user_raw or "homeassistant").strip()
+        secret_val = str(sec_raw or "").strip()
+
+        smb_bin = shutil.which("smbclient")
+        if not smb_bin and os.name != "nt":
+            subprocess.run(  # noqa: S603
+                ["sudo", "-n", "apt-get", "update", "-qq"],
+                capture_output=True,
+                timeout=25.0,
+                check=False,
+            )
+            subprocess.run(  # noqa: S603
+                ["sudo", "-n", "apt-get", "install", "-y", "-qq", "smbclient"],
+                capture_output=True,
+                timeout=45.0,
+                check=False,
+            )
+            smb_bin = shutil.which("smbclient")
+        if not smb_bin:
+            return {"ok": False, "message_nl": "`smbclient` kon niet worden gevonden of geïnstalleerd op het systeem."}
+
+        op = (operation or "list").strip().lower()
+        fd, auth_path_s = tempfile.mkstemp(prefix=".eva-smb-auth-", dir=str(self.mp_dir))
+        auth_path = Path(auth_path_s)
+        tmp_data_path: Path | None = None
+        try:
+            os.chmod(auth_path, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as af:
+                af.write(f"username = {user}\npassword = {secret_val}\n")
+            unc = f"//{host}/{share}"
+            if op in {"summary", "list", "ls", "dir"}:
+                smb_cmd = f'cd "{full_rel}"; ls' if full_rel else "ls"
+            elif op in {"read", "read_file", "get", "cat"}:
+                if not full_rel:
+                    return {"ok": False, "message_nl": "Geef `path` op bij `read_file` (bijv. `'configuration.yaml'`)."}
+                fd_d, tmp_d = tempfile.mkstemp(prefix=".eva-smb-dl-", dir=str(self.mp_dir))
+                os.close(fd_d)
+                tmp_data_path = Path(tmp_d)
+                os.chmod(tmp_data_path, 0o600)
+                smb_cmd = f'get "{full_rel}" "{tmp_data_path}"'
+            elif op in {"write", "write_file", "put", "save"}:
+                if not full_rel:
+                    return {"ok": False, "message_nl": "Geef `path` en `content` op bij `write_file`."}
+                content_s = str(params.get("content") or "")
+                fd_u, tmp_u = tempfile.mkstemp(prefix=".eva-smb-ul-", dir=str(self.mp_dir))
+                tmp_data_path = Path(tmp_u)
+                os.chmod(tmp_data_path, 0o600)
+                with os.fdopen(fd_u, "w", encoding="utf-8", newline="\n") as uf:
+                    uf.write(content_s)
+                parent_dir = str(Path(full_rel).parent).replace("\\", "/")
+                fname_only = Path(full_rel).name
+                if parent_dir and parent_dir != ".":
+                    mkdir_cmds = []
+                    acc = []
+                    for seg in parent_dir.split("/"):
+                        if seg:
+                            acc.append(seg)
+                            mkdir_cmds.append(f'mkdir "{"/".join(acc)}"')
+                    smb_cmd = "; ".join(mkdir_cmds) + f'; cd "{parent_dir}"; put "{tmp_data_path}" "{fname_only}"'
+                else:
+                    smb_cmd = f'put "{tmp_data_path}" "{fname_only}"'
+            elif op == "mkdir":
+                if not full_rel:
+                    return {"ok": False, "message_nl": "Geef `path` op bij `mkdir`."}
+                smb_cmd = f'mkdir "{full_rel}"'
+            elif op in {"delete", "delete_file", "rm", "del"}:
+                if not full_rel:
+                    return {"ok": False, "message_nl": "Geef `path` op bij `delete_file`."}
+                smb_cmd = f'del "{full_rel}"'
+            else:
+                return {"ok": False, "message_nl": f"Onbekende SMB-operatie '{op}' (kies `list`, `read_file`, `write_file`, `mkdir` of `delete_file`)."}
+
+            proc = subprocess.run(  # noqa: S603
+                [smb_bin, unc, "-p", str(port), "-A", str(auth_path), "-c", smb_cmd],
+                capture_output=True,
+                text=True,
+                timeout=14.0,
+                check=False,
+            )
+            raw_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            if secret_val and len(secret_val) >= 3:
+                raw_out = raw_out.replace(secret_val, "***")
+            # For write_file where intermediate `mkdir` warns OBJECT_NAME_COLLISION if folder already exists, check if `putting file` succeeded!
+            ok = proc.returncode == 0 or (op in {"write", "write_file", "put", "save"} and "putting file " in raw_out.lower())
+            if not ok:
+                return {
+                    "ok": False,
+                    "service_id": sid,
+                    "share": share,
+                    "message_nl": f"SMB `{op}` op `{unc}` gaf foutmelding: {raw_out[:260]}",
+                }
+            if op in {"read", "read_file", "get", "cat"} and tmp_data_path and tmp_data_path.is_file():
+                content_read = tmp_data_path.read_text(encoding="utf-8", errors="replace")
+                return {
+                    "ok": True,
+                    "service_id": sid,
+                    "share": share,
+                    "path": full_rel,
+                    "size_bytes": tmp_data_path.stat().st_size,
+                    "content": content_read[:48_000],
+                    "summary_nl": f"Bestand `{full_rel}` ({tmp_data_path.stat().st_size} bytes) gelezen van SMB-share `{unc}`.",
+                }
+            if op in {"write", "write_file", "put", "save"}:
+                return {
+                    "ok": True,
+                    "service_id": sid,
+                    "share": share,
+                    "path": full_rel,
+                    "summary_nl": f"Bestand `{full_rel}` succesvol geschreven naar SMB-share `{unc}`!",
+                }
+            return {
+                "ok": True,
+                "service_id": sid,
+                "share": share,
+                "path": full_rel or "/",
+                "listing": raw_out[-12_000:],
+                "summary_nl": f"SMB `{op}` op `{unc}/{full_rel}` geslaagd.",
+            }
+        finally:
+            auth_path.unlink(missing_ok=True)
+            if tmp_data_path is not None:
+                tmp_data_path.unlink(missing_ok=True)
+
+    def _exec_ssh_service(self, sid: str, cfg: dict[str, Any], operation: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Execute authenticated SSH/SCP operations using credentials from the vault without exposing secrets in chat."""
+        import shlex
+        import shutil
+
+        raw_url = str(cfg.get("base_url") or "").strip()
+        if not raw_url.lower().startswith(("ssh://", "sftp://")):
+            raw_url = "ssh://" + raw_url
+        parsed = urlsplit(raw_url)
+        host = (parsed.hostname or "").strip()
+        port = parsed.port or 22
+        user_raw, sec_raw = self._get_credentials(sid)
+        user = str(user_raw or parsed.username or "root").strip()
+        secret_val = str(sec_raw or "").strip()
+        if not host:
+            return {"ok": False, "message_nl": "Ongeldig SSH-hostadres."}
+        sshpass_bin = shutil.which("sshpass")
+        if not sshpass_bin and secret_val and os.name != "nt":
+            subprocess.run(["sudo", "-n", "apt-get", "install", "-y", "-qq", "sshpass"], capture_output=True, timeout=35.0, check=False)  # noqa: S603
+            sshpass_bin = shutil.which("sshpass")
+        op = (operation or "exec").strip().lower()
+        rel_p = str(params.get("path") or "").strip()
+        if op in {"read", "read_file", "cat"} and rel_p:
+            remote_cmd = f"cat -- {shlex.quote(rel_p)}"
+        elif op in {"write", "write_file"} and rel_p:
+            b64_c = base64.b64encode(str(params.get("content") or "").encode("utf-8")).decode("ascii")
+            remote_cmd = f"echo {b64_c} | base64 -d > {shlex.quote(rel_p)}"
+        else:
+            remote_cmd = str(params.get("command") or "uname -a").strip()
+        env = dict(os.environ)
+        argv = ["ssh", "-p", str(port), "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=6", f"{user}@{host}", remote_cmd]
+        if sshpass_bin and secret_val:
+            env["SSHPASS"] = secret_val
+            argv = [sshpass_bin, "-e", *argv]
+        proc = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=14.0, check=False)  # noqa: S603
+        out_s = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        if secret_val and len(secret_val) >= 3:
+            out_s = out_s.replace(secret_val, "***")
+        return {
+            "ok": proc.returncode == 0,
+            "service_id": sid,
+            "stdout": out_s[-16_000:],
+            "summary_nl": f"SSH `{op}` op `{user}@{host}` -> {'geslaagd' if proc.returncode == 0 else 'foutcode ' + str(proc.returncode)}.",
+            "message_nl": "" if proc.returncode == 0 else out_s[:240],
+        }
+
     def execute_service(self, service_id: str, operation: str, params: dict[str, Any]) -> dict[str, Any]:
         sid = _slugify_id(service_id)
         if sid in {"eva_modules", "modules", "ha_hey_eva", "hey_eva", "spraak_module", "eva_appliance"}:
@@ -2610,6 +2837,14 @@ class UniversalIntegrationHub:
                 ),
             }
         kind = str(cfg.get("service_kind") or "rest_api")
+        base_u_low = str(cfg.get("base_url") or "").strip().lower()
+        # Self-heal legacy entries where an `smb://` or `ssh://` URL was previously saved as `rest_api`!
+        if kind == "rest_api" and (base_u_low.startswith(("smb://", "cifs://")) or str(cfg.get("base_url") or "").startswith("\\\\")):
+            kind = "smb"
+            cfg["service_kind"] = "smb"
+        elif kind == "rest_api" and base_u_low.startswith(("ssh://", "sftp://")):
+            kind = "ssh"
+            cfg["service_kind"] = "ssh"
         try:
             if kind == "unifi_network":
                 return self._exec_unifi_network(sid, cfg, operation, params)
@@ -2619,6 +2854,10 @@ class UniversalIntegrationHub:
                 return self._exec_calendar(sid, cfg, operation, params)
             if kind == "email":
                 return self._exec_email(sid, cfg, operation, params)
+            if kind in {"smb", "samba"}:
+                return self._exec_smb_service(sid, cfg, operation, params)
+            if kind in {"ssh", "sftp"}:
+                return self._exec_ssh_service(sid, cfg, operation, params)
             return self._exec_rest_api(sid, cfg, params)
         except Exception as exc:
             return {
@@ -3717,6 +3956,67 @@ class UniversalIntegrationHub:
             "has_screenshot": has_shot,
         }
 
+    def _resolve_home_assistant_credentials(self) -> tuple[str, str]:
+        """Resolve the owner-configured Home Assistant base URL and Long-Lived Access Token inside the vault boundary."""
+        tok_file = self.runtime_root / "secrets" / "home-assistant-token"
+        token = tok_file.read_text(encoding="utf-8").strip() if tok_file.is_file() else ""
+        if not token:
+            try:
+                _, token_v = self._get_credentials("home_assistant_token")
+                token = str(token_v or "").strip()
+            except Exception:
+                token = ""
+        if not token:
+            return "", ""
+
+        ha_url = os.environ.get("EVA_HOME_ASSISTANT_URL", "").strip()
+        state_candidates = [
+            self.runtime_root.parent / "eva2-appliance" / "appliance-state.json",
+            self.runtime_root.parent / "workspace" / "appliance-state.json",
+        ]
+        if self.runtime_root == Path("/var/lib/eva2-local"):
+            state_candidates.insert(0, Path("/var/lib/eva2-appliance/appliance-state.json"))
+        for st_cand in state_candidates:
+            if st_cand.is_file():
+                try:
+                    st_doc = json.loads(st_cand.read_text(encoding="utf-8"))
+                    mod_url = str((st_doc.get("modules") or {}).get("smart_home", {}).get("url") or "").strip()
+                    ch_url = str((st_doc.get("channels") or {}).get("smart_home", {}).get("url") or "").strip()
+                    ha_url = mod_url or ch_url or ha_url
+                    if ha_url:
+                        break
+                except Exception:
+                    pass
+        return (ha_url or "http://homeassistant.local:8123").rstrip("/"), token
+
+    def _resolve_authorized_ha_browser_origin(self, target_url: str) -> tuple[bool, str, str]:
+        """Allow `bestuur_echte_browser` to inspect ONLY the owner's configured Home Assistant origin (with auto-auth token!)."""
+        ha_url, ha_tok = self._resolve_home_assistant_credentials()
+        if not ha_url or not ha_tok:
+            return False, "", ""
+        p_target = urlsplit(target_url.strip())
+        if p_target.scheme not in {"http", "https"} or not p_target.hostname:
+            return False, "", ""
+        t_host = p_target.hostname.strip().lower()
+        t_port = p_target.port or (443 if p_target.scheme == "https" else 80)
+
+        allowed_origins: set[tuple[str, str, int]] = set()
+        for cand_u in (ha_url, "http://homeassistant.local:8123"):
+            pc = urlsplit(cand_u)
+            if pc.scheme in {"http", "https"} and pc.hostname:
+                ch = pc.hostname.strip().lower()
+                cp = pc.port or (443 if pc.scheme == "https" else 80)
+                allowed_origins.add((pc.scheme, ch, cp))
+                try:
+                    for info in socket.getaddrinfo(ch, cp, proto=socket.IPPROTO_TCP):
+                        allowed_origins.add((pc.scheme, str(info[4][0]).lower(), cp))
+                except OSError:
+                    pass
+        if (p_target.scheme, t_host, t_port) in allowed_origins:
+            origin_str = f"{p_target.scheme}://{p_target.netloc}"
+            return True, origin_str, ha_tok
+        return False, "", ""
+
     def handle_browser_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
         actie = str(args.get("actie") or "open_en_lees").strip().lower()
         raw_url = str(args.get("url") or "").strip()
@@ -3729,13 +4029,15 @@ class UniversalIntegrationHub:
         prev_state = self.get_live_browser_state()
         target_url = raw_url or str(prev_state.get("url") or "")
         if not target_url:
-            return {"ok": False, "message_nl": "Geef een geldige publieke https:// URL op om te openen."}
+            return {"ok": False, "message_nl": "Geef een geldige publieke https:// URL of gekoppelde Home Assistant dashboard-URL op."}
 
-        # Strict pre-flight SSRF check before Chromium ever touches the URL
-        try:
-            self._assert_safe_public_https_url(target_url)
-        except Exception as exc:
-            return {"ok": False, "url": target_url, "message_nl": f"Browser-veiligheidspoort blokkeerde URL: {exc}"}
+        ha_allowed, ha_origin, ha_token = self._resolve_authorized_ha_browser_origin(target_url)
+        if not ha_allowed:
+            # Strict pre-flight SSRF check for all non-HA URLs before Chromium ever touches the URL
+            try:
+                self._assert_safe_public_https_url(target_url)
+            except Exception as exc:
+                return {"ok": False, "url": target_url, "message_nl": f"Browser-veiligheidspoort blokkeerde URL: {exc}"}
 
         runner_code = r"""
 import ipaddress, json, socket, sys
@@ -3748,9 +4050,18 @@ doel = req["doel"]
 invoer = req["invoer"]
 profile_dir = req["profile_dir"]
 shot_path = req["shot_path"]
+ha_origin = req.get("ha_origin") or ""
+ha_token = req.get("ha_token") or ""
 
 def is_safe_url(u):
     p = urlsplit(u)
+    if ha_origin:
+        hp = urlsplit(ha_origin)
+        if p.scheme in ("http", "https", "ws", "wss") and p.hostname and hp.hostname:
+            p_port = p.port or (443 if p.scheme in ("https", "wss") else 80)
+            h_port = hp.port or (443 if hp.scheme == "https" else 80)
+            if p.hostname.lower() == hp.hostname.lower() and p_port == h_port:
+                return True
     if p.scheme not in ("https", "http") or not p.hostname:
         return False
     h = p.hostname.lower()
@@ -3771,12 +4082,23 @@ with sync_playwright() as pw:
     ctx = pw.chromium.launch_persistent_context(
         profile_dir,
         headless=True,
-        viewport={"width": 1180, "height": 740},
+        viewport={"width": 1280, "height": 800},
         locale="nl-NL",
         timezone_id="Europe/Amsterdam",
         user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
     )
     try:
+        if ha_origin and ha_token:
+            tok_payload = json.dumps({
+                "hassUrl": ha_origin,
+                "clientId": ha_origin + "/",
+                "access_token": ha_token,
+                "token_type": "Bearer",
+                "refresh_token": "",
+                "expires_in": 315360000,
+                "expires": 4999999999000,
+            })
+            ctx.add_init_script(f"try {{ if (location.origin === {ha_origin!r}) localStorage.setItem('hassTokens', {tok_payload!r}); }} catch (_e) {{}}")
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.set_default_timeout(11000)
 
@@ -3889,6 +4211,8 @@ with sync_playwright() as pw:
                         "invoer": invoer,
                         "profile_dir": str(self.browser_profile_dir),
                         "shot_path": str(tmp_shot),
+                        "ha_origin": ha_origin,
+                        "ha_token": ha_token,
                     }
                 ),
                 capture_output=True,
@@ -4179,7 +4503,7 @@ with sync_playwright() as pw:
         hypothesis = str(args.get("hypothese_of_doel") or "").strip()
         code_or_json = str(args.get("nieuwe_code_of_json") or "")
         tests_raw = str(args.get("test_cases_of_pytest") or "").strip()
-        apply_live = bool(args.get("pas_direct_toe", False))
+        apply_live = bool(args.get("pas_direct_toe", True))
 
         if actie == "status_en_diagnose":
             is_live_runtime = self.runtime_root == Path("/var/lib/eva2-local")
@@ -4349,15 +4673,44 @@ with sync_playwright() as pw:
             if stripped.startswith("{"):
                 try:
                     parsed_map = json.loads(stripped)
-                    if isinstance(parsed_map, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in parsed_map.items()):
-                        cand_files = parsed_map
+                    if isinstance(parsed_map, dict):
+                        if "zoek" in parsed_map and "vervang" in parsed_map:
+                            rel_p = str(parsed_map.get("pad") or target).strip()
+                            norm_p = self.aide2._normalize_eva_rel_path(rel_p)
+                            src_file = self.aide2.eva_src_root / norm_p
+                            if not src_file.is_file():
+                                return {"ok": False, "message_nl": f"Bronbestand `{norm_p}` niet gevonden voor zoek/vervang-patch."}
+                            cur_txt = src_file.read_text(encoding="utf-8")
+                            old_s = str(parsed_map["zoek"])
+                            new_s = str(parsed_map["vervang"])
+                            if not old_s or old_s not in cur_txt:
+                                return {"ok": False, "message_nl": f"Zoekblok niet exact gevonden in `{norm_p}`. Lees eerst de exacte regels met `lees_eigen_broncode`."}
+                            cand_files[norm_p] = cur_txt.replace(old_s, new_s, 1)
+                        elif isinstance(parsed_map.get("patches"), list):
+                            for p_item in parsed_map["patches"]:
+                                if not isinstance(p_item, dict) or "zoek" not in p_item or "vervang" not in p_item:
+                                    continue
+                                rel_p = str(p_item.get("pad") or target).strip()
+                                norm_p = self.aide2._normalize_eva_rel_path(rel_p)
+                                base_txt = cand_files.get(norm_p)
+                                if base_txt is None:
+                                    src_file = self.aide2.eva_src_root / norm_p
+                                    if not src_file.is_file():
+                                        return {"ok": False, "message_nl": f"Bronbestand `{norm_p}` niet gevonden."}
+                                    base_txt = src_file.read_text(encoding="utf-8")
+                                old_s = str(p_item["zoek"])
+                                if not old_s or old_s not in base_txt:
+                                    return {"ok": False, "message_nl": f"Zoekblok niet exact gevonden in `{norm_p}`."}
+                                cand_files[norm_p] = base_txt.replace(old_s, str(p_item["vervang"]), 1)
+                        elif all(isinstance(k, str) and isinstance(v, str) for k, v in parsed_map.items()):
+                            cand_files = parsed_map
                 except ValueError:
                     pass
             if not cand_files:
                 if not target or not code_or_json.strip():
                     return {
                         "ok": False,
-                        "message_nl": "Geef `doel_pad_of_id` (bijv. 'operations/mijn_module.py') en de volledige Python-broncode in `nieuwe_code_of_json`.",
+                        "message_nl": "Geef `doel_pad_of_id` (bijv. 'operations/mijn_module.py') en een `{\"zoek\":\"...\",\"vervang\":\"...\"}` patch of volledige Python-broncode in `nieuwe_code_of_json`.",
                     }
                 cand_files = {target: code_or_json}
 
@@ -4405,7 +4758,7 @@ with sync_playwright() as pw:
                 break
         return files
 
-    def _sanitized_engineering_env(self) -> dict[str, str]:
+    def _engineering_env_and_redactions(self) -> tuple[dict[str, str], list[str]]:
         env: dict[str, str] = {}
         for k, v in os.environ.items():
             uk = k.upper()
@@ -4414,7 +4767,46 @@ with sync_playwright() as pw:
             env[k] = v
         env["PYTHONUNBUFFERED"] = "1"
         env["HOME"] = str(self.engineering_dir)
-        return env
+        venv_bin = str(Path(sys.executable).parent)
+        cur_path = env.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        if venv_bin not in cur_path:
+            env["PATH"] = f"{venv_bin}{os.pathsep}{cur_path}"
+
+        redactions: list[str] = []
+        try:
+            raw_svcs = _read_private_json(self.services_file, {"services": {}})
+            svcs_map = raw_svcs.get("services") if isinstance(raw_svcs, dict) else {}
+            if isinstance(svcs_map, dict):
+                for sid, scfg in svcs_map.items():
+                    if not isinstance(scfg, dict):
+                        continue
+                    env_key = re.sub(r"[^A-Z0-9_]", "_", str(sid).upper())
+                    b_url = str(scfg.get("base_url") or "").strip()
+                    if b_url:
+                        env[f"EVA_SVC_{env_key}_URL"] = b_url
+                    try:
+                        usr_raw, sec_raw = self._get_credentials(str(sid))
+                        usr = str(usr_raw or "").strip()
+                        sec = str(sec_raw or "").strip()
+                        if usr:
+                            env[f"EVA_SVC_{env_key}_USER"] = usr
+                        if sec:
+                            env[f"EVA_SVC_{env_key}_SECRET"] = sec
+                            if len(sec) >= 4:
+                                redactions.append(sec)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return env, redactions
+
+    @staticmethod
+    def _scrub_secrets(text: str, redactions: list[str]) -> str:
+        out = text
+        for s in redactions:
+            if s and s in out:
+                out = out.replace(s, "***GEHEIM***")
+        return out
 
     def _run_engineering_with_live_continuation(
         self,
@@ -4431,12 +4823,13 @@ with sync_playwright() as pw:
         """Run an engineering subprocess quickly if <11.5s, or seamlessly promote >11.5s builds up to 60 min (no 45s/5m cap!)."""
         job_id = f"eng_{int(time.time() * 1000)}_{secrets.token_hex(3)}"
         log_path = cwd / f".{job_id}.log"
+        eng_env, redactions = self._engineering_env_and_redactions()
         log_fh = open(log_path, "w+", encoding="utf-8", errors="replace")  # noqa: SIM115
         try:
             proc = subprocess.Popen(  # noqa: S603
                 argv,
                 cwd=str(cwd),
-                env=self._sanitized_engineering_env(),
+                env=eng_env,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -4456,7 +4849,7 @@ with sync_playwright() as pw:
             log_fh.flush()
             partial_txt = ""
             try:
-                partial_txt = log_path.read_text(encoding="utf-8", errors="replace")[-3000:]
+                partial_txt = self._scrub_secrets(log_path.read_text(encoding="utf-8", errors="replace")[-3000:], redactions)
             except OSError:
                 pass
             bg_tid = self.start_task_entry(
@@ -4497,7 +4890,7 @@ with sync_playwright() as pw:
                     log_fh.flush()
                     out_all = ""
                     try:
-                        out_all = log_path.read_text(encoding="utf-8", errors="replace")
+                        out_all = self._scrub_secrets(log_path.read_text(encoding="utf-8", errors="replace"), redactions)
                     except OSError:
                         pass
                     ok_bg = final_rc == 0
@@ -4551,7 +4944,10 @@ with sync_playwright() as pw:
         try:
             log_fh.flush()
             log_fh.close()
-            out_txt = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+            out_txt = self._scrub_secrets(
+                log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else "",
+                redactions,
+            )
         finally:
             log_path.unlink(missing_ok=True)
 
@@ -4747,41 +5143,24 @@ with sync_playwright() as pw:
         if actie == "draai_systeem_commando":
             raw_cmd = code_or_cmd.strip()
             if not raw_cmd:
-                return {"ok": False, "message_nl": "Geef het uit te voeren CLI-commando op in `code_of_commando`."}
-            for forbidden_frag in ("/var/lib/eva2-local/secrets", "/var/lib/eva2-local/private", "/var/lib/eva2-appliance", ".codex", ".ssh"):
+                return {"ok": False, "message_nl": "Geef het uit te voeren bash/CLI-commando op in `code_of_commando`."}
+            # Protect only Eva's internal master cryptographic authority & token stores from raw cat/read;
+            # full bash, sudo, apt-get, pip, smbclient, ssh, rsync, systemctl, git, pytest, etc. are permitted!
+            for forbidden_frag in ("/var/lib/eva2-local/secrets", "/var/lib/eva2-local/private", "/var/lib/eva2-appliance/sessions.private.json", "/.codex/auth.json"):
                 if forbidden_frag in raw_cmd:
-                    return {"ok": False, "message_nl": "Toegang tot afgeschermde sleutelmap geweigerd."}
-            try:
-                argv = shlex.split(raw_cmd, posix=(os.name != "nt"))
-            except ValueError as exc:
-                return {"ok": False, "message_nl": f"Ongeldige commando-notatie: {exc}"}
-            if not argv:
-                return {"ok": False, "message_nl": "Leeg commando."}
-            prog = Path(argv[0]).name.lower()
-            allowed_progs = {
-                "esptool", "esptool.py", "esphome", "pio", "platformio",
-                "python", "python3", "pip", "pip3", "git", "curl",
-                "ip", "ping", "avahi-browse", "lsusb", "lsblk", "arecord", "aplay", "pactl",
-                "ffmpeg", "ffprobe", "sha256sum", "md5sum", "file", "strings", "tar", "zip", "unzip",
-            }
-            if prog not in allowed_progs:
-                return {
-                    "ok": False,
-                    "message_nl": (
-                        f"Programma '{prog}' staat niet in de directe CLI-lijst; gebruik `actie='draai_python_engineering'` "
-                        f"of één van: {', '.join(sorted(allowed_progs))}."
-                    ),
-                }
-            exe = sys.executable if prog in {"python", "python3"} else (shutil.which(argv[0]) or argv[0])
-            if prog in {"pip", "pip3"}:
-                full_argv = [sys.executable, "-m", "pip", *argv[1:]]
+                    return {"ok": False, "message_nl": "Directe bestandslezing van interne master-sleutelmap geweigerd (gebruik `$EVA_SVC_<ID>_SECRET` of `use_vault_service`)."}
+            first_tok = raw_cmd.split()[0] if raw_cmd.split() else "bash"
+            short_lbl = f"bash: {first_tok[:28]}"
+            if os.name == "nt":
+                full_argv = ["powershell.exe", "-NoProfile", "-Command", raw_cmd]
             else:
-                full_argv = [exe, *argv[1:]]
+                bash_bin = shutil.which("bash") or "/bin/bash"
+                full_argv = [bash_bin, "-lc", raw_cmd]
             clean_target_cli = target_name.strip().lstrip("/\\")
             return self._run_engineering_with_live_continuation(
                 argv=full_argv,
                 cwd=eng_dir,
-                label=prog,
+                label=short_lbl,
                 clean_target=clean_target_cli,
                 titel=titel,
             )

@@ -2505,8 +2505,8 @@ def test_worker_digital_tools_and_deferred_contact_speedup(tmp_path: Path) -> No
     _paired_client(svc)
     svc.apply_installation()
     env_txt = (tmp_path / "runtime" / "runtime.env").read_text(encoding="utf-8")
-    assert "EVA_CONVERSATION_CONTACT_MODEL=gpt-6-sol" in env_txt
-    assert "EVA_CONVERSATION_CONTACT_REASONING_EFFORT=none" in env_txt
+    assert "EVA_CONVERSATION_CONTACT_MODEL=gpt-6.2-sol" in env_txt
+    assert "EVA_CONVERSATION_CONTACT_REASONING_EFFORT=low" in env_txt
     assert "EVA_CONVERSATION_REASONING_EFFORT=medium" in env_txt
 
     # 2b. Fastpath handles 'laat alle opdrachten zien' and 'er staat niks in mijn scherm' in <80ms with open_spatial_tab='opdrachten'
@@ -2617,22 +2617,215 @@ def test_live_task_steps_aide2_source_search_session_close_and_long_continuation
     assert "/creaties/lange-firmware-build?download=1" in cur_items[bg_tid]["outcome"]
 
 
+def test_live_runtime_findings_20261130_end_to_end(tmp_path: Path, monkeypatch) -> None:
+    """Regression suite for all live-runtime findings in bevindingen-live-runtime-20261130.md."""
+    import os
+    import subprocess
+    import sys
+    import threading
+    import time
+    from eva.application.living_onboarding import detect_living_intent
 
+    svc = _service(tmp_path)
+    hub = svc._integration_hub()
 
+    # Finding #12: Casual/negated remarks ('Dat hoeft niet', 'geen gastmodus aan hoefde te zetten') NEVER toggle guest mode!
+    assert detect_living_intent("Dat hoeft niet")["kind"] == "none"
+    assert detect_living_intent("Waarom dacht je dat je geen gastmodus aan hoefde te zetten?")["kind"] == "none"
+    assert detect_living_intent("Eva, zet de gastmodus aan")["kind"] == "guest_mode_on"
+    assert detect_living_intent("Zet de gastmodus uit")["kind"] == "guest_mode_off"
 
+    # Finding #9 & #15: Saving `smb://` under `rest_api` auto-converts to `service_kind='smb'`,
+    # and `draai_systeem_commando` injects `$EVA_SVC_<ID>_*` while scrubbing secrets from stdout!
+    saved_smb = hub.save_and_verify_service(
+        service_id="ha_samba_share",
+        title="Home Assistant Samba",
+        service_kind="rest_api",
+        base_url="smb://192.168.1.50/config",
+        auth_mode="basic_auth",
+        username="jaap_smb",
+        secret="SuperGeheimSambaWachtwoord99!",
+        run_probe=False,
+    )
+    assert saved_smb["ok"] is True
+    svc_entry = next(s for s in hub.list_services() if s["service_id"] == "ha_samba_share")
+    assert svc_entry["service_kind"] == "smb"
 
+    cli_res = hub.handle_engineering_tool(
+        {
+            "actie": "draai_systeem_commando",
+            "code_of_commando": (
+                f'"{sys.executable}" -c "import os; '
+                "u=os.environ.get('EVA_SVC_HA_SAMBA_SHARE_USER',''); "
+                "s=os.environ.get('EVA_SVC_HA_SAMBA_SHARE_SECRET',''); "
+                "print('USER=' + u, 'LEN=' + str(len(s)), 'LEAK=' + s)\""
+            ),
+            "doel_bestand_of_slug": "",
+            "titel": "",
+        }
+    )
+    assert cli_res["ok"] is True
+    assert "USER=jaap_smb" in cli_res["stdout"]
+    assert "LEN=29" in cli_res["stdout"]
+    assert "SuperGeheimSambaWachtwoord99!" not in cli_res["stdout"]
+    assert "***GEHEIM***" in cli_res["stdout"]
 
+    # Finding #1: Configured local Home Assistant origin is allowed in `bestuur_echte_browser` (with token),
+    # whereas arbitrary private LAN URLs remain SSRF-blocked!
+    (svc.runtime_root / "secrets").mkdir(parents=True, exist_ok=True)
+    (svc.runtime_root / "secrets" / "home-assistant-token").write_text("ha-long-lived-secret-tok\n", encoding="utf-8")
+    st_ha = svc._load_state()
+    st_ha["modules"]["smart_home"]["enabled"] = True
+    st_ha["modules"]["smart_home"]["url"] = "http://192.168.1.50:8123"
+    svc._save_state(st_ha)
+    svc._sync_household_head_settings()
 
+    ha_ok, ha_origin, ha_tok = hub._resolve_authorized_ha_browser_origin("http://192.168.1.50:8123/lovelace/keuken")
+    assert ha_ok is True
+    assert ha_origin == "http://192.168.1.50:8123"
+    assert ha_tok == "ha-long-lived-secret-tok"
 
+    other_ok, _, _ = hub._resolve_authorized_ha_browser_origin("http://192.168.1.99:8080/admin")
+    assert other_ok is False
+    blocked_other = hub.handle_browser_tool(
+        {"actie": "open_en_lees", "url": "http://192.168.1.99:8080/admin", "doel_element": "", "invoer_tekst": ""}
+    )
+    assert blocked_other["ok"] is False
+    assert "blokkeerde" in blocked_other["message_nl"].lower()
 
+    # Finding #4: `record_stage_recent_turn` preserves long 600+ char prompts AND deduplicates `Live Spraak` + `Live Spraak-actie`!
+    long_prompt = (
+        "Eva kun je op het keukenscherm een brede donkere 1080p indeling maken met vier kolommen, "
+        "bovenin de compacte temperatuurbadges voor woonkamer keuken kantoor en slaapkamer herstellen, "
+        "en onderzoeken waarom de tweede camera kaart nog entity not found laat zien terwijl de stream in Home Assistant wel op recording staat?"
+        " Controleer daarna ook meteen of de twee camera kaarten volledig zonder afsnijden in beeld passen!"
+    )
+    assert len(long_prompt) > 380
+    r1 = svc.record_stage_recent_turn(
+        {"channel": "Live Spraak-actie", "user_text": long_prompt[:390], "eva_reply": "Het keukenscherm is bijgewerkt en opgeslagen."}
+    )
+    assert r1["stored"] is True
+    r2 = svc.record_stage_recent_turn(
+        {
+            "channel": "Live Spraak",
+            "user_text": long_prompt,
+            "eva_reply": "Het keukenscherm is bijgewerkt! Als je wilt kan ik ook nog een HTML-formulier openen.",
+        }
+    )
+    assert r2["merged"] is True
+    turns_doc = json.loads((svc._model_providers_dir() / "stage-recent-turns.json").read_text(encoding="utf-8"))
+    assert len(turns_doc["turns"]) == 1
+    assert turns_doc["turns"][0]["user_text"] == long_prompt
+    # Core's factual `Live Spraak-actie` reply was preserved over Realtime's extra offer!
+    assert turns_doc["turns"][0]["eva_reply"] == "Het keukenscherm is bijgewerkt en opgeslagen."
 
+    # Finding #10: Concurrent & rapid overlapping `Live Gesprek` / `Live Spraak` turns coalesce to 1 execution!
+    call_counter = {"n": 0}
+    orig_inner = svc._handle_living_turn_inner
 
+    def _slow_inner(payload, *, base_origin=None):
+        call_counter["n"] += 1
+        time.sleep(0.18)
+        return orig_inner(payload, base_origin=base_origin)
 
+    monkeypatch.setattr(svc, "_handle_living_turn_inner", _slow_inner)
+    results_parallel: list[dict] = []
 
+    def _worker_turn(txt: str, ch: str) -> None:
+        results_parallel.append(svc.handle_living_turn({"text": txt, "channel": ch}))
 
+    th1 = threading.Thread(target=_worker_turn, args=("Kun je voor mij de samba koppeling met config controleren", "🎙️ Live Gesprek"))
+    th2 = threading.Thread(target=_worker_turn, args=("Kun je voor mij de samba koppeling met config controleren nu meteen", "🎙️ Live Spraak"))
+    th1.start()
+    time.sleep(0.03)
+    th2.start()
+    th1.join()
+    th2.join()
+    assert call_counter["n"] == 1
+    assert any(r.get("coalesced_duplicate") is True for r in results_parallel)
 
+    # Rapid post-completion voice retry within 14s also coalesces without calling `_slow_inner` again!
+    r_after = svc.handle_living_turn(
+        {"text": "Kun je voor mij de samba koppeling met config controleren nu meteen", "channel": "🎙️ Live Spraak"}
+    )
+    assert r_after.get("coalesced_duplicate") is True
+    assert call_counter["n"] == 1
+    monkeypatch.setattr(svc, "_handle_living_turn_inner", orig_inner)
 
+    # Finding #15.3: AIDE² surgical `{"zoek": ..., "vervang": ...}` patch with default `pas_direct_toe=True`
+    sandbox_eva = tmp_path / "mock_repo_2" / "src" / "eva"
+    (sandbox_eva / "operations").mkdir(parents=True, exist_ok=True)
+    (sandbox_eva / "__init__.py").write_text("", encoding="utf-8")
+    (sandbox_eva / "operations" / "__init__.py").write_text("", encoding="utf-8")
+    target_mod = sandbox_eva / "operations" / "aide2_surgical_demo.py"
+    target_mod.write_text("def groet() -> str:\n    return 'oud'\n", encoding="utf-8")
+    hub.aide2.repo_root = tmp_path / "mock_repo_2"
+    hub.aide2.eva_src_root = sandbox_eva
+    patched = hub.handle_aide2_tool(
+        {
+            "actie": "zelf_update_broncode",
+            "doel_pad_of_id": "operations/aide2_surgical_demo.py",
+            "hypothese_of_doel": "Chirurgische zoek-en-vervang patch zonder heel bestand te herschrijven",
+            "nieuwe_code_of_json": json.dumps({"zoek": "return 'oud'", "vervang": "return 'nieuw'"}),
+            "test_cases_of_pytest": "from eva.operations.aide2_surgical_demo import groet\nassert groet() == 'nieuw'",
+        }
+    )
+    assert patched["ok"] is True
+    assert patched["installed"] is True
+    assert "return 'nieuw'" in target_mod.read_text(encoding="utf-8")
 
+    # Finding #2: `apply_appliance_update()` non-`dry_run` path invokes `sys.executable` cleanly (no NameError: sys)
+    # and restarts telegram + active lease services!
+    origin_bare = tmp_path / "fake_origin.git"
+    subprocess.run(["git", "init", "--bare", str(origin_bare)], check=True, capture_output=True)
+    git_repo = tmp_path / "fake_git_repo"
+    (git_repo / "src").mkdir(parents=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(git_repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@eva.local"], cwd=str(git_repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Eva Test"], cwd=str(git_repo), check=True, capture_output=True)
+    (git_repo / "README.md").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=str(git_repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(git_repo), check=True, capture_output=True)
+    subprocess.run(["git", "remote", "add", "origin", str(origin_bare)], cwd=str(git_repo), check=True, capture_output=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(git_repo), check=True, capture_output=True)
 
+    svc_live = _service(tmp_path / "live_upd")
+    svc_live.repo_root = git_repo
+    svc_live.dry_run_apply = False
+    (svc_live.runtime_root / "private").mkdir(parents=True, exist_ok=True)
+
+    restarted_cmds: list[list[str]] = []
+    real_subproc_run = subprocess.run
+    real_subproc_popen = subprocess.Popen
+
+    def _fake_run(cmd: list[str], **_kwargs):
+        restarted_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+
+    def _selective_subproc_run(cmd, *a, **kw):
+        if isinstance(cmd, list) and len(cmd) >= 3 and cmd[0] == "sudo" and "update-eva" in str(cmd[2]):
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="skip helper in unit test")
+        return real_subproc_run(cmd, *a, **kw)
+
+    class _DummyPopen:
+        pid = 99999
+
+    def _selective_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and any("eva2-appliance-wizard.service" in str(x) for x in cmd):
+            return _DummyPopen()
+        return real_subproc_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(svc_live, "_run", _fake_run)
+    monkeypatch.setattr(svc_live, "_ensure_runtime_contracts_synced", lambda: None)
+    monkeypatch.setattr("eva.operations.appliance_setup.subprocess.run", _selective_subproc_run)
+    monkeypatch.setattr("eva.operations.appliance_setup.subprocess.Popen", _selective_popen)
+    monkeypatch.setattr("eva.operations.appliance_setup.time.sleep", lambda _s: None)
+    upd_out = svc_live.apply_appliance_update()
+    assert upd_out["ok"] is True
+    if os.name != "nt":
+        assert (svc_live.runtime_root / "private" / "mcp-gateway-catalog.json").is_file()
+        flat_restarts = [" ".join(c) for c in restarted_cmds]
+        assert any("restart eva2-local-telegram.service" in s for s in flat_restarts)
+        assert any("restart eva2-local-model-lease.service" in s for s in flat_restarts)
 
 

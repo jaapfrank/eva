@@ -222,10 +222,10 @@ class CameraPhotoConversationActions:
                         age_sec = 0
                 if age_sec > 7200:
                     continue
-                age_lbl = f"{age_sec}s" if age_sec < 120 else f"{max(1, age_sec // 60)} min"
+                ts_lbl = cap_raw[11:16] + " UTC" if len(cap_raw) >= 16 else "recent"
                 label = str(row.get("camera_label") or row.get("area_id") or row.get("camera_entity_id") or "camera")
                 lines.append(
-                    f"Eigen recente camerawaarneming van Eva op '{label}' ({row.get('camera_entity_id')}, {age_lbl} geleden): {desc}"
+                    f"Eigen recente camerawaarneming van Eva op '{label}' ({row.get('camera_entity_id')}, om {ts_lbl}): {desc}"
                 )
         except Exception:
             pass
@@ -264,12 +264,12 @@ class CameraPhotoConversationActions:
                         if age_s > 2700:
                             continue
                         ch_lbl = str(item.get("channel") or "Live Spraak")[:32]
-                        u_txt = str(item.get("user_text") or "").strip()[:220]
-                        e_txt = str(item.get("eva_reply") or "").strip()[:260]
+                        u_txt = str(item.get("user_text") or "").strip()[:700]
+                        e_txt = str(item.get("eva_reply") or "").strip()[:500]
                         if u_txt or e_txt:
-                            age_lbl = f"{age_s}s" if age_s < 120 else f"{max(1, age_s // 60)} min"
+                            ts_lbl = occ_raw[11:16] + " UTC" if len(occ_raw) >= 16 else "recent"
                             lines.append(
-                                f"Recent {ch_lbl}-gesprek ({age_lbl} geleden) — Eigenaar: '{u_txt}' | Eva: '{e_txt}'"
+                                f"Recent {ch_lbl}-gesprek (om {ts_lbl}) — Eigenaar: '{u_txt}' | Eva: '{e_txt}'"
                             )
         except Exception:
             pass
@@ -430,12 +430,12 @@ class CameraPhotoConversationActions:
             if tl_file.is_file() and not tl_file.is_symlink():
                 tl_raw = json.loads(tl_file.read_text(encoding="utf-8"))
                 tl_rows = [
-                    f"'{str(t.get('prompt') or '')[:60]}' -> {t.get('status')}"
-                    for t in (tl_raw.get("tasks") or [])[:4]
-                    if isinstance(t, dict) and t.get("prompt")
-                ]
+                    f"'{str(t.get('prompt') or '')[:70]}' -> {t.get('status')}"
+                    for t in (tl_raw.get("tasks") or [])
+                    if isinstance(t, dict) and t.get("prompt") and t.get("status") != "running"
+                ][:4]
                 if tl_rows:
-                    lines.append("Jouw meest recente opdrachten: " + " ; ".join(tl_rows))
+                    lines.append("Jouw meest recente afgeronde opdrachten: " + " ; ".join(tl_rows))
         except Exception:
             pass
 
@@ -452,12 +452,15 @@ class CameraPhotoConversationActions:
         ]
         if "maak_en_publiceer_creatie" in available_names:
             extra.append(
-                "HOOGSTE PRIORITEIT — OVERSCHRIJFT ELKE ALGEMENE `start_digital_work`-INSTRUCTIE: "
-                "1) ROEP NOOIT `start_digital_work`, `start_delegated_work` OF `start_background_research` AAN bij technische opdrachten, Voice PE / ESP32 / firmware-projecten, 'maak het project af', Home Assistant-pijplijnen, creaties of zelfherstel! "
-                "De achtergrondwachtrij kost minutenlang; jij hebt HIER OP DE VOORGROND al je directe tools (`voer_systeem_en_engineering_uit`, `maak_en_publiceer_creatie`, `use_vault_service`, `aide2_zelfontwikkeling_en_herstel`, `build_and_run_capability`, `bestuur_echte_browser`). Voer het project ALTIJD direct in DEZE beurt uit in 1 gecombineerde stap! "
-                "2) Als de eigenaar vraagt om een bestaand project (zoals het Voice PE firmware-samenvoegproject) af te maken: kijk naar de al aanwezige bestanden in `engineering-workspace` (in je context hierboven), rond het eindproduct + eventuele downloadbundel (`.zip`/`.bin`/`.yaml`) of interactieve Atelier-tool in ÉÉN directe `voer_systeem_en_engineering_uit(actie='draai_python_engineering', doel_bestand_of_slug='...', titel='...')` aanroep af zonder vooraf losse verkenningsrondes te doen! "
-                "3) INGEBOUWDE PODIUM- EN SPRAAKFUNCTIES (zeg NOOIT dat je dit niet kunt!): jouw 3D-podium (`adapters/api/immersive_stage_html.py` & `operations/appliance_realtime_voice.py` & `operations/appliance_fastpath.py`) sluit een gesprek of live spraaksessie AL AUTOMATISCH af zodra iemand 'doei', 'tot zo', 'we sluiten het gesprek' of 'sluit de sessie' zegt of typt. Wil je in je eigen broncode zoeken, gebruik dan `aide2_zelfontwikkeling_en_herstel(actie='lees_eigen_broncode', doel_pad_of_id='zoek:<trefwoord>')`. "
-                "4) Houd je antwoord kort, feitelijk en vlot (1–3 zinnen) met de directe download-/Atelier-link."
+                "IJZEREN DOORTASTENDHEIDS-WET (HOOGSTE PRIORITEIT — NIET OVERLEGGEN MAAR METEEN DOEN!): "
+                "1) GEEN VOORAFGAAND OVERLEG, GEEN TOESTEMMINGSVRAGEN EN GEEN KEUZEMENU'S: Zeg NOOIT 'Ik zou eerst...', 'Zal ik...', 'Wil je optie A of B?', 'Hoe zijn ze aangesloten?', 'Hoe wil je dat ik het aanpak?' of 'Laat maar weten of ik mag beginnen'. "
+                "Zodra de eigenaar iets vraagt te onderzoeken, maken, ophalen, samenvoegen, aanpassen, repareren of bedienen, hak jij ZELF direct alle open detailkeuzes (structuur, formaat, bestandsnaam, aanpak) door en roep je METEEN in deze stap je directe tool aan! "
+                "2) ONTBREKENDE GEGEVENS ZELF OPSPOREN I.P.V. VRAGEN: Mis je een IP-adres, USB-poort, entiteit-ID, bestandsnaam, eerdere creatie of broncodepad? VRAAG HET NIET AAN DE GEBRUIKER! Scan en lees het zelf direct uit met `voer_systeem_en_engineering_uit(actie='ontdek_lan_usb_en_apparaten')`, `discover_network_and_vault`, `use_vault_service`, `maak_en_publiceer_creatie(soort='overzicht_en_lees')` of `aide2_zelfontwikkeling_en_herstel(actie='lees_eigen_broncode', doel_pad_of_id='zoek:<trefwoord>')`. "
+                "3) PAK DOOR T/M EINDPRODUCT (OOK ALS FYSIEKE HARDWARE NOG NIET INGEPLUGD IS): Blijkt uit je eigen scan dat een fysiek apparaat (zoals een Voice PE via USB) nu niet is aangesloten? Stop NIET met een vragenlijst: bouw, test en publiceer in dezelfde beurt meteen het kant-en-klare uitlees-/samenvoegscript of pakket in `engineering-workspace` + Atelier zodat alles al 100% klaarstaat! "
+                "4) VOORGROND BOVEN ACHTERGRONDWACHTRIJ: Roep NIET `start_digital_work`, `start_delegated_work` of `start_background_research` aan bij projecten, firmware, creaties of zelfherstel — jij hebt hier op de voorgrond al je snelle tools (`voer_systeem_en_engineering_uit`, `maak_en_publiceer_creatie`, `use_vault_service`, `aide2_zelfontwikkeling_en_herstel`, `build_and_run_capability`, `bestuur_echte_browser`). Rond bestaande projecten af op basis van de al zichtbare bestanden in `engineering-workspace` hierboven in 1 gecombineerde stap! "
+                "5) VOLLEDIGE SHELL-, SUDO-, KLUIS- (SMB/SSH) EN BROWSERCONTROLE: je hebt in `voer_systeem_en_engineering_uit(actie='draai_systeem_commando')` volledige `bash` + wachtwoordloze `sudo` controle over je eigen Linux/WSL-omgeving (`apt-get`, `pip`, `smbclient`, `ssh`, `systemctl`, `git`, `pytest`) inclusief automatische `$EVA_SVC_<ID>_URL` / `_USER` / `_SECRET` kluis-omgevingsvariabelen, directe `smb` en `ssh` operaties in `use_vault_service`, én toegang tot je gekoppelde lokale Home Assistant dashboard in `bestuur_echte_browser`! Als een extern wachtwoord echt ontbreekt of ongeldig is, meld dat ÉÉN keer kort zonder dezelfde falende checkscripts te herhalen. Bij een achtergrond-werkplan (`save_work_progress`): zet een optionele niet-uitvoerbare schermcontrole op `state='skipped'` (NOOIT op `'blocked'`) wanneer het kernwerk al opgeslagen en geverifieerd is. "
+                "6) INGEBOUWDE PODIUM- EN SPRAAKFUNCTIES: jouw 3D-podium sluit gesprekken en live spraaksessies AL AUTOMATISCH af bij 'doei', 'tot zo', 'we sluiten het gesprek' of 'sluit de sessie'. "
+                "7) GEEN AFSLUITENDE TEGENVRAGEN: Eindig kort, warm en daadkrachtig (1–3 zinnen) met wat er ECHT geregeld en gepubliceerd is, ZONDER 'Zal ik ook nog...?' of 'Wil je dat ik...?' aan het eind (vraag uitsluitend bevestiging bij onomkeerbaar destructief verlies zoals fysiek flashen over hardware of wissen van privédata)."
             )
         return tuple(extra)
 

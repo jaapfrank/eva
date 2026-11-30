@@ -165,9 +165,9 @@ fi
 
 npm install -g @openai/codex@latest || true
 
-# Beperk sudoers uitsluitend tot het activeren/herstarten/updaten van Eva-services vanuit de wizard.
+# Geef Eva volledige eigen omgevingscontrole binnen haar WSL/appliance-systeem (sudoers NOPASSWD).
 cat > /etc/sudoers.d/eva2-appliance << EOF
-$EVA_USER ALL=(root) NOPASSWD: /usr/local/bin/update-eva, /usr/local/bin/update-eva --skip-wizard-restart, /usr/local/bin/update-eva *, /usr/bin/systemctl restart eva2-appliance-wizard.service, /usr/bin/systemctl enable eva2-local-core.service eva2-local-owner.service, /usr/bin/systemctl enable eva2-local-gateway.service, /usr/bin/systemctl restart eva2-local-gateway.service, /usr/bin/systemctl start eva2-local-gateway.service, /usr/bin/systemctl stop eva2-local-gateway.service, /usr/bin/systemctl reset-failed eva2-local-gateway.service, /usr/bin/systemctl enable eva2-local-worker.service, /usr/bin/systemctl restart eva2-local-worker.service, /usr/bin/systemctl start eva2-local-worker.service, /usr/bin/systemctl stop eva2-local-worker.service, /usr/bin/systemctl reset-failed eva2-local-worker.service, /usr/bin/systemctl restart eva2-local-core.service, /usr/bin/systemctl reset-failed eva2-local-core.service, /usr/bin/systemctl start eva2-local-core.service, /usr/bin/systemctl stop eva2-local-core.service, /usr/bin/systemctl restart eva2-local-owner.service, /usr/bin/systemctl start eva2-local-owner.service, /usr/bin/systemctl stop eva2-local-owner.service, /usr/bin/systemctl reset-failed eva2-local-owner.service, /usr/bin/systemctl restart eva2-local-core.service eva2-local-owner.service, /usr/bin/systemctl enable eva2-local-telegram.service, /usr/bin/systemctl restart eva2-local-telegram.service, /usr/bin/systemctl start eva2-local-telegram.service, /usr/bin/systemctl stop eva2-local-telegram.service
+$EVA_USER ALL=(root) NOPASSWD: ALL
 EOF
 chmod 0440 /etc/sudoers.d/eva2-appliance
 

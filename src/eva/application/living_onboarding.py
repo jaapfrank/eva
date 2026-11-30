@@ -56,14 +56,18 @@ _NAME_TOKEN_RE = re.compile(r"\b([A-ZÀ-ÖØ-Ý][a-zà-öø-ÿ]{1,24})\b")
 
 _GUEST_ON_RE = re.compile(
     r"\b(?:we\s+krijgen\s+(?:zo\s+)?visite|er\s+(?:is|zijn|komen|komt)\s+(?:zo\s+)?(?:visite|gasten|vrienden|bezoek)|"
-    r"vrienden\s+(?:over\s+de\s+vloer|op\s+bezoek)|gast(?:vrouw)?modus(?:\s+aan)?|borrelmodus(?:\s+aan)?|"
-    r"zet\s+(?:de\s+)?gastmodus\s+aan|er\s+zijn\s+mensen\s+over\s+de\s+vloer)\b",
+    r"vrienden\s+(?:over\s+de\s+vloer|op\s+bezoek)|(?:gast(?:vrouw|vrije)?\s*modus|borrelmodus|visitemodus|priv[eé]schild)\s+aan|"
+    r"zet\s+(?:de\s+)?(?:gast(?:vrouw|vrije)?\s*modus|borrelmodus|visitemodus|priv[eé]schild)\s+aan|er\s+zijn\s+mensen\s+over\s+de\s+vloer)\b",
     re.IGNORECASE,
 )
 _GUEST_OFF_RE = re.compile(
     r"\b(?:(?:de\s+)?(?:visite|gasten|vrienden|het\s+bezoek)\s+(?:is|zijn)\s+(?:weer\s+)?weg|"
-    r"we\s+zijn\s+weer\s+(?:alleen|onder\s+ons)|(?:gast(?:vrouw)?modus|borrelmodus)\s+uit|"
-    r"zet\s+(?:de\s+)?gastmodus\s+uit)\b",
+    r"we\s+zijn\s+weer\s+(?:alleen|onder\s+ons)|(?:gast(?:vrouw|vrije)?\s*modus|borrelmodus|visitemodus|priv[eé]schild)\s+uit|"
+    r"zet\s+(?:de\s+)?(?:gast(?:vrouw|vrije)?\s*modus|borrelmodus|visitemodus|priv[eé]schild)\s+uit)\b",
+    re.IGNORECASE,
+)
+_GUEST_META_NEGATION_RE = re.compile(
+    r"\b(?:geen\s+(?:gast|visite|priv[eé])|niet\s+aan(?:\s+te\s+zetten)?|hoefde(?:\s+niet)?|hoeft\s+niet|waarom\s+heb\s+je)\b",
     re.IGNORECASE,
 )
 
@@ -205,19 +209,20 @@ def detect_living_intent(text: str) -> dict[str, Any]:
     if not sample:
         return {"kind": "none"}
 
-    if _GUEST_OFF_RE.search(sample):
-        return {
-            "kind": "guest_mode_off",
-            "title": "Privé Gezinsmodus hersteld",
-            "summary": "Visite-modus is uitgeschakeld; privékaarten van het gezin zijn weer zichtbaar.",
-        }
+    if not _GUEST_META_NEGATION_RE.search(sample):
+        if _GUEST_OFF_RE.search(sample):
+            return {
+                "kind": "guest_mode_off",
+                "title": "Privé Gezinsmodus hersteld",
+                "summary": "Visite-modus is uitgeschakeld; privékaarten van het gezin zijn weer zichtbaar.",
+            }
 
-    if _GUEST_ON_RE.search(sample):
-        return {
-            "kind": "guest_mode_on",
-            "title": "Gastvrije Modus & Privéschild actief",
-            "summary": "Privégegevens van het gezin zijn direct afgeschermd; Eva doet gezellig mee als gastvrouw.",
-        }
+        if _GUEST_ON_RE.search(sample):
+            return {
+                "kind": "guest_mode_on",
+                "title": "Gastvrije Modus & Privéschild actief",
+                "summary": "Privégegevens van het gezin zijn direct afgeschermd; Eva doet gezellig mee als gastvrouw.",
+            }
 
     if _CONJURE_RULES_RE.search(sample):
         return {"kind": "conjure_card", "card": "rules"}

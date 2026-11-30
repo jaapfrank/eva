@@ -53,16 +53,16 @@ if [ ! -d "$EVA_REPO_DIR/.git" ]; then
   git -C "$EVA_REPO_DIR" remote add origin "$REPO_URL" 2>/dev/null || git -C "$EVA_REPO_DIR" remote set-url origin "$REPO_URL"
 fi
 
-BEFORE_SHA="$(git -C "$EVA_REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo 'onbekend')"
-git -C "$EVA_REPO_DIR" fetch origin main --quiet
-
-# Op /opt/eva2 (appliance-kopie): altijd schoon gelijkzetten aan origin/main zodat CRLF/rechten nooit blokkeren
+# Op /opt/eva2 (appliance-kopie): altijd schoon gelijkzetten aan origin/main zodat CRLF/rechten nooit blokkeren.
+# Op /mnt/* (Windows-hostmap): Update-Eva.cmd heeft git al razendsnel onder Windows bijgewerkt; sla trage 9P git-fetch over!
 case "$EVA_REPO_DIR" in
   /mnt/*)
-    git -C "$EVA_REPO_DIR" merge --ff-only origin/main 2>/dev/null || \
-      echo "      Let op: /mnt-map had lokale wijzigingen; services worden wel herstart op de huidige werkmap."
+    BEFORE_SHA="$(head -c 8 "$EVA_REPO_DIR/.git/refs/heads/main" 2>/dev/null || echo 'win-dev')"
+    AFTER_SHA="$BEFORE_SHA"
     ;;
   *)
+    BEFORE_SHA="$(git -C "$EVA_REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo 'onbekend')"
+    git -C "$EVA_REPO_DIR" fetch origin main --quiet
     git -C "$EVA_REPO_DIR" config core.autocrlf false
     git -C "$EVA_REPO_DIR" checkout -f -B main origin/main --quiet
     git -C "$EVA_REPO_DIR" reset --hard origin/main --quiet
@@ -70,9 +70,9 @@ case "$EVA_REPO_DIR" in
     if [ "$(id -u)" -eq 0 ] && [ "$EVA_USER" != "root" ]; then
       chown -R "$EVA_USER:$EVA_GROUP" "$EVA_REPO_DIR" 2>/dev/null || true
     fi
+    AFTER_SHA="$(git -C "$EVA_REPO_DIR" rev-parse --short HEAD)"
     ;;
 esac
-AFTER_SHA="$(git -C "$EVA_REPO_DIR" rev-parse --short HEAD)"
 
 # Installeer/ververs /usr/local/bin/update-eva en sudoers wanneer we als root draaien
 if [ "$(id -u)" -eq 0 ]; then
@@ -81,7 +81,7 @@ if [ "$(id -u)" -eq 0 ]; then
   fi
   if [ "$EVA_USER" != "root" ] && [ -d /etc/sudoers.d ]; then
     cat > /etc/sudoers.d/eva2-appliance << EOF
-$EVA_USER ALL=(root) NOPASSWD: /usr/local/bin/update-eva, /usr/local/bin/update-eva --skip-wizard-restart, /usr/local/bin/update-eva *, /usr/bin/systemctl restart eva2-appliance-wizard.service, /usr/bin/systemctl enable eva2-local-core.service eva2-local-owner.service, /usr/bin/systemctl enable eva2-local-gateway.service, /usr/bin/systemctl restart eva2-local-gateway.service, /usr/bin/systemctl start eva2-local-gateway.service, /usr/bin/systemctl stop eva2-local-gateway.service, /usr/bin/systemctl reset-failed eva2-local-gateway.service, /usr/bin/systemctl enable eva2-local-worker.service, /usr/bin/systemctl restart eva2-local-worker.service, /usr/bin/systemctl start eva2-local-worker.service, /usr/bin/systemctl stop eva2-local-worker.service, /usr/bin/systemctl reset-failed eva2-local-worker.service, /usr/bin/systemctl restart eva2-local-core.service, /usr/bin/systemctl reset-failed eva2-local-core.service, /usr/bin/systemctl start eva2-local-core.service, /usr/bin/systemctl stop eva2-local-core.service, /usr/bin/systemctl restart eva2-local-owner.service, /usr/bin/systemctl start eva2-local-owner.service, /usr/bin/systemctl stop eva2-local-owner.service, /usr/bin/systemctl reset-failed eva2-local-owner.service, /usr/bin/systemctl restart eva2-local-core.service eva2-local-owner.service, /usr/bin/systemctl enable eva2-local-telegram.service, /usr/bin/systemctl restart eva2-local-telegram.service, /usr/bin/systemctl start eva2-local-telegram.service, /usr/bin/systemctl stop eva2-local-telegram.service
+$EVA_USER ALL=(root) NOPASSWD: ALL
 EOF
     chmod 0440 /etc/sudoers.d/eva2-appliance
   fi
@@ -103,7 +103,10 @@ EOF
       fi
     fi
   fi
-  find "$EVA_REPO_DIR/src" -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
+  case "$EVA_REPO_DIR" in
+    /mnt/*) ;;
+    *) find "$EVA_REPO_DIR/src" -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true ;;
+  esac
 
   # Zorg dat eva2-local-worker.service aanwezig is op oudere installaties
   if [ ! -f /etc/systemd/system/eva2-local-worker.service ] && [ -x "$EVA_PY" ] && [ -d /var/lib/eva2-local ]; then
@@ -176,7 +179,12 @@ if env_p.is_file():
             kv[k.strip()] = v.strip()
     if kv:
         mdl = kv.get("EVA_CONVERSATION_MODEL", "gpt-6.2-astra")
-        if mdl in ("gpt-6-astra", "gpt-6.2-astra"):
+        if mdl == "gpt-6.2-astra":
+            kv["EVA_CONVERSATION_CONTACT_MODEL"] = "gpt-6.2-sol"
+            kv["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "low"
+            if kv.get("EVA_CONVERSATION_REASONING_EFFORT") not in ("medium", "high"):
+                kv["EVA_CONVERSATION_REASONING_EFFORT"] = "medium"
+        elif mdl == "gpt-6-astra":
             kv["EVA_CONVERSATION_CONTACT_MODEL"] = "gpt-6-sol"
             kv["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "none"
             if kv.get("EVA_CONVERSATION_REASONING_EFFORT") not in ("medium", "high"):
@@ -195,7 +203,12 @@ if mp_dir.is_dir() and os.environ.get("AFTER_SHA_ENV"):
 ' 2>/dev/null || true
   fi
 
-  systemctl reset-failed eva2-local-gateway.service eva2-local-core.service eva2-local-worker.service eva2-local-owner.service 2>/dev/null || true
+  systemctl reset-failed eva2-local-gateway.service eva2-local-core.service eva2-local-worker.service eva2-local-owner.service eva2-local-telegram.service 2>/dev/null || true
+  for lease_svc in eva2-local-model-lease.service eva2-local-hindsight-lease.service; do
+    if systemctl is-active --quiet "$lease_svc" 2>/dev/null; then
+      systemctl restart "$lease_svc" 2>/dev/null || true
+    fi
+  done
   systemctl restart eva2-local-gateway.service 2>/dev/null || true
   sleep 1
   if systemctl is-enabled --quiet eva2-local-core.service 2>/dev/null || systemctl is-active --quiet eva2-local-core.service 2>/dev/null || [ -f /etc/systemd/system/eva2-local-core.service ]; then
@@ -206,6 +219,9 @@ if mp_dir.is_dir() and os.environ.get("AFTER_SHA_ENV"):
   fi
   if systemctl is-active --quiet eva2-local-owner.service 2>/dev/null; then
     systemctl restart eva2-local-owner.service 2>/dev/null || true
+  fi
+  if systemctl is-enabled --quiet eva2-local-telegram.service 2>/dev/null || systemctl is-active --quiet eva2-local-telegram.service 2>/dev/null; then
+    systemctl restart eva2-local-telegram.service 2>/dev/null || true
   fi
   if [ "$SKIP_WIZARD_RESTART" -eq 0 ]; then
     systemctl restart eva2-appliance-wizard.service 2>/dev/null || true

@@ -19,6 +19,7 @@ import socket
 import ssl
 import stat
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Iterator, Mapping
@@ -515,6 +516,10 @@ class ApplianceSetupService:
         if self.dry_run_apply or os.name == "nt" or not (self.runtime_root / "runtime.env").is_file():
             return
         try:
+            try:
+                self._sync_household_head_settings()
+            except Exception:
+                pass
             # Post-update self-sync: if the repo SHA changed (e.g. after clicking the UI Update button on an older laptop),
             # run `/usr/local/bin/update-eva --skip-wizard-restart` (no extra args -> matches every existing sudoers!)
             # so `/usr/local/bin/update-eva`, sudoers, `.pth`, `runtime.env`, `mcp-gateway-catalog.json`, Core, Gateway, and Worker all sync!
@@ -2624,9 +2629,14 @@ class ApplianceSetupService:
         )
         env_vals.update(gw_env)
 
-        # Two-gear engine: ultra-fast `gpt-6-sol` (`reasoning_effort=none`, ~2-4s) for foreground contact,
-        # tool selection & verified tool replies, paired with `gpt-6.2-astra` (`medium`) for deep work!
-        if state["model"].get("mode", "codex") == "codex" and env_vals.get("EVA_CONVERSATION_MODEL") in {"gpt-6-astra", "gpt-6.2-astra"}:
+        # Two-gear engine: smart & fast `gpt-6.2-sol` (`reasoning_effort=low`, ~4s) for foreground contact,
+        # tool selection & verified tool replies, paired with `gpt-6.2-astra` (`medium`) for deep multi-step work!
+        if state["model"].get("mode", "codex") == "codex" and env_vals.get("EVA_CONVERSATION_MODEL") == "gpt-6.2-astra":
+            env_vals["EVA_CONVERSATION_CONTACT_MODEL"] = "gpt-6.2-sol"
+            env_vals["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "low"
+            if env_vals.get("EVA_CONVERSATION_REASONING_EFFORT") not in {"medium", "high"}:
+                env_vals["EVA_CONVERSATION_REASONING_EFFORT"] = "medium"
+        elif state["model"].get("mode", "codex") == "codex" and env_vals.get("EVA_CONVERSATION_MODEL") == "gpt-6-astra":
             env_vals["EVA_CONVERSATION_CONTACT_MODEL"] = "gpt-6-sol"
             env_vals["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "none"
             if env_vals.get("EVA_CONVERSATION_REASONING_EFFORT") not in {"medium", "high"}:
@@ -3319,11 +3329,13 @@ class ApplianceSetupService:
             low.startswith("het kerngezin bestaat uitsluitend uit")
             or low.startswith("andere personen (buren, familie, bezoekers")
             or low.startswith("val het gezin niet lastig met losse")
+            or low.startswith("niet overleggen maar direct doen:")
             or low.startswith("eigen omgeving:")
             or low.startswith("home assistant:")
             or low.startswith("koppelingen & kluis:")
             or low.startswith("zelfbouw & onderzoek")
             or low.startswith("los-het-zelf-op keten")
+            or low.startswith("aide² zelfherstel")
             or low.startswith("eigen eva-modules")
         )
 
@@ -3573,18 +3585,17 @@ class ApplianceSetupService:
         active_names = [s["title"] for s in svcs if s.get("has_credential")]
         svc_lbl = ", ".join(active_names[:6]) if active_names else "nog geen extra kluis-diensten"
         vault_rule = (
-            f"Koppelingen & Kluis: Actief ({svc_lbl}). Voor UniFi Netwerk, UniFi Protect, agenda, e-mail "
-            "of elk ander systeem: gebruik `discover_network_and_vault`, `use_vault_service` of open het "
-            "beveiligde koppelvak met `request_owner_connection`."
+            f"Koppelingen & Kluis: Actief ({svc_lbl}). Voor Samba (`smb`), SSH/SFTP (`ssh`), UniFi, agenda, e-mail "
+            "of REST-API's: gebruik `use_vault_service`, `$EVA_SVC_<ID>_*` in je shell, of `request_owner_connection`."
         )[:270]
 
         caps = hub.list_capabilities()
         creations_cnt = len(hub.list_creations(include_hidden=True))
         cap_lbl = f" ({len(caps)} skills, {creations_cnt} creaties)" if (caps or creations_cnt) else ""
         self_build_rule = (
-            f"Los-het-zelf-op keten{cap_lbl}: Zeg NOOIT 'dat kan ik niet'. "
-            "Gebruik `use_vault_service('home_assistant', 'request'|'ws_rpc')`, `bestuur_echte_browser`, "
-            "`maak_en_publiceer_creatie` (incl. `overzicht_en_lees`) of `build_and_run_capability`."
+            f"Volledige Omgevingscontrole{cap_lbl}: Gebruik `voer_systeem_en_engineering_uit` (`bash` + `sudo`), "
+            "`use_vault_service` (`home_assistant`/`smb`/`ssh`), `bestuur_echte_browser` (incl. lokaal HA-scherm) en "
+            "`maak_en_publiceer_creatie`. Meld echte auth-blokkades 1x kort zonder herhaalscripts."
         )[:270]
 
         aide_sum = hub.aide2.summary()
@@ -3602,7 +3613,11 @@ class ApplianceSetupService:
             f"HA VoicePE-satellieten={hv_lbl}; Zelfstandig Werk={'AAN' if mods['digital_work'].get('enabled') else 'UIT'}. "
             "Zet modules zo nodig zelf aan via `use_vault_service(service_id='eva_modules')`."
         )[:270]
-        return [env_rule, ha_rule, vault_rule, mod_rule, self_build_rule, aide2_rule]
+        act_first_rule = (
+            "Niet overleggen maar direct doen: Stel GEEN tegenvragen vooraf ('Zal ik...?', 'Wil je A of B?', 'Hoe wil je het?'). "
+            "Zoek ontbrekende IP's/poorten/bestanden zelf op met je tools, kies zelf de slimste aanpak, voer direct uit en sluit af zonder tegenvraag!"
+        )[:270]
+        return [act_first_rule, env_rule, ha_rule, vault_rule, mod_rule, self_build_rule, aide2_rule]
 
     def _sync_household_head_settings(
         self,
@@ -5809,13 +5824,14 @@ class ApplianceSetupService:
                 import sysconfig
 
                 site_pkgs = Path(sysconfig.get_paths()["purelib"])
-                if site_pkgs.is_dir():
+                if site_pkgs.is_dir() and (repo_dir / "src" / "eva").is_dir():
                     shutil.rmtree(site_pkgs / "eva", ignore_errors=True)
                     for dist_p in site_pkgs.glob("eva2_living_core-*.dist-info"):
                         shutil.rmtree(dist_p, ignore_errors=True)
                     (site_pkgs / "eva2_local.pth").write_text(f"{repo_dir / 'src'}\n{repo_dir}\n", encoding="utf-8")
-                for pyc_dir in (repo_dir / "src").rglob("__pycache__"):
-                    shutil.rmtree(pyc_dir, ignore_errors=True)
+                if not str(repo_dir).startswith("/mnt/"):
+                    for pyc_dir in (repo_dir / "src").rglob("__pycache__"):
+                        shutil.rmtree(pyc_dir, ignore_errors=True)
             except Exception:
                 pass
 
@@ -5830,7 +5846,12 @@ class ApplianceSetupService:
                             kv[k.strip()] = v.strip()
                     if kv:
                         mdl = kv.get("EVA_CONVERSATION_MODEL", "gpt-6.2-astra")
-                        if mdl in ("gpt-6-astra", "gpt-6.2-astra"):
+                        if mdl == "gpt-6.2-astra":
+                            kv["EVA_CONVERSATION_CONTACT_MODEL"] = "gpt-6.2-sol"
+                            kv["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "low"
+                            if kv.get("EVA_CONVERSATION_REASONING_EFFORT") not in ("medium", "high"):
+                                kv["EVA_CONVERSATION_REASONING_EFFORT"] = "medium"
+                        elif mdl == "gpt-6-astra":
                             kv["EVA_CONVERSATION_CONTACT_MODEL"] = "gpt-6-sol"
                             kv["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "none"
                             if kv.get("EVA_CONVERSATION_REASONING_EFFORT") not in ("medium", "high"):
@@ -5870,6 +5891,16 @@ class ApplianceSetupService:
             self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
             self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-worker.service"])
             self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-owner.service"])
+            for opt_unit in (
+                "eva2-local-telegram.service",
+                "eva2-local-model-lease.service",
+                "eva2-local-hindsight-lease.service",
+            ):
+                if (
+                    self._run(["systemctl", "is-active", "--quiet", opt_unit]).returncode == 0
+                    or (opt_unit == "eva2-local-telegram.service" and self._run(["systemctl", "is-enabled", "--quiet", opt_unit]).returncode == 0)
+                ):
+                    self._run(["sudo", "-n", "systemctl", "restart", opt_unit])
 
         new_sha = (_git_rw(["rev-parse", "--short", "HEAD"], timeout_s=3.0).stdout or "").strip() or prev_sha
         try:
@@ -6000,10 +6031,43 @@ class ApplianceSetupService:
                 installation_id=state["ids"]["installation_id"],
                 owner_principal_id=state["ids"]["principal_id"],
             )
-            self._schedule_deferred_apply(2.5)
+            if self.repo_root.is_dir():
+                sync_env = dict(os.environ)
+                sync_env["PYTHONPATH"] = str(self.repo_root / "src")
+                subprocess.run(  # noqa: S603
+                    [
+                        sys.executable,
+                        "-c",
+                        (
+                            "from pathlib import Path; "
+                            "from eva.contracts.canonical_json import canonical_json_bytes; "
+                            "from eva.operations.appliance_mcp_gateway import build_appliance_gateway_catalog; "
+                            "from eva.operations.installer_identity_storage import atomic_write_private; "
+                            f"priv = Path({str(self.runtime_root / 'private')!r}); "
+                            "priv.is_dir() and atomic_write_private(priv / 'mcp-gateway-catalog.json', canonical_json_bytes(build_appliance_gateway_catalog()))"
+                        ),
+                    ],
+                    env=sync_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=10.0,
+                )
+            self._schedule_deferred_apply(2.0)
+            if not self.dry_run_apply and os.name != "nt":
+                try:
+                    subprocess.Popen(  # noqa: S603
+                        ["/bin/sh", "-c", "sleep 4.5 && sudo -n systemctl restart eva2-appliance-wizard.service >/dev/null 2>&1 || true"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                except OSError:
+                    pass
             return {
                 "ok": True,
-                "summary_nl": "MCP-catalogus bijgewerkt; achtergrond-herstart van services staat ingepland over 2,5 seconden.",
+                "summary_nl": "MCP-catalogus vers opgebouwd uit broncode; achtergrond-herstart van alle Eva-services staat ingepland.",
             }
         if op == "modify_eva_setting":
             kind = str(payload.get("kind") or "").strip().lower()
@@ -6212,7 +6276,112 @@ class ApplianceSetupService:
         )
         return {**res, "stage": self.living_stage_snapshot()}
 
+    @staticmethod
+    def _normalize_utterance_for_dedup(text: str) -> str:
+        return re.sub(r"[^a-z0-9à-öø-ÿ]+", " ", (text or "").lower()).strip()
+
+    @classmethod
+    def _utterances_overlap(cls, a: str, b: str) -> bool:
+        na = cls._normalize_utterance_for_dedup(a)
+        nb = cls._normalize_utterance_for_dedup(b)
+        if not na or not nb:
+            return False
+        if na == nb:
+            return True
+        shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
+        if len(shorter) >= 14 and len(shorter) >= int(len(longer) * 0.58):
+            if longer.startswith(shorter) or longer.endswith(shorter) or shorter in longer:
+                return True
+        return False
+
     def handle_living_turn(
+        self, payload: Mapping[str, Any], *, base_origin: str | None = None
+    ) -> dict[str, Any]:
+        """Process a natural spoken or typed living turn with in-flight & live-voice deduplication."""
+        raw_text = str(payload.get("text") or "").strip()
+        clicked_preset = str(payload.get("preset_id") or "").strip()
+        audio_pcm_b64 = str(payload.get("audio_pcm_b64") or "").strip()
+        complete_awakening = bool(payload.get("complete_awakening", False))
+        turn_channel = str(payload.get("channel") or "💬 Gesprek")
+        is_voice_channel = any(k in turn_channel.lower() for k in ("live", "spraak", "voice"))
+
+        norm_u = self._normalize_utterance_for_dedup(raw_text)
+        can_dedup = bool(
+            len(norm_u) >= 8
+            and not clicked_preset
+            and not complete_awakening
+            and not audio_pcm_b64
+            and not raw_text.lstrip().startswith("/")
+        )
+        if not can_dedup:
+            return self._handle_living_turn_inner(payload, base_origin=base_origin)
+
+        dedup_lock = getattr(self, "_turn_dedup_lock", None)
+        if dedup_lock is None:
+            dedup_lock = threading.Lock()
+            self._turn_dedup_lock = dedup_lock
+        inflight_list: list[dict[str, Any]] = getattr(self, "_inflight_turn_entries", None)
+        if inflight_list is None:
+            inflight_list = []
+            self._inflight_turn_entries = inflight_list
+        recent_done: list[tuple[float, str, dict[str, Any]]] = getattr(self, "_recent_completed_turns", None)
+        if recent_done is None:
+            recent_done = []
+            self._recent_completed_turns = recent_done
+
+        now_m = time.monotonic()
+        wait_entry: dict[str, Any] | None = None
+        my_entry: dict[str, Any] | None = None
+        with dedup_lock:
+            inflight_list[:] = [
+                e for e in inflight_list if not e["event"].is_set() and (now_m - float(e["started_m"])) < 120.0
+            ]
+            recent_done[:] = [item for item in recent_done if (now_m - item[0]) < 20.0]
+            for e in inflight_list:
+                if self._utterances_overlap(str(e["raw"]), raw_text):
+                    wait_entry = e
+                    break
+            if wait_entry is None and is_voice_channel:
+                for done_m, prev_raw, prev_res in reversed(recent_done):
+                    if (now_m - done_m) < 14.0 and self._utterances_overlap(prev_raw, raw_text):
+                        out_cached = dict(prev_res)
+                        out_cached["coalesced_duplicate"] = True
+                        return out_cached
+            if wait_entry is None:
+                my_entry = {
+                    "raw": raw_text,
+                    "started_m": now_m,
+                    "event": threading.Event(),
+                    "result": None,
+                }
+                inflight_list.append(my_entry)
+
+        if wait_entry is not None:
+            wait_entry["event"].wait(timeout=75.0)
+            res_shared = wait_entry.get("result")
+            if isinstance(res_shared, dict):
+                out_shared = dict(res_shared)
+                out_shared["coalesced_duplicate"] = True
+                return out_shared
+
+        try:
+            res_live = self._handle_living_turn_inner(payload, base_origin=base_origin)
+            if my_entry is not None:
+                my_entry["result"] = res_live
+            if res_live.get("ok"):
+                with dedup_lock:
+                    recent_done.append((time.monotonic(), raw_text, dict(res_live)))
+                    if len(recent_done) > 16:
+                        del recent_done[:-16]
+            return res_live
+        finally:
+            if my_entry is not None:
+                my_entry["event"].set()
+                with dedup_lock:
+                    if my_entry in inflight_list:
+                        inflight_list.remove(my_entry)
+
+    def _handle_living_turn_inner(
         self, payload: Mapping[str, Any], *, base_origin: str | None = None
     ) -> dict[str, Any]:
         """Process a natural spoken or typed living turn, apply immediate reversible preferences, and reply."""
@@ -6224,8 +6393,8 @@ class ApplianceSetupService:
         skip_task_ledger = bool(payload.get("_skip_task_ledger", False))
         turn_channel = str(payload.get("channel") or "💬 Gesprek")
 
-        if len(raw_text) > 900:
-            raise ApplianceSetupError("bericht mag maximaal 900 tekens bevatten")
+        if len(raw_text) > 2400:
+            raise ApplianceSetupError("bericht mag maximaal 2400 tekens bevatten")
         if not raw_text and not clicked_preset and not complete_awakening:
             raise ApplianceSetupError("zeg of typ iets tegen Eva, of kies een karakterbol")
 
@@ -7384,29 +7553,30 @@ class ApplianceSetupService:
             return "Sorry, ik verstond je net niet helemaal. Kun je dat nog eens zeggen?"
         self._active_foreground_work = (time.monotonic(), clean[:140])
         try:
-            res = self.handle_living_turn({"text": clean[:900], "channel": "🎙️ Live Gesprek"})
+            res = self.handle_living_turn({"text": clean[:1800], "channel": "🎙️ Live Gesprek"})
         finally:
             self._active_foreground_work = None
         reply = str(res.get("reply_text") or "Geregeld!").strip()
-        self.record_stage_recent_turn(
-            {
-                "channel": "Live Spraak-actie",
-                "user_text": clean[:300],
-                "eva_reply": reply[:420],
-            }
-        )
-        self._append_stage_broadcast_event(
-            {
-                "kind": "voice_delegation",
-                "title": "🎙️ Uitgevoerd via Live Gesprek",
-                "user_text": clean[:300],
-                "text": reply,
-                "applied_changes": res.get("applied_changes") or [],
-                "conjure_panel": res.get("conjure_panel"),
-                "conjure_preset": res.get("conjure_preset"),
-                "open_spatial_tab": res.get("open_spatial_tab"),
-            }
-        )
+        if not res.get("coalesced_duplicate"):
+            self.record_stage_recent_turn(
+                {
+                    "channel": "Live Spraak-actie",
+                    "user_text": clean[:1200],
+                    "eva_reply": reply[:900],
+                }
+            )
+            self._append_stage_broadcast_event(
+                {
+                    "kind": "voice_delegation",
+                    "title": "🎙️ Uitgevoerd via Live Gesprek",
+                    "user_text": clean[:1200],
+                    "text": reply,
+                    "applied_changes": res.get("applied_changes") or [],
+                    "conjure_panel": res.get("conjure_panel"),
+                    "conjure_preset": res.get("conjure_preset"),
+                    "open_spatial_tab": res.get("open_spatial_tab"),
+                }
+            )
         return reply
 
     def check_wake_audio(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -7455,28 +7625,62 @@ class ApplianceSetupService:
         state = self._load_state()
         if bool(state.get("guest_mode_active", False)):
             return {"ok": True, "stored": False, "reason": "guest_mode_active"}
-        user_txt = re.sub(r"\s+", " ", str(payload.get("user_text") or "")).strip()[:320]
-        eva_txt = re.sub(r"\s+", " ", str(payload.get("eva_reply") or "")).strip()[:420]
+        user_txt = re.sub(r"\s+", " ", str(payload.get("user_text") or "")).strip()[:1200]
+        eva_txt = re.sub(r"\s+", " ", str(payload.get("eva_reply") or "")).strip()[:900]
         channel = re.sub(r"\s+", " ", str(payload.get("channel") or "Live Spraak")).strip()[:40]
         if not user_txt and not eva_txt:
             return {"ok": True, "stored": False}
+        now_dt = datetime.now(UTC)
+        now_iso = _utc_now_iso()
         turns_path = self._model_providers_dir() / "stage-recent-turns.json"
+        merged_existing = False
         with self._lock:
             existing = _read_json_if_present(turns_path) or {"contract": "EvaStageRecentTurns/v1", "turns": []}
             rows = list(existing.get("turns") or []) if isinstance(existing.get("turns"), list) else []
-            rows.append(
-                {
-                    "channel": channel,
-                    "user_text": user_txt,
-                    "eva_reply": eva_txt,
-                    "occurred_at": _utc_now_iso(),
-                }
-            )
+            if channel in {"Live Spraak", "Live Spraak-actie"} and rows:
+                for prev in reversed(rows[-3:]):
+                    if not isinstance(prev, dict):
+                        continue
+                    prev_ch = str(prev.get("channel") or "")
+                    if prev_ch not in {"Live Spraak", "Live Spraak-actie"}:
+                        continue
+                    prev_occ = str(prev.get("occurred_at") or "").strip()
+                    age_s = 999.0
+                    if prev_occ:
+                        try:
+                            p_dt = datetime.fromisoformat(prev_occ.replace("Z", "+00:00"))
+                            age_s = abs((now_dt - p_dt).total_seconds())
+                        except Exception:
+                            age_s = 999.0
+                    if age_s > 35.0:
+                        continue
+                    prev_u = str(prev.get("user_text") or "")
+                    if (user_txt and prev_u and self._utterances_overlap(prev_u, user_txt)) or (not user_txt and prev_ch == "Live Spraak-actie"):
+                        if len(user_txt) > len(prev_u):
+                            prev["user_text"] = user_txt
+                        # Preserve factual `Live Spraak-actie` Core reply if Realtime voice appended extra fluff;
+                        # only replace `eva_reply` if `channel == 'Live Spraak-actie'` or previous was empty.
+                        if channel == "Live Spraak-actie" and eva_txt:
+                            prev["channel"] = "Live Spraak-actie"
+                            prev["eva_reply"] = eva_txt
+                        elif not prev.get("eva_reply") and eva_txt:
+                            prev["eva_reply"] = eva_txt
+                        merged_existing = True
+                        break
+            if not merged_existing:
+                rows.append(
+                    {
+                        "channel": channel,
+                        "user_text": user_txt,
+                        "eva_reply": eva_txt,
+                        "occurred_at": now_iso,
+                    }
+                )
             _write_json_private(
                 turns_path,
                 {"contract": "EvaStageRecentTurns/v1", "turns": rows[-12:]},
             )
-        if user_txt:
+        if user_txt and not merged_existing:
             try:
                 owner_nm = str(state["profile"].get("owner_name") or "Jaap")
                 self._pulse_engine().record_turn(
@@ -7486,7 +7690,7 @@ class ApplianceSetupService:
                 )
             except Exception:
                 pass
-        return {"ok": True, "stored": True, "count": min(12, len(rows))}
+        return {"ok": True, "stored": True, "merged": merged_existing, "count": min(12, len(rows))}
 
     async def bridge_gemini_live_websocket(
         self, websocket: Any, *, model: str, voice: str, base_origin: str | None = None
@@ -8490,18 +8694,20 @@ class ApplianceSetupService:
                 if rows:
                     c_times = [r["created_at"] for r in rows if hasattr(r.get("created_at"), "astimezone")]
                     if c_times:
-                        ev_rows = conn.execute(
+                        ev_rows_desc = conn.execute(
                             sa.text(
                                 "SELECT event_type, thread_id, operation_id, payload, occurred_at "
                                 "FROM eva_core.operational_events "
                                 "WHERE occurred_at >= :min_t "
                                 "AND (event_type LIKE 'CONVERSATION_MODEL_%' OR event_type LIKE '%WORK%' OR event_type LIKE '%ACTION%') "
-                                "ORDER BY occurred_at ASC LIMIT 80"
+                                "ORDER BY occurred_at DESC LIMIT 240"
                             ),
                             {"min_t": min(c_times)},
                         ).mappings().all()
+                        ev_rows = list(reversed(ev_rows_desc))
             now_dt = datetime.now(UTC)
             for r in rows:
+                work_id_str = str(r.get("work_id") or "")
                 st_raw = str(r.get("state") or "")
                 # CRITICAL: PostgreSQL `delegated_work_runs.state` uses `'admitted'` & `'call_started'` for running work,
                 # and `'succeeded'` & `'verified'` for completed work!
@@ -8530,7 +8736,11 @@ class ApplianceSetupService:
                     )
                 usage_p = r.get("usage_payload")
                 tool_calls_cnt = int(usage_p.get("tool_calls") or 0) if isinstance(usage_p, Mapping) else 0
-                model_att_cnt = int(usage_p.get("model_attempts") or 0) if isinstance(usage_p, Mapping) else 0
+                model_att_cnt = (
+                    int((usage_p.get("completed_model_responses") or usage_p.get("model_attempts")) or 0)
+                    if isinstance(usage_p, Mapping)
+                    else 0
+                )
 
                 steps_list: list[dict[str, Any]] = [
                     {
@@ -8559,6 +8769,13 @@ class ApplianceSetupService:
                         et = str(ev.get("event_type") or "")
                         pl = ev.get("payload") if isinstance(ev.get("payload"), Mapping) else {}
                         pdata = pl.get("data") if isinstance(pl.get("data"), Mapping) else {}
+                        if et.startswith("CONVERSATION_MODEL_"):
+                            ev_conv = str(pdata.get("conversation_id") or "")
+                            ev_msg = str(pdata.get("message_id") or "")
+                            if not ev_conv.startswith(("background-accounting:", "initiative-task:")):
+                                continue
+                            if work_id_str and (work_id_str not in ev_conv and work_id_str not in ev_msg):
+                                continue
                         if et == "CONVERSATION_MODEL_ADMITTED":
                             step_no += 1
                             steps_list.append(
