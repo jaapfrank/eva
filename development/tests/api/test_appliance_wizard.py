@@ -2464,6 +2464,66 @@ def test_fast_checks_and_voicepe_firmware_engineering_workspace(tmp_path: Path) 
     assert "TOP_SECRET" not in blocked.get("stdout", "")
 
 
+def test_worker_digital_tools_and_deferred_contact_speedup(tmp_path: Path) -> None:
+    """Ensure MCP gateway admits all appliance tools to DelegatedDigitalRunner, keeps contact_model cache, and auto-publishes 1-step builds."""
+    import hashlib
+    import json
+    import sqlalchemy as sa
+    from eva.application.conversation import ConversationActionCall, ConversationActionReceipt, ConversationTurn
+    from eva.bootstrap.contact_catalog import _ALWAYS_VISIBLE_APPLIANCE_TOOLS
+    from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub, build_appliance_gateway_catalog
+    from eva.providers.mcp_gateway import McpGatewayProviderFactory, McpGatewayProviderSettings, parse_mcp_gateway_catalog
+
+    # 1. All appliance gateway tools are directly admitted in `digital_action_names` and `contact_reply_allowed`
+    specs = parse_mcp_gateway_catalog(json.dumps(build_appliance_gateway_catalog()))
+    settings = McpGatewayProviderSettings(
+        base_url="http://127.0.0.1:44999",
+        bearer_token="test-token",
+        allow_plain_http=True,
+        specs=specs,
+        principal_sha256_allowlist=(hashlib.sha256(b"owner").hexdigest(),),
+    )
+    eng = sa.create_engine("sqlite://")
+    try:
+        contrib = McpGatewayProviderFactory.build(settings, eng)
+        tool_names = {t.name for t in contrib.conversation_tools}
+        assert "voer_systeem_en_engineering_uit" in tool_names
+        assert "aide2_zelfontwikkeling_en_herstel" in tool_names
+        assert "voer_systeem_en_engineering_uit" in _ALWAYS_VISIBLE_APPLIANCE_TOOLS
+        assert "aide2_zelfontwikkeling_en_herstel" in _ALWAYS_VISIBLE_APPLIANCE_TOOLS
+        turn = ConversationTurn.private("t", "i", "owner", "c", "m", "Test", "2026-11-30T12:00:00Z")
+        rec = ConversationActionReceipt(
+            ConversationActionCall("c1", "voer_systeem_en_engineering_uit", {}),
+            {"status": "verified"},
+        )
+        assert contrib.external_tools[0].contact_reply_allowed(turn, rec) is True
+    finally:
+        eng.dispose()
+
+    # 2. `apply_installation` writes `EVA_CONVERSATION_CONTACT_MODEL` + `0.35s` worker poll
+    svc = _service(tmp_path)
+    _paired_client(svc)
+    svc.apply_installation()
+    env_txt = (tmp_path / "runtime" / "runtime.env").read_text(encoding="utf-8")
+    assert "EVA_CONVERSATION_CONTACT_MODEL=" in env_txt
+    assert "EVA_CONVERSATION_CONTACT_REASONING_EFFORT=low" in env_txt
+
+    # 3. Single-step `draai_python_engineering` auto-publishes output file directly to Atelier
+    hub = UniversalIntegrationHub(svc.runtime_root)
+    one_shot = hub.handle_engineering_tool(
+        {
+            "actie": "draai_python_engineering",
+            "code_of_commando": "from pathlib import Path\nPath('oneshot_fw.bin').write_bytes(b'FW_FAST_V1' * 16)\n",
+            "doel_bestand_of_slug": "oneshot_fw.bin",
+            "titel": "Snelle Firmware Bundel",
+        }
+    )
+    assert one_shot["ok"] is True
+    assert one_shot["published_artifact"] is not None
+    assert one_shot["published_artifact"]["download_url"] == "/creaties/snelle-firmware-bundel?download=1"
+
+
+
 
 
 

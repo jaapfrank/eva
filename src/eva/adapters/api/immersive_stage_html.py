@@ -7193,8 +7193,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           stack.prepend(card);
         }
       }
-      setInterval(pollBackgroundWorkReturns, 6500);
-      setTimeout(pollBackgroundWorkReturns, 2500);
+      setInterval(pollBackgroundWorkReturns, 2500);
+      setTimeout(pollBackgroundWorkReturns, 1500);
 
       let savedWake = null;
       try { savedWake = localStorage.getItem('eva_wake_sentinel_enabled'); } catch (_e) {}

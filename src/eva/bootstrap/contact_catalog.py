@@ -17,6 +17,8 @@ _ALWAYS_VISIBLE_APPLIANCE_TOOLS = frozenset(
         "bestuur_echte_browser",
         "maak_en_publiceer_creatie",
         "beheer_autonome_missies",
+        "aide2_zelfontwikkeling_en_herstel",
+        "voer_systeem_en_engineering_uit",
     }
 )
 

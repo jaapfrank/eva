@@ -778,63 +778,81 @@ class ApplianceFastPathEngine:
                 "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
             }
 
-        # 2. Hardware / CPU / RAM / disk / services health check
-        if re.search(
-            r"\b(?:check|controleer|hoe\s+staat|wat\s+is\s+de\s+status\s+van)\b.*\b(?:systeem|hardware|geheugen|ram|cpu|processor|schijfruimte|services|poorten)\b",
-            low,
-        ) or re.search(r"\b(?:systeemstatus|hardwarestatus)\b", low):
+        # 2. Hardware / CPU / RAM / disk / services / Home Assistant / errors health check
+        if (
+            re.search(
+                r"\b(?:check|controleer|hoe\s+(?:staat|gaat)|wat\s+is\s+de\s+status(?:\s+van)?|zijn\s+er)\b.*\b(?:systeem|hardware|geheugen|ram|cpu|processor|schijfruimte|services|poorten|home\s*assistant|fouten|storingen|problemen)\b",
+                low,
+            )
+            or re.search(r"\b(?:systeemstatus|hardwarestatus|systeemcheck|ben\s+je\s+vastgelopen)\b", low)
+        ) and not re.search(r"\b(?:maak|bouw|installeer|koppel|wijzig|pas\s+aan|schakel|zet)\b", low):
             diag = hub.aide2.diagnose_and_self_heal(auto_repair=False)
             hw = diag["checks"].get("hardware") or {}
             svcs = diag["checks"].get("services_and_ports") or {}
             up_cnt = sum(1 for v in svcs.values() if v)
             sh_b = diag["checks"].get("smart_home_bridge") or {}
+            open_inc = len(diag.get("open_incidents") or [])
             ha_bit = ""
             if sh_b.get("configured"):
                 ha_bit = (
-                    " Home Assistant is verbonden."
+                    f" Home Assistant ({sh_b.get('url', 'lokaal')}) is online en geautoriseerd."
                     if sh_b.get("token_status") == "ok"
-                    else f" Let op: Home Assistant meldt {sh_b.get('token_status')}."
+                    else f" Let op: Home Assistant ({sh_b.get('url', 'lokaal')}) meldt {sh_b.get('token_status')}."
                 )
+            elif "home assistant" in low or "homeassistant" in low:
+                ha_bit = " Home Assistant heeft nog geen actief token gekoppeld."
+            inc_bit = f" Open incidenten: {open_inc}." if open_inc else " Geen openstaande fouten."
+            ms = max(1, round((time.monotonic() - t0) * 1000))
             reply = (
-                f"Systeemcheck klaar ({max(1, round((time.monotonic() - t0) * 1000))} ms): "
+                f"Systeemcheck klaar ({ms} ms): "
                 f"load {_fmt_nl_num(hw.get('load_1m', 0), 2)} op {hw.get('cpu_cores', '?')} kernen, "
                 f"{_fmt_nl_num(hw.get('ram_available_gib', 0), 1)} van {_fmt_nl_num(hw.get('ram_total_gib', 0), 1)} GiB RAM vrij, "
-                f"{_fmt_nl_num(hw.get('disk_free_gib', 0), 0)} GiB schijfruimte vrij en {up_cnt}/{len(svcs)} poorten actief.{ha_bit}"
+                f"{_fmt_nl_num(hw.get('disk_free_gib', 0), 0)} GiB schijfruimte vrij en {up_cnt}/{len(svcs)} poorten actief.{ha_bit}{inc_bit}"
             )
             return {
                 "reply_text": reply,
                 "fastpath_kind": "system_health_check",
                 "stage_refresh": False,
-                "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
+                "latency_ms": ms,
             }
 
-        # 3. Quick overview of installed custom skills, vault services & LAN discovery
+        # 3. Quick overview of installed custom skills, Atelier creations, vault services & LAN/ESPHome discovery
         if re.search(
-            r"\b(?:welke\s+(?:eigen\s+)?(?:vaardigheden|skills)|scan\s+(?:mijn\s+|het\s+|ons\s+)?(?:thuis)?netwerk|wat\s+zit\s+er\s+in\s+(?:de\s+|mijn\s+)?kluis|welke\s+koppelingen\s+(?:heb\s+je|staan\s+er))\b",
+            r"\b(?:welke\s+(?:eigen\s+)?(?:vaardigheden|skills|creaties|apps)|scan\s+(?:mijn\s+|het\s+|ons\s+)?(?:thuis)?netwerk|wat\s+zit\s+er\s+in\s+(?:de\s+|mijn\s+)?kluis|welke\s+(?:koppelingen|apparaten)\s+(?:heb\s+je|staan\s+er|zie\s+je))\b",
             low,
-        ):
-            wants_lan = "netwerk" in low or "scan" in low
+        ) and not re.search(r"\b(?:maak|bouw|samenvoeg|voeg\s+samen|compileer|download)\b", low):
+            wants_lan = any(w in low for w in ("netwerk", "scan", "apparaten"))
             ov = hub.discover_overview(scan_lan=wants_lan)
             caps = ov.get("custom_capabilities") or []
-            svcs = [s for s in (ov.get("configured_services") or []) if s.get("has_credential")]
+            svcs = [s for s in (ov.get("configured_vault_services") or ov.get("configured_services") or []) if s.get("has_credential")]
+            creations = hub.list_creations(include_hidden=True)
             cap_names = [str(c.get("capability_id") or "") for c in caps if c.get("capability_id")]
             svc_names = [str(s.get("title") or s.get("service_id") or "") for s in svcs]
             parts: list[str] = []
-            if cap_names:
-                parts.append(f"{len(cap_names)} eigen Python-vaardigheden actief ({', '.join(cap_names[:5])})")
+            if "creatie" in low or "apps" in low:
+                cr_titles = [f"{c.get('titel')} (/creaties/{c.get('slug')})" for c in creations[:5] if c.get("slug")]
+                parts.append(f"{len(creations)} creaties in mijn Atelier ({', '.join(cr_titles)})" if cr_titles else "nog geen creaties in mijn Atelier")
             else:
-                parts.append("nog geen eigen Python-vaardigheden opgeslagen")
+                parts.append(
+                    f"{len(cap_names)} eigen Python-vaardigheden actief ({', '.join(cap_names[:5])})"
+                    if cap_names
+                    else "nog geen eigen Python-vaardigheden opgeslagen"
+                )
+                if creations:
+                    parts.append(f"{len(creations)} Atelier-creaties klaar")
             if svc_names:
                 parts.append(f"gekoppelde kluisdiensten: {', '.join(svc_names[:5])}")
             if wants_lan:
-                disc = ov.get("lan_discovery") or {}
                 lan_bits = []
-                if (disc.get("unifi_console") or {}).get("reachable"):
-                    lan_bits.append(f"UniFi op {disc['unifi_console'].get('ip')}")
-                if (disc.get("home_assistant") or {}).get("reachable"):
-                    lan_bits.append("Home Assistant bereikbaar op poort 8123")
+                if (ov.get("unifi_console_detected") or {}).get("reachable"):
+                    lan_bits.append(f"UniFi op {ov['unifi_console_detected'].get('ip')}")
+                if (ov.get("home_assistant_detected") or {}).get("reachable"):
+                    lan_bits.append(f"Home Assistant op {ov['home_assistant_detected'].get('ip') or 'poort 8123'}")
+                disc_devs = ov.get("discovered_lan_devices") or []
+                if disc_devs:
+                    lan_bits.append(f"{len(disc_devs)} ontdekte LAN-apparaten")
                 if lan_bits:
-                    parts.append("op je netwerk gezien: " + " en ".join(lan_bits))
+                    parts.append("op je netwerk: " + ", ".join(lan_bits))
             ms = max(1, round((time.monotonic() - t0) * 1000))
             return {
                 "reply_text": f"Direct gecheckt ({ms} ms): " + "; ".join(parts) + ".",

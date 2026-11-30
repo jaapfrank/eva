@@ -4454,6 +4454,21 @@ with sync_playwright() as pw:
                     source=f"engineering:{script_fname}",
                     error_text=(proc.stderr or proc.stdout or f"exit {proc.returncode}")[-400:],
                 )
+            published_artifact: dict[str, Any] | None = None
+            clean_target = target_name.strip().lstrip("/\\")
+            if ok and clean_target and not clean_target.lower().endswith(".py"):
+                cand_out = (eng_dir / clean_target).resolve()
+                if str(cand_out).startswith(str(eng_dir.resolve())) and cand_out.is_file() and not cand_out.is_symlink():
+                    pub_res = self.handle_engineering_tool(
+                        {
+                            "actie": "publiceer_bestand_naar_atelier",
+                            "doel_bestand_of_slug": clean_target,
+                            "titel": titel or clean_target,
+                            "code_of_commando": (proc.stdout or "").strip()[-240:],
+                        }
+                    )
+                    if pub_res.get("ok"):
+                        published_artifact = pub_res
             return {
                 "ok": ok,
                 "returncode": proc.returncode,
@@ -4461,8 +4476,13 @@ with sync_playwright() as pw:
                 "stdout": (proc.stdout or "")[-12_000:],
                 "stderr": (proc.stderr or "")[-4_000:],
                 "workspace_files": self._list_engineering_files(),
+                "published_artifact": published_artifact,
                 "summary_nl": (
-                    f"Python script `{script_fname}` geslaagd ({len(self._list_engineering_files())} bestanden in werkmap)."
+                    (
+                        f"Python script `{script_fname}` geslaagd én direct gepubliceerd op `{published_artifact['download_url']}`!"
+                        if published_artifact
+                        else f"Python script `{script_fname}` geslaagd ({len(self._list_engineering_files())} bestanden in werkmap)."
+                    )
                     if ok
                     else f"Python script `{script_fname}` gaf foutcode {proc.returncode}: {(proc.stderr or proc.stdout or '').strip()[:140]}"
                 ),

@@ -496,27 +496,36 @@ class ApplianceSetupService:
         return changed
 
     def _boot_self_heal_services(self, contracts_repaired: bool) -> None:
-        """Auto-heal `eva2-local-gateway` and `eva2-local-core` on startup if sealed contracts drifted or Core is down."""
+        """Auto-heal `eva2-local-gateway`, `eva2-local-core`, and `eva2-local-worker` on startup if sealed contracts drifted or services are down."""
         time.sleep(1.5)
         if self.dry_run_apply or os.name == "nt" or not (self.runtime_root / "runtime.env").is_file():
             return
         try:
+            env_txt = (self.runtime_root / "runtime.env").read_text(encoding="utf-8", errors="ignore")
+            worker_enabled = "EVA_DELEGATED_WORK_ENABLED=true" in env_txt
             if not contracts_repaired:
                 # Give an already-starting `eva2-local-core.service` time to finish importing before restarting
                 wait_until = time.monotonic() + 26.0
                 while time.monotonic() < wait_until:
                     if self._runtime_health().get("core_ready"):
-                        return
+                        break
                     act = self._run(["systemctl", "is-active", "eva2-local-core.service"])
                     if (act.stdout or "").strip() not in {"active", "activating"}:
                         break
                     time.sleep(2.0)
             health = self._runtime_health()
             if contracts_repaired or not health.get("core_ready"):
-                self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service"])
+                self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service", "eva2-local-worker.service"])
                 self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-gateway.service"])
                 time.sleep(1.0)
                 self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
+                if worker_enabled:
+                    self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-worker.service"])
+            elif worker_enabled:
+                w_act = self._run(["systemctl", "is-active", "eva2-local-worker.service"])
+                if (w_act.stdout or "").strip() not in {"active", "activating"}:
+                    self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-worker.service"])
+                    self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-worker.service"])
         except Exception:
             pass
 
@@ -2539,9 +2548,11 @@ class ApplianceSetupService:
         )
         env_vals.update(gw_env)
 
-        # Always run Eva's full conversation brain + Hindsight recall (never downgrade to Sol/low)
-        env_vals.pop("EVA_CONVERSATION_CONTACT_MODEL", None)
-        env_vals.pop("EVA_CONVERSATION_CONTACT_REASONING_EFFORT", None)
+        # Configure fast contact_model = full Astra brain at 'low' effort so upfront 3.5s Hindsight
+        # recall is deferred unless explicitly searched (`search_personal_memory`), while preserving
+        # prompt prefix caching across multi-step tool phases!
+        env_vals["EVA_CONVERSATION_CONTACT_MODEL"] = env_vals["EVA_CONVERSATION_MODEL"]
+        env_vals["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "low"
 
         # Activate background Research & Digital Worker when Codex model lease is active AND digital_work module is enabled
         lease_file = self.runtime_root / "model-lease" / "auth.json"
@@ -2557,7 +2568,7 @@ class ApplianceSetupService:
             env_vals["EVA_DELEGATED_DIGITAL_ENABLED"] = "true"
             env_vals["EVA_MODEL_ACCESS_LEASE_FILE"] = str(lease_file)
             env_vals["EVA_DELEGATED_WORKER_ID"] = "eva2-local-worker"
-            env_vals["EVA_DELEGATED_WORK_POLL_SECONDS"] = "2.5"
+            env_vals["EVA_DELEGATED_WORK_POLL_SECONDS"] = "0.35"
             if voice_mod.get("enabled") and lease_file.is_file():
                 hw_cfg_path = self._provision_household_work_files(state, lease_file=lease_file)
                 if hw_cfg_path is not None:

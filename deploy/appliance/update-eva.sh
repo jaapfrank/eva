@@ -94,18 +94,32 @@ EOF
     EVA_PY="$(command -v python3 || true)"
   fi
   if [ -n "$EVA_PY" ] && [ -d "/var/lib/eva2-local" ]; then
+    if [ -d "/var/lib/eva2-local/private" ]; then
+      chown -R "$EVA_USER:$EVA_GROUP" /var/lib/eva2-local/private 2>/dev/null || true
+      chmod 0700 /var/lib/eva2-local/private 2>/dev/null || true
+      chmod 0600 /var/lib/eva2-local/private/*.json 2>/dev/null || true
+    fi
+    if [ -f "/var/lib/eva2-local/runtime.env" ]; then
+      chown "$EVA_USER:$EVA_GROUP" /var/lib/eva2-local/runtime.env 2>/dev/null || true
+      chmod 0600 /var/lib/eva2-local/runtime.env 2>/dev/null || true
+    fi
     sudo -u "$EVA_USER" PYTHONPATH="$EVA_REPO_DIR/src" "$EVA_PY" -c '
 from pathlib import Path
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.operations.appliance_mcp_gateway import build_appliance_gateway_catalog
 from eva.operations.installer_identity_storage import atomic_write_private
-import json
+import json, os
 rt = Path("/var/lib/eva2-local")
 priv = rt / "private"
 if priv.is_dir():
-    atomic_write_private(priv / "mcp-gateway-catalog.json", canonical_json_bytes(build_appliance_gateway_catalog()))
+    os.chmod(priv, 0o700)
+    cat_p = priv / "mcp-gateway-catalog.json"
+    if cat_p.is_file():
+        os.chmod(cat_p, 0o600)
+    atomic_write_private(cat_p, canonical_json_bytes(build_appliance_gateway_catalog()))
     vp_p, rp_p = priv / "household-voice-policy.json", priv / "household-research-policy.json"
     if vp_p.is_file() and rp_p.is_file():
+        os.chmod(rp_p, 0o600)
         vp = json.loads(vp_p.read_text(encoding="utf-8"))
         rp = json.loads(rp_p.read_text(encoding="utf-8"))
         if isinstance(vp, dict) and isinstance(rp, dict):
@@ -116,6 +130,22 @@ if priv.is_dir():
             rp["effective_at"] = str(vp["effective_at"])
             rp["expires_at"] = str(vp["expires_at"])
             atomic_write_private(rp_p, (json.dumps(rp, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+env_p = rt / "runtime.env"
+if env_p.is_file():
+    kv = {}
+    for ln in env_p.read_text(encoding="utf-8").splitlines():
+        if "=" in ln and not ln.lstrip().startswith("#"):
+            k, v = ln.split("=", 1)
+            kv[k.strip()] = v.strip()
+    if kv:
+        mdl = kv.get("EVA_CONVERSATION_MODEL", "gpt-6.2-astra")
+        kv["EVA_CONVERSATION_REASONING_EFFORT"] = "low"
+        kv["EVA_CONVERSATION_CONTACT_MODEL"] = mdl
+        kv["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "low"
+        if "EVA_DELEGATED_WORK_POLL_SECONDS" in kv:
+            kv["EVA_DELEGATED_WORK_POLL_SECONDS"] = "0.35"
+        os.chmod(env_p, 0o600)
+        atomic_write_private(env_p, ("\n".join(f"{k}={kv[k]}" for k in sorted(kv)) + "\n").encode("utf-8"))
 ' 2>/dev/null || true
   fi
 
@@ -125,7 +155,7 @@ if priv.is_dir():
   if systemctl is-enabled --quiet eva2-local-core.service 2>/dev/null || systemctl is-active --quiet eva2-local-core.service 2>/dev/null || [ -f /etc/systemd/system/eva2-local-core.service ]; then
     systemctl restart eva2-local-core.service 2>/dev/null || true
   fi
-  if systemctl is-active --quiet eva2-local-worker.service 2>/dev/null; then
+  if systemctl is-enabled --quiet eva2-local-worker.service 2>/dev/null || systemctl is-active --quiet eva2-local-worker.service 2>/dev/null || [ -f /etc/systemd/system/eva2-local-worker.service ]; then
     systemctl restart eva2-local-worker.service 2>/dev/null || true
   fi
   if systemctl is-active --quiet eva2-local-owner.service 2>/dev/null; then

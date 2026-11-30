@@ -280,6 +280,18 @@ class McpGatewayToolPlanner:
         self._verify_on_demand = verify_on_demand
         self.action_names = tuple(self._specs)
 
+    def contact_reply_allowed(
+        self, turn: ConversationTurn, receipt: object
+    ) -> bool:
+        del turn
+        call = getattr(receipt, "call", None)
+        output = getattr(receipt, "output", None)
+        return (
+            getattr(call, "name", None) in self._specs
+            and isinstance(output, dict)
+            and output.get("status") == "verified"
+        )
+
     async def prepare(
         self, turn: ConversationTurn, call: ConversationActionCall
     ) -> ConversationToolPreparation:

@@ -381,6 +381,34 @@ class Aide2SelfEvolutionEngine:
                         ports_status[key] = _tcp_ok("127.0.0.1", int(key.rsplit("_", 1)[1]))
                         repaired_actions.append(f"Service `{unit_name}` automatisch herstart en hersteld")
 
+            if Path("/etc/systemd/system/eva2-local-worker.service").is_file():
+                w_st = subprocess.run(
+                    ["systemctl", "is-active", "eva2-local-worker.service"],  # noqa: S603,S607
+                    capture_output=True,
+                    text=True,
+                    timeout=4.0,
+                    check=False,
+                )
+                ports_status["delegated_worker"] = (w_st.stdout or "").strip() == "active"
+                if not ports_status["delegated_worker"]:
+                    subprocess.run(
+                        ["sudo", "-n", "systemctl", "reset-failed", "eva2-local-worker.service"],  # noqa: S603,S607
+                        capture_output=True,
+                        text=True,
+                        timeout=6.0,
+                        check=False,
+                    )
+                    w_res = subprocess.run(
+                        ["sudo", "-n", "systemctl", "restart", "eva2-local-worker.service"],  # noqa: S603,S607
+                        capture_output=True,
+                        text=True,
+                        timeout=12.0,
+                        check=False,
+                    )
+                    if w_res.returncode == 0:
+                        ports_status["delegated_worker"] = True
+                        repaired_actions.append("Service `eva2-local-worker.service` automatisch herstart en gesynchroniseerd")
+
         checks["services_and_ports"] = ports_status
 
         # D. Home Assistant LAN & Token Probe
