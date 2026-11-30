@@ -157,6 +157,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     .close-x {
       background: rgba(15, 23, 42, 0.7); border: 1px solid var(--border);
       color: var(--muted); border-radius: 9px; padding: 4px 9px; font-size: 0.85rem; cursor: pointer;
+      white-space: nowrap; flex-shrink: 0;
     }
     .close-x:hover { color: #fff; border-color: var(--accent); }
 
@@ -297,11 +298,20 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       animation: slideIn 0.18s ease-out;
     }
     .cmd-grid {
-      display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-top: 8px;
+      display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 7px; margin-top: 8px;
     }
     .cmd-grid .pill {
-      justify-content: flex-start; padding: 9px 11px; border-radius: 12px;
-      font-size: 0.79rem; width: 100%; background: rgba(15, 23, 42, 0.78);
+      justify-content: flex-start; padding: 9px 10px; border-radius: 12px;
+      font-size: 0.78rem; width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+      background: rgba(15, 23, 42, 0.78);
+    }
+    .cmd-grid .pill > span {
+      min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    }
+    .mobile-only { display: none; }
+    .mob-quick-strip { display: none; }
+    .transcript-panel[hidden], .atelier-modal[hidden], .cmd-popover[hidden], .spatial-stage[hidden] {
+      display: none !important;
     }
 
     /* Right Generative Spatial Card Stage */
@@ -401,12 +411,15 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       box-shadow: 0 0 14px rgba(56, 189, 248, 0.24);
     }
     .atelier-topbar {
-      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
       padding: 11px 16px; border-bottom: 1px solid rgba(148, 163, 184, 0.2);
       background: rgba(10, 19, 38, 0.9); flex-wrap: wrap;
     }
     .atelier-tabs {
-      display: flex; align-items: center; gap: 6px; overflow-x: auto; max-width: 68vw; scrollbar-width: none;
+      display: flex; align-items: center; gap: 6px; overflow-x: auto; flex: 1; min-width: 0; max-width: 100%; scrollbar-width: none;
+    }
+    .atelier-tabs .pill {
+      max-width: 215px; overflow: hidden; text-overflow: ellipsis;
     }
     .atelier-tabs::-webkit-scrollbar { display: none; }
     .atelier-stage-body {
@@ -534,27 +547,116 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
     }
     @media (max-width: 760px) {
+      .hide-mobile { display: none !important; }
+      .mobile-only { display: inline-flex; }
+      .top-hud {
+        top: calc(8px + env(safe-area-inset-top, 0px));
+        left: calc(8px + env(safe-area-inset-left, 0px));
+        right: calc(8px + env(safe-area-inset-right, 0px));
+        flex-wrap: nowrap; gap: 5px; align-items: center;
+      }
+      .hud-group { flex-wrap: nowrap; gap: 4px; min-width: 0; }
+      .top-hud .pill { padding: 5px 8px; font-size: 0.72rem; }
+      #hud-pulse-tag, #btn-wizard, #btn-wake-sentinel, #btn-audio-toggle { display: none !important; }
+      body:not(.guest-mode) #btn-guest-mode { display: none !important; }
+      body.guest-mode #cmd-hud-lbl { display: none; }
+
+      .mob-quick-strip {
+        display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px;
+        margin: 8px 0 4px; padding-bottom: 8px; border-bottom: 1px solid var(--border);
+      }
+      .mob-quick-strip .pill {
+        justify-content: center; padding: 7px 6px; border-radius: 11px; font-size: 0.73rem;
+        min-width: 0; overflow: hidden; text-overflow: ellipsis;
+      }
+      .cmd-popover {
+        left: 8px; right: 8px; width: auto;
+        max-height: calc(100dvh - var(--hud-clear-top, 50px) - 104px);
+        overflow-y: auto; padding: 12px; border-radius: 18px;
+      }
+
+      #btn-screen-share, .chip[data-action="screen-copilot"] { display: none !important; }
+      .bottom-dock,
       body.drawer-open .bottom-dock,
-      body.spatial-open:not(.drawer-open) .bottom-dock,
-      body.spatial-open:not(.drawer-open) .transcript-panel {
-        left: 50%; width: min(700px, calc(100vw - 20px));
+      body.spatial-open:not(.drawer-open) .bottom-dock {
+        left: 8px; right: 8px; width: auto; transform: none;
+        bottom: calc(8px + env(safe-area-inset-bottom, 0px)); gap: 5px;
+      }
+      .chips-row { gap: 5px; padding: 0 2px 1px; max-width: 100%; }
+      .chip { padding: 4px 8px; font-size: 0.69rem; }
+      .input-bar { gap: 5px; padding: 5px 6px; width: 100%; max-width: 100%; min-width: 0; }
+      #btn-mic { width: 36px; height: 36px; font-size: 0.98rem; }
+      #btn-cam-look, #btn-transcript-toggle { width: 32px; height: 32px; font-size: 0.85rem; }
+      .talk-input { font-size: 0.80rem; padding: 4px 2px; }
+      .send-btn { padding: 7px 11px; font-size: 0.78rem; white-space: nowrap; flex-shrink: 0; }
+
+      .speech-halo {
+        left: 11px; right: 11px; width: auto; transform: none;
+        bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+      }
+      .speech-bubble {
+        padding: 9px 13px; font-size: 0.84rem; line-height: 1.42; max-height: 112px; border-radius: 16px;
       }
       body.drawer-open .speech-halo,
       body.spatial-open:not(.drawer-open) .speech-halo {
         display: none !important;
       }
+
       .stage-drawer, .spatial-stage {
-        left: 10px; right: 10px; width: auto;
-        top: var(--hud-clear-top, calc(96px + env(safe-area-inset-top, 0px)));
-        bottom: calc(122px + env(safe-area-inset-bottom, 0px));
+        left: 8px; right: 8px; width: auto;
+        top: var(--hud-clear-top, calc(50px + env(safe-area-inset-top, 0px)));
+        bottom: calc(98px + env(safe-area-inset-bottom, 0px));
       }
+      .stage-drawer { padding: 13px 14px; border-radius: 18px; }
+      .drawer-head { margin-bottom: 9px; }
+      .drawer-head h2 { font-size: 0.95rem; line-height: 1.25; }
+      .card-sec { padding: 10px 11px; margin-bottom: 9px; }
+      .integ-tabs-row {
+        flex-wrap: nowrap !important; overflow-x: auto; scrollbar-width: none; padding-bottom: 4px;
+      }
+      .integ-tabs-row::-webkit-scrollbar { display: none; }
+
+      .spatial-seg-bar { align-items: center; gap: 4px; padding: 4px 5px; }
+      .spatial-seg-btn { padding: 6px 5px; font-size: 0.70rem; }
+      .spatial-close-mob {
+        width: 27px; height: 27px; border-radius: 50%; border: 1px solid rgba(148, 163, 184, 0.34);
+        background: rgba(15, 23, 42, 0.92); color: #e2e8f0; font-size: 0.76rem;
+        align-items: center; justify-content: center; flex-shrink: 0; cursor: pointer;
+      }
+      .spatial-card { padding: 12px 13px; border-radius: 17px; }
+      .atelier-inline-frame { display: none !important; }
+
+      .atelier-modal {
+        inset: calc(6px + env(safe-area-inset-top, 0px)) 6px calc(6px + env(safe-area-inset-bottom, 0px)) 6px;
+        border-radius: 18px;
+      }
+      .atelier-topbar { padding: 8px 10px; gap: 6px; }
+      .atelier-topbar-actions { width: 100%; justify-content: space-between; order: 1; }
+      .atelier-tabs { flex: 1 1 100%; order: 2; }
+      .atelier-footbar { padding: 7px 9px; gap: 6px; }
+      #atelier-footbar-label { display: none !important; }
+
+      .transcript-panel:not([hidden]),
+      body.spatial-open:not(.drawer-open) .transcript-panel:not([hidden]) {
+        left: 8px; right: 8px; width: auto; transform: none;
+        top: var(--hud-clear-top, calc(50px + env(safe-area-inset-top, 0px)));
+        bottom: calc(98px + env(safe-area-inset-bottom, 0px));
+        max-height: none; display: flex; flex-direction: column;
+        padding: 12px 13px; border-radius: 18px;
+      }
+      #transcript-list { flex: 1; overflow-y: auto; }
     }
     @media (max-width: 560px) {
-      #btn-screen-share { display: none !important; }
-      .input-bar { gap: 5px; padding: 6px 7px; }
-      .mic-btn { width: 35px; height: 35px; font-size: 0.95rem; }
-      .talk-input { font-size: 0.86rem; }
-      .send-btn { padding: 8px 12px; font-size: 0.8rem; }
+      .spheres-grid, .uv-two-col { grid-template-columns: 1fr !important; }
+    }
+    @media (max-width: 760px) and (max-height: 480px) {
+      #context-chips-row { display: none !important; }
+      .bottom-dock,
+      body.drawer-open .bottom-dock,
+      body.spatial-open:not(.drawer-open) .bottom-dock { bottom: 5px; }
+      .speech-halo { bottom: 56px; }
+      .speech-bubble { max-height: 64px; padding: 7px 11px; font-size: 0.79rem; }
+      .stage-drawer, .spatial-stage, .transcript-panel:not([hidden]) { bottom: 56px !important; }
     }
 
     /* 21.5" UniFi Connect Wall-Display Kiosk Mode (/?kiosk=1) */
@@ -577,23 +679,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     /* Unified Eva Pocket Mobile Mode (/?pocket=1) */
     body.pocket-mode #btn-main-display,
     body.pocket-mode #btn-screen-share,
+    body.pocket-mode .chip[data-action="screen-copilot"],
     body.pocket-mode a[href="/beheer"] {
       display: none !important;
-    }
-    body.pocket-mode .top-hud {
-      gap: 4px;
-    }
-    body.pocket-mode .pill {
-      padding: 6px 10px; font-size: 0.76rem;
-    }
-    body.pocket-mode .mic-btn {
-      width: 48px; height: 48px; font-size: 1.2rem;
-    }
-    body.pocket-mode .stage-drawer {
-      left: 8px; right: 8px; width: auto;
-      top: calc(52px + env(safe-area-inset-top, 0px));
-      bottom: calc(118px + env(safe-area-inset-bottom, 0px));
-      padding: 15px;
     }
   </style>
 </head>
@@ -633,16 +721,22 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         🔊 <span id="audio-label">Stem aan</span>
       </button>
       <button type="button" class="pill" id="btn-command-hub" title="Open Regie, Koppelingen, Gezin &amp; Instellingen (Ctrl+K)">
-        🎛️ <span>Regie</span>
+        🎛️ <span id="cmd-hud-lbl">Regie</span>
       </button>
     </div>
   </header>
 
   <!-- Unified Command & Settings Popover (keeps main stage 100% clutter-free!) -->
   <div class="cmd-popover" id="command-hub-popover" hidden>
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px; gap:8px;">
       <strong style="font-size:0.84rem; color:#e0f2fe;">🎛️ Eva Regie &amp; Instellingen</strong>
-      <span style="font-size:0.7rem; color:var(--muted);">Esc / Ctrl+K</span>
+      <span class="hide-mobile" style="font-size:0.7rem; color:var(--muted);">Esc / Ctrl+K</span>
+      <button type="button" class="close-x mobile-only" id="btn-close-cmd-pop" style="padding:3px 8px; font-size:0.76rem;">Sluit ✕</button>
+    </div>
+    <div class="mob-quick-strip">
+      <button type="button" class="pill" id="mob-btn-wake">👂 <span id="mob-wake-lbl">Hé Eva</span></button>
+      <button type="button" class="pill active-cyan" id="mob-btn-audio">🔊 <span id="mob-audio-lbl">Stem aan</span></button>
+      <button type="button" class="pill" id="mob-btn-guest">🥂 <span id="mob-guest-lbl">Visite</span></button>
     </div>
     <div class="cmd-grid">
       <button type="button" class="pill" id="btn-smart-home" title="Koppel UniFi, Protect, Agenda, E-mail, Home Assistant of bekijk Eva's eigen vaardigheden">
@@ -684,9 +778,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
   <section class="atelier-modal" id="atelier-modal" hidden>
     <div class="atelier-topbar">
       <div class="atelier-tabs" id="atelier-tabs"></div>
-      <div style="display:flex; align-items:center; gap:7px;">
-        <a href="#" target="_blank" rel="noopener" class="btn-ghost" id="atelier-open-ext" style="padding:5px 10px; font-size:0.76rem;">↗ Nieuw tabblad</a>
-        <a href="#" class="btn-ghost" id="atelier-download-link" style="padding:5px 10px; font-size:0.76rem;">⬇ Download</a>
+      <div class="atelier-topbar-actions" style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+        <strong class="mobile-only" style="font-size:0.8rem; color:#bae6fd; margin-right:auto;">🎨 Eva Studio</strong>
+        <a href="#" target="_blank" rel="noopener" class="btn-ghost" id="atelier-open-ext" style="padding:5px 9px; font-size:0.75rem; white-space:nowrap;">↗ <span class="hide-mobile">Nieuw tabblad</span><span class="mobile-only">Open</span></a>
+        <a href="#" class="btn-ghost" id="atelier-download-link" style="padding:5px 9px; font-size:0.75rem; white-space:nowrap;">⬇<span class="hide-mobile"> Download</span></a>
         <button type="button" class="close-x" id="btn-close-atelier">Sluit ✕</button>
       </div>
     </div>
@@ -699,9 +794,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       </div>
     </div>
     <form class="atelier-footbar" id="atelier-iterate-form">
-      <span style="font-size:0.8rem; color:#7dd3fc; font-weight:700; white-space:nowrap;">✨ Samen doorbouwen:</span>
-      <input type="text" id="atelier-iterate-in" class="talk-input" style="background:rgba(2,6,23,0.78); border:1px solid var(--border); border-radius:999px; padding:7px 13px; font-size:0.84rem;" placeholder="Vraag Eva om aan te passen of uit te breiden…" />
-      <button type="submit" class="send-btn" style="padding:7px 14px; font-size:0.8rem;">Pas aan ↵</button>
+      <span id="atelier-footbar-label" style="font-size:0.8rem; color:#7dd3fc; font-weight:700; white-space:nowrap;">✨ Samen doorbouwen:</span>
+      <input type="text" id="atelier-iterate-in" class="talk-input" style="background:rgba(2,6,23,0.78); border:1px solid var(--border); border-radius:999px; padding:7px 12px; font-size:0.82rem;" placeholder="✨ Vraag Eva om aan te passen…" />
+      <button type="submit" class="send-btn" style="padding:7px 13px; font-size:0.8rem; white-space:nowrap; flex-shrink:0;">Pas aan ↵</button>
     </form>
   </section>
 
@@ -1216,7 +1311,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       const onResize = () => {
         renderer.setSize(window.innerWidth, window.innerHeight, false);
-        camera.aspect = window.innerWidth / Math.max(1, window.innerHeight);
+        const aspect = window.innerWidth / Math.max(1, window.innerHeight);
+        camera.aspect = aspect;
+        camera.position.z = aspect < 0.95 ? Math.min(4.28, 2.75 / Math.max(0.60, aspect * 1.12)) : 2.75;
+        camera.position.y = aspect < 0.95 ? 1.29 : 1.36;
         camera.updateProjectionMatrix();
       };
       window.addEventListener('resize', onResize);
@@ -2458,6 +2556,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       } else {
         lbl.textContent = 'Hé Eva · Aan';
       }
+      if ($('mob-btn-wake')) $('mob-btn-wake').classList.toggle('active-cyan', wakeSentinelEnabled);
+      if ($('mob-wake-lbl')) $('mob-wake-lbl').textContent = wakeSentinelEnabled ? 'Hé Eva AAN' : 'Hé Eva';
       const drwBtn = $('btn-rt-toggle-wake');
       if (drwBtn) {
         drwBtn.textContent = wakeSentinelEnabled
@@ -2723,18 +2823,21 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
     function syncLiveCallUi(stateText = null) {
       const active = !!liveCallSession;
+      const isMob = window.innerWidth <= 760;
       $('btn-mic').classList.toggle('recording', active);
       $('btn-live-call').classList.toggle('active-guest', active);
       $('btn-live-call').classList.toggle('active-emerald', !active);
-      $('live-call-label').textContent = active ? 'Stop Gesprek' : 'Live Gesprek';
+      $('live-call-label').textContent = isMob ? (active ? 'Stop' : 'Live') : (active ? 'Stop Gesprek' : 'Live Gesprek');
       if ($('btn-rt-test-call')) {
         $('btn-rt-test-call').textContent = active ? '🎙️ Beëindig Live Gesprek' : '🎙️ Start nu Live Gesprek';
       }
-      $('talk-input').placeholder = active
-        ? '🟢 Doorlopend gesprek actief — praat gewoon door of onderbreek Eva met je stem…'
-        : (wakeSentinelEnabled
-            ? '👂 Zeg gewoon "Hé Eva" om handsfree te praten, of typ hier je vraag…'
-            : 'Klik op 🎙️ voor doorlopend live gesprek, of typ Nederlands tegen Eva…');
+      $('talk-input').placeholder = isMob
+        ? (active ? '🟢 Live — praat of typ…' : 'Praat of typ tegen Eva…')
+        : (active
+            ? '🟢 Doorlopend gesprek actief — praat gewoon door of onderbreek Eva met je stem…'
+            : (wakeSentinelEnabled
+                ? '👂 Zeg gewoon "Hé Eva" om handsfree te praten, of typ hier je vraag…'
+                : 'Klik op 🎙️ voor doorlopend live gesprek, of typ Nederlands tegen Eva…'));
       syncWakeSentinelUi();
       if (stateText) $('eva-subtitle').textContent = stateText;
     }
@@ -3505,9 +3608,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         </button>
       `);
       if (browser.active || !creations.length) {
+        const bSuffix = (window.innerWidth > 760 && browser.title) ? ' · ' + escapeHtml(browser.title.slice(0, 28)) : '';
         tabButtons.push(`
           <button type="button" class="pill ${activeAtelierTab === '__browser__' ? 'active-cyan' : ''}" data-at-tab="__browser__">
-            🌐 Eigen Browser${browser.title ? ' · ' + escapeHtml(browser.title.slice(0, 28)) : ''}
+            🌐 Eigen Browser${bSuffix}
           </button>
         `);
       }
@@ -3858,8 +3962,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const anyContent = !!(haAlertHtml || astraCardHtml || atelierCardHtml || browserCardHtml || autonomyCardHtml || spatialCardHtmls.length || familyBoardHtml);
       hasActiveSpatialCards = anyContent;
       const cardCountBadge = allCreations.length + (browser.active ? 1 : 0) + spCards.length + (astraStream ? 1 : 0) + (haBroken ? 1 : 0);
+      const isMobStage = window.innerWidth <= 760;
       if ($('spatial-hud-label')) {
-        $('spatial-hud-label').textContent = cardCountBadge > 0 ? `Atelier & Podium (${cardCountBadge})` : 'Gezinsbord';
+        $('spatial-hud-label').textContent = isMobStage
+          ? (cardCountBadge > 0 ? `Podium (${cardCountBadge})` : 'Podium')
+          : (cardCountBadge > 0 ? `Atelier & Podium (${cardCountBadge})` : 'Gezinsbord');
       }
       if ($('btn-spatial-toggle')) {
         $('btn-spatial-toggle').classList.toggle('active-cyan', spatialVisible && hasActiveSpatialCards);
@@ -3875,6 +3982,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             <button type="button" class="spatial-seg-btn ${activeSpatialTab === 'focus' ? 'active' : ''}" data-seg-tab="focus">✨ Actueel</button>
             <button type="button" class="spatial-seg-btn ${activeSpatialTab === 'atelier' ? 'active' : ''}" data-seg-tab="atelier">🎨 Atelier${allCreations.length ? ` (${allCreations.length})` : ''}</button>
             <button type="button" class="spatial-seg-btn ${activeSpatialTab === 'gezin' ? 'active' : ''}" data-seg-tab="gezin">🧭 Geest &amp; Gezin</button>
+            <button type="button" class="spatial-close-mob mobile-only" id="btn-close-spatial-mob" title="Terug naar 3D Eva">✕</button>
           </div>
         `);
         if (activeSpatialTab === 'atelier') {
@@ -3937,6 +4045,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           renderSpatialStage();
         };
       });
+      if ($('btn-close-spatial-mob')) {
+        $('btn-close-spatial-mob').onclick = () => {
+          spatialVisible = false;
+          renderSpatialStage();
+        };
+      }
 
       if (astraStream && $('astra-preview-card-video')) {
         $('astra-preview-card-video').srcObject = astraStream;
@@ -4093,7 +4207,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       const famNames = (hh.family_members || []).filter(Boolean);
       const householdLabel = famNames.length ? `${hh.owner_name || 'Jaap'} & ${famNames.join(', ')}` : (hh.owner_name || 'Thuis');
-      $('hud-eva-name').textContent = `${eva.display_name || 'Eva'} · ${householdLabel}`;
+      $('hud-eva-name').innerHTML = `<span>${escapeHtml(eva.display_name || 'Eva')}</span><span class="hide-mobile"> · ${escapeHtml(householdLabel)}</span>`;
       if ($('hud-pulse-tag')) {
         $('hud-pulse-tag').textContent = hh.guest_mode_active
           ? 'Privéschild'
@@ -4106,16 +4220,19 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const customCaps = stage.integrations?.capabilities || [];
       const totalConnected = (haHealthy ? 1 : 0) + vaultSvcs.filter(s => s.has_credential).length;
       $('btn-smart-home').classList.toggle('active-emerald', totalConnected > 0);
+      const isMobHud = window.innerWidth <= 760;
       $('ha-hud-label').textContent = sh.health_status === 'auth_invalid'
-        ? '⚠️ HA Token vernieuwen'
+        ? (isMobHud ? '⚠️ HA Sleutel' : '⚠️ HA Sleutel (401)')
         : (totalConnected > 0
-            ? `Koppelingen (${totalConnected})${customCaps.length ? ' · ' + customCaps.length + ' skills' : ''}`
+            ? `Koppelingen (${totalConnected})${!isMobHud && customCaps.length ? ' · ' + customCaps.length + ' skills' : ''}`
             : (sh.lan_detected?.reachable || stage.integrations?.unifi_detected?.reachable ? 'Koppelingen (gevonden!)' : 'Koppelingen & Kluis'));
 
       const guestOn = !!hh.guest_mode_active;
       document.body.classList.toggle('guest-mode', guestOn);
       $('btn-guest-mode').classList.toggle('active-guest', guestOn);
-      $('guest-mode-label').textContent = guestOn ? 'Privéschild AAN' : 'Visite';
+      $('guest-mode-label').textContent = guestOn ? (isMobHud ? 'Privé' : 'Privéschild AAN') : 'Visite';
+      if ($('mob-btn-guest')) $('mob-btn-guest').classList.toggle('active-guest', guestOn);
+      if ($('mob-guest-lbl')) $('mob-guest-lbl').textContent = guestOn ? 'Privé AAN' : 'Visite';
       $('hud-dot').classList.toggle('warn', guestOn);
 
       if (guestOn) {
@@ -4589,7 +4706,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             <div style="font-size:0.79rem; color:var(--muted); margin-bottom:10px; line-height:1.45;">
               ${escapeHtml(shint)}
             </div>
-            <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+            <div class="uv-two-col" style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
               <div class="field">
                 <label>Naam</label>
                 <input id="uv-title" type="text" value="${escapeHtml(stitle)}" />
@@ -4722,7 +4839,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       return `
         ${pendingBanner}
-        <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:11px;">${presetTabs}</div>
+        <div class="integ-tabs-row" style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:11px;">${presetTabs}</div>
         ${formHtml}
         ${svcsHtml}
         ${capsHtml}
@@ -5012,7 +5129,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       $('drawer-title').textContent = `🪄 Kennismaking · Stap ${wizardStep} van 6`;
       $('wiz-hud-label').textContent = stage.wizard_completed ? 'Wizard' : `Kennismaking (${wizardStep}/6)`;
 
-      const labels = ['1. Brein', '2. Jij', '3. Stem', '4. Sfeer', '5. Modules & Huis', '6. Klaar'];
+      const fullLabels = ['1. Brein', '2. Jij', '3. Stem', '4. Sfeer', '5. Modules & Huis', '6. Klaar'];
+      const labels = window.innerWidth <= 560
+        ? fullLabels.map((lbl, idx) => (idx === 4 ? '5. Huis' : lbl))
+        : fullLabels;
       const stepperHtml = `<div class="wiz-steps">${labels.map((lbl, idx) => {
         const s = idx + 1;
         const cls = s === wizardStep ? 'active' : (s < wizardStep ? 'done' : '');
@@ -6396,11 +6516,31 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       navigator.wakeLock?.request?.('screen').catch(() => {});
     }
 
+    if ($('btn-close-cmd-pop')) {
+      $('btn-close-cmd-pop').onclick = () => {
+        if ($('command-hub-popover')) $('command-hub-popover').hidden = true;
+      };
+    }
+    if ($('mob-btn-wake')) {
+      $('mob-btn-wake').onclick = () => $('btn-wake-sentinel')?.click();
+    }
+    if ($('mob-btn-audio')) {
+      $('mob-btn-audio').onclick = () => $('btn-audio-toggle')?.click();
+    }
+    if ($('mob-btn-guest')) {
+      $('mob-btn-guest').onclick = () => {
+        if ($('command-hub-popover')) $('command-hub-popover').hidden = true;
+        $('btn-guest-mode')?.click();
+      };
+    }
+
     $('btn-audio-toggle').onclick = () => {
       audioEnabled = !audioEnabled;
       userUnlockedAudio = true;
       $('btn-audio-toggle').classList.toggle('active-cyan', audioEnabled);
       $('audio-label').textContent = audioEnabled ? 'Stem aan' : 'Stil';
+      if ($('mob-btn-audio')) $('mob-btn-audio').classList.toggle('active-cyan', audioEnabled);
+      if ($('mob-audio-lbl')) $('mob-audio-lbl').textContent = audioEnabled ? 'Stem aan' : 'Stil';
       const rtAudio = $('rt-remote-audio');
       if (rtAudio) rtAudio.muted = !audioEnabled;
       if (!audioEnabled) stopSpeaking();
@@ -6572,10 +6712,24 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
     window.addEventListener('pagehide', () => closeUnifiedVoiceWire(true));
 
-    window.addEventListener('resize', () => syncTopHudClearance());
+    let wasMobileViewport = window.innerWidth <= 760;
+    window.addEventListener('resize', () => {
+      const nowMob = window.innerWidth <= 760;
+      if (wasMobileViewport !== nowMob) {
+        spatialVisible = !nowMob;
+        wasMobileViewport = nowMob;
+      }
+      syncTopHudClearance();
+      syncLiveCallUi();
+      if (stage) {
+        applyStageState(stage, { preserveDrawerInputs: true });
+      }
+      if ($('atelier-modal') && !$('atelier-modal').hidden) renderAtelierModal();
+    });
 
     async function boot() {
       syncTopHudClearance();
+      syncLiveCallUi();
       boot3DEva();
       const d = await refreshStage();
       if (!d) return;
@@ -6785,7 +6939,10 @@ MEMBER_WELCOME_HTML = """<!doctype html>
 
       const onResize = () => {
         renderer.setSize(window.innerWidth, window.innerHeight, false);
-        camera.aspect = window.innerWidth / Math.max(1, window.innerHeight);
+        const aspect = window.innerWidth / Math.max(1, window.innerHeight);
+        camera.aspect = aspect;
+        camera.position.z = aspect < 0.95 ? Math.min(4.28, 2.75 / Math.max(0.60, aspect * 1.12)) : 2.75;
+        camera.position.y = aspect < 0.95 ? 1.29 : 1.36;
         camera.updateProjectionMatrix();
       };
       window.addEventListener('resize', onResize);
