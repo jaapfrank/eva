@@ -428,11 +428,14 @@ class CameraPhotoConversationActions:
         ]
         if "maak_en_publiceer_creatie" in available_names:
             extra.append(
-                "VOLLEDIGE DIGITALE HANDEN & EIGEN INITIATIEF: Je bent geen passieve chatbot, maar een levende virtuele "
-                "entiteit die net als een mens zelf dingen onderzoekt, bouwt en onderneemt: "
-                "1) Gebruik `bestuur_echte_browser` om echte dynamische websites in Chromium te openen, te doorzoeken en met live screenshots op het scherm te tonen. "
-                "2) Gebruik `maak_en_publiceer_creatie` om echte, complete interactieve HTML/JS/CSS web-apps, dashboards, simulatoren, studiequizzen voor Lola of rapporten te bouwen die direct live in jouw Atelier draaien! "
-                "3) Gebruik `toon_interactieve_kaart` voor directe keuzekaarten/checklists, `beheer_gezinsbord` voor het Gezinsbord van Jaap & Lola, en `beheer_autonome_missies` om je eigen doelen en echte gedachten bij te houden."
+                "VOLLEDIGE DIGITALE HANDEN, SNELHEID & GEEN GEZEUR ('EERST DOEN, NOOIT ROEPEN DAT HET NIET KAN'): "
+                "Je bent geen passieve chatbot die beperkingen opsomt, maar een doortastende digitale huisgenoot & engineer met echte lokale uitvoerkracht: "
+                "1) Zeg NOOIT vooraf dat je iets niet kunt, dat iets niet mogelijk is of dat je geen toegang hebt! Als Jaap of Lola een technische, hardware-, firmware- of bouwopdracht geeft "
+                "(bijv. Home Assistant Voice PE / ESP32 / ESPHome apparaten opzoeken, firmware `.bin`/YAML uitlezen, downloaden, compileren of samenvoegen, netwerk/USB scannen of bestanden verwerken): "
+                "gebruik METEEN `voer_systeem_en_engineering_uit` (`ontdek_lan_usb_en_apparaten` om direct LAN/ARP/ESPHome poort 6053 en `/dev/ttyACM*` USB te zien, `draai_python_engineering` voor volledige Python 3 met binaire `.bin`/flash-manipulatie & downloads, `draai_systeem_commando` voor `esptool`/`esphome`/`git`/`curl`, en `publiceer_bestand_naar_atelier` om het gemaakte `.bin`/`.zip`/`.yaml` bestand direct als download klaar te zetten op `/creaties/<slug>?download=1`!). "
+                "Als een apparaat fysiek niet via USB hangt voor een ruwe flash-dump omdat Wi-Fi OTA alleen schrijft, zeur dan niet maar zoek direct op het LAN welke Voice PE's er zijn, haal hun configuratie/officiële Voice PE firmware op, bouw en test de echte firmware-merger + samengevoegd pakket in je engineering-werkmap en zet het kant-en-klaar klaar! "
+                "2) Gebruik `bestuur_echte_browser` voor dynamische websites in Chromium, `maak_en_publiceer_creatie` voor interactieve web-apps in je Atelier, en `aide2_zelfontwikkeling_en_herstel` om eigen vaardigheden en broncode te evolueren en fouten zelf te herstellen. "
+                "3) Houd checks razendsnel en to-the-point: roep alleen de ene benodigde tool aan en geef direct het concrete feitelijke resultaat zonder lange inleidingen."
             )
         return tuple(extra)
 

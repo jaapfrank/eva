@@ -709,9 +709,9 @@ class ApplianceFastPathEngine:
             return None
         low = text.lower()
 
-        # Never hijack creation/modification/connection/research requests
+        # Never hijack creation/modification/connection/research/engineering requests
         if re.search(
-            r"\b(?:schrijf|programmeer|bouw\s+een|maak\s+een\s+nieuwe|ontwerp|pas\s+aan|koppel|verbind|waarom|leg\s+uit|herinner|weet\s+je\s+nog|zoek\s+op\s+internet|morgen|maandag|dinsdag|woensdag|donderdag|vrijdag|weekend)\b",
+            r"\b(?:schrijf|programmeer|bouw\w*|maak\s+een\s+nieuwe|ontwerp|pas\s+aan|koppel|verbind|waarom|leg\s+uit|herinner|weet\s+je\s+nog|zoek\s+op\s+internet|samenvoeg\w*|voeg\s+samen|firmware|flash|compileer|evolueer|aide2|update\s+jezelf|morgen|maandag|dinsdag|woensdag|donderdag|vrijdag|weekend)\b",
             low,
         ):
             return None
@@ -727,11 +727,121 @@ class ApplianceFastPathEngine:
             if fb_hit is not None:
                 return fb_hit
 
-        # C. Check unambiguous local LAN Home Assistant reads & controls
+        # C. Instant local checks (<85ms): hardware/services, skills/kluis/netwerk, and active opdrachten!
+        if not guest_mode:
+            sys_hit = self._try_fast_system_and_status_turn(text, low, owner_name=owner_name)
+            if sys_hit is not None:
+                return sys_hit
+
+        # D. Check unambiguous local LAN Home Assistant reads & controls
         if not guest_mode:
             ha_hit = self._try_fast_home_assistant_turn(text, low, owner_name=owner_name)
             if ha_hit is not None:
                 return ha_hit
+
+        return None
+
+    def _try_fast_system_and_status_turn(
+        self, text: str, low: str, *, owner_name: str
+    ) -> dict[str, Any] | None:
+        """Execute pure status/check queries locally in <90ms instead of a 15-30s cloud round-trip."""
+        t0 = time.monotonic()
+        hub = self._hub()
+
+        # 1. Active tasks / "waar ben je mee bezig?" / "welke opdrachten lopen er?"
+        if re.search(
+            r"\b(?:waar\s+ben\s+je\s+(?:nu\s+)?mee\s+bezig|welke\s+(?:opdrachten|taken)\s+(?:lopen|draaien|doe\s+je)|wat\s+ben\s+je\s+aan\s+het\s+doen)\b",
+            low,
+        ):
+            led = hub.get_task_ledger()
+            items = list(led.get("items") or [])
+            running = [t for t in items if t.get("status") == "running" and t.get("prompt") != text]
+            done = [t for t in items if t.get("status") != "running"]
+            if running:
+                cur = running[0]
+                steps = cur.get("steps") or []
+                step_bit = f" (laatste stap: {steps[-1].get('label')})" if steps else ""
+                reply = f"Ik ben nu bezig met: '{cur.get('prompt')}' ({cur.get('elapsed_s', 1)}s){step_bit}."
+            elif done:
+                last_d = done[0]
+                st_nl = "afgerond" if last_d.get("status") == "completed" else "niet gelukt"
+                reply = (
+                    f"Er loopt op dit moment geen open opdracht. Mijn laatste opdracht ('{str(last_d.get('prompt'))[:70]}') "
+                    f"is {st_nl}: {str(last_d.get('outcome') or '')[:140]}"
+                )
+            else:
+                reply = f"Er lopen op dit moment geen opdrachten op de achtergrond, {owner_name} — ik sta direct klaar!"
+            return {
+                "reply_text": reply,
+                "fastpath_kind": "tasks_status_check",
+                "stage_refresh": True,
+                "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
+            }
+
+        # 2. Hardware / CPU / RAM / disk / services health check
+        if re.search(
+            r"\b(?:check|controleer|hoe\s+staat|wat\s+is\s+de\s+status\s+van)\b.*\b(?:systeem|hardware|geheugen|ram|cpu|processor|schijfruimte|services|poorten)\b",
+            low,
+        ) or re.search(r"\b(?:systeemstatus|hardwarestatus)\b", low):
+            diag = hub.aide2.diagnose_and_self_heal(auto_repair=False)
+            hw = diag["checks"].get("hardware") or {}
+            svcs = diag["checks"].get("services_and_ports") or {}
+            up_cnt = sum(1 for v in svcs.values() if v)
+            sh_b = diag["checks"].get("smart_home_bridge") or {}
+            ha_bit = ""
+            if sh_b.get("configured"):
+                ha_bit = (
+                    " Home Assistant is verbonden."
+                    if sh_b.get("token_status") == "ok"
+                    else f" Let op: Home Assistant meldt {sh_b.get('token_status')}."
+                )
+            reply = (
+                f"Systeemcheck klaar ({max(1, round((time.monotonic() - t0) * 1000))} ms): "
+                f"load {_fmt_nl_num(hw.get('load_1m', 0), 2)} op {hw.get('cpu_cores', '?')} kernen, "
+                f"{_fmt_nl_num(hw.get('ram_available_gib', 0), 1)} van {_fmt_nl_num(hw.get('ram_total_gib', 0), 1)} GiB RAM vrij, "
+                f"{_fmt_nl_num(hw.get('disk_free_gib', 0), 0)} GiB schijfruimte vrij en {up_cnt}/{len(svcs)} poorten actief.{ha_bit}"
+            )
+            return {
+                "reply_text": reply,
+                "fastpath_kind": "system_health_check",
+                "stage_refresh": False,
+                "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
+            }
+
+        # 3. Quick overview of installed custom skills, vault services & LAN discovery
+        if re.search(
+            r"\b(?:welke\s+(?:eigen\s+)?(?:vaardigheden|skills)|scan\s+(?:mijn\s+|het\s+|ons\s+)?(?:thuis)?netwerk|wat\s+zit\s+er\s+in\s+(?:de\s+|mijn\s+)?kluis|welke\s+koppelingen\s+(?:heb\s+je|staan\s+er))\b",
+            low,
+        ):
+            wants_lan = "netwerk" in low or "scan" in low
+            ov = hub.discover_overview(scan_lan=wants_lan)
+            caps = ov.get("custom_capabilities") or []
+            svcs = [s for s in (ov.get("configured_services") or []) if s.get("has_credential")]
+            cap_names = [str(c.get("capability_id") or "") for c in caps if c.get("capability_id")]
+            svc_names = [str(s.get("title") or s.get("service_id") or "") for s in svcs]
+            parts: list[str] = []
+            if cap_names:
+                parts.append(f"{len(cap_names)} eigen Python-vaardigheden actief ({', '.join(cap_names[:5])})")
+            else:
+                parts.append("nog geen eigen Python-vaardigheden opgeslagen")
+            if svc_names:
+                parts.append(f"gekoppelde kluisdiensten: {', '.join(svc_names[:5])}")
+            if wants_lan:
+                disc = ov.get("lan_discovery") or {}
+                lan_bits = []
+                if (disc.get("unifi_console") or {}).get("reachable"):
+                    lan_bits.append(f"UniFi op {disc['unifi_console'].get('ip')}")
+                if (disc.get("home_assistant") or {}).get("reachable"):
+                    lan_bits.append("Home Assistant bereikbaar op poort 8123")
+                if lan_bits:
+                    parts.append("op je netwerk gezien: " + " en ".join(lan_bits))
+            ms = max(1, round((time.monotonic() - t0) * 1000))
+            return {
+                "reply_text": f"Direct gecheckt ({ms} ms): " + "; ".join(parts) + ".",
+                "fastpath_kind": "overview_fast_check",
+                "stage_refresh": False,
+                "latency_ms": ms,
+            }
 
         return None
 

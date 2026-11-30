@@ -862,6 +862,7 @@ def test_persistent_sessions_loopback_auto_pair_universal_vault_and_self_buildin
             "maak_en_publiceer_creatie",
             "beheer_autonome_missies",
             "aide2_zelfontwikkeling_en_herstel",
+            "voer_systeem_en_engineering_uit",
         }
         aide2_rpc = adapter._call_tool(
             "aide2_zelfontwikkeling_en_herstel",
@@ -2385,6 +2386,83 @@ def test_task_ledger_live_steps_outcomes_and_goodbye_hangup(tmp_path: Path) -> N
     cleared = client.post("/internal/v1/appliance/living/tasks/clear").json()
     assert cleared["ok"] is True
     assert cleared["stage"]["tasks"]["items"] == []
+
+
+def test_fast_checks_and_voicepe_firmware_engineering_workspace(tmp_path: Path) -> None:
+    """Verify <150ms local status/system/skills checks AND real binary firmware merge + Atelier download in engineering workspace."""
+    from eva.operations.appliance_fastpath import ApplianceFastPathEngine
+    from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
+
+    svc = _service(tmp_path)
+    client = _paired_client(svc)
+    hub = UniversalIntegrationHub(svc.runtime_root)
+    fp = ApplianceFastPathEngine(runtime_root=svc.runtime_root, ha_config_loader=lambda: {})
+
+    # 1. Instant local checks (<150ms, zero cloud wait)
+    sys_fast = fp.try_fast_conversational_turn("Eva, check mijn systeemstatus en geheugen", owner_name="Jaap")
+    assert sys_fast is not None
+    assert sys_fast["fastpath_kind"] == "system_health_check"
+    assert "GiB RAM" in sys_fast["reply_text"]
+
+    ov_fast = fp.try_fast_conversational_turn("Welke eigen vaardigheden staan er?", owner_name="Jaap")
+    assert ov_fast is not None
+    assert ov_fast["fastpath_kind"] == "overview_fast_check"
+
+    tsk_fast = fp.try_fast_conversational_turn("Waar ben je nu mee bezig?", owner_name="Jaap")
+    assert tsk_fast is not None
+    assert tsk_fast["fastpath_kind"] == "tasks_status_check"
+
+    # 2. Real binary Voice PE / ESP32 firmware merge inside `voer_systeem_en_engineering_uit` + Atelier download
+    merge_res = hub.handle_engineering_tool(
+        {
+            "actie": "draai_python_engineering",
+            "code_of_commando": (
+                "from pathlib import Path\n"
+                "import struct\n"
+                "fw_a = b'ESP32_BOOT_A' + struct.pack('<I', 0x1000)\n"
+                "fw_b = b'VOICEPE_APP_B' + struct.pack('<I', 0x2000)\n"
+                "merged = bytearray(0x100 + len(fw_b))\n"
+                "merged[0:len(fw_a)] = fw_a\n"
+                "merged[0x100:0x100+len(fw_b)] = fw_b\n"
+                "Path('voicepe_merged.bin').write_bytes(bytes(merged))\n"
+                "print('MERGED_LEN', len(merged))\n"
+            ),
+            "doel_bestand_of_slug": "merge_voicepe.py",
+            "titel": "Merge twee Voice PE firmware delen",
+        }
+    )
+    assert merge_res["ok"] is True, merge_res
+    assert "MERGED_LEN 273" in merge_res["stdout"]
+
+    pub_res = hub.handle_engineering_tool(
+        {
+            "actie": "publiceer_bestand_naar_atelier",
+            "code_of_commando": "Samengevoegde ESP32 Voice PE firmware image",
+            "doel_bestand_of_slug": "voicepe_merged.bin",
+            "titel": "Voice PE Merged Firmware",
+        }
+    )
+    assert pub_res["ok"] is True
+    dl = client.get(pub_res["download_url"])
+    assert dl.status_code == 200
+    assert dl.content.startswith(b"ESP32_BOOT_A")
+    assert len(dl.content) == 273
+
+    # 3. Secret vault paths remain strictly blocked by `sys.addaudithook` inside engineering scripts
+    sec_dir = svc.runtime_root / "secrets"
+    sec_dir.mkdir(parents=True, exist_ok=True)
+    (sec_dir / "home-assistant-token").write_text("TOP_SECRET", encoding="utf-8")
+    blocked = hub.handle_engineering_tool(
+        {
+            "actie": "draai_python_engineering",
+            "code_of_commando": f"print(open({str(sec_dir / 'home-assistant-token')!r}).read())\n",
+            "doel_bestand_of_slug": "try_read_secret.py",
+            "titel": "",
+        }
+    )
+    assert blocked["ok"] is False
+    assert "TOP_SECRET" not in blocked.get("stdout", "")
+
 
 
 

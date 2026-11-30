@@ -65,16 +65,21 @@ _SAFE_SKILL_IMPORTS = frozenset(
         "math",
         "re",
         "base64",
+        "binascii",
         "hashlib",
         "hmac",
         "datetime",
         "csv",
+        "io",
         "statistics",
+        "struct",
         "decimal",
         "collections",
         "itertools",
         "urllib.parse",
         "xml.etree.ElementTree",
+        "zipfile",
+        "zlib",
     }
 )
 _FORBIDDEN_SKILL_NAMES = frozenset(
@@ -299,6 +304,7 @@ def validate_capability_python_ast(source_code: str) -> ast.Module:
 
 _ISOLATED_CAPABILITY_RUNNER = """
 import base64
+import binascii
 import collections
 import csv
 import datetime
@@ -307,15 +313,19 @@ import hashlib
 import html
 from html.parser import HTMLParser
 import hmac
+import io
 import itertools
 import json
 import math
 import re
 import statistics
+import struct
 import sys
 import types
 import urllib.parse
 import xml.etree.ElementTree as ET
+import zipfile
+import zlib
 
 try:
     import resource
@@ -353,6 +363,11 @@ _SAFE_MODULES = {
     "itertools": types.SimpleNamespace(
         islice=itertools.islice, chain=itertools.chain, groupby=itertools.groupby, product=itertools.product
     ),
+    "struct": types.SimpleNamespace(pack=struct.pack, unpack=struct.unpack, calcsize=struct.calcsize),
+    "zlib": types.SimpleNamespace(compress=zlib.compress, decompress=zlib.decompress, crc32=zlib.crc32),
+    "binascii": types.SimpleNamespace(hexlify=binascii.hexlify, unhexlify=binascii.unhexlify, crc32=binascii.crc32),
+    "io": types.SimpleNamespace(BytesIO=io.BytesIO, StringIO=io.StringIO),
+    "zipfile": types.SimpleNamespace(ZipFile=zipfile.ZipFile, ZIP_DEFLATED=zipfile.ZIP_DEFLATED),
 }
 
 def _safe_import(name, globals_=None, locals_=None, fromlist=(), level=0):
@@ -401,10 +416,10 @@ class _CapabilityContext:
         return self._rpc({"rpc": "set_state", "data": data})
 
 _safe_builtins = {
-    "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
-    "enumerate": enumerate, "Exception": Exception, "float": float,
-    "int": int, "isinstance": isinstance, "len": len, "list": list,
-    "max": max, "min": min, "range": range, "reversed": reversed, "round": round,
+    "abs": abs, "all": all, "any": any, "bool": bool, "bytes": bytes, "bytearray": bytearray,
+    "chr": chr, "dict": dict, "enumerate": enumerate, "Exception": Exception, "float": float,
+    "hex": hex, "int": int, "isinstance": isinstance, "len": len, "list": list,
+    "max": max, "min": min, "ord": ord, "range": range, "reversed": reversed, "round": round,
     "RuntimeError": RuntimeError, "set": set, "sorted": sorted,
     "str": str, "sum": sum, "tuple": tuple, "ValueError": ValueError,
     "zip": zip, "__import__": _safe_import,
@@ -1058,6 +1073,61 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "voer_systeem_en_engineering_uit",
+        "operation_kind": "invoke",
+        "description": (
+            "Eva's echte lokale Engineering-, Firmware-, LAN/USB- & Python-werkplaats (`/var/lib/eva2-local/work/model-providers/engineering-workspace`). "
+            "Gebruik deze tool METEEN (zeg NOOIT eerst 'dat kan ik niet'!) wanneer Jaap of Lola een technische, hardware-, firmware-, "
+            "data-, netwerk- of bouwopdracht geeft — zoals Home Assistant Voice PE / ESP32 / ESPHome apparaten zoeken, firmware (.bin / .uf2 / YAML) "
+            "ophalen, inspecteren, compileren of samenvoegen, LAN/USB-apparaten scannen, binaire bestanden verwerken of CLI-tools uitvoeren: "
+            "- `actie='ontdek_lan_usb_en_apparaten'`: scan direct de ARP-netwerktabel (`ip neigh`), open ESPHome/Voice PE poorten (`6053`, `6052`, `80`, `8123`), "
+            "  aangesloten USB-seriële poorten (`/dev/ttyACM*`, `/dev/ttyUSB*`, `lsusb`) en beschikbare tools (`esptool`, `esphome`, `git`, `curl`, `python3`). "
+            "- `actie='draai_python_engineering'`: voer volledige Python 3 code (`code_of_commando`) uit in je engineering-werkmap met echte bestandsopslag, "
+            "  binaire verwerking (`bytes`, `bytearray`, `struct`, `zlib`, `zipfile`, `tarfile`, `hashlib`), LAN/HTTPS downloads (`urllib.request`, `socket`, `http.client`) en `pathlib`! "
+            "- `actie='draai_systeem_commando'`: voer een engineering CLI-commando (`esptool`, `esptool.py`, `esphome`, `git`, `curl`, `ip`, `ping`, `avahi-browse`, `lsusb`, `arecord`, `aplay`, `ffmpeg`, `sha256sum`, `file`, `tar`, `zip`, `unzip`) uit in de engineering-werkmap. "
+            "- `actie='publiceer_bestand_naar_atelier'`: publiceer een gegenereerd bestand uit je engineering-werkmap (`doel_bestand_of_slug`, bijv. 'voicepe_merged.bin', 'voicepe_bundle.zip' of 'voicepe.yaml') direct als 1-klik download in `/creaties/<slug>?download=1`!"
+        ),
+        "completion_guidance": (
+            "Koppel concreet, vlot en zonder excuses terug wat je echt hebt ontdekt, gebouwd of samengevoegd (inclusief downloadlink `/creaties/<slug>` wanneer je een bestand hebt klaargezet)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "actie": {
+                    "type": "string",
+                    "enum": [
+                        "ontdek_lan_usb_en_apparaten",
+                        "draai_python_engineering",
+                        "draai_systeem_commando",
+                        "publiceer_bestand_naar_atelier",
+                    ],
+                },
+                "code_of_commando": {
+                    "type": "string",
+                    "maxLength": 48000,
+                    "description": "Volledige Python 3 code bij `draai_python_engineering`, CLI-commando bij `draai_systeem_commando`, of samenvatting bij `publiceer_bestand_naar_atelier` (anders '').",
+                },
+                "doel_bestand_of_slug": {
+                    "type": "string",
+                    "maxLength": 120,
+                    "description": "Bestandsnaam in engineering-workspace (bijv. 'merged_voicepe.bin' of 'bundle.zip') bij `publiceer_bestand_naar_atelier`, of optionele scriptnaam (anders '').",
+                },
+                "titel": {
+                    "type": "string",
+                    "maxLength": 120,
+                    "description": "Korte Nederlandse titel voor het resultaat of downloadbestand (anders '').",
+                },
+            },
+            "required": [
+                "actie",
+                "code_of_commando",
+                "doel_bestand_of_slug",
+                "titel",
+            ],
+            "additionalProperties": False,
+        },
+    },
 )
 
 
@@ -1146,6 +1216,7 @@ class UniversalIntegrationHub:
         self.gateways_file = self.mp_dir / "mcp-registered-gateways.json"
         self.skills_index_file = self.mp_dir / "skills-index.json"
         self.task_ledger_file = self.mp_dir / "task-ledger.json"
+        self.engineering_dir = _ensure_private_dir(self.mp_dir / "engineering-workspace")
         self.aide2 = Aide2SelfEvolutionEngine(runtime_root=self.runtime_root)
         self._lock = threading.Lock()
 
@@ -1188,6 +1259,10 @@ class UniversalIntegrationHub:
             act = str(arguments.get("actie") or "diagnose")
             tgt = str(arguments.get("doel_pad_of_id") or "")[:30]
             lbl = f"🧬 AIDE² ({act}){': ' + tgt if tgt else ''}"
+        elif tool_name == "voer_systeem_en_engineering_uit":
+            act = str(arguments.get("actie") or "engineering")
+            tgt = str(arguments.get("titel") or arguments.get("doel_bestand_of_slug") or "")[:32]
+            lbl = f"⚙️ Engineering ({act}){': ' + tgt if tgt else ''}"
         elif tool_name == "beheer_gezinsbord":
             lbl = f"🏡 Gezinsbord ({arguments.get('actie') or 'bijwerken'})"
         elif tool_name == "beheer_gezins_kennisbank":
@@ -4201,6 +4276,347 @@ with sync_playwright() as pw:
 
         return {"ok": False, "message_nl": f"Onbekende AIDE² actie: {actie}"}
 
+    def _list_engineering_files(self) -> list[dict[str, Any]]:
+        files: list[dict[str, Any]] = []
+        if not self.engineering_dir.is_dir():
+            return files
+        for p in sorted(self.engineering_dir.rglob("*")):
+            if not p.is_file() or p.is_symlink() or p.name.startswith("."):
+                continue
+            rel = str(p.relative_to(self.engineering_dir)).replace("\\", "/")
+            try:
+                st = p.stat()
+                files.append({"path": rel, "size_bytes": int(st.st_size)})
+            except OSError:
+                continue
+            if len(files) >= 32:
+                break
+        return files
+
+    def _sanitized_engineering_env(self) -> dict[str, str]:
+        env: dict[str, str] = {}
+        for k, v in os.environ.items():
+            uk = k.upper()
+            if uk.startswith("EVA_") or any(s in uk for s in ("TOKEN", "SECRET", "PASSWORD", "KEY", "AUTH", "DSN")):
+                continue
+            env[k] = v
+        env["PYTHONUNBUFFERED"] = "1"
+        env["HOME"] = str(self.engineering_dir)
+        return env
+
+    def handle_engineering_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        """Execute real LAN/USB/ESPHome discovery, full Python 3 engineering scripts, CLI tools, and Atelier binary publishing."""
+        from concurrent.futures import ThreadPoolExecutor
+        import shlex
+        import shutil
+
+        actie = str(args.get("actie") or "ontdek_lan_usb_en_apparaten").strip().lower()
+        code_or_cmd = str(args.get("code_of_commando") or "")
+        target_name = str(args.get("doel_bestand_of_slug") or "").strip()
+        titel = str(args.get("titel") or "").strip()
+        eng_dir = _ensure_private_dir(self.engineering_dir)
+
+        if actie == "ontdek_lan_usb_en_apparaten":
+            lan_neighbors: list[dict[str, Any]] = []
+            candidate_ips: list[str] = []
+            if os.name != "nt" and shutil.which("ip"):
+                try:
+                    ip_out = subprocess.run(  # noqa: S603,S607
+                        ["ip", "-4", "neigh", "show"],
+                        capture_output=True,
+                        text=True,
+                        timeout=2.0,
+                        check=False,
+                    ).stdout
+                    for ln in (ip_out or "").splitlines():
+                        parts = ln.split()
+                        if parts and is_safe_lan_ipv4(parts[0]) and "FAILED" not in ln:
+                            mac = parts[parts.index("lladdr") + 1] if "lladdr" in parts and parts.index("lladdr") + 1 < len(parts) else ""
+                            state_n = parts[-1]
+                            lan_neighbors.append({"ip": parts[0], "mac": mac, "state": state_n})
+                            if parts[0] not in candidate_ips:
+                                candidate_ips.append(parts[0])
+                except Exception:
+                    pass
+
+            def _probe_host(ip_addr: str) -> dict[str, Any] | None:
+                open_ports: list[int] = []
+                for prt in (6053, 6052, 8123, 80):
+                    try:
+                        with socket.create_connection((ip_addr, prt), timeout=0.32):
+                            open_ports.append(prt)
+                    except OSError:
+                        pass
+                hostname = ""
+                try:
+                    hostname = socket.gethostbyaddr(ip_addr)[0]
+                except OSError:
+                    pass
+                if not open_ports and not hostname:
+                    return None
+                kind_hint = (
+                    "esphome_of_voice_pe"
+                    if 6053 in open_ports
+                    else ("esphome_dashboard" if 6052 in open_ports else ("home_assistant" if 8123 in open_ports else "lan_apparaat"))
+                )
+                return {"ip": ip_addr, "hostname": hostname, "open_ports": open_ports, "kind_hint": kind_hint}
+
+            probed_devices: list[dict[str, Any]] = []
+            if candidate_ips:
+                with ThreadPoolExecutor(max_workers=min(12, len(candidate_ips))) as pool:
+                    for item in pool.map(_probe_host, candidate_ips[:28]):
+                        if item is not None:
+                            probed_devices.append(item)
+
+            usb_serial: list[str] = []
+            if os.name != "nt":
+                for pat in ("/dev/ttyACM*", "/dev/ttyUSB*", "/dev/serial/by-id/*"):
+                    for p_dev in sorted(Path("/").glob(pat.lstrip("/"))):
+                        usb_serial.append(str(p_dev))
+            lsusb_lines: list[str] = []
+            if os.name != "nt" and shutil.which("lsusb"):
+                try:
+                    lsusb_out = subprocess.run(  # noqa: S603,S607
+                        ["lsusb"], capture_output=True, text=True, timeout=2.0, check=False
+                    ).stdout
+                    lsusb_lines = [x.strip() for x in (lsusb_out or "").splitlines() if x.strip()][:16]
+                except Exception:
+                    pass
+
+            cli_tools = {
+                tool_nm: bool(shutil.which(tool_nm))
+                for tool_nm in ("python3", "esptool.py", "esptool", "esphome", "pio", "git", "curl", "avahi-browse", "ffmpeg")
+            }
+            esphome_hits = [d for d in probed_devices if 6053 in (d.get("open_ports") or [])]
+            return {
+                "ok": True,
+                "summary_nl": (
+                    f"{len(lan_neighbors)} LAN-buren, {len(esphome_hits)} ESPHome/Voice-PE poort(en) (6053) "
+                    f"en {len(usb_serial)} USB-seriële poorten gevonden."
+                ),
+                "esphome_and_lan_services": probed_devices,
+                "lan_arp_neighbors": lan_neighbors[:32],
+                "usb_serial_ports": usb_serial,
+                "lsusb": lsusb_lines,
+                "available_cli_tools": cli_tools,
+                "workspace_dir": str(eng_dir),
+                "workspace_files": self._list_engineering_files(),
+            }
+
+        if actie == "draai_python_engineering":
+            if not code_or_cmd.strip():
+                return {"ok": False, "message_nl": "Geef Python 3 code op in `code_of_commando`."}
+            script_fname = re.sub(r"[^a-zA-Z0-9_.-]+", "_", target_name or "run_task.py").strip("._") or "run_task.py"
+            if not script_fname.endswith(".py"):
+                script_fname += ".py"
+            script_path = eng_dir / script_fname
+            _atomic_write_private_blob(script_path, code_or_cmd.encode("utf-8"))
+
+            blocked_roots = [
+                str((self.runtime_root / "secrets").resolve()),
+                str((self.runtime_root / "private").resolve()),
+                str(Path("/var/lib/eva2-local/secrets")),
+                str(Path("/var/lib/eva2-local/private")),
+                str(Path("/var/lib/eva2-appliance")),
+                "/.codex",
+                "/.ssh",
+            ]
+            guarded_runner = (
+                "import os, runpy, sys\n"
+                f"_BLOCKED = {blocked_roots!r}\n"
+                "def _audit(ev, args):\n"
+                "    if ev in ('open', 'os.listdir', 'os.scandir', 'os.remove', 'os.unlink', 'os.rename', 'os.replace') and args:\n"
+                "        p = args[0]\n"
+                "        if isinstance(p, (str, bytes, os.PathLike)):\n"
+                "            s = os.path.abspath(os.fsdecode(p)).replace('\\\\', '/')\n"
+                "            for b in _BLOCKED:\n"
+                "                bn = b.replace('\\\\', '/')\n"
+                "                if bn and (s == bn or s.startswith(bn.rstrip('/') + '/') or '/.codex' in s or '/.ssh' in s):\n"
+                "                    raise PermissionError(f'Afgeschermd systeempad: {bn}')\n"
+                "sys.addaudithook(_audit)\n"
+                f"runpy.run_path({str(script_path)!r}, run_name='__main__')\n"
+            )
+            try:
+                proc = subprocess.run(  # noqa: S603
+                    [sys.executable, "-I", "-c", guarded_runner],
+                    cwd=str(eng_dir),
+                    env=self._sanitized_engineering_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=45.0,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return {"ok": False, "message_nl": "Python engineering-script overschreed de tijdslimiet van 45s."}
+            ok = proc.returncode == 0
+            if not ok:
+                self.aide2.record_incident(
+                    source=f"engineering:{script_fname}",
+                    error_text=(proc.stderr or proc.stdout or f"exit {proc.returncode}")[-400:],
+                )
+            return {
+                "ok": ok,
+                "returncode": proc.returncode,
+                "script": script_fname,
+                "stdout": (proc.stdout or "")[-12_000:],
+                "stderr": (proc.stderr or "")[-4_000:],
+                "workspace_files": self._list_engineering_files(),
+                "summary_nl": (
+                    f"Python script `{script_fname}` geslaagd ({len(self._list_engineering_files())} bestanden in werkmap)."
+                    if ok
+                    else f"Python script `{script_fname}` gaf foutcode {proc.returncode}: {(proc.stderr or proc.stdout or '').strip()[:140]}"
+                ),
+            }
+
+        if actie == "draai_systeem_commando":
+            raw_cmd = code_or_cmd.strip()
+            if not raw_cmd:
+                return {"ok": False, "message_nl": "Geef het uit te voeren CLI-commando op in `code_of_commando`."}
+            for forbidden_frag in ("/var/lib/eva2-local/secrets", "/var/lib/eva2-local/private", "/var/lib/eva2-appliance", ".codex", ".ssh"):
+                if forbidden_frag in raw_cmd:
+                    return {"ok": False, "message_nl": "Toegang tot afgeschermde sleutelmap geweigerd."}
+            try:
+                argv = shlex.split(raw_cmd, posix=(os.name != "nt"))
+            except ValueError as exc:
+                return {"ok": False, "message_nl": f"Ongeldige commando-notatie: {exc}"}
+            if not argv:
+                return {"ok": False, "message_nl": "Leeg commando."}
+            prog = Path(argv[0]).name.lower()
+            allowed_progs = {
+                "esptool", "esptool.py", "esphome", "pio", "platformio",
+                "python", "python3", "pip", "pip3", "git", "curl",
+                "ip", "ping", "avahi-browse", "lsusb", "lsblk", "arecord", "aplay", "pactl",
+                "ffmpeg", "ffprobe", "sha256sum", "md5sum", "file", "strings", "tar", "zip", "unzip",
+            }
+            if prog not in allowed_progs:
+                return {
+                    "ok": False,
+                    "message_nl": (
+                        f"Programma '{prog}' staat niet in de directe CLI-lijst; gebruik `actie='draai_python_engineering'` "
+                        f"of één van: {', '.join(sorted(allowed_progs))}."
+                    ),
+                }
+            exe = sys.executable if prog in {"python", "python3"} else (shutil.which(argv[0]) or argv[0])
+            if prog in {"pip", "pip3"}:
+                full_argv = [sys.executable, "-m", "pip", *argv[1:]]
+            else:
+                full_argv = [exe, *argv[1:]]
+            try:
+                proc = subprocess.run(  # noqa: S603
+                    full_argv,
+                    cwd=str(eng_dir),
+                    env=self._sanitized_engineering_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=45.0,
+                    check=False,
+                )
+            except FileNotFoundError:
+                return {"ok": False, "message_nl": f"Tool `{prog}` is nog niet geïnstalleerd op dit systeem (tip: gebruik Python of installeer via `pip install --user`)."}
+            except subprocess.TimeoutExpired:
+                return {"ok": False, "message_nl": f"Commando `{prog}` duurde langer dan 45s."}
+            return {
+                "ok": proc.returncode == 0,
+                "returncode": proc.returncode,
+                "stdout": (proc.stdout or "")[-12_000:],
+                "stderr": (proc.stderr or "")[-4_000:],
+                "workspace_files": self._list_engineering_files(),
+                "summary_nl": (
+                    f"`{prog}` succesvol uitgevoerd."
+                    if proc.returncode == 0
+                    else f"`{prog}` eindigde met code {proc.returncode}: {(proc.stderr or proc.stdout or '').strip()[:140]}"
+                ),
+            }
+
+        if actie == "publiceer_bestand_naar_atelier":
+            rel_clean = target_name.lstrip("/\\")
+            cand_file = (eng_dir / rel_clean).resolve() if rel_clean else None
+            if cand_file is None or not str(cand_file).startswith(str(eng_dir.resolve())) or not cand_file.is_file() or cand_file.is_symlink():
+                return {
+                    "ok": False,
+                    "message_nl": f"Bestand '{target_name}' niet gevonden in engineering-workspace.",
+                    "beschikbare_bestanden": self._list_engineering_files(),
+                }
+            raw_bytes = cand_file.read_bytes()
+            if len(raw_bytes) > 64 * 1024 * 1024:
+                return {"ok": False, "message_nl": "Bestand is groter dan 64 MB."}
+            ext = cand_file.suffix.lower()
+            mime_map = {
+                ".html": "text/html; charset=utf-8",
+                ".yaml": "text/yaml; charset=utf-8",
+                ".yml": "text/yaml; charset=utf-8",
+                ".json": "application/json; charset=utf-8",
+                ".py": "text/x-python; charset=utf-8",
+                ".csv": "text/csv; charset=utf-8",
+                ".txt": "text/plain; charset=utf-8",
+                ".md": "text/markdown; charset=utf-8",
+                ".zip": "application/zip",
+                ".bin": "application/octet-stream",
+                ".uf2": "application/octet-stream",
+                ".elf": "application/octet-stream",
+            }
+            media_type = mime_map.get(ext, "application/octet-stream")
+            slug_base = re.sub(r"[^a-z0-9-]+", "-", (titel or cand_file.stem).lower()).strip("-")[:56] or "engineering-output"
+            if len(slug_base) < 3:
+                slug_base = f"{slug_base}-bestand"
+            cdir = _ensure_private_dir(self.creations_dir / slug_base)
+            safe_fname = re.sub(r"[^a-zA-Z0-9_.-]+", "_", cand_file.name)
+            _atomic_write_private_blob(cdir / safe_fname, raw_bytes)
+            sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+            now_iso = _utc_now_iso()
+            disp_title = (titel or cand_file.name)[:120]
+            summary_txt = re.sub(r"\s+", " ", code_or_cmd.strip())[:260] or f"Bestand {safe_fname} ({len(raw_bytes)} bytes, SHA-256 {sha256_hex[:12]}…)"
+            entry = {
+                "slug": slug_base,
+                "titel": disp_title,
+                "soort": "interactieve_webapp" if ext == ".html" else "engineering_artifact",
+                "samenvatting": summary_txt,
+                "filename": safe_fname,
+                "media_type": media_type,
+                "url": f"/creaties/{slug_base}",
+                "download_url": f"/creaties/{slug_base}?download=1",
+                "size_bytes": len(raw_bytes),
+                "sha256": sha256_hex,
+                "updated_at": now_iso,
+                "hidden_on_stage": ext != ".html",
+            }
+            with self._lock:
+                existing = [c for c in self.list_creations(include_hidden=True) if c.get("slug") != slug_base]
+                existing.insert(0, entry)
+                _write_private_json(self.creations_index_file, {"creations": existing[:16]})
+            self.handle_spatial_card_tool(
+                {
+                    "kaart_type": "metrics_overzicht",
+                    "titel": f"📦 Klaargezet: {disp_title}",
+                    "ondertitel": f"Download direct via /creaties/{slug_base}?download=1",
+                    "accent": "emerald",
+                    "metrics_json": json.dumps(
+                        [
+                            {"label": "Bestand", "waarde": safe_fname, "hint": media_type.split(";")[0]},
+                            {"label": "Grootte", "waarde": f"{round(len(raw_bytes) / 1024, 1)} KB", "hint": f"SHA-256: {sha256_hex[:10]}…"},
+                        ],
+                        ensure_ascii=False,
+                    ),
+                    "items_json": json.dumps(
+                        [{"tekst": summary_txt, "detail": f"Download: /creaties/{slug_base}?download=1", "klaar": True, "badge": "Gereed"}],
+                        ensure_ascii=False,
+                    ),
+                    "acties_json": "[]",
+                }
+            )
+            return {
+                "ok": True,
+                "slug": slug_base,
+                "filename": safe_fname,
+                "size_bytes": len(raw_bytes),
+                "sha256": sha256_hex,
+                "live_url": f"/creaties/{slug_base}",
+                "download_url": f"/creaties/{slug_base}?download=1",
+                "summary_nl": f"`{safe_fname}` ({len(raw_bytes)} bytes) gepubliceerd op `/creaties/{slug_base}?download=1`.",
+            }
+
+        return {"ok": False, "message_nl": f"Onbekende engineering-actie: {actie}"}
+
     def record_autonomous_cycle_completion(
         self, *, fallback_thought: str = "", latest_creation_slug: str = ""
     ) -> dict[str, Any]:
@@ -4568,6 +4984,8 @@ class _GatewayRequestHandler(BaseHTTPRequestHandler):
             return hub.handle_missions_tool(arguments)
         if tool_name == "aide2_zelfontwikkeling_en_herstel":
             return hub.handle_aide2_tool(arguments)
+        if tool_name == "voer_systeem_en_engineering_uit":
+            return hub.handle_engineering_tool(arguments)
         return {"ok": False, "message_nl": f"Onbekende gateway-tool: {tool_name}"}
 
 

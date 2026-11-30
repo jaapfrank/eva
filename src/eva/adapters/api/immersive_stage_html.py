@@ -4777,7 +4777,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             } else if (ev.type === 'final') {
               evaThinkingNow = false;
               setBackgroundStatusBanner('');
-              if (ev.stage) applyStageState(ev.stage, { preserveDrawerInputs: activeDrawer === 'wizard' });
+              if (ev.stage) {
+                applyStageState(ev.stage, { preserveDrawerInputs: activeDrawer === 'wizard' });
+              } else {
+                refreshStage().catch(() => {});
+              }
               if (Array.isArray(ev.applied_changes)) ev.applied_changes.forEach(pushHeardCard);
               if (ev.conjure_preset) selectedIntegrationPreset = ev.conjure_preset;
               if (ev.conjure_panel && (activeDrawer !== 'wizard' || ev.conjure_panel === 'wizard')) {

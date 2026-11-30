@@ -497,10 +497,20 @@ class ApplianceSetupService:
 
     def _boot_self_heal_services(self, contracts_repaired: bool) -> None:
         """Auto-heal `eva2-local-gateway` and `eva2-local-core` on startup if sealed contracts drifted or Core is down."""
-        time.sleep(1.0)
+        time.sleep(1.5)
         if self.dry_run_apply or os.name == "nt" or not (self.runtime_root / "runtime.env").is_file():
             return
         try:
+            if not contracts_repaired:
+                # Give an already-starting `eva2-local-core.service` time to finish importing before restarting
+                wait_until = time.monotonic() + 26.0
+                while time.monotonic() < wait_until:
+                    if self._runtime_health().get("core_ready"):
+                        return
+                    act = self._run(["systemctl", "is-active", "eva2-local-core.service"])
+                    if (act.stdout or "").strip() not in {"active", "activating"}:
+                        break
+                    time.sleep(2.0)
             health = self._runtime_health()
             if contracts_repaired or not health.get("core_ready"):
                 self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service"])
@@ -758,7 +768,7 @@ class ApplianceSetupService:
             "model": {
                 "mode": "codex",
                 "conversation_model": env_vals.get("EVA_CONVERSATION_MODEL", "gpt-6.2-astra"),
-                "reasoning_effort": env_vals.get("EVA_CONVERSATION_REASONING_EFFORT", "medium"),
+                "reasoning_effort": env_vals.get("EVA_CONVERSATION_REASONING_EFFORT", "low"),
                 "selected_api_id": None,
             },
             "modules": {
@@ -2336,7 +2346,7 @@ class ApplianceSetupService:
                     if state["model"].get("conversation_model") in {None, "", "gpt-6-astra"}
                     else state["model"].get("conversation_model", "gpt-6.2-astra")
                 ),
-                "EVA_CONVERSATION_REASONING_EFFORT": state["model"].get("reasoning_effort", "medium"),
+                "EVA_CONVERSATION_REASONING_EFFORT": state["model"].get("reasoning_effort", "low"),
                 "TZ": state["profile"].get("time_zone", "Europe/Amsterdam"),
                 "EVA_RUNTIME_TENANT_ID": ids["tenant_id"],
                 "EVA_RUNTIME_INSTALLATION_ID": ids["installation_id"],
@@ -7403,14 +7413,14 @@ class ApplianceSetupService:
 
     def _discover_ha_cameras_and_displays(self) -> dict[str, Any]:
         now_m = time.monotonic()
-        if self._ha_cam_cache is not None and (now_m - self._ha_cam_cache[0]) < 25.0:
+        if self._ha_cam_cache is not None and (now_m - self._ha_cam_cache[0]) < 60.0:
             return self._ha_cam_cache[1]
 
         out: dict[str, Any] = {"cameras": [], "display_entities": []}
         state = self._load_state()
         ha_url = str(state["modules"]["smart_home"].get("url") or "").strip().rstrip("/")
         tok_path = self._secrets_dir() / "home-assistant-token"
-        if ha_url and tok_path.is_file():
+        if ha_url and tok_path.is_file() and self._probe_ha_health_cached() == "ok":
             try:
                 token = tok_path.read_text(encoding="utf-8").strip()
                 st_cam, _, raw = ha_http_request(
@@ -7947,7 +7957,11 @@ class ApplianceSetupService:
                             "applied_changes": list(fast_hit.get("applied_changes") or []),
                             "conjure_panel": None,
                             "conjure_preset": None,
-                            "stage": self.living_stage_snapshot(base_origin=base_origin),
+                            **(
+                                {"stage": self.living_stage_snapshot(base_origin=base_origin)}
+                                if need_stage_refresh
+                                else {}
+                            ),
                         }
                     )
                     return
