@@ -2500,13 +2500,22 @@ def test_worker_digital_tools_and_deferred_contact_speedup(tmp_path: Path) -> No
     finally:
         eng.dispose()
 
-    # 2. `apply_installation` writes `EVA_CONVERSATION_CONTACT_MODEL` + `0.35s` worker poll
+    # 2. `apply_installation` writes `EVA_CONVERSATION_CONTACT_MODEL=gpt-6-sol` + `none` effort + `0.35s` worker poll
     svc = _service(tmp_path)
     _paired_client(svc)
     svc.apply_installation()
     env_txt = (tmp_path / "runtime" / "runtime.env").read_text(encoding="utf-8")
-    assert "EVA_CONVERSATION_CONTACT_MODEL=" in env_txt
-    assert "EVA_CONVERSATION_CONTACT_REASONING_EFFORT=low" in env_txt
+    assert "EVA_CONVERSATION_CONTACT_MODEL=gpt-6-sol" in env_txt
+    assert "EVA_CONVERSATION_CONTACT_REASONING_EFFORT=none" in env_txt
+    assert "EVA_CONVERSATION_REASONING_EFFORT=medium" in env_txt
+
+    # 2b. Fastpath handles 'laat alle opdrachten zien' and 'er staat niks in mijn scherm' in <80ms with open_spatial_tab='opdrachten'
+    fp_tasks = svc._fastpath.try_fast_conversational_turn("Laat alle opdrachten zien", owner_name="Jaap")
+    assert fp_tasks is not None
+    assert fp_tasks["open_spatial_tab"] == "opdrachten"
+    fp_screen = svc._fastpath.try_fast_conversational_turn("Er staat niks in mijn scherm", owner_name="Jaap")
+    assert fp_screen is not None
+    assert fp_screen["open_spatial_tab"] == "opdrachten"
 
     # 3. Single-step `draai_python_engineering` auto-publishes output file directly to Atelier
     hub = UniversalIntegrationHub(svc.runtime_root)

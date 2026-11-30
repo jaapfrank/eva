@@ -209,8 +209,19 @@ def is_local_network_client(remote_host: str | None) -> bool:
     )
 
 
+_LAN_IPV4_CACHE: tuple[float, list[str]] | None = None
+
+
 def _detect_lan_ipv4s() -> list[str]:
     """Return non-loopback private IPv4 addresses sorted with home LAN ranges first."""
+    global _LAN_IPV4_CACHE
+    now_m = time.monotonic()
+    if (
+        _LAN_IPV4_CACHE is not None
+        and (now_m - _LAN_IPV4_CACHE[0]) < 30.0
+        and "PYTEST_CURRENT_TEST" not in os.environ
+    ):
+        return list(_LAN_IPV4_CACHE[1])
     found: list[str] = []
 
     def _add(raw_ip: str) -> None:
@@ -297,7 +308,10 @@ def _detect_lan_ipv4s() -> list[str]:
             return 1
         return 2
 
-    return sorted(found, key=_priority)
+    res_ips = sorted(found, key=_priority)
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        _LAN_IPV4_CACHE = (now_m, res_ips)
+    return list(res_ips)
 
 
 def _detect_host_hardware() -> dict[str, Any]:
@@ -965,6 +979,15 @@ class ApplianceSetupService:
             return {"logged_in": False, "account_id": None, "detail": "Codex loginbestand kon niet gelezen worden"}
 
     def _runtime_health(self) -> dict[str, Any]:
+        now_m = time.monotonic()
+        cached_rt = getattr(self, "_rt_health_cache", None)
+        if (
+            isinstance(cached_rt, tuple)
+            and (now_m - cached_rt[0]) < 4.0
+            and cached_rt[1].get("core_ready")
+            and "PYTEST_CURRENT_TEST" not in os.environ
+        ):
+            return dict(cached_rt[1])
         hz_status, _ = self._http_get_json(f"{self.core_base_url}/healthz")
         rz_status, rz_body = self._http_get_json(f"{self.core_base_url}/readyz")
         hs_status, hs_body = self._http_get_json(f"{self.hindsight_url}/health")
@@ -976,7 +999,7 @@ class ApplianceSetupService:
             (secrets_dir / "telegram-bot-token").is_file()
             and (secrets_dir / "telegram-principal-bindings.json").is_file()
         )
-        return {
+        out_rt = {
             "installed": installed,
             "core_alive": hz_status == 200,
             "core_ready": rz_status == 200 and bool(rz_body and rz_body.get("ready")),
@@ -990,6 +1013,9 @@ class ApplianceSetupService:
             "conversation_url": "/internal/v1/dashboard/conversation",
             "holostage_url": "/",
         }
+        if "PYTEST_CURRENT_TEST" not in os.environ:
+            self._rt_health_cache = (now_m, out_rt)
+        return dict(out_rt)
 
     def public_ping(self) -> dict[str, Any]:
         """Return non-sensitive appliance beacon metadata for local LAN discovery."""
@@ -2054,9 +2080,15 @@ class ApplianceSetupService:
     def poll_telegram_magic_link(self) -> dict[str, Any]:
         contacts = self._load_telegram_contacts()
         tg_active = False
-        if not self.dry_run_apply:
-            chk = self._run(["systemctl", "is-active", "eva2-local-telegram.service"])
-            tg_active = chk.returncode == 0 and chk.stdout.strip() == "active"
+        if not self.dry_run_apply and (self._secrets_dir() / "telegram-bot-token").is_file():
+            now_m = time.monotonic()
+            cached_tg = getattr(self, "_tg_svc_cache", None)
+            if isinstance(cached_tg, tuple) and (now_m - cached_tg[0]) < 15.0:
+                tg_active = bool(cached_tg[1])
+            else:
+                chk = self._run(["systemctl", "is-active", "eva2-local-telegram.service"])
+                tg_active = chk.returncode == 0 and chk.stdout.strip() == "active"
+                self._tg_svc_cache = (now_m, tg_active)
         with self._lock:
             sess = self._telegram_magic
             if sess is None:
@@ -2548,11 +2580,16 @@ class ApplianceSetupService:
         )
         env_vals.update(gw_env)
 
-        # Configure fast contact_model = full Astra brain at 'low' effort so upfront 3.5s Hindsight
-        # recall is deferred unless explicitly searched (`search_personal_memory`), while preserving
-        # prompt prefix caching across multi-step tool phases!
-        env_vals["EVA_CONVERSATION_CONTACT_MODEL"] = env_vals["EVA_CONVERSATION_MODEL"]
-        env_vals["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "low"
+        # Two-gear engine: ultra-fast `gpt-6-sol` (`reasoning_effort=none`, ~2-4s) for foreground contact,
+        # tool selection & verified tool replies, paired with `gpt-6.2-astra` (`medium`) for deep work!
+        if state["model"].get("mode", "codex") == "codex" and env_vals.get("EVA_CONVERSATION_MODEL") in {"gpt-6-astra", "gpt-6.2-astra"}:
+            env_vals["EVA_CONVERSATION_CONTACT_MODEL"] = "gpt-6-sol"
+            env_vals["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "none"
+            if env_vals.get("EVA_CONVERSATION_REASONING_EFFORT") not in {"medium", "high"}:
+                env_vals["EVA_CONVERSATION_REASONING_EFFORT"] = "medium"
+        else:
+            env_vals["EVA_CONVERSATION_CONTACT_MODEL"] = env_vals["EVA_CONVERSATION_MODEL"]
+            env_vals["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "low"
 
         # Activate background Research & Digital Worker when Codex model lease is active AND digital_work module is enabled
         lease_file = self.runtime_root / "model-lease" / "auth.json"
@@ -6638,6 +6675,7 @@ class ApplianceSetupService:
             if fast_hit is not None and fast_hit.get("reply_text"):
                 reply_text = str(fast_hit["reply_text"])
                 fast_kind_used = str(fast_hit.get("fastpath_kind") or "snelpad")
+                open_spatial_tab = fast_hit.get("open_spatial_tab")
                 if isinstance(fast_hit.get("applied_changes"), list):
                     applied_changes.extend(fast_hit["applied_changes"])
                 self.record_stage_recent_turn(
@@ -6725,6 +6763,7 @@ class ApplianceSetupService:
             "applied_changes": applied_changes,
             "conjure_panel": conjure_panel,
             "conjure_preset": conjure_preset,
+            "open_spatial_tab": locals().get("open_spatial_tab"),
             "voice_enrolled": voice_res is not None,
             "speaker_match": speaker_match,
             "stage": self.living_stage_snapshot(base_origin=base_origin),
@@ -7258,6 +7297,7 @@ class ApplianceSetupService:
                 "applied_changes": res.get("applied_changes") or [],
                 "conjure_panel": res.get("conjure_panel"),
                 "conjure_preset": res.get("conjure_preset"),
+                "open_spatial_tab": res.get("open_spatial_tab"),
             }
         )
         return reply
@@ -7976,6 +8016,7 @@ class ApplianceSetupService:
                             "applied_changes": list(fast_hit.get("applied_changes") or []),
                             "conjure_panel": None,
                             "conjure_preset": None,
+                            "open_spatial_tab": fast_hit.get("open_spatial_tab"),
                             "stage": self.living_stage_snapshot(base_origin=base_origin),
                         }
                     )
@@ -8292,27 +8333,39 @@ class ApplianceSetupService:
     def _fetch_delegated_worker_tasks_cached(self) -> list[dict[str, Any]]:
         now_m = time.monotonic()
         cached = getattr(self, "_worker_runs_cache", None)
-        if cached is not None and (now_m - cached[0]) < 2.0:
-            return list(cached[1])
+        if cached is not None:
+            ttl = 1.5 if any(x.get("status") == "running" for x in cached[1]) else 5.0
+            if (now_m - cached[0]) < ttl:
+                return list(cached[1])
         dsn_file = self._secrets_dir() / "database-dsn"
         if self.dry_run_apply or not dsn_file.is_file():
             return []
         out: list[dict[str, Any]] = []
         try:
             dsn = dsn_file.read_text(encoding="utf-8").strip()
-            engine = sa.create_engine(sqlalchemy_postgres_dsn(dsn), connect_args={"connect_timeout": 2})
-            try:
-                with engine.connect() as conn:
-                    rows = conn.execute(
-                        sa.text(
-                            "SELECT work_id, title, summary, state, result_payload, error_code, "
-                            "created_at, call_started_at, completed_at, updated_at "
-                            "FROM eva_core.delegated_work_runs "
-                            "ORDER BY updated_at DESC LIMIT 8"
-                        )
-                    ).mappings().all()
-            finally:
-                engine.dispose()
+            engine = getattr(self, "_worker_db_engine", None)
+            if engine is None or getattr(self, "_worker_db_dsn", "") != dsn:
+                if engine is not None:
+                    try:
+                        engine.dispose()
+                    except Exception:
+                        pass
+                engine = sa.create_engine(
+                    sqlalchemy_postgres_dsn(dsn),
+                    pool_pre_ping=True,
+                    connect_args={"connect_timeout": 2},
+                )
+                self._worker_db_engine = engine
+                self._worker_db_dsn = dsn
+            with engine.connect() as conn:
+                rows = conn.execute(
+                    sa.text(
+                        "SELECT work_id, title, summary, state, result_payload, error_code, "
+                        "created_at, call_started_at, completed_at, updated_at "
+                        "FROM eva_core.delegated_work_runs "
+                        "ORDER BY updated_at DESC LIMIT 8"
+                    )
+                ).mappings().all()
             now_dt = datetime.now(UTC)
             for r in rows:
                 st_raw = str(r.get("state") or "")

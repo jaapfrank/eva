@@ -2024,6 +2024,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                       return;
                     }
                     const doneVoiceEv = (pd?.messages || []).find(m => m.kind === 'voice_delegation' && (m.created_ms || 0) >= delegationStartedAt - 500);
+                    if (doneVoiceEv?.open_spatial_tab) {
+                      if (activeDrawer) closeDrawer();
+                      spatialVisible = true;
+                      activeSpatialTab = doneVoiceEv.open_spatial_tab;
+                      lastSpatialSignature = '';
+                      renderSpatialStage();
+                    }
                     if (doneVoiceEv && (Date.now() - delegationStartedAt) < 42000) {
                       refreshStage().catch(() => {});
                       // Backend finished; give Codex v3 stream a moment to deliver spoken audio!
@@ -4853,6 +4860,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 refreshStage().catch(() => {});
               }
               if (Array.isArray(ev.applied_changes)) ev.applied_changes.forEach(pushHeardCard);
+              if (ev.open_spatial_tab) {
+                if (activeDrawer) closeDrawer();
+                spatialVisible = true;
+                activeSpatialTab = ev.open_spatial_tab;
+                lastSpatialSignature = '';
+                renderSpatialStage();
+              }
               if (ev.conjure_preset) selectedIntegrationPreset = ev.conjure_preset;
               if (ev.conjure_panel && (activeDrawer !== 'wizard' || ev.conjure_panel === 'wizard')) {
                 openDrawer(ev.conjure_panel, null, ev.conjure_preset || null);

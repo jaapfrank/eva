@@ -139,9 +139,15 @@ if env_p.is_file():
             kv[k.strip()] = v.strip()
     if kv:
         mdl = kv.get("EVA_CONVERSATION_MODEL", "gpt-6.2-astra")
-        kv["EVA_CONVERSATION_REASONING_EFFORT"] = "low"
-        kv["EVA_CONVERSATION_CONTACT_MODEL"] = mdl
-        kv["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "low"
+        if mdl in ("gpt-6-astra", "gpt-6.2-astra"):
+            kv["EVA_CONVERSATION_CONTACT_MODEL"] = "gpt-6-sol"
+            kv["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "none"
+            if kv.get("EVA_CONVERSATION_REASONING_EFFORT") not in ("medium", "high"):
+                kv["EVA_CONVERSATION_REASONING_EFFORT"] = "medium"
+        else:
+            kv["EVA_CONVERSATION_REASONING_EFFORT"] = "low"
+            kv["EVA_CONVERSATION_CONTACT_MODEL"] = mdl
+            kv["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "low"
         if "EVA_DELEGATED_WORK_POLL_SECONDS" in kv:
             kv["EVA_DELEGATED_WORK_POLL_SECONDS"] = "0.35"
         os.chmod(env_p, 0o600)

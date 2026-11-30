@@ -748,32 +748,64 @@ class ApplianceFastPathEngine:
         t0 = time.monotonic()
         hub = self._hub()
 
-        # 1. Active tasks / "waar ben je mee bezig?" / "welke opdrachten lopen er?"
-        if re.search(
-            r"\b(?:waar\s+ben\s+je\s+(?:nu\s+)?mee\s+bezig|welke\s+(?:opdrachten|taken)\s+(?:lopen|draaien|doe\s+je)|wat\s+ben\s+je\s+aan\s+het\s+doen)\b",
-            low,
+        # 1. Active & completed tasks / "laat alle opdrachten zien" / "welke opdrachten" / "waar ben je mee bezig?"
+        if (
+            re.search(
+                r"\b(?:waar\s+ben\s+je\s+(?:nu\s+)?mee\s+bezig|wat\s+ben\s+je\s+aan\s+het\s+doen|welke\s+(?:opdrachten|taken)\b|(?:laat|toon|geef|bekijk|open|zie)\b.*\b(?:opdrachten|taken)\b|\b(?:alle|mijn|openstaande|uitgevoerde|recente|laatste)\s+(?:opdrachten|taken)\b|wat\s+heb\s+je\s+(?:allemaal|net|recent|vandaag)\s+(?:gedaan|uitgevoerd))\b",
+                low,
+            )
+            and not re.search(r"\b(?:wis|verwijder|maak\s+leeg)\b", low)
         ):
             led = hub.get_task_ledger()
-            items = list(led.get("items") or [])
-            running = [t for t in items if t.get("status") == "running" and t.get("prompt") != text]
+            items = [t for t in (led.get("items") or []) if t.get("prompt") != text]
+            running = [t for t in items if t.get("status") == "running"]
             done = [t for t in items if t.get("status") != "running"]
-            if running:
+            wants_all = bool(re.search(r"\b(?:alle|overzicht|laat|toon|gedaan|uitgevoerd)\b", low))
+            if running and not wants_all:
                 cur = running[0]
                 steps = cur.get("steps") or []
                 step_bit = f" (laatste stap: {steps[-1].get('label')})" if steps else ""
-                reply = f"Ik ben nu bezig met: '{cur.get('prompt')}' ({cur.get('elapsed_s', 1)}s){step_bit}."
-            elif done:
-                last_d = done[0]
-                st_nl = "afgerond" if last_d.get("status") == "completed" else "niet gelukt"
-                reply = (
-                    f"Er loopt op dit moment geen open opdracht. Mijn laatste opdracht ('{str(last_d.get('prompt'))[:70]}') "
-                    f"is {st_nl}: {str(last_d.get('outcome') or '')[:140]}"
-                )
+                reply = f"Ik ben nu bezig met: '{cur.get('prompt')}' ({cur.get('elapsed_s', 1)}s){step_bit}. Ik heb de opdrachtenkaart rechts geopend."
+            elif items:
+                parts_t: list[str] = []
+                if running:
+                    parts_t.append(f"{len(running)} bezig ('{str(running[0].get('prompt'))[:55]}')")
+                if done:
+                    recent_titles = [
+                        f"'{str(d.get('prompt'))[:48]}' ({'klaar' if d.get('status') == 'completed' else 'mislukt'})"
+                        for d in done[:3]
+                    ]
+                    parts_t.append(f"{len(done)} afgerond, waaronder {', '.join(recent_titles)}")
+                reply = f"Hier staan al je {len(items)} opdrachten rechts op je scherm: " + "; ".join(parts_t) + "."
             else:
-                reply = f"Er lopen op dit moment geen opdrachten op de achtergrond, {owner_name} — ik sta direct klaar!"
+                reply = f"Er staan op dit moment nog geen opdrachten in het overzicht, {owner_name} — ik heb de kaart rechts voor je geopend!"
             return {
                 "reply_text": reply,
                 "fastpath_kind": "tasks_status_check",
+                "open_spatial_tab": "opdrachten",
+                "stage_refresh": True,
+                "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
+            }
+
+        # 1B. Screen / UI visibility helper ("er staat niks in mijn scherm", "ik zie niks", "open het overzicht/atelier")
+        if re.search(
+            r"\b(?:er\s+staat\s+(?:niks|niets)\s+(?:in|op)\s+(?:mijn\s+|het\s+)?scherm|ik\s+zie\s+(?:niks|niets|geen\s+opdrachten|geen\s+kaarten)|(?:mijn\s+|het\s+)?scherm\s+is\s+leeg|waar\s+(?:staat|staan|zie\s+ik)\s+(?:mijn\s+|de\s+|alle\s+)?(?:opdrachten|taken|creaties|kaarten)|open\s+(?:het\s+|mijn\s+)?(?:opdrachtenpaneel|podium|overzicht|rechterpaneel|atelier))\b",
+            low,
+        ):
+            target_tab = "atelier" if ("atelier" in low or "creatie" in low) else "opdrachten"
+            led = hub.get_task_ledger()
+            items_cnt = len([t for t in (led.get("items") or []) if t.get("prompt") != text])
+            cr_cnt = len(hub.list_creations(include_hidden=False))
+            if target_tab == "atelier":
+                reply = f"Ik heb het Atelier met je {cr_cnt} creatie(s) direct rechts op je scherm geopend!"
+            else:
+                reply = (
+                    f"Ik heb het paneel 📋 Opdrachten & Uitkomsten ({items_cnt} opdrachten, {cr_cnt} creaties) nu direct rechts op je scherm geopend!"
+                )
+            return {
+                "reply_text": reply,
+                "fastpath_kind": "screen_ui_open",
+                "open_spatial_tab": target_tab,
                 "stage_refresh": True,
                 "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
             }
