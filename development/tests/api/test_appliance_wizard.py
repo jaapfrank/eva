@@ -2325,6 +2325,69 @@ def test_aide2_self_healing_evolution_tree_and_atomic_self_update(tmp_path: Path
     assert "const rawLabel = pillText || String(text).trim();" in IMMERSIVE_STAGE_HTML
 
 
+def test_task_ledger_live_steps_outcomes_and_goodbye_hangup(tmp_path: Path) -> None:
+    """Verify persistent Opdrachten & Uitkomsten ledger, live step tracking, clear endpoint, and 'doei'/'sluit het gesprek' hangup."""
+    import re
+    from eva.adapters.api.immersive_stage_html import IMMERSIVE_STAGE_HTML
+    from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
+
+    # 1. Verify 'doei' and 'we sluiten het gesprek' trigger scheduleGoodbyeHangup without wakeSentinelEnabled gate
+    assert "function scheduleGoodbyeHangup(sess)" in IMMERSIVE_STAGE_HTML
+    assert "wakeSentinelEnabled && GOODBYE_PHRASE_RE" not in IMMERSIVE_STAGE_HTML
+    m_re = re.search(r"const GOODBYE_PHRASE_RE = /(.*)/i;", IMMERSIVE_STAGE_HTML)
+    assert m_re is not None
+    js_pat = re.compile(m_re.group(1), re.IGNORECASE)
+    for phrase in ("doei", "doeg", "we sluiten het gesprek", "sluit het gesprek", "stop het gesprek", "tot zo eva"):
+        assert js_pat.search(phrase), f"Expected goodbye match for: {phrase}"
+    assert not js_pat.search("sluit de gordijnen in de woonkamer")
+
+    # 2. Verify live task ledger tracks running tasks, MCP tool steps, outcomes, guest-mode privacy & clear endpoint
+    svc = _service(tmp_path)
+    client = _paired_client(svc)
+    client.post("/internal/v1/appliance/living/wizard-state", json={"completed": True})
+    hub = UniversalIntegrationHub(svc.runtime_root)
+
+    tid = hub.start_task_entry(
+        prompt="Haal firmware op van twee Voice PE apparaten en voeg ze samen",
+        channel="🎙️ Live Gesprek",
+    )
+    assert tid.startswith("tsk_")
+    hub.append_task_step(
+        tool_name="discover_network_and_vault",
+        arguments={"scan_lan": True},
+        result={"ok": True, "summary_nl": "2 ESPHome apparaten op LAN gecontroleerd"},
+        elapsed_ms=210,
+    )
+
+    st_running = client.get("/internal/v1/appliance/living/state").json()
+    assert st_running["tasks"]["active_count"] == 1
+    top_task = st_running["tasks"]["items"][0]
+    assert top_task["status"] == "running"
+    assert "Voice PE" in top_task["prompt"]
+    assert len(top_task["steps"]) == 1
+    assert "Netwerk" in top_task["steps"][0]["label"]
+
+    hub.finish_task_entry(
+        tid,
+        status="completed",
+        outcome="Gecompileerde ESPHome YAML/firmware-configuratie van beide Voice PE units vergeleken.",
+    )
+    st_done = client.get("/internal/v1/appliance/living/state").json()
+    assert st_done["tasks"]["active_count"] == 0
+    assert st_done["tasks"]["items"][0]["status"] == "completed"
+    assert "ESPHome" in st_done["tasks"]["items"][0]["outcome"]
+
+    # Privacy shield hides task history in Guest Mode
+    gm = client.post("/internal/v1/appliance/living/guest-mode", json={"enabled": True}).json()
+    assert gm["stage"]["tasks"]["items"] == []
+    client.post("/internal/v1/appliance/living/guest-mode", json={"enabled": False})
+
+    cleared = client.post("/internal/v1/appliance/living/tasks/clear").json()
+    assert cleared["ok"] is True
+    assert cleared["stage"]["tasks"]["items"] == []
+
+
+
 
 
 

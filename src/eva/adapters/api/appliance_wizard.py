@@ -1973,6 +1973,12 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
             base_origin=_request_origin(request),
         )
 
+    @app.post("/internal/v1/appliance/living/tasks/clear")
+    async def post_living_tasks_clear(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(service.clear_stage_tasks, base_origin=_request_origin(request))
+
     @app.post("/internal/v1/appliance/living/fast-action")
     async def post_living_fast_action(request: Request) -> JSONResponse:
         _require_session(request)

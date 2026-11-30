@@ -1145,8 +1145,233 @@ class UniversalIntegrationHub:
         self.browser_shot_file = self.mp_dir / "browser-live-shot.jpg"
         self.gateways_file = self.mp_dir / "mcp-registered-gateways.json"
         self.skills_index_file = self.mp_dir / "skills-index.json"
+        self.task_ledger_file = self.mp_dir / "task-ledger.json"
         self.aide2 = Aide2SelfEvolutionEngine(runtime_root=self.runtime_root)
         self._lock = threading.Lock()
+
+    # ------------------------------------------------------------------
+    # Live Task, Step & Outcome Ledger (`EvaTaskLedger/v1`)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _format_tool_step_nl(
+        tool_name: str, arguments: Mapping[str, Any], result: Mapping[str, Any]
+    ) -> tuple[str, str]:
+        """Convert an MCP tool invocation + result into a human-readable Dutch step label & short detail."""
+        ok = bool(result.get("ok", True))
+        if tool_name == "discover_network_and_vault":
+            lbl = "🔍 Netwerk, kluis & apparaten scannen"
+        elif tool_name == "request_owner_connection":
+            lbl = f"🔑 Koppeling vragen: {str(arguments.get('title') or arguments.get('service_id') or 'dienst')[:40]}"
+        elif tool_name == "use_vault_service":
+            sid = str(arguments.get("service_id") or "dienst")
+            op = str(arguments.get("operation") or "actie")
+            lbl = f"🔌 {sid} · {op[:36]}"
+        elif tool_name == "build_and_run_capability":
+            act = str(arguments.get("action") or "run")
+            cid = str(arguments.get("capability_id") or "vaardigheid")
+            lbl = f"🐍 Python-skill ({act}): {cid[:34]}"
+        elif tool_name == "lees_webpagina_diep":
+            raw_u = str(arguments.get("url") or "")
+            host = urlsplit(raw_u).hostname or raw_u[:34]
+            lbl = f"🌐 Webpagina lezen: {host}"
+        elif tool_name == "bestuur_echte_browser":
+            act = str(arguments.get("actie") or "open")
+            raw_u = str(arguments.get("url") or arguments.get("invoer_tekst") or "")
+            host = urlsplit(raw_u).hostname if raw_u.startswith("http") else raw_u[:32]
+            lbl = f"🖥️ Browser ({act}): {host or 'actieve pagina'}"
+        elif tool_name == "maak_en_publiceer_creatie":
+            soort = str(arguments.get("soort") or "webapp")
+            slug = str(arguments.get("titel") or arguments.get("slug") or "creatie")[:34]
+            lbl = f"🎨 Atelier ({soort}): {slug}"
+        elif tool_name == "aide2_zelfontwikkeling_en_herstel":
+            act = str(arguments.get("actie") or "diagnose")
+            tgt = str(arguments.get("doel_pad_of_id") or "")[:30]
+            lbl = f"🧬 AIDE² ({act}){': ' + tgt if tgt else ''}"
+        elif tool_name == "beheer_gezinsbord":
+            lbl = f"🏡 Gezinsbord ({arguments.get('actie') or 'bijwerken'})"
+        elif tool_name == "beheer_gezins_kennisbank":
+            lbl = f"📚 Kennisbank ({arguments.get('action') or 'raadplegen'})"
+        elif tool_name == "toon_interactieve_kaart":
+            lbl = f"✨ Kaart tonen: {str(arguments.get('titel') or 'overzicht')[:34]}"
+        elif tool_name == "beheer_autonome_missies":
+            lbl = f"🎯 Missie ({arguments.get('actie') or 'update'}): {str(arguments.get('titel') or '')[:30]}"
+        else:
+            lbl = f"🛠️ {tool_name[:42]}"
+
+        detail = ""
+        for k in ("summary_nl", "message_nl", "error", "detail", "title", "live_url"):
+            val = result.get(k)
+            if isinstance(val, str) and val.strip():
+                detail = re.sub(r"\s+", " ", val).strip()[:120]
+                break
+        if not detail and not ok:
+            detail = "Stap gaf een foutmelding terug"
+        return lbl, detail
+
+    def _load_task_ledger_unlocked(self) -> list[dict[str, Any]]:
+        raw = _read_private_json(self.task_ledger_file, {"contract": "EvaTaskLedger/v1", "tasks": []})
+        rows = raw.get("tasks") if isinstance(raw, dict) else []
+        now_ms = int(time.time() * 1000)
+        out: list[dict[str, Any]] = []
+        for item in (rows if isinstance(rows, list) else []):
+            if not isinstance(item, dict) or not item.get("task_id"):
+                continue
+            rec = dict(item)
+            started_ms = int(rec.get("started_epoch_ms") or now_ms)
+            if rec.get("status") == "running" and (now_ms - started_ms) > 300_000:
+                rec["status"] = "failed"
+                rec["outcome"] = rec.get("outcome") or "Opdracht duurde langer dan 5 minuten en is gestopt."
+                rec["duration_s"] = round((now_ms - started_ms) / 1000.0, 1)
+                rec["completed_at"] = _utc_now_iso()
+            out.append(rec)
+        return out[:24]
+
+    def _save_task_ledger_unlocked(self, tasks: list[dict[str, Any]]) -> None:
+        _write_private_json(
+            self.task_ledger_file,
+            {
+                "contract": "EvaTaskLedger/v1",
+                "updated_at": _utc_now_iso(),
+                "tasks": tasks[:24],
+            },
+        )
+
+    def start_task_entry(self, *, prompt: str, channel: str = "Gesprek", task_id: str = "") -> str:
+        clean_p = re.sub(r"\s+", " ", str(prompt or "")).strip()[:280]
+        if not clean_p:
+            return ""
+        tid = task_id or f"tsk_{int(time.time() * 1000)}_{secrets.token_hex(3)}"
+        now_iso = _utc_now_iso()
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            tasks = self._load_task_ledger_unlocked()
+            tasks.insert(
+                0,
+                {
+                    "task_id": tid,
+                    "prompt": clean_p,
+                    "channel": str(channel or "Gesprek")[:40],
+                    "status": "running",
+                    "started_at": now_iso,
+                    "started_epoch_ms": now_ms,
+                    "updated_at": now_iso,
+                    "completed_at": None,
+                    "duration_s": None,
+                    "steps": [],
+                    "outcome": "",
+                },
+            )
+            self._save_task_ledger_unlocked(tasks)
+        return tid
+
+    def append_task_step(
+        self,
+        *,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        result: Mapping[str, Any],
+        elapsed_ms: int,
+    ) -> None:
+        lbl, detail = self._format_tool_step_nl(tool_name, arguments, result)
+        ok = bool(result.get("ok", True))
+        now_iso = _utc_now_iso()
+        now_ms = int(time.time() * 1000)
+        step_obj = {
+            "at": now_iso,
+            "tool": tool_name,
+            "label": lbl,
+            "ok": ok,
+            "elapsed_ms": max(1, int(elapsed_ms)),
+            "detail": detail,
+        }
+        with self._lock:
+            tasks = self._load_task_ledger_unlocked()
+            target_rec = next((t for t in tasks if t.get("status") == "running"), None)
+            if target_rec is None:
+                target_rec = {
+                    "task_id": f"tsk_bg_{now_ms}_{secrets.token_hex(2)}",
+                    "prompt": lbl,
+                    "channel": "Achtergrond-actie",
+                    "status": "running",
+                    "started_at": now_iso,
+                    "started_epoch_ms": now_ms,
+                    "updated_at": now_iso,
+                    "completed_at": None,
+                    "duration_s": None,
+                    "steps": [],
+                    "outcome": "",
+                }
+                tasks.insert(0, target_rec)
+            steps = list(target_rec.get("steps") or [])
+            steps.append(step_obj)
+            target_rec["steps"] = steps[-16:]
+            target_rec["updated_at"] = now_iso
+            self._save_task_ledger_unlocked(tasks)
+
+    def finish_task_entry(
+        self,
+        task_id: str,
+        *,
+        status: str = "completed",
+        outcome: str = "",
+        fastpath_kind: str = "",
+    ) -> None:
+        if not task_id:
+            return
+        now_iso = _utc_now_iso()
+        now_ms = int(time.time() * 1000)
+        clean_out = re.sub(r"\s+", " ", str(outcome or "")).strip()[:420]
+        with self._lock:
+            tasks = self._load_task_ledger_unlocked()
+            for rec in tasks:
+                if rec.get("task_id") == task_id:
+                    started_ms = int(rec.get("started_epoch_ms") or now_ms)
+                    rec["status"] = status if status in {"completed", "failed"} else "completed"
+                    rec["outcome"] = clean_out
+                    rec["completed_at"] = now_iso
+                    rec["updated_at"] = now_iso
+                    rec["duration_s"] = round(max(0.05, (now_ms - started_ms) / 1000.0), 1)
+                    if fastpath_kind and not rec.get("steps"):
+                        rec["steps"] = [
+                            {
+                                "at": now_iso,
+                                "tool": fastpath_kind,
+                                "label": f"⚡ Direct uitgevoerd ({fastpath_kind})",
+                                "ok": rec["status"] == "completed",
+                                "elapsed_ms": max(1, now_ms - started_ms),
+                                "detail": clean_out[:120],
+                            }
+                        ]
+                    break
+            self._save_task_ledger_unlocked(tasks)
+
+    def clear_finished_tasks(self) -> dict[str, Any]:
+        with self._lock:
+            tasks = self._load_task_ledger_unlocked()
+            active = [t for t in tasks if t.get("status") == "running"]
+            self._save_task_ledger_unlocked(active)
+        return {"ok": True, "remaining": len(active)}
+
+    def get_task_ledger(self) -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            tasks = self._load_task_ledger_unlocked()
+        enriched: list[dict[str, Any]] = []
+        active_cnt = 0
+        for rec in tasks:
+            item = dict(rec)
+            if item.get("status") == "running":
+                active_cnt += 1
+                started_ms = int(item.get("started_epoch_ms") or now_ms)
+                item["elapsed_s"] = max(1, int(round((now_ms - started_ms) / 1000.0)))
+            else:
+                item["elapsed_s"] = item.get("duration_s") or 0
+            enriched.append(item)
+        return {
+            "active_count": active_cnt,
+            "items": enriched[:18],
+        }
 
     def _sync_unified_skills_index(self) -> None:
         """Keep one lightweight `skills-index.json` catalog synced for Core, FastPath & Live Voice."""
@@ -4270,7 +4495,18 @@ class _GatewayRequestHandler(BaseHTTPRequestHandler):
             if method == "tools/call":
                 tool_name = str(params.get("name") or "")
                 arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                t_call0 = time.monotonic()
                 out = _canonical_safe_value(self._dispatch_tool(tool_name, arguments))
+                elapsed_call_ms = max(1, int(round((time.monotonic() - t_call0) * 1000)))
+                try:
+                    self.server.hub.append_task_step(
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        result=out if isinstance(out, Mapping) else {"ok": True},
+                        elapsed_ms=elapsed_call_ms,
+                    )
+                except Exception:
+                    pass
                 text = json.dumps(out, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                 if len(text.encode("utf-8")) > 60_000:
                     out = {"ok": bool(out.get("ok", True)), "truncated": True, "preview": text[:48_000]}

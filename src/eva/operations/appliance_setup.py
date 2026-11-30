@@ -4166,6 +4166,9 @@ class ApplianceSetupService:
             "autonomy": self._autonomy_stage_summary(
                 guest_mode=bool(state.get("guest_mode_active", False) or shield_active)
             ),
+            "tasks": self._tasks_stage_summary(
+                guest_mode=bool(state.get("guest_mode_active", False) or shield_active)
+            ),
             "spatial_cards": (
                 []
                 if bool(state.get("guest_mode_active", False) or shield_active)
@@ -6053,11 +6056,20 @@ class ApplianceSetupService:
         audio_pcm_b64 = str(payload.get("audio_pcm_b64") or "").strip()
         complete_awakening = bool(payload.get("complete_awakening", False))
         explicit_enroll = bool(payload.get("enroll_voice", False))
+        skip_task_ledger = bool(payload.get("_skip_task_ledger", False))
+        turn_channel = str(payload.get("channel") or "💬 Gesprek")
 
         if len(raw_text) > 900:
             raise ApplianceSetupError("bericht mag maximaal 900 tekens bevatten")
         if not raw_text and not clicked_preset and not complete_awakening:
             raise ApplianceSetupError("zeg of typ iets tegen Eva, of kies een karakterbol")
+
+        turn_task_id = ""
+        if not skip_task_ledger and self._should_log_as_task(raw_text):
+            turn_task_id = self._integration_hub().start_task_entry(
+                prompt=raw_text,
+                channel=turn_channel,
+            )
 
         # 0. Pre-LLM AES-256-GCM Vault interception (/kluis <id> <geheim> NEVER touches LLM or logs!)
         if raw_text and re.match(r"^/(?:kluis|wachtwoord)(?:\s|$)", raw_text.strip(), flags=re.IGNORECASE):
@@ -6595,6 +6607,7 @@ class ApplianceSetupService:
             )
         )
 
+        fast_kind_used = ""
         if raw_text and not pure_local_preference and conjure_panel is None and not unknown_voice:
             fast_hit = self._fastpath.try_fast_conversational_turn(
                 raw_text,
@@ -6603,6 +6616,7 @@ class ApplianceSetupService:
             )
             if fast_hit is not None and fast_hit.get("reply_text"):
                 reply_text = str(fast_hit["reply_text"])
+                fast_kind_used = str(fast_hit.get("fastpath_kind") or "snelpad")
                 if isinstance(fast_hit.get("applied_changes"), list):
                     applied_changes.extend(fast_hit["applied_changes"])
                 self.record_stage_recent_turn(
@@ -6675,6 +6689,14 @@ class ApplianceSetupService:
                     f"Hoi {owner_nm}! Ik ben {eva_nm} en ik sta klaar voor jou{fam_str}. "
                     "Vertel me gerust wat je fijn vindt in huis of tik op een van mijn sferen."
                 )
+
+        if turn_task_id:
+            self._integration_hub().finish_task_entry(
+                turn_task_id,
+                status="failed" if core_error_detail else "completed",
+                outcome=reply_text or "",
+                fastpath_kind=fast_kind_used or (applied_changes[-1]["kind"] if applied_changes else ""),
+            )
 
         return {
             "ok": True,
@@ -7195,7 +7217,7 @@ class ApplianceSetupService:
             return "Sorry, ik verstond je net niet helemaal. Kun je dat nog eens zeggen?"
         self._active_foreground_work = (time.monotonic(), clean[:140])
         try:
-            res = self.handle_living_turn({"text": clean[:900]})
+            res = self.handle_living_turn({"text": clean[:900], "channel": "🎙️ Live Gesprek"})
         finally:
             self._active_foreground_work = None
         reply = str(res.get("reply_text") or "Geregeld!").strip()
@@ -7856,9 +7878,15 @@ class ApplianceSetupService:
         from queue import Empty, SimpleQueue
 
         raw_text = str(payload.get("text") or "").strip()
+        stream_channel = str(payload.get("channel") or "💬 Gesprek")
         state = self._load_state()
         owner_nm = str(state["profile"].get("owner_name") or "Jaap")
         q: SimpleQueue[dict[str, Any] | None] = SimpleQueue()
+        stream_task_id = (
+            self._integration_hub().start_task_entry(prompt=raw_text, channel=stream_channel)
+            if self._should_log_as_task(raw_text) and not bool(payload.get("preset_id"))
+            else ""
+        )
 
         def _worker() -> None:
             try:
@@ -7871,7 +7899,13 @@ class ApplianceSetupService:
                     or self._detect_module_or_hey_eva_intent(raw_text) is not None
                 )
                 if is_special or self.dry_run_apply:
-                    out = self.handle_living_turn(payload, base_origin=base_origin)
+                    out = self.handle_living_turn({**payload, "_skip_task_ledger": bool(stream_task_id)}, base_origin=base_origin)
+                    if stream_task_id:
+                        self._integration_hub().finish_task_entry(
+                            stream_task_id,
+                            status="completed",
+                            outcome=str(out.get("reply_text") or ""),
+                        )
                     if out.get("reply_text"):
                         q.put({"type": "speech_clause", "text": out["reply_text"]})
                     q.put({"type": "final", **out})
@@ -7884,6 +7918,13 @@ class ApplianceSetupService:
                 )
                 if fast_hit is not None and fast_hit.get("reply_text"):
                     reply_fast = str(fast_hit["reply_text"])
+                    if stream_task_id:
+                        self._integration_hub().finish_task_entry(
+                            stream_task_id,
+                            status="completed",
+                            outcome=reply_fast,
+                            fastpath_kind=str(fast_hit.get("fastpath_kind") or "snelpad"),
+                        )
                     self.record_stage_recent_turn(
                         {
                             "channel": "3D-Podium",
@@ -7906,11 +7947,7 @@ class ApplianceSetupService:
                             "applied_changes": list(fast_hit.get("applied_changes") or []),
                             "conjure_panel": None,
                             "conjure_preset": None,
-                            **(
-                                {"stage": self.living_stage_snapshot(base_origin=base_origin)}
-                                if need_stage_refresh
-                                else {}
-                            ),
+                            "stage": self.living_stage_snapshot(base_origin=base_origin),
                         }
                     )
                     return
@@ -7931,7 +7968,13 @@ class ApplianceSetupService:
                     owner_authenticated=True,
                 )
                 if status_code != 200 or isinstance(stream_or_bytes, bytes):
-                    out = self.handle_living_turn(payload, base_origin=base_origin)
+                    out = self.handle_living_turn({**payload, "_skip_task_ledger": bool(stream_task_id)}, base_origin=base_origin)
+                    if stream_task_id:
+                        self._integration_hub().finish_task_entry(
+                            stream_task_id,
+                            status="completed",
+                            outcome=str(out.get("reply_text") or ""),
+                        )
                     if out.get("reply_text"):
                         q.put({"type": "speech_clause", "text": out["reply_text"]})
                     q.put({"type": "final", **out})
@@ -7986,6 +8029,13 @@ class ApplianceSetupService:
                         conjure_panel = "smart_home"
                         conjure_preset = "home_assistant"
 
+                if stream_task_id:
+                    self._integration_hub().finish_task_entry(
+                        stream_task_id,
+                        status="failed" if stream_err_code else "completed",
+                        outcome=reply_text,
+                    )
+
                 q.put(
                     {
                         "type": "final",
@@ -8007,6 +8057,12 @@ class ApplianceSetupService:
                     except Exception:
                         pass
             except Exception as exc:
+                if stream_task_id:
+                    self._integration_hub().finish_task_entry(
+                        stream_task_id,
+                        status="failed",
+                        outcome=str(exc),
+                    )
                 q.put({"type": "error", "detail": str(exc)})
             finally:
                 q.put(None)
@@ -8048,15 +8104,29 @@ class ApplianceSetupService:
                         last_progress_emit = time.monotonic()
                         filler_txt = pick_dutch_filler_phrase(raw_text, owner_nm)
                         yield (json.dumps({"type": "filler", "text": filler_txt}, ensure_ascii=False) + "\n").encode("utf-8")
-                    elif not first_speech_seen and raw_text and (time.monotonic() - last_progress_emit) >= 7.5:
+                    elif not first_speech_seen and raw_text and (time.monotonic() - last_progress_emit) >= 6.0:
                         last_progress_emit = time.monotonic()
                         secs = int(round(elapsed_now))
+                        latest_step_lbl = ""
+                        try:
+                            led = self._integration_hub().get_task_ledger()
+                            act_item = next((x for x in (led.get("items") or []) if x.get("status") == "running"), None)
+                            if act_item and act_item.get("steps"):
+                                latest_step_lbl = str(act_item["steps"][-1].get("label") or "")
+                        except Exception:
+                            pass
+                        prog_txt = (
+                            f"🛠️ Eva ({secs}s) · {latest_step_lbl}"
+                            if latest_step_lbl
+                            else f"🛠️ Eva is je opdracht nu aan het uitvoeren ({secs}s)…"
+                        )
                         yield (
                             json.dumps(
                                 {
                                     "type": "progress",
                                     "elapsed_s": secs,
-                                    "text": f"🛠️ Eva is je opdracht nu aan het bouwen & uitvoeren ({secs}s)…",
+                                    "latest_step": latest_step_lbl,
+                                    "text": prog_txt,
                                 },
                                 ensure_ascii=False,
                             )
@@ -8108,14 +8178,23 @@ class ApplianceSetupService:
                 self._append_stage_broadcast_event(be)
 
         active_fg = getattr(self, "_active_foreground_work", None)
+        latest_step_now = ""
+        try:
+            led_now = self._integration_hub().get_task_ledger()
+            act_rec = next((x for x in (led_now.get("items") or []) if x.get("status") == "running"), None)
+            if act_rec and act_rec.get("steps"):
+                latest_step_now = str(act_rec["steps"][-1].get("label") or "")
+        except Exception:
+            pass
         active_work_info = (
             {
                 "running": True,
                 "elapsed_s": max(1, int(round(time.monotonic() - float(active_fg[0])))),
                 "label": str(active_fg[1]),
+                "latest_step": latest_step_now,
             }
             if isinstance(active_fg, tuple) and len(active_fg) == 2
-            else {"running": False, "elapsed_s": 0, "label": ""}
+            else {"running": False, "elapsed_s": 0, "label": "", "latest_step": ""}
         )
         since_ms = int(payload.get("since_ms") or 0) if isinstance(payload, Mapping) else 0
         if since_ms > 0:
@@ -8165,6 +8244,130 @@ class ApplianceSetupService:
             "title_nl": updated.title_nl,
             "stage": self.living_stage_snapshot(base_origin=base_origin),
         }
+
+    @staticmethod
+    def _should_log_as_task(raw_text: str) -> bool:
+        clean = (raw_text or "").strip()
+        if not clean or clean.startswith("/"):
+            return False
+        words = clean.split()
+        if len(words) <= 4 and "?" not in clean:
+            low = clean.lower().rstrip("!.,")
+            if re.fullmatch(
+                r"(?:hoi|hallo|hey|goedemorgen|goedemiddag|goedenavond|welterusten|slaap\s+lekker|doei(?:\s+doei)?|doeg|tot\s+(?:zo|straks|ziens)|dankjewel|dank\s+je|bedankt|top|super|prima|ok[eé])(?:\s+eva)?",
+                low,
+            ):
+                return False
+        return True
+
+    def _fetch_delegated_worker_tasks_cached(self) -> list[dict[str, Any]]:
+        now_m = time.monotonic()
+        cached = getattr(self, "_worker_runs_cache", None)
+        if cached is not None and (now_m - cached[0]) < 2.0:
+            return list(cached[1])
+        dsn_file = self._secrets_dir() / "database-dsn"
+        if self.dry_run_apply or not dsn_file.is_file():
+            return []
+        out: list[dict[str, Any]] = []
+        try:
+            dsn = dsn_file.read_text(encoding="utf-8").strip()
+            engine = sa.create_engine(sqlalchemy_postgres_dsn(dsn), connect_args={"connect_timeout": 2})
+            try:
+                with engine.connect() as conn:
+                    rows = conn.execute(
+                        sa.text(
+                            "SELECT work_id, title, summary, state, result_payload, error_code, "
+                            "created_at, call_started_at, completed_at, updated_at "
+                            "FROM eva_core.delegated_work_runs "
+                            "ORDER BY updated_at DESC LIMIT 8"
+                        )
+                    ).mappings().all()
+            finally:
+                engine.dispose()
+            now_dt = datetime.now(UTC)
+            for r in rows:
+                st_raw = str(r.get("state") or "")
+                is_run = st_raw in {"queued", "claimed", "running"}
+                status = "running" if is_run else ("completed" if st_raw in {"succeeded", "completed", "delivered"} else "failed")
+                c_at = r.get("created_at")
+                s_at = r.get("call_started_at") or c_at
+                fin_at = r.get("completed_at")
+                started_iso = s_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if hasattr(s_at, "astimezone") else _utc_now_iso()
+                elapsed_s = 0.0
+                if hasattr(s_at, "astimezone"):
+                    end_ref = fin_at if hasattr(fin_at, "astimezone") else now_dt
+                    elapsed_s = round(max(1.0, (end_ref - s_at).total_seconds()), 1)
+                res_p = r.get("result_payload")
+                outcome_txt = ""
+                if isinstance(res_p, Mapping):
+                    outcome_txt = str(res_p.get("summary") or res_p.get("output") or "").strip()[:360]
+                if not outcome_txt and r.get("error_code"):
+                    outcome_txt = f"Worker-status: {st_raw} ({r['error_code']})"
+                elif not outcome_txt and is_run:
+                    outcome_txt = f"Achtergrond-worker is bezig ({st_raw})…"
+                title_txt = str(r.get("title") or r.get("summary") or r.get("work_id") or "Achtergrondtaak").strip()
+                out.append(
+                    {
+                        "task_id": str(r.get("work_id") or ""),
+                        "prompt": title_txt[:260],
+                        "channel": "⚙️ Achtergrond-Worker",
+                        "status": status,
+                        "started_at": started_iso,
+                        "started_epoch_ms": int(s_at.timestamp() * 1000) if hasattr(s_at, "timestamp") else int(time.time() * 1000),
+                        "updated_at": r["updated_at"].astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if hasattr(r.get("updated_at"), "astimezone") else started_iso,
+                        "completed_at": fin_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if hasattr(fin_at, "astimezone") else None,
+                        "duration_s": elapsed_s if not is_run else None,
+                        "elapsed_s": int(round(elapsed_s)) if is_run else elapsed_s,
+                        "steps": [
+                            {
+                                "at": started_iso,
+                                "tool": "delegated_work",
+                                "label": f"⚙️ Worker status: {st_raw}",
+                                "ok": status != "failed",
+                                "elapsed_ms": int(elapsed_s * 1000),
+                                "detail": str(r.get("summary") or "")[:120],
+                            }
+                        ],
+                        "outcome": outcome_txt,
+                    }
+                )
+        except Exception:
+            pass
+        self._worker_runs_cache = (now_m, out)
+        return out
+
+    def _tasks_stage_summary(self, *, guest_mode: bool = False) -> dict[str, Any]:
+        if guest_mode:
+            return {"active_count": 0, "items": []}
+        led = self._integration_hub().get_task_ledger()
+        worker_items = self._fetch_delegated_worker_tasks_cached()
+        combined = list(led.get("items") or []) + worker_items
+        combined.sort(
+            key=lambda x: (
+                0 if x.get("status") == "running" else 1,
+                -int(x.get("started_epoch_ms") or 0),
+            )
+        )
+        seen_ids: set[str] = set()
+        deduped: list[dict[str, Any]] = []
+        active_cnt = 0
+        for item in combined:
+            tid = str(item.get("task_id") or "")
+            if not tid or tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            if item.get("status") == "running":
+                active_cnt += 1
+            deduped.append(item)
+        return {
+            "active_count": active_cnt,
+            "items": deduped[:18],
+        }
+
+    def clear_stage_tasks(self, *, base_origin: str | None = None) -> dict[str, Any]:
+        res = self._integration_hub().clear_finished_tasks()
+        res["stage"] = self.living_stage_snapshot(base_origin=base_origin)
+        return res
 
     def _autonomy_stage_summary(self, *, guest_mode: bool = False) -> dict[str, Any]:
         if guest_mode:
@@ -8345,8 +8548,17 @@ class ApplianceSetupService:
                 "3) Log je inzicht in `beheer_autonome_missies` en vat in 2 warme zinnen samen wat je zelf hebt hersteld of verbeterd."
             )[:960]
 
-            turn_res = self.test_live_contact({"text": prompt})
-            reply_text = str(turn_res.get("reply_text") or "").strip()
+            auto_task_id = hub.start_task_entry(
+                prompt=f"Autonome AIDE² & Atelier cyclus{': ' + focus_hint[:80] if focus_hint else ''}",
+                channel="⚡ Autonoom",
+            )
+            try:
+                turn_res = self.test_live_contact({"text": prompt})
+                reply_text = str(turn_res.get("reply_text") or "").strip()
+                hub.finish_task_entry(auto_task_id, status="completed", outcome=reply_text)
+            except Exception as exc_auto:
+                hub.finish_task_entry(auto_task_id, status="failed", outcome=str(exc_auto))
+                raise
             latest_creations = hub.list_creations()
             newest_slug = str(latest_creations[0].get("slug") or "") if latest_creations else ""
             hub.record_autonomous_cycle_completion(
