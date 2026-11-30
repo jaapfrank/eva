@@ -2,7 +2,7 @@
 
 Overzicht van alles wat Eva uitvoerde en waar zij op vastliep tijdens twee live sessies op 30 november 2026:
 - **Deel 1 (19:26–19:46 CET op `900f786b`):** dashboardsessie direct na schone update/herstart, getoetst tegen `origin/main` (`588ed93f`).
-- **Deel 2 (20:19–20:51 CET op `588ed93f`):** vervolgsessie voor HA-zijbalkthema & Samba-koppeling (kluis-deadlock, dubbele/drievoudige parallelle spraakdelegaties, afgebroken spraaktranscripties, ongevraagde gastmodus-wissel en herhaalgedrag).
+- **Deel 2 (20:19–20:58 CET op `588ed93f`):** vervolgsessie voor HA-zijbalkthema & Samba-koppeling (kluis-deadlock, dubbele/drievoudige parallelle spraakdelegaties, afgebroken spraaktranscripties, ongevraagde gastmodus-wissel, verzonnen actiebeloftes door de Realtime-spraakmotor en heropenen/resetten van het koppelvak).
 
 > Technische fout- en overdrachtslijst voor reparatie/verificatie (alleen analyse; geen broncodewijzigingen in deze commit). Taakstatus blijft uitsluitend in `development/design/product/execution-workboard-v1.json`. Bevat bewust geen privégesprekken, persoonsnamen, geheimen, tokens of persoonlijke netwerkadressen.
 
@@ -152,7 +152,7 @@ Alle 6 hoofdservices (`eva2-local-core`, `eva2-local-worker`, `eva2-local-gatewa
 
 ---
 
-# Deel 2 — Live sessie 20:19–20:51 CET (op `588ed93f`): Samba/kluis-deadlock, parallelle spraakdelegaties & herhaalgedrag
+# Deel 2 — Live sessie 20:19–20:58 CET (op `588ed93f`): Samba/kluis-deadlock, parallelle spraakdelegaties & herhaalgedrag
 
 In deze vervolgsessie op de bijgewerkte versie (`588ed93f`) vroeg de eigenaar Eva om ook de vaste zijbalk van Home Assistant dezelfde donkere stijl te geven als het keukenscherm. Omdat de zijbalk via het HA YAML-themabestand (`/config/themes/`) loopt, probeerde Eva via Samba toegang te krijgen tot `/config`. Alle services bleven stabiel draaien, maar **6 concrete fouten in `588ed93f`** zorgden ervoor dat Eva ~20 minuten lang vastliep in herhaald weigeren/drammen en **~2,08 miljoen tokens** verbruikte (1.830.609 input-tokens over 29 Core-beurten + 253.401 tokens over 2 worker-runs).
 
@@ -181,11 +181,12 @@ In deze vervolgsessie op de bijgewerkte versie (`588ed93f`) vroeg de eigenaar Ev
    - `voer_systeem_en_engineering_uit` (waar haar `smbclient` staat) heeft vanwege de kluisgrens geen toegang tot `credential-vault.enc.json`.
    - `build_and_run_capability` biedt alleen `ctx.http_json(...)` en geen `ctx.smb(...)` / `ctx.sftp(...)`.
 6. Ondertussen belooft de systeemregel in `src/eva/operations/appliance_setup.py:3576-3578` letterlijk *"Voor UniFi Netwerk, UniFi Protect, agenda, e-mail **of elk ander systeem**: gebruik `use_vault_service` of open het beveiligde koppelvak met `request_owner_connection`"* en verbiedt regel `3585` *"Zeg NOOIT 'dat kan ik niet'"*.
-7. Gevolg: tussen `20:43` en `20:50` draaide Eva bij **elke** vervolgopmerking van de eigenaar opnieuw zinloze controlescripts (`check_samba_now.py`, `verify_samba_config_access.py`, `check_samba_access_routes.py`, `locate_samba_vault_bridge.py`, `check_samba_credential_route.py`, `verify_samba_credential_boundary.py`, `verify_samba_access_final.py`, `inspect_samba_route.py`, `samba_html_discovery.py`, `inspect_samba_routes_safe.py`, `inspect_samba_routes.py`) en herhaalde 8+ keer dezelfde weigering over het niet kunnen kopiëren van gebruikersnaam/wachtwoord. Toen de eigenaar het koppelvak "een HTML-bestand" noemde, ging Eva om `20:50` zelfs in haar werkmap zoeken naar `.html`-bestanden (`samba_html_discovery.py`).
+7. Gevolg: tussen `20:43` en `20:58` draaide Eva bij **elke** vervolgopmerking van de eigenaar opnieuw zinloze controlescripts (`check_samba_now.py`, `verify_samba_config_access.py`, `check_samba_access_routes.py`, `locate_samba_vault_bridge.py`, `check_samba_credential_route.py`, `verify_samba_credential_boundary.py`, `verify_samba_access_final.py`, `inspect_samba_route.py`, `samba_html_discovery.py`, `inspect_samba_routes_safe.py`, `inspect_samba_routes.py`) en herhaalde 10+ keer dezelfde weigering over het niet kunnen kopiëren van gebruikersnaam/wachtwoord. Toen de eigenaar het koppelvak "een HTML-bestand" noemde, ging Eva om `20:50` zelfs in haar werkmap zoeken naar `.html`-bestanden (`samba_html_discovery.py`).
+8. **Heropenen & leegschieten van het koppelvak (`19:56:11Z`–`19:57:59Z`):** Toen de eigenaar vroeg of Eva het formulier zelf kon openen, riep Eva `request_owner_connection` opnieuw aan voor exact dezelfde niet-ondersteunde `smb://`-koppeling, waardoor de eigenaar de inlog opnieuw invulde. Doordat de server-side probe op `smb://...` faalt (`Ongeldig HTTP/HTTPS-doeladres`) en stage-refreshes het koppelvak resetten, leek het formulier op het scherm de invoer weer weg te gooien.
 
 ### Fix-richting
 1. **Voeg echte `smb` (en/of `sftp`) kluisoperaties toe in `appliance_mcp_gateway.py`**, zodat `use_vault_service` binnen de kluisgrens veilig `list`, `read_file` en `write_file` (bijv. via `smbclient` met tijdelijk auth-file op `0600` in een private temp-map of `smbprotocol`) kan uitvoeren met de kluis-inlog, **zonder** dat wachtwoorden de chat in hoeven.
-2. **Valideer URL-schema tegen `service_kind` vóór opslaan** in `request_owner_connection` / `save_service_connection`: accepteer geen `smb://` onder `service_kind="rest_api"` als er geen werkende backend voor is, en rol een mislukte eerste opslag netjes terug (of toon direct welke protocollen wél ondersteund zijn).
+2. **Valideer URL-schema tegen `service_kind` vóór opslaan** in `request_owner_connection` / `save_service_connection`: accepteer geen `smb://` onder `service_kind="rest_api"` als er geen werkende backend voor is, heropen geen koppelvak voor een bewezen niet-ondersteund protocol, en behoud gebruikersinvoer / toon een duidelijke foutmelding in het formulier zonder het stilzwijgend te wissen bij een `refreshStage()`.
 3. **Verwijder tegenstrijdige absolute verboden** in `appliance_setup.py:3575-3588` wanneer een protocol echt niet in de gateway is gebouwd: bij een bewezen technische blokkade moet Eva één keer helder en kort melden wat ontbreekt en **niet** op elke vervolgreactie opnieuw 1–5 identieke scripts draaien.
 
 ---
@@ -199,6 +200,7 @@ Dit trad **drie keer** op binnen 31 minuten:
    - `work:eva-chat:ca4d4886-8717-5141-9c1a-bc044c2d2b12` (`19:19:54–19:21:49Z`, 86.603 tokens, 5 tools) → eindigde op `succeeded`.
 2. **`19:22:18Z` én `19:22:37Z` (19s ertussen):** exact dezelfde gebruikersvraag werd 2× door Core beantwoord (36.652 + 18.072 input-tokens).
 3. **`19:50:13Z`, `19:50:16Z` én `19:50:18Z` (3s en 2s ertussen):** één gesproken zin triggerde **drie parallelle Core-aanroepen** (30.722 + 62.235 + 53.909 = **146.866 input-tokens** voor één uiting), waarbij de eerste het transcript zonder de laatste twee woorden kreeg en de 2e/3e mét die woorden, wat leidde tot 5 door elkaar lopende Python-scripts en 3 verschillende, tegenstrijdige antwoorden.
+4. **`19:57:34Z` én `19:57:39Z` (5s ertussen):** opnieuw werd één uitspraak in twee overlappende delen tegelijk naar Core gestuurd (56.748 + 79.482 = 136.230 input-tokens), wat twee gelijktijdige `ha_samba_share`-tests en twee identieke controlescripts opleverde.
 
 ### Oorzaak & fix-richting
 - In `src/eva/adapters/api/immersive_stage_html.py:2069-2087` (`delegationWatchdog`) en `:2184-2198` (`UNBACKED_PROMISE_RE`) stuurt de browser een eigen `POST /internal/v1/appliance/living/turn` terwijl de Realtime-spraakmotor zelf ook (soms meerdere keren op een bijgewerkte deeltranscriptie) `_execute_codex_voice_delegation()` aanroept (`appliance_setup.py:7380-7410`).
@@ -230,11 +232,11 @@ Meerdere gesproken zinnen kwamen zonder het begin aan bij Core (terwijl de later
 
 ---
 
-## 13. Realtime-spraaklaag plakt ongevraagd nieuwe toestemmingsvragen achter Core-antwoorden
+## 13. Realtime-spraaklaag verzint eigen actiebeloftes en ongevraagde toestemmingsvragen achter Core-antwoorden
 
-- Zelfs wanneer `eva2-local-core` (`Live Spraak-actie`) een kort, feitelijk antwoord gaf zónder nieuwe vraag (bijv. `19:45:24Z` en `19:47:55Z`), voegde de Realtime-spraakmotor (`Live Spraak`, `19:45:41Z` en `19:48:22Z`) er zelf weer eigen aanbiedingen aan toe (*"Als je wilt, kan ik..."*).
-- Dit verergerde de ergernis sterk omdat de eigenaar net had aangegeven dat Eva moest stoppen met steeds om toestemming vragen.
-- **Fix-richting:** Instrueer de Realtime-spraaklaag bij het terugkoppelen van een `Live Spraak-actie`-resultaat om de kernuitkomst beknopt over te brengen **zonder** eigen vervolgvragen of nieuwe toestemmingsaanbiedingen toe te voegen die niet in het Core-antwoord stonden.
+- **Ongevraagde toestemmingsvragen:** Zelfs wanneer `eva2-local-core` (`Live Spraak-actie`) een kort, feitelijk antwoord gaf zónder nieuwe vraag (bijv. `19:45:24Z` en `19:47:55Z`), voegde de Realtime-spraakmotor (`Live Spraak`, `19:45:41Z` en `19:48:22Z`) er zelf weer eigen aanbiedingen aan toe (*"Als je wilt, kan ik..."*).
+- **Gehallucineerde actiebelofte die Core tegensprak (`19:51:01Z` & `19:55:03Z`):** Nadat Core op `19:50:38Z` eerlijk had gemeld dat de gegevens niet waren gekopieerd en niets opnieuw nodig was, plakte de Realtime-spraaklaag er zelfstandig achteraan dat zij *nu* het HTML-formulier zou openen, de velden naar de Samba-client zou kopiëren en de `config`-map zou openen — gevolgd door een losse melding om `19:55:03Z` dat ze dat formulier niet had gevonden (zonder bijbehorende gebruikersuiting of Core-taak).
+- **Fix-richting:** Instrueer de Realtime-spraaklaag hard om bij het terugkoppelen van een `Live Spraak-actie`-resultaat uitsluitend de feitelijke Core-uitkomst beknopt over te brengen — **zonder** zelf nieuwe vervolgacties aan te kondigen, stappen te verzinnen of extra toestemmingsvragen toe te voegen die niet in het Core-antwoord staan.
 
 ---
 
