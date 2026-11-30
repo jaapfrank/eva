@@ -245,3 +245,17 @@ Meerdere gesproken zinnen kwamen zonder het begin aan bij Core (terwijl de later
 - Over 29 Core-beurten (`19:19:48Z–19:50:18Z`) verstuurde `eva2-local-core` **1.830.609 input-tokens** (gemiddeld ~63k per beurt bij meerdere toolstappen, met uitschieters tot 217.946 input-tokens voor één beurt om `19:34:55Z`).
 - In de `eva_model_transport`-logs van `eva2-local-core` bleef `cached_input_tokens` op vrijwel elke beurt hangen op slechts **4.736 of 4.864** tokens bij een totale invoer van **18.000–24.000** tokens (~20–25% cache-hitrate), en zakte op `20:47:55` zelfs naar **`0`** direct na een tussentijdse `conversation_initial_memory_timing`.
 - **Fix-richting:** Controleer welk dynamisch blok rond token ~4.800 in het Core-promptprefix per beurt verandert (bijv. tijdstempels, recente stage-beurten of dynamische statusregels) en verplaats dat achter de stabiele systeem-/tooldefinities zodat promptcaching 70–90% van Core's input dekt.
+
+---
+
+## 15. Eigenaarinstructie (30 nov 2026): volledige shell- en omgevingscontrole + echte AIDE²-uitvoering
+
+### Huidige beperking op `588ed93f`
+- In `src/eva/operations/appliance_mcp_gateway.py:4747-4787` (`voer_systeem_en_engineering_uit`, `actie="draai_systeem_commando"`) zit een harde allowlist van slechts 26 programma's (`python3`, `pip`, `git`, `curl`, `esptool`, `esphome`, enz.). Programma's als `bash`, `sh`, `sudo`, `apt`, `smbclient`, `ssh`, `scp`, `rsync` en systeembeheercommando's worden direct geweigerd.
+- Daardoor moest Eva in de sessie van 30 november omslachtige Python-omwegen bouwen (6 losse scripts om `smbclient` handmatig lokaal uit te pakken) en kon zij daarna alsnog geen geauthenticeerde Samba- of omgevingsacties uitvoeren.
+
+### Expliciete eigenaarwens voor implementatie
+De eigenaar heeft op 30 november 2026 expliciet aangegeven dat Eva **volledige controle moet hebben over de eigen draaiomgeving (WSL/appliance)**:
+1. **Volledige shell-toegang inclusief `sudo` in haar eigen omgeving:** Eva moet een echte shell (`bash`) en `sudo`-opdrachten kunnen gebruiken om zelfstandig software/pakketten/CLI-tools te **installeren en verwijderen** (`apt`, `pip`, systeemtools), services/bestanden te beheren, te programmeren, te testen en lokale tools (`smbclient`, `ssh`, `rsync`, buildtools, enz.) uit te voeren. Houd daarbij rekening met passende sudoers-inrichting in de appliance-installer (`deploy/appliance/firstboot-install-eva.sh` / `update-eva.sh`).
+2. **Werkende kluis-koppeling voor niet-HTTP-tools:** Door de eigenaar in de kluis opgeslagen inloggegevens (zoals Samba/SSH/lokale diensten) moeten daadwerkelijk bruikbaar zijn vanuit Eva's tools (bijv. via veilige injectie in `use_vault_service` / `smb`/`ssh`-operaties of gecontroleerde credential-bindings in de engineering-/shell-runner, zonder geheimen in Git of publieke logs te lekken).
+3. **Echte AIDE²-doorvoering:** Zorg dat AIDE²-aanpassingen niet blijven steken op alleen lezen/analyseren, maar via Eva's eigen ontwikkel- en shellomgeving daadwerkelijk gebouwd, getest (met bestaande AST/pytest/rollback-vangnetten) en toegepast kunnen worden.
