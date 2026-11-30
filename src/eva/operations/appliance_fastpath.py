@@ -709,6 +709,30 @@ class ApplianceFastPathEngine:
             return None
         low = text.lower()
 
+        # 0. Instant goodbye / close-session handling + capability confirmation (<15ms!)
+        if re.fullmatch(
+            r"[\s,!.:?-]*(?:ok[eé]\s*,?\s*)?(?:doei(?:\s+doei)?|doeg|daag|houdoe|tot\s+(?:zo|straks|ziens|later|morgen)|slaap\s+lekker|welterusten|(?:we\s+)?sluiten\s+(?:nu\s+)?(?:het\s+|dit\s+|ons\s+|de\s+)?(?:gesprek|sessie)(?:\s+af)?|(?:sluit|stop|be[eë]indig|verlaat)\s+(?:nu\s+)?(?:het\s+|dit\s+|ons\s+|de\s+)?(?:gesprek|sessie|verbinding)|gesprek\s+(?:af)?sluiten|sessie\s+(?:af)?sluiten|hang\s+(?:maar\s+)?op|ophangen)(?:\s+eva)?[\s,!.:?-]*",
+            low,
+        ):
+            return {
+                "reply_text": f"Doei {owner_name}, tot straks!",
+                "fastpath_kind": "session_goodbye_close",
+                "close_live_session": True,
+                "latency_ms": 2,
+            }
+        if re.search(r"\b(?:doei|sluiten\s+het\s+gesprek|gesprek\s+sluiten)\b", low) and re.search(
+            r"\b(?:kun\s+je|kan\s+je|wil\s+je|kun\s+jij|kan\s+jij)\b.*\b(?:sessie|gesprek|verbinding)\b.*\b(?:sluiten|afsluiten|stoppen|be[eë]indigen)\b",
+            low,
+        ):
+            return {
+                "reply_text": (
+                    f"Ja zeker, {owner_name}! Dat zit direct in mij ingebouwd: zodra je 'doei', 'tot zo', "
+                    "'we sluiten het gesprek' of 'sluit de sessie' zegt of typt, sluit ik ons gesprek en de live spraakverbinding meteen netjes af."
+                ),
+                "fastpath_kind": "session_close_capability_confirm",
+                "latency_ms": 3,
+            }
+
         # Never hijack creation/modification/connection/research/engineering requests
         if re.search(
             r"\b(?:schrijf|programmeer|bouw\w*|maak\s+een\s+nieuwe|ontwerp|pas\s+aan|koppel|verbind|waarom|leg\s+uit|herinner|weet\s+je\s+nog|zoek\s+op\s+internet|samenvoeg\w*|voeg\s+samen|firmware|flash|compileer|evolueer|aide2|update\s+jezelf|morgen|maandag|dinsdag|woensdag|donderdag|vrijdag|weekend)\b",

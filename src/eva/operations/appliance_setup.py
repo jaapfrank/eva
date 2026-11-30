@@ -510,11 +510,54 @@ class ApplianceSetupService:
         return changed
 
     def _boot_self_heal_services(self, contracts_repaired: bool) -> None:
-        """Auto-heal `eva2-local-gateway`, `eva2-local-core`, and `eva2-local-worker` on startup if sealed contracts drifted or services are down."""
+        """Auto-heal `eva2-local-gateway`, `eva2-local-core`, and `eva2-local-worker` on startup if sealed contracts drifted, commit updated, or services are down."""
         time.sleep(1.5)
         if self.dry_run_apply or os.name == "nt" or not (self.runtime_root / "runtime.env").is_file():
             return
         try:
+            # Post-update self-sync: if the repo SHA changed (e.g. after clicking the UI Update button on an older laptop),
+            # run `/usr/local/bin/update-eva --skip-wizard-restart` (no extra args -> matches every existing sudoers!)
+            # so `/usr/local/bin/update-eva`, sudoers, `.pth`, `runtime.env`, `mcp-gateway-catalog.json`, Core, Gateway, and Worker all sync!
+            repo_dir = self._effective_git_repo_dir()
+            git_bin = shutil.which("git") or "git"
+            cur_sha = ""
+            if (repo_dir / ".git").exists():
+                sha_res = subprocess.run(  # noqa: S603
+                    [git_bin, "-c", f"safe.directory={repo_dir}", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=3.0,
+                )
+                cur_sha = (sha_res.stdout or "").strip()
+            mp_dir = self.runtime_root / "work" / "model-providers"
+            stamp_file = mp_dir / "last-synced-commit.txt"
+            last_sha = stamp_file.read_text(encoding="utf-8").strip() if stamp_file.is_file() else ""
+            if cur_sha and cur_sha != last_sha and mp_dir.is_dir():
+                stamp_file.write_text(cur_sha + "\n", encoding="utf-8")
+                helper_bin = Path("/usr/local/bin/update-eva")
+                if helper_bin.is_file():
+                    h_sha_before = hashlib.sha256(helper_bin.read_bytes()).hexdigest()
+                    h1 = subprocess.run(  # noqa: S603
+                        ["sudo", "-n", str(helper_bin), "--skip-wizard-restart"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=45.0,
+                    )
+                    if h1.returncode == 0:
+                        h_sha_after = hashlib.sha256(helper_bin.read_bytes()).hexdigest() if helper_bin.is_file() else h_sha_before
+                        if h_sha_after != h_sha_before:
+                            # Helper script just upgraded itself on disk; run the NEW helper once so all new sync steps run!
+                            subprocess.run(  # noqa: S603
+                                ["sudo", "-n", str(helper_bin), "--skip-wizard-restart"],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                                timeout=45.0,
+                            )
+                        return
+
             env_txt = (self.runtime_root / "runtime.env").read_text(encoding="utf-8", errors="ignore")
             worker_enabled = "EVA_DELEGATED_WORK_ENABLED=true" in env_txt
             if not contracts_repaired:
@@ -529,7 +572,8 @@ class ApplianceSetupService:
                     time.sleep(2.0)
             health = self._runtime_health()
             if contracts_repaired or not health.get("core_ready"):
-                self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service", "eva2-local-worker.service"])
+                self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service"])
+                self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-worker.service"])
                 self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-gateway.service"])
                 time.sleep(1.0)
                 self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
@@ -3120,7 +3164,7 @@ class ApplianceSetupService:
             if parsed.scheme == "https"
             else http.client.HTTPConnection
         )
-        conn = conn_cls(up_host, port=up_port, timeout=180.0)
+        conn = conn_cls(up_host, port=up_port, timeout=1800.0)
         try:
             conn.request(
                 method.upper(),
@@ -5718,15 +5762,28 @@ class ApplianceSetupService:
         helper_bin = Path("/usr/local/bin/update-eva")
         used_helper = False
         if os.name != "nt" and helper_bin.is_file():
+            # IMPORTANT: pass `--skip-wizard-restart` WITHOUT trailing path first so existing `/etc/sudoers.d/eva2-appliance`
+            # rules on all laptops allow passwordless execution immediately! (`update-eva` auto-detects `WorkingDirectory=` from systemd.)
+            h_sha_before = hashlib.sha256(helper_bin.read_bytes()).hexdigest()
             h_res = subprocess.run(  # noqa: S603
-                ["sudo", "-n", str(helper_bin), "--skip-wizard-restart", str(repo_dir)],
+                ["sudo", "-n", str(helper_bin), "--skip-wizard-restart"],
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=35.0,
+                timeout=45.0,
             )
             if h_res.returncode == 0:
                 used_helper = True
+                h_sha_after = hashlib.sha256(helper_bin.read_bytes()).hexdigest() if helper_bin.is_file() else h_sha_before
+                if h_sha_after != h_sha_before:
+                    # Helper updated itself on disk from git; run the NEW helper once so new worker/env/.pth steps execute too!
+                    subprocess.run(  # noqa: S603
+                        ["sudo", "-n", str(helper_bin), "--skip-wizard-restart"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=45.0,
+                    )
 
         if not used_helper:
             f_res = _git_rw(["fetch", "origin", "main"], timeout_s=15.0)
@@ -5735,14 +5792,55 @@ class ApplianceSetupService:
                     "Kon GitHub niet bereiken of schrijfrechten op de map ontbreken. "
                     "Gebruik eenmalig `Update-Eva.cmd` (Windows) of `sudo bash /opt/eva2/deploy/appliance/update-eva.sh` (Ubuntu)."
                 )
-            m_res = _git_rw(["merge", "--ff-only", "origin/main"], timeout_s=15.0)
+            if not str(repo_dir).startswith("/mnt/"):
+                _git_rw(["config", "core.autocrlf", "false"], timeout_s=5.0)
+                _git_rw(["checkout", "-f", "-B", "main", "origin/main"], timeout_s=15.0)
+                m_res = _git_rw(["reset", "--hard", "origin/main"], timeout_s=15.0)
+            else:
+                m_res = _git_rw(["merge", "--ff-only", "origin/main"], timeout_s=15.0)
             if m_res.returncode != 0:
                 err_s = (m_res.stderr or m_res.stdout or "").strip()[:240]
                 raise ApplianceSetupError(f"Kon update niet samenvoegen: {err_s}")
 
-        # Always regenerate `mcp-gateway-catalog.json` & sync `household-research-policy.json` using the NEW repo code
-        # on disk BEFORE restarting Core (even if `/usr/local/bin/update-eva` on an older machine ran an older script)!
+        # Always synchronize `.pth`, clear stale `.pyc`, update `runtime.env`, regenerate `mcp-gateway-catalog.json`,
+        # and restart Gateway + Core + Worker + Owner BEFORE scheduling Wizard restart!
         if os.name != "nt":
+            try:
+                import sysconfig
+
+                site_pkgs = Path(sysconfig.get_paths()["purelib"])
+                if site_pkgs.is_dir():
+                    shutil.rmtree(site_pkgs / "eva", ignore_errors=True)
+                    for dist_p in site_pkgs.glob("eva2_living_core-*.dist-info"):
+                        shutil.rmtree(dist_p, ignore_errors=True)
+                    (site_pkgs / "eva2_local.pth").write_text(f"{repo_dir / 'src'}\n{repo_dir}\n", encoding="utf-8")
+                for pyc_dir in (repo_dir / "src").rglob("__pycache__"):
+                    shutil.rmtree(pyc_dir, ignore_errors=True)
+            except Exception:
+                pass
+
+            try:
+                env_p = self.runtime_root / "runtime.env"
+                if env_p.is_file():
+                    os.chmod(env_p, 0o600)
+                    kv: dict[str, str] = {}
+                    for ln in env_p.read_text(encoding="utf-8").splitlines():
+                        if "=" in ln and not ln.lstrip().startswith("#"):
+                            k, v = ln.split("=", 1)
+                            kv[k.strip()] = v.strip()
+                    if kv:
+                        mdl = kv.get("EVA_CONVERSATION_MODEL", "gpt-6.2-astra")
+                        if mdl in ("gpt-6-astra", "gpt-6.2-astra"):
+                            kv["EVA_CONVERSATION_CONTACT_MODEL"] = "gpt-6-sol"
+                            kv["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "none"
+                            if kv.get("EVA_CONVERSATION_REASONING_EFFORT") not in ("medium", "high"):
+                                kv["EVA_CONVERSATION_REASONING_EFFORT"] = "medium"
+                        if "EVA_DELEGATED_WORK_POLL_SECONDS" in kv:
+                            kv["EVA_DELEGATED_WORK_POLL_SECONDS"] = "0.35"
+                        atomic_write_private(env_p, ("\n".join(f"{k}={kv[k]}" for k in sorted(kv)) + "\n").encode("utf-8"))
+            except Exception:
+                pass
+
             sync_env = dict(os.environ)
             sync_env["PYTHONPATH"] = str(repo_dir / "src")
             subprocess.run(  # noqa: S603
@@ -5766,11 +5864,20 @@ class ApplianceSetupService:
             )
             self._ensure_runtime_contracts_synced()
             self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service"])
+            self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-worker.service"])
             self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-gateway.service"])
             time.sleep(0.8)
             self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
+            self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-worker.service"])
+            self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-owner.service"])
 
         new_sha = (_git_rw(["rev-parse", "--short", "HEAD"], timeout_s=3.0).stdout or "").strip() or prev_sha
+        try:
+            mp_dir = self.runtime_root / "work" / "model-providers"
+            if mp_dir.is_dir() and new_sha:
+                (mp_dir / "last-synced-commit.txt").write_text(new_sha + "\n", encoding="utf-8")
+        except Exception:
+            pass
         restarting = False
         if os.name != "nt":
             try:
@@ -8017,6 +8124,7 @@ class ApplianceSetupService:
                             "conjure_panel": None,
                             "conjure_preset": None,
                             "open_spatial_tab": fast_hit.get("open_spatial_tab"),
+                            "close_live_session": bool(fast_hit.get("close_live_session")),
                             "stage": self.living_stage_snapshot(base_origin=base_origin),
                         }
                     )
@@ -8024,6 +8132,11 @@ class ApplianceSetupService:
 
                 pend_before = self._integration_hub().get_pending_connection()
                 prev_req_at = (pend_before or {}).get("requested_at")
+                if stream_task_id:
+                    self._integration_hub().update_task_activity(
+                        stream_task_id,
+                        "🧠 Eva denkt na en voert direct de benodigde actie uit…",
+                    )
 
                 status_code, _, stream_or_bytes = self.open_dashboard_stream(
                     method="POST",
@@ -8054,6 +8167,7 @@ class ApplianceSetupService:
                 deltas: list[str] = []
                 final_text = ""
                 stream_err_code: str | None = None
+                wrote_activity_shown = False
                 for raw_line in stream_or_bytes:
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line:
@@ -8063,6 +8177,12 @@ class ApplianceSetupService:
                     except ValueError:
                         continue
                     if ev.get("contract") == "EvaTextDelta/v1" and isinstance(ev.get("text"), str):
+                        if not wrote_activity_shown and stream_task_id:
+                            wrote_activity_shown = True
+                            self._integration_hub().update_task_activity(
+                                stream_task_id,
+                                "✍️ Eva formuleert en schrijft haar antwoord…",
+                            )
                         delta = ev["text"]
                         deltas.append(delta)
                         q.put({"type": "delta", "text": delta})
@@ -8334,7 +8454,7 @@ class ApplianceSetupService:
         now_m = time.monotonic()
         cached = getattr(self, "_worker_runs_cache", None)
         if cached is not None:
-            ttl = 1.5 if any(x.get("status") == "running" for x in cached[1]) else 5.0
+            ttl = 0.8 if any(x.get("status") == "running" for x in cached[1]) else 4.0
             if (now_m - cached[0]) < ttl:
                 return list(cached[1])
         dsn_file = self._secrets_dir() / "database-dsn"
@@ -8357,20 +8477,37 @@ class ApplianceSetupService:
                 )
                 self._worker_db_engine = engine
                 self._worker_db_dsn = dsn
+            ev_rows: list[Any] = []
             with engine.connect() as conn:
                 rows = conn.execute(
                     sa.text(
-                        "SELECT work_id, title, summary, state, result_payload, error_code, "
+                        "SELECT work_id, title, summary, state, result_payload, usage_payload, error_code, "
                         "created_at, call_started_at, completed_at, updated_at "
                         "FROM eva_core.delegated_work_runs "
                         "ORDER BY updated_at DESC LIMIT 8"
                     )
                 ).mappings().all()
+                if rows:
+                    c_times = [r["created_at"] for r in rows if hasattr(r.get("created_at"), "astimezone")]
+                    if c_times:
+                        ev_rows = conn.execute(
+                            sa.text(
+                                "SELECT event_type, thread_id, operation_id, payload, occurred_at "
+                                "FROM eva_core.operational_events "
+                                "WHERE occurred_at >= :min_t "
+                                "AND (event_type LIKE 'CONVERSATION_MODEL_%' OR event_type LIKE '%WORK%' OR event_type LIKE '%ACTION%') "
+                                "ORDER BY occurred_at ASC LIMIT 80"
+                            ),
+                            {"min_t": min(c_times)},
+                        ).mappings().all()
             now_dt = datetime.now(UTC)
             for r in rows:
                 st_raw = str(r.get("state") or "")
-                is_run = st_raw in {"queued", "claimed", "running"}
-                status = "running" if is_run else ("completed" if st_raw in {"succeeded", "completed", "delivered"} else "failed")
+                # CRITICAL: PostgreSQL `delegated_work_runs.state` uses `'admitted'` & `'call_started'` for running work,
+                # and `'succeeded'` & `'verified'` for completed work!
+                is_run = st_raw in {"admitted", "call_started", "queued", "claimed", "running"}
+                is_ok = st_raw in {"succeeded", "verified", "completed", "delivered"}
+                status = "running" if is_run else ("completed" if is_ok else "failed")
                 c_at = r.get("created_at")
                 s_at = r.get("call_started_at") or c_at
                 fin_at = r.get("completed_at")
@@ -8386,30 +8523,99 @@ class ApplianceSetupService:
                 if not outcome_txt and r.get("error_code"):
                     outcome_txt = f"Worker-status: {st_raw} ({r['error_code']})"
                 elif not outcome_txt and is_run:
-                    outcome_txt = f"Achtergrond-worker is bezig ({st_raw})…"
+                    outcome_txt = (
+                        "Wachtrij geaccepteerd — achtergrond-worker pakt taak op…"
+                        if st_raw == "admitted"
+                        else f"Achtergrond-worker voert stappen uit ({int(round(elapsed_s))}s bezig, limiet 20 min)…"
+                    )
+                usage_p = r.get("usage_payload")
+                tool_calls_cnt = int(usage_p.get("tool_calls") or 0) if isinstance(usage_p, Mapping) else 0
+                model_att_cnt = int(usage_p.get("model_attempts") or 0) if isinstance(usage_p, Mapping) else 0
+
+                steps_list: list[dict[str, Any]] = [
+                    {
+                        "step_id": "wk_admit",
+                        "at": c_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if hasattr(c_at, "astimezone") else started_iso,
+                        "tool": "delegated_work",
+                        "state": "running" if st_raw == "admitted" else "done",
+                        "label": "📥 Opdracht aangenomen in achtergrond-worker",
+                        "ok": True,
+                        "elapsed_ms": 0,
+                        "detail": str(r.get("summary") or "")[:110],
+                    }
+                ]
+                cur_activity = (
+                    "📥 Taak klaargezet voor achtergrond-worker…"
+                    if st_raw == "admitted"
+                    else ("🧠 Diepe kern denkt na en voert tools uit…" if is_run else "")
+                )
+                if hasattr(s_at, "astimezone"):
+                    end_win = fin_at if hasattr(fin_at, "astimezone") else now_dt
+                    step_no = 0
+                    for ev in ev_rows:
+                        occ = ev.get("occurred_at")
+                        if not hasattr(occ, "astimezone") or occ < c_at or occ > end_win:
+                            continue
+                        et = str(ev.get("event_type") or "")
+                        pl = ev.get("payload") if isinstance(ev.get("payload"), Mapping) else {}
+                        pdata = pl.get("data") if isinstance(pl.get("data"), Mapping) else {}
+                        if et == "CONVERSATION_MODEL_ADMITTED":
+                            step_no += 1
+                            steps_list.append(
+                                {
+                                    "step_id": f"wk_mdl_{step_no}",
+                                    "at": occ.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    "tool": "model_step",
+                                    "state": "running" if is_run else "done",
+                                    "label": f"🧠 Denk- & planstap {step_no} gestart",
+                                    "ok": True,
+                                    "elapsed_ms": 0,
+                                    "detail": "",
+                                }
+                            )
+                            if is_run:
+                                cur_activity = f"🧠 Denk- & planstap {step_no} wordt nu uitgevoerd…"
+                        elif et == "CONVERSATION_MODEL_RECORDED":
+                            u_ev = pdata.get("usage") if isinstance(pdata.get("usage"), Mapping) else {}
+                            tc_ev = int(u_ev.get("tool_calls") or 0)
+                            if steps_list and str(steps_list[-1].get("step_id", "")).startswith("wk_mdl_"):
+                                steps_list[-1]["state"] = "done"
+                                steps_list[-1]["label"] = f"✓ Denkstap {step_no or 1} voltooid"
+                                steps_list[-1]["detail"] = f"{tc_ev} tool-actie(s)" if tc_ev else "analyse gereed"
+                            if is_run:
+                                cur_activity = "🛠️ Tools uitvoeren / volgende stap voorbereiden…"
+                if not is_run and (tool_calls_cnt or model_att_cnt) and len(steps_list) == 1:
+                    steps_list.append(
+                        {
+                            "step_id": "wk_done_sum",
+                            "at": fin_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if hasattr(fin_at, "astimezone") else started_iso,
+                            "tool": "delegated_work",
+                            "state": "done" if status == "completed" else "failed",
+                            "label": f"{'✓' if status == 'completed' else '⚠️'} Uitgevoerd ({model_att_cnt} denkstappen, {tool_calls_cnt} tool-aanroepen)",
+                            "ok": status == "completed",
+                            "elapsed_ms": int(elapsed_s * 1000),
+                            "detail": "",
+                        }
+                    )
+
                 title_txt = str(r.get("title") or r.get("summary") or r.get("work_id") or "Achtergrondtaak").strip()
+                s_epoch_ms = int(s_at.timestamp() * 1000) if hasattr(s_at, "timestamp") else int(time.time() * 1000)
+                f_epoch_ms = int(fin_at.timestamp() * 1000) if hasattr(fin_at, "timestamp") else int(now_dt.timestamp() * 1000)
                 out.append(
                     {
                         "task_id": str(r.get("work_id") or ""),
                         "prompt": title_txt[:260],
                         "channel": "⚙️ Achtergrond-Worker",
                         "status": status,
+                        "current_activity": cur_activity,
                         "started_at": started_iso,
-                        "started_epoch_ms": int(s_at.timestamp() * 1000) if hasattr(s_at, "timestamp") else int(time.time() * 1000),
+                        "started_epoch_ms": s_epoch_ms,
+                        "_end_epoch_ms": f_epoch_ms,
                         "updated_at": r["updated_at"].astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if hasattr(r.get("updated_at"), "astimezone") else started_iso,
                         "completed_at": fin_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if hasattr(fin_at, "astimezone") else None,
                         "duration_s": elapsed_s if not is_run else None,
                         "elapsed_s": int(round(elapsed_s)) if is_run else elapsed_s,
-                        "steps": [
-                            {
-                                "at": started_iso,
-                                "tool": "delegated_work",
-                                "label": f"⚙️ Worker status: {st_raw}",
-                                "ok": status != "failed",
-                                "elapsed_ms": int(elapsed_s * 1000),
-                                "detail": str(r.get("summary") or "")[:120],
-                            }
-                        ],
+                        "steps": steps_list[-10:],
                         "outcome": outcome_txt,
                     }
                 )
@@ -8422,8 +8628,32 @@ class ApplianceSetupService:
         if guest_mode:
             return {"active_count": 0, "items": []}
         led = self._integration_hub().get_task_ledger()
-        worker_items = self._fetch_delegated_worker_tasks_cached()
-        combined = list(led.get("items") or []) + worker_items
+        led_items = [dict(x) for x in (led.get("items") or [])]
+        worker_items = [dict(x) for x in self._fetch_delegated_worker_tasks_cached()]
+
+        # Merge standalone `tsk_bg_...` MCP Gateway tool steps into the matching active/recent worker card
+        # so the user sees EVERY exact Python/shell/Atelier/AIDE² tool call live inside the worker task!
+        consumed_bg_ids: set[str] = set()
+        for wk in worker_items:
+            w_start = int(wk.get("started_epoch_ms") or 0) - 2000
+            w_end = int(wk.get("_end_epoch_ms") or int(time.time() * 1000)) + 2000
+            merged_steps = list(wk.get("steps") or [])
+            for li in led_items:
+                ltid = str(li.get("task_id") or "")
+                if not ltid.startswith("tsk_bg_"):
+                    continue
+                l_start = int(li.get("started_epoch_ms") or 0)
+                if w_start <= l_start <= w_end:
+                    consumed_bg_ids.add(ltid)
+                    for st in (li.get("steps") or []):
+                        merged_steps.append(st)
+                    if wk.get("status") == "running" and li.get("current_activity"):
+                        wk["current_activity"] = li["current_activity"]
+            merged_steps.sort(key=lambda s: str(s.get("at") or ""))
+            wk["steps"] = merged_steps[-10:]
+
+        filtered_led = [x for x in led_items if str(x.get("task_id") or "") not in consumed_bg_ids]
+        combined = filtered_led + worker_items
         combined.sort(
             key=lambda x: (
                 0 if x.get("status") == "running" else 1,

@@ -960,7 +960,7 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "Gebruik deze tool zodra je ergens op vastloopt, een fout zelf wilt herstellen, hardware/services wilt diagnosticeren, "
             "een vaardigheid iteratief via AIDE² boomzoektocht (`draft -> debug -> improve`) wilt verbeteren, of een echte code-update voor jezelf wilt maken: "
             "- `actie='status_en_diagnose'`: controleer hardware (CPU/RAM/schijf/audio/Vosk/camera), services, model-lease, Home Assistant-brug en openstaande foutincidenten, en voer direct automatisch zelfherstel uit. "
-            "- `actie='lees_eigen_broncode'`: lees elk eigen Python-bestand onder `src/eva/` (`doel_pad_of_id='operations/appliance_fastpath.py'`, `nieuwe_code_of_json='1:200'`), of lees een capability/Atelier-creatie uit. "
+            "- `actie='lees_eigen_broncode'`: lees elk eigen Python-bestand onder `src/eva/` (`doel_pad_of_id='operations/appliance_fastpath.py'` of `'adapters/api/immersive_stage_html.py'`, `nieuwe_code_of_json='1:200'`), zoek door alle broncode met `doel_pad_of_id='zoek:<trefwoord>'`, of lees een capability/Atelier-creatie uit. "
             "- `actie='evolueer_vaardigheid'`: evalueer een Python-capability over meerdere benchmark-testgevallen (`test_cases_of_pytest` als JSON-lijst), bereken een AIDE² kwaliteitsscore in de zoekboom en promoveer de beste versie. "
             "- `actie='zelf_update_broncode'`: test een eigen Python-patch of nieuwe module onder `src/eva/` geïsoleerd in `UnifiedSandboxEvaluator` (AST + import-closure + validatie/pytest) en installeer hem bij `pas_direct_toe=true` atomair met automatische rollback-backup! "
             "- `actie='rollback_laatste_update'`: draai de laatste (of opgegeven `doel_pad_of_id`) zelf-update veilig terug."
@@ -1275,13 +1275,28 @@ class UniversalIntegrationHub:
             lbl = f"🛠️ {tool_name[:42]}"
 
         detail = ""
-        for k in ("summary_nl", "message_nl", "error", "detail", "title", "live_url"):
-            val = result.get(k)
-            if isinstance(val, str) and val.strip():
-                detail = re.sub(r"\s+", " ", val).strip()[:120]
-                break
-        if not detail and not ok:
-            detail = "Stap gaf een foutmelding terug"
+        if result:
+            for k in ("summary_nl", "message_nl", "error", "detail", "title", "live_url"):
+                val = result.get(k)
+                if isinstance(val, str) and val.strip():
+                    detail = re.sub(r"\s+", " ", val).strip()[:140]
+                    break
+            if not detail and not ok:
+                detail = "Stap gaf een foutmelding terug"
+        else:
+            # Running preview before result is back: show concrete code/url/action detail!
+            if tool_name == "voer_systeem_en_engineering_uit":
+                code_s = str(arguments.get("code_of_commando") or "").strip()
+                n_lines = len(code_s.splitlines()) if code_s else 0
+                detail = f"{n_lines} regels uitvoeren in werkplaats…" if n_lines > 1 else (code_s[:90] or "bezig in engineering-workspace…")
+            elif tool_name == "use_vault_service":
+                detail = str(arguments.get("params_json") or "")[:90]
+            elif tool_name in {"lees_webpagina_diep", "bestuur_echte_browser"}:
+                detail = str(arguments.get("url") or arguments.get("doel_element") or "")[:90]
+            elif tool_name == "maak_en_publiceer_creatie":
+                detail = f"{len(str(arguments.get('inhoud') or ''))} tekens bouwen & publiceren…"
+            elif tool_name == "aide2_zelfontwikkeling_en_herstel":
+                detail = str(arguments.get("hypothese_of_doel") or "")[:90]
         return lbl, detail
 
     def _load_task_ledger_unlocked(self) -> list[dict[str, Any]]:
@@ -1294,11 +1309,13 @@ class UniversalIntegrationHub:
                 continue
             rec = dict(item)
             started_ms = int(rec.get("started_epoch_ms") or now_ms)
-            if rec.get("status") == "running" and (now_ms - started_ms) > 300_000:
+            last_upd_ms = int(rec.get("updated_epoch_ms") or started_ms)
+            if rec.get("status") == "running" and ((now_ms - started_ms) > 3_600_000 or (now_ms - last_upd_ms) > 900_000):
                 rec["status"] = "failed"
-                rec["outcome"] = rec.get("outcome") or "Opdracht duurde langer dan 5 minuten en is gestopt."
+                rec["outcome"] = rec.get("outcome") or "Opdracht overschreed de maximale looptijd van 60 minuten."
                 rec["duration_s"] = round((now_ms - started_ms) / 1000.0, 1)
                 rec["completed_at"] = _utc_now_iso()
+                rec["current_activity"] = ""
             out.append(rec)
         return out[:24]
 
@@ -1328,8 +1345,10 @@ class UniversalIntegrationHub:
                     "prompt": clean_p,
                     "channel": str(channel or "Gesprek")[:40],
                     "status": "running",
+                    "current_activity": "🧠 Eva analyseert je opdracht en kiest de juiste actie…",
                     "started_at": now_iso,
                     "started_epoch_ms": now_ms,
+                    "updated_epoch_ms": now_ms,
                     "updated_at": now_iso,
                     "completed_at": None,
                     "duration_s": None,
@@ -1340,37 +1359,57 @@ class UniversalIntegrationHub:
             self._save_task_ledger_unlocked(tasks)
         return tid
 
-    def append_task_step(
+    def update_task_activity(self, task_id: str, activity_nl: str) -> None:
+        if not task_id:
+            return
+        now_iso = _utc_now_iso()
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            tasks = self._load_task_ledger_unlocked()
+            for rec in tasks:
+                if rec.get("task_id") == task_id and rec.get("status") == "running":
+                    rec["current_activity"] = str(activity_nl or "")[:160]
+                    rec["updated_at"] = now_iso
+                    rec["updated_epoch_ms"] = now_ms
+                    self._save_task_ledger_unlocked(tasks)
+                    break
+
+    def begin_task_step(
         self,
         *,
         tool_name: str,
         arguments: Mapping[str, Any],
-        result: Mapping[str, Any],
-        elapsed_ms: int,
-    ) -> None:
-        lbl, detail = self._format_tool_step_nl(tool_name, arguments, result)
-        ok = bool(result.get("ok", True))
+    ) -> tuple[str, str]:
+        """Record an in-flight `state='running'` step BEFORE `_dispatch_tool` executes so UI shows live progress."""
+        lbl, detail = self._format_tool_step_nl(tool_name, arguments, {})
         now_iso = _utc_now_iso()
         now_ms = int(time.time() * 1000)
+        step_id = f"stp_{now_ms}_{secrets.token_hex(2)}"
+        auto_created_tid = ""
         step_obj = {
+            "step_id": step_id,
             "at": now_iso,
             "tool": tool_name,
             "label": lbl,
-            "ok": ok,
-            "elapsed_ms": max(1, int(elapsed_ms)),
-            "detail": detail,
+            "state": "running",
+            "ok": True,
+            "elapsed_ms": 0,
+            "detail": detail or "bezig met uitvoeren…",
         }
         with self._lock:
             tasks = self._load_task_ledger_unlocked()
-            target_rec = next((t for t in tasks if t.get("status") == "running"), None)
+            target_rec = next((t for t in tasks if t.get("status") == "running" and not str(t.get("task_id", "")).startswith("tsk_bg_")), None)
             if target_rec is None:
+                auto_created_tid = f"tsk_bg_{now_ms}_{secrets.token_hex(2)}"
                 target_rec = {
-                    "task_id": f"tsk_bg_{now_ms}_{secrets.token_hex(2)}",
+                    "task_id": auto_created_tid,
                     "prompt": lbl,
-                    "channel": "Achtergrond-actie",
+                    "channel": "⚙️ Achtergrond-actie",
                     "status": "running",
+                    "current_activity": f"Nu bezig: {lbl}",
                     "started_at": now_iso,
                     "started_epoch_ms": now_ms,
+                    "updated_epoch_ms": now_ms,
                     "updated_at": now_iso,
                     "completed_at": None,
                     "duration_s": None,
@@ -1381,8 +1420,78 @@ class UniversalIntegrationHub:
             steps = list(target_rec.get("steps") or [])
             steps.append(step_obj)
             target_rec["steps"] = steps[-16:]
+            target_rec["current_activity"] = f"Nu bezig: {lbl}"
             target_rec["updated_at"] = now_iso
+            target_rec["updated_epoch_ms"] = now_ms
             self._save_task_ledger_unlocked(tasks)
+        return step_id, auto_created_tid
+
+    def complete_task_step(
+        self,
+        step_id: str,
+        *,
+        auto_task_id: str = "",
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        result: Mapping[str, Any],
+        elapsed_ms: int,
+    ) -> None:
+        lbl, detail = self._format_tool_step_nl(tool_name, arguments, result)
+        ok = bool(result.get("ok", True))
+        now_iso = _utc_now_iso()
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            tasks = self._load_task_ledger_unlocked()
+            matched = False
+            for rec in tasks:
+                steps = list(rec.get("steps") or [])
+                for idx, st in enumerate(steps):
+                    if isinstance(st, dict) and st.get("step_id") == step_id:
+                        steps[idx] = {
+                            "step_id": step_id,
+                            "at": now_iso,
+                            "tool": tool_name,
+                            "label": lbl,
+                            "state": "done" if ok else "failed",
+                            "ok": ok,
+                            "elapsed_ms": max(1, int(elapsed_ms)),
+                            "detail": detail,
+                        }
+                        rec["steps"] = steps[-16:]
+                        rec["updated_at"] = now_iso
+                        rec["updated_epoch_ms"] = now_ms
+                        if auto_task_id and rec.get("task_id") == auto_task_id:
+                            started_ms = int(rec.get("started_epoch_ms") or now_ms)
+                            rec["status"] = "completed" if ok else "failed"
+                            rec["outcome"] = detail or lbl
+                            rec["completed_at"] = now_iso
+                            rec["duration_s"] = round(max(0.05, (now_ms - started_ms) / 1000.0), 1)
+                            rec["current_activity"] = ""
+                        else:
+                            rec["current_activity"] = "✍️ Eva verwerkt het resultaat van deze stap…"
+                        matched = True
+                        break
+                if matched:
+                    break
+            self._save_task_ledger_unlocked(tasks)
+
+    def append_task_step(
+        self,
+        *,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        result: Mapping[str, Any],
+        elapsed_ms: int,
+    ) -> None:
+        sid, auto_tid = self.begin_task_step(tool_name=tool_name, arguments=arguments)
+        self.complete_task_step(
+            sid,
+            auto_task_id=auto_tid,
+            tool_name=tool_name,
+            arguments=arguments,
+            result=result,
+            elapsed_ms=elapsed_ms,
+        )
 
     def finish_task_entry(
         self,
@@ -1406,6 +1515,8 @@ class UniversalIntegrationHub:
                     rec["outcome"] = clean_out
                     rec["completed_at"] = now_iso
                     rec["updated_at"] = now_iso
+                    rec["updated_epoch_ms"] = now_ms
+                    rec["current_activity"] = ""
                     rec["duration_s"] = round(max(0.05, (now_ms - started_ms) / 1000.0), 1)
                     if fastpath_kind and not rec.get("steps"):
                         rec["steps"] = [
@@ -1413,6 +1524,7 @@ class UniversalIntegrationHub:
                                 "at": now_iso,
                                 "tool": fastpath_kind,
                                 "label": f"⚡ Direct uitgevoerd ({fastpath_kind})",
+                                "state": "done" if rec["status"] == "completed" else "failed",
                                 "ok": rec["status"] == "completed",
                                 "elapsed_ms": max(1, now_ms - started_ms),
                                 "detail": clean_out[:120],
@@ -4134,7 +4246,7 @@ with sync_playwright() as pw:
             if re.fullmatch(r"\d+\s*:\s*\d+", code_or_json.strip()):
                 p1, p2 = code_or_json.strip().split(":", 1)
                 start_ln, end_ln = int(p1), int(p2)
-            if target.endswith(".py") or "/" in target:
+            if target.endswith(".py") or "/" in target or target.lower().startswith(("zoek:", "search:", "grep:")):
                 return self.aide2.read_own_source(target, start_line=start_ln, end_line=end_ln)
             cap_res = self.handle_capability_tool({"action": "inspect", "capability_id": target})
             if cap_res.get("ok"):
@@ -4304,6 +4416,192 @@ with sync_playwright() as pw:
         env["HOME"] = str(self.engineering_dir)
         return env
 
+    def _run_engineering_with_live_continuation(
+        self,
+        *,
+        argv: list[str],
+        cwd: Path,
+        label: str,
+        clean_target: str = "",
+        titel: str = "",
+        script_name: str = "",
+        sync_wait_s: float = 11.5,
+        max_bg_s: float = 3600.0,
+    ) -> dict[str, Any]:
+        """Run an engineering subprocess quickly if <11.5s, or seamlessly promote >11.5s builds up to 60 min (no 45s/5m cap!)."""
+        job_id = f"eng_{int(time.time() * 1000)}_{secrets.token_hex(3)}"
+        log_path = cwd / f".{job_id}.log"
+        log_fh = open(log_path, "w+", encoding="utf-8", errors="replace")  # noqa: SIM115
+        try:
+            proc = subprocess.Popen(  # noqa: S603
+                argv,
+                cwd=str(cwd),
+                env=self._sanitized_engineering_env(),
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+        except FileNotFoundError:
+            log_fh.close()
+            log_path.unlink(missing_ok=True)
+            return {
+                "ok": False,
+                "message_nl": f"Tool `{label}` is nog niet geïnstalleerd op dit systeem (tip: gebruik Python of installeer via `pip install --user`).",
+            }
+        try:
+            rc = proc.wait(timeout=sync_wait_s)
+        except subprocess.TimeoutExpired:
+            # Still actively working past 11.5s! Promote to a live 60-minute background engineering job
+            # so McpGatewayConfig (15s HTTP cap) never times out AND builds >5 min (up to 60 min) finish cleanly!
+            log_fh.flush()
+            partial_txt = ""
+            try:
+                partial_txt = log_path.read_text(encoding="utf-8", errors="replace")[-3000:]
+            except OSError:
+                pass
+            bg_tid = self.start_task_entry(
+                prompt=titel or f"Engineering-taak: {label}",
+                channel="⚙️ Langlopende Build (tot 60m)",
+                task_id=f"tsk_long_{job_id}",
+            )
+            self.update_task_activity(bg_tid, f"⚙️ Draait live op achtergrond: {label}…")
+
+            def _watch_long_job() -> None:
+                t_start = time.monotonic()
+                final_rc: int | None = None
+                try:
+                    while (time.monotonic() - t_start) < max_bg_s:
+                        try:
+                            final_rc = proc.wait(timeout=1.5)
+                            break
+                        except subprocess.TimeoutExpired:
+                            log_fh.flush()
+                            try:
+                                tail_lines = [
+                                    ln.strip()
+                                    for ln in log_path.read_text(encoding="utf-8", errors="replace")[-2000:].splitlines()
+                                    if ln.strip()
+                                ]
+                                latest = tail_lines[-1][:130] if tail_lines else f"{label} bezig ({int(time.monotonic() - t_start)}s)…"
+                                self.update_task_activity(bg_tid, f"⚙️ {latest}")
+                            except OSError:
+                                pass
+                    if final_rc is None:
+                        proc.kill()
+                        self.finish_task_entry(
+                            bg_tid,
+                            status="failed",
+                            outcome=f"Langlopende engineering-taak `{label}` overschreed 60 minuten.",
+                        )
+                        return
+                    log_fh.flush()
+                    out_all = ""
+                    try:
+                        out_all = log_path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        pass
+                    ok_bg = final_rc == 0
+                    pub_bg: dict[str, Any] | None = None
+                    if ok_bg and clean_target and not clean_target.lower().endswith(".py"):
+                        cand_out = (cwd / clean_target).resolve()
+                        if str(cand_out).startswith(str(cwd.resolve())) and cand_out.is_file() and not cand_out.is_symlink():
+                            pr = self.handle_engineering_tool(
+                                {
+                                    "actie": "publiceer_bestand_naar_atelier",
+                                    "doel_bestand_of_slug": clean_target,
+                                    "titel": titel or clean_target,
+                                    "code_of_commando": out_all.strip()[-240:],
+                                }
+                            )
+                            if pr.get("ok"):
+                                pub_bg = pr
+                    outcome_msg = (
+                        f"Klaar én gepubliceerd op {pub_bg['download_url']}!"
+                        if pub_bg
+                        else (
+                            f"`{label}` geslaagd: {(out_all.strip().splitlines() or ['klaar'])[-1][:180]}"
+                            if ok_bg
+                            else f"`{label}` mislukt (code {final_rc}): {(out_all.strip().splitlines() or ['fout'])[-1][:180]}"
+                        )
+                    )
+                    self.finish_task_entry(bg_tid, status="completed" if ok_bg else "failed", outcome=outcome_msg)
+                finally:
+                    try:
+                        log_fh.close()
+                    except Exception:
+                        pass
+                    log_path.unlink(missing_ok=True)
+
+            threading.Thread(target=_watch_long_job, daemon=True, name=f"eva-{job_id}").start()
+            return {
+                "ok": True,
+                "running_in_background": True,
+                "job_id": job_id,
+                "task_id": bg_tid,
+                "script": script_name or label,
+                "stdout": partial_txt,
+                "stderr": "",
+                "workspace_files": self._list_engineering_files(),
+                "summary_nl": (
+                    f"`{label}` is gestart en draait live door zonder 5-minutenlimiet (tot 60 min); "
+                    "volg elke seconde de live voortgang in Opdrachten & Uitkomsten!"
+                ),
+            }
+
+        try:
+            log_fh.flush()
+            log_fh.close()
+            out_txt = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+        finally:
+            log_path.unlink(missing_ok=True)
+
+        ok = rc == 0
+        if not ok:
+            self.aide2.record_incident(
+                source=f"engineering:{script_name or label}",
+                error_text=(out_txt or f"exit {rc}")[-400:],
+            )
+        published_artifact: dict[str, Any] | None = None
+        if ok and clean_target and not clean_target.lower().endswith(".py"):
+            cand_out = (cwd / clean_target).resolve()
+            if str(cand_out).startswith(str(cwd.resolve())) and cand_out.is_file() and not cand_out.is_symlink():
+                pub_res = self.handle_engineering_tool(
+                    {
+                        "actie": "publiceer_bestand_naar_atelier",
+                        "doel_bestand_of_slug": clean_target,
+                        "titel": titel or clean_target,
+                        "code_of_commando": out_txt.strip()[-240:],
+                    }
+                )
+                if pub_res.get("ok"):
+                    published_artifact = pub_res
+        return {
+            "ok": ok,
+            "returncode": rc,
+            "script": script_name or label,
+            "stdout": out_txt[-12_000:],
+            "stderr": "" if ok else out_txt[-4_000:],
+            "workspace_files": self._list_engineering_files(),
+            "published_artifact": published_artifact,
+            "summary_nl": (
+                (
+                    f"Python script `{script_name}` geslaagd én direct gepubliceerd op `{published_artifact['download_url']}`!"
+                    if published_artifact and script_name
+                    else (
+                        f"`{label}` geslaagd én direct gepubliceerd op `{published_artifact['download_url']}`!"
+                        if published_artifact
+                        else (
+                            f"Python script `{script_name}` geslaagd ({len(self._list_engineering_files())} bestanden in werkmap)."
+                            if script_name
+                            else f"`{label}` succesvol uitgevoerd."
+                        )
+                    )
+                )
+                if ok
+                else f"`{script_name or label}` gaf foutcode {rc}: {out_txt.strip()[:140]}"
+            ),
+        }
+
     def handle_engineering_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
         """Execute real LAN/USB/ESPHome discovery, full Python 3 engineering scripts, CLI tools, and Atelier binary publishing."""
         from concurrent.futures import ThreadPoolExecutor
@@ -4436,57 +4734,15 @@ with sync_playwright() as pw:
                 "sys.addaudithook(_audit)\n"
                 f"runpy.run_path({str(script_path)!r}, run_name='__main__')\n"
             )
-            try:
-                proc = subprocess.run(  # noqa: S603
-                    [sys.executable, "-I", "-c", guarded_runner],
-                    cwd=str(eng_dir),
-                    env=self._sanitized_engineering_env(),
-                    capture_output=True,
-                    text=True,
-                    timeout=45.0,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                return {"ok": False, "message_nl": "Python engineering-script overschreed de tijdslimiet van 45s."}
-            ok = proc.returncode == 0
-            if not ok:
-                self.aide2.record_incident(
-                    source=f"engineering:{script_fname}",
-                    error_text=(proc.stderr or proc.stdout or f"exit {proc.returncode}")[-400:],
-                )
-            published_artifact: dict[str, Any] | None = None
             clean_target = target_name.strip().lstrip("/\\")
-            if ok and clean_target and not clean_target.lower().endswith(".py"):
-                cand_out = (eng_dir / clean_target).resolve()
-                if str(cand_out).startswith(str(eng_dir.resolve())) and cand_out.is_file() and not cand_out.is_symlink():
-                    pub_res = self.handle_engineering_tool(
-                        {
-                            "actie": "publiceer_bestand_naar_atelier",
-                            "doel_bestand_of_slug": clean_target,
-                            "titel": titel or clean_target,
-                            "code_of_commando": (proc.stdout or "").strip()[-240:],
-                        }
-                    )
-                    if pub_res.get("ok"):
-                        published_artifact = pub_res
-            return {
-                "ok": ok,
-                "returncode": proc.returncode,
-                "script": script_fname,
-                "stdout": (proc.stdout or "")[-12_000:],
-                "stderr": (proc.stderr or "")[-4_000:],
-                "workspace_files": self._list_engineering_files(),
-                "published_artifact": published_artifact,
-                "summary_nl": (
-                    (
-                        f"Python script `{script_fname}` geslaagd én direct gepubliceerd op `{published_artifact['download_url']}`!"
-                        if published_artifact
-                        else f"Python script `{script_fname}` geslaagd ({len(self._list_engineering_files())} bestanden in werkmap)."
-                    )
-                    if ok
-                    else f"Python script `{script_fname}` gaf foutcode {proc.returncode}: {(proc.stderr or proc.stdout or '').strip()[:140]}"
-                ),
-            }
+            return self._run_engineering_with_live_continuation(
+                argv=[sys.executable, "-I", "-c", guarded_runner],
+                cwd=eng_dir,
+                label=script_fname,
+                clean_target=clean_target,
+                titel=titel,
+                script_name=script_fname,
+            )
 
         if actie == "draai_systeem_commando":
             raw_cmd = code_or_cmd.strip()
@@ -4521,32 +4777,14 @@ with sync_playwright() as pw:
                 full_argv = [sys.executable, "-m", "pip", *argv[1:]]
             else:
                 full_argv = [exe, *argv[1:]]
-            try:
-                proc = subprocess.run(  # noqa: S603
-                    full_argv,
-                    cwd=str(eng_dir),
-                    env=self._sanitized_engineering_env(),
-                    capture_output=True,
-                    text=True,
-                    timeout=45.0,
-                    check=False,
-                )
-            except FileNotFoundError:
-                return {"ok": False, "message_nl": f"Tool `{prog}` is nog niet geïnstalleerd op dit systeem (tip: gebruik Python of installeer via `pip install --user`)."}
-            except subprocess.TimeoutExpired:
-                return {"ok": False, "message_nl": f"Commando `{prog}` duurde langer dan 45s."}
-            return {
-                "ok": proc.returncode == 0,
-                "returncode": proc.returncode,
-                "stdout": (proc.stdout or "")[-12_000:],
-                "stderr": (proc.stderr or "")[-4_000:],
-                "workspace_files": self._list_engineering_files(),
-                "summary_nl": (
-                    f"`{prog}` succesvol uitgevoerd."
-                    if proc.returncode == 0
-                    else f"`{prog}` eindigde met code {proc.returncode}: {(proc.stderr or proc.stdout or '').strip()[:140]}"
-                ),
-            }
+            clean_target_cli = target_name.strip().lstrip("/\\")
+            return self._run_engineering_with_live_continuation(
+                argv=full_argv,
+                cwd=eng_dir,
+                label=prog,
+                clean_target=clean_target_cli,
+                titel=titel,
+            )
 
         if actie == "publiceer_bestand_naar_atelier":
             rel_clean = target_name.lstrip("/\\")
@@ -4931,16 +5169,34 @@ class _GatewayRequestHandler(BaseHTTPRequestHandler):
             if method == "tools/call":
                 tool_name = str(params.get("name") or "")
                 arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                step_id, auto_tid = "", ""
+                try:
+                    step_id, auto_tid = self.server.hub.begin_task_step(
+                        tool_name=tool_name,
+                        arguments=arguments,
+                    )
+                except Exception:
+                    pass
                 t_call0 = time.monotonic()
                 out = _canonical_safe_value(self._dispatch_tool(tool_name, arguments))
                 elapsed_call_ms = max(1, int(round((time.monotonic() - t_call0) * 1000)))
                 try:
-                    self.server.hub.append_task_step(
-                        tool_name=tool_name,
-                        arguments=arguments,
-                        result=out if isinstance(out, Mapping) else {"ok": True},
-                        elapsed_ms=elapsed_call_ms,
-                    )
+                    if step_id:
+                        self.server.hub.complete_task_step(
+                            step_id,
+                            auto_task_id=auto_tid,
+                            tool_name=tool_name,
+                            arguments=arguments,
+                            result=out if isinstance(out, Mapping) else {"ok": True},
+                            elapsed_ms=elapsed_call_ms,
+                        )
+                    else:
+                        self.server.hub.append_task_step(
+                            tool_name=tool_name,
+                            arguments=arguments,
+                            result=out if isinstance(out, Mapping) else {"ok": True},
+                            elapsed_ms=elapsed_call_ms,
+                        )
                 except Exception:
                     pass
                 text = json.dumps(out, ensure_ascii=False, separators=(",", ":"), allow_nan=False)

@@ -81,18 +81,55 @@ if [ "$(id -u)" -eq 0 ]; then
   fi
   if [ "$EVA_USER" != "root" ] && [ -d /etc/sudoers.d ]; then
     cat > /etc/sudoers.d/eva2-appliance << EOF
-$EVA_USER ALL=(root) NOPASSWD: /usr/local/bin/update-eva, /usr/local/bin/update-eva --skip-wizard-restart, /usr/bin/systemctl restart eva2-appliance-wizard.service, /usr/bin/systemctl enable eva2-local-core.service eva2-local-owner.service, /usr/bin/systemctl enable eva2-local-gateway.service, /usr/bin/systemctl restart eva2-local-gateway.service, /usr/bin/systemctl start eva2-local-gateway.service, /usr/bin/systemctl stop eva2-local-gateway.service, /usr/bin/systemctl enable eva2-local-worker.service, /usr/bin/systemctl restart eva2-local-worker.service, /usr/bin/systemctl start eva2-local-worker.service, /usr/bin/systemctl stop eva2-local-worker.service, /usr/bin/systemctl restart eva2-local-core.service, /usr/bin/systemctl reset-failed eva2-local-core.service, /usr/bin/systemctl start eva2-local-core.service, /usr/bin/systemctl stop eva2-local-core.service, /usr/bin/systemctl restart eva2-local-owner.service, /usr/bin/systemctl start eva2-local-owner.service, /usr/bin/systemctl stop eva2-local-owner.service, /usr/bin/systemctl restart eva2-local-core.service eva2-local-owner.service, /usr/bin/systemctl enable eva2-local-telegram.service, /usr/bin/systemctl restart eva2-local-telegram.service, /usr/bin/systemctl start eva2-local-telegram.service, /usr/bin/systemctl stop eva2-local-telegram.service
+$EVA_USER ALL=(root) NOPASSWD: /usr/local/bin/update-eva, /usr/local/bin/update-eva --skip-wizard-restart, /usr/local/bin/update-eva *, /usr/bin/systemctl restart eva2-appliance-wizard.service, /usr/bin/systemctl enable eva2-local-core.service eva2-local-owner.service, /usr/bin/systemctl enable eva2-local-gateway.service, /usr/bin/systemctl restart eva2-local-gateway.service, /usr/bin/systemctl start eva2-local-gateway.service, /usr/bin/systemctl stop eva2-local-gateway.service, /usr/bin/systemctl reset-failed eva2-local-gateway.service, /usr/bin/systemctl enable eva2-local-worker.service, /usr/bin/systemctl restart eva2-local-worker.service, /usr/bin/systemctl start eva2-local-worker.service, /usr/bin/systemctl stop eva2-local-worker.service, /usr/bin/systemctl reset-failed eva2-local-worker.service, /usr/bin/systemctl restart eva2-local-core.service, /usr/bin/systemctl reset-failed eva2-local-core.service, /usr/bin/systemctl start eva2-local-core.service, /usr/bin/systemctl stop eva2-local-core.service, /usr/bin/systemctl restart eva2-local-owner.service, /usr/bin/systemctl start eva2-local-owner.service, /usr/bin/systemctl stop eva2-local-owner.service, /usr/bin/systemctl reset-failed eva2-local-owner.service, /usr/bin/systemctl restart eva2-local-core.service eva2-local-owner.service, /usr/bin/systemctl enable eva2-local-telegram.service, /usr/bin/systemctl restart eva2-local-telegram.service, /usr/bin/systemctl start eva2-local-telegram.service, /usr/bin/systemctl stop eva2-local-telegram.service
 EOF
     chmod 0440 /etc/sudoers.d/eva2-appliance
   fi
 
-  # Synchroniseer verzegelde MCP-catalogus & onderzoeksbeleid VOOR herstart van Core (voorkomt mcp_gateway.py:560 mismatch!)
+  # Synchroniseer Python .pth koppeling (verwijder eventuele oude statische site-packages/eva kopie + .pyc cache!)
   EVA_PY="/home/$EVA_USER/.venvs/eva/bin/python"
   if [ ! -x "$EVA_PY" ] && [ -x "/opt/eva2/.venv/bin/python" ]; then
     EVA_PY="/opt/eva2/.venv/bin/python"
   elif [ ! -x "$EVA_PY" ]; then
     EVA_PY="$(command -v python3 || true)"
   fi
+  if [ -n "$EVA_PY" ]; then
+    SITE_PKGS="$("$EVA_PY" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])' 2>/dev/null || true)"
+    if [ -n "$SITE_PKGS" ] && [ -d "$SITE_PKGS" ]; then
+      rm -rf "$SITE_PKGS/eva" "$SITE_PKGS"/eva2_living_core-*.dist-info 2>/dev/null || true
+      printf '%s/src\n%s\n' "$EVA_REPO_DIR" "$EVA_REPO_DIR" > "$SITE_PKGS/eva2_local.pth"
+      if [ "$EVA_USER" != "root" ]; then
+        chown "$EVA_USER:$EVA_GROUP" "$SITE_PKGS/eva2_local.pth" 2>/dev/null || true
+      fi
+    fi
+  fi
+  find "$EVA_REPO_DIR/src" -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
+
+  # Zorg dat eva2-local-worker.service aanwezig is op oudere installaties
+  if [ ! -f /etc/systemd/system/eva2-local-worker.service ] && [ -x "$EVA_PY" ] && [ -d /var/lib/eva2-local ]; then
+    cat > /etc/systemd/system/eva2-local-worker.service << EOFW
+[Unit]
+Description=Eva2 local Delegated Research & Digital Worker
+After=network.target docker.service eva2-local-gateway.service eva2-local-core.service
+Wants=eva2-local-gateway.service
+
+[Service]
+User=$EVA_USER
+Group=eva-runtime
+WorkingDirectory=$EVA_REPO_DIR
+EnvironmentFile=/var/lib/eva2-local/runtime.env
+ExecStart=$EVA_PY -m eva.bootstrap.delegated_work_service
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOFW
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl enable eva2-local-worker.service 2>/dev/null || true
+  fi
+
+  # Synchroniseer verzegelde MCP-catalogus & onderzoeksbeleid VOOR herstart van Core (voorkomt mcp_gateway.py:560 mismatch!)
   if [ -n "$EVA_PY" ] && [ -d "/var/lib/eva2-local" ]; then
     if [ -d "/var/lib/eva2-local/private" ]; then
       chown -R "$EVA_USER:$EVA_GROUP" /var/lib/eva2-local/private 2>/dev/null || true
@@ -103,7 +140,7 @@ EOF
       chown "$EVA_USER:$EVA_GROUP" /var/lib/eva2-local/runtime.env 2>/dev/null || true
       chmod 0600 /var/lib/eva2-local/runtime.env 2>/dev/null || true
     fi
-    sudo -u "$EVA_USER" PYTHONPATH="$EVA_REPO_DIR/src" "$EVA_PY" -c '
+    sudo -u "$EVA_USER" AFTER_SHA_ENV="$AFTER_SHA" PYTHONPATH="$EVA_REPO_DIR/src" "$EVA_PY" -c '
 from pathlib import Path
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.operations.appliance_mcp_gateway import build_appliance_gateway_catalog
@@ -152,6 +189,9 @@ if env_p.is_file():
             kv["EVA_DELEGATED_WORK_POLL_SECONDS"] = "0.35"
         os.chmod(env_p, 0o600)
         atomic_write_private(env_p, ("\n".join(f"{k}={kv[k]}" for k in sorted(kv)) + "\n").encode("utf-8"))
+mp_dir = rt / "work" / "model-providers"
+if mp_dir.is_dir() and os.environ.get("AFTER_SHA_ENV"):
+    (mp_dir / "last-synced-commit.txt").write_text(os.environ["AFTER_SHA_ENV"].strip() + "\n", encoding="utf-8")
 ' 2>/dev/null || true
   fi
 

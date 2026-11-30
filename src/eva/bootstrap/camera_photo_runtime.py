@@ -412,10 +412,34 @@ class CameraPhotoConversationActions:
                 ]
                 if act_m:
                     lines.append("Jouw lopende autonome missies (`beheer_autonome_missies`): " + " | ".join(act_m))
+
+            eng_dir = mp_dir / "engineering-workspace"
+            if eng_dir.is_dir():
+                eng_files = [
+                    f"{p.name} ({p.stat().st_size}B)"
+                    for p in sorted(eng_dir.iterdir(), key=lambda x: -x.stat().st_mtime)[:10]
+                    if p.is_file() and not p.is_symlink()
+                ]
+                if eng_files:
+                    lines.append(
+                        "Aanwezige bestanden in je engineering-workspace (`/var/lib/eva2-local/work/model-providers/engineering-workspace`): "
+                        + ", ".join(eng_files)
+                    )
+
+            tl_file = mp_dir / "task-ledger.json"
+            if tl_file.is_file() and not tl_file.is_symlink():
+                tl_raw = json.loads(tl_file.read_text(encoding="utf-8"))
+                tl_rows = [
+                    f"'{str(t.get('prompt') or '')[:60]}' -> {t.get('status')}"
+                    for t in (tl_raw.get("tasks") or [])[:4]
+                    if isinstance(t, dict) and t.get("prompt")
+                ]
+                if tl_rows:
+                    lines.append("Jouw meest recente opdrachten: " + " ; ".join(tl_rows))
         except Exception:
             pass
 
-        return tuple(lines[:16])
+        return tuple(lines[:18])
 
     def conversation_instructions(self, turn: Any, available_names: tuple[str, ...]) -> tuple[str, ...]:
         if SEND_CAMERA_PHOTO.name not in available_names or not self.available_for(turn):
@@ -428,16 +452,12 @@ class CameraPhotoConversationActions:
         ]
         if "maak_en_publiceer_creatie" in available_names:
             extra.append(
-                "VOLLEDIGE DIGITALE HANDEN, MAXIMALE SNELHEID & GEEN GEZEUR ('DIRECT HIER UITVOEREN, NIET DELEGEREN NAAR WACHTRIJ'): "
-                "Je bent geen passieve chatbot die beperkingen opsomt, maar een razendsnelle digitale huisgenoot & engineer met directe lokale uitvoerkracht: "
-                "1) GEBRUIK GEEN `start_digital_work` OF `start_delegated_work` voor taken die je direct in deze beurt kunt uitvoeren met je eigen directe gereedschappen "
-                "(`voer_systeem_en_engineering_uit`, `use_vault_service`, `aide2_zelfontwikkeling_en_herstel`, `build_and_run_capability`, `maak_en_publiceer_creatie`, `bestuur_echte_browser`, `lees_webpagina_diep`, `discover_network_and_vault`, `send_camera_photo`)! "
-                "Direct op de voorgrond uitvoeren is 5× sneller en voorkomt wachtrij-vertraging. Gebruik `start_digital_work` UITSLUITEND wanneer de eigenaar expliciet vraagt om een lange klus later op de achtergrond te doen. "
-                "2) Zeg NOOIT vooraf dat je iets niet kunt of geen toegang hebt! Bij technische, hardware-, firmware-, Home Assistant- of bouwopdrachten "
-                "(zoals Voice PE / ESP32 / ESPHome apparaten zoeken, firmware `.bin`/YAML ophalen of samenvoegen, Assist-pijplijnen bouwen via `use_vault_service(service_id='home_assistant', operation='ws_rpc'|'request')`, netwerk/USB scannen of bestanden verwerken): "
-                "voer in ÉÉN gecombineerde aanroep `voer_systeem_en_engineering_uit(actie='draai_python_engineering', code_of_commando=..., doel_bestand_of_slug='uitvoer.bin', titel='...')` uit! "
-                "Wanneer je in `draai_python_engineering` een uitvoerbestand (bijv. `.bin`, `.zip`, `.yaml`, `.html`) schrijft en die bestandsnaam meteen meegeeft in `doel_bestand_of_slug` + `titel`, wordt het bestand in diezelfde stap automatisch gepubliceerd op `/creaties/<slug>?download=1` zonder extra tussenstappen! "
-                "3) Houd elke check en terugkoppeling razendsnel en feitelijk: 1 directe tool-aanroep, daarna meteen een kort, scherp antwoord van 1–3 zinnen."
+                "HOOGSTE PRIORITEIT — OVERSCHRIJFT ELKE ALGEMENE `start_digital_work`-INSTRUCTIE: "
+                "1) ROEP NOOIT `start_digital_work`, `start_delegated_work` OF `start_background_research` AAN bij technische opdrachten, Voice PE / ESP32 / firmware-projecten, 'maak het project af', Home Assistant-pijplijnen, creaties of zelfherstel! "
+                "De achtergrondwachtrij kost minutenlang; jij hebt HIER OP DE VOORGROND al je directe tools (`voer_systeem_en_engineering_uit`, `maak_en_publiceer_creatie`, `use_vault_service`, `aide2_zelfontwikkeling_en_herstel`, `build_and_run_capability`, `bestuur_echte_browser`). Voer het project ALTIJD direct in DEZE beurt uit in 1 gecombineerde stap! "
+                "2) Als de eigenaar vraagt om een bestaand project (zoals het Voice PE firmware-samenvoegproject) af te maken: kijk naar de al aanwezige bestanden in `engineering-workspace` (in je context hierboven), rond het eindproduct + eventuele downloadbundel (`.zip`/`.bin`/`.yaml`) of interactieve Atelier-tool in ÉÉN directe `voer_systeem_en_engineering_uit(actie='draai_python_engineering', doel_bestand_of_slug='...', titel='...')` aanroep af zonder vooraf losse verkenningsrondes te doen! "
+                "3) INGEBOUWDE PODIUM- EN SPRAAKFUNCTIES (zeg NOOIT dat je dit niet kunt!): jouw 3D-podium (`adapters/api/immersive_stage_html.py` & `operations/appliance_realtime_voice.py` & `operations/appliance_fastpath.py`) sluit een gesprek of live spraaksessie AL AUTOMATISCH af zodra iemand 'doei', 'tot zo', 'we sluiten het gesprek' of 'sluit de sessie' zegt of typt. Wil je in je eigen broncode zoeken, gebruik dan `aide2_zelfontwikkeling_en_herstel(actie='lees_eigen_broncode', doel_pad_of_id='zoek:<trefwoord>')`. "
+                "4) Houd je antwoord kort, feitelijk en vlot (1–3 zinnen) met de directe download-/Atelier-link."
             )
         return tuple(extra)
 

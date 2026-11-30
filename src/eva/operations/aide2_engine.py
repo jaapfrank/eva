@@ -493,22 +493,39 @@ class Aide2SelfEvolutionEngine:
         start_line: int = 1,
         end_line: int = 220,
     ) -> dict[str, Any]:
-        norm = self._normalize_eva_rel_path(relative_path)
+        raw_in = str(relative_path or "").strip()
+        if raw_in.lower().startswith(("zoek:", "search:", "grep:")):
+            query = raw_in.split(":", 1)[1].strip()
+            return self.search_own_source(query)
+        norm = self._normalize_eva_rel_path(raw_in)
         if not norm or ".." in Path(norm).parts or not norm.endswith(".py"):
+            if norm and ".." not in Path(norm).parts:
+                return self.search_own_source(norm)
             return {
                 "ok": False,
-                "message_nl": "Geef een geldig relatief `.py`-pad onder `src/eva/` op (bijv. `operations/appliance_fastpath.py`).",
+                "message_nl": (
+                    "Geef een relatief `.py`-pad onder `src/eva/` op (bijv. `operations/appliance_fastpath.py`, "
+                    "`adapters/api/immersive_stage_html.py`, `operations/appliance_realtime_voice.py`) "
+                    "of gebruik `zoek:<trefwoord>` om door alle bronbestanden te zoeken."
+                ),
             }
         target = (self.eva_src_root / norm).resolve()
         if not target.is_relative_to(self.eva_src_root) or not target.is_file():
+            # Automatic fuzzy filename + content search across all non-protected Eva modules
+            stem_q = Path(norm).stem
+            search_hit = self.search_own_source(stem_q)
             avail = sorted(
                 str(p.relative_to(self.eva_src_root)).replace("\\", "/")
-                for p in (self.eva_src_root / "operations").glob("*.py")
-            )[:25]
+                for sub in ("operations", "adapters/api", "bootstrap")
+                if (self.eva_src_root / sub).is_dir()
+                for p in (self.eva_src_root / sub).glob("*.py")
+                if not self.is_protected_source_path(str(p.relative_to(self.eva_src_root)))
+            )[:45]
             return {
                 "ok": False,
-                "message_nl": f"Bronbestand `{norm}` niet gevonden onder `src/eva/`.",
-                "beschikbare_operations_modules": avail,
+                "message_nl": f"Bronbestand `{norm}` niet exact gevonden onder `src/eva/`; zie `zoekresultaten` en `beschikbare_modules`.",
+                "zoekresultaten": search_hit.get("matches", [])[:12],
+                "beschikbare_modules": avail,
             }
         lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
         s_idx = max(1, int(start_line or 1))
@@ -522,6 +539,42 @@ class Aide2SelfEvolutionEngine:
             "end_line": e_idx,
             "protected_from_write": self.is_protected_source_path(norm),
             "source_excerpt": numbered,
+        }
+
+    def search_own_source(self, query: str) -> dict[str, Any]:
+        """Search across Eva's readable `src/eva/` Python codebase (`operations/`, `adapters/`, `bootstrap/`, `application/`)."""
+        q = str(query or "").strip()
+        if not q:
+            return {"ok": False, "matches": [], "message_nl": "Geef een zoekterm op."}
+        q_low = q.lower()
+        tokens = [t for t in re.split(r"\W+", q_low) if len(t) >= 3][:6]
+        matches: list[dict[str, Any]] = []
+        if self.eva_src_root.is_dir():
+            for py_file in sorted(self.eva_src_root.rglob("*.py")):
+                rel = str(py_file.relative_to(self.eva_src_root)).replace("\\", "/")
+                if "__pycache__" in rel or self.is_protected_source_path(rel):
+                    continue
+                try:
+                    txt = py_file.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                low_txt = txt.lower()
+                if q_low in rel.lower() or q_low in low_txt or (tokens and all(t in low_txt for t in tokens)):
+                    hit_lines: list[str] = []
+                    for idx, ln in enumerate(txt.splitlines(), 1):
+                        ln_low = ln.lower()
+                        if q_low in ln_low or any(t in ln_low for t in tokens):
+                            hit_lines.append(f"L{idx}: {ln.strip()[:140]}")
+                            if len(hit_lines) >= 4:
+                                break
+                    matches.append({"relative_path": rel, "matching_lines": hit_lines})
+                    if len(matches) >= 20:
+                        break
+        return {
+            "ok": True,
+            "query": q,
+            "match_count": len(matches),
+            "matches": matches,
         }
 
     # ------------------------------------------------------------------

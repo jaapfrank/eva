@@ -2540,6 +2540,83 @@ def test_worker_digital_tools_and_deferred_contact_speedup(tmp_path: Path) -> No
     assert 'id="live-task-float"' in IMMERSIVE_STAGE_HTML
 
 
+def test_live_task_steps_aide2_source_search_session_close_and_long_continuation(tmp_path: Path) -> None:
+    """Verify live pre/post tool steps, orphan tsk_bg auto-close, AIDE2 source search, goodbye session close, and >11.5s continuation."""
+    import sys
+    import time
+
+    from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
+
+    svc = _service(tmp_path)
+    hub = UniversalIntegrationHub(svc.runtime_root)
+
+    # 1. Live pre-step (`state=='running'`) flips to `state=='done'` and auto-closes standalone `tsk_bg_...`
+    step_id, auto_tid = hub.begin_task_step(
+        tool_name="voer_systeem_en_engineering_uit",
+        arguments={"actie": "draai_python_engineering", "code_of_commando": "print(1)\nprint(2)", "doel_bestand_of_slug": "", "titel": "Voice PE Merge"},
+    )
+    assert step_id and auto_tid.startswith("tsk_bg_")
+    led_mid = hub.get_task_ledger()
+    assert led_mid["active_count"] == 1
+    assert led_mid["items"][0]["status"] == "running"
+    assert led_mid["items"][0]["steps"][0]["state"] == "running"
+
+    hub.complete_task_step(
+        step_id,
+        auto_task_id=auto_tid,
+        tool_name="voer_systeem_en_engineering_uit",
+        arguments={"actie": "draai_python_engineering", "code_of_commando": "print(1)\nprint(2)", "doel_bestand_of_slug": "", "titel": "Voice PE Merge"},
+        result={"ok": True, "summary_nl": "Samengevoegd klaar!"},
+        elapsed_ms=340,
+    )
+    led_done = hub.get_task_ledger()
+    assert led_done["active_count"] == 0
+    assert led_done["items"][0]["status"] == "completed"
+    assert led_done["items"][0]["steps"][0]["state"] == "done"
+
+    # 2. AIDE² `read_own_source` searches across ALL `src/eva/` (`adapters/api/`, `operations/`, `bootstrap/`)
+    src_search = hub.aide2.read_own_source("zoek:GOODBYE_PHRASE_RE")
+    assert src_search["ok"] is True
+    assert any("immersive_stage_html.py" in m["relative_path"] for m in src_search["matches"])
+
+    fuzzy_read = hub.aide2.read_own_source("immersive_stage_html.py")
+    assert any("adapters/api/immersive_stage_html.py" in m["relative_path"] for m in fuzzy_read.get("zoekresultaten", []))
+
+    # 3. Fast-path closes live session on 'doei' / 'we sluiten het gesprek' AND confirms capability when asked
+    fp_bye = svc._fastpath.try_fast_conversational_turn("We sluiten het gesprek", owner_name="Jaap")
+    assert fp_bye is not None
+    assert fp_bye["close_live_session"] is True
+
+    fp_ask = svc._fastpath.try_fast_conversational_turn(
+        "Als ik doei zeg of we sluiten het gesprek, kun je dan de sessie sluiten?",
+        owner_name="Jaap",
+    )
+    assert fp_ask is not None
+    assert "Ja zeker" in fp_ask["reply_text"]
+
+    # 4. Long-running engineering task seamlessly promotes to background job without 45s/5m cap and completes live
+    long_res = hub._run_engineering_with_live_continuation(
+        argv=[sys.executable, "-c", "import time, pathlib; time.sleep(0.35); pathlib.Path('long_out.bin').write_bytes(b'OK'*8); print('KLAAR_LONG')"],
+        cwd=hub.engineering_dir,
+        label="long_build_test",
+        clean_target="long_out.bin",
+        titel="Lange Firmware Build",
+        sync_wait_s=0.08,
+        max_bg_s=30.0,
+    )
+    assert long_res["ok"] is True
+    assert long_res.get("running_in_background") is True
+    bg_tid = long_res["task_id"]
+    for _ in range(30):
+        cur_items = {x["task_id"]: x for x in hub.get_task_ledger()["items"]}
+        if cur_items.get(bg_tid, {}).get("status") == "completed":
+            break
+        time.sleep(0.1)
+    cur_items = {x["task_id"]: x for x in hub.get_task_ledger()["items"]}
+    assert cur_items[bg_tid]["status"] == "completed"
+    assert "/creaties/lange-firmware-build?download=1" in cur_items[bg_tid]["outcome"]
+
+
 
 
 

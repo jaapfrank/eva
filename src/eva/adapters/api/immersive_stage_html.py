@@ -2786,7 +2786,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     let wakeTriggerLock = false;
 
     const WAKE_PHRASE_RE = /(?:^|\\b)(?:h[eé]y?|hoi|hallo|dag|lieve|luister|ok[eé])\\s+eva\\b[\\s,!.:?-]*(.*)$/i;
-    const GOODBYE_PHRASE_RE = /\\b(?:doei(?:\\s+doei)?|doeg|daag|houdoe|tot\\s+(?:zo|straks|ziens|later|morgen)(?:\\s+eva)?|slaap\\s+lekker(?:\\s+eva)?|welterusten(?:\\s+eva)?|(?:we\\s+)?sluiten\\s+(?:nu\\s+)?(?:het\\s+|dit\\s+|ons\\s+)?gesprek(?:\\s+af)?|(?:sluit|stop|be[eë]indig|verlaat)\\s+(?:nu\\s+)?(?:het\\s+|dit\\s+|ons\\s+)?gesprek|gesprek\\s+(?:af)?sluiten|hang\\s+(?:maar\\s+)?op|ophangen|dat\\s+was\\s+het(?:\\s+eva)?|klaar\\s+voor\\s+nu)\\b/i;
+    const GOODBYE_PHRASE_RE = /\\b(?:doei(?:\\s+doei)?|doeg|daag|houdoe|tot\\s+(?:zo|straks|ziens|later|morgen)(?:\\s+eva)?|slaap\\s+lekker(?:\\s+eva)?|welterusten(?:\\s+eva)?|(?:we\\s+)?sluiten\\s+(?:nu\\s+)?(?:het\\s+|dit\\s+|ons\\s+|de\\s+)?(?:gesprek|sessie)(?:\\s+af)?|(?:sluit|stop|be[eë]indig|verlaat)\\s+(?:nu\\s+)?(?:het\\s+|dit\\s+|ons\\s+|de\\s+)?(?:gesprek|sessie|verbinding)|(?:gesprek|sessie)\\s+(?:af)?sluiten|hang\\s+(?:maar\\s+)?op|ophangen|dat\\s+was\\s+het(?:\\s+eva)?|klaar\\s+voor\\s+nu)\\b/i;
     const UNBACKED_PROMISE_RE = /\\b(?:ik\\s+ga\\s+(?:even\\s+|meteen\\s+|direct\\s+|nu\\s+)?(?:kijken|zoeken|uitzoeken|controleren|checken|proberen|bouwen|maken|regelen|ophalen|halen|samenvoegen)|ik\\s+duik\\s+er(?:\\s*even)?\\s+in|ik\\s+zet\\s+het\\s+(?:voor\\s+je\\s+)?in\\s+gang|ik\\s+ben\\s+ermee\\s+bezig|ik\\s+pak\\s+het\\s+(?:meteen\\s+)?op)\\b/i;
     const AUTO_SLEEP_IDLE_MS = 35000;
 
@@ -4305,36 +4305,51 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 ${taskItems.slice(0, activeSpatialTab === 'opdrachten' ? 12 : 4).map(tk => {
                   const isRun = tk.status === 'running';
                   const isFail = tk.status === 'failed';
-                  const badgeBg = isRun ? 'rgba(56,189,248,0.2)' : (isFail ? 'rgba(244,63,94,0.2)' : 'rgba(16,185,129,0.18)');
-                  const badgeBorder = isRun ? 'rgba(56,189,248,0.5)' : (isFail ? 'rgba(244,63,94,0.5)' : 'rgba(16,185,129,0.42)');
+                  const badgeBg = isRun ? 'rgba(56,189,248,0.22)' : (isFail ? 'rgba(244,63,94,0.2)' : 'rgba(16,185,129,0.18)');
+                  const badgeBorder = isRun ? 'rgba(56,189,248,0.62)' : (isFail ? 'rgba(244,63,94,0.5)' : 'rgba(16,185,129,0.42)');
                   const badgeCol = isRun ? '#7dd3fc' : (isFail ? '#fda4af' : '#6ee7b7');
-                  const durLabel = tk.elapsed_s ? `${tk.elapsed_s}s` : '';
+                  const startedMs = Number(tk.started_epoch_ms || 0);
+                  const liveSec = isRun && startedMs > 0 ? Math.max(1, Math.round((Date.now() - startedMs) / 1000)) : Number(tk.elapsed_s || 0);
+                  const durLabel = liveSec ? `${liveSec}s` : '';
                   const badgeTxt = isRun ? `⏳ BEZIG${durLabel ? ' · ' + durLabel : ''}` : (isFail ? `⚠️ NIET GELUKT${durLabel ? ' · ' + durLabel : ''}` : `✅ KLAAR${durLabel ? ' · ' + durLabel : ''}`);
                   const steps = Array.isArray(tk.steps) ? tk.steps : [];
+                  const curAct = String(tk.current_activity || '').trim();
                   let timeStr = '';
                   try {
-                    if (tk.started_at) timeStr = new Date(tk.started_at).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit' });
+                    if (tk.started_at) timeStr = new Date(tk.started_at).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
                   } catch (_e) {}
                   return `
-                    <div style="padding:8px 10px;border-radius:11px;background:rgba(15,23,42,0.72);border:1px solid ${badgeBorder};">
+                    <div style="padding:8px 10px;border-radius:11px;background:rgba(15,23,42,0.78);border:1px solid ${badgeBorder};">
                       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
-                        <span style="font-size:0.68rem;font-weight:700;padding:2px 6px;border-radius:6px;background:${badgeBg};color:${badgeCol};">${escapeHtml(badgeTxt)}</span>
+                        <span ${isRun && startedMs > 0 ? `data-task-started-ms="${startedMs}"` : ''} style="font-size:0.68rem;font-weight:700;padding:2px 6px;border-radius:6px;background:${badgeBg};color:${badgeCol};">${escapeHtml(badgeTxt)}</span>
                         <span style="font-size:0.68rem;color:var(--muted);">${escapeHtml(tk.channel || 'Gesprek')}${timeStr ? ' · ' + escapeHtml(timeStr) : ''}</span>
                       </div>
                       <div style="font-size:0.8rem;font-weight:700;color:#f8fafc;line-height:1.35;margin-bottom:5px;">${escapeHtml(tk.prompt || '')}</div>
-                      ${steps.length > 0 ? `
-                        <div style="display:flex;flex-direction:column;gap:3px;margin-bottom:5px;padding:5px 7px;border-radius:8px;background:rgba(2,6,23,0.62);">
-                          ${steps.slice(-5).map(st => `
-                            <div style="font-size:0.72rem;color:${st.ok === false ? '#fda4af' : '#bae6fd'};line-height:1.32;">
-                              <strong>${st.ok === false ? '⚠️' : '✓'}</strong> ${escapeHtml(st.label || st.tool || '')}${st.detail ? ` <span style="color:#94a3b8;">— ${escapeHtml(st.detail.slice(0, 75))}</span>` : ''}
-                            </div>
-                          `).join('')}
+                      ${isRun && curAct ? `
+                        <div style="font-size:0.73rem;color:#38bdf8;font-weight:600;margin-bottom:5px;padding:4px 7px;border-radius:7px;background:rgba(56,189,248,0.12);border:1px solid rgba(56,189,248,0.28);">
+                          🔄 ${escapeHtml(curAct)}
                         </div>
-                      ` : (isRun ? `
+                      ` : ''}
+                      ${steps.length > 0 ? `
+                        <div style="display:flex;flex-direction:column;gap:3px;margin-bottom:5px;padding:5px 7px;border-radius:8px;background:rgba(2,6,23,0.68);">
+                          ${steps.slice(-6).map(st => {
+                            const stRun = st.state === 'running';
+                            const stFail = st.ok === false || st.state === 'failed';
+                            const icon = stRun ? '⏳' : (stFail ? '⚠️' : '✓');
+                            const col = stRun ? '#38bdf8' : (stFail ? '#fda4af' : '#bae6fd');
+                            const elMs = !stRun && st.elapsed_ms ? ` (${st.elapsed_ms >= 1000 ? (st.elapsed_ms / 1000).toFixed(1) + 's' : st.elapsed_ms + 'ms'})` : '';
+                            return `
+                              <div style="font-size:0.72rem;color:${col};font-weight:${stRun ? '700' : '400'};line-height:1.34;">
+                                <strong>${icon}</strong> ${stRun ? 'Nu bezig: ' : ''}${escapeHtml(st.label || st.tool || '')}${escapeHtml(elMs)}${st.detail ? ` <span style="color:#94a3b8;font-weight:400;">— ${escapeHtml(st.detail.slice(0, 82))}</span>` : ''}
+                              </div>
+                            `;
+                          }).join('')}
+                        </div>
+                      ` : (isRun && !curAct ? `
                         <div style="font-size:0.72rem;color:#7dd3fc;margin-bottom:4px;">🧠 Eva analyseert je vraag en kiest de juiste tools…</div>
-                      ` : `
+                      ` : (!isRun ? `
                         <div style="font-size:0.71rem;color:#94a3b8;margin-bottom:4px;">💬 Direct beantwoord zonder externe tool-aanroep</div>
-                      `)}
+                      ` : ''))}
                       ${tk.outcome ? `
                         <div style="font-size:0.75rem;color:#e2e8f0;line-height:1.38;padding-top:4px;border-top:1px solid rgba(148,163,184,0.14);">
                           <strong style="color:${isFail ? '#fda4af' : '#a7f3d0'};">Uitkomst:</strong> ${renderSafeInlineLinks(tk.outcome.slice(0, 240))}${tk.outcome.length > 240 ? '…' : ''}
@@ -4389,14 +4404,19 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         if (!guestOn && stage.wizard_completed && wrap.hidden && runningTask) {
           const rSteps = Array.isArray(runningTask.steps) ? runningTask.steps : [];
           const lastSt = rSteps.length ? rSteps[rSteps.length - 1] : null;
+          const rStartMs = Number(runningTask.started_epoch_ms || 0);
+          const rSec = rStartMs > 0 ? Math.max(1, Math.round((Date.now() - rStartMs) / 1000)) : Number(runningTask.elapsed_s || 1);
+          const actTxt = runningTask.current_activity
+            ? '🔄 ' + escapeHtml(runningTask.current_activity)
+            : (lastSt ? `${lastSt.state === 'running' ? '⏳ Nu bezig: ' : '✓ '}${escapeHtml(lastSt.label || lastSt.tool || '')}` : '🧠 Tools & stappen worden uitgevoerd…');
           floatEl.hidden = false;
           floatEl.innerHTML = `
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:3px;">
-              <strong style="font-size:0.74rem;color:#7dd3fc;">⏳ Eva voert opdracht uit${runningTask.elapsed_s ? ' · ' + runningTask.elapsed_s + 's' : ''}</strong>
+              <strong ${rStartMs > 0 ? `data-float-started-ms="${rStartMs}"` : ''} style="font-size:0.74rem;color:#7dd3fc;">⏳ Eva voert opdracht uit · ${rSec}s</strong>
               <span style="font-size:0.69rem;color:#bae6fd;text-decoration:underline;">Open overzicht →</span>
             </div>
             <div style="font-size:0.8rem;font-weight:700;color:#f8fafc;line-height:1.32;">${escapeHtml((runningTask.prompt || '').slice(0, 110))}</div>
-            <div style="font-size:0.73rem;color:#bae6fd;margin-top:3px;">${lastSt ? '✓ ' + escapeHtml(lastSt.label || lastSt.tool || '') : '🧠 Tools & stappen worden uitgevoerd…'}</div>
+            <div style="font-size:0.73rem;color:#38bdf8;margin-top:3px;">${actTxt}</div>
           `;
         } else {
           floatEl.hidden = true;
@@ -4461,7 +4481,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         shHealth: sh.health_status,
         astraOn: !!astraStream,
         lastVisionSummary,
-        tasks: taskItems.slice(0, 8).map(t => [t.task_id, t.status, t.elapsed_s, (t.steps || []).length, t.outcome]),
+        tasks: taskItems.slice(0, 8).map(t => [
+          t.task_id,
+          t.status,
+          t.current_activity || '',
+          (t.steps || []).map(s => [s.step_id || '', s.state || '', s.ok, s.label || '', s.detail || '']),
+          t.outcome
+        ]),
         creations: creations.map(c => [c.slug, c.updated_at]),
         allCreations: allCreations.map(c => [c.slug, c.updated_at]),
         browser: [browser.active, browser.updated_at, browser.url, browser.title],
@@ -4710,6 +4736,25 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if ($('atelier-modal') && !$('atelier-modal').hidden) {
         renderAtelierModal();
       }
+      if (!window.__evaLiveSecondTicker) {
+        window.__evaLiveSecondTicker = setInterval(() => {
+          const nowMs = Date.now();
+          document.querySelectorAll('[data-task-started-ms]').forEach(el => {
+            const ms = Number(el.getAttribute('data-task-started-ms') || 0);
+            if (ms > 0) {
+              const sec = Math.max(1, Math.round((nowMs - ms) / 1000));
+              el.textContent = `⏳ BEZIG · ${sec}s`;
+            }
+          });
+          document.querySelectorAll('[data-float-started-ms]').forEach(el => {
+            const ms = Number(el.getAttribute('data-float-started-ms') || 0);
+            if (ms > 0) {
+              const sec = Math.max(1, Math.round((nowMs - ms) / 1000));
+              el.textContent = `⏳ Eva voert opdracht uit · ${sec}s`;
+            }
+          });
+        }, 1000);
+      }
       const needFastPoll = !!(stage.autonomy?.running || (stage.tasks?.active_count || 0) > 0);
       if (needFastPoll && !autonomyFastTimer) {
         autonomyFastTimer = setInterval(async () => {
@@ -4719,7 +4764,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             clearInterval(autonomyFastTimer);
             autonomyFastTimer = null;
           }
-        }, 2200);
+        }, 1000);
       } else if (!needFastPoll && !evaThinkingNow && autonomyFastTimer) {
         clearInterval(autonomyFastTimer);
         autonomyFastTimer = null;
@@ -4801,10 +4846,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         ensureUnifiedVoiceWire().catch(() => {});
       }
       $('eva-subtitle').textContent = `${stage?.eva?.display_name || 'Eva'} denkt met je mee…`;
-      setTimeout(() => { if (evaThinkingNow) refreshStage().catch(() => {}); }, 280);
+      setTimeout(() => { refreshStage().catch(() => {}); }, 220);
       const liveTurnPoll = setInterval(() => {
-        if (evaThinkingNow) refreshStage().catch(() => {});
-      }, 1200);
+        refreshStage().catch(() => {});
+      }, 1000);
       try {
         const res = await fetch('/internal/v1/appliance/living/turn-stream', {
           method: 'POST',
@@ -4879,6 +4924,22 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 if (useUnifiedVoice || clauseCount === 0) {
                   enqueueSpeechClause(cleanReply, { reset: useUnifiedVoice, updateSubtitle: false });
                 }
+              }
+              if (ev.close_live_session) {
+                setTimeout(() => {
+                  if (liveCallSession) {
+                    stopRealtimeLiveCall(
+                      wakeSentinelEnabled
+                        ? '💤 Sessie afgesloten — ik luister op de achtergrond weer lokaal naar "Hé Eva".'
+                        : '👋 Sessie afgesloten. Klik op 🎙️ of typ wanneer je weer wilt praten.'
+                    );
+                  } else {
+                    if (activeDrawer) closeDrawer();
+                    $('eva-subtitle').textContent = wakeSentinelEnabled
+                      ? '💤 Sessie afgesloten — ik luister lokaal naar "Hé Eva".'
+                      : '👋 Sessie afgesloten.';
+                  }
+                }, 1600);
               }
             } else if (ev.type === 'error') {
               evaThinkingNow = false;
@@ -6690,7 +6751,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 try {
                   const pr = await fetch('/internal/v1/appliance/ping', { cache: 'no-store' });
                   if (pr.ok) {
-                    location.reload();
+                    location.replace('/?v=' + encodeURIComponent(d.new_commit || String(Date.now())));
                     return;
                   }
                 } catch (_e) {}
