@@ -21,14 +21,21 @@ function Resolve-WslDistro {
 }
 
 function Ensure-WslKeepalive {
-    param([string]$WslExe, [string]$Distro)
-    Remove-Item -Force (Join-Path $env:TEMP "eva-wsl-keepalive.vbs") -ErrorAction SilentlyContinue
+    param([string]$WslExe, [string]$Distro, [string]$ScriptPath)
     $running = Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match "sleep\s+infinity" }
     if (-not $running) {
         $wslArgs = if ($Distro) { @("-d", $Distro, "-u", "root", "--", "sleep", "infinity") } else { @("-u", "root", "--", "sleep", "infinity") }
         Start-Process -WindowStyle Hidden -FilePath $WslExe -ArgumentList $wslArgs | Out-Null
     }
+    try {
+        $startupDir = [Environment]::GetFolderPath("Startup")
+        if ($startupDir -and (Test-Path $startupDir) -and $ScriptPath) {
+            $startupCmd = Join-Path $startupDir "Start-Eva-Always-On.cmd"
+            $content = "@echo off`r`npowershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ScriptPath`" -NoBrowser`r`n"
+            Set-Content -Path $startupCmd -Value $content -Encoding Ascii -Force
+        }
+    } catch {}
 }
 
 $wslExe = Join-Path $env:SystemRoot "System32\wsl.exe"
@@ -40,7 +47,7 @@ $distro = Resolve-WslDistro -WslExe $wslExe -Preferred $DistroName
 $wslPrefix = if ($distro) { @("-d", $distro, "-u", "root", "--") } else { @("-u", "root", "--") }
 
 Write-Host "Eva achtergrondomgeving wakker maken en openhouden..." -ForegroundColor Cyan
-Ensure-WslKeepalive -WslExe $wslExe -Distro $distro
+Ensure-WslKeepalive -WslExe $WslExe -Distro $distro -ScriptPath $PSCommandPath
 
 Write-Host "Eva-services controleren en starten..." -ForegroundColor Cyan
 $startSh = @'

@@ -1587,8 +1587,16 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
     }
 
+    function stripSpokenMarkdown(raw) {
+      return String(raw || '')
+        .replace(/\\[([^\\]]+)\\]\\(https?:\\/\\/[^)]+\\)/g, '$1')
+        .replace(/\\(\\s*https?:\\/\\/[^\\s)]+\\s*\\)/g, '')
+        .replace(/\\s+([.,!?;:])/g, '$1')
+        .trim();
+    }
+
     function enqueueSpeechClause(text, { reset = false, updateSubtitle = true } = {}) {
-      const clean = String(text || '').trim();
+      const clean = stripSpokenMarkdown(text);
       if (!clean) return;
       if (updateSubtitle) $('eva-subtitle').textContent = clean;
       if (!audioEnabled || (liveCallSession && liveCallSession.transport !== 'hybrid_https')) return;
@@ -2869,7 +2877,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               }
             } else if (ev.type === 'delta' && ev.text) {
               draftText += ev.text;
-              $('eva-subtitle').textContent = draftText;
+              $('eva-subtitle').textContent = stripSpokenMarkdown(draftText) || draftText;
             } else if (ev.type === 'speech_clause' && ev.text) {
               if (!useUnifiedVoice) {
                 clauseCount += 1;
@@ -2884,9 +2892,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               }
               waveUntil = performance.now() + 1800;
               if (ev.reply_text) {
-                $('eva-subtitle').textContent = ev.reply_text;
+                const cleanReply = stripSpokenMarkdown(ev.reply_text) || ev.reply_text;
+                $('eva-subtitle').textContent = cleanReply;
                 if (useUnifiedVoice || clauseCount === 0) {
-                  enqueueSpeechClause(ev.reply_text, { reset: useUnifiedVoice, updateSubtitle: false });
+                  enqueueSpeechClause(cleanReply, { reset: useUnifiedVoice, updateSubtitle: false });
                 }
               }
             } else if (ev.type === 'error') {
@@ -4855,6 +4864,33 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             } else if (!ttsSpeaking) {
               $('eva-subtitle').textContent = `${isFailure ? '⚠️' : '✨'} ${cleanSummary}`;
               enqueueSpeechClause(announceTxt, { reset: false, updateSubtitle: false });
+            }
+          }
+        }
+
+        // Also drain Eva's proactive house/initiative inbox when Telegram is not configured
+        const pRes = await fetch('/internal/v1/appliance/living/proactive/poll', {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        });
+        if (pRes.ok) {
+          const pData = await pRes.json();
+          for (const msg of (Array.isArray(pData?.messages) ? pData.messages : [])) {
+            const txt = String(msg?.text || '').trim();
+            if (!txt || seenWorkOps.has(msg.id)) continue;
+            seenWorkOps.add(msg.id);
+            pushHeardCard({
+              title: '💡 Eva denkt met je mee',
+              summary: txt.slice(0, 320),
+              undoable: false
+            });
+            if (!document.hidden && !stage?.household?.guest_mode_active && !ttsSpeaking) {
+              waveUntil = performance.now() + 2200;
+              $('eva-subtitle').textContent = `💡 ${txt.slice(0, 260)}`;
+              enqueueSpeechClause(txt.slice(0, 220), { reset: false, updateSubtitle: false });
             }
           }
         }

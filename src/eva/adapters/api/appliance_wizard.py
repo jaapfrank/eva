@@ -1856,6 +1856,12 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
         body = await _read_json(request, max_bytes=900_000)
         return await _acall(service.transcribe_speech_audio, body)
 
+    @app.post("/internal/v1/appliance/living/proactive/poll")
+    async def post_living_proactive_poll(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(service.poll_proactive_stage_messages)
+
     @app.post("/internal/v1/appliance/living/fast-action")
     async def post_living_fast_action(request: Request) -> JSONResponse:
         _require_session(request)

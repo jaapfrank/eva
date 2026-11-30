@@ -89,9 +89,12 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
         "additionalProperties": False,
     },
     completion_guidance=(
-        "Answer in one natural, concise Dutch sentence using the verified live values "
-        "(for example: 'In de woonkamer is het nu 21,5 graden.'). Do not read entity IDs, "
-        "JSON keys, or technical status labels aloud unless explicitly asked."
+        "Als de gebruikersvraag óók nog een ander onbeantwoord onderdeel bevat (zoals actueel weer, nieuws "
+        "of feiten opzoeken via search_public_info, of een herinnering inplannen), voer dan nu EERST die "
+        "bijbehorende aangeboden tool uit voordat je je eindantwoord geeft! Anders antwoord je beknopt en "
+        "natuurlijk in het Nederlands met de geverifieerde waarden. Bij status='authentication_failed' meld "
+        "je eerlijk dat de Home Assistant-koppeling een verlopen/ongeldige token (HTTP 401) meldt en in "
+        "Instellingen vernieuwd moet worden. Lees geen ruwe entity_id's of JSON-sleutels voor."
     ),
 )
 
@@ -224,6 +227,13 @@ class SmartHomeFastActions:
     def contact_reply_allowed(self, turn: Any, receipt: ConversationActionReceipt) -> bool:
         return receipt.call.name == SMART_HOME_LIVE.name and receipt.output.get("status") == "verified" and self.available_for(turn)
 
+    def can_continue_after(self, turn: Any, receipt: ConversationActionReceipt) -> bool:
+        return (
+            receipt.call.name == SMART_HOME_LIVE.name
+            and receipt.output.get("status") in {"verified", "authentication_failed", "target_not_found", "unavailable"}
+            and self.available_for(turn)
+        )
+
     def reply_guard(self, turn: Any, receipts: tuple[ConversationActionReceipt, ...]):
         if not any(r.call.name == SMART_HOME_LIVE.name for r in receipts):
             return None
@@ -249,7 +259,7 @@ class SmartHomeFastActions:
             headers["Content-Type"] = "application/json"
         req = urllib_request.Request(f"{self._ha.endpoint_url.rstrip('/')}{path}", data=body, method=method, headers=headers)
         with _SAFE_OPENER.open(req, timeout=4.5) as resp:
-            raw = resp.read(2_500_000)
+            raw = resp.read(8_000_000)
         return json.loads(raw.decode("utf-8")) if raw else None
 
     def _fetch_states(self) -> list[dict[str, Any]]:
@@ -290,6 +300,18 @@ class SmartHomeFastActions:
             return self._dispatch(call, args, op=op)
         except (ConversationActionInputRejected, ConversationConflict):
             raise
+        except error.HTTPError as exc:
+            if exc.code in {401, 403}:
+                return ConversationActionReceipt(
+                    call,
+                    {
+                        "status": "authentication_failed",
+                        "http_status": int(exc.code),
+                        "operation": op,
+                        "guidance": "De Home Assistant-toegangstoken wordt geweigerd (HTTP 401/403). Meld eerlijk dat het Long-Lived Access Token in Instellingen vernieuwd moet worden.",
+                    },
+                )
+            return ConversationActionReceipt(call, {"status": "unavailable", "operation": op, "http_status": int(exc.code), "reason": "HTTPError"})
         except Exception as exc:
             return ConversationActionReceipt(call, {"status": "unavailable", "operation": op, "reason": type(exc).__name__})
 

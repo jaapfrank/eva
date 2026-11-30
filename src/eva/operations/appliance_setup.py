@@ -2467,18 +2467,9 @@ class ApplianceSetupService:
         )
         env_vals.update(gw_env)
 
-        # Fast live contact model + deferred CPU recall when running Astra medium/high
-        if (
-            state["model"].get("mode", "codex") == "codex"
-            and env_vals.get("EVA_CONVERSATION_MODEL") in {"gpt-6-astra", "gpt-6.2-astra"}
-            and env_vals.get("EVA_CONVERSATION_REASONING_EFFORT") in {"medium", "high"}
-        ):
-            is_62 = env_vals.get("EVA_CONVERSATION_MODEL") == "gpt-6.2-astra"
-            env_vals["EVA_CONVERSATION_CONTACT_MODEL"] = "gpt-6.2-sol" if is_62 else "gpt-6-sol"
-            env_vals["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "low" if is_62 else "none"
-        else:
-            env_vals.pop("EVA_CONVERSATION_CONTACT_MODEL", None)
-            env_vals.pop("EVA_CONVERSATION_CONTACT_REASONING_EFFORT", None)
+        # Always run Eva's full conversation brain + Hindsight recall (never downgrade to Sol/low)
+        env_vals.pop("EVA_CONVERSATION_CONTACT_MODEL", None)
+        env_vals.pop("EVA_CONVERSATION_CONTACT_REASONING_EFFORT", None)
 
         # Activate background Research & Digital Worker when Codex model lease is active AND digital_work module is enabled
         lease_file = self.runtime_root / "model-lease" / "auth.json"
@@ -7451,6 +7442,23 @@ class ApplianceSetupService:
             if item.get("type") in {"speech_clause", "delta", "final"}:
                 first_speech_seen = True
             yield (json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
+
+    def poll_proactive_stage_messages(self) -> dict[str, Any]:
+        """Atomically pop queued proactive stage messages delivered by Living Core."""
+        inbox = self.runtime_root / "work" / "model-providers" / "proactive-inbox.json"
+        with self._lock:
+            if not inbox.is_file() or inbox.is_symlink():
+                return {"ok": True, "messages": []}
+            try:
+                parsed = json.loads(inbox.read_text(encoding="utf-8"))
+                rows = [r for r in parsed if isinstance(r, dict) and str(r.get("text") or "").strip()] if isinstance(parsed, list) else []
+            except (OSError, ValueError):
+                rows = []
+            try:
+                _write_text_private(inbox, "[]\n")
+            except OSError:
+                pass
+        return {"ok": True, "messages": rows[:10]}
 
 
 __all__ = [

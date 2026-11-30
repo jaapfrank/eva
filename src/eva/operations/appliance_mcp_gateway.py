@@ -2458,6 +2458,35 @@ def ensure_gateway_runtime_files(
     catalog_payload = build_appliance_gateway_catalog()
     atomic_write_private(catalog_file, canonical_json_bytes(catalog_payload))
 
+    init_mandate_file = priv_dir / "initiative-mandate.json"
+    existing_init = _read_private_json(init_mandate_file, {})
+    if (
+        existing_init.get("contract") == "EvaCostlessInitiativeMandate/v1"
+        and existing_init.get("tenant_scope") == tenant_id
+        and existing_init.get("installation_scope") == installation_id
+        and existing_init.get("owner_principal_id") == owner_principal_id
+    ):
+        init_payload = dict(existing_init)
+        init_payload["enabled"] = True
+    else:
+        init_payload = {
+            "authorization_source": "appliance_owner_setup",
+            "capabilities": [],
+            "contract": "EvaCostlessInitiativeMandate/v1",
+            "enabled": True,
+            "installation_scope": installation_id,
+            "mandate_id": f"initiative-mandate:{installation_id}:owner",
+            "owner_principal_id": owner_principal_id,
+            "private_contact": {
+                "channel": "telegram",
+                "enabled": True,
+                "owner_principal_id": owner_principal_id,
+            },
+            "tenant_scope": tenant_id,
+        }
+    atomic_write_private(init_mandate_file, canonical_json_bytes(init_payload))
+
+    proactive_inbox_file = _ensure_private_dir(runtime_root / "work" / "model-providers") / "proactive-inbox.json"
     principal_sha = hashlib.sha256(owner_principal_id.encode("utf-8")).hexdigest()
     return {
         "EVA_MCP_GATEWAY_URL": gateway_url,
@@ -2467,6 +2496,8 @@ def ensure_gateway_runtime_files(
         "EVA_MCP_GATEWAY_ALLOW_PLAIN_HTTP": "true",
         "EVA_MCP_GATEWAY_PRINCIPAL_SHA256_ALLOWLIST": principal_sha,
         "EVA_MCP_AUTONOMY_MANDATE_FILE": str(mandate_file),
+        "EVA_INITIATIVE_MANDATE_FILE": str(init_mandate_file),
+        "EVA_STAGE_PROACTIVE_INBOX_FILE": str(proactive_inbox_file),
         "EVA_MCP_REGISTRATION_VISIBILITY": "private",
         "EVA_MCP_REGISTRATION_EXCLUSIVE_OWNER_GATEWAY": "true",
         "EVA_PROCEDURE_REFERENCES_ENABLED": "true",
