@@ -1862,6 +1862,51 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
         _require_same_origin(request)
         return await _acall(service.poll_proactive_stage_messages)
 
+    @app.post("/internal/v1/appliance/living/spatial-cards/{card_id}/toggle")
+    async def post_living_spatial_card_toggle(request: Request, card_id: str) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        body = await _read_json(request)
+        return await _acall(
+            service.toggle_stage_spatial_card_item,
+            card_id,
+            body,
+            base_origin=_request_origin(request),
+        )
+
+    @app.post("/internal/v1/appliance/living/spatial-cards/{card_id}/dismiss")
+    async def post_living_spatial_card_dismiss(request: Request, card_id: str) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(
+            service.dismiss_stage_spatial_card,
+            card_id,
+            base_origin=_request_origin(request),
+        )
+
+    @app.post("/internal/v1/appliance/living/family-board")
+    async def post_living_family_board(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        body = await _read_json(request)
+        return await _acall(
+            service.mutate_stage_family_board,
+            body,
+            base_origin=_request_origin(request),
+        )
+
+    @app.post("/internal/v1/appliance/living/jarvis-action/{action_id}")
+    async def post_living_jarvis_action(request: Request, action_id: str) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        body = await _read_json(request)
+        return await _acall(
+            service.decide_stage_jarvis_action,
+            action_id,
+            body,
+            base_origin=_request_origin(request),
+        )
+
     @app.post("/internal/v1/appliance/living/fast-action")
     async def post_living_fast_action(request: Request) -> JSONResponse:
         _require_session(request)

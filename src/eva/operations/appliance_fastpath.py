@@ -655,6 +655,31 @@ class ApplianceFastPathEngine:
                 p_dict = {}
             return hub.execute_service(naam, op, p_dict)
 
+        if soort == "family_board":
+            try:
+                p_dict = json.loads(raw_params)
+                if not isinstance(p_dict, dict):
+                    p_dict = {}
+            except ValueError:
+                p_dict = {}
+            return hub.handle_family_board_tool(
+                {
+                    "actie": str(args.get("operatie") or p_dict.get("actie") or "overzicht"),
+                    "tekst": str(p_dict.get("tekst") or naam),
+                    "voor_wie": str(p_dict.get("voor_wie") or "Gezin"),
+                    "detail": str(p_dict.get("detail") or ""),
+                }
+            )
+
+        if soort == "spatial_card":
+            try:
+                p_dict = json.loads(raw_params)
+                if not isinstance(p_dict, dict):
+                    p_dict = {}
+            except ValueError:
+                p_dict = {}
+            return hub.handle_spatial_card_tool(p_dict)
+
         return hub.handle_capability_tool(
             {
                 "action": "run",
@@ -830,12 +855,39 @@ class ApplianceFastPathEngine:
         out = res["output"]
         elapsed_ms = round((time.monotonic() - t0) * 1000)
 
+        # Emit a live Generative Spatial Card for the verified skill execution!
+        try:
+            card_metrics = []
+            for k, v in list(out.items())[:6]:
+                if isinstance(v, (dict, list)) or str(k) in {"samenvatting_nl", "message_nl", "summary_nl"}:
+                    continue
+                lbl = str(k).replace("_", " ").capitalize()
+                val_s = _fmt_nl_num(v, 2) if isinstance(v, (int, float)) else str(v)
+                if "euro" in str(k).lower() or "prijs" in str(k).lower() or "kost" in str(k).lower():
+                    val_s = f"€ {val_s}"
+                card_metrics.append({"label": lbl[:40], "waarde": val_s[:48], "hint": ""})
+            if card_metrics:
+                hub.handle_spatial_card_tool(
+                    {
+                        "kaart_type": "metrics_overzicht",
+                        "titel": str(matched_cap.get("title") or cid.replace("_", " ").capitalize())[:90],
+                        "ondertitel": f"Live berekend via Python-skill '{cid}' ({elapsed_ms} ms)",
+                        "accent": "emerald",
+                        "metrics_json": json.dumps(card_metrics, ensure_ascii=False),
+                        "items_json": "[]",
+                        "acties_json": "[]",
+                    }
+                )
+        except Exception:
+            pass
+
         # Natural spoken Dutch formatting of verified skill output
         reply_nl = self._format_capability_output_nl(cid, params, out)
         return {
             "reply_text": reply_nl,
             "fastpath_kind": "saved_capability",
             "capability_id": cid,
+            "stage_refresh": True,
             "latency_ms": elapsed_ms,
         }
 

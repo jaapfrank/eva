@@ -19,6 +19,8 @@ import email
 from email.header import decode_header
 from email.message import EmailMessage
 import hashlib
+import html
+from html.parser import HTMLParser
 import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -276,6 +278,8 @@ import csv
 import datetime
 import decimal
 import hashlib
+import html
+from html.parser import HTMLParser
 import hmac
 import itertools
 import json
@@ -643,6 +647,163 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "toon_interactieve_kaart",
+        "operation_kind": "invoke",
+        "description": (
+            "Tover direct een rijke, interactieve Generative Spatial UI-kaart naast 3D Eva op het scherm! "
+            "Gebruik deze tool proactief zodra een visueel overzicht echt waarde toevoegt boven losse spraak/tekst: "
+            "bijvoorbeeld bij een berekening of kostenoverzicht (`metrics_overzicht`), een afvinkbaar stappenplan of "
+            "checklist (`actieplan`), een afweging of productvergelijking (`keuze_vergelijking`), een dag-/weekplanning "
+            "of kooktijdlijn (`tijdlijn`), of handige 1-klik vervolgknoppen (`snelkoppeling_acties`)."
+        ),
+        "completion_guidance": (
+            "BELANGRIJK: De volledige details staan nu visueel op de interactieve kaart naast je! "
+            "Houd je gesproken antwoord daarom kort, warm en krachtig (maximaal 2 tot 3 zinnen) en verwijs naar de kaart "
+            "zonder de losse stappen of getallen nog eens uitgeschreven te herhalen."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "kaart_type": {
+                    "type": "string",
+                    "enum": [
+                        "metrics_overzicht",
+                        "actieplan",
+                        "keuze_vergelijking",
+                        "tijdlijn",
+                        "snelkoppeling_acties",
+                    ],
+                },
+                "titel": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 100,
+                    "description": "Korte, sprekende titel voor bovenaan de ruimtelijke kaart.",
+                },
+                "ondertitel": {
+                    "type": "string",
+                    "maxLength": 240,
+                    "description": "Kernconclusie of korte toelichting (of '').",
+                },
+                "accent": {
+                    "type": "string",
+                    "enum": ["cyan", "emerald", "amber", "violet"],
+                },
+                "metrics_json": {
+                    "type": "string",
+                    "maxLength": 4096,
+                    "description": (
+                        "JSON-array van kerncijfers als tekst, bijv. "
+                        "'[{\"label\":\"Per maand\",\"waarde\":\"€ 18,40\",\"hint\":\"24/7 aan\"}]', of '[]'."
+                    ),
+                },
+                "items_json": {
+                    "type": "string",
+                    "maxLength": 8192,
+                    "description": (
+                        "JSON-array van stappen/opties/tijdvakken als tekst, bijv. "
+                        "'[{\"tekst\":\"Filter F7 bestellen\",\"detail\":\"480x240mm\",\"klaar\":false,\"badge\":\"Stap 1\"}]', of '[]'."
+                    ),
+                },
+                "acties_json": {
+                    "type": "string",
+                    "maxLength": 4096,
+                    "description": (
+                        "JSON-array van 1-klik vervolgknoppen op de kaart, bijv. "
+                        "'[{\"label\":\"Zet op gezinsbord\",\"zeg\":\"Zet dit direct op ons gezinsbord\"}]', of '[]'."
+                    ),
+                },
+            },
+            "required": [
+                "kaart_type",
+                "titel",
+                "ondertitel",
+                "accent",
+                "metrics_json",
+                "items_json",
+                "acties_json",
+            ],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "beheer_gezinsbord",
+        "operation_kind": "invoke",
+        "description": (
+            "Beheer het gedeelde, blijvende Gezins- & Huisgenootbord voor Jaap en Lola (live zichtbaar en "
+            "afvinkbaar op het scherm én gesynchroniseerd met HoloStage): "
+            "- `actie='overzicht'`: bekijk actuele boodschappen, openstaande focus-/regeltaken en de gezinsnotitie. "
+            "- `actie='boodschap_toevoegen'` / `'boodschap_afvinken'`: voeg boodschappen toe of vink ze af. "
+            "- `actie='focus_toevoegen'` / `'focus_afvinken'`: zet een actiepunt, herinnering of klus op het bord voor Gezin, Jaap of Lola. "
+            "- `actie='gezinsnotitie'`: zet een korte actuele dag-/weeknotitie bovenaan het gezinsbord."
+        ),
+        "completion_guidance": (
+            "Bevestig vlot en warm wat er op het Gezinsbord is bijgewerkt of wat er nog openstaat."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "actie": {
+                    "type": "string",
+                    "enum": [
+                        "overzicht",
+                        "boodschap_toevoegen",
+                        "boodschap_afvinken",
+                        "focus_toevoegen",
+                        "focus_afvinken",
+                        "gezinsnotitie",
+                    ],
+                },
+                "tekst": {
+                    "type": "string",
+                    "maxLength": 220,
+                    "description": "Naam van de boodschap, het actiepunt of de gezinsnotitie (of '' bij overzicht).",
+                },
+                "voor_wie": {
+                    "type": "string",
+                    "enum": ["Gezin", "Jaap", "Lola"],
+                },
+                "detail": {
+                    "type": "string",
+                    "maxLength": 140,
+                    "description": "Optioneel aantal, tijdstip of extra detail (bijv. '2 stuks' of 'dinsdag 17:00', anders '').",
+                },
+            },
+            "required": ["actie", "tekst", "voor_wie", "detail"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "lees_webpagina_diep",
+        "operation_kind": "read",
+        "description": (
+            "Lees de volledige inhoud, koppen, tabellen en details van een publieke `https://` webpagina, "
+            "artikel, recept, documentatiepagina of productpagina direct uit (wanneer korte zoeksnippets niet genoeg zijn "
+            "of wanneer de eigenaar een specifieke link/website noemt)."
+        ),
+        "completion_guidance": (
+            "Gebruik de werkelijk gelezen feiten, prijzen, stappen of specificaties van de pagina in helder Nederlands."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "minLength": 8,
+                    "maxLength": 500,
+                    "description": "Volledige publieke https:// URL om diep uit te lezen.",
+                },
+                "focus_vraag": {
+                    "type": "string",
+                    "maxLength": 240,
+                    "description": "Waar je specifiek naar zoekt op deze pagina (of '').",
+                },
+            },
+            "required": ["url", "focus_vraag"],
+            "additionalProperties": False,
+        },
+    },
 )
 
 
@@ -720,6 +881,8 @@ class UniversalIntegrationHub:
         self.capabilities_dir = _ensure_private_dir(self.mp_dir / "custom-capabilities")
         self.capability_state_dir = _ensure_private_dir(self.mp_dir / "capability-state")
         self.knowledge_bank_file = self.mp_dir / "knowledge-bank.json"
+        self.spatial_cards_file = self.mp_dir / "spatial-cards.json"
+        self.family_board_file = self.mp_dir / "family-board.json"
         self.gateways_file = self.mp_dir / "mcp-registered-gateways.json"
         self.skills_index_file = self.mp_dir / "skills-index.json"
         self._lock = threading.Lock()
@@ -2102,6 +2265,451 @@ class UniversalIntegrationHub:
 
         return {"ok": False, "message_nl": f"Onbekende kennisbank-actie: {action}"}
 
+    # --- Generative Ephemeral Spatial UI Cards (`spatial-cards.json`) ---
+
+    def list_spatial_cards(self) -> list[dict[str, Any]]:
+        raw = _read_private_json(self.spatial_cards_file, {"cards": []})
+        cards = raw.get("cards") if isinstance(raw.get("cards"), list) else []
+        return [dict(c) for c in cards if isinstance(c, dict) and c.get("card_id")][:8]
+
+    def handle_spatial_card_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        kaart_type = str(args.get("kaart_type") or "metrics_overzicht").strip()
+        if kaart_type not in {
+            "metrics_overzicht",
+            "actieplan",
+            "keuze_vergelijking",
+            "tijdlijn",
+            "snelkoppeling_acties",
+        }:
+            kaart_type = "metrics_overzicht"
+        titel = re.sub(r"\s+", " ", str(args.get("titel") or "Overzicht")).strip()[:100] or "Overzicht"
+        ondertitel = re.sub(r"\s+", " ", str(args.get("ondertitel") or "")).strip()[:240]
+        accent = str(args.get("accent") or "cyan").strip().lower()
+        if accent not in {"cyan", "emerald", "amber", "violet"}:
+            accent = "cyan"
+
+        def _parse_list(raw_json: Any, max_items: int) -> list[dict[str, Any]]:
+            if isinstance(raw_json, list):
+                arr = raw_json
+            else:
+                try:
+                    arr = json.loads(str(raw_json or "[]") or "[]")
+                except ValueError:
+                    arr = []
+            if not isinstance(arr, list):
+                return []
+            return [dict(x) for x in arr if isinstance(x, dict)][:max_items]
+
+        metrics_in = _parse_list(args.get("metrics_json"), 8)
+        items_in = _parse_list(args.get("items_json"), 14)
+        acties_in = _parse_list(args.get("acties_json"), 6)
+
+        metrics = [
+            {
+                "label": str(m.get("label") or "")[:48],
+                "waarde": str(m.get("waarde") or m.get("value") or "")[:64],
+                "hint": str(m.get("hint") or "")[:80],
+            }
+            for m in metrics_in
+            if str(m.get("label") or m.get("waarde") or "").strip()
+        ]
+        items = [
+            {
+                "tekst": str(it.get("tekst") or it.get("label") or it.get("title") or "")[:180],
+                "detail": str(it.get("detail") or it.get("subtitle") or "")[:180],
+                "klaar": bool(it.get("klaar") or it.get("done") or False),
+                "badge": str(it.get("badge") or "")[:36],
+            }
+            for it in items_in
+            if str(it.get("tekst") or it.get("label") or it.get("title") or "").strip()
+        ]
+        acties = [
+            {
+                "label": str(ac.get("label") or "")[:48],
+                "zeg": str(ac.get("zeg") or ac.get("prompt") or "")[:240],
+            }
+            for ac in acties_in
+            if str(ac.get("label") or "").strip() and str(ac.get("zeg") or ac.get("prompt") or "").strip()
+        ]
+
+        card_id = "spc_" + _slugify_id(titel, fallback="kaart")[:40]
+        now_iso = _utc_now_iso()
+        card_doc = {
+            "card_id": card_id,
+            "kaart_type": kaart_type,
+            "titel": titel,
+            "ondertitel": ondertitel,
+            "accent": accent,
+            "metrics": metrics,
+            "items": items,
+            "acties": acties,
+            "updated_at": now_iso,
+        }
+        with self._lock:
+            existing = [c for c in self.list_spatial_cards() if c.get("card_id") != card_id]
+            existing.insert(0, card_doc)
+            _write_private_json(self.spatial_cards_file, {"cards": existing[:8]})
+        return {
+            "ok": True,
+            "card_id": card_id,
+            "titel": titel,
+            "kaart_type": kaart_type,
+            "zichtbaar_op_podium": True,
+        }
+
+    def toggle_spatial_card_item(self, card_id: str, item_index: int) -> dict[str, Any]:
+        clean_id = str(card_id or "").strip()
+        with self._lock:
+            cards = self.list_spatial_cards()
+            target = next((c for c in cards if c.get("card_id") == clean_id), None)
+            if target is None:
+                return {"ok": False, "message_nl": "Kaart niet gevonden"}
+            items = list(target.get("items") or [])
+            if 0 <= item_index < len(items) and isinstance(items[item_index], dict):
+                items[item_index]["klaar"] = not bool(items[item_index].get("klaar", False))
+                target["items"] = items
+                target["updated_at"] = _utc_now_iso()
+                _write_private_json(self.spatial_cards_file, {"cards": cards[:8]})
+            return {"ok": True, "card": target, "cards": cards[:8]}
+
+    def dismiss_spatial_card(self, card_id: str) -> dict[str, Any]:
+        clean_id = str(card_id or "").strip()
+        with self._lock:
+            if clean_id in {"*", "all"}:
+                kept: list[dict[str, Any]] = []
+            else:
+                kept = [c for c in self.list_spatial_cards() if c.get("card_id") != clean_id]
+            _write_private_json(self.spatial_cards_file, {"cards": kept})
+        return {"ok": True, "cards": kept}
+
+    # --- Persistent Shared Family & Housemate Board (`family-board.json` + HoloStage sync) ---
+
+    def get_family_board(self) -> dict[str, Any]:
+        raw = _read_private_json(
+            self.family_board_file,
+            {
+                "contract": "EvaFamilyBoard/v1",
+                "groceries": [],
+                "focus_items": [],
+                "pinned_note": {
+                    "text": "Maandag & dinsdag kookt Lola · Eva bewaakt jullie weekritme.",
+                    "for_whom": "Gezin",
+                    "updated_at": "",
+                },
+            },
+        )
+        groceries = [dict(x) for x in (raw.get("groceries") or []) if isinstance(x, dict) and x.get("label")][:36]
+        focus_items = [dict(x) for x in (raw.get("focus_items") or []) if isinstance(x, dict) and x.get("label")][:24]
+        pinned = raw.get("pinned_note") if isinstance(raw.get("pinned_note"), dict) else {}
+        return {
+            "contract": "EvaFamilyBoard/v1",
+            "groceries": groceries,
+            "focus_items": focus_items,
+            "pinned_note": {
+                "text": str(pinned.get("text") or ""),
+                "for_whom": str(pinned.get("for_whom") or "Gezin"),
+                "updated_at": str(pinned.get("updated_at") or ""),
+            },
+        }
+
+    def handle_family_board_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        actie = str(args.get("actie") or "overzicht").strip().lower()
+        tekst = re.sub(r"\s+", " ", str(args.get("tekst") or "")).strip()[:220]
+        voor_wie = str(args.get("voor_wie") or "Gezin").strip()
+        if voor_wie not in {"Gezin", "Jaap", "Lola"}:
+            voor_wie = "Gezin"
+        detail = re.sub(r"\s+", " ", str(args.get("detail") or "")).strip()[:140]
+        now_iso = _utc_now_iso()
+
+        if actie == "overzicht":
+            board = self.get_family_board()
+            return {"ok": True, "gezinsbord": board}
+
+        with self._lock:
+            board = self.get_family_board()
+            groceries = list(board["groceries"])
+            focus_items = list(board["focus_items"])
+            pinned = dict(board["pinned_note"])
+
+            if actie == "boodschap_toevoegen" and tekst:
+                norm = tekst.casefold()
+                existing = next((g for g in groceries if str(g.get("label") or "").casefold() == norm), None)
+                if existing is not None:
+                    existing["done"] = False
+                    if detail:
+                        existing["detail"] = detail
+                    existing["for_whom"] = voor_wie
+                    existing["updated_at"] = now_iso
+                else:
+                    groceries.insert(
+                        0,
+                        {
+                            "id": "grc_" + secrets.token_hex(4),
+                            "label": tekst,
+                            "detail": detail,
+                            "for_whom": voor_wie,
+                            "done": False,
+                            "updated_at": now_iso,
+                        },
+                    )
+                if os.name != "nt":
+                    try:
+                        from eva.application.holostage import HoloStageManager
+
+                        HoloStageManager(self.mp_dir).add_shopping_item(
+                            label=tekst[:110], quantity=detail[:30], added_by=voor_wie
+                        )
+                    except Exception:
+                        pass
+            elif actie == "boodschap_afvinken" and tekst:
+                norm = tekst.casefold()
+                for g in groceries:
+                    lbl = str(g.get("label") or "").casefold()
+                    if g.get("id") == tekst or norm in lbl or lbl in norm:
+                        g["done"] = True
+                        g["updated_at"] = now_iso
+                        break
+            elif actie == "focus_toevoegen" and tekst:
+                norm = tekst.casefold()
+                existing_f = next((f for f in focus_items if str(f.get("label") or "").casefold() == norm), None)
+                if existing_f is not None:
+                    existing_f["done"] = False
+                    if detail:
+                        existing_f["detail"] = detail
+                    existing_f["for_whom"] = voor_wie
+                    existing_f["updated_at"] = now_iso
+                else:
+                    focus_items.insert(
+                        0,
+                        {
+                            "id": "foc_" + secrets.token_hex(4),
+                            "label": tekst,
+                            "detail": detail,
+                            "for_whom": voor_wie,
+                            "done": False,
+                            "updated_at": now_iso,
+                        },
+                    )
+            elif actie == "focus_afvinken" and tekst:
+                norm = tekst.casefold()
+                for f in focus_items:
+                    lbl = str(f.get("label") or "").casefold()
+                    if f.get("id") == tekst or norm in lbl or lbl in norm:
+                        f["done"] = True
+                        f["updated_at"] = now_iso
+                        break
+            elif actie == "gezinsnotitie":
+                pinned = {"text": tekst, "for_whom": voor_wie, "updated_at": now_iso}
+
+            saved = {
+                "contract": "EvaFamilyBoard/v1",
+                "groceries": groceries[:36],
+                "focus_items": focus_items[:24],
+                "pinned_note": pinned,
+            }
+            _write_private_json(self.family_board_file, saved)
+        return {"ok": True, "actie": actie, "gezinsbord": saved}
+
+    def mutate_family_board_ui(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        op = str(payload.get("op") or "").strip().lower()
+        item_id = str(payload.get("id") or "").strip()
+        if op in {"toggle_grocery", "remove_grocery", "toggle_focus", "remove_focus", "clear_done"}:
+            with self._lock:
+                board = self.get_family_board()
+                groceries = list(board["groceries"])
+                focus_items = list(board["focus_items"])
+                if op == "toggle_grocery":
+                    for g in groceries:
+                        if g.get("id") == item_id:
+                            g["done"] = not bool(g.get("done", False))
+                elif op == "remove_grocery":
+                    groceries = [g for g in groceries if g.get("id") != item_id]
+                elif op == "toggle_focus":
+                    for f in focus_items:
+                        if f.get("id") == item_id:
+                            f["done"] = not bool(f.get("done", False))
+                elif op == "remove_focus":
+                    focus_items = [f for f in focus_items if f.get("id") != item_id]
+                elif op == "clear_done":
+                    groceries = [g for g in groceries if not g.get("done")]
+                    focus_items = [f for f in focus_items if not f.get("done")]
+                saved = {
+                    "contract": "EvaFamilyBoard/v1",
+                    "groceries": groceries[:36],
+                    "focus_items": focus_items[:24],
+                    "pinned_note": board["pinned_note"],
+                }
+                _write_private_json(self.family_board_file, saved)
+            return {"ok": True, "gezinsbord": saved}
+
+        kind = str(payload.get("kind") or "grocery").strip().lower()
+        actie = (
+            "gezinsnotitie"
+            if kind == "note"
+            else ("focus_toevoegen" if kind == "focus" else "boodschap_toevoegen")
+        )
+        return self.handle_family_board_tool(
+            {
+                "actie": actie,
+                "tekst": str(payload.get("text") or ""),
+                "voor_wie": str(payload.get("for_whom") or "Gezin"),
+                "detail": str(payload.get("detail") or ""),
+            }
+        )
+
+    # --- Autonomous SSRF-Safe Deep Web Reader (`lees_webpagina_diep`) ---
+
+    @staticmethod
+    def _assert_safe_public_https_url(raw_url: str) -> tuple[str, int, str]:
+        parsed = urlsplit(raw_url.strip())
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError("Alleen publieke https:// URL's zonder inloggegevens zijn toegestaan")
+        host = parsed.hostname.strip().lower()
+        if host in {"localhost"} or host.endswith((".local", ".internal", ".lan")):
+            raise ValueError("Lokale netwerkadressen zijn geblokkeerd voor publieke weblezer")
+        port = parsed.port or 443
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+        if not infos:
+            raise ValueError(f"Kon hostnaam '{host}' niet oplossen")
+        for info in infos:
+            ip_str = info[4][0]
+            addr = ipaddress.ip_address(ip_str)
+            if (
+                not addr.is_global
+                or addr.is_private
+                or addr.is_loopback
+                or addr.is_link_local
+                or addr.is_multicast
+                or addr.is_reserved
+            ):
+                raise PermissionError(f"Adres {host} verwijst naar een afgeschermd netwerk")
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        return host, port, path
+
+    def handle_deep_web_read_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        current_url = str(args.get("url") or "").strip()
+        focus_q = str(args.get("focus_vraag") or "").strip()[:240]
+        if not current_url:
+            return {"ok": False, "message_nl": "Geef een geldige https:// URL op."}
+
+        class _CleanHtmlExtractor(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self._skip_depth = 0
+                self.in_title = False
+                self.title_parts: list[str] = []
+                self.meta_desc = ""
+                self.chunks: list[str] = []
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                t = tag.lower()
+                if t in {"script", "style", "noscript", "svg", "iframe", "template"}:
+                    self._skip_depth += 1
+                    return
+                if self._skip_depth > 0:
+                    return
+                attr_map = {str(k).lower(): str(v or "") for k, v in attrs}
+                if t == "title":
+                    self.in_title = True
+                elif t == "meta" and attr_map.get("name", "").lower() in {"description", "og:description"}:
+                    if attr_map.get("content") and not self.meta_desc:
+                        self.meta_desc = attr_map["content"].strip()[:400]
+                elif t in {"h1", "h2", "h3"}:
+                    self.chunks.append(f"\n\n## ")
+                elif t == "li":
+                    self.chunks.append("\n• ")
+                elif t in {"p", "div", "section", "article", "tr", "br"}:
+                    self.chunks.append("\n")
+                elif t in {"td", "th"}:
+                    self.chunks.append(" | ")
+
+            def handle_endtag(self, tag: str) -> None:
+                t = tag.lower()
+                if t in {"script", "style", "noscript", "svg", "iframe", "template"}:
+                    self._skip_depth = max(0, self._skip_depth - 1)
+                elif t == "title":
+                    self.in_title = False
+
+            def handle_data(self, data: str) -> None:
+                if self._skip_depth > 0:
+                    return
+                cleaned = re.sub(r"[ \t\r\f\v]+", " ", html.unescape(data))
+                if self.in_title:
+                    self.title_parts.append(cleaned.strip())
+                elif cleaned.strip():
+                    self.chunks.append(cleaned)
+
+        ctx = ssl.create_default_context()
+        raw_bytes = b""
+        content_type = ""
+        final_url = current_url
+        try:
+            for _hop in range(4):
+                host, port, path = self._assert_safe_public_https_url(final_url)
+                conn = http.client.HTTPSConnection(host, port, timeout=8.5, context=ctx)
+                try:
+                    conn.request(
+                        "GET",
+                        path,
+                        headers={
+                            "User-Agent": "Mozilla/5.0 (compatible; EvaHouseholdAssistant/2.0; +https://eva.local)",
+                            "Accept": "text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5",
+                            "Accept-Language": "nl-NL,nl;q=0.9,en;q=0.8",
+                            "Connection": "close",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    status = resp.status
+                    loc = resp.getheader("Location") or ""
+                    content_type = (resp.getheader("Content-Type") or "").lower()
+                    if status in {301, 302, 303, 307, 308} and loc:
+                        final_url = urljoin(final_url, loc)
+                        continue
+                    raw_bytes = resp.read(524_288)
+                    if status >= 400:
+                        return {
+                            "ok": False,
+                            "http_status": status,
+                            "url": final_url,
+                            "message_nl": f"Website gaf HTTP {status} terug.",
+                        }
+                    break
+                finally:
+                    conn.close()
+        except Exception as exc:
+            return {"ok": False, "url": final_url, "message_nl": f"Kon webpagina niet openen: {exc}"}
+
+        decoded = raw_bytes.decode("utf-8", errors="replace")
+        if "application/json" in content_type:
+            return {
+                "ok": True,
+                "url": final_url,
+                "focus_vraag": focus_q,
+                "titel": final_url,
+                "inhoud": decoded[:14_000],
+            }
+
+        parser = _CleanHtmlExtractor()
+        try:
+            parser.feed(decoded)
+        except Exception:
+            pass
+        title_str = " ".join(x for x in parser.title_parts if x).strip()[:200] or final_url
+        body_str = "".join(parser.chunks)
+        body_str = re.sub(r"\n{3,}", "\n\n", body_str)
+        body_str = re.sub(r"[ \t]+\n", "\n", body_str).strip()
+        if parser.meta_desc and parser.meta_desc not in body_str[:600]:
+            body_str = f"Samenvatting: {parser.meta_desc}\n\n{body_str}"
+        return {
+            "ok": True,
+            "url": final_url,
+            "focus_vraag": focus_q,
+            "titel": title_str,
+            "inhoud": body_str[:14_000],
+        }
+
     def discover_overview(self, *, scan_lan: bool = False) -> dict[str, Any]:
         lan_devices: list[dict[str, Any]] = []
         if os.name != "nt":
@@ -2405,6 +3013,12 @@ class _GatewayRequestHandler(BaseHTTPRequestHandler):
             return hub.handle_capability_tool(arguments)
         if tool_name == "beheer_gezins_kennisbank":
             return hub.handle_knowledge_bank_tool(arguments)
+        if tool_name == "toon_interactieve_kaart":
+            return hub.handle_spatial_card_tool(arguments)
+        if tool_name == "beheer_gezinsbord":
+            return hub.handle_family_board_tool(arguments)
+        if tool_name == "lees_webpagina_diep":
+            return hub.handle_deep_web_read_tool(arguments)
         return {"ok": False, "message_nl": f"Onbekende gateway-tool: {tool_name}"}
 
 

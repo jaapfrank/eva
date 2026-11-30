@@ -12,7 +12,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Eva Pocket" />
   <link rel="manifest" href="/internal/v1/appliance/pocket-manifest.json" />
-  <title>Eva — Kennismaking &amp; Levend Contact</title>
+  <title>Eva — Levende Huisgenoot</title>
   <script type="importmap">
     {
       "imports": {
@@ -252,24 +252,130 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     }
     .qr-box svg { width: 176px; height: 176px; max-width: 100%; display: block; margin: 0 auto; }
 
-    /* Eva's Spoken Subtitle Bubble (shifts left on wide screens when Wizard is open) */
+    /* Eva's Spoken Subtitle Bubble (shifts left on wide screens when Drawer or Spatial Stage is open) */
     .speech-halo {
       position: fixed; left: 50%; transform: translateX(-50%);
-      bottom: calc(142px + env(safe-area-inset-bottom, 0px));
+      bottom: calc(108px + env(safe-area-inset-bottom, 0px));
       z-index: 15; width: min(620px, 90vw); pointer-events: auto;
-      text-align: center; transition: left 0.35s ease, width 0.35s ease;
+      text-align: center; transition: left 0.38s cubic-bezier(0.22, 1, 0.36, 1), width 0.38s ease;
     }
     body.drawer-open .speech-halo {
       left: calc((100vw - 490px) / 2);
       width: min(520px, calc(100vw - 530px));
     }
-    .speech-bubble {
-      display: inline-block; padding: 13px 20px; border-radius: 20px;
-      background: rgba(8, 16, 34, 0.82); border: 1px solid rgba(56, 189, 248, 0.32);
-      backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
-      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.48);
-      font-size: 0.98rem; line-height: 1.5; color: #f1f5f9;
+    body.spatial-open:not(.drawer-open) .speech-halo {
+      left: calc((100vw - 430px) / 2);
+      width: min(540px, calc(100vw - 470px));
     }
+    .speech-bubble {
+      display: inline-block; padding: 12px 20px; border-radius: 20px;
+      max-height: 126px; overflow-y: auto; scrollbar-width: thin;
+      background: linear-gradient(155deg, rgba(8, 17, 36, 0.86), rgba(6, 26, 44, 0.80));
+      border: 1px solid rgba(56, 189, 248, 0.34);
+      backdrop-filter: blur(22px); -webkit-backdrop-filter: blur(22px);
+      box-shadow: 0 20px 52px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      font-size: 0.95rem; line-height: 1.48; color: #f8fafc;
+    }
+
+    /* Command Center Popover (⌘K / Regie) */
+    .cmd-popover {
+      position: fixed;
+      top: calc(52px + env(safe-area-inset-top, 0px));
+      right: calc(14px + env(safe-area-inset-right, 0px));
+      z-index: 30;
+      width: min(360px, calc(100vw - 28px));
+      padding: 14px;
+      border-radius: 20px;
+      background: rgba(9, 17, 34, 0.95);
+      border: 1px solid rgba(56, 189, 248, 0.36);
+      backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px);
+      box-shadow: 0 26px 68px rgba(0, 0, 0, 0.68);
+      animation: slideIn 0.18s ease-out;
+    }
+    .cmd-grid {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-top: 8px;
+    }
+    .cmd-grid .pill {
+      justify-content: flex-start; padding: 9px 11px; border-radius: 12px;
+      font-size: 0.79rem; width: 100%; background: rgba(15, 23, 42, 0.78);
+    }
+
+    /* Right Generative Spatial Card Stage */
+    .spatial-stage {
+      position: fixed;
+      top: calc(56px + env(safe-area-inset-top, 0px));
+      right: calc(16px + env(safe-area-inset-right, 0px));
+      bottom: calc(128px + env(safe-area-inset-bottom, 0px));
+      width: min(412px, calc(100vw - 32px));
+      z-index: 20;
+      overflow-y: auto;
+      display: flex; flex-direction: column; gap: 11px;
+      padding-right: 3px;
+      scrollbar-width: thin;
+    }
+    body.drawer-open .spatial-stage { display: none !important; }
+    .spatial-card {
+      padding: 15px 16px; border-radius: 20px;
+      background: linear-gradient(160deg, rgba(11, 21, 42, 0.88), rgba(7, 15, 31, 0.92));
+      border: 1px solid rgba(148, 163, 184, 0.24);
+      backdrop-filter: blur(22px); -webkit-backdrop-filter: blur(22px);
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      animation: slideIn 0.26s ease-out;
+    }
+    .spatial-card.accent-cyan { border-color: rgba(56, 189, 248, 0.45); }
+    .spatial-card.accent-emerald { border-color: rgba(16, 185, 129, 0.48); }
+    .spatial-card.accent-amber { border-color: rgba(245, 158, 11, 0.56); background: linear-gradient(160deg, rgba(45, 26, 10, 0.88), rgba(16, 18, 32, 0.92)); }
+    .spatial-card.accent-violet { border-color: rgba(168, 85, 247, 0.48); }
+    .sp-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 6px; }
+    .sp-title { font-size: 0.92rem; font-weight: 700; color: #f8fafc; letter-spacing: -0.01em; }
+    .sp-sub { font-size: 0.79rem; color: #cbd5e1; line-height: 1.42; margin-bottom: 9px; }
+    .sp-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 7px; margin-bottom: 9px; }
+    .sp-metric {
+      padding: 9px 10px; border-radius: 13px;
+      background: rgba(15, 23, 42, 0.75); border: 1px solid rgba(148, 163, 184, 0.18);
+    }
+    .sp-metric-lbl { font-size: 0.7rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+    .sp-metric-val { font-size: 1.02rem; font-weight: 800; color: #e0f2fe; margin-top: 2px; }
+    .sp-metric-hint { font-size: 0.69rem; color: #94a3b8; margin-top: 1px; }
+    .sp-item {
+      display: flex; align-items: flex-start; gap: 9px; padding: 8px 10px; border-radius: 12px;
+      background: rgba(15, 23, 42, 0.62); border: 1px solid rgba(148, 163, 184, 0.16);
+      margin-bottom: 6px; cursor: pointer; transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .sp-item:hover { border-color: rgba(56, 189, 248, 0.48); background: rgba(14, 38, 66, 0.55); }
+    .sp-item.done { opacity: 0.62; }
+    .sp-item.done .sp-item-txt { text-decoration: line-through; }
+    .sp-check {
+      width: 18px; height: 18px; border-radius: 6px; flex-shrink: 0; margin-top: 1px;
+      border: 1.5px solid rgba(56, 189, 248, 0.6); display: flex; align-items: center; justify-content: center;
+      font-size: 0.72rem; color: #04131f; background: transparent;
+    }
+    .sp-item.done .sp-check { background: var(--accent2); border-color: var(--accent2); }
+    .sp-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .sp-act-btn {
+      padding: 6px 11px; border-radius: 999px; border: 1px solid rgba(56, 189, 248, 0.45);
+      background: rgba(8, 47, 73, 0.65); color: #e0f2fe; font-size: 0.75rem; font-weight: 600; cursor: pointer;
+    }
+    .sp-act-btn:hover { background: rgba(14, 116, 144, 0.75); color: #fff; }
+
+    /* Expandable Rich Conversation Transcript Panel */
+    .transcript-panel {
+      position: fixed; left: 50%; transform: translateX(-50%);
+      bottom: calc(126px + env(safe-area-inset-bottom, 0px));
+      z-index: 21; width: min(680px, calc(100vw - 28px));
+      max-height: min(52vh, 420px); overflow-y: auto;
+      padding: 14px 16px; border-radius: 22px;
+      background: rgba(8, 15, 32, 0.94); border: 1px solid rgba(56, 189, 248, 0.35);
+      backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68);
+    }
+    body.spatial-open:not(.drawer-open) .transcript-panel {
+      left: calc((100vw - 430px) / 2);
+      width: min(580px, calc(100vw - 470px));
+    }
+    .tr-msg { margin-bottom: 10px; padding: 9px 12px; border-radius: 14px; font-size: 0.85rem; line-height: 1.48; white-space: pre-wrap; }
+    .tr-msg.user { background: rgba(14, 65, 102, 0.45); border: 1px solid rgba(56, 189, 248, 0.28); color: #e0f2fe; margin-left: 36px; }
+    .tr-msg.eva { background: rgba(15, 23, 42, 0.82); border: 1px solid rgba(16, 185, 129, 0.28); color: #f1f5f9; margin-right: 24px; }
 
     /* Bottom Living Conversation Dock */
     .bottom-dock {
@@ -277,37 +383,51 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       bottom: calc(12px + env(safe-area-inset-bottom, 0px));
       z-index: 23; width: min(740px, calc(100vw - 24px));
       display: flex; flex-direction: column; gap: 6px;
-      transition: left 0.35s ease, width 0.35s ease;
+      transition: left 0.38s cubic-bezier(0.22, 1, 0.36, 1), width 0.38s ease;
     }
     body.drawer-open .bottom-dock {
       left: calc((100vw - 490px) / 2);
       width: min(590px, calc(100vw - 510px));
     }
+    body.spatial-open:not(.drawer-open) .bottom-dock {
+      left: calc((100vw - 430px) / 2);
+      width: min(610px, calc(100vw - 460px));
+    }
     .chips-row {
-      display: flex; flex-wrap: wrap; justify-content: center; gap: 5px;
-      padding-bottom: 2px;
+      display: flex; flex-wrap: nowrap; justify-content: center; gap: 6px;
+      overflow-x: auto; scrollbar-width: none; padding-bottom: 2px;
     }
+    .chips-row::-webkit-scrollbar { display: none; }
     .chip {
-      flex: 0 0 auto; padding: 4px 10px; border-radius: 999px;
-      background: rgba(12, 21, 42, 0.78); border: 1px solid var(--border);
+      flex: 0 0 auto; padding: 5px 11px; border-radius: 999px;
+      background: rgba(11, 20, 40, 0.80); border: 1px solid var(--border);
       color: #cbd5e1; font-size: 0.74rem; cursor: pointer; white-space: nowrap;
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+      transition: all 0.16s ease;
     }
-    .chip:hover { border-color: var(--accent); color: #fff; }
+    .chip:hover { border-color: var(--accent); color: #fff; transform: translateY(-1px); }
 
     .input-bar {
-      display: flex; align-items: center; gap: 8px; padding: 7px 9px;
+      display: flex; align-items: center; gap: 7px; padding: 7px 9px;
       border-radius: 999px; background: var(--glass-strong);
       border: 1px solid rgba(148, 163, 184, 0.30);
       box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
     }
     .mic-btn {
-      width: 42px; height: 42px; border-radius: 50%; border: none; flex-shrink: 0;
+      width: 40px; height: 40px; border-radius: 50%; border: 1px solid transparent; flex-shrink: 0;
       background: linear-gradient(135deg, #0ea5e9, #10b981); color: #04131f;
-      font-size: 1.1rem; cursor: pointer; display: flex; align-items: center; justify-content: center;
+      font-size: 1.05rem; cursor: pointer; display: flex; align-items: center; justify-content: center;
+      transition: transform 0.15s ease, box-shadow 0.15s ease;
     }
+    .mic-btn:hover { transform: scale(1.04); }
     .mic-btn.recording {
       background: linear-gradient(135deg, #f43f5e, #f59e0b); color: #fff;
       animation: pulseMic 1.1s ease-in-out infinite;
+    }
+    .mic-btn.vision-active {
+      background: linear-gradient(135deg, #10b981, #38bdf8) !important;
+      color: #04131f !important;
+      box-shadow: 0 0 18px rgba(16, 185, 129, 0.55);
     }
     @keyframes pulseMic {
       0%, 100% { transform: scale(1); }
@@ -315,34 +435,38 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     }
     .talk-input {
       flex: 1; background: transparent; border: none; outline: none;
-      color: var(--text); font-size: 0.93rem; padding: 5px 4px;
+      color: var(--text); font-size: 0.93rem; padding: 5px 4px; min-width: 0;
     }
     .send-btn {
       padding: 9px 16px; border-radius: 999px;
-      background: rgba(56, 189, 248, 0.22); border: 1px solid rgba(56, 189, 248, 0.48);
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.28), rgba(16, 185, 129, 0.24));
+      border: 1px solid rgba(56, 189, 248, 0.52);
       color: #e0f2fe; font-weight: 700; font-size: 0.84rem; cursor: pointer;
     }
 
     @media (max-width: 1120px) {
       .top-hud { flex-wrap: wrap; }
       .hud-group { flex-wrap: wrap; }
-      .stage-drawer, .heard-stack { top: calc(92px + env(safe-area-inset-top, 0px)); }
+      .stage-drawer, .heard-stack, .spatial-stage { top: calc(88px + env(safe-area-inset-top, 0px)); }
     }
     @media (max-width: 980px) {
       body.drawer-open .speech-halo,
-      body.drawer-open .bottom-dock {
+      body.drawer-open .bottom-dock,
+      body.spatial-open:not(.drawer-open) .speech-halo,
+      body.spatial-open:not(.drawer-open) .bottom-dock,
+      body.spatial-open:not(.drawer-open) .transcript-panel {
         left: 50%; width: min(700px, calc(100vw - 24px));
       }
-      .stage-drawer {
-        left: 12px; right: 12px; width: auto; top: calc(92px + env(safe-area-inset-top, 0px));
+      .stage-drawer, .spatial-stage {
+        left: 12px; right: 12px; width: auto; top: calc(88px + env(safe-area-inset-top, 0px));
         bottom: calc(134px + env(safe-area-inset-bottom, 0px));
       }
     }
 
     /* 21.5" UniFi Connect Wall-Display Kiosk Mode (/?kiosk=1) */
     body.kiosk-mode #btn-wizard,
-    body.kiosk-mode #btn-smart-home,
-    body.kiosk-mode #btn-main-display,
+    body.kiosk-mode #btn-command-hub,
+    body.kiosk-mode #btn-screen-share,
     body.kiosk-mode a[href="/beheer"] {
       display: none !important;
     }
@@ -358,6 +482,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
     /* Unified Eva Pocket Mobile Mode (/?pocket=1) */
     body.pocket-mode #btn-main-display,
+    body.pocket-mode #btn-screen-share,
     body.pocket-mode a[href="/beheer"] {
       display: none !important;
     }
@@ -368,7 +493,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       padding: 6px 10px; font-size: 0.76rem;
     }
     body.pocket-mode .mic-btn {
-      width: 52px; height: 52px; font-size: 1.3rem;
+      width: 48px; height: 48px; font-size: 1.2rem;
     }
     body.pocket-mode .stage-drawer {
       left: 8px; right: 8px; width: auto;
@@ -382,60 +507,84 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
   <div class="aurora-bg"></div>
   <canvas id="eva-canvas"></canvas>
 
-  <!-- Top HUD -->
+  <!-- Minimalist Ambient Top HUD -->
   <header class="top-hud">
     <div class="hud-group">
-      <div class="pill static">
+      <button type="button" class="pill active-cyan" id="btn-organism-pulse" title="Bekijk Eva's levende bewustzijn, homeostase &amp; proactieve voorstellen">
         <span class="dot" id="hud-dot"></span>
         <span id="hud-eva-name">Eva</span>
-      </div>
+        <span id="hud-pulse-tag" style="opacity:0.82; font-weight:500; padding-left:4px; border-left:1px solid rgba(148,163,184,0.28);">Warm &amp; betrokken</span>
+      </button>
       <span class="pill static" id="kiosk-clock" hidden></span>
-      <button type="button" class="pill active-cyan" id="btn-wizard" title="Open de 6-staps Kennismakings- &amp; Installatie-Wizard">
+      <button type="button" class="pill active-cyan" id="btn-wizard" title="Open de 6-staps Kennismakings-Wizard">
         🪄 <span id="wiz-hud-label">Kennismakings-Wizard</span>
       </button>
-      <button type="button" class="pill" id="btn-smart-home" title="Koppel UniFi, Protect, Agenda, E-mail, Home Assistant of bekijk Eva's eigen vaardigheden">
-        🔌 <span id="ha-hud-label">Koppelingen &amp; Kluis</span>
-      </button>
       <button type="button" class="pill" id="btn-guest-mode" title="Scherm privézaken direct af als er visite is">
-        🥂 <span id="guest-mode-label">Visite-modus</span>
+        🥂 <span id="guest-mode-label">Visite</span>
       </button>
       <span class="pill static active-emerald" id="hud-speaker-pill" hidden></span>
       <span class="pill static active-cyan" id="hud-bg-status" hidden>⏳ Eva activeert kern…</span>
     </div>
     <div class="hud-group">
-      <button type="button" class="pill" id="btn-wake-sentinel" title="100% lokale 'Hé Eva' waker: luistert zonder openstaande cloud-verbinding en gaat na het gesprek vanzelf weer in slaapstand">
+      <button type="button" class="pill" id="btn-wake-sentinel" title="100% lokale 'Hé Eva' waker: luistert zonder openstaande cloud-verbinding">
         👂 <span id="wake-sentinel-label">Hé Eva</span>
       </button>
-      <button type="button" class="pill active-emerald" id="btn-live-call" title="Start of stop een doorlopend handsfree gesprek met Eva (zonder telkens te klikken)">
+      <button type="button" class="pill active-emerald" id="btn-live-call" title="Start of stop een doorlopend handsfree gesprek met Eva">
         🎙️ <span id="live-call-label">Live Gesprek</span>
+      </button>
+      <button type="button" class="pill active-cyan" id="btn-spatial-toggle" title="Toon of verberg Eva's interactieve ruimtelijke kaarten &amp; gezinsbord">
+        🗂️ <span id="spatial-hud-label">Podiumkaarten</span>
+      </button>
+      <button type="button" class="pill active-cyan" id="btn-audio-toggle" title="Zet Eva's stemgeluid aan of stil">
+        🔊 <span id="audio-label">Stem aan</span>
+      </button>
+      <button type="button" class="pill" id="btn-command-hub" title="Open Regie, Koppelingen, Gezin &amp; Instellingen (Ctrl+K)">
+        🎛️ <span>Regie</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Unified Command & Settings Popover (keeps main stage 100% clutter-free!) -->
+  <div class="cmd-popover" id="command-hub-popover" hidden>
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+      <strong style="font-size:0.84rem; color:#e0f2fe;">🎛️ Eva Regie &amp; Instellingen</strong>
+      <span style="font-size:0.7rem; color:var(--muted);">Esc / Ctrl+K</span>
+    </div>
+    <div class="cmd-grid">
+      <button type="button" class="pill" id="btn-smart-home" title="Koppel UniFi, Protect, Agenda, E-mail, Home Assistant of bekijk Eva's eigen vaardigheden">
+        🔌 <span id="ha-hud-label">Koppelingen &amp; Kluis</span>
       </button>
       <button type="button" class="pill" id="btn-voice-engine" title="Kies tussen GPT Realtime 2.1, GPT Realtime 2.1 Mini of Gemini 3.8 Live">
         ⚡ <span id="voice-engine-label">gpt-realtime-2.1</span>
       </button>
-      <button type="button" class="pill" id="btn-main-display" title="Stel je UniFi Connect Display in als Gezins-Hoofdscherm met microfoon &amp; camera">
-        🖥️ Hoofdscherm
+      <button type="button" class="pill" id="btn-family">
+        👨‍👩‍👧 Gezin &amp; Lola QR
       </button>
       <button type="button" class="pill" id="btn-rules">
         📜 Afspraken <span id="rules-count">(0)</span>
       </button>
-      <button type="button" class="pill" id="btn-family">
-        👨‍👩‍👧 Gezin &amp; Lola QR
-      </button>
-      <button type="button" class="pill active-cyan" id="btn-audio-toggle">
-        🔊 <span id="audio-label">Stem aan</span>
+      <button type="button" class="pill" id="btn-main-display" title="Stel je UniFi Connect Display in als Gezins-Hoofdscherm">
+        🖥️ Hoofdscherm
       </button>
       <button type="button" class="pill" id="btn-hud-update" title="Controleer op nieuwe versie &amp; werk Eva met 1 klik bij">
         🔄 <span id="hud-update-label">Update</span>
+      </button>
+      <button type="button" class="pill" id="btn-cmd-open-wizard">
+        🪄 Setup-Wizard
       </button>
       <a href="/beheer" class="pill" title="Back-ups &amp; geavanceerd systeemoverzicht">
         ⚙ Motorkap
       </a>
     </div>
-  </header>
+  </div>
   <audio id="rt-remote-audio" autoplay playsinline hidden></audio>
+  <video id="astra-vision-video" autoplay playsinline muted hidden></video>
 
   <!-- Reversible "Ik heb je gehoord" Stack -->
   <section class="heard-stack" id="heard-stack" aria-live="polite"></section>
+
+  <!-- Right Generative Spatial Stage (Interactive Cards, Family Board, Vision Co-Pilot, Inline Alerts) -->
+  <aside class="spatial-stage" id="spatial-stage"></aside>
 
   <!-- Guided 6-Step Wizard & Quick Drawers -->
   <aside class="stage-drawer" id="stage-drawer" hidden>
@@ -447,10 +596,21 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     <div id="drawer-body"></div>
   </aside>
 
+  <!-- Expandable Rich Conversation Transcript -->
+  <section class="transcript-panel" id="transcript-panel" hidden>
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+      <strong style="font-size:0.84rem; color:#bae6fd;">💬 Ons Gesprek (Volledige weergave)</strong>
+      <button type="button" class="close-x" id="btn-close-transcript">Sluit ✕</button>
+    </div>
+    <div id="transcript-list">
+      <div style="font-size:0.8rem; color:var(--muted);">Hier verschijnt ons volledige gesprek inclusief getallen, plannen en details.</div>
+    </div>
+  </section>
+
   <!-- Eva's Spoken Subtitle -->
   <section class="speech-halo">
     <div class="speech-bubble" id="eva-subtitle">
-      Hoi! Ik ben Eva. Laten we rechts stap voor stap kennismaken en jouw huis koppelen.
+      Hoi! Ik ben Eva — ik sta klaar om mee te denken en dingen voor jullie te regelen.
     </div>
     <div style="margin-top:8px;" id="first-voice-unlock" hidden>
       <button type="button" class="btn-ghost" id="btn-hear-greeting" style="border-color:rgba(56,189,248,0.6); color:#bae6fd;">
@@ -459,26 +619,27 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     </div>
   </section>
 
-  <!-- Bottom Conversational Bar -->
+  <!-- Astra-Class Multimodal Bottom Dock -->
   <footer class="bottom-dock" id="bottom-dock">
-    <div class="chips-row">
-      <button type="button" class="chip" data-panel="integrations">🔌 Koppelingen &amp; Kluis</button>
-      <button type="button" class="chip" data-say="Eva, maak verbinding met mijn UniFi netwerk en UniFi Protect.">📡 Koppel UniFi &amp; Protect</button>
-      <button type="button" class="chip" data-say="Eva, maak verbinding met mijn agenda en e-mail.">📅 Koppel Agenda &amp; Mail</button>
-      <button type="button" class="chip" data-say="Eva, we krijgen visite!">🥂 We krijgen visite!</button>
-      <button type="button" class="chip" data-panel="family">💌 QR-kaart voor Lola</button>
+    <div class="chips-row" id="context-chips-row">
+      <button type="button" class="chip" data-say="Eva, denk even mee over onze week met Lola en zet een handig overzicht als interactieve kaart op het scherm.">✨ Week- &amp; Kookplan op kaart</button>
+      <button type="button" class="chip" data-say="Eva, wat staat er nu op ons gezinsbord en welke slimme voorstellen heb je klaarstaan?">🏡 Gezinsbord &amp; Dagpuls</button>
+      <button type="button" class="chip" data-action="screen-copilot">🖥️ Kijk live mee op mijn scherm</button>
+      <button type="button" class="chip" data-panel="organism">🧠 Levend Brein &amp; Hartslag</button>
     </div>
     <form class="input-bar" id="living-form">
-      <button type="button" class="mic-btn" id="btn-mic" title="Start of stop een doorlopend live spraakgesprek (GPT Realtime 2.1 / Gemini 3.8 Live)">🎙️</button>
-      <button type="button" class="mic-btn" id="btn-cam-look" title="Laat Eva live meekijken via camera (lokaal of gekoppelde Home Assistant / UniFi Protect camera)" style="background:rgba(56,189,248,0.18);border-color:rgba(56,189,248,0.48);">📷</button>
+      <button type="button" class="mic-btn" id="btn-mic" title="Start of stop een doorlopend live spraakgesprek (juniper WebRTC)">🎙️</button>
+      <button type="button" class="mic-btn" id="btn-cam-look" title="Laat Eva meekijken via camera (lokaal of Home Assistant / Protect)" style="background:rgba(56,189,248,0.16);border-color:rgba(56,189,248,0.42);color:#e0f2fe;">📷</button>
+      <button type="button" class="mic-btn" id="btn-screen-share" title="Project Astra Scherm-Co-Pilot: laat Eva live meekijken op jouw scherm of venster!" style="background:rgba(168,85,247,0.18);border-color:rgba(168,85,247,0.45);color:#f3e8ff;">🖥️</button>
+      <button type="button" class="mic-btn" id="btn-transcript-toggle" title="Open of sluit de volledige gespreksgeschiedenis" style="background:rgba(148,163,184,0.14);border-color:rgba(148,163,184,0.32);color:#cbd5e1;font-size:0.95rem;">💬</button>
       <input
         type="text"
         class="talk-input"
         id="talk-input"
-        placeholder="Klik op 🎙️ voor doorlopend live gesprek, of typ Nederlands tegen Eva…"
+        placeholder="Praat handsfree (🎙️), deel je scherm (🖥️) of vraag Eva iets te regelen…"
         autocomplete="off"
       />
-      <button type="submit" class="send-btn" id="btn-send">Zeg ↵</button>
+      <button type="submit" class="send-btn" id="btn-send">Stuur ↵</button>
     </form>
   </footer>
 
@@ -502,6 +663,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     let wakeRoomHearing = false;
     let codexPollTimer = null;
     let tgPollTimer = null;
+    let spatialVisible = true;
+    let hasActiveSpatialCards = false;
+    let astraStream = null;
+    let astraMode = '';
+    let lastVisionSummary = '';
+    let evaThinkingNow = false;
+    const transcriptHistory = [];
 
     // --- 1. Fullscreen 3D Eva Stage ---
     function buildSphereContouredMouth(T) {
@@ -565,21 +733,60 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const camera = new THREE.PerspectiveCamera(34, window.innerWidth / window.innerHeight, 0.1, 50);
       camera.position.set(0, 1.36, 2.75);
 
-      scene.add(new THREE.HemisphereLight(0xbae6fd, 0x091326, 1.48));
-      const keyLight = new THREE.DirectionalLight(0xffffff, 1.85);
+      scene.add(new THREE.HemisphereLight(0xbae6fd, 0x091326, 1.52));
+      const keyLight = new THREE.DirectionalLight(0xffffff, 1.88);
       keyLight.position.set(1.6, 2.8, 2.6);
       scene.add(keyLight);
-      const rimLight = new THREE.DirectionalLight(0x38bdf8, 1.25);
+      const rimLight = new THREE.DirectionalLight(0x38bdf8, 1.38);
       rimLight.position.set(-1.9, 2.0, -1.8);
       scene.add(rimLight);
+      const heartLight = new THREE.PointLight(0x38bdf8, 1.15, 2.4);
+      heartLight.position.set(0, 1.15, 0.45);
+      scene.add(heartLight);
 
       const haloMat = new THREE.MeshBasicMaterial({
-        color: 0x38bdf8, side: THREE.DoubleSide, transparent: true, opacity: 0.40
+        color: 0x38bdf8, side: THREE.DoubleSide, transparent: true, opacity: 0.42
       });
-      const halo = new THREE.Mesh(new THREE.RingGeometry(0.45, 0.56, 72), haloMat);
+      const halo = new THREE.Mesh(new THREE.RingGeometry(0.44, 0.54, 72), haloMat);
       halo.rotation.x = -Math.PI / 2;
       halo.position.y = 0.04;
       scene.add(halo);
+
+      const outerHaloMat = new THREE.MeshBasicMaterial({
+        color: 0x10b981, side: THREE.DoubleSide, transparent: true, opacity: 0.18
+      });
+      const outerHalo = new THREE.Mesh(new THREE.RingGeometry(0.66, 0.685, 72), outerHaloMat);
+      outerHalo.rotation.x = -Math.PI / 2;
+      outerHalo.position.y = 0.038;
+      scene.add(outerHalo);
+
+      // Bioluminescent Neural Aura Particle Field (coupled to Liquid ODE & voice formants)
+      const moteCount = 136;
+      const moteBase = new Float32Array(moteCount * 3);
+      const motePos = new Float32Array(moteCount * 3);
+      for (let i = 0; i < moteCount; i++) {
+        const ang = (i / moteCount) * Math.PI * 2 + (i % 7) * 0.41;
+        const rad = 0.48 + (i % 11) * 0.068;
+        const py = 0.16 + ((i * 19) % 100) * 0.0175;
+        moteBase[i * 3] = ang;
+        moteBase[i * 3 + 1] = rad;
+        moteBase[i * 3 + 2] = py;
+        motePos[i * 3] = Math.cos(ang) * rad;
+        motePos[i * 3 + 1] = py;
+        motePos[i * 3 + 2] = Math.sin(ang) * rad - 0.12;
+      }
+      const moteGeo = new THREE.BufferGeometry();
+      moteGeo.setAttribute('position', new THREE.BufferAttribute(motePos, 3));
+      const moteMat = new THREE.PointsMaterial({
+        color: 0x7dd3fc,
+        size: 0.022,
+        transparent: true,
+        opacity: 0.56,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+      const neuralMotes = new THREE.Points(moteGeo, moteMat);
+      scene.add(neuralMotes);
 
       let avatarRoot = null, baseFloorY = 0.04;
       const bones = {}, restQuats = {}, jawMeshes = [];
@@ -707,20 +914,43 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           if (m.morphTargetInfluences?.length) m.morphTargetInfluences[0] = mouthOpen * 0.88;
         }
 
-        // Shift camera right so 3D Eva stands gracefully on the left half when the Wizard is open
-        const shiftX = (activeDrawer && window.innerWidth > 980) ? 0.42 : 0.0;
+        // Shift camera right so 3D Eva stands gracefully on the left half when Drawer or Spatial Stage is open
+        const rightPanelActive = (activeDrawer || (spatialVisible && hasActiveSpatialCards)) && window.innerWidth > 980;
+        const shiftX = rightPanelActive ? (activeDrawer ? 0.42 : 0.36) : 0.0;
         camera.position.x += ((shiftX + pointerX * 0.06) - camera.position.x) * Math.min(1, dt * 4.2);
         camera.lookAt(shiftX * 0.82, 1.24, 0);
-        halo.scale.setScalar(1.0 + voiceEnergy * 0.18 + Math.sin(t * 2.1) * 0.03);
+
+        const odeVel = Number(stage?.organism?.liquid_ode?.phase_velocity || 0.08);
+        const driveEnergy = Number(stage?.organism?.drives?.energy_pct ?? 82) / 100;
+        halo.scale.setScalar(1.0 + voiceEnergy * 0.20 + Math.sin(t * 2.1) * 0.03);
+        outerHalo.scale.setScalar(1.0 + voiceEnergy * 0.32 + Math.cos(t * 1.45) * 0.045 + (evaThinkingNow ? 0.08 : 0));
+        outerHaloMat.opacity = 0.14 + voiceEnergy * 0.28 + (evaThinkingNow ? 0.16 : 0);
+        heartLight.color.lerp(moodColor, Math.min(1, dt * 5));
+        heartLight.intensity = 0.75 + driveEnergy * 0.45 + voiceEnergy * 1.35 + (evaThinkingNow ? 0.45 * Math.sin(t * 6.0) : 0);
+
+        const pArr = moteGeo.attributes.position.array;
+        const orbitSpeed = 0.22 + odeVel * 1.4 + voiceEnergy * 1.15 + (evaThinkingNow ? 0.65 : 0);
+        for (let i = 0; i < moteCount; i++) {
+          const baseAng = moteBase[i * 3] + t * orbitSpeed * (0.55 + (i % 5) * 0.14);
+          const baseRad = moteBase[i * 3 + 1] + Math.sin(t * 1.3 + i) * 0.035 + voiceEnergy * 0.09;
+          const baseY = moteBase[i * 3 + 2] + Math.sin(t * 1.7 + i * 0.7) * 0.04;
+          pArr[i * 3] = Math.cos(baseAng) * baseRad;
+          pArr[i * 3 + 1] = baseY;
+          pArr[i * 3 + 2] = Math.sin(baseAng) * baseRad - 0.12;
+        }
+        moteGeo.attributes.position.needsUpdate = true;
+        moteMat.color.lerp(moodColor, Math.min(1, dt * 4));
+        moteMat.opacity = 0.38 + voiceEnergy * 0.42 + (evaThinkingNow ? 0.22 : 0);
 
         if (avatarRoot) {
-          const breath = Math.sin(t * 1.55) * 0.5 + 0.5;
+          const breathRate = 1.35 + driveEnergy * 0.45;
+          const breath = Math.sin(t * breathRate) * 0.5 + 0.5;
           const sway = Math.sin(t * 0.45) * 0.65 + Math.sin(t * 0.29 + 1.1) * 0.35;
           const saccadeX = Math.sin(t * 0.73) * 0.02 + Math.sin(t * 2.3) * 0.008;
-          const attentiveTilt = (!speaking && wakeRoomHearing) ? 0.045 : 0;
+          const attentiveTilt = (!speaking && (wakeRoomHearing || evaThinkingNow)) ? 0.052 : 0;
           avatarRoot.position.x = sway * 0.012;
-          avatarRoot.position.y = baseFloorY + breath * 0.0025;
-          avatarRoot.rotation.y = sway * 0.03 + pointerX * 0.09 + (activeDrawer && window.innerWidth > 980 ? 0.10 : 0);
+          avatarRoot.position.y = baseFloorY + breath * 0.0028;
+          avatarRoot.rotation.y = sway * 0.03 + pointerX * 0.09 + (rightPanelActive ? 0.09 : 0);
 
           poseBone('Spine02', 0, sway * 0.015, -sway * 0.02, smoothPose);
           poseBone('Spine01', -breath * 0.022, sway * 0.016, 0, smoothPose);
@@ -1178,9 +1408,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               return;
             }
             if (t === 'delegation.created') {
+              wire.hadDelegation = true;
+              evaThinkingNow = true;
               if (sess) {
                 touchConversationActivity();
-                $('eva-subtitle').textContent = '🧠 Eva kijkt even in huis & geheugen…';
+                $('eva-subtitle').textContent = '🧠 Eva kijkt even in huis, geheugen & tools…';
               }
               return;
             }
@@ -1198,9 +1430,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 }
               } else if (role === 'assistant') {
                 wire.inFlightAssistantTurn = false;
+                evaThinkingNow = false;
                 ttsSpeaking = false;
                 const finishedEva = finalText || wire.evaTranscriptBuf.trim();
                 wire.evaTranscriptBuf = '';
+                if (wire.hadDelegation) {
+                  wire.hadDelegation = false;
+                  refreshStage().catch(() => {});
+                }
                 if (!wire.awaitingNewAssistantTurn && wire.ttsDoneResolve) {
                   const doneFn = wire.ttsDoneResolve;
                   wire.ttsDoneResolve = null;
@@ -1212,6 +1449,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                     $('eva-subtitle').textContent = finishedEva;
                     const spokenUser = (sess.lastUserTranscript || '').trim();
                     sess.lastUserTranscript = '';
+                    appendTranscriptTurn(spokenUser, finishedEva, '🎙️ Live');
                     syncSpokenTurnMemory(spokenUser, finishedEva);
                   }
                   if (sess.sleepAfterReply) {
@@ -2764,28 +3002,389 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       setTimeout(() => { if (el.parentNode) el.remove(); }, 18000);
     }
 
+    function appendTranscriptTurn(userText, evaText, channelTag = '') {
+      const u = String(userText || '').trim();
+      const e = String(evaText || '').trim();
+      if (!u && !e) return;
+      transcriptHistory.push({ user: u, eva: e, tag: channelTag, at: new Date().toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit' }) });
+      if (transcriptHistory.length > 30) transcriptHistory.shift();
+      const list = $('transcript-list');
+      if (!list) return;
+      list.innerHTML = transcriptHistory.map(row => `
+        ${row.user ? `<div class="tr-msg user"><div style="font-size:0.7rem;opacity:0.7;margin-bottom:2px;">Jij ${escapeHtml(row.tag ? '· ' + row.tag : '')} · ${escapeHtml(row.at)}</div>${escapeHtml(row.user)}</div>` : ''}
+        ${row.eva ? `<div class="tr-msg eva"><div style="font-size:0.7rem;color:#6ee7b7;margin-bottom:2px;">${escapeHtml(stage?.eva?.display_name || 'Eva')} · ${escapeHtml(row.at)}</div>${escapeHtml(row.eva)}</div>` : ''}
+      `).join('');
+      list.scrollTop = list.scrollHeight;
+    }
+
+    function captureLiveAstraFrameB64() {
+      const vid = $('astra-vision-video');
+      if (!astraStream || !vid || !vid.videoWidth) return '';
+      try {
+        const maxW = 1120;
+        const scale = Math.min(1, maxW / Math.max(1, vid.videoWidth));
+        const cnv = document.createElement('canvas');
+        cnv.width = Math.max(320, Math.round(vid.videoWidth * scale));
+        cnv.height = Math.max(180, Math.round(vid.videoHeight * scale));
+        cnv.getContext('2d').drawImage(vid, 0, 0, cnv.width, cnv.height);
+        return cnv.toDataURL('image/jpeg', 0.82);
+      } catch (_e) {
+        return '';
+      }
+    }
+
+    function renderSpatialStage() {
+      const wrap = $('spatial-stage');
+      if (!wrap || !stage) return;
+      const guestOn = !!(stage.household?.guest_mode_active);
+      const sh = stage.channels?.smart_home || {};
+      const org = stage.organism || {};
+      const spCards = guestOn ? [] : (stage.spatial_cards || []);
+      const fb = stage.family_board || { groceries: [], focus_items: [], pinned_note: {} };
+      const jarvis = guestOn ? [] : (org.jarvis_actions || []);
+
+      const blocks = [];
+
+      // 1. Live Inline Repair Card when Home Assistant token returns HTTP 401
+      if (!guestOn && sh.enabled && sh.secret_present && sh.health_status === 'auth_invalid') {
+        const haUrl = (sh.url || 'http://homeassistant.local:8123').replace(/\\/+$/, '');
+        blocks.push(`
+          <div class="spatial-card accent-amber">
+            <div class="sp-head">
+              <div class="sp-title">🔑 Home Assistant sleutel verlopen</div>
+              <span style="font-size:0.7rem;color:#fde68a;font-weight:700;">HTTP 401</span>
+            </div>
+            <div class="sp-sub">
+              Home Assistant is bereikbaar op <code>${escapeHtml(haUrl)}</code>, maar weigert het huidige token. Plak hieronder direct een vers <em>Long-Lived Access Token</em>:
+            </div>
+            <div style="display:flex;gap:6px;margin-bottom:7px;">
+              <input id="inline-ha-tok" type="password" autocomplete="off" placeholder="Plak nieuw HA token…" style="flex:1;padding:8px 10px;border-radius:10px;background:rgba(2,6,23,0.82);border:1px solid rgba(245,158,11,0.45);color:#fff;font-size:0.81rem;" />
+              <button type="button" class="btn-primary" id="btn-inline-ha-fix" style="width:auto;padding:8px 13px;font-size:0.79rem;white-space:nowrap;">Herstel ↵</button>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.74rem;">
+              <a href="${escapeHtml(haUrl)}/profile/security" target="_blank" rel="noopener" style="color:#fde68a;text-decoration:none;font-weight:600;">↗ Open /profile/security</a>
+              <span id="inline-ha-msg" style="color:#cbd5e1;"></span>
+            </div>
+          </div>
+        `);
+      }
+
+      // 2. Project Astra Live Vision Co-Pilot Card (Screen Share or Live Camera)
+      if (astraStream) {
+        blocks.push(`
+          <div class="spatial-card accent-violet">
+            <div class="sp-head">
+              <div class="sp-title">${astraMode === 'screen' ? '🖥️ Scherm-Co-Pilot actief' : '📷 Live Camera-Co-Pilot'}</div>
+              <button type="button" class="close-x" id="btn-stop-astra">Stop ✕</button>
+            </div>
+            <div class="sp-sub" style="margin-bottom:7px;">
+              Eva kijkt live met je mee. Stel gerust een vraag onderaan of klik op <em>Analyseer nu</em>.
+            </div>
+            <video id="astra-preview-card-video" autoplay playsinline muted style="width:100%;max-height:175px;object-fit:cover;border-radius:12px;border:1px solid rgba(168,85,247,0.42);background:#020617;margin-bottom:7px;"></video>
+            ${lastVisionSummary ? `<div style="font-size:0.78rem;color:#e9d5ff;line-height:1.42;margin-bottom:7px;padding:7px 9px;border-radius:10px;background:rgba(59,7,100,0.38);">👁️ ${escapeHtml(lastVisionSummary)}</div>` : ''}
+            <div class="sp-actions">
+              <button type="button" class="sp-act-btn" id="btn-astra-analyze-now">🔍 Analyseer wat je nu ziet</button>
+              <button type="button" class="sp-act-btn" data-sp-say="Kijk op mijn gedeelde beeld en vat de belangrijkste punten of verbeterkansen samen op een interactieve kaart.">✨ Vat beeld samen op kaart</button>
+            </div>
+          </div>
+        `);
+      }
+
+      // 3. Dynamic Generative Spatial Cards conjured by Eva (`toon_interactieve_kaart` & skills)
+      for (const c of spCards) {
+        const acc = ['cyan', 'emerald', 'amber', 'violet'].includes(c.accent) ? c.accent : 'cyan';
+        const metrics = Array.isArray(c.metrics) ? c.metrics : [];
+        const items = Array.isArray(c.items) ? c.items : [];
+        const acties = Array.isArray(c.acties) ? c.acties : [];
+        blocks.push(`
+          <div class="spatial-card accent-${acc}">
+            <div class="sp-head">
+              <div class="sp-title">✨ ${escapeHtml(c.titel || 'Overzicht')}</div>
+              <button type="button" class="close-x" data-dismiss-sp="${escapeHtml(c.card_id)}" title="Sluit kaart">✕</button>
+            </div>
+            ${c.ondertitel ? `<div class="sp-sub">${escapeHtml(c.ondertitel)}</div>` : ''}
+            ${metrics.length ? `
+              <div class="sp-metrics">
+                ${metrics.map(m => `
+                  <div class="sp-metric">
+                    <div class="sp-metric-lbl">${escapeHtml(m.label || '')}</div>
+                    <div class="sp-metric-val">${escapeHtml(m.waarde || '')}</div>
+                    ${m.hint ? `<div class="sp-metric-hint">${escapeHtml(m.hint)}</div>` : ''}
+                  </div>
+                `).join('')}
+              </div>
+            ` : ''}
+            ${items.map((it, idx) => `
+              <div class="sp-item ${it.klaar ? 'done' : ''}" data-toggle-sp="${escapeHtml(c.card_id)}" data-sp-idx="${idx}">
+                <span class="sp-check">${it.klaar ? '✓' : ''}</span>
+                <div style="flex:1;min-width:0;">
+                  <div class="sp-item-txt" style="font-size:0.82rem;font-weight:600;color:#f1f5f9;">
+                    ${it.badge ? `<span style="font-size:0.68rem;padding:2px 6px;border-radius:6px;background:rgba(56,189,248,0.18);color:#7dd3fc;margin-right:5px;">${escapeHtml(it.badge)}</span>` : ''}${escapeHtml(it.tekst || '')}
+                  </div>
+                  ${it.detail ? `<div style="font-size:0.74rem;color:var(--muted);margin-top:1px;">${escapeHtml(it.detail)}</div>` : ''}
+                </div>
+              </div>
+            `).join('')}
+            ${acties.length ? `
+              <div class="sp-actions">
+                ${acties.map(a => `<button type="button" class="sp-act-btn" data-sp-say="${escapeHtml(a.zeg || '')}">${escapeHtml(a.label || '')}</button>`).join('')}
+              </div>
+            ` : ''}
+          </div>
+        `);
+      }
+
+      // 4. Shared Persistent Family Board & Proactive Housemate Pulse (Jaap & Lola)
+      if (!guestOn && stage.wizard_completed) {
+        const groceries = Array.isArray(fb.groceries) ? fb.groceries : [];
+        const focusItems = Array.isArray(fb.focus_items) ? fb.focus_items : [];
+        const noteTxt = fb.pinned_note?.text || '';
+        const topJarvis = jarvis.slice(0, 2);
+        const anyDone = groceries.some(g => g.done) || focusItems.some(f => f.done);
+
+        blocks.push(`
+          <div class="spatial-card accent-emerald">
+            <div class="sp-head">
+              <div class="sp-title">🏡 Gezinsbord · ${escapeHtml(stage.household?.owner_name || 'Jaap')}${(stage.household?.family_members || []).length ? ' &amp; ' + escapeHtml(stage.household.family_members.join(', ')) : ''}</div>
+              ${anyDone ? '<button type="button" class="close-x" id="btn-fb-clear-done" style="font-size:0.72rem;">Wis klaar</button>' : '<span style="font-size:0.72rem;color:#6ee7b7;">Live</span>'}
+            </div>
+            ${noteTxt ? `<div style="font-size:0.77rem;color:#a7f3d0;padding:7px 9px;border-radius:10px;background:rgba(6,78,59,0.38);margin-bottom:8px;">📌 ${escapeHtml(noteTxt)}</div>` : ''}
+            ${topJarvis.map(j => `
+              <div style="padding:8px 10px;border-radius:12px;background:rgba(8,47,73,0.44);border:1px solid rgba(56,189,248,0.28);margin-bottom:7px;">
+                <div style="font-size:0.78rem;font-weight:700;color:#bae6fd;">💡 ${escapeHtml(j.title_nl)}</div>
+                <div style="font-size:0.74rem;color:#cbd5e1;margin-top:2px;line-height:1.36;">${escapeHtml(j.summary_nl)}</div>
+                <div style="display:flex;gap:5px;margin-top:6px;">
+                  <button type="button" class="sp-act-btn" data-jarvis-work="${escapeHtml(j.action_id)}" data-jarvis-title="${escapeHtml(j.title_nl)}" style="padding:4px 9px;font-size:0.71rem;">✨ Uitwerken op kaart</button>
+                  <button type="button" class="close-x" data-jarvis-dismiss="${escapeHtml(j.action_id)}" style="font-size:0.71rem;padding:3px 8px;">✕</button>
+                </div>
+              </div>
+            `).join('')}
+            ${focusItems.map(f => `
+              <div class="sp-item ${f.done ? 'done' : ''}" data-fb-op="toggle_focus" data-fb-id="${escapeHtml(f.id)}">
+                <span class="sp-check">${f.done ? '✓' : ''}</span>
+                <div style="flex:1;min-width:0;">
+                  <div class="sp-item-txt" style="font-size:0.8rem;font-weight:600;">
+                    <span style="font-size:0.68rem;color:#6ee7b7;margin-right:4px;">[${escapeHtml(f.for_whom || 'Gezin')}]</span>${escapeHtml(f.label)}
+                  </div>
+                  ${f.detail ? `<div style="font-size:0.72rem;color:var(--muted);">${escapeHtml(f.detail)}</div>` : ''}
+                </div>
+              </div>
+            `).join('')}
+            ${groceries.map(g => `
+              <div class="sp-item ${g.done ? 'done' : ''}" data-fb-op="toggle_grocery" data-fb-id="${escapeHtml(g.id)}">
+                <span class="sp-check">${g.done ? '✓' : ''}</span>
+                <div style="flex:1;min-width:0;">
+                  <div class="sp-item-txt" style="font-size:0.8rem;">🛒 ${escapeHtml(g.label)}${g.detail ? ` <span style="color:var(--muted);">(${escapeHtml(g.detail)})</span>` : ''}</div>
+                </div>
+              </div>
+            `).join('')}
+            <form id="fb-quick-form" style="display:flex;gap:5px;margin-top:7px;">
+              <select id="fb-quick-kind" style="padding:6px 7px;border-radius:9px;background:rgba(2,6,23,0.78);border:1px solid var(--border);color:#cbd5e1;font-size:0.74rem;">
+                <option value="grocery">🛒 Boodschap</option>
+                <option value="focus">🎯 Actiepunt</option>
+              </select>
+              <input id="fb-quick-in" type="text" placeholder="Voeg snel toe…" style="flex:1;min-width:0;padding:6px 9px;border-radius:9px;background:rgba(2,6,23,0.78);border:1px solid var(--border);color:#fff;font-size:0.78rem;" />
+              <button type="submit" class="btn-ghost" style="padding:6px 10px;font-size:0.76rem;">+</button>
+            </form>
+          </div>
+        `);
+      }
+
+      hasActiveSpatialCards = blocks.length > 0;
+      const cardCountBadge = spCards.length + (astraStream ? 1 : 0) + ((sh.health_status === 'auth_invalid' && !guestOn) ? 1 : 0);
+      if ($('spatial-hud-label')) {
+        $('spatial-hud-label').textContent = cardCountBadge > 0 ? `Kaarten (${cardCountBadge})` : 'Gezinsbord';
+      }
+      if ($('btn-spatial-toggle')) {
+        $('btn-spatial-toggle').classList.toggle('active-cyan', spatialVisible && hasActiveSpatialCards);
+      }
+
+      wrap.hidden = !spatialVisible || !hasActiveSpatialCards || !!activeDrawer;
+      document.body.classList.toggle('spatial-open', !wrap.hidden);
+      wrap.innerHTML = blocks.join('');
+
+      if (astraStream && $('astra-preview-card-video')) {
+        $('astra-preview-card-video').srcObject = astraStream;
+      }
+
+      // Wire interactive spatial handlers
+      const fixBtn = $('btn-inline-ha-fix');
+      if (fixBtn) {
+        fixBtn.onclick = async () => {
+          const tok = ($('inline-ha-tok')?.value || '').trim();
+          const msg = $('inline-ha-msg');
+          if (!tok) return;
+          fixBtn.disabled = true;
+          fixBtn.textContent = '⏳…';
+          if (msg) msg.textContent = 'Testen & herstarten…';
+          try {
+            const r = await fetch('/internal/v1/appliance/living/smart-home/connect', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ url: sh.url || 'http://homeassistant.local:8123', token: tok, allow_effects: sh.allow_effects !== false })
+            });
+            const d = await r.json();
+            if (!r.ok) {
+              if (msg) { msg.style.color = '#fb7185'; msg.textContent = d.detail || 'Token geweigerd'; }
+              fixBtn.disabled = false;
+              fixBtn.textContent = 'Herstel ↵';
+              return;
+            }
+            if (d.stage) applyStageState(d.stage);
+            speakDutch(`Top! Home Assistant is weer helemaal verbonden.`);
+          } catch (_e) {
+            fixBtn.disabled = false;
+            fixBtn.textContent = 'Herstel ↵';
+          }
+        };
+      }
+
+      if ($('btn-stop-astra')) {
+        $('btn-stop-astra').onclick = () => stopAstraVisionCoPilot();
+      }
+      if ($('btn-astra-analyze-now')) {
+        $('btn-astra-analyze-now').onclick = async () => {
+          const q = $('talk-input').value.trim() || 'Beschrijf concreet en behulpzaam wat je op mijn beeld ziet.';
+          $('talk-input').value = '';
+          await inspectActiveAstraStreamAndSpeak(q);
+        };
+      }
+
+      wrap.querySelectorAll('[data-toggle-sp]').forEach(el => {
+        el.onclick = async () => {
+          const cid = el.dataset.toggleSp;
+          const idx = Number(el.dataset.spIdx || 0);
+          const r = await fetch(`/internal/v1/appliance/living/spatial-cards/${encodeURIComponent(cid)}/toggle`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ item_index: idx })
+          });
+          const d = await r.json();
+          if (r.ok && d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
+        };
+      });
+
+      wrap.querySelectorAll('[data-dismiss-sp]').forEach(btn => {
+        btn.onclick = async ev => {
+          ev.stopPropagation();
+          const cid = btn.dataset.dismissSp;
+          const r = await fetch(`/internal/v1/appliance/living/spatial-cards/${encodeURIComponent(cid)}/dismiss`, { method: 'POST' });
+          const d = await r.json();
+          if (r.ok && d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
+        };
+      });
+
+      wrap.querySelectorAll('[data-sp-say]').forEach(btn => {
+        btn.onclick = () => {
+          userUnlockedAudio = true;
+          const prompt = btn.dataset.spSay;
+          if (prompt) sendLivingTurn({ text: prompt });
+        };
+      });
+
+      wrap.querySelectorAll('[data-fb-op]').forEach(el => {
+        el.onclick = async () => {
+          const r = await fetch('/internal/v1/appliance/living/family-board', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ op: el.dataset.fbOp, id: el.dataset.fbId })
+          });
+          const d = await r.json();
+          if (r.ok && d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
+        };
+      });
+
+      if ($('btn-fb-clear-done')) {
+        $('btn-fb-clear-done').onclick = async () => {
+          const r = await fetch('/internal/v1/appliance/living/family-board', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ op: 'clear_done' })
+          });
+          const d = await r.json();
+          if (r.ok && d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
+        };
+      }
+
+      const fbForm = $('fb-quick-form');
+      if (fbForm) {
+        fbForm.onsubmit = async ev => {
+          ev.preventDefault();
+          const txt = ($('fb-quick-in')?.value || '').trim();
+          if (!txt) return;
+          const kind = $('fb-quick-kind')?.value || 'grocery';
+          $('fb-quick-in').value = '';
+          const r = await fetch('/internal/v1/appliance/living/family-board', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ kind, text: txt, for_whom: 'Gezin' })
+          });
+          const d = await r.json();
+          if (r.ok && d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
+        };
+      }
+
+      wrap.querySelectorAll('[data-jarvis-dismiss]').forEach(btn => {
+        btn.onclick = async () => {
+          const r = await fetch(`/internal/v1/appliance/living/jarvis-action/${encodeURIComponent(btn.dataset.jarvisDismiss)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ decision: 'dismiss' })
+          });
+          const d = await r.json();
+          if (r.ok && d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
+        };
+      });
+
+      wrap.querySelectorAll('[data-jarvis-work]').forEach(btn => {
+        btn.onclick = async () => {
+          userUnlockedAudio = true;
+          const aid = btn.dataset.jarvisWork;
+          const title = btn.dataset.jarvisTitle || 'dit voorstel';
+          fetch(`/internal/v1/appliance/living/jarvis-action/${encodeURIComponent(aid)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ decision: 'confirm' })
+          }).catch(() => {});
+          await sendLivingTurn({
+            text: `Werk jouw proactieve voorstel "${title}" nu concreet voor ons uit en zet het als een interactieve kaart op het scherm.`
+          });
+        };
+      });
+    }
+
     function applyStageState(nextStage, { preserveDrawerInputs = false } = {}) {
       stage = nextStage;
       const eva = stage.eva || {};
       const hh = stage.household || {};
       const sh = stage.channels?.smart_home || {};
+      const org = stage.organism || {};
 
-      $('hud-eva-name').textContent = `${eva.display_name || 'Eva'} · ${hh.owner_name || 'Thuis'}`;
+      const famNames = (hh.family_members || []).filter(Boolean);
+      const householdLabel = famNames.length ? `${hh.owner_name || 'Jaap'} & ${famNames.join(', ')}` : (hh.owner_name || 'Thuis');
+      $('hud-eva-name').textContent = `${eva.display_name || 'Eva'} · ${householdLabel}`;
+      if ($('hud-pulse-tag')) {
+        $('hud-pulse-tag').textContent = hh.guest_mode_active
+          ? 'Privéschild'
+          : `${org.mood_label_nl || 'Warm & betrokken'} · ⚡${org.drives?.energy_pct ?? 84}%`;
+      }
       $('rules-count').textContent = `(${(hh.custom_rules || []).length})`;
 
-      const haConnected = !!(sh.enabled && sh.secret_present);
+      const haHealthy = !!(sh.enabled && sh.secret_present && sh.health_status !== 'auth_invalid');
       const vaultSvcs = stage.integrations?.services || [];
       const customCaps = stage.integrations?.capabilities || [];
-      const totalConnected = (haConnected ? 1 : 0) + vaultSvcs.filter(s => s.has_credential).length;
+      const totalConnected = (haHealthy ? 1 : 0) + vaultSvcs.filter(s => s.has_credential).length;
       $('btn-smart-home').classList.toggle('active-emerald', totalConnected > 0);
-      $('ha-hud-label').textContent = totalConnected > 0
-        ? `Koppelingen (${totalConnected})${customCaps.length ? ' · ' + customCaps.length + ' skills' : ''}`
-        : (sh.lan_detected?.reachable || stage.integrations?.unifi_detected?.reachable ? 'Koppelingen (gevonden!)' : 'Koppelingen & Kluis');
+      $('ha-hud-label').textContent = sh.health_status === 'auth_invalid'
+        ? '⚠️ HA Token vernieuwen'
+        : (totalConnected > 0
+            ? `Koppelingen (${totalConnected})${customCaps.length ? ' · ' + customCaps.length + ' skills' : ''}`
+            : (sh.lan_detected?.reachable || stage.integrations?.unifi_detected?.reachable ? 'Koppelingen (gevonden!)' : 'Koppelingen & Kluis'));
 
       const guestOn = !!hh.guest_mode_active;
       document.body.classList.toggle('guest-mode', guestOn);
       $('btn-guest-mode').classList.toggle('active-guest', guestOn);
-      $('guest-mode-label').textContent = guestOn ? 'Privéschild actief (Visite)' : 'Visite-modus';
+      $('guest-mode-label').textContent = guestOn ? 'Privéschild AAN' : 'Visite';
       $('hud-dot').classList.toggle('warn', guestOn);
 
       if (guestOn) {
@@ -2795,10 +3394,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         if (activePreset?.color) evaMoodHex = parseInt(activePreset.color.replace('#', ''), 16) || 0x38bdf8;
       }
 
-      $('wiz-hud-label').textContent = stage.wizard_completed ? 'Wizard' : 'Kennismaking (stap ' + wizardStep + '/6)';
+      // Hide top-bar Wizard pill once onboarding is completed (still accessible inside 🎛️ Regie!)
+      $('btn-wizard').hidden = !!stage.wizard_completed;
+      $('wiz-hud-label').textContent = stage.wizard_completed ? 'Wizard' : 'Kennismaking (' + wizardStep + '/6)';
       if ($('voice-engine-label') && stage.realtime_voice?.selected_model) {
         $('voice-engine-label').textContent = stage.realtime_voice.selected_model;
       }
+
+      renderSpatialStage();
 
       if (!preserveDrawerInputs && activeDrawer) {
         renderDrawer(activeDrawer);
@@ -2806,6 +3409,30 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     }
 
     async function sendLivingTurn(payload) {
+      // If Astra Screen/Camera Co-Pilot is active, capture a fresh visual frame so Eva literally sees what you show her!
+      if (astraStream && payload.text && !payload.preset_id && !payload.text.startsWith('/')) {
+        const frameB64 = captureLiveAstraFrameB64();
+        if (frameB64) {
+          $('eva-subtitle').textContent = `${astraMode === 'screen' ? '🖥️' : '📷'} Eva kijkt mee op je beeld…`;
+          try {
+            const vr = await fetch('/internal/v1/appliance/living/vision-look', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                image_jpeg_b64: frameB64,
+                camera_hint: astraMode === 'screen' ? 'Gedeeld scherm' : 'Live camera',
+                prompt: payload.text
+              })
+            });
+            const vd = await vr.json().catch(() => ({}));
+            if (vd?.ok && vd.summary_nl) {
+              lastVisionSummary = vd.summary_nl;
+              renderSpatialStage();
+            }
+          } catch (_e) {}
+        }
+      }
+
       // If user is already in a live WebRTC/Gemini call and typed text, send straight into the live session!
       if (liveCallSession && payload.text && !payload.preset_id && !payload.text.startsWith('/')) {
         if (liveCallSession.dc && liveCallSession.dc.readyState === 'open') {
@@ -2813,7 +3440,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             liveCallSession.dc.send(JSON.stringify({
               type: 'session.context.append',
               channel: 'commentary',
-              content: [{ type: 'input_text', text: `De gebruiker typte zojuist tijdens ons live gesprek: ${payload.text}. Reageer direct en natuurlijk in het Nederlands (of delegeer direct als het om huis, geheugen of tools gaat).` }]
+              content: [{ type: 'input_text', text: `De gebruiker typte zojuist tijdens ons live gesprek: ${payload.text}. Reageer direct en natuurlijk in het Nederlands (of delegeer direct als het om huis, geheugen, gezinsbord of ruimtelijke kaarten gaat).` }]
             }));
             liveCallSession.dc.send(JSON.stringify({
               type: 'session.context.append',
@@ -2836,13 +3463,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
 
       $('btn-send').disabled = true;
+      evaThinkingNow = true;
       stopSpeaking();
       const useUnifiedVoice = canUseUnifiedCodexVoice();
       if (useUnifiedVoice && audioEnabled) {
         // Pre-warm the shared single-voice WebRTC wire in parallel while Eva thinks!
         ensureUnifiedVoiceWire().catch(() => {});
       }
-      $('eva-subtitle').textContent = `${stage?.eva?.display_name || 'Eva'} luistert…`;
+      $('eva-subtitle').textContent = `${stage?.eva?.display_name || 'Eva'} denkt met je mee…`;
       try {
         const res = await fetch('/internal/v1/appliance/living/turn-stream', {
           method: 'POST',
@@ -2876,14 +3504,17 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 enqueueSpeechClause(ev.text, { reset: true, updateSubtitle: true });
               }
             } else if (ev.type === 'delta' && ev.text) {
+              evaThinkingNow = false;
               draftText += ev.text;
               $('eva-subtitle').textContent = stripSpokenMarkdown(draftText) || draftText;
             } else if (ev.type === 'speech_clause' && ev.text) {
+              evaThinkingNow = false;
               if (!useUnifiedVoice) {
                 clauseCount += 1;
                 enqueueSpeechClause(ev.text, { reset: false, updateSubtitle: !draftText });
               }
             } else if (ev.type === 'final') {
+              evaThinkingNow = false;
               if (ev.stage) applyStageState(ev.stage, { preserveDrawerInputs: activeDrawer === 'wizard' });
               if (Array.isArray(ev.applied_changes)) ev.applied_changes.forEach(pushHeardCard);
               if (ev.conjure_preset) selectedIntegrationPreset = ev.conjure_preset;
@@ -2892,6 +3523,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               }
               waveUntil = performance.now() + 1800;
               if (ev.reply_text) {
+                appendTranscriptTurn(payload.text || '', ev.reply_text);
                 const cleanReply = stripSpokenMarkdown(ev.reply_text) || ev.reply_text;
                 $('eva-subtitle').textContent = cleanReply;
                 if (useUnifiedVoice || clauseCount === 0) {
@@ -2899,18 +3531,21 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 }
               }
             } else if (ev.type === 'error') {
+              evaThinkingNow = false;
               $('eva-subtitle').textContent = ev.detail || 'Er ging iets mis.';
             }
           }
           if (done) break;
         }
       } finally {
+        evaThinkingNow = false;
         $('btn-send').disabled = false;
       }
     }
 
     // --- 6. Guided 6-Step 3D Onboarding Wizard & Quick Drawers ---
     function openDrawer(kind, step = null, preset = null) {
+      if ($('command-hub-popover')) $('command-hub-popover').hidden = true;
       activeDrawer = kind;
       if (step !== null) wizardStep = step;
       if (preset) {
@@ -2920,6 +3555,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
       $('stage-drawer').hidden = false;
       document.body.classList.add('drawer-open');
+      renderSpatialStage();
       renderDrawer(kind);
     }
 
@@ -2927,6 +3563,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       activeDrawer = null;
       $('stage-drawer').hidden = true;
       document.body.classList.remove('drawer-open');
+      renderSpatialStage();
     }
 
     function buildSmartHomeSectionHtml(sh) {
@@ -4340,6 +4977,71 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         renderWizardStep();
         return;
       }
+      if (kind === 'organism') {
+        const org = stage.organism || {};
+        const d = org.drives || {};
+        const ode = org.liquid_ode || {};
+        const syn = org.synaptic_memory || {};
+        const jarvis = org.jarvis_actions || [];
+        $('drawer-title').textContent = '🧠 Eva’s Levende Bewustzijn & Homeostase';
+        const mkBar = (lbl, val, col) => `
+          <div style="margin-bottom:8px;">
+            <div style="display:flex;justify-content:space-between;font-size:0.77rem;margin-bottom:3px;">
+              <span style="color:#cbd5e1;">${escapeHtml(lbl)}</span>
+              <strong style="color:#f8fafc;">${Number(val ?? 75)}%</strong>
+            </div>
+            <div style="height:6px;border-radius:999px;background:rgba(15,23,42,0.9);overflow:hidden;">
+              <div style="height:100%;width:${Math.max(4, Math.min(100, Number(val ?? 75)))}%;background:${col};border-radius:999px;"></div>
+            </div>
+          </div>
+        `;
+        $('drawer-body').innerHTML = `
+          <div class="card-sec" style="border-color:rgba(56,189,248,0.45);">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <strong style="font-size:0.9rem;">✨ Actuele Gemoedstoestand</strong>
+              <span class="badge-ok">${escapeHtml(org.mood_label_nl || 'Warm & betrokken')}</span>
+            </div>
+            ${org.inner_monologue_nl ? `<div style="font-size:0.82rem;color:#e0f2fe;line-height:1.45;margin-bottom:8px;">"${escapeHtml(org.inner_monologue_nl)}"</div>` : ''}
+            ${org.planned_intent_nl ? `<div style="font-size:0.76rem;color:var(--muted);line-height:1.4;">🎯 <strong>Intentie:</strong> ${escapeHtml(org.planned_intent_nl)}</div>` : ''}
+          </div>
+          <div class="card-sec">
+            <strong style="display:block;font-size:0.86rem;margin-bottom:9px;">💓 5D Bio-Homeostatische Drijfveren (0 LLM-tokens)</strong>
+            ${mkBar('Circadiane Energie', d.energy_pct, 'linear-gradient(90deg,#38bdf8,#10b981)')}
+            ${mkBar('Sociale Warmte & Betrokkenheid', d.warmth_pct, 'linear-gradient(90deg,#10b981,#34d399)')}
+            ${mkBar('Nieuwsgierigheid & Proactiviteit', d.curiosity_pct, 'linear-gradient(90deg,#818cf8,#c084fc)')}
+            ${mkBar('Huishoudharmonie', d.harmony_pct, 'linear-gradient(90deg,#22d3ee,#38bdf8)')}
+            ${mkBar('Overgangs-anticipatie (Ochtend/Avond)', d.anticipation_pct, 'linear-gradient(90deg,#f59e0b,#fbbf24)')}
+          </div>
+          <div class="card-sec">
+            <strong style="display:block;font-size:0.86rem;margin-bottom:6px;">⚡ Post-LLM Neurale Kern (Liquid ODE &amp; Titans)</strong>
+            <div style="font-size:0.78rem;color:#cbd5e1;line-height:1.5;">
+              <div>• <strong>Liquid Time-Constant dx/dt:</strong> τ = ${escapeHtml(ode.tau_s ?? 1.8)}s · fasesnelheid = ${escapeHtml(ode.phase_velocity ?? 0.08)} ${ode.native_c ? '(Native C/Rust actief)' : ''}</div>
+              <div>• <strong>Titans Synaptisch Geheugen:</strong> ${escapeHtml(syn.status_nl || 'Actief')}</div>
+              <div>• <strong>Zelfgebouwde Python-skills:</strong> ${(stage.integrations?.capabilities || []).length} actief · <strong>Kennisbank:</strong> ${(stage.integrations?.knowledge_bank || []).length} items</div>
+            </div>
+          </div>
+          ${jarvis.length ? `
+            <div class="card-sec" style="border-color:rgba(16,185,129,0.45);">
+              <strong style="display:block;font-size:0.86rem;margin-bottom:8px;">💡 Proactief Klaargezette Voorstellen (${jarvis.length})</strong>
+              ${jarvis.map(j => `
+                <div style="padding:9px 10px;border-radius:11px;background:rgba(6,78,59,0.28);border:1px solid rgba(16,185,129,0.3);margin-bottom:7px;">
+                  <div style="font-weight:700;font-size:0.82rem;color:#a7f3d0;">${escapeHtml(j.title_nl)}</div>
+                  <div style="font-size:0.76rem;color:#e2e8f0;margin:3px 0;">${escapeHtml(j.summary_nl)}</div>
+                  <button type="button" class="btn-ghost" data-org-work="${escapeHtml(j.title_nl)}" style="margin-top:4px;padding:5px 10px;font-size:0.75rem;">✨ Laat Eva dit nu uitwerken</button>
+                </div>
+              `).join('')}
+            </div>
+          ` : ''}
+        `;
+        $('drawer-body').querySelectorAll('[data-org-work]').forEach(b => {
+          b.onclick = () => {
+            const t = b.dataset.orgWork;
+            closeDrawer();
+            sendLivingTurn({ text: `Werk jouw voorstel "${t}" nu concreet uit en toon het als interactieve kaart op het scherm.` });
+          };
+        });
+        return;
+      }
       if (kind === 'voice_engine') {
         $('drawer-title').textContent = '⚡ Realtime Live Spraakmotor';
         $('drawer-body').innerHTML = buildRealtimeVoiceEngineCardHtml();
@@ -4663,9 +5365,97 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       return await r.json();
     }
 
+    function stopAstraVisionCoPilot() {
+      if (astraStream) {
+        try { astraStream.getTracks().forEach(t => t.stop()); } catch (_e) {}
+        astraStream = null;
+      }
+      astraMode = '';
+      const vid = $('astra-vision-video');
+      if (vid) vid.srcObject = null;
+      $('btn-screen-share')?.classList.remove('vision-active');
+      $('btn-cam-look')?.classList.remove('vision-active');
+      renderSpatialStage();
+    }
+
+    async function inspectActiveAstraStreamAndSpeak(promptText = '') {
+      const frameB64 = captureLiveAstraFrameB64();
+      if (!frameB64) return;
+      $('eva-subtitle').textContent = `${astraMode === 'screen' ? '🖥️' : '📷'} Eva analyseert je live beeld…`;
+      const r = await fetch('/internal/v1/appliance/living/vision-look', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          image_jpeg_b64: frameB64,
+          camera_hint: astraMode === 'screen' ? 'Gedeeld scherm' : 'Live camera',
+          prompt: promptText || 'Beschrijf scherp, warm en behulpzaam in het Nederlands wat je op dit beeld ziet.'
+        })
+      });
+      const d = await r.json().catch(() => ({}));
+      if (d.ok && d.summary_nl) {
+        lastVisionSummary = d.summary_nl;
+        spatialVisible = true;
+        renderSpatialStage();
+        $('eva-subtitle').textContent = `👁️ ${d.summary_nl}`;
+        appendTranscriptTurn(`[Meekijken: ${astraMode === 'screen' ? 'Scherm' : 'Camera'}] ${promptText}`, d.summary_nl, '👁️ Astra');
+        if (liveCallSession?.dc?.readyState === 'open' && liveCallSession.protocol === 'codex_v3') {
+          liveCallSession.dc.send(JSON.stringify({
+            type: 'session.context.append',
+            channel: 'commentary',
+            content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(d.summary_nl)}` }]
+          }));
+          liveCallSession.dc.send(JSON.stringify({
+            type: 'session.context.append',
+            channel: 'speakable',
+            content: [{ type: 'input_text', text: d.summary_nl }]
+          }));
+        } else {
+          enqueueSpeechClause(d.summary_nl, { reset: true, updateSubtitle: false });
+        }
+      }
+    }
+
+    async function toggleScreenShareCoPilot() {
+      userUnlockedAudio = true;
+      if (astraStream && astraMode === 'screen') {
+        stopAstraVisionCoPilot();
+        $('eva-subtitle').textContent = 'Scherm delen gestopt.';
+        return;
+      }
+      if (!navigator.mediaDevices?.getDisplayMedia) {
+        $('eva-subtitle').textContent = 'Scherm delen wordt door deze browser niet ondersteund.';
+        return;
+      }
+      try {
+        stopAstraVisionCoPilot();
+        const stream = await navigator.mediaDevices.getDisplayMedia({
+          video: { frameRate: { ideal: 6, max: 12 } },
+          audio: false
+        });
+        astraStream = stream;
+        astraMode = 'screen';
+        const vid = $('astra-vision-video');
+        vid.srcObject = stream;
+        await vid.play().catch(() => {});
+        stream.getVideoTracks()[0]?.addEventListener('ended', () => stopAstraVisionCoPilot());
+        $('btn-screen-share')?.classList.add('vision-active');
+        spatialVisible = true;
+        if (activeDrawer) closeDrawer();
+        renderSpatialStage();
+        await new Promise(r => setTimeout(r, 260));
+        await inspectActiveAstraStreamAndSpeak($('talk-input').value.trim() || 'Ik deel nu mijn scherm met je. Vertel kort wat je ziet en waarmee je meteen kunt helpen.');
+      } catch (_e) {
+        stopAstraVisionCoPilot();
+      }
+    }
+
     // --- 7. Wiring & Startup ---
     $('btn-close-drawer').onclick = closeDrawer;
+    $('btn-organism-pulse').onclick = () => activeDrawer === 'organism' ? closeDrawer() : openDrawer('organism');
     $('btn-wizard').onclick = () => activeDrawer === 'wizard' ? closeDrawer() : openDrawer('wizard');
+    if ($('btn-cmd-open-wizard')) {
+      $('btn-cmd-open-wizard').onclick = () => openDrawer('wizard');
+    }
     $('btn-smart-home').onclick = () => (activeDrawer === 'integrations' || activeDrawer === 'smart_home') ? closeDrawer() : openDrawer('integrations');
     $('btn-rules').onclick = () => activeDrawer === 'rules' ? closeDrawer() : openDrawer('rules');
     $('btn-family').onclick = () => activeDrawer === 'family' ? closeDrawer() : openDrawer('family');
@@ -4674,6 +5464,60 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     $('btn-hud-update').onclick = () => activeDrawer === 'updater' ? closeDrawer() : openDrawer('updater');
     $('btn-wake-sentinel').onclick = () => toggleWakeSentinel();
     $('btn-live-call').onclick = () => toggleRealtimeLiveCall();
+    $('btn-screen-share').onclick = () => toggleScreenShareCoPilot();
+
+    if ($('btn-spatial-toggle')) {
+      $('btn-spatial-toggle').onclick = () => {
+        spatialVisible = !spatialVisible;
+        if (spatialVisible && activeDrawer) closeDrawer();
+        renderSpatialStage();
+      };
+    }
+
+    if ($('btn-command-hub')) {
+      $('btn-command-hub').onclick = ev => {
+        ev.stopPropagation();
+        const pop = $('command-hub-popover');
+        pop.hidden = !pop.hidden;
+      };
+    }
+    document.addEventListener('click', ev => {
+      const pop = $('command-hub-popover');
+      if (pop && !pop.hidden && !pop.contains(ev.target) && ev.target !== $('btn-command-hub')) {
+        pop.hidden = true;
+      }
+    });
+    document.addEventListener('keydown', ev => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
+        ev.preventDefault();
+        const pop = $('command-hub-popover');
+        if (pop) pop.hidden = !pop.hidden;
+      } else if (ev.key === 'Escape') {
+        if ($('command-hub-popover') && !$('command-hub-popover').hidden) {
+          $('command-hub-popover').hidden = true;
+        } else if ($('transcript-panel') && !$('transcript-panel').hidden) {
+          $('transcript-panel').hidden = true;
+        } else if (activeDrawer) {
+          closeDrawer();
+        }
+      }
+    });
+
+    if ($('btn-transcript-toggle')) {
+      $('btn-transcript-toggle').onclick = () => {
+        const tp = $('transcript-panel');
+        if (tp) tp.hidden = !tp.hidden;
+      };
+    }
+    if ($('btn-close-transcript')) {
+      $('btn-close-transcript').onclick = () => {
+        if ($('transcript-panel')) $('transcript-panel').hidden = true;
+      };
+    }
+
+    document.querySelectorAll('[data-action="screen-copilot"]').forEach(c => {
+      c.onclick = () => toggleScreenShareCoPilot();
+    });
     $('btn-cam-look').onclick = async () => {
       userUnlockedAudio = true;
       if (canUseUnifiedCodexVoice()) {
@@ -4780,6 +5624,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     async function refreshStage() {
       const res = await fetch('/internal/v1/appliance/living/state');
       if (res.status === 401) { location.href = '/pair'; return null; }
+      if (!res.ok) return null;
       const d = await res.json();
       applyStageState(d, { preserveDrawerInputs: activeDrawer === 'wizard' });
       return d;
@@ -4930,10 +5775,16 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           : 'Welkom! Koppel rechts in stap 1 eerst mijn AI-brein, dan lopen we samen alle stappen door.';
         await speakDutch(greet);
       } else {
+        const ownerNm = d.household?.owner_name || 'Jaap';
+        const openGroceries = (d.family_board?.groceries || []).filter(g => !g.done).length;
+        const haBroken = d.channels?.smart_home?.health_status === 'auth_invalid';
+        const subtleNote = haBroken
+          ? ' Ik heb rechts alvast een 1-klik kaart klaargezet om je verlopen Home Assistant-sleutel te vernieuwen.'
+          : (openGroceries > 0 ? ` Er staan nog ${openGroceries} items op ons gezinsbord.` : '');
         await speakDutch(
           wakeSentinelEnabled
-            ? `Welkom thuis, ${d.household?.owner_name || 'Jaap'}! Zeg gewoon Hé Eva om handsfree met mij te praten.`
-            : `Welkom thuis, ${d.household?.owner_name || 'Jaap'}! Zet bovenaan Hé Eva aan voor handsfree waken, of klik op Start Live Gesprek.`
+            ? `Welkom thuis, ${ownerNm}! Ik luister mee op Hé Eva.${subtleNote}`
+            : `Welkom thuis, ${ownerNm}! Ik sta klaar om met je mee te denken.${subtleNote}`
         );
       }
     }

@@ -356,17 +356,57 @@ class CameraPhotoConversationActions:
         except Exception:
             pass
 
-        return tuple(lines[:12])
+        # 5. Live Gezinsbord (Boodschappen & Focuspunten voor Jaap & Lola) + Generative Spatial UI awareness
+        try:
+            import json
+
+            fb_file = mp_dir / "family-board.json"
+            if fb_file.is_file() and not fb_file.is_symlink():
+                fb_raw = json.loads(fb_file.read_text(encoding="utf-8"))
+                if isinstance(fb_raw, dict):
+                    open_g = [
+                        f"{g.get('label')}{(' (' + str(g.get('detail')) + ')') if g.get('detail') else ''}"
+                        for g in (fb_raw.get("groceries") or [])
+                        if isinstance(g, dict) and not g.get("done") and g.get("label")
+                    ]
+                    open_f = [
+                        f"[{f.get('for_whom', 'Gezin')}] {f.get('label')}{(' — ' + str(f.get('detail'))) if f.get('detail') else ''}"
+                        for f in (fb_raw.get("focus_items") or [])
+                        if isinstance(f, dict) and not f.get("done") and f.get("label")
+                    ]
+                    note_txt = str((fb_raw.get("pinned_note") or {}).get("text") or "").strip()
+                    fb_parts: list[str] = []
+                    if open_g:
+                        fb_parts.append("Open boodschappen: " + ", ".join(open_g[:10]))
+                    if open_f:
+                        fb_parts.append("Open focuspunten: " + "; ".join(open_f[:8]))
+                    if note_txt:
+                        fb_parts.append("Gezinsnotitie: " + note_txt[:140])
+                    if fb_parts:
+                        lines.append("Actueel Gezinsbord (`beheer_gezinsbord`): " + " | ".join(fb_parts))
+        except Exception:
+            pass
+
+        return tuple(lines[:14])
 
     def conversation_instructions(self, turn: Any, available_names: tuple[str, ...]) -> tuple[str, ...]:
         if SEND_CAMERA_PHOTO.name not in available_names or not self.available_for(turn):
             return ()
-        return (
+        extra: list[str] = [
             "Je hebt directe live cameratoegang via `send_camera_photo`: gebruik `operation='inspect_camera'` voor één "
             "specifieke camera, of `operation='inspect_all_cameras'` wanneer de eigenaar vraagt om 'de andere camera\\'s', "
             "'overige camera\\'s' of een overzicht van alle camera's te bekijken. Zeg nooit dat je geen camera's kunt "
             "bekijken zonder eerst `send_camera_photo` aan te roepen.",
-        )
+        ]
+        if "toon_interactieve_kaart" in available_names:
+            extra.append(
+                "GENERATIVE SPATIAL UI OP HET PODIUM: Wanneer je een berekening, vergelijking, stappenplan, "
+                "week-/kookplanning of overzicht maakt waar de eigenaar visueel iets aan heeft, roep dan óók "
+                "`toon_interactieve_kaart` aan zodat er direct een strakke interactieve kaart naast jou verschijnt, "
+                "en houd je gesproken tekst lekker beknopt en menselijk. Gebruik `beheer_gezinsbord` voor boodschappen "
+                "en gezinsactiepunten van Jaap & Lola, en `lees_webpagina_diep` om volledige https-webpagina's te lezen."
+            )
+        return tuple(extra)
 
     def contact_reply_allowed(self, turn: Any, receipt: ConversationActionReceipt) -> bool:
         return receipt.call.name in self.action_names and self.available_for(turn)

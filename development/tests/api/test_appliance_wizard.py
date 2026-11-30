@@ -855,6 +855,9 @@ def test_persistent_sessions_loopback_auto_pair_universal_vault_and_self_buildin
             "use_vault_service",
             "build_and_run_capability",
             "beheer_gezins_kennisbank",
+            "toon_interactieve_kaart",
+            "beheer_gezinsbord",
+            "lees_webpagina_diep",
         }
 
         # Verify Gezins-Kennisbank save, verbatim search, stage endpoint & delete
@@ -1865,6 +1868,86 @@ def test_codex_v3_voice_bridge_protocol_and_local_stt(tmp_path: Path) -> None:
     redir_kiosk = client.get("/internal/v1/dashboard/holostage?mode=unifi_screen", follow_redirects=False)
     assert redir_kiosk.status_code == 302
     assert redir_kiosk.headers["location"] == "/?kiosk=1"
+
+
+def test_spatial_cards_family_board_organism_and_deep_web_ssrf(tmp_path: Path) -> None:
+    """Verify Generative Spatial UI cards, Family Board, LivingEntityPulse organism & SSRF-safe web reader."""
+    from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
+
+    service = _service(tmp_path)
+    client = _paired_client(service)
+    hub = UniversalIntegrationHub(service.runtime_root)
+
+    # 1. Generative Spatial UI card emit + interactive checklist toggle + dismiss
+    emit_res = hub.handle_spatial_card_tool(
+        {
+            "kaart_type": "actieplan",
+            "titel": "Kookplan Maandag & Dinsdag",
+            "ondertitel": "Samen met Lola (<25 min)",
+            "accent": "emerald",
+            "metrics_json": '[{"label":"Tijd","waarde":"22 min","hint":"Gezond"}]',
+            "items_json": '[{"tekst":"Zalm & edamame halen","detail":"Voor pokébowl","klaar":false,"badge":"Ma"}]',
+            "acties_json": '[{"label":"Zet op gezinsbord","zeg":"Zet zalm en edamame op de boodschappenlijst"}]',
+        }
+    )
+    assert emit_res["ok"] is True
+    cid = emit_res["card_id"]
+
+    st1 = client.get("/internal/v1/appliance/living/state").json()
+    assert any(c["card_id"] == cid for c in st1["spatial_cards"])
+    assert "mood" in st1["organism"]
+    assert "energy_pct" in st1["organism"]["drives"]
+
+    tog = client.post(f"/internal/v1/appliance/living/spatial-cards/{cid}/toggle", json={"item_index": 0})
+    assert tog.status_code == 200
+    assert tog.json()["card"]["items"][0]["klaar"] is True
+
+    dis = client.post(f"/internal/v1/appliance/living/spatial-cards/{cid}/dismiss", json={})
+    assert dis.status_code == 200
+    assert dis.json()["cards"] == []
+
+    # 2. Persistent Family Board (`beheer_gezinsbord` + UI quick-mutation + Guest Mode privacy redaction)
+    fb_add = client.post(
+        "/internal/v1/appliance/living/family-board",
+        json={"kind": "grocery", "text": "Avocado's", "detail": "3 rijpe", "for_whom": "Lola"},
+    )
+    assert fb_add.status_code == 200
+    grc = fb_add.json()["gezinsbord"]["groceries"][0]
+    assert grc["label"] == "Avocado's"
+    assert grc["done"] is False
+
+    fb_tog = client.post(
+        "/internal/v1/appliance/living/family-board",
+        json={"op": "toggle_grocery", "id": grc["id"]},
+    )
+    assert fb_tog.status_code == 200
+    assert fb_tog.json()["gezinsbord"]["groceries"][0]["done"] is True
+
+    # Guest mode redacts private family board & spatial cards server-side
+    gm = client.post("/internal/v1/appliance/living/guest-mode", json={"enabled": True})
+    assert gm.status_code == 200
+    assert gm.json()["stage"]["family_board"]["groceries"] == []
+    assert gm.json()["stage"]["spatial_cards"] == []
+    client.post("/internal/v1/appliance/living/guest-mode", json={"enabled": False})
+
+    # 3. Jarvis staged action confirm updates homeostatic organism state
+    jarvis_actions = client.get("/internal/v1/appliance/living/state").json()["organism"]["jarvis_actions"]
+    assert len(jarvis_actions) >= 1
+    ja_res = client.post(
+        f"/internal/v1/appliance/living/jarvis-action/{jarvis_actions[0]['action_id']}",
+        json={"decision": "confirm"},
+    )
+    assert ja_res.status_code == 200
+    assert ja_res.json()["status"] == "confirmed"
+
+    # 4. Deep Web Reader strictly blocks non-HTTPS and local/private SSRF addresses
+    bad_http = hub.handle_deep_web_read_tool({"url": "http://example.com", "focus_vraag": ""})
+    assert bad_http["ok"] is False
+    bad_local = hub.handle_deep_web_read_tool({"url": "https://127.0.0.1:8765/", "focus_vraag": ""})
+    assert bad_local["ok"] is False
+    bad_lan = hub.handle_deep_web_read_tool({"url": "https://10.0.20.1/", "focus_vraag": ""})
+    assert bad_lan["ok"] is False
+
 
 
 

@@ -3166,6 +3166,119 @@ class ApplianceSetupService:
     def _integration_hub(self) -> UniversalIntegrationHub:
         return UniversalIntegrationHub(self.runtime_root)
 
+    def _pulse_engine(self) -> Any:
+        inst = getattr(self, "_living_pulse_instance", None)
+        if inst is not None:
+            return inst
+        from eva.application.living_entity_pulse import HomeostaticDrives, LivingEntityPulseEngine
+
+        inst = LivingEntityPulseEngine(
+            initial_drives=HomeostaticDrives(
+                energy=0.84,
+                social_warmth=0.78,
+                curiosity=0.76,
+                household_harmony=0.90,
+                anticipation=0.52,
+            ),
+            activation_threshold=0.68,
+            persist_path=self._model_providers_dir() / "living-cortex-state.json",
+        )
+        self._living_pulse_instance = inst
+        return inst
+
+    def _organism_stage_summary(self, *, guest_mode: bool = False) -> dict[str, Any]:
+        mood_nl_map = {
+            "serene_observant": "Rustig waakzaam",
+            "warm_engaged": "Warm & betrokken",
+            "deep_focus": "Diepe focus",
+            "curious_exploring": "Nieuwsgierig & meedenkend",
+            "protective_attentive": "Alert op huis & ritme",
+            "resting_dreaming": "Stille droomconsolidatie",
+        }
+        try:
+            snap = self._pulse_engine().snapshot()
+            d = snap.drives
+            staged = (
+                []
+                if guest_mode
+                else [
+                    {
+                        "action_id": a.action_id,
+                        "title_nl": a.title_nl,
+                        "summary_nl": a.prepared_summary_nl,
+                        "why_now_nl": a.why_now_nl,
+                        "confidence_pct": round(a.confidence * 100),
+                    }
+                    for a in snap.jarvis_staged_actions
+                    if a.status == "staged"
+                ][:4]
+            )
+            return {
+                "mood": snap.mood,
+                "mood_label_nl": mood_nl_map.get(snap.mood, "Warm & betrokken"),
+                "drives": {
+                    "energy_pct": round(d.energy * 100),
+                    "warmth_pct": round(d.social_warmth * 100),
+                    "curiosity_pct": round(d.curiosity * 100),
+                    "harmony_pct": round(d.household_harmony * 100),
+                    "anticipation_pct": round(d.anticipation * 100),
+                },
+                "inner_monologue_nl": "" if guest_mode else snap.inner_monologue_nl,
+                "planned_intent_nl": "" if guest_mode else snap.planned_intent_nl,
+                "liquid_ode": {
+                    "phase_velocity": round(float(snap.liquid_ode.phase_velocity), 4),
+                    "tau_s": round(float(snap.liquid_ode.mean_tau_seconds), 2),
+                    "native_c": bool(snap.liquid_ode.native_c_active),
+                },
+                "synaptic_memory": {
+                    "updates": snap.synaptic_memory.updates_count,
+                    "surprise_pct": round(snap.synaptic_memory.last_surprise_score * 100, 1),
+                    "status_nl": snap.synaptic_memory.status_nl,
+                },
+                "jarvis_actions": staged,
+            }
+        except Exception:
+            return {
+                "mood": "warm_engaged",
+                "mood_label_nl": "Warm & betrokken",
+                "drives": {"energy_pct": 84, "warmth_pct": 78, "curiosity_pct": 76, "harmony_pct": 90, "anticipation_pct": 52},
+                "inner_monologue_nl": "",
+                "planned_intent_nl": "",
+                "liquid_ode": {"phase_velocity": 0.08, "tau_s": 1.8, "native_c": False},
+                "synaptic_memory": {"updates": 1, "surprise_pct": 0.0, "status_nl": "Actief"},
+                "jarvis_actions": [],
+            }
+
+    def _probe_ha_health_cached(self) -> str:
+        """Check live Home Assistant API token health (cached 25s; skipped in dry-run unit tests)."""
+        state = self._load_state()
+        sh = state["modules"]["smart_home"]
+        tok_path = self._secrets_dir() / "home-assistant-token"
+        if not sh.get("enabled") or not tok_path.is_file():
+            return "unconfigured"
+        if self.dry_run_apply:
+            return "ok"
+        now_m = time.monotonic()
+        cached = getattr(self, "_ha_health_cache", None)
+        if isinstance(cached, tuple) and (now_m - cached[0]) < 25.0:
+            return str(cached[1])
+        url = str(sh.get("url") or "http://homeassistant.local:8123").strip().rstrip("/")
+        status_str = "unreachable"
+        try:
+            tok = tok_path.read_text(encoding="utf-8").strip()
+            if tok:
+                st_code, _, _ = ha_http_request(url, tok, "GET", "/api/", timeout=1.5, max_bytes=8192)
+                if 200 <= st_code < 300:
+                    status_str = "ok"
+                elif st_code in {401, 403}:
+                    status_str = "auth_invalid"
+                elif st_code > 0:
+                    status_str = f"http_{st_code}"
+        except Exception:
+            status_str = "unreachable"
+        self._ha_health_cache = (now_m, status_str)
+        return status_str
+
     def _probe_local_unifi_cached(self) -> dict[str, Any]:
         now_m = time.monotonic()
         cached = getattr(self, "_unifi_lan_cache", None)
@@ -3265,11 +3378,17 @@ class ApplianceSetupService:
         )[:270]
         sh = state["modules"]["smart_home"]
         ha_tok_ok = (self._secrets_dir() / "home-assistant-token").is_file()
-        if sh.get("enabled") and ha_tok_ok:
+        ha_health = self._probe_ha_health_cached() if (sh.get("enabled") and ha_tok_ok) else "unconfigured"
+        if sh.get("enabled") and ha_tok_ok and ha_health != "auth_invalid":
             mode_lbl = "lezen en bedienen" if sh.get("allow_effects") else "alleen lezen"
             ha_rule = (
                 f"Home Assistant: ACTIEF gekoppeld op {sh.get('url')} ({mode_lbl}). "
                 "Gebruik direct je Home Assistant-tools om sensoren te lezen of lampen/schakelaars te bedienen."
+            )[:270]
+        elif ha_health == "auth_invalid":
+            ha_rule = (
+                f"Home Assistant: bereikbaar op {sh.get('url')}, maar het opgeslagen Long-Lived Token geeft HTTP 401 "
+                "(verlopen of ingetrokken). Wijs rustig naar de 1-klik herstelkaart rechts op het scherm (geen token in chat!)."
             )[:270]
         else:
             probe = self._probe_local_ha_reachable()
@@ -3964,9 +4083,23 @@ class ApplianceSetupService:
                     "url": state["modules"]["smart_home"].get("url", "http://homeassistant.local:8123"),
                     "allow_effects": bool(state["modules"]["smart_home"].get("allow_effects", False)),
                     "secret_present": (self._secrets_dir() / "home-assistant-token").is_file(),
+                    "health_status": self._probe_ha_health_cached(),
                     "lan_detected": self._probe_local_ha_reachable(),
                 },
             },
+            "organism": self._organism_stage_summary(
+                guest_mode=bool(state.get("guest_mode_active", False) or shield_active)
+            ),
+            "spatial_cards": (
+                []
+                if bool(state.get("guest_mode_active", False) or shield_active)
+                else self._integration_hub().list_spatial_cards()
+            ),
+            "family_board": (
+                {"contract": "EvaFamilyBoard/v1", "groceries": [], "focus_items": [], "pinned_note": {"text": "", "for_whom": "Gezin", "updated_at": ""}}
+                if bool(state.get("guest_mode_active", False) or shield_active)
+                else self._integration_hub().get_family_board()
+            ),
             "integrations": {
                 "services": self._integration_hub().list_services(),
                 "capabilities": self._integration_hub().list_capabilities(),
@@ -4152,6 +4285,7 @@ class ApplianceSetupService:
 
         if not skip_probe:
             self.test_module("smart_home", {})
+        self._ha_health_cache = None
 
         disc = (
             {"lights": 0, "switches": 0, "sensors": 0, "total": 0}
@@ -6687,6 +6821,16 @@ class ApplianceSetupService:
                 turns_path,
                 {"contract": "EvaStageRecentTurns/v1", "turns": rows[-12:]},
             )
+        if user_txt:
+            try:
+                owner_nm = str(state["profile"].get("owner_name") or "Jaap")
+                self._pulse_engine().record_turn(
+                    principal_id="person:jaap",
+                    user_text=user_txt,
+                    display_name=owner_nm,
+                )
+            except Exception:
+                pass
         return {"ok": True, "stored": True, "count": min(12, len(rows))}
 
     async def bridge_gemini_live_websocket(
@@ -7295,7 +7439,7 @@ class ApplianceSetupService:
                     )
                     q.put({"type": "delta", "text": reply_fast})
                     q.put({"type": "speech_clause", "text": reply_fast})
-                    need_stage_refresh = fast_hit.get("fastpath_kind") in {
+                    need_stage_refresh = bool(fast_hit.get("stage_refresh")) or fast_hit.get("fastpath_kind") in {
                         "ha_lights_control",
                     }
                     q.put(
@@ -7399,6 +7543,15 @@ class ApplianceSetupService:
                         "stage": self.living_stage_snapshot(base_origin=base_origin),
                     }
                 )
+                if raw_text:
+                    try:
+                        self._pulse_engine().record_turn(
+                            principal_id="person:jaap",
+                            user_text=raw_text,
+                            display_name=owner_nm,
+                        )
+                    except Exception:
+                        pass
             except Exception as exc:
                 q.put({"type": "error", "detail": str(exc)})
             finally:
@@ -7459,6 +7612,42 @@ class ApplianceSetupService:
             except OSError:
                 pass
         return {"ok": True, "messages": rows[:10]}
+
+    def toggle_stage_spatial_card_item(
+        self, card_id: str, payload: Mapping[str, Any], *, base_origin: str | None = None
+    ) -> dict[str, Any]:
+        idx = int(payload.get("item_index", 0))
+        res = self._integration_hub().toggle_spatial_card_item(card_id, idx)
+        res["stage"] = self.living_stage_snapshot(base_origin=base_origin)
+        return res
+
+    def dismiss_stage_spatial_card(
+        self, card_id: str, *, base_origin: str | None = None
+    ) -> dict[str, Any]:
+        res = self._integration_hub().dismiss_spatial_card(card_id)
+        res["stage"] = self.living_stage_snapshot(base_origin=base_origin)
+        return res
+
+    def mutate_stage_family_board(
+        self, payload: Mapping[str, Any], *, base_origin: str | None = None
+    ) -> dict[str, Any]:
+        res = self._integration_hub().mutate_family_board_ui(payload)
+        res["stage"] = self.living_stage_snapshot(base_origin=base_origin)
+        return res
+
+    def decide_stage_jarvis_action(
+        self, action_id: str, payload: Mapping[str, Any], *, base_origin: str | None = None
+    ) -> dict[str, Any]:
+        decision_raw = str(payload.get("decision") or "confirm").strip().lower()
+        decision = "confirm" if decision_raw == "confirm" else "dismiss"
+        updated = self._pulse_engine().decide_jarvis_staged_action(action_id, decision=decision)
+        return {
+            "ok": True,
+            "action_id": updated.action_id,
+            "status": updated.status,
+            "title_nl": updated.title_nl,
+            "stage": self.living_stage_snapshot(base_origin=base_origin),
+        }
 
 
 __all__ = [

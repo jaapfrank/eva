@@ -203,13 +203,18 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     rules = [str(r) for r in (hh.get("custom_rules") or [])[:10]]
     guest_on = bool(hh.get("guest_mode_active", False))
 
+    ha_health = str(sh.get("health_status") or "")
     ha_status = (
-        f"ACTIEF verbonden op {sh.get('url')}"
-        if (sh.get("enabled") and sh.get("secret_present"))
+        f"SLEUTEL VERLOPEN (HTTP 401 op {sh.get('url')} — herstelkaart staat rechts klaar op het scherm)"
+        if ha_health == "auth_invalid"
         else (
-            f"gevonden op {sh.get('lan_detected', {}).get('ip')}, nog te koppelen"
-            if (sh.get("lan_detected") or {}).get("reachable")
-            else "nog niet gekoppeld"
+            f"ACTIEF verbonden op {sh.get('url')}"
+            if (sh.get("enabled") and sh.get("secret_present"))
+            else (
+                f"gevonden op {sh.get('lan_detected', {}).get('ip')}, nog te koppelen"
+                if (sh.get("lan_detected") or {}).get("reachable")
+                else "nog niet gekoppeld"
+            )
         )
     )
     vault_svcs = [
@@ -291,7 +296,7 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         "Spreek altijd natuurlijk, warm, bondig Nederlands (Nederland) in de ik-vorm, zonder robottoon of opsommingen.",
         "Je gekoppelde backend is jouw eigen brein, geheugen, Home Assistant, camera's, kluis, modules en zelfbouw-vaardigheden — nooit een andere assistent.",
         "Reageer op begroetingen, bedankjes, gezellige korte praatjes en afscheid direct en natuurlijk zonder delegatie.",
-        "Voor ALLE inhoudelijke vragen of acties — slim huis (lampen, thermostaat, weer, sensoren), camera's bekijken, gezinsgeheugen, gezins-kennisbank, Eva-modules aanzetten, Hey Eva koppelen, UniFi, agenda, e-mail, internet opzoeken of een eigen Python-vaardigheid draaien/bouwen — roep je METEEN delegatie aan met het volledige verzoek van de spreker.",
+        "Voor ALLE inhoudelijke vragen of acties — slim huis (lampen, thermostaat, weer, sensoren), camera's of gedeeld scherm bekijken, het Gezinsbord (boodschappen & actiepunten voor Jaap en Lola), een interactieve ruimtelijke kaart op het scherm tonen, gezinsgeheugen, gezins-kennisbank, Eva-modules aanzetten, Hey Eva koppelen, UniFi, agenda, e-mail, internet/webpagina's opzoeken of een eigen Python-vaardigheid draaien/bouwen — roep je METEEN delegatie aan met het volledige verzoek van de spreker.",
         "Zeg nooit 'dat kan ik niet' voordat je hebt gedelegeerd. Geef het teruggekomen antwoord natuurlijk en bondig in gesproken Nederlands door zonder interne termen of toolnamen op te lezen.",
         "BELANGRIJKE VOORLEESREGEL: Wanneer een interne commentary-instructie begint met 'Spreek exact uit:', lees dan uitsluitend die exacte Nederlandse tekst precies één keer warm en natuurlijk voor zonder iets toe te voegen, zonder te delegeren en zonder vervolgvraag — en blijf daarna stil luisteren.",
     ]
