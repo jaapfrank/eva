@@ -436,6 +436,11 @@ class ApplianceSetupService:
         self._ensure_pairing_record()
         self._load_persisted_sessions()
         if not dry_run_apply and os.name != "nt":
+            try:
+                if self._state_path().is_file():
+                    self._sync_household_head_settings()
+            except Exception:
+                pass
             self._realtime_hub.warm_standby_async(
                 self.runtime_root / "model-lease" / "auth.json",
                 self.codex_auth_file,
@@ -3165,7 +3170,7 @@ class ApplianceSetupService:
             or low.startswith("eigen omgeving:")
             or low.startswith("home assistant:")
             or low.startswith("koppelingen & kluis:")
-            or low.startswith("zelfbouw & onderzoek:")
+            or low.startswith("zelfbouw & onderzoek")
             or low.startswith("los-het-zelf-op keten")
             or low.startswith("eigen eva-modules")
         )
@@ -3283,7 +3288,13 @@ class ApplianceSetupService:
                     status_str = f"http_{st_code}"
         except Exception:
             status_str = "unreachable"
+        prev_status = str(cached[1]) if isinstance(cached, tuple) else None
         self._ha_health_cache = (now_m, status_str)
+        if prev_status != status_str and not self.dry_run_apply:
+            try:
+                self._sync_household_head_settings()
+            except Exception:
+                pass
         return status_str
 
     def _probe_local_unifi_cached(self) -> dict[str, Any]:
@@ -3416,23 +3427,21 @@ class ApplianceSetupService:
         )[:270]
 
         caps = hub.list_capabilities()
-        creations_cnt = len(hub.list_creations())
-        cap_lbl = f" ({len(caps)} skills, {creations_cnt} Atelier-creaties)" if (caps or creations_cnt) else ""
+        creations_cnt = len(hub.list_creations(include_hidden=True))
+        cap_lbl = f" ({len(caps)} skills, {creations_cnt} creaties)" if (caps or creations_cnt) else ""
         self_build_rule = (
             f"Los-het-zelf-op keten{cap_lbl}: Zeg NOOIT 'dat kan ik niet'. "
-            "Gebruik je echte Chromium-browser (`bestuur_echte_browser`), je Atelier (`maak_en_publiceer_creatie` voor live HTML5/JS apps op `/creaties/<slug>`), "
-            "`beheer_autonome_missies`, `eva_modules`, `request_owner_connection` of `build_and_run_capability`."
+            "Gebruik `bestuur_echte_browser`, `maak_en_publiceer_creatie` (`/creaties/<slug>`), "
+            "`beheer_autonome_missies`, `eva_modules` of `build_and_run_capability`."
         )[:270]
 
         mods = state["modules"]
-        on_mods = [m.title.split("(")[0].strip() for m in MODULE_CATALOG if mods.get(m.module_id, {}).get("enabled")]
-        off_mods = [m.title.split("(")[0].strip() for m in MODULE_CATALOG if not mods.get(m.module_id, {}).get("enabled")]
         hv_linked = bool(mods["voice"].get("enabled") and mods["voice"].get("ha_auto_configured"))
-        hv_lbl = "ACTIEF gekoppeld" if hv_linked else ("AAN (klaar om te koppelen)" if mods["voice"].get("enabled") else "UIT")
+        hv_lbl = "gekoppeld" if hv_linked else ("aan" if mods["voice"].get("enabled") else "uit")
         mod_rule = (
-            f"Eigen Eva-modules (AAN: {', '.join(on_mods) or 'geen'}; UIT: {', '.join(off_mods) or 'geen'}; "
-            f"Hey Eva HA-spraak={hv_lbl}): Zeg NOOIT dat je modules of Hey Eva niet kunt koppelen — zet de module "
-            "zelf aan via `use_vault_service(service_id='eva_modules', operation='connect_ha_hey_eva' of 'enable_module')`!"
+            f"Eigen Eva-modules: Browser/3D-Podium WebRTC Live-Stem (juniper)=ACTIEF; "
+            f"HA VoicePE-satellieten={hv_lbl}; Zelfstandig Werk={'AAN' if mods['digital_work'].get('enabled') else 'UIT'}. "
+            "Zet modules zo nodig zelf aan via `use_vault_service(service_id='eva_modules')`."
         )[:270]
         return [env_rule, ha_rule, vault_rule, mod_rule, self_build_rule]
 
@@ -5002,7 +5011,8 @@ class ApplianceSetupService:
         mods = state.get("modules") or {}
         secrets_dir = self._secrets_dir()
         ha_tok_ok = (secrets_dir / "home-assistant-token").is_file()
-        ha_connected = bool(mods.get("smart_home", {}).get("enabled") and ha_tok_ok)
+        ha_health = self._probe_ha_health_cached() if (mods.get("smart_home", {}).get("enabled") and ha_tok_ok) else "unconfigured"
+        ha_connected = bool(mods.get("smart_home", {}).get("enabled") and ha_tok_ok and ha_health != "auth_invalid")
         tg_ok = bool(mods.get("telegram", {}).get("enabled") and (secrets_dir / "telegram-bot-token").is_file())
         mail_ok = bool(
             mods.get("mail", {}).get("enabled")
@@ -5038,7 +5048,10 @@ class ApplianceSetupService:
                 else:
                     st_lbl = "Uitgeschakeld"
             elif mid == "smart_home":
-                st_lbl = "✓ Actief verbonden" if ha_connected else ("Aan · wacht op token" if is_on else "Uitgeschakeld")
+                if ha_health == "auth_invalid":
+                    st_lbl = "⚠️ Sleutel verlopen (HTTP 401)"
+                else:
+                    st_lbl = "✓ Actief verbonden" if ha_connected else ("Aan · wacht op token" if is_on else "Uitgeschakeld")
             elif mid == "telegram":
                 st_lbl = "✓ Actief gekoppeld" if tg_ok else ("Aan · wacht op QR-koppeling" if is_on else "Uitgeschakeld")
             elif mid == "mail":
@@ -7667,6 +7680,7 @@ class ApplianceSetupService:
                 "missions": [],
                 "thoughts": [],
                 "creations": [],
+                "all_creations": [],
                 "browser": {
                     "active": False,
                     "url": "",
@@ -7682,7 +7696,8 @@ class ApplianceSetupService:
             "last_auto_cycle_at": str(auto_st.get("last_auto_cycle_at") or ""),
             "missions": list(auto_st.get("missions") or []),
             "thoughts": list(auto_st.get("thoughts") or []),
-            "creations": hub.list_creations(),
+            "creations": hub.list_creations(include_hidden=False),
+            "all_creations": hub.list_creations(include_hidden=True),
             "browser": hub.get_live_browser_state(),
         }
 

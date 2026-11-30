@@ -2023,6 +2023,7 @@ def test_atelier_creations_sandbox_csp_autonomous_missions_and_browser_ssrf(tmp_
     dis_c = client.post("/internal/v1/appliance/living/creations/lola-studie-quiz/dismiss", json={})
     assert dis_c.status_code == 200
     assert dis_c.json()["stage"]["autonomy"]["creations"] == []
+    assert len(dis_c.json()["stage"]["autonomy"]["all_creations"]) == 1
 
     # 4. Headless Chromium browser tool strictly rejects SSRF / private / non-HTTPS targets pre-flight
     for unsafe_url in ("http://127.0.0.1:8765/", "https://127.0.0.1:8765/", "https://192.168.1.1/", "http://localhost/"):

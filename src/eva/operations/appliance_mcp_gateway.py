@@ -37,6 +37,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Mapping
@@ -175,12 +176,36 @@ def _read_private_json(path: Path, default: dict[str, Any]) -> dict[str, Any]:
         return dict(default)
 
 
+def _atomic_write_private_blob(path: Path, raw: bytes) -> None:
+    """Atomically write an owner-only (`0600`) runtime file without the 64 KiB identity-pack cap."""
+    if path.is_symlink():
+        raise PermissionError(f"Refusing to write symlink: {path}")
+    parent = _ensure_private_dir(path.parent)
+    fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(parent))
+    tmp_path = Path(tmp_str)
+    try:
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb", closefd=True) as fh:
+            fh.write(raw)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
-    _ensure_private_dir(path.parent)
     encoded = (
         json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
     ).encode("utf-8")
-    atomic_write_private(path, encoded)
+    _atomic_write_private_blob(path, encoded)
 
 
 def detect_local_unifi_console() -> dict[str, Any]:
@@ -2909,7 +2934,7 @@ class UniversalIntegrationHub:
         except Exception as exc:
             return {"ok": False, "url": target_url, "message_nl": f"Browser-veiligheidspoort blokkeerde URL: {exc}"}
 
-        runner_code = """
+        runner_code = r"""
 import ipaddress, json, socket, sys
 from urllib.parse import urlsplit
 
@@ -2969,7 +2994,10 @@ with sync_playwright() as pw:
 
         # Never solve or bypass CAPTCHAs: detect and report honestly
         title_now = (page.title() or "").lower()
-        body_probe = (page.evaluate("() => (document.body && document.body.innerText || '').slice(0, 1200)") or "").lower()
+        try:
+            body_probe = (page.evaluate("() => (document.body && document.body.innerText || '').slice(0, 1200)") or "").lower()
+        except Exception:
+            body_probe = ""
         if any(k in title_now or k in body_probe for k in ("verify you are human", "cloudflare turnstile", "recaptcha", "hcaptcha", "bevestig dat u een mens bent")):
             page.screenshot(path=shot_path, type="jpeg", quality=78)
             print(json.dumps({
@@ -3021,17 +3049,20 @@ with sync_playwright() as pw:
             page.wait_for_timeout(1500)
 
         page.screenshot(path=shot_path, type="jpeg", quality=80)
-        extracted = page.evaluate('''() => {
-            const txt = (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 11000);
-            const els = Array.from(document.querySelectorAll('a[href], button, input[placeholder]'))
-                .map(el => {
-                    const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim();
-                    return label ? label.slice(0, 70) : '';
-                })
-                .filter(Boolean);
-            const uniq = [...new Set(els)].slice(0, 24);
-            return { text: txt, interactive: uniq };
-        }''')
+        try:
+            extracted = page.evaluate('''() => {
+                const txt = (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 11000);
+                const els = Array.from(document.querySelectorAll('a[href], button, input[placeholder]'))
+                    .map(el => {
+                        const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim();
+                        return label ? label.slice(0, 70) : '';
+                    })
+                    .filter(Boolean);
+                const uniq = [...new Set(els)].slice(0, 24);
+                return { text: txt, interactive: uniq };
+            }''')
+        except Exception:
+            extracted = {"text": "", "interactive": []}
         print(json.dumps({
             "ok": True,
             "url": page.url,
@@ -3063,7 +3094,7 @@ with sync_playwright() as pw:
                 check=False,
             )
             if tmp_shot.is_file():
-                atomic_write_private(self.browser_shot_file, tmp_shot.read_bytes())
+                _atomic_write_private_blob(self.browser_shot_file, tmp_shot.read_bytes())
                 tmp_shot.unlink(missing_ok=True)
             lines_out = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip().startswith("{")]
             if not lines_out:
@@ -3071,6 +3102,17 @@ with sync_playwright() as pw:
                 if actie == "open_en_lees":
                     fallback = self.handle_deep_web_read_tool({"url": target_url, "focus_vraag": doel})
                     fallback["fallback_reader"] = True
+                    if fallback.get("ok"):
+                        _write_private_json(
+                            self.browser_state_file,
+                            {
+                                "url": str(fallback.get("url") or target_url),
+                                "title": str(fallback.get("titel") or target_url)[:200],
+                                "last_action": actie,
+                                "summary_preview": str(fallback.get("inhoud") or "")[:320],
+                                "updated_at": _utc_now_iso(),
+                            },
+                        )
                     return fallback
                 err_tail = (proc.stderr or "").strip()[-240:]
                 return {"ok": False, "url": target_url, "message_nl": f"Browseractie kon niet voltooien: {err_tail}"}
@@ -3093,16 +3135,48 @@ with sync_playwright() as pw:
 
     # --- Eva's Creation Studio / Atelier (`maak_en_publiceer_creatie`) ---
 
-    def list_creations(self) -> list[dict[str, Any]]:
+    def list_creations(self, *, include_hidden: bool = False) -> list[dict[str, Any]]:
         raw = _read_private_json(self.creations_index_file, {"creations": []})
-        rows = raw.get("creations") if isinstance(raw.get("creations"), list) else []
-        return [dict(r) for r in rows if isinstance(r, dict) and r.get("slug")][:16]
+        rows = [dict(r) for r in (raw.get("creations") or []) if isinstance(r, dict) and r.get("slug")]
+        known_slugs = {str(r["slug"]) for r in rows}
+        # Auto-recover any creation folders on disk whose index entry was previously cleared
+        if self.creations_dir.is_dir() and not self.creations_dir.is_symlink():
+            recovered = False
+            for sub in sorted(self.creations_dir.iterdir(), reverse=True):
+                if not sub.is_dir() or sub.is_symlink() or sub.name in known_slugs:
+                    continue
+                cand = next((f for f in ("index.html", "rapport.html") if (sub / f).is_file()), None)
+                if cand is None:
+                    continue
+                raw_html = (sub / cand).read_text(encoding="utf-8", errors="replace")
+                m_t = re.search(r"<title>(.*?)</title>", raw_html, flags=re.IGNORECASE | re.DOTALL)
+                rec_title = re.sub(r"\s+", " ", m_t.group(1)).strip()[:120] if m_t else sub.name.replace("-", " ").title()
+                rows.append(
+                    {
+                        "slug": sub.name,
+                        "titel": rec_title,
+                        "soort": "interactieve_webapp",
+                        "samenvatting": "Hersteld uit Eva's Creatie-Atelier.",
+                        "filename": cand,
+                        "media_type": "text/html; charset=utf-8",
+                        "url": f"/creaties/{sub.name}",
+                        "size_bytes": (sub / cand).stat().st_size,
+                        "updated_at": datetime.fromtimestamp((sub / cand).stat().st_mtime, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "hidden_on_stage": False,
+                    }
+                )
+                recovered = True
+            if recovered:
+                _write_private_json(self.creations_index_file, {"creations": rows[:16]})
+        if include_hidden:
+            return rows[:16]
+        return [r for r in rows if not r.get("hidden_on_stage")][:16]
 
     def get_creation_artifact(self, slug: str) -> tuple[bytes, str, str] | None:
         clean_slug = re.sub(r"[^a-z0-9-]+", "-", (slug or "").strip().lower()).strip("-")[:60]
         if not clean_slug:
             return None
-        meta = next((c for c in self.list_creations() if c.get("slug") == clean_slug), None)
+        meta = next((c for c in self.list_creations(include_hidden=True) if c.get("slug") == clean_slug), None)
         if meta is None:
             return None
         fname = str(meta.get("filename") or "index.html")
@@ -3144,7 +3218,7 @@ with sync_playwright() as pw:
             )
 
         cdir = _ensure_private_dir(self.creations_dir / slug)
-        atomic_write_private(cdir / fname, inhoud.encode("utf-8"))
+        _atomic_write_private_blob(cdir / fname, inhoud.encode("utf-8"))
         now_iso = _utc_now_iso()
         entry = {
             "slug": slug,
@@ -3156,9 +3230,10 @@ with sync_playwright() as pw:
             "url": f"/creaties/{slug}",
             "size_bytes": len(inhoud.encode("utf-8")),
             "updated_at": now_iso,
+            "hidden_on_stage": False,
         }
         with self._lock:
-            existing = [c for c in self.list_creations() if c.get("slug") != slug]
+            existing = [c for c in self.list_creations(include_hidden=True) if c.get("slug") != slug]
             existing.insert(0, entry)
             _write_private_json(self.creations_index_file, {"creations": existing[:16]})
         return {
@@ -3173,9 +3248,12 @@ with sync_playwright() as pw:
     def dismiss_creation(self, slug: str) -> dict[str, Any]:
         clean = re.sub(r"[^a-z0-9-]+", "-", (slug or "").strip().lower()).strip("-")
         with self._lock:
-            kept = [c for c in self.list_creations() if c.get("slug") != clean]
-            _write_private_json(self.creations_index_file, {"creations": kept})
-        return {"ok": True, "creations": kept}
+            all_rows = self.list_creations(include_hidden=True)
+            for c in all_rows:
+                if c.get("slug") == clean:
+                    c["hidden_on_stage"] = True
+            _write_private_json(self.creations_index_file, {"creations": all_rows})
+        return {"ok": True, "creations": [c for c in all_rows if not c.get("hidden_on_stage")]}
 
     # --- Eva's Real Autonomous Missions & Thought Stream (`autonomous-missions.json`) ---
 

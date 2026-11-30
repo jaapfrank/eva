@@ -210,5 +210,5 @@ def build_public_lookup(settings, engine, delegated_actions):
         model=settings.conversation_model,
         reasoning_effort=settings.conversation_reasoning_effort,
         resource_budget=settings.runtime_resource_budget,
-        research_timeout_seconds=20, research_maximum_tool_calls=2)
+        research_timeout_seconds=40, research_maximum_tool_calls=2)
     return PublicLookupActions(engine, model, delegated_actions)

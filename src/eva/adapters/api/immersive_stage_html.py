@@ -112,7 +112,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     /* Reversible "Ik heb je gehoord" Stack */
     .heard-stack {
       position: fixed;
-      top: calc(54px + env(safe-area-inset-top, 0px));
+      top: var(--hud-clear-top, calc(54px + env(safe-area-inset-top, 0px)));
       left: calc(14px + env(safe-area-inset-left, 0px));
       z-index: 25; width: min(355px, calc(100vw - 28px));
       display: flex; flex-direction: column; gap: 8px; pointer-events: none;
@@ -139,7 +139,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     /* Right Guided Wizard & Stage Panel */
     .stage-drawer {
       position: fixed;
-      top: calc(54px + env(safe-area-inset-top, 0px));
+      top: var(--hud-clear-top, calc(54px + env(safe-area-inset-top, 0px)));
       right: calc(16px + env(safe-area-inset-right, 0px));
       bottom: calc(136px + env(safe-area-inset-bottom, 0px));
       width: min(470px, calc(100vw - 32px));
@@ -162,12 +162,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
     /* 6-Step Wizard Stepper */
     .wiz-steps {
-      display: grid; grid-template-columns: repeat(6, 1fr); gap: 5px; margin-bottom: 14px;
+      display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; margin-bottom: 14px;
     }
     .wiz-step-pill {
-      padding: 6px 4px; border-radius: 9px; border: 1px solid var(--border);
+      padding: 6px 2px; border-radius: 9px; border: 1px solid var(--border);
       background: rgba(15, 23, 42, 0.65); color: var(--muted);
-      font-size: 0.72rem; font-weight: 700; text-align: center; cursor: pointer;
+      font-size: 0.69rem; font-weight: 700; text-align: center; cursor: pointer;
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
     .wiz-step-pill.active {
@@ -242,9 +242,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     .sphere-sub { font-size: 0.73rem; color: var(--muted); line-height: 1.3; }
 
     .list-item {
-      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;
       padding: 9px 11px; border-radius: 11px; margin-bottom: 7px;
       background: rgba(15, 23, 42, 0.68); border: 1px solid var(--border); font-size: 0.83rem;
+      word-break: break-word; overflow-wrap: anywhere;
+    }
+    .list-item > span:first-child {
+      flex: 1; min-width: 0; line-height: 1.42;
     }
     .qr-box {
       margin-top: 10px; padding: 12px; border-radius: 14px;
@@ -268,13 +272,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       width: min(540px, calc(100vw - 470px));
     }
     .speech-bubble {
-      display: inline-block; padding: 12px 20px; border-radius: 20px;
-      max-height: 126px; overflow-y: auto; scrollbar-width: thin;
-      background: linear-gradient(155deg, rgba(8, 17, 36, 0.86), rgba(6, 26, 44, 0.80));
+      display: inline-block; padding: 12px 18px; border-radius: 20px;
+      max-height: 168px; overflow-y: auto; scrollbar-width: thin;
+      background: linear-gradient(155deg, rgba(8, 17, 36, 0.88), rgba(6, 26, 44, 0.84));
       border: 1px solid rgba(56, 189, 248, 0.34);
       backdrop-filter: blur(22px); -webkit-backdrop-filter: blur(22px);
       box-shadow: 0 20px 52px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-      font-size: 0.95rem; line-height: 1.48; color: #f8fafc;
+      font-size: 0.91rem; line-height: 1.48; color: #f8fafc;
     }
 
     /* Command Center Popover (⌘K / Regie) */
@@ -303,7 +307,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     /* Right Generative Spatial Card Stage */
     .spatial-stage {
       position: fixed;
-      top: calc(56px + env(safe-area-inset-top, 0px));
+      top: var(--hud-clear-top, calc(56px + env(safe-area-inset-top, 0px)));
       right: calc(16px + env(safe-area-inset-right, 0px));
       bottom: calc(128px + env(safe-area-inset-bottom, 0px));
       width: min(412px, calc(100vw - 32px));
@@ -370,16 +374,31 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     /* Full-Screen / Split-View Interactive Atelier & Live Browser Studio Modal */
     .atelier-modal {
       position: fixed;
-      inset: calc(52px + env(safe-area-inset-top, 0px)) 18px calc(18px + env(safe-area-inset-bottom, 0px)) 18px;
-      z-index: 34;
+      inset: calc(10px + env(safe-area-inset-top, 0px)) 14px calc(14px + env(safe-area-inset-bottom, 0px)) 14px;
+      z-index: 48;
       display: flex; flex-direction: column;
       border-radius: 24px;
-      background: rgba(6, 12, 26, 0.96);
-      border: 1px solid rgba(56, 189, 248, 0.44);
+      background: rgba(6, 12, 26, 0.98);
+      border: 1px solid rgba(56, 189, 248, 0.48);
       backdrop-filter: blur(28px); -webkit-backdrop-filter: blur(28px);
-      box-shadow: 0 32px 90px rgba(0, 0, 0, 0.78);
+      box-shadow: 0 32px 90px rgba(0, 0, 0, 0.82);
       overflow: hidden;
       animation: slideIn 0.2s ease-out;
+    }
+    .spatial-seg-bar {
+      display: flex; gap: 5px; padding: 4px; border-radius: 999px;
+      background: rgba(7, 13, 28, 0.98); border: 1px solid rgba(148, 163, 184, 0.26);
+      box-shadow: 0 8px 18px rgba(4, 9, 21, 0.88);
+      position: sticky; top: 0; z-index: 5;
+    }
+    .spatial-seg-btn {
+      flex: 1; padding: 6px 8px; border-radius: 999px; border: none;
+      background: transparent; color: #94a3b8; font-size: 0.73rem; font-weight: 700;
+      cursor: pointer; white-space: nowrap; transition: all 0.16s ease;
+    }
+    .spatial-seg-btn.active {
+      background: rgba(14, 65, 102, 0.85); color: #e0f2fe;
+      box-shadow: 0 0 14px rgba(56, 189, 248, 0.24);
     }
     .atelier-topbar {
       display: flex; justify-content: space-between; align-items: center; gap: 10px;
@@ -439,8 +458,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       width: min(610px, calc(100vw - 460px));
     }
     .chips-row {
-      display: flex; flex-wrap: nowrap; justify-content: center; gap: 6px;
-      overflow-x: auto; scrollbar-width: none; padding-bottom: 2px;
+      display: flex; flex-wrap: nowrap; justify-content: flex-start; gap: 6px;
+      width: max-content; max-width: 100%; margin: 0 auto;
+      overflow-x: auto; scrollbar-width: none; padding: 0 4px 2px;
     }
     .chips-row::-webkit-scrollbar { display: none; }
     .chip {
@@ -492,20 +512,49 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     @media (max-width: 1120px) {
       .top-hud { flex-wrap: wrap; }
       .hud-group { flex-wrap: wrap; }
-      .stage-drawer, .heard-stack, .spatial-stage { top: calc(88px + env(safe-area-inset-top, 0px)); }
+      .wiz-steps { grid-template-columns: repeat(3, 1fr); }
+      .chips-row { gap: 4px; padding: 0 2px 2px; }
+      .chip { padding: 4px 8px; font-size: 0.70rem; }
     }
-    @media (max-width: 980px) {
+    @media (max-width: 1120px) and (min-width: 761px) {
+      .stage-drawer, .spatial-stage {
+        right: 12px; width: min(352px, 42vw);
+        bottom: calc(122px + env(safe-area-inset-bottom, 0px));
+      }
       body.drawer-open .speech-halo,
-      body.drawer-open .bottom-dock,
       body.spatial-open:not(.drawer-open) .speech-halo,
+      body.spatial-open:not(.drawer-open) .transcript-panel {
+        left: calc((100vw - min(368px, 44vw)) / 2);
+        width: calc(100vw - min(392px, 47vw));
+      }
+      body.drawer-open .bottom-dock,
+      body.spatial-open:not(.drawer-open) .bottom-dock {
+        left: calc((100vw - min(368px, 44vw)) / 2);
+        width: calc(100vw - min(388px, 46vw));
+      }
+    }
+    @media (max-width: 760px) {
+      body.drawer-open .bottom-dock,
       body.spatial-open:not(.drawer-open) .bottom-dock,
       body.spatial-open:not(.drawer-open) .transcript-panel {
-        left: 50%; width: min(700px, calc(100vw - 24px));
+        left: 50%; width: min(700px, calc(100vw - 20px));
+      }
+      body.drawer-open .speech-halo,
+      body.spatial-open:not(.drawer-open) .speech-halo {
+        display: none !important;
       }
       .stage-drawer, .spatial-stage {
-        left: 12px; right: 12px; width: auto; top: calc(88px + env(safe-area-inset-top, 0px));
-        bottom: calc(134px + env(safe-area-inset-bottom, 0px));
+        left: 10px; right: 10px; width: auto;
+        top: var(--hud-clear-top, calc(96px + env(safe-area-inset-top, 0px)));
+        bottom: calc(122px + env(safe-area-inset-bottom, 0px));
       }
+    }
+    @media (max-width: 560px) {
+      #btn-screen-share { display: none !important; }
+      .input-bar { gap: 5px; padding: 6px 7px; }
+      .mic-btn { width: 35px; height: 35px; font-size: 0.95rem; }
+      .talk-input { font-size: 0.86rem; }
+      .send-btn { padding: 8px 12px; font-size: 0.8rem; }
     }
 
     /* 21.5" UniFi Connect Wall-Display Kiosk Mode (/?kiosk=1) */
@@ -651,7 +700,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     </div>
     <form class="atelier-footbar" id="atelier-iterate-form">
       <span style="font-size:0.8rem; color:#7dd3fc; font-weight:700; white-space:nowrap;">✨ Samen doorbouwen:</span>
-      <input type="text" id="atelier-iterate-in" class="talk-input" style="background:rgba(2,6,23,0.78); border:1px solid var(--border); border-radius:999px; padding:7px 13px; font-size:0.84rem;" placeholder="Vraag Eva om deze webapp uit te breiden, aan te passen of iets nieuws in haar browser op te zoeken…" />
+      <input type="text" id="atelier-iterate-in" class="talk-input" style="background:rgba(2,6,23,0.78); border:1px solid var(--border); border-radius:999px; padding:7px 13px; font-size:0.84rem;" placeholder="Vraag Eva om aan te passen of uit te breiden…" />
       <button type="submit" class="send-btn" style="padding:7px 14px; font-size:0.8rem;">Pas aan ↵</button>
     </form>
   </section>
@@ -698,10 +747,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
   <!-- Astra-Class Multimodal Bottom Dock -->
   <footer class="bottom-dock" id="bottom-dock">
     <div class="chips-row" id="context-chips-row">
-      <button type="button" class="chip" data-action="autonomy-pulse">⚡ Laat Eva nu zelf iets onderzoeken &amp; bouwen</button>
-      <button type="button" class="chip" data-action="open-atelier">🎨 Open Creatie-Atelier &amp; Browser</button>
-      <button type="button" class="chip" data-say="Eva, open je eigen browser, zoek actuele informatie op die nu nuttig is voor Jaap en Lola, en bouw er direct een interactieve webapp van in je Atelier.">🌐 Zoek live in browser &amp; maak webapp</button>
-      <button type="button" class="chip" data-action="screen-copilot">🖥️ Kijk live mee op mijn scherm</button>
+      <button type="button" class="chip" data-action="autonomy-pulse">⚡ Onderneem zelf</button>
+      <button type="button" class="chip" data-action="open-atelier">🎨 Atelier</button>
+      <button type="button" class="chip" data-say="Eva, open je eigen browser, zoek actuele informatie op die nu nuttig is voor Jaap en Lola, en bouw er direct een interactieve webapp van in je Atelier.">🌐 Browser &amp; Webapp</button>
+      <button type="button" class="chip" data-action="screen-copilot">🖥️ Deel scherm</button>
     </div>
     <form class="input-bar" id="living-form">
       <button type="button" class="mic-btn" id="btn-mic" title="Start of stop een doorlopend live spraakgesprek (juniper WebRTC)">🎙️</button>
@@ -712,7 +761,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         type="text"
         class="talk-input"
         id="talk-input"
-        placeholder="Praat handsfree (🎙️), deel je scherm (🖥️) of vraag Eva iets te regelen…"
+        placeholder="Praat of typ tegen Eva…"
         autocomplete="off"
       />
       <button type="submit" class="send-btn" id="btn-send">Stuur ↵</button>
@@ -739,7 +788,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     let wakeRoomHearing = false;
     let codexPollTimer = null;
     let tgPollTimer = null;
-    let spatialVisible = true;
+    let spatialVisible = window.innerWidth > 760;
+    let activeSpatialTab = 'focus';
     let hasActiveSpatialCards = false;
     let astraStream = null;
     let astraMode = '';
@@ -1246,8 +1296,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         }
 
         // Shift camera right so 3D Eva stands gracefully on the left half when Drawer or Spatial Stage is open
-        const rightPanelActive = (activeDrawer || (spatialVisible && hasActiveSpatialCards)) && window.innerWidth > 980;
-        const shiftX = rightPanelActive ? (activeDrawer ? 0.42 : 0.36) : 0.0;
+        const rightPanelActive = (activeDrawer || (spatialVisible && hasActiveSpatialCards)) && window.innerWidth > 760;
+        const shiftX = rightPanelActive ? (window.innerWidth <= 1120 ? 0.34 : (activeDrawer ? 0.42 : 0.36)) : 0.0;
         camera.position.x += ((shiftX + pointerX * 0.06) - camera.position.x) * Math.min(1, dt * 4.2);
         camera.lookAt(shiftX * 0.82, 1.24, 0);
 
@@ -2040,16 +2090,28 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if (gen !== speechGen || wire.dc.readyState !== 'open') return;
 
       wire.awaitingNewAssistantTurn = true;
-      await new Promise(resolve => {
+      await new Promise((resolve, reject) => {
         let finished = false;
         const done = () => {
           if (finished) return;
           finished = true;
           clearTimeout(safetyTimer);
+          clearTimeout(turnStartTimer);
           if (wire.ttsDoneResolve === done) wire.ttsDoneResolve = null;
           resolve();
         };
+        const failStart = () => {
+          if (finished) return;
+          if (!wire.awaitingNewAssistantTurn || wire.inFlightAssistantTurn || ttsSpeaking) return;
+          finished = true;
+          clearTimeout(safetyTimer);
+          if (wire.ttsDoneResolve === done) wire.ttsDoneResolve = null;
+          sharedVoiceWireFailed = true;
+          sharedVoiceWireRetryAfter = Date.now() + 25000;
+          reject(new Error('webrtc_tts_no_turn'));
+        };
         wire.ttsDoneResolve = done;
+        const turnStartTimer = setTimeout(failStart, 2600);
         const safetyMs = Math.max(4500, Math.min(30000, clean.length * 120 + 4000));
         const safetyTimer = setTimeout(done, safetyMs);
         try {
@@ -3350,6 +3412,15 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }[c]));
     }
 
+    function renderSafeInlineLinks(raw) {
+      const escaped = escapeHtml(raw);
+      return escaped
+        .replace(/\\[([^\\]]+)\\]\\(((?:\\/creaties\\/[a-z0-9-]+|https?:\\/\\/[^\\s)"'<>]+))\\)/g, (_m, lbl, href) => {
+          return `<a href="${href}" target="_blank" rel="noopener" style="color:#7dd3fc;text-decoration:underline;font-weight:600;">${lbl}</a>`;
+        })
+        .replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');
+    }
+
     function pushHeardCard(change) {
       const stack = $('heard-stack');
       const el = document.createElement('div');
@@ -3411,7 +3482,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const modal = $('atelier-modal');
       if (!modal || modal.hidden || !stage) return;
       const auto = stage.autonomy || {};
-      const creations = Array.isArray(auto.creations) ? auto.creations : [];
+      const creations = (Array.isArray(auto.all_creations) && auto.all_creations.length)
+        ? auto.all_creations
+        : (Array.isArray(auto.creations) ? auto.creations : []);
       const browser = auto.browser || {};
       const tabsEl = $('atelier-tabs');
       const iframe = $('atelier-modal-iframe');
@@ -3454,8 +3527,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           if (browser.url) openExt.href = browser.url;
         }
         if (dlLink) dlLink.hidden = true;
+        const browserTitle = browser.title || browser.url || 'Eva’s Live Chromium Weergave';
         $('atelier-browser-meta').innerHTML = browser.active
-          ? `<div><strong style="color:#e0f2fe;font-size:0.92rem;">🌐 ${escapeHtml(browser.title || browser.url)}</strong><div style="font-size:0.76rem;color:#7dd3fc;">${escapeHtml(browser.url || '')}</div></div><span class="badge-ok">Headless Chromium Live</span>`
+          ? `<div><strong style="color:#e0f2fe;font-size:0.92rem;">🌐 ${escapeHtml(browserTitle)}</strong>${browser.url ? `<div style="font-size:0.76rem;color:#7dd3fc;">${escapeHtml(browser.url)}</div>` : ''}</div><span class="badge-ok">Headless Chromium Live</span>`
           : `<div style="color:var(--muted);font-size:0.86rem;">Eva heeft in deze sessie nog geen website geopend — geef hieronder een opdracht of klik op de autonome puls!</div>`;
         const bImg = $('atelier-browser-img');
         if (bImg) {
@@ -3518,35 +3592,43 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
     }
 
+    function syncTopHudClearance() {
+      const hud = document.querySelector('.top-hud');
+      if (!hud) return;
+      const bottomPx = Math.max(52, Math.ceil(hud.getBoundingClientRect().bottom + 8));
+      document.documentElement.style.setProperty('--hud-clear-top', `${bottomPx}px`);
+    }
+
     function renderSpatialStage() {
+      syncTopHudClearance();
       const wrap = $('spatial-stage');
       if (!wrap || !stage) return;
       const guestOn = !!(stage.household?.guest_mode_active);
       const sh = stage.channels?.smart_home || {};
-      const auto = guestOn ? { running: false, creations: [], missions: [], thoughts: [], browser: {} } : (stage.autonomy || {});
+      const auto = guestOn ? { running: false, creations: [], all_creations: [], missions: [], thoughts: [], browser: {} } : (stage.autonomy || {});
       const creations = Array.isArray(auto.creations) ? auto.creations : [];
+      const allCreations = Array.isArray(auto.all_creations) && auto.all_creations.length ? auto.all_creations : creations;
       const missions = Array.isArray(auto.missions) ? auto.missions : [];
       const thoughts = Array.isArray(auto.thoughts) ? auto.thoughts : [];
       const browser = auto.browser || {};
       const spCards = guestOn ? [] : (stage.spatial_cards || []);
       const fb = stage.family_board || { groceries: [], focus_items: [], pinned_note: {} };
 
-      const blocks = [];
-
-      // 1. Live Inline Repair Card when Home Assistant token returns HTTP 401
-      if (!guestOn && sh.enabled && sh.secret_present && sh.health_status === 'auth_invalid') {
+      const haBroken = !guestOn && sh.enabled && sh.secret_present && sh.health_status === 'auth_invalid';
+      let haAlertHtml = '';
+      if (haBroken) {
         const haUrl = (sh.url || 'http://homeassistant.local:8123').replace(/\\/+$/, '');
-        blocks.push(`
+        haAlertHtml = `
           <div class="spatial-card accent-amber">
             <div class="sp-head">
               <div class="sp-title">🔑 Home Assistant sleutel verlopen</div>
               <span style="font-size:0.7rem;color:#fde68a;font-weight:700;">HTTP 401</span>
             </div>
             <div class="sp-sub">
-              Home Assistant is bereikbaar op <code>${escapeHtml(haUrl)}</code>, maar weigert het huidige token. Plak hieronder direct een vers <em>Long-Lived Access Token</em>:
+              Home Assistant op <code>${escapeHtml(haUrl)}</code> weigert het huidige token. Plak direct een vers <em>Long-Lived Access Token</em>:
             </div>
             <div style="display:flex;gap:6px;margin-bottom:7px;">
-              <input id="inline-ha-tok" type="password" autocomplete="off" placeholder="Plak nieuw HA token…" style="flex:1;padding:8px 10px;border-radius:10px;background:rgba(2,6,23,0.82);border:1px solid rgba(245,158,11,0.45);color:#fff;font-size:0.81rem;" />
+              <input id="inline-ha-tok" type="password" autocomplete="off" placeholder="Plak nieuw HA token…" style="flex:1;min-width:0;padding:8px 10px;border-radius:10px;background:rgba(2,6,23,0.82);border:1px solid rgba(245,158,11,0.45);color:#fff;font-size:0.81rem;" />
               <button type="button" class="btn-primary" id="btn-inline-ha-fix" style="width:auto;padding:8px 13px;font-size:0.79rem;white-space:nowrap;">Herstel ↵</button>
             </div>
             <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.74rem;">
@@ -3554,12 +3636,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               <span id="inline-ha-msg" style="color:#cbd5e1;"></span>
             </div>
           </div>
-        `);
+        `;
       }
 
-      // 2. Project Astra Live Vision Co-Pilot Card (Screen Share or Live Camera)
+      let astraCardHtml = '';
       if (astraStream) {
-        blocks.push(`
+        astraCardHtml = `
           <div class="spatial-card accent-violet">
             <div class="sp-head">
               <div class="sp-title">${astraMode === 'screen' ? '🖥️ Scherm-Co-Pilot actief' : '📷 Live Camera-Co-Pilot'}</div>
@@ -3571,25 +3653,26 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             <video id="astra-preview-card-video" autoplay playsinline muted style="width:100%;max-height:175px;object-fit:cover;border-radius:12px;border:1px solid rgba(168,85,247,0.42);background:#020617;margin-bottom:7px;"></video>
             ${lastVisionSummary ? `<div style="font-size:0.78rem;color:#e9d5ff;line-height:1.42;margin-bottom:7px;padding:7px 9px;border-radius:10px;background:rgba(59,7,100,0.38);">👁️ ${escapeHtml(lastVisionSummary)}</div>` : ''}
             <div class="sp-actions">
-              <button type="button" class="sp-act-btn" id="btn-astra-analyze-now">🔍 Analyseer wat je nu ziet</button>
-              <button type="button" class="sp-act-btn" data-sp-say="Kijk op mijn gedeelde beeld en vat de belangrijkste punten of verbeterkansen samen op een interactieve kaart.">✨ Vat beeld samen op kaart</button>
+              <button type="button" class="sp-act-btn" id="btn-astra-analyze-now">🔍 Analyseer nu</button>
+              <button type="button" class="sp-act-btn" data-sp-say="Kijk op mijn gedeelde beeld en vat de belangrijkste punten samen op een interactieve kaart.">✨ Vat samen op kaart</button>
             </div>
           </div>
-        `);
+        `;
       }
 
-      // 3. Eva's Live Creation Atelier (`maak_en_publiceer_creatie`) — Real Interactive Webapps, Dashboards & Tools!
-      if (!guestOn && creations.length > 0) {
-        const topC = creations[0];
+      let atelierCardHtml = '';
+      const visibleCreations = creations.length ? creations : allCreations;
+      if (!guestOn && visibleCreations.length > 0) {
+        const topC = visibleCreations[0];
         const isHtmlApp = String(topC.media_type || '').startsWith('text/html');
-        const otherCreations = creations.slice(1, 5);
-        blocks.push(`
+        const otherCreations = allCreations.filter(x => x.slug !== topC.slug).slice(0, 4);
+        atelierCardHtml = `
           <div class="spatial-card accent-cyan">
             <div class="sp-head">
               <div class="sp-title">🎨 ${escapeHtml(topC.titel || topC.slug)}</div>
               <div style="display:flex;gap:5px;align-items:center;">
                 <span style="font-size:0.68rem;padding:2px 7px;border-radius:999px;background:rgba(16,185,129,0.22);border:1px solid rgba(16,185,129,0.5);color:#a7f3d0;font-weight:700;">ATELIER LIVE</span>
-                <button type="button" class="close-x" data-dismiss-creation="${escapeHtml(topC.slug)}" title="Verberg uit podium">✕</button>
+                ${creations.length > 0 ? `<button type="button" class="close-x" data-dismiss-creation="${escapeHtml(topC.slug)}" title="Verberg uit podium (blijft bewaard in Atelier)">✕</button>` : ''}
               </div>
             </div>
             ${topC.samenvatting ? `<div class="sp-sub" style="margin-bottom:6px;">${escapeHtml(topC.samenvatting)}</div>` : ''}
@@ -3608,21 +3691,21 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             </div>
             ${otherCreations.length ? `
               <div style="margin-top:8px;padding-top:7px;border-top:1px solid rgba(148,163,184,0.16);display:flex;flex-wrap:wrap;gap:5px;">
-                ${otherCreations.map(oc => `<button type="button" class="close-x" data-open-atelier="${escapeHtml(oc.slug)}" style="font-size:0.72rem;color:#bae6fd;">🎨 ${escapeHtml((oc.titel || oc.slug).slice(0, 28))}</button>`).join('')}
+                ${otherCreations.map(oc => `<button type="button" class="close-x" data-open-atelier="${escapeHtml(oc.slug)}" style="font-size:0.72rem;color:#bae6fd;">🎨 ${escapeHtml((oc.titel || oc.slug).slice(0, 26))}</button>`).join('')}
               </div>
             ` : ''}
           </div>
-        `);
+        `;
       }
 
-      // 4. Eva's Real Headless Chromium Browser Viewport (`bestuur_echte_browser`)
+      let browserCardHtml = '';
       if (!guestOn && browser.active) {
         let hostBadge = 'Chromium';
         try { if (browser.url) hostBadge = new URL(browser.url).hostname.replace(/^www\\./, ''); } catch (_e) {}
-        blocks.push(`
+        browserCardHtml = `
           <div class="spatial-card accent-violet">
             <div class="sp-head">
-              <div class="sp-title">🌐 ${escapeHtml((browser.title || 'Eva’s Eigen Browser').slice(0, 44))}</div>
+              <div class="sp-title">🌐 ${escapeHtml((browser.title || 'Eva’s Eigen Browser').slice(0, 42))}</div>
               <span style="font-size:0.69rem;color:#d8b4fe;font-weight:700;">${escapeHtml(hostBadge)}</span>
             </div>
             ${browser.has_screenshot ? `
@@ -3633,32 +3716,32 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 data-open-atelier="__browser__"
               />
             ` : ''}
-            ${browser.summary_preview ? `<div style="font-size:0.75rem;color:#cbd5e1;line-height:1.4;margin-bottom:6px;">${escapeHtml(browser.summary_preview.slice(0, 175))}${browser.summary_preview.length > 175 ? '…' : ''}</div>` : ''}
+            ${browser.summary_preview ? `<div style="font-size:0.75rem;color:#cbd5e1;line-height:1.4;margin-bottom:6px;">${escapeHtml(browser.summary_preview.slice(0, 160))}${browser.summary_preview.length > 160 ? '…' : ''}</div>` : ''}
             <div class="sp-actions">
               <button type="button" class="sp-act-btn" data-open-atelier="__browser__">🔍 Bekijk groot</button>
               ${browser.url ? `<a href="${escapeHtml(browser.url)}" target="_blank" rel="noopener" class="sp-act-btn" style="text-decoration:none;">↗ Open site</a>` : ''}
             </div>
           </div>
-        `);
+        `;
       }
 
-      // 5. Eva's Genuine Autonomous Mind, Self-Authored Thoughts & Missions (`beheer_autonome_missies`)
+      let autonomyCardHtml = '';
       if (!guestOn && stage.wizard_completed) {
         const topThought = thoughts[0] || null;
         const activeMissions = missions.slice(0, 3);
-        blocks.push(`
+        autonomyCardHtml = `
           <div class="spatial-card ${auto.running ? 'accent-violet' : 'accent-cyan'}">
             <div class="sp-head">
-              <div class="sp-title">🧭 Autonome Geest &amp; Eigen Initiatief</div>
+              <div class="sp-title">🧭 Autonome Geest &amp; Initiatief</div>
               <span style="font-size:0.7rem;font-weight:700;color:${auto.running ? '#e9d5ff' : '#7dd3fc'};">
-                ${auto.running ? '⚡ Bezig met bouwen…' : (creations.length ? `${creations.length} creatie(s)` : 'Actief')}
+                ${auto.running ? '⚡ Bezig…' : (allCreations.length ? `${allCreations.length} creatie(s)` : 'Actief')}
               </span>
             </div>
             ${topThought ? `
               <div style="padding:8px 10px;border-radius:12px;background:rgba(8,47,73,0.46);border:1px solid rgba(56,189,248,0.28);margin-bottom:7px;">
-                <div style="font-size:0.72rem;color:#7dd3fc;font-weight:700;margin-bottom:2px;">💭 Laatste eigen gedachte · ${escapeHtml(topThought.titel || 'Reflectie')}</div>
-                <div style="font-size:0.76rem;color:#e2e8f0;line-height:1.42;">${escapeHtml(topThought.tekst || '')}</div>
-                ${topThought.creatie_slug ? `<button type="button" class="sp-act-btn" data-open-atelier="${escapeHtml(topThought.creatie_slug)}" style="margin-top:6px;padding:4px 9px;font-size:0.71rem;">🎨 Open bijbehorende webapp</button>` : ''}
+                <div style="font-size:0.72rem;color:#7dd3fc;font-weight:700;margin-bottom:2px;">💭 ${escapeHtml(topThought.titel || 'Reflectie')}</div>
+                <div style="font-size:0.76rem;color:#e2e8f0;line-height:1.42;">${renderSafeInlineLinks(topThought.tekst || '')}</div>
+                ${topThought.creatie_slug ? `<button type="button" class="sp-act-btn" data-open-atelier="${escapeHtml(topThought.creatie_slug)}" style="margin-top:6px;padding:4px 9px;font-size:0.71rem;">🎨 Open webapp</button>` : ''}
               </div>
             ` : `
               <div class="sp-sub" style="margin-bottom:7px;">
@@ -3671,26 +3754,25 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                   <span>${m.status === 'afgerond' ? '✓' : '🎯'} ${escapeHtml(m.titel)}</span>
                   <span style="font-size:0.68rem;color:${m.status === 'afgerond' ? '#6ee7b7' : '#7dd3fc'};">${escapeHtml(m.status || 'actief')}</span>
                 </div>
-                ${m.volgende_stap_of_inzicht ? `<div style="font-size:0.73rem;color:#94a3b8;margin-top:2px;line-height:1.35;">${escapeHtml(m.volgende_stap_of_inzicht.slice(0, 140))}</div>` : ''}
+                ${m.volgende_stap_of_inzicht ? `<div style="font-size:0.73rem;color:#94a3b8;margin-top:2px;line-height:1.35;">${renderSafeInlineLinks(m.volgende_stap_of_inzicht.slice(0, 140))}</div>` : ''}
               </div>
             `).join('')}
             <form id="auto-pulse-form" style="display:flex;gap:5px;margin-top:7px;">
-              <input id="auto-focus-in" type="text" placeholder="Optioneel onderwerp (of laat Eva vrij kiezen)…" style="flex:1;min-width:0;padding:6px 9px;border-radius:9px;background:rgba(2,6,23,0.82);border:1px solid var(--border);color:#fff;font-size:0.76rem;" />
+              <input id="auto-focus-in" type="text" placeholder="Optioneel onderwerp…" style="flex:1;min-width:0;padding:6px 9px;border-radius:9px;background:rgba(2,6,23,0.82);border:1px solid var(--border);color:#fff;font-size:0.76rem;" />
               <button type="submit" class="btn-primary" id="btn-auto-pulse-now" ${auto.running ? 'disabled' : ''} style="width:auto;padding:6px 11px;font-size:0.75rem;white-space:nowrap;">
                 ${auto.running ? '⏳ Bezig…' : '⚡ Onderneem nu'}
               </button>
             </form>
           </div>
-        `);
+        `;
       }
 
-      // 6. Dynamic Generative Spatial Cards conjured by Eva (`toon_interactieve_kaart` & skills)
-      for (const c of spCards) {
+      const spatialCardHtmls = spCards.map(c => {
         const acc = ['cyan', 'emerald', 'amber', 'violet'].includes(c.accent) ? c.accent : 'cyan';
         const metrics = Array.isArray(c.metrics) ? c.metrics : [];
         const items = Array.isArray(c.items) ? c.items : [];
         const acties = Array.isArray(c.acties) ? c.acties : [];
-        blocks.push(`
+        return `
           <div class="spatial-card accent-${acc}">
             <div class="sp-head">
               <div class="sp-title">✨ ${escapeHtml(c.titel || 'Overzicht')}</div>
@@ -3725,17 +3807,17 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               </div>
             ` : ''}
           </div>
-        `);
-      }
+        `;
+      });
 
-      // 7. Shared Persistent Family Board (100% Real Jaap & Lola Items — Zero Hardcoded Demo Proposals!)
+      let familyBoardHtml = '';
       if (!guestOn && stage.wizard_completed) {
         const groceries = Array.isArray(fb.groceries) ? fb.groceries : [];
         const focusItems = Array.isArray(fb.focus_items) ? fb.focus_items : [];
         const noteTxt = fb.pinned_note?.text || '';
         const anyDone = groceries.some(g => g.done) || focusItems.some(f => f.done);
 
-        blocks.push(`
+        familyBoardHtml = `
           <div class="spatial-card accent-emerald">
             <div class="sp-head">
               <div class="sp-title">🏡 Gezinsbord · ${escapeHtml(stage.household?.owner_name || 'Jaap')}${(stage.household?.family_members || []).length ? ' &amp; ' + escapeHtml(stage.household.family_members.join(', ')) : ''}</div>
@@ -3770,11 +3852,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               <button type="submit" class="btn-ghost" style="padding:6px 10px;font-size:0.76rem;">+</button>
             </form>
           </div>
-        `);
+        `;
       }
 
-      hasActiveSpatialCards = blocks.length > 0;
-      const cardCountBadge = creations.length + (browser.active ? 1 : 0) + spCards.length + (astraStream ? 1 : 0) + ((sh.health_status === 'auth_invalid' && !guestOn) ? 1 : 0);
+      const anyContent = !!(haAlertHtml || astraCardHtml || atelierCardHtml || browserCardHtml || autonomyCardHtml || spatialCardHtmls.length || familyBoardHtml);
+      hasActiveSpatialCards = anyContent;
+      const cardCountBadge = allCreations.length + (browser.active ? 1 : 0) + spCards.length + (astraStream ? 1 : 0) + (haBroken ? 1 : 0);
       if ($('spatial-hud-label')) {
         $('spatial-hud-label').textContent = cardCountBadge > 0 ? `Atelier & Podium (${cardCountBadge})` : 'Gezinsbord';
       }
@@ -3785,14 +3868,53 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       wrap.hidden = !spatialVisible || !hasActiveSpatialCards || !!activeDrawer;
       document.body.classList.toggle('spatial-open', !wrap.hidden);
 
+      const blocks = [];
+      if (!guestOn && stage.wizard_completed) {
+        blocks.push(`
+          <div class="spatial-seg-bar">
+            <button type="button" class="spatial-seg-btn ${activeSpatialTab === 'focus' ? 'active' : ''}" data-seg-tab="focus">✨ Actueel</button>
+            <button type="button" class="spatial-seg-btn ${activeSpatialTab === 'atelier' ? 'active' : ''}" data-seg-tab="atelier">🎨 Atelier${allCreations.length ? ` (${allCreations.length})` : ''}</button>
+            <button type="button" class="spatial-seg-btn ${activeSpatialTab === 'gezin' ? 'active' : ''}" data-seg-tab="gezin">🧭 Geest &amp; Gezin</button>
+          </div>
+        `);
+        if (activeSpatialTab === 'atelier') {
+          if (atelierCardHtml) blocks.push(atelierCardHtml);
+          if (browserCardHtml) blocks.push(browserCardHtml);
+          if (!atelierCardHtml && !browserCardHtml && autonomyCardHtml) blocks.push(autonomyCardHtml);
+        } else if (activeSpatialTab === 'gezin') {
+          if (autonomyCardHtml) blocks.push(autonomyCardHtml);
+          if (familyBoardHtml) blocks.push(familyBoardHtml);
+        } else {
+          // 'focus': max 2 most relevant live cards above the fold — zero 6-card vertical wall!
+          if (astraCardHtml) blocks.push(astraCardHtml);
+          if (haAlertHtml) blocks.push(haAlertHtml);
+          if (creations.length > 0 && atelierCardHtml) {
+            blocks.push(atelierCardHtml);
+          } else if (spatialCardHtmls.length > 0) {
+            blocks.push(spatialCardHtmls[0]);
+          } else if (browserCardHtml) {
+            blocks.push(browserCardHtml);
+          } else if (autonomyCardHtml) {
+            blocks.push(autonomyCardHtml);
+          }
+          if (blocks.length <= 2 && !haAlertHtml && !astraCardHtml && familyBoardHtml && !spatialCardHtmls.length) {
+            blocks.push(familyBoardHtml);
+          }
+        }
+      } else if (astraCardHtml) {
+        blocks.push(astraCardHtml);
+      }
+
       const newHtml = blocks.join('');
       const sig = JSON.stringify({
+        tab: activeSpatialTab,
         guestOn,
         shHealth: sh.health_status,
         astraOn: !!astraStream,
         lastVisionSummary,
         creations: creations.map(c => [c.slug, c.updated_at]),
-        browser: [browser.active, browser.updated_at, browser.url],
+        allCreations: allCreations.map(c => [c.slug, c.updated_at]),
+        browser: [browser.active, browser.updated_at, browser.url, browser.title],
         autoRunning: !!auto.running,
         thoughts: thoughts.slice(0, 1).map(t => t.id),
         missions: missions.slice(0, 3).map(m => [m.missie_id, m.status, m.updated_at]),
@@ -3807,6 +3929,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
       lastSpatialSignature = sig;
       wrap.innerHTML = newHtml;
+
+      wrap.querySelectorAll('[data-seg-tab]').forEach(btn => {
+        btn.onclick = () => {
+          activeSpatialTab = btn.dataset.segTab || 'focus';
+          lastSpatialSignature = '';
+          renderSpatialStage();
+        };
+      });
 
       if (astraStream && $('astra-preview-card-video')) {
         $('astra-preview-card-video').srcObject = astraStream;
@@ -4172,6 +4302,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
       $('stage-drawer').hidden = false;
       document.body.classList.add('drawer-open');
+      syncTopHudClearance();
       renderSpatialStage();
       renderDrawer(kind);
     }
@@ -4184,18 +4315,22 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     }
 
     function buildSmartHomeSectionHtml(sh) {
-      const connected = !!(sh.enabled && sh.secret_present);
+      const authBad = sh.health_status === 'auth_invalid';
+      const connected = !!(sh.enabled && sh.secret_present && !authBad);
       const det = sh.lan_detected || {};
       const defaultUrl = (sh.url || det.url || 'http://homeassistant.local:8123').replace(/\\/+$/, '');
+      const statusBadge = authBad
+        ? '<span style="font-size:0.75rem;padding:4px 9px;border-radius:999px;background:rgba(120,53,15,0.78);border:1px solid rgba(245,158,11,0.7);color:#fde68a;font-weight:700;">⚠️ Token verlopen (HTTP 401)</span>'
+        : (connected
+            ? '<span class="badge-ok">✓ Actief gekoppeld</span>'
+            : (det.reachable
+                ? `<span class="badge-info">🟢 Gevonden op ${escapeHtml(det.ip || 'thuisnetwerk')}</span>`
+                : '<span style="font-size:0.76rem; color:var(--muted);">Nog niet gekoppeld</span>'));
       return `
         <div class="card-sec">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
             <strong style="font-size:0.92rem;">🏡 Home Assistant Koppeling</strong>
-            ${connected
-              ? '<span class="badge-ok">✓ Actief gekoppeld</span>'
-              : (det.reachable
-                  ? `<span class="badge-info">🟢 Gevonden op ${escapeHtml(det.ip || 'thuisnetwerk')}</span>`
-                  : '<span style="font-size:0.76rem; color:var(--muted);">Nog niet gekoppeld</span>')}
+            ${statusBadge}
           </div>
           <div style="padding:10px 12px; border-radius:12px; background:rgba(8,47,73,0.48); border:1px solid rgba(56,189,248,0.38); margin-bottom:10px;">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:6px;">
@@ -4399,7 +4534,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if (activeKey === 'auto') {
         if (pending && pending.service_kind && presets[pending.service_kind]) {
           activeKey = pending.service_kind;
-        } else if (!(sh.enabled && sh.secret_present) && sh.lan_detected?.reachable) {
+        } else if (sh.health_status === 'auth_invalid' || (!(sh.enabled && sh.secret_present) && sh.lan_detected?.reachable)) {
           activeKey = 'home_assistant';
         } else if (unifiDet.reachable) {
           activeKey = 'unifi_network';
@@ -5082,23 +5217,25 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           </div>
         `;
       } else {
-        const haOk = !!(sh.enabled && sh.secret_present);
+        const haAuthBad = sh.health_status === 'auth_invalid';
+        const haOk = !!(sh.enabled && sh.secret_present && !haAuthBad);
         const modItems = stage.modules?.items || [];
         const activeModCount = modItems.filter(m => m.enabled).length;
         const hv = stage.modules?.ha_voice || {};
         const hvOk = !!(hv.enabled && (hv.ha_auto_configured || hv.policy_active));
+        const ruleCnt = (hh.custom_rules || []).length;
         contentHtml = `
           <div class="card-sec">
             <strong style="display:block; font-size:0.98rem; margin-bottom:10px;">🚀 Stap 6 — Klaar voor Levend Contact!</strong>
             <div class="list-item"><span>🧠 AI-Brein</span><strong style="color:#6ee7b7;">${stage.ai_ready ? 'Actief' : 'Nog koppelen'}</strong></div>
             <div class="list-item"><span>👨‍👩‍👧 Gezin</span><strong>${escapeHtml(hh.owner_name || 'Jaap')}${(hh.family_members || []).length ? ' &amp; ' + escapeHtml(hh.family_members.join(', ')) : ''}</strong></div>
             <div class="list-item"><span>🎙️ Jouw stemherkenning</span><strong style="color:${ownerMember.voice_enrolled ? '#6ee7b7' : '#f59e0b'};">${ownerMember.voice_enrolled ? '✓ Ingeleerd (lokaal)' : 'Nog niet opgenomen'}</strong></div>
-            <div class="list-item"><span>✨ Karakter &amp; Regels</span><strong>${escapeHtml(eva.display_name || 'Eva')} (${(hh.custom_rules || []).length} afspraken)</strong></div>
+            <div class="list-item"><span>✨ Karakter &amp; Regels</span><strong>${escapeHtml(eva.display_name || 'Eva')} (${ruleCnt} ${ruleCnt === 1 ? 'afspraak' : 'afspraken'})</strong></div>
             <div class="list-item"><span>🧩 Actieve Modules</span><strong style="color:#6ee7b7;">${activeModCount} van ${modItems.length || 6} ingeschakeld</strong></div>
-            <div class="list-item"><span>🏡 Home Assistant</span><strong style="color:${haOk ? '#6ee7b7' : '#94a3b8'};">${haOk ? '✓ Actief verbonden' : 'Optioneel'}</strong></div>
+            <div class="list-item"><span>🏡 Home Assistant</span><strong style="color:${haAuthBad ? '#f59e0b' : (haOk ? '#6ee7b7' : '#94a3b8')};">${haAuthBad ? '⚠️ Sleutel verlopen (HTTP 401)' : (haOk ? '✓ Actief verbonden' : 'Optioneel')}</strong></div>
             <div class="list-item"><span>🔊 Hey Eva Huiskamerspeakers</span><strong style="color:${hvOk ? '#6ee7b7' : '#94a3b8'};">${hv.ha_auto_configured ? '✓ Gekoppeld in Home Assistant' : (hv.enabled ? '✓ Spraakmodule aan' : 'Optioneel')}</strong></div>
             <p style="font-size:0.81rem; color:var(--muted); line-height:1.45; margin:10px 0 0;">
-              Je kunt deze wizard op elk moment weer openen via <strong>🪄 Kennismaking / Wizard</strong> linksboven, of gewoon hardop tegen Eva zeggen wat je wilt aanpassen.
+              Je kunt deze wizard op elk moment weer openen via <strong>🎛️ Regie → Setup-Wizard</strong> rechtsboven, of gewoon hardop tegen Eva zeggen wat je wilt aanpassen.
             </p>
           </div>
           <div class="wiz-nav">
@@ -5621,7 +5758,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               <strong style="font-size:0.9rem;">✨ Actuele Gemoedstoestand</strong>
               <span class="badge-ok">${escapeHtml(org.mood_label_nl || 'Warm & betrokken')}</span>
             </div>
-            ${realThoughts[0] ? `<div style="font-size:0.82rem;color:#e0f2fe;line-height:1.45;margin-bottom:8px;">"${escapeHtml(realThoughts[0].tekst)}"</div>` : ''}
+            ${realThoughts[0] ? `<div style="font-size:0.82rem;color:#e0f2fe;line-height:1.45;margin-bottom:8px;">"${renderSafeInlineLinks(realThoughts[0].tekst)}"</div>` : ''}
             <button type="button" class="btn-primary" id="btn-org-pulse-now" ${auto.running ? 'disabled' : ''} style="margin-top:4px;">
               ${auto.running ? '⏳ Eva onderzoekt & bouwt nu zelfstandig…' : '⚡ Laat Eva nu zelf nadenken, browsen & iets bouwen'}
             </button>
@@ -6086,6 +6223,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     if ($('btn-avatar-mode-toggle')) {
       $('btn-avatar-mode-toggle').onclick = () => {
         setEvaAvatarMode(avatarMode === 'classic' ? 'entity' : 'classic');
+        if ($('command-hub-popover')) $('command-hub-popover').hidden = true;
       };
     }
     if ($('btn-open-atelier-hub')) {
@@ -6108,7 +6246,15 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         await sendLivingTurn({ text: ctxNote });
       };
     }
-    $('btn-smart-home').onclick = () => (activeDrawer === 'integrations' || activeDrawer === 'smart_home') ? closeDrawer() : openDrawer('integrations');
+    $('btn-smart-home').onclick = () => {
+      if (activeDrawer === 'integrations' || activeDrawer === 'smart_home') {
+        closeDrawer();
+      } else if (stage?.channels?.smart_home?.health_status === 'auth_invalid') {
+        openDrawer('smart_home', null, 'home_assistant');
+      } else {
+        openDrawer('integrations');
+      }
+    };
     $('btn-rules').onclick = () => activeDrawer === 'rules' ? closeDrawer() : openDrawer('rules');
     $('btn-family').onclick = () => activeDrawer === 'family' ? closeDrawer() : openDrawer('family');
     $('btn-voice-engine').onclick = () => activeDrawer === 'voice_engine' ? closeDrawer() : openDrawer('voice_engine');
@@ -6122,28 +6268,40 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       $('btn-spatial-toggle').onclick = () => {
         spatialVisible = !spatialVisible;
         if (spatialVisible && activeDrawer) closeDrawer();
+        lastSpatialSignature = '';
         renderSpatialStage();
       };
+    }
+
+    function toggleCommandPopover() {
+      const pop = $('command-hub-popover');
+      const btn = $('btn-command-hub');
+      if (!pop) return;
+      const nextOpen = pop.hidden;
+      if (nextOpen && btn) {
+        const rect = btn.getBoundingClientRect();
+        pop.style.top = Math.max(48, Math.round(rect.bottom + 6)) + 'px';
+      }
+      pop.hidden = !nextOpen;
     }
 
     if ($('btn-command-hub')) {
       $('btn-command-hub').onclick = ev => {
         ev.stopPropagation();
-        const pop = $('command-hub-popover');
-        pop.hidden = !pop.hidden;
+        toggleCommandPopover();
       };
     }
     document.addEventListener('click', ev => {
       const pop = $('command-hub-popover');
-      if (pop && !pop.hidden && !pop.contains(ev.target) && ev.target !== $('btn-command-hub')) {
+      const btn = $('btn-command-hub');
+      if (pop && !pop.hidden && !pop.contains(ev.target) && !(btn && btn.contains(ev.target))) {
         pop.hidden = true;
       }
     });
     document.addEventListener('keydown', ev => {
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
         ev.preventDefault();
-        const pop = $('command-hub-popover');
-        if (pop) pop.hidden = !pop.hidden;
+        toggleCommandPopover();
       } else if (ev.key === 'Escape') {
         if ($('atelier-modal') && !$('atelier-modal').hidden) {
           closeAtelierModal();
@@ -6414,7 +6572,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
     window.addEventListener('pagehide', () => closeUnifiedVoiceWire(true));
 
+    window.addEventListener('resize', () => syncTopHudClearance());
+
     async function boot() {
+      syncTopHudClearance();
       boot3DEva();
       const d = await refreshStage();
       if (!d) return;
