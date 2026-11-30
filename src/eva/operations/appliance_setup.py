@@ -76,6 +76,7 @@ from eva.operations.appliance_fastpath import (
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request
 from eva.operations.appliance_mcp_gateway import (
     UniversalIntegrationHub,
+    build_appliance_gateway_catalog,
     detect_local_unifi_console,
     ensure_gateway_runtime_files,
 )
@@ -441,8 +442,15 @@ class ApplianceSetupService:
             try:
                 if self._state_path().is_file():
                     self._sync_household_head_settings()
+                repaired = self._ensure_runtime_contracts_synced()
             except Exception:
-                pass
+                repaired = False
+            threading.Thread(
+                target=self._boot_self_heal_services,
+                args=(repaired,),
+                daemon=True,
+                name="eva-boot-self-heal",
+            ).start()
             self._realtime_hub.warm_standby_async(
                 self.runtime_root / "model-lease" / "auth.json",
                 self.codex_auth_file,
@@ -457,6 +465,50 @@ class ApplianceSetupService:
                 daemon=True,
                 name="eva-autonomous-mind",
             ).start()
+
+    def _ensure_runtime_contracts_synced(self) -> bool:
+        """Keep `mcp-gateway-catalog.json` and `household-research-policy.json` locked to current code & policies."""
+        changed = False
+        raw_priv = self.runtime_root / "private"
+        if not raw_priv.is_dir():
+            return False
+        priv_dir = _ensure_private_dir(raw_priv)
+        try:
+            cat_path = priv_dir / "mcp-gateway-catalog.json"
+            if cat_path.is_file() or (self.runtime_root / "runtime.env").is_file():
+                fresh_cat = canonical_json_bytes(build_appliance_gateway_catalog())
+                if not cat_path.is_file() or cat_path.read_bytes() != fresh_cat:
+                    if cat_path.is_file():
+                        os.chmod(cat_path, 0o600)
+                    atomic_write_private(cat_path, fresh_cat)
+                    changed = True
+        except Exception:
+            pass
+        try:
+            hv_path = priv_dir / "household-voice-policy.json"
+            if hv_path.is_file() and not hv_path.is_symlink():
+                hv_doc = _read_json_if_present(hv_path)
+                if isinstance(hv_doc, dict) and hv_doc.get("contract") == "HouseholdVoicePolicy/v1":
+                    if self._sync_household_research_policy_with_voice(hv_doc):
+                        changed = True
+        except Exception:
+            pass
+        return changed
+
+    def _boot_self_heal_services(self, contracts_repaired: bool) -> None:
+        """Auto-heal `eva2-local-gateway` and `eva2-local-core` on startup if sealed contracts drifted or Core is down."""
+        time.sleep(1.0)
+        if self.dry_run_apply or os.name == "nt" or not (self.runtime_root / "runtime.env").is_file():
+            return
+        try:
+            health = self._runtime_health()
+            if contracts_repaired or not health.get("core_ready"):
+                self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service"])
+                self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-gateway.service"])
+                time.sleep(1.0)
+                self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
+        except Exception:
+            pass
 
     @staticmethod
     def _prewarm_wizard_tts_cache() -> None:
@@ -5626,9 +5678,36 @@ class ApplianceSetupService:
             if m_res.returncode != 0:
                 err_s = (m_res.stderr or m_res.stdout or "").strip()[:240]
                 raise ApplianceSetupError(f"Kon update niet samenvoegen: {err_s}")
-            if os.name != "nt":
-                self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-gateway.service"])
-                self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
+
+        # Always regenerate `mcp-gateway-catalog.json` & sync `household-research-policy.json` using the NEW repo code
+        # on disk BEFORE restarting Core (even if `/usr/local/bin/update-eva` on an older machine ran an older script)!
+        if os.name != "nt":
+            sync_env = dict(os.environ)
+            sync_env["PYTHONPATH"] = str(repo_dir / "src")
+            subprocess.run(  # noqa: S603
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "from pathlib import Path; "
+                        "from eva.contracts.canonical_json import canonical_json_bytes; "
+                        "from eva.operations.appliance_mcp_gateway import build_appliance_gateway_catalog; "
+                        "from eva.operations.installer_identity_storage import atomic_write_private; "
+                        f"priv = Path({str(self.runtime_root / 'private')!r}); "
+                        "priv.is_dir() and atomic_write_private(priv / 'mcp-gateway-catalog.json', canonical_json_bytes(build_appliance_gateway_catalog()))"
+                    ),
+                ],
+                env=sync_env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10.0,
+            )
+            self._ensure_runtime_contracts_synced()
+            self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service"])
+            self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-gateway.service"])
+            time.sleep(0.8)
+            self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
 
         new_sha = (_git_rw(["rev-parse", "--short", "HEAD"], timeout_s=3.0).stdout or "").strip() or prev_sha
         restarting = False
@@ -6463,14 +6542,30 @@ class ApplianceSetupService:
         if (
             snap_now["ai_ready"]
             and not snap_now["core_ready"]
-            and not (self.runtime_root / "runtime.env").is_file()
             and not self.dry_run_apply
         ):
-            try:
-                self.apply_installation()
-                snap_now = self.living_stage_snapshot(base_origin=base_origin)
-            except Exception:
-                pass
+            if not (self.runtime_root / "runtime.env").is_file():
+                try:
+                    self.apply_installation()
+                    snap_now = self.living_stage_snapshot(base_origin=base_origin)
+                except Exception:
+                    pass
+            elif os.name != "nt":
+                # Auto-repair drifted MCP catalog / research policy & recover crashed Living Core on the fly!
+                try:
+                    self._ensure_runtime_contracts_synced()
+                    self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service"])
+                    self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-gateway.service"])
+                    time.sleep(0.6)
+                    self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
+                    deadline = time.monotonic() + 8.0
+                    while time.monotonic() < deadline:
+                        if self._runtime_health().get("core_ready"):
+                            break
+                        time.sleep(0.4)
+                    snap_now = self.living_stage_snapshot(base_origin=base_origin)
+                except Exception:
+                    pass
 
         # 4. Generate natural Dutch reply via Living Core (with instant response for pure local preference toggles)
         owner_nm = snap_now["household"]["owner_name"]

@@ -52,11 +52,15 @@ Ensure-WslKeepalive -WslExe $WslExe -Distro $distro -ScriptPath $PSCommandPath
 Write-Host "Eva-services controleren en starten..." -ForegroundColor Cyan
 $startSh = @'
 set -e
+systemctl reset-failed eva2-local-gateway.service eva2-local-core.service eva2-local-worker.service eva2-local-owner.service 2>/dev/null || true
+if systemctl list-unit-files eva2-local-gateway.service --no-legend 2>/dev/null | grep -q eva2-local-gateway.service; then
+  systemctl restart eva2-local-gateway.service 2>/dev/null || true
+  sleep 1
+fi
 for svc in \
   eva2-local-model-lease.service \
   eva2-local-hindsight-lease.service \
   eva2-local-hindsight-starter.service \
-  eva2-local-gateway.service \
   eva2-appliance-wizard.service \
   eva2-local-core.service \
   eva2-local-worker.service \

@@ -81,13 +81,48 @@ if [ "$(id -u)" -eq 0 ]; then
   fi
   if [ "$EVA_USER" != "root" ] && [ -d /etc/sudoers.d ]; then
     cat > /etc/sudoers.d/eva2-appliance << EOF
-$EVA_USER ALL=(root) NOPASSWD: /usr/local/bin/update-eva, /usr/local/bin/update-eva --skip-wizard-restart, /usr/bin/systemctl restart eva2-appliance-wizard.service, /usr/bin/systemctl enable eva2-local-core.service eva2-local-owner.service, /usr/bin/systemctl enable eva2-local-gateway.service, /usr/bin/systemctl restart eva2-local-gateway.service, /usr/bin/systemctl start eva2-local-gateway.service, /usr/bin/systemctl stop eva2-local-gateway.service, /usr/bin/systemctl enable eva2-local-worker.service, /usr/bin/systemctl restart eva2-local-worker.service, /usr/bin/systemctl start eva2-local-worker.service, /usr/bin/systemctl stop eva2-local-worker.service, /usr/bin/systemctl restart eva2-local-core.service, /usr/bin/systemctl start eva2-local-core.service, /usr/bin/systemctl stop eva2-local-core.service, /usr/bin/systemctl restart eva2-local-owner.service, /usr/bin/systemctl start eva2-local-owner.service, /usr/bin/systemctl stop eva2-local-owner.service, /usr/bin/systemctl restart eva2-local-core.service eva2-local-owner.service, /usr/bin/systemctl enable eva2-local-telegram.service, /usr/bin/systemctl restart eva2-local-telegram.service, /usr/bin/systemctl start eva2-local-telegram.service, /usr/bin/systemctl stop eva2-local-telegram.service
+$EVA_USER ALL=(root) NOPASSWD: /usr/local/bin/update-eva, /usr/local/bin/update-eva --skip-wizard-restart, /usr/bin/systemctl restart eva2-appliance-wizard.service, /usr/bin/systemctl enable eva2-local-core.service eva2-local-owner.service, /usr/bin/systemctl enable eva2-local-gateway.service, /usr/bin/systemctl restart eva2-local-gateway.service, /usr/bin/systemctl start eva2-local-gateway.service, /usr/bin/systemctl stop eva2-local-gateway.service, /usr/bin/systemctl enable eva2-local-worker.service, /usr/bin/systemctl restart eva2-local-worker.service, /usr/bin/systemctl start eva2-local-worker.service, /usr/bin/systemctl stop eva2-local-worker.service, /usr/bin/systemctl restart eva2-local-core.service, /usr/bin/systemctl reset-failed eva2-local-core.service, /usr/bin/systemctl start eva2-local-core.service, /usr/bin/systemctl stop eva2-local-core.service, /usr/bin/systemctl restart eva2-local-owner.service, /usr/bin/systemctl start eva2-local-owner.service, /usr/bin/systemctl stop eva2-local-owner.service, /usr/bin/systemctl restart eva2-local-core.service eva2-local-owner.service, /usr/bin/systemctl enable eva2-local-telegram.service, /usr/bin/systemctl restart eva2-local-telegram.service, /usr/bin/systemctl start eva2-local-telegram.service, /usr/bin/systemctl stop eva2-local-telegram.service
 EOF
     chmod 0440 /etc/sudoers.d/eva2-appliance
   fi
 
+  # Synchroniseer verzegelde MCP-catalogus & onderzoeksbeleid VOOR herstart van Core (voorkomt mcp_gateway.py:560 mismatch!)
+  EVA_PY="/home/$EVA_USER/.venvs/eva/bin/python"
+  if [ ! -x "$EVA_PY" ] && [ -x "/opt/eva2/.venv/bin/python" ]; then
+    EVA_PY="/opt/eva2/.venv/bin/python"
+  elif [ ! -x "$EVA_PY" ]; then
+    EVA_PY="$(command -v python3 || true)"
+  fi
+  if [ -n "$EVA_PY" ] && [ -d "/var/lib/eva2-local" ]; then
+    sudo -u "$EVA_USER" PYTHONPATH="$EVA_REPO_DIR/src" "$EVA_PY" -c '
+from pathlib import Path
+from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
+from eva.operations.appliance_mcp_gateway import build_appliance_gateway_catalog
+from eva.operations.installer_identity_storage import atomic_write_private
+import json
+rt = Path("/var/lib/eva2-local")
+priv = rt / "private"
+if priv.is_dir():
+    atomic_write_private(priv / "mcp-gateway-catalog.json", canonical_json_bytes(build_appliance_gateway_catalog()))
+    vp_p, rp_p = priv / "household-voice-policy.json", priv / "household-research-policy.json"
+    if vp_p.is_file() and rp_p.is_file():
+        vp = json.loads(vp_p.read_text(encoding="utf-8"))
+        rp = json.loads(rp_p.read_text(encoding="utf-8"))
+        if isinstance(vp, dict) and isinstance(rp, dict):
+            rp["state"] = "enabled" if vp.get("state") == "enabled" else "revoked"
+            rp["household_policy_id"] = str(vp["policy_id"])
+            rp["household_policy_sha256"] = canonical_sha256(vp)
+            rp["devices"] = dict(vp["devices"])
+            rp["effective_at"] = str(vp["effective_at"])
+            rp["expires_at"] = str(vp["expires_at"])
+            atomic_write_private(rp_p, (json.dumps(rp, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+' 2>/dev/null || true
+  fi
+
+  systemctl reset-failed eva2-local-gateway.service eva2-local-core.service eva2-local-worker.service eva2-local-owner.service 2>/dev/null || true
   systemctl restart eva2-local-gateway.service 2>/dev/null || true
-  if systemctl is-enabled --quiet eva2-local-core.service 2>/dev/null || systemctl is-active --quiet eva2-local-core.service 2>/dev/null; then
+  sleep 1
+  if systemctl is-enabled --quiet eva2-local-core.service 2>/dev/null || systemctl is-active --quiet eva2-local-core.service 2>/dev/null || [ -f /etc/systemd/system/eva2-local-core.service ]; then
     systemctl restart eva2-local-core.service 2>/dev/null || true
   fi
   if systemctl is-active --quiet eva2-local-worker.service 2>/dev/null; then

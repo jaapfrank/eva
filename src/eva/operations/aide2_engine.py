@@ -337,6 +337,24 @@ class Aide2SelfEvolutionEngine:
         }
 
         # Auto-restart down background services on Linux when sudo systemctl is available (never kill self!)
+        if auto_repair:
+            try:
+                from eva.contracts.canonical_json import canonical_json_bytes
+                from eva.operations.appliance_mcp_gateway import build_appliance_gateway_catalog
+                from eva.operations.installer_identity_storage import atomic_write_private
+
+                priv_dir = self.runtime_root / "private"
+                if priv_dir.is_dir():
+                    os.chmod(priv_dir, 0o700)
+                    cat_file = priv_dir / "mcp-gateway-catalog.json"
+                    fresh_cat = canonical_json_bytes(build_appliance_gateway_catalog())
+                    if cat_file.is_file() and cat_file.read_bytes() != fresh_cat:
+                        os.chmod(cat_file, 0o600)
+                        atomic_write_private(cat_file, fresh_cat)
+                        repaired_actions.append("Verzegelde `mcp-gateway-catalog.json` automatisch bijgewerkt")
+            except Exception:
+                pass
+
         if auto_repair and os.name != "nt" and shutil.which("systemctl"):
             svc_port_map = (
                 ("owner_proxy_44711", "eva2-local-owner.service"),
@@ -344,6 +362,13 @@ class Aide2SelfEvolutionEngine:
             )
             for key, unit_name in svc_port_map:
                 if not ports_status[key]:
+                    subprocess.run(
+                        ["sudo", "-n", "systemctl", "reset-failed", unit_name],  # noqa: S603,S607
+                        capture_output=True,
+                        text=True,
+                        timeout=6.0,
+                        check=False,
+                    )
                     res = subprocess.run(
                         ["sudo", "-n", "systemctl", "restart", unit_name],  # noqa: S603,S607
                         capture_output=True,

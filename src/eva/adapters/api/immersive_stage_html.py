@@ -2537,7 +2537,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     }
 
     let bgApplyRunning = false;
-    function setBackgroundStatusBanner(text, { isDone = false } = {}) {
+    function setBackgroundStatusBanner(text, { isDone = false, pillText = '' } = {}) {
       const pill = $('hud-bg-status');
       const banner = $('drawer-bg-banner');
       if (!text) {
@@ -2547,7 +2547,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
       if (pill) {
         pill.hidden = false;
-        pill.textContent = isDone ? '✅ Eva-kern actief' : '⏳ Eva start kern op…';
+        const rawLabel = pillText || String(text).trim();
+        pill.textContent = rawLabel.length > 42 ? rawLabel.slice(0, 41).trimEnd() + '…' : rawLabel;
       }
       if (banner) {
         banner.hidden = false;
@@ -2560,11 +2561,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     function runBackgroundApply(statusText = '⚙️ Eva start op de achtergrond haar AI-kern & geheugen op (~20 sec) — je kunt gewoon alvast doorgaan!') {
       if (bgApplyRunning) return;
       bgApplyRunning = true;
-      setBackgroundStatusBanner(statusText);
+      setBackgroundStatusBanner(statusText, { pillText: '⏳ Eva start kern op…' });
       fetch('/internal/v1/appliance/apply', { method: 'POST' })
         .then(() => refreshStage())
         .then(() => {
-          setBackgroundStatusBanner('✅ Eva’s AI-kern en geheugen draaien nu volledig actief!', { isDone: true });
+          setBackgroundStatusBanner('✅ Eva’s AI-kern en geheugen draaien nu volledig actief!', { isDone: true, pillText: '✅ Eva-kern actief' });
           setTimeout(() => { if (!bgApplyRunning) setBackgroundStatusBanner(''); }, 4500);
         })
         .catch(() => {

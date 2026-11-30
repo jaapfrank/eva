@@ -2312,6 +2312,19 @@ def test_aide2_self_healing_evolution_tree_and_atomic_self_update(tmp_path: Path
     assert rp2["household_policy_sha256"] == canonical_sha256(vp2)
     assert rp2["devices"] == {"assist_satellite.keuken": "b" * 32}
 
+    # 7. Stale `mcp-gateway-catalog.json` after git update is auto-repaired (prevents mcp_gateway.py:560 crash!)
+    from eva.adapters.api.immersive_stage_html import IMMERSIVE_STAGE_HTML
+    from eva.operations.appliance_mcp_gateway import build_appliance_gateway_catalog
+
+    cat_path = priv_dir / "mcp-gateway-catalog.json"
+    cat_path.write_text('{"contract":"EvaMcpGatewayProvider/v4","tools":[]}', encoding="utf-8")
+    assert svc._ensure_runtime_contracts_synced() is True
+    repaired_cat = json.loads(cat_path.read_text(encoding="utf-8"))
+    assert repaired_cat == build_appliance_gateway_catalog()
+    assert svc._ensure_runtime_contracts_synced() is False
+    assert "const rawLabel = pillText || String(text).trim();" in IMMERSIVE_STAGE_HTML
+
+
 
 
 
