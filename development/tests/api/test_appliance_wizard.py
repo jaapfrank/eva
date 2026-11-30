@@ -861,7 +861,22 @@ def test_persistent_sessions_loopback_auto_pair_universal_vault_and_self_buildin
             "bestuur_echte_browser",
             "maak_en_publiceer_creatie",
             "beheer_autonome_missies",
+            "aide2_zelfontwikkeling_en_herstel",
         }
+        aide2_rpc = adapter._call_tool(
+            "aide2_zelfontwikkeling_en_herstel",
+            {
+                "actie": "status_en_diagnose",
+                "doel_pad_of_id": "",
+                "hypothese_of_doel": "",
+                "nieuwe_code_of_json": "",
+                "test_cases_of_pytest": "",
+                "pas_direct_toe": False,
+            },
+            "rpc_aide2_01",
+        )
+        assert aide2_rpc["ok"] is True
+        assert "hardware" in aide2_rpc["checks"]
 
         # Verify Gezins-Kennisbank save, verbatim search, stage endpoint & delete
         kb_rpc_save = adapter._call_tool(
@@ -1694,8 +1709,10 @@ def test_phase3_phase4_unified_ha_skills_settings_and_pocket(tmp_path: Path) -> 
     rt_stub = SimpleNamespace(_dashboard_owner_principal_id="owner-jaap", _delegated_work_owner_service=None)
     actions = CameraPhotoConversationActions(lambda: rt_stub, buffer_factory=lambda: shared_buf)
     old_mp = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY")
+    old_sub = os.environ.get("EVA_SUBSCRIPTION_LLM_STATE_FILE")
     try:
         os.environ["EVA_MODEL_PROVIDER_DIRECTORY"] = str(hub.mp_dir)
+        os.environ.pop("EVA_SUBSCRIPTION_LLM_STATE_FILE", None)
         owner_turn = ConversationTurn.private(
             tenant_id="tenant:test",
             installation_id="install:test",
@@ -1714,6 +1731,10 @@ def test_phase3_phase4_unified_ha_skills_settings_and_pocket(tmp_path: Path) -> 
             os.environ.pop("EVA_MODEL_PROVIDER_DIRECTORY", None)
         else:
             os.environ["EVA_MODEL_PROVIDER_DIRECTORY"] = old_mp
+        if old_sub is None:
+            os.environ.pop("EVA_SUBSCRIPTION_LLM_STATE_FILE", None)
+        else:
+            os.environ["EVA_SUBSCRIPTION_LLM_STATE_FILE"] = old_sub
 
     # 4. Character & household-head sync preserves external household rules & custom tone cues
     service._sync_household_head_settings(
@@ -2073,7 +2094,7 @@ def test_hey_eva_maken_on_ha_401_and_multitab_proactive_broadcast(tmp_path: Path
         # and honestly conjures the Home Assistant token box on HTTP 401 instead of stalling!
         turn_res = client.post(
             "/internal/v1/appliance/living/turn",
-            json={"text": "Eva, kun je Hey Eva in Home Assistant maken?"},
+            json={"text": "Eva, kun je Hey Eva in Home Assistant koppelen?"},
         )
         assert turn_res.status_code == 200
         tdata = turn_res.json()
@@ -2122,6 +2143,176 @@ def test_hey_eva_maken_on_ha_401_and_multitab_proactive_broadcast(tmp_path: Path
         assert "Verse bananen" in grc_labels
     finally:
         ha_srv.shutdown()
+
+
+def test_aide2_self_healing_evolution_tree_and_atomic_self_update(tmp_path: Path) -> None:
+    """Verify Eva's AIDE2 engine captures faults, evolves skills across benchmark cases, and runs atomic self-updates with rollback."""
+    from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
+
+    svc = _service(tmp_path)
+    hub = UniversalIntegrationHub(svc.runtime_root)
+
+    # 1. Broken capability automatically records an open incident + failed draft node in AIDE2
+    broken = hub.handle_capability_tool(
+        {
+            "action": "create_or_update",
+            "capability_id": "warmtepomp_rendement",
+            "title": "Warmtepomp COP berekening",
+            "description": "Eerste poging met deling door nul bug",
+            "service_id": "",
+            "python_code": "def run_capability(ctx, params):\n    return {'cop': 10 / 0}\n",
+            "params_json": "{}",
+        }
+    )
+    assert broken["ok"] is False
+    assert hub.aide2.summary()["open_incidents_count"] == 1
+
+    # 2. AIDE2 `evolueer_vaardigheid` evaluates repaired candidate across multiple test cases, scores it, and resolves the incident!
+    evolved = hub.handle_aide2_tool(
+        {
+            "actie": "evolueer_vaardigheid",
+            "doel_pad_of_id": "warmtepomp_rendement",
+            "hypothese_of_doel": "Veilige nul-check + COP en besparing over meerdere temperaturen",
+            "nieuwe_code_of_json": (
+                "def run_capability(ctx, params):\n"
+                "    stroom = float(params.get('stroom_kw', 1.0)) or 0.001\n"
+                "    warmte = float(params.get('warmte_kw', 4.2))\n"
+                "    cop = round(warmte / stroom, 2)\n"
+                "    return {'cop': cop, 'zuinig': cop >= 3.5, 'samenvatting_nl': f'COP is {cop}'}\n"
+            ),
+            "test_cases_of_pytest": '[{"stroom_kw": 1.0, "warmte_kw": 4.5}, {"stroom_kw": 0, "warmte_kw": 3.0}]',
+            "pas_direct_toe": True,
+        }
+    )
+    assert evolved["ok"] is True
+    assert evolved["installed"] is True
+    assert evolved["passed_cases"] == 2
+    assert evolved["score"] >= 0.8
+    assert hub.aide2.summary()["open_incidents_count"] == 0
+
+    # 3. Eva can read her own codebase AND Atelier creations before modifying them
+    own_src = hub.handle_aide2_tool(
+        {
+            "actie": "lees_eigen_broncode",
+            "doel_pad_of_id": "operations/unified_sandbox.py",
+            "hypothese_of_doel": "",
+            "nieuwe_code_of_json": "1:120",
+            "test_cases_of_pytest": "",
+            "pas_direct_toe": False,
+        }
+    )
+    assert own_src["ok"] is True
+    assert "UnifiedSandboxEvaluator" in own_src["source_excerpt"]
+
+    # 4. Protected core boundary files are strictly refused by AIDE2 self-update
+    refused = hub.handle_aide2_tool(
+        {
+            "actie": "zelf_update_broncode",
+            "doel_pad_of_id": "application/conversation.py",
+            "hypothese_of_doel": "Verboden kernbestand",
+            "nieuwe_code_of_json": "x = 1\n",
+            "test_cases_of_pytest": "",
+            "pas_direct_toe": False,
+        }
+    )
+    assert refused["ok"] is False
+    assert refused["status"] == "protected_boundary_refused"
+
+    # 5. Sandboxed self-update rejects broken syntax safely, installs valid module atomically, and rolls back cleanly!
+    sandbox_eva = tmp_path / "mock_repo" / "src" / "eva"
+    (sandbox_eva / "operations").mkdir(parents=True)
+    (sandbox_eva / "__init__.py").write_text("", encoding="utf-8")
+    (sandbox_eva / "operations" / "__init__.py").write_text("", encoding="utf-8")
+    hub.aide2.repo_root = tmp_path / "mock_repo"
+    hub.aide2.eva_src_root = sandbox_eva
+
+    bad_patch = hub.handle_aide2_tool(
+        {
+            "actie": "zelf_update_broncode",
+            "doel_pad_of_id": "operations/custom_helper.py",
+            "hypothese_of_doel": "Syntaxfout test",
+            "nieuwe_code_of_json": "def kapot(:\n    pass\n",
+            "test_cases_of_pytest": "",
+            "pas_direct_toe": True,
+        }
+    )
+    assert bad_patch["ok"] is False
+    assert not (sandbox_eva / "operations" / "custom_helper.py").exists()
+
+    good_patch = hub.handle_aide2_tool(
+        {
+            "actie": "zelf_update_broncode",
+            "doel_pad_of_id": "operations/custom_helper.py",
+            "hypothese_of_doel": "Nieuwe geverifieerde hulpfunctie",
+            "nieuwe_code_of_json": "def verdubbel(n: int) -> int:\n    return n * 2\n",
+            "test_cases_of_pytest": "from eva.operations.custom_helper import verdubbel\nassert verdubbel(21) == 42",
+            "pas_direct_toe": True,
+        }
+    )
+    assert good_patch["ok"] is True
+    assert good_patch["installed"] is True
+    assert (sandbox_eva / "operations" / "custom_helper.py").is_file()
+
+    rb = hub.handle_aide2_tool(
+        {
+            "actie": "rollback_laatste_update",
+            "doel_pad_of_id": good_patch["update_id"],
+            "hypothese_of_doel": "",
+            "nieuwe_code_of_json": "",
+            "test_cases_of_pytest": "",
+            "pas_direct_toe": False,
+        }
+    )
+    assert rb["ok"] is True
+    assert not (sandbox_eva / "operations" / "custom_helper.py").exists()
+
+    # 6. Provisioning household voice policy keeps household-research-policy.json cryptographically locked
+    from eva.contracts.canonical_json import canonical_sha256
+
+    st_now = svc._load_state()
+    priv_dir = svc.runtime_root / "private"
+    priv_dir.mkdir(parents=True, exist_ok=True)
+    svc._write_budget_file(st_now)
+    lease_f = svc.runtime_root / "model-lease" / "auth.json"
+    lease_f.parent.mkdir(parents=True, exist_ok=True)
+    lease_f.write_text('{"tokens":{"access_token":"tok","account_id":"acc"}}', encoding="utf-8")
+
+    hv1 = svc._provision_household_voice_files(
+        st_now,
+        [{"satellite_id": "assist_satellite.woonkamer", "device_id": "a" * 32}],
+        enabled=True,
+    )
+    assert hv1["policy_changed"] is True
+    hr_path = priv_dir / "household-research-policy.json"
+    assert hr_path.is_file()
+    vp1 = json.loads(hv1["policy_path"].read_text(encoding="utf-8"))
+    rp1 = json.loads(hr_path.read_text(encoding="utf-8"))
+    assert rp1["household_policy_sha256"] == canonical_sha256(vp1)
+    assert rp1["devices"] == vp1["devices"]
+
+    # Repeated call with identical state is idempotent (no needless version bump)
+    hv_same = svc._provision_household_voice_files(
+        st_now,
+        [{"satellite_id": "assist_satellite.woonkamer", "device_id": "a" * 32}],
+        enabled=True,
+    )
+    assert hv_same["policy_changed"] is False
+    assert hv_same["research_policy_updated"] is False
+
+    # Updating satellites updates BOTH policies in lockstep so eva2-local-core never crashes on startup
+    hv2 = svc._provision_household_voice_files(
+        st_now,
+        [{"satellite_id": "assist_satellite.keuken", "device_id": "b" * 32}],
+        enabled=True,
+    )
+    assert hv2["policy_changed"] is True
+    assert hv2["research_policy_updated"] is True
+    vp2 = json.loads(hv2["policy_path"].read_text(encoding="utf-8"))
+    rp2 = json.loads(hr_path.read_text(encoding="utf-8"))
+    assert rp2["household_policy_sha256"] == canonical_sha256(vp2)
+    assert rp2["devices"] == {"assist_satellite.keuken": "b" * 32}
+
+
 
 
 

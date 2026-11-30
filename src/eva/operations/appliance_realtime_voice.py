@@ -262,7 +262,7 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         "2. Houd je gesproken antwoorden lekker vlot en bondig (meestal 1 tot 3 zinnen), zodat het een echt vlot heen-en-weer gesprek blijft.",
         "3. Geef op begroetingen, gezellige praatjes, grappen of algemene vragen METEEN direct antwoord zonder een tool aan te roepen.",
         "4. RAZENDSNELLE DIRECTE TOOLS (<0,1 sec!): Gebruik voor Home Assistant (temperatuur, weer, lampen lezen/aan/uit/dimmen, thermostaat, scènes) ALTIJD direct `snel_huis_lezen_of_bedienen`, en gebruik voor al gebouwde eigen Python-skills, gekoppelde kluis-diensten (UniFi, agenda, e-mail), de Gezins-Kennisbank (`soort='knowledge_bank'`), OF voor het aanzetten/uitzetten van jouw eigen Eva-modules en het koppelen van 'Hey Eva' in Home Assistant (`soort='vault_service'`, `naam_of_id='eva_modules'`, `operatie='connect_ha_hey_eva'` of `'enable_module'`, `parameters_json='{\"module_id\":\"voice\"}'`) ALTIJD direct `gebruik_eigen_vaardigheid_of_kluis`! Gebruik voor camera's ALTIJD `bekijk_camera_beeld` (`camera_hint='andere'` voor overige camera's, `camera_hint='alle'` voor alle camera's).",
-        "5. LOS-HET-ZELF-OP KETEN (ZEG NOOIT 'DAT KAN IK NIET'!): Vraagt het gezin iets waarvoor geen van de snelle tools past (bijv. schakelaars, mediaspelers, automatiseringen, internet opzoeken, een nieuwe dienst koppelen, een berekening of nieuwe Python-skill bouwen, of iets in je langetermijngeheugen)? Roep ALTIJD direct `raadpleeg_eva_kern_en_huis` aan met het volledige verzoek! Je diepe kern zoekt zelf de documentatie op, zet zo nodig modules aan, opent een veilig kluisvak of programmeert en draait zelf een nieuwe Python-skill.",
+        "5. LOS-HET-ZELF-OP & MAAK-HET-ZELF KETEN (ZEG NOOIT 'DAT KAN IK NIET'!): Vraagt het gezin om iets te maken, aan te passen, hardware/geluid/services te controleren, een complete Home Assistant Assist-spraakpijplijn of automatisering te bouwen, een bestaande Atelier-webapp te wijzigen of een nieuwe Python-skill te programmeren? Roep ALTIJD direct `raadpleeg_eva_kern_en_huis` aan met het volledige verzoek! Je diepe kern beschikt over `beheer_systeem_hardware_en_huis`, `maak_en_publiceer_creatie` (inclusief lezen & aanpassen van bestaande apps) en `build_and_run_capability`.",
         "6. TUSSENZINNETJES BIJ ZWARE ACTIES: Alleen bij `bekijk_camera_beeld` of `raadpleeg_eva_kern_en_huis` spreek je eerst kort een natuurlijk Nederlands tussenzinnetje uit ('Even op de camera kijken hoor…' of 'Even induiken hoor…'). Bij `snel_huis_lezen_of_bedienen` is dat zo snel (<0,1s) dat je meteen vlot het antwoord kunt geven.",
         "7. Verzin nooit zelf sensorwaarden, camerabeelden, e-mails of apparaatstatussen: haal ze altijd echt op via je tools.",
         f"Huidige huisstatus: Home Assistant is {ha_status}. Hey Eva huiskamerspeakers in Home Assistant: {hv_status_nl}. Eva-modules AAN: {', '.join(mods_on) if mods_on else 'standaard'}; UIT: {', '.join(mods_off) if mods_off else 'geen'}. Beschikbare camera's ({len(cam_list)}): {', '.join(cam_list) if cam_list else 'nog niet ontdekt (probeer bekijk_camera_beeld gerust)'}. Gekoppelde kluis-diensten: {', '.join(vault_svcs) if vault_svcs else 'nog geen'}. Zelfgebouwde skills (direct uitvoerbaar!): {', '.join(caps) if caps else '0'}. Gezins-Kennisbank naslagitems: {', '.join(kb_items) if kb_items else '0'}.",
@@ -298,7 +298,7 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         "Spreek altijd natuurlijk, warm, bondig Nederlands (Nederland) in de ik-vorm, zonder robottoon of opsommingen.",
         "Je gekoppelde backend is jouw eigen brein, geheugen, Home Assistant, camera's, kluis, modules en zelfbouw-vaardigheden — nooit een andere assistent.",
         "Reageer op begroetingen, bedankjes, gezellige korte praatjes en afscheid direct en natuurlijk zonder delegatie.",
-        "Voor ALLE inhoudelijke vragen of acties — slim huis (lampen, thermostaat, weer, sensoren), camera's of gedeeld scherm bekijken, het Gezinsbord (boodschappen & actiepunten voor Jaap en Lola), een interactieve ruimtelijke kaart op het scherm tonen, gezinsgeheugen, gezins-kennisbank, Eva-modules aanzetten, Hey Eva koppelen, UniFi, agenda, e-mail, internet/webpagina's opzoeken of een eigen Python-vaardigheid draaien/bouwen — roep je METEEN delegatie aan met het volledige verzoek van de spreker.",
+        "Voor ALLE inhoudelijke vragen of acties — iets maken of aanpassen, hardware/geluid/satellieten/services controleren, een complete Home Assistant spraakpijplijn of automatisering bouwen, slim huis bedienen, camera's bekijken, het Gezinsbord bijwerken, een bestaande Atelier-webapp lezen en wijzigen, een nieuwe webapp of Python-vaardigheid bouwen, Eva-modules/instellingen aanpassen, UniFi, agenda, e-mail of internet opzoeken — roep je METEEN delegatie aan met het volledige verzoek van de spreker.",
         "Zeg nooit 'dat kan ik niet' voordat je hebt gedelegeerd. Geef het teruggekomen antwoord natuurlijk en bondig in gesproken Nederlands door zonder interne termen of toolnamen op te lezen.",
         "BELANGRIJKE VOORLEESREGEL: Wanneer een interne commentary-instructie begint met 'Spreek exact uit:', lees dan uitsluitend die exacte Nederlandse tekst precies één keer warm en natuurlijk voor zonder iets toe te voegen, zonder te delegeren en zonder vervolgvraag — en blijf daarna stil luisteren.",
     ]
@@ -787,7 +787,22 @@ class _LoopbackEvaVoiceBridge:
         return raw[:4096]
 
     @staticmethod
-    def _build_sse_payload(reply_text: str, req_id: str) -> bytes:
+    def _build_sse_created_chunk(req_id: str) -> bytes:
+        init_ev = {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": {
+                "id": f"resp_{req_id}",
+                "object": "response",
+                "status": "in_progress",
+                "output": [],
+                "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            },
+        }
+        return f"event: response.created\ndata: {json.dumps(init_ev, ensure_ascii=False)}\n\n".encode("utf-8")
+
+    @staticmethod
+    def _build_sse_completion_chunks(reply_text: str, req_id: str, *, start_seq: int = 1) -> bytes:
         msg = {
             "id": f"msg_{req_id}",
             "type": "message",
@@ -804,7 +819,6 @@ class _LoopbackEvaVoiceBridge:
             "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
         }
         events = [
-            {"type": "response.created", "response": {**resp_obj, "status": "in_progress", "output": []}},
             {"type": "response.output_item.added", "output_index": 0, "item": {**msg, "status": "in_progress", "content": []}},
             {
                 "type": "response.content_part.added",
@@ -831,10 +845,14 @@ class _LoopbackEvaVoiceBridge:
             {"type": "response.completed", "response": resp_obj},
         ]
         chunks: list[bytes] = []
-        for seq, ev in enumerate(events):
-            ev["sequence_number"] = seq
+        for offset, ev in enumerate(events):
+            ev["sequence_number"] = start_seq + offset
             chunks.append(f"event: {ev['type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8"))
         return b"".join(chunks)
+
+    @classmethod
+    def _build_sse_payload(cls, reply_text: str, req_id: str) -> bytes:
+        return cls._build_sse_created_chunk(req_id) + cls._build_sse_completion_chunks(reply_text, req_id, start_seq=1)
 
     def ensure_started(self) -> str:
         with self._lock:
@@ -889,20 +907,49 @@ class _LoopbackEvaVoiceBridge:
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
-                    if not user_text:
-                        reply = "Sorry, ik verstond je net niet helemaal. Kun je dat nog eens zeggen?"
-                    else:
-                        try:
-                            reply = str(bridge._handler_fn(user_text) or "").strip() or "Geregeld!"
-                        except Exception:
-                            reply = "Sorry, er ging even iets mis bij het ophalen. Probeer het gerust nog een keer."
-                    payload = bridge._build_sse_payload(reply, uuid4().hex[:16])
+                    req_id = uuid4().hex[:16]
+                    self.close_connection = True
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Connection", "close")
                     self.end_headers()
-                    self.wfile.write(payload)
+                    try:
+                        self.wfile.write(bridge._build_sse_created_chunk(req_id))
+                        self.wfile.flush()
+                    except OSError:
+                        return
+
+                    if not user_text:
+                        reply = "Sorry, ik verstond je net niet helemaal. Kun je dat nog eens zeggen?"
+                    else:
+                        out_box: list[str] = []
+                        done_ev = threading.Event()
+
+                        def _run_delegation() -> None:
+                            try:
+                                out_box.append(str(bridge._handler_fn(user_text) or "").strip() or "Geregeld!")
+                            except Exception:
+                                out_box.append(
+                                    "Sorry, er ging even iets mis bij het uitvoeren. Probeer het gerust nog een keer."
+                                )
+                            finally:
+                                done_ev.set()
+
+                        threading.Thread(target=_run_delegation, daemon=True, name="eva-voice-deleg-work").start()
+                        while not done_ev.wait(timeout=3.5):
+                            try:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                            except OSError:
+                                return
+                        reply = out_box[0] if out_box else "Geregeld!"
+
+                    try:
+                        self.wfile.write(bridge._build_sse_completion_chunks(reply, req_id, start_seq=1))
+                        self.wfile.flush()
+                    except OSError:
+                        return
 
             srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
             srv.daemon_threads = True

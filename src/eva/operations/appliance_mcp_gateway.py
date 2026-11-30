@@ -53,6 +53,7 @@ from eva.application.home_proprioception import (
     is_safe_lan_ipv4,
 )
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
+from eva.operations.aide2_engine import Aide2SelfEvolutionEngine
 from eva.operations.installer_identity_storage import atomic_write_private
 
 _SERVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
@@ -525,6 +526,10 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "description": (
             "Voer een geverifieerde actie of uitlezing uit op een gekoppelde dienst in Eva's versleutelde kluis "
             "(geheimen worden binnen de kluisgrens toegevoegd en komen nooit in de chat): "
+            "- `home_assistant`: `operation='request'` (`params_json='{\"method\":\"GET\"|\"POST\"|\"DELETE\",\"path\":\"/api/...\",\"body\":{...}}'`) "
+            "  én `operation='ws_rpc'` (`params_json='{\"messages\":[{\"type\":\"assist_pipeline/pipeline/list\"}]}'`) om zelf volledige Assist-pijplijnen, "
+            "  automatiseringen, scènes, satelliet-selectoren en hardwarestatussen te bouwen of uit te lezen! "
+            "- `eva_modules`: `operation='status'|'enable_module'|'disable_module'|'connect_ha_hey_eva'|'modify_eva_setting'` "
             "- `unifi_network`: operations 'summary', 'clients' (wie is thuis / verbonden apparaten), 'devices', 'request' "
             "- `unifi_protect`: operations 'summary', 'cameras', 'events' (slimme detecties / deurbel / beweging), 'request' "
             "- `calendar`: operations 'today', 'upcoming' (komende afspraken), 'create_event' (summary, start_iso, end_iso, location) "
@@ -566,9 +571,10 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "wordt dat nog niet standaard ingebouwd is (bijv. een nieuwe apparaat-integratie, API-koppeling, "
             "slimme berekening of eigen workflow). "
             "- `action='list'`: toon al je zelfgebouwde vaardigheden. "
+            "- `action='inspect'`: lees de volledige Python-broncode (`python_code`) en beschrijving van een bestaande `capability_id` uit voordat je hem aanpast. "
             "- `action='create_or_update'`: schrijf Python-code met `def run_capability(ctx, params):` die een dict teruggeeft. "
             "  `ctx.http_json(method, path, body=None, headers=None)` gebruikt automatisch de versleutelde kluis-authenticatie van `service_id` "
-            "  (of publieke HTTPS als `service_id` leeg is), en `ctx.get_state()` / `ctx.set_state(dict)` bewaart status. "
+            "  (inclusief `service_id='home_assistant'`, of publieke HTTPS als `service_id` leeg is), en `ctx.get_state()` / `ctx.set_state(dict)` bewaart status. "
             "  De code wordt AST-gecontroleerd, live getest in een geïsoleerd proces met `params_json`, en blijvend opgeslagen! "
             "- `action='run'`: voer een eerder gemaakte `capability_id` uit met `params_json`."
         ),
@@ -581,7 +587,7 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "create_or_update", "run", "delete"],
+                    "enum": ["list", "inspect", "create_or_update", "run", "delete"],
                 },
                 "capability_id": {
                     "type": "string",
@@ -912,21 +918,88 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                         "document_rapport",
                         "data_csv",
                         "python_script",
+                        "overzicht_en_lees",
                     ],
                 },
                 "samenvatting": {
                     "type": "string",
                     "maxLength": 300,
-                    "description": "Korte Nederlandse omschrijving van wat deze creatie doet of bevat.",
+                    "description": "Korte Nederlandse omschrijving van wat deze creatie doet of bevat (of '' bij `overzicht_en_lees`).",
                 },
                 "inhoud": {
                     "type": "string",
-                    "minLength": 10,
+                    "minLength": 0,
                     "maxLength": 64000,
-                    "description": "Volledige broncode/inhoud (bij webapp/dashboard een compleet `<!doctype html>` document met werkende CSS & JS).",
+                    "description": "Volledige broncode/inhoud (bij `overzicht_en_lees` leeg '' om een bestaande `slug` of alle creaties uit te lezen voordat je hem aanpast!).",
                 },
             },
             "required": ["slug", "titel", "soort", "samenvatting", "inhoud"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "aide2_zelfontwikkeling_en_herstel",
+        "operation_kind": "invoke",
+        "description": (
+            "Eva's eigen AIDE² Zelf-Ontwikkelings-, Zelfherstel- & Atomaire Zelf-Update Engine (`UnifiedSandboxEvaluator` + `AtomicOverlayInstaller`): "
+            "Gebruik deze tool zodra je ergens op vastloopt, een fout zelf wilt herstellen, hardware/services wilt diagnosticeren, "
+            "een vaardigheid iteratief via AIDE² boomzoektocht (`draft -> debug -> improve`) wilt verbeteren, of een echte code-update voor jezelf wilt maken: "
+            "- `actie='status_en_diagnose'`: controleer hardware (CPU/RAM/schijf/audio/Vosk/camera), services, model-lease, Home Assistant-brug en openstaande foutincidenten, en voer direct automatisch zelfherstel uit. "
+            "- `actie='lees_eigen_broncode'`: lees elk eigen Python-bestand onder `src/eva/` (`doel_pad_of_id='operations/appliance_fastpath.py'`, `nieuwe_code_of_json='1:200'`), of lees een capability/Atelier-creatie uit. "
+            "- `actie='evolueer_vaardigheid'`: evalueer een Python-capability over meerdere benchmark-testgevallen (`test_cases_of_pytest` als JSON-lijst), bereken een AIDE² kwaliteitsscore in de zoekboom en promoveer de beste versie. "
+            "- `actie='zelf_update_broncode'`: test een eigen Python-patch of nieuwe module onder `src/eva/` geïsoleerd in `UnifiedSandboxEvaluator` (AST + import-closure + validatie/pytest) en installeer hem bij `pas_direct_toe=true` atomair met automatische rollback-backup! "
+            "- `actie='rollback_laatste_update'`: draai de laatste (of opgegeven `doel_pad_of_id`) zelf-update veilig terug."
+        ),
+        "completion_guidance": (
+            "Leg helder en concreet in natuurlijk Nederlands uit wat je via AIDE² hebt gediagnosticeerd, hersteld, "
+            "getest in de sandbox of bijgewerkt (inclusief de echte test-/score-uitkomst)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "actie": {
+                    "type": "string",
+                    "enum": [
+                        "status_en_diagnose",
+                        "lees_eigen_broncode",
+                        "evolueer_vaardigheid",
+                        "zelf_update_broncode",
+                        "rollback_laatste_update",
+                    ],
+                },
+                "doel_pad_of_id": {
+                    "type": "string",
+                    "maxLength": 160,
+                    "description": "Relatief pad onder `src/eva/` (bijv. 'operations/appliance_fastpath.py'), `capability_id`, `update_id`, of '' bij status_en_diagnose.",
+                },
+                "hypothese_of_doel": {
+                    "type": "string",
+                    "maxLength": 300,
+                    "description": "Concrete AIDE² hypothese of verbeterdoel voor deze stap (of '').",
+                },
+                "nieuwe_code_of_json": {
+                    "type": "string",
+                    "maxLength": 64000,
+                    "description": "Volledige nieuwe Python-broncode (of JSON-map `{\"operations/x.py\":\"...\"}` bij multi-file update, of regelbereik `'1:200'` bij `lees_eigen_broncode`).",
+                },
+                "test_cases_of_pytest": {
+                    "type": "string",
+                    "maxLength": 8192,
+                    "description": "JSON-lijst van benchmark-inputs `[{\"x\":1}]` bij `evolueer_vaardigheid`, of `development/tests/...` pytest-pad bij `zelf_update_broncode`, of ''.",
+                },
+                "pas_direct_toe": {
+                    "type": "boolean",
+                    "description": "Zet op `true` om een in de sandbox geslaagde update/verbetering direct atomair te installeren (met automatische rollback bij fouten).",
+                },
+            },
+            "required": [
+                "actie",
+                "doel_pad_of_id",
+                "hypothese_of_doel",
+                "nieuwe_code_of_json",
+                "test_cases_of_pytest",
+                "pas_direct_toe",
+            ],
             "additionalProperties": False,
         },
     },
@@ -1072,6 +1145,7 @@ class UniversalIntegrationHub:
         self.browser_shot_file = self.mp_dir / "browser-live-shot.jpg"
         self.gateways_file = self.mp_dir / "mcp-registered-gateways.json"
         self.skills_index_file = self.mp_dir / "skills-index.json"
+        self.aide2 = Aide2SelfEvolutionEngine(runtime_root=self.runtime_root)
         self._lock = threading.Lock()
 
     def _sync_unified_skills_index(self) -> None:
@@ -1903,15 +1977,215 @@ class UniversalIntegrationHub:
         finally:
             conn.close()
 
+    def _exec_home_assistant_direct(self, operation: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Execute authenticated REST or WebSocket (`ws_rpc`) calls on Home Assistant inside the vault boundary."""
+        tok_file = self.runtime_root / "secrets" / "home-assistant-token"
+        ha_url = os.environ.get("EVA_HOME_ASSISTANT_URL", "").strip()
+        for st_cand in (
+            Path("/var/lib/eva2-appliance/appliance-state.json"),
+            self.runtime_root.parent / "eva2-appliance" / "appliance-state.json",
+        ):
+            if st_cand.is_file():
+                try:
+                    st_doc = json.loads(st_cand.read_text(encoding="utf-8"))
+                    ha_url = str((st_doc.get("modules") or {}).get("smart_home", {}).get("url") or ha_url).strip()
+                    break
+                except Exception:
+                    pass
+        ha_url = (ha_url or "http://homeassistant.local:8123").rstrip("/")
+        if not tok_file.is_file():
+            return {
+                "ok": False,
+                "status": "needs_credentials",
+                "service_id": "home_assistant",
+                "base_url": ha_url,
+                "message_nl": "Home Assistant-token ontbreekt nog in de kluis; roep `request_owner_connection` aan voor `home_assistant`.",
+            }
+        token = tok_file.read_text(encoding="utf-8").strip()
+        op = (operation or "request").strip().lower()
+
+        if op == "ws_rpc":
+            import struct
+
+            messages = params.get("messages")
+            if not isinstance(messages, list) or not messages:
+                return {
+                    "ok": False,
+                    "message_nl": "Geef `messages` op als lijst van Home Assistant WebSocket commando's (bijv. `[{\"type\":\"assist_pipeline/pipeline/list\"}]`).",
+                }
+            parsed = urlsplit(ha_url)
+            host = parsed.hostname or "127.0.0.1"
+            is_tls = parsed.scheme == "https"
+            port = parsed.port or (443 if is_tls else 8123)
+            ws_path = f"{parsed.path.rstrip('/')}/api/websocket"
+            raw_sock: socket.socket | ssl.SSLSocket | None = None
+            try:
+                tcp = socket.create_connection((host, port), timeout=4.0)
+                raw_sock = self._ssl_context(False).wrap_socket(tcp, server_hostname=host) if is_tls else tcp
+                raw_sock.settimeout(4.0)
+                ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+                handshake = (
+                    f"GET {ws_path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+                raw_sock.sendall(handshake)
+                hdr_buf = bytearray()
+                while b"\r\n\r\n" not in hdr_buf:
+                    ch = raw_sock.recv(4096)
+                    if not ch:
+                        raise ConnectionError("WebSocket handshake onverwacht gesloten")
+                    hdr_buf.extend(ch)
+                hdr_part, leftover = bytes(hdr_buf).split(b"\r\n\r\n", 1)
+                if b" 101 " not in hdr_part.splitlines()[0]:
+                    raise ConnectionError("Server weigerde WebSocket upgrade")
+                rx_buf = bytearray(leftover)
+
+                def _read_exact(n: int) -> bytes:
+                    while len(rx_buf) < n:
+                        more = raw_sock.recv(8192)
+                        if not more:
+                            raise EOFError("ws closed")
+                        rx_buf.extend(more)
+                    out_b = bytes(rx_buf[:n])
+                    del rx_buf[:n]
+                    return out_b
+
+                def _ws_recv() -> dict[str, Any]:
+                    while True:
+                        b0, b1 = _read_exact(2)
+                        opcode = b0 & 0x0F
+                        masked = bool(b1 & 0x80)
+                        ln = b1 & 0x7F
+                        if ln == 126:
+                            ln = struct.unpack("!H", _read_exact(2))[0]
+                        elif ln == 127:
+                            ln = struct.unpack("!Q", _read_exact(8))[0]
+                        mk = _read_exact(4) if masked else b""
+                        pl = bytearray(_read_exact(ln))
+                        if masked:
+                            for i in range(ln):
+                                pl[i] ^= mk[i & 3]
+                        if opcode == 0x8:
+                            raise EOFError("ws close")
+                        if opcode == 0x9:
+                            mp = os.urandom(4)
+                            raw_sock.sendall(bytes([0x8A, 0x80 | len(pl)]) + mp + bytes(pl[i] ^ mp[i & 3] for i in range(len(pl))))
+                            continue
+                        if opcode == 0x1:
+                            obj = json.loads(pl.decode("utf-8", errors="replace"))
+                            return obj if isinstance(obj, dict) else {}
+
+                def _ws_send(obj: dict[str, Any]) -> None:
+                    d = json.dumps(obj).encode("utf-8")
+                    mk = os.urandom(4)
+                    n = len(d)
+                    hdr = bytearray([0x81])
+                    if n < 126:
+                        hdr.append(0x80 | n)
+                    elif n < 65536:
+                        hdr.append(0x80 | 126)
+                        hdr.extend(struct.pack("!H", n))
+                    else:
+                        hdr.append(0x80 | 127)
+                        hdr.extend(struct.pack("!Q", n))
+                    raw_sock.sendall(bytes(hdr) + mk + bytes(d[i] ^ mk[i & 3] for i in range(n)))
+
+                _ = _ws_recv()
+                _ws_send({"type": "auth", "access_token": token})
+                auth_reply = _ws_recv()
+                if auth_reply.get("type") != "auth_ok":
+                    self.aide2.record_incident(
+                        source="home_assistant_ws",
+                        error_text=f"Home Assistant WebSocket weigerde token op {ha_url} ({auth_reply.get('type')})",
+                    )
+                    return {
+                        "ok": False,
+                        "status": "auth_invalid",
+                        "base_url": ha_url,
+                        "message_nl": f"Home Assistant op {ha_url} weigerde het opgeslagen token bij WebSocket-authenticatie (401/auth_invalid).",
+                    }
+                results: list[dict[str, Any]] = []
+                for idx, msg_in in enumerate(messages[:16], start=1):
+                    if not isinstance(msg_in, dict) or not msg_in.get("type"):
+                        continue
+                    msg_type = str(msg_in["type"]).lower()
+                    if any(bad in msg_type for bad in ("lock", "alarm_control_panel", "shell_command")):
+                        results.append({"id": idx, "success": False, "error": "blocked_domain"})
+                        continue
+                    cmd = {**msg_in, "id": idx}
+                    _ws_send(cmd)
+                    results.append(_ws_recv())
+                self.aide2.mark_incident_resolved("home_assistant", "Succesvolle Home Assistant WebSocket-actie")
+                return {"ok": True, "base_url": ha_url, "results": results}
+            except Exception as exc:
+                self.aide2.record_incident(source="home_assistant_ws", error_text=str(exc))
+                return {"ok": False, "base_url": ha_url, "message_nl": f"Home Assistant WebSocket fout: {exc}"}
+            finally:
+                if raw_sock is not None:
+                    try:
+                        raw_sock.close()
+                    except Exception:
+                        pass
+
+        # Default: authenticated REST `/api/...`
+        method = str(params.get("method") or ("GET" if op == "summary" else "GET")).upper()
+        if method not in {"GET", "POST", "PUT", "DELETE"}:
+            return {"ok": False, "message_nl": "Alleen GET/POST/PUT/DELETE toegestaan op Home Assistant REST API"}
+        path = str(params.get("path") or ("/api/states" if op == "summary" else "/api/"))
+        if not path.startswith("/api"):
+            path = "/api/" + path.lstrip("/")
+        low_path = path.lower()
+        if method != "GET" and any(
+            f"/api/services/{bad}/" in low_path for bad in ("lock", "alarm_control_panel", "shell_command")
+        ):
+            return {"ok": False, "message_nl": "Veiligheidsgrens: sloten, alarm en shell_command zijn geblokkeerd."}
+        body = params.get("body")
+        body_bytes = json.dumps(body).encode("utf-8") if body is not None else None
+        hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        if body_bytes is not None:
+            hdrs["Content-Type"] = "application/json"
+        st, _, raw = self._http_request(ha_url, method, path, headers=hdrs, body_bytes=body_bytes, verify_tls=False)
+        txt = raw.decode("utf-8", errors="replace")[:40_000]
+        if st in {401, 403}:
+            self.aide2.record_incident(
+                source="home_assistant_rest",
+                error_text=f"Home Assistant op {ha_url} gaf HTTP {st} op {method} {path} (token ongeldig/ingetrokken).",
+            )
+            return {
+                "ok": False,
+                "http_status": st,
+                "status": "auth_invalid",
+                "base_url": ha_url,
+                "message_nl": (
+                    f"Home Assistant op {ha_url} gaf HTTP {st} Unauthorized op `{path}` — "
+                    "het eerder opgeslagen token wordt door Home Assistant geweigerd."
+                ),
+            }
+        try:
+            data: Any = json.loads(txt) if txt else {}
+        except ValueError:
+            data = {"raw_text": txt[:8000]}
+        if st < 400:
+            self.aide2.mark_incident_resolved("home_assistant", f"HTTP {st} op {path}")
+        return {
+            "ok": st < 400,
+            "http_status": st,
+            "base_url": ha_url,
+            "data": data,
+            "summary_nl": f"Home Assistant `{method} {path}` -> HTTP {st}.",
+        }
+
     def execute_service(self, service_id: str, operation: str, params: dict[str, Any]) -> dict[str, Any]:
         sid = _slugify_id(service_id)
-        if sid in {"eva_modules", "modules", "ha_hey_eva", "hey_eva", "spraak_module"}:
+        if sid in {"eva_modules", "modules", "ha_hey_eva", "hey_eva", "spraak_module", "eva_appliance"}:
             eff_op = (
                 "connect_ha_hey_eva"
                 if sid in {"ha_hey_eva", "hey_eva", "spraak_module"} and operation in {"summary", "connect", "link", ""}
                 else operation
             )
             return self._call_loopback_module_action(eff_op, params)
+        if sid in {"home_assistant", "slim_huis", "ha"} and self._load_service_cfg(sid) is None:
+            return self._exec_home_assistant_direct(operation, params)
         cfg = self._load_service_cfg(sid)
         if cfg is None:
             return {
@@ -2101,6 +2375,26 @@ class UniversalIntegrationHub:
             return {"ok": False, "message_nl": "Ongeldige capability_id"}
         cap_file = self.capabilities_dir / f"{cid}.json"
 
+        if action == "inspect":
+            rec = _read_private_json(cap_file, {})
+            if not rec.get("python_code"):
+                return {
+                    "ok": False,
+                    "status": "not_found",
+                    "capability_id": cid,
+                    "available_capabilities": self.list_capabilities(),
+                    "message_nl": f"Vaardigheid '{cid}' niet gevonden.",
+                }
+            return {
+                "ok": True,
+                "capability_id": cid,
+                "title": str(rec.get("title") or cid),
+                "description": str(rec.get("description") or ""),
+                "service_id": str(rec.get("service_id") or ""),
+                "python_code": str(rec.get("python_code") or ""),
+                "updated_at": str(rec.get("updated_at") or ""),
+            }
+
         if action == "delete":
             if cap_file.is_file():
                 cap_file.unlink()
@@ -2117,6 +2411,8 @@ class UniversalIntegrationHub:
         if action == "create_or_update":
             code = str(args.get("python_code") or "")
             sid = _slugify_id(str(args.get("service_id") or "")) if str(args.get("service_id") or "").strip() else ""
+            existed_before = cap_file.is_file()
+            t0 = time.monotonic()
             try:
                 test_out = self._run_isolated_capability(
                     capability_id=cid,
@@ -2125,12 +2421,30 @@ class UniversalIntegrationHub:
                     params=params,
                 )
             except Exception as exc:
+                err_s = str(exc)
+                self.aide2.record_incident(
+                    source=f"capability:{cid}",
+                    error_text=err_s,
+                    context={"action": "create_or_update", "service_id": sid},
+                )
+                self.aide2.record_aide2_node(
+                    tree_id=f"cap_{cid}",
+                    goal=str(args.get("title") or cid),
+                    target_kind="capability",
+                    stage="debug" if existed_before else "draft",
+                    hypothesis=str(args.get("description") or "Kandidaat vaardigheid"),
+                    passed=False,
+                    score=0.0,
+                    candidate_sha256=hashlib.sha256(code.encode("utf-8")).hexdigest(),
+                    error_trace=err_s,
+                )
                 return {
                     "ok": False,
                     "status": "verification_failed",
                     "capability_id": cid,
-                    "message_nl": f"Test van nieuwe vaardigheid mislukte: {exc}",
+                    "message_nl": f"Test van nieuwe vaardigheid mislukte (vastgelegd in AIDE² voor direct herstel): {err_s}",
                 }
+            elapsed_ms = round((time.monotonic() - t0) * 1000)
             code_sha = hashlib.sha256(code.encode("utf-8")).hexdigest()
             now_iso = _utc_now_iso()
             record = {
@@ -2147,12 +2461,25 @@ class UniversalIntegrationHub:
             }
             _write_private_json(cap_file, record)
             self._sync_unified_skills_index()
+            self.aide2.mark_incident_resolved(f"capability:{cid}", "Geverifieerd en opgeslagen")
+            aide_node = self.aide2.record_aide2_node(
+                tree_id=f"cap_{cid}",
+                goal=record["title"],
+                target_kind="capability",
+                stage="improve" if existed_before else "draft",
+                hypothesis=record["description"],
+                passed=True,
+                score=round(min(1.0, 0.85 + 0.15 * max(0.0, 1.0 - elapsed_ms / 2000.0)), 4),
+                candidate_sha256=code_sha,
+                metrics={"latency_ms": elapsed_ms, "keys": len(test_out)},
+            )
             return {
                 "ok": True,
                 "status": "created_and_verified",
                 "capability_id": cid,
                 "code_sha256": code_sha,
                 "test_output": test_out,
+                "aide2_node": aide_node,
             }
 
         if action == "run":
@@ -2174,7 +2501,8 @@ class UniversalIntegrationHub:
                     params=params,
                 )
             except Exception as exc:
-                return {"ok": False, "capability_id": cid, "message_nl": f"Uitvoering mislukt: {exc}"}
+                self.aide2.record_incident(source=f"capability:{cid}", error_text=str(exc))
+                return {"ok": False, "capability_id": cid, "message_nl": f"Uitvoering mislukt (vastgelegd voor AIDE² herstel): {exc}"}
             rec["last_run_at"] = _utc_now_iso()
             _write_private_json(cap_file, rec)
             return {"ok": True, "capability_id": cid, "output": out}
@@ -3249,16 +3577,41 @@ with sync_playwright() as pw:
         return fpath.read_bytes(), str(meta.get("media_type") or "text/html; charset=utf-8"), fname
 
     def handle_creation_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        soort = str(args.get("soort") or "interactieve_webapp").strip().lower()
+        raw_slug_in = str(args.get("slug") or "").strip().lower()
+        inhoud = str(args.get("inhoud") or "")
+
+        if soort == "overzicht_en_lees" or (not inhoud.strip() and raw_slug_in):
+            all_rows = self.list_creations(include_hidden=True)
+            clean_req = re.sub(r"[^a-z0-9-]+", "-", raw_slug_in).strip("-")
+            if clean_req and clean_req not in {"alle", "overzicht", "list"}:
+                matched = next(
+                    (
+                        c
+                        for c in all_rows
+                        if c.get("slug") == clean_req or clean_req in str(c.get("slug") or "")
+                    ),
+                    None,
+                )
+                if matched is not None:
+                    art = self.get_creation_artifact(str(matched["slug"]))
+                    src_txt = art[0].decode("utf-8", errors="replace")[:48_000] if art is not None else ""
+                    return {
+                        "ok": True,
+                        "creatie": matched,
+                        "inhoud": src_txt,
+                        "alle_creaties": all_rows,
+                    }
+            return {"ok": True, "alle_creaties": all_rows}
+
         raw_slug = str(args.get("slug") or args.get("titel") or "eva-creatie").strip().lower()
         slug = re.sub(r"[^a-z0-9-]+", "-", raw_slug).strip("-")[:60] or "eva-creatie"
         if len(slug) < 3:
             slug = f"{slug}-app"
         titel = re.sub(r"\s+", " ", str(args.get("titel") or slug)).strip()[:120]
-        soort = str(args.get("soort") or "interactieve_webapp").strip().lower()
         if soort not in {"interactieve_webapp", "dashboard", "document_rapport", "data_csv", "python_script"}:
             soort = "interactieve_webapp"
         samenvatting = re.sub(r"\s+", " ", str(args.get("samenvatting") or "")).strip()[:300]
-        inhoud = str(args.get("inhoud") or "")
         if not inhoud.strip():
             return {"ok": False, "message_nl": "Inhoud van de creatie mag niet leeg zijn."}
 
@@ -3406,6 +3759,222 @@ with sync_playwright() as pw:
             }
             _write_private_json(self.missions_file, saved)
         return {"ok": True, "actie": actie, **saved}
+
+    def handle_aide2_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        """Execute Eva's AIDE² self-diagnostics, active self-healing, capability tree-search, and atomic self-updates."""
+        actie = str(args.get("actie") or "status_en_diagnose").strip().lower()
+        target = str(args.get("doel_pad_of_id") or "").strip()
+        hypothesis = str(args.get("hypothese_of_doel") or "").strip()
+        code_or_json = str(args.get("nieuwe_code_of_json") or "")
+        tests_raw = str(args.get("test_cases_of_pytest") or "").strip()
+        apply_live = bool(args.get("pas_direct_toe", False))
+
+        if actie == "status_en_diagnose":
+            is_live_runtime = self.runtime_root == Path("/var/lib/eva2-local")
+            diag = self.aide2.diagnose_and_self_heal(auto_repair=True if is_live_runtime else apply_live)
+            hw = diag["checks"].get("hardware") or {}
+            svcs = diag["checks"].get("services_and_ports") or {}
+            lease = diag["checks"].get("model_lease") or {}
+            sh_b = diag["checks"].get("smart_home_bridge") or {}
+            metrics = [
+                {
+                    "label": "CPU & Geheugen",
+                    "waarde": f"{hw.get('cpu_cores', '?')} cores · {hw.get('ram_available_gib', '?')}/{hw.get('ram_total_gib', '?')} GiB",
+                    "hint": f"Load {hw.get('load_1m', 0)} · {hw.get('disk_free_gib', '?')} GiB vrij",
+                },
+                {
+                    "label": "Services & Lease",
+                    "waarde": f"{sum(1 for v in svcs.values() if v)}/{len(svcs)} actief",
+                    "hint": f"AI-lease: {lease.get('hours_remaining', '?')}u geldig",
+                },
+                {
+                    "label": "AIDE² & Incidenten",
+                    "waarde": f"{len(diag.get('evolution_trees') or [])} bomen",
+                    "hint": f"{len(diag.get('open_incidents') or [])} open · {len(diag.get('repaired_actions') or [])} hersteld",
+                },
+            ]
+            items = []
+            for rep in diag.get("repaired_actions") or []:
+                items.append({"tekst": rep, "detail": "Automatisch hersteld door Eva", "klaar": True, "badge": "Hersteld"})
+            if sh_b.get("configured"):
+                tok_st = str(sh_b.get("token_status") or "")
+                items.append(
+                    {
+                        "tekst": f"Home Assistant brug ({sh_b.get('url')})",
+                        "detail": "Verbonden & geautoriseerd" if tok_st == "ok" else f"Bereikbaar={sh_b.get('reachable')} · Status={tok_st}",
+                        "klaar": tok_st == "ok",
+                        "badge": "Huis",
+                    }
+                )
+            for inc in (diag.get("open_incidents") or [])[:4]:
+                items.append(
+                    {
+                        "tekst": f"Open fout in {inc.get('source')}",
+                        "detail": str(inc.get("error_text") or "")[:140],
+                        "klaar": False,
+                        "badge": "AIDE² Doel",
+                    }
+                )
+            self.handle_spatial_card_tool(
+                {
+                    "kaart_type": "metrics_overzicht",
+                    "titel": "🧬 AIDE² Hardware-, Systeem- & Zelfherstelstatus",
+                    "ondertitel": "Live diagnose en autonoom zelfherstel door Eva",
+                    "accent": "emerald" if not diag.get("open_incidents") else "amber",
+                    "metrics_json": json.dumps(metrics, ensure_ascii=False),
+                    "items_json": json.dumps(items, ensure_ascii=False),
+                    "acties_json": "[]",
+                }
+            )
+            return diag
+
+        if actie == "lees_eigen_broncode":
+            # Support reading `src/eva/...` Python modules, custom capabilities, or Atelier creations
+            start_ln, end_ln = 1, 200
+            if re.fullmatch(r"\d+\s*:\s*\d+", code_or_json.strip()):
+                p1, p2 = code_or_json.strip().split(":", 1)
+                start_ln, end_ln = int(p1), int(p2)
+            if target.endswith(".py") or "/" in target:
+                return self.aide2.read_own_source(target, start_line=start_ln, end_line=end_ln)
+            cap_res = self.handle_capability_tool({"action": "inspect", "capability_id": target})
+            if cap_res.get("ok"):
+                return cap_res
+            cr_res = self.handle_creation_tool({"soort": "overzicht_en_lees", "slug": target, "titel": "", "samenvatting": "", "inhoud": ""})
+            if cr_res.get("creatie"):
+                return cr_res
+            return self.aide2.read_own_source(target or "operations/appliance_fastpath.py", start_line=start_ln, end_line=end_ln)
+
+        if actie == "evolueer_vaardigheid":
+            cid = _slugify_id(target, fallback="aide2_skill")
+            code = code_or_json
+            if not code.strip():
+                return {"ok": False, "message_nl": "Geef de kandidaat Python-code met `def run_capability(ctx, params):` op in `nieuwe_code_of_json`."}
+            try:
+                raw_cases = json.loads(tests_raw) if tests_raw else [{}]
+                test_cases = raw_cases if isinstance(raw_cases, list) and raw_cases else ([raw_cases] if isinstance(raw_cases, dict) else [{}])
+            except ValueError:
+                test_cases = [{}]
+
+            cap_file = self.capabilities_dir / f"{cid}.json"
+            prev_rec = _read_private_json(cap_file, {})
+            sid = str(prev_rec.get("service_id") or "")
+            passed_cases = 0
+            case_outputs: list[Any] = []
+            errors: list[str] = []
+            t0 = time.monotonic()
+            for case_in in test_cases[:8]:
+                p_dict = case_in if isinstance(case_in, dict) else {}
+                try:
+                    out_c = self._run_isolated_capability(
+                        capability_id=cid,
+                        service_id=sid,
+                        source_code=code,
+                        params=p_dict,
+                    )
+                    passed_cases += 1
+                    case_outputs.append(out_c)
+                except Exception as exc:
+                    errors.append(str(exc)[:220])
+            elapsed_ms = round((time.monotonic() - t0) * 1000)
+            total_c = max(1, len(test_cases[:8]))
+            pass_ratio = passed_cases / total_c
+            speed_score = max(0.0, 1.0 - (elapsed_ms / (1800.0 * total_c)))
+            richness = min(1.0, sum(len(o) for o in case_outputs if isinstance(o, dict)) / (3.0 * total_c))
+            score = round(pass_ratio * 0.75 + speed_score * 0.15 + richness * 0.10, 4) if passed_cases == total_c else round(pass_ratio * 0.5, 4)
+            all_passed = passed_cases == total_c and not errors
+            code_sha = hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+            tree_info = self.aide2.record_aide2_node(
+                tree_id=f"cap_{cid}",
+                goal=hypothesis or f"Evolueer vaardigheid {cid}",
+                target_kind="capability",
+                stage="improve" if prev_rec.get("verified") else ("debug" if prev_rec else "draft"),
+                hypothesis=hypothesis or "AIDE² iteratie",
+                passed=all_passed,
+                score=score,
+                candidate_sha256=code_sha,
+                metrics={"passed_cases": passed_cases, "total_cases": total_c, "elapsed_ms": elapsed_ms},
+                error_trace="; ".join(errors),
+            )
+            installed = False
+            if all_passed and apply_live and tree_info.get("promoted_as_best"):
+                now_iso = _utc_now_iso()
+                _write_private_json(
+                    cap_file,
+                    {
+                        "contract": "EvaCustomCapability/v1",
+                        "capability_id": cid,
+                        "title": str(prev_rec.get("title") or cid.replace("_", " ").capitalize())[:100],
+                        "description": (hypothesis or str(prev_rec.get("description") or ""))[:500],
+                        "service_id": sid,
+                        "python_code": code,
+                        "code_sha256": code_sha,
+                        "aide2_score": score,
+                        "verified": True,
+                        "last_run_at": now_iso,
+                        "updated_at": now_iso,
+                    },
+                )
+                self._sync_unified_skills_index()
+                self.aide2.mark_incident_resolved(f"capability:{cid}", f"AIDE² promotie (score={score})")
+                installed = True
+
+            return {
+                "ok": all_passed,
+                "capability_id": cid,
+                "score": score,
+                "passed_cases": passed_cases,
+                "total_cases": total_c,
+                "installed": installed,
+                "sample_outputs": case_outputs[:3],
+                "errors": errors,
+                "aide2_tree": tree_info,
+            }
+
+        if actie == "zelf_update_broncode":
+            cand_files: dict[str, str] = {}
+            stripped = code_or_json.strip()
+            if stripped.startswith("{"):
+                try:
+                    parsed_map = json.loads(stripped)
+                    if isinstance(parsed_map, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in parsed_map.items()):
+                        cand_files = parsed_map
+                except ValueError:
+                    pass
+            if not cand_files:
+                if not target or not code_or_json.strip():
+                    return {
+                        "ok": False,
+                        "message_nl": "Geef `doel_pad_of_id` (bijv. 'operations/mijn_module.py') en de volledige Python-broncode in `nieuwe_code_of_json`.",
+                    }
+                cand_files = {target: code_or_json}
+
+            pytest_path = tests_raw if (tests_raw.startswith("development/tests/") or tests_raw.endswith(".py")) else ""
+            inline_val = "" if pytest_path else tests_raw
+            upd_res = self.aide2.evaluate_and_apply_self_update(
+                tree_id=f"src_{_slugify_id(target or 'eva_patch', fallback='patch')}",
+                goal=hypothesis or f"Zelf-update {target}",
+                hypothesis=hypothesis or "Sandboxed zelf-update",
+                mode="self_repair" if "fix" in hypothesis.lower() or "herstel" in hypothesis.lower() else "module_creation",
+                candidate_files=cand_files,
+                validation_python=inline_val,
+                pytest_target=pytest_path,
+                apply_live=apply_live,
+                post_install_callback=(
+                    (lambda: self._call_loopback_module_action("reload_after_self_update", {}))
+                    if apply_live
+                    else None
+                ),
+            )
+            return upd_res
+
+        if actie == "rollback_laatste_update":
+            rb = self.aide2.rollback_self_update(target)
+            if rb.get("ok"):
+                self._call_loopback_module_action("reload_after_self_update", {})
+            return rb
+
+        return {"ok": False, "message_nl": f"Onbekende AIDE² actie: {actie}"}
 
     def record_autonomous_cycle_completion(
         self, *, fallback_thought: str = "", latest_creation_slug: str = ""
@@ -3761,6 +4330,8 @@ class _GatewayRequestHandler(BaseHTTPRequestHandler):
             return hub.handle_creation_tool(arguments)
         if tool_name == "beheer_autonome_missies":
             return hub.handle_missions_tool(arguments)
+        if tool_name == "aide2_zelfontwikkeling_en_herstel":
+            return hub.handle_aide2_tool(arguments)
         return {"ok": False, "message_nl": f"Onbekende gateway-tool: {tool_name}"}
 
 

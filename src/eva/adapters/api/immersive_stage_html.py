@@ -1952,9 +1952,67 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 $('eva-subtitle').textContent = '⏳ Eva voert je opdracht uit in huis, geheugen & tools…';
               }
               if (wire.delegationWatchdog) clearTimeout(wire.delegationWatchdog);
-              wire.delegationWatchdog = setTimeout(async () => {
+              const delegationStartedAt = Date.now();
+              const checkDelegationProgress = async () => {
                 wire.delegationWatchdog = null;
                 if (sharedVoiceWire !== wire || !wire.hadDelegation || wire.inFlightAssistantTurn) return;
+                try {
+                  const pr = await fetch('/internal/v1/appliance/living/proactive/poll', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    cache: 'no-store',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ since_ms: delegationStartedAt - 1000 })
+                  });
+                  if (pr.ok) {
+                    const pd = await pr.json();
+                    if (pd?.active_work?.running) {
+                      const secs = pd.active_work.elapsed_s || Math.round((Date.now() - delegationStartedAt) / 1000);
+                      const statusMsg = `🛠️ Eva is bezig met je opdracht (${secs}s)…`;
+                      setBackgroundStatusBanner(statusMsg);
+                      if (sess && !ttsSpeaking) $('eva-subtitle').textContent = statusMsg;
+                      wire.delegationWatchdog = setTimeout(checkDelegationProgress, 8000);
+                      return;
+                    }
+                    const doneVoiceEv = (pd?.messages || []).find(m => m.kind === 'voice_delegation' && (m.created_ms || 0) >= delegationStartedAt - 500);
+                    if (doneVoiceEv && (Date.now() - delegationStartedAt) < 42000) {
+                      // Backend finished; give Codex v3 stream a moment to deliver spoken audio!
+                      wire.delegationWatchdog = setTimeout(checkDelegationProgress, 5000);
+                      return;
+                    }
+                    if (doneVoiceEv && doneVoiceEv.text) {
+                      wire.hadDelegation = false;
+                      evaThinkingNow = false;
+                      await refreshStage();
+                      if (Array.isArray(doneVoiceEv.applied_changes)) doneVoiceEv.applied_changes.forEach(pushHeardCard);
+                      if (doneVoiceEv.conjure_panel) openDrawer(doneVoiceEv.conjure_panel, null, doneVoiceEv.conjure_preset || null);
+                      setBackgroundStatusBanner('✅ Opdracht afgerond!', { isDone: true });
+                      setTimeout(() => { if (!bgApplyRunning) setBackgroundStatusBanner(''); }, 3200);
+                      const cleanDone = stripSpokenMarkdown(doneVoiceEv.text) || doneVoiceEv.text;
+                      $('eva-subtitle').textContent = cleanDone;
+                      if (wire.dc?.readyState === 'open') {
+                        wire.dc.send(JSON.stringify({
+                          type: 'session.context.append',
+                          channel: 'commentary',
+                          content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(cleanDone)}` }]
+                        }));
+                        wire.dc.send(JSON.stringify({
+                          type: 'session.context.append',
+                          channel: 'speakable',
+                          content: [{ type: 'input_text', text: cleanDone }]
+                        }));
+                      } else {
+                        enqueueSpeechClause(cleanDone, { reset: true, updateSubtitle: false });
+                      }
+                      return;
+                    }
+                  }
+                } catch (_e) {}
+
+                if ((Date.now() - delegationStartedAt) < 36000) {
+                  wire.delegationWatchdog = setTimeout(checkDelegationProgress, 8000);
+                  return;
+                }
                 wire.hadDelegation = false;
                 evaThinkingNow = false;
                 const fallbackPrompt = String(sess?.lastUserTranscript || sess?.partialUserTranscript || '').trim();
@@ -2004,7 +2062,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 setBackgroundStatusBanner('');
                 refreshStage().catch(() => {});
                 pollBackgroundWorkReturns().catch(() => {});
-              }, 22000);
+              };
+              wire.delegationWatchdog = setTimeout(checkDelegationProgress, 9000);
               return;
             }
             if (t === 'turn.done') {
@@ -3947,13 +4006,27 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if (!guestOn && stage.wizard_completed) {
         const topThought = thoughts[0] || null;
         const activeMissions = missions.slice(0, 3);
+        const aide2 = auto.aide2 || {};
+        const aideTrees = Array.isArray(aide2.trees) ? aide2.trees.slice(0, 2) : [];
+        const aideUpdates = Array.isArray(aide2.installed_updates) ? aide2.installed_updates.filter(u => !u.rolled_back) : [];
+        const aideOpenInc = Number(aide2.open_incidents_count || 0);
         autonomyCardHtml = `
           <div class="spatial-card ${auto.running ? 'accent-violet' : 'accent-cyan'}">
             <div class="sp-head">
-              <div class="sp-title">🧭 Autonome Geest &amp; Initiatief</div>
+              <div class="sp-title">🧬 AIDE² Geest, Zelfherstel &amp; Evolutie</div>
               <span style="font-size:0.7rem;font-weight:700;color:${auto.running ? '#e9d5ff' : '#7dd3fc'};">
-                ${auto.running ? '⚡ Bezig…' : (allCreations.length ? `${allCreations.length} creatie(s)` : 'Actief')}
+                ${auto.running ? '⚡ Bezig…' : `${aide2.trees_count || 0} bomen · ${aideUpdates.length} updates`}
               </span>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:7px;">
+              <span style="font-size:0.69rem;padding:3px 7px;border-radius:8px;background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.4);color:#a7f3d0;">
+                🛡️ Zelfherstel: ${aideOpenInc === 0 ? '0 open fouten' : `${aideOpenInc} in herstel`}
+              </span>
+              ${aideTrees.map(t => `
+                <span style="font-size:0.69rem;padding:3px 7px;border-radius:8px;background:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.34);color:#bae6fd;">
+                  🌳 ${escapeHtml(t.tree_id)} · score ${escapeHtml(String(t.best_score ?? 0))} (${t.node_count} stappen)
+                </span>
+              `).join('')}
             </div>
             ${topThought ? `
               <div style="padding:8px 10px;border-radius:12px;background:rgba(8,47,73,0.46);border:1px solid rgba(56,189,248,0.28);margin-bottom:7px;">
@@ -4138,6 +4211,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         allCreations: allCreations.map(c => [c.slug, c.updated_at]),
         browser: [browser.active, browser.updated_at, browser.url, browser.title],
         autoRunning: !!auto.running,
+        aide2: auto.aide2?.updated_at || '',
         thoughts: thoughts.slice(0, 1).map(t => t.id),
         missions: missions.slice(0, 3).map(m => [m.missie_id, m.status, m.updated_at]),
         spCards,
@@ -4481,8 +4555,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               } else {
                 enqueueSpeechClause(ev.text, { reset: true, updateSubtitle: true });
               }
+            } else if (ev.type === 'progress' && ev.text) {
+              if (!draftText) $('eva-subtitle').textContent = ev.text;
+              setBackgroundStatusBanner(ev.text);
             } else if (ev.type === 'delta' && ev.text) {
               evaThinkingNow = false;
+              setBackgroundStatusBanner('');
               draftText += ev.text;
               $('eva-subtitle').textContent = stripSpokenMarkdown(draftText) || draftText;
             } else if (ev.type === 'speech_clause' && ev.text) {
@@ -4493,6 +4571,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               }
             } else if (ev.type === 'final') {
               evaThinkingNow = false;
+              setBackgroundStatusBanner('');
               if (ev.stage) applyStageState(ev.stage, { preserveDrawerInputs: activeDrawer === 'wizard' });
               if (Array.isArray(ev.applied_changes)) ev.applied_changes.forEach(pushHeardCard);
               if (ev.conjure_preset) selectedIntegrationPreset = ev.conjure_preset;

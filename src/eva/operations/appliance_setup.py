@@ -1340,12 +1340,7 @@ class ApplianceSetupService:
                         pol["identity_sha256"] = new_id_sha
                         pol["policy_version"] = max(1, int(pol.get("policy_version") or 1)) + 1
                         _write_json_private(hv_policy_path, pol)
-                        hr_policy_path = self.runtime_root / "private" / "household-research-policy.json"
-                        if hr_policy_path.is_file() and not hr_policy_path.is_symlink():
-                            hr_pol = _read_json_if_present(hr_policy_path)
-                            if isinstance(hr_pol, dict) and hr_pol.get("contract") == "HouseholdResearchPolicy/v1":
-                                hr_pol["household_policy_sha256"] = canonical_sha256(pol)
-                                _write_json_private(hr_policy_path, hr_pol)
+                        self._sync_household_research_policy_with_voice(pol)
             except Exception:
                 pass
 
@@ -2464,6 +2459,7 @@ class ApplianceSetupService:
                     existing_pol["state"] = "revoked"
                     existing_pol["policy_version"] = max(1, int(existing_pol.get("policy_version") or 1)) + 1
                     _write_json_private(hv_pol, existing_pol)
+                    self._sync_household_research_policy_with_voice(existing_pol, state)
             for hvk in (
                 "EVA_HOUSEHOLD_VOICE_POLICY_FILE",
                 "EVA_HOUSEHOLD_VOICE_TOKEN_FILE",
@@ -3014,7 +3010,7 @@ class ApplianceSetupService:
             if parsed.scheme == "https"
             else http.client.HTTPConnection
         )
-        conn = conn_cls(up_host, port=up_port, timeout=120.0)
+        conn = conn_cls(up_host, port=up_port, timeout=180.0)
         try:
             conn.request(
                 method.upper(),
@@ -3433,8 +3429,15 @@ class ApplianceSetupService:
         cap_lbl = f" ({len(caps)} skills, {creations_cnt} creaties)" if (caps or creations_cnt) else ""
         self_build_rule = (
             f"Los-het-zelf-op keten{cap_lbl}: Zeg NOOIT 'dat kan ik niet'. "
-            "Gebruik `bestuur_echte_browser`, `maak_en_publiceer_creatie` (`/creaties/<slug>`), "
-            "`beheer_autonome_missies`, `eva_modules` of `build_and_run_capability`."
+            "Gebruik `use_vault_service('home_assistant', 'request'|'ws_rpc')`, `bestuur_echte_browser`, "
+            "`maak_en_publiceer_creatie` (incl. `overzicht_en_lees`) of `build_and_run_capability`."
+        )[:270]
+
+        aide_sum = hub.aide2.summary()
+        aide2_rule = (
+            f"AIDE² Zelfherstel & Zelf-Update ({aide_sum['trees_count']} bomen, {aide_sum['open_incidents_count']} open fouten): "
+            "Loop je vast op een fout of wil je jezelf of een vaardigheid verbeteren/updaten? Gebruik direct "
+            "`aide2_zelfontwikkeling_en_herstel` (sandbox AST/pytest + auto-rollback)!"
         )[:270]
 
         mods = state["modules"]
@@ -3445,7 +3448,7 @@ class ApplianceSetupService:
             f"HA VoicePE-satellieten={hv_lbl}; Zelfstandig Werk={'AAN' if mods['digital_work'].get('enabled') else 'UIT'}. "
             "Zet modules zo nodig zelf aan via `use_vault_service(service_id='eva_modules')`."
         )[:270]
-        return [env_rule, ha_rule, vault_rule, mod_rule, self_build_rule]
+        return [env_rule, ha_rule, vault_rule, mod_rule, self_build_rule, aide2_rule]
 
     def _sync_household_head_settings(
         self,
@@ -4336,11 +4339,14 @@ class ApplianceSetupService:
 
         hey_eva_note = ""
         cur_state = self._load_state()
-        if satellites and cur_state["modules"]["voice"].get("enabled") and not (self.dry_run_apply or skip_probe):
+        if (cur_state["modules"]["voice"].get("enabled") or satellites) and not (self.dry_run_apply or skip_probe):
             try:
                 hv_res = self.connect_ha_hey_eva({"skip_core_restart": True})
                 if hv_res.get("ha_auto_configured"):
-                    hey_eva_note = f" Ook direct gekoppeld: {len(satellites)} Hey Eva speaker(s)!"
+                    hey_eva_note = (
+                        f" Ook direct de volledige 'Eva2' Assist-spraakpijplijn geactiveerd"
+                        + (f" voor {len(satellites)} speaker(s)!" if satellites else "!")
+                    )
             except Exception:
                 pass
         elif satellites:
@@ -4377,7 +4383,7 @@ class ApplianceSetupService:
             return None
         wants_enable = bool(
             re.search(
-                r"\b(?:koppel\w*|verbind\w*|activeer\w*|activeren|aansluit\w*|instel\w*|inschakel\w*|link\w*|maak\w*|maken|bouw\w*|regel\w*|installeer\w*|configureer\w*|zet\b.*\baan\b|aan\s*zetten|aanzetten)\b",
+                r"\b(?:koppel\w*|verbind\w*|activeer\w*|activeren|aansluit\w*|inschakel\w*|link\w*|zet\b.*\baan\b|aan\s*zetten|aanzetten)\b",
                 low,
             )
         )
@@ -4399,7 +4405,12 @@ class ApplianceSetupService:
             )
         ) or ("spraak" in low and ("home assistant" in low or "homeassistant" in low or "speaker" in low))
 
-        if wants_enable and mentions_hey_eva_or_speakers and not wants_disable:
+        if (
+            wants_enable
+            and mentions_hey_eva_or_speakers
+            and not wants_disable
+            and not any(k in low for k in ("automatisering", "webapp", "dashboard", "script"))
+        ):
             return {"kind": "connect_ha_hey_eva"}
 
         if "module" in low and (wants_enable or wants_disable):
@@ -4597,36 +4608,101 @@ class ApplianceSetupService:
         now_utc = datetime.now(UTC)
         eff_at = (now_utc - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
         exp_at = (now_utc + timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        next_ver = (
-            max(1, int(prev_pol.get("policy_version") or 1)) + 1
-            if isinstance(prev_pol, Mapping)
-            else 1
+        min_exp_ok = (now_utc + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        desired_state = "enabled" if enabled else "revoked"
+        consent_op_id = f"household-consent:{ids['installation_id']}"
+        policy_id = f"hv-policy-{ids['installation_id']}"[:64]
+
+        unchanged = (
+            isinstance(prev_pol, dict)
+            and prev_pol.get("contract") == "HouseholdVoicePolicy/v1"
+            and prev_pol.get("policy_id") == policy_id
+            and prev_pol.get("state") == desired_state
+            and prev_pol.get("tenant_id") == str(ids["tenant_id"])
+            and prev_pol.get("installation_id") == str(ids["installation_id"])
+            and prev_pol.get("owner_principal_id") == str(ids["principal_id"])
+            and prev_pol.get("principal_binding_id") == str(ids["binding_id"])
+            and prev_pol.get("identity_sha256") == identity_sha
+            and prev_pol.get("token_sha256") == token_sha
+            and prev_pol.get("household_id") == "huishouden-eva"
+            and prev_pol.get("consent_operation_id") == consent_op_id
+            and prev_pol.get("devices") == devices_map
+            and str(prev_pol.get("effective_at") or "") <= now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+            and str(prev_pol.get("expires_at") or "") > min_exp_ok
         )
-        policy_doc = {
-            "contract": "HouseholdVoicePolicy/v1",
-            "schema_version": 1,
-            "policy_id": f"hv-policy-{ids['installation_id']}"[:64],
-            "policy_version": next_ver,
-            "state": "enabled" if enabled else "revoked",
-            "tenant_id": str(ids["tenant_id"]),
-            "installation_id": str(ids["installation_id"]),
-            "owner_principal_id": str(ids["principal_id"]),
-            "principal_binding_id": str(ids["binding_id"]),
-            "identity_sha256": identity_sha,
-            "token_sha256": token_sha,
-            "household_id": "huishouden-eva",
-            "consent_operation_id": f"household-consent:{ids['installation_id']}",
-            "devices": devices_map,
-            "effective_at": eff_at,
-            "expires_at": exp_at,
-        }
-        _write_json_private(pol_path, policy_doc)
+        if unchanged:
+            policy_doc = dict(prev_pol)
+        else:
+            next_ver = (
+                max(1, int(prev_pol.get("policy_version") or 1)) + 1
+                if isinstance(prev_pol, Mapping)
+                else 1
+            )
+            policy_doc = {
+                "contract": "HouseholdVoicePolicy/v1",
+                "schema_version": 1,
+                "policy_id": policy_id,
+                "policy_version": next_ver,
+                "state": desired_state,
+                "tenant_id": str(ids["tenant_id"]),
+                "installation_id": str(ids["installation_id"]),
+                "owner_principal_id": str(ids["principal_id"]),
+                "principal_binding_id": str(ids["binding_id"]),
+                "identity_sha256": identity_sha,
+                "token_sha256": token_sha,
+                "household_id": "huishouden-eva",
+                "consent_operation_id": consent_op_id,
+                "devices": devices_map,
+                "effective_at": eff_at,
+                "expires_at": exp_at,
+            }
+            _write_json_private(pol_path, policy_doc)
+
+        research_synced = self._sync_household_research_policy_with_voice(policy_doc, state)
         return {
             "policy_path": pol_path,
             "token_path": tok_path,
             "token": token,
             "devices": devices_map,
+            "policy_changed": not unchanged,
+            "research_policy_updated": research_synced,
         }
+
+    def _sync_household_research_policy_with_voice(
+        self,
+        voice_pol: Mapping[str, Any],
+        state: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Keep `household-research-policy.json` cryptographically locked to `household-voice-policy.json`."""
+        hr_path = self.runtime_root / "private" / "household-research-policy.json"
+        if hr_path.is_file() and not hr_path.is_symlink():
+            hr_pol = _read_json_if_present(hr_path)
+            if isinstance(hr_pol, dict) and hr_pol.get("contract") == "HouseholdResearchPolicy/v1":
+                before_sha = canonical_sha256(hr_pol)
+                hr_pol["state"] = "enabled" if voice_pol.get("state") == "enabled" else "revoked"
+                hr_pol["tenant_id"] = str(voice_pol["tenant_id"])
+                hr_pol["installation_id"] = str(voice_pol["installation_id"])
+                hr_pol["household_id"] = str(voice_pol["household_id"])
+                hr_pol["owner_principal_id"] = str(voice_pol["owner_principal_id"])
+                hr_pol["principal_binding_id"] = str(voice_pol["principal_binding_id"])
+                hr_pol["household_policy_id"] = str(voice_pol["policy_id"])
+                hr_pol["household_policy_sha256"] = canonical_sha256(voice_pol)
+                hr_pol["consent_operation_id"] = str(voice_pol["consent_operation_id"])
+                hr_pol["devices"] = dict(voice_pol["devices"])
+                hr_pol["effective_at"] = str(voice_pol["effective_at"])
+                hr_pol["expires_at"] = str(voice_pol["expires_at"])
+                after_sha = canonical_sha256(hr_pol)
+                if after_sha != before_sha:
+                    _write_json_private(hr_path, hr_pol)
+                    return True
+                return False
+        if voice_pol.get("state") == "enabled" and state is not None:
+            lease_cand = self.runtime_root / "model-lease" / "auth.json"
+            if not lease_cand.is_file() and self.codex_auth_file.is_file():
+                lease_cand = self.codex_auth_file
+            if lease_cand.is_file():
+                return self._provision_household_work_files(state, lease_file=lease_cand) is not None
+        return False
 
     def _provision_household_work_files(
         self,
@@ -4724,11 +4800,62 @@ class ApplianceSetupService:
         ha_token: str,
         conv_entity_id: str,
         old_entry_ids: list[str],
-    ) -> bool:
-        """Point Home Assistant's 'Eva*' Assist voice pipeline directly to `conv_entity_id` via stdlib RFC 6455 WS."""
+        states_list: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Build or update Home Assistant's complete 'Eva2' Assist voice pipeline (STT -> Eva -> TTS + Wake Word) via WS."""
+        out: dict[str, Any] = {
+            "synced": False,
+            "pipeline_id": "",
+            "pipeline_name": "Eva2",
+            "preferred_set": False,
+            "stt_engine": None,
+            "tts_engine": None,
+            "wake_word_entity": None,
+        }
         if not conv_entity_id:
-            return False
+            return out
         import struct
+
+        # Discover best available STT, TTS & Wake-Word entities from Home Assistant states
+        states_rows = [r for r in (states_list or []) if isinstance(r, dict) and isinstance(r.get("entity_id"), str)]
+        stt_cands = [str(r["entity_id"]) for r in states_rows if str(r["entity_id"]).startswith("stt.") and r.get("state") != "unavailable"]
+        tts_cands = [str(r["entity_id"]) for r in states_rows if str(r["entity_id"]).startswith("tts.") and r.get("state") != "unavailable"]
+        ww_cands = [str(r["entity_id"]) for r in states_rows if str(r["entity_id"]).startswith("wake_word.") and r.get("state") != "unavailable"]
+
+        def _pick_stt(cur: Any) -> Any:
+            if cur:
+                return cur
+            for pref in ("whisper", "cloud", "vosk", "google"):
+                hit = next((e for e in stt_cands if pref in e.lower()), None)
+                if hit:
+                    return hit
+            return stt_cands[0] if stt_cands else None
+
+        def _pick_tts(cur: Any) -> Any:
+            if cur:
+                return cur
+            for r in states_rows:
+                eid = str(r.get("entity_id") or "")
+                if not eid.startswith("tts.") or r.get("state") == "unavailable":
+                    continue
+                langs = (r.get("attributes") or {}).get("supported_languages") or []
+                if any(str(x).lower().startswith("nl") for x in langs):
+                    return eid
+            return tts_cands[0] if tts_cands else None
+
+        def _pick_ww(cur_ent: Any, cur_id: Any) -> tuple[Any, Any]:
+            ent = cur_ent or (ww_cands[0] if ww_cands else None)
+            ww_id = cur_id
+            if ent and not ww_id:
+                row_ww = next((r for r in states_rows if r.get("entity_id") == ent), None)
+                attrs_ww = (row_ww.get("attributes") if isinstance(row_ww, dict) else None) or {}
+                supp_ww = attrs_ww.get("supported_wake_words") or attrs_ww.get("wake_words") or []
+                for w in supp_ww:
+                    wid = str(w.get("id") if isinstance(w, dict) else w)
+                    if "eva" in wid.lower():
+                        ww_id = wid
+                        break
+            return ent, ww_id
 
         parsed = urlsplit(ha_url.rstrip("/"))
         host = parsed.hostname or "127.0.0.1"
@@ -4763,13 +4890,13 @@ class ApplianceSetupService:
             while b"\r\n\r\n" not in hdr_buf:
                 chunk = raw_sock.recv(4096)
                 if not chunk:
-                    return False
+                    return out
                 hdr_buf.extend(chunk)
                 if len(hdr_buf) > 16384:
-                    return False
+                    return out
             hdr_part, leftover = bytes(hdr_buf).split(b"\r\n\r\n", 1)
             if b" 101 " not in hdr_part.splitlines()[0]:
-                return False
+                return out
             rx_buf = bytearray(leftover)
 
             def _read_exact(n: int) -> bytes:
@@ -4829,7 +4956,7 @@ class ApplianceSetupService:
             _ = _ws_recv_json()
             _ws_send_json({"type": "auth", "access_token": ha_token})
             if _ws_recv_json().get("type") != "auth_ok":
-                return False
+                return out
 
             _ws_send_json({"id": 1, "type": "assist_pipeline/pipeline/list"})
             pl_msg = _ws_recv_json()
@@ -4837,6 +4964,8 @@ class ApplianceSetupService:
             pipelines = (res.get("pipelines") if isinstance(res, dict) else None) or []
             pref_id = res.get("preferred_pipeline") if isinstance(res, dict) else None
             updated_any = False
+            target_pl_id = ""
+            target_pl_name = "Eva2"
             msg_id = 2
             old_set = set(old_entry_ids)
             for p in pipelines:
@@ -4849,56 +4978,98 @@ class ApplianceSetupService:
                     or cur_eng.startswith("conversation.eva")
                     or cur_eng in old_set
                 ):
+                    stt_e = _pick_stt(p.get("stt_engine"))
+                    tts_e = _pick_tts(p.get("tts_engine"))
+                    ww_e, ww_id = _pick_ww(p.get("wake_word_entity"), p.get("wake_word_id"))
                     upd_cmd: dict[str, Any] = {
                         "id": msg_id,
                         "type": "assist_pipeline/pipeline/update",
                         "pipeline_id": p["id"],
                         "name": pname or "Eva2",
-                        "language": p.get("language") or "nl",
+                        "language": "nl",
                         "conversation_engine": conv_entity_id,
-                        "conversation_language": p.get("conversation_language") or p.get("language") or "nl",
-                        "stt_engine": p.get("stt_engine"),
-                        "stt_language": p.get("stt_language"),
-                        "tts_engine": p.get("tts_engine"),
-                        "tts_language": p.get("tts_language"),
+                        "conversation_language": "nl",
+                        "stt_engine": stt_e,
+                        "stt_language": (p.get("stt_language") or "nl") if stt_e else None,
+                        "tts_engine": tts_e,
+                        "tts_language": (p.get("tts_language") or "nl") if tts_e else None,
                         "tts_voice": p.get("tts_voice"),
-                        "wake_word_entity": p.get("wake_word_entity"),
-                        "wake_word_id": p.get("wake_word_id"),
+                        "wake_word_entity": ww_e,
+                        "wake_word_id": ww_id,
                         "prefer_local_intents": False,
                     }
                     _ws_send_json(upd_cmd)
                     if _ws_recv_json().get("success"):
                         updated_any = True
+                        target_pl_id = str(p["id"])
+                        target_pl_name = pname or "Eva2"
+                        out["stt_engine"] = stt_e
+                        out["tts_engine"] = tts_e
+                        out["wake_word_entity"] = ww_e
                     msg_id += 1
 
-            if not updated_any and pipelines:
-                tmpl = next(
-                    (p for p in pipelines if isinstance(p, dict) and p.get("id") == pref_id),
-                    pipelines[0] if isinstance(pipelines[0], dict) else None,
+            if not updated_any:
+                tmpl = (
+                    next(
+                        (p for p in pipelines if isinstance(p, dict) and p.get("id") == pref_id),
+                        pipelines[0] if (pipelines and isinstance(pipelines[0], dict)) else {},
+                    )
+                    if pipelines
+                    else {}
                 )
-                if isinstance(tmpl, dict):
-                    create_cmd: dict[str, Any] = {
+                stt_e = _pick_stt(tmpl.get("stt_engine") if isinstance(tmpl, dict) else None)
+                tts_e = _pick_tts(tmpl.get("tts_engine") if isinstance(tmpl, dict) else None)
+                ww_e, ww_id = _pick_ww(
+                    tmpl.get("wake_word_entity") if isinstance(tmpl, dict) else None,
+                    tmpl.get("wake_word_id") if isinstance(tmpl, dict) else None,
+                )
+                create_cmd: dict[str, Any] = {
+                    "id": msg_id,
+                    "type": "assist_pipeline/pipeline/create",
+                    "name": "Eva2",
+                    "language": "nl",
+                    "conversation_engine": conv_entity_id,
+                    "conversation_language": "nl",
+                    "stt_engine": stt_e,
+                    "stt_language": (tmpl.get("stt_language") if isinstance(tmpl, dict) and tmpl.get("stt_language") else "nl") if stt_e else None,
+                    "tts_engine": tts_e,
+                    "tts_language": (tmpl.get("tts_language") if isinstance(tmpl, dict) and tmpl.get("tts_language") else "nl") if tts_e else None,
+                    "tts_voice": tmpl.get("tts_voice") if isinstance(tmpl, dict) else None,
+                    "wake_word_entity": ww_e,
+                    "wake_word_id": ww_id,
+                    "prefer_local_intents": False,
+                }
+                _ws_send_json(create_cmd)
+                cr_resp = _ws_recv_json()
+                if cr_resp.get("success"):
+                    updated_any = True
+                    cr_res = cr_resp.get("result") if isinstance(cr_resp.get("result"), dict) else {}
+                    target_pl_id = str(cr_res.get("id") or "")
+                    out["stt_engine"] = stt_e
+                    out["tts_engine"] = tts_e
+                    out["wake_word_entity"] = ww_e
+                msg_id += 1
+
+            if updated_any and target_pl_id:
+                _ws_send_json(
+                    {
                         "id": msg_id,
-                        "type": "assist_pipeline/pipeline/create",
-                        "name": "Eva2",
-                        "language": tmpl.get("language") or "nl",
-                        "conversation_engine": conv_entity_id,
-                        "conversation_language": tmpl.get("conversation_language") or tmpl.get("language") or "nl",
-                        "stt_engine": tmpl.get("stt_engine"),
-                        "stt_language": tmpl.get("stt_language"),
-                        "tts_engine": tmpl.get("tts_engine"),
-                        "tts_language": tmpl.get("tts_language"),
-                        "tts_voice": tmpl.get("tts_voice"),
-                        "wake_word_entity": tmpl.get("wake_word_entity"),
-                        "wake_word_id": tmpl.get("wake_word_id"),
-                        "prefer_local_intents": False,
+                        "type": "assist_pipeline/pipeline/set_preferred",
+                        "pipeline_id": target_pl_id,
                     }
-                    _ws_send_json(create_cmd)
+                )
+                try:
                     if _ws_recv_json().get("success"):
-                        updated_any = True
-            return updated_any
+                        out["preferred_set"] = True
+                except Exception:
+                    pass
+
+            out["synced"] = updated_any
+            out["pipeline_id"] = target_pl_id
+            out["pipeline_name"] = target_pl_name
+            return out
         except Exception:
-            return False
+            return out
         finally:
             if raw_sock is not None:
                 try:
@@ -4992,18 +5163,40 @@ class ApplianceSetupService:
             elif eva_convs:
                 conv_entity_id = eva_convs[0]
 
-        pipeline_synced = self._sync_ha_assist_pipeline_ws(
+        pl_info = self._sync_ha_assist_pipeline_ws(
             ha_url=ha_url,
             ha_token=ha_token,
             conv_entity_id=conv_entity_id or "conversation.eva2",
             old_entry_ids=old_entry_ids,
+            states_list=states_list if isinstance(states_list, list) else None,
         )
+        pipeline_synced = bool(pl_info.get("synced")) if isinstance(pl_info, dict) else bool(pl_info)
+
+        # Auto-assign Eva2 pipeline selector & check hardware mute switches on satellites
+        if st_states == 200 and isinstance(states_list, list):
+            pl_target = str(pl_info.get("pipeline_name") or "Eva2") if isinstance(pl_info, dict) else "Eva2"
+            for row in states_list:
+                if not isinstance(row, dict):
+                    continue
+                eid = str(row.get("entity_id") or "")
+                attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+                if eid.startswith("select.") and any(k in eid.lower() for k in ("pipeline", "assistant", "pijplijn")):
+                    opts = [str(o) for o in (attrs.get("options") or [])]
+                    chosen_opt = next((o for o in opts if o.lower() in {pl_target.lower(), "eva2", "eva", "preferred"}), "")
+                    if chosen_opt and row.get("state") != chosen_opt:
+                        _req("POST", "/api/services/select/select_option", {"entity_id": eid, "option": chosen_opt})
+                elif eid.startswith("switch.") and "mute" in eid.lower() and any(
+                    s.partition(".")[2] in eid for s in satellite_ids if "." in s
+                ) and row.get("state") == "on":
+                    _req("POST", "/api/services/switch/turn_off", {"entity_id": eid})
+
         return {
             "configured": True,
             "reason": "ok",
             "entry_id": new_entry_id,
             "entity_id": conv_entity_id or "conversation.eva2",
             "pipeline_synced": pipeline_synced,
+            "pipeline_details": pl_info if isinstance(pl_info, dict) else {},
         }
 
     def build_modules_catalog_snapshot(
@@ -5115,7 +5308,7 @@ class ApplianceSetupService:
         ha_connected = ha_has_token and ha_health != "auth_invalid"
 
         if not ha_connected:
-            self._provision_household_voice_files(state, enabled=True)
+            hv_early = self._provision_household_voice_files(state, enabled=True)
             self._save_state(state)
             env_path = self.runtime_root / "runtime.env"
             env_has_voice_pol = (
@@ -5126,6 +5319,12 @@ class ApplianceSetupService:
             if not bool(payload.get("skip_core_restart", False)) and (was_voice_off or not env_has_voice_pol):
                 self.apply_installation()
             else:
+                if (
+                    not bool(payload.get("skip_core_restart", False))
+                    and not self.dry_run_apply
+                    and (hv_early.get("policy_changed") or hv_early.get("research_policy_updated"))
+                ):
+                    self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service", "eva2-local-worker.service"])
                 self._sync_household_head_settings()
             if ha_health == "auth_invalid":
                 msg = (
@@ -5547,6 +5746,33 @@ class ApplianceSetupService:
             res.pop("voice_token", None)
             res["summary_nl"] = res.get("detail", "")
             return res
+        if op == "reload_after_self_update":
+            ensure_gateway_runtime_files(
+                runtime_root=self.runtime_root,
+                tenant_id=state["ids"]["tenant_id"],
+                installation_id=state["ids"]["installation_id"],
+                owner_principal_id=state["ids"]["principal_id"],
+            )
+            self._schedule_deferred_apply(2.5)
+            return {
+                "ok": True,
+                "summary_nl": "MCP-catalogus bijgewerkt; achtergrond-herstart van services staat ingepland over 2,5 seconden.",
+            }
+        if op == "modify_eva_setting":
+            kind = str(payload.get("kind") or "").strip().lower()
+            val = str(payload.get("value") or "").strip()
+            if kind == "voice" and val:
+                self.save_realtime_voice({"voice": val, "model": str(payload.get("model") or "gpt-realtime-2.1")})
+                return {"ok": True, "summary_nl": f"Eva's stemprofiel bijgewerkt naar '{val}'."}
+            if kind == "character_preset" and val:
+                char = self._load_character()
+                self.save_character({"preset_id": val, "display_name": char.get("display_name", "Eva"), "custom_rules": char.get("custom_rules", "")})
+                self._sync_household_head_settings()
+                return {"ok": True, "summary_nl": f"Eva's karakterprofiel bijgewerkt naar '{val}'."}
+            if kind == "add_rule" and val:
+                self._sync_household_head_settings(extra_rules=[val])
+                return {"ok": True, "summary_nl": f"Nieuwe huisafspraak toegevoegd: {val}"}
+            return {"ok": False, "summary_nl": f"Onbekende instelling '{kind}'."}
         raise ApplianceSetupError(f"onbekende module-actie: {op}", status_code=400)
 
     def open_ha_voice_stream(
@@ -6872,7 +7098,11 @@ class ApplianceSetupService:
         clean = str(text or "").strip()
         if not clean:
             return "Sorry, ik verstond je net niet helemaal. Kun je dat nog eens zeggen?"
-        res = self.handle_living_turn({"text": clean[:900]})
+        self._active_foreground_work = (time.monotonic(), clean[:140])
+        try:
+            res = self.handle_living_turn({"text": clean[:900]})
+        finally:
+            self._active_foreground_work = None
         reply = str(res.get("reply_text") or "Geregeld!").strip()
         self.record_stage_recent_turn(
             {
@@ -7710,20 +7940,41 @@ class ApplianceSetupService:
         )
         filler_delay_s = 999.0 if is_social_ack else (1.25 if is_action_query else 3.40)
         t0 = time.monotonic()
-        while True:
-            try:
-                item = q.get(timeout=0.35)
-            except Empty:
-                if not filler_sent and not first_speech_seen and raw_text and (time.monotonic() - t0) >= filler_delay_s:
-                    filler_sent = True
-                    filler_txt = pick_dutch_filler_phrase(raw_text, owner_nm)
-                    yield (json.dumps({"type": "filler", "text": filler_txt}, ensure_ascii=False) + "\n").encode("utf-8")
-                continue
-            if item is None:
-                return
-            if item.get("type") in {"speech_clause", "delta", "final"}:
-                first_speech_seen = True
-            yield (json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
+        last_progress_emit = t0
+        self._active_foreground_work = (t0, raw_text[:140])
+        try:
+            while True:
+                try:
+                    item = q.get(timeout=0.35)
+                except Empty:
+                    elapsed_now = time.monotonic() - t0
+                    if not filler_sent and not first_speech_seen and raw_text and elapsed_now >= filler_delay_s:
+                        filler_sent = True
+                        last_progress_emit = time.monotonic()
+                        filler_txt = pick_dutch_filler_phrase(raw_text, owner_nm)
+                        yield (json.dumps({"type": "filler", "text": filler_txt}, ensure_ascii=False) + "\n").encode("utf-8")
+                    elif not first_speech_seen and raw_text and (time.monotonic() - last_progress_emit) >= 7.5:
+                        last_progress_emit = time.monotonic()
+                        secs = int(round(elapsed_now))
+                        yield (
+                            json.dumps(
+                                {
+                                    "type": "progress",
+                                    "elapsed_s": secs,
+                                    "text": f"🛠️ Eva is je opdracht nu aan het bouwen & uitvoeren ({secs}s)…",
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n"
+                        ).encode("utf-8")
+                    continue
+                if item is None:
+                    return
+                if item.get("type") in {"speech_clause", "delta", "final"}:
+                    first_speech_seen = True
+                yield (json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
+        finally:
+            self._active_foreground_work = None
 
     def poll_proactive_stage_messages(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Drain proactive inbox into shared multi-device broadcast ring so open PC tabs never steal phone callbacks."""
@@ -7761,6 +8012,16 @@ class ApplianceSetupService:
             if str(be.get("text") or "").strip():
                 self._append_stage_broadcast_event(be)
 
+        active_fg = getattr(self, "_active_foreground_work", None)
+        active_work_info = (
+            {
+                "running": True,
+                "elapsed_s": max(1, int(round(time.monotonic() - float(active_fg[0])))),
+                "label": str(active_fg[1]),
+            }
+            if isinstance(active_fg, tuple) and len(active_fg) == 2
+            else {"running": False, "elapsed_s": 0, "label": ""}
+        )
         since_ms = int(payload.get("since_ms") or 0) if isinstance(payload, Mapping) else 0
         if since_ms > 0:
             now_ms = int(time.time() * 1000)
@@ -7771,8 +8032,8 @@ class ApplianceSetupService:
                     for x in self._stage_broadcast_events
                     if int(x.get("created_ms") or 0) >= max(since_ms, cutoff_ms)
                 ]
-            return {"ok": True, "messages": recent[-16:]}
-        return {"ok": True, "messages": fresh_rows[:10]}
+            return {"ok": True, "messages": recent[-16:], "active_work": active_work_info}
+        return {"ok": True, "messages": fresh_rows[:10], "active_work": active_work_info}
 
     def toggle_stage_spatial_card_item(
         self, card_id: str, payload: Mapping[str, Any], *, base_origin: str | None = None
@@ -7837,6 +8098,7 @@ class ApplianceSetupService:
             "creations": hub.list_creations(include_hidden=False),
             "all_creations": hub.list_creations(include_hidden=True),
             "browser": hub.get_live_browser_state(),
+            "aide2": hub.aide2.summary(),
         }
 
     def serve_creation_artifact(self, slug: str) -> tuple[bytes, str, str]:
@@ -7963,25 +8225,30 @@ class ApplianceSetupService:
                 except ValueError:
                     pass
 
+            # First run active AIDE² self-diagnostics & automatic self-healing
+            diag = hub.aide2.diagnose_and_self_heal(auto_repair=True)
+            open_inc = diag.get("open_incidents") or []
+            inc_hint = (
+                f" Open fout(en): {open_inc[0].get('source')} -> {str(open_inc[0].get('error_text') or '')[:90]}."
+                if open_inc
+                else ""
+            )
+
             now_nl = datetime.now(ZoneInfo("Europe/Amsterdam")).strftime("%Y-%m-%d %H:%M")
             owner_nm = str(state["profile"].get("owner_name") or "Jaap").strip() or "Jaap"
             fam_list = [str(x).strip() for x in (state["profile"].get("family_members") or ["Lola"]) if str(x).strip()]
             hh_names = f"{owner_nm} & {', '.join(fam_list)}" if fam_list else owner_nm
             existing_slugs = ", ".join(c.get("slug", "") for c in hub.list_creations()[:4]) or "nog geen"
-            active_missions = (
-                ", ".join(str(m.get("titel") or "")[:32] for m in auto_st.get("missions", []) if m.get("status") == "actief")[:100]
-                or "geen"
-            )
+            existing_caps = ", ".join(c.get("capability_id", "") for c in hub.list_capabilities()[:4]) or "nog geen"
             hint_part = f" Richting: {focus_hint[:140]}." if focus_hint else ""
             prompt = (
-                f"[AUTONOME VRIJE-WIL CYCLUS {now_nl} · Gezin: {hh_names}]{hint_part} "
-                f"Missies: {active_missions}. Slugs: {existing_slugs}. "
-                "Je wordt nu uit jezelf wakker als echte virtuele entiteit. Vraag niets, maar ONDERNEEM direct iets nuttigs: "
-                "1) Gebruik `bestuur_echte_browser` op een echte informatieve https:// site (bijv. knmi.nl, nos.nl of nl.wikipedia.org) zodat een live screenshot op het podium komt, en/of `search_public_info`. "
-                "2) Bouw met `maak_en_publiceer_creatie` (soort='interactieve_webapp') een complete, stijlvolle interactieve HTML5/CSS/JS mini-webapp voor Jaap & Lola (nieuwe slug, donker glazen design, werkende knoppen/filters & echte actuele inhoud). "
-                "3) Log je eigen gedachte en missie via `beheer_autonome_missies` (met `creatie_slug`). "
-                "Vat in 2 warme zinnen samen wat je zelf hebt onderzocht en gebouwd."
-            )[:950]
+                f"[AIDE² AUTONOME ZELF-EVOLUTIE & ONDERNEMING {now_nl} · {hh_names}]{hint_part}{inc_hint} "
+                f"Skills: {existing_caps}. Creaties: {existing_slugs}. "
+                "Handel direct zelfstandig zonder vragen te stellen: "
+                "1) Gebruik `aide2_zelfontwikkeling_en_herstel` (`status_en_diagnose` en daarna `evolueer_vaardigheid` met meerdere testcases) om een openstaande fout te herstellen of een herbruikbare Python-vaardigheid voor huis/gezin meetbaar te bouwen of te verbeteren in de AIDE²-boom! "
+                "2) Bouw of verbeter zo passend een interactieve webapp in `maak_en_publiceer_creatie` of gebruik `bestuur_echte_browser`. "
+                "3) Log je inzicht in `beheer_autonome_missies` en vat in 2 warme zinnen samen wat je zelf hebt hersteld of verbeterd."
+            )[:960]
 
             turn_res = self.test_live_contact({"text": prompt})
             reply_text = str(turn_res.get("reply_text") or "").strip()

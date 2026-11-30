@@ -87,22 +87,30 @@ _DEFAULT_WORKBOARD_SUMMARY: dict[str, Any] = {
 
 
 def _subscription_state_file() -> Path:
-    candidates: list[Path] = []
+    env_candidates: list[Path] = []
     for env_key in ("EVA_SUBSCRIPTION_LLM_STATE_FILE", "EVA_SUBSCRIPTION_STATE_FILE"):
         raw = os.environ.get(env_key, "").strip()
         if raw:
-            candidates.append(Path(raw))
+            env_candidates.append(Path(raw))
     mp_env = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
     if mp_env:
-        candidates.append(Path(mp_env) / "subscription-llm-state.json")
-    candidates.extend(
-        [
-            Path("/var/lib/eva2-local/work/model-providers/subscription-llm-state.json"),
-            Path("/var/lib/eva/work/model-providers/subscription-llm-state.json"),
-            Path("/var/lib/eva/work/subscription-llm-state.json"),
-            Path("/tmp/eva-subscription-llm-state.json"),
-        ]
-    )
+        env_candidates.append(Path(mp_env) / "subscription-llm-state.json")
+    for path in env_candidates:
+        try:
+            if path.is_file():
+                return path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if os.access(path.parent, os.W_OK):
+                return path
+        except OSError:
+            continue
+
+    candidates: list[Path] = [
+        Path("/var/lib/eva2-local/work/model-providers/subscription-llm-state.json"),
+        Path("/var/lib/eva/work/model-providers/subscription-llm-state.json"),
+        Path("/var/lib/eva/work/subscription-llm-state.json"),
+        Path("/tmp/eva-subscription-llm-state.json"),
+    ]
     for path in candidates:
         try:
             if path.is_file():
