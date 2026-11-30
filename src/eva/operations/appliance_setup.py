@@ -7276,18 +7276,29 @@ class ApplianceSetupService:
         self, payload: Mapping[str, Any], *, base_origin: str | None = None
     ) -> dict[str, Any]:
         """Execute a sub-second Home Assistant or saved Python capability tool call directly."""
-        out = self._fastpath.execute_fast_tool(payload)
         tool_name = str(payload.get("tool") or "")
-        if out.get("ok"):
-            summary_reply = str(out.get("summary_nl") or out.get("reply_text") or "").strip()
-            if summary_reply:
-                self.record_stage_recent_turn(
-                    {
-                        "channel": "Live Spraak-actie",
-                        "user_text": f"{tool_name}({json.dumps(payload.get('args') or {}, ensure_ascii=False)[:140]})",
-                        "eva_reply": summary_reply,
-                    }
-                )
+        args_desc = json.dumps(payload.get("args") or {}, ensure_ascii=False)[:140]
+        fast_tid = self._integration_hub().start_task_entry(
+            prompt=f"{tool_name}({args_desc})",
+            channel="🎙️ Live Gesprek",
+        )
+        out = self._fastpath.execute_fast_tool(payload)
+        summary_reply = str(out.get("summary_nl") or out.get("reply_text") or out.get("detail") or "").strip()
+        if fast_tid:
+            self._integration_hub().finish_task_entry(
+                fast_tid,
+                status="completed" if out.get("ok") else "failed",
+                outcome=summary_reply,
+                fastpath_kind=tool_name or "snelpad",
+            )
+        if out.get("ok") and summary_reply:
+            self.record_stage_recent_turn(
+                {
+                    "channel": "Live Spraak-actie",
+                    "user_text": f"{tool_name}({args_desc})",
+                    "eva_reply": summary_reply,
+                }
+            )
         if out.get("ok") and tool_name == "gebruik_eigen_vaardigheid_of_kluis":
             out["stage"] = self.living_stage_snapshot(base_origin=base_origin)
         return out
@@ -7955,9 +7966,6 @@ class ApplianceSetupService:
                     )
                     q.put({"type": "delta", "text": reply_fast})
                     q.put({"type": "speech_clause", "text": reply_fast})
-                    need_stage_refresh = bool(fast_hit.get("stage_refresh")) or fast_hit.get("fastpath_kind") in {
-                        "ha_lights_control",
-                    }
                     q.put(
                         {
                             "type": "final",
@@ -7968,11 +7976,7 @@ class ApplianceSetupService:
                             "applied_changes": list(fast_hit.get("applied_changes") or []),
                             "conjure_panel": None,
                             "conjure_preset": None,
-                            **(
-                                {"stage": self.living_stage_snapshot(base_origin=base_origin)}
-                                if need_stage_refresh
-                                else {}
-                            ),
+                            "stage": self.living_stage_snapshot(base_origin=base_origin),
                         }
                     )
                     return

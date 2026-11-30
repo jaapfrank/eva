@@ -689,6 +689,34 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     body.pocket-mode a[href="/beheer"] {
       display: none !important;
     }
+
+    #eva-subtitle:empty {
+      display: none !important;
+    }
+    .live-task-float {
+      position: fixed;
+      left: 50%;
+      transform: translateX(-50%);
+      bottom: calc(134px + env(safe-area-inset-bottom, 0px));
+      width: min(540px, calc(100vw - 24px));
+      z-index: 26;
+      padding: 10px 13px;
+      border-radius: 15px;
+      background: rgba(8, 25, 48, 0.93);
+      border: 1px solid rgba(56, 189, 248, 0.62);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+      backdrop-filter: blur(16px);
+      cursor: pointer;
+    }
+    @media (max-width: 760px) {
+      .live-task-float {
+        left: 10px;
+        right: 10px;
+        width: auto;
+        transform: none;
+        bottom: calc(104px + env(safe-area-inset-bottom, 0px));
+      }
+    }
   </style>
 </head>
 <body>
@@ -719,6 +747,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       </button>
       <button type="button" class="pill active-emerald" id="btn-live-call" title="Start of stop een doorlopend handsfree gesprek met Eva">
         🎙️ <span id="live-call-label">Live Gesprek</span>
+      </button>
+      <button type="button" class="pill active-cyan" id="btn-tasks-hud" title="Bekijk live met welke opdrachten Eva bezig is en wat de uitkomsten zijn">
+        📋 <span id="tasks-hud-label">Opdrachten</span>
       </button>
       <button type="button" class="pill active-cyan" id="btn-spatial-toggle" title="Toon of verberg Eva's interactieve ruimtelijke kaarten &amp; gezinsbord">
         🗂️ <span id="spatial-hud-label">Podiumkaarten</span>
@@ -833,11 +864,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     </div>
   </section>
 
-  <!-- Eva's Spoken Subtitle -->
+  <!-- Live Floating Task Card (always visible when side panel is closed while Eva executes work!) -->
+  <section class="live-task-float" id="live-task-float" hidden title="Klik om alle opdrachten &amp; uitkomsten te openen"></section>
+
+  <!-- Eva's Spoken Subtitle (empty by default on load/reload — no unsolicited welcome sentence!) -->
   <section class="speech-halo">
-    <div class="speech-bubble" id="eva-subtitle">
-      Hoi! Ik ben Eva — ik sta klaar om mee te denken en dingen voor jullie te regelen.
-    </div>
+    <div class="speech-bubble" id="eva-subtitle"></div>
     <div style="margin-top:8px;" id="first-voice-unlock" hidden>
       <button type="button" class="btn-ghost" id="btn-hear-greeting" style="border-color:rgba(56,189,248,0.6); color:#bae6fd;">
         🔊 Laat Eva hardop spreken
@@ -848,6 +880,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
   <!-- Astra-Class Multimodal Bottom Dock -->
   <footer class="bottom-dock" id="bottom-dock">
     <div class="chips-row" id="context-chips-row">
+      <button type="button" class="chip" data-action="open-tasks">📋 Opdrachten</button>
       <button type="button" class="chip" data-action="autonomy-pulse">⚡ Onderneem zelf</button>
       <button type="button" class="chip" data-action="open-atelier">🎨 Atelier</button>
       <button type="button" class="chip" data-say="Eva, open je eigen browser, zoek actuele informatie op die nu nuttig is voor Jaap en Lola, en bouw er direct een interactieve webapp van in je Atelier.">🌐 Browser &amp; Webapp</button>
@@ -1987,13 +2020,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                       setBackgroundStatusBanner(statusMsg);
                       if (sess && !ttsSpeaking) $('eva-subtitle').textContent = statusMsg;
                       refreshStage().catch(() => {});
-                      wire.delegationWatchdog = setTimeout(checkDelegationProgress, 5000);
+                      wire.delegationWatchdog = setTimeout(checkDelegationProgress, 1500);
                       return;
                     }
                     const doneVoiceEv = (pd?.messages || []).find(m => m.kind === 'voice_delegation' && (m.created_ms || 0) >= delegationStartedAt - 500);
                     if (doneVoiceEv && (Date.now() - delegationStartedAt) < 42000) {
+                      refreshStage().catch(() => {});
                       // Backend finished; give Codex v3 stream a moment to deliver spoken audio!
-                      wire.delegationWatchdog = setTimeout(checkDelegationProgress, 5000);
+                      wire.delegationWatchdog = setTimeout(checkDelegationProgress, 2000);
                       return;
                     }
                     if (doneVoiceEv && doneVoiceEv.text) {
@@ -2079,7 +2113,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 refreshStage().catch(() => {});
                 pollBackgroundWorkReturns().catch(() => {});
               };
-              wire.delegationWatchdog = setTimeout(checkDelegationProgress, 9000);
+              wire.delegationWatchdog = setTimeout(checkDelegationProgress, 1200);
               return;
             }
             if (t === 'turn.done') {
@@ -4245,7 +4279,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const activeTasksCount = Number(taskSnap.active_count || 0);
       const anyFinishedTasks = taskItems.some(t => t.status !== 'running');
       let tasksCardHtml = '';
-      if (!guestOn && stage.wizard_completed && (taskItems.length > 0 || activeSpatialTab === 'opdrachten')) {
+      if (!guestOn && stage.wizard_completed) {
         tasksCardHtml = `
           <div class="spatial-card ${activeTasksCount > 0 ? 'accent-cyan' : 'accent-emerald'}">
             <div class="sp-head">
@@ -4260,8 +4294,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             ${taskItems.length === 0 ? `
               <div class="sp-sub">Nog geen opdrachten uitgevoerd. Zodra je Eva iets vraagt te doen of bouwen, zie je hier live elke stap én de uitkomst.</div>
             ` : `
-              <div style="max-height:330px;overflow-y:auto;display:flex;flex-direction:column;gap:7px;padding-right:2px;">
-                ${taskItems.slice(0, 8).map(tk => {
+              <div style="max-height:${activeSpatialTab === 'opdrachten' ? '420px' : '260px'};overflow-y:auto;display:flex;flex-direction:column;gap:7px;padding-right:2px;">
+                ${taskItems.slice(0, activeSpatialTab === 'opdrachten' ? 12 : 4).map(tk => {
                   const isRun = tk.status === 'running';
                   const isFail = tk.status === 'failed';
                   const badgeBg = isRun ? 'rgba(56,189,248,0.2)' : (isFail ? 'rgba(244,63,94,0.2)' : 'rgba(16,185,129,0.18)');
@@ -4317,6 +4351,17 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       hasActiveSpatialCards = anyContent;
       const cardCountBadge = allCreations.length + (browser.active ? 1 : 0) + spCards.length + (astraStream ? 1 : 0) + (haBroken ? 1 : 0) + activeTasksCount;
       const isMobStage = window.innerWidth <= 760;
+      if ($('tasks-hud-label')) {
+        $('tasks-hud-label').textContent = activeTasksCount > 0
+          ? `⏳ ${activeTasksCount} bezig`
+          : (taskItems.length > 0
+              ? (isMobStage ? `(${taskItems.length})` : `Opdrachten (${taskItems.length})`)
+              : (isMobStage ? 'Taken' : 'Opdrachten'));
+      }
+      if ($('btn-tasks-hud')) {
+        $('btn-tasks-hud').hidden = guestOn || !stage.wizard_completed;
+        $('btn-tasks-hud').classList.toggle('active-cyan', activeTasksCount > 0 || (spatialVisible && activeSpatialTab === 'opdrachten'));
+      }
       if ($('spatial-hud-label')) {
         $('spatial-hud-label').textContent = activeTasksCount > 0
           ? `⏳ Opdrachten (${activeTasksCount} bezig)`
@@ -4330,6 +4375,26 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       wrap.hidden = !spatialVisible || !hasActiveSpatialCards || !!activeDrawer;
       document.body.classList.toggle('spatial-open', !wrap.hidden);
+
+      const floatEl = $('live-task-float');
+      if (floatEl) {
+        const runningTask = taskItems.find(t => t.status === 'running');
+        if (!guestOn && stage.wizard_completed && wrap.hidden && runningTask) {
+          const rSteps = Array.isArray(runningTask.steps) ? runningTask.steps : [];
+          const lastSt = rSteps.length ? rSteps[rSteps.length - 1] : null;
+          floatEl.hidden = false;
+          floatEl.innerHTML = `
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:3px;">
+              <strong style="font-size:0.74rem;color:#7dd3fc;">⏳ Eva voert opdracht uit${runningTask.elapsed_s ? ' · ' + runningTask.elapsed_s + 's' : ''}</strong>
+              <span style="font-size:0.69rem;color:#bae6fd;text-decoration:underline;">Open overzicht →</span>
+            </div>
+            <div style="font-size:0.8rem;font-weight:700;color:#f8fafc;line-height:1.32;">${escapeHtml((runningTask.prompt || '').slice(0, 110))}</div>
+            <div style="font-size:0.73rem;color:#bae6fd;margin-top:3px;">${lastSt ? '✓ ' + escapeHtml(lastSt.label || lastSt.tool || '') : '🧠 Tools & stappen worden uitgevoerd…'}</div>
+          `;
+        } else {
+          floatEl.hidden = true;
+        }
+      }
 
       const blocks = [];
       if (!guestOn && stage.wizard_completed) {
@@ -4355,8 +4420,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           if (autonomyCardHtml) blocks.push(autonomyCardHtml);
           if (familyBoardHtml) blocks.push(familyBoardHtml);
         } else {
-          // 'focus': always surface live running tasks at the very top so you immediately see what Eva is doing!
-          if (activeTasksCount > 0 && tasksCardHtml) blocks.push(tasksCardHtml);
+          // 'focus': ALWAYS show 📋 Opdrachten & Uitkomsten FIRST so both running and completed tasks are immediately visible!
+          if (tasksCardHtml && (taskItems.length > 0 || activeTasksCount > 0 || evaThinkingNow)) {
+            blocks.push(tasksCardHtml);
+          }
           if (astraCardHtml) blocks.push(astraCardHtml);
           if (haAlertHtml && blocks.length < 3) blocks.push(haAlertHtml);
           if (blocks.length < 3) {
@@ -4366,7 +4433,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               blocks.push(spatialCardHtmls[0]);
             } else if (browserCardHtml) {
               blocks.push(browserCardHtml);
-            } else if (tasksCardHtml && activeTasksCount === 0) {
+            } else if (tasksCardHtml && !blocks.includes(tasksCardHtml)) {
               blocks.push(tasksCardHtml);
             } else if (autonomyCardHtml) {
               blocks.push(autonomyCardHtml);
@@ -4727,7 +4794,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         ensureUnifiedVoiceWire().catch(() => {});
       }
       $('eva-subtitle').textContent = `${stage?.eva?.display_name || 'Eva'} denkt met je mee…`;
-      setTimeout(() => { if (evaThinkingNow) refreshStage().catch(() => {}); }, 650);
+      setTimeout(() => { if (evaThinkingNow) refreshStage().catch(() => {}); }, 280);
+      const liveTurnPoll = setInterval(() => {
+        if (evaThinkingNow) refreshStage().catch(() => {});
+      }, 1200);
       try {
         const res = await fetch('/internal/v1/appliance/living/turn-stream', {
           method: 'POST',
@@ -4804,8 +4874,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           if (done) break;
         }
       } finally {
+        clearInterval(liveTurnPoll);
         evaThinkingNow = false;
         $('btn-send').disabled = false;
+        refreshStage().catch(() => {});
       }
     }
 
@@ -6845,6 +6917,33 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
     });
 
+    function openTasksOverview() {
+      if (activeDrawer) closeDrawer();
+      if (spatialVisible && activeSpatialTab === 'opdrachten') {
+        spatialVisible = false;
+      } else {
+        spatialVisible = true;
+        activeSpatialTab = 'opdrachten';
+      }
+      lastSpatialSignature = '';
+      renderSpatialStage();
+      refreshStage().catch(() => {});
+    }
+    if ($('btn-tasks-hud')) {
+      $('btn-tasks-hud').onclick = () => openTasksOverview();
+    }
+    if ($('live-task-float')) {
+      $('live-task-float').onclick = () => {
+        if (activeDrawer) closeDrawer();
+        spatialVisible = true;
+        activeSpatialTab = 'opdrachten';
+        lastSpatialSignature = '';
+        renderSpatialStage();
+      };
+    }
+    document.querySelectorAll('[data-action="open-tasks"]').forEach(c => {
+      c.onclick = () => openTasksOverview();
+    });
     document.querySelectorAll('[data-action="autonomy-pulse"]').forEach(c => {
       c.onclick = () => triggerAutonomousPulse('');
     });
@@ -7207,23 +7306,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if (!d.wizard_completed) {
         wizardStep = d.ai_ready ? 2 : 1;
         openDrawer('wizard', wizardStep);
-        const greet = d.ai_ready
-          ? 'Hoi! Ik ben wakker en ik heb rechts de Kennismakings-Wizard voor je klaargezet. Laten we samen in een paar korte stappen jouw naam, je stem en Home Assistant instellen!'
-          : 'Welkom! Koppel rechts in stap 1 eerst mijn AI-brein, dan lopen we samen alle stappen door.';
-        await speakDutch(greet);
-      } else {
-        const ownerNm = d.household?.owner_name || 'Jaap';
-        const openGroceries = (d.family_board?.groceries || []).filter(g => !g.done).length;
-        const haBroken = d.channels?.smart_home?.health_status === 'auth_invalid';
-        const subtleNote = haBroken
-          ? ' Ik heb rechts alvast een 1-klik kaart klaargezet om je verlopen Home Assistant-sleutel te vernieuwen.'
-          : (openGroceries > 0 ? ` Er staan nog ${openGroceries} items op ons gezinsbord.` : '');
-        await speakDutch(
-          wakeSentinelEnabled
-            ? `Welkom thuis, ${ownerNm}! Ik luister mee op Hé Eva.${subtleNote}`
-            : `Welkom thuis, ${ownerNm}! Ik sta klaar om met je mee te denken.${subtleNote}`
-        );
       }
+      // Keep page load & reload completely silent and free of unsolicited welcome sentences!
     }
     boot();
   </script>

@@ -2522,6 +2522,15 @@ def test_worker_digital_tools_and_deferred_contact_speedup(tmp_path: Path) -> No
     assert one_shot["published_artifact"] is not None
     assert one_shot["published_artifact"]["download_url"] == "/creaties/snelle-firmware-bundel?download=1"
 
+    # 4. Page load/reload stays silent (no unsolicited 'Welkom thuis' boot speech) and surfaces #btn-tasks-hud & #live-task-float
+    from eva.adapters.api.immersive_stage_html import IMMERSIVE_STAGE_HTML
+
+    assert "Welkom thuis, ${ownerNm}" not in IMMERSIVE_STAGE_HTML
+    assert '<div class="speech-bubble" id="eva-subtitle"></div>' in IMMERSIVE_STAGE_HTML
+    assert 'id="btn-tasks-hud"' in IMMERSIVE_STAGE_HTML
+    assert 'id="live-task-float"' in IMMERSIVE_STAGE_HTML
+
+
 
 
 
