@@ -460,13 +460,14 @@ class PostgresConversationActions:
         native_intent_tid = "intent:" + self._native_intent_id(turn)
         owner_intent_tid = "intent:" + self._intent_id(turn)
         batch_check = getattr(timeline, "existing_threads", None)
-        present = (
+        raw_present = (
             batch_check(
                 (corr_tid, impr_tid, edit_tid, batch_tid, doc_tid, res_tid, native_intent_tid, owner_intent_tid)
             )
             if callable(batch_check)
             else None
         )
+        present: frozenset[str] | None = raw_present if isinstance(raw_present, frozenset) else None
         if present is not None and not present:
             return None
         correction_events = () if (present is not None and corr_tid not in present) else timeline.events(corr_tid)

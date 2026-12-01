@@ -1515,13 +1515,13 @@ def test_duplicate_sensory_state_and_stale_batch_settle_without_second_model_cal
     ports = Ports()
     worker = SensoryDecisionWorker(
         store,
-        ports,
-        ports,
+        ports,  # type: ignore[arg-type]
+        ports,  # type: ignore[arg-type]
         IdentityProfile("Eva", "Fixture", ("Be honest",), 80),
         tenant_id=tenant,
         installation_id="home",
         principal_id="owner",
-        revalidator=ports,
+        revalidator=ports,  # type: ignore[arg-type]
     )
 
     first = _event("dedup-first")
@@ -1540,13 +1540,13 @@ def test_duplicate_sensory_state_and_stale_batch_settle_without_second_model_cal
     )
     restarted_worker = SensoryDecisionWorker(
         restarted_store,
-        ports,
-        ports,
+        ports,  # type: ignore[arg-type]
+        ports,  # type: ignore[arg-type]
         IdentityProfile("Eva", "Fixture", ("Be honest",), 80),
         tenant_id=tenant,
         installation_id="home",
         principal_id="owner",
-        revalidator=ports,
+        revalidator=ports,  # type: ignore[arg-type]
     )
     second = replace(first, source_event_id="home-assistant:dedup-second", occurred_at=NOW + timedelta(minutes=5))
     restarted_store.retain(second)

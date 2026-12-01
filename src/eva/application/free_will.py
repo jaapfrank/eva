@@ -1075,8 +1075,9 @@ def passive_sensory_state_key(event: SensoryEvent) -> tuple[str, str] | None:
         members = event.payload.get("historical_observations")
         if isinstance(members, list) and members:
             last_member = members[-1]
-            if isinstance(last_member, dict) and isinstance(last_member.get("payload"), dict):
-                new_st = last_member["payload"].get("new_state")
+            member_payload = last_member.get("payload") if isinstance(last_member, dict) else None
+            if isinstance(member_payload, dict):
+                new_st = member_payload.get("new_state")
                 if isinstance(new_st, str) and new_st:
                     effective_state = new_st
     if effective_state is None:

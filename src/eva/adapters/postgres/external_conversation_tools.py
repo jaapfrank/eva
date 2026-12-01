@@ -269,11 +269,12 @@ class PostgresExternalConversationTools:
             self._thread_id(turn, action_name, step_index) for action_name in self.action_names
         )
         batch_check = getattr(timeline, "existing_threads", None)
-        present = (
+        raw_present = (
             batch_check(candidate_threads)
             if callable(batch_check) and len(candidate_threads) > 1
             else None
         )
+        present: frozenset[str] | None = raw_present if isinstance(raw_present, frozenset) else None
         if present is not None and not present:
             return None
         for action_name, thread_id in zip(self.action_names, candidate_threads):

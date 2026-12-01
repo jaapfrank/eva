@@ -921,18 +921,20 @@ class PostgresSensoryEventStore:
             members = event.payload.get("historical_observations")
         elif event.event_type == "observation_revalidated":
             hist = event.payload.get("historical_observation")
-            if isinstance(hist, dict) and isinstance(hist.get("payload"), dict):
-                members = hist["payload"].get("historical_observations")
+            hist_payload = hist.get("payload") if isinstance(hist, dict) else None
+            if isinstance(hist_payload, dict):
+                members = hist_payload.get("historical_observations")
             if members is None and history_events:
                 if history_events[0].occurred_at < cutoff:
                     return True
         if isinstance(members, list) and members:
             newest_member_at: datetime | None = None
             for member in members:
-                if not isinstance(member, dict) or not isinstance(member.get("occurred_at"), str):
+                occ_str = member.get("occurred_at") if isinstance(member, dict) else None
+                if not isinstance(occ_str, str):
                     continue
                 try:
-                    parsed = parse_utc_timestamp(member["occurred_at"])
+                    parsed = parse_utc_timestamp(occ_str)
                 except Exception:
                     continue
                 if newest_member_at is None or parsed > newest_member_at:
@@ -992,7 +994,8 @@ class PostgresSensoryEventStore:
             ).first()
         if row is None or canonical_sha256(row.payload) != bytes(row.payload_sha256).hex():
             return None
-        data = row.payload.get("data") or {}
+        raw_data = row.payload.get("data")
+        data = raw_data if isinstance(raw_data, dict) else {}
         if data.get("disposition") != "silence" or data.get("provider") == "eva:proactive-cooldown":
             return None
         prior_digest = data.get("state_digest")
