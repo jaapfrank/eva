@@ -433,3 +433,27 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     for ok_phrase in ("hey eva", "hé eva", "hij eva doe het licht aan", "hee eva", "ey eva", "hoi eva", "oké eva"):
         assert _WAKE_RE.search(ok_phrase), f"Expected wake match for: {ok_phrase}"
     assert _WAKE_RE.search("wacht even ik kom zo") is None
+
+    # Natural Dutch Home Assistant light fastpath matches real spoken phrasings (<200ms, no 8s Core trip!)
+    from eva.operations.appliance_fastpath import ApplianceFastPathEngine
+
+    cases = [
+        ("Nou, ik wil dat je de licht in de douche uitzet", "lampen_uit", "douche"),
+        ("maar weer aan in de douche", "lampen_aan", "douche"),
+        ("Kun je op de gang boven aandoen?", "lampen_aan", "gang boven"),
+        ("Doe de keukenlamp uit", "lampen_uit", "keuken"),
+        ("Dim de woonkamer naar 40%", "dim_lampen", "woonkamer"),
+    ]
+    for phrase, exp_act, exp_target in cases:
+        parsed = ApplianceFastPathEngine._parse_natural_light_command(phrase.lower())
+        assert parsed is not None, f"Missed fastpath for: {phrase}"
+        assert parsed[0] == exp_act, f"Wrong action for {phrase}: {parsed}"
+        assert exp_target in parsed[1], f"Wrong target for {phrase}: {parsed}"
+
+    for non_cmd in (
+        "Waarom duurde het zo lang voordat jij een opdracht uitvoert?",
+        "Staat het licht in de douche aan?",
+        "Welke lampen staan er aan?",
+        "Nou, het wakeword lijkt niet te werken.",
+    ):
+        assert ApplianceFastPathEngine._parse_natural_light_command(non_cmd.lower()) is None
