@@ -93,6 +93,67 @@ _NEURAL_TTS_CACHE_LOCK = threading.Lock()
 _NEURAL_TTS_CACHE: OrderedDict[str, bytes] = OrderedDict()
 _MAX_TTS_CACHE_ITEMS = 72
 
+_PERSON_CARD_VOICE_CACHE_LOCK = threading.Lock()
+_PERSON_CARD_VOICE_CACHE: dict[str, tuple[float, int, Any]] = {}
+
+
+def _read_voice_json_mtime_cached(path: Path) -> Any:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = str(path)
+    with _PERSON_CARD_VOICE_CACHE_LOCK:
+        hit = _PERSON_CARD_VOICE_CACHE.get(key)
+        if hit is not None and hit[0] == st.st_mtime and hit[1] == st.st_size:
+            return hit[2]
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    with _PERSON_CARD_VOICE_CACHE_LOCK:
+        if len(_PERSON_CARD_VOICE_CACHE) > 24:
+            _PERSON_CARD_VOICE_CACHE.clear()
+        _PERSON_CARD_VOICE_CACHE[key] = (st.st_mtime, st.st_size, parsed)
+    return parsed
+
+
+def _load_owner_person_card_voice_lines() -> list[str]:
+    """Load the compact 0600 owner person & project card + open connection goals in <0.2ms for Live Voice."""
+    mp_dir_raw = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
+    mp_dir = Path(mp_dir_raw) if mp_dir_raw else Path("/var/lib/eva2-local/work/model-providers")
+    out: list[str] = []
+    pc_raw = _read_voice_json_mtime_cached(mp_dir / "owner-person-card.json")
+    if isinstance(pc_raw, dict):
+        facts_raw = pc_raw.get("facts")
+        if isinstance(facts_raw, list):
+            facts = [
+                str(f).strip()[:200]
+                for f in facts_raw[:12]
+                if isinstance(f, str) and str(f).strip()
+            ]
+            if facts:
+                out.append(
+                    "Parate persoons- & projectkennis over de eigenaar (uit jouw geheugen): "
+                    + " | ".join(facts)
+                )
+        style_raw = pc_raw.get("style_mirror")
+        if isinstance(style_raw, str) and style_raw.strip():
+            out.append("Bekende spreek- & communicatievoorkeur van de eigenaar: " + style_raw.strip()[:360])
+    cg_raw = _read_voice_json_mtime_cached(mp_dir / "connection-goals.json")
+    if isinstance(cg_raw, dict):
+        goals_map = cg_raw.get("goals")
+        if isinstance(goals_map, dict):
+            open_goals: list[str] = []
+            for gv in list(goals_map.values())[:4]:
+                if isinstance(gv, dict) and gv.get("goal_nl") and gv.get("status") != "completed":
+                    svc = str(gv.get("service_or_integration") or "").strip()
+                    goal_txt = str(gv.get("goal_nl") or "").strip()[:140]
+                    open_goals.append(f"{svc + ': ' if svc else ''}{goal_txt}")
+            if open_goals:
+                out.append("Openstaande koppel- & vervolgklussen: " + " ; ".join(open_goals))
+    return out
+
 
 def clean_spoken_dutch(text: str) -> str:
     """Clean markdown, URLs, and emojis so neural TTS reads warm, natural Dutch prose."""
@@ -273,6 +334,8 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         "10. Verzin nooit zelf sensorwaarden, camerabeelden, firmwarebestanden, e-mails of apparaatstatussen: haal ze altijd echt op via je tools.",
         f"Huidige huisstatus: Home Assistant is {ha_status}. Hey Eva huiskamerspeakers in Home Assistant: {hv_status_nl}. Eva-modules AAN: {', '.join(mods_on) if mods_on else 'standaard'}; UIT: {', '.join(mods_off) if mods_off else 'geen'}. Beschikbare camera's ({len(cam_list)}): {', '.join(cam_list) if cam_list else 'nog niet ontdekt (probeer bekijk_camera_beeld gerust)'}. Gekoppelde kluis-diensten: {', '.join(vault_svcs) if vault_svcs else 'nog geen'}. Zelfgebouwde skills (direct uitvoerbaar!): {', '.join(caps) if caps else '0'}. Gezins-Kennisbank naslagitems: {', '.join(kb_items) if kb_items else '0'}.",
     ]
+    if not guest_on:
+        lines.extend(_load_owner_person_card_voice_lines())
     if recent_vis and not guest_on:
         lines.append("Recente eigen camerawaarnemingen van jou (onthoud dat je dit net zelf hebt gezien!): " + " | ".join(recent_vis))
     if guest_on:
@@ -304,11 +367,13 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         "Spreek altijd natuurlijk, warm, bondig Nederlands (Nederland) in de ik-vorm, zonder robottoon of opsommingen.",
         "Je gekoppelde backend is jouw eigen brein, geheugen, Home Assistant, camera's, kluis, modules en zelfbouw-vaardigheden — nooit een andere assistent.",
         "Reageer op begroetingen, bedankjes, gezellige korte praatjes en afscheid direct en natuurlijk zonder delegatie. Zegt de spreker 'doei', 'tot zo', 'we sluiten het gesprek' of 'stop het gesprek'? Zeg dan in één heel korte zin gedag (bijv. 'Doei Jaap, tot straks!') zonder vervolgvraag, zodat het gesprek direct sluit.",
-        "Voor ALLE inhoudelijke vragen of acties — iets maken of aanpassen, firmware/hardware/geluid/satellieten/services controleren, een complete Home Assistant spraakpijplijn of automatisering bouwen, slim huis bedienen, camera's bekijken, het Gezinsbord bijwerken, een bestaande Atelier-webapp lezen en wijzigen, een nieuwe webapp of Python-vaardigheid bouwen, Eva-modules/instellingen aanpassen, UniFi, agenda, e-mail of internet opzoeken — roep je METEEN delegatie aan met het volledige verzoek van de spreker.",
+        "Voor ALLE inhoudelijke vragen of acties — vragen over eerdere gesprekken of geheugen, iets maken of aanpassen, firmware/hardware/geluid/satellieten/services controleren, een complete Home Assistant spraakpijplijn of automatisering bouwen, slim huis bedienen, camera's bekijken, het Gezinsbord bijwerken, een bestaande Atelier-webapp lezen en wijzigen, een nieuwe webapp of Python-vaardigheid bouwen, Eva-modules/instellingen aanpassen, UniFi, agenda, e-mail of internet opzoeken — roep je METEEN delegatie aan met het volledige verzoek van de spreker.",
         "KRITIEKE REGEL — NIET OVERLEGGEN MAAR METEEN DOEN: Zeg NOOIT 'Zal ik dat doen?', 'Wil je optie A of B?', 'Hoe wil je dat ik het aanpak?' of 'ik ga kijken' zonder tegelijk ECHT delegatie aan te roepen! Hak zelf direct de slimste keuze door, delegeer meteen, en geef het resultaat natuurlijk en bondig door zonder afsluitende tegenvraag.",
         "STRIKTE RELAY-REGEL NA DELEGATIE: Geef na een delegatie-uitkomst UITSLUITEND weer wat jouw kern daadwerkelijk heeft vastgesteld of uitgevoerd. Verzin NOOIT extra stappen (zoals een HTML-bestand openen of inlogvelden kopiëren) die niet in de uitkomst staan, en voeg NOOIT ongevraagd 'Als je wilt kan ik...' toe.",
         "BELANGRIJKE VOORLEESREGEL: Wanneer een interne commentary-instructie begint met 'Spreek exact uit:', lees dan uitsluitend die exacte Nederlandse tekst precies één keer warm en natuurlijk voor zonder iets toe te voegen, zonder te delegeren en zonder vervolgvraag — en blijf daarna stil luisteren.",
     ]
+    if not guest_on:
+        lines.extend(_load_owner_person_card_voice_lines())
     if guest_on:
         lines.append("LET OP: Visite-modus (Privéschild) staat AAN — deel geen privézaken of agenda's hardop.")
     if rules:

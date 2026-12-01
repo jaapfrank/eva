@@ -923,10 +923,14 @@ class PostgresMemoryOutbox(PostgresScopedRole):
             if not isinstance(data, dict) or data.get("content_erasure"):
                 continue
             try:
+                from eva.adapters.projection.hindsight import is_verified_person_principal
+
                 document = self._document_from_data(data)
                 if (document.tenant_id != self._tenant_id
                         or document.installation_id != self._installation_id
-                        or document.audience.kind != "private_person"
+                        or (document.audience.kind != "private_person"
+                            and not (document.audience.kind == "household"
+                                     and is_verified_person_principal(document.principal_id)))
                         or (document.retention_until is not None and
                             datetime.fromisoformat(document.retention_until.replace("Z", "+00:00")) <= now)):
                     continue

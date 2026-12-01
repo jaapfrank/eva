@@ -1,15 +1,25 @@
 """Shared identity and authorized memory composition for private conversation work."""
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+import os
 from pathlib import Path
+import re
 from uuid import UUID
 
+import sqlalchemy as sa
+
 from eva.adapters.objects.identity_verifier import load_current_identity_pack
-from eva.adapters.postgres.operational_timeline import TimelineScope
+from eva.adapters.postgres.operational_timeline import (
+    PostgresOperationalTimeline,
+    TimelineScope,
+    external_timeline_scope,
+    operational_events,
+)
 from eva.adapters.postgres.private_memory_aliases import PostgresPrivateMemoryAliases
 from eva.adapters.postgres.people_memory_overview import PostgresOwnerMemorySources
 from eva.adapters.projection.hindsight import HindsightMemoryEngine, HindsightProjectionConfig
 from eva.application.conversation import IdentityProfile
 from eva.application.identity_verifier import load_identity_pack_trust_binding
+from eva.application.memory import ConversationMemoryDocument
 from eva.bootstrap.telegram_ingress import load_principal_bindings
 
 
@@ -57,6 +67,120 @@ def build_private_conversation_resources(settings, engine, *, group_consent,
         return reader.selected_private_sources(
             query, selected_refs, now=datetime.now(UTC).replace(microsecond=0))
 
+    def exchange_context(document: ConversationMemoryDocument) -> str | None:
+        if engine is None or not hasattr(engine, "begin") or document.trust != "direct_user":
+            return None
+        try:
+            scope = external_timeline_scope(
+                document.tenant_id,
+                document.installation_id,
+                "conversation journal scope is required",
+            )
+            doc_dt = datetime.fromisoformat(document.occurred_at.replace("Z", "+00:00"))
+            thread_id = "conversation:" + document.source_ref
+            parts: list[str] = []
+            with engine.begin() as conn:
+                PostgresOperationalTimeline(engine, scope)._scope(conn)
+                rows = conn.execute(
+                    sa.select(operational_events.c.event_type, operational_events.c.payload)
+                    .where(
+                        operational_events.c.tenant_id == scope.tenant_id,
+                        operational_events.c.installation_id == scope.installation_id,
+                        operational_events.c.thread_id == thread_id,
+                        operational_events.c.event_type.in_(
+                            ("INGRESS_COMMITTED", "TOOL_REQUEST_ADMITTED", "REPLY_COMMITTED")
+                        ),
+                    )
+                    .order_by(operational_events.c.sequence.asc())
+                ).all()
+                actions_used: list[str] = []
+                reply_text = ""
+                for ev_type, payload in rows:
+                    data = payload.get("data") if isinstance(payload, dict) else None
+                    if not isinstance(data, dict):
+                        continue
+                    if data.get("content_erasure") or data.get("content_compaction"):
+                        return None
+                    if ev_type == "TOOL_REQUEST_ADMITTED":
+                        act = data.get("action_name")
+                        if isinstance(act, str) and act and act not in actions_used:
+                            actions_used.append(act)
+                    elif ev_type == "REPLY_COMMITTED":
+                        txt = data.get("text")
+                        if isinstance(txt, str) and txt.strip():
+                            reply_text = re.sub(r"\s+", " ", txt).strip()[:340]
+
+                if len(document.content) < 280:
+                    data_col = operational_events.c.payload["data"]
+                    prev_ingress = conn.execute(
+                        sa.select(
+                            operational_events.c.thread_id,
+                            operational_events.c.payload,
+                        )
+                        .where(
+                            operational_events.c.tenant_id == scope.tenant_id,
+                            operational_events.c.installation_id == scope.installation_id,
+                            operational_events.c.event_type == "INGRESS_COMMITTED",
+                            operational_events.c.sequence == 1,
+                            operational_events.c.thread_id != thread_id,
+                            operational_events.c.occurred_at >= doc_dt - timedelta(minutes=25),
+                            operational_events.c.occurred_at <= doc_dt,
+                            data_col["conversation_id"].astext == document.conversation_id,
+                            data_col["principal_id"].astext == document.principal_id,
+                            sa.not_(data_col.has_key("content_erasure")),
+                            sa.not_(data_col.has_key("content_compaction")),
+                        )
+                        .order_by(operational_events.c.occurred_at.desc())
+                        .limit(1)
+                    ).first()
+                    if prev_ingress is not None:
+                        prev_tid, prev_in_payload = prev_ingress
+                        prev_in_data = prev_in_payload.get("data") if isinstance(prev_in_payload, dict) else None
+                        prev_u = (
+                            re.sub(r"\s+", " ", str(prev_in_data.get("text") or "")).strip()[:180]
+                            if isinstance(prev_in_data, dict)
+                            else ""
+                        )
+                        prev_rep_row = conn.execute(
+                            sa.select(operational_events.c.payload)
+                            .where(
+                                operational_events.c.tenant_id == scope.tenant_id,
+                                operational_events.c.installation_id == scope.installation_id,
+                                operational_events.c.thread_id == prev_tid,
+                                operational_events.c.event_type == "REPLY_COMMITTED",
+                            )
+                            .order_by(operational_events.c.sequence.desc())
+                            .limit(1)
+                        ).scalar_one_or_none()
+                        prev_e = ""
+                        if isinstance(prev_rep_row, dict):
+                            prev_rep_data = prev_rep_row.get("data")
+                            if (
+                                isinstance(prev_rep_data, dict)
+                                and not prev_rep_data.get("content_erasure")
+                                and not prev_rep_data.get("content_compaction")
+                            ):
+                                prev_e = re.sub(r"\s+", " ", str(prev_rep_data.get("text") or "")).strip()[:200]
+                        if prev_u or prev_e:
+                            parts.append(f"Vorige beurt in dit gesprek — Gebruiker: '{prev_u}' | Eva: '{prev_e}'")
+
+                if actions_used:
+                    parts.append("Uitgevoerde acties in deze beurt: " + ", ".join(actions_used[:4]))
+                if reply_text:
+                    parts.append(
+                        f"Eva's gekoppelde antwoord/conclusie (alleen context om verwijzingen, doelen en afspraken te duiden, geen zelfstandige gebruikersbron): '{reply_text}'"
+                    )
+            return "\n".join(parts) if parts else None
+        except Exception:
+            return None
+
+    mp_dir_env = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
+    person_card_path = (
+        Path(mp_dir_env) / "owner-person-card.json"
+        if mp_dir_env and getattr(settings, "background_principal_id", None)
+        else None
+    )
+
     from eva.bootstrap.housemate_development import configured_housemate_development
     development = configured_housemate_development(settings, engine)
     memory = HindsightMemoryEngine(
@@ -72,8 +196,18 @@ def build_private_conversation_resources(settings, engine, *, group_consent,
         private_alias_resolver=private_memory_aliases,
         private_source_resolver=original_sources,
         development_projection=development,
+        exchange_context_resolver=exchange_context,
+        person_card_file=person_card_path,
+        person_card_owner_principal_id=getattr(settings, "background_principal_id", None),
+        person_card_tenant_id=getattr(settings, "background_tenant_id", None),
+        person_card_installation_id=getattr(settings, "background_installation_id", None),
+        skip_unchanged_reflections=True,
     )
-    import os
+    if person_card_path is not None:
+        memory._maybe_schedule_person_card_refresh(
+            getattr(settings, "background_tenant_id", None),
+            getattr(settings, "background_installation_id", None),
+        )
 
     max_reply_words = max(40, int(os.environ.get("EVA_MAXIMUM_REPLY_WORDS", "110")))
     identity = IdentityProfile(

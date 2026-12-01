@@ -157,3 +157,60 @@ def test_distinct_fact_ids_of_same_current_head_do_not_duplicate_model_context()
     memory=replace(memory,confirmed_facts=(*memory.confirmed_facts,duplicate))
     text=object.__new__(PydanticConversationModel)._instructions(IDENTITY,memory,())
     assert text.count("One current interpretation")==1
+
+
+def test_personal_and_continuity_questions_trigger_eager_recall_while_neutral_turns_defer(monkeypatch, tmp_path):
+    from eva.application.conversation import _needs_eager_personal_memory_recall
+    from eva.operations.appliance_realtime_voice import (
+        build_codex_v3_eva_instructions,
+        build_realtime_eva_instructions,
+    )
+
+    assert _needs_eager_personal_memory_recall("Wat weet je buiten dit gesprek over mij?") is True
+    assert _needs_eager_personal_memory_recall("Waarvoor hadden we Samba ingesteld?") is True
+    assert _needs_eager_personal_memory_recall("Waar waren we gisteren gebleven?") is True
+    assert _needs_eager_personal_memory_recall("Synthetic conversation turn one") is False
+    assert _needs_eager_personal_memory_recall("Doe de lamp in de woonkamer aan") is False
+
+    mp_dir = tmp_path / "model-providers"
+    mp_dir.mkdir(parents=True, exist_ok=True)
+    (mp_dir / "owner-person-card.json").write_text(
+        json.dumps(
+            {
+                "contract": "EvaOwnerPersonCard/v1",
+                "updated_at": NOW,
+                "owner_principal_sha256": "a" * 64,
+                "fact_count": 2,
+                "facts": [
+                    "Eigenaar werkt aan een donker Home Assistant-thema via Samba.",
+                    "Eigenaar houdt van korte, directe antwoorden zonder keuzemenu's.",
+                ],
+                "style_mirror": "Kort, direct en zonder optiemenu's.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (mp_dir / "connection-goals.json").write_text(
+        json.dumps(
+            {
+                "goals": {
+                    "samba": {
+                        "service_or_integration": "Samba",
+                        "goal_nl": "Thema in /config/themes/ en zijbalk bijwerken",
+                        "status": "open",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(mp_dir))
+
+    rt_prompt = build_realtime_eva_instructions({"household": {"guest_mode_active": False}})
+    v3_prompt = build_codex_v3_eva_instructions({"household": {"guest_mode_active": False}})
+    assert "donker Home Assistant-thema via Samba" in rt_prompt
+    assert "Thema in /config/themes/ en zijbalk bijwerken" in rt_prompt
+    assert "donker Home Assistant-thema via Samba" in v3_prompt
+
+    guest_prompt = build_realtime_eva_instructions({"household": {"guest_mode_active": True}})
+    assert "donker Home Assistant-thema via Samba" not in guest_prompt
