@@ -1,25 +1,29 @@
 package nl.jaapfrank.eva.display;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.media.AudioManager;
-import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.SslErrorHandler;
 import android.webkit.WebChromeClient;
@@ -28,34 +32,65 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
 
-import java.util.regex.Pattern;
+import java.util.List;
 
 /**
- * Full-screen UniFi Connect Display host for 3D Eva (`UC-Display-SE-21`, Android 9 arm64-v8a).
+ * Full-screen UniFi Connect Display host for Eva (`UC-Display21` / `UC-Display-SE-21`, Android 9 arm64-v8a).
  *
- * Unlocks:
- * 1. Built-in Microphone & Speakers for WebRTC (`gpt-realtime-2.1` / `gemini-3.8-live`) via
- *    automatic `PermissionRequest.grant()` + `AudioManager.MODE_IN_COMMUNICATION` hardware AEC.
- * 2. Local RFC1918 LAN HTTPS (`:8766`) self-signed TLS trust so Android WebView exposes
- *    `window.isSecureContext === true` & `navigator.mediaDevices.getUserMedia` on home LAN,
- *    while keeping strict TLS verification for all non-LAN internet hosts.
- * 3. 5-tap top-left corner setup dialog so Eva's IP/URL can be updated anytime on the wall.
+ * Key capabilities (v2):
+ * 1. Automatic household LAN discovery (mDNS + `eva.local` + parallel Ethernet/Wi-Fi `/24` probe
+ *    verified via `/internal/v1/appliance/ping`) — zero hardcoded IPs, works in any household.
+ * 2. Built-in microphone & stereo speaker unlock for "Hey Eva" & Live Voice WebRTC via automatic
+ *    `PermissionRequest.grant()` + `AudioManager.MODE_IN_COMMUNICATION` hardware echo cancellation.
+ * 3. Private LAN/Tailscale/`.local` self-signed TLS trust on Eva's HTTPS port (`:8766`) while
+ *    keeping strict TLS verification for all public internet hosts.
+ * 4. Automatic reconnect & IP-change rediscovery when Eva restarts or changes DHCP address.
+ * 5. `window.EvaDisplayNative` JS bridge + 5-tap top-left hotspot so setup is always reachable.
  */
 public final class MainActivity extends Activity {
 
+    private static final String APP_VERSION = "2.0.0";
     private static final String PREFS_NAME = "eva_unifi_display_prefs";
     private static final String KEY_STAGE_URL = "stage_https_url";
-    private static final Pattern PRIVATE_LAN_HOST = Pattern.compile(
-            "^(localhost|127\\.\\d+\\.\\d+\\.\\d+|10\\.\\d+\\.\\d+\\.\\d+|192\\.168\\.\\d+\\.\\d+|172\\.(1[6-9]|2\\d|3[0-1])\\.\\d+\\.\\d+|[a-zA-Z0-9_-]+\\.local)$"
-    );
+    private static final int REQ_RECORD_AUDIO = 1001;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private WebView webView;
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private EvaLanDiscovery discovery;
+
+    // Native Discovery / Setup overlay
+    private FrameLayout setupOverlay;
+    private TextView setupStatusText;
+    private LinearLayout discoveredListContainer;
+    private Button closeSetupButton;
+    private Button reloadSetupButton;
+
+    // Non-intrusive reconnect banner when Eva restarts or changes IP
+    private LinearLayout reconnectOverlay;
+    private TextView reconnectStatusText;
+
     private int cornerTapCount = 0;
     private long lastCornerTapMs = 0L;
+    private int consecutiveLoadErrors = 0;
+    private boolean autoRediscoveryRunning = false;
+
+    private final Runnable reconnectRetryRunnable = new Runnable() {
+        @Override
+        public void run() {
+            String target = getSavedStageUrl();
+            if (!target.isEmpty() && webView != null) {
+                webView.loadUrl(target);
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -71,6 +106,8 @@ public final class MainActivity extends Activity {
         enableHardwareEchoCancellation();
         ensureMicrophoneRuntimePermission();
 
+        discovery = new EvaLanDiscovery(this);
+
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.parseColor("#050914"));
 
@@ -82,7 +119,22 @@ public final class MainActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT
         ));
 
-        // Invisible 96x96px 5-tap corner trigger (top-left) to edit Eva URL anytime on the wall
+        reconnectOverlay = buildReconnectOverlay();
+        reconnectOverlay.setVisibility(View.GONE);
+        root.addView(reconnectOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+        ));
+
+        setupOverlay = buildSetupOverlay();
+        setupOverlay.setVisibility(View.GONE);
+        root.addView(setupOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+        ));
+
+        // Invisible 120x120px 5-tap corner trigger (top-left) to open setup anytime on the wall
         View cornerHotspot = new View(this);
         cornerHotspot.setBackgroundColor(Color.TRANSPARENT);
         cornerHotspot.setOnTouchListener((v, event) -> {
@@ -95,21 +147,43 @@ public final class MainActivity extends Activity {
                 cornerTapCount++;
                 if (cornerTapCount >= 5) {
                     cornerTapCount = 0;
-                    showUrlSetupDialog(false);
+                    openDiscoverySetupOverlay(false);
                 }
             }
             return false;
         });
-        FrameLayout.LayoutParams hotspotLp = new FrameLayout.LayoutParams(110, 110, Gravity.TOP | Gravity.START);
-        root.addView(cornerHotspot, hotspotLp);
+        root.addView(cornerHotspot, new FrameLayout.LayoutParams(120, 120, Gravity.TOP | Gravity.START));
 
         setContentView(root);
 
         String savedUrl = getSavedStageUrl();
         if (savedUrl.isEmpty()) {
-            showUrlSetupDialog(true);
+            openDiscoverySetupOverlay(true);
         } else {
             webView.loadUrl(savedUrl);
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        mainHandler.removeCallbacks(reconnectRetryRunnable);
+        if (discovery != null) {
+            discovery.cancel();
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_RECORD_AUDIO
+                && grantResults != null
+                && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            enableHardwareEchoCancellation();
+            if (webView != null && !getSavedStageUrl().isEmpty() && setupOverlay.getVisibility() != View.VISIBLE) {
+                webView.reload();
+            }
         }
     }
 
@@ -127,11 +201,19 @@ public final class MainActivity extends Activity {
     private void ensureMicrophoneRuntimePermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1001);
+                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
             }
         }
     }
 
+    private boolean hasMicrophonePermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return true;
+        }
+        return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
     private void configureWebView(WebView wv) {
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -147,13 +229,16 @@ public final class MainActivity extends Activity {
         s.setUseWideViewPort(true);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
-        s.setUserAgentString(s.getUserAgentString() + " EvaUnifiDisplay/1.0");
+        s.setUserAgentString(s.getUserAgentString() + " EvaUnifiDisplay/" + APP_VERSION);
+
+        wv.addJavascriptInterface(new EvaNativeBridge(), "EvaDisplayNative");
 
         wv.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
                 runOnUiThread(() -> {
                     try {
+                        enableHardwareEchoCancellation();
                         request.grant(request.getResources());
                     } catch (Exception ignored) {
                     }
@@ -164,15 +249,10 @@ public final class MainActivity extends Activity {
         wv.setWebViewClient(new WebViewClient() {
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
-                // Accept Eva's self-signed local CA ONLY on private RFC1918 home LAN hosts
+                // Accept Eva's local CA ONLY on private RFC1918 / Tailscale / `.local` hosts
                 String url = error != null ? error.getUrl() : "";
-                String host = "";
-                try {
-                    Uri parsed = Uri.parse(url);
-                    host = parsed.getHost() != null ? parsed.getHost() : "";
-                } catch (Exception ignored) {
-                }
-                if (!host.isEmpty() && PRIVATE_LAN_HOST.matcher(host).matches()) {
+                String host = LanHostGuard.extractHostFromUrl(url);
+                if (LanHostGuard.isTrustedPrivateHost(host)) {
                     handler.proceed();
                 } else {
                     handler.cancel();
@@ -183,24 +263,340 @@ public final class MainActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 CookieManager.getInstance().flush();
-                // Once paired on /pair?kiosk=1#EVA-DISP-..., persist clean /?kiosk=1 URL without one-time hash
-                if (url != null && url.contains("?kiosk=1") && !url.contains("/pair")) {
-                    saveStageUrl(url);
+                if (url != null && (url.startsWith("https://") || url.startsWith("http://"))) {
+                    consecutiveLoadErrors = 0;
+                    autoRediscoveryRunning = false;
+                    mainHandler.removeCallbacks(reconnectRetryRunnable);
+                    reconnectOverlay.setVisibility(View.GONE);
+                    // Once paired on /pair?kiosk=1#EVA-DISP-..., persist clean /?kiosk=1 URL without one-time hash
+                    if (url.contains("?kiosk=1") && !url.contains("/pair")) {
+                        saveStageUrl(url);
+                    }
                 }
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (request != null && request.isForMainFrame()) {
-                    mainHandler.postDelayed(() -> {
-                        String target = getSavedStageUrl();
-                        if (!target.isEmpty() && webView != null) {
-                            webView.loadUrl(target);
-                        }
-                    }, 6000L);
+                    handleMainFrameLoadError();
                 }
             }
         });
+    }
+
+    private void handleMainFrameLoadError() {
+        if (setupOverlay.getVisibility() == View.VISIBLE) {
+            return;
+        }
+        consecutiveLoadErrors++;
+        reconnectOverlay.setVisibility(View.VISIBLE);
+        mainHandler.removeCallbacks(reconnectRetryRunnable);
+
+        if (consecutiveLoadErrors < 3) {
+            long delayMs = consecutiveLoadErrors == 1 ? 5000L : 8000L;
+            reconnectStatusText.setText("Verbinding met Eva even kwijt — opnieuw proberen (" + consecutiveLoadErrors + "/2)…");
+            mainHandler.postDelayed(reconnectRetryRunnable, delayMs);
+            return;
+        }
+
+        if (!autoRediscoveryRunning) {
+            autoRediscoveryRunning = true;
+            reconnectStatusText.setText("Eva lijkt verplaatst of herstart — automatisch zoeken op het thuisnetwerk…");
+            String previousHost = LanHostGuard.extractHostFromUrl(getSavedStageUrl());
+            discovery.startScan(previousHost, new EvaLanDiscovery.Listener() {
+                @Override
+                public void onServerFound(DiscoveredEvaServer server) {
+                    if (!autoRediscoveryRunning) {
+                        return;
+                    }
+                    autoRediscoveryRunning = false;
+                    discovery.cancel();
+                    String updatedUrl = LanHostGuard.replaceHostPreservingPath(
+                            getSavedStageUrl(),
+                            server.getHost(),
+                            server.getHttpsPort()
+                    );
+                    saveStageUrl(updatedUrl);
+                    reconnectStatusText.setText("Eva gevonden op " + server.getHost() + " — verbinden…");
+                    webView.loadUrl(updatedUrl);
+                }
+
+                @Override
+                public void onScanFinished(List<DiscoveredEvaServer> servers) {
+                    if (!autoRediscoveryRunning) {
+                        return;
+                    }
+                    autoRediscoveryRunning = false;
+                    reconnectStatusText.setText("Eva nog niet bereikbaar. Automatische herpoging over 15 seconden…");
+                    mainHandler.postDelayed(reconnectRetryRunnable, 15000L);
+                }
+            });
+        }
+    }
+
+    private FrameLayout buildSetupOverlay() {
+        FrameLayout overlay = new FrameLayout(this);
+        overlay.setBackgroundColor(Color.parseColor("#F2050914"));
+        overlay.setClickable(true);
+
+        ScrollView scroll = new ScrollView(this);
+        FrameLayout.LayoutParams scrollLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+        );
+        overlay.addView(scroll, scrollLp);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(36), dp(32), dp(36), dp(32));
+        card.setBackground(roundedRect("#0F172A", "#1E293B", dp(20)));
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+                dp(680),
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_HORIZONTAL
+        );
+        cardLp.topMargin = dp(36);
+        cardLp.bottomMargin = dp(36);
+        scroll.addView(card, cardLp);
+
+        TextView title = new TextView(this);
+        title.setText("Eva Hoofdscherm · Koppelen");
+        title.setTextColor(Color.parseColor("#F8FAFC"));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(title);
+
+        TextView subtitle = new TextView(this);
+        subtitle.setText("Kies jouw Eva-server hieronder of vul handmatig een IP-adres / koppel-URL in. (Tik later 5× linksboven om dit venster opnieuw te openen.)");
+        subtitle.setTextColor(Color.parseColor("#94A3B8"));
+        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        subtitle.setPadding(0, dp(8), 0, dp(20));
+        card.addView(subtitle);
+
+        setupStatusText = new TextView(this);
+        setupStatusText.setText("Zoeken naar Eva op het thuisnetwerk…");
+        setupStatusText.setTextColor(Color.parseColor("#38BDF8"));
+        setupStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        setupStatusText.setPadding(0, 0, 0, dp(14));
+        card.addView(setupStatusText);
+
+        discoveredListContainer = new LinearLayout(this);
+        discoveredListContainer.setOrientation(LinearLayout.VERTICAL);
+        card.addView(discoveredListContainer, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+
+        LinearLayout actionsRow = new LinearLayout(this);
+        actionsRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionsRow.setPadding(0, dp(18), 0, 0);
+        card.addView(actionsRow);
+
+        Button rescanBtn = createActionButton("Opnieuw zoeken", "#1D4ED8", "#EFF6FF");
+        rescanBtn.setOnClickListener(v -> runInteractiveDiscovery());
+        actionsRow.addView(rescanBtn, actionBtnParams());
+
+        Button manualBtn = createActionButton("Handmatig adres / URL", "#1E293B", "#E2E8F0");
+        manualBtn.setOnClickListener(v -> showManualUrlDialog());
+        actionsRow.addView(manualBtn, actionBtnParams());
+
+        reloadSetupButton = createActionButton("Herlaad nu", "#1E293B", "#E2E8F0");
+        reloadSetupButton.setOnClickListener(v -> {
+            hideSetupOverlay();
+            if (webView != null) {
+                webView.reload();
+            }
+        });
+        actionsRow.addView(reloadSetupButton, actionBtnParams());
+
+        closeSetupButton = createActionButton("Terug naar Eva", "#0F766E", "#F0FDFA");
+        closeSetupButton.setOnClickListener(v -> hideSetupOverlay());
+        actionsRow.addView(closeSetupButton, actionBtnParams());
+
+        TextView footer = new TextView(this);
+        footer.setText("Eva UniFi Display APK v" + APP_VERSION + " · Microfoon & hardware AEC actief · 0 GMS");
+        footer.setTextColor(Color.parseColor("#64748B"));
+        footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        footer.setPadding(0, dp(18), 0, 0);
+        card.addView(footer);
+
+        return overlay;
+    }
+
+    private LinearLayout buildReconnectOverlay() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(20), dp(14), dp(20), dp(14));
+        bar.setBackgroundColor(Color.parseColor("#E60F172A"));
+
+        reconnectStatusText = new TextView(this);
+        reconnectStatusText.setTextColor(Color.parseColor("#E2E8F0"));
+        reconnectStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        bar.addView(reconnectStatusText, textLp);
+
+        Button settingsBtn = createActionButton("Kies Eva-server", "#1D4ED8", "#EFF6FF");
+        settingsBtn.setOnClickListener(v -> openDiscoverySetupOverlay(false));
+        bar.addView(settingsBtn);
+
+        return bar;
+    }
+
+    private void openDiscoverySetupOverlay(boolean firstRun) {
+        mainHandler.removeCallbacks(reconnectRetryRunnable);
+        autoRediscoveryRunning = false;
+        reconnectOverlay.setVisibility(View.GONE);
+
+        boolean hasSaved = !getSavedStageUrl().isEmpty() && !firstRun;
+        closeSetupButton.setVisibility(hasSaved ? View.VISIBLE : View.GONE);
+        reloadSetupButton.setVisibility(hasSaved ? View.VISIBLE : View.GONE);
+
+        setupOverlay.setVisibility(View.VISIBLE);
+        runInteractiveDiscovery();
+    }
+
+    private void hideSetupOverlay() {
+        if (discovery != null) {
+            discovery.cancel();
+        }
+        setupOverlay.setVisibility(View.GONE);
+        enterImmersiveFullscreen();
+    }
+
+    private void runInteractiveDiscovery() {
+        discoveredListContainer.removeAllViews();
+        setupStatusText.setText("Zoeken naar Eva op je thuisnetwerk (mDNS + LAN)…");
+        setupStatusText.setTextColor(Color.parseColor("#38BDF8"));
+
+        String hintHost = LanHostGuard.extractHostFromUrl(getSavedStageUrl());
+        discovery.startScan(hintHost, new EvaLanDiscovery.Listener() {
+            @Override
+            public void onServerFound(DiscoveredEvaServer server) {
+                if (setupOverlay.getVisibility() != View.VISIBLE) {
+                    return;
+                }
+                addDiscoveredServerCard(server);
+                setupStatusText.setText("Eva gevonden! Tik op jouw Eva-server om direct te verbinden:");
+                setupStatusText.setTextColor(Color.parseColor("#4ADE80"));
+            }
+
+            @Override
+            public void onScanFinished(List<DiscoveredEvaServer> servers) {
+                if (setupOverlay.getVisibility() != View.VISIBLE) {
+                    return;
+                }
+                if (servers == null || servers.isEmpty()) {
+                    setupStatusText.setText("Geen Eva automatisch gevonden in dit subnet. Controleer of Eva draait of kies 'Handmatig adres / URL'.");
+                    setupStatusText.setTextColor(Color.parseColor("#FBBF24"));
+                } else {
+                    setupStatusText.setText(servers.size() == 1
+                            ? "1 Eva-server gevonden — tik erop om te koppelen:"
+                            : servers.size() + " Eva-servers gevonden — tik erop om te koppelen:");
+                    setupStatusText.setTextColor(Color.parseColor("#4ADE80"));
+                }
+            }
+        });
+    }
+
+    private void addDiscoveredServerCard(DiscoveredEvaServer server) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(dp(20), dp(16), dp(20), dp(16));
+        row.setBackground(roundedRect("#1E293B", "#38BDF8", dp(14)));
+        row.setClickable(true);
+
+        TextView name = new TextView(this);
+        name.setText(server.getInstallationName());
+        name.setTextColor(Color.parseColor("#F8FAFC"));
+        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        row.addView(name);
+
+        TextView meta = new TextView(this);
+        meta.setText(server.getSubtitle() + "  ·  Tik om te verbinden");
+        meta.setTextColor(Color.parseColor("#94A3B8"));
+        meta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        meta.setPadding(0, dp(4), 0, 0);
+        row.addView(meta);
+
+        row.setOnClickListener(v -> {
+            String targetUrl = server.getPairUrl();
+            saveStageUrl(targetUrl);
+            hideSetupOverlay();
+            webView.loadUrl(targetUrl);
+        });
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        lp.bottomMargin = dp(12);
+        discoveredListContainer.addView(row, lp);
+    }
+
+    private void showManualUrlDialog() {
+        final EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        String current = getSavedStageUrl();
+        input.setHint("Bijv. 192.168.1.50 of eva.local of https://<ip>:8766/pair?kiosk=1#EVA-DISP-...");
+        if (!current.isEmpty()) {
+            input.setText(current);
+            input.setSelection(input.getText().length());
+        }
+
+        new AlertDialog.Builder(this)
+                .setTitle("Handmatig Eva-adres of koppel-URL")
+                .setMessage("Vul het IP-adres van Eva (bijv. 192.168.1.50), eva.local of de volledige Hoofdscherm koppel-URL in:")
+                .setView(input)
+                .setCancelable(true)
+                .setPositiveButton("Verbind met Eva", (dialog, which) -> {
+                    String normalized = LanHostGuard.normalizeEvaUrl(input.getText().toString());
+                    if (!normalized.isEmpty()) {
+                        saveStageUrl(normalized);
+                        hideSetupOverlay();
+                        webView.loadUrl(normalized);
+                    }
+                    enterImmersiveFullscreen();
+                })
+                .setNegativeButton("Annuleren", (dialog, which) -> enterImmersiveFullscreen())
+                .show();
+    }
+
+    private Button createActionButton(String label, String bgHex, String fgHex) {
+        Button btn = new Button(this);
+        btn.setText(label);
+        btn.setAllCaps(false);
+        btn.setTextColor(Color.parseColor(fgHex));
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        btn.setPadding(dp(18), dp(12), dp(18), dp(12));
+        btn.setBackground(roundedRect(bgHex, bgHex, dp(10)));
+        return btn;
+    }
+
+    private LinearLayout.LayoutParams actionBtnParams() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        lp.rightMargin = dp(10);
+        return lp;
+    }
+
+    private GradientDrawable roundedRect(String fillHex, String strokeHex, int radiusPx) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(Color.parseColor(fillHex));
+        d.setStroke(dp(1), Color.parseColor(strokeHex));
+        d.setCornerRadius(radiusPx);
+        return d;
+    }
+
+    private int dp(int value) {
+        return Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP,
+                value,
+                getResources().getDisplayMetrics()
+        ));
     }
 
     private String getSavedStageUrl() {
@@ -211,35 +607,6 @@ public final class MainActivity extends Activity {
     private void saveStageUrl(String url) {
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         prefs.edit().putString(KEY_STAGE_URL, url.trim()).apply();
-    }
-
-    private void showUrlSetupDialog(boolean firstRun) {
-        final EditText input = new EditText(this);
-        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        String current = getSavedStageUrl();
-        input.setText(current.isEmpty() ? "https://10.0.20.166:8766/pair?kiosk=1#EVA-DISP-" : current);
-        input.setSelection(input.getText().length());
-
-        AlertDialog.Builder builder = new AlertDialog.Builder(this)
-                .setTitle("Eva Hoofdscherm Koppelen")
-                .setMessage("Vul de HTTPS Hoofdscherm-URL in die rechts bij '🖥️ Hoofdscherm' op je Eva-scherm staat (tik later 5× linksboven om dit adres aan te passen):")
-                .setView(input)
-                .setCancelable(!firstRun)
-                .setPositiveButton("Verbind met Eva", (dialog, which) -> {
-                    String val = input.getText().toString().trim();
-                    if (!val.isEmpty()) {
-                        saveStageUrl(val);
-                        webView.loadUrl(val);
-                    }
-                    enterImmersiveFullscreen();
-                });
-        if (!firstRun) {
-            builder.setNeutralButton("Herlaad nu", (dialog, which) -> {
-                webView.reload();
-                enterImmersiveFullscreen();
-            });
-        }
-        builder.show();
     }
 
     private void enterImmersiveFullscreen() {
@@ -259,6 +626,41 @@ public final class MainActivity extends Activity {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             enterImmersiveFullscreen();
+        }
+    }
+
+    /**
+     * Native JavaScript bridge exposed as `window.EvaDisplayNative` for Eva's web UI
+     * and the upcoming Skylight/Burrow Wall Dashboard.
+     */
+    private final class EvaNativeBridge {
+        @JavascriptInterface
+        public String getAppVersion() {
+            return APP_VERSION;
+        }
+
+        @JavascriptInterface
+        public boolean hasMicPermission() {
+            return hasMicrophonePermission();
+        }
+
+        @JavascriptInterface
+        public String getCurrentHost() {
+            return LanHostGuard.extractHostFromUrl(getSavedStageUrl());
+        }
+
+        @JavascriptInterface
+        public void openSetup() {
+            runOnUiThread(() -> openDiscoverySetupOverlay(false));
+        }
+
+        @JavascriptInterface
+        public void reloadStage() {
+            runOnUiThread(() -> {
+                if (webView != null) {
+                    webView.reload();
+                }
+            });
         }
     }
 }

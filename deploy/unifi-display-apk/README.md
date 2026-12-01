@@ -1,40 +1,44 @@
-# Eva Hoofdscherm voor Ubiquiti UniFi Connect Display (`UC-Display-SE-21`)
+# Eva Hoofdscherm APK v2 voor Ubiquiti UniFi Connect Display (`UC-Display21`)
 
-Dit pakket ontgrendelt jouw **UniFi Connect Display (`UC-Display-SE-21` / `Keuken display`)** als het centrale **Gezins-Hoofdscherm** van Eva voor jou en Lola — met werkende **ingebouwde microfoon, speakers, hardware echo-onderdrukking (AEC), 3D lip-sync, lokale stemherkenning én live camera-meekijken**.
-
----
-
-## Waarom standaard browsers of gewone apps vastlopen op een UniFi Connect Display
-
-Op een `UC-Display` / `UC-Display-SE-21` (Android 9.0 `arm64-v8a`) gelden drie strikte blokkades van Ubiquiti en Chromium:
-
-1. **UniFi Connect *Website Mode* blokkeert de microfoon:** De standaard ingebouwde Website-modus van UniFi Connect geeft `getUserMedia` geen toegang tot de microfoon.
-2. **Strikte APK-permissiefilter in *Android App Mode*:** Ubiquiti blokkeert sideloaded APK's zodra die verboden Android-groepen aanvragen (`CAMERA`, `STORAGE`, `CONTACTS`, `PHONE`, `SMS`, `SENSORS`) of *Google Mobile Services (GMS)* gebruiken. **De `RECORD_AUDIO` (Microfoon)-permissie staat in *Android App Mode* echter officieel WEL open!**
-3. **Geen ingebouwde vrije Android-camera + HTTPS-eis op LAN:** De 21.5" `UC-Display` heeft geen vrij toegankelijke Android-camera in de Connect-sandbox, én Android WebView schakelt `navigator.mediaDevices` volledig uit op onversleutelde `http://10.0.20.x`-adressen.
+Dit pakket ontgrendelt elke **Ubiquiti UniFi Connect Display (`UC-Display21` / `UC-Display-SE-21`, 21,5" Full HD, Android 9 `arm64-v8a`)** als centraal **Gezins-Hoofdscherm** van Eva — met werkende **ingebouwde microfoon, stereo speakers, hardware echo-onderdrukking (AEC), altijd-aan `"Hey Eva"` en automatische netwerk-ontdekking** in elk huishouden (zonder hardcoded IP-adressen).
 
 ---
 
-## Hoe Eva dit nu 100% oplost
+## Waarom standaard Website Mode niet werkt voor microfoon
 
-1. **Speciaal gebouwde `eva-unifi-connect-display.apk` (0 GMS, 0 verboden permissies):**
-   - Vraagt uitsluitend de door UniFi Connect toegestane rechten aan (`INTERNET`, `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS`, `WAKE_LOCK`).
-   - Zet `AudioManager.MODE_IN_COMMUNICATION` (hardware echo-onderdrukking van het scherm) automatisch aan.
-   - Keurt WebRTC-microfoontoegang (`gpt-realtime-2.1`, `gpt-realtime-2.1-mini` en `gemini-3.8-live`) zonder pop-up goed via `PermissionRequest.grant()`.
-   - Vertrouwt Eva's lokale **HTTPS-poort (`:8766`)** op je eigen thuisnetwerk (`10.x.x.x` / `192.168.x.x`), terwijl publiek internet strikt beveiligd blijft.
-   - **5× tikken linksboven** op het keukenscherm opent op elk moment het instelvenster om het IP-adres aan te passen (handig wanneer Eva maandag op je nieuwe laptop/server draait!).
+Op een `UC-Display21` gelden drie beperkingen in UniFi Connect en Android WebView:
 
-2. **Camera ("Eva's Ogen" bij het Keukenscherm) & Scherm Wekken:**
-   - In Eva's 3D-scherm klik je bovenaan op **`🖥️ Hoofdscherm`**. Daar koppel je met één klik een **Home Assistant / UniFi Protect camera** (bijv. een compacte UniFi G4 Instant / G5 Flex in de keuken, of je G4 Doorbell Pro / G5 camera's).
-   - Zowel via de **`📷`-knop** op het keukenscherm als midden in een live gesprek (*"Eva, kijk eens op de camera!"* of *"Wie staat er bij de voordeur?"*) pakt Eva live een HD-snapshot en vertelt ze direct wat of wie ze ziet.
-   - Via Home Assistant (`notify.keuken_scherm` / `ha-unifi-connect`) kan Eva het keukenscherm bovendien automatisch wekken bij beweging in de keuken.
+1. **UniFi Connect *Website Mode* blokkeert de microfoon:** `getUserMedia` krijgt in Website Mode geen toegang tot de ingebouwde microfoon.
+2. **Strikte APK-permissiefilter in *Android App Mode*:** Ubiquiti weigert sideloaded APK's zodra die verboden Android-permissies (`CAMERA`, `STORAGE`, `LOCATION`, `CONTACTS`, `PHONE`, `SMS`, `SENSORS`) of *Google Mobile Services (GMS)* bevatten. **`RECORD_AUDIO` (Microfoon) is in *Android App Mode* wél toegestaan.**
+3. **HTTPS-eis voor WebRTC/microfoon op LAN:** Android WebView schakelt `navigator.mediaDevices` uit op onversleutelde `http://`-adressen.
 
 ---
 
-## Installatie in 3 korte stappen
+## Wat APK v2 automatisch regelt
 
-1. **Bouw de APK met 1 klik:**
-   Dubbelklik in de hoofdmap van Eva op **`Bouw-Eva-UniFi-Display-APK.cmd`** (of draai `./build-apk.sh` in WSL2). Dit levert `deploy/unifi-display-apk/eva-unifi-connect-display.apk` op.
-2. **Upload in UniFi Connect:**
-   Open **UniFi Connect** op je Cloud Key / UniFi Console → klik op **Keuken Display (`UC-Display-SE-21`)** → kies **Display Mode: Android App** → **Upload APK** en selecteer `eva-unifi-connect-display.apk`.
-3. **Koppel éénmalig met 365-dagen sessie:**
-   Klik op je pc in Eva (`http://127.0.0.1:8765/`) bovenaan op **`🖥️ Hoofdscherm`** → **`Bewaar & Maak 1-Jaar Hoofdscherm-URL`** en vul die `https://<ip>:8766/pair?kiosk=1#EVA-DISP-...` URL éénmalig in op het keukenscherm.
+1. **Zero-config automatische Eva-ontdekking (voor elk huis & subnet):**
+   - Zoekt bij de eerste start direct naar Eva op je thuisnetwerk via **Android `NsdManager` (mDNS)**, **`eva.local`** én een snelle parallelle **`/24` LAN-scan over zowel PoE++ Ethernet (`eth0`) als Wi-Fi (`wlan0`)** op Eva's HTTPS-poort (`:8766/internal/v1/appliance/ping`).
+   - Tik op de gevonden Eva-server om direct te verbinden — daarna hoef je alleen nog de korte 6-tekens schermcode (of 1-jaar `EVA-DISP-...` koppel-URL) in te voeren.
+   - **Automatische her-ontdekking:** als Eva ooit een ander LAN-IP krijgt (DHCP-wissel of verhuizing naar een andere server), zoekt de app Eva na korte herpogingen automatisch weer op en herstelt de verbinding.
+   - **Handmatig adres altijd mogelijk:** tik **5× linksboven** op het scherm (of gebruik de instelknop via `window.EvaDisplayNative.openSetup()`) om handmatig een IP-adres, `eva.local` of volledige koppel-URL in te voeren.
+2. **Microfoon, `"Hey Eva"` & Hardware AEC (0 GMS, 0 verboden permissies):**
+   - Vraagt uitsluitend de door UniFi Connect toegestane rechten aan: `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS`, `WAKE_LOCK`.
+   - Activeert `AudioManager.MODE_IN_COMMUNICATION` (hardware echo-onderdrukking) en verleent WebView-audiotoegang automatisch via `PermissionRequest.grant()`.
+   - Vertrouwt Eva's lokale HTTPS-certificaat (`:8766`) **uitsluitend** op privé LAN-adressen (RFC1918), Tailscale (`100.64.0.0/10`) en `.local`-hostnamen; publiek internet blijft strikt TLS-gecontroleerd.
+   - Ondersteunt zowel **horizontale als verticale** wandmontage (`fullSensor`).
+
+---
+
+## APK verkrijgen & installeren in 3 stappen
+
+### Stap 1 · Download de APK via GitHub Actions (of bouw lokaal)
+- **Aanbevolen (geen lokale buildtools nodig):** open op GitHub het tabblad **Actions → `Build UniFi Display APK`** → open de laatste groene run → download het artifact **`eva-unifi-connect-display-apk`**.
+- **Lokaal bouwen (optioneel):** dubbelklik in de hoofdmap op `Bouw-Eva-UniFi-Display-APK.cmd` of draai `./build-apk.sh` in WSL2/Linux met Docker.
+
+### Stap 2 · Upload in UniFi Connect
+Open **UniFi Connect** op je UniFi Console → kies je **`UC-Display21`** → **Display Mode: Android App** → **Upload APK** → selecteer `eva-unifi-connect-display.apk`.
+
+### Stap 3 · Koppel éénmalig met Eva
+1. De app start op de `UC-Display21` en zoekt Eva automatisch op je netwerk.
+2. Tik op jouw Eva-server (of kies **Handmatig adres / URL**).
+3. Voer de koppelcode of 1-jaar Hoofdscherm-URL (`🖥️ Hoofdscherm` in Eva) éénmalig in — de sessie blijft 365 dagen bewaard.

@@ -6,11 +6,11 @@ android {
 
     defaultConfig {
         applicationId "nl.jaapfrank.eva.display"
-        // UC-Display / UC-Display-SE-21 draait Android 9.0 (API 28) op arm64-v8a
+        // UC-Display / UC-Display21 runs Android 9.0 (API 28) on arm64-v8a
         minSdk 28
         targetSdk 33
-        versionCode 1
-        versionName "1.0.0"
+        versionCode 2
+        versionName "2.0.0"
         ndk {
             abiFilters "arm64-v8a", "armeabi-v7a"
         }
@@ -27,8 +27,13 @@ android {
         sourceCompatibility JavaVersion.VERSION_11
         targetCompatibility JavaVersion.VERSION_11
     }
+
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
 }
 
 dependencies {
-    // Bewust 0 Google Mobile Services (GMS) en 0 externe libraries zodat UniFi Connect de APK 100% toelaat!
+    // Deliberately 0 runtime libraries and 0 Google Mobile Services (GMS) so UniFi Connect accepts the APK cleanly.
+    testImplementation "junit:junit:4.13.2"
 }
