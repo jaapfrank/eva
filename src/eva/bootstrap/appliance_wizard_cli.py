@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import sys
 import threading
@@ -11,6 +12,7 @@ import uvicorn
 
 from eva.adapters.api.appliance_wizard import create_appliance_wizard_app
 from eva.operations.appliance_setup import ApplianceSetupService
+from eva.operations.wyoming_voice_pe import DEFAULT_WYOMING_STT_PORT, WyomingVoicePeServer
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -18,6 +20,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--https-port", type=int, default=8766)
+    parser.add_argument(
+        "--wyoming-port",
+        type=int,
+        default=int(os.environ.get("EVA_WYOMING_STT_PORT", str(DEFAULT_WYOMING_STT_PORT))),
+    )
     parser.add_argument("--workspace", type=Path, default=Path("/var/lib/eva2-appliance"))
     parser.add_argument("--runtime-root", type=Path, default=Path("/var/lib/eva2-local"))
     parser.add_argument(
@@ -57,6 +64,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Eva Wizard gestart. Koppel-link: http://127.0.0.1:{args.port}/pair#{code}")
     else:
         print(f"Eva Wizard gestart op http://127.0.0.1:{args.port}/pair")
+
+    if args.wyoming_port and 1024 <= args.wyoming_port <= 65535:
+        try:
+            wy_srv = WyomingVoicePeServer(service, host=args.host, port=args.wyoming_port)
+            bound_wy = wy_srv.start_background()
+            service.wyoming_stt_port = bound_wy  # type: ignore[attr-defined]
+            print(f"Eva Wyoming Voice PE STT + Stemherkenning actief op tcp://{args.host}:{bound_wy}")
+        except Exception as exc:
+            print(f"Let op: kon Wyoming STT poort {args.wyoming_port} niet starten: {exc}", file=sys.stderr)
 
     app = create_appliance_wizard_app(service)
     if args.https_port and 1024 <= args.https_port <= 65535 and args.https_port != args.port:

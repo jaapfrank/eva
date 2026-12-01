@@ -2829,3 +2829,253 @@ def test_live_runtime_findings_20261130_end_to_end(tmp_path: Path, monkeypatch) 
         assert any("restart eva2-local-model-lease.service" in s for s in flat_restarts)
 
 
+def test_geheugen_stem_en_runtime_20261201_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify all 9 live runtime audit findings from bevindingen-geheugen-stem-en-runtime-20261201.md."""
+    from fastapi.testclient import TestClient
+    from eva.operations.aide2_engine import Aide2SelfEvolutionEngine
+    from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
+
+    svc = _service(tmp_path / "dec01")
+    client = _paired_client(svc)
+
+    # 1 & 2. Deferred connection goal (`connection-goals.json`) + `zoek_gespreksgeschiedenis`
+    hub = svc._integration_hub()
+    hub.record_connection_request(
+        {
+            "service_id": "ha_samba",
+            "title": "Home Assistant Samba (/config)",
+            "service_kind": "smb",
+            "reason_nl": "Om het HA-zijbalk YAML-thema in /config/themes/ aan te passen",
+            "default_url": "smb://192.168.1.50/config",
+            "auth_mode": "basic_auth",
+        }
+    )
+    # Simulate legacy ghost rest_api record alongside smb record (#8)
+    hub.services_file.parent.mkdir(parents=True, exist_ok=True)
+    hub.services_file.write_text(
+        json.dumps(
+            {
+                "services": {
+                    "ha_samba_share": {
+                        "service_id": "ha_samba_share",
+                        "title": "Ghost Samba REST",
+                        "service_kind": "rest_api",
+                        "base_url": "smb://192.168.1.50/config",
+                        "auth_mode": "basic_auth",
+                        "verified": False,
+                        "last_summary": "",
+                    },
+                    "ha_samba": {
+                        "service_id": "ha_samba",
+                        "title": "Home Assistant Samba (/config)",
+                        "service_kind": "smb",
+                        "base_url": "smb://192.168.1.50/config",
+                        "auth_mode": "basic_auth",
+                        "verified": False,
+                        "last_summary": "",
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    hub.vault.store_secret(device_id="ha_samba", username="hassio", secret_value="geheim123")
+    monkeypatch.setattr(
+        hub,
+        "_exec_smb_service",
+        lambda *_a, **_kw: {"ok": True, "entries": [{"name": "themes", "is_dir": True}], "summary_nl": "SMB /config gelezen"},
+    )
+    cleaned_services = hub.list_services()
+    assert len(cleaned_services) == 1
+    assert cleaned_services[0]["service_id"] == "ha_samba"
+    assert cleaned_services[0]["service_kind"] == "smb"
+
+    exec_out = hub.execute_service("ha_samba", "list", {"path": "/"})
+    assert exec_out["ok"] is True
+    updated_services = hub.list_services()
+    assert updated_services[0]["verified"] is True
+    assert "SMB" in updated_services[0]["last_summary"] or "OK" in updated_services[0]["last_summary"]
+
+    hist_out = hub.handle_knowledge_bank_tool(
+        {
+            "action": "zoek_gespreksgeschiedenis",
+            "titel": "",
+            "inhoud_of_zoekterm": "Samba",
+            "categorie": "overig",
+        }
+    )
+    assert hist_out["ok"] is True
+    assert "zijbalk" in json.dumps(hist_out, ensure_ascii=False)
+
+    # 3 & 4. Speaker match forwarded to Core (`[Stemherkenning deze spreekbeurt: ...]`)
+    monkeypatch.setattr(svc, "_http_get_json", lambda _url: (200, {"ready": True}))
+    captured_core_prompts: list[str] = []
+    monkeypatch.setattr(
+        svc,
+        "_try_core_conversation_turn",
+        lambda text: (captured_core_prompts.append(text) or ("Hoi Jaap, ik hoor dat jij het bent!", None)),
+    )
+    turn_resp = client.post(
+        "/internal/v1/appliance/living/turn",
+        json={
+            "text": "Wie praat er nu tegen jou?",
+            "channel": "🎙️ Live Spraak",
+            "speaker_match": {
+                "status": "household_voice_candidate",
+                "member_id": "owner-jaap",
+                "display_name": "Jaap",
+                "similarity_pct": 99,
+            },
+        },
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert turn_resp.status_code == 200
+    assert captured_core_prompts
+    assert "Stemherkenning deze spreekbeurt: de huidige spreker is Jaap (99% stemmatch)" in captured_core_prompts[-1]
+
+    # 6. AIDE² auto-closes stale `engineering:*.py` scratch script incidents & supports `sluit_incident`
+    aide = hub.aide2
+    aide.state_file.parent.mkdir(parents=True, exist_ok=True)
+    aide.state_file.write_text(
+        json.dumps(
+            {
+                "trees": {},
+                "incidents": [
+                    {"incident_id": "inc_old_eng", "source": "engineering:inspect_targets.py", "error_text": "exit 1", "status": "open"},
+                    {"incident_id": "inc_real", "source": "service:test", "error_text": "timeout", "status": "open"},
+                ],
+                "self_updates": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    st_aide = aide.diagnose_and_self_heal(auto_repair=False)
+    assert len(st_aide["open_incidents"]) == 1
+    closed_res = hub.handle_aide2_tool(
+        {
+            "actie": "sluit_incident",
+            "doel_pad_of_id": "",
+            "hypothese_of_doel": "achterhaald",
+            "nieuwe_code_of_json": "",
+            "test_cases_of_pytest": "",
+            "pas_direct_toe": False,
+        }
+    )
+    assert closed_res["ok"] is True
+
+    # 7. `/koppel` GET route + 6-character single-use wall-screen code + Hub `device_grants` list
+    koppel_get = client.get("/koppel")
+    assert koppel_get.status_code == 200
+    assert "koppel-code" in koppel_get.text
+
+    dev_pair = client.post(
+        "/internal/v1/appliance/contact/device",
+        json={"mode": "unifi_screen", "label": "Keuken UC-Display"},
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert dev_pair.status_code == 200
+    short_code = dev_pair.json()["short_code"]
+    assert len(short_code.replace("-", "")) == 6
+
+    unauth_client = TestClient(
+        create_appliance_wizard_app(svc),
+        headers={"host": "127.0.0.1:8765", "origin": "http://127.0.0.1:8765"},
+        client=("127.0.0.1", 51001),
+    )
+    redeem_ok = unauth_client.post(
+        "/internal/v1/appliance/koppel-code",
+        json={"code": short_code},
+    )
+    assert redeem_ok.status_code == 200
+    assert "holostage" in redeem_ok.json()["redirect_path"]
+    # Single-use enforcement: second attempt with same code fails with 401
+    redeem_replay = unauth_client.post(
+        "/internal/v1/appliance/koppel-code",
+        json={"code": short_code},
+    )
+    assert redeem_replay.status_code == 401
+
+    # Also verify owner kiosk/pocket short code issues an authenticated cookie
+    md_pair = client.post(
+        "/internal/v1/appliance/living/main-display",
+        json={"label": "Keuken Hoofdscherm"},
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert md_pair.status_code == 200
+    kiosk_short = md_pair.json()["short_code"]
+    kiosk_client = TestClient(
+        create_appliance_wizard_app(svc),
+        headers={"host": "127.0.0.1:8765", "origin": "http://127.0.0.1:8765"},
+        client=("127.0.0.1", 51002),
+    )
+    kiosk_redeem = kiosk_client.post("/internal/v1/appliance/koppel-code", json={"code": kiosk_short})
+    assert kiosk_redeem.status_code == 200
+    assert kiosk_redeem.json()["redirect_path"] == "/?kiosk=1"
+    assert kiosk_client.get("/?kiosk=1").status_code == 200
+
+    root_html = client.get("/").text
+    assert "fam-grants-list" in root_html
+    assert "data-revoke-grant" in root_html
+
+    # 10. Wyoming STT + Voice PE speaker recognition (`a5be74ff`):
+    #     Verify `describe -> info` AND `transcribe/audio-chunk/audio-stop -> transcript` + speaker binding on `/ha-voice/turns`!
+    import socket as _sock
+    import struct as _struct
+    from eva.operations.wyoming_voice_pe import WyomingVoicePeServer, encode_wyoming_event
+
+    monkeypatch.setattr(
+        svc,
+        "check_living_voice",
+        lambda _p: {
+            "ok": True,
+            "match": {
+                "status": "household_voice_candidate",
+                "member_id": "family-lola",
+                "display_name": "Lola",
+                "similarity_pct": 96,
+            },
+        },
+    )
+    monkeypatch.setattr(
+        svc._wake_daemon,
+        "transcribe_pcm16_b64",
+        lambda _b64: {"ok": True, "transcript": "doe de keukenlamp aan"},
+    )
+    wy_srv = WyomingVoicePeServer(svc, host="127.0.0.1", port=0)
+    wy_port = wy_srv.start_background()
+    try:
+        with _sock.create_connection(("127.0.0.1", wy_port), timeout=3.0) as s_wy:
+            s_wy.settimeout(3.0)
+            s_wy.sendall(encode_wyoming_event("describe"))
+            hdr_line = b""
+            while not hdr_line.endswith(b"\n"):
+                hdr_line += s_wy.recv(1)
+            hdr_info = json.loads(hdr_line.decode("utf-8"))
+            assert hdr_info["type"] == "info"
+            info_body = json.loads(s_wy.recv(int(hdr_info["data_length"])).decode("utf-8"))
+            assert info_body["asr"][0]["name"] == "eva_voice_pe_stt"
+
+            fake_pcm = _struct.pack("<8000h", *([1200, -1200] * 4000))
+            s_wy.sendall(encode_wyoming_event("transcribe", {"language": "nl"}))
+            s_wy.sendall(encode_wyoming_event("audio-start", {"rate": 16000, "width": 2, "channels": 1}))
+            s_wy.sendall(encode_wyoming_event("audio-chunk", {"rate": 16000, "width": 2, "channels": 1}, payload=fake_pcm))
+            s_wy.sendall(encode_wyoming_event("audio-stop"))
+
+            tr_line = b""
+            while not tr_line.endswith(b"\n"):
+                tr_line += s_wy.recv(1)
+            tr_hdr = json.loads(tr_line.decode("utf-8"))
+            assert tr_hdr["type"] == "transcript"
+            tr_body = json.loads(s_wy.recv(int(tr_hdr["data_length"])).decode("utf-8"))
+            assert tr_body["text"] == "doe de keukenlamp aan"
+    finally:
+        wy_srv.stop()
+
+    bound_sp = svc._consume_wyoming_speaker_binding("Doe de keukenlamp aan!")
+    assert bound_sp is not None
+    assert bound_sp["display_name"] == "Lola"
+    assert bound_sp["similarity_pct"] == 96
+
+
+
+

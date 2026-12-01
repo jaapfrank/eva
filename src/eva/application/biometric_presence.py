@@ -485,16 +485,26 @@ class LocalSpeakerBiometrics:
             entry = dict(profiles.get(member_id) or {})
             spaces = dict(entry.get("spaces") or {})
             existing = spaces.get(space)
+            rounded_new = [round(v, 6) for v in vector]
+            prev_exemplars: list[list[float]] = []
             if isinstance(existing, dict) and isinstance(existing.get("vector"), list) and len(existing["vector"]) == dim:
                 old_vec = _normalize_vector(existing["vector"], dim)
                 count = min(32, int(existing.get("samples", 1)) + 1)
                 blended = [old_vec[i] * (count - 1) + vector[i] for i in range(dim)]
                 new_vec = _normalize_vector(blended, dim)
+                for ex in existing.get("exemplars") or []:
+                    if isinstance(ex, list) and len(ex) == dim:
+                        prev_exemplars.append([round(float(x), 6) for x in ex])
+                if not prev_exemplars:
+                    prev_exemplars.append([round(v, 6) for v in old_vec])
             else:
                 count = 1
                 new_vec = vector
+            # Retain up to 6 per-microphone/room exemplars alongside centroid so cross-device matching stays sharp!
+            prev_exemplars.append(rounded_new)
             spaces[space] = {
                 "vector": [round(v, 6) for v in new_vec],
+                "exemplars": prev_exemplars[-6:],
                 "samples": count,
                 "updated_at": _iso(now),
             }
@@ -564,13 +574,19 @@ class LocalSpeakerBiometrics:
                 continue
             ref = _normalize_vector(sp["vector"], dim)
             cosine = max(-1.0, min(1.0, sum(a * b for a, b in zip(vec, ref))))
+            for ex in sp.get("exemplars") or []:
+                if isinstance(ex, list) and len(ex) == dim:
+                    ex_ref = _normalize_vector(ex, dim)
+                    ex_cos = max(-1.0, min(1.0, sum(a * b for a, b in zip(vec, ex_ref))))
+                    if ex_cos > cosine:
+                        cosine = ex_cos
             scored.append((cosine, mid, str(allowed[mid]["display_name"])))
         if not scored:
             return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
         scored.sort(key=lambda r: r[0], reverse=True)
         best_cos, best_id, best_name = scored[0]
         margin = 1.0 if len(scored) == 1 else (best_cos - scored[1][0])
-        min_cos = 0.72 if space == "dsp64" else 0.56
+        min_cos = 0.70 if space == "dsp64" else 0.56
         min_margin = 0.055 if len(scored) > 1 else 0.0
         if best_cos < min_cos or margin < min_margin:
             return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}

@@ -436,6 +436,21 @@ class CameraPhotoConversationActions:
                 ][:4]
                 if tl_rows:
                     lines.append("Jouw meest recente afgeronde opdrachten: " + " ; ".join(tl_rows))
+
+            cg_file = mp_dir / "connection-goals.json"
+            if cg_file.is_file() and not cg_file.is_symlink():
+                cg_raw = json.loads(cg_file.read_text(encoding="utf-8"))
+                cg_goals = cg_raw.get("goals") if isinstance(cg_raw, dict) else {}
+                if isinstance(cg_goals, dict):
+                    cg_lines = []
+                    for gv in list(cg_goals.values())[:4]:
+                        if isinstance(gv, dict) and gv.get("goal_nl"):
+                            st_lbl = str(gv.get("status") or "open")
+                            cg_lines.append(
+                                f"{gv.get('title') or gv.get('service_id')} ({gv.get('service_id')}, status={st_lbl}): {str(gv.get('goal_nl'))[:220]}"
+                            )
+                    if cg_lines:
+                        lines.append("Afgesproken koppel- & vervolgdoelen: " + " | ".join(cg_lines))
         except Exception:
             pass
 
@@ -457,10 +472,11 @@ class CameraPhotoConversationActions:
                 "Zodra de eigenaar iets vraagt te onderzoeken, maken, ophalen, samenvoegen, aanpassen, repareren of bedienen, hak jij ZELF direct alle open detailkeuzes (structuur, formaat, bestandsnaam, aanpak) door en roep je METEEN in deze stap je directe tool aan! "
                 "2) ONTBREKENDE GEGEVENS ZELF OPSPOREN I.P.V. VRAGEN: Mis je een IP-adres, USB-poort, entiteit-ID, bestandsnaam, eerdere creatie of broncodepad? VRAAG HET NIET AAN DE GEBRUIKER! Scan en lees het zelf direct uit met `voer_systeem_en_engineering_uit(actie='ontdek_lan_usb_en_apparaten')`, `discover_network_and_vault`, `use_vault_service`, `maak_en_publiceer_creatie(soort='overzicht_en_lees')` of `aide2_zelfontwikkeling_en_herstel(actie='lees_eigen_broncode', doel_pad_of_id='zoek:<trefwoord>')`. "
                 "3) PAK DOOR T/M EINDPRODUCT (OOK ALS FYSIEKE HARDWARE NOG NIET INGEPLUGD IS): Blijkt uit je eigen scan dat een fysiek apparaat (zoals een Voice PE via USB) nu niet is aangesloten? Stop NIET met een vragenlijst: bouw, test en publiceer in dezelfde beurt meteen het kant-en-klare uitlees-/samenvoegscript of pakket in `engineering-workspace` + Atelier zodat alles al 100% klaarstaat! "
-                "4) VOORGROND BOVEN ACHTERGRONDWACHTRIJ: Roep NIET `start_digital_work`, `start_delegated_work` of `start_background_research` aan bij projecten, firmware, creaties of zelfherstel — jij hebt hier op de voorgrond al je snelle tools (`voer_systeem_en_engineering_uit`, `maak_en_publiceer_creatie`, `use_vault_service`, `aide2_zelfontwikkeling_en_herstel`, `build_and_run_capability`, `bestuur_echte_browser`). Rond bestaande projecten af op basis van de al zichtbare bestanden in `engineering-workspace` hierboven in 1 gecombineerde stap! "
-                "5) VOLLEDIGE SHELL-, SUDO-, KLUIS- (SMB/SSH) EN BROWSERCONTROLE: je hebt in `voer_systeem_en_engineering_uit(actie='draai_systeem_commando')` volledige `bash` + wachtwoordloze `sudo` controle over je eigen Linux/WSL-omgeving (`apt-get`, `pip`, `smbclient`, `ssh`, `systemctl`, `git`, `pytest`) inclusief automatische `$EVA_SVC_<ID>_URL` / `_USER` / `_SECRET` kluis-omgevingsvariabelen, directe `smb` en `ssh` operaties in `use_vault_service`, én toegang tot je gekoppelde lokale Home Assistant dashboard in `bestuur_echte_browser`! Als een extern wachtwoord echt ontbreekt of ongeldig is, meld dat ÉÉN keer kort zonder dezelfde falende checkscripts te herhalen. Bij een achtergrond-werkplan (`save_work_progress`): zet een optionele niet-uitvoerbare schermcontrole op `state='skipped'` (NOOIT op `'blocked'`) wanneer het kernwerk al opgeslagen en geverifieerd is. "
-                "6) INGEBOUWDE PODIUM- EN SPRAAKFUNCTIES: jouw 3D-podium sluit gesprekken en live spraaksessies AL AUTOMATISCH af bij 'doei', 'tot zo', 'we sluiten het gesprek' of 'sluit de sessie'. "
-                "7) GEEN AFSLUITENDE TEGENVRAGEN: Eindig kort, warm en daadkrachtig (1–3 zinnen) met wat er ECHT geregeld en gepubliceerd is, ZONDER 'Zal ik ook nog...?' of 'Wil je dat ik...?' aan het eind (vraag uitsluitend bevestiging bij onomkeerbaar destructief verlies zoals fysiek flashen over hardware of wissen van privédata)."
+                "4) VOORGROND VOOR DIRECTE ACTIES, WORKER VOOR DIEPE BRONCODE-UPDATES: Voer directe acties (commando's, kluis/Samba/HA, losse scripts, Atelier-creaties, camera's) meteen op de voorgrond uit. MAAR bij diepe AIDE² eigen-broncode-analyses of meerstaps zelf-updates (>2 `lees_eigen_broncode`-stappen): blokkeer een live gesprek NOOIT 1–3 minuten met 10+ broncodestappen — delegeer dat direct via `start_digital_work` naar de achtergrond-worker met een korte bevestiging! "
+                "5) VOLLEDIGE GESPREKSGESCHIEDENIS & VERVOLGDOELEN: Vraagt iemand naar een eerdere afspraak, 'waarvoor hebben we X ingesteld' of wat er gisteren/eerder is besproken en staat het niet in Hindsight? Roep dan DIRECT `beheer_gezins_kennisbank(action='zoek_gespreksgeschiedenis', titel='', inhoud_of_zoekterm='<onderwerp>', categorie='huisinfo')` aan om je volledige PostgreSQL-gesprekshistorie + koppeldoelen terug te lezen! "
+                "6) VOLLEDIGE SHELL-, SUDO-, KLUIS- (SMB/SSH) EN BROWSERCONTROLE: je hebt in `voer_systeem_en_engineering_uit(actie='draai_systeem_commando')` volledige `bash` + wachtwoordloze `sudo` controle over je eigen Linux/WSL-omgeving (`apt-get`, `pip`, `smbclient`, `ssh`, `systemctl`, `git`, `pytest`) inclusief automatische `$EVA_SVC_<ID>_URL` / `_USER` / `_SECRET` kluis-omgevingsvariabelen, directe `smb` en `ssh` operaties in `use_vault_service`, én toegang tot je gekoppelde lokale Home Assistant dashboard in `bestuur_echte_browser`! Als een extern wachtwoord echt ontbreekt of ongeldig is, meld dat ÉÉN keer kort zonder dezelfde falende checkscripts te herhalen. Bij een achtergrond-werkplan (`save_work_progress`): zet een optionele niet-uitvoerbare schermcontrole op `state='skipped'` (NOOIT op `'blocked'`) wanneer het kernwerk al opgeslagen en geverifieerd is. "
+                "7) INGEBOUWDE PODIUM- EN SPRAAKFUNCTIES: jouw 3D-podium sluit gesprekken en live spraaksessies AL AUTOMATISCH af bij 'doei', 'tot zo', 'we sluiten het gesprek' of 'sluit de sessie'. "
+                "8) GEEN AFSLUITENDE TEGENVRAGEN: Eindig kort, warm en daadkrachtig (1–3 zinnen) met wat er ECHT geregeld en gepubliceerd is, ZONDER 'Zal ik ook nog...?' of 'Wil je dat ik...?' aan het eind (vraag uitsluitend bevestiging bij onomkeerbaar destructief verlies zoals fysiek flashen over hardware of wissen van privédata)."
             )
         return tuple(extra)
 

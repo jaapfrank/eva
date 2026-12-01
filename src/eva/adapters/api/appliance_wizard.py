@@ -81,11 +81,11 @@ _PAIR_HTML = """<!doctype html>
 <main>
   <span class="badge">EVA · INSTALLER &amp; BEHEER</span>
   <h1>Koppel met je Eva-installatie</h1>
-  <p>Alleen apparaten op jouw eigen thuisnetwerk mogen verbinden. Gebruik de eenmalige koppel-link of vul je koppelcode in.</p>
+  <p>Alleen apparaten op jouw eigen thuisnetwerk mogen verbinden. Typ de korte 6-teken schermcode (bijv. <strong>K7M-4P9</strong>) of gebruik je eenmalige koppelcode.</p>
   <form id="pair-form">
-    <label for="pair-code">Koppelcode</label>
-    <input id="pair-code" autocomplete="off" spellcheck="false" placeholder="EVA-XXXX-XXXX-XXXX" required>
-    <button type="submit">Open Eva Wizard</button>
+    <label for="pair-code">Schermcode (6 tekens) of Koppelcode</label>
+    <input id="pair-code" autocomplete="off" spellcheck="false" placeholder="K7M-4P9  of  EVA-XXXX-XXXX-XXXX" required>
+    <button type="submit">Koppel dit scherm / apparaat</button>
   </form>
   <button id="pair-local-btn" type="button" hidden style="margin-top:.65rem;background:#1d4ed8;color:#eff6ff">Direct openen op deze pc</button>
   <p id="pair-msg" role="status"></p>
@@ -112,6 +112,24 @@ _PAIR_HTML = """<!doctype html>
   }
   async function submitCode(code) {
     msg.textContent = 'Koppelcode controleren…';
+    const compact = String(code || '').replace(/[^A-Za-z0-9]/g, '');
+    if (compact.length === 6) {
+      const shortRes = await fetch('/internal/v1/appliance/koppel-code', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({code})
+      });
+      if (shortRes.ok) {
+        const shortData = await shortRes.json().catch(() => ({}));
+        location.replace(shortData.redirect_path || '/');
+        return;
+      }
+      let shortDetail = 'Schermcode verlopen of ongeldig.';
+      try { const d = await shortRes.json(); if (d.detail) shortDetail = d.detail; } catch {}
+      msg.textContent = shortDetail;
+      return;
+    }
     const res = await fetch('/internal/v1/appliance/pair', {
       method: 'POST',
       credentials: 'same-origin',
@@ -136,10 +154,10 @@ _PAIR_HTML = """<!doctype html>
     localBtn.addEventListener('click', () => { tryLocalLoopbackPair().catch(() => {}); });
   }
   if (hashCode) {
-    history.replaceState(null, '', '/pair' + location.search);
+    history.replaceState(null, '', location.pathname + location.search);
     input.value = hashCode;
     submitCode(hashCode).catch(() => { msg.textContent = 'Verbinding met Eva mislukt.'; });
-  } else if (isLoopbackHost) {
+  } else if (isLoopbackHost && location.pathname !== '/koppel') {
     tryLocalLoopbackPair().catch(() => { msg.textContent = 'Klik op "Direct openen op deze pc" of vul je koppelcode in.'; });
   }
   form.addEventListener('submit', (ev) => {
@@ -1076,10 +1094,12 @@ _APP_HTML = """<!doctype html>
       });
       $('dev-qr-img').src = svgToDataUri(res.qr_svg);
       $('dev-qr-url').href = res.url;
-      $('dev-qr-url').textContent = res.url;
+      $('dev-qr-url').textContent = res.short_code
+        ? `📺 Zonder camera? Open /koppel en typ: ${res.short_code}  ·  of open link`
+        : res.url;
       $('dev-qr-wrap').hidden = false;
       if (res.device_grants) renderDeviceGrants(res.device_grants);
-      showMsg($('msg-dev'), 'Klaar! Scan de QR-code met je camera.');
+      showMsg($('msg-dev'), res.short_code ? `Klaar! Scan de QR-code of typ op /koppel de schermcode ${res.short_code} (5 min geldig).` : 'Klaar! Scan de QR-code met je camera.');
     } catch (e) { showMsg($('msg-dev'), e.message, true); }
   };
 
@@ -1373,6 +1393,42 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
             secure=request.url.scheme == "https",
             path="/",
         )
+        return response
+
+    @app.get("/koppel", response_class=HTMLResponse)
+    def koppel_page(request: Request) -> HTMLResponse:
+        _require_lan(request)
+        return HTMLResponse(_PAIR_HTML, headers=_SECURITY_HEADERS)
+
+    @app.post("/internal/v1/appliance/koppel-code")
+    async def redeem_koppel_code(request: Request) -> JSONResponse:
+        client_key = _require_lan(request)
+        _require_same_origin(request)
+        body = await _read_json(request)
+        code = str(body.get("code", ""))
+        try:
+            res = service.redeem_short_pair_code(code, client_key=client_key)
+        except Exception as exc:
+            status_code = getattr(exc, "status_code", 401)
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        response = JSONResponse(
+            {
+                "ok": True,
+                "redirect_path": res["redirect_path"],
+                "label": res["label"],
+            },
+            headers=_SECURITY_HEADERS,
+        )
+        if res.get("session_id"):
+            response.set_cookie(
+                key=_SESSION_COOKIE,
+                value=str(res["session_id"]),
+                max_age=int(res.get("cookie_ttl_s") or 30 * 86400),
+                httponly=True,
+                samesite="strict",
+                secure=request.url.scheme == "https",
+                path="/",
+            )
         return response
 
     @app.post("/internal/v1/appliance/pair")

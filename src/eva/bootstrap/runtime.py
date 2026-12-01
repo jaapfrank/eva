@@ -1949,12 +1949,38 @@ def create_runtime_app() -> FastAPI:
                 now=now,
             )
 
+        _will_min_interval_s = max(
+            0.0, float(os.environ.get("EVA_WILL_MIN_INTERVAL_SECONDS", "2700"))
+        )
+        _will_last_sensory_mono = 0.0
+        _will_last_private_mono = 0.0
+
+        def _in_will_quiet_hours() -> bool:
+            if _will_min_interval_s <= 0.0:
+                return False
+            try:
+                from zoneinfo import ZoneInfo
+
+                local_now = datetime.now(ZoneInfo("Europe/Amsterdam"))
+                hm = local_now.hour * 60 + local_now.minute
+                return hm >= (22 * 60 + 30) or hm < (7 * 60 + 30)
+            except Exception:
+                return False
+
         def evaluate_one_sensory_event() -> str:
+            nonlocal _will_last_sensory_mono
             if decision_worker is None:
                 return "idle"
-            return decision_worker.run_once(
+            now_mono = time.monotonic()
+            if _will_last_sensory_mono > 0.0 and _will_min_interval_s > 0.0:
+                if (now_mono - _will_last_sensory_mono) < _will_min_interval_s or _in_will_quiet_hours():
+                    return "idle"
+            outcome = decision_worker.run_once(
                 now=datetime.now(tz=UTC).replace(microsecond=0)
             )
+            if outcome != "idle":
+                _will_last_sensory_mono = now_mono
+            return outcome
 
         def deliver_one_proactive_expression() -> str:
             if expression_worker is None:
@@ -1964,8 +1990,13 @@ def create_runtime_app() -> FastAPI:
             )
 
         def consider_one_private_opportunity() -> str:
+            nonlocal _will_last_private_mono
             if context_review_store is None or context_decision_worker is None:
                 return "idle"
+            now_mono = time.monotonic()
+            if _will_last_private_mono > 0.0 and _will_min_interval_s > 0.0:
+                if (now_mono - _will_last_private_mono) < _will_min_interval_s or _in_will_quiet_hours():
+                    return "idle"
             # Check current authority before private recall as well as at adoption/dispatch.
             try:
                 runtime._initiative_authority().policy()
@@ -1976,7 +2007,10 @@ def create_runtime_app() -> FastAPI:
             now = datetime.now(tz=UTC).replace(microsecond=0)
             context_review_store.schedule_context_review(now=now,
                 source_outcomes=runtime._initiative_source_outcomes(now=now))
-            return context_decision_worker.run_once(now=now)
+            outcome = context_decision_worker.run_once(now=now)
+            if outcome != "idle":
+                _will_last_private_mono = now_mono
+            return outcome
 
         # Adopt before executing so newly selected work does not wait another
         # full idle interval. The cold path rechecks foreground/capacity before

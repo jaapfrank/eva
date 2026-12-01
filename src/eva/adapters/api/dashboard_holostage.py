@@ -2161,71 +2161,7 @@ HOLOSTAGE_HTML = """<!doctype html>
         setVoicePill('🟢 Eva luistert (Lokale Nederlandse Spraak) — praat gerust door', true);
       };
 
-      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!SR) {
-        startLocalVoskLoop();
-        return;
-      }
-      const sr = new SR();
-      sr.lang = 'nl-NL';
-      sr.continuous = true;
-      sr.interimResults = true;
-      sr.maxAlternatives = 1;
-      attempt.sr = sr;
-      let srHealthy = false, srErrors = 0, interimTimer = null, latestInterim = '';
-      sr.onstart = () => { srHealthy = true; srErrors = 0; };
-      sr.onresult = async ev => {
-        if (liveSession !== attempt || attempt.voskActive) return;
-        srHealthy = true;
-        for (let i = ev.resultIndex; i < ev.results.length; i++) {
-          const txt = String(ev.results[i][0]?.transcript || '').trim();
-          if (!txt) continue;
-          if (!ev.results[i].isFinal) {
-            if (!ttsSpeaking && !turnBusy) {
-              latestInterim = txt;
-              userVoiceState = 'speaking';
-              setVoicePill(`🎙️ Jij: "${txt}…"`, true);
-              if (interimTimer) clearTimeout(interimTimer);
-              interimTimer = setTimeout(() => {
-                if (latestInterim && !turnBusy && !ttsSpeaking && !attempt.voskActive) {
-                  const commit = latestInterim; latestInterim = '';
-                  submitSpoken(commit);
-                }
-              }, 950);
-            }
-          } else if (!turnBusy && !ttsSpeaking) {
-            if (interimTimer) { clearTimeout(interimTimer); interimTimer = null; }
-            latestInterim = '';
-            await submitSpoken(txt);
-          }
-        }
-      };
-      sr.onerror = ev => {
-        if (liveSession !== attempt || attempt.voskActive) return;
-        const code = String(ev?.error || '');
-        if (code === 'no-speech' || code === 'aborted') return;
-        srErrors += 1;
-        if (['network', 'service-not-allowed', 'language-not-supported', 'audio-capture'].includes(code) || srErrors >= 2) {
-          startLocalVoskLoop();
-        }
-      };
-      sr.onend = () => {
-        if (liveSession === attempt && !attempt.voskActive) {
-          if (!srHealthy && srErrors > 0) { startLocalVoskLoop(); return; }
-          setTimeout(() => {
-            if (liveSession === attempt && !attempt.voskActive) {
-              try { sr.start(); } catch (_e) { startLocalVoskLoop(); }
-            }
-          }, 140);
-        }
-      };
-      try {
-        sr.start();
-        liveVoiceState = 'listening';
-        setVoicePill('🟢 Eva luistert — praat gerust, microfoon blijft open', true);
-      } catch (_e) {
-        startLocalVoskLoop();
-      }
+      startLocalVoskLoop();
     }
 
     async function startLiveVoice() {
@@ -2390,7 +2326,7 @@ HOLOSTAGE_HTML = """<!doctype html>
         if (rtcOk) return;
       }
 
-      // 3. Always fall back cleanly to Continuous Local Dutch Voice (WebAudio VAD + offline Vosk STT / SpeechRecognition)
+      // 3. Always fall back cleanly to Continuous Local Dutch Voice (WebAudio VAD + offline Vosk STT)
       if (liveSession === attempt) {
         startContinuousLocalVoice(attempt);
       }
@@ -3749,11 +3685,14 @@ def install_dashboard_holostage(
                     if (
                         isinstance(speaker_match, dict)
                         and speaker_match.get("status") == "household_voice_candidate"
-                        and speaker_match.get("member_id") in ("jaap", "lola")
                     ):
-                        matched_member = (
-                            "owner-jaap" if speaker_match["member_id"] == "jaap" else "family-lola"
-                        )
+                        raw_mid = str(speaker_match.get("member_id") or "").strip()
+                        if raw_mid == "jaap":
+                            raw_mid = "owner-jaap"
+                        elif raw_mid == "lola":
+                            raw_mid = "family-lola"
+                        if raw_mid.startswith(("owner-", "family-")):
+                            matched_member = raw_mid
                     elif viewer.kind == "owner" or viewer.allow_owner_voice:
                         matched_member = "owner-jaap"
                     elif viewer.kind == "private_stage" and req_mode == "pocket":

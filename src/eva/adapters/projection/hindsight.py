@@ -744,7 +744,7 @@ class HindsightMemoryEngine:
             {
                 "query": query_text,
                 "types": ["world", "experience", "observation"],
-                "prefer_observations": True,
+                "prefer_observations": False,
                 "budget": self._config.recall_budget,
                 "max_tokens": self._config.recall_max_tokens,
                 "query_timestamp": query.requested_valid_at,
@@ -994,7 +994,9 @@ class HindsightMemoryEngine:
                 "retain_extraction_mode": self._config.extraction_mode,
                 "retain_mission": (
                     "Extract information the user actually states that remains useful later: "
-                    "preferences, relationships, projects, corrections, commitments "
+                    "preferences, relationships, projects, technical or home setup facts "
+                    "(devices, platforms, network shares, services, file paths, UI goals), "
+                    "corrections, commitments "
                     "and lived experiences, including explicitly time-bounded exceptions. "
                     "Preserve who, what and when, including the stated start, end and "
                     "conditions of an exception. Anchor relative dates to the source "
@@ -1254,7 +1256,10 @@ class HindsightMemoryEngine:
             raise HindsightProjectionProtocolError(
                 "Hindsight style mirror content is invalid"
             )
-        return content.strip()
+        stripped = content.strip()
+        if stripped.rstrip(".") == "Geen onderbouwde communicatievoorkeuren bekend":
+            return None
+        return stripped
 
     def _conversation_item(
         self, document: ConversationMemoryDocument, *, _ensure_bank: bool = True

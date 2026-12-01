@@ -195,8 +195,16 @@ if env_p.is_file():
             kv["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "low"
         if "EVA_DELEGATED_WORK_POLL_SECONDS" in kv:
             kv["EVA_DELEGATED_WORK_POLL_SECONDS"] = "0.35"
+        kv.setdefault("EVA_WILL_MIN_INTERVAL_SECONDS", "2700")
         os.chmod(env_p, 0o600)
         atomic_write_private(env_p, ("\n".join(f"{k}={kv[k]}" for k in sorted(kv)) + "\n").encode("utf-8"))
+try:
+    from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
+    hub = UniversalIntegrationHub(rt)
+    hub.list_services()
+    hub.aide2.diagnose_and_self_heal(auto_repair=False)
+except Exception:
+    pass
 mp_dir = rt / "work" / "model-providers"
 if mp_dir.is_dir() and os.environ.get("AFTER_SHA_ENV"):
     (mp_dir / "last-synced-commit.txt").write_text(os.environ["AFTER_SHA_ENV"].strip() + "\n", encoding="utf-8")

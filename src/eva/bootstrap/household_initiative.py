@@ -161,6 +161,16 @@ class HouseholdInitiativeLoop:
             if (not self.can_decide()
                     or self.model.autonomous_admission_blocker() is not None):
                 return "idle"
+            import os
+            import time as _time
+
+            min_interval_s = max(
+                0.0, float(os.environ.get("EVA_WILL_MIN_INTERVAL_SECONDS", "2700"))
+            )
+            now_mono = _time.monotonic()
+            last_mono = float(getattr(self, "_last_decision_mono", 0.0))
+            if last_mono > 0.0 and min_interval_s > 0.0 and (now_mono - last_mono) < min_interval_s:
+                return "idle"
             # All external observations already live in the original sensory
             # timeline. Project one fresh shared source; never scan/replay history.
             original = (None if self.source_store is None else
@@ -169,7 +179,10 @@ class HouseholdInitiativeLoop:
                 store.schedule_household_observation(original, now=now)
             else:
                 store.schedule_context_review(now=now)
-            return worker.run_once(now=now)
+            outcome = worker.run_once(now=now)
+            if outcome != "idle":
+                self._last_decision_mono = now_mono
+            return outcome
         except Exception:
             # Availability output carries no private content or credentials.
             return "unavailable"

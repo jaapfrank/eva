@@ -653,23 +653,25 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "name": "beheer_gezins_kennisbank",
         "operation_kind": "invoke",
         "description": (
-            "Bewaar, doorzoek of bekijk exacte naslagdocumenten in Eva's Gezins-Kennisbank (gekoppeld aan "
-            "Hindsight 1.3.0 Knowledge-Base met tijdloze opslag & hybride BM25+vector zoekfunctie) zonder dat "
-            "serienummers, codes, handleidingen, garanties of familierecepten door een taalmodel worden herschreven: "
-            "- `action='opslaan'`: bewaar een exact stuk naslagtekst onder `titel` en `categorie`. "
-            "- `action='zoeken'`: zoek razendsnel op trefwoord of betekenis in alle opgeslagen gezinsdocumenten. "
-            "- `action='overzicht'`: bekijk alle titels en categorieën in de kennisbank. "
+            "Bewaar, doorzoek of bekijk exacte naslagdocumenten in Eva's Gezins-Kennisbank én doorzoek Eva's volledige "
+            "gesprekshistorie (PostgreSQL + podiumbeurten + open vervolgdoelen): "
+            "- `action='opslaan'`: bewaar een exact stuk naslagtekst of afgesproken vervolgdoel onder `titel` en `categorie`. "
+            "- `action='zoeken'`: zoek razendsnel op trefwoord of betekenis in alle gezinsdocumenten én recente gesprekken. "
+            "- `action='zoek_gespreksgeschiedenis'`: doorzoek Eva's volledige PostgreSQL-gesprekshistorie (afgelopen weken, inclusief "
+            "  omliggende zinnen uit dezelfde sessie) en openstaande koppel-/vervolgdoelen — gebruik dit direct als Hindsight geen hit geeft "
+            "  of wanneer de eigenaar vraagt 'waarvoor hebben we X ingesteld' of 'wat bespraken we gisteren over Y'! "
+            "- `action='overzicht'`: bekijk alle titels en open vervolgdoelen. "
             "- `action='verwijder'`: verwijder een item op basis van `titel` of item-ID."
         ),
         "completion_guidance": (
-            "Geef gevonden serienummers, codes, stappen of recepten exact en helder terug in natuurlijk Nederlands."
+            "Geef gevonden serienummers, codes, eerdere gespreksafspraken, vervolgdoelen of recepten exact en helder terug in natuurlijk Nederlands."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["opslaan", "zoeken", "overzicht", "verwijder"],
+                    "enum": ["opslaan", "zoeken", "zoek_gespreksgeschiedenis", "overzicht", "verwijder"],
                 },
                 "titel": {
                     "type": "string",
@@ -984,6 +986,7 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                         "evolueer_vaardigheid",
                         "zelf_update_broncode",
                         "rollback_laatste_update",
+                        "sluit_incident",
                     ],
                 },
                 "doel_pad_of_id": {
@@ -1212,6 +1215,7 @@ class UniversalIntegrationHub:
         self.vault = PreLlmCredentialVault(self.mp_dir)
         self.services_file = self.mp_dir / "vault-services.json"
         self.pending_file = self.mp_dir / "pending-connection.json"
+        self.connection_goals_file = self.mp_dir / "connection-goals.json"
         self.capabilities_dir = _ensure_private_dir(self.mp_dir / "custom-capabilities")
         self.capability_state_dir = _ensure_private_dir(self.mp_dir / "capability-state")
         self.knowledge_bank_file = self.mp_dir / "knowledge-bank.json"
@@ -1604,9 +1608,63 @@ class UniversalIntegrationHub:
         except Exception:
             pass
 
+    def _sanitize_services_unlocked(self, services: dict[str, Any], *, preferred_sid: str = "") -> tuple[dict[str, Any], bool]:
+        """Auto-migrate legacy `rest_api` `smb://`/`ssh://` entries and prune duplicate unverified ghost records."""
+        changed = False
+        cleaned: dict[str, dict[str, Any]] = {}
+        for sid, cfg in services.items():
+            if not isinstance(cfg, dict):
+                changed = True
+                continue
+            item = dict(cfg)
+            raw_u = str(item.get("base_url") or "").strip()
+            low_u = raw_u.lower()
+            cur_k = str(item.get("service_kind") or "rest_api")
+            if cur_k == "rest_api" and (low_u.startswith(("smb://", "cifs://")) or raw_u.startswith("\\\\")):
+                item["service_kind"] = "smb"
+                if raw_u.startswith("\\\\"):
+                    item["base_url"] = "smb://" + raw_u.lstrip("\\").replace("\\", "/")
+                changed = True
+            elif cur_k == "rest_api" and low_u.startswith(("ssh://", "sftp://")):
+                item["service_kind"] = "ssh"
+                changed = True
+            cleaned[sid] = item
+
+        # Prune unverified duplicate ghost records pointing to the exact same `(service_kind, host, path)`
+        by_endpoint: dict[tuple[str, str], list[str]] = {}
+        for sid, item in cleaned.items():
+            u_norm = str(item.get("base_url") or "").strip().lower().rstrip("/")
+            ep_key = (str(item.get("service_kind") or ""), u_norm)
+            if u_norm:
+                by_endpoint.setdefault(ep_key, []).append(sid)
+        vault_meta_keys: set[str] = set()
+        try:
+            vault_meta_keys = set(self.vault.list_metadata().keys())
+        except Exception:
+            pass
+        for _ep, sids in by_endpoint.items():
+            if len(sids) <= 1:
+                continue
+            keeper = next(
+                (s for s in sids if s == preferred_sid),
+                next(
+                    (s for s in sids if cleaned[s].get("verified")),
+                    next((s for s in sids if s in vault_meta_keys), sids[-1]),
+                ),
+            )
+            for s in sids:
+                if s != keeper and not cleaned[s].get("verified"):
+                    cleaned.pop(s, None)
+                    changed = True
+        return cleaned, changed
+
     def list_services(self) -> list[dict[str, Any]]:
-        raw = _read_private_json(self.services_file, {"services": {}})
-        services = raw.get("services") if isinstance(raw.get("services"), dict) else {}
+        with self._lock:
+            raw = _read_private_json(self.services_file, {"services": {}})
+            raw_svcs = raw.get("services") if isinstance(raw.get("services"), dict) else {}
+            services, migrated = self._sanitize_services_unlocked(dict(raw_svcs))
+            if migrated:
+                _write_private_json(self.services_file, {"services": services})
         vault_meta = self.vault.list_metadata()
         out: list[dict[str, Any]] = []
         for sid, cfg in sorted(services.items()):
@@ -1654,13 +1712,26 @@ class UniversalIntegrationHub:
         except OSError:
             pass
 
+    def list_connection_goals(self) -> list[dict[str, Any]]:
+        raw = _read_private_json(self.connection_goals_file, {"goals": {}})
+        goals = raw.get("goals") if isinstance(raw.get("goals"), dict) else {}
+        out = [dict(v) for v in goals.values() if isinstance(v, dict) and v.get("service_id")]
+        out.sort(key=lambda x: str(x.get("updated_at") or x.get("requested_at") or ""), reverse=True)
+        return out[:16]
+
     def record_connection_request(self, args: dict[str, Any]) -> dict[str, Any]:
         sid = _slugify_id(str(args.get("service_id") or "service"))
         kind = str(args.get("service_kind") or "rest_api")
         default_url = str(args.get("default_url") or "").strip()
+        low_def = default_url.lower()
+        if low_def.startswith(("smb://", "cifs://")) or default_url.startswith("\\\\"):
+            kind = "smb"
+        elif low_def.startswith(("ssh://", "sftp://")):
+            kind = "ssh"
         if not default_url and kind in {"unifi_network", "unifi_protect"}:
             det = detect_local_unifi_console()
             default_url = det["url"]
+        now_iso = _utc_now_iso()
         req = {
             "contract": "EvaPendingConnectionRequest/v1",
             "service_id": sid,
@@ -1669,10 +1740,46 @@ class UniversalIntegrationHub:
             "default_url": default_url[:260],
             "auth_mode": str(args.get("auth_mode") or "api_key"),
             "instructions_nl": str(args.get("instructions_nl") or "")[:400],
-            "requested_at": _utc_now_iso(),
+            "requested_at": now_iso,
             "expires_epoch": int(time.time()) + 600,
         }
         _write_private_json(self.pending_file, req)
+
+        # Persist durable follow-up context (`connection-goals.json`) linking the active user request to this connection!
+        try:
+            active_prompt = ""
+            led_doc = _read_private_json(self.task_ledger_file, {"tasks": []})
+            for t_row in led_doc.get("tasks") or []:
+                if isinstance(t_row, dict) and t_row.get("prompt") and not str(t_row.get("task_id") or "").startswith("tsk_bg_"):
+                    active_prompt = str(t_row["prompt"]).strip()[:320]
+                    break
+            goal_txt = str(
+                args.get("doel_na_koppeling")
+                or args.get("reason_nl")
+                or args.get("why_nl")
+                or args.get("goal_nl")
+                or ""
+            ).strip()[:360]
+            if not goal_txt:
+                parts_g = [x for x in (active_prompt, req["title"], req["instructions_nl"]) if x]
+                goal_txt = " — ".join(parts_g)[:420]
+            with self._lock:
+                g_doc = _read_private_json(self.connection_goals_file, {"goals": {}})
+                goals_map = dict(g_doc.get("goals") or {})
+                prev_g = goals_map.get(sid) if isinstance(goals_map.get(sid), dict) else {}
+                goals_map[sid] = {
+                    "service_id": sid,
+                    "service_kind": kind,
+                    "title": req["title"],
+                    "default_url": req["default_url"],
+                    "goal_nl": goal_txt or str(prev_g.get("goal_nl") or req["title"]),
+                    "status": "waiting_credentials",
+                    "requested_at": str(prev_g.get("requested_at") or now_iso),
+                    "updated_at": now_iso,
+                }
+                _write_private_json(self.connection_goals_file, {"goals": goals_map})
+        except Exception:
+            pass
         extra_note = (
             "Het koppelvak staat nu rechts op het scherm open met het vinkje voor zowel UniFi Netwerk als UniFi Protect standaard AAN (één UniFi OS API-Key koppelt beide direct; roep request_owner_connection niet nogmaals aan)."
             if kind in {"unifi_network", "unifi_protect"}
@@ -1757,7 +1864,27 @@ class UniversalIntegrationHub:
                 "last_summary": str(prev.get("last_summary") or ""),
                 "updated_at": _utc_now_iso(),
             }
+            services, _ = self._sanitize_services_unlocked(services, preferred_sid=sid)
             _write_private_json(self.services_file, {"services": services})
+
+        # Transition any pending connection goal for this service_id or service_kind to `ready_to_execute`!
+        try:
+            with self._lock:
+                g_doc = _read_private_json(self.connection_goals_file, {"goals": {}})
+                goals_map = dict(g_doc.get("goals") or {})
+                now_g = _utc_now_iso()
+                matched_g = False
+                for gk, gv in list(goals_map.items()):
+                    if isinstance(gv, dict) and (gk == sid or gv.get("service_kind") == service_kind):
+                        gv["connected_service_id"] = sid
+                        gv["status"] = "ready_to_execute"
+                        gv["connected_at"] = now_g
+                        gv["updated_at"] = now_g
+                        matched_g = True
+                if matched_g:
+                    _write_private_json(self.connection_goals_file, {"goals": goals_map})
+        except Exception:
+            pass
 
         summary_nl = f"{title or sid} opgeslagen in versleutelde kluis."
         probe_data: dict[str, Any] = {}
@@ -2847,18 +2974,19 @@ class UniversalIntegrationHub:
             cfg["service_kind"] = "ssh"
         try:
             if kind == "unifi_network":
-                return self._exec_unifi_network(sid, cfg, operation, params)
-            if kind == "unifi_protect":
-                return self._exec_unifi_protect(sid, cfg, operation, params)
-            if kind == "calendar":
-                return self._exec_calendar(sid, cfg, operation, params)
-            if kind == "email":
-                return self._exec_email(sid, cfg, operation, params)
-            if kind in {"smb", "samba"}:
-                return self._exec_smb_service(sid, cfg, operation, params)
-            if kind in {"ssh", "sftp"}:
-                return self._exec_ssh_service(sid, cfg, operation, params)
-            return self._exec_rest_api(sid, cfg, params)
+                res = self._exec_unifi_network(sid, cfg, operation, params)
+            elif kind == "unifi_protect":
+                res = self._exec_unifi_protect(sid, cfg, operation, params)
+            elif kind == "calendar":
+                res = self._exec_calendar(sid, cfg, operation, params)
+            elif kind == "email":
+                res = self._exec_email(sid, cfg, operation, params)
+            elif kind in {"smb", "samba"}:
+                res = self._exec_smb_service(sid, cfg, operation, params)
+            elif kind in {"ssh", "sftp"}:
+                res = self._exec_ssh_service(sid, cfg, operation, params)
+            else:
+                res = self._exec_rest_api(sid, cfg, params)
         except Exception as exc:
             return {
                 "ok": False,
@@ -2866,6 +2994,33 @@ class UniversalIntegrationHub:
                 "service_id": sid,
                 "message_nl": f"Kon actie '{operation}' op '{cfg.get('title') or sid}' niet uitvoeren: {exc}",
             }
+
+        if isinstance(res, dict) and res.get("ok") is True:
+            now_v = _utc_now_iso()
+            sum_v = str(res.get("summary_nl") or f"{kind} · {operation} geslaagd")[:200]
+            with self._lock:
+                raw_v = _read_private_json(self.services_file, {"services": {}})
+                svcs_v = raw_v.get("services") if isinstance(raw_v.get("services"), dict) else {}
+                if sid in svcs_v and isinstance(svcs_v[sid], dict):
+                    svcs_v[sid]["service_kind"] = "smb" if kind in {"smb", "samba"} else ("ssh" if kind in {"ssh", "sftp"} else kind)
+                    svcs_v[sid]["verified"] = True
+                    svcs_v[sid]["last_summary"] = sum_v
+                    svcs_v[sid]["updated_at"] = now_v
+                    cleaned_v, _ = self._sanitize_services_unlocked(dict(svcs_v), preferred_sid=sid)
+                    _write_private_json(self.services_file, {"services": cleaned_v})
+                g_doc = _read_private_json(self.connection_goals_file, {"goals": {}})
+                goals_map = g_doc.get("goals") if isinstance(g_doc.get("goals"), dict) else {}
+                g_changed = False
+                for gk, gv in goals_map.items():
+                    if isinstance(gv, dict) and (gk == sid or gv.get("connected_service_id") == sid or gv.get("service_kind") == kind):
+                        if gv.get("status") in {"waiting_credentials", "ready_to_execute"}:
+                            gv["status"] = "in_use"
+                            gv["last_used_at"] = now_v
+                            gv["updated_at"] = now_v
+                            g_changed = True
+                if g_changed:
+                    _write_private_json(self.connection_goals_file, {"goals": goals_map})
+        return res
 
     # --- Eva's Self-Programming / Custom Capability Engine ---
 
@@ -3421,15 +3576,232 @@ class UniversalIntegrationHub:
                 }
                 for _, rec in scored[:6]
             ]
+            conv_hits = self._search_conversation_history(query, limit=6)
             return {
                 "ok": True,
                 "zoekvraag": query,
-                "aantal_gevonden": len(results) + len(hindsight_hits),
+                "aantal_gevonden": len(results) + len(hindsight_hits) + len(conv_hits),
                 "resultaten": results,
                 "hindsight_knowledge_hits": hindsight_hits,
+                "gesprekshistorie_en_vervolgdoelen": conv_hits,
+            }
+
+        if action == "zoek_gespreksgeschiedenis":
+            query = (body_or_q or titel).strip()
+            conv_hits = self._search_conversation_history(query, limit=12)
+            return {
+                "ok": True,
+                "zoekvraag": query,
+                "aantal_gevonden": len(conv_hits),
+                "gesprekshistorie_en_vervolgdoelen": conv_hits,
+                "open_vervolgdoelen": self.list_connection_goals()[:8],
             }
 
         return {"ok": False, "message_nl": f"Onbekende kennisbank-actie: {action}"}
+
+    def _is_guest_mode_active(self) -> bool:
+        state_candidates = [
+            self.runtime_root.parent / "eva2-appliance" / "appliance-state.json",
+            self.runtime_root.parent / "workspace" / "appliance-state.json",
+        ]
+        if self.runtime_root == Path("/var/lib/eva2-local"):
+            state_candidates.insert(0, Path("/var/lib/eva2-appliance/appliance-state.json"))
+        for st_p in state_candidates:
+            if st_p.is_file():
+                try:
+                    return bool(json.loads(st_p.read_text(encoding="utf-8")).get("guest_mode_active", False))
+                except Exception:
+                    pass
+        return False
+
+    def _search_conversation_history(self, query: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        """Search private PostgreSQL conversation journals (`INGRESS_COMMITTED` + `REPLY_COMMITTED`), stage turns, and connection goals."""
+        if self._is_guest_mode_active():
+            return []
+        q_clean = re.sub(r"\s+", " ", str(query or "")).strip()
+        q_low = q_clean.lower()
+        stop_words = {
+            "de", "het", "een", "van", "voor", "wat", "waar", "waarvoor", "waarom", "hoe",
+            "onze", "ons", "hebben", "heb", "heeft", "ingesteld", "gedaan", "zeiden", "besproken",
+            "gisteren", "eerder", "ook", "weer", "dan", "kun", "kan", "jij", "eva", "met", "dat",
+        }
+        q_tokens = [w for w in re.split(r"\W+", q_low) if len(w) >= 3 and w not in stop_words]
+        hits: list[tuple[int, str, dict[str, Any]]] = []
+
+        # 1. Connection & Follow-up Goals (`connection-goals.json`)
+        for g in self.list_connection_goals():
+            hay_g = f"{g.get('service_id','')} {g.get('service_kind','')} {g.get('title','')} {g.get('goal_nl','')}".lower()
+            sc_g = 0
+            if not q_clean:
+                sc_g = 40
+            else:
+                if q_low in hay_g:
+                    sc_g += 95
+                sc_g += sum(30 for tok in q_tokens if tok in hay_g)
+            if sc_g > 0:
+                ts_g = str(g.get("updated_at") or g.get("requested_at") or "")
+                hits.append(
+                    (
+                        sc_g + 25,
+                        ts_g,
+                        {
+                            "bron": "koppeling_vervolgdoel",
+                            "tijdstip": ts_g,
+                            "dienst": f"{g.get('title')} ({g.get('service_id')} · {g.get('status')})",
+                            "afgesproken_doel": str(g.get("goal_nl") or "")[:420],
+                        },
+                    )
+                )
+
+        # 2. Bounded recent Stage / Live Voice turns (`stage-recent-turns.json`) with ±1 neighbor context
+        turns_raw = _read_private_json(self.mp_dir / "stage-recent-turns.json", {"turns": []})
+        stage_turns = [t for t in (turns_raw.get("turns") or []) if isinstance(t, dict)]
+        matched_stage_idx: set[int] = set()
+        for idx, st_t in enumerate(stage_turns):
+            hay_s = f"{st_t.get('user_text','')} {st_t.get('eva_reply','')}".lower()
+            sc_s = 0
+            if not q_clean:
+                sc_s = 15 if idx >= len(stage_turns) - 6 else 0
+            else:
+                if q_low in hay_s:
+                    sc_s += 80
+                sc_s += sum(25 for tok in q_tokens if tok in hay_s)
+            if sc_s > 0:
+                for n_idx in range(max(0, idx - 1), min(len(stage_turns), idx + 2)):
+                    matched_stage_idx.add(n_idx)
+        for idx in sorted(matched_stage_idx):
+            st_t = stage_turns[idx]
+            ts_s = str(st_t.get("occurred_at") or "")
+            hits.append(
+                (
+                    65,
+                    ts_s,
+                    {
+                        "bron": str(st_t.get("channel") or "Podium"),
+                        "tijdstip": ts_s,
+                        "gebruiker": str(st_t.get("user_text") or "")[:450],
+                        "eva": str(st_t.get("eva_reply") or "")[:450],
+                    },
+                )
+            )
+
+        # 3. Durable PostgreSQL `eva_core.operational_events` (`INGRESS_COMMITTED` + `REPLY_COMMITTED`, last 30 days)
+        dsn_file = self.runtime_root / "secrets" / "database-dsn"
+        if dsn_file.is_file():
+            try:
+                import sqlalchemy as sa
+                from eva.adapters.postgres.connection import sqlalchemy_postgres_dsn
+
+                dsn = dsn_file.read_text(encoding="utf-8").strip()
+                eng = getattr(self, "_hist_db_engine", None)
+                if eng is None or getattr(self, "_hist_db_dsn", "") != dsn:
+                    eng = sa.create_engine(
+                        sqlalchemy_postgres_dsn(dsn),
+                        pool_pre_ping=True,
+                        connect_args={"connect_timeout": 2},
+                    )
+                    self._hist_db_engine = eng
+                    self._hist_db_dsn = dsn
+                cutoff_dt = datetime.fromtimestamp(time.time() - 30 * 86400, tz=UTC)
+                with eng.connect() as conn:
+                    rows_db = conn.execute(
+                        sa.text(
+                            "SELECT event_type, payload, occurred_at "
+                            "FROM eva_core.operational_events "
+                            "WHERE occurred_at >= :cutoff "
+                            "AND event_type IN ('INGRESS_COMMITTED', 'REPLY_COMMITTED') "
+                            "ORDER BY sequence DESC LIMIT 420"
+                        ),
+                        {"cutoff": cutoff_dt},
+                    ).mappings().all()
+
+                exchanges_by_msg: dict[str, dict[str, Any]] = {}
+                ordered_keys: list[str] = []
+                for row in reversed(rows_db):
+                    pl = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
+                    data = pl.get("data") if isinstance(pl.get("data"), Mapping) else {}
+                    if "content_erasure" in data or "content_compaction" in data:
+                        continue
+                    conv_id = str(data.get("conversation_id") or "")
+                    if conv_id.startswith(("initiative-task:", "background-accounting:")):
+                        continue
+                    msg_id = str(data.get("message_id") or "")
+                    txt_val = str(data.get("text") or "").strip()
+                    if not msg_id or not txt_val:
+                        continue
+                    occ_dt = row.get("occurred_at")
+                    occ_iso = occ_dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if hasattr(occ_dt, "astimezone") else ""
+                    occ_ts = occ_dt.timestamp() if hasattr(occ_dt, "timestamp") else 0.0
+                    ex_key = f"{conv_id}|{msg_id}"
+                    rec_ex = exchanges_by_msg.get(ex_key)
+                    if rec_ex is None:
+                        rec_ex = {
+                            "conv_id": conv_id,
+                            "occurred_at": occ_iso,
+                            "occ_ts": occ_ts,
+                            "user_text": "",
+                            "eva_reply": "",
+                        }
+                        exchanges_by_msg[ex_key] = rec_ex
+                        ordered_keys.append(ex_key)
+                    if row.get("event_type") == "INGRESS_COMMITTED":
+                        rec_ex["user_text"] = txt_val
+                        if occ_iso:
+                            rec_ex["occurred_at"] = occ_iso
+                            rec_ex["occ_ts"] = occ_ts
+                    else:
+                        rec_ex["eva_reply"] = txt_val
+
+                ex_list = [exchanges_by_msg[k] for k in ordered_keys]
+                hit_indices: dict[int, int] = {}
+                for i, ex in enumerate(ex_list):
+                    hay_db = f"{ex['user_text']} {ex['eva_reply']}".lower()
+                    sc_db = 0
+                    if not q_clean:
+                        if i >= len(ex_list) - 6:
+                            sc_db = 20
+                    else:
+                        if q_low in hay_db:
+                            sc_db += 90
+                        sc_db += sum(28 for tok in q_tokens if tok in hay_db)
+                    if sc_db > 0:
+                        hit_indices[i] = max(hit_indices.get(i, 0), sc_db)
+                        # Include ±2 neighboring turns within 20 minutes in the same conversation so cause-effect stays intact!
+                        for j in range(max(0, i - 2), min(len(ex_list), i + 3)):
+                            if j != i and ex_list[j]["conv_id"] == ex["conv_id"] and abs(ex_list[j]["occ_ts"] - ex["occ_ts"]) <= 1200:
+                                hit_indices[j] = max(hit_indices.get(j, 0), max(20, sc_db - 15))
+
+                for i, sc_db in hit_indices.items():
+                    ex = ex_list[i]
+                    hits.append(
+                        (
+                            sc_db,
+                            ex["occurred_at"],
+                            {
+                                "bron": "postgresql_gesprekslog",
+                                "tijdstip": ex["occurred_at"],
+                                "gebruiker": ex["user_text"][:500],
+                                "eva": ex["eva_reply"][:500],
+                            },
+                        )
+                    )
+            except Exception:
+                pass
+
+        # Deduplicate overlapping stage vs postgres turns and sort best/chronological
+        deduped: list[tuple[int, str, dict[str, Any]]] = []
+        seen_sigs: set[str] = set()
+        for sc, ts, obj in sorted(hits, key=lambda item: (-item[0], item[1])):
+            sig = re.sub(r"\W+", "", (str(obj.get("gebruiker") or obj.get("afgesproken_doel") or "")[:90]).lower())
+            if sig and sig in seen_sigs:
+                continue
+            if sig:
+                seen_sigs.add(sig)
+            deduped.append((sc, ts, obj))
+            if len(deduped) >= limit:
+                break
+        deduped.sort(key=lambda item: item[1])
+        return [item[2] for item in deduped]
 
     # --- Generative Ephemeral Spatial UI Cards (`spatial-cards.json`) ---
 
@@ -4739,6 +5111,15 @@ with sync_playwright() as pw:
                 self._call_loopback_module_action("reload_after_self_update", {})
             return rb
 
+        if actie == "sluit_incident":
+            closed = self.aide2.mark_incident_resolved(target or "engineering:", hypothesis or "Opgelost / afgesloten")
+            return {
+                "ok": True,
+                "closed": closed,
+                "open_incidents": self.aide2.summary()["open_incidents"],
+                "message_nl": "Incident afgesloten in AIDE²." if closed else "Geen open incident gevonden voor deze sleutel.",
+            }
+
         return {"ok": False, "message_nl": f"Onbekende AIDE² actie: {actie}"}
 
     def _list_engineering_files(self) -> list[dict[str, Any]]:
@@ -4952,11 +5333,6 @@ with sync_playwright() as pw:
             log_path.unlink(missing_ok=True)
 
         ok = rc == 0
-        if not ok:
-            self.aide2.record_incident(
-                source=f"engineering:{script_name or label}",
-                error_text=(out_txt or f"exit {rc}")[-400:],
-            )
         published_artifact: dict[str, Any] | None = None
         if ok and clean_target and not clean_target.lower().endswith(".py"):
             cand_out = (cwd / clean_target).resolve()

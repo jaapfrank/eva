@@ -169,8 +169,24 @@ def main() -> int:
             try:
                 worker.run_once_interruptible(stop)
             except Exception as error:
+                import re as _re
+                import traceback as _tb
+
+                raw_detail = str(error) or ""
+                if getattr(error, "__cause__", None) is not None:
+                    cause = error.__cause__
+                    raw_detail = f"{raw_detail} (cause={type(cause).__name__}: {cause})"
+                safe_detail = _re.sub(
+                    r"bot\d+:[A-Za-z0-9_-]+", "bot[REDACTED]", raw_detail
+                )
+                safe_detail = _re.sub(
+                    r"(Bearer\s+)[A-Za-z0-9._-]+", r"\1[REDACTED]", safe_detail, flags=_re.I
+                )
+                safe_detail = _re.sub(r"\s+", " ", safe_detail).strip()[:240]
+                frames = _tb.extract_tb(error.__traceback__)
+                loc = f"{frames[-1].filename.rsplit('/', 1)[-1].rsplit(chr(92), 1)[-1]}:{frames[-1].lineno}" if frames else "unknown"
                 print(
-                    f"Telegram ingress retry after {type(error).__name__}",
+                    f"Telegram ingress retry after {type(error).__name__} ({loc}): {safe_detail or 'no detail'}",
                     flush=True,
                 )
                 if stop.wait(2):

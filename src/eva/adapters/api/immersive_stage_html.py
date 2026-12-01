@@ -558,7 +558,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
       .hud-group { flex-wrap: nowrap; gap: 4px; min-width: 0; }
       .top-hud .pill { padding: 5px 8px; font-size: 0.72rem; }
-      #hud-pulse-tag, #btn-wizard, #btn-wake-sentinel, #btn-audio-toggle, #hud-speaker-pill, #hud-bg-status { display: none !important; }
+      #hud-pulse-tag, #btn-wizard, #btn-wake-sentinel, #btn-audio-toggle, #hud-bg-status { display: none !important; }
+      #hud-speaker-pill:not([hidden]) {
+        display: inline-flex; max-width: 44vw; overflow: hidden; text-overflow: ellipsis;
+        white-space: nowrap; font-size: 0.68rem; padding: 4px 7px;
+      }
       body:not(.guest-mode) #btn-guest-mode { display: none !important; }
       body.guest-mode #cmd-hud-lbl { display: none; }
 
@@ -2092,10 +2096,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                   }
                   $('eva-subtitle').textContent = '⚙️ Eva rondt je opdracht rechtstreeks af…';
                   try {
+                    const activeSp = sess?.currentSpeakerMatch || (window._lastEvaSpeakerMatch && (Date.now() - window._lastEvaSpeakerMatch.at < 28000) ? window._lastEvaSpeakerMatch.match : null);
                     const fbRes = await fetch('/internal/v1/appliance/living/turn', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ text: fallbackPrompt, channel: '🎙️ Live Spraak' })
+                      body: JSON.stringify({ text: fallbackPrompt, channel: '🎙️ Live Spraak', speaker_match: activeSp })
                     });
                     const fbData = await fbRes.json().catch(() => ({}));
                     if (fbRes.ok && fbData) {
@@ -2216,10 +2221,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                     // immediately dispatch the real request to Eva's Core so it genuinely executes & shows on the Opdrachten card!
                     setBackgroundStatusBanner('🛠️ Eva voert je gesproken opdracht nu echt uit…');
                     setTimeout(() => refreshStage().catch(() => {}), 350);
+                    const activeSp = sess?.currentSpeakerMatch || (window._lastEvaSpeakerMatch && (Date.now() - window._lastEvaSpeakerMatch.at < 28000) ? window._lastEvaSpeakerMatch.match : null);
                     fetch('/internal/v1/appliance/living/turn', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ text: spokenUser, channel: '🎙️ Live Spraak' })
+                      body: JSON.stringify({ text: spokenUser, channel: '🎙️ Live Spraak', speaker_match: activeSp })
                     }).then(r => r.json()).then(d => {
                       setBackgroundStatusBanner('✅ Opdracht afgerond!', { isDone: true });
                       setTimeout(() => { if (!bgApplyRunning) setBackgroundStatusBanner(''); }, 3200);
@@ -2389,10 +2395,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 : { fout: visRes.detail || 'Kon camerabeeld niet ophalen.' };
             } else {
               const verzoek = String(args.verzoek || '').trim() || 'Kijk even in huis';
+              const activeSp = sess?.currentSpeakerMatch || (window._lastEvaSpeakerMatch && (Date.now() - window._lastEvaSpeakerMatch.at < 28000) ? window._lastEvaSpeakerMatch.match : null);
               const r = await fetch('/internal/v1/appliance/living/turn', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text: verzoek, channel: '🎙️ Live Spraak' })
+                body: JSON.stringify({ text: verzoek, channel: '🎙️ Live Spraak', speaker_match: activeSp })
               });
               const d = await r.json();
               if (r.ok) {
@@ -3313,8 +3320,78 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const bioProc = ctx.createScriptProcessor(4096, 1, 1);
         sess.micSrc = micSrc;
         sess.proc = bioProc;
-        let bioChunks = [], bioSamples = 0, lastBioCheck = 0;
+        let bioChunks = [], bioSamples = 0, lastBioCheck = 0, bioSilenceFrames = 0, bioInFlight = false;
         const inRate = ctx.sampleRate || 48000;
+        const pushSpeakerContextToLiveSession = (noteText) => {
+          if (!noteText || liveCallSession !== sess) return;
+          if (sess.dc?.readyState === 'open') {
+            if (sess.protocol === 'codex_v3') {
+              sess.dc.send(JSON.stringify({
+                type: 'session.context.append',
+                channel: 'commentary',
+                content: [{ type: 'input_text', text: noteText }]
+              }));
+            } else {
+              sess.dc.send(JSON.stringify({
+                type: 'conversation.item.create',
+                item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: noteText }] }
+              }));
+            }
+          } else if (sess.ws && sess.ws.readyState === WebSocket.OPEN) {
+            sess.ws.send(JSON.stringify({ type: 'text', text: noteText }));
+          }
+        };
+        const flushBioVoiceCheck = () => {
+          if (bioInFlight || bioSamples < 10400) {
+            if (bioSamples < 10400 && bioSilenceFrames >= 12) { bioChunks = []; bioSamples = 0; }
+            return;
+          }
+          bioInFlight = true;
+          lastBioCheck = Date.now();
+          const b64 = floatTo16BitPcmB64(bioChunks, bioSamples);
+          bioChunks = [];
+          bioSamples = 0;
+          fetch('/internal/v1/appliance/living/voice-check', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ audio_pcm_b64: b64 })
+          }).then(r => r.json()).then(d => {
+            const sp = d?.match;
+            if (!sp || liveCallSession !== sess) return;
+            sess.currentSpeakerMatch = sp;
+            window._lastEvaSpeakerMatch = { at: Date.now(), match: sp };
+            const spKey = `${sp.status}:${sp.member_id || sp.display_name || ''}`;
+            if (sp.status === 'household_voice_candidate') {
+              const pill = $('hud-speaker-pill');
+              pill.hidden = false;
+              pill.textContent = `🎙️ Stem herkend: ${sp.display_name} (${sp.similarity_pct}%)`;
+              if (window.innerWidth <= 760 && $('live-call-label')) {
+                $('live-call-label').textContent = `Live · ${sp.display_name}`;
+              }
+              if (sess.lastSpeakerKey !== spKey) {
+                sess.lastSpeakerKey = spKey;
+                pushSpeakerContextToLiveSession(
+                  `[Lokale stemherkenning op deze uitspraak: de huidige spreker aan de microfoon is ${sp.display_name} (${sp.similarity_pct}% match). Spreek ${sp.display_name} natuurlijk en persoonlijk aan.]`
+                );
+              }
+            } else if (sp.status === 'unknown_voice') {
+              const pill = $('hud-speaker-pill');
+              pill.hidden = false;
+              pill.textContent = '🛡️ Onbekende stem · Privéschild actief';
+              if (window.innerWidth <= 760 && $('live-call-label')) {
+                $('live-call-label').textContent = 'Live · 🛡️ Gast';
+              }
+              if (sess.lastSpeakerKey !== spKey) {
+                sess.lastSpeakerKey = spKey;
+                pushSpeakerContextToLiveSession(
+                  '[Lokale stemherkenning op deze uitspraak: onbekende stem gedetecteerd — scherm privézaken van het gezin af.]'
+                );
+              }
+            }
+          }).catch(() => {}).finally(() => {
+            bioInFlight = false;
+          });
+        };
         bioProc.onaudioprocess = ev => {
           if (liveCallSession !== sess) return;
           const inp = ev.inputBuffer.getChannelData(0);
@@ -3339,64 +3416,21 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           }
           if (sess.onPcm16Chunk) sess.onPcm16Chunk(int16, rms);
           const anyVoiceEnrolled = (stage?.household?.members || []).some(m => m.voice_enrolled);
-          if (anyVoiceEnrolled && !ttsSpeaking && rms > 0.02) {
+          if (!anyVoiceEnrolled || ttsSpeaking) {
+            bioSilenceFrames = 0;
+            return;
+          }
+          if (rms > 0.015) {
+            bioSilenceFrames = 0;
             bioChunks.push(int16);
             bioSamples += outLen;
-            const now = Date.now();
-            if (bioSamples >= 36000 && now - lastBioCheck > 12000) {
-              lastBioCheck = now;
-              const b64 = floatTo16BitPcmB64(bioChunks, bioSamples);
-              bioChunks = []; bioSamples = 0;
-              fetch('/internal/v1/appliance/living/voice-check', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ audio_pcm_b64: b64 })
-              }).then(r => r.json()).then(d => {
-                const sp = d?.match;
-                if (!sp || liveCallSession !== sess) return;
-                const spKey = `${sp.status}:${sp.display_name || ''}`;
-                if (sp.status === 'household_voice_candidate') {
-                  const pill = $('hud-speaker-pill');
-                  pill.hidden = false;
-                  pill.textContent = `🎙️ Stem herkend: ${sp.display_name} (${sp.similarity_pct}%)`;
-                  if (window.innerWidth <= 760 && $('live-call-label')) {
-                    $('live-call-label').textContent = `Live · ${sp.display_name}`;
-                  }
-                  if (sess.lastSpeakerKey !== spKey) {
-                    sess.lastSpeakerKey = spKey;
-                    if (sess.dc?.readyState === 'open' && sess.protocol === 'codex_v3') {
-                      sess.dc.send(JSON.stringify({
-                        type: 'session.context.append',
-                        channel: 'commentary',
-                        content: [{
-                          type: 'input_text',
-                          text: `[Lokale 64-D stemherkenning bevestigd: de huidige spreker aan de microfoon is ${sp.display_name} (${sp.similarity_pct}% match). Spreek ${sp.display_name} natuurlijk en persoonlijk aan.]`
-                        }]
-                      }));
-                    }
-                  }
-                } else if (sp.status === 'unknown_voice') {
-                  const pill = $('hud-speaker-pill');
-                  pill.hidden = false;
-                  pill.textContent = '🛡️ Onbekende stem · Privéschild actief';
-                  if (window.innerWidth <= 760 && $('live-call-label')) {
-                    $('live-call-label').textContent = 'Live · 🛡️ Gast';
-                  }
-                  if (sess.lastSpeakerKey !== spKey) {
-                    sess.lastSpeakerKey = spKey;
-                    if (sess.dc?.readyState === 'open' && sess.protocol === 'codex_v3') {
-                      sess.dc.send(JSON.stringify({
-                        type: 'session.context.append',
-                        channel: 'commentary',
-                        content: [{
-                          type: 'input_text',
-                          text: '[Lokale 64-D stemherkenning: onbekende stem gedetecteerd — scherm privézaken van het gezin af.]'
-                        }]
-                      }));
-                    }
-                  }
-                }
-              }).catch(() => {});
+            if (bioSamples >= 16000 && (Date.now() - lastBioCheck) > 2200) {
+              flushBioVoiceCheck();
+            }
+          } else if (bioSamples > 0) {
+            bioSilenceFrames += 1;
+            if (bioSilenceFrames >= 7) {
+              flushBioVoiceCheck();
             }
           }
         };
@@ -4881,10 +4915,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         refreshStage().catch(() => {});
       }, 1000);
       try {
+        const recentSp = liveCallSession?.currentSpeakerMatch || (window._lastEvaSpeakerMatch && (Date.now() - window._lastEvaSpeakerMatch.at < 28000) ? window._lastEvaSpeakerMatch.match : null);
+        const turnPayload = (recentSp && !payload.speaker_match && liveCallSession)
+          ? { ...payload, speaker_match: recentSp }
+          : payload;
         const res = await fetch('/internal/v1/appliance/living/turn-stream', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
+          body: JSON.stringify(turnPayload)
         });
         if (!res.ok || !res.body) {
           const d = await res.json().catch(() => ({}));
@@ -5102,6 +5140,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           </div>
           <div style="font-size:0.79rem; color:var(--muted); line-height:1.45;">
             Zet automatisch de module <strong>Spraak &amp; Huiskamerspeakers</strong> aan, ontdekt je <code>assist_satellite.*</code> speakers (zoals Home Assistant Voice PE) en koppelt de <strong>Eva2</strong>-spraakpipeline in Home Assistant rechtstreeks aan deze Eva op <code>${escapeHtml(hv.eva_voice_url || stage.primary_origin || 'http://127.0.0.1:8765')}</code>.
+          </div>
+          <div style="margin-top:7px; padding:7px 10px; border-radius:9px; background:rgba(15,23,42,0.65); border:1px solid rgba(56,189,248,0.28); font-size:0.75rem; color:#cbd5e1; line-height:1.42;">
+            🎙️ <strong>Stemherkenning op Voice PE (zonder custom firmware):</strong> Eva biedt nu ook een eigen <strong>Wyoming STT + Stemherkenning-poort</strong> op <code>${escapeHtml(hv.wyoming_endpoint || 'poort 10310')}</code>. Klik op de koppelknop hieronder zodat Home Assistant de ruwe 16 kHz Voice PE-audio via Wyoming naar Eva stuurt en Eva direct herkent wie er in de kamer praat!
           </div>
           ${satsHtml}
           <button type="button" class="btn-primary" id="btn-connect-hey-eva" style="margin-top:4px;">
@@ -6268,7 +6309,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           });
           const d = await r.json();
           if (r.ok) {
-            $('wiz-lola-qr-out').innerHTML = `<div class="qr-box">${d.qr_svg}<div style="font-weight:700; margin-top:6px;">Scan met camera van ${escapeHtml(d.member_name)}</div><div style="font-size:0.72rem; word-break:break-all; color:#475569;">${escapeHtml(d.url)}</div></div>`;
+            $('wiz-lola-qr-out').innerHTML = `<div class="qr-box">${d.qr_svg}<div style="font-weight:700; margin-top:6px;">Scan met camera van ${escapeHtml(d.member_name)}</div>${d.short_code ? `<div style="margin-top:5px; padding:5px 8px; border-radius:8px; background:#e0f2fe; color:#0c4a6e; font-size:0.76rem; font-weight:700;">📺 Zonder camera? Open <code>/koppel</code> en typ: <span style="letter-spacing:0.06em;">${escapeHtml(d.short_code)}</span></div>` : ''}<div style="font-size:0.72rem; word-break:break-all; color:#475569; margin-top:4px;">${escapeHtml(d.url)}</div></div>`;
           }
         };
         $('btn-wiz-owner-qr').onclick = async () => {
@@ -6279,7 +6320,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           });
           const d = await r.json();
           if (r.ok) {
-            $('wiz-owner-qr-out').innerHTML = `<div class="qr-box">${d.qr_svg}<div style="font-weight:700; margin-top:6px;">Jouw Eva Pocket (3D Live Spraak)</div><div style="font-size:0.72rem; word-break:break-all; color:#475569;">${escapeHtml(d.url || '')}</div></div>`;
+            $('wiz-owner-qr-out').innerHTML = `<div class="qr-box">${d.qr_svg}<div style="font-weight:700; margin-top:6px;">Jouw Eva Pocket (3D Live Spraak)</div>${d.short_code ? `<div style="margin-top:5px; padding:5px 8px; border-radius:8px; background:#e0f2fe; color:#0c4a6e; font-size:0.76rem; font-weight:700;">📺 Zonder camera? Open <code>/koppel</code> en typ: <span style="letter-spacing:0.06em;">${escapeHtml(d.short_code)}</span></div>` : ''}<div style="font-size:0.72rem; word-break:break-all; color:#475569; margin-top:4px;">${escapeHtml(d.url || '')}</div></div>`;
           }
         };
         $('btn-wiz-tg-qr').onclick = async () => {
@@ -6609,13 +6650,60 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
 
       if (kind === 'family') {
-        title.textContent = '👨‍👩‍👧 Gezin & Lola Welkomst-QR';
+        title.textContent = '👨‍👩‍👧 Gezin, Stem & Gekoppelde Apparaten';
+        const activeGrants = (stage.device_grants || []).filter(g => g.status === 'active');
         body.innerHTML = `
           <div class="card-sec">
-            ${(hh.members || []).map(m => `<div class="list-item"><span><strong>${escapeHtml(m.display_name)}</strong> (${escapeHtml(m.role)})</span><span style="color:${m.voice_enrolled ? '#6ee7b7' : 'var(--muted)'}; font-size:0.76rem;">${m.voice_enrolled ? '🎙️ Stem bekend' : 'Geen stemprofiel'}</span></div>`).join('')}
+            <strong style="display:block; margin-bottom:6px;">🎙️ Gezinsleden &amp; Multi-Microfoon Stemprofiel</strong>
+            <div style="font-size:0.76rem; color:var(--muted); margin-bottom:8px; line-height:1.42;">
+              Tip: neem per gezinslid 2–3 korte zinnen op (bijv. vanaf laptop én vanaf het keukenscherm of je telefoon) zodat Eva's stemherkenning op elke microfoon scherp blijft.
+            </div>
+            ${(hh.members || []).map(m => `
+              <div class="list-item" style="gap:8px; flex-wrap:wrap; align-items:center;">
+                <span style="flex:1 1 180px; min-width:0; word-break:normal; overflow-wrap:break-word;"><strong>${escapeHtml(m.display_name)}</strong> (${escapeHtml(m.role)}) · <span style="color:${m.voice_enrolled ? '#6ee7b7' : 'var(--muted)'}; font-size:0.76rem; white-space:nowrap;">${m.voice_enrolled ? '🎙️ Stem bekend' : 'Geen stemprofiel'}</span></span>
+                <button type="button" class="btn-ghost" data-enroll-member="${escapeHtml(m.member_id || '')}" data-enroll-name="${escapeHtml(m.display_name || '')}" style="width:auto; flex-shrink:0; padding:5px 10px; font-size:0.74rem; white-space:nowrap;">🎙️ ${m.voice_enrolled ? '+ Extra microfoon' : 'Stem opnemen'}</button>
+              </div>
+            `).join('')}
+            <div id="fam-voice-msg" style="margin-top:6px; font-size:0.79rem;"></div>
+          </div>
+          <div class="card-sec" style="border-color:rgba(56,189,248,0.42);">
+            <strong style="display:block; margin-bottom:6px;">📺 Nieuw Scherm, Telefoon of TV Koppelen (QR + 6-teken code)</strong>
+            <div style="font-size:0.76rem; color:var(--muted); margin-bottom:8px; line-height:1.42;">
+              Voor wandschermen en TV's zonder camera: open op dat scherm <code>/koppel</code> en typ de korte 6-teken schermcode (5 min geldig).
+            </div>
+            <div class="field">
+              <label>Type apparaat</label>
+              <select id="fam-dev-mode">
+                <option value="unifi_screen">🖥️ Wandscherm / Keukenpaneel (UniFi Connect / Tablet)</option>
+                <option value="owner_pocket">📱 Mijn Telefoon — Eva Pocket (3D Live Spraak)</option>
+                <option value="tv_cast">📺 Woonkamer-TV / Cast-scherm</option>
+                <option value="pocket">📱 Gezinslid Telefoon (Eva Pocket)</option>
+                <option value="owner_browser">💻 Tweede Laptop / Werkplek-browser</option>
+              </select>
+            </div>
+            <div class="field"><label>Naam op overzicht</label><input id="fam-dev-label" type="text" value="Keuken Wandscherm" /></div>
+            <button type="button" class="btn-primary" id="btn-fam-dev-pair">🔗 Maak QR &amp; 6-Teken Schermcode</button>
+            <div id="fam-dev-out"></div>
           </div>
           <div class="card-sec">
-            <strong style="display:block; margin-bottom:6px;">💌 Persoonlijke 3D Welkomstkaart</strong>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+              <strong>📱 Gekoppelde Apparaten (${activeGrants.length})</strong>
+              <a href="/koppel" target="_blank" rel="noopener" style="font-size:0.75rem; color:#38bdf8; text-decoration:none;">Open /koppel ↗</a>
+            </div>
+            <div id="fam-grants-list">
+              ${activeGrants.length ? activeGrants.map(g => `
+                <div class="list-item" style="gap:8px; flex-wrap:wrap;">
+                  <div>
+                    <div style="font-weight:700; font-size:0.82rem;">${escapeHtml(g.label || g.grant_id)}</div>
+                    <div style="font-size:0.73rem; color:var(--muted);">${escapeHtml(g.form_factor || 'apparaat')}${g.room_id ? ' · ' + escapeHtml(g.room_id) : ''}${g.last_seen_at ? ' · laatst gezien ' + escapeHtml(String(g.last_seen_at).slice(0, 16).replace('T', ' ')) : ''}</div>
+                  </div>
+                  <button type="button" class="btn-ghost" data-revoke-grant="${escapeHtml(g.grant_id)}" style="width:auto; padding:5px 10px; font-size:0.75rem; border-color:rgba(251,113,133,0.45); color:#fecdd3;">Intrekken</button>
+                </div>
+              `).join('') : '<div style="font-size:0.8rem; color:var(--muted);">Nog geen losse schermen of telefoons gekoppeld. Gebruik de knop hierboven om een scherm of telefoon toe te voegen.</div>'}
+            </div>
+          </div>
+          <div class="card-sec">
+            <strong style="display:block; margin-bottom:6px;">💌 Persoonlijke 3D Welkomstkaart (Lola / Visite)</strong>
             <div class="field"><label>Naam</label><input id="fam-wlk-name" type="text" value="Lola" /></div>
             <div class="field">
               <label>Rol</label>
@@ -6624,10 +6712,110 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 <option value="gast">Gast / Visite</option>
               </select>
             </div>
-            <button type="button" class="btn-primary" id="btn-fam-wlk">Genereer Persoonlijke QR</button>
+            <button type="button" class="btn-ghost" id="btn-fam-wlk">Genereer Persoonlijke Welkomst-QR &amp; Code</button>
             <div id="fam-wlk-out"></div>
           </div>
         `;
+        $('fam-dev-mode').onchange = () => {
+          const ownerNm = hh.owner_name || 'Jaap';
+          const defaults = {
+            unifi_screen: 'Keuken Wandscherm',
+            owner_pocket: `${ownerNm} Telefoon (Eva Pocket)`,
+            tv_cast: 'Woonkamer TV',
+            pocket: 'Lola Telefoon (Eva Pocket)',
+            owner_browser: `Laptop van ${ownerNm}`
+          };
+          $('fam-dev-label').value = defaults[$('fam-dev-mode').value] || 'Mijn Scherm';
+        };
+        $('btn-fam-dev-pair').onclick = async () => {
+          const r = await fetch('/internal/v1/appliance/contact/device', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              mode: $('fam-dev-mode').value,
+              label: $('fam-dev-label').value.trim() || 'Mijn Scherm'
+            })
+          });
+          const d = await r.json();
+          if (!r.ok) {
+            $('fam-dev-out').innerHTML = `<div style="color:#fb7185; font-size:0.8rem; margin-top:6px;">${escapeHtml(d.detail || 'Koppeling aanmaken mislukt.')}</div>`;
+            return;
+          }
+          if (d.device_grants) stage.device_grants = d.device_grants;
+          renderDrawer('family');
+          $('fam-dev-out').innerHTML = `
+            <div class="qr-box" style="margin-top:8px;">
+              ${d.qr_svg}
+              <div style="font-weight:700; margin-top:6px;">${escapeHtml(d.label || 'Apparaat koppelen')}</div>
+              ${d.short_code ? `
+                <div style="margin-top:6px; padding:7px 10px; border-radius:9px; background:#e0f2fe; color:#0c4a6e; font-size:0.82rem; font-weight:800;">
+                  📺 Zonder camera? Open <code>${escapeHtml(d.short_pair_url || '/koppel')}</code> en typ:<br>
+                  <span style="font-size:1.15rem; letter-spacing:0.1em;">${escapeHtml(d.short_code)}</span>
+                  <span style="display:block; font-size:0.7rem; font-weight:500; margin-top:2px;">Eenmalig · 5 minuten geldig</span>
+                </div>
+              ` : ''}
+              <div style="font-size:0.71rem; word-break:break-all; color:#475569; margin-top:5px;">${escapeHtml(d.url || '')}</div>
+            </div>
+          `;
+        };
+        body.querySelectorAll('[data-revoke-grant]').forEach(btn => {
+          btn.onclick = async () => {
+            const gid = btn.dataset.revokeGrant;
+            if (!gid) return;
+            btn.disabled = true;
+            btn.textContent = '…';
+            const r = await fetch(`/internal/v1/appliance/contact/device/${encodeURIComponent(gid)}/revoke`, { method: 'POST' });
+            const d = await r.json().catch(() => ({}));
+            if (r.ok) {
+              if (d.device_grants) stage.device_grants = d.device_grants;
+              await refreshStage();
+              renderDrawer('family');
+            } else {
+              btn.disabled = false;
+              btn.textContent = 'Intrekken';
+            }
+          };
+        });
+        body.querySelectorAll('[data-enroll-member]').forEach(btn => {
+          btn.onclick = async () => {
+            userUnlockedAudio = true;
+            stopSpeaking();
+            const mid = btn.dataset.enrollMember || '';
+            const mname = btn.dataset.enrollName || 'Gezinslid';
+            const msg = $('fam-voice-msg');
+            btn.disabled = true;
+            const prevTxt = btn.textContent;
+            btn.textContent = '🔴 Spreek 3,2s…';
+            if (msg) {
+              msg.style.color = '#bae6fd';
+              msg.textContent = `🎙️ ${mname}: zeg nu rustig een gewone zin in de microfoon van dit apparaat (3,2 sec)…`;
+            }
+            try {
+              const pcmB64 = await captureFixedPcm16B64(3200);
+              const r = await fetch('/internal/v1/appliance/living/voice-enroll', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ member_id: mid, person_name: mname, audio_pcm_b64: pcmB64 })
+              });
+              const d = await r.json().catch(() => ({}));
+              if (!r.ok) {
+                if (msg) { msg.style.color = '#fb7185'; msg.textContent = d.detail || 'Stemopname mislukt.'; }
+                return;
+              }
+              if (d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
+              renderDrawer('family');
+              if ($('fam-voice-msg')) {
+                $('fam-voice-msg').style.color = '#6ee7b7';
+                $('fam-voice-msg').textContent = `✓ Stemprofiel van ${mname} bijgewerkt voor deze microfoon!`;
+              }
+            } catch (_e) {
+              if (msg) { msg.style.color = '#fb7185'; msg.textContent = 'Geef de browser eerst microfoontoestemming.'; }
+            } finally {
+              btn.disabled = false;
+              btn.textContent = prevTxt;
+            }
+          };
+        });
         $('btn-fam-wlk').onclick = async () => {
           const r = await fetch('/internal/v1/appliance/living/member-welcome', {
             method: 'POST',
@@ -6636,7 +6824,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           });
           const d = await r.json();
           if (r.ok) {
-            $('fam-wlk-out').innerHTML = `<div class="qr-box">${d.qr_svg}<div style="font-weight:700; margin-top:6px;">Scan met telefoon van ${escapeHtml(d.member_name)}</div><div style="font-size:0.72rem; word-break:break-all; color:#475569;">${escapeHtml(d.url)}</div></div>`;
+            $('fam-wlk-out').innerHTML = `<div class="qr-box">${d.qr_svg}<div style="font-weight:700; margin-top:6px;">Scan met telefoon van ${escapeHtml(d.member_name)}</div>${d.short_code ? `<div style="margin-top:5px; padding:5px 8px; border-radius:8px; background:#e0f2fe; color:#0c4a6e; font-size:0.76rem; font-weight:700;">📺 Zonder camera? Open <code>/koppel</code> en typ: <span style="letter-spacing:0.06em;">${escapeHtml(d.short_code)}</span></div>` : ''}<div style="font-size:0.72rem; word-break:break-all; color:#475569; margin-top:4px;">${escapeHtml(d.url)}</div></div>`;
           }
         };
       }
@@ -6713,7 +6901,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             <div class="qr-box" style="margin-top:8px;">
               ${d.qr_svg}
               <div style="font-weight:700; margin-top:6px;">HTTPS Start-URL voor Keukenscherm (365 dagen geldig)</div>
-              <div style="font-size:0.74rem; word-break:break-all; color:#0f172a; user-select:all; margin-top:4px;">${escapeHtml(d.kiosk_https_url)}</div>
+              ${d.short_code ? `
+                <div style="margin-top:6px; padding:7px 10px; border-radius:9px; background:#e0f2fe; color:#0c4a6e; font-size:0.82rem; font-weight:800;">
+                  📺 Zonder camera? Open op het scherm <code>${escapeHtml(d.short_pair_url || '/koppel')}</code> en typ:<br>
+                  <span style="font-size:1.15rem; letter-spacing:0.1em;">${escapeHtml(d.short_code)}</span>
+                  <span style="display:block; font-size:0.7rem; font-weight:500; margin-top:2px;">Eenmalig · 5 minuten geldig · logt direct 365 dagen in op Kiosk-stand</span>
+                </div>
+              ` : ''}
+              <div style="font-size:0.74rem; word-break:break-all; color:#0f172a; user-select:all; margin-top:5px;">${escapeHtml(d.kiosk_https_url)}</div>
             </div>
           `;
         };

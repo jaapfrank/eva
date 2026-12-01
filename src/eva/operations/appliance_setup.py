@@ -2923,6 +2923,80 @@ class ApplianceSetupService:
             "runtime": self._runtime_health(),
         }
 
+    def _issue_short_pair_code(
+        self,
+        *,
+        redirect_path: str,
+        label: str,
+        issue_owner_session: bool = False,
+        cookie_ttl_s: int = 30 * 86400,
+        ttl_s: float = 300.0,
+    ) -> str:
+        """Issue a short 6-character human-typable code (`K7M-4P9`, 5 min TTL) for camera-less wall screens & TVs."""
+        alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        raw6 = "".join(secrets.choice(alphabet) for _ in range(6))
+        formatted = f"{raw6[:3]}-{raw6[3:]}"
+        store = getattr(self, "_short_pair_codes", None)
+        if store is None:
+            store = {}
+            self._short_pair_codes = store
+        now_c = self._clock()
+        with self._lock:
+            expired = [k for k, v in store.items() if float(v.get("expires_at", 0.0)) <= now_c]
+            for k in expired:
+                store.pop(k, None)
+            store[raw6] = {
+                "code": formatted,
+                "redirect_path": redirect_path,
+                "label": label,
+                "issue_owner_session": bool(issue_owner_session),
+                "cookie_ttl_s": int(cookie_ttl_s),
+                "expires_at": now_c + ttl_s,
+            }
+        return formatted
+
+    def redeem_short_pair_code(self, code: str, *, client_key: str) -> dict[str, Any]:
+        """Redeem a single-use 6-character screen pairing code (`K7M-4P9` or `K7M4P9`) within 5 minutes."""
+        norm = re.sub(r"[^A-Za-z0-9]+", "", str(code or "")).upper()
+        if len(norm) != 6:
+            raise ApplianceSetupError("vul een geldige 6-teken schermcode in (bijv. K7M-4P9)", status_code=401)
+        now_c = self._clock()
+        store = getattr(self, "_short_pair_codes", None)
+        if store is None:
+            store = {}
+            self._short_pair_codes = store
+        with self._lock:
+            attempts = [
+                ts
+                for ts in self._failed_attempts.get(client_key, [])
+                if now_c - ts < _PAIRING_WINDOW_SECONDS
+            ]
+            if len(attempts) >= _MAX_PAIRING_ATTEMPTS:
+                self._failed_attempts[client_key] = attempts
+                raise ApplianceSetupError(
+                    "te veel foute koppelpogingen; wacht een minuut", status_code=429
+                )
+            rec = store.get(norm)
+            if not isinstance(rec, dict) or float(rec.get("expires_at", 0.0)) <= now_c:
+                store.pop(norm, None)
+                attempts.append(now_c)
+                self._failed_attempts[client_key] = attempts
+                raise ApplianceSetupError("schermcode is verlopen of ongeldig — maak een nieuwe code aan", status_code=401)
+            store.pop(norm, None)
+            self._failed_attempts.pop(client_key, None)
+            session_id = ""
+            if rec.get("issue_owner_session"):
+                session_id = self._issue_session_unlocked(
+                    now_c, ttl_seconds=int(rec.get("cookie_ttl_s") or 30 * 86400)
+                )
+        return {
+            "ok": True,
+            "redirect_path": str(rec.get("redirect_path") or "/"),
+            "label": str(rec.get("label") or ""),
+            "session_id": session_id,
+            "cookie_ttl_s": int(rec.get("cookie_ttl_s") or 30 * 86400),
+        }
+
     def create_device_pairing(
         self, payload: Mapping[str, Any], *, base_origin: str | None = None
     ) -> dict[str, Any]:
@@ -2940,14 +3014,23 @@ class ApplianceSetupService:
                 self._device_invites[code] = self._clock() + 900.0
             suffix = f"/pair?pocket=1#{code}" if mode == "owner_pocket" else f"/pair#{code}"
             url = f"{primary_origin}{suffix}"
+            short_code = self._issue_short_pair_code(
+                redirect_path="/?pocket=1" if mode == "owner_pocket" else "/",
+                label=label,
+                issue_owner_session=True,
+                cookie_ttl_s=30 * 86400,
+            )
             return {
                 "ok": True,
                 "mode": mode,
                 "label": label,
                 "url": url,
+                "short_code": short_code,
+                "short_pair_url": f"{primary_origin}/koppel",
                 "alternate_urls": [f"{orig}{suffix}" for orig in all_origins],
                 "qr_svg": render_qr_svg(url),
                 "expires_in_minutes": 15,
+                "device_grants": self._holostage_grants_list(),
             }
 
         if mode not in {"pocket", "unifi_screen", "tv_cast", "cockpit"}:
@@ -2996,11 +3079,18 @@ class ApplianceSetupService:
             pair_path = f"/internal/v1/dashboard/holostage?mode={mode}#{raw_token}"
 
         url = f"{primary_origin}{pair_path}"
+        short_code = self._issue_short_pair_code(
+            redirect_path=pair_path,
+            label=label,
+            issue_owner_session=False,
+        )
         return {
             "ok": True,
             "mode": mode,
             "label": label,
             "url": url,
+            "short_code": short_code,
+            "short_pair_url": f"{primary_origin}/koppel",
             "alternate_urls": [f"{orig}{pair_path}" for orig in all_origins],
             "qr_svg": render_qr_svg(url),
             "grant": grant_info,
@@ -4423,6 +4513,17 @@ class ApplianceSetupService:
             "stage": self.living_stage_snapshot(),
         }
 
+    def _recent_live_speaker_match(self, *, max_age_s: float = 28.0) -> dict[str, Any] | None:
+        rec = getattr(self, "_latest_live_speaker_match", None)
+        if not isinstance(rec, tuple) or len(rec) != 2:
+            return None
+        ts_m, m_dict = rec
+        if (time.monotonic() - float(ts_m)) > max_age_s or not isinstance(m_dict, dict):
+            return None
+        if m_dict.get("status") not in {"household_voice_candidate", "unknown_voice"}:
+            return None
+        return dict(m_dict)
+
     def check_living_voice(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Test live speaker recognition against enrolled household voiceprints without mutating profiles."""
         audio_pcm_b64 = str(payload.get("audio_pcm_b64") or "").strip()
@@ -4431,6 +4532,8 @@ class ApplianceSetupService:
         match = self._observe_speaker_pcm_if_valid(audio_pcm_b64)
         if match is None:
             raise ApplianceSetupError("stemopname was te kort voor herkenning (spreek ~2-3 sec)")
+        if match.get("status") in {"household_voice_candidate", "unknown_voice"}:
+            self._latest_live_speaker_match = (time.monotonic(), dict(match))
         return {
             "ok": True,
             "match": match,
@@ -4995,6 +5098,9 @@ class ApplianceSetupService:
         ww_cands = [str(r["entity_id"]) for r in states_rows if str(r["entity_id"]).startswith("wake_word.") and r.get("state") != "unavailable"]
 
         def _pick_stt(cur: Any) -> Any:
+            eva_stt = next((e for e in stt_cands if "eva" in e.lower()), None)
+            if eva_stt:
+                return eva_stt
             if cur:
                 return cur
             for pref in ("whisper", "cloud", "vosk", "google"):
@@ -5320,6 +5426,33 @@ class ApplianceSetupService:
         res_entry = sub_res.get("result") if isinstance(sub_res.get("result"), dict) else {}
         new_entry_id = str(res_entry.get("entry_id") or "")
 
+        # Auto-register Eva's Wyoming STT + Speaker Recognition endpoint (`:10310`) in Home Assistant so Voice PE gets speaker ID without custom firmware!
+        wyoming_port = int(getattr(self, "wyoming_stt_port", 0) or os.environ.get("EVA_WYOMING_STT_PORT", "10310"))
+        eva_lan_host = urlsplit(eva_voice_url).hostname or ""
+        if eva_lan_host and eva_lan_host not in {"127.0.0.1", "localhost"} and wyoming_port > 0:
+            has_eva_wyoming = False
+            if st_ent == 200 and isinstance(entries, list):
+                for e in entries:
+                    if isinstance(e, dict) and e.get("domain") == "wyoming":
+                        title_low = str(e.get("title") or "").lower()
+                        if "eva" in title_low or f"{eva_lan_host}:{wyoming_port}" in title_low:
+                            has_eva_wyoming = True
+                            break
+            if not has_eva_wyoming:
+                try:
+                    st_wf, wf_init = _req("POST", "/api/config/config_entries/flow", {"handler": "wyoming"})
+                    wf_id = str(wf_init.get("flow_id") or "") if isinstance(wf_init, dict) else ""
+                    if st_wf in {200, 201} and wf_id:
+                        _req(
+                            "POST",
+                            f"/api/config/config_entries/flow/{wf_id}",
+                            {"host": eva_lan_host, "port": wyoming_port},
+                        )
+                        if not self.dry_run_apply:
+                            time.sleep(0.35)
+                except Exception:
+                    pass
+
         conv_entity_id = ""
         st_states, states_list = _req("GET", "/api/states")
         if st_states == 200 and isinstance(states_list, list):
@@ -5450,6 +5583,8 @@ class ApplianceSetupService:
                 "ha_entity_id": str(v_mod.get("ha_entity_id") or ""),
                 "pipeline_synced": bool(v_mod.get("pipeline_synced", False)),
                 "last_linked_at": v_mod.get("last_linked_at"),
+                "wyoming_stt_port": int(getattr(self, "wyoming_stt_port", 0) or os.environ.get("EVA_WYOMING_STT_PORT", "10310")),
+                "wyoming_endpoint": f"{urlsplit(eva_voice_url).hostname or '127.0.0.1'}:{int(getattr(self, 'wyoming_stt_port', 0) or os.environ.get('EVA_WYOMING_STT_PORT', '10310'))}",
                 "zip_download_path": "/internal/v1/appliance/ha-voice/eva2_voice.zip",
             },
         }
@@ -6086,6 +6221,186 @@ class ApplianceSetupService:
             return {"ok": False, "summary_nl": f"Onbekende instelling '{kind}'."}
         raise ApplianceSetupError(f"onbekende module-actie: {op}", status_code=400)
 
+    def record_wyoming_speaker_binding(
+        self, transcript: str, speaker_match: Mapping[str, Any] | None
+    ) -> None:
+        """Bind a freshly recognized Voice PE speaker to the utterance transcript for the immediate `eva2_voice` turn."""
+        if not isinstance(speaker_match, Mapping):
+            return
+        status = str(speaker_match.get("status") or "")
+        if status not in {"household_voice_candidate", "unknown_voice"}:
+            return
+        norm_t = self._normalize_utterance_for_dedup(transcript)
+        now_m = time.monotonic()
+        bindings: list[dict[str, Any]] = getattr(self, "_wyoming_speaker_bindings", None)
+        if bindings is None:
+            bindings = []
+            self._wyoming_speaker_bindings = bindings
+        with self._lock:
+            bindings[:] = [b for b in bindings if (now_m - float(b.get("at_m", 0.0))) < 12.0]
+            bindings.append(
+                {
+                    "norm_text": norm_t,
+                    "at_m": now_m,
+                    "speaker_match": dict(speaker_match),
+                }
+            )
+            if len(bindings) > 12:
+                del bindings[:-12]
+
+    def _consume_wyoming_speaker_binding(self, text: str) -> dict[str, Any] | None:
+        """Consume a fresh (<10s) Voice PE speaker binding matching `text` (or sole <5s Voice PE utterance)."""
+        norm_q = self._normalize_utterance_for_dedup(text)
+        now_m = time.monotonic()
+        bindings: list[dict[str, Any]] = getattr(self, "_wyoming_speaker_bindings", None)
+        if not bindings:
+            return None
+        with self._lock:
+            bindings[:] = [b for b in bindings if (now_m - float(b.get("at_m", 0.0))) < 10.0]
+            if not bindings:
+                return None
+            matched_idx: int | None = None
+            for idx in range(len(bindings) - 1, -1, -1):
+                b_norm = str(bindings[idx].get("norm_text") or "")
+                if norm_q and b_norm and (b_norm == norm_q or self._utterances_overlap(b_norm, norm_q)):
+                    matched_idx = idx
+                    break
+            if matched_idx is None and len(bindings) == 1 and (now_m - float(bindings[0].get("at_m", 0.0))) <= 5.0:
+                matched_idx = 0
+            if matched_idx is None:
+                return None
+            chosen = bindings.pop(matched_idx)
+            sp = chosen.get("speaker_match")
+            return dict(sp) if isinstance(sp, dict) else None
+
+    def _transcribe_openai_wav(self, pcm16_16k_mono: bytes, *, language: str = "nl") -> str | None:
+        """Fast cloud transcription via OpenAI `gpt-4o-mini-transcribe` when an OpenAI API key is present."""
+        import io
+        import wave
+
+        api_key = self._find_realtime_api_key("openai") or ""
+        if not api_key or not pcm16_16k_mono:
+            return None
+        wav_io = io.BytesIO()
+        with wave.open(wav_io, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(pcm16_16k_mono)
+        wav_bytes = wav_io.getvalue()
+        boundary = "----EvaWyomingBoundary" + secrets.token_hex(8)
+        lang_short = (language or "nl").split("-", 1)[0].split("_", 1)[0].lower() or "nl"
+        parts = [
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-4o-mini-transcribe\r\n".encode("utf-8"),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{lang_short}\r\n".encode("utf-8"),
+            (
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voicepe.wav\"\r\n"
+                "Content-Type: audio/wav\r\n\r\n"
+            ).encode("utf-8")
+            + wav_bytes
+            + f"\r\n--{boundary}--\r\n".encode("utf-8"),
+        ]
+        body_mp = b"".join(parts)
+        conn = http.client.HTTPSConnection("api.openai.com", timeout=8.0)
+        try:
+            conn.request(
+                "POST",
+                "/v1/audio/transcriptions",
+                body=body_mp,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                },
+            )
+            resp = conn.getresponse()
+            raw = resp.read(65_536)
+            if resp.status == 200:
+                doc = json.loads(raw.decode("utf-8", errors="replace"))
+                txt = str(doc.get("text") or "").strip()
+                if txt:
+                    return txt
+        except Exception:
+            pass
+        finally:
+            conn.close()
+        return None
+
+    def transcribe_voice_pe_pcm16(
+        self,
+        pcm_bytes: bytes,
+        *,
+        sample_rate: int = 16000,
+        width: int = 2,
+        channels: int = 1,
+        language: str = "nl",
+    ) -> dict[str, Any]:
+        """Run both biometric speaker recognition and Dutch STT on raw Voice PE audio via Wyoming."""
+        from eva.operations.wyoming_voice_pe import (
+            normalize_pcm_to_16k_mono_s16le,
+            query_upstream_wyoming_asr,
+        )
+
+        pcm16 = normalize_pcm_to_16k_mono_s16le(
+            pcm_bytes, sample_rate=sample_rate, width=width, channels=channels
+        )
+        if len(pcm16) < 3200:
+            return {"ok": True, "text": "", "speaker_match": None}
+
+        pcm_b64 = base64.b64encode(pcm16).decode("ascii")
+        speaker_match: dict[str, Any] | None = None
+        try:
+            vc = self.check_living_voice({"audio_pcm_b64": pcm_b64})
+            if isinstance(vc.get("match"), dict):
+                speaker_match = dict(vc["match"])
+        except Exception:
+            speaker_match = None
+
+        transcript = ""
+        # 1. OpenAI `gpt-4o-mini-transcribe` if an OpenAI key is stored
+        oai_txt = self._transcribe_openai_wav(pcm16, language=language)
+        if oai_txt:
+            transcript = oai_txt
+
+        # 2. Upstream LAN Wyoming Whisper (e.g. Home Assistant OS Faster-Whisper add-on on `:10300`)
+        if not transcript:
+            up_env = os.environ.get("EVA_UPSTREAM_WYOMING_STT", "").strip()
+            up_candidates: list[tuple[str, int]] = []
+            if up_env and ":" in up_env:
+                h_p, p_s = up_env.rsplit(":", 1)
+                if p_s.isdigit():
+                    up_candidates.append((h_p.strip(), int(p_s)))
+            try:
+                state = self._load_state()
+                ha_u = str(state["modules"]["smart_home"].get("url") or "").strip()
+                ha_host = urlsplit(ha_u).hostname or ""
+                my_port = int(getattr(self, "wyoming_stt_port", 0) or os.environ.get("EVA_WYOMING_STT_PORT", "10310"))
+                local_ips = {"127.0.0.1", "localhost", *_detect_lan_ipv4s()}
+                if ha_host and not (ha_host in local_ips and my_port == 10300):
+                    up_candidates.append((ha_host, 10300))
+            except Exception:
+                pass
+            for up_h, up_p in up_candidates:
+                w_txt = query_upstream_wyoming_asr(up_h, up_p, pcm16, language=language)
+                if w_txt:
+                    transcript = w_txt
+                    break
+
+        # 3. 100% Local Offline Dutch Vosk STT (`0` cloud dependencies)
+        if not transcript:
+            try:
+                vosk_res = self._wake_daemon.transcribe_pcm16_b64(pcm_b64)
+                transcript = str(vosk_res.get("transcript") or "").strip()
+            except Exception:
+                transcript = ""
+
+        if speaker_match is not None:
+            self.record_wyoming_speaker_binding(transcript, speaker_match)
+        return {
+            "ok": True,
+            "text": transcript,
+            "speaker_match": speaker_match,
+        }
+
     def open_ha_voice_stream(
         self,
         *,
@@ -6103,6 +6418,32 @@ class ApplianceSetupService:
         )
         if clean_sub not in allowed_exact and not is_turn_sub:
             raise ApplianceSetupError("onbekend ha-voice pad", status_code=404)
+
+        # Enrich `POST /internal/v1/ha-voice/turns` with the Voice PE speaker bound moments ago via Wyoming STT!
+        if method.upper() == "POST" and clean_sub == "turns" and body:
+            try:
+                turn_doc = json.loads(body.decode("utf-8"))
+                if isinstance(turn_doc, dict) and isinstance(turn_doc.get("text"), str) and turn_doc["text"].strip():
+                    sp_vpe = self._consume_wyoming_speaker_binding(turn_doc["text"])
+                    if isinstance(sp_vpe, dict):
+                        raw_t = turn_doc["text"]
+                        if sp_vpe.get("status") == "household_voice_candidate":
+                            sp_nm = re.sub(r"[^\w\s-]", "", str(sp_vpe.get("display_name") or "")).strip()[:40]
+                            sp_pct = int(sp_vpe.get("similarity_pct") or 0)
+                            if sp_nm:
+                                turn_doc["text"] = (
+                                    f"[Stemherkenning Voice PE: de huidige spreker is {sp_nm} ({sp_pct}% stemmatch)] "
+                                    f"{raw_t}"
+                                )[:16384]
+                                body = json.dumps(turn_doc, ensure_ascii=False).encode("utf-8")
+                        elif sp_vpe.get("status") == "unknown_voice":
+                            turn_doc["text"] = (
+                                f"[Stemherkenning Voice PE: onbekende stem — scherm privézaken van het gezin af] "
+                                f"{raw_t}"
+                            )[:16384]
+                            body = json.dumps(turn_doc, ensure_ascii=False).encode("utf-8")
+            except Exception:
+                pass
 
         parsed = urlsplit(self.core_base_url)
         up_host = parsed.hostname or "127.0.0.1"
@@ -6501,6 +6842,29 @@ class ApplianceSetupService:
                 )
             else:
                 speaker_match = self._observe_speaker_pcm_if_valid(audio_pcm_b64)
+                if isinstance(speaker_match, dict) and speaker_match.get("status") in {"household_voice_candidate", "unknown_voice"}:
+                    self._latest_live_speaker_match = (time.monotonic(), dict(speaker_match))
+        if speaker_match is None:
+            hint_sp = payload.get("speaker_match")
+            active_members_by_id = {
+                str(m.get("member_id")): str(m.get("display_name") or "")
+                for m in (pre_snap["household"].get("members") or [])
+                if isinstance(m, dict) and m.get("member_id")
+            }
+            if isinstance(hint_sp, Mapping):
+                h_status = str(hint_sp.get("status") or "")
+                h_mid = str(hint_sp.get("member_id") or "")
+                if h_status == "household_voice_candidate" and h_mid in active_members_by_id:
+                    speaker_match = {
+                        "status": "household_voice_candidate",
+                        "member_id": h_mid,
+                        "display_name": active_members_by_id[h_mid],
+                        "similarity_pct": max(0, min(100, int(hint_sp.get("similarity_pct") or 90))),
+                    }
+                elif h_status == "unknown_voice":
+                    speaker_match = {"status": "unknown_voice", "similarity_pct": 0}
+            if speaker_match is None and any(k in turn_channel.lower() for k in ("live", "spraak", "voice")):
+                speaker_match = self._recent_live_speaker_match(max_age_s=28.0)
 
         applied_changes: list[dict[str, Any]] = []
         conjure_panel: str | None = None
@@ -6972,6 +7336,19 @@ class ApplianceSetupService:
                     "Er spreekt een onbekende bezoeker in de kamer (privéschild actief; deel geen gezinsagenda of privézaken): "
                     f"{raw_text}"
                 )
+            elif (
+                isinstance(speaker_match, dict)
+                and speaker_match.get("status") == "household_voice_candidate"
+                and speaker_match.get("display_name")
+            ):
+                sim_pct = int(
+                    speaker_match.get("similarity_pct")
+                    or max(0, min(100, round(int(speaker_match.get("similarity_ppm") or 900_000) / 10_000)))
+                )
+                core_prompt = (
+                    f"[Stemherkenning deze spreekbeurt: de huidige spreker is {speaker_match['display_name']} ({sim_pct}% stemmatch)] "
+                    f"{raw_text}"
+                )
             else:
                 core_prompt = raw_text
             reply_text, core_error_detail = self._try_core_conversation_turn(core_prompt)
@@ -7099,12 +7476,19 @@ class ApplianceSetupService:
         _write_json_private(self._member_welcomes_path(), {"records": records[:32]})
 
         url = f"{primary_origin}/welkom/{raw_token}"
+        short_code = self._issue_short_pair_code(
+            redirect_path=f"/welkom/{raw_token}",
+            label=f"Welkom {raw_name}",
+            issue_owner_session=False,
+        )
         return {
             "ok": True,
             "welcome_id": welcome_id,
             "member_name": raw_name,
             "role": role,
             "url": url,
+            "short_code": short_code,
+            "short_pair_url": f"{primary_origin}/koppel",
             "alternate_urls": [f"{orig}/welkom/{raw_token}" for orig in all_origins],
             "qr_svg": render_qr_svg(url),
             "stage": self.living_stage_snapshot(base_origin=base_origin),
@@ -7553,7 +7937,13 @@ class ApplianceSetupService:
             return "Sorry, ik verstond je net niet helemaal. Kun je dat nog eens zeggen?"
         self._active_foreground_work = (time.monotonic(), clean[:140])
         try:
-            res = self.handle_living_turn({"text": clean[:1800], "channel": "🎙️ Live Gesprek"})
+            res = self.handle_living_turn(
+                {
+                    "text": clean[:1800],
+                    "channel": "🎙️ Live Gesprek",
+                    "speaker_match": self._recent_live_speaker_match(max_age_s=28.0),
+                }
+            )
         finally:
             self._active_foreground_work = None
         reply = str(res.get("reply_text") or "Geregeld!").strip()
@@ -7678,7 +8068,7 @@ class ApplianceSetupService:
                 )
             _write_json_private(
                 turns_path,
-                {"contract": "EvaStageRecentTurns/v1", "turns": rows[-12:]},
+                {"contract": "EvaStageRecentTurns/v1", "turns": rows[-60:]},
             )
         if user_txt and not merged_existing:
             try:
@@ -7690,7 +8080,7 @@ class ApplianceSetupService:
                 )
             except Exception:
                 pass
-        return {"ok": True, "stored": True, "merged": merged_existing, "count": min(12, len(rows))}
+        return {"ok": True, "stored": True, "merged": merged_existing, "count": min(60, len(rows))}
 
     async def bridge_gemini_live_websocket(
         self, websocket: Any, *, model: str, voice: str, base_origin: str | None = None
@@ -7709,7 +8099,14 @@ class ApplianceSetupService:
             requested_model=eff_model,
             voice=eff_voice,
             stage_snapshot=snap,
-            execute_core_turn=lambda txt: self.handle_living_turn({"text": txt}, base_origin=base_origin),
+            execute_core_turn=lambda txt: self.handle_living_turn(
+                {
+                    "text": txt,
+                    "channel": "🎙️ Gemini Live",
+                    "speaker_match": self._recent_live_speaker_match(max_age_s=28.0),
+                },
+                base_origin=base_origin,
+            ),
             set_guest_mode_fn=lambda on: self.set_guest_mode(enabled=on),
             execute_vision_look=lambda cam, q: self.handle_vision_look({"camera_hint": cam, "prompt": q}),
             execute_fast_tool=lambda fn, a: self._fastpath.execute_fast_tool({"tool": fn, "args": a}),
@@ -7992,9 +8389,17 @@ class ApplianceSetupService:
 
         status = self._main_display_status(state, base_origin=base_origin)
         kiosk_https_url = f"{status['https_origin']}/pair?kiosk=1#{code}"
+        short_code = self._issue_short_pair_code(
+            redirect_path="/?kiosk=1",
+            label=str(status.get("label") or "Hoofdscherm"),
+            issue_owner_session=True,
+            cookie_ttl_s=365 * 86400,
+        )
         return {
             "ok": True,
             "pairing_code": code,
+            "short_code": short_code,
+            "short_pair_url": f"{status['https_origin']}/koppel",
             "kiosk_https_url": kiosk_https_url,
             "qr_svg": render_qr_svg(kiosk_https_url),
             "main_display": status,
@@ -8342,6 +8747,26 @@ class ApplianceSetupService:
                         "🧠 Eva denkt na en voert direct de benodigde actie uit…",
                     )
 
+                raw_sp_stream = payload.get("speaker_match")
+                sp_stream = (
+                    dict(raw_sp_stream)
+                    if isinstance(raw_sp_stream, Mapping)
+                    else self._recent_live_speaker_match(max_age_s=28.0)
+                )
+                stream_core_text = raw_text[:980]
+                if isinstance(sp_stream, Mapping) and sp_stream.get("status") == "household_voice_candidate":
+                    sp_nm = re.sub(r"[^\w\s-]", "", str(sp_stream.get("display_name") or "")).strip()[:40]
+                    sp_pct = int(sp_stream.get("similarity_pct") or 0)
+                    if sp_nm:
+                        stream_core_text = (
+                            f"[Stemherkenning deze spreekbeurt: de huidige spreker is {sp_nm} ({sp_pct}% stemmatch)] "
+                            f"{raw_text}"
+                        )[:980]
+                elif isinstance(sp_stream, Mapping) and sp_stream.get("status") == "unknown_voice":
+                    stream_core_text = (
+                        f"[Stemherkenning deze spreekbeurt: onbekende stem — scherm privézaken af] {raw_text}"
+                    )[:980]
+
                 status_code, _, stream_or_bytes = self.open_dashboard_stream(
                     method="POST",
                     path="/internal/v1/dashboard/conversation/respond",
@@ -8351,7 +8776,7 @@ class ApplianceSetupService:
                         "Accept": "application/x-ndjson",
                         "Origin": self.core_base_url,
                     },
-                    body=json.dumps({"text": raw_text[:980]}).encode("utf-8"),
+                    body=json.dumps({"text": stream_core_text}).encode("utf-8"),
                     owner_authenticated=True,
                 )
                 if status_code != 200 or isinstance(stream_or_bytes, bytes):
@@ -9055,8 +9480,24 @@ class ApplianceSetupService:
             # First run active AIDE² self-diagnostics & automatic self-healing
             diag = hub.aide2.diagnose_and_self_heal(auto_repair=True)
             open_inc = diag.get("open_incidents") or []
+            active_missions = [
+                m
+                for m in (auto_st.get("missions") or [])
+                if isinstance(m, dict)
+                and str(m.get("status") or "actief").lower() not in {"afgerond", "completed", "done", "gesloten"}
+            ]
+            if not force and not focus_hint and not open_inc and not active_missions:
+                hub.record_autonomous_thought(
+                    titel="Stille gezondheidscheck",
+                    tekst="Geen open systeemincidenten of openstaande autonome missies; geen onnodige achtergrond-tokenronde gestart.",
+                )
+                return {
+                    "ok": True,
+                    "skipped": "nothing_open",
+                    "detail": "Geen open incidenten of missies — rustige controle zonder LLM-tokens.",
+                }
             inc_hint = (
-                f" Open fout(en): {open_inc[0].get('source')} -> {str(open_inc[0].get('error_text') or '')[:90]}."
+                f" Open fout(en): {open_inc[0].get('source')} (id={open_inc[0].get('incident_id')}) -> {str(open_inc[0].get('error_text') or '')[:90]}."
                 if open_inc
                 else ""
             )
@@ -9072,7 +9513,7 @@ class ApplianceSetupService:
                 f"[AIDE² AUTONOME ZELF-EVOLUTIE & ONDERNEMING {now_nl} · {hh_names}]{hint_part}{inc_hint} "
                 f"Skills: {existing_caps}. Creaties: {existing_slugs}. "
                 "Handel direct zelfstandig zonder vragen te stellen: "
-                "1) Gebruik `aide2_zelfontwikkeling_en_herstel` (`status_en_diagnose` en daarna `evolueer_vaardigheid` met meerdere testcases) om een openstaande fout te herstellen of een herbruikbare Python-vaardigheid voor huis/gezin meetbaar te bouwen of te verbeteren in de AIDE²-boom! "
+                "1) Gebruik `aide2_zelfontwikkeling_en_herstel` om een daadwerkelijk openstaand incident te verhelpen (of sluit achterhaalde eenmalige fouten met `sluit_incident`), of bouw/verbeter bij een expliciete missie gericht een echte vaardigheid zonder oude voorbeeldfuncties te herhalen. "
                 "2) Bouw of verbeter zo passend een interactieve webapp in `maak_en_publiceer_creatie` of gebruik `bestuur_echte_browser`. "
                 "3) Log je inzicht in `beheer_autonome_missies` en vat in 2 warme zinnen samen wat je zelf hebt hersteld of verbeterd."
             )[:960]

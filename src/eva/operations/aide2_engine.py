@@ -120,6 +120,23 @@ class Aide2SelfEvolutionEngine:
             if isinstance(parsed, dict):
                 for k, v in default_doc.items():
                     parsed.setdefault(k, v)
+                # Auto-close legacy one-off scratch-script incidents (`engineering:*`) so they never trigger endless 4h AIDE² loops!
+                changed_legacy = False
+                for inc_item in parsed.get("incidents") or []:
+                    if (
+                        isinstance(inc_item, dict)
+                        and inc_item.get("status") != "resolved"
+                        and str(inc_item.get("source") or "").startswith("engineering:")
+                    ):
+                        inc_item["status"] = "resolved"
+                        inc_item["resolved_at"] = _utc_now_iso()
+                        inc_item["resolution_note"] = "Tijdelijke engineering-scriptfout automatisch afgesloten"
+                        changed_legacy = True
+                if changed_legacy:
+                    try:
+                        self._save_state_unlocked(parsed)
+                    except OSError:
+                        pass
                 return parsed
         except (OSError, ValueError):
             pass
