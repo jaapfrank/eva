@@ -1,0 +1,29 @@
+name: Nieuw idee of functie
+description: Stel een nieuwe mogelijkheid, verbetering of gezinsfunctie voor Eva2 voor.
+title: "[Idee] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Geen geheimen, wachtwoorden, privégesprekken of persoonsgegevens invullen.
+  - type: textarea
+    id: goal
+    attributes:
+      label: Wat wil je dat Eva kan?
+      description: Beschrijf de gewenste gebruikersuitkomst in gewone taal.
+      placeholder: Bijv. "Eva stuurt een korte melding via Telegram wanneer..."
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Wanneer is het klaar?
+      description: Hoe kan de gebruiker testen dat het werkt?
+    validations:
+      required: false
+  - type: textarea
+    id: notes
+    attributes:
+      label: Technische richting of opmerkingen (optioneel)
+      description: Eventuele voorkeur voor bestaande routes, apparaten of integraties.

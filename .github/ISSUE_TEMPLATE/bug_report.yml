@@ -1,0 +1,39 @@
+name: Bug of storing melden
+description: Meld een concrete fout, crash of onverwacht gedrag in Eva2.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Geen geheimen, wachtwoorden, tokens, privégesprekken, familienamen of privé-IP's invullen.
+  - type: dropdown
+    id: priority
+    attributes:
+      label: Prioriteit
+      options:
+        - P0-urgent (directe fout, crash of grote tokenverbranding)
+        - P1-hoog (belangrijk voor dagelijks gebruik)
+        - P2-normaal (verbetering of kleinere fout)
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Waargenomen probleem
+      description: Wat gebeurde er en op welke commit/versie?
+      placeholder: Beschrijf kort wat er misging...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Gewenst gedrag
+      description: Hoe moet Eva zich hier gedragen?
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Geraakte modules of logbewijs (geschoond)
+      description: Relevante bestandsnamen, regelnummers of geanonimiseerde logregels.
