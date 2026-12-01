@@ -865,6 +865,7 @@ def test_persistent_sessions_loopback_auto_pair_universal_vault_and_self_buildin
             "beheer_autonome_missies",
             "aide2_zelfontwikkeling_en_herstel",
             "voer_systeem_en_engineering_uit",
+            "beheer_github_issues",
         }
         aide2_rpc = adapter._call_tool(
             "aide2_zelfontwikkeling_en_herstel",

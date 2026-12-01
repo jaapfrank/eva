@@ -54,6 +54,7 @@ from eva.application.home_proprioception import (
 )
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.operations.aide2_engine import Aide2SelfEvolutionEngine
+from eva.operations.github_issue_bridge import GitHubIssueBridge
 from eva.operations.installer_identity_storage import atomic_write_private
 
 _SERVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
@@ -1141,6 +1142,75 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "beheer_github_issues",
+        "description": (
+            "Alleen voor eigenaar: koppel GitHub via officiële inloglink (Device Flow, zonder handmatig token) "
+            "en maak of vul automatisch privacy-geschoonde GitHub Issues aan (met deduplicatie en label `gemeld-door-eva`)."
+        ),
+        "operation_kind": "invoke",
+        "completion_guidance": (
+            "Toon bij `start_inloglink` direct de officiële link (`verification_uri`) en 8-tekens code (`user_code`) "
+            "zodat de eigenaar zelf kan inloggen zonder een token te kopiëren. Meld bij `meld_issue` het exacte "
+            "issue-nummer en de GitHub-link terug."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "actie": {
+                    "type": "string",
+                    "enum": [
+                        "status",
+                        "start_inloglink",
+                        "voltooi_inlog",
+                        "overzicht",
+                        "meld_issue",
+                    ],
+                },
+                "titel": {
+                    "type": "string",
+                    "maxLength": 180,
+                    "description": "Korte, geschoonde titel van het issue bij `meld_issue` (anders '').",
+                },
+                "beschrijving": {
+                    "type": "string",
+                    "maxLength": 6000,
+                    "description": "Concrete oorzaak, gedrag en gewenste oplossing bij `meld_issue` (anders '').",
+                },
+                "soort": {
+                    "type": "string",
+                    "enum": ["bug", "enhancement"],
+                    "description": "Soort issue: `bug` of `enhancement`.",
+                },
+                "prioriteit": {
+                    "type": "string",
+                    "enum": ["P0-urgent", "P1-hoog", "P2-normaal"],
+                    "description": "Prioriteitslabel voor het issue.",
+                },
+                "issue_nummer": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 999999,
+                    "description": "Optioneel bestaand issue-nummer om aan te vullen (0 voor automatische deduplicatie).",
+                },
+                "repo": {
+                    "type": "string",
+                    "maxLength": 120,
+                    "description": "Optionele repository `owner/repo` (leeg = automatisch huidige Eva-repo).",
+                },
+            },
+            "required": [
+                "actie",
+                "titel",
+                "beschrijving",
+                "soort",
+                "prioriteit",
+                "issue_nummer",
+                "repo",
+            ],
+            "additionalProperties": False,
+        },
+    },
 )
 
 
@@ -1232,6 +1302,7 @@ class UniversalIntegrationHub:
         self.task_ledger_file = self.mp_dir / "task-ledger.json"
         self.engineering_dir = _ensure_private_dir(self.mp_dir / "engineering-workspace")
         self.aide2 = Aide2SelfEvolutionEngine(runtime_root=self.runtime_root)
+        self.github_issues = GitHubIssueBridge(runtime_root=self.runtime_root)
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------------
@@ -1285,6 +1356,10 @@ class UniversalIntegrationHub:
             lbl = f"✨ Kaart tonen: {str(arguments.get('titel') or 'overzicht')[:34]}"
         elif tool_name == "beheer_autonome_missies":
             lbl = f"🎯 Missie ({arguments.get('actie') or 'update'}): {str(arguments.get('titel') or '')[:30]}"
+        elif tool_name == "beheer_github_issues":
+            act = str(arguments.get("actie") or "status")
+            tgt = str(arguments.get("titel") or "")[:30]
+            lbl = f"🐙 GitHub Issues ({act}){': ' + tgt if tgt else ''}"
         else:
             lbl = f"🛠️ {tool_name[:42]}"
 
@@ -5374,6 +5449,31 @@ with sync_playwright() as pw:
             ),
         }
 
+    def handle_github_issues_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        """Handle official GitHub Device Flow login and privacy-safe GitHub issue reporting (#29)."""
+        actie = str(args.get("actie") or "status").strip()
+        repo = str(args.get("repo") or "").strip()
+        if actie == "status":
+            return self.github_issues.status(repo=repo)
+        if actie == "start_inloglink":
+            return self.github_issues.start_device_login(repo=repo)
+        if actie == "voltooi_inlog":
+            return self.github_issues.complete_device_login(repo=repo)
+        if actie == "overzicht":
+            return self.github_issues.list_open_issues(repo=repo)
+        if actie == "meld_issue":
+            raw_num = args.get("issue_nummer")
+            issue_num = int(raw_num) if isinstance(raw_num, int) and raw_num > 0 else None
+            return self.github_issues.report_or_update_issue(
+                title=str(args.get("titel") or ""),
+                body=str(args.get("beschrijving") or ""),
+                kind=str(args.get("soort") or "bug"),
+                priority=str(args.get("prioriteit") or "P1-hoog"),
+                issue_number=issue_num,
+                repo=repo,
+            )
+        return {"ok": False, "message_nl": f"Onbekende GitHub-actie: {actie}"}
+
     def handle_engineering_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
         """Execute real LAN/USB/ESPHome discovery, full Python 3 engineering scripts, CLI tools, and Atelier binary publishing."""
         from concurrent.futures import ThreadPoolExecutor
@@ -6017,6 +6117,8 @@ class _GatewayRequestHandler(BaseHTTPRequestHandler):
             return hub.handle_aide2_tool(arguments)
         if tool_name == "voer_systeem_en_engineering_uit":
             return hub.handle_engineering_tool(arguments)
+        if tool_name == "beheer_github_issues":
+            return hub.handle_github_issues_tool(arguments)
         return {"ok": False, "message_nl": f"Onbekende gateway-tool: {tool_name}"}
 
 
