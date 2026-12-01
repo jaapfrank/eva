@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from eva.adapters.api.appliance_wizard import create_appliance_wizard_app
 from eva.adapters.api.wall_dashboard_html import WALL_DASHBOARD_HTML
-from eva.operations.appliance_mcp_gateway import ApplianceIntegrationHub
+from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
 from eva.operations.appliance_setup import ApplianceSetupService
 from eva.operations.wall_dashboard import (
     WALL_DASHBOARD_CONTRACT,
@@ -240,7 +240,7 @@ def test_wall_dashboard_api_routes_and_kiosk_default_toggle(tmp_path: Path) -> N
     assert ev_res.json()["ok"] is True
 
     # Also verify Eva's MCP gateway tool `beheer_wandscherm` uses the exact same file!
-    hub = ApplianceIntegrationHub(tmp_path / "runtime")
+    hub = UniversalIntegrationHub(tmp_path / "runtime")
     mcp_res = hub.handle_wall_dashboard_tool({"actie": "overzicht"})
     assert mcp_res["ok"] is True
     assert mcp_res["wandscherm"]["theme"] == "warm-linen"
