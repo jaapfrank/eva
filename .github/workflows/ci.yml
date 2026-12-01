@@ -167,6 +167,7 @@ jobs:
             development/tests/application/test_holostage_vision_copilot.py \
             development/tests/domain \
             development/tests/operations/test_github_issue_bridge.py \
+            development/tests/operations/test_proactive_telegram_and_vision.py \
             development/tests/operations/test_wall_dashboard.py \
             development/tests/operations/test_wyoming_voice_pe.py \
             development/tests/test_local_face_identity.py \

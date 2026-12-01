@@ -95,7 +95,8 @@ SEND_CAMERA_PHOTO = ConversationToolDescriptor(
     },
     completion_guidance=(
         "Describe naturally and warmly in Dutch what you observed on each inspected camera (naming the camera clearly). "
-        "If operation='send_photo' returned status='telegram_photo_queued', mention that the photo is attached. "
+        "If operation='send_photo' returned status='telegram_photo_queued', mention that the photo is attached AND "
+        "briefly share `vision_summary_nl` when present so the owner immediately knows what is visible on the photo. "
         "If status='unavailable', explain honestly which cameras are or aren't reachable without inventing visual details."
     ),
 )
@@ -744,24 +745,41 @@ class CameraPhotoConversationActions:
             )
 
         meta, raw_bytes = resolved
+        meta_out = dict(meta)
+        vision_summary_nl = str(meta_out.get("scene_description") or "").strip()
+        if not vision_summary_nl:
+            try:
+                vision = self._vision_bridge(runtime)
+                if vision is not None:
+                    vis_photo = vision.analyze_frame(
+                        raw_bytes,
+                        media_type=str(meta_out.get("content_type") or "image/jpeg"),
+                        focus_hint=prompt_q,
+                    )
+                    vision_summary_nl = str(getattr(vis_photo, "summary_nl", "") or "").strip()
+                    if vision_summary_nl:
+                        meta_out["scene_description"] = vision_summary_nl
+            except Exception:
+                vision_summary_nl = ""
+
         conv_id = str(getattr(turn, "conversation_id", ""))
         msg_id = str(getattr(turn, "message_id", ""))
         if conv_id.startswith("telegram:"):
-            queue_telegram_outbound_photo(msg_id, meta=meta, raw_bytes=raw_bytes)
-            return ConversationActionReceipt(
-                call,
-                {
-                    "status": "telegram_photo_queued",
-                    "snapshot": meta,
-                },
-            )
-        return ConversationActionReceipt(
-            call,
-            {
-                "status": "verified",
-                "snapshot": meta,
-            },
-        )
+            queue_telegram_outbound_photo(msg_id, meta=meta_out, raw_bytes=raw_bytes)
+            receipt_data: dict[str, Any] = {
+                "status": "telegram_photo_queued",
+                "snapshot": meta_out,
+            }
+            if vision_summary_nl:
+                receipt_data["vision_summary_nl"] = vision_summary_nl
+            return ConversationActionReceipt(call, receipt_data)
+        receipt_out: dict[str, Any] = {
+            "status": "verified",
+            "snapshot": meta_out,
+        }
+        if vision_summary_nl:
+            receipt_out["vision_summary_nl"] = vision_summary_nl
+        return ConversationActionReceipt(call, receipt_out)
 
 
 __all__ = [
