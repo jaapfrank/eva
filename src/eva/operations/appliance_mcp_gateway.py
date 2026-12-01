@@ -1148,7 +1148,7 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "Alleen voor eigenaar: koppel GitHub via officiële inloglink (Device Flow, zonder handmatig token) "
             "en maak of vul automatisch privacy-geschoonde GitHub Issues aan (met deduplicatie en label `gemeld-door-eva`)."
         ),
-        "operation_kind": "mutate",
+        "operation_kind": "effect",
         "completion_guidance": (
             "Toon bij `start_inloglink` direct de officiële link (`verification_uri`) en 8-tekens code (`user_code`) "
             "zodat de eigenaar zelf kan inloggen zonder een token te kopiëren. Meld bij `meld_issue` het exacte "
