@@ -4987,6 +4987,7 @@ class PydanticConversationModel:
             "werkelijk bewijs.\n\n"
             f"{self._identity_instructions(identity)}"
             f"{_live_eva_profile_instructions()}"
+            f"{_live_hermes_working_memory_instructions(memory)}"
             f"Antwoord in maximaal {identity.maximum_reply_words} woorden. "
             "Een lagere, toepasselijke expliciete woordlimiet van deze persoon gaat "
             "voor deze algemene bovengrens. Houd ook expliciete opmaakverboden aan; "
@@ -5022,6 +5023,7 @@ _TECH_HOUSEHOLD_RULE_PREFIXES = (
     "los-het-zelf-op keten",
     "aide² zelfherstel",
     "eigen eva-modules",
+    "volledige omgevingscontrole",
 )
 
 
@@ -5113,6 +5115,26 @@ def _live_eva_profile_instructions() -> str:
     if not lines:
         return ""
     return "Levend karakterprofiel & huisstijl:\n" + "\n".join(lines) + "\n\n"
+
+
+def _live_hermes_working_memory_instructions(memory: PresenceMemory) -> str:
+    """Load Eva's bounded two-card Hermes Working Memory (`<0.1ms` mtime-cached) into the static prompt prefix."""
+    mp_raw = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
+    if not mp_raw:
+        return ""
+    try:
+        from eva.operations.hermes_working_memory import render_prompt_prefix_working_memory
+
+        recall = getattr(memory, "recall", None)
+        principal_id = str(getattr(recall, "principal_id", "") or "")
+        audience_kind = str(getattr(getattr(recall, "audience", None), "kind", "") or "")
+        return render_prompt_prefix_working_memory(
+            mp_dir=Path(mp_raw),
+            principal_id=principal_id,
+            audience_kind=audience_kind,
+        )
+    except Exception:
+        return ""
 
 
 def _source_matches_named_option(url: str, option: str) -> bool:

@@ -3641,6 +3641,7 @@ class ApplianceSetupService:
             or low.startswith("los-het-zelf-op keten")
             or low.startswith("aide² zelfherstel")
             or low.startswith("eigen eva-modules")
+            or low.startswith("volledige omgevingscontrole")
         )
 
     def _integration_hub(self) -> UniversalIntegrationHub:

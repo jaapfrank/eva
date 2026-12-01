@@ -19,6 +19,7 @@ _ALWAYS_VISIBLE_APPLIANCE_TOOLS = frozenset(
         "beheer_autonome_missies",
         "aide2_zelfontwikkeling_en_herstel",
         "voer_systeem_en_engineering_uit",
+        "beheer_werkgeheugen_en_skills",
     }
 )
 

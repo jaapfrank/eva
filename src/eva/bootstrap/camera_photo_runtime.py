@@ -397,6 +397,29 @@ class CameraPhotoConversationActions:
         except Exception:
             pass
 
+        # 4b. Hermes On-Demand Learned Skills Library (`learned-skills-index.json` + trigger-matched `.md` only)
+        try:
+            from eva.operations.hermes_working_memory import HermesWorkingMemoryStore
+
+            hermes_store = HermesWorkingMemoryStore(mp_dir)
+            cat_line = hermes_store.compact_catalog_line(max_skills=12)
+            if cat_line:
+                lines.append(cat_line)
+            turn_txt_for_skills = str(getattr(turn, "text", "") or "").strip()
+            if turn_txt_for_skills:
+                matched_skills = hermes_store.match_skills_for_text(
+                    turn_txt_for_skills,
+                    limit=2,
+                    max_chars_per_skill=1500,
+                )
+                for ms in matched_skills:
+                    lines.append(
+                        f"On-demand geladen eigen Skill '{ms['title']}' (`{ms['skill_id']}`, v{ms['version']} — pas dit eerder bewezen recept direct toe):\n"
+                        + str(ms["content_md"])
+                    )
+        except Exception:
+            pass
+
         # 5. Live Gezinsbord (Boodschappen & Focuspunten voor Jaap & Lola) + Generative Spatial UI awareness
         try:
             fb_file = mp_dir / "family-board.json"
@@ -512,7 +535,11 @@ class CameraPhotoConversationActions:
                 "5) VOLLEDIGE GESPREKSGESCHIEDENIS & VERVOLGDOELEN: Vraagt iemand naar een eerdere afspraak, 'waarvoor hebben we X ingesteld' of wat er gisteren/eerder is besproken en staat het niet in Hindsight? Roep dan DIRECT `beheer_gezins_kennisbank(action='zoek_gespreksgeschiedenis', titel='', inhoud_of_zoekterm='<onderwerp>', categorie='huisinfo')` aan om je volledige PostgreSQL-gesprekshistorie + koppeldoelen terug te lezen! "
                 "6) VOLLEDIGE SHELL-, SUDO-, KLUIS- (SMB/SSH) EN BROWSERCONTROLE: je hebt in `voer_systeem_en_engineering_uit(actie='draai_systeem_commando')` volledige `bash` + wachtwoordloze `sudo` controle over je eigen Linux/WSL-omgeving (`apt-get`, `pip`, `smbclient`, `ssh`, `systemctl`, `git`, `pytest`) inclusief automatische `$EVA_SVC_<ID>_URL` / `_USER` / `_SECRET` kluis-omgevingsvariabelen, directe `smb` en `ssh` operaties in `use_vault_service`, én toegang tot je gekoppelde lokale Home Assistant dashboard in `bestuur_echte_browser`! Als een extern wachtwoord echt ontbreekt of ongeldig is, meld dat ÉÉN keer kort zonder dezelfde falende checkscripts te herhalen. Bij een achtergrond-werkplan (`save_work_progress`): zet een optionele niet-uitvoerbare schermcontrole op `state='skipped'` (NOOIT op `'blocked'`) wanneer het kernwerk al opgeslagen en geverifieerd is. "
                 "7) INGEBOUWDE PODIUM- EN SPRAAKFUNCTIES: jouw 3D-podium sluit gesprekken en live spraaksessies AL AUTOMATISCH af bij 'doei', 'tot zo', 'we sluiten het gesprek' of 'sluit de sessie'. "
-                "8) GEEN AFSLUITENDE TEGENVRAGEN: Eindig kort, warm en daadkrachtig (1–3 zinnen) met wat er ECHT geregeld en gepubliceerd is, ZONDER 'Zal ik ook nog...?' of 'Wil je dat ik...?' aan het eind (vraag uitsluitend bevestiging bij onomkeerbaar destructief verlies zoals fysiek flashen over hardware of wissen van privédata)."
+                "8) ZELF-ONDERHOUDEN WERKGEHEUGEN & ON-DEMAND SKILLS (`beheer_werkgeheugen_en_skills`): "
+                "houd lopende technische klussen en ontdekte systeempunten zelf actueel op Kaart 1 (`actie='werk_omgeving_en_klussen_bij'`, en verwijder afgeronde klussen direct), "
+                "bewaar duurzame persoonlijke werkvoorkeuren op Kaart 2 (`actie='werk_persoonsvoorkeur_bij'`), "
+                "en leg een succesvol uitgevogeld meerstaps-recept vast als herbruikbare skill (`actie='bewaar_skill'`) zodat je het een volgende keer in één keer hergebruikt. "
+                "9) GEEN AFSLUITENDE TEGENVRAGEN: Eindig kort, warm en daadkrachtig (1–3 zinnen) met wat er ECHT geregeld en gepubliceerd is, ZONDER 'Zal ik ook nog...?' of 'Wil je dat ik...?' aan het eind (vraag uitsluitend bevestiging bij onomkeerbaar destructief verlies zoals fysiek flashen over hardware of wissen van privédata)."
             )
         return tuple(extra)
 
