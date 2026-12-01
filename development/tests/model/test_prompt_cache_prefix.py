@@ -152,3 +152,53 @@ def test_static_prefix_before_style_mirror_is_identical_across_deferred_and_retr
     split_marker = "Duurzame stijlspiegel (afgeleid; verse correcties gaan voor):\n"
     assert instr_deferred.split(split_marker, 1)[0] == instr_retrieved.split(split_marker, 1)[0]
     assert "Interpretaties blijven voorlopig." in instr_deferred.split(split_marker, 1)[0]
+
+
+def test_empty_unexpected_model_behavior_after_verified_action_recovers_as_plain_text(tmp_path):
+    """After a verified tool action, an empty UnexpectedModelBehavior retries tool-free (#50)."""
+    from types import SimpleNamespace
+    from typing import Any
+
+    from pydantic_ai.exceptions import UnexpectedModelBehavior
+    from pydantic_ai.messages import ModelResponse, TextPart
+    from pydantic_ai.models.function import AgentInfo, DeltaToolCalls, FunctionModel
+
+    seen_tool_counts: list[int] = []
+
+    async def _stream_handler(
+        _messages: list[Any], info: AgentInfo
+    ):
+        tool_count = len(info.model_request_parameters.function_tools)
+        seen_tool_counts.append(tool_count)
+        if len(seen_tool_counts) == 1:
+            raise UnexpectedModelBehavior("empty final completion after verified tool")
+        yield "De lamp op de gang boven staat aan!"
+
+    def _sync_handler(_messages: list[Any], info: AgentInfo) -> ModelResponse:
+        tool_count = len(info.model_request_parameters.function_tools)
+        seen_tool_counts.append(tool_count)
+        if len(seen_tool_counts) == 1:
+            raise UnexpectedModelBehavior("empty final completion after verified tool")
+        return ModelResponse(parts=[TextPart("De lamp op de gang boven staat aan!")])
+
+    _ = DeltaToolCalls
+    fn_model = FunctionModel(_sync_handler, stream_function=_stream_handler)
+    model = _adapter(tmp_path, SimpleNamespace(model=fn_model))  # type: ignore[arg-type]
+    receipt = ConversationActionReceipt(
+        ConversationActionCall(
+            "call-ha-1",
+            "create_bounded_durable_goal",
+            {"goal_summary": "Gang boven aan"},
+        ),
+        {"status": "verified"},
+    )
+    res = model.generate(
+        _turn(),
+        _identity(),
+        _memory(),
+        (),
+        available_actions=("create_bounded_durable_goal",),
+        completed_action=receipt,
+    )
+    assert res.text == "De lamp op de gang boven staat aan!"
+    assert seen_tool_counts == [1, 0]
