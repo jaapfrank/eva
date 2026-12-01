@@ -1543,9 +1543,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
               if (ev.type === 'delta' && ev.text) {
                 fullReply += ev.text;
                 showEvaReply(fullReply);
-              } else if (ev.type === 'final' && ev.reply) {
-                fullReply = ev.reply;
+              } else if (ev.type === 'final' && (ev.reply || ev.reply_text)) {
+                fullReply = ev.reply || ev.reply_text;
                 showEvaReply(fullReply);
+                if (ev.navigate_url && String(ev.navigate_url).startsWith('/') && !String(ev.navigate_url).startsWith('//')) {
+                  setTimeout(() => { location.assign(String(ev.navigate_url)); }, 1100);
+                }
               }
             } catch (_e) {}
           }
