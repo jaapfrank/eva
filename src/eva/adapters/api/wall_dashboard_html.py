@@ -1532,7 +1532,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   async function speakShortReply(text) {
     const clean = String(text || '')
       .replace(/[*_`#]+/g, '')
-      .replace(/\s+/g, ' ')
+      .replace(/\\s+/g, ' ')
       .trim()
       .slice(0, 700);
     if (!clean) return;
