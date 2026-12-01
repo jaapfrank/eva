@@ -56,6 +56,7 @@ class _State:
         self.mental_model_queries: dict[str, str] = {}
         self.mental_models: set[str] = set()
         self.mental_model_triggers: dict[str, dict[str, Any]] = {}
+        self.mental_model_tags: dict[str, list[str]] = {}
 
 
 @pytest.fixture
@@ -109,6 +110,7 @@ def hindsight_server() -> Iterator[tuple[str, _State]]:
                                 "onnodige kopjes; zijn latere correctie is leidend."
                             ),
                             "id": mental_model_id,
+                            "tags": state.mental_model_tags.get(mental_model_id, []),
                             "trigger": state.mental_model_triggers[mental_model_id],
                             "source_query": state.mental_model_queries.get(mental_model_id, "legacy"),
                             "reflect_response": {
@@ -328,6 +330,7 @@ def hindsight_server() -> Iterator[tuple[str, _State]]:
                 state.mental_models.add(body["id"])
                 state.mental_model_queries[body["id"]] = body["source_query"]
                 state.mental_model_triggers[body["id"]] = body["trigger"]
+                state.mental_model_tags[body["id"]] = list(body.get("tags") or [])
                 self._send(
                     200,
                     {
@@ -353,12 +356,15 @@ def hindsight_server() -> Iterator[tuple[str, _State]]:
                 assert body is not None
                 mental_model_id = self.path.rsplit("/", 1)[-1]
                 state.mental_model_triggers[mental_model_id] = body["trigger"]
+                if "tags" in body and isinstance(body["tags"], list):
+                    state.mental_model_tags[mental_model_id] = list(body["tags"])
                 if not state.ignore_source_query_update:
                     state.mental_model_queries[mental_model_id] = body["source_query"]
                 self._send(
                     200,
                     {
                         "id": mental_model_id,
+                        "tags": state.mental_model_tags.get(mental_model_id, []),
                         "trigger": body["trigger"],
                         "source_query": state.mental_model_queries.get(mental_model_id, "legacy"),
                     },
@@ -2406,3 +2412,160 @@ def test_transient_http_5xx_and_429_map_to_unavailable_while_4xx_remains_protoco
         assert "private upstream diagnostic detail" not in str(exc_info.value)
         fallback = engine.recall_or_sql_fallback(_query())
         assert fallback.fallback_reason == "hindsight_unavailable"
+
+
+def test_verified_speaker_household_style_tags_and_unchanged_reflection_skip(
+    hindsight_server: tuple[str, _State],
+) -> None:
+    from eva.application.memory_audience import HouseholdConsentReference
+
+    base_url, state = hindsight_server
+    household_id = "home"
+    unverified_device = "household-device:" + "b" * 32
+    grants = {
+        PRINCIPAL: HouseholdConsentReference(PRINCIPAL, household_id, "household-consent:owner"),
+        unverified_device: HouseholdConsentReference(unverified_device, household_id, "household-consent:room"),
+    }
+
+    class _HouseholdResolver:
+        def active_reference(self, *, principal_id: str, household_id: str, now: object):
+            return grants.get(principal_id)
+
+    alias = "telegram:owner-bridge"
+    engine = HindsightMemoryEngine(
+        HindsightProjectionConfig(base_url),
+        active_household_consent_resolver=_HouseholdResolver(),
+        private_alias_resolver=lambda _q: (PRINCIPAL, alias),
+        skip_unchanged_reflections=True,
+    )
+
+    conv_owner = f"household:{household_id}:conversation:stage-owner"
+    owner_household_doc = replace(
+        _conversation_document(),
+        principal_id=PRINCIPAL,
+        audience=MemoryAudience.household(
+            principal_id=PRINCIPAL,
+            household_id=household_id,
+            consent_ref=grants[PRINCIPAL],
+        ),
+        conversation_id=conv_owner,
+        document_id=conv_owner + ":exchange:1",
+        source_ref=conv_owner + ":message:1",
+        evidence_ref=conv_owner + ":evidence:1",
+    )
+    _, owner_item = engine._conversation_item(owner_household_doc)  # noqa: SLF001
+    assert engine._style_scope_tag(PRINCIPAL) in owner_item["tags"]  # noqa: SLF001
+    assert owner_item["observation_scopes"] == [[engine._household_tag(household_id)]]  # noqa: SLF001
+
+    conv_room = f"household:{household_id}:conversation:room-device"
+    device_doc = replace(
+        _conversation_document(),
+        principal_id=unverified_device,
+        audience=MemoryAudience.household(
+            principal_id=unverified_device,
+            household_id=household_id,
+            consent_ref=grants[unverified_device],
+        ),
+        conversation_id=conv_room,
+        document_id=conv_room + ":exchange:2",
+        source_ref=conv_room + ":message:2",
+        evidence_ref=conv_room + ":evidence:2",
+    )
+    _, device_item = engine._conversation_item(device_doc)  # noqa: SLF001
+    assert device_item["tags"] == ["eva-memory", engine._household_tag(household_id)]  # noqa: SLF001
+
+    first = engine.maintain_person_scope(TENANT, INSTALLATION, PRINCIPAL)
+    assert first.disposition == "created"
+    created_req = next(
+        body
+        for method, path, body in state.requests
+        if method == "POST" and path.endswith("/mental-models")
+    )
+    assert created_req is not None
+    assert created_req["trigger"]["tags_match"] == "any_strict"
+    assert sorted(created_req["tags"]) == sorted(
+        [
+            engine._person_tag(PRINCIPAL),  # noqa: SLF001
+            engine._person_tag(alias),  # noqa: SLF001
+            engine._style_scope_tag(PRINCIPAL),  # noqa: SLF001
+            engine._style_scope_tag(alias),  # noqa: SLF001
+        ]
+    )
+
+    state.requests.clear()
+    second = engine.maintain_person_scope(TENANT, INSTALLATION, PRINCIPAL)
+    assert second.disposition == "refreshed"
+    assert second.operation_id is not None and second.operation_id.startswith("noop-unchanged:")
+    assert not any(path.endswith("/refresh") for _, path, _ in state.requests)
+
+    # Retaining a new document bumps the bank generation and triggers one real refresh.
+    engine.retain_conversation(_conversation_document())
+    state.requests.clear()
+    third = engine.maintain_person_scope(TENANT, INSTALLATION, PRINCIPAL)
+    assert third.disposition == "refreshed"
+    assert any(method == "POST" and path.endswith("/refresh") for method, path, _ in state.requests)
+
+
+def test_exchange_context_enriches_hindsight_item_while_preserving_dream_identity(
+    hindsight_server: tuple[str, _State],
+) -> None:
+    base_url, _state = hindsight_server
+    context_enabled = True
+
+    def _ctx_resolver(doc: ConversationMemoryDocument) -> str | None:
+        if not context_enabled:
+            return None
+        return f"Eva's gekoppelde antwoord voor {doc.source_ref}: Samba koppelen voor /config/themes/."
+
+    engine = HindsightMemoryEngine(
+        HindsightProjectionConfig(base_url),
+        exchange_context_resolver=_ctx_resolver,
+    )
+    dream_doc = replace(
+        _conversation_document(),
+        document_id=f"{_conversation_document().conversation_id}:exchange:{_conversation_document().source_ref}",
+        retention_mode="dream",
+    )
+    bank_1, op_1 = engine.dream_operation_identity((dream_doc,))
+    _, req_1 = engine._prepare_dream_batch((dream_doc,))  # noqa: SLF001
+    assert "Samba koppelen voor /config/themes/" in req_1["items"][0]["context"]
+    assert req_1["items"][0]["content"] == dream_doc.content
+
+    # Even if raw journal text is later compacted/erased, dream operation_id remains identical.
+    context_enabled = False
+    bank_2, op_2 = engine.dream_operation_identity((dream_doc,))
+    assert (bank_1, op_1) == (bank_2, op_2)
+
+
+def test_owner_person_card_materializes_and_clears_on_document_removal(
+    hindsight_server: tuple[str, _State],
+    tmp_path: Any,
+) -> None:
+    base_url, state = hindsight_server
+    card_file = tmp_path / "owner-person-card.json"
+    engine = HindsightMemoryEngine(
+        HindsightProjectionConfig(base_url),
+        person_card_file=card_file,
+        person_card_owner_principal_id=PRINCIPAL,
+        person_card_tenant_id=TENANT,
+        person_card_installation_id=INSTALLATION,
+    )
+    engine.maintain_person_scope(TENANT, INSTALLATION, PRINCIPAL)
+    payload = engine.refresh_owner_person_card()
+    assert payload is not None
+    assert card_file.is_file()
+    stored = json.loads(card_file.read_text(encoding="utf-8"))
+    assert stored["contract"] == "EvaOwnerPersonCard/v1"
+    assert stored["fact_count"] >= 1
+    assert any("overkapping" in f or "korte, directe" in f for f in stored["facts"])
+    assert stored["style_mirror"] is not None
+
+    bank_id = engine.ensure_bank(TENANT, INSTALLATION)
+    principal_sha = hashlib.sha256(PRINCIPAL.encode("utf-8")).hexdigest()
+    state.requests.clear()
+    engine.remove_conversation_document(
+        bank_id=bank_id,
+        document_id="doc-to-forget",
+        principal_sha256=principal_sha,
+    )
+    assert any(method == "DELETE" and "doc-to-forget" in path for method, path, _ in state.requests)

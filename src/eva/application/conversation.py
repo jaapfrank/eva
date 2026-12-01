@@ -27,6 +27,26 @@ from eva.contracts.memory import MemoryRecall
 MEMORY_SEARCH_ACTION = "search_personal_memory"
 DEFERRED_MEMORY_PROJECTION = "conversation-not-retrieved-v1"
 
+_EAGER_PERSONAL_MEMORY_RE = re.compile(
+    r"(?iu)\b("
+    r"wat\s+weet\s+j(?:e|ij)|wat\s+herinner\s+j(?:e|ij)|weet\s+j(?:e|ij)\s+nog|herinner\s+j(?:e|ij)(?:\s+je)?|"
+    r"ken\s+j(?:e|ij)\s+m(?:ij|e)|wie\s+ben\s+ik|"
+    r"over\s+mij\b|van\s+mij\s+weet|mijn\s+(?:voorkeur(?:en)?|project(?:en)?|stijl|gewoonte(?:s|n)?|gezin|afspraken)|"
+    r"waar\s+(?:waren|zijn)\s+we(?:\s+gebleven|\s+mee\s+bezig)?|"
+    r"vorige\s+(?:keer|sessie|gesprek)|eerder\s+(?:besproken|gezegd|afgesproken|ingesteld)|"
+    r"(?:gisteren|laatst|eerder)\s+hadden\s+we|(?:waarvoor|waarom|wat)\s+hadden\s+we|"
+    r"openstaande?\s+(?:klus(?:sen)?|doel(?:en)?|vervolg)|vervolgklus(?:sen)?|"
+    r"what\s+do\s+you\s+(?:know|remember)\s+about\s+me|do\s+you\s+remember|where\s+did\s+we\s+leave\s+off"
+    r")"
+)
+
+
+def _needs_eager_personal_memory_recall(text: str) -> bool:
+    """Return True when the turn explicitly asks about personal memory, preferences, or prior session continuity."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    return bool(_EAGER_PERSONAL_MEMORY_RE.search(text))
+
 _SILENT_COMPLETION_SUPPORTED = ContextVar("silent_completion_supported", default=False)
 
 
@@ -1149,9 +1169,11 @@ class LivingConversation:
         preparation_started_at = monotonic()
         # The ordinary contact decision can request history through the existing
         # memory tool. It is not a separate classifier or an empty search result.
-        # Keep bound observations, replayed work and substantive routes eager.
+        # Keep bound observations, replayed work, explicit personal/continuity
+        # recall questions, and substantive routes eager.
         defer_memory = (contact_model is not None and not receipts
-                        and turn.observation_binding is None)
+                        and turn.observation_binding is None
+                        and not _needs_eager_personal_memory_recall(turn.text))
         if defer_memory:
             query = recall_query(turn.text)  # Retain the same scope validation.
             contact_reader = getattr(self._memory, "read_contact_context", None)

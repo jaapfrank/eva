@@ -22,12 +22,13 @@ from functools import lru_cache
 from pathlib import Path
 import re
 import socket
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Protocol
@@ -128,6 +129,25 @@ _PLANNED_QUERY_MARKER = "Semantische zoekconcepten:"
 _BOUND_QUERY_MARKER = "Gebonden retrieval-ankers:"
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _OBSERVATION_EVIDENCE_PREFIX = "observation-binding:"
+_UNVERIFIED_PRINCIPAL_PREFIXES = (
+    "household-device:",
+    "household:",
+    "satellite:",
+    "device:",
+    "guest",
+    "gast",
+    "unknown",
+    "anonymous",
+    "unverified:",
+)
+
+
+def is_verified_person_principal(principal_id: str) -> bool:
+    """Return True only when principal_id identifies a specific recognized person rather than a shared room device or guest."""
+    normalized = principal_id.strip().lower()
+    if not normalized:
+        return False
+    return not normalized.startswith(_UNVERIFIED_PRINCIPAL_PREFIXES)
 
 
 def _bounded_memory_reference(reference: str) -> str:
@@ -268,16 +288,32 @@ class HindsightMemoryEngine:
         private_alias_resolver: Callable[[RecallCurrentFacts], tuple[str, ...]] | None = None,
         private_source_resolver: Callable[[RecallCurrentFacts, tuple[tuple[str, str, str], ...]], tuple[dict[str, Any], ...]] | None = None,
         development_projection: Any | None = None,
+        exchange_context_resolver: Callable[[ConversationMemoryDocument], str | None] | None = None,
+        person_card_file: Path | None = None,
+        person_card_owner_principal_id: str | None = None,
+        person_card_tenant_id: str | None = None,
+        person_card_installation_id: str | None = None,
+        skip_unchanged_reflections: bool = False,
     ) -> None:
         self._development_projection = development_projection
         self._private_alias_resolver = private_alias_resolver
         self._private_source_resolver = private_source_resolver
+        self._exchange_context_resolver = exchange_context_resolver
+        self._person_card_file = person_card_file
+        self._person_card_owner_principal_id = person_card_owner_principal_id
+        self._person_card_tenant_id = person_card_tenant_id
+        self._person_card_installation_id = person_card_installation_id
+        self._skip_unchanged_reflections = skip_unchanged_reflections
         self._config = config
         self._base_url = config.base_url.rstrip("/")
         self._known_banks: set[str] = set()
         self._cache_lock = threading.Lock()
         self._fast_presence_cache: dict[str, tuple[float, PresenceMemory]] = {}
         self._fast_presence_generation = 0
+        self._retain_generation_by_bank: dict[str, int] = {}
+        self._settled_reflection_gen: dict[tuple[str, str], int] = {}
+        self._person_card_refresh_inflight = False
+        self._person_card_last_refreshed_mono = 0.0
         self._derivative_lock = threading.RLock()
         self._active_group_consent_resolver = active_group_consent_resolver
         self._active_household_consent_resolver = active_household_consent_resolver
@@ -293,6 +329,11 @@ class HindsightMemoryEngine:
     def _person_tag(principal_id: str) -> str:
         digest = hashlib.sha256(principal_id.encode("utf-8")).hexdigest()
         return f"eva-person-{digest[:32]}"
+
+    @staticmethod
+    def _style_scope_tag(principal_id: str) -> str:
+        digest = hashlib.sha256(principal_id.encode("utf-8")).hexdigest()
+        return f"eva-style-person-{digest[:32]}"
 
     @staticmethod
     def _group_tag(group_chat_id: str) -> str:
@@ -428,6 +469,144 @@ class HindsightMemoryEngine:
             return None
         return style
 
+    def refresh_owner_person_card(
+        self,
+        *,
+        tenant_id: str | None = None,
+        installation_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Materialize a compact 0600 owner person & project card from Hindsight for <1ms Presence reads."""
+        card_path = self._person_card_file
+        owner_id = self._person_card_owner_principal_id
+        resolved_tenant = tenant_id or self._person_card_tenant_id
+        resolved_installation = installation_id or self._person_card_installation_id
+        if (
+            card_path is None
+            or not isinstance(owner_id, str)
+            or not owner_id.strip()
+            or not isinstance(resolved_tenant, str)
+            or not resolved_tenant.strip()
+            or not isinstance(resolved_installation, str)
+            or not resolved_installation.strip()
+        ):
+            return None
+        now_iso = datetime.now(tz=timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        query = RecallCurrentFacts(
+            recall_id=f"owner-person-card:{uuid4()}",
+            installation_id=resolved_installation,
+            tenant_id=resolved_tenant,
+            principal_id=owner_id,
+            audience=MemoryAudience.private_person(principal_id=owner_id),
+            conversation_id=(
+                owner_id
+                if owner_id.startswith("telegram:")
+                else f"owner-person-card:{owner_id}"
+            ),
+            project_id=None,
+            query_purpose="owner_person_card",
+            requested_valid_at=now_iso,
+            scope={"kind": "private_person", "principal_id": owner_id},
+            subject_ids=(owner_id,),
+            query_text=(
+                "Wie is de eigenaar, persoonlijke voorkeuren, communicatiestijl, gezin, "
+                "slim huis, apparaten en lopende projecten of vervolgdoelen?\n"
+                "Semantische zoekconcepten: persoon en gezin, communicatievoorkeuren, "
+                "slim huis en koppelingen, lopende projecten en afspraken"
+            ),
+            maximum_facts=16,
+        )
+        recalled = self.recall_for_presence(query)
+        style_mirror = self.read_style_context(query)
+        facts: list[str] = []
+        seen_norm: set[str] = set()
+        for fact in recalled.confirmed_facts:
+            raw_text = fact.value.get("text") if isinstance(fact.value, dict) else None
+            if not isinstance(raw_text, str):
+                continue
+            cleaned = re.sub(r"\s+", " ", raw_text).strip()
+            if not cleaned:
+                continue
+            norm = cleaned.casefold().rstrip(".")
+            if norm in seen_norm:
+                continue
+            seen_norm.add(norm)
+            facts.append(cleaned[:220])
+            if len(facts) >= 14:
+                break
+        payload: dict[str, Any] = {
+            "contract": "EvaOwnerPersonCard/v1",
+            "updated_at": now_iso,
+            "owner_principal_sha256": hashlib.sha256(owner_id.encode("utf-8")).hexdigest(),
+            "fact_count": len(facts),
+            "facts": facts,
+            "style_mirror": style_mirror,
+        }
+        card_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".owner-person-card-",
+            suffix=".tmp",
+            dir=str(card_path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, card_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        with self._cache_lock:
+            self._person_card_last_refreshed_mono = time.monotonic()
+        return payload
+
+    def _maybe_schedule_person_card_refresh(
+        self,
+        tenant_id: str | None = None,
+        installation_id: str | None = None,
+        *,
+        force: bool = False,
+    ) -> None:
+        card_path = self._person_card_file
+        owner_id = self._person_card_owner_principal_id
+        if card_path is None or not owner_id:
+            return
+        now_mono = time.monotonic()
+        with self._cache_lock:
+            if self._person_card_refresh_inflight:
+                return
+            if not force and self._person_card_last_refreshed_mono > 0 and (now_mono - self._person_card_last_refreshed_mono) < 900.0:
+                return
+            if not force:
+                try:
+                    st = card_path.stat()
+                    if (time.time() - st.st_mtime) < 900.0 and st.st_size > 16:
+                        self._person_card_last_refreshed_mono = now_mono
+                        return
+                except OSError:
+                    pass
+            self._person_card_refresh_inflight = True
+
+        def _worker() -> None:
+            try:
+                self.refresh_owner_person_card(
+                    tenant_id=tenant_id,
+                    installation_id=installation_id,
+                )
+            except Exception:
+                _LOGGER.debug("Owner person card background refresh skipped", exc_info=True)
+            finally:
+                with self._cache_lock:
+                    self._person_card_refresh_inflight = False
+
+        threading.Thread(target=_worker, name="eva-person-card", daemon=True).start()
+
     def read_contact_context(self, query: RecallCurrentFacts) -> PresenceMemory:
         """Read current typed revisions without semantic history or a model call.
 
@@ -439,6 +618,12 @@ class HindsightMemoryEngine:
         if query.audience.kind == "private_person":
             self._require_private_recall_audience(query)
         principals = self._private_recall_principals(query)
+        if (
+            self._person_card_file is not None
+            and query.audience.kind == "private_person"
+            and self._person_card_owner_principal_id in principals
+        ):
+            self._maybe_schedule_person_card_refresh(query.tenant_id, query.installation_id)
         # The native style mirror has no current PG source/revision proof. It
         # cannot serve as a fallback when a fresh correction is pending/erased.
         memory = self._with_private_sources(query, self._empty_presence(query))
@@ -998,6 +1183,12 @@ class HindsightMemoryEngine:
                     "(devices, platforms, network shares, services, file paths, UI goals), "
                     "corrections, commitments "
                     "and lived experiences, including explicitly time-bounded exceptions. "
+                    "When paired exchange context is supplied in item context, use it to resolve "
+                    "short user confirmations, pronouns, follow-up replies, and why an integration, "
+                    "share or tool (e.g. Samba, SSH, UniFi, Home Assistant /config/themes/, sidebar) "
+                    "is being configured and which concrete user goal or open follow-up task depends on it. "
+                    "Retain unfinished multi-step technical/home setup goals and agreed follow-up work "
+                    "explicitly Linking the enabling setup step to the intended outcome. "
                     "Preserve who, what and when, including the stated start, end and "
                     "conditions of an exception. Anchor relative dates to the source "
                     "timestamp; do not invent an unspecified duration. A temporary "
@@ -1079,6 +1270,31 @@ class HindsightMemoryEngine:
                     _LOGGER.warning("Development projection failed after reflection: %s", type(error).__name__)
             return receipt
 
+    def _is_mental_model_up_to_date(
+        self, existing: dict[str, Any], bank_id: str, mental_model_id: str
+    ) -> bool:
+        reflected = existing.get("reflect_response")
+        based_on = reflected.get("based_on") if isinstance(reflected, dict) else None
+        if not isinstance(existing.get("content"), str) or not isinstance(based_on, dict):
+            return False
+        with self._cache_lock:
+            bank_gen = self._retain_generation_by_bank.get(bank_id, 0)
+            settled_gen = self._settled_reflection_gen.get((bank_id, mental_model_id))
+        if settled_gen is not None and settled_gen == bank_gen:
+            return True
+        if settled_gen is None and bank_gen == 0 and existing.get("last_refresh_failed_at") is None:
+            last_ref = existing.get("last_refreshed_at")
+            last_seen = existing.get("last_memory_seen_at")
+            if isinstance(last_ref, str) and isinstance(last_seen, str):
+                try:
+                    ref_dt = datetime.fromisoformat(last_ref.replace("Z", "+00:00"))
+                    seen_dt = datetime.fromisoformat(last_seen.replace("Z", "+00:00"))
+                    if ref_dt >= seen_dt:
+                        return True
+                except ValueError:
+                    pass
+        return False
+
     def _maintain_person_scope(
         self, tenant_id: str, installation_id: str, principal_id: str
     ) -> BackgroundReflectionReceipt:
@@ -1087,6 +1303,46 @@ class HindsightMemoryEngine:
         bank_id = self.ensure_bank(tenant_id, installation_id)
         person_tag = self._person_tag(principal_id)
         mental_model_id = self._style_mirror_id(principal_id)
+        use_cross_channel_style_tags = (
+            self._private_alias_resolver is not None
+            or self._active_household_consent_resolver is not None
+        )
+        if use_cross_channel_style_tags:
+            now_iso = datetime.now(tz=timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+            probe_query = RecallCurrentFacts(
+                recall_id="style-scope-probe",
+                installation_id=installation_id,
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                audience=MemoryAudience.private_person(principal_id=principal_id),
+                conversation_id=(
+                    principal_id
+                    if principal_id.startswith("telegram:")
+                    else f"style-scope-probe:{principal_id}"
+                ),
+                project_id=None,
+                query_purpose="style_scope_probe",
+                requested_valid_at=now_iso,
+                scope={"kind": "private_person", "principal_id": principal_id},
+                subject_ids=(principal_id,),
+                query_text="style",
+            )
+            linked_principals = self._private_recall_principals(probe_query)
+            reflection_tags = sorted(
+                {
+                    *(self._person_tag(p) for p in linked_principals),
+                    *(
+                        self._style_scope_tag(p)
+                        for p in linked_principals
+                        if is_verified_person_principal(p)
+                    ),
+                }
+            )
+            tags_match_mode = "any_strict"
+        else:
+            reflection_tags = [person_tag]
+            tags_match_mode = "all_strict"
+
         trigger = {
             "exclude_mental_models": True,
             "fact_types": ["world", "experience", "observation"],
@@ -1097,7 +1353,7 @@ class HindsightMemoryEngine:
             "recall_max_tokens": self._config.recall_max_tokens,
             "refresh_after_consolidation": False,
             "refresh_cron": None,
-            "tags_match": "all_strict",
+            "tags_match": tags_match_mode,
         }
 
         source_query = (
@@ -1145,7 +1401,7 @@ class HindsightMemoryEngine:
                     "max_tokens": 320,
                     "name": "Eva communication style mirror",
                     "source_query": source_query,
-                    "tags": [person_tag],
+                    "tags": reflection_tags,
                     "trigger": trigger,
                 },
             )
@@ -1162,19 +1418,90 @@ class HindsightMemoryEngine:
                 raise HindsightProjectionProtocolError(
                     "Hindsight mental model metadata is invalid"
                 )
-            if (not trigger_matches(existing["trigger"])
-                    or existing.get("source_query") != source_query):
+            existing_tags_raw = existing.get("tags")
+            existing_tags = (
+                sorted(t for t in existing_tags_raw if isinstance(t, str))
+                if isinstance(existing_tags_raw, list)
+                else []
+            )
+            tags_differ = use_cross_channel_style_tags and existing_tags != reflection_tags
+            config_changed = (
+                not trigger_matches(existing["trigger"])
+                or existing.get("source_query") != source_query
+                or tags_differ
+            )
+            if config_changed:
+                patch_body: dict[str, Any] = {
+                    "trigger": trigger,
+                    "source_query": source_query,
+                }
+                if use_cross_channel_style_tags:
+                    patch_body["tags"] = reflection_tags
                 _, updated = self._request(
                     "PATCH",
                     f"/v1/default/banks/{bank_id}/mental-models/{mental_model_id}",
-                    {"trigger": trigger, "source_query": source_query},
+                    patch_body,
                 )
-                if (updated.get("id") != mental_model_id
-                        or not trigger_matches(updated.get("trigger"))
-                        or updated.get("source_query") != source_query):
+                updated_tags_raw = updated.get("tags")
+                updated_tags = (
+                    sorted(t for t in updated_tags_raw if isinstance(t, str))
+                    if isinstance(updated_tags_raw, list)
+                    else []
+                )
+                if (
+                    updated.get("id") != mental_model_id
+                    or not trigger_matches(updated.get("trigger"))
+                    or updated.get("source_query") != source_query
+                    or (use_cross_channel_style_tags and updated_tags != reflection_tags)
+                ):
                     raise HindsightProjectionProtocolError(
                         "Hindsight did not apply the admitted reflection configuration"
                     )
+            if (
+                self._skip_unchanged_reflections
+                and not config_changed
+                and self._is_mental_model_up_to_date(existing, bank_id, mental_model_id)
+            ):
+                noop_source_digest = None
+                noop_after_digest = None
+                noop_source_count = 0
+                if before_content is not None:
+                    ref_resp = existing.get("reflect_response")
+                    based_on_map = ref_resp.get("based_on") if isinstance(ref_resp, dict) else None
+                    if isinstance(based_on_map, dict):
+                        noop_source_digest = hashlib.sha256(
+                            json.dumps(
+                                based_on_map,
+                                sort_keys=True,
+                                separators=(",", ":"),
+                                ensure_ascii=False,
+                                allow_nan=False,
+                            ).encode("utf-8")
+                        ).hexdigest()
+                        noop_source_count = sum(
+                            len(items) for items in based_on_map.values() if isinstance(items, list)
+                        )
+                        if noop_source_count > 0:
+                            noop_after_digest = hashlib.sha256(before_content.encode("utf-8")).hexdigest()
+                with self._cache_lock:
+                    self._settled_reflection_gen[(bank_id, mental_model_id)] = (
+                        self._retain_generation_by_bank.get(bank_id, 0)
+                    )
+                return BackgroundReflectionReceipt(
+                    bank_id,
+                    mental_model_id,
+                    "refreshed",
+                    f"noop-unchanged:{uuid4()}",
+                    before_content_sha256=(
+                        None
+                        if before_content is None
+                        else hashlib.sha256(before_content.encode("utf-8")).hexdigest()
+                    ),
+                    after_content_sha256=noop_after_digest,
+                    source_evidence_sha256=noop_source_digest,
+                    source_fact_count=noop_source_count,
+                    observation_error_type=None,
+                )
             _, refreshed = self._request(
                 "POST",
                 f"/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/refresh",
@@ -1187,6 +1514,10 @@ class HindsightMemoryEngine:
             disposition = "refreshed"
         assert operation_id is not None
         self._wait_for_operation(bank_id, operation_id)
+        with self._cache_lock:
+            self._settled_reflection_gen[(bank_id, mental_model_id)] = (
+                self._retain_generation_by_bank.get(bank_id, 0)
+            )
         after_digest = source_digest = observation_error_type = None
         source_fact_count = 0
         try:
@@ -1213,6 +1544,7 @@ class HindsightMemoryEngine:
             observation_error_type = hashlib.sha256(
                 f"{error_type.__module__}.{error_type.__qualname__}".encode("utf-8")
             ).hexdigest()
+        self._maybe_schedule_person_card_refresh(tenant_id, installation_id, force=True)
         return BackgroundReflectionReceipt(
             bank_id, mental_model_id, disposition, operation_id,
             before_content_sha256=(None if before_content is None else
@@ -1262,8 +1594,13 @@ class HindsightMemoryEngine:
         return stripped
 
     def _conversation_item(
-        self, document: ConversationMemoryDocument, *, _ensure_bank: bool = True
+        self,
+        document: ConversationMemoryDocument,
+        *,
+        _ensure_bank: bool = True,
+        _enrich_context: bool = True,
     ) -> tuple[str, dict[str, Any]]:
+        extra_style_tags: list[str] = []
         if document.audience.kind == "private_person":
             audience_tag = self._person_tag(document.principal_id)
             audience_metadata: dict[str, str] = {}
@@ -1273,6 +1610,8 @@ class HindsightMemoryEngine:
             assert document.audience.household_id is not None
             assert document.audience.household_consent_ref is not None
             audience_tag = self._household_tag(document.audience.household_id)
+            if is_verified_person_principal(document.principal_id):
+                extra_style_tags.append(self._style_scope_tag(document.principal_id))
             audience_metadata = {
                 "audience_id": document.audience.audience_id,
                 "audience_kind": "household",
@@ -1324,10 +1663,26 @@ class HindsightMemoryEngine:
         )
         bank_id = (self.ensure_bank(document.tenant_id, partition) if _ensure_bank
                    else self._bank_id(document.tenant_id, partition))
+        context_text = "Eva conversation and experience memory"
+        if (
+            _enrich_context
+            and self._exchange_context_resolver is not None
+            and document.trust == "direct_user"
+            and not document.document_id.startswith("procedure-reference:")
+        ):
+            try:
+                resolved_ctx = self._exchange_context_resolver(document)
+                if isinstance(resolved_ctx, str) and resolved_ctx.strip():
+                    context_text = (
+                        "Eva conversation and experience memory.\n"
+                        + resolved_ctx.strip()[:900]
+                    )
+            except Exception:
+                _LOGGER.debug("Exchange context enrichment skipped", exc_info=True)
         item = {
             "content": document.content,
             "timestamp": document.occurred_at,
-            "context": "Eva conversation and experience memory",
+            "context": context_text,
             "document_id": document.document_id,
             "update_mode": "replace",
             "metadata": {
@@ -1356,7 +1711,7 @@ class HindsightMemoryEngine:
                 "trust": document.trust,
                 "selection_policy": "later-useful-knowledge-v2",
             },
-            "tags": ["eva-memory", audience_tag],
+            "tags": ["eva-memory", audience_tag, *extra_style_tags],
             "observation_scopes": [[audience_tag]],
         }
         return bank_id, item
@@ -1394,6 +1749,10 @@ class HindsightMemoryEngine:
         with self._cache_lock:
             self._fast_presence_generation += 1
             self._fast_presence_cache.clear()
+            self._retain_generation_by_bank[bank_id] = self._retain_generation_by_bank.get(bank_id, 0) + 1
+        self._maybe_schedule_person_card_refresh(
+            documents[0].tenant_id, documents[0].installation_id, force=True
+        )
         return tuple(MemoryRetentionReceipt(bank_id=bank_id, document_id=document.document_id,
                                             content_sha256=hashlib.sha256(document.content.encode("utf-8")).hexdigest())
                      for document in documents)
@@ -1426,26 +1785,45 @@ class HindsightMemoryEngine:
                 or len({d.document_id for d in documents}) != len(documents)
                 or sum(len(d.content.encode("utf-8")) for d in documents) > 262_144):
             raise HindsightMemoryScopeError("dream batch is not bounded ordinary private evidence")
-        prepared = tuple(self._conversation_item(d, _ensure_bank=False) for d in sorted(
-            documents, key=lambda d: d.document_id,
-        ))
-        if len({bank for bank, _ in prepared}) != 1:
+        sorted_docs = sorted(documents, key=lambda d: d.document_id)
+        base_prepared = tuple(
+            self._conversation_item(d, _ensure_bank=False, _enrich_context=False)
+            for d in sorted_docs
+        )
+        if len({bank for bank, _ in base_prepared}) != 1:
             raise HindsightMemoryScopeError("dream batch spans different banks")
-        bank_id = prepared[0][0]
-        items = []
-        for _, original in prepared:
-            item = {**original, "strategy": strategy,
-                    "metadata": {**original["metadata"], "retention_mode": "dream"}}
-            items.append(item)
+        bank_id = base_prepared[0][0]
+        base_items: list[Any] = [
+            {**original, "strategy": strategy, "metadata": {**original["metadata"], "retention_mode": "dream"}}
+            for _, original in base_prepared
+        ]
+        items: list[Any]
+        if self._exchange_context_resolver is not None:
+            enriched_prepared = tuple(
+                self._conversation_item(d, _ensure_bank=False, _enrich_context=True)
+                for d in sorted_docs
+            )
+            items = [
+                {**original, "strategy": strategy, "metadata": {**original["metadata"], "retention_mode": "dream"}}
+                for _, original in enriched_prepared
+            ]
+            if len(canonical_json_bytes(items)) > 262_144:
+                items = base_items
+        else:
+            items = base_items
         if len(canonical_json_bytes(items)) > 262_144:
             raise HindsightMemoryScopeError("dream batch serialized items exceed 256 KiB")
 
+        hash_payload: list[Any] = [bank_id, base_items]
         operation_id = str(uuid5(
-            NAMESPACE_URL, "EvaDreamMemoryBatchRetain/v1:" + canonical_sha256([bank_id, items]),
+            NAMESPACE_URL, "EvaDreamMemoryBatchRetain/v1:" + canonical_sha256(hash_payload),
         ))
-        request = {"items": items, "async": True, "operation_id": operation_id}
+        request: dict[str, Any] = {"items": items, "async": True, "operation_id": operation_id}
         if len(canonical_json_bytes(request)) > 262_144:
-            raise HindsightMemoryScopeError("dream batch serialized request exceeds 256 KiB")
+            if items is not base_items:
+                request = {"items": base_items, "async": True, "operation_id": operation_id}
+            if len(canonical_json_bytes(request)) > 262_144:
+                raise HindsightMemoryScopeError("dream batch serialized request exceeds 256 KiB")
         return bank_id, request
 
     def document_retention_address(self, document: ConversationMemoryDocument) -> tuple[str, str]:
@@ -1546,10 +1924,21 @@ class HindsightMemoryEngine:
                 or type(metadata.get("extraction_errors_count")) is not int
                 or metadata["extraction_errors_count"] != 0):
             raise HindsightProjectionProtocolError("Hindsight dream batch has no clean measured outcome")
-        counts = {item["document_id"]: self._dream_document_count(bank_id, item, allow_absent=False)
-                  for item in request["items"]}
+        counts_raw = {item["document_id"]: self._dream_document_count(bank_id, item, allow_absent=False)
+                      for item in request["items"]}
+        counts: dict[str, int] = {}
+        for doc_key, c_val in counts_raw.items():
+            if type(c_val) is not int:
+                raise HindsightProjectionProtocolError("Hindsight dream document count missing")
+            counts[doc_key] = c_val
         if sum(counts.values()) != metadata["unit_ids_count"]:
             raise HindsightProjectionProtocolError("Hindsight dream document counts differ from batch outcome")
+        if metadata["unit_ids_count"] > 0:
+            with self._cache_lock:
+                self._retain_generation_by_bank[bank_id] = self._retain_generation_by_bank.get(bank_id, 0) + 1
+            self._maybe_schedule_person_card_refresh(
+                documents[0].tenant_id, documents[0].installation_id, force=True
+            )
         return tuple(MemoryRetentionReceipt(
             bank_id=bank_id, document_id=d.document_id,
             content_sha256=hashlib.sha256(d.content.encode("utf-8")).hexdigest(),
@@ -1696,6 +2085,12 @@ class HindsightMemoryEngine:
             for key in tuple(self._fast_presence_cache):
                 if key.startswith(audience_key):
                     self._fast_presence_cache.pop(key, None)
+            if selected_count != 0:
+                self._retain_generation_by_bank[bank_id] = self._retain_generation_by_bank.get(bank_id, 0) + 1
+        if selected_count != 0:
+            self._maybe_schedule_person_card_refresh(
+                document.tenant_id, document.installation_id, force=True
+            )
         return MemoryRetentionReceipt(
             bank_id=bank_id,
             document_id=document.document_id,
@@ -1739,9 +2134,18 @@ class HindsightMemoryEngine:
                 raise HindsightProjectionProtocolError(
                     "Hindsight did not acknowledge derived-style removal"
                 )
+            if self._person_card_file is not None:
+                try:
+                    self._person_card_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
             with self._cache_lock:
                 self._fast_presence_generation += 1
                 self._fast_presence_cache.clear()
+                self._retain_generation_by_bank[bank_id] = self._retain_generation_by_bank.get(bank_id, 0) + 1
+                self._settled_reflection_gen.pop((bank_id, mental_model_id), None)
+                self._person_card_last_refreshed_mono = 0.0
+        self._maybe_schedule_person_card_refresh(force=True)
 
     def _wait_for_operation(
         self, bank_id: str, operation_id: str, *, retry_existing_failure: bool = False

@@ -270,6 +270,29 @@ class CameraPhotoConversationActions:
             except Exception:
                 pass
 
+        # 1b. Always-ready compact Owner Person & Project Card (`owner-person-card.json`, <0.2ms mtime-cached)
+        try:
+            pc_file = mp_dir / "owner-person-card.json"
+            pc_raw = _read_json_mtime_cached(pc_file)
+            if isinstance(pc_raw, dict):
+                pc_facts_raw = pc_raw.get("facts")
+                if isinstance(pc_facts_raw, list):
+                    pc_facts = [
+                        str(f).strip()[:220]
+                        for f in pc_facts_raw[:14]
+                        if isinstance(f, str) and str(f).strip()
+                    ]
+                    if pc_facts:
+                        lines.append(
+                            "Parate persoons- & projectkaart van de eigenaar (geverifieerd langetermijngeheugen uit eerdere gesprekken — zeg nooit dat je buiten dit gesprek niets van de eigenaar weet): "
+                            + " | ".join(pc_facts)
+                        )
+                pc_style = pc_raw.get("style_mirror")
+                if isinstance(pc_style, str) and pc_style.strip():
+                    lines.append("Bekende communicatievoorkeuren van de eigenaar: " + pc_style.strip()[:420])
+        except Exception:
+            pass
+
         # 2. Recent Live Voice / FastPath exchanges so Dashboard, Stage & Telegram share seamless continuity
         try:
             turns_file = mp_dir / "stage-recent-turns.json"

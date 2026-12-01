@@ -705,8 +705,20 @@ class SemanticMemoryColdPathWorker:
             self._outbox.succeed(active_job.durable_job, receipt, now=now)
         with self._lock:
             self._last_error = None
-            if (active_job.document.audience.kind == 'private_person'
-                    and getattr(receipt, 'disposition', 'retained') == 'retained'):
+            from eva.adapters.projection.hindsight import is_verified_person_principal
+
+            selected_count = getattr(receipt, "selected_fact_count", None)
+            if (
+                getattr(receipt, "disposition", "retained") == "retained"
+                and selected_count != 0
+                and (
+                    active_job.document.audience.kind == "private_person"
+                    or (
+                        active_job.document.audience.kind == "household"
+                        and is_verified_person_principal(active_job.document.principal_id)
+                    )
+                )
+            ):
                 self._reflection_scopes.add((active_job.document.tenant_id,
                     active_job.document.installation_id, active_job.document.principal_id))
 
