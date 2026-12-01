@@ -961,6 +961,17 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
     })();
     let lastKnownActiveVoiceClient = '';
+    let lastLocalUserInteractionAt = 0;
+    function markLocalInteraction() {
+      lastLocalUserInteractionAt = Date.now();
+    }
+    function scheduleLocalNavigation(rawUrl) {
+      const target = String(rawUrl || '').trim();
+      if (!target.startsWith('/') || target.startsWith('//')) return;
+      setTimeout(() => {
+        try { location.assign(target); } catch (_e) {}
+      }, 1100);
+    }
 
     // --- 1. Fullscreen 3D Eva Stage ---
     function buildSphereContouredMouth(T) {
@@ -1884,7 +1895,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             offer_sdp: fullOfferSdp,
             model: wantModel,
             voice: wantVoice,
-            client_id: evaClientId
+            client_id: evaClientId,
+            for_live_call: Boolean(liveCallSession || userIntendedLiveCall)
           })
         });
         const data = await res.json().catch(() => ({}));
@@ -2062,6 +2074,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                       lastSpatialSignature = '';
                       renderSpatialStage();
                     }
+                    if (doneVoiceEv?.navigate_url) {
+                      scheduleLocalNavigation(doneVoiceEv.navigate_url);
+                    }
                     if (doneVoiceEv && (Date.now() - delegationStartedAt) < 42000) {
                       refreshStage().catch(() => {});
                       // Backend finished; give Codex v3 stream a moment to deliver spoken audio!
@@ -2119,7 +2134,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                     const fbRes = await fetch('/internal/v1/appliance/living/turn', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ text: fallbackPrompt, channel: '🎙️ Live Spraak', speaker_match: activeSp })
+                      body: JSON.stringify({ text: fallbackPrompt, channel: '🎙️ Live Spraak', speaker_match: activeSp, client_id: evaClientId })
                     });
                     const fbData = await fbRes.json().catch(() => ({}));
                     if (fbRes.ok && fbData) {
@@ -3274,6 +3289,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
       await pauseWakeSentinelCapture();
       userIntendedLiveCall = true;
+      markLocalInteraction();
       stopSpeaking();
       const rtCfg = stage?.realtime_voice || {};
       const selModel = rtCfg.selected_model || 'gpt-realtime-2.1';
@@ -3373,7 +3389,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           fetch('/internal/v1/appliance/living/voice-check', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ audio_pcm_b64: b64 })
+            body: JSON.stringify({ audio_pcm_b64: b64, client_id: evaClientId })
           }).then(r => r.json()).then(d => {
             const sp = d?.match;
             if (!sp || liveCallSession !== sess) return;
@@ -4922,6 +4938,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       $('btn-send').disabled = true;
       evaThinkingNow = true;
+      markLocalInteraction();
       stopSpeaking();
       const useUnifiedVoice = canUseUnifiedCodexVoice();
       if (useUnifiedVoice && audioEnabled) {
@@ -4998,6 +5015,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 activeSpatialTab = ev.open_spatial_tab;
                 lastSpatialSignature = '';
                 renderSpatialStage();
+              }
+              if (ev.navigate_url) {
+                scheduleLocalNavigation(ev.navigate_url);
               }
               if (ev.conjure_preset) selectedIntegrationPreset = ev.conjure_preset;
               if (ev.conjure_panel && (activeDrawer !== 'wizard' || ev.conjure_panel === 'wizard')) {
@@ -7533,10 +7553,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               undoable: false
             });
             const targetAudioClient = lastKnownActiveVoiceClient || evaClientId;
+            const isActiveOnThisTab = Boolean(liveCallSession) || (Date.now() - lastLocalUserInteractionAt < 90000);
             const shouldSpeakWorkReturnHere = (
               liveCallSession?.dc?.readyState === 'open'
-              || !lastKnownActiveVoiceClient
-              || lastKnownActiveVoiceClient === evaClientId
+              || (lastKnownActiveVoiceClient ? lastKnownActiveVoiceClient === evaClientId : (isKioskMode || isActiveOnThisTab))
             );
             pendingBroadcasts.push({
               id: 'wrk_' + r.operation_id,
@@ -7610,9 +7630,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             const txt = stripSpokenMarkdown(rawTxt) || rawTxt;
             const kind = String(msg?.kind || 'proactive');
             const targetClient = String(msg?.target_client_id || '');
+            const isActiveHere = Boolean(liveCallSession) || (Date.now() - lastLocalUserInteractionAt < 90000);
             const isMyDeviceTarget = targetClient
               ? (targetClient === evaClientId)
-              : (!lastKnownActiveVoiceClient || lastKnownActiveVoiceClient === evaClientId);
+              : (isActiveHere || (isKioskMode && (!lastKnownActiveVoiceClient || lastKnownActiveVoiceClient === evaClientId)));
             if (kind === 'voice_delegation' || kind === 'work_return') {
               needsStageRefresh = true;
             }
@@ -7632,6 +7653,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               lastSpatialSignature = '';
               needsStageRefresh = true;
               renderSpatialStage();
+            }
+            if (!document.hidden && isMyDeviceTarget && msg?.navigate_url) {
+              scheduleLocalNavigation(msg.navigate_url);
             }
             if (!document.hidden && isMyDeviceTarget && msg?.conjure_panel) {
               if (msg.conjure_preset) selectedIntegrationPreset = msg.conjure_preset;
@@ -7657,6 +7681,16 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if (!document.hidden) pollBackgroundWorkReturns();
     });
     window.addEventListener('online', () => pollBackgroundWorkReturns());
+    const resumeWakeAudioOnGesture = () => {
+      if (currentAudioCtx && currentAudioCtx.state === 'suspended') {
+        currentAudioCtx.resume().catch(() => {});
+      }
+      if (wakeSentinelEnabled && !liveCallSession && !wakeSentinelActiveObj) {
+        armWakeSentinelCapture().catch(() => {});
+      }
+    };
+    window.addEventListener('pointerdown', resumeWakeAudioOnGesture, { passive: true });
+    window.addEventListener('keydown', resumeWakeAudioOnGesture, { passive: true });
 
     window.addEventListener('pagehide', () => closeUnifiedVoiceWire(true));
 

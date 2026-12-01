@@ -317,3 +317,25 @@ def test_fastpath_show_shopping_list_opens_family_tab_and_routes_client_id(tmp_p
     assert len(matched) == 1
     assert matched[0]["open_spatial_tab"] == "gezin"
     assert matched[0]["target_client_id"] == "kiosk_unifi21"
+
+    # Voice navigation fastpaths ("laat wandscherm zien" & "laat 3D Eva zien", #47)
+    for phrase in ("Laat het wandscherm zien", "Open het wandscherm", "Ga naar het dashboard"):
+        nav_hit = fast.try_fast_conversational_turn(phrase, owner_name="Bewoner")
+        assert nav_hit is not None, f"Expected wall navigation fastpath for: {phrase}"
+        assert nav_hit["navigate_url"] == "/wand"
+
+    back_hit = fast.try_fast_conversational_turn("Laat 3D Eva zien", owner_name="Bewoner")
+    assert back_hit is not None
+    assert back_hit["navigate_url"] == "/?kiosk=1&stage=1"
+
+    nav_ev = service._append_stage_broadcast_event(
+        {
+            "kind": "voice_delegation",
+            "title": "Wandscherm",
+            "text": "Ik schakel naar het wandscherm",
+            "navigate_url": "/wand",
+            "target_client_id": "kiosk_unifi21",
+        }
+    )
+    assert nav_ev["navigate_url"] == "/wand"
+    assert nav_ev["target_client_id"] == "kiosk_unifi21"

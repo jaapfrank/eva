@@ -4527,6 +4527,7 @@ class ApplianceSetupService:
             raise ApplianceSetupError("stemopname was te kort voor herkenning (spreek ~2-3 sec)")
         if match.get("status") in {"household_voice_candidate", "unknown_voice"}:
             self._latest_live_speaker_match = (time.monotonic(), dict(match))
+            self._record_active_voice_client(payload.get("client_id"))
         return {
             "ok": True,
             "match": match,
@@ -7369,6 +7370,7 @@ class ApplianceSetupService:
                 reply_text = str(fast_hit["reply_text"])
                 fast_kind_used = str(fast_hit.get("fastpath_kind") or "snelpad")
                 open_spatial_tab = fast_hit.get("open_spatial_tab")
+                navigate_url = fast_hit.get("navigate_url")
                 if isinstance(fast_hit.get("applied_changes"), list):
                     applied_changes.extend(fast_hit["applied_changes"])
                 self.record_stage_recent_turn(
@@ -7470,6 +7472,7 @@ class ApplianceSetupService:
             "conjure_panel": conjure_panel,
             "conjure_preset": conjure_preset,
             "open_spatial_tab": locals().get("open_spatial_tab"),
+            "navigate_url": locals().get("navigate_url"),
             "voice_enrolled": voice_res is not None,
             "speaker_match": speaker_match,
             "stage": self.living_stage_snapshot(base_origin=base_origin),
@@ -7947,7 +7950,8 @@ class ApplianceSetupService:
         self, payload: Mapping[str, Any], *, base_origin: str | None = None
     ) -> dict[str, Any]:
         _ = base_origin
-        self._record_active_voice_client(payload.get("client_id"))
+        if bool(payload.get("for_live_call", True)):
+            self._record_active_voice_client(payload.get("client_id"))
         offer_sdp = str(payload.get("offer_sdp") or "")
         state = self._load_state()
         rt_cfg = state.get("realtime_voice") if isinstance(state.get("realtime_voice"), Mapping) else {}
@@ -7990,6 +7994,7 @@ class ApplianceSetupService:
             "conjure_panel": event.get("conjure_panel"),
             "conjure_preset": event.get("conjure_preset"),
             "open_spatial_tab": event.get("open_spatial_tab"),
+            "navigate_url": str(event.get("navigate_url") or "").strip()[:120] or None,
             "target_client_id": str(event.get("target_client_id") or "").strip()[:64],
         }
         cutoff_ms = now_ms - 600_000
@@ -8056,6 +8061,7 @@ class ApplianceSetupService:
                         "conjure_panel": res.get("conjure_panel"),
                         "conjure_preset": res.get("conjure_preset"),
                         "open_spatial_tab": res.get("open_spatial_tab"),
+                        "navigate_url": res.get("navigate_url"),
                         "target_client_id": origin_client_id,
                     }
                 )
@@ -8841,6 +8847,7 @@ class ApplianceSetupService:
                             "conjure_panel": None,
                             "conjure_preset": None,
                             "open_spatial_tab": fast_hit.get("open_spatial_tab"),
+                            "navigate_url": fast_hit.get("navigate_url"),
                             "close_live_session": bool(fast_hit.get("close_live_session")),
                             "stage": self.living_stage_snapshot(base_origin=base_origin),
                         }

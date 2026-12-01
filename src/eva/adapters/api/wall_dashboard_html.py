@@ -797,8 +797,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   let wakeStream = null;
   let wakeChecking = false;
   let evaBusy = false;
-  let mediaRecorder = null;
-  let voiceRecording = false;
+  let evaSpeaking = false;
+  let currentSpeechAudio = null;
+  let captureMode = 'wake'; // 'wake' | 'command'
+  let cmdChunks = [];
+  let cmdSamples = 0;
+  let cmdHeardSpeech = false;
+  let cmdSilenceFrames = 0;
+  let cmdDeadlineMs = 0;
   let replyHideTimer = null;
   const wallClientId = (() => {
     try {
@@ -830,6 +836,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (ss && ss.classList.contains('open')) {
       ss.classList.remove('open');
     }
+    if (wakeCtx && wakeCtx.state === 'suspended') {
+      wakeCtx.resume().catch(() => {});
+    } else if (wakeEnabled && !wakeCtx) {
+      startWakeWordSentinel().catch(() => {});
+    }
   }
 
   function updateClock() {
@@ -841,7 +852,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     $('ss-clock').textContent = hhmm;
     $('ss-date').textContent = dateLong;
     const mins = snapshot?.config?.screensaver_after_minutes || 0;
-    if (mins > 0 && !evaBusy && !voiceRecording && !$('drawer-backdrop').classList.contains('open')) {
+    if (mins > 0 && !evaBusy && captureMode !== 'command' && !$('drawer-backdrop').classList.contains('open')) {
       if (Date.now() - lastActivityMs > mins * 60000) {
         $('screensaver').classList.add('open');
       }
@@ -1497,14 +1508,79 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     replyHideTimer = setTimeout(() => banner.classList.remove('show'), 22000);
   }
 
-  function speakShortReply(text) {
+  function playWakeChime() {
     try {
-      if (!window.speechSynthesis || !text) return;
-      window.speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(text);
-      u.lang = 'nl-NL';
-      window.speechSynthesis.speak(u);
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = wakeCtx || new Ctx();
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      [587.33, 880.0].forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.08, ctx.currentTime + idx * 0.1);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + idx * 0.1 + 0.22);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(ctx.currentTime + idx * 0.1);
+        osc.stop(ctx.currentTime + idx * 0.1 + 0.24);
+      });
     } catch (_e) {}
+  }
+
+  async function speakShortReply(text) {
+    const clean = String(text || '')
+      .replace(/[*_`#]+/g, '')
+      .replace(/\\s+/g, ' ')
+      .trim()
+      .slice(0, 700);
+    if (!clean) return;
+    if (currentSpeechAudio) {
+      try { currentSpeechAudio.pause(); } catch (_e) {}
+      currentSpeechAudio = null;
+    }
+    evaSpeaking = true;
+    try {
+      const res = await fetch('/internal/v1/appliance/living/speech', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: clean })
+      });
+      if (res.ok) {
+        const blob = await res.blob();
+        if (blob && blob.size > 256) {
+          const objUrl = URL.createObjectURL(blob);
+          const audio = new Audio(objUrl);
+          currentSpeechAudio = audio;
+          await new Promise((resolve) => {
+            const done = () => {
+              try { URL.revokeObjectURL(objUrl); } catch (_e) {}
+              if (currentSpeechAudio === audio) currentSpeechAudio = null;
+              resolve();
+            };
+            audio.onended = done;
+            audio.onerror = done;
+            audio.play().catch(done);
+          });
+          evaSpeaking = false;
+          return;
+        }
+      }
+    } catch (_e) {}
+    try {
+      if (window.speechSynthesis) {
+        window.speechSynthesis.cancel();
+        const u = new SpeechSynthesisUtterance(clean);
+        u.lang = 'nl-NL';
+        u.onend = () => { evaSpeaking = false; };
+        u.onerror = () => { evaSpeaking = false; };
+        window.speechSynthesis.speak(u);
+        return;
+      }
+    } catch (_e) {}
+    evaSpeaking = false;
   }
 
   async function sendEvaTextTurn(messageText) {
@@ -1543,16 +1619,19 @@ WALL_DASHBOARD_HTML = """<!doctype html>
               if (ev.type === 'delta' && ev.text) {
                 fullReply += ev.text;
                 showEvaReply(fullReply);
-              } else if (ev.type === 'final' && ev.reply) {
-                fullReply = ev.reply;
+              } else if (ev.type === 'final' && (ev.reply || ev.reply_text)) {
+                fullReply = ev.reply || ev.reply_text;
                 showEvaReply(fullReply);
+                if (ev.navigate_url && String(ev.navigate_url).startsWith('/') && !String(ev.navigate_url).startsWith('//')) {
+                  setTimeout(() => { location.assign(String(ev.navigate_url)); }, 1100);
+                }
               }
             } catch (_e) {}
           }
         }
       }
       if (fullReply) {
-        speakShortReply(fullReply);
+        await speakShortReply(fullReply);
       }
       await fetchSnapshot(true);
     } catch (_err) {
@@ -1564,61 +1643,70 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
+  async function finishCommandCapture() {
+    if (captureMode !== 'command') return;
+    captureMode = 'wake';
+    const captured = cmdChunks;
+    const total = cmdSamples;
+    cmdChunks = [];
+    cmdSamples = 0;
+    cmdHeardSpeech = false;
+    cmdSilenceFrames = 0;
+    if (total < 3200) {
+      $('eva-orb-btn').classList.remove('active');
+      $('eva-voice-status').textContent = wakeEnabled ? '👂 Zeg "Hé Eva" of tik op de microfoon' : 'Geen spraak gehoord — probeer opnieuw.';
+      return;
+    }
+    $('eva-voice-status').textContent = 'Spraak herkennen…';
+    try {
+      const b64 = pcm16ToBase64(captured, total);
+      const sttRes = await fetch('/internal/v1/appliance/living/stt', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ audio_pcm_b64: b64 })
+      });
+      const sttData = await sttRes.json().catch(() => ({}));
+      const transcript = String(sttData.text || '').trim();
+      if (transcript) {
+        $('eva-quick-input').value = '';
+        await sendEvaTextTurn(transcript);
+      } else {
+        $('eva-orb-btn').classList.remove('active');
+        $('eva-voice-status').textContent = 'Geen spraak verstaan — probeer opnieuw.';
+      }
+    } catch (_e) {
+      $('eva-orb-btn').classList.remove('active');
+      $('eva-voice-status').textContent = 'Kon spraak niet verwerken.';
+    }
+  }
+
   async function captureShortVoiceCommand() {
-    if (voiceRecording || evaBusy) return;
+    if (captureMode === 'command' || evaBusy) return;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       showEvaReply('Microfoon is alleen beschikbaar via HTTPS of de UniFi Display APK.');
       return;
     }
     touchActivity();
-    voiceRecording = true;
-    $('eva-orb-btn').classList.add('active');
-    $('eva-voice-status').textContent = '🎙️ Spreek nu (stopt automatisch na 5 sec of tik opnieuw)…';
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const chunks = [];
-      const mr = new MediaRecorder(stream);
-      mediaRecorder = mr;
-      mr.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
-      mr.onstop = async () => {
-        voiceRecording = false;
-        stream.getTracks().forEach((t) => t.stop());
-        $('eva-voice-status').textContent = 'Spraak herkennen…';
-        try {
-          const blob = new Blob(chunks, { type: mr.mimeType || 'audio/webm' });
-          const arr = new Uint8Array(await blob.arrayBuffer());
-          let bin = '';
-          for (let i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
-          const b64 = btoa(bin);
-          const sttRes = await fetch('/internal/v1/appliance/living/stt', {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ audio_b64: b64, mime_type: blob.type || 'audio/webm' })
-          });
-          const sttData = await sttRes.json().catch(() => ({}));
-          const transcript = String(sttData.text || '').trim();
-          if (transcript) {
-            $('eva-quick-input').value = '';
-            await sendEvaTextTurn(transcript);
-          } else {
-            $('eva-orb-btn').classList.remove('active');
-            $('eva-voice-status').textContent = 'Geen spraak verstaan — probeer opnieuw.';
-          }
-        } catch (_e) {
-          $('eva-orb-btn').classList.remove('active');
-          $('eva-voice-status').textContent = 'Kon spraak niet verwerken.';
-        }
-      };
-      mr.start();
-      setTimeout(() => {
-        if (mr.state === 'recording') mr.stop();
-      }, 5200);
-    } catch (_err) {
-      voiceRecording = false;
-      $('eva-orb-btn').classList.remove('active');
-      $('eva-voice-status').textContent = 'Microfoontoegang geweigerd of niet beschikbaar.';
+    if (!wakeCtx) {
+      await startWakeWordSentinel();
     }
+    if (!wakeCtx) {
+      $('eva-voice-status').textContent = 'Microfoontoegang geweigerd of niet beschikbaar.';
+      return;
+    }
+    if (wakeCtx.state === 'suspended') {
+      await wakeCtx.resume().catch(() => {});
+    }
+    playWakeChime();
+    cmdChunks = [];
+    cmdSamples = 0;
+    cmdHeardSpeech = false;
+    cmdSilenceFrames = 0;
+    cmdDeadlineMs = Date.now() + 6500;
+    captureMode = 'command';
+    $('eva-orb-btn').classList.add('active');
+    $('eva-voice-status').textContent = '🎙️ Ik luister — zeg je vraag of opdracht…';
   }
 
   function pcm16ToBase64(chunks, totalSamples) {
@@ -1635,7 +1723,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   async function startWakeWordSentinel() {
-    if (!wakeEnabled || wakeCtx || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    if (wakeCtx || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
@@ -1643,18 +1731,26 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       wakeStream = stream;
       const Ctx = window.AudioContext || window.webkitAudioContext;
       const ctx = new Ctx();
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => {});
+      }
       wakeCtx = ctx;
       const src = ctx.createMediaStreamSource(stream);
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 1350;
+      filter.Q.value = 0.75;
       const proc = ctx.createScriptProcessor(4096, 1, 1);
-      const ratio = ctx.sampleRate / 16000;
+      const ratio = (ctx.sampleRate || 48000) / 16000;
       let inSpeech = false;
       let speechChunks = [];
       let speechSamples = 0;
       let silenceFrames = 0;
+      let noiseFloor = 0.008;
       const preRoll = [];
 
       proc.onaudioprocess = (ev) => {
-        if (!wakeEnabled || evaBusy || voiceRecording) return;
+        if (evaBusy || evaSpeaking) return;
         const input = ev.inputBuffer.getChannelData(0);
         const outLen = Math.max(1, Math.floor(input.length / ratio));
         const int16 = new Int16Array(outLen);
@@ -1665,7 +1761,29 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           sumSq += s * s;
         }
         const rms = Math.sqrt(sumSq / outLen);
-        if (rms > 0.018) {
+
+        if (captureMode === 'command') {
+          cmdChunks.push(int16);
+          cmdSamples += outLen;
+          const cmdThresh = Math.max(0.011, noiseFloor * 2.2);
+          if (rms > cmdThresh) {
+            cmdHeardSpeech = true;
+            cmdSilenceFrames = 0;
+          } else if (cmdHeardSpeech) {
+            cmdSilenceFrames += 1;
+          }
+          if ((cmdHeardSpeech && cmdSilenceFrames >= 7) || Date.now() >= cmdDeadlineMs || cmdSamples >= 112000) {
+            finishCommandCapture();
+          }
+          return;
+        }
+
+        if (!wakeEnabled) return;
+        if (!inSpeech) {
+          noiseFloor = noiseFloor * 0.97 + Math.min(rms, 0.05) * 0.03;
+        }
+        const threshold = Math.max(0.012, noiseFloor * 2.5);
+        if (rms > threshold) {
           if (!inSpeech) {
             inSpeech = true;
             speechChunks = [...preRoll];
@@ -1702,6 +1820,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
                 touchActivity();
                 const rem = String(d.remainder_nl || '').trim();
                 if (rem.length >= 4) {
+                  playWakeChime();
                   sendEvaTextTurn(rem);
                 } else {
                   captureShortVoiceCommand();
@@ -1713,7 +1832,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       };
       const zeroGain = ctx.createGain();
       zeroGain.gain.value = 0;
-      src.connect(proc);
+      src.connect(filter);
+      filter.connect(proc);
       proc.connect(zeroGain);
       zeroGain.connect(ctx.destination);
       $('eva-orb-btn').classList.add('listening');
@@ -1735,11 +1855,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   ['pointerdown', 'keydown'].forEach((ev) => window.addEventListener(ev, touchActivity, { passive: true }));
 
   $('eva-orb-btn').onclick = () => {
-    if (voiceRecording && mediaRecorder && mediaRecorder.state === 'recording') {
-      mediaRecorder.stop();
+    if (captureMode === 'command') {
+      finishCommandCapture();
       return;
     }
-    if (wakeEnabled && !wakeCtx) startWakeWordSentinel();
     captureShortVoiceCommand();
   };
 

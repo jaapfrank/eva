@@ -806,6 +806,31 @@ class ApplianceFastPathEngine:
                 "latency_ms": 3,
             }
 
+        # 0B. Instant screen switching ("laat wandscherm zien", "open het dashboard", "laat 3D Eva zien")
+        if re.search(
+            r"\b(?:laat|toon|open|ga\s+naar|schakel(?:\s+over)?\s+naar|zet)\b.{0,32}\b(?:wandscherm|wand\s*dashboard|gezinsdashboard|hoofdscherm\s*dashboard|dashboard|skylight)\b"
+            r"|\b(?:wandscherm|gezinsdashboard)\b.{0,20}\b(?:zien|tonen|openen)\b",
+            low,
+        ) and not re.search(r"\b(?:kleur|thema|widget|verberg|verwijder|voeg|titel|pas\s+aan)\b", low):
+            return {
+                "reply_text": "Ik schakel het scherm nu direct naar het Wandscherm!",
+                "fastpath_kind": "screen_navigate_wall",
+                "navigate_url": "/wand",
+                "stage_refresh": False,
+                "latency_ms": 2,
+            }
+        if re.search(
+            r"\b(?:laat|toon|open|ga(?:\s+terug)?\s+naar|schakel(?:\s+terug)?\s+naar|terug\s+naar)\b.{0,28}\b(?:3d\s*eva|3d[\s-]*scherm|3d[\s-]*podium|avatar[\s-]*scherm)\b",
+            low,
+        ):
+            return {
+                "reply_text": "Ik schakel het scherm terug naar 3D Eva!",
+                "fastpath_kind": "screen_navigate_stage",
+                "navigate_url": "/?kiosk=1&stage=1",
+                "stage_refresh": False,
+                "latency_ms": 2,
+            }
+
         # Never hijack creation/modification/connection/research/engineering requests
         if re.search(
             r"\b(?:schrijf|programmeer|bouw\w*|maak\s+een\s+nieuwe|ontwerp|pas\s+aan|koppel|verbind|waarom|leg\s+uit|herinner|weet\s+je\s+nog|zoek\s+op\s+internet|samenvoeg\w*|voeg\s+samen|firmware|flash|compileer|evolueer|aide2|update\s+jezelf|morgen|maandag|dinsdag|woensdag|donderdag|vrijdag|weekend)\b",
