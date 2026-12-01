@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+from pathlib import Path
 from typing import Any, Iterator, Literal, Mapping, Protocol
 
 from eva.application.soul_markdown import SoulMarkdownError, soul_markdown_to_draft

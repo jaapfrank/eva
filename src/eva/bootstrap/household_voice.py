@@ -9,8 +9,11 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 import hashlib
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from eva.adapters.api.native_voice import NativeVoiceService
 
 from pydantic import Field, StringConstraints, model_validator
 
