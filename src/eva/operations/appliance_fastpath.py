@@ -995,7 +995,7 @@ class ApplianceFastPathEngine:
     def _try_fast_family_board_turn(
         self, text: str, low: str, *, owner_name: str
     ) -> dict[str, Any] | None:
-        if "boodschap" not in low:
+        if "boodschap" not in low and "gezinsbord" not in low:
             return None
         t0 = time.monotonic()
         hub = self._hub()
@@ -1033,6 +1033,7 @@ class ApplianceFastPathEngine:
                 return {
                     "reply_text": f"Geregeld! {joined} {verb} nu op jullie boodschappenlijstje.",
                     "fastpath_kind": "family_board_grocery_add",
+                    "open_spatial_tab": "gezin",
                     "stage_refresh": True,
                     "applied_changes": [
                         {
@@ -1065,6 +1066,7 @@ class ApplianceFastPathEngine:
                 return {
                     "reply_text": f"Afgevinkt! Ik heb {target_lbl} doorgestreept op het boodschappenlijstje.",
                     "fastpath_kind": "family_board_grocery_check",
+                    "open_spatial_tab": "gezin",
                     "stage_refresh": True,
                     "applied_changes": [
                         {
@@ -1079,23 +1081,26 @@ class ApplianceFastPathEngine:
                 }
 
         if re.search(
-            r"\b(?:wat\s+staat\s+er|welke\s+boodschappen(?:\s+staan\s+er)?|lees\s+(?:de\s+|het\s+)?boodschappen)\b",
+            r"\b(?:wat\s+staat\s+er|welke\s+boodschappen(?:\s+staan\s+er)?|lees\s+(?:de\s+|het\s+|ons\s+)?boodschappen|"
+            r"(?:laat|toon|open|bekijk|geef|zie)\b.{0,40}\b(?:boodschappen(?:lijst(?:je)?)?|gezinsbord)|"
+            r"(?:boodschappen(?:lijst(?:je)?)?|gezinsbord)\b.{0,24}\b(?:zien|tonen|openen|weergeven))\b",
             low,
         ):
+            board = hub.get_family_board()
             open_items = [
                 str(g.get("label") or "")
-                for g in hub.get_family_board().get("groceries") or []
+                for g in board.get("groceries") or []
                 if not g.get("done") and g.get("label")
             ]
-            reply_nl = (
-                f"Op jullie boodschappenlijstje staat nu: {', '.join(open_items)}."
-                if open_items
-                else "Jullie boodschappenlijstje is op dit moment helemaal leeg!"
-            )
+            if open_items:
+                reply_nl = f"Ik heb jullie boodschappenlijstje op het scherm geopend! Er staat nu op: {', '.join(open_items)}."
+            else:
+                reply_nl = "Ik heb het boodschappenlijstje op het scherm geopend — hij is op dit moment helemaal leeg!"
             return {
                 "reply_text": reply_nl,
                 "fastpath_kind": "family_board_grocery_read",
-                "stage_refresh": False,
+                "open_spatial_tab": "gezin",
+                "stage_refresh": True,
                 "applied_changes": [],
                 "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
             }
