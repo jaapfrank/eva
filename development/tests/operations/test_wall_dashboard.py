@@ -416,3 +416,5 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     assert "ev.type === 'speech_clause'" in WALL_DASHBOARD_HTML
     assert "enqueueClauseSpeech" in WALL_DASHBOARD_HTML
     assert service._wake_daemon.IDLE_REAP_SECONDS >= 1800.0
+    assert "createDynamicsCompressor" in WALL_DASHBOARD_HTML
+    assert "createDynamicsCompressor" in IMMERSIVE_STAGE_HTML

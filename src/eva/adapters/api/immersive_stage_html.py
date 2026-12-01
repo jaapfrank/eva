@@ -3081,6 +3081,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         }
       } catch (_e) {}
       try { obj.proc?.disconnect(); } catch (_e) {}
+      try { obj.comp?.disconnect(); } catch (_e) {}
+      try { obj.preamp?.disconnect(); } catch (_e) {}
       try { obj.filter?.disconnect(); } catch (_e) {}
       try { obj.src?.disconnect(); } catch (_e) {}
       const hadTracks = (obj.stream?.getTracks() || []).length > 0;
@@ -3194,16 +3196,25 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         }
       }
 
-      // Engine 2: Zero-Network WebAudio Speech-Band VAD + Offline Vosk NL Verifier (essential for GMS-free UC-Display-SE-21!)
+      // Engine 2: Zero-Network WebAudio Far-Field Pre-Amp + Limiter + Offline Vosk NL Verifier
       try {
         const src = ctx.createMediaStreamSource(stream);
         const filter = ctx.createBiquadFilter();
-        filter.type = 'bandpass';
-        filter.frequency.value = 1350;
-        filter.Q.value = 0.75;
+        filter.type = 'highpass';
+        filter.frequency.value = 120;
+        const preamp = ctx.createGain();
+        preamp.gain.value = 3.2; // +10 dB far-field boost for normal room voice
+        const comp = ctx.createDynamicsCompressor();
+        comp.threshold.value = -24;
+        comp.knee.value = 18;
+        comp.ratio.value = 6;
+        comp.attack.value = 0.003;
+        comp.release.value = 0.15;
         const proc = ctx.createScriptProcessor(4096, 1, 1);
         stateObj.src = src;
         stateObj.filter = filter;
+        stateObj.preamp = preamp;
+        stateObj.comp = comp;
         stateObj.proc = proc;
 
         const inRate = ctx.sampleRate || 48000;
@@ -3212,7 +3223,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         let speechSamples = 0;
         let inSpeech = false;
         let silenceFrames = 0;
-        let noiseFloor = 0.008;
+        let noiseFloor = 0.004;
         let checkingServer = false;
 
         proc.onaudioprocess = ev => {
@@ -3230,9 +3241,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           const rms = Math.sqrt(sumSq / (inp.length / 2));
 
           if (!inSpeech) {
-            noiseFloor = noiseFloor * 0.97 + Math.min(rms, 0.05) * 0.03;
+            noiseFloor = noiseFloor * 0.97 + Math.min(rms, 0.035) * 0.03;
           }
-          const threshold = Math.max(0.014, noiseFloor * 2.7);
+          const threshold = Math.max(0.008, noiseFloor * 2.1);
           wakeRoomHearing = rms > threshold;
 
           // Downsample to 16 kHz mono Int16
@@ -3293,8 +3304,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
         const silentGain = ctx.createGain();
         silentGain.gain.value = 0;
+        stateObj.silentGain = silentGain;
         src.connect(filter);
-        filter.connect(proc);
+        filter.connect(preamp);
+        preamp.connect(comp);
+        comp.connect(proc);
         proc.connect(silentGain);
         silentGain.connect(ctx.destination);
       } catch (_e) {}
