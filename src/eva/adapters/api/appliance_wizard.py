@@ -52,7 +52,7 @@ _STAGE_SECURITY_HEADERS = {
         "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data: blob:; media-src 'self' data: blob:; frame-src 'self' blob: data:; "
         "connect-src 'self' ws: wss: data: blob:; "
-        "worker-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        "worker-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'self'"
     ),
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",

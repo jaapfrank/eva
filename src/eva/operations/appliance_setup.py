@@ -8435,8 +8435,9 @@ class ApplianceSetupService:
             except Exception:
                 peak_val = 0
             sr_val = int(payload.get("src_sample_rate") or 0)
+            eng = str(res.get("engine") or "local")
             print(
-                f"Eva wake-check client={client_tag} detected={bool(res.get('detected'))} "
+                f"Eva wake-check engine={eng} client={client_tag} detected={bool(res.get('detected'))} "
                 f"peak={peak_val} sr={sr_val} latency_ms={res.get('latency_ms', 0)} b64_len={len(pcm_b64)}",
                 flush=True,
             )

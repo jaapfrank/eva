@@ -421,6 +421,11 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     assert "createDynamicsCompressor" not in WALL_DASHBOARD_HTML
     assert "createDynamicsCompressor" not in IMMERSIVE_STAGE_HTML
     assert "liveCallSession.sttBusy" in IMMERSIVE_STAGE_HTML
+    assert 'id="stage-live-overlay"' in WALL_DASHBOARD_HTML
+    assert 'id="wall-live-overlay"' in IMMERSIVE_STAGE_HTML
+    assert "faster-whisper" in str(service._wake_daemon.status().get("engine") or "") or "vosk" in str(
+        service._wake_daemon.status().get("engine") or ""
+    )
 
     # Dutch Vosk phonetic wake-phrase matching ("hij eva", "hee eva", "hey eva") + anti-'even' guard
     from eva.operations.appliance_fastpath import _WAKE_RE
