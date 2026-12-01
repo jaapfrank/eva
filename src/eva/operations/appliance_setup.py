@@ -8434,9 +8434,10 @@ class ApplianceSetupService:
                         peak_val = max(abs(min(s)), abs(max(s)))
             except Exception:
                 peak_val = 0
+            sr_val = int(payload.get("src_sample_rate") or 0)
             print(
                 f"Eva wake-check client={client_tag} detected={bool(res.get('detected'))} "
-                f"peak={peak_val} latency_ms={res.get('latency_ms', 0)} b64_len={len(pcm_b64)}",
+                f"peak={peak_val} sr={sr_val} latency_ms={res.get('latency_ms', 0)} b64_len={len(pcm_b64)}",
                 flush=True,
             )
         if res.get("detected"):

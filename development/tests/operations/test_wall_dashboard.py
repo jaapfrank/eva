@@ -387,11 +387,14 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     finally:
         service._active_foreground_work = None
 
-    # UI guards: wall reload button, service restart controls, STT transcript key fix & dual-engine wake
+    # UI guards: wall reload button, service restart controls, direct ChatGPT Live WebRTC & dual-engine wake
     assert 'id="btn-wall-reload"' in WALL_DASHBOARD_HTML
     assert 'id="sys-restart-services-btn"' in WALL_DASHBOARD_HTML
     assert 'id="sys-update-btn"' in WALL_DASHBOARD_HTML
-    assert "sttData.transcript || sttData.text" in WALL_DASHBOARD_HTML
+    assert "/internal/v1/appliance/living/realtime/webrtc" in WALL_DASHBOARD_HTML
+    assert "startWallLiveCall" in WALL_DASHBOARD_HTML
+    assert "WALL_LIVE_IDLE_MS = 5000" in WALL_DASHBOARD_HTML
+    assert "sampleRate: 16000" in WALL_DASHBOARD_HTML
     assert "startWallWebSpeechEngine" in WALL_DASHBOARD_HTML
     assert "server_boot_id" in WALL_DASHBOARD_HTML
     assert 'id="btn-hud-reload-page"' in IMMERSIVE_STAGE_HTML
@@ -406,7 +409,6 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     assert "pendingWakeTimer" in IMMERSIVE_STAGE_HTML
     assert "pendingWakeTimer" in WALL_DASHBOARD_HTML
     assert "const AUTO_SLEEP_IDLE_MS = 5000;" in IMMERSIVE_STAGE_HTML
-    assert "Date.now() - cmdOpenedAtMs >= 5000" in WALL_DASHBOARD_HTML
 
     # Regression guard: Android WebView stub SpeechRecognition must NEVER disable offline Vosk /wake-check!
     assert "sr.onstart = () => { wallWebSpeechHealthy = true; }" not in WALL_DASHBOARD_HTML

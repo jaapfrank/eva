@@ -3239,12 +3239,16 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           const threshold = Math.max(0.012, noiseFloor * 2.5);
           wakeRoomHearing = rms > threshold;
 
-          // Downsample to 16 kHz mono Int16
+          // Downsample to 16 kHz mono Int16 with anti-aliasing boxcar averaging
           const ratio = inRate / 16000;
           const outLen = Math.floor(inp.length / ratio);
           const int16 = new Int16Array(outLen);
           for (let i = 0; i < outLen; i++) {
-            const s = Math.max(-1, Math.min(1, inp[Math.floor(i * ratio)]));
+            const start = Math.floor(i * ratio);
+            const end = Math.min(inp.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+            let acc = 0;
+            for (let j = start; j < end; j++) acc += inp[j];
+            const s = Math.max(-1, Math.min(1, acc / (end - start)));
             int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
           }
 
@@ -3339,7 +3343,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           livingTurnInFlight ||
           liveCallSession.sttBusy ||
           wire?.inFlightAssistantTurn ||
-          wire?.awaitingNewAssistantTurn
+          wire?.awaitingNewAssistantTurn ||
+          wire?.hadDelegation
         ) {
           touchConversationActivity();
           return;
