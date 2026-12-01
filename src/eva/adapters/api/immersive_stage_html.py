@@ -1982,7 +1982,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 }
                 wire.inFlightAssistantTurn = true;
                 wire.awaitingNewAssistantTurn = false;
+                wire.outputBufferStopped = false;
                 wire.mutedByStop = false;
+                wire.resetSafetyTimer?.();
                 const audioEl = $('rt-remote-audio');
                 if (audioEl) audioEl.muted = !audioEnabled;
                 ttsSpeaking = true;
@@ -2095,18 +2097,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                       const cleanDone = stripSpokenMarkdown(doneVoiceEv.text) || doneVoiceEv.text;
                       $('eva-subtitle').textContent = cleanDone;
                       if (wire.dc?.readyState === 'open') {
-                        wire.dc.send(JSON.stringify({
-                          type: 'session.context.append',
-                          channel: 'commentary',
-                          content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(cleanDone)}` }]
-                        }));
-                        wire.dc.send(JSON.stringify({
-                          type: 'session.context.append',
-                          channel: 'speakable',
-                          content: [{ type: 'input_text', text: cleanDone }]
-                        }));
+                        sendExactSpeechOverLiveSession(wire, cleanDone);
                       } else {
-                        enqueueSpeechClause(cleanDone, { reset: true, updateSubtitle: false });
+                        enqueueSpeechClause(cleanDone, { reset: false, updateSubtitle: false });
                       }
                       return;
                     }
@@ -2149,18 +2142,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                         $('eva-subtitle').textContent = cleanReply;
                         appendTranscriptTurn(fallbackPrompt, fbData.reply_text || cleanReply, '🎙️ Live');
                         if (wire.dc?.readyState === 'open') {
-                          wire.dc.send(JSON.stringify({
-                            type: 'session.context.append',
-                            channel: 'commentary',
-                            content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(cleanReply)}` }]
-                          }));
-                          wire.dc.send(JSON.stringify({
-                            type: 'session.context.append',
-                            channel: 'speakable',
-                            content: [{ type: 'input_text', text: cleanReply }]
-                          }));
+                          sendExactSpeechOverLiveSession(wire, cleanReply);
                         } else {
-                          enqueueSpeechClause(cleanReply, { reset: true, updateSubtitle: false });
+                          enqueueSpeechClause(cleanReply, { reset: false, updateSubtitle: false });
                         }
                         return;
                       }
@@ -2178,6 +2162,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               const role = ev.turn?.role || '';
               const rawFinal = String(ev.turn?.transcript || '').trim();
               if (role === 'user') {
+                sess?.flushBioVoiceCheck?.(true);
                 const accText = String(sess?.partialUserTranscript || sess?.userTranscriptAcc || '').trim();
                 let finalText = rawFinal || accText;
                 if (rawFinal && accText.length > rawFinal.length + 4) {
@@ -2204,7 +2189,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 }
                 wire.inFlightAssistantTurn = false;
                 evaThinkingNow = false;
-                ttsSpeaking = false;
                 const finishedEva = rawFinal || wire.evaTranscriptBuf.trim();
                 wire.evaTranscriptBuf = '';
                 const delegatedInTurn = !!wire.turnHadDelegation || !!wire.hadDelegation;
@@ -2217,11 +2201,21 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                   refreshStage().catch(() => {});
                   pollBackgroundWorkReturns().catch(() => {});
                 }
-                if (!wire.awaitingNewAssistantTurn && wire.ttsDoneResolve) {
-                  const doneFn = wire.ttsDoneResolve;
-                  wire.ttsDoneResolve = null;
-                  doneFn();
-                }
+                const pendingDoneFn = !wire.awaitingNewAssistantTurn ? wire.ttsDoneResolve : null;
+                if (pendingDoneFn) wire.ttsDoneResolve = null;
+                waitForWebrtcPlaybackDrain(wire, 14000).then(() => {
+                  if (!wire.inFlightAssistantTurn) ttsSpeaking = false;
+                  if (pendingDoneFn) {
+                    try { pendingDoneFn(); } catch (_e) {}
+                  }
+                  if (sess && sess.sleepAfterReply && liveCallSession === sess) {
+                    stopRealtimeLiveCall(
+                      wakeSentinelEnabled
+                        ? '💤 Tot zo! Ik luister op de achtergrond weer lokaal naar "Hé Eva".'
+                        : '👋 Gesprek afgesloten. Klik op 🎙️ wanneer je weer wilt praten.'
+                    );
+                  }
+                });
                 if (sess) {
                   touchConversationActivity();
                   const spokenUser = (sess.lastUserTranscript || sess.partialUserTranscript || '').trim();
@@ -2232,15 +2226,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                     syncSpokenTurnMemory(spokenUser, finishedEva);
                   }
                   if (sess.sleepAfterReply) {
-                    setTimeout(() => {
-                      if (liveCallSession === sess) {
-                        stopRealtimeLiveCall(
-                          wakeSentinelEnabled
-                            ? '💤 Tot zo! Ik luister op de achtergrond weer lokaal naar "Hé Eva".'
-                            : '👋 Gesprek afgesloten. Klik op 🎙️ wanneer je weer wilt praten.'
-                        );
-                      }
-                    }, 850);
+                    // Handled after playback drain above so farewell speech never cuts off!
                   } else if (
                     !delegatedInTurn &&
                     (Date.now() - (wire.lastDelegationAtMs || 0)) > 18000 &&
@@ -2271,16 +2257,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                         $('eva-subtitle').textContent = cleanAutoReply;
                         appendTranscriptTurn('', cleanAutoReply, '🛠️ Uitkomst');
                         if (liveCallSession === sess && wire.dc?.readyState === 'open') {
-                          wire.dc.send(JSON.stringify({
-                            type: 'session.context.append',
-                            channel: 'commentary',
-                            content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(cleanAutoReply)}` }]
-                          }));
-                          wire.dc.send(JSON.stringify({
-                            type: 'session.context.append',
-                            channel: 'speakable',
-                            content: [{ type: 'input_text', text: cleanAutoReply }]
-                          }));
+                          sendExactSpeechOverLiveSession(wire, cleanAutoReply);
                         } else {
                           enqueueSpeechClause(cleanAutoReply, { reset: false, updateSubtitle: false });
                         }
@@ -2331,9 +2308,17 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           if (t === 'response.created') {
             wire.inFlightAssistantTurn = true;
             wire.awaitingNewAssistantTurn = false;
+            wire.outputBufferStopped = false;
             wire.mutedByStop = false;
+            wire.resetSafetyTimer?.();
             const audioEl = $('rt-remote-audio');
             if (audioEl) audioEl.muted = !audioEnabled;
+          } else if (t === 'output_audio_buffer.started') {
+            wire.outputBufferStopped = false;
+            if (!wire.mutedByStop) ttsSpeaking = true;
+            wire.resetSafetyTimer?.();
+          } else if (t === 'output_audio_buffer.stopped' || t === 'output_audio_buffer.cleared') {
+            wire.outputBufferStopped = true;
           } else if (t === 'input_audio_buffer.speech_started') {
             if (sess) {
               touchConversationActivity();
@@ -2341,7 +2326,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               wire.evaTranscriptBuf = '';
               $('eva-subtitle').textContent = '🟢 Eva luistert…';
             }
+          } else if (t === 'input_audio_buffer.speech_stopped') {
+            sess?.flushBioVoiceCheck?.(true);
           } else if (t === 'conversation.item.input_audio_transcription.completed' && ev.transcript) {
+            sess?.flushBioVoiceCheck?.(true);
             if (sess) {
               touchConversationActivity();
               const cleanTr = ev.transcript.trim();
@@ -2353,20 +2341,18 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             }
           } else if ((t === 'response.audio_transcript.delta' || t === 'response.output_audio_transcript.delta') && ev.delta) {
             if (!wire.mutedByStop) ttsSpeaking = true;
+            wire.resetSafetyTimer?.();
             wire.evaTranscriptBuf += ev.delta;
             if (sess) {
               touchConversationActivity();
               $('eva-subtitle').textContent = wire.evaTranscriptBuf;
             }
-          } else if (t === 'response.audio.done' || t === 'response.output_audio.done' || t === 'response.done') {
+          } else if (t === 'response.done') {
             wire.inFlightAssistantTurn = false;
-            ttsSpeaking = false;
-            if (!wire.awaitingNewAssistantTurn && wire.ttsDoneResolve && (t === 'response.done' || t === 'response.output_audio.done' || t === 'response.audio.done')) {
-              const doneFn = wire.ttsDoneResolve;
-              wire.ttsDoneResolve = null;
-              doneFn();
-            }
+            const pendingDoneFn = !wire.awaitingNewAssistantTurn ? wire.ttsDoneResolve : null;
+            if (pendingDoneFn) wire.ttsDoneResolve = null;
             const finishedEva = (wire.evaTranscriptBuf || '').trim();
+            wire.evaTranscriptBuf = '';
             if (sess) {
               touchConversationActivity();
               if (finishedEva) {
@@ -2374,19 +2360,20 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 sess.lastUserTranscript = '';
                 syncSpokenTurnMemory(spokenUser, finishedEva);
               }
-              if (sess.sleepAfterReply && t === 'response.done') {
-                setTimeout(() => {
-                  if (liveCallSession === sess) {
-                    stopRealtimeLiveCall(
-                      wakeSentinelEnabled
-                        ? '💤 Tot zo! Ik luister op de achtergrond weer lokaal naar "Hé Eva".'
-                        : '👋 Gesprek afgesloten. Klik op 🎙️ wanneer je weer wilt praten.'
-                    );
-                  }
-                }, 850);
-              }
             }
-            wire.evaTranscriptBuf = '';
+            waitForWebrtcPlaybackDrain(wire, 14000).then(() => {
+              if (!wire.inFlightAssistantTurn) ttsSpeaking = false;
+              if (pendingDoneFn) {
+                try { pendingDoneFn(); } catch (_e) {}
+              }
+              if (sess && sess.sleepAfterReply && liveCallSession === sess) {
+                stopRealtimeLiveCall(
+                  wakeSentinelEnabled
+                    ? '💤 Tot zo! Ik luister op de achtergrond weer lokaal naar "Hé Eva".'
+                    : '👋 Gesprek afgesloten. Klik op 🎙️ wanneer je weer wilt praten.'
+                );
+              }
+            });
           } else if (t === 'response.function_call_arguments.done') {
             if (sess) touchConversationActivity();
             const fnName = ev.name || '';
@@ -2429,6 +2416,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 : { fout: visRes.detail || 'Kon camerabeeld niet ophalen.' };
             } else {
               const verzoek = String(args.verzoek || '').trim() || 'Kijk even in huis';
+              if (sess?.pendingBioCheckPromise) {
+                await Promise.race([sess.pendingBioCheckPromise, new Promise(r => setTimeout(r, 350))]);
+              }
               const activeSp = sess?.currentSpeakerMatch || (window._lastEvaSpeakerMatch && (Date.now() - window._lastEvaSpeakerMatch.at < 28000) ? window._lastEvaSpeakerMatch.match : null);
               const r = await fetch('/internal/v1/appliance/living/turn', {
                 method: 'POST',
@@ -2481,6 +2471,150 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
     }
 
+    function splitIntoSpokenChunks(rawText, maxChars = 420) {
+      const clean = String(rawText || '').replace(/\\s+/g, ' ').trim();
+      if (!clean) return [];
+      const bound = Math.max(140, maxChars);
+      if (clean.length <= bound) return [clean];
+      const sentences = clean.split(/(?<=[.!?])\\s+/).map(s => s.trim()).filter(Boolean);
+      const chunks = [];
+      let current = '';
+      const pushLongSentence = sent => {
+        let rem = sent;
+        while (rem.length > bound) {
+          let cut = rem.lastIndexOf(', ', bound);
+          if (cut < Math.floor(bound / 3)) cut = rem.lastIndexOf(' ', bound);
+          if (cut <= 0) cut = bound;
+          else if (rem[cut] === ',') cut += 1;
+          chunks.push(rem.slice(0, cut).trim());
+          rem = rem.slice(cut).trim();
+        }
+        return rem;
+      };
+      for (const sent of sentences) {
+        if (!current) {
+          current = sent.length <= bound ? sent : pushLongSentence(sent);
+        } else if (current.length + 1 + sent.length <= bound) {
+          current = `${current} ${sent}`;
+        } else {
+          chunks.push(current);
+          current = sent.length <= bound ? sent : pushLongSentence(sent);
+        }
+      }
+      if (current) chunks.push(current);
+      return chunks;
+    }
+
+    function waitForWebrtcPlaybackDrain(wire, maxTailMs = 14000) {
+      return new Promise(resolve => {
+        if (!wire || sharedVoiceWire !== wire || wire.mutedByStop) {
+          resolve();
+          return;
+        }
+        if (wire.outputBufferStopped === true) {
+          setTimeout(resolve, 110);
+          return;
+        }
+        const startedAt = Date.now();
+        let quietTicks = 0;
+        const iv = setInterval(() => {
+          if (!wire || sharedVoiceWire !== wire || wire.mutedByStop || wire.inFlightAssistantTurn) {
+            clearInterval(iv);
+            resolve();
+            return;
+          }
+          if (wire.outputBufferStopped === true || (Date.now() - startedAt) >= maxTailMs) {
+            clearInterval(iv);
+            resolve();
+            return;
+          }
+          if (activeAnalyser && freqBins) {
+            try {
+              activeAnalyser.getByteFrequencyData(freqBins);
+              let sum = 0;
+              const n = Math.min(48, freqBins.length);
+              for (let i = 0; i < n; i++) sum += freqBins[i];
+              const avg = n > 0 ? (sum / n) : 0;
+              if (avg < 3.2) {
+                quietTicks += 1;
+                if (quietTicks >= 5) {
+                  clearInterval(iv);
+                  resolve();
+                  return;
+                }
+              } else {
+                quietTicks = 0;
+              }
+            } catch (_e) {
+              if ((Date.now() - startedAt) >= 900) {
+                clearInterval(iv);
+                resolve();
+              }
+            }
+          } else if ((Date.now() - startedAt) >= 900) {
+            clearInterval(iv);
+            resolve();
+          }
+        }, 80);
+      });
+    }
+
+    async function sendExactSpeechOverLiveSession(wire, fullText) {
+      if (!wire || !wire.dc || wire.dc.readyState !== 'open') return;
+      const chunks = splitIntoSpokenChunks(fullText, 460);
+      if (!chunks.length) return;
+      const myGen = speechGen;
+      if (wire.inFlightAssistantTurn) {
+        await waitForWebrtcPlaybackDrain(wire, 9000);
+      }
+      for (const piece of chunks) {
+        if (myGen !== speechGen || !wire.dc || wire.dc.readyState !== 'open' || wire.mutedByStop) break;
+        const proto = wire.protocol || 'codex_v3';
+        await new Promise(resolve => {
+          let settled = false;
+          const finishPiece = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(pieceSafety);
+            if (wire.ttsDoneResolve === finishPiece) wire.ttsDoneResolve = null;
+            resolve();
+          };
+          wire.awaitingNewAssistantTurn = false;
+          wire.ttsDoneResolve = finishPiece;
+          let pieceSafety = setTimeout(finishPiece, Math.max(9000, Math.min(180000, piece.length * 150 + 9000)));
+          wire.resetSafetyTimer = () => {
+            if (!settled) {
+              clearTimeout(pieceSafety);
+              pieceSafety = setTimeout(finishPiece, Math.max(9000, Math.min(180000, piece.length * 150 + 9000)));
+            }
+          };
+          try {
+            if (proto === 'codex_v3') {
+              wire.dc.send(JSON.stringify({
+                type: 'session.context.append',
+                channel: 'commentary',
+                content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(piece)}` }]
+              }));
+              wire.dc.send(JSON.stringify({
+                type: 'session.context.append',
+                channel: 'speakable',
+                content: [{ type: 'input_text', text: piece }]
+              }));
+            } else {
+              wire.dc.send(JSON.stringify({
+                type: 'response.create',
+                response: {
+                  instructions: `Spreek deze Nederlandse tekst precies één keer warm en vloeiend uit zonder iets toe te voegen of weg te laten: ${JSON.stringify(piece)}`
+                }
+              }));
+            }
+          } catch (_e) {
+            finishPiece();
+          }
+        });
+      }
+    }
+
     async function speakTextOverSharedWire(wire, text, gen) {
       if (!wire || !wire.dc || wire.dc.readyState !== 'open' || gen !== speechGen || !audioEnabled) return;
       const clean = String(text || '').trim();
@@ -2509,11 +2643,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       wire.awaitingNewAssistantTurn = true;
       await new Promise((resolve, reject) => {
         let finished = false;
+        const safetyMs = Math.max(9000, Math.min(180000, clean.length * 150 + 9000));
+        let safetyTimer = null;
         const done = () => {
           if (finished) return;
           finished = true;
-          clearTimeout(safetyTimer);
+          if (safetyTimer) clearTimeout(safetyTimer);
           clearTimeout(turnStartTimer);
+          wire.resetSafetyTimer = null;
           if (wire.ttsDoneResolve === done) wire.ttsDoneResolve = null;
           resolve();
         };
@@ -2521,16 +2658,22 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           if (finished) return;
           if (!wire.awaitingNewAssistantTurn || wire.inFlightAssistantTurn || ttsSpeaking) return;
           finished = true;
-          clearTimeout(safetyTimer);
+          if (safetyTimer) clearTimeout(safetyTimer);
+          wire.resetSafetyTimer = null;
           if (wire.ttsDoneResolve === done) wire.ttsDoneResolve = null;
           sharedVoiceWireFailed = true;
           sharedVoiceWireRetryAfter = Date.now() + 25000;
           reject(new Error('webrtc_tts_no_turn'));
         };
         wire.ttsDoneResolve = done;
-        const turnStartTimer = setTimeout(failStart, 2600);
-        const safetyMs = Math.max(4500, Math.min(30000, clean.length * 120 + 4000));
-        const safetyTimer = setTimeout(done, safetyMs);
+        const turnStartTimer = setTimeout(failStart, 3200);
+        safetyTimer = setTimeout(done, safetyMs);
+        wire.resetSafetyTimer = () => {
+          if (!finished) {
+            clearTimeout(safetyTimer);
+            safetyTimer = setTimeout(done, safetyMs);
+          }
+        };
         try {
           if (wire.protocol === 'codex_v3') {
             wire.dc.send(JSON.stringify({
@@ -2693,14 +2836,20 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if (!audioEnabled || (liveCallSession && liveCallSession.transport !== 'hybrid_https')) return;
       if (reset) stopSpeaking();
       const gen = speechGen;
+      const chunks = splitIntoSpokenChunks(clean, 420);
+      if (!chunks.length) return;
       if (canUseUnifiedCodexVoice()) {
-        unifiedSpeechQueue.push({ gen, text: clean });
+        for (const piece of chunks) {
+          unifiedSpeechQueue.push({ gen, text: piece });
+        }
         drainUnifiedSpeechQueue();
         return;
       }
-      // Fallback neural clause queue (only when ChatGPT/Codex Realtime is unavailable or UDP is blocked)
-      const bufPromise = fetchNeuralBuffer(clean, gen);
-      speechQueue.push({ gen, text: clean, bufPromise });
+      // Fallback neural clause queue (prefetch first chunk immediately, fetch subsequent chunks smoothly in order)
+      chunks.forEach((piece, idx) => {
+        const bufPromise = idx === 0 ? fetchNeuralBuffer(piece, gen) : null;
+        speechQueue.push({ gen, text: piece, bufPromise });
+      });
       drainSpeechQueue();
     }
 
@@ -2765,7 +2914,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         while (speechQueue.length > 0) {
           const item = speechQueue.shift();
           if (item.gen !== speechGen) continue;
-          const decoded = await item.bufPromise;
+          if (speechQueue.length > 0 && !speechQueue[0].bufPromise && speechQueue[0].gen === speechGen) {
+            speechQueue[0].bufPromise = fetchNeuralBuffer(speechQueue[0].text, speechQueue[0].gen);
+          }
+          const decoded = await (item.bufPromise || fetchNeuralBuffer(item.text, item.gen));
           if (!decoded || item.gen !== speechGen) continue;
           const ctx = ensureAudioCtx();
           if (ctx.state === 'suspended') await ctx.resume();
@@ -3359,15 +3511,17 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const inRate = ctx.sampleRate || 48000;
         const pushSpeakerContextToLiveSession = (noteText) => {
           if (!noteText || liveCallSession !== sess) return;
-          if (sess.dc?.readyState === 'open') {
-            if (sess.protocol === 'codex_v3') {
-              sess.dc.send(JSON.stringify({
+          const dc = sess.dc || sess.wire?.dc;
+          const proto = sess.protocol || sess.wire?.protocol || '';
+          if (dc?.readyState === 'open') {
+            if (proto === 'codex_v3') {
+              dc.send(JSON.stringify({
                 type: 'session.context.append',
                 channel: 'commentary',
                 content: [{ type: 'input_text', text: noteText }]
               }));
             } else {
-              sess.dc.send(JSON.stringify({
+              dc.send(JSON.stringify({
                 type: 'conversation.item.create',
                 item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: noteText }] }
               }));
@@ -3376,17 +3530,21 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             sess.ws.send(JSON.stringify({ type: 'text', text: noteText }));
           }
         };
-        const flushBioVoiceCheck = () => {
-          if (bioInFlight || bioSamples < 10400) {
-            if (bioSamples < 10400 && bioSilenceFrames >= 12) { bioChunks = []; bioSamples = 0; }
-            return;
+        const flushBioVoiceCheck = (forceUtteranceEnd = false) => {
+          const minSamples = forceUtteranceEnd ? 6800 : 10400;
+          if (bioInFlight || bioSamples < minSamples) {
+            if (!forceUtteranceEnd && bioSamples < minSamples && bioSilenceFrames >= 14) {
+              bioChunks = [];
+              bioSamples = 0;
+            }
+            return sess.pendingBioCheckPromise || null;
           }
           bioInFlight = true;
           lastBioCheck = Date.now();
           const b64 = floatTo16BitPcmB64(bioChunks, bioSamples);
           bioChunks = [];
           bioSamples = 0;
-          fetch('/internal/v1/appliance/living/voice-check', {
+          const p = fetch('/internal/v1/appliance/living/voice-check', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ audio_pcm_b64: b64, client_id: evaClientId })
@@ -3396,6 +3554,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             sess.currentSpeakerMatch = sp;
             window._lastEvaSpeakerMatch = { at: Date.now(), match: sp };
             const spKey = `${sp.status}:${sp.member_id || sp.display_name || ''}`;
+            const sinceLastPush = Date.now() - (sess.lastSpeakerPushAt || 0);
             if (sp.status === 'household_voice_candidate') {
               const pill = $('hud-speaker-pill');
               pill.hidden = false;
@@ -3403,8 +3562,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               if (window.innerWidth <= 760 && $('live-call-label')) {
                 $('live-call-label').textContent = `Live · ${sp.display_name}`;
               }
-              if (sess.lastSpeakerKey !== spKey) {
+              if (sess.lastSpeakerKey !== spKey || sinceLastPush > 45000) {
                 sess.lastSpeakerKey = spKey;
+                sess.lastSpeakerPushAt = Date.now();
                 pushSpeakerContextToLiveSession(
                   `[Lokale stemherkenning op deze uitspraak: de huidige spreker aan de microfoon is ${sp.display_name} (${sp.similarity_pct}% match). Spreek ${sp.display_name} natuurlijk en persoonlijk aan.]`
                 );
@@ -3416,8 +3576,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               if (window.innerWidth <= 760 && $('live-call-label')) {
                 $('live-call-label').textContent = 'Live · 🛡️ Gast';
               }
-              if (sess.lastSpeakerKey !== spKey) {
+              if (sess.lastSpeakerKey !== spKey || sinceLastPush > 45000) {
                 sess.lastSpeakerKey = spKey;
+                sess.lastSpeakerPushAt = Date.now();
                 pushSpeakerContextToLiveSession(
                   '[Lokale stemherkenning op deze uitspraak: onbekende stem gedetecteerd — scherm privézaken van het gezin af.]'
                 );
@@ -3425,8 +3586,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             }
           }).catch(() => {}).finally(() => {
             bioInFlight = false;
+            if (sess.pendingBioCheckPromise === p) sess.pendingBioCheckPromise = null;
           });
+          sess.pendingBioCheckPromise = p;
+          return p;
         };
+        sess.flushBioVoiceCheck = flushBioVoiceCheck;
         bioProc.onaudioprocess = ev => {
           if (liveCallSession !== sess) return;
           const inp = ev.inputBuffer.getChannelData(0);
@@ -5029,7 +5194,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 const cleanReply = stripSpokenMarkdown(ev.reply_text) || ev.reply_text;
                 $('eva-subtitle').textContent = cleanReply;
                 if (useUnifiedVoice || clauseCount === 0) {
-                  enqueueSpeechClause(cleanReply, { reset: useUnifiedVoice, updateSubtitle: false });
+                  enqueueSpeechClause(cleanReply, { reset: false, updateSubtitle: false });
                 }
               }
               if (ev.close_live_session) {
@@ -7161,19 +7326,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         renderSpatialStage();
         $('eva-subtitle').textContent = `👁️ ${d.summary_nl}`;
         appendTranscriptTurn(`[Meekijken: ${astraMode === 'screen' ? 'Scherm' : 'Camera'}] ${promptText}`, d.summary_nl, '👁️ Astra');
-        if (liveCallSession?.dc?.readyState === 'open' && liveCallSession.protocol === 'codex_v3') {
-          liveCallSession.dc.send(JSON.stringify({
-            type: 'session.context.append',
-            channel: 'commentary',
-            content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(d.summary_nl)}` }]
-          }));
-          liveCallSession.dc.send(JSON.stringify({
-            type: 'session.context.append',
-            channel: 'speakable',
-            content: [{ type: 'input_text', text: d.summary_nl }]
-          }));
+        if (liveCallSession?.wire?.dc?.readyState === 'open') {
+          sendExactSpeechOverLiveSession(liveCallSession.wire, d.summary_nl);
         } else {
-          enqueueSpeechClause(d.summary_nl, { reset: true, updateSubtitle: false });
+          enqueueSpeechClause(d.summary_nl, { reset: false, updateSubtitle: false });
         }
       }
     }
@@ -7373,30 +7529,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const d = await captureOrFetchVisionLook('', $('talk-input').value.trim() || 'Vertel warm en vlot in 1 of 2 Nederlandse zinnen wat je op het beeld ziet.');
       if (d.ok && d.summary_nl) {
         $('eva-subtitle').textContent = `📷 (${d.camera_label || 'Camera'}): ${d.summary_nl}`;
-        if (liveCallSession?.dc?.readyState === 'open') {
-          if (liveCallSession.protocol === 'codex_v3') {
-            liveCallSession.dc.send(JSON.stringify({
-              type: 'session.context.append',
-              channel: 'commentary',
-              content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(d.summary_nl)}` }]
-            }));
-            liveCallSession.dc.send(JSON.stringify({
-              type: 'session.context.append',
-              channel: 'speakable',
-              content: [{ type: 'input_text', text: d.summary_nl }]
-            }));
-          } else {
-            liveCallSession.dc.send(JSON.stringify({
-              type: 'conversation.item.create',
-              item: {
-                type: 'message',
-                role: 'assistant',
-                content: [{ type: 'text', text: `[Eigen camerawaarneming op ${d.camera_label || 'camera'}]: ${d.summary_nl}` }]
-              }
-            }));
-          }
+        if (liveCallSession?.wire?.dc?.readyState === 'open') {
+          sendExactSpeechOverLiveSession(liveCallSession.wire, d.summary_nl);
         } else {
-          enqueueSpeechClause(d.summary_nl, { reset: true, updateSubtitle: false });
+          enqueueSpeechClause(d.summary_nl, { reset: false, updateSubtitle: false });
         }
       } else {
         $('eva-subtitle').textContent = d.detail || 'Kon geen camerabeeld ophalen.';
@@ -7577,26 +7713,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 r.title ? `[Afgeronde achtergrondtaak: ${r.title.slice(0, 120)}]` : '[Afgeronde achtergrondtaak]',
                 cleanSummary
               );
-              if (liveCallSession?.dc?.readyState === 'open') {
-                if (liveCallSession.protocol === 'codex_v3') {
-                  liveCallSession.dc.send(JSON.stringify({
-                    type: 'session.context.append',
-                    channel: 'commentary',
-                    content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(announceTxt)}` }]
-                  }));
-                  liveCallSession.dc.send(JSON.stringify({
-                    type: 'session.context.append',
-                    channel: 'speakable',
-                    content: [{ type: 'input_text', text: announceTxt }]
-                  }));
-                } else {
-                  liveCallSession.dc.send(JSON.stringify({
-                    type: 'response.create',
-                    response: {
-                      instructions: `Vertel kort en feitelijk in het Nederlands deze achtergronduitkomst zonder vervolgvraag: "${cleanSummary.slice(0, 220)}"`
-                    }
-                  }));
-                }
+              if (shouldSpeakWorkReturnHere && liveCallSession?.wire?.dc?.readyState === 'open') {
+                sendExactSpeechOverLiveSession(liveCallSession.wire, announceTxt);
               } else if (shouldSpeakWorkReturnHere && !ttsSpeaking) {
                 enqueueSpeechClause(announceTxt, { reset: false, updateSubtitle: false });
               }
@@ -7663,8 +7781,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             }
             if (isMyDeviceTarget && kind !== 'voice_delegation' && txt && !document.hidden && !stage?.household?.guest_mode_active && !ttsSpeaking && (!liveCallSession || kind === 'work_return')) {
               waveUntil = performance.now() + 2200;
-              $('eva-subtitle').textContent = `💡 ${txt.slice(0, 260)}`;
-              enqueueSpeechClause(txt.slice(0, 240), { reset: false, updateSubtitle: false });
+              $('eva-subtitle').textContent = `💡 ${txt.slice(0, 320)}`;
+              if (liveCallSession?.wire?.dc?.readyState === 'open') {
+                sendExactSpeechOverLiveSession(liveCallSession.wire, txt);
+              } else {
+                enqueueSpeechClause(txt, { reset: false, updateSubtitle: false });
+              }
             }
           }
           if (needsStageRefresh) {

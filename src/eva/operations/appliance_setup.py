@@ -4507,6 +4507,9 @@ class ApplianceSetupService:
         }
 
     def _recent_live_speaker_match(self, *, max_age_s: float = 28.0) -> dict[str, Any] | None:
+        inflight = getattr(self, "_voice_check_inflight", None)
+        if isinstance(inflight, threading.Event) and not inflight.is_set():
+            inflight.wait(timeout=0.35)
         rec = getattr(self, "_latest_live_speaker_match", None)
         if not isinstance(rec, tuple) or len(rec) != 2:
             return None
@@ -4522,12 +4525,19 @@ class ApplianceSetupService:
         audio_pcm_b64 = str(payload.get("audio_pcm_b64") or "").strip()
         if not audio_pcm_b64:
             raise ApplianceSetupError("geen spraakopname ontvangen")
-        match = self._observe_speaker_pcm_if_valid(audio_pcm_b64)
-        if match is None:
-            raise ApplianceSetupError("stemopname was te kort voor herkenning (spreek ~2-3 sec)")
-        if match.get("status") in {"household_voice_candidate", "unknown_voice"}:
-            self._latest_live_speaker_match = (time.monotonic(), dict(match))
-            self._record_active_voice_client(payload.get("client_id"))
+        inflight_ev = threading.Event()
+        self._voice_check_inflight = inflight_ev
+        try:
+            match = self._observe_speaker_pcm_if_valid(audio_pcm_b64)
+            if match is None:
+                raise ApplianceSetupError("stemopname was te kort voor herkenning (spreek ~0,5–2 sec)")
+            if match.get("status") in {"household_voice_candidate", "unknown_voice"}:
+                self._latest_live_speaker_match = (time.monotonic(), dict(match))
+                self._record_active_voice_client(payload.get("client_id"))
+        finally:
+            inflight_ev.set()
+            if getattr(self, "_voice_check_inflight", None) is inflight_ev:
+                self._voice_check_inflight = None
         return {
             "ok": True,
             "match": match,

@@ -114,3 +114,71 @@ def test_wyoming_server_tcp_describe_and_transcribe_roundtrip() -> None:
         assert svc.calls[0]["language"] == "nl"
     finally:
         server.stop()
+
+
+def test_long_spoken_dutch_preserves_full_text_and_splits_on_sentence_boundaries() -> None:
+    from eva.operations.appliance_realtime_voice import clean_spoken_dutch, split_spoken_dutch_chunks
+
+    sentences = [
+        f"Dit is uitgebreide zin nummer {i} over de slimme thuisopstelling en het energieoverzicht van vandaag."
+        for i in range(1, 28)
+    ]
+    long_text = " ".join(sentences)
+    assert len(long_text) > 2200
+
+    cleaned = clean_spoken_dutch(long_text)
+    assert "zin nummer 1" in cleaned
+    assert "zin nummer 27" in cleaned
+    assert len(cleaned) == len(long_text)
+
+    chunks = split_spoken_dutch_chunks(long_text, max_chunk_chars=420)
+    assert len(chunks) >= 6
+    assert all(len(c) <= 420 for c in chunks)
+    assert all(c.endswith(".") for c in chunks)
+    assert " ".join(chunks) == cleaned
+
+
+def test_immersive_stage_speaker_wire_and_playback_drain_contracts() -> None:
+    from eva.adapters.api.immersive_stage_html import IMMERSIVE_STAGE_HTML
+
+    html = IMMERSIVE_STAGE_HTML
+    assert "const dc = sess.dc || sess.wire?.dc;" in html
+    assert "const proto = sess.protocol || sess.wire?.protocol || '';" in html
+    assert "sess?.flushBioVoiceCheck?.(true);" in html
+    assert "waitForWebrtcPlaybackDrain(wire" in html
+    assert "output_audio_buffer.stopped" in html
+    assert "splitIntoSpokenChunks(" in html
+    assert "Math.min(30000," not in html
+
+
+def test_multi_microphone_exemplar_diversity_and_ecapa192_matching(tmp_path: Any) -> None:
+    from eva.application.biometric_presence import LocalSpeakerBiometrics
+
+    class _StubHouseholdSettings:
+        def status(self, *, now: Any = None) -> dict[str, Any]:
+            return {
+                "members": [
+                    {"member_id": "owner-alpha", "display_name": "Eigenaar", "role": "gezinshoofd", "status": "active"},
+                    {"member_id": "family-beta", "display_name": "Gezinslid", "role": "gezin", "status": "active"},
+                ]
+            }
+
+    eng = LocalSpeakerBiometrics(tmp_path, _StubHouseholdSettings())  # type: ignore[arg-type]
+    # Enroll kitchen-mic vector + 7 repeated laptop-mic vectors for owner-alpha; kitchen exemplar must survive!
+    kitchen_vec = [1.0] + [0.0] * 63
+    laptop_vec = [0.0, 1.0] + [0.0] * 62
+    eng.enroll_embedding(member_id="owner-alpha", embedding=kitchen_vec)
+    for _ in range(7):
+        eng.enroll_embedding(member_id="owner-alpha", embedding=laptop_vec)
+
+    match_kitchen = eng.match_embedding(kitchen_vec)
+    assert match_kitchen["status"] == "household_voice_candidate"
+    assert match_kitchen["member_id"] == "owner-alpha"
+
+    # Also verify 192-D ECAPA-TDNN embedding enrollment & matching
+    ecapa_owner = [1.0] + [0.0] * 191
+    eng.enroll_embedding(member_id="owner-alpha", embedding=ecapa_owner)
+    match_ecapa = eng.match_embedding(ecapa_owner)
+    assert match_ecapa["status"] == "household_voice_candidate"
+    assert match_ecapa["space"] == "ecapa192"
+    assert match_ecapa["member_id"] == "owner-alpha"
