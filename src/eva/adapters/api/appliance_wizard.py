@@ -58,6 +58,80 @@ _STAGE_SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
 }
 
+_POCKET_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="evaG" cx="38%" cy="32%" r="68%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="55%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="#050914"/>
+  <circle cx="256" cy="256" r="168" fill="url(#evaG)"/>
+  <circle cx="212" cy="216" r="46" fill="#e0f2fe" fill-opacity="0.35"/>
+  <text x="256" y="294" text-anchor="middle" font-family="system-ui,-apple-system,sans-serif" font-size="140" font-weight="800" fill="#f8fafc">E</text>
+</svg>
+"""
+
+_POCKET_SW_JS = """/* Eva Pocket Service Worker — Offline Shell & RFC 8291/8292 Web Push */
+self.addEventListener('install', (event) => {
+  event.waitUntil(self.skipWaiting());
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(self.clients.claim());
+});
+
+self.addEventListener('push', (event) => {
+  let data = { title: 'Eva Pocket', body: 'Eva heeft een bericht voor je.', url: '/?pocket=1', tag: 'eva-pocket' };
+  try {
+    if (event.data) {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === 'object') {
+        data = Object.assign(data, parsed);
+      }
+    }
+  } catch (_e) {
+    try {
+      const txt = event.data ? event.data.text() : '';
+      if (txt) data.body = txt;
+    } catch (_e2) {}
+  }
+  event.waitUntil(
+    self.registration.showNotification(data.title || 'Eva Pocket', {
+      body: data.body || '',
+      icon: '/internal/v1/appliance/pocket-icon.svg',
+      badge: '/internal/v1/appliance/pocket-icon.svg',
+      tag: data.tag || 'eva-pocket',
+      renotify: true,
+      data: { url: data.url || '/?pocket=1' }
+    })
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetUrl = (event.notification && event.notification.data && event.notification.data.url) || '/?pocket=1';
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        if ('focus' in client) {
+          client.focus();
+          if ('navigate' in client && targetUrl) {
+            try { client.navigate(targetUrl); } catch (_e) {}
+          }
+          return;
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
+    })
+  );
+});
+"""
+
 _PAIR_HTML = """<!doctype html>
 <html lang="nl">
 <head>
@@ -1346,22 +1420,87 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
             return HTMLResponse(_PAIR_HTML, status_code=401, headers=_SECURITY_HEADERS)
         return HTMLResponse(_APP_HTML, headers=_SECURITY_HEADERS)
 
+    @app.get("/sw.js")
+    def get_pocket_service_worker(request: Request) -> Response:
+        _require_lan(request)
+        return Response(
+            content=_POCKET_SW_JS,
+            media_type="application/javascript; charset=utf-8",
+            headers={
+                "Cache-Control": "no-cache",
+                "Service-Worker-Allowed": "/",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.get("/internal/v1/appliance/pocket-icon.svg")
+    def get_pocket_icon_svg(request: Request) -> Response:
+        _require_lan(request)
+        return Response(
+            content=_POCKET_ICON_SVG,
+            media_type="image/svg+xml; charset=utf-8",
+            headers={"Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff"},
+        )
+
     @app.get("/internal/v1/appliance/pocket-manifest.json")
     def get_pocket_manifest(request: Request) -> JSONResponse:
         _require_lan(request)
         return JSONResponse(
             {
+                "id": "/?pocket=1",
                 "name": "Eva Pocket — Digitale Huisgenoot",
                 "short_name": "Eva Pocket",
+                "description": "Jouw eigen digitale huisgenoot op iPhone, Android en thuisnetwerk.",
                 "start_url": "/?pocket=1",
                 "scope": "/",
                 "display": "standalone",
+                "orientation": "portrait-primary",
                 "background_color": "#050914",
                 "theme_color": "#050914",
                 "lang": "nl-NL",
+                "icons": [
+                    {
+                        "src": "/internal/v1/appliance/pocket-icon.svg",
+                        "sizes": "any",
+                        "type": "image/svg+xml",
+                        "purpose": "any maskable",
+                    }
+                ],
             },
             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
         )
+
+    @app.get("/internal/v1/appliance/push/status")
+    async def get_web_push_status(request: Request) -> JSONResponse:
+        _require_session(request)
+        return await _acall(service.web_push_status)
+
+    @app.post("/internal/v1/appliance/push/subscribe")
+    async def post_web_push_subscribe(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(service.subscribe_web_push, await _read_json(request))
+
+    @app.post("/internal/v1/appliance/push/unsubscribe")
+    async def post_web_push_unsubscribe(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(service.unsubscribe_web_push, await _read_json(request))
+
+    @app.post("/internal/v1/appliance/push/test")
+    async def post_web_push_test(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        body: dict[str, Any] = {}
+        try:
+            raw = await request.body()
+            if raw and raw.strip():
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    body = parsed
+        except Exception:
+            body = {}
+        return await _acall(service.send_test_web_push, body)
 
     @app.get("/internal/v1/appliance/stage-assets/{asset_name}")
     def get_stage_asset(request: Request, asset_name: str) -> Response:

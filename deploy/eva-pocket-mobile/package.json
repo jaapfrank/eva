@@ -1,0 +1,20 @@
+{
+  "name": "eva-pocket-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lightweight Capacitor shell around Eva Pocket for Android (.apk) and unsigned iOS (.ipa)",
+  "scripts": {
+    "prepare:android": "npx cap add android && node scripts/configure-native.mjs android && npx cap sync android",
+    "prepare:ios": "npx cap add ios && node scripts/configure-native.mjs ios && npx cap sync ios"
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.2.0",
+    "@capacitor/app": "^6.0.2",
+    "@capacitor/core": "^6.2.0",
+    "@capacitor/ios": "^6.2.0",
+    "@capacitor/status-bar": "^6.0.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.0"
+  }
+}

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#050914" />
+  <title>Eva Pocket</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="shell">
+    <div class="orb" aria-hidden="true">E</div>
+    <h1>Eva Pocket</h1>
+    <p class="lead">
+      Verbind met jouw eigen Eva thuis via lokaal HTTPS (<code>https://eva.local:8766</code>) of je eigen Tailscale Funnel-adres.
+    </p>
+
+    <form id="connect-form" class="card" novalidate>
+      <label for="server-url">Adres van jouw Eva-server (HTTPS)</label>
+      <input
+        id="server-url"
+        type="url"
+        inputmode="url"
+        autocomplete="url"
+        placeholder="https://eva.local:8766 of https://jouw-eva.ts.net"
+        required
+      />
+      <div class="btn-row">
+        <button type="submit" id="btn-connect" class="btn-primary">Verbind met Eva Pocket</button>
+        <button type="button" id="btn-reset" class="btn-ghost" hidden>Ander adres kiezen</button>
+      </div>
+      <div id="status-msg" class="status" role="status" aria-live="polite"></div>
+    </form>
+
+    <section class="tips">
+      <h2>Tips voor eerste keer</h2>
+      <ul>
+        <li><strong>Thuis op Wi-Fi:</strong> gebruik <code>https://eva.local:8766</code> of het lokale IP-adres van Eva met poort <code>:8766</code>.</li>
+        <li><strong>Onderweg (4G/5G):</strong> gebruik jouw persoonlijke Tailscale Funnel HTTPS-adres.</li>
+        <li><strong>Spraak &amp; meldingen:</strong> geef eenmalig microfoon- en meldingentoestemming zodra Eva Pocket opent.</li>
+      </ul>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>
