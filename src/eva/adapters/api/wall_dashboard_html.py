@@ -2053,31 +2053,23 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       // Engine 1: Instant browser SpeechRecognition when supported (Chrome/Edge)
       startWallWebSpeechEngine();
 
-      // Engine 2: Zero-Network WebAudio Far-Field Pre-Amp + Limiter + Offline Vosk NL Verifier
+      // Engine 2: Zero-Network WebAudio Clean Capture + Offline Vosk NL Verifier (server handles linear peak normalization)
       const src = ctx.createMediaStreamSource(stream);
       const filter = ctx.createBiquadFilter();
       filter.type = 'highpass';
-      filter.frequency.value = 120;
-      const preamp = ctx.createGain();
-      preamp.gain.value = 3.2; // +10 dB far-field boost for normal voice at 2-4 m wall distance
-      const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -24;
-      comp.knee.value = 18;
-      comp.ratio.value = 6;
-      comp.attack.value = 0.003;
-      comp.release.value = 0.15;
+      filter.frequency.value = 100;
       const proc = ctx.createScriptProcessor(4096, 1, 1);
       const zeroGain = ctx.createGain();
       zeroGain.gain.value = 0;
       // Keep strong module-level references so Chromium/WebView never garbage-collects ScriptProcessorNode!
-      wakeNodes = { src, filter, preamp, comp, proc, zeroGain };
+      wakeNodes = { src, filter, proc, zeroGain };
 
       const ratio = (ctx.sampleRate || 48000) / 16000;
       let inSpeech = false;
       let speechChunks = [];
       let speechSamples = 0;
       let silenceFrames = 0;
-      let noiseFloor = 0.004;
+      let noiseFloor = 0.008;
       const preRoll = [];
 
       proc.onaudioprocess = (ev) => {
@@ -2096,11 +2088,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         if (captureMode === 'command') {
           cmdChunks.push(int16);
           cmdSamples += outLen;
-          const cmdThresh = Math.max(0.006, noiseFloor * 1.8);
+          const cmdThresh = Math.max(0.011, noiseFloor * 2.2);
           if (rms > cmdThresh) {
             cmdHeardSpeech = true;
             cmdSilenceFrames = 0;
-            cmdDeadlineMs = Math.max(cmdDeadlineMs, Date.now() + 2500);
+            cmdDeadlineMs = Math.min(cmdOpenedAtMs + 8500, Math.max(cmdDeadlineMs, Date.now() + 2200));
           } else if (cmdHeardSpeech) {
             cmdSilenceFrames += 1;
           }
@@ -2122,9 +2114,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
         if (!wakeEnabled || wallWebSpeechHealthy) return;
         if (!inSpeech) {
-          noiseFloor = noiseFloor * 0.97 + Math.min(rms, 0.035) * 0.03;
+          noiseFloor = noiseFloor * 0.96 + Math.min(rms, 0.08) * 0.04;
         }
-        const threshold = Math.max(0.006, noiseFloor * 1.9);
+        const threshold = Math.max(0.012, noiseFloor * 2.5);
         if (rms > threshold) {
           if (!inSpeech) {
             inSpeech = true;
@@ -2173,9 +2165,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }
       };
       src.connect(filter);
-      filter.connect(preamp);
-      preamp.connect(comp);
-      comp.connect(proc);
+      filter.connect(proc);
       proc.connect(zeroGain);
       zeroGain.connect(ctx.destination);
       $('eva-orb-btn').classList.add('listening');
@@ -2197,8 +2187,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
     if (wakeNodes) {
       try { wakeNodes.proc.disconnect(); } catch (_e) {}
-      try { if (wakeNodes.comp) wakeNodes.comp.disconnect(); } catch (_e) {}
-      try { if (wakeNodes.preamp) wakeNodes.preamp.disconnect(); } catch (_e) {}
       try { wakeNodes.filter.disconnect(); } catch (_e) {}
       try { wakeNodes.src.disconnect(); } catch (_e) {}
       wakeNodes = null;
