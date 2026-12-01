@@ -452,6 +452,7 @@ class ApplianceSetupService:
         self._auto_cycle_running = False
         self._active_foreground_work: tuple[float, str] | None = None
         self._server_boot_id: str = secrets.token_hex(6)
+        self._web_push_mgr: Any = None
         self._stage_broadcast_events: list[dict[str, Any]] = []
         self._deferred_apply_timer: threading.Timer | None = None
         self._ensure_pairing_record()
@@ -10059,6 +10060,74 @@ class ApplianceSetupService:
             self.deliver_proactive_telegram_to_owner(clean, source=source)
         except Exception:
             pass
+        try:
+            self.deliver_proactive_web_push(clean, source=source)
+        except Exception:
+            pass
+
+    def _web_push_manager(self) -> Any:
+        if self._web_push_mgr is None:
+            from eva.operations.web_push import WebPushManager
+
+            self._web_push_mgr = WebPushManager(
+                workspace_dir=self.workspace,
+                secrets_dir=self._secrets_dir(),
+                dry_run=self.dry_run_apply,
+            )
+        return self._web_push_mgr
+
+    def web_push_status(self) -> dict[str, Any]:
+        return self._web_push_manager().public_status()
+
+    def subscribe_web_push(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            return self._web_push_manager().subscribe(payload)
+        except ValueError as exc:
+            raise ApplianceSetupError(str(exc), status_code=400) from exc
+
+    def unsubscribe_web_push(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._web_push_manager().unsubscribe(payload)
+
+    def send_test_web_push(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        char_cfg = self._load_character()
+        eva_name = str(char_cfg.get("display_name") or "Eva").strip() or "Eva"
+        custom_body = str((payload or {}).get("body") or "").strip()
+        body = custom_body or f"Hoi! Pushmeldingen van {eva_name} Pocket staan actief op dit apparaat."
+        return self._web_push_manager().send_notification(
+            title=f"{eva_name} Pocket",
+            body=body,
+            url="/?pocket=1",
+            tag="eva-pocket-test",
+        )
+
+    def deliver_proactive_web_push(
+        self,
+        text: str,
+        *,
+        source: str = "autonomous_mind",
+        now_local: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Deliver a proactive notification via Eva Pocket Web Push respecting guest mode and quiet hours."""
+        from zoneinfo import ZoneInfo
+
+        clean = (text or "").strip()
+        if not clean:
+            return {"sent": 0, "reason": "empty"}
+        state = self._load_state()
+        if (state.get("living") or {}).get("guest_mode"):
+            return {"sent": 0, "reason": "guest_mode"}
+        local_dt = now_local or datetime.now(ZoneInfo("Europe/Amsterdam"))
+        hm = (local_dt.hour, local_dt.minute)
+        if hm >= (22, 30) or hm < (7, 30):
+            return {"sent": 0, "reason": "quiet_hours"}
+        char_cfg = self._load_character()
+        eva_name = str(char_cfg.get("display_name") or "Eva").strip() or "Eva"
+        return self._web_push_manager().send_notification(
+            title=eva_name,
+            body=clean[:400],
+            url="/?pocket=1",
+            tag=f"eva-{source[:24]}",
+        )
 
     def run_autonomous_mind_cycle(
         self,

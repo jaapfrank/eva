@@ -1,0 +1,118 @@
+name: Build Eva Pocket Mobile (.apk & unsigned .ipa)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "deploy/eva-pocket-mobile/**"
+      - ".github/workflows/build-eva-pocket-mobile.yml"
+  pull_request:
+    paths:
+      - "deploy/eva-pocket-mobile/**"
+      - ".github/workflows/build-eva-pocket-mobile.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-apk:
+    name: Build Android APK (Capacitor)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: deploy/eva-pocket-mobile
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Capacitor dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Generate & configure Android project
+        run: npm run prepare:android
+
+      - name: Build Android APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../eva-pocket-android.apk
+          ls -lh ../eva-pocket-android.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: eva-pocket-android-apk
+          path: deploy/eva-pocket-mobile/eva-pocket-android.apk
+          retention-days: 30
+
+  build-ios-unsigned-ipa:
+    name: Build Unsigned iOS IPA (Capacitor)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: deploy/eva-pocket-mobile
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Capacitor dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Generate & configure iOS project
+        run: npm run prepare:ios
+
+      - name: Build unsigned iOS app & package .ipa
+        run: |
+          set -euo pipefail
+          cd ios/App
+          if [ -f Podfile ]; then
+            pod install --repo-update || pod install
+          fi
+          if [ -d App.xcworkspace ]; then
+            xcodebuild -workspace App.xcworkspace \
+              -scheme App \
+              -configuration Release \
+              -sdk iphoneos \
+              -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              clean build
+          else
+            xcodebuild -project App.xcodeproj \
+              -scheme App \
+              -configuration Release \
+              -sdk iphoneos \
+              -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              clean build
+          fi
+          APP_BUNDLE="$(find build/Build/Products/Release-iphoneos -maxdepth 2 -name '*.app' -type d | head -n1)"
+          test -n "$APP_BUNDLE"
+          rm -rf Payload ../../eva-pocket-ios-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_BUNDLE" Payload/
+          zip -qry ../../eva-pocket-ios-unsigned.ipa Payload
+          ls -lh ../../eva-pocket-ios-unsigned.ipa
+
+      - name: Upload Unsigned iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: eva-pocket-ios-unsigned-ipa
+          path: deploy/eva-pocket-mobile/eva-pocket-ios-unsigned.ipa
+          retention-days: 30

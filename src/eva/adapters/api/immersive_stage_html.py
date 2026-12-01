@@ -11,6 +11,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Eva Pocket" />
+  <link rel="icon" type="image/svg+xml" href="/internal/v1/appliance/pocket-icon.svg" />
+  <link rel="apple-touch-icon" href="/internal/v1/appliance/pocket-icon.svg" />
   <link rel="manifest" href="/internal/v1/appliance/pocket-manifest.json" />
   <title>Eva — Levende Huisgenoot</title>
   <script type="importmap">
@@ -806,6 +808,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       </button>
       <button type="button" class="pill" id="btn-hud-restart-services" title="Herstart Eva's services (Core, Gateway, Worker, Telegram &amp; Wizard) netjes">
         🛠️ <span>Herstart services</span>
+      </button>
+      <button type="button" class="pill" id="btn-hud-web-push" title="Schakel Eva Pocket pushmeldingen in voor iPhone (iOS 16.4+) &amp; Android">
+        🔔 <span id="hud-web-push-label">Meldingen</span>
       </button>
       <button type="button" class="pill" id="btn-cmd-open-wizard">
         🪄 Setup-Wizard
@@ -7760,6 +7765,86 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           closeCommandPopover();
           await triggerRestart(false);
         }
+      };
+    }
+
+    function urlBase64ToUint8Array(base64String) {
+      const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+      const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+      const rawData = atob(base64);
+      const output = new Uint8Array(rawData.length);
+      for (let i = 0; i < rawData.length; i++) output[i] = rawData.charCodeAt(i);
+      return output;
+    }
+
+    let pocketSwRegistration = null;
+    async function ensurePocketServiceWorker() {
+      if (!('serviceWorker' in navigator)) return null;
+      if (pocketSwRegistration) return pocketSwRegistration;
+      try {
+        pocketSwRegistration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+        return pocketSwRegistration;
+      } catch (_e) {
+        return null;
+      }
+    }
+    ensurePocketServiceWorker();
+
+    if ($('btn-hud-web-push')) {
+      $('btn-hud-web-push').onclick = async () => {
+        const lbl = $('hud-web-push-label');
+        const isIos = /iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+        const isStandalone = window.matchMedia?.('(display-mode: standalone)')?.matches || window.navigator.standalone === true;
+        if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+          $('eva-subtitle').textContent = isIos && !isStandalone
+            ? '📱 Voor iPhone-pushmeldingen: tik op Deel → "Zet op beginscherm" en open Eva Pocket vanaf je beginscherm.'
+            : '🔔 Pushmeldingen vereisen HTTPS en een moderne browser (iOS 16.4+ PWA / Android Chrome).';
+          closeCommandPopover();
+          return;
+        }
+        try {
+          if (lbl) lbl.textContent = 'Activeren…';
+          const perm = await Notification.requestPermission();
+          if (perm !== 'granted') {
+            if (lbl) lbl.textContent = 'Meldingen';
+            $('eva-subtitle').textContent = '🔔 Meldingen niet toegestaan door browser/toestel.';
+            closeCommandPopover();
+            return;
+          }
+          const reg = await ensurePocketServiceWorker();
+          if (!reg) throw new Error('sw_unavailable');
+          await navigator.serviceWorker.ready;
+          const stRes = await fetch('/internal/v1/appliance/push/status');
+          const stData = await stRes.json();
+          const vapidPub = String(stData.vapid_public_key || '').trim();
+          if (!vapidPub) throw new Error('no_vapid_key');
+          let sub = await reg.pushManager.getSubscription();
+          if (!sub) {
+            sub = await reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: urlBase64ToUint8Array(vapidPub)
+            });
+          }
+          const label = /iPhone|iPad/i.test(navigator.userAgent || '')
+            ? 'Eva Pocket iPhone'
+            : (/Android/i.test(navigator.userAgent || '') ? 'Eva Pocket Android' : 'Eva Browser');
+          await fetch('/internal/v1/appliance/push/subscribe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ subscription: sub.toJSON(), label })
+          });
+          await fetch('/internal/v1/appliance/push/test', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({})
+          });
+          if (lbl) lbl.textContent = 'Meldingen AAN';
+          $('eva-subtitle').textContent = '🔔 Pushmeldingen actief! Testmelding verstuurd naar dit apparaat.';
+        } catch (_e) {
+          if (lbl) lbl.textContent = 'Meldingen';
+          $('eva-subtitle').textContent = '🔔 Kon pushmeldingen niet activeren (controleer HTTPS-verbinding).';
+        }
+        closeCommandPopover();
       };
     }
     $('btn-wake-sentinel').onclick = () => toggleWakeSentinel();
