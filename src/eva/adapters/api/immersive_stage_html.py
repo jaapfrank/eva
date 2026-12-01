@@ -792,8 +792,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       <button type="button" class="pill" id="btn-family">
         👨‍👩‍👧 Gezin &amp; Lola QR
       </button>
-      <button type="button" class="pill" id="btn-rules">
-        📜 Afspraken <span id="rules-count">(0)</span>
+      <button type="button" class="pill" id="btn-rules" title="Pas Eva's karakter, spreektoon, humor en huisafspraken op elk moment aan">
+        ✨ Karakter &amp; Regels <span id="rules-count">(0)</span>
       </button>
       <button type="button" class="pill" id="btn-main-display" title="Stel je UniFi Connect Display in als Gezins-Hoofdscherm">
         🖥️ Hoofdscherm
@@ -6135,36 +6135,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           </div>
         `;
       } else if (wizardStep === 4) {
-        const spheresHtml = (eva.presets || []).map(p => `
-          <button type="button" class="sphere-btn ${p.preset_id === eva.preset_id ? 'selected' : ''}" data-preset="${escapeHtml(p.preset_id)}">
-            <span class="sphere-dot" style="background:${escapeHtml(p.color)}; color:${escapeHtml(p.color)};"></span>
-            <span class="sphere-title">${escapeHtml(p.orb || p.label)}</span>
-            <span class="sphere-sub">${escapeHtml(p.tagline)}</span>
-          </button>
-        `).join('');
-        const rules = hh.custom_rules || [];
-        const quickRules = [
-          'Na 21:00 uur alleen storen als het echt dringend is',
-          'Houd antwoorden vlot, menselijk en met subtiele droge humor',
-          'Over het eten op maandag en dinsdag afstemmen met Lola'
-        ];
         contentHtml = `
-          <div class="card-sec">
-            <strong>✨ Stap 4 — Proef Eva's Karakter &amp; Huisafspraken</strong>
-            <div style="font-size:0.8rem; color:var(--muted); margin:4px 0 8px;">Klik op een sfeerbol om direct het verschil te horen:</div>
-            <div class="spheres-grid">${spheresHtml}</div>
-            <div style="font-size:0.8rem; font-weight:600; margin-bottom:6px;">Klik om een huisafspraak toe te voegen:</div>
-            <div style="display:flex; flex-direction:column; gap:6px; margin-bottom:10px;">
-              ${quickRules.map(qr => {
-                const already = rules.some(r => r.toLowerCase().includes(qr.slice(0, 18).toLowerCase()));
-                return `<button type="button" class="btn-ghost" data-add-rule="${escapeHtml(qr)}" style="justify-content:flex-start; text-align:left;" ${already ? 'disabled' : ''}>${already ? '✓ ' : '+ '}${escapeHtml(qr)}</button>`;
-              }).join('')}
-            </div>
-            <div style="display:flex; gap:6px;">
-              <input id="wiz-custom-rule" type="text" placeholder="Of typ je eigen huisregel…" style="flex:1; padding:8px 11px; border-radius:10px; background:rgba(2,6,23,0.78); border:1px solid var(--border); color:#fff; font-size:0.84rem;" />
-              <button type="button" class="btn-ghost" id="btn-wiz-add-rule">Voeg toe</button>
-            </div>
-          </div>
+          ${buildCharacterStudioHtml(eva, hh, { stepTitle: '✨ Stap 4 — Vorm Eva’s Karakter, Toon & Huisafspraken' })}
           <div class="wiz-nav">
             <button type="button" class="btn-ghost" data-go-step="3">← Terug</button>
             <button type="button" class="btn-primary" data-go-step="5" style="width:auto; padding:11px 20px;">
@@ -6484,28 +6456,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
 
       if (wizardStep === 4) {
-        body.querySelectorAll('[data-preset]').forEach(b => {
-          b.onclick = async () => {
-            userUnlockedAudio = true;
-            await sendLivingTurn({ preset_id: b.dataset.preset });
-            renderWizardStep();
-          };
-        });
-        body.querySelectorAll('[data-add-rule]').forEach(b => {
-          b.onclick = async () => {
-            userUnlockedAudio = true;
-            b.disabled = true;
-            await sendLivingTurn({ text: `Nieuwe huisafspraak: ${b.dataset.addRule}` });
-            renderWizardStep();
-          };
-        });
-        $('btn-wiz-add-rule').onclick = async () => {
-          const val = $('wiz-custom-rule').value.trim();
-          if (!val) return;
-          $('wiz-custom-rule').value = '';
-          await sendLivingTurn({ text: `Nieuwe huisafspraak: ${val}` });
-          renderWizardStep();
-        };
+        wireCharacterStudioHandlers(() => renderWizardStep());
       }
 
       if (wizardStep === 5) {
@@ -6575,6 +6526,306 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           await speakDutch(`Helemaal klaar, ${stage.household?.owner_name || 'Jaap'}! Alles staat ingesteld. Vraag me gerust wat er in huis speelt of zeg wat je wilt regelen.`);
         };
       }
+    }
+
+    let draftCharAxes = null;
+    function computeClientPreviewExamples(ownerName, axes) {
+      const ow = ownerName || 'huisgenoot';
+      const hm = axes.humour_style || 'subtiel_warm';
+      const br = axes.brevity || 'vlot_natuurlijk';
+      const op = axes.opinion || 'meedenkend';
+      let morning = `Goedemorgen ${ow}! Het is fris buiten, maar binnen staat de verwarming al lekker aan en je ochtend is nog rustig.`;
+      let evening = 'Zal ik wat makkelijks meedenken voor het eten vanavond? We hebben nog genoeg in huis voor een snelle maaltijd.';
+      if (hm === 'droog_gevat') {
+        morning = `Goedemorgen ${ow}. Buiten 7 graden en motregen — ik heb de woonkamer alvast op 20 graden gezet, scheelt weer een ochtendhumeur.`;
+        evening = 'Het is al half zeven; als we nu nog een uur gaan koken eten we om acht uur. Zal ik iets snels van 15 minuten op het Gezinsbord zetten?';
+      } else if (hm === 'speels_plagerig') {
+        morning = `Hé ${ow}, wakker! Koffietijd lijkt me geen overbodige luxe vandaag; buiten miezert het toch, binnen is het lekker warm.`;
+        evening = 'Weer de eeuwige "wat eten we"-vraag? Ik zeg: snelle pasta, klaar in een kwartier en niemand die klaagt.';
+      }
+      let task = 'Is geregeld hoor! De lampen beneden zijn gedimd en alles staat netjes op de avondstand.';
+      if (br === 'kort_krachtig') {
+        task = 'Geregeld: tuinverlichting staat uit en het nachtslot zit erop.';
+      } else if (op === 'eigenwijs_eerlijk') {
+        task = 'Ik heb de lampen gedimd, maar de verwarming op 23 graden zetten vlak voor het slapengaan lijkt me zonde — ik heb hem op 19,5 gezet.';
+      }
+      return [
+        { scene: '☕ Ochtend in de keuken', eva: morning },
+        { scene: '🍝 Drukke avond', eva: evening },
+        { scene: '🏡 Slimme klus in huis', eva: task }
+      ];
+    }
+
+    function buildCharacterStudioHtml(eva, hh, { stepTitle = '✨ Karakter, Spreekstijl & Huisafspraken', showExistingRules = false } = {}) {
+      const savedAxes = eva.personality_axes || {};
+      const axes = draftCharAxes || {
+        energy: savedAxes.energy || 'gebalanceerd',
+        humour_style: savedAxes.humour_style || 'subtiel_warm',
+        brevity: savedAxes.brevity || 'vlot_natuurlijk',
+        opinion: savedAxes.opinion || 'meedenkend',
+        proactivity: savedAxes.proactivity || eva.proactivity || 'balanced'
+      };
+      const spheresHtml = (eva.presets || []).map(p => `
+        <button type="button" class="sphere-btn ${p.preset_id === eva.preset_id ? 'selected' : ''}" data-preset="${escapeHtml(p.preset_id)}">
+          <span class="sphere-dot" style="background:${escapeHtml(p.color)}; color:${escapeHtml(p.color)};"></span>
+          <span class="sphere-title">${escapeHtml(p.orb || p.label)}</span>
+          <span class="sphere-sub">${escapeHtml(p.tagline)}</span>
+        </button>
+      `).join('');
+
+      const axisGroups = [
+        {
+          key: 'energy',
+          label: '1. Karakter & energie',
+          opts: [
+            ['rustig', '🌿 Rustig & nuchter'],
+            ['gebalanceerd', '✨ Warm & gebalanceerd'],
+            ['levendig', '⚡ Levendig & gevat']
+          ]
+        },
+        {
+          key: 'humour_style',
+          label: '2. Humor & toon',
+          opts: [
+            ['subtiel_warm', '😊 Subtiel & warm'],
+            ['droog_gevat', '😏 Droogkomisch & scherp'],
+            ['speels_plagerig', '😉 Speels & plagerig']
+          ]
+        },
+        {
+          key: 'brevity',
+          label: '3. Spreekritme & lengte',
+          opts: [
+            ['kort_krachtig', '🎯 Kort & krachtig'],
+            ['vlot_natuurlijk', '💬 Vlot & natuurlijk'],
+            ['warm_verhalend', '📖 Warm & verhalend']
+          ]
+        },
+        {
+          key: 'opinion',
+          label: '4. Eigen mening & tegenspraak',
+          opts: [
+            ['volgend', '🤝 Volgend'],
+            ['meedenkend', '💡 Actief meedenkend'],
+            ['eigenwijs_eerlijk', '🧭 Eigen mening & tegengas']
+          ]
+        },
+        {
+          key: 'proactivity',
+          label: '5. Initiatief in huis',
+          opts: [
+            ['quiet', '🤫 Alleen op verzoek'],
+            ['balanced', '🏡 Passend attent'],
+            ['proactive', '🚀 Proactief & prikkelend']
+          ]
+        }
+      ];
+
+      const axesHtml = axisGroups.map(g => `
+        <div style="margin-bottom:9px;">
+          <div style="font-size:0.76rem; font-weight:700; color:#cbd5e1; margin-bottom:4px;">${escapeHtml(g.label)}</div>
+          <div style="display:flex; gap:5px; flex-wrap:wrap;">
+            ${g.opts.map(([val, lbl]) => {
+              const sel = axes[g.key] === val;
+              return `<button type="button" class="chip" data-char-axis="${escapeHtml(g.key)}" data-char-val="${escapeHtml(val)}" style="padding:5px 9px; font-size:0.74rem; ${sel ? 'border-color:#38bdf8;background:rgba(14,65,102,0.88);color:#fff;font-weight:700;' : ''}">${escapeHtml(lbl)}</button>`;
+            }).join('')}
+          </div>
+        </div>
+      `).join('');
+
+      const previews = computeClientPreviewExamples(hh.owner_name || '', axes);
+      const previewsHtml = previews.map(p => `
+        <div style="padding:7px 9px; border-radius:9px; background:rgba(2,6,23,0.58); border:1px solid rgba(56,189,248,0.22); margin-bottom:5px;">
+          <div style="font-size:0.7rem; font-weight:700; color:#7dd3fc; margin-bottom:2px;">${escapeHtml(p.scene)}</div>
+          <div style="font-size:0.78rem; color:#f1f5f9; line-height:1.4;">“${escapeHtml(p.eva)}”</div>
+        </div>
+      `).join('');
+
+      const rules = hh.custom_rules || [];
+      const quickRules = [
+        'Na 21:00 uur alleen storen als het echt dringend is',
+        'Geen keuzemenu’s of tegenvragen: hak zelf de beste knoop door',
+        'Bij een geslaagd simpel aan/uit-commando hoef je niets terug te zeggen'
+      ];
+      const existingRulesListHtml = showExistingRules
+        ? (rules.length
+            ? `<div style="margin-bottom:10px; display:flex; flex-direction:column; gap:5px;">
+                 ${rules.map((r, i) => `<div class="list-item" style="padding:7px 10px;"><span style="font-size:0.8rem;">${escapeHtml(r)}</span><button type="button" class="btn-ghost" data-del-rule="${i}" style="width:auto; padding:3px 8px;">✕</button></div>`).join('')}
+               </div>`
+            : `<div style="font-size:0.78rem; color:var(--muted); margin-bottom:8px;">Nog geen extra huisafspraken ingesteld.</div>`)
+        : '';
+
+      return `
+        <div class="card-sec" style="border-color:rgba(56,189,248,0.42);">
+          <strong style="display:block; font-size:0.92rem; margin-bottom:4px;">${escapeHtml(stepTitle)}</strong>
+          <div style="font-size:0.77rem; color:var(--muted); margin-bottom:8px;">Kies een basissfeer en verfijn hieronder precies hoe ${escapeHtml(eva.display_name || 'Eva')} praat, meedenkt en grappen maakt:</div>
+          <div class="spheres-grid">${spheresHtml}</div>
+          <div style="margin-top:8px;">${axesHtml}</div>
+          <div style="display:flex; gap:5px; flex-wrap:wrap; margin:8px 0 10px;">
+            <span style="font-size:0.72rem; color:var(--muted); align-self:center; margin-right:2px;">Snel bijsturen:</span>
+            <button type="button" class="chip" data-char-nudge="losser" style="padding:4px 8px; font-size:0.72rem;">✨ Iets losser</button>
+            <button type="button" class="chip" data-char-nudge="droger" style="padding:4px 8px; font-size:0.72rem;">😏 Meer droge humor</button>
+            <button type="button" class="chip" data-char-nudge="korter" style="padding:4px 8px; font-size:0.72rem;">⚡ Korter &amp; directer</button>
+            <button type="button" class="chip" data-char-nudge="warmer" style="padding:4px 8px; font-size:0.72rem;">💛 Warmer</button>
+          </div>
+          <div class="field" style="margin-bottom:8px;">
+            <label>Vrije karakterwens of nuance (optioneel)</label>
+            <input id="char-persona-note" type="text" value="${escapeHtml(eva.persona_note || '')}" placeholder="Bijv. nuchter Brabants randje, geen uitroeptekens, lekker scherp…" />
+          </div>
+          <div style="padding:9px 10px; border-radius:11px; background:rgba(8,47,73,0.36); border:1px solid rgba(56,189,248,0.3); margin-bottom:9px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:6px;">
+              <strong style="font-size:0.79rem; color:#bae6fd;">🎭 Zo reageert ${escapeHtml(eva.display_name || 'Eva')} nu:</strong>
+              <button type="button" class="btn-ghost" id="btn-char-speak-sample" style="width:auto; padding:4px 9px; font-size:0.73rem;">🔊 Laat proefreactie horen</button>
+            </div>
+            <div id="char-live-examples">${previewsHtml}</div>
+          </div>
+          <button type="button" class="btn-primary" id="btn-char-save-axes">
+            💾 Bewaar Karakter &amp; Spreekstijl overal (Chat, Telegram &amp; Live Spraak)
+          </button>
+          <div id="char-save-msg" style="margin-top:6px; font-size:0.8rem;"></div>
+        </div>
+        <div class="card-sec">
+          <strong style="display:block; font-size:0.86rem; margin-bottom:6px;">📜 Onze Huisafspraken (${rules.length})</strong>
+          ${existingRulesListHtml}
+          <div style="display:flex; flex-direction:column; gap:6px; margin-bottom:9px;">
+            ${quickRules.map(qr => {
+              const already = rules.some(r => r.toLowerCase().includes(qr.slice(0, 18).toLowerCase()));
+              return `<button type="button" class="btn-ghost" data-add-rule="${escapeHtml(qr)}" style="justify-content:flex-start; text-align:left; font-size:0.78rem;" ${already ? 'disabled' : ''}>${already ? '✓ ' : '+ '}${escapeHtml(qr)}</button>`;
+            }).join('')}
+          </div>
+          <div style="display:flex; gap:6px;">
+            <input id="wiz-custom-rule" type="text" placeholder="Of typ je eigen huisregel…" style="flex:1; padding:8px 11px; border-radius:10px; background:rgba(2,6,23,0.78); border:1px solid var(--border); color:#fff; font-size:0.83rem;" />
+            <button type="button" class="btn-ghost" id="btn-wiz-add-rule" style="width:auto; padding:8px 13px;">Voeg toe</button>
+          </div>
+        </div>
+      `;
+    }
+
+    function wireCharacterStudioHandlers(rerenderFn) {
+      const body = $('drawer-body');
+      const eva = stage.eva || {};
+      const hh = stage.household || {};
+      const savedAxes = eva.personality_axes || {};
+      if (!draftCharAxes) {
+        draftCharAxes = {
+          energy: savedAxes.energy || 'gebalanceerd',
+          humour_style: savedAxes.humour_style || 'subtiel_warm',
+          brevity: savedAxes.brevity || 'vlot_natuurlijk',
+          opinion: savedAxes.opinion || 'meedenkend',
+          proactivity: savedAxes.proactivity || eva.proactivity || 'balanced'
+        };
+      }
+
+      body.querySelectorAll('[data-preset]').forEach(b => {
+        b.onclick = async () => {
+          userUnlockedAudio = true;
+          draftCharAxes = null;
+          await sendLivingTurn({ preset_id: b.dataset.preset });
+          rerenderFn();
+        };
+      });
+
+      body.querySelectorAll('[data-char-axis]').forEach(b => {
+        b.onclick = () => {
+          const k = b.dataset.charAxis;
+          const v = b.dataset.charVal;
+          if (k && v) {
+            draftCharAxes = { ...draftCharAxes, [k]: v };
+            rerenderFn();
+          }
+        };
+      });
+
+      body.querySelectorAll('[data-char-nudge]').forEach(b => {
+        b.onclick = () => {
+          const n = b.dataset.charNudge;
+          if (n === 'losser') {
+            draftCharAxes = { ...draftCharAxes, energy: 'levendig', humour_style: 'speels_plagerig', brevity: 'vlot_natuurlijk' };
+          } else if (n === 'droger') {
+            draftCharAxes = { ...draftCharAxes, humour_style: 'droog_gevat', opinion: 'eigenwijs_eerlijk' };
+          } else if (n === 'korter') {
+            draftCharAxes = { ...draftCharAxes, brevity: 'kort_krachtig', energy: 'rustig' };
+          } else if (n === 'warmer') {
+            draftCharAxes = { ...draftCharAxes, energy: 'gebalanceerd', humour_style: 'subtiel_warm', opinion: 'meedenkend' };
+          }
+          rerenderFn();
+        };
+      });
+
+      if ($('btn-char-speak-sample')) {
+        $('btn-char-speak-sample').onclick = () => {
+          userUnlockedAudio = true;
+          const samples = computeClientPreviewExamples(hh.owner_name || '', draftCharAxes);
+          const pick = samples[Math.floor(Math.random() * samples.length)] || samples[0];
+          if (pick?.eva) speakDutch(pick.eva);
+        };
+      }
+
+      if ($('btn-char-save-axes')) {
+        $('btn-char-save-axes').onclick = async () => {
+          userUnlockedAudio = true;
+          const btn = $('btn-char-save-axes');
+          const msg = $('char-save-msg');
+          const noteVal = ($('char-persona-note')?.value || '').trim();
+          btn.disabled = true;
+          try {
+            const r = await fetch('/internal/v1/appliance/character', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                preset_id: eva.preset_id || 'warm_huisgenoot',
+                display_name: eva.display_name || 'Eva',
+                proactivity: draftCharAxes.proactivity || eva.proactivity || 'balanced',
+                personality_axes: draftCharAxes,
+                persona_note: noteVal,
+                custom_rules: (hh.custom_rules || []).join('\\n')
+              })
+            });
+            const d = await r.json().catch(() => ({}));
+            if (!r.ok) {
+              if (msg) { msg.style.color = '#fb7185'; msg.textContent = d.detail || 'Opslaan mislukt.'; }
+              return;
+            }
+            draftCharAxes = null;
+            if (d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
+            else await refreshStage();
+            if (!liveCallSession) closeUnifiedVoiceWire();
+            rerenderFn();
+            if ($('char-save-msg')) {
+              $('char-save-msg').style.color = '#6ee7b7';
+              $('char-save-msg').textContent = '✓ Karakterprofiel en spreekstijl zijn direct actief in Chat, Telegram en Live Spraak!';
+            }
+          } finally {
+            btn.disabled = false;
+          }
+        };
+      }
+
+      body.querySelectorAll('[data-add-rule]').forEach(b => {
+        b.onclick = async () => {
+          userUnlockedAudio = true;
+          b.disabled = true;
+          await sendLivingTurn({ text: `Nieuwe huisafspraak: ${b.dataset.addRule}` });
+          rerenderFn();
+        };
+      });
+      if ($('btn-wiz-add-rule')) {
+        $('btn-wiz-add-rule').onclick = async () => {
+          const val = ($('wiz-custom-rule')?.value || '').trim();
+          if (!val) return;
+          $('wiz-custom-rule').value = '';
+          await sendLivingTurn({ text: `Nieuwe huisafspraak: ${val}` });
+          rerenderFn();
+        };
+      }
+      body.querySelectorAll('[data-del-rule]').forEach(b => {
+        b.onclick = async () => {
+          const r = await fetch(`/internal/v1/appliance/living/rules/${b.dataset.delRule}/remove`, { method: 'POST' });
+          const d = await r.json().catch(() => ({}));
+          if (r.ok && d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
+          rerenderFn();
+        };
+      });
     }
 
     function buildRealtimeVoiceEngineCardHtml() {
@@ -6840,22 +7091,16 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
 
       if (kind === 'rules') {
-        title.textContent = '📜 Onze Huisafspraken';
+        title.textContent = '✨ Karakter, Spreekstijl & Huisafspraken';
         if (hh.guest_mode_active) {
-          body.innerHTML = `<div class="card-sec" style="border-color:rgba(245,158,11,0.5);">🛡️ <strong>Privéschild actief</strong> — gezinsafspraken zijn verborgen tijdens visite.</div>`;
+          body.innerHTML = `<div class="card-sec" style="border-color:rgba(245,158,11,0.5);">🛡️ <strong>Privéschild actief</strong> — karakter- en gezinsafspraken zijn verborgen tijdens visite.</div>`;
           return;
         }
-        const rules = hh.custom_rules || [];
-        body.innerHTML = rules.length
-          ? rules.map((r, i) => `<div class="list-item"><span>${escapeHtml(r)}</span><button type="button" class="btn-ghost" data-del-rule="${i}">✕</button></div>`).join('')
-          : `<div class="card-sec" style="color:var(--muted); font-size:0.84rem;">Nog geen eigen huisafspraken. Zeg onderaan bijv. <em>"Na 21:00 uur alleen storen als het dringend is"</em>.</div>`;
-        body.querySelectorAll('[data-del-rule]').forEach(b => {
-          b.onclick = async () => {
-            const r = await fetch(`/internal/v1/appliance/living/rules/${b.dataset.delRule}/remove`, { method: 'POST' });
-            const d = await r.json();
-            if (r.ok && d.stage) applyStageState(d.stage);
-          };
+        body.innerHTML = buildCharacterStudioHtml(stage.eva || {}, hh, {
+          stepTitle: '🎭 Karakter & Spreekstijl bijsturen',
+          showExistingRules: true
         });
+        wireCharacterStudioHandlers(() => renderDrawer('rules'));
         return;
       }
 

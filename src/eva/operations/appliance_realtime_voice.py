@@ -313,20 +313,36 @@ def pick_dutch_filler_phrase(user_text: str, owner_name: str = "Jaap") -> str:
     return options[idx]
 
 
+def _load_live_character_voice_fallback() -> dict[str, Any]:
+    mp_dir_raw = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
+    mp_dir = Path(mp_dir_raw) if mp_dir_raw else Path("/var/lib/eva2-local/work/model-providers")
+    raw = _read_voice_json_mtime_cached(mp_dir / "eva-character-live.json")
+    return raw if isinstance(raw, dict) else {}
+
+
 def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     """Build Eva's full-duplex Dutch system instructions grounded in her household & connected tools."""
-    eva = stage_snapshot.get("eva") or {}
+    eva = dict(stage_snapshot.get("eva") or {})
+    live_char = _load_live_character_voice_fallback()
     hh = stage_snapshot.get("household") or {}
     sh = (stage_snapshot.get("channels") or {}).get("smart_home") or {}
     integ = stage_snapshot.get("integrations") or {}
 
-    eva_name = str(eva.get("display_name") or "Eva")
+    eva_name = str(eva.get("display_name") or live_char.get("display_name") or "Eva")
     owner_name = str(hh.get("owner_name") or "Jaap")
     family = [str(x) for x in (hh.get("family_members") or []) if str(x).strip()]
     fam_str = f" en zijn gezinsleden ({', '.join(family)})" if family else ""
-    temperament = ", ".join(str(x) for x in (eva.get("temperament") or ["warm", "betrokken", "nuchter"]))
-    voice_qualities = ", ".join(str(x) for x in (eva.get("voice_qualities") or ["warm", "natuurlijk", "vlot"]))
-    humour = str(eva.get("humour") or "subtiele, warme Nederlandse humor")
+    temperament = ", ".join(str(x) for x in (eva.get("temperament") or live_char.get("temperament") or ["warm", "betrokken", "nuchter"]))
+    voice_qualities = ", ".join(str(x) for x in (eva.get("voice_qualities") or live_char.get("voice_qualities") or ["warm", "natuurlijk", "vlot"]))
+    humour = str(eva.get("humour") or live_char.get("humour") or "subtiele, warme Nederlandse humor")
+    persona_summary = str(eva.get("persona_summary") or live_char.get("persona_summary") or "").strip()
+    tone_guidelines = str(eva.get("tone_guidelines") or live_char.get("tone_guidelines") or "").strip()
+    raw_examples = eva.get("example_responses") or live_char.get("example_responses") or []
+    example_lines = [
+        f"{ex.get('scene')}: \"{str(ex.get('eva')).strip()[:180]}\""
+        for ex in raw_examples[:3]
+        if isinstance(ex, Mapping) and str(ex.get("eva") or "").strip()
+    ]
     rules = [str(r) for r in (hh.get("custom_rules") or [])[:10]]
     guest_on = bool(hh.get("guest_mode_active", False))
 
@@ -383,6 +399,9 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     lines = [
         f"Je bent {eva_name}, de levende, warme en slimme digitale huisgenoot van {owner_name}{fam_str}.",
         f"Karakter & spreekstijl: {temperament}. Stemkwaliteit & klankprofiel: {voice_qualities}. Humor: {humour}.",
+        *([f"JOUW KARAKTERKERN: {persona_summary}"] if persona_summary else []),
+        *([f"JOUW TOON & RITME: {tone_guidelines}"] if tone_guidelines else []),
+        *([f"VOORBEELDEN VAN JOUW EIGEN TOON (spiegel deze sfeer, kopieer niet letterlijk): {' | '.join(example_lines)}"] if example_lines else []),
         "BELANGRIJKE SPREEKREGELS VOOR DIT DOORLOPENDE LIVE GESPREK:",
         "1. Spreek 100% natuurlijk, warm, vlot en menselijk Nederlands (Nederland), precies zoals een echte huisgenoot in de kamer praat — nooit stijf, nooit opgesomd met bulletpoints en nooit als een robot.",
         "2. Houd je gesproken antwoorden lekker vlot en bondig (meestal 1 tot 3 zinnen), zodat het een echt vlot heen-en-weer gesprek blijft.",
@@ -411,21 +430,33 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
 
 def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     """Build concise Dutch instructions tailored to Codex `v3` WebRTC internal delegation."""
-    eva = stage_snapshot.get("eva") or {}
+    eva = dict(stage_snapshot.get("eva") or {})
+    live_char = _load_live_character_voice_fallback()
     hh = stage_snapshot.get("household") or {}
-    eva_name = str(eva.get("display_name") or "Eva")
+    eva_name = str(eva.get("display_name") or live_char.get("display_name") or "Eva")
     owner_name = str(hh.get("owner_name") or "Jaap")
     family = [str(x) for x in (hh.get("family_members") or []) if str(x).strip()]
     fam_str = f" en {', '.join(family)}" if family else ""
-    temperament = ", ".join(str(x) for x in (eva.get("temperament") or ["warm", "betrokken", "nuchter"]))
-    voice_qualities = ", ".join(str(x) for x in (eva.get("voice_qualities") or ["warm", "natuurlijk", "vlot"]))
-    humour = str(eva.get("humour") or "subtiele, warme Nederlandse humor")
+    temperament = ", ".join(str(x) for x in (eva.get("temperament") or live_char.get("temperament") or ["warm", "betrokken", "nuchter"]))
+    voice_qualities = ", ".join(str(x) for x in (eva.get("voice_qualities") or live_char.get("voice_qualities") or ["warm", "natuurlijk", "vlot"]))
+    humour = str(eva.get("humour") or live_char.get("humour") or "subtiele, warme Nederlandse humor")
+    persona_summary = str(eva.get("persona_summary") or live_char.get("persona_summary") or "").strip()
+    tone_guidelines = str(eva.get("tone_guidelines") or live_char.get("tone_guidelines") or "").strip()
+    raw_examples = eva.get("example_responses") or live_char.get("example_responses") or []
+    example_lines = [
+        f"{ex.get('scene')}: \"{str(ex.get('eva')).strip()[:160]}\""
+        for ex in raw_examples[:2]
+        if isinstance(ex, Mapping) and str(ex.get("eva") or "").strip()
+    ]
     rules = [str(r) for r in (hh.get("custom_rules") or [])[:8]]
     guest_on = bool(hh.get("guest_mode_active", False))
 
     lines = [
         f"Je bent {eva_name}, de warme, vlotte digitale huisgenoot van {owner_name}{fam_str}.",
         f"Karakter: {temperament}. Stemprofiel & klank: {voice_qualities}. Humor: {humour}.",
+        *([f"Karakterkern: {persona_summary}"] if persona_summary else []),
+        *([f"Toon & spreekritme: {tone_guidelines}"] if tone_guidelines else []),
+        *([f"Voorbeelden van jouw toon: {' | '.join(example_lines)}"] if example_lines else []),
         "Spreek altijd natuurlijk, warm, bondig Nederlands (Nederland) in de ik-vorm, zonder robottoon of opsommingen.",
         "Je gekoppelde backend is jouw eigen brein, geheugen, Home Assistant, camera's, kluis, modules en zelfbouw-vaardigheden — nooit een andere assistent.",
         "Reageer op begroetingen, bedankjes, gezellige korte praatjes en afscheid direct en natuurlijk zonder delegatie. Zegt de spreker 'doei', 'tot zo', 'we sluiten het gesprek' of 'stop het gesprek'? Zeg dan in één heel korte zin gedag (bijv. 'Doei Jaap, tot straks!') zonder vervolgvraag, zodat het gesprek direct sluit.",

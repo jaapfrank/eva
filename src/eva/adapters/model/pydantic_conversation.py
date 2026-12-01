@@ -4570,6 +4570,7 @@ class PydanticConversationModel:
                     "- Initiatief: " + "; ".join(pack.initiative_preferences),
                     "- Vermijd zichtbaar deze systeemwoorden: "
                     + ", ".join(pack.voice_style.forbidden_wording),
+                    "- Klink als een karaktervolle huisgenoot en nooit als een formele klantenservice of stijve helpdesk.",
                     f"- Maximaal {pack.voice_style.maximum_paragraphs} alinea's.",
                 )
             )
@@ -4985,6 +4986,7 @@ class PydanticConversationModel:
             "aanbod toe, tenzij daarom wordt gevraagd. Claim een handeling alleen met "
             "werkelijk bewijs.\n\n"
             f"{self._identity_instructions(identity)}"
+            f"{_live_eva_profile_instructions()}"
             f"Antwoord in maximaal {identity.maximum_reply_words} woorden. "
             "Een lagere, toepasselijke expliciete woordlimiet van deze persoon gaat "
             "voor deze algemene bovengrens. Houd ook expliciete opmaakverboden aan; "
@@ -5004,6 +5006,113 @@ class PydanticConversationModel:
             f"{dynamic_action_guidance}"
             f"{spoken_contract}"
         )
+
+
+_LIVE_CHARACTER_CACHE_LOCK = threading.Lock()
+_LIVE_CHARACTER_CACHE: dict[str, tuple[float, int, dict[str, Any]]] = {}
+_TECH_HOUSEHOLD_RULE_PREFIXES = (
+    "het kerngezin bestaat uitsluitend uit",
+    "andere personen (buren, familie, bezoekers",
+    "val het gezin niet lastig met losse",
+    "niet overleggen maar direct doen:",
+    "eigen omgeving:",
+    "home assistant:",
+    "koppelingen & kluis:",
+    "zelfbouw & onderzoek",
+    "los-het-zelf-op keten",
+    "aide² zelfherstel",
+    "eigen eva-modules",
+)
+
+
+def _read_live_json_cached(path: Path) -> dict[str, Any] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = str(path)
+    with _LIVE_CHARACTER_CACHE_LOCK:
+        hit = _LIVE_CHARACTER_CACHE.get(key)
+        if hit is not None and hit[0] == st.st_mtime and hit[1] == st.st_size:
+            return hit[2]
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    with _LIVE_CHARACTER_CACHE_LOCK:
+        if len(_LIVE_CHARACTER_CACHE) > 16:
+            _LIVE_CHARACTER_CACHE.clear()
+        _LIVE_CHARACTER_CACHE[key] = (st.st_mtime, st.st_size, parsed)
+    return parsed
+
+
+def _live_eva_profile_instructions() -> str:
+    """Load `eva-character-live.json` + `household-head-state.json` (`eva_profile`) in <0.1ms for Core & Telegram."""
+    mp_raw = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
+    if not mp_raw:
+        return ""
+    mp_dir = Path(mp_raw)
+    live_char = _read_live_json_cached(mp_dir / "eva-character-live.json")
+    hh_state = _read_live_json_cached(mp_dir / "household-head-state.json")
+    eva_prof = hh_state.get("eva_profile") if isinstance(hh_state, dict) else None
+    if not isinstance(live_char, dict) and not isinstance(eva_prof, dict):
+        return ""
+
+    persona = ""
+    tone = ""
+    voice_q: list[str] = []
+    examples: list[str] = []
+    human_rules: list[str] = []
+
+    if isinstance(eva_prof, dict):
+        p_sum = eva_prof.get("persona_summary")
+        if isinstance(p_sum, str):
+            persona = p_sum.strip()
+        t_guide = eva_prof.get("tone_guidelines")
+        if isinstance(t_guide, str):
+            tone = t_guide.strip()
+        raw_rules = eva_prof.get("household_rules")
+        if isinstance(raw_rules, list):
+            for r in raw_rules:
+                if isinstance(r, str) and r.strip():
+                    clean_r = r.strip()
+                    if not clean_r.lower().startswith(_TECH_HOUSEHOLD_RULE_PREFIXES):
+                        human_rules.append(clean_r[:220])
+    if isinstance(live_char, dict):
+        lc_persona = live_char.get("persona_summary")
+        if not persona and isinstance(lc_persona, str):
+            persona = lc_persona.strip()
+        lc_tone = live_char.get("tone_guidelines")
+        if not tone and isinstance(lc_tone, str):
+            tone = lc_tone.strip()
+        raw_vq = live_char.get("voice_qualities")
+        if isinstance(raw_vq, list):
+            voice_q = [v.strip() for v in raw_vq[:6] if isinstance(v, str) and v.strip()]
+        raw_ex = live_char.get("example_responses")
+        if isinstance(raw_ex, list):
+            for ex in raw_ex[:3]:
+                if isinstance(ex, dict):
+                    ex_eva = ex.get("eva")
+                    if isinstance(ex_eva, str) and ex_eva.strip():
+                        sc = str(ex.get("scene") or "Voorbeeld").strip()[:40]
+                        examples.append(f"  * {sc}: \"{ex_eva.strip()[:200]}\"")
+
+    lines: list[str] = []
+    if persona:
+        lines.append(f"- Karakterkern: {persona}")
+    if tone:
+        lines.append(f"- Toon & spreekstijl: {tone}")
+    if voice_q:
+        lines.append(f"- Stemkwaliteiten: {', '.join(voice_q)}")
+    if examples:
+        lines.append("- Concrete toonvoorbeelden (spiegel deze sfeer en ritmiek, kopieer niet letterlijk):\n" + "\n".join(examples))
+    if human_rules:
+        lines.append("- Persoonlijke huisafspraken: " + " ; ".join(human_rules[:8]))
+    if not lines:
+        return ""
+    return "Levend karakterprofiel & huisstijl:\n" + "\n".join(lines) + "\n\n"
 
 
 def _source_matches_named_option(url: str, option: str) -> bool:
