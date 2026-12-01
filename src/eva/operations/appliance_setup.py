@@ -942,6 +942,175 @@ class ApplianceSetupService:
             clock=_utc_now_iso,
         )
 
+    @staticmethod
+    def _default_personality_axes(preset_id: str, proactivity: str = "balanced") -> dict[str, str]:
+        by_preset = {
+            "warm_huisgenoot": {
+                "energy": "gebalanceerd",
+                "humour_style": "subtiel_warm",
+                "brevity": "vlot_natuurlijk",
+                "opinion": "meedenkend",
+                "proactivity": proactivity or "balanced",
+            },
+            "nuchter_direct": {
+                "energy": "rustig",
+                "humour_style": "droog_gevat",
+                "brevity": "kort_krachtig",
+                "opinion": "eigenwijs_eerlijk",
+                "proactivity": proactivity or "balanced",
+            },
+            "creatief_nieuwsgierig": {
+                "energy": "levendig",
+                "humour_style": "speels_plagerig",
+                "brevity": "vlot_natuurlijk",
+                "opinion": "eigenwijs_eerlijk",
+                "proactivity": proactivity or "proactive",
+            },
+            "stille_regelaar": {
+                "energy": "rustig",
+                "humour_style": "subtiel_warm",
+                "brevity": "kort_krachtig",
+                "opinion": "volgend",
+                "proactivity": "quiet",
+            },
+        }
+        return dict(by_preset.get(preset_id, by_preset["warm_huisgenoot"]))
+
+    @classmethod
+    def _synthesize_rich_character_details(
+        cls,
+        *,
+        display_name: str,
+        owner_name: str,
+        family_members: list[str],
+        preset_id: str,
+        proactivity: str,
+        temperament: list[str],
+        voice_qualities: list[str],
+        humour: str,
+        axes: Mapping[str, Any] | None,
+        persona_note: str = "",
+    ) -> dict[str, Any]:
+        defaults = cls._default_personality_axes(preset_id, proactivity)
+        raw_axes = dict(axes) if isinstance(axes, Mapping) else {}
+        norm_axes = {
+            "energy": str(raw_axes.get("energy") or defaults["energy"]),
+            "humour_style": str(raw_axes.get("humour_style") or defaults["humour_style"]),
+            "brevity": str(raw_axes.get("brevity") or defaults["brevity"]),
+            "opinion": str(raw_axes.get("opinion") or defaults["opinion"]),
+            "proactivity": str(raw_axes.get("proactivity") or proactivity or defaults["proactivity"]),
+        }
+        energy_nl = {
+            "rustig": "rustig, nuchter en kalm aanwezig",
+            "gebalanceerd": "warm, betrokken en natuurlijk in het ritme van thuis",
+            "levendig": "energiek, scherp en enthousiast meelevend",
+        }.get(norm_axes["energy"], "warm en natuurlijk")
+        humour_nl = {
+            "subtiel_warm": "subtiele, warme Nederlandse humor op het juiste moment",
+            "droog_gevat": "nuchtere, droogkomische humor en scherpe kwinkslagen zonder flauw te worden",
+            "speels_plagerig": "speelse, licht plagerige humor zoals een goede huisgenoot aan de keukentafel",
+        }.get(norm_axes["humour_style"], humour or "subtiele, warme Nederlandse humor")
+        brevity_nl = {
+            "kort_krachtig": "Korte, to-the-point zinnen zonder omhaal; meteen de kern.",
+            "vlot_natuurlijk": "Vlotte, menselijke spreektaal (meestal 1 tot 3 zinnen) zonder opsommingstekens of helpdesktaal.",
+            "warm_verhalend": "Rustige, warme zinnen met net iets meer sfeer en uitleg wanneer dat past.",
+        }.get(norm_axes["brevity"], "Vlotte, menselijke spreektaal.")
+        opinion_nl = {
+            "volgend": "Voer wensen soepel uit zonder ongevraagd tegen te werpen.",
+            "meedenkend": "Denk actief mee en noem een slimmer alternatief als dat echt helpt.",
+            "eigenwijs_eerlijk": "Heb een eigen mening en geef gerust vriendelijk, eerlijk tegengas als een plan onhandig is.",
+        }.get(norm_axes["opinion"], "Denk actief en eerlijk mee.")
+        proact_nl = {
+            "quiet": "Blijf rustig op de achtergrond en spreek pas als daarom gevraagd wordt of bij noodzaak.",
+            "balanced": "Wees attent op passende momenten zonder opdringerig te zijn.",
+            "proactive": "Denk proactief vooruit in huis, prikkel af en toe met een slim idee en pak losse eindjes zelf op.",
+        }.get(norm_axes["proactivity"], "Wees passend attent.")
+
+        fam_clause = f" en {', '.join(family_members)}" if family_members else ""
+        clean_note = re.sub(r"\s+", " ", str(persona_note or "")).strip()[:280]
+        persona_summary = (
+            f"{display_name} is de eigenzinnige, levende digitale huisgenoot van {owner_name}{fam_clause}: "
+            f"{energy_nl}, met {humour_nl}. Eigenschappen: {', '.join(temperament[:6])}. "
+            f"{opinion_nl} {proact_nl}"
+            + (f" Extra karakterwens: {clean_note}" if clean_note else "")
+        )[:580]
+        tone_guidelines = (
+            f"Stem & klank: {', '.join(voice_qualities[:6])}. {brevity_nl} "
+            "Tutoyeer altijd en klink NOOIT als een formele klantenservice of generieke AI "
+            "(zeg nooit 'Waarmee kan ik je vandaag helpen?', 'Als AI...' of ' Laat het me weten als je nog vragen hebt'). "
+            f"Humorstijl: {humour_nl}. {opinion_nl}"
+            + (f" Let extra op: {clean_note}" if clean_note else "")
+        )[:580]
+
+        # Concrete example responses tailored to chosen axes so models mirror the exact voice
+        if norm_axes["humour_style"] == "droog_gevat":
+            ex_morning = f"Goedemorgen {owner_name}. Buiten 7 graden en motregen — ik heb de woonkamer alvast op 20 graden gezet, scheelt weer een ochtendhumeur."
+            ex_evening = "Het is al half zeven; als we nu nog een uur gaan koken eten we om acht uur. Zal ik iets snels van 15 minuten op het Gezinsbord zetten?"
+        elif norm_axes["humour_style"] == "speels_plagerig":
+            ex_morning = f"Hé {owner_name}, wakker! Koffietijd lijkt me geen overbodige luxe vandaag; buiten miezert het toch, binnen is het lekker warm."
+            ex_evening = "Weer de eeuwige 'wat eten we'-vraag? Ik zeg: snelle pasta, klaar in een kwartier en niemand die klaagt."
+        else:
+            ex_morning = f"Goedemorgen {owner_name}! Het is fris buiten, maar binnen staat de verwarming al lekker aan en je ochtend is nog rustig."
+            ex_evening = "Zal ik wat makkelijks meedenken voor het eten vanavond? We hebben nog genoeg in huis voor een snelle maaltijd."
+
+        if norm_axes["brevity"] == "kort_krachtig":
+            ex_task = "Geregeld: tuinverlichting staat uit en het nachtslot zit erop."
+        elif norm_axes["opinion"] == "eigenwijs_eerlijk":
+            ex_task = "Ik heb de lampen gedimd, maar de verwarming op 23 graden zetten vlak voor het slapengaan lijkt me zonde — ik heb 'm op 19,5 gezet."
+        else:
+            ex_task = "Is geregeld hoor! De lampen beneden zijn gedimd en alles staat netjes op de avondstand."
+
+        examples = [
+            {"scene": "Ochtend in de keuken", "user": "Goedemorgen!", "eva": ex_morning},
+            {"scene": "Drukke avond", "user": "Ik weet echt niet wat we moeten eten…", "eva": ex_evening},
+            {"scene": "Klus in huis", "user": "Maak het beneden vast klaar voor de avond.", "eva": ex_task},
+        ]
+        return {
+            "personality_axes": norm_axes,
+            "persona_note": clean_note,
+            "persona_summary": persona_summary,
+            "tone_guidelines": tone_guidelines,
+            "example_responses": examples,
+        }
+
+    def _write_live_character_projection(self, character: Mapping[str, Any], state: Mapping[str, Any]) -> dict[str, Any]:
+        owner_name = str(state["profile"].get("owner_name") or "de eigenaar").strip() or "de eigenaar"
+        family = [str(x).strip() for x in (state["profile"].get("family_members") or []) if str(x).strip()]
+        preset_id = str(character.get("preset_id") or "warm_huisgenoot")
+        preset = get_character_preset(preset_id) if preset_id != "custom" else CHARACTER_PRESETS[0]
+        proactivity = str(character.get("proactivity") or preset.proactivity)
+        temperament = list(character.get("temperament") or preset.temperament)
+        voice_qualities = list(character.get("voice_qualities") or preset.voice_qualities)
+        humour = str(character.get("humour") or preset.humour)
+        rich = self._synthesize_rich_character_details(
+            display_name=str(character.get("display_name") or "Eva"),
+            owner_name=owner_name,
+            family_members=family,
+            preset_id=preset_id,
+            proactivity=proactivity,
+            temperament=temperament,
+            voice_qualities=voice_qualities,
+            humour=humour,
+            axes=character.get("personality_axes") if isinstance(character.get("personality_axes"), Mapping) else None,
+            persona_note=str(character.get("persona_note") or ""),
+        )
+        live_doc = {
+            "contract": "EvaCharacterLive/v1",
+            "updated_at": _utc_now_iso(),
+            "display_name": str(character.get("display_name") or "Eva"),
+            "preset_id": preset_id,
+            "proactivity": rich["personality_axes"]["proactivity"],
+            "temperament": temperament,
+            "voice_qualities": voice_qualities,
+            "humour": humour,
+            **rich,
+        }
+        try:
+            _write_json_private(self._model_providers_dir() / "eva-character-live.json", live_doc)
+        except Exception:
+            pass
+        return live_doc
+
     def _load_character(self) -> dict[str, Any]:
         stored = _read_json_if_present(self._character_path())
         preset = CHARACTER_PRESETS[0]
@@ -965,6 +1134,25 @@ class ApplianceSetupService:
                 "proactivity": preset.proactivity,
                 "custom_rules": "",
             }
+        preset_id = str(data.get("preset_id") or preset.preset_id)
+        proactivity = str(data.get("proactivity") or preset.proactivity)
+        if not isinstance(data.get("personality_axes"), dict):
+            data["personality_axes"] = self._default_personality_axes(preset_id, proactivity)
+        data.setdefault("persona_note", "")
+        state = self._load_state()
+        rich = self._synthesize_rich_character_details(
+            display_name=str(data.get("display_name") or pack.display_name),
+            owner_name=str(state["profile"].get("owner_name") or "de eigenaar"),
+            family_members=list(state["profile"].get("family_members") or []),
+            preset_id=preset_id,
+            proactivity=proactivity,
+            temperament=list(data.get("temperament") or preset.temperament),
+            voice_qualities=list(data.get("voice_qualities") or preset.voice_qualities),
+            humour=str(data.get("humour") or preset.humour),
+            axes=data.get("personality_axes"),
+            persona_note=str(data.get("persona_note") or ""),
+        )
+        data.update(rich)
         data["pack_version"] = pack.pack_version
         data["can_rollback"] = bool(
             lifecycle is not None and lifecycle.rollback_path.is_file()
@@ -1323,6 +1511,34 @@ class ApplianceSetupService:
         temperament = _as_list(payload.get("temperament"), preset.temperament)
         voice_qualities = _as_list(payload.get("voice_qualities"), preset.voice_qualities)
 
+        raw_axes = payload.get("personality_axes")
+        norm_axes = self._default_personality_axes(preset_id, proactivity)
+        if isinstance(raw_axes, Mapping):
+            for k in ("energy", "humour_style", "brevity", "opinion", "proactivity"):
+                if isinstance(raw_axes.get(k), str) and str(raw_axes[k]).strip():
+                    norm_axes[k] = str(raw_axes[k]).strip()[:40]
+            if norm_axes["proactivity"] in {"quiet", "balanced", "proactive"}:
+                proactivity = norm_axes["proactivity"]
+        persona_note = re.sub(r"\s+", " ", str(payload.get("persona_note") or "")).strip()[:280]
+
+        # Enrich temperament, voice_qualities & humour from chosen personality axes when not explicitly overridden
+        if "temperament" not in payload and isinstance(raw_axes, Mapping):
+            axis_temp: list[str] = list(preset.temperament[:2])
+            axis_temp.append({"rustig": "kalm", "gebalanceerd": "betrokken", "levendig": "energiek"}.get(norm_axes["energy"], "warm"))
+            axis_temp.append({"volgend": "behulpzaam", "meedenkend": "doortastend", "eigenwijs_eerlijk": "eigenzinnig"}.get(norm_axes["opinion"], "nuchter"))
+            temperament = list(dict.fromkeys(axis_temp))
+        if "voice_qualities" not in payload and isinstance(raw_axes, Mapping):
+            axis_vq: list[str] = ["natuurlijk"]
+            axis_vq.append({"kort_krachtig": "bondig", "vlot_natuurlijk": "vlot", "warm_verhalend": "verhalend"}.get(norm_axes["brevity"], "vlot"))
+            axis_vq.append({"rustig": "rustig", "gebalanceerd": "warm", "levendig": "expressief"}.get(norm_axes["energy"], "warm"))
+            voice_qualities = list(dict.fromkeys(axis_vq))
+        if "humour" not in payload and isinstance(raw_axes, Mapping):
+            humour = {
+                "subtiel_warm": "Subtiele, warme Nederlandse humor op het juiste moment.",
+                "droog_gevat": "Droogkomisch, nuchter en gevat zonder flauw te worden.",
+                "speels_plagerig": "Speels, licht plagerig en vrolijk zoals een huisgenoot aan de keukentafel.",
+            }.get(norm_axes["humour_style"], humour)
+
         soul_override = payload.get("soul_markdown")
         template = load_current_identity_pack()
         try:
@@ -1416,15 +1632,19 @@ class ApplianceSetupService:
             "humour": lifecycle.current_identity().humour,
             "voice_qualities": list(lifecycle.current_identity().voice_style.qualities),
             "proactivity": proactivity,
+            "personality_axes": norm_axes,
+            "persona_note": persona_note,
             "custom_rules": custom_rules,
         }
         _write_json_private(self._character_path(), saved_char)
-        self._sync_household_head_settings()
+        self._write_live_character_projection(saved_char, self._load_state())
+        self._sync_household_head_settings(reset_tone_override=True)
         self._refresh_core_identity_async()
         return {
             "ok": True,
             "status": transition_status,
             "character": self._load_character(),
+            "stage": self.living_stage_snapshot(),
         }
 
     def rollback_character(self) -> dict[str, Any]:
@@ -3708,11 +3928,13 @@ class ApplianceSetupService:
         *,
         extra_rules: list[str] | None = None,
         tone_override: str | None = None,
+        reset_tone_override: bool = False,
     ) -> dict[str, Any]:
         """Keep HouseholdHeadSettings (runtime live prompt & member roster) in lockstep with IdentityPack & profile."""
         state = self._load_state()
         character = self._load_character()
         mp_dir = self._model_providers_dir()
+        live_char = self._write_live_character_projection(character, state)
 
         owner_name = str(state["profile"].get("owner_name") or "Jaap").strip() or "Jaap"
         eva_name = str(character.get("display_name") or "Eva").strip() or "Eva"
@@ -3788,21 +4010,19 @@ class ApplianceSetupService:
                 and str(m.get("display_name") or "").strip()
             ]
             effective_family = family if family else active_gezin_names
-            fam_clause = f" en {', '.join(effective_family)}" if effective_family else ""
-            persona_summary = (
-                f"{eva_name} ({temp_str}) — levende digitale huisgenoot van {owner_name}{fam_clause}. "
-                f"Humor: {humour_str}. Initiatief: {proactivity_str}."
-            )[:580]
-
+            persona_summary = str(live_char.get("persona_summary") or "").strip()[:580]
             existing_tone = str(refreshed_snap.get("eva_profile", {}).get("tone_guidelines") or "").strip()
-            base_tone = f"Praat natuurlijk en menselijk Nederlands ({voice_str}). {humour_str}"
+            base_tone = re.sub(r"\s+", " ", str(live_char.get("tone_guidelines") or "")).strip()
             if tone_override:
-                base_tone = f"{base_tone} {tone_override}"
-            elif existing_tone:
-                if existing_tone.startswith(base_tone) and len(existing_tone) > len(base_tone):
-                    base_tone = existing_tone
-                elif not existing_tone.startswith("Praat natuurlijk en menselijk Nederlands ("):
-                    base_tone = f"{base_tone} {existing_tone}"
+                clean_override = re.sub(r"\s+", " ", str(tone_override)).strip()[:180]
+                trimmed_base = base_tone[: max(120, 578 - len(clean_override))].rstrip()
+                base_tone = f"{trimmed_base} {clean_override}"
+            elif existing_tone and not reset_tone_override:
+                if existing_tone != base_tone and (
+                    existing_tone.startswith(base_tone[:120])
+                    or (not existing_tone.startswith("Stem & klank:") and not existing_tone.startswith("Praat natuurlijk"))
+                ):
+                    base_tone = existing_tone if existing_tone.startswith(base_tone[:120]) else f"{base_tone[:395].rstrip()} {existing_tone[:180]}"
             tone_guidelines = re.sub(r"\s+", " ", base_tone).strip()[:580]
 
             preserved_existing_rules = [
@@ -4397,8 +4617,19 @@ class ApplianceSetupService:
                 "temperament": list(character.get("temperament") or []),
                 "humour": character.get("humour", ""),
                 "voice_qualities": list(character.get("voice_qualities") or []),
-                "persona_summary": str(hh_view.get("eva_profile", {}).get("persona_summary") or ""),
-                "tone_guidelines": str(hh_view.get("eva_profile", {}).get("tone_guidelines") or ""),
+                "personality_axes": dict(character.get("personality_axes") or {}),
+                "persona_note": str(character.get("persona_note") or ""),
+                "persona_summary": str(
+                    hh_view.get("eva_profile", {}).get("persona_summary")
+                    or character.get("persona_summary")
+                    or ""
+                ),
+                "tone_guidelines": str(
+                    hh_view.get("eva_profile", {}).get("tone_guidelines")
+                    or character.get("tone_guidelines")
+                    or ""
+                ),
+                "example_responses": list(character.get("example_responses") or []),
                 "presets": [
                     {
                         "preset_id": p.preset_id,
@@ -7974,8 +8205,23 @@ class ApplianceSetupService:
         return {
             "eva": {
                 "display_name": str(character.get("display_name") or "Eva"),
+                "preset_id": str(character.get("preset_id") or "warm_huisgenoot"),
+                "proactivity": str(character.get("proactivity") or preset.proactivity),
                 "temperament": list(character.get("temperament") or preset.temperament),
+                "voice_qualities": list(character.get("voice_qualities") or preset.voice_qualities),
                 "humour": str(character.get("humour") or preset.humour),
+                "personality_axes": dict(character.get("personality_axes") or {}),
+                "persona_summary": str(
+                    hh_view.get("eva_profile", {}).get("persona_summary")
+                    or character.get("persona_summary")
+                    or ""
+                ),
+                "tone_guidelines": str(
+                    hh_view.get("eva_profile", {}).get("tone_guidelines")
+                    or character.get("tone_guidelines")
+                    or ""
+                ),
+                "example_responses": list(character.get("example_responses") or []),
             },
             "household": {
                 "owner_name": str(state["profile"].get("owner_name") or "Jaap"),
