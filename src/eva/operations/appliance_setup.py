@@ -451,6 +451,7 @@ class ApplianceSetupService:
         self._auto_mind_lock = threading.Lock()
         self._auto_cycle_running = False
         self._active_foreground_work: tuple[float, str] | None = None
+        self._server_boot_id: str = secrets.token_hex(6)
         self._stage_broadcast_events: list[dict[str, Any]] = []
         self._deferred_apply_timer: threading.Timer | None = None
         self._ensure_pairing_record()
@@ -6073,23 +6074,9 @@ class ApplianceSetupService:
                 timeout=10.0,
             )
             self._ensure_runtime_contracts_synced()
-            self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service"])
-            self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-worker.service"])
-            self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-gateway.service"])
-            time.sleep(0.8)
-            self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
-            self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-worker.service"])
-            self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-owner.service"])
-            for opt_unit in (
-                "eva2-local-telegram.service",
-                "eva2-local-model-lease.service",
-                "eva2-local-hindsight-lease.service",
-            ):
-                if (
-                    self._run(["systemctl", "is-active", "--quiet", opt_unit]).returncode == 0
-                    or (opt_unit == "eva2-local-telegram.service" and self._run(["systemctl", "is-enabled", "--quiet", opt_unit]).returncode == 0)
-                ):
-                    self._run(["sudo", "-n", "systemctl", "restart", opt_unit])
+            restarted_units, restarting = self._restart_eva_systemd_services(include_wizard=False)
+        else:
+            restarted_units, restarting = [], False
 
         new_sha = (_git_rw(["rev-parse", "--short", "HEAD"], timeout_s=3.0).stdout or "").strip() or prev_sha
         try:
@@ -6098,27 +6085,8 @@ class ApplianceSetupService:
                 (mp_dir / "last-synced-commit.txt").write_text(new_sha + "\n", encoding="utf-8")
         except Exception:
             pass
-        restarting = False
         if os.name != "nt":
-            try:
-                self._realtime_hub.close_all()
-            except Exception:
-                pass
-            try:
-                self._wake_daemon.close()
-            except Exception:
-                pass
-            try:
-                subprocess.Popen(  # noqa: S603
-                    ["/bin/sh", "-c", "sleep 1.2 && sudo -n systemctl restart eva2-appliance-wizard.service >/dev/null 2>&1 || true"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                restarting = True
-            except OSError:
-                restarting = False
+            restarting = self._schedule_wizard_self_restart()
 
         updated = prev_sha != new_sha
         detail = (
@@ -6132,7 +6100,117 @@ class ApplianceSetupService:
             "new_commit": new_sha,
             "updated": updated,
             "restarting": restarting,
+            "restarted_services": restarted_units,
             "detail": detail,
+        }
+
+    def _restart_eva_systemd_services(self, *, include_wizard: bool = True) -> tuple[list[str], bool]:
+        """Restart Eva's local systemd services cleanly on Linux/WSL without dropping user data."""
+        if os.name == "nt":
+            return [], False
+        restarted: list[str] = []
+        self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service"])
+        self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-worker.service"])
+        for unit, post_delay in (
+            ("eva2-local-gateway.service", 0.8),
+            ("eva2-local-core.service", 0.0),
+            ("eva2-local-worker.service", 0.0),
+            ("eva2-local-owner.service", 0.0),
+        ):
+            res = self._run(["sudo", "-n", "systemctl", "restart", unit])
+            if res.returncode == 0:
+                restarted.append(unit)
+            if post_delay > 0:
+                time.sleep(post_delay)
+        for opt_unit in (
+            "eva2-local-telegram.service",
+            "eva2-local-model-lease.service",
+            "eva2-local-hindsight-lease.service",
+        ):
+            if (
+                self._run(["systemctl", "is-active", "--quiet", opt_unit]).returncode == 0
+                or (
+                    opt_unit == "eva2-local-telegram.service"
+                    and self._run(["systemctl", "is-enabled", "--quiet", opt_unit]).returncode == 0
+                )
+            ):
+                res = self._run(["sudo", "-n", "systemctl", "restart", opt_unit])
+                if res.returncode == 0:
+                    restarted.append(opt_unit)
+        wizard_restarting = self._schedule_wizard_self_restart() if include_wizard else False
+        if wizard_restarting:
+            restarted.append("eva2-appliance-wizard.service")
+        return restarted, wizard_restarting
+
+    def _schedule_wizard_self_restart(self) -> bool:
+        """Close local audio/realtime handles and restart the appliance wizard after HTTP response flushes."""
+        if os.name == "nt":
+            return False
+        try:
+            self._realtime_hub.close_all()
+        except Exception:
+            pass
+        try:
+            self._wake_daemon.close()
+        except Exception:
+            pass
+        try:
+            subprocess.Popen(  # noqa: S603
+                ["/bin/sh", "-c", "sleep 1.2 && sudo -n systemctl restart eva2-appliance-wizard.service >/dev/null 2>&1 || true"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True
+        except OSError:
+            return False
+
+    def restart_appliance_services(self, *, force: bool = False) -> dict[str, Any]:
+        """Gracefully restart Eva's runtime services (Gateway, Core, Worker, Telegram, Wizard) from UI."""
+        if not force:
+            drain_deadline = time.monotonic() + 4.0
+            while time.monotonic() < drain_deadline:
+                fg = getattr(self, "_active_foreground_work", None)
+                if fg is None or (time.monotonic() - fg[0]) >= 45.0:
+                    break
+                time.sleep(0.25)
+            active_summary = self._active_work_summary_for_update()
+            if active_summary is not None:
+                return {
+                    "ok": True,
+                    "restarting": False,
+                    "deferred_active_work": True,
+                    "force_available": True,
+                    "active_summary": active_summary,
+                    "detail": (
+                        f"Eva is nu bezig met {active_summary}. "
+                        "Wacht heel even tot dit klaar is, of kies 'Toch direct herstarten'."
+                    ),
+                }
+        if self.dry_run_apply:
+            return {
+                "ok": True,
+                "restarting": False,
+                "restarted_services": [
+                    "eva2-local-gateway.service",
+                    "eva2-local-core.service",
+                    "eva2-local-worker.service",
+                    "eva2-appliance-wizard.service",
+                ],
+                "detail": "Simulatie: Eva-services zijn fris herstart.",
+            }
+        self._ensure_runtime_contracts_synced()
+        restarted_units, restarting = self._restart_eva_systemd_services(include_wizard=True)
+        return {
+            "ok": True,
+            "restarting": restarting,
+            "restarted_services": restarted_units,
+            "detail": (
+                "Eva-services worden fris herstart (~6 sec); het scherm ververst daarna automatisch."
+                if restarting or restarted_units
+                else "Herstart aangevraagd; ververs het scherm om de nieuwste versie te laden."
+            ),
         }
 
     def _schedule_deferred_apply(self, delay_s: float = 2.2) -> None:
@@ -8093,6 +8171,13 @@ class ApplianceSetupService:
         """Verify a short local speech burst for 'Hé Eva' offline via Vosk NL (`0` cloud tokens)."""
         pcm_b64 = str(payload.get("audio_pcm_b64") or "")
         res = self._wake_daemon.check_pcm16_b64(pcm_b64)
+        client_tag = re.sub(r"[^a-zA-Z0-9_.-]+", "", str(payload.get("client_id") or "anon"))[:32] or "anon"
+        if not self.dry_run_apply:
+            print(
+                f"Eva wake-check client={client_tag} detected={bool(res.get('detected'))} "
+                f"latency_ms={res.get('latency_ms', 0)} b64_len={len(pcm_b64)}",
+                flush=True,
+            )
         if res.get("detected"):
             self._record_active_voice_client(payload.get("client_id"))
         return res
@@ -9213,12 +9298,14 @@ class ApplianceSetupService:
                 ha_requester = _ha_req
 
         installation_name = str(state["profile"].get("installation_name") or "Eva thuis")
-        return build_wall_dashboard_snapshot(
+        snap = build_wall_dashboard_snapshot(
             store=self._wall_dashboard_store(),
             family_board=self._integration_hub().get_family_board(),
             ha_requester=ha_requester,
             installation_name=installation_name,
         )
+        snap["server_boot_id"] = self._server_boot_id
+        return snap
 
     def update_wall_dashboard_config(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         saved = self._wall_dashboard_store().update_config(payload, updated_by="owner")

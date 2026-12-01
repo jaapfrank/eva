@@ -658,6 +658,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
     <div class="top-actions">
       <a class="btn" href="/?kiosk=1&stage=1">✨ 3D Eva</a>
+      <button type="button" class="btn" id="btn-wall-reload" title="Herlaad wandscherm zonder opnieuw opstarten">🔄</button>
       <button type="button" class="btn" id="btn-screensaver" title="Ruststand">🌙</button>
       <button type="button" class="btn btn-primary" id="btn-customize">🎨 Aanpassen</button>
     </div>
@@ -724,6 +725,16 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       <h3>UniFi Connect Display APK</h3>
       <div id="native-apk-meta" style="font-size:0.82rem;color:var(--muted);"></div>
       <button type="button" class="btn" id="native-open-setup">🖥️ Eva-server &amp; Netwerk kiezen</button>
+    </div>
+
+    <div class="drawer-section" id="wall-system-section">
+      <h3>Systeem &amp; Services</h3>
+      <div id="sys-status-line" style="font-size:0.82rem;color:var(--muted);">Versie en service-status laden…</div>
+      <div class="pill-row">
+        <button type="button" class="btn btn-sm" id="sys-reload-page-btn">🔄 Scherm herladen</button>
+        <button type="button" class="btn btn-sm" id="sys-restart-services-btn">🛠️ Services herstarten</button>
+        <button type="button" class="btn btn-sm" id="sys-update-btn">⬆️ Bijwerken</button>
+      </div>
     </div>
 
     <button type="button" class="btn btn-primary" id="cfg-save-btn">💾 Wijzigingen bewaren</button>
@@ -796,8 +807,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   let wakeCtx = null;
   let wakeStream = null;
   let wakeNodes = null;
+  let wakeSr = null;
+  let wallWebSpeechHealthy = false;
   let wakeStarting = false;
   let wakeChecking = false;
+  let wakeTriggerLock = false;
   let evaBusy = false;
   let evaSpeaking = false;
   let currentSpeechAudio = null;
@@ -808,6 +822,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   let cmdSilenceFrames = 0;
   let cmdDeadlineMs = 0;
   let replyHideTimer = null;
+  let initialServerBootId = null;
+  let autoReloadScheduled = false;
+  const WALL_WAKE_RE = /\\b(?:h[eéè]y?|hoi|hallo|ok[eé]?)\\s+eva\\b[\\s,!.:?-]*(.*)$/i;
   const wallClientId = (() => {
     try {
       const k = 'eva_wall_client_id';
@@ -862,6 +879,133 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     tickTimers();
   }
 
+  function reloadWallScreen() {
+    try {
+      const u = new URL(window.location.href);
+      u.searchParams.set('_r', String(Date.now()));
+      window.location.replace(u.toString());
+    } catch (_e) {
+      window.location.reload();
+    }
+  }
+
+  async function waitForEvaOnlineAndReload(statusEl) {
+    const startMs = Date.now();
+    await new Promise((r) => setTimeout(r, 2200));
+    while (Date.now() - startMs < 45000) {
+      try {
+        const res = await fetch('/internal/v1/appliance/ping?_t=' + Date.now(), { cache: 'no-store' });
+        if (res.ok) {
+          if (statusEl) statusEl.textContent = 'Eva is weer online — scherm ververst…';
+          setTimeout(reloadWallScreen, 500);
+          return;
+        }
+      } catch (_e) {}
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    reloadWallScreen();
+  }
+
+  async function refreshSystemStatusInDrawer() {
+    const line = $('sys-status-line');
+    if (!line) return;
+    line.textContent = 'Versie controleren…';
+    try {
+      const res = await fetch('/internal/v1/appliance/update/status', { credentials: 'same-origin', cache: 'no-store' });
+      if (!res.ok) {
+        line.textContent = 'Status niet beschikbaar (' + res.status + ').';
+        return;
+      }
+      const d = await res.json();
+      const cur = d.current_commit || 'onbekend';
+      if (d.update_available) {
+        line.textContent = `Versie ${cur} · ${d.behind_count || 1} update(s) beschikbaar (${d.remote_commit || ''})`;
+      } else {
+        line.textContent = `Versie ${cur} · Eva is helemaal bijgewerkt`;
+      }
+    } catch (_e) {
+      line.textContent = 'Kon versie niet ophalen.';
+    }
+  }
+
+  async function triggerServiceRestart(force = false) {
+    const line = $('sys-status-line');
+    const btn = $('sys-restart-services-btn');
+    if (btn) btn.disabled = true;
+    if (line) line.textContent = 'Eva-services worden herstart…';
+    try {
+      const res = await fetch('/internal/v1/appliance/services/restart', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: Boolean(force) })
+      });
+      const d = await res.json().catch(() => ({}));
+      if (d && d.deferred_active_work && !force) {
+        if (btn) btn.disabled = false;
+        if (line) line.textContent = d.detail || 'Eva is bezig met een opdracht.';
+        if (window.confirm((d.detail || 'Eva is nog bezig.') + '\\n\\nToch direct herstarten?')) {
+          return triggerServiceRestart(true);
+        }
+        return;
+      }
+      if (!res.ok) {
+        if (btn) btn.disabled = false;
+        if (line) line.textContent = 'Herstart mislukt: ' + (d.detail || res.status);
+        return;
+      }
+      if (line) line.textContent = d.detail || 'Services worden herstart — even geduld…';
+      showEvaReply('Eva-services worden herstart — het scherm ververst zodra Eva weer klaar is.');
+      if (d.restarting) {
+        await waitForEvaOnlineAndReload(line);
+      } else {
+        setTimeout(reloadWallScreen, 1200);
+      }
+    } catch (_e) {
+      if (line) line.textContent = 'Herstart gestart — wacht tot Eva weer online is…';
+      await waitForEvaOnlineAndReload(line);
+    }
+  }
+
+  async function triggerApplianceUpdate(force = false) {
+    const line = $('sys-status-line');
+    const btn = $('sys-update-btn');
+    if (btn) btn.disabled = true;
+    if (line) line.textContent = 'Eva bijwerken & herstarten…';
+    try {
+      const res = await fetch('/internal/v1/appliance/update/apply', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: Boolean(force) })
+      });
+      const d = await res.json().catch(() => ({}));
+      if (d && d.deferred_active_work && !force) {
+        if (btn) btn.disabled = false;
+        if (line) line.textContent = d.detail || 'Eva is bezig met een opdracht.';
+        if (window.confirm((d.detail || 'Eva is nog bezig.') + '\\n\\nToch direct bijwerken?')) {
+          return triggerApplianceUpdate(true);
+        }
+        return;
+      }
+      if (!res.ok) {
+        if (btn) btn.disabled = false;
+        if (line) line.textContent = 'Update mislukt: ' + (d.detail || res.status);
+        return;
+      }
+      if (line) line.textContent = d.detail || 'Update geïnstalleerd — herstarten…';
+      showEvaReply(d.detail || 'Eva wordt bijgewerkt en ververst daarna automatisch.');
+      if (d.restarting) {
+        await waitForEvaOnlineAndReload(line);
+      } else {
+        setTimeout(reloadWallScreen, 1200);
+      }
+    } catch (_e) {
+      if (line) line.textContent = 'Update bezig — wacht tot Eva weer online is…';
+      await waitForEvaOnlineAndReload(line);
+    }
+  }
+
   async function fetchSnapshot(silent = false) {
     try {
       const res = await fetch('/internal/v1/appliance/wall-dashboard/snapshot', { credentials: 'same-origin' });
@@ -871,6 +1015,21 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       }
       if (!res.ok) return;
       const data = await res.json();
+      if (data.server_boot_id) {
+        if (!initialServerBootId) {
+          initialServerBootId = data.server_boot_id;
+        } else if (
+          data.server_boot_id !== initialServerBootId &&
+          !autoReloadScheduled &&
+          !evaBusy &&
+          captureMode !== 'command' &&
+          !$('drawer-backdrop').classList.contains('open')
+        ) {
+          autoReloadScheduled = true;
+          showEvaReply('Eva is bijgewerkt — wandscherm ververst automatisch…');
+          setTimeout(reloadWallScreen, 2000);
+        }
+      }
       snapshot = data;
       renderAll();
     } catch (_err) {
@@ -1397,6 +1556,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
 
     $('drawer-backdrop').classList.add('open');
+    refreshSystemStatusInDrawer();
   }
 
   function renderDrawerDynamic() {
@@ -1669,7 +1829,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         body: JSON.stringify({ audio_pcm_b64: b64 })
       });
       const sttData = await sttRes.json().catch(() => ({}));
-      const transcript = String(sttData.text || '').trim();
+      const transcript = String(sttData.transcript || sttData.text || '').trim();
       if (transcript) {
         $('eva-quick-input').value = '';
         await sendEvaTextTurn(transcript);
@@ -1701,14 +1861,77 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       wakeCtx.resume().catch(() => {});
     }
     playWakeChime();
+    $('eva-orb-btn').classList.add('active');
+    $('eva-voice-status').textContent = '🎙️ Ik luister — zeg je vraag of opdracht…';
+    // Wait briefly so the wake chime finishes before recording speech into command buffer
+    await new Promise((r) => setTimeout(r, 280));
+    if (evaBusy) return;
     cmdChunks = [];
     cmdSamples = 0;
     cmdHeardSpeech = false;
     cmdSilenceFrames = 0;
-    cmdDeadlineMs = Date.now() + 6500;
+    cmdDeadlineMs = Date.now() + 7000;
     captureMode = 'command';
-    $('eva-orb-btn').classList.add('active');
-    $('eva-voice-status').textContent = '🎙️ Ik luister — zeg je vraag of opdracht…';
+  }
+
+  function handleWallWakeTrigger(remainderText) {
+    if (wakeTriggerLock || evaBusy || captureMode === 'command') return;
+    wakeTriggerLock = true;
+    setTimeout(() => { wakeTriggerLock = false; }, 1400);
+    touchActivity();
+    const rem = String(remainderText || '').trim();
+    if (rem.length >= 4) {
+      playWakeChime();
+      sendEvaTextTurn(rem);
+    } else {
+      captureShortVoiceCommand();
+    }
+  }
+
+  function startWallWebSpeechEngine() {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR || wakeSr) return;
+    try {
+      const sr = new SR();
+      sr.lang = 'nl-NL';
+      sr.continuous = true;
+      sr.interimResults = true;
+      sr.maxAlternatives = 1;
+      wakeSr = sr;
+      sr.onstart = () => { wallWebSpeechHealthy = true; };
+      sr.onerror = (ev) => {
+        if (ev && ['service-not-allowed', 'not-allowed', 'language-not-supported', 'network'].includes(ev.error)) {
+          wallWebSpeechHealthy = false;
+        }
+      };
+      sr.onend = () => {
+        if (wakeEnabled && wakeSr === sr && wallWebSpeechHealthy && !evaBusy) {
+          setTimeout(() => {
+            if (wakeEnabled && wakeSr === sr && !evaBusy) {
+              try { sr.start(); } catch (_e) {}
+            }
+          }, 300);
+        }
+      };
+      sr.onresult = (ev) => {
+        if (!wakeEnabled || evaBusy || evaSpeaking || captureMode === 'command') return;
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+          const transcript = String((ev.results[i] && ev.results[i][0] && ev.results[i][0].transcript) || '').trim();
+          const m = transcript.match(WALL_WAKE_RE);
+          if (m) {
+            const rem = (m[1] || '').trim();
+            if (ev.results[i].isFinal || rem.split(/\\s+/).filter(Boolean).length === 0) {
+              handleWallWakeTrigger(rem);
+              return;
+            }
+          }
+        }
+      };
+      sr.start();
+    } catch (_e) {
+      wallWebSpeechHealthy = false;
+      wakeSr = null;
+    }
   }
 
   function pcm16ToBase64(chunks, totalSamples) {
@@ -1720,17 +1943,29 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
     const bytes = new Uint8Array(merged.buffer);
     let bin = '';
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
     return btoa(bin);
   }
 
   async function startWakeWordSentinel() {
-    if (wakeCtx || wakeStarting || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    if (wakeCtx || wakeStarting) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      $('eva-voice-status').textContent = 'Microfoon vereist HTTPS (:8766) of de UniFi Display APK';
+      return;
+    }
     wakeStarting = true;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-      });
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          video: false
+        });
+      } catch (_constraintErr) {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      }
       wakeStream = stream;
       const Ctx = window.AudioContext || window.webkitAudioContext;
       const ctx = new Ctx();
@@ -1752,11 +1987,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       };
       ctx.onstatechange = updateWakeStatusLine;
 
+      // Engine 1: Instant browser SpeechRecognition when supported (Chrome/Edge)
+      startWallWebSpeechEngine();
+
+      // Engine 2: Zero-Network WebAudio + Offline Vosk NL Verifier (essential for GMS-free UC-Display21!)
       const src = ctx.createMediaStreamSource(stream);
       const filter = ctx.createBiquadFilter();
-      filter.type = 'bandpass';
-      filter.frequency.value = 1350;
-      filter.Q.value = 0.75;
+      filter.type = 'highpass';
+      filter.frequency.value = 120;
       const proc = ctx.createScriptProcessor(4096, 1, 1);
       const zeroGain = ctx.createGain();
       zeroGain.gain.value = 0;
@@ -1768,7 +2006,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       let speechChunks = [];
       let speechSamples = 0;
       let silenceFrames = 0;
-      let noiseFloor = 0.008;
+      let noiseFloor = 0.005;
       const preRoll = [];
 
       proc.onaudioprocess = (ev) => {
@@ -1787,24 +2025,24 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         if (captureMode === 'command') {
           cmdChunks.push(int16);
           cmdSamples += outLen;
-          const cmdThresh = Math.max(0.011, noiseFloor * 2.2);
+          const cmdThresh = Math.max(0.007, noiseFloor * 2.0);
           if (rms > cmdThresh) {
             cmdHeardSpeech = true;
             cmdSilenceFrames = 0;
           } else if (cmdHeardSpeech) {
             cmdSilenceFrames += 1;
           }
-          if ((cmdHeardSpeech && cmdSilenceFrames >= 7) || Date.now() >= cmdDeadlineMs || cmdSamples >= 112000) {
+          if ((cmdHeardSpeech && cmdSilenceFrames >= 8) || Date.now() >= cmdDeadlineMs || cmdSamples >= 112000) {
             finishCommandCapture();
           }
           return;
         }
 
-        if (!wakeEnabled) return;
+        if (!wakeEnabled || wallWebSpeechHealthy) return;
         if (!inSpeech) {
-          noiseFloor = noiseFloor * 0.97 + Math.min(rms, 0.05) * 0.03;
+          noiseFloor = noiseFloor * 0.97 + Math.min(rms, 0.04) * 0.03;
         }
-        const threshold = Math.max(0.012, noiseFloor * 2.5);
+        const threshold = Math.max(0.007, noiseFloor * 2.1);
         if (rms > threshold) {
           if (!inSpeech) {
             inSpeech = true;
@@ -1830,9 +2068,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           speechChunks = [];
           speechSamples = 0;
           silenceFrames = 0;
-          $('wake-toggle-btn').textContent = '👂 Hé Eva';
-          if (!wakeChecking && total >= 5600) {
+          if (!wakeChecking && total >= 4800) {
             wakeChecking = true;
+            $('wake-toggle-btn').textContent = '🔎 Checkt…';
             const b64 = pcm16ToBase64(captured, total);
             fetch('/internal/v1/appliance/living/wake-check', {
               method: 'POST',
@@ -1841,16 +2079,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
               body: JSON.stringify({ audio_pcm_b64: b64, client_id: wallClientId })
             }).then((r) => r.json()).then((d) => {
               if (d && d.detected) {
-                touchActivity();
-                const rem = String(d.remainder_nl || '').trim();
-                if (rem.length >= 4) {
-                  playWakeChime();
-                  sendEvaTextTurn(rem);
-                } else {
-                  captureShortVoiceCommand();
-                }
+                handleWallWakeTrigger(d.remainder_nl || '');
               }
-            }).catch(() => {}).finally(() => { wakeChecking = false; });
+            }).catch(() => {}).finally(() => {
+              wakeChecking = false;
+              $('wake-toggle-btn').textContent = '👂 Hé Eva';
+            });
+          } else {
+            $('wake-toggle-btn').textContent = '👂 Hé Eva';
           }
         }
       };
@@ -1861,14 +2097,20 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       $('eva-orb-btn').classList.add('listening');
       $('wake-toggle-btn').classList.add('on');
       updateWakeStatusLine();
-    } catch (_e) {
-      $('eva-voice-status').textContent = 'Tik op 🎙️ om microfoon & "Hé Eva" te activeren';
+    } catch (err) {
+      const errName = (err && err.name) ? err.name : 'fout';
+      $('eva-voice-status').textContent = `Tik op 🎙️ om microfoon te activeren (${errName})`;
     } finally {
       wakeStarting = false;
     }
   }
 
   function stopWakeWordSentinel() {
+    if (wakeSr) {
+      try { wakeSr.onend = null; wakeSr.stop(); } catch (_e) {}
+      wakeSr = null;
+      wallWebSpeechHealthy = false;
+    }
     if (wakeNodes) {
       try { wakeNodes.proc.disconnect(); } catch (_e) {}
       try { wakeNodes.filter.disconnect(); } catch (_e) {}
@@ -1883,7 +2125,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   /* Bind UI Events */
-  ['pointerdown', 'keydown'].forEach((ev) => window.addEventListener(ev, touchActivity, { passive: true }));
+  ['pointerdown', 'touchstart', 'keydown'].forEach((ev) => window.addEventListener(ev, touchActivity, { passive: true }));
+  $('btn-wall-reload').onclick = reloadWallScreen;
+  $('sys-reload-page-btn').onclick = reloadWallScreen;
+  $('sys-restart-services-btn').onclick = () => triggerServiceRestart(false);
+  $('sys-update-btn').onclick = () => triggerApplianceUpdate(false);
 
   $('eva-orb-btn').onclick = () => {
     if (captureMode === 'command') {

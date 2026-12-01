@@ -339,3 +339,60 @@ def test_fastpath_show_shopping_list_opens_family_tab_and_routes_client_id(tmp_p
     )
     assert nav_ev["navigate_url"] == "/wand"
     assert nav_ev["target_client_id"] == "kiosk_unifi21"
+
+
+def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
+    import time
+
+    from eva.adapters.api.immersive_stage_html import IMMERSIVE_STAGE_HTML
+
+    service = ApplianceSetupService(
+        workspace=tmp_path / "workspace",
+        runtime_root=tmp_path / "runtime",
+        repo_root=tmp_path / "repo",
+        codex_auth_file=tmp_path / "codex" / "auth.json",
+        dry_run_apply=True,
+    )
+    app = create_appliance_wizard_app(service)
+    client = TestClient(
+        app,
+        headers={"host": "127.0.0.1:8765", "origin": "http://127.0.0.1:8765"},
+        client=("127.0.0.1", 51001),
+    )
+    assert client.post("/internal/v1/appliance/pair-local", json={}).status_code == 204
+
+    # Snapshot exposes server_boot_id for automatic kiosk refresh on update/restart
+    snap = client.get("/internal/v1/appliance/wall-dashboard/snapshot").json()
+    assert isinstance(snap.get("server_boot_id"), str) and len(snap["server_boot_id"]) >= 8
+
+    # Safe service restart endpoint works in dry_run_apply
+    res_ok = client.post("/internal/v1/appliance/services/restart", json={})
+    assert res_ok.status_code == 200
+    body_ok = res_ok.json()
+    assert body_ok["ok"] is True
+    assert "eva2-local-core.service" in body_ok["restarted_services"]
+
+    # Active foreground work defers restart unless force=True
+    service._active_foreground_work = (time.monotonic(), "spraaktaak")
+    try:
+        res_def = client.post("/internal/v1/appliance/services/restart", json={})
+        assert res_def.status_code == 200
+        body_def = res_def.json()
+        assert body_def["deferred_active_work"] is True
+        assert body_def["force_available"] is True
+
+        res_force = client.post("/internal/v1/appliance/services/restart", json={"force": True})
+        assert res_force.status_code == 200
+        assert res_force.json().get("deferred_active_work") is not True
+    finally:
+        service._active_foreground_work = None
+
+    # UI guards: wall reload button, service restart controls, STT transcript key fix & dual-engine wake
+    assert 'id="btn-wall-reload"' in WALL_DASHBOARD_HTML
+    assert 'id="sys-restart-services-btn"' in WALL_DASHBOARD_HTML
+    assert 'id="sys-update-btn"' in WALL_DASHBOARD_HTML
+    assert "sttData.transcript || sttData.text" in WALL_DASHBOARD_HTML
+    assert "startWallWebSpeechEngine" in WALL_DASHBOARD_HTML
+    assert "server_boot_id" in WALL_DASHBOARD_HTML
+    assert 'id="btn-hud-reload-page"' in IMMERSIVE_STAGE_HTML
+    assert 'id="btn-hud-restart-services"' in IMMERSIVE_STAGE_HTML
