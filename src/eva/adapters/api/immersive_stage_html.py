@@ -828,6 +828,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
   </div>
   <audio id="rt-remote-audio" autoplay playsinline hidden></audio>
   <video id="astra-vision-video" autoplay playsinline muted hidden></video>
+  <div id="wall-live-overlay" style="position:fixed;inset:0;z-index:95;background:#050914;display:none;flex-direction:column;">
+    <button type="button" class="pill active-cyan" id="wall-live-back" style="position:fixed;top:14px;right:14px;z-index:96;box-shadow:0 8px 24px rgba(0,0,0,0.5);">✨ Terug naar 3D Eva (Live actief)</button>
+    <iframe id="wall-live-iframe" title="Eva Wandscherm Live" style="border:0;width:100%;height:100%;flex:1;background:#050914;"></iframe>
+  </div>
 
   <!-- Full-Screen Interactive Atelier & Live Browser Studio Modal -->
   <section class="atelier-modal" id="atelier-modal" hidden>
@@ -7972,6 +7976,28 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     };
 
     const isKioskMode = new URLSearchParams(location.search).get('kiosk') === '1';
+    const isEmbeddedStage = new URLSearchParams(location.search).get('embedded') === '1';
+    if ($('btn-wall-dashboard')) {
+      if (isEmbeddedStage) {
+        $('btn-wall-dashboard').style.display = 'none';
+      } else {
+        $('btn-wall-dashboard').onclick = (ev) => {
+          if (liveCallSession) {
+            ev.preventDefault();
+            const ov = $('wall-live-overlay');
+            const ifr = $('wall-live-iframe');
+            if (ifr && !ifr.src) ifr.src = '/wand?embedded=1';
+            if (ov) ov.style.display = 'flex';
+          }
+        };
+      }
+    }
+    if ($('wall-live-back')) {
+      $('wall-live-back').onclick = () => {
+        const ov = $('wall-live-overlay');
+        if (ov) ov.style.display = 'none';
+      };
+    }
     const isPocketMode = new URLSearchParams(location.search).get('pocket') === '1';
     if (isPocketMode) {
       document.body.classList.add('pocket-mode');
@@ -8289,7 +8315,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       let savedWake = null;
       try { savedWake = localStorage.getItem('eva_wake_sentinel_enabled'); } catch (_e) {}
-      if (savedWake === '1' || (savedWake === null && isKioskMode)) {
+      if (!isEmbeddedStage && (savedWake === '1' || (savedWake === null && isKioskMode))) {
         wakeSentinelEnabled = true;
         armWakeSentinelCapture().catch(() => {});
       }

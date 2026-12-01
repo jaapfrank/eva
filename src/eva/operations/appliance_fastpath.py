@@ -67,43 +67,17 @@ _SLEEP_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Isolated persistent subprocess script using installed `vosk` wheel inside `.venvs/eva`
+# Isolated persistent subprocess script preferring local `faster-whisper` (base int8, 0 cloud tokens)
+# with clean fallback to `vosk` when `faster_whisper` is not installed.
 _VOSK_WORKER_SCRIPT = r"""
+from array import array as _pcm_array
 import base64
 import json
+import os
 import sys
 
-try:
-    from vosk import KaldiRecognizer, Model, SetLogLevel
-    SetLogLevel(-1)
-except Exception as exc:
-    sys.stdout.write(json.dumps({"ready": False, "error": str(exc)}) + "\n")
-    sys.stdout.flush()
-    sys.exit(0)
-
-model_path = sys.argv[1]
-try:
-    model = Model(model_path)
-except Exception as exc:
-    sys.stdout.write(json.dumps({"ready": False, "error": str(exc)}) + "\n")
-    sys.stdout.flush()
-    sys.exit(0)
-
-# Two-word wake phrases + Dutch phonetic '-ev-' decoys ('even', 'geven', 'zeven', 'leven')
-# so ordinary Dutch sentences with 'even' never false-trigger 'eva'!
-WAKE_GRAMMAR = json.dumps([
-    "he eva", "hé eva", "hè eva", "hey eva", "hee eva", "hij eva", "hi eva",
-    "ey eva", "ei eva", "hoi eva", "hallo eva", "dag eva",
-    "lieve eva", "luister eva", "oke eva", "oké eva", "eva",
-    "stop eva", "slaap lekker eva", "welterusten eva",
-    "even", "wacht even", "geef even", "geven", "leven", "zeven", "neven", "[unk]"
-])
-
-rec_gram = KaldiRecognizer(model, 16000, WAKE_GRAMMAR)
-rec_gram.SetWords(True)
-rec_full = KaldiRecognizer(model, 16000)
-
-from array import array as _pcm_array
+vosk_model_path = sys.argv[1] if len(sys.argv) > 1 else ""
+whisper_dir = sys.argv[2] if len(sys.argv) > 2 else ""
 
 
 def _normalize_far_field_pcm16(raw_pcm: bytes) -> tuple[bytes, int]:
@@ -125,7 +99,53 @@ def _normalize_far_field_pcm16(raw_pcm: bytes) -> tuple[bytes, int]:
     return out.tobytes(), peak
 
 
-sys.stdout.write(json.dumps({"ready": True}) + "\n")
+whisper_model = None
+np_mod = None
+engine_name = ""
+
+try:
+    import numpy as _np
+    from faster_whisper import WhisperModel
+
+    os.makedirs(whisper_dir or ".", exist_ok=True)
+    threads = max(2, min(6, (os.cpu_count() or 4) // 2))
+    whisper_model = WhisperModel(
+        "base",
+        device="cpu",
+        compute_type="int8",
+        cpu_threads=threads,
+        download_root=whisper_dir or None,
+    )
+    np_mod = _np
+    engine_name = "faster-whisper-base"
+except Exception:
+    whisper_model = None
+
+rec_gram = None
+rec_full = None
+if whisper_model is None:
+    try:
+        from vosk import KaldiRecognizer, Model, SetLogLevel
+
+        SetLogLevel(-1)
+        model = Model(vosk_model_path)
+        WAKE_GRAMMAR = json.dumps([
+            "he eva", "hé eva", "hè eva", "hey eva", "hee eva", "hij eva", "hi eva",
+            "ey eva", "ei eva", "hoi eva", "hallo eva", "dag eva",
+            "lieve eva", "luister eva", "oke eva", "oké eva", "eva",
+            "stop eva", "slaap lekker eva", "welterusten eva",
+            "even", "wacht even", "geef even", "geven", "leven", "zeven", "neven", "[unk]"
+        ])
+        rec_gram = KaldiRecognizer(model, 16000, WAKE_GRAMMAR)
+        rec_gram.SetWords(True)
+        rec_full = KaldiRecognizer(model, 16000)
+        engine_name = "vosk-nl-small"
+    except Exception as exc:
+        sys.stdout.write(json.dumps({"ready": False, "error": str(exc)}) + "\n")
+        sys.stdout.flush()
+        sys.exit(0)
+
+sys.stdout.write(json.dumps({"ready": True, "engine": engine_name}) + "\n")
 sys.stdout.flush()
 
 for raw_line in sys.stdin:
@@ -135,12 +155,61 @@ for raw_line in sys.stdin:
     try:
         req = json.loads(line)
         pcm, raw_peak = _normalize_far_field_pcm16(base64.b64decode(req.get("pcm_b64") or ""))
+        if whisper_model is not None and np_mod is not None:
+            # Guard against Whisper prompt-echo hallucinations on pure silence/hum
+            if raw_peak < 900:
+                sys.stdout.write(
+                    json.dumps(
+                        {"ok": True, "engine": engine_name, "grammar_text": "", "eva_conf": 0.0, "full_text": ""}
+                    )
+                    + "\n"
+                )
+                sys.stdout.flush()
+                continue
+            n_b = len(pcm) - (len(pcm) % 2)
+            audio_f32 = np_mod.frombuffer(pcm[:n_b], dtype=np_mod.int16).astype(np_mod.float32) / 32768.0
+            segs, _ = whisper_model.transcribe(
+                audio_f32,
+                language="nl",
+                beam_size=1,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.72,
+                initial_prompt="Hé Eva, Hey Eva, Hoi Eva, Eva, doe het licht aan, boodschappenlijstje, wandscherm.",
+            )
+            parts = []
+            for seg in segs:
+                if float(getattr(seg, "no_speech_prob", 0.0)) > 0.65:
+                    continue
+                if float(getattr(seg, "avg_logprob", 0.0)) < -1.35:
+                    continue
+                t = (getattr(seg, "text", "") or "").strip()
+                if t:
+                    parts.append(t)
+            full_text = " ".join(parts).strip()
+            has_eva = "eva" in full_text.lower()
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "engine": engine_name,
+                        "grammar_text": "",
+                        "eva_conf": 0.95 if has_eva else 0.0,
+                        "full_text": full_text,
+                    }
+                )
+                + "\n"
+            )
+            sys.stdout.flush()
+            continue
+
+        assert rec_full is not None and rec_gram is not None
         if req.get("mode") == "transcribe":
             rec_full.Reset()
             rec_full.AcceptWaveform(pcm)
             full_res = json.loads(rec_full.FinalResult() or "{}")
             full_text = (full_res.get("text") or "").strip()
-            sys.stdout.write(json.dumps({"ok": True, "full_text": full_text}) + "\n")
+            sys.stdout.write(json.dumps({"ok": True, "engine": engine_name, "full_text": full_text}) + "\n")
             sys.stdout.flush()
             continue
 
@@ -152,8 +221,6 @@ for raw_line in sys.stdin:
         eva_confs = [float(w.get("conf", 0.0)) for w in words if w.get("word") == "eva"]
         best_eva_conf = max(eva_confs) if eva_confs else 0.0
 
-        # Run full Dutch decode whenever grammar spots 'eva' OR real room speech arrives (peak >= 3500),
-        # because Vosk small grammar drops confidence on multi-word one-breath "Hey Eva, doe dit of dat"!
         full_text = ""
         if (best_eva_conf >= 0.35 and "eva" in gram_text.split()) or raw_peak >= 3500:
             rec_full.Reset()
@@ -165,6 +232,7 @@ for raw_line in sys.stdin:
             json.dumps(
                 {
                     "ok": True,
+                    "engine": engine_name,
                     "grammar_text": gram_text,
                     "eva_conf": round(best_eva_conf, 3),
                     "full_text": full_text,
@@ -313,14 +381,19 @@ class LocalDutchWakeWordDaemon:
             self._download_started = False
 
     def _ensure_worker_locked(self) -> subprocess.Popen[str] | None:
+        import importlib.util
+
         self._last_used_mono = time.monotonic()
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
-        if not self._ensure_model_async_if_missing():
+        has_whisper = importlib.util.find_spec("faster_whisper") is not None
+        if not has_whisper and not self._ensure_model_async_if_missing():
             return None
+        whisper_dir = self.wake_dir / "whisper"
+        whisper_dir.mkdir(parents=True, exist_ok=True)
         try:
             proc = subprocess.Popen(  # noqa: S603 - pinned interpreter running inline offline recognizer
-                [sys.executable, "-c", _VOSK_WORKER_SCRIPT, str(self.model_dir)],
+                [sys.executable, "-c", _VOSK_WORKER_SCRIPT, str(self.model_dir), str(whisper_dir)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -337,6 +410,7 @@ class LocalDutchWakeWordDaemon:
                 return None
             self._proc = proc
             self._available = True
+            self._engine_name = str(info.get("engine") or "vosk-nl-small")
             self._ensure_reaper_locked()
             return proc
         except Exception:
@@ -344,10 +418,13 @@ class LocalDutchWakeWordDaemon:
             return None
 
     def status(self) -> dict[str, Any]:
-        model_present = (self.model_dir / "conf").is_dir()
+        import importlib.util
+
+        has_whisper = importlib.util.find_spec("faster_whisper") is not None
+        model_present = has_whisper or (self.model_dir / "conf").is_dir()
         return {
             "offline_model_ready": model_present,
-            "engine": "vosk-nl-small + web-speech-hybrid",
+            "engine": getattr(self, "_engine_name", "faster-whisper-base" if has_whisper else "vosk-nl-small"),
             "wake_phrases": ["Hé Eva", "Hey Eva", "Hoi Eva", "Hallo Eva"],
         }
 
@@ -426,6 +503,7 @@ class LocalDutchWakeWordDaemon:
         return {
             "ok": True,
             "detected": detected,
+            "engine": str(res.get("engine") or getattr(self, "_engine_name", "local")),
             "wake_phrase": wake_phrase_matched if detected else "",
             "remainder_nl": remainder,
             "sleep_requested": False,

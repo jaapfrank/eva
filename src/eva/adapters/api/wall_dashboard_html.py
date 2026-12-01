@@ -657,7 +657,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     </div>
 
     <div class="top-actions">
-      <a class="btn" href="/?kiosk=1&stage=1">✨ 3D Eva</a>
+      <a class="btn" id="btn-open-3d-stage" href="/?kiosk=1&stage=1">✨ 3D Eva</a>
       <button type="button" class="btn" id="btn-wall-reload" title="Herlaad wandscherm zonder opnieuw opstarten">🔄</button>
       <button type="button" class="btn" id="btn-screensaver" title="Ruststand">🌙</button>
       <button type="button" class="btn btn-primary" id="btn-customize">🎨 Aanpassen</button>
@@ -774,6 +774,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   <div class="ss-hint">Tik op het scherm of zeg "Hé Eva" om te wekken</div>
 </div>
 
+<!-- Seamless 3D Eva Overlay (keeps active ChatGPT Live WebRTC call 100% alive when switching!) -->
+<div id="stage-live-overlay" style="position:fixed;inset:0;z-index:75;background:#050914;display:none;flex-direction:column;">
+  <button type="button" class="btn btn-primary" id="stage-live-back" style="position:fixed;top:14px;right:14px;z-index:76;box-shadow:0 8px 24px rgba(0,0,0,0.45);">📅 Terug naar Wandscherm (Live actief)</button>
+  <iframe id="stage-live-iframe" title="3D Eva Live" style="border:0;width:100%;height:100%;flex:1;background:#050914;"></iframe>
+</div>
+
 <script>
 (() => {
   'use strict';
@@ -805,6 +811,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   let localTimers = [];
   let lastActivityMs = Date.now();
   let wakeEnabled = true;
+  const isEmbeddedWall = new URLSearchParams(window.location.search).get('embedded') === '1';
   let wakeCtx = null;
   let wakeStream = null;
   let wakeNodes = null;
@@ -861,7 +868,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (ss && ss.classList.contains('open')) {
       ss.classList.remove('open');
     }
-    if (wallLiveSession) return;
+    if (wallLiveSession || isEmbeddedWall) return;
     if (wakeCtx && wakeCtx.state === 'suspended') {
       wakeCtx.resume().catch(() => {});
     } else if (wakeEnabled && !wakeCtx && !wakeStarting) {
@@ -2508,6 +2515,23 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   $('sys-restart-services-btn').onclick = () => triggerServiceRestart(false);
   $('sys-update-btn').onclick = () => triggerApplianceUpdate(false);
 
+  $('btn-open-3d-stage').onclick = (ev) => {
+    if (wallLiveSession) {
+      ev.preventDefault();
+      const ov = $('stage-live-overlay');
+      const ifr = $('stage-live-iframe');
+      if (ifr && !ifr.src) ifr.src = '/?kiosk=1&stage=1&embedded=1';
+      if (ov) ov.style.display = 'flex';
+    }
+  };
+  $('stage-live-back').onclick = () => {
+    const ov = $('stage-live-overlay');
+    if (ov) ov.style.display = 'none';
+  };
+  if (isEmbeddedWall) {
+    $('btn-open-3d-stage').style.display = 'none';
+  }
+
   $('eva-orb-btn').onclick = () => {
     if (wallLiveSession) {
       stopWallLiveCall();
@@ -2589,7 +2613,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   updateClock();
   setInterval(updateClock, 1000);
   fetchSnapshot(false).then(() => {
-    wakeEnabled = snapshot?.config?.wake_word_enabled !== false;
+    wakeEnabled = !isEmbeddedWall && snapshot?.config?.wake_word_enabled !== false;
     if (wakeEnabled) startWakeWordSentinel();
   });
   setInterval(() => fetchSnapshot(true), 8000);
