@@ -9575,6 +9575,112 @@ class ApplianceSetupService:
             raise ApplianceSetupError("Nog geen live browser-screenshot beschikbaar", status_code=404)
         return shot_file.read_bytes()
 
+    def deliver_proactive_telegram_to_owner(
+        self,
+        text: str,
+        *,
+        source: str = "autonomous_mind",
+        now_local: datetime | None = None,
+        cooldown_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        """Deliver a bounded, quiet-hours-aware proactive Telegram update to the owner (#5)."""
+        import hashlib
+        from zoneinfo import ZoneInfo
+
+        clean = re.sub(r"\s+", " ", (text or "").strip())
+        if not clean:
+            return {"sent": False, "reason": "empty"}
+
+        state = self._load_state()
+        if bool(state.get("guest_mode_active", False)):
+            return {"sent": False, "reason": "guest_mode"}
+
+        if not bool(state.get("modules", {}).get("telegram", {}).get("enabled", False)):
+            return {"sent": False, "reason": "telegram_disabled"}
+
+        tok_path = self._secrets_dir() / "telegram-bot-token"
+        if not tok_path.is_file():
+            return {"sent": False, "reason": "no_bot_token"}
+        bot_token = tok_path.read_text(encoding="utf-8").strip()
+        if not bot_token:
+            return {"sent": False, "reason": "empty_bot_token"}
+
+        contacts = self._load_telegram_contacts(state["ids"])
+        owner_contact = next(
+            (c for c in contacts if str(c.get("role") or "") == "owner" and c.get("telegram_user_id")),
+            None,
+        )
+        if owner_contact is None:
+            return {"sent": False, "reason": "no_owner_contact"}
+        owner_uid = int(owner_contact["telegram_user_id"])
+
+        local_dt = now_local or datetime.now(ZoneInfo("Europe/Amsterdam"))
+        minute_of_day = local_dt.hour * 60 + local_dt.minute
+        # Respect household quiet hours (22:30 - 07:30) unless urgent
+        if source != "urgent_incident" and (minute_of_day >= 22 * 60 + 30 or minute_of_day < 7 * 60 + 30):
+            return {"sent": False, "reason": "quiet_hours"}
+
+        # Do not duplicate onto Telegram while the owner is actively speaking on the web/UniFi screen
+        if source != "urgent_incident" and self._get_active_voice_client(max_age_s=180.0):
+            return {"sent": False, "reason": "active_voice_screen"}
+
+        default_cd = int(os.environ.get("EVA_PROACTIVE_TELEGRAM_COOLDOWN_S", "1800"))
+        effective_cd = cooldown_seconds if cooldown_seconds is not None else (60 if source == "work_return" else default_cd)
+        msg_hash = hashlib.sha256(clean.casefold().encode("utf-8")).hexdigest()[:24]
+        state_file = self.runtime_root / "work" / "model-providers" / "proactive-telegram-state.json"
+        now_epoch = int(local_dt.timestamp())
+
+        with self._lock:
+            prev: dict[str, Any] = {}
+            if state_file.is_file() and not state_file.is_symlink():
+                try:
+                    loaded = json.loads(state_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        prev = loaded
+                except (OSError, ValueError):
+                    prev = {}
+            recent_hashes = [str(h) for h in (prev.get("recent_hashes") or []) if isinstance(h, str)]
+            last_sent = int(prev.get("last_sent_epoch") or 0)
+            if msg_hash in recent_hashes:
+                return {"sent": False, "reason": "duplicate"}
+            if effective_cd > 0 and last_sent > 0 and (now_epoch - last_sent) < effective_cd:
+                return {"sent": False, "reason": "cooldown"}
+
+        if self.dry_run_apply:
+            return {"sent": False, "reason": "dry_run"}
+
+        prefix = "✅ Afgerond: " if source == "work_return" else "💡 "
+        body_txt = f"{prefix}{clean}"[:1200]
+        try:
+            ok_tg = self._telegram_api_post(
+                bot_token,
+                "sendMessage",
+                {"chat_id": owner_uid, "text": body_txt},
+                timeout=5.0,
+            )
+        except Exception:
+            return {"sent": False, "reason": "telegram_error"}
+
+        if not ok_tg:
+            return {"sent": False, "reason": "telegram_rejected"}
+
+        with self._lock:
+            updated_hashes = (recent_hashes + [msg_hash])[-12:]
+            _write_text_private(
+                state_file,
+                json.dumps(
+                    {
+                        "last_sent_epoch": now_epoch,
+                        "last_source": source,
+                        "recent_hashes": updated_hashes,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+            )
+        return {"sent": True, "chat_id": owner_uid, "source": source}
+
     def _queue_proactive_stage_message(self, text: str, *, source: str = "autonomous_mind") -> None:
         clean = (text or "").strip()
         if not clean:
@@ -9598,6 +9704,10 @@ class ApplianceSetupService:
                 }
             )
             _write_text_private(inbox, json.dumps(rows[-10:], ensure_ascii=False) + "\n")
+        try:
+            self.deliver_proactive_telegram_to_owner(clean, source=source)
+        except Exception:
+            pass
 
     def run_autonomous_mind_cycle(
         self,
