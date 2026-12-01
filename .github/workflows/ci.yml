@@ -87,8 +87,15 @@ jobs:
               if line.strip()
           ]
 
+          # Known archived synthetic localhost TLS self-test fixtures (expired, non-secret).
+          allowlisted_fixtures = {
+              "deploy/living-core/auxiliary-runtime-20261106/native_runtime_probe.py",
+          }
+
           findings = []
           for rel in files:
+              if rel in allowlisted_fixtures:
+                  continue
               path = pathlib.Path(rel)
               if not path.is_file():
                   continue
