@@ -820,6 +820,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   let cmdSamples = 0;
   let cmdHeardSpeech = false;
   let cmdSilenceFrames = 0;
+  let cmdOpenedAtMs = 0;
   let cmdDeadlineMs = 0;
   let replyHideTimer = null;
   let initialServerBootId = null;
@@ -1870,7 +1871,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     cmdSamples = 0;
     cmdHeardSpeech = false;
     cmdSilenceFrames = 0;
-    cmdDeadlineMs = Date.now() + 7000;
+    cmdOpenedAtMs = Date.now();
+    cmdDeadlineMs = cmdOpenedAtMs + 5000;
     captureMode = 'command';
   }
 
@@ -2050,8 +2052,19 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           if (rms > cmdThresh) {
             cmdHeardSpeech = true;
             cmdSilenceFrames = 0;
+            cmdDeadlineMs = Math.max(cmdDeadlineMs, Date.now() + 2500);
           } else if (cmdHeardSpeech) {
             cmdSilenceFrames += 1;
+          }
+          if (!cmdHeardSpeech && Date.now() - cmdOpenedAtMs >= 5000) {
+            captureMode = 'wake';
+            cmdChunks = [];
+            cmdSamples = 0;
+            $('eva-orb-btn').classList.remove('active');
+            $('eva-voice-status').textContent = wakeEnabled
+              ? '👂 Lokale "Hé Eva" waker actief (0 cloudverbruik in rust)'
+              : 'Tik op de microfoon of typ een vraag';
+            return;
           }
           if ((cmdHeardSpeech && cmdSilenceFrames >= 8) || Date.now() >= cmdDeadlineMs || cmdSamples >= 112000) {
             finishCommandCapture();

@@ -3004,6 +3004,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
     // --- 4. Zero-Cloud Local "Hé Eva" Wake-Word Sentinel + Auto-Sleep + Realtime Live Call ---
     let liveCallSession = null;
+    let livingTurnInFlight = false;
     let userIntendedLiveCall = false;
     let liveReconnectAttempts = 0;
     let liveReconnectTimer = null;
@@ -3017,7 +3018,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     const WAKE_PHRASE_RE = /(?:^|\\b)(?:h[eé]y?|hoi|hallo|dag|lieve|luister|ok[eé])\\s+eva\\b[\\s,!.:?-]*(.*)$/i;
     const GOODBYE_PHRASE_RE = /\\b(?:doei(?:\\s+doei)?|doeg|daag|houdoe|tot\\s+(?:zo|straks|ziens|later|morgen)(?:\\s+eva)?|slaap\\s+lekker(?:\\s+eva)?|welterusten(?:\\s+eva)?|(?:we\\s+)?sluiten\\s+(?:nu\\s+)?(?:het\\s+|dit\\s+|ons\\s+|de\\s+)?(?:gesprek|sessie)(?:\\s+af)?|(?:sluit|stop|be[eë]indig|verlaat)\\s+(?:nu\\s+)?(?:het\\s+|dit\\s+|ons\\s+|de\\s+)?(?:gesprek|sessie|verbinding)|(?:gesprek|sessie)\\s+(?:af)?sluiten|hang\\s+(?:maar\\s+)?op|ophangen|dat\\s+was\\s+het(?:\\s+eva)?|klaar\\s+voor\\s+nu)\\b/i;
     const UNBACKED_PROMISE_RE = /\\b(?:ik\\s+ga\\s+(?:even\\s+|meteen\\s+|direct\\s+|nu\\s+)?(?:kijken|zoeken|uitzoeken|controleren|checken|proberen|bouwen|maken|regelen|ophalen|halen|samenvoegen)|ik\\s+duik\\s+er(?:\\s*even)?\\s+in|ik\\s+zet\\s+het\\s+(?:voor\\s+je\\s+)?in\\s+gang|ik\\s+ben\\s+ermee\\s+bezig|ik\\s+pak\\s+het\\s+(?:meteen\\s+)?op)\\b/i;
-    const AUTO_SLEEP_IDLE_MS = 35000;
+    const AUTO_SLEEP_IDLE_MS = 5000;
 
     function scheduleGoodbyeHangup(sess) {
       if (!sess || sess.sleepAfterReply) return;
@@ -3321,16 +3322,27 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if (idleSleepWatchdog) clearInterval(idleSleepWatchdog);
       touchConversationActivity();
       idleSleepWatchdog = setInterval(() => {
-        if (!liveCallSession || !wakeSentinelEnabled) return;
-        if (!liveCallSession.connected || ttsSpeaking) {
+        if (!liveCallSession) return;
+        const wire = liveCallSession.wire;
+        if (
+          !liveCallSession.connected ||
+          ttsSpeaking ||
+          livingTurnInFlight ||
+          wire?.inFlightAssistantTurn ||
+          wire?.awaitingNewAssistantTurn
+        ) {
           touchConversationActivity();
           return;
         }
-        // Keep active room conversation open for 5 full minutes (300s) of silence so you never wait to speak!
-        if (Date.now() - lastConversationActivityAt >= 300000) {
-          stopRealtimeLiveCall('💤 Na 5 minuten stilte rustig gepauzeerd — zeg "Hé Eva" of klik op 🎙️ om direct verder te praten.');
+        // Stop listening cleanly after 5 seconds of silence (re-arms local "Hé Eva" sentinel if enabled)
+        if (Date.now() - lastConversationActivityAt >= AUTO_SLEEP_IDLE_MS) {
+          stopRealtimeLiveCall(
+            wakeSentinelEnabled
+              ? '💤 Na 5s stilte gestopt — zeg "Hé Eva" voor een volgende opdracht.'
+              : '💤 Na 5s stilte gestopt.'
+          );
         }
-      }, 3000);
+      }, 500);
     }
 
     function syncLiveCallUi(stateText = null) {
@@ -3625,6 +3637,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           const micEl = $('btn-mic');
           if (micEl) {
             if (!ttsSpeaking && rms > 0.016) {
+              touchConversationActivity();
               const glow = Math.min(28, Math.round(rms * 240));
               micEl.style.boxShadow = `0 0 ${glow}px rgba(16, 185, 129, 0.9)`;
             } else {
@@ -5042,6 +5055,17 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     }
 
     async function sendLivingTurn(payload) {
+      livingTurnInFlight = true;
+      touchConversationActivity();
+      try {
+        return await _sendLivingTurnImpl(payload);
+      } finally {
+        livingTurnInFlight = false;
+        touchConversationActivity();
+      }
+    }
+
+    async function _sendLivingTurnImpl(payload) {
       // If Astra Screen/Camera Co-Pilot is active, capture a fresh visual frame so Eva literally sees what you show her!
       if (astraStream && payload.text && !payload.preset_id && !payload.text.startsWith('/')) {
         const frameB64 = captureLiveAstraFrameB64();

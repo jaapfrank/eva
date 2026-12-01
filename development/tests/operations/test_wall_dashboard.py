@@ -405,3 +405,5 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     assert "speechSamples >= 80000" in WALL_DASHBOARD_HTML
     assert "pendingWakeTimer" in IMMERSIVE_STAGE_HTML
     assert "pendingWakeTimer" in WALL_DASHBOARD_HTML
+    assert "const AUTO_SLEEP_IDLE_MS = 5000;" in IMMERSIVE_STAGE_HTML
+    assert "Date.now() - cmdOpenedAtMs >= 5000" in WALL_DASHBOARD_HTML
