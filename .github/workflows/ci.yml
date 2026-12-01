@@ -258,3 +258,48 @@ jobs:
 
           print(f"Pyright diff-check passed ({len(changed)} files checked, {len(legacy_errors)} pre-existing warnings outside diff).")
           PY
+
+  lean4-and-rust:
+    name: Lean 4 Proofs & Rust Edge Crates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Guard against unproven `sorry` or custom `axiom` in Lean 4 policy kernel
+        run: |
+          if grep -rnE '\b(sorry|axiom)\b' native/eva-policy-lean/*.lean; then
+            echo "ERROR: Unproven 'sorry' or custom 'axiom' detected in Lean 4 policy kernel!"
+            exit 1
+          fi
+          echo "Zero-sorry / zero-axiom guard passed."
+
+      - name: Cache Lean 4 (elan) & Cargo registries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+          key: eva2-lean-rust-${{ runner.os }}-${{ hashFiles('native/eva-policy-lean/lean-toolchain', 'native/Cargo.lock') }}
+          restore-keys: |
+            eva2-lean-rust-${{ runner.os }}-
+
+      - name: Install Lean 4 (elan) and verify formal proofs + golden vectors
+        run: |
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.16.0
+          fi
+          export PATH="$HOME/.elan/bin:$PATH"
+          cd native/eva-policy-lean
+          lake build
+          lake exe eva-policy-vectors > /tmp/lean_vectors.json
+          diff -u golden_vectors.json /tmp/lean_vectors.json
+
+      - name: Build & test Rust workspace (`eva-edge-rs` + `eva-native-rs`)
+        run: |
+          cd native
+          cargo test --workspace --locked
+          cargo build --release --workspace --locked
+

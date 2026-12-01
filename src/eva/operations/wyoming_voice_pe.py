@@ -143,6 +143,20 @@ def normalize_pcm_to_16k_mono_s16le(
     if sample_rate == 16000 and width == 2 and channels == 1:
         return raw_pcm[: len(raw_pcm) - (len(raw_pcm) % 2)]
 
+    try:
+        from eva.operations.native_rust_bridge import native_pcm_normalize_16k_mono
+
+        fast_pcm = native_pcm_normalize_16k_mono(
+            raw_pcm,
+            sample_rate=sample_rate,
+            width=width,
+            channels=channels,
+        )
+        if fast_pcm is not None:
+            return fast_pcm
+    except Exception:
+        pass
+
     frame_bytes = max(1, width * max(1, channels))
     usable = len(raw_pcm) - (len(raw_pcm) % frame_bytes)
     if usable <= 0:

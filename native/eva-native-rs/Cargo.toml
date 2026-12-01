@@ -1,0 +1,13 @@
+[package]
+name = "eva-native-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust audio DSP, speaker similarity & Lean-verified policy kernel for Eva2 (#14)"
+
+[lib]
+name = "eva_native_rs"
+crate-type = ["rlib", "cdylib"]
+
+[dev-dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

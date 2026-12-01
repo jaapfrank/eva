@@ -184,6 +184,14 @@ _HAMMING, _BITREV, _MEL_FILTERS, _DCT_BASIS = _build_dsp_tables()
 
 def _fft_power_spectrum_512(windowed: list[float]) -> list[float]:
     """In-place iterative Cooley-Tukey radix-2 FFT returning half-spectrum power [0..256]."""
+    try:
+        from eva.operations.native_rust_bridge import native_fft_power_512
+
+        fast_pow = native_fft_power_512(windowed)
+        if fast_pow is not None:
+            return fast_pow
+    except Exception:
+        pass
     re_buf = [windowed[_BITREV[i]] for i in range(FFT_SIZE)]
     im_buf = [0.0] * FFT_SIZE
     length = 2

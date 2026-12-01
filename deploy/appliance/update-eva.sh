@@ -153,6 +153,96 @@ EOFCG
   # Ruim eventuele verweesde codex app-server processen (PPID=1) op uit oudere runs
   ps -eo pid=,ppid=,args= 2>/dev/null | awk '$2 == 1 && /codex app-server/ { print $1 }' | xargs -r kill -TERM 2>/dev/null || true
 
+  # Bouw en activeer de native Rust edge-daemon (`eva-edge-rs`) & DSP-bibliotheek (`libeva_native_rs.so`) (#14)
+  CARGO_BIN=""
+  for cand_cargo in "/home/$EVA_USER/.cargo/bin/cargo" "/root/.cargo/bin/cargo" "$(command -v cargo 2>/dev/null || true)"; do
+    if [ -n "$cand_cargo" ] && [ -x "$cand_cargo" ]; then
+      CARGO_BIN="$cand_cargo"
+      break
+    fi
+  done
+  if [ -n "$CARGO_BIN" ] && [ -f "$EVA_REPO_DIR/native/Cargo.toml" ]; then
+    CARGO_DIR="$(dirname "$CARGO_BIN")"
+    mkdir -p /tmp/eva-cargo-target && chmod 1777 /tmp/eva-cargo-target 2>/dev/null || true
+    if [ "$EVA_USER" != "root" ]; then
+      sudo -u "$EVA_USER" env PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR=/tmp/eva-cargo-target \
+        "$CARGO_BIN" build --release --workspace --manifest-path "$EVA_REPO_DIR/native/Cargo.toml" >/dev/null 2>&1 || true
+    else
+      env PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR=/tmp/eva-cargo-target \
+        "$CARGO_BIN" build --release --workspace --manifest-path "$EVA_REPO_DIR/native/Cargo.toml" >/dev/null 2>&1 || true
+    fi
+    if [ -f /tmp/eva-cargo-target/release/eva-edge-rs ]; then
+      install -m 0755 /tmp/eva-cargo-target/release/eva-edge-rs /usr/local/bin/eva-edge-rs
+    fi
+    if [ -f /tmp/eva-cargo-target/release/libeva_native_rs.so ]; then
+      mkdir -p /usr/local/lib/eva2
+      install -m 0755 /tmp/eva-cargo-target/release/libeva_native_rs.so /usr/local/lib/eva2/libeva_native_rs.so
+    fi
+  fi
+
+  if [ -x /usr/local/bin/eva-edge-rs ]; then
+    RUST_UNIT_RELOAD=0
+    if [ -f /etc/systemd/system/eva2-local-owner.service ] && grep -q "local-owner\.mjs" /etc/systemd/system/eva2-local-owner.service 2>/dev/null; then
+      cat > /etc/systemd/system/eva2-local-owner.service << EOFO
+[Unit]
+Description=Eva2 local owner dashboard proxy (Rust eva-edge-rs)
+After=network.target eva2-local-core.service
+
+[Service]
+User=$EVA_USER
+Group=$EVA_GROUP
+ExecStart=/usr/local/bin/eva-edge-rs owner-proxy
+LoadCredential=dashboard-token:/var/lib/eva2-local/secrets/dashboard-token
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOFO
+      RUST_UNIT_RELOAD=1
+    fi
+
+    if [ -f /etc/systemd/system/eva2-local-model-lease.service ] && grep -q "eva\.operations\.model_credentials" /etc/systemd/system/eva2-local-model-lease.service 2>/dev/null; then
+      AUTH_SRC="$(sed -n 's/.*--source[= ]\([^ ]*\).*/\1/p' /etc/systemd/system/eva2-local-model-lease.service | head -n1 | tr -d '\r')"
+      [ -z "$AUTH_SRC" ] && AUTH_SRC="/home/$EVA_USER/.codex/auth.json"
+      SUPP_GROUPS="eva-runtime"
+      if getent group docker >/dev/null 2>&1; then
+        SUPP_GROUPS="eva-runtime docker"
+      fi
+      cat > /etc/systemd/system/eva2-local-model-lease.service << EOFL
+[Unit]
+Description=Eva2 unified model & Hindsight credential lease publisher (Rust eva-edge-rs)
+After=network.target docker.service
+
+[Service]
+User=$EVA_USER
+Group=$EVA_GROUP
+SupplementaryGroups=$SUPP_GROUPS
+WorkingDirectory=$EVA_REPO_DIR
+ExecStart=/usr/local/bin/eva-edge-rs lease-publisher --source $AUTH_SRC --model-target /var/lib/eva2-local/model-lease/auth.json --hindsight-target /var/lib/eva2-local/hindsight-access/auth.json --hindsight-port 44672 --hindsight-container eva2-local-hindsight
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+EOFL
+      RUST_UNIT_RELOAD=1
+      for legacy_lease in eva2-local-hindsight-lease.service eva2-local-hindsight-starter.service; do
+        if systemctl is-active --quiet "$legacy_lease" 2>/dev/null || systemctl is-enabled --quiet "$legacy_lease" 2>/dev/null; then
+          systemctl stop "$legacy_lease" 2>/dev/null || true
+          systemctl disable "$legacy_lease" 2>/dev/null || true
+        fi
+      done
+    fi
+
+    if [ "$RUST_UNIT_RELOAD" -eq 1 ]; then
+      systemctl daemon-reload 2>/dev/null || true
+    fi
+  fi
+
   # Synchroniseer verzegelde MCP-catalogus & onderzoeksbeleid VOOR herstart van Core (voorkomt mcp_gateway.py:560 mismatch!)
   if [ -n "$EVA_PY" ] && [ -d "/var/lib/eva2-local" ]; then
     if [ -d "/var/lib/eva2-local/private" ]; then
