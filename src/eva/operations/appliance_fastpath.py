@@ -59,7 +59,7 @@ _WEATHER_STATE_NL: dict[str, str] = {
 }
 
 _WAKE_RE = re.compile(
-    r"(?:^|\b)(?:h[eé]y?|hoi|hallo|dag|lieve|luister|ok[eé])\s+eva\b[\s,!.:?-]*(.*)$",
+    r"(?:^|\b)(?:h[eéè]y?|hee|hij|hi|ey|ei|hoi|hallo|dag|lieve|luister|ok[eé])\s+eva\b[\s,!.:?-]*(.*)$",
     re.IGNORECASE,
 )
 _SLEEP_RE = re.compile(
@@ -92,8 +92,9 @@ except Exception as exc:
 # Two-word wake phrases + Dutch phonetic '-ev-' decoys ('even', 'geven', 'zeven', 'leven')
 # so ordinary Dutch sentences with 'even' never false-trigger 'eva'!
 WAKE_GRAMMAR = json.dumps([
-    "he eva", "hey eva", "hoi eva", "hallo eva", "dag eva",
-    "lieve eva", "luister eva", "oke eva",
+    "he eva", "hé eva", "hè eva", "hey eva", "hee eva", "hij eva", "hi eva",
+    "ey eva", "ei eva", "hoi eva", "hallo eva", "dag eva",
+    "lieve eva", "luister eva", "oke eva", "oké eva", "eva",
     "stop eva", "slaap lekker eva", "welterusten eva",
     "even", "wacht even", "geef even", "geven", "leven", "zeven", "neven", "[unk]"
 ])
@@ -105,23 +106,23 @@ rec_full = KaldiRecognizer(model, 16000)
 from array import array as _pcm_array
 
 
-def _normalize_far_field_pcm16(raw_pcm: bytes) -> bytes:
+def _normalize_far_field_pcm16(raw_pcm: bytes) -> tuple[bytes, int]:
     # Boost quiet far-field wall/room speech (peak 320..18000) cleanly up to ~21000 without amplifying silence
     n_bytes = len(raw_pcm) - (len(raw_pcm) % 2)
     if n_bytes < 4:
-        return raw_pcm
+        return raw_pcm, 0
     samples = _pcm_array("h")
     samples.frombytes(raw_pcm[:n_bytes])
     if not samples:
-        return raw_pcm
+        return raw_pcm, 0
     peak = max(abs(min(samples)), abs(max(samples)))
     if peak < 320 or peak >= 18000:
-        return raw_pcm
+        return raw_pcm, peak
     gain = min(6.0, 21000.0 / float(peak))
     if gain <= 1.15:
-        return raw_pcm
+        return raw_pcm, peak
     out = _pcm_array("h", (max(-32768, min(32767, int(s * gain))) for s in samples))
-    return out.tobytes()
+    return out.tobytes(), peak
 
 
 sys.stdout.write(json.dumps({"ready": True}) + "\n")
@@ -133,7 +134,7 @@ for raw_line in sys.stdin:
         continue
     try:
         req = json.loads(line)
-        pcm = _normalize_far_field_pcm16(base64.b64decode(req.get("pcm_b64") or ""))
+        pcm, raw_peak = _normalize_far_field_pcm16(base64.b64decode(req.get("pcm_b64") or ""))
         if req.get("mode") == "transcribe":
             rec_full.Reset()
             rec_full.AcceptWaveform(pcm)
@@ -151,8 +152,10 @@ for raw_line in sys.stdin:
         eva_confs = [float(w.get("conf", 0.0)) for w in words if w.get("word") == "eva"]
         best_eva_conf = max(eva_confs) if eva_confs else 0.0
 
+        # Run full Dutch decode whenever grammar spots 'eva' OR real room speech arrives (peak >= 3500),
+        # because Vosk small grammar drops confidence on multi-word one-breath "Hey Eva, doe dit of dat"!
         full_text = ""
-        if best_eva_conf >= 0.50 and "eva" in gram_text.split():
+        if (best_eva_conf >= 0.35 and "eva" in gram_text.split()) or raw_peak >= 3500:
             rec_full.Reset()
             rec_full.AcceptWaveform(pcm)
             full_res = json.loads(rec_full.FinalResult() or "{}")
@@ -397,10 +400,21 @@ class LocalDutchWakeWordDaemon:
                 "latency_ms": latency_ms,
             }
 
-        # Require two-word wake match in grammar + anti-'even' check on full Dutch decode
-        gram_has_wake = bool(_WAKE_RE.search(gram_text)) and eva_conf >= 0.50
-        full_veto = bool(full_text and "eva" not in full_text.lower().split() and "even" in full_text.lower().split())
-        detected = gram_has_wake and not full_veto
+        # Match Dutch wake phrase in either grammar decode OR full Dutch decode (handles "hij eva", "hee eva",
+        # one-breath "Hey Eva, doe dit of dat", and utterance-initial "Eva ..."), while vetoing "even" false positives!
+        gram_has_wake = bool(_WAKE_RE.search(gram_text)) and eva_conf >= 0.45
+        full_has_wake = bool(_WAKE_RE.search(full_text)) or bool(
+            re.match(r"^eva\b", full_text, re.IGNORECASE)
+        )
+        full_veto = bool(
+            full_text
+            and "eva" not in full_text.lower().split()
+            and "even" in full_text.lower().split()
+        )
+        detected = (gram_has_wake or full_has_wake) and not full_veto
+        wake_phrase_matched = (
+            gram_text if gram_has_wake else ("eva" if full_has_wake else "")
+        )
         remainder = ""
         if detected and full_text:
             m = re.search(r"\beva\b[\s,!.:?-]*(.*)$", full_text, re.IGNORECASE)
@@ -412,7 +426,7 @@ class LocalDutchWakeWordDaemon:
         return {
             "ok": True,
             "detected": detected,
-            "wake_phrase": gram_text if detected else "",
+            "wake_phrase": wake_phrase_matched if detected else "",
             "remainder_nl": remainder,
             "sleep_requested": False,
             "latency_ms": latency_ms,

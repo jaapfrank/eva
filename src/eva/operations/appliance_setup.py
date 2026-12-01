@@ -8446,7 +8446,27 @@ class ApplianceSetupService:
     def transcribe_speech_audio(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Transcribe a short Dutch speech utterance offline via local Vosk NL (`0` cloud tokens)."""
         pcm_b64 = str(payload.get("audio_pcm_b64") or "")
-        return self._wake_daemon.transcribe_pcm16_b64(pcm_b64)
+        res = self._wake_daemon.transcribe_pcm16_b64(pcm_b64)
+        if not self.dry_run_apply:
+            peak_val = 0
+            try:
+                from array import array as _arr
+
+                raw = base64.b64decode(pcm_b64, validate=False)
+                n_b = len(raw) - (len(raw) % 2)
+                if n_b >= 2:
+                    s = _arr("h")
+                    s.frombytes(raw[:n_b])
+                    if s:
+                        peak_val = max(abs(min(s)), abs(max(s)))
+            except Exception:
+                peak_val = 0
+            print(
+                f"Eva stt peak={peak_val} empty={not bool(res.get('transcript'))} "
+                f"latency_ms={res.get('latency_ms', 0)} b64_len={len(pcm_b64)}",
+                flush=True,
+            )
+        return res
 
     def execute_fast_action(
         self, payload: Mapping[str, Any], *, base_origin: str | None = None
