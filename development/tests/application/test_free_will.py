@@ -365,3 +365,83 @@ def test_private_opportunity_recall_bounds_search_context_but_preserves_original
     hint = _private_review_recall_context(event)
     assert len(hint) < 1800
     assert len(event.payload["life_context"]["observations"][0]["friendly_name"]) == 8000
+
+
+def test_sensory_worker_deduplicates_and_retires_stale_history_before_memory_or_model() -> None:
+    from eva.application.free_will import passive_sensory_state_key
+
+    dup_event = SensoryEvent(
+        "home-assistant",
+        "home-assistant:dup-door-1",
+        "observation_revalidated",
+        NOW,
+        {
+            "entity_id": "binary_sensor.achterdeur",
+            "current_state": "off",
+            "historical_observation": {"payload": {"entity_id": "binary_sensor.achterdeur", "new_state": "on"}},
+        },
+    )
+    stale_event = SensoryEvent(
+        "home_assistant",
+        "home-assistant:history:old-batch",
+        "historical_observation_batch",
+        NOW,
+        {"entity_id": "sensor.woonkamer_temp", "historical_observations": []},
+    )
+    unchanged_event = SensoryEvent(
+        "home-assistant",
+        "home-assistant:same-state",
+        "state_changed",
+        NOW,
+        {"entity_id": "sensor.woonkamer_temp", "old_state": "21.0", "new_state": "21.0"},
+    )
+    key = passive_sensory_state_key(dup_event)
+    assert key is not None and key[0] == "binary_sensor.achterdeur"
+    expected_digest = key[1]
+
+    queue = [
+        SensoryDecisionClaim(dup_event, "sensory:dup-1", "dup-1", 2, 0),
+        SensoryDecisionClaim(stale_event, "sensory:stale-1", "stale-1", 2, 2),
+        SensoryDecisionClaim(unchanged_event, "sensory:same-1", "same-1", 2, 0),
+    ]
+    completed: list[FreeWillDecision] = []
+
+    class Store:
+        def claim_next(self, *, now, include_waiting=True):  # type: ignore[no-untyped-def]
+            return queue.pop(0) if queue else None
+
+        def stale_historical_observation(self, claim, *, now):  # type: ignore[no-untyped-def]
+            return claim.thread_id == "sensory:stale-1"
+
+        def previous_sensory_silence(self, claim, *, now):  # type: ignore[no-untyped-def]
+            if claim.thread_id == "sensory:dup-1":
+                return {"entity_id": "binary_sensor.achterdeur", "state_digest": expected_digest}
+            return None
+
+        def complete(self, actual, decision, *, now):  # type: ignore[no-untyped-def]
+            completed.append(decision)
+
+        def fail(self, actual, error, *, now):  # type: ignore[no-untyped-def]
+            raise AssertionError(f"unexpected failure: {error}")
+
+    class ForbiddenIO:
+        def __getattr__(self, name):  # type: ignore[no-untyped-def]
+            raise AssertionError(f"pre-LLM gate unexpectedly called {name}")
+
+    worker = SensoryDecisionWorker(
+        Store(),  # type: ignore[arg-type]
+        ForbiddenIO(),  # type: ignore[arg-type]
+        ForbiddenIO(),  # type: ignore[arg-type]
+        IdentityProfile("Eva", "Digitale huisgenoot", ("Wees eerlijk.",), 80),
+        tenant_id="tenant",
+        installation_id="home",
+        principal_id="owner",
+    )
+    assert worker.run_once(now=NOW) == "silence"
+    assert worker.run_once(now=NOW) == "silence"
+    assert worker.run_once(now=NOW) == "silence"
+    assert [d.provider for d in completed] == [
+        "eva:sensory-state-deduplicated",
+        "eva:stale-sensory-history",
+        "eva:bounded-prefilter",
+    ]

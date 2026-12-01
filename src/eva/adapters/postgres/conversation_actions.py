@@ -451,50 +451,65 @@ class PostgresConversationActions:
         if require_initiative_context(turn) is not None:
             return None
         timeline = self._timeline(turn)
-        correction_events = timeline.events(
-            self._observation_identity_correction_thread_id(turn)
+        corr_tid = self._observation_identity_correction_thread_id(turn)
+        impr_tid = self._repository_improvement_thread_id(turn)
+        edit_tid = self._validated_file_edit_thread_id(turn)
+        batch_tid = self._file_batch_thread_id(turn)
+        doc_tid = self._document_episode_thread_id(turn)
+        res_tid = self._research_thread_id(turn)
+        native_intent_tid = "intent:" + self._native_intent_id(turn)
+        owner_intent_tid = "intent:" + self._intent_id(turn)
+        batch_check = getattr(timeline, "existing_threads", None)
+        raw_present = (
+            batch_check(
+                (corr_tid, impr_tid, edit_tid, batch_tid, doc_tid, res_tid, native_intent_tid, owner_intent_tid)
+            )
+            if callable(batch_check)
+            else None
         )
+        present: frozenset[str] | None = raw_present if isinstance(raw_present, frozenset) else None
+        if present is not None and not present:
+            return None
+        correction_events = () if (present is not None and corr_tid not in present) else timeline.events(corr_tid)
         if correction_events:
             return self._observation_identity_correction_receipt(
                 turn, correction_events
             )
-        improvement_events = timeline.events(
-            self._repository_improvement_thread_id(turn)
-        )
+        improvement_events = () if (present is not None and impr_tid not in present) else timeline.events(impr_tid)
         if improvement_events:
             if improvement_events[-1].event_type not in (
                 _REPOSITORY_IMPROVEMENT_TERMINAL_EVENTS
             ):
                 self._resume_repository_improvement(turn, improvement_events)
-                improvement_events = timeline.events(
-                    self._repository_improvement_thread_id(turn)
-                )
+                improvement_events = timeline.events(impr_tid)
             return self._repository_improvement_receipt(turn, improvement_events)
-        edit_events = timeline.events(self._validated_file_edit_thread_id(turn))
+        edit_events = () if (present is not None and edit_tid not in present) else timeline.events(edit_tid)
         if edit_events:
             if edit_events[-1].event_type not in _VALIDATED_FILE_EDIT_TERMINAL_EVENTS:
                 self._resume_validated_file_edit(turn, edit_events)
-                edit_events = timeline.events(self._validated_file_edit_thread_id(turn))
+                edit_events = timeline.events(edit_tid)
             return self._validated_file_edit_receipt(turn, edit_events)
-        batch_events = timeline.events(self._file_batch_thread_id(turn))
+        batch_events = () if (present is not None and batch_tid not in present) else timeline.events(batch_tid)
         if batch_events:
             if batch_events[-1].event_type not in _FILE_BATCH_TERMINAL_EVENTS:
                 self._resume_file_batch(turn, batch_events)
-                batch_events = timeline.events(self._file_batch_thread_id(turn))
+                batch_events = timeline.events(batch_tid)
             return self._file_batch_receipt(turn, batch_events)
-        document_events = timeline.events(self._document_episode_thread_id(turn))
-        document_receipt = self._document_receipt_for_turn(turn, document_events)
+        document_events = () if (present is not None and doc_tid not in present) else timeline.events(doc_tid)
+        document_receipt = self._document_receipt_for_turn(turn, document_events) if document_events else None
         if document_receipt is not None:
             return document_receipt
-        research_events = timeline.events(self._research_thread_id(turn))
+        research_events = () if (present is not None and res_tid not in present) else timeline.events(res_tid)
         if research_events:
-            state = timeline.load(self._research_thread_id(turn))
+            state = timeline.load(res_tid)
             if state.status not in {"completed", "needs_help"}:
                 self._resume_research(turn, research_events)
-                research_events = timeline.events(self._research_thread_id(turn))
+                research_events = timeline.events(res_tid)
             return self._research_receipt(turn, research_events)
-        for intent_id in (self._native_intent_id(turn), self._intent_id(turn)):
-            events = timeline.events("intent:" + intent_id)
+        for intent_tid in (native_intent_tid, owner_intent_tid):
+            if present is not None and intent_tid not in present:
+                continue
+            events = timeline.events(intent_tid)
             if events:
                 return self._receipt_from_event(turn, events[0], disposition="already_adopted")
         return None

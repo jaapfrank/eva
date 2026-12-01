@@ -443,6 +443,27 @@ class SensoryDecisionWorker:
             if bounded_decision is not None:
                 self._store.complete(claim, bounded_decision, now=now)
                 return bounded_decision.disposition
+            if not context_review:
+                stale_check = getattr(self._store, "stale_historical_observation", None)
+                if callable(stale_check) and stale_check(claim, now=now):
+                    decision = FreeWillDecision(
+                        "silence",
+                        "Verouderde of herhaald teruggeplaatste sensorhistorie vraagt geen nieuwe modelbeoordeling.",
+                        0,
+                        "eva:stale-sensory-history",
+                    )
+                    self._store.complete(claim, decision, now=now)
+                    return "silence"
+                dedup_check = getattr(self._store, "previous_sensory_silence", None)
+                if callable(dedup_check) and dedup_check(claim, now=now) is not None:
+                    decision = FreeWillDecision(
+                        "silence",
+                        "Dezelfde recente sensortoestand is al beoordeeld en vraagt geen tweede modelaanroep.",
+                        0,
+                        "eva:sensory-state-deduplicated",
+                    )
+                    self._store.complete(claim, decision, now=now)
+                    return "silence"
             attention = (
                 None
                 if self._resident_attention is None
@@ -819,6 +840,19 @@ class SensoryDecisionWorker:
             if bounded_decision is not None:
                 self._store.complete(claim, bounded_decision, now=now)
                 return bounded_decision.disposition
+            stale_check = getattr(self._store, "stale_historical_observation", None)
+            if callable(stale_check) and stale_check(claim, now=now):
+                self._store.complete(
+                    claim,
+                    FreeWillDecision(
+                        "silence",
+                        "Verouderde of herhaald teruggeplaatste sensorhistorie vraagt geen nieuwe modelbeoordeling.",
+                        0,
+                        "eva:stale-sensory-history",
+                    ),
+                    now=now,
+                )
+                return "silence"
             assert self._revalidator is not None
             event = self._revalidator.revalidate(claim.event, now=now)
             now = self._current_time(now)
@@ -1018,6 +1052,44 @@ def _bounded_private_memory_search_context(memory: PresenceMemory, query_text: s
     return result
 
 
+def passive_sensory_state_key(event: SensoryEvent) -> tuple[str, str] | None:
+    """Return deterministic `(entity_id, state_digest)` for passive Home Assistant events."""
+    import hashlib
+    import json
+
+    if event.source not in {"home-assistant", "home_assistant"}:
+        return None
+    entity_id = event.payload.get("entity_id")
+    if not isinstance(entity_id, str) or not entity_id.strip():
+        return None
+    effective_state: str | None = None
+    if event.event_type == "observation_revalidated":
+        cur = event.payload.get("current_state")
+        if isinstance(cur, str) and cur:
+            effective_state = cur
+    elif event.event_type == "state_changed":
+        new_st = event.payload.get("new_state")
+        if isinstance(new_st, str) and new_st:
+            effective_state = new_st
+    elif event.event_type == "historical_observation_batch":
+        members = event.payload.get("historical_observations")
+        if isinstance(members, list) and members:
+            last_member = members[-1]
+            member_payload = last_member.get("payload") if isinstance(last_member, dict) else None
+            if isinstance(member_payload, dict):
+                new_st = member_payload.get("new_state")
+                if isinstance(new_st, str) and new_st:
+                    effective_state = new_st
+    if effective_state is None:
+        return None
+    encoded = json.dumps(
+        {"entity_id": entity_id, "state": effective_state},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return entity_id, hashlib.sha256(encoded).hexdigest()
+
+
 def _bounded_routine_decision(event: SensoryEvent) -> FreeWillDecision | None:
     """Silence ordinary actuator telemetry without spending recall/model budget."""
 
@@ -1038,8 +1110,35 @@ def _bounded_routine_decision(event: SensoryEvent) -> FreeWillDecision | None:
         return decision  # Every original already qualified for the same no-model silence.
 
     entity_id = event.payload.get("entity_id")
+    if event.event_type == "observation_revalidated":
+        current_state = event.payload.get("current_state")
+        if (
+            isinstance(entity_id, str)
+            and entity_id.split(".", 1)[0] in {"light", "switch"}
+            and current_state in {"on", "off"}
+        ):
+            return FreeWillDecision(
+                "silence",
+                "Gewone bediening van een lamp of schakelaar vraagt niet om aandacht.",
+                0,
+                "eva:bounded-prefilter",
+            )
+        return None
+
     old_state = event.payload.get("old_state")
     new_state = event.payload.get("new_state")
+    if (
+        event.event_type == "state_changed"
+        and isinstance(old_state, str)
+        and old_state
+        and old_state == new_state
+    ):
+        return FreeWillDecision(
+            "silence",
+            "Ongewijzigde sensortoestand vraagt niet om aandacht.",
+            0,
+            "eva:bounded-prefilter",
+        )
     if (
         isinstance(entity_id, str)
         and entity_id.split(".", 1)[0] in {"light", "switch"}
@@ -1064,4 +1163,5 @@ __all__ = [
     "SensoryDecisionClaim",
     "SensoryDecisionWorker",
     "ResidentAttentionPort",
+    "passive_sensory_state_key",
 ]

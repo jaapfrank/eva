@@ -11,16 +11,19 @@ Supports:
 
 from __future__ import annotations
 
+import atexit
 import asyncio
 from collections import OrderedDict
 import hmac
 import http.client
 import http.server
 import json
+import os
 from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -589,6 +592,33 @@ def build_gemini_live_tools() -> list[dict[str, Any]]:
     ]
 
 
+def _terminate_process_tree(proc: subprocess.Popen[Any] | None, *, timeout_s: float = 1.8) -> None:
+    """Terminate a spawned `codex app-server` and its entire POSIX process group so zero orphans remain."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            if os.name != "nt":
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except OSError:
+                    proc.terminate()
+            else:
+                proc.terminate()
+            try:
+                proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                if os.name != "nt":
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                else:
+                    proc.kill()
+    except Exception:
+        pass
+
+
 class _CodexWebrtcProcessSession:
     """Manages an active `codex app-server` WebRTC realtime session bridged to browser SDP."""
 
@@ -599,15 +629,7 @@ class _CodexWebrtcProcessSession:
         self.created_at = time.monotonic()
 
     def close(self) -> None:
-        try:
-            if self.proc.poll() is None:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
-        except Exception:
-            pass
+        _terminate_process_tree(self.proc, timeout_s=1.8)
         try:
             self.temp_dir.cleanup()
         except Exception:
@@ -734,21 +756,13 @@ class _WarmCodexWorker:
             and bool(self.thread_id)
             and self.proc.poll() is None
             and self.token_sha == expected_token_sha
-            and (time.monotonic() - self.created_at) < 900.0
+            and (time.monotonic() - self.created_at) < 180.0
         )
 
     def close(self) -> None:
         self._closed = True
         self.capturing_inbox = False
-        try:
-            if self.proc.poll() is None:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
-        except Exception:
-            pass
+        _terminate_process_tree(self.proc, timeout_s=1.5)
         try:
             self.temp_dir.cleanup()
         except Exception:
@@ -1003,7 +1017,10 @@ class _LoopbackEvaVoiceBridge:
 class RealtimeVoiceHub:
     """Negotiates WebRTC (`gpt-realtime-2.1`, `gpt-realtime-2.1-mini`, Codex OAuth) & Gemini 3.8 Live WebSockets."""
 
-    _STANDBY_POOL_TARGET = 2
+    _STANDBY_POOL_TARGET = 0
+    _ACTIVE_STANDBY_TARGET = 1
+    _STANDBY_MAX_IDLE_SECONDS = 180.0
+    _SESSION_MAX_AGE_SECONDS = 1200.0
 
     def __init__(
         self,
@@ -1016,33 +1033,98 @@ class RealtimeVoiceHub:
         self._codex_sessions: dict[str, _CodexWebrtcProcessSession] = {}
         self._standby_pool: list[_WarmCodexWorker] = []
         self._warming_count = 0
+        self._reaper_running = False
         self._warm_cond = threading.Condition(self._lock)
         self._delegation_bridge = (
             _LoopbackEvaVoiceBridge(delegated_turn_handler) if delegated_turn_handler is not None else None
         )
+        atexit.register(self.close_all)
+
+    def _ensure_reaper_unlocked(self) -> None:
+        if self._reaper_running:
+            return
+        self._reaper_running = True
+
+        def _reap_loop() -> None:
+            try:
+                while True:
+                    time.sleep(30.0)
+                    to_close_sess: list[_CodexWebrtcProcessSession] = []
+                    to_close_workers: list[_WarmCodexWorker] = []
+                    now = time.monotonic()
+                    with self._lock:
+                        exp_sids = [
+                            sid
+                            for sid, sess in self._codex_sessions.items()
+                            if (now - sess.created_at) > self._SESSION_MAX_AGE_SECONDS or sess.proc.poll() is not None
+                        ]
+                        for sid in exp_sids:
+                            s_obj = self._codex_sessions.pop(sid, None)
+                            if s_obj is not None:
+                                to_close_sess.append(s_obj)
+                        kept_pool: list[_WarmCodexWorker] = []
+                        for w in self._standby_pool:
+                            if (
+                                w._closed
+                                or w.proc.poll() is not None
+                                or (now - w.created_at) >= self._STANDBY_MAX_IDLE_SECONDS
+                            ):
+                                to_close_workers.append(w)
+                            else:
+                                kept_pool.append(w)
+                        self._standby_pool = kept_pool
+                        still_busy = bool(self._codex_sessions or self._standby_pool or self._warming_count > 0)
+                        if not still_busy:
+                            self._reaper_running = False
+                    for s_obj in to_close_sess:
+                        s_obj.close()
+                    for w_obj in to_close_workers:
+                        w_obj.close()
+                    if not still_busy:
+                        return
+            except Exception:
+                with self._lock:
+                    self._reaper_running = False
+
+        threading.Thread(target=_reap_loop, daemon=True, name="eva-codex-rt-reaper").start()
 
     def _cleanup_expired_unlocked(self) -> None:
         now = time.monotonic()
         expired = [
             sid
             for sid, sess in self._codex_sessions.items()
-            if (now - sess.created_at) > 1800.0 or sess.proc.poll() is not None
+            if (now - sess.created_at) > self._SESSION_MAX_AGE_SECONDS or sess.proc.poll() is not None
         ]
         for sid in expired:
             sess = self._codex_sessions.pop(sid, None)
             if sess is not None:
                 sess.close()
 
+    def close_all(self) -> None:
+        sessions_to_close: list[_CodexWebrtcProcessSession] = []
+        workers_to_close: list[_WarmCodexWorker] = []
+        with self._lock:
+            sessions_to_close.extend(self._codex_sessions.values())
+            self._codex_sessions.clear()
+            workers_to_close.extend(self._standby_pool)
+            self._standby_pool.clear()
+        for sess in sessions_to_close:
+            sess.close()
+        for w in workers_to_close:
+            w.close()
+
     def stop_session(self, session_id: str | None = None) -> dict[str, Any]:
+        sessions_to_close: list[_CodexWebrtcProcessSession] = []
         with self._lock:
             if session_id:
                 sess = self._codex_sessions.pop(session_id, None)
                 if sess is not None:
-                    sess.close()
+                    sessions_to_close.append(sess)
             else:
-                for sess in list(self._codex_sessions.values()):
-                    sess.close()
+                sessions_to_close.extend(self._codex_sessions.values())
                 self._codex_sessions.clear()
+        for sess in sessions_to_close:
+            sess.close()
         return {"ok": True}
 
     @staticmethod
@@ -1115,6 +1197,7 @@ class RealtimeVoiceHub:
             text=True,
             bufsize=1,
             cwd=temp_dir.name,
+            start_new_session=(os.name != "nt"),
             env={
                 "PATH": "/usr/local/bin:/usr/bin:/bin",
                 "HOME": temp_dir.name,
@@ -1201,14 +1284,16 @@ class RealtimeVoiceHub:
         *,
         target_count: int | None = None,
     ) -> None:
-        """Keep a pool of 2 pre-warmed `codex app-server` workers ready so BOTH typed speech & Live Gesprek connect in ~1s."""
+        """Warm at most `target_count` on-demand `codex app-server` workers (0 at cold boot; 1 during active voice, auto-reaped after 180s)."""
+        goal = max(0, min(2, int(target_count if target_count is not None else self._STANDBY_POOL_TARGET)))
+        if goal <= 0:
+            return
         acc_tok, acc_id = self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)
         if not acc_tok or not acc_id:
             return
         import hashlib
 
         tok_sha = hashlib.sha256(f"{acc_id}:{acc_tok}".encode("utf-8")).hexdigest()[:24]
-        goal = max(1, int(target_count if target_count is not None else self._STANDBY_POOL_TARGET))
         stale_to_close: list[_WarmCodexWorker] = []
         to_spawn = 0
         with self._lock:
@@ -1223,6 +1308,7 @@ class RealtimeVoiceHub:
             if deficit > 0:
                 to_spawn = deficit
                 self._warming_count += to_spawn
+                self._ensure_reaper_unlocked()
         for sw in stale_to_close:
             sw.close()
 
@@ -1236,8 +1322,9 @@ class RealtimeVoiceHub:
                     )
                     overflow: _WarmCodexWorker | None = None
                     with self._lock:
-                        if len(self._standby_pool) < self._STANDBY_POOL_TARGET:
+                        if len(self._standby_pool) < goal:
                             self._standby_pool.append(new_worker)
+                            self._ensure_reaper_unlocked()
                             new_worker = None
                         else:
                             overflow = new_worker
@@ -1467,8 +1554,12 @@ class RealtimeVoiceHub:
                 codex_fallback_auth_path=codex_fallback_auth_path,
             )
 
-        # Immediately replenish the 2-worker standby pool in the background so the next Live Gesprek is <1.2s!
-        self.warm_standby_async(codex_lease_path, codex_fallback_auth_path)
+        # Replenish at most 1 warm standby worker during active voice use (auto-reaped after 180s idle)
+        self.warm_standby_async(
+            codex_lease_path,
+            codex_fallback_auth_path,
+            target_count=self._ACTIVE_STANDBY_TARGET,
+        )
 
         from queue import Empty
 
@@ -1550,8 +1641,8 @@ class RealtimeVoiceHub:
 
             with self._lock:
                 self._cleanup_expired_unlocked()
-                # Keep up to 4 concurrent sessions (so multiple tabs/devices don't kill each other); evict oldest only above cap.
-                while len(self._codex_sessions) >= 4:
+                # Keep up to 2 concurrent sessions; evict oldest above cap and ensure idle reaper is running.
+                while len(self._codex_sessions) >= 2:
                     oldest_sid = min(self._codex_sessions, key=lambda k: self._codex_sessions[k].created_at)
                     old = self._codex_sessions.pop(oldest_sid, None)
                     if old is not None:
@@ -1561,6 +1652,7 @@ class RealtimeVoiceHub:
                     proc=worker.proc,
                     temp_dir=worker.temp_dir,
                 )
+                self._ensure_reaper_unlocked()
 
             return {
                 "ok": True,

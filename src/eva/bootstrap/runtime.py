@@ -1714,6 +1714,7 @@ def create_runtime_app() -> FastAPI:
             recovery_started_at=datetime.now(tz=UTC).replace(microsecond=0),
             historical_group_size=16,
             decision_lease_seconds=300,
+            max_historical_batch_age_seconds=1800,
             initiative_principal_id=settings.background_principal_id,
             initiative_authorizer=lambda: runtime._initiative_authority().policy(),
         )
@@ -2053,13 +2054,22 @@ def create_runtime_app() -> FastAPI:
         scheduled_work = ScheduledOwnerWork(delegated_work_service)
         from eva.bootstrap.native_initiative_work import refresh_one_unstarted_native, resume_one_rate_limited_repair
 
+        _native_refresh_cooldown_s = 12.0 if settings.cold_path_idle_seconds >= 5.0 else 0.0
+        _next_native_refresh_mono = 0.0
+
         def refresh_one_native_admission():
+            nonlocal _next_native_refresh_mono
             # Deterministic queue maintenance must run even while pending work
             # intentionally closes the optional model/idle capacity gate.
             if not settings.background_work_enabled:
                 return "idle"
+            now_mono = time.monotonic()
+            if _native_refresh_cooldown_s > 0.0 and now_mono < _next_native_refresh_mono:
+                return "idle"
             refreshed = refresh_one_unstarted_native(delegated_work_service)
-            return resume_one_rate_limited_repair(delegated_work_service) if refreshed == "idle" else refreshed
+            outcome = resume_one_rate_limited_repair(delegated_work_service) if refreshed == "idle" else refreshed
+            _next_native_refresh_mono = (now_mono + _native_refresh_cooldown_s) if outcome == "idle" else 0.0
+            return outcome
 
         service_tasks = (refresh_one_native_admission, scheduled_work.run_once, *service_tasks)
     if household_work_server is not None and getattr(household_work_server.authority, "digital_profile", None) is not None:

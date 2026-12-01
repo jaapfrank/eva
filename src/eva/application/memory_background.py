@@ -304,7 +304,7 @@ class SemanticMemoryColdPathWorker:
             else:
                 idle_streak += 1
                 if self._idle_seconds >= 5.0 and idle_streak > 3:
-                    wait_seconds = min(3.0, 1.0 + 0.5 * min(idle_streak - 3, 4))
+                    wait_seconds = min(6.0, 1.0 + 1.0 * min(idle_streak - 3, 5))
                 else:
                     wait_seconds = 1.0
             if self._stop.wait(wait_seconds):

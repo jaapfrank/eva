@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import pytest
 
 from eva.adapters.api.appliance_wizard import create_appliance_wizard_app
 from eva.application.appliance_setup import build_budget_for_tier, recommend_hardware_tier
@@ -3075,6 +3077,82 @@ def test_geheugen_stem_en_runtime_20261201_end_to_end(tmp_path: Path, monkeypatc
     assert bound_sp is not None
     assert bound_sp["display_name"] == "Lola"
     assert bound_sp["similarity_pct"] == 96
+
+
+def test_lazy_voice_pools_async_voice_ack_and_graceful_update_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify cold-boot lazy Vosk/Codex pools, `<1s` async voice delegation ack, and graceful update drain."""
+    import time
+    from eva.operations.appliance_realtime_voice import RealtimeVoiceHub
+
+    svc = _service(tmp_path)
+    assert RealtimeVoiceHub._STANDBY_POOL_TARGET == 0
+    assert svc._wake_daemon._proc is None
+    assert svc._realtime_hub._standby_pool == []
+
+    # 1. Fast voice turn returns exact answer immediately
+    monkeypatch.setenv("EVA_VOICE_FAST_ACK_SECONDS", "0.45")
+    monkeypatch.setattr(
+        svc,
+        "handle_living_turn",
+        lambda payload: {"reply_text": f"Snel geregeld: {payload['text']}", "coalesced_duplicate": False},
+    )
+    fast_reply = svc._execute_codex_voice_delegation("zet de woonkamerlamp aan")
+    assert fast_reply == "Snel geregeld: zet de woonkamerlamp aan"
+
+    # 2. Slow multi-step voice turn returns immediate spoken Dutch ack while completing in background as `work_return`
+    def _slow_turn(payload: dict[str, object]) -> dict[str, object]:
+        time.sleep(0.8)
+        return {"reply_text": f"Klaar met zware taak: {payload['text']}", "coalesced_duplicate": False}
+
+    monkeypatch.setattr(svc, "handle_living_turn", _slow_turn)
+    t0 = time.monotonic()
+    ack_reply = svc._execute_codex_voice_delegation("analyseer al mijn logbestanden")
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.75
+    assert "laat het je zo horen" in ack_reply
+
+    deadline = time.monotonic() + 2.5
+    found_work_return = None
+    while time.monotonic() < deadline:
+        for ev in list(svc._stage_broadcast_events):
+            if ev.get("kind") == "work_return" and "Klaar met zware taak" in str(ev.get("text") or ""):
+                found_work_return = ev
+                break
+        if found_work_return is not None:
+            break
+        time.sleep(0.05)
+    assert found_work_return is not None
+
+    # 3. Graceful update drain defers when a recent task is running unless `force=True`
+    mp_dir = svc._model_providers_dir()
+    mp_dir.mkdir(parents=True, exist_ok=True)
+    (mp_dir / "task-ledger.json").write_text(
+        json.dumps(
+            {
+                "tasks": [
+                    {
+                        "id": "tsk_live_1",
+                        "prompt": "Belangrijke achtergrondtaak",
+                        "status": "running",
+                        "started_at": datetime.now(UTC).isoformat(),
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    svc.dry_run_apply = False
+    monkeypatch.setattr(
+        "eva.operations.appliance_setup.subprocess.run",
+        lambda *_a, **_kw: pytest.fail("graceful update deferral must not invoke subprocess.run"),
+    )
+    deferred = svc.apply_appliance_update(force=False)
+    assert deferred["updated"] is False
+    assert deferred["deferred_active_work"] is True
+    assert "Belangrijke achtergrondtaak" in deferred["detail"]
+
 
 
 

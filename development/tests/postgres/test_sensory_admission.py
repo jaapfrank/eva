@@ -1474,3 +1474,93 @@ def test_notification_cooldown_preserves_private_initiative(postgres_engine):
     data = store._timeline.events(claim.thread_id)[-1].payload["data"]
     assert data["disposition"] == "silence" and data["expression"] is None
     assert data["initiative"]["status"] == "adopted"
+
+
+def test_duplicate_sensory_state_and_stale_batch_settle_without_second_model_call(postgres_engine):
+    from dataclasses import replace
+
+    tenant = "sensory-dedup-and-stale"
+    store = PostgresSensoryEventStore(
+        postgres_engine,
+        tenant_id=tenant,
+        installation_id="home",
+        historical_group_size=16,
+        deduplicate_silence_seconds=3600,
+        max_historical_batch_age_seconds=1800,
+    )
+    calls: list[str] = []
+
+    class Ports:
+        def revalidate(self, original, *, now):
+            calls.append("revalidate")
+            return replace(
+                original,
+                occurred_at=now,
+                event_type="observation_revalidated",
+                payload={
+                    "entity_id": "binary_sensor.door",
+                    "current_state": "on",
+                    "historical_observation": {"payload": original.payload},
+                },
+            )
+
+        def recall_for_presence(self, query):
+            calls.append("memory")
+            return object()
+
+        def evaluate_sensory_event(self, *args):
+            calls.append("model")
+            return FreeWillDecision("silence", "Geen actie nodig.", 0, "fixture")
+
+    ports = Ports()
+    worker = SensoryDecisionWorker(
+        store,
+        ports,  # type: ignore[arg-type]
+        ports,  # type: ignore[arg-type]
+        IdentityProfile("Eva", "Fixture", ("Be honest",), 80),
+        tenant_id=tenant,
+        installation_id="home",
+        principal_id="owner",
+        revalidator=ports,  # type: ignore[arg-type]
+    )
+
+    first = _event("dedup-first")
+    store.retain(first)
+    assert worker.run_once(now=NOW) == "silence"
+    assert calls == ["memory", "model"]
+
+    # Repeated identical (entity_id, new_state='on') across a fresh store settles with 0 memory/model calls
+    restarted_store = PostgresSensoryEventStore(
+        postgres_engine,
+        tenant_id=tenant,
+        installation_id="home",
+        historical_group_size=16,
+        deduplicate_silence_seconds=3600,
+        max_historical_batch_age_seconds=1800,
+    )
+    restarted_worker = SensoryDecisionWorker(
+        restarted_store,
+        ports,  # type: ignore[arg-type]
+        ports,  # type: ignore[arg-type]
+        IdentityProfile("Eva", "Fixture", ("Be honest",), 80),
+        tenant_id=tenant,
+        installation_id="home",
+        principal_id="owner",
+        revalidator=ports,  # type: ignore[arg-type]
+    )
+    second = replace(first, source_event_id="home-assistant:dedup-second", occurred_at=NOW + timedelta(minutes=5))
+    restarted_store.retain(second)
+    assert restarted_worker.run_once(now=NOW + timedelta(minutes=5)) == "silence"
+    assert calls == ["memory", "model"]
+
+    # Aged historical batch (>30 min old) retires immediately before revalidation/memory/model
+    for idx in range(2):
+        old_ev = replace(
+            _event(f"stale-hist-{idx}", "sensor.outdoor_temp"),
+            source="home_assistant",
+            occurred_at=NOW - timedelta(hours=2, seconds=idx),
+            payload={"entity_id": "sensor.outdoor_temp", "old_state": "10", "new_state": str(11 + idx)},
+        )
+        restarted_store.retain(old_ev)
+    assert restarted_worker.run_once(now=NOW + timedelta(minutes=6)) == "silence"
+    assert calls == ["memory", "model"]

@@ -441,7 +441,7 @@ class ApplianceSetupService:
             delegated_turn_handler=self._execute_codex_voice_delegation,
         )
         self._wake_daemon = LocalDutchWakeWordDaemon(
-            self.runtime_root, auto_warm=not dry_run_apply
+            self.runtime_root, auto_warm=False
         )
         self._fastpath = ApplianceFastPathEngine(
             runtime_root=self.runtime_root,
@@ -450,6 +450,7 @@ class ApplianceSetupService:
         self._ha_cam_cache: tuple[float, dict[str, Any]] | None = None
         self._auto_mind_lock = threading.Lock()
         self._auto_cycle_running = False
+        self._active_foreground_work: tuple[float, str] | None = None
         self._stage_broadcast_events: list[dict[str, Any]] = []
         self._deferred_apply_timer: threading.Timer | None = None
         self._ensure_pairing_record()
@@ -467,10 +468,6 @@ class ApplianceSetupService:
                 daemon=True,
                 name="eva-boot-self-heal",
             ).start()
-            self._realtime_hub.warm_standby_async(
-                self.runtime_root / "model-lease" / "auth.json",
-                self.codex_auth_file,
-            )
             threading.Thread(
                 target=self._prewarm_wizard_tts_cache,
                 daemon=True,
@@ -2834,11 +2831,6 @@ class ApplianceSetupService:
         state["last_applied_at"] = _utc_now_iso()
         self._save_state(state)
         self._sync_household_head_settings()
-        if not self.dry_run_apply and os.name != "nt":
-            self._realtime_hub.warm_standby_async(
-                self.runtime_root / "model-lease" / "auth.json",
-                self.codex_auth_file,
-            )
         return {
             "ok": True,
             "applied_at": state["last_applied_at"],
@@ -5886,8 +5878,37 @@ class ApplianceSetupService:
             "checked_at": _utc_now_iso(),
         }
 
-    def apply_appliance_update(self) -> dict[str, Any]:
-        """Pull fast-forward updates from `origin/main`, restart Core/Gateway, and schedule clean Wizard restart."""
+    def _active_work_summary_for_update(self) -> str | None:
+        fg = getattr(self, "_active_foreground_work", None)
+        if fg is not None and (time.monotonic() - fg[0]) < 45.0:
+            return f"actieve spraak-/gespreksbeurt: '{fg[1][:70]}'"
+        try:
+            tl_path = self._model_providers_dir() / "task-ledger.json"
+            if not tl_path.is_file() or tl_path.is_symlink():
+                return None
+            raw = json.loads(tl_path.read_text(encoding="utf-8"))
+            now_epoch = time.time()
+            for item in (raw.get("tasks") or []) if isinstance(raw, dict) else []:
+                if not isinstance(item, dict) or item.get("status") != "running":
+                    continue
+                started = str(item.get("updated_at") or item.get("started_at") or "").strip()
+                age_s = 0.0
+                if started:
+                    try:
+                        age_s = max(0.0, now_epoch - datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp())
+                    except Exception:
+                        age_s = 0.0
+                elif isinstance(item.get("updated_epoch_ms"), (int, float)):
+                    age_s = max(0.0, now_epoch - float(item["updated_epoch_ms"]) / 1000.0)
+                if age_s < 180.0:
+                    prompt = str(item.get("prompt") or "lopende opdracht").strip()[:70]
+                    return f"lopende opdracht: '{prompt}'"
+        except Exception:
+            pass
+        return None
+
+    def apply_appliance_update(self, *, force: bool = False) -> dict[str, Any]:
+        """Pull fast-forward updates from `origin/main`, gracefully drain active work, and restart services cleanly."""
         if self.dry_run_apply:
             return {
                 "ok": True,
@@ -5897,6 +5918,27 @@ class ApplianceSetupService:
                 "restarting": False,
                 "detail": "Simulatie: Eva is bijgewerkt naar de nieuwste versie.",
             }
+        if not force:
+            drain_deadline = time.monotonic() + 6.0
+            while time.monotonic() < drain_deadline:
+                fg = getattr(self, "_active_foreground_work", None)
+                if fg is None or (time.monotonic() - fg[0]) >= 45.0:
+                    break
+                time.sleep(0.25)
+            active_summary = self._active_work_summary_for_update()
+            if active_summary is not None:
+                return {
+                    "ok": True,
+                    "updated": False,
+                    "restarting": False,
+                    "deferred_active_work": True,
+                    "force_available": True,
+                    "active_summary": active_summary,
+                    "detail": (
+                        f"Eva is nu bezig met {active_summary}. "
+                        "Wacht een paar seconden tot dit klaar is, of klik op 'Toch direct bijwerken'."
+                    ),
+                }
         repo_dir = self._effective_git_repo_dir()
         git_bin = shutil.which("git") or "git"
 
@@ -6047,6 +6089,14 @@ class ApplianceSetupService:
             pass
         restarting = False
         if os.name != "nt":
+            try:
+                self._realtime_hub.close_all()
+            except Exception:
+                pass
+            try:
+                self._wake_daemon.close()
+            except Exception:
+                pass
             try:
                 subprocess.Popen(  # noqa: S603
                     ["/bin/sh", "-c", "sleep 1.2 && sudo -n systemctl restart eva2-appliance-wizard.service >/dev/null 2>&1 || true"],
@@ -7932,43 +7982,73 @@ class ApplianceSetupService:
         return entry
 
     def _execute_codex_voice_delegation(self, text: str) -> str:
-        """Bridge Codex v3 WebRTC voice delegation directly into Eva's FastPath + Living Core."""
+        """Bridge Codex v3 WebRTC voice delegation into FastPath + Living Core with `<2.6s` async spoken ack."""
         clean = str(text or "").strip()
         if not clean:
             return "Sorry, ik verstond je net niet helemaal. Kun je dat nog eens zeggen?"
-        self._active_foreground_work = (time.monotonic(), clean[:140])
-        try:
-            res = self.handle_living_turn(
-                {
-                    "text": clean[:1800],
-                    "channel": "🎙️ Live Gesprek",
-                    "speaker_match": self._recent_live_speaker_match(max_age_s=28.0),
+        speaker_match = self._recent_live_speaker_match(max_age_s=28.0)
+        done_ev = threading.Event()
+        result_box: list[dict[str, Any]] = []
+        handed_off_async = False
+        async_lock = threading.Lock()
+
+        def _worker() -> None:
+            self._active_foreground_work = (time.monotonic(), clean[:140])
+            try:
+                res = self.handle_living_turn(
+                    {
+                        "text": clean[:1800],
+                        "channel": "🎙️ Live Gesprek",
+                        "speaker_match": speaker_match,
+                    }
+                )
+            except Exception:
+                res = {
+                    "reply_text": "Sorry, er ging op de achtergrond even iets mis bij het uitvoeren.",
+                    "coalesced_duplicate": False,
                 }
-            )
-        finally:
-            self._active_foreground_work = None
-        reply = str(res.get("reply_text") or "Geregeld!").strip()
-        if not res.get("coalesced_duplicate"):
-            self.record_stage_recent_turn(
-                {
-                    "channel": "Live Spraak-actie",
-                    "user_text": clean[:1200],
-                    "eva_reply": reply[:900],
-                }
-            )
-            self._append_stage_broadcast_event(
-                {
-                    "kind": "voice_delegation",
-                    "title": "🎙️ Uitgevoerd via Live Gesprek",
-                    "user_text": clean[:1200],
-                    "text": reply,
-                    "applied_changes": res.get("applied_changes") or [],
-                    "conjure_panel": res.get("conjure_panel"),
-                    "conjure_preset": res.get("conjure_preset"),
-                    "open_spatial_tab": res.get("open_spatial_tab"),
-                }
-            )
-        return reply
+            finally:
+                self._active_foreground_work = None
+
+            reply_txt = str(res.get("reply_text") or "Geregeld!").strip()
+            with async_lock:
+                result_box.append(res)
+                is_async_followup = handed_off_async
+                done_ev.set()
+
+            if not res.get("coalesced_duplicate"):
+                self.record_stage_recent_turn(
+                    {
+                        "channel": "Live Spraak-actie",
+                        "user_text": clean[:1200],
+                        "eva_reply": reply_txt[:900],
+                    }
+                )
+                self._append_stage_broadcast_event(
+                    {
+                        "kind": "work_return" if is_async_followup else "voice_delegation",
+                        "title": "✅ Klus uit Live Gesprek afgerond" if is_async_followup else "🎙️ Uitgevoerd via Live Gesprek",
+                        "user_text": clean[:1200],
+                        "text": reply_txt,
+                        "applied_changes": res.get("applied_changes") or [],
+                        "conjure_panel": res.get("conjure_panel"),
+                        "conjure_preset": res.get("conjure_preset"),
+                        "open_spatial_tab": res.get("open_spatial_tab"),
+                    }
+                )
+
+        threading.Thread(target=_worker, daemon=True, name="eva-voice-core-turn").start()
+        fast_window_s = float(os.environ.get("EVA_VOICE_FAST_ACK_SECONDS", "2.6"))
+        if done_ev.wait(timeout=max(0.4, fast_window_s)):
+            res_done = result_box[0] if result_box else {}
+            return str(res_done.get("reply_text") or "Geregeld!").strip()
+
+        with async_lock:
+            if result_box:
+                return str(result_box[0].get("reply_text") or "Geregeld!").strip()
+            handed_off_async = True
+
+        return "Ik pak het meteen voor je op en laat het je zo horen zodra het klaar is!"
 
     def check_wake_audio(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Verify a short local speech burst for 'Hé Eva' offline via Vosk NL (`0` cloud tokens)."""

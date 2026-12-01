@@ -1744,7 +1744,19 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
     async def post_appliance_update_apply(request: Request) -> JSONResponse:
         _require_session(request)
         _require_same_origin(request)
-        return await _acall(service.apply_appliance_update)
+        force = False
+        try:
+            raw_body = await request.body()
+            if raw_body and raw_body.strip():
+                parsed_body = json.loads(raw_body.decode("utf-8"))
+                if isinstance(parsed_body, Mapping):
+                    force = bool(parsed_body.get("force"))
+        except Exception:
+            force = False
+        try:
+            return await _acall(service.apply_appliance_update, force=force)
+        except TypeError:
+            return await _acall(service.apply_appliance_update)
 
     @app.get("/internal/v1/appliance/ha-voice/eva2_voice.zip")
     def get_eva2_voice_zip(request: Request) -> Response:
