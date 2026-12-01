@@ -1,0 +1,116 @@
+name: Build UniFi Display APK
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "deploy/unifi-display-apk/**"
+      - ".github/workflows/build-unifi-apk.yml"
+  push:
+    branches: [main]
+    paths:
+      - "deploy/unifi-display-apk/**"
+      - ".github/workflows/build-unifi-apk.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: eva2-unifi-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Test, Build & Audit UniFi Display APK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: deploy/unifi-display-apk
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Ensure Android SDK 33 platform & build-tools
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-33" "build-tools;34.0.0"
+          else
+            echo "ERROR: sdkmanager not found under $SDK_ROOT" >&2
+            exit 1
+          fi
+
+      - name: Set up Gradle 8.5
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.5"
+
+      - name: Run unit tests (LAN trust, URL normalization & ping parser)
+        run: gradle --no-daemon testDebugUnitTest
+
+      - name: Build release APK (0 GMS, arm64-v8a / armeabi-v7a)
+        run: gradle --no-daemon assembleRelease
+
+      - name: Audit APK permissions for UniFi Connect allowlist
+        run: |
+          APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK" ]; then
+            echo "ERROR: Expected APK not found at $APK" >&2
+            exit 1
+          fi
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 -type f | sort -V | tail -n 1)
+          echo "Inspecting permissions with $AAPT2:"
+          PERMS=$("$AAPT2" dump permissions "$APK")
+          echo "$PERMS"
+
+          if ! echo "$PERMS" | grep -q "android.permission.RECORD_AUDIO"; then
+            echo "ERROR: Missing required android.permission.RECORD_AUDIO!" >&2
+            exit 1
+          fi
+
+          FORBIDDEN=(
+            "android.permission.CAMERA"
+            "android.permission.READ_EXTERNAL_STORAGE"
+            "android.permission.WRITE_EXTERNAL_STORAGE"
+            "android.permission.READ_MEDIA_IMAGES"
+            "android.permission.READ_MEDIA_VIDEO"
+            "android.permission.ACCESS_FINE_LOCATION"
+            "android.permission.ACCESS_COARSE_LOCATION"
+            "android.permission.READ_CONTACTS"
+            "android.permission.READ_PHONE_STATE"
+            "android.permission.SEND_SMS"
+            "android.permission.BODY_SENSORS"
+          )
+          for perm in "${FORBIDDEN[@]}"; do
+            if echo "$PERMS" | grep -q "$perm"; then
+              echo "ERROR: Forbidden UniFi Connect permission found in APK: $perm" >&2
+              exit 1
+            fi
+          done
+
+          mkdir -p dist
+          cp "$APK" dist/eva-unifi-connect-display.apk
+          ls -lh dist/eva-unifi-connect-display.apk
+          sha256sum dist/eva-unifi-connect-display.apk
+          echo "UniFi Connect permission audit passed."
+
+      - name: Upload installable UniFi Connect APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: eva-unifi-connect-display-apk
+          path: deploy/unifi-display-apk/dist/eva-unifi-connect-display.apk
+          retention-days: 90
+          if-no-files-found: error
