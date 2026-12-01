@@ -160,6 +160,8 @@ jobs:
           .venv-ci/bin/pytest -q \
             development/tests/api/test_appliance_wizard.py \
             development/tests/domain \
+            development/tests/operations/test_github_issue_bridge.py \
+            development/tests/operations/test_wall_dashboard.py \
             development/tests/test_local_face_identity.py \
             development/tests/test_background_model_journal.py
 

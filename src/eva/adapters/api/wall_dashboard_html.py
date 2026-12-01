@@ -1,0 +1,1815 @@
+"""Customizable Skylight / The Burrow-style Family Wall Dashboard HTML (`/wand`).
+
+Designed for Ubiquiti UniFi Connect Display (`UC-Display21`, 1920x1080 touchscreen, landscape &
+portrait) as well as any household tablet or browser. Zero external CDN dependencies, 60 FPS
+CSS grid, always-on offline "Hey Eva" wake-word dock (`/internal/v1/appliance/living/wake-check`),
+live sync with Eva's `beheer_wandscherm` & `beheer_gezinsbord`, and direct touch customizer.
+"""
+
+from __future__ import annotations
+
+WALL_DASHBOARD_HTML = """<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Eva · Gezins-Hoofdscherm</title>
+<style>
+  :root {
+    --bg: #070c18;
+    --bg-accent: radial-gradient(circle at 12% 8%, rgba(56, 189, 248, 0.16), transparent 42%),
+                 radial-gradient(circle at 88% 12%, rgba(16, 185, 129, 0.12), transparent 38%);
+    --card: rgba(15, 23, 42, 0.86);
+    --card-solid: #0f172a;
+    --card-border: rgba(148, 163, 184, 0.18);
+    --surface: rgba(30, 41, 59, 0.72);
+    --text: #f8fafc;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-2: #34d399;
+    --danger: #f87171;
+    --shadow: 0 12px 32px rgba(2, 6, 23, 0.45);
+    --radius: 20px;
+  }
+
+  body[data-theme="skylight-light"] {
+    --bg: #f3f6fb;
+    --bg-accent: radial-gradient(circle at 10% 0%, rgba(59, 130, 246, 0.08), transparent 45%),
+                 radial-gradient(circle at 92% 10%, rgba(236, 72, 153, 0.07), transparent 40%);
+    --card: #ffffff;
+    --card-solid: #ffffff;
+    --card-border: rgba(15, 23, 42, 0.09);
+    --surface: #f1f5f9;
+    --text: #0f172a;
+    --muted: #64748b;
+    --accent: #2563eb;
+    --accent-2: #059669;
+    --danger: #dc2626;
+    --shadow: 0 8px 26px rgba(15, 23, 42, 0.07);
+  }
+
+  body[data-theme="warm-linen"] {
+    --bg: #f6f1e7;
+    --bg-accent: radial-gradient(circle at 15% 0%, rgba(217, 119, 6, 0.09), transparent 45%),
+                 radial-gradient(circle at 88% 12%, rgba(16, 185, 129, 0.07), transparent 40%);
+    --card: #fffdf9;
+    --card-solid: #fffdf9;
+    --card-border: rgba(120, 92, 60, 0.14);
+    --surface: #efe7da;
+    --text: #292118;
+    --muted: #786a58;
+    --accent: #c2592c;
+    --accent-2: #2f7d57;
+    --danger: #b91c1c;
+    --shadow: 0 8px 24px rgba(68, 45, 20, 0.07);
+  }
+
+  body[data-theme="forest-burrow"] {
+    --bg: #0b1410;
+    --bg-accent: radial-gradient(circle at 14% 8%, rgba(52, 211, 153, 0.15), transparent 42%),
+                 radial-gradient(circle at 86% 14%, rgba(251, 191, 36, 0.11), transparent 40%);
+    --card: rgba(18, 32, 25, 0.9);
+    --card-solid: #122019;
+    --card-border: rgba(134, 239, 172, 0.16);
+    --surface: rgba(27, 46, 36, 0.85);
+    --text: #ecfdf5;
+    --muted: #93b5a4;
+    --accent: #34d399;
+    --accent-2: #fbbf24;
+    --danger: #f87171;
+    --shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: var(--bg);
+    background-image: var(--bg-accent);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    overflow: hidden;
+  }
+
+  .wall-shell {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+    padding: 16px 20px 18px;
+    gap: 14px;
+  }
+
+  /* Top Command & Voice Bar */
+  .topbar {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    align-items: center;
+    gap: 16px;
+    background: var(--card);
+    border: 1px solid var(--card-border);
+    border-radius: var(--radius);
+    padding: 10px 18px;
+    box-shadow: var(--shadow);
+    flex-shrink: 0;
+  }
+
+  .brand-clock {
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    min-width: 240px;
+  }
+  .clock-big {
+    font-size: 2rem;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    font-variant-numeric: tabular-nums;
+  }
+  .date-stack {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.18;
+  }
+  .board-title {
+    font-size: 0.95rem;
+    font-weight: 700;
+    color: var(--accent);
+  }
+  .date-text {
+    font-size: 0.86rem;
+    color: var(--muted);
+    text-transform: capitalize;
+  }
+
+  /* Always-on Hey Eva Voice Dock */
+  .eva-dock {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    background: var(--surface);
+    border: 1px solid var(--card-border);
+    border-radius: 999px;
+    padding: 6px 10px 6px 8px;
+    min-width: 280px;
+    max-width: 720px;
+    width: 100%;
+    justify-self: center;
+  }
+  .eva-orb-btn {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    border: none;
+    cursor: pointer;
+    flex-shrink: 0;
+    background: radial-gradient(circle at 30% 30%, #7dd3fc, #2563eb 65%, #1e1b4b);
+    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.55);
+    color: #fff;
+    font-size: 1.15rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform 0.16s ease;
+  }
+  .eva-orb-btn:active { transform: scale(0.94); }
+  .eva-orb-btn.listening {
+    animation: evaPulse 2.2s infinite;
+  }
+  .eva-orb-btn.active {
+    background: radial-gradient(circle at 30% 30%, #6ee7b7, #059669 65%, #064e3b);
+    animation: evaPulseFast 1.1s infinite;
+  }
+  @keyframes evaPulse {
+    0% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.55); }
+    70% { box-shadow: 0 0 0 12px rgba(56, 189, 248, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); }
+  }
+  @keyframes evaPulseFast {
+    0% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.7); }
+    70% { box-shadow: 0 0 0 14px rgba(52, 211, 153, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+  }
+  .eva-dock-main {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-width: 0;
+  }
+  .eva-status-line {
+    font-size: 0.78rem;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .eva-quick-input {
+    width: 100%;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--text);
+    font-size: 0.96rem;
+    padding: 2px 0;
+  }
+  .eva-quick-input::placeholder { color: var(--muted); opacity: 0.85; }
+  .dock-chip-btn {
+    border: 1px solid var(--card-border);
+    background: var(--card);
+    color: var(--text);
+    border-radius: 999px;
+    padding: 7px 12px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .dock-chip-btn.on {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .top-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .btn {
+    border: 1px solid var(--card-border);
+    background: var(--surface);
+    color: var(--text);
+    border-radius: 12px;
+    padding: 10px 14px;
+    font-size: 0.88rem;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #04111f;
+  }
+  body[data-theme="skylight-light"] .btn-primary,
+  body[data-theme="warm-linen"] .btn-primary { color: #ffffff; }
+  .btn-sm { padding: 6px 10px; font-size: 0.8rem; border-radius: 10px; }
+
+  /* Floating Eva Answer Banner */
+  .eva-reply-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    background: var(--card);
+    border: 1px solid var(--accent);
+    border-radius: 16px;
+    padding: 12px 18px;
+    box-shadow: var(--shadow);
+    flex-shrink: 0;
+  }
+  .eva-reply-banner.show { display: flex; }
+  .eva-reply-text {
+    font-size: 1rem;
+    line-height: 1.4;
+    color: var(--text);
+    flex: 1;
+  }
+
+  /* Main Board Layouts */
+  .board-main {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    gap: 14px;
+    overflow: hidden;
+  }
+  .board-main[data-layout="agenda-focus"] {
+    grid-template-columns: minmax(0, 1.65fr) minmax(320px, 1fr);
+  }
+  .board-main[data-layout="burrow-grid"] {
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) minmax(290px, 0.9fr);
+  }
+  .board-main[data-layout="compact-portrait"] {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+  @media (max-width: 980px) {
+    .board-main[data-layout="agenda-focus"],
+    .board-main[data-layout="burrow-grid"] {
+      grid-template-columns: 1fr;
+      overflow-y: auto;
+    }
+    .topbar { grid-template-columns: 1fr; }
+    .brand-clock { justify-content: space-between; }
+  }
+
+  .column-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+  .column-stack::-webkit-scrollbar { width: 5px; }
+  .column-stack::-webkit-scrollbar-thumb { background: var(--card-border); border-radius: 99px; }
+
+  .widget-card {
+    background: var(--card);
+    border: 1px solid var(--card-border);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .widget-card.size-large {
+    flex: 1 0 auto;
+    min-height: 360px;
+  }
+  .widget-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .widget-title {
+    font-size: 1.05rem;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .pill-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .chip {
+    border: 1px solid var(--card-border);
+    background: var(--surface);
+    color: var(--text);
+    border-radius: 999px;
+    padding: 5px 11px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .chip.active {
+    border-color: var(--accent);
+    background: rgba(56, 189, 248, 0.16);
+    color: var(--accent);
+  }
+  .dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+
+  /* Skylight Calendar Grid */
+  .cal-grid {
+    display: grid;
+    gap: 10px;
+    flex: 1;
+    min-height: 260px;
+  }
+  .cal-grid.days-1 { grid-template-columns: 1fr; }
+  .cal-grid.days-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .cal-grid.days-7 { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+  .cal-day {
+    background: var(--surface);
+    border: 1px solid var(--card-border);
+    border-radius: 14px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-height: 150px;
+  }
+  .cal-day.today {
+    border-color: var(--accent);
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+  .cal-day-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--card-border);
+    padding-bottom: 6px;
+  }
+  .cal-dow { font-size: 0.78rem; font-weight: 700; color: var(--muted); text-transform: uppercase; }
+  .cal-num { font-size: 1.15rem; font-weight: 800; }
+  .cal-day.today .cal-num { color: var(--accent); }
+  .cal-event {
+    border-left: 4px solid var(--accent);
+    background: var(--card);
+    border-radius: 10px;
+    padding: 7px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    cursor: pointer;
+  }
+  .cal-event-title { font-size: 0.85rem; font-weight: 700; line-height: 1.25; }
+  .cal-event-meta { font-size: 0.72rem; color: var(--muted); }
+  .cal-empty { font-size: 0.76rem; color: var(--muted); opacity: 0.65; margin-top: 4px; }
+
+  /* Lists (Groceries / Tasks) */
+  .check-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .check-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: var(--surface);
+    border: 1px solid var(--card-border);
+    border-radius: 12px;
+    padding: 9px 12px;
+    cursor: pointer;
+  }
+  .check-row.done { opacity: 0.52; text-decoration: line-through; }
+  .check-box {
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+    border: 2px solid var(--accent);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    font-size: 0.85rem;
+    font-weight: 800;
+  }
+  .check-row.done .check-box {
+    background: var(--accent-2);
+    border-color: var(--accent-2);
+    color: #04111f;
+  }
+  .check-label { flex: 1; font-size: 0.92rem; font-weight: 600; }
+  .check-meta { font-size: 0.75rem; color: var(--muted); }
+
+  .inline-form {
+    display: flex;
+    gap: 8px;
+  }
+  .input {
+    flex: 1;
+    min-width: 0;
+    background: var(--surface);
+    border: 1px solid var(--card-border);
+    color: var(--text);
+    border-radius: 11px;
+    padding: 9px 12px;
+    font-size: 0.9rem;
+    outline: none;
+  }
+  .input:focus { border-color: var(--accent); }
+
+  /* Note Box */
+  .note-box {
+    background: var(--surface);
+    border-left: 4px solid var(--accent-2);
+    border-radius: 12px;
+    padding: 12px 14px;
+    font-size: 0.98rem;
+    line-height: 1.45;
+  }
+
+  /* Weather & Presence */
+  .weather-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .weather-temp { font-size: 2.1rem; font-weight: 800; }
+  .weather-cond { font-size: 0.9rem; color: var(--muted); text-transform: capitalize; }
+
+  /* Timers */
+  .timer-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: var(--surface);
+    border: 1px solid var(--card-border);
+    border-radius: 12px;
+    padding: 10px 12px;
+  }
+  .timer-time {
+    font-size: 1.35rem;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    color: var(--accent);
+  }
+  .timer-row.ringing {
+    border-color: var(--danger);
+    animation: evaPulseFast 0.9s infinite;
+  }
+
+  /* Home Assistant Tiles */
+  .ha-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+    gap: 8px;
+  }
+  .ha-tile {
+    border: 1px solid var(--card-border);
+    background: var(--surface);
+    color: var(--text);
+    border-radius: 14px;
+    padding: 11px 12px;
+    text-align: left;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .ha-tile.is-on {
+    border-color: var(--accent-2);
+    background: rgba(52, 211, 153, 0.16);
+  }
+  .ha-tile-name { font-size: 0.85rem; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ha-tile-state { font-size: 0.74rem; color: var(--muted); }
+
+  /* Slide-over Customizer & Event Modals */
+  .drawer-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(2, 6, 23, 0.68);
+    display: none;
+    justify-content: flex-end;
+    z-index: 40;
+  }
+  .drawer-backdrop.open { display: flex; }
+  .drawer-panel {
+    width: min(520px, 95vw);
+    height: 100%;
+    background: var(--card-solid);
+    border-left: 1px solid var(--card-border);
+    padding: 22px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .drawer-section {
+    background: var(--surface);
+    border: 1px solid var(--card-border);
+    border-radius: 14px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .drawer-section h3 {
+    margin: 0;
+    font-size: 0.95rem;
+    color: var(--accent);
+  }
+  .widget-cfg-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    justify-content: space-between;
+    padding: 6px 0;
+    border-bottom: 1px solid var(--card-border);
+  }
+  .widget-cfg-row:last-child { border-bottom: none; }
+
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(2, 6, 23, 0.72);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 50;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    width: min(460px, 92vw);
+    background: var(--card-solid);
+    border: 1px solid var(--card-border);
+    border-radius: 20px;
+    padding: 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    box-shadow: var(--shadow);
+  }
+
+  /* Calm Ambient Screensaver */
+  .screensaver {
+    position: fixed;
+    inset: 0;
+    background: radial-gradient(circle at 30% 25%, #0f172a, #020617 75%);
+    color: #f8fafc;
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    z-index: 60;
+    cursor: pointer;
+  }
+  .screensaver.open { display: flex; }
+  .ss-clock { font-size: clamp(4.5rem, 11vw, 8.5rem); font-weight: 800; letter-spacing: -0.04em; font-variant-numeric: tabular-nums; }
+  .ss-date { font-size: 1.6rem; color: #94a3b8; text-transform: capitalize; }
+  .ss-meta { font-size: 1.15rem; color: #38bdf8; }
+  .ss-hint { margin-top: 24px; font-size: 0.9rem; color: #64748b; }
+</style>
+</head>
+<body data-theme="midnight-glass">
+<div class="wall-shell">
+  <header class="topbar">
+    <div class="brand-clock">
+      <span class="clock-big" id="wall-clock">--:--</span>
+      <div class="date-stack">
+        <span class="board-title" id="board-title">Gezinsbord</span>
+        <span class="date-text" id="wall-date">Laden…</span>
+      </div>
+    </div>
+
+    <div class="eva-dock">
+      <button type="button" class="eva-orb-btn" id="eva-orb-btn" title="Spreek met Eva">🎙️</button>
+      <div class="eva-dock-main">
+        <span class="eva-status-line" id="eva-voice-status">Zeg "Hé Eva" of tik op de microfoon</span>
+        <input type="text" class="eva-quick-input" id="eva-quick-input" placeholder="Vraag Eva iets of pas het scherm aan… (Enter)" />
+      </div>
+      <button type="button" class="dock-chip-btn" id="wake-toggle-btn">👂 Hé Eva</button>
+    </div>
+
+    <div class="top-actions">
+      <a class="btn" href="/?kiosk=1&stage=1">✨ 3D Eva</a>
+      <button type="button" class="btn" id="btn-screensaver" title="Ruststand">🌙</button>
+      <button type="button" class="btn btn-primary" id="btn-customize">🎨 Aanpassen</button>
+    </div>
+  </header>
+
+  <section class="eva-reply-banner" id="eva-reply-banner" aria-live="polite">
+    <div class="eva-reply-text" id="eva-reply-text"></div>
+    <button type="button" class="btn btn-sm" id="eva-reply-close">Sluit</button>
+  </section>
+
+  <main class="board-main" id="board-main" data-layout="agenda-focus"></main>
+</div>
+
+<!-- Touch Customizer Drawer -->
+<div class="drawer-backdrop" id="drawer-backdrop">
+  <aside class="drawer-panel">
+    <div class="widget-head">
+      <div class="widget-title">🎨 Wandscherm Aanpassen</div>
+      <button type="button" class="btn btn-sm" id="drawer-close">Sluiten ✕</button>
+    </div>
+    <p style="margin:0;font-size:0.84rem;color:var(--muted);">
+      Alle wijzigingen worden direct opgeslagen. Je kunt dit ook met spraak via Eva doen (bijv. <em>"Eva, schakel naar Skylight Licht"</em>).
+    </p>
+
+    <div class="drawer-section">
+      <h3>Titel, Thema &amp; Indeling</h3>
+      <input type="text" class="input" id="cfg-title" placeholder="Titel van het wandscherm" />
+      <div class="pill-row" id="cfg-themes"></div>
+      <div class="pill-row" id="cfg-layouts"></div>
+      <div class="pill-row">
+        <label style="font-size:0.84rem;display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input type="checkbox" id="cfg-default-kiosk" />
+          Open Wandscherm standaard op <code>/?kiosk=1</code> (UC-Display21)
+        </label>
+      </div>
+      <div class="pill-row" style="justify-content:space-between;">
+        <span style="font-size:0.84rem;color:var(--muted);">Ruststand na inactiviteit</span>
+        <select class="input" id="cfg-screensaver" style="max-width:150px;">
+          <option value="0">Uit</option>
+          <option value="5">5 minuten</option>
+          <option value="15">15 minuten</option>
+          <option value="30">30 minuten</option>
+          <option value="60">60 minuten</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="drawer-section">
+      <h3>Widgets (aan/uit, kolom &amp; volgorde)</h3>
+      <div id="cfg-widgets"></div>
+    </div>
+
+    <div class="drawer-section">
+      <h3>Gezinsleden &amp; Agendakleuren</h3>
+      <div id="cfg-members"></div>
+      <div class="inline-form">
+        <input type="text" class="input" id="new-member-name" placeholder="Naam (bijv. Gezin)" />
+        <input type="color" id="new-member-color" value="#38BDF8" style="width:44px;height:40px;border:none;border-radius:10px;background:transparent;cursor:pointer;" />
+        <button type="button" class="btn btn-primary btn-sm" id="add-member-btn">+</button>
+      </div>
+    </div>
+
+    <div class="drawer-section" id="native-apk-section" style="display:none;">
+      <h3>UniFi Connect Display APK</h3>
+      <div id="native-apk-meta" style="font-size:0.82rem;color:var(--muted);"></div>
+      <button type="button" class="btn" id="native-open-setup">🖥️ Eva-server &amp; Netwerk kiezen</button>
+    </div>
+
+    <button type="button" class="btn btn-primary" id="cfg-save-btn">💾 Wijzigingen bewaren</button>
+  </aside>
+</div>
+
+<!-- Quick Add Event Modal -->
+<div class="modal-backdrop" id="event-modal">
+  <div class="modal-card">
+    <div class="widget-head">
+      <div class="widget-title">📅 Nieuwe afspraak</div>
+      <button type="button" class="btn btn-sm" id="event-modal-close">✕</button>
+    </div>
+    <input type="text" class="input" id="evt-title" placeholder="Titel (bijv. Zwemles, Eten met vrienden)" />
+    <div class="inline-form">
+      <input type="date" class="input" id="evt-date" />
+      <select class="input" id="evt-member"></select>
+    </div>
+    <div class="inline-form">
+      <input type="time" class="input" id="evt-start" placeholder="Start" />
+      <input type="time" class="input" id="evt-end" placeholder="Einde" />
+    </div>
+    <input type="text" class="input" id="evt-note" placeholder="Optionele notitie of locatie" />
+    <div class="inline-form" style="justify-content:flex-end;">
+      <button type="button" class="btn" id="event-modal-cancel">Annuleren</button>
+      <button type="button" class="btn btn-primary" id="event-modal-save">Toevoegen</button>
+    </div>
+  </div>
+</div>
+
+<!-- Ambient Screensaver -->
+<div class="screensaver" id="screensaver">
+  <div class="ss-clock" id="ss-clock">--:--</div>
+  <div class="ss-date" id="ss-date"></div>
+  <div class="ss-meta" id="ss-meta"></div>
+  <div class="ss-hint">Tik op het scherm of zeg "Hé Eva" om te wekken</div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const THEMES = [
+    { id: 'midnight-glass', label: 'Middernacht Glas' },
+    { id: 'skylight-light', label: 'Skylight Licht' },
+    { id: 'warm-linen', label: 'Warm Linnen' },
+    { id: 'forest-burrow', label: 'Burrow Bos' }
+  ];
+  const LAYOUTS = [
+    { id: 'agenda-focus', label: 'Skylight Agenda' },
+    { id: 'burrow-grid', label: 'Burrow 3-Koloms' },
+    { id: 'compact-portrait', label: 'Portret (Verticaal)' }
+  ];
+  const WIDGET_ICONS = {
+    calendar: '📅',
+    weather_clock: '🌤️',
+    notes: '📌',
+    groceries: '🛒',
+    tasks: '✅',
+    timers: '⏱️',
+    home_status: '🏠'
+  };
+
+  let snapshot = null;
+  let draftConfig = null;
+  let selectedMemberFilter = 'all';
+  let localTimers = [];
+  let lastActivityMs = Date.now();
+  let wakeEnabled = true;
+  let wakeCtx = null;
+  let wakeStream = null;
+  let wakeChecking = false;
+  let evaBusy = false;
+  let mediaRecorder = null;
+  let voiceRecording = false;
+  let replyHideTimer = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function touchActivity() {
+    lastActivityMs = Date.now();
+    const ss = $('screensaver');
+    if (ss && ss.classList.contains('open')) {
+      ss.classList.remove('open');
+    }
+  }
+
+  function updateClock() {
+    const now = new Date();
+    const hhmm = now.toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit' });
+    const dateLong = now.toLocaleDateString('nl-NL', { weekday: 'long', day: 'numeric', month: 'long' });
+    $('wall-clock').textContent = hhmm;
+    $('wall-date').textContent = dateLong;
+    $('ss-clock').textContent = hhmm;
+    $('ss-date').textContent = dateLong;
+    const mins = snapshot?.config?.screensaver_after_minutes || 0;
+    if (mins > 0 && !evaBusy && !voiceRecording && !$('drawer-backdrop').classList.contains('open')) {
+      if (Date.now() - lastActivityMs > mins * 60000) {
+        $('screensaver').classList.add('open');
+      }
+    }
+    tickTimers();
+  }
+
+  async function fetchSnapshot(silent = false) {
+    try {
+      const res = await fetch('/internal/v1/appliance/wall-dashboard/snapshot', { credentials: 'same-origin' });
+      if (res.status === 401) {
+        location.replace('/pair?kiosk=1');
+        return;
+      }
+      if (!res.ok) return;
+      const data = await res.json();
+      snapshot = data;
+      renderAll();
+    } catch (_err) {
+      if (!silent) {
+        $('eva-voice-status').textContent = 'Verbinding even kwijt — automatisch opnieuw proberen…';
+      }
+    }
+  }
+
+  function renderAll() {
+    if (!snapshot) return;
+    const cfg = snapshot.config || {};
+    document.body.setAttribute('data-theme', cfg.theme || 'midnight-glass');
+    $('board-title').textContent = cfg.title || 'Gezinsbord';
+    const main = $('board-main');
+    main.setAttribute('data-layout', cfg.layout || 'agenda-focus');
+
+    // Update screensaver weather/next event hint
+    const w = snapshot.weather || {};
+    const tempTxt = w.available && w.temperature != null ? `${w.temperature}${w.temperature_unit || '°C'} · ${w.condition || ''}` : '';
+    const nextEv = (snapshot.events || []).find((e) => e.date >= (snapshot.today || ''));
+    const nextTxt = nextEv ? `Volgende: ${nextEv.start_time ? nextEv.start_time + ' ' : ''}${nextEv.title}` : '';
+    $('ss-meta').textContent = [tempTxt, nextTxt].filter(Boolean).join('   ·   ');
+
+    const widgets = (cfg.widgets || []).filter((wItem) => wItem.enabled);
+    const layout = cfg.layout || 'agenda-focus';
+    main.innerHTML = '';
+
+    if (layout === 'compact-portrait') {
+      const col = document.createElement('div');
+      col.className = 'column-stack';
+      widgets.forEach((wItem) => col.appendChild(renderWidget(wItem)));
+      main.appendChild(col);
+    } else if (layout === 'burrow-grid') {
+      const c1 = document.createElement('div');
+      const c2 = document.createElement('div');
+      const c3 = document.createElement('div');
+      c1.className = c2.className = c3.className = 'column-stack';
+      widgets.forEach((wItem, idx) => {
+        const el = renderWidget(wItem);
+        if (wItem.type === 'calendar') c1.appendChild(el);
+        else if (wItem.type === 'groceries' || wItem.type === 'tasks' || wItem.type === 'notes') c2.appendChild(el);
+        else if (idx % 2 === 0) c3.appendChild(el);
+        else c3.appendChild(el);
+      });
+      main.appendChild(c1);
+      main.appendChild(c2);
+      main.appendChild(c3);
+    } else {
+      const left = document.createElement('div');
+      const right = document.createElement('div');
+      left.className = right.className = 'column-stack';
+      widgets.forEach((wItem) => {
+        const el = renderWidget(wItem);
+        if (wItem.column === 'left') left.appendChild(el);
+        else right.appendChild(el);
+      });
+      if (!left.children.length && right.children.length) {
+        left.appendChild(right.firstChild);
+      }
+      main.appendChild(left);
+      main.appendChild(right);
+    }
+  }
+
+  function renderWidget(wItem) {
+    const card = document.createElement('section');
+    card.className = 'widget-card' + (wItem.size === 'large' ? ' size-large' : '');
+    card.dataset.widgetType = wItem.type;
+    const icon = WIDGET_ICONS[wItem.type] || '✨';
+
+    if (wItem.type === 'calendar') {
+      renderCalendarWidget(card, wItem, icon);
+    } else if (wItem.type === 'weather_clock') {
+      renderWeatherWidget(card, wItem, icon);
+    } else if (wItem.type === 'notes') {
+      renderNotesWidget(card, wItem, icon);
+    } else if (wItem.type === 'groceries') {
+      renderGroceriesWidget(card, wItem, icon);
+    } else if (wItem.type === 'tasks') {
+      renderTasksWidget(card, wItem, icon);
+    } else if (wItem.type === 'timers') {
+      renderTimersWidget(card, wItem, icon);
+    } else if (wItem.type === 'home_status') {
+      renderHomeStatusWidget(card, wItem, icon);
+    }
+    return card;
+  }
+
+  function formatIsoDate(dt) {
+    const y = dt.getFullYear();
+    const m = String(dt.getMonth() + 1).padStart(2, '0');
+    const d = String(dt.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
+  function renderCalendarWidget(card, wItem, icon) {
+    const cfg = snapshot.config || {};
+    const view = cfg.calendar_view || 'week';
+    const members = cfg.members || [];
+    const allEvents = snapshot.events || [];
+    const filteredEvents = selectedMemberFilter === 'all'
+      ? allEvents
+      : allEvents.filter((e) => e.member_id === selectedMemberFilter);
+
+    const head = document.createElement('div');
+    head.className = 'widget-head';
+    head.innerHTML = `<div class="widget-title">${icon} ${escapeHtml(wItem.title)}</div>`;
+
+    const controls = document.createElement('div');
+    controls.className = 'pill-row';
+    [
+      { id: 'day', label: 'Dag' },
+      { id: '3day', label: '3 Dagen' },
+      { id: 'week', label: 'Week' },
+      { id: 'agenda', label: 'Lijst' }
+    ].forEach((v) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'chip' + (view === v.id ? ' active' : '');
+      b.textContent = v.label;
+      b.onclick = () => savePartialConfig({ calendar_view: v.id });
+      controls.appendChild(b);
+    });
+
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'btn btn-primary btn-sm';
+    addBtn.textContent = '+ Afspraak';
+    addBtn.onclick = openEventModal;
+    controls.appendChild(addBtn);
+    head.appendChild(controls);
+    card.appendChild(head);
+
+    // Member color filter row (Skylight style)
+    const memberRow = document.createElement('div');
+    memberRow.className = 'pill-row';
+    const allChip = document.createElement('button');
+    allChip.type = 'button';
+    allChip.className = 'chip' + (selectedMemberFilter === 'all' ? ' active' : '');
+    allChip.textContent = 'Alle';
+    allChip.onclick = () => { selectedMemberFilter = 'all'; renderAll(); };
+    memberRow.appendChild(allChip);
+
+    members.forEach((m) => {
+      const c = document.createElement('button');
+      c.type = 'button';
+      c.className = 'chip' + (selectedMemberFilter === m.id ? ' active' : '');
+      c.innerHTML = `<span class="dot" style="background:${escapeHtml(m.color)}"></span>${escapeHtml(m.name)}`;
+      c.onclick = () => { selectedMemberFilter = m.id; renderAll(); };
+      memberRow.appendChild(c);
+    });
+    card.appendChild(memberRow);
+
+    if (view === 'agenda') {
+      const list = document.createElement('div');
+      list.className = 'check-list';
+      const upcoming = filteredEvents.slice(0, 14);
+      if (!upcoming.length) {
+        list.innerHTML = '<div class="cal-empty">Nog geen afspraken voor de komende dagen. Tik op "+ Afspraak" of vraag het aan Eva!</div>';
+      } else {
+        upcoming.forEach((ev) => list.appendChild(buildEventCard(ev, true)));
+      }
+      card.appendChild(list);
+      return;
+    }
+
+    const numDays = view === 'day' ? 1 : (view === '3day' ? 3 : 7);
+    const grid = document.createElement('div');
+    grid.className = `cal-grid days-${numDays}`;
+    const todayDt = new Date();
+    todayDt.setHours(12, 0, 0, 0);
+    const todayIso = formatIsoDate(todayDt);
+
+    for (let i = 0; i < numDays; i++) {
+      const d = new Date(todayDt.getTime() + i * 86400000);
+      const iso = formatIsoDate(d);
+      const col = document.createElement('div');
+      col.className = 'cal-day' + (iso === todayIso ? ' today' : '');
+      const dow = d.toLocaleDateString('nl-NL', { weekday: 'short' });
+      col.innerHTML = `<div class="cal-day-head"><span class="cal-dow">${escapeHtml(dow)}</span><span class="cal-num">${d.getDate()}</span></div>`;
+      const dayEvents = filteredEvents.filter((e) => e.date === iso);
+      if (!dayEvents.length) {
+        const empty = document.createElement('div');
+        empty.className = 'cal-empty';
+        empty.textContent = 'Vrij';
+        col.appendChild(empty);
+      } else {
+        dayEvents.forEach((ev) => col.appendChild(buildEventCard(ev, false)));
+      }
+      grid.appendChild(col);
+    }
+    card.appendChild(grid);
+  }
+
+  function buildEventCard(ev, showDate) {
+    const el = document.createElement('div');
+    el.className = 'cal-event';
+    el.style.borderLeftColor = ev.color || '#38BDF8';
+    const timeStr = ev.all_day ? 'Hele dag' : [ev.start_time, ev.end_time].filter(Boolean).join('–');
+    const metaParts = [];
+    if (showDate) metaParts.push(ev.date);
+    if (timeStr) metaParts.push(timeStr);
+    if (ev.member_name) metaParts.push(ev.member_name);
+    el.innerHTML = `<div class="cal-event-title">${escapeHtml(ev.title)}</div><div class="cal-event-meta">${escapeHtml(metaParts.join(' · '))}</div>`;
+    if (ev.source === 'wall') {
+      el.title = 'Tik om deze lokale afspraak te verwijderen';
+      el.onclick = async () => {
+        if (!confirm(`Afspraak "${ev.title}" verwijderen van het wandscherm?`)) return;
+        await mutateEvent({ action: 'remove', id: ev.id });
+      };
+    }
+    return el;
+  }
+
+  function renderWeatherWidget(card, wItem, icon) {
+    const w = snapshot.weather || {};
+    const pres = snapshot.home_assistant?.presence || [];
+    card.innerHTML = `<div class="widget-head"><div class="widget-title">${icon} ${escapeHtml(wItem.title)}</div></div>`;
+    if (w.available) {
+      const row = document.createElement('div');
+      row.className = 'weather-row';
+      row.innerHTML = `
+        <div>
+          <div class="weather-temp">${escapeHtml(String(w.temperature ?? '--'))}${escapeHtml(w.temperature_unit || '°C')}</div>
+          <div class="weather-cond">${escapeHtml(w.condition || '')}${w.humidity != null ? ' · Luchtvochtigheid ' + escapeHtml(String(w.humidity)) + '%' : ''}</div>
+        </div>
+        <div style="font-size:2.2rem;">⛅</div>`;
+      card.appendChild(row);
+    } else {
+      const info = document.createElement('div');
+      info.className = 'cal-empty';
+      info.textContent = 'Koppel Home Assistant voor live buitentemperatuur en aanwezigheid.';
+      card.appendChild(info);
+    }
+    if (pres.length) {
+      const prow = document.createElement('div');
+      prow.className = 'pill-row';
+      pres.forEach((p) => {
+        const home = String(p.state || '').toLowerCase() === 'home';
+        const c = document.createElement('span');
+        c.className = 'chip' + (home ? ' active' : '');
+        c.textContent = `${home ? '🟢' : '⚪'} ${p.name}`;
+        prow.appendChild(c);
+      });
+      card.appendChild(prow);
+    }
+  }
+
+  function renderNotesWidget(card, wItem, icon) {
+    const pinned = snapshot.family_board?.pinned_note || {};
+    const text = pinned.text || 'Tik om een gezinsnotitie neer te zetten of vraag het aan Eva.';
+    card.innerHTML = `<div class="widget-head"><div class="widget-title">${icon} ${escapeHtml(wItem.title)}</div></div>`;
+    const box = document.createElement('div');
+    box.className = 'note-box';
+    box.textContent = text;
+    card.appendChild(box);
+
+    const form = document.createElement('form');
+    form.className = 'inline-form';
+    form.innerHTML = `<input class="input" placeholder="Nieuwe notitie…" /><button class="btn btn-sm" type="submit">Bewaar</button>`;
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const inp = form.querySelector('input');
+      const val = (inp.value || '').trim();
+      if (!val) return;
+      inp.value = '';
+      await mutateFamilyBoard({ action: 'set_note', text: val, for_whom: 'Gezin' });
+    };
+    card.appendChild(form);
+  }
+
+  function renderGroceriesWidget(card, wItem, icon) {
+    const items = snapshot.family_board?.groceries || [];
+    card.innerHTML = `<div class="widget-head"><div class="widget-title">${icon} ${escapeHtml(wItem.title)} (${items.filter((x) => !x.done).length})</div></div>`;
+    const list = document.createElement('div');
+    list.className = 'check-list';
+    if (!items.length) {
+      list.innerHTML = '<div class="cal-empty">Boodschappenlijst is leeg.</div>';
+    } else {
+      items.slice(0, 12).forEach((item) => {
+        const row = document.createElement('div');
+        row.className = 'check-row' + (item.done ? ' done' : '');
+        row.innerHTML = `<span class="check-box">${item.done ? '✓' : ''}</span><span class="check-label">${escapeHtml(item.label)}</span><span class="check-meta">${escapeHtml(item.detail || '')}</span>`;
+        row.onclick = () => mutateFamilyBoard({ action: 'toggle_grocery', id: item.id, label: item.label });
+        list.appendChild(row);
+      });
+    }
+    card.appendChild(list);
+
+    const form = document.createElement('form');
+    form.className = 'inline-form';
+    form.innerHTML = `<input class="input" placeholder="Boodschap toevoegen…" /><button class="btn btn-primary btn-sm" type="submit">+</button>`;
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const inp = form.querySelector('input');
+      const val = (inp.value || '').trim();
+      if (!val) return;
+      inp.value = '';
+      await mutateFamilyBoard({ action: 'add_grocery', label: val, for_whom: 'Gezin' });
+    };
+    card.appendChild(form);
+  }
+
+  function renderTasksWidget(card, wItem, icon) {
+    const items = snapshot.family_board?.focus_items || [];
+    card.innerHTML = `<div class="widget-head"><div class="widget-title">${icon} ${escapeHtml(wItem.title)} (${items.filter((x) => !x.done).length})</div></div>`;
+    const list = document.createElement('div');
+    list.className = 'check-list';
+    if (!items.length) {
+      list.innerHTML = '<div class="cal-empty">Geen openstaande taken.</div>';
+    } else {
+      items.slice(0, 10).forEach((item) => {
+        const row = document.createElement('div');
+        row.className = 'check-row' + (item.done ? ' done' : '');
+        row.innerHTML = `<span class="check-box">${item.done ? '✓' : ''}</span><span class="check-label">${escapeHtml(item.label)}</span><span class="check-meta">${escapeHtml(item.for_whom || '')}</span>`;
+        row.onclick = () => mutateFamilyBoard({ action: 'toggle_focus', id: item.id, label: item.label });
+        list.appendChild(row);
+      });
+    }
+    card.appendChild(list);
+
+    const form = document.createElement('form');
+    form.className = 'inline-form';
+    form.innerHTML = `<input class="input" placeholder="Taak of klusje toevoegen…" /><button class="btn btn-primary btn-sm" type="submit">+</button>`;
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const inp = form.querySelector('input');
+      const val = (inp.value || '').trim();
+      if (!val) return;
+      inp.value = '';
+      await mutateFamilyBoard({ action: 'add_focus', label: val, for_whom: 'Gezin' });
+    };
+    card.appendChild(form);
+  }
+
+  function renderTimersWidget(card, wItem, icon) {
+    card.innerHTML = `<div class="widget-head"><div class="widget-title">${icon} ${escapeHtml(wItem.title)}</div></div>`;
+    const presets = document.createElement('div');
+    presets.className = 'pill-row';
+    [5, 10, 15, 30].forEach((m) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'chip';
+      b.textContent = `+${m} min`;
+      b.onclick = () => addLocalTimer(`Timer ${m} min`, m * 60);
+      presets.appendChild(b);
+    });
+    card.appendChild(presets);
+
+    const list = document.createElement('div');
+    list.className = 'check-list';
+    list.id = 'timers-live-list';
+    card.appendChild(list);
+    renderTimersListInto(list);
+  }
+
+  function addLocalTimer(label, seconds) {
+    localTimers.push({
+      id: 'tm_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+      label,
+      endsAt: Date.now() + seconds * 1000,
+      ringing: false
+    });
+    tickTimers();
+  }
+
+  function playGentleChime() {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      [523.25, 659.25, 783.99].forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.08, ctx.currentTime + idx * 0.16);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + idx * 0.16 + 0.45);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(ctx.currentTime + idx * 0.16);
+        osc.stop(ctx.currentTime + idx * 0.16 + 0.48);
+      });
+    } catch (_e) {}
+  }
+
+  function renderTimersListInto(container) {
+    if (!container) return;
+    const haTimers = snapshot?.home_assistant?.timers || [];
+    container.innerHTML = '';
+    if (!localTimers.length && !haTimers.length) {
+      container.innerHTML = '<div class="cal-empty">Tik op een snelknop om een kook- of gezinstimer te starten.</div>';
+      return;
+    }
+    localTimers.forEach((tm) => {
+      const remSec = Math.max(0, Math.ceil((tm.endsAt - Date.now()) / 1000));
+      if (remSec === 0 && !tm.ringing) {
+        tm.ringing = true;
+        playGentleChime();
+      }
+      const mm = String(Math.floor(remSec / 60)).padStart(2, '0');
+      const ss = String(remSec % 60).padStart(2, '0');
+      const row = document.createElement('div');
+      row.className = 'timer-row' + (tm.ringing ? ' ringing' : '');
+      row.innerHTML = `<div><strong>${escapeHtml(tm.label)}</strong><div class="check-meta">${tm.ringing ? 'Klaar!' : 'Loopt'}</div></div><span class="timer-time">${mm}:${ss}</span>`;
+      const stopBtn = document.createElement('button');
+      stopBtn.type = 'button';
+      stopBtn.className = 'btn btn-sm';
+      stopBtn.textContent = '✕';
+      stopBtn.onclick = () => {
+        localTimers = localTimers.filter((x) => x.id !== tm.id);
+        renderTimersListInto(container);
+      };
+      row.appendChild(stopBtn);
+      container.appendChild(row);
+    });
+    haTimers.forEach((ht) => {
+      const row = document.createElement('div');
+      row.className = 'timer-row';
+      row.innerHTML = `<div><strong>${escapeHtml(ht.label)}</strong><div class="check-meta">Home Assistant · ${escapeHtml(ht.state)}</div></div><span class="timer-time">${escapeHtml(ht.remaining || 'actief')}</span>`;
+      container.appendChild(row);
+    });
+  }
+
+  function tickTimers() {
+    const list = $('timers-live-list');
+    if (list) renderTimersListInto(list);
+  }
+
+  function renderHomeStatusWidget(card, wItem, icon) {
+    const ha = snapshot.home_assistant || {};
+    const controls = ha.controls || [];
+    card.innerHTML = `<div class="widget-head"><div class="widget-title">${icon} ${escapeHtml(wItem.title)}</div></div>`;
+    if (!ha.connected) {
+      const empty = document.createElement('div');
+      empty.className = 'cal-empty';
+      empty.textContent = 'Home Assistant is nog niet gekoppeld — zodra gekoppeld verschijnen je lampen en schakelaars hier.';
+      card.appendChild(empty);
+      return;
+    }
+    const grid = document.createElement('div');
+    grid.className = 'ha-grid';
+    controls.forEach((c) => {
+      const isOn = String(c.state || '').toLowerCase() === 'on';
+      const tile = document.createElement('button');
+      tile.type = 'button';
+      tile.className = 'ha-tile' + (isOn ? ' is-on' : '');
+      tile.innerHTML = `<span class="ha-tile-name">${isOn ? '💡' : '○'} ${escapeHtml(c.label)}</span><span class="ha-tile-state">${isOn ? 'Aan' : (c.domain === 'scene' ? 'Scène' : 'Uit')}</span>`;
+      tile.onclick = async () => {
+        tile.disabled = true;
+        try {
+          const res = await fetch('/internal/v1/appliance/wall-dashboard/ha-toggle', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ entity_id: c.entity_id })
+          });
+          if (res.ok) {
+            const d = await res.json();
+            if (d.snapshot) { snapshot = d.snapshot; renderAll(); }
+          }
+        } finally {
+          tile.disabled = false;
+        }
+      };
+      grid.appendChild(tile);
+    });
+    card.appendChild(grid);
+  }
+
+  async function savePartialConfig(patch) {
+    const res = await fetch('/internal/v1/appliance/wall-dashboard/config', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch)
+    });
+    if (res.ok) {
+      const d = await res.json();
+      if (d.snapshot) { snapshot = d.snapshot; renderAll(); }
+    }
+  }
+
+  async function mutateFamilyBoard(payload) {
+    const res = await fetch('/internal/v1/appliance/living/family-board', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (res.ok) {
+      await fetchSnapshot(true);
+    }
+  }
+
+  async function mutateEvent(payload) {
+    const res = await fetch('/internal/v1/appliance/wall-dashboard/events', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (res.ok) {
+      const d = await res.json();
+      if (d.snapshot) { snapshot = d.snapshot; renderAll(); }
+    }
+  }
+
+  /* Customizer Drawer */
+  function openDrawer() {
+    if (!snapshot) return;
+    draftConfig = JSON.parse(JSON.stringify(snapshot.config));
+    $('cfg-title').value = draftConfig.title || 'Gezinsbord';
+    $('cfg-default-kiosk').checked = !!draftConfig.wall_as_default_kiosk;
+    $('cfg-screensaver').value = String(draftConfig.screensaver_after_minutes || 0);
+    renderDrawerDynamic();
+
+    if (window.EvaDisplayNative && typeof window.EvaDisplayNative.openSetup === 'function') {
+      $('native-apk-section').style.display = 'flex';
+      const ver = window.EvaDisplayNative.getAppVersion ? window.EvaDisplayNative.getAppVersion() : '2.0';
+      const mic = window.EvaDisplayNative.hasMicPermission && window.EvaDisplayNative.hasMicPermission() ? 'Microfoon actief' : 'Microfoon wacht op toestemming';
+      $('native-apk-meta').textContent = `APK v${ver} · ${mic}`;
+    }
+
+    $('drawer-backdrop').classList.add('open');
+  }
+
+  function renderDrawerDynamic() {
+    if (!draftConfig) return;
+    const thWrap = $('cfg-themes');
+    thWrap.innerHTML = '';
+    THEMES.forEach((t) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'chip' + (draftConfig.theme === t.id ? ' active' : '');
+      b.textContent = t.label;
+      b.onclick = () => { draftConfig.theme = t.id; document.body.setAttribute('data-theme', t.id); renderDrawerDynamic(); };
+      thWrap.appendChild(b);
+    });
+
+    const layWrap = $('cfg-layouts');
+    layWrap.innerHTML = '';
+    LAYOUTS.forEach((l) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'chip' + (draftConfig.layout === l.id ? ' active' : '');
+      b.textContent = l.label;
+      b.onclick = () => { draftConfig.layout = l.id; renderDrawerDynamic(); };
+      layWrap.appendChild(b);
+    });
+
+    const wWrap = $('cfg-widgets');
+    wWrap.innerHTML = '';
+    (draftConfig.widgets || []).forEach((w, idx) => {
+      const row = document.createElement('div');
+      row.className = 'widget-cfg-row';
+      row.innerHTML = `
+        <label style="display:flex;align-items:center;gap:8px;font-size:0.88rem;font-weight:600;cursor:pointer;">
+          <input type="checkbox" ${w.enabled ? 'checked' : ''} />
+          ${WIDGET_ICONS[w.type] || ''} ${escapeHtml(w.title)}
+        </label>
+        <div class="pill-row">
+          <button type="button" class="btn btn-sm" data-act="col">${w.column === 'left' ? 'Links' : 'Rechts'}</button>
+          <button type="button" class="btn btn-sm" data-act="up">↑</button>
+          <button type="button" class="btn btn-sm" data-act="down">↓</button>
+        </div>`;
+      row.querySelector('input').onchange = (e) => { w.enabled = e.target.checked; };
+      row.querySelector('[data-act="col"]').onclick = () => {
+        w.column = w.column === 'left' ? 'right' : 'left';
+        renderDrawerDynamic();
+      };
+      row.querySelector('[data-act="up"]').onclick = () => {
+        if (idx > 0) {
+          const tmp = draftConfig.widgets[idx - 1];
+          draftConfig.widgets[idx - 1] = w;
+          draftConfig.widgets[idx] = tmp;
+          renderDrawerDynamic();
+        }
+      };
+      row.querySelector('[data-act="down"]').onclick = () => {
+        if (idx < draftConfig.widgets.length - 1) {
+          const tmp = draftConfig.widgets[idx + 1];
+          draftConfig.widgets[idx + 1] = w;
+          draftConfig.widgets[idx] = tmp;
+          renderDrawerDynamic();
+        }
+      };
+      wWrap.appendChild(row);
+    });
+
+    const mWrap = $('cfg-members');
+    mWrap.innerHTML = '';
+    (draftConfig.members || []).forEach((m, idx) => {
+      const row = document.createElement('div');
+      row.className = 'widget-cfg-row';
+      row.innerHTML = `
+        <span style="display:flex;align-items:center;gap:8px;font-size:0.88rem;font-weight:600;">
+          <span class="dot" style="background:${escapeHtml(m.color)}"></span>${escapeHtml(m.name)}
+        </span>`;
+      if (draftConfig.members.length > 1) {
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'btn btn-sm';
+        del.textContent = 'Verwijder';
+        del.onclick = () => { draftConfig.members.splice(idx, 1); renderDrawerDynamic(); };
+        row.appendChild(del);
+      }
+      mWrap.appendChild(row);
+    });
+  }
+
+  /* Event Modal */
+  function openEventModal() {
+    $('evt-title').value = '';
+    $('evt-date').value = snapshot?.today || formatIsoDate(new Date());
+    $('evt-start').value = '';
+    $('evt-end').value = '';
+    $('evt-note').value = '';
+    const sel = $('evt-member');
+    sel.innerHTML = '';
+    (snapshot?.config?.members || []).forEach((m) => {
+      const opt = document.createElement('option');
+      opt.value = m.id;
+      opt.textContent = m.name;
+      sel.appendChild(opt);
+    });
+    $('event-modal').classList.add('open');
+  }
+
+  /* Always-on "Hey Eva" Wake-Word & Voice Turn */
+  function showEvaReply(text) {
+    const banner = $('eva-reply-banner');
+    $('eva-reply-text').textContent = text;
+    banner.classList.add('show');
+    clearTimeout(replyHideTimer);
+    replyHideTimer = setTimeout(() => banner.classList.remove('show'), 22000);
+  }
+
+  function speakShortReply(text) {
+    try {
+      if (!window.speechSynthesis || !text) return;
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = 'nl-NL';
+      window.speechSynthesis.speak(u);
+    } catch (_e) {}
+  }
+
+  async function sendEvaTextTurn(messageText) {
+    const clean = String(messageText || '').trim();
+    if (!clean || evaBusy) return;
+    touchActivity();
+    evaBusy = true;
+    $('eva-orb-btn').classList.add('active');
+    $('eva-voice-status').textContent = 'Eva luistert & werkt bij…';
+    try {
+      const res = await fetch('/internal/v1/appliance/living/turn-stream', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: clean })
+      });
+      if (!res.ok) {
+        showEvaReply('Eva kon dit nu niet verwerken (' + res.status + ').');
+        return;
+      }
+      const reader = res.body && res.body.getReader ? res.body.getReader() : null;
+      let fullReply = '';
+      if (reader) {
+        const dec = new TextDecoder();
+        let buf = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const lines = buf.split('\\n');
+          buf = lines.pop() || '';
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            try {
+              const ev = JSON.parse(line);
+              if (ev.type === 'delta' && ev.text) {
+                fullReply += ev.text;
+                showEvaReply(fullReply);
+              } else if (ev.type === 'final' && ev.reply) {
+                fullReply = ev.reply;
+                showEvaReply(fullReply);
+              }
+            } catch (_e) {}
+          }
+        }
+      }
+      if (fullReply) {
+        speakShortReply(fullReply);
+      }
+      await fetchSnapshot(true);
+    } catch (_err) {
+      showEvaReply('Verbinding met Eva viel even weg.');
+    } finally {
+      evaBusy = false;
+      $('eva-orb-btn').classList.remove('active');
+      $('eva-voice-status').textContent = wakeEnabled ? '👂 Zeg "Hé Eva" of tik op de microfoon' : 'Tik op de microfoon of typ een vraag';
+    }
+  }
+
+  async function captureShortVoiceCommand() {
+    if (voiceRecording || evaBusy) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showEvaReply('Microfoon is alleen beschikbaar via HTTPS of de UniFi Display APK.');
+      return;
+    }
+    touchActivity();
+    voiceRecording = true;
+    $('eva-orb-btn').classList.add('active');
+    $('eva-voice-status').textContent = '🎙️ Spreek nu (stopt automatisch na 5 sec of tik opnieuw)…';
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const chunks = [];
+      const mr = new MediaRecorder(stream);
+      mediaRecorder = mr;
+      mr.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+      mr.onstop = async () => {
+        voiceRecording = false;
+        stream.getTracks().forEach((t) => t.stop());
+        $('eva-voice-status').textContent = 'Spraak herkennen…';
+        try {
+          const blob = new Blob(chunks, { type: mr.mimeType || 'audio/webm' });
+          const arr = new Uint8Array(await blob.arrayBuffer());
+          let bin = '';
+          for (let i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
+          const b64 = btoa(bin);
+          const sttRes = await fetch('/internal/v1/appliance/living/stt', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ audio_b64: b64, mime_type: blob.type || 'audio/webm' })
+          });
+          const sttData = await sttRes.json().catch(() => ({}));
+          const transcript = String(sttData.text || '').trim();
+          if (transcript) {
+            $('eva-quick-input').value = '';
+            await sendEvaTextTurn(transcript);
+          } else {
+            $('eva-orb-btn').classList.remove('active');
+            $('eva-voice-status').textContent = 'Geen spraak verstaan — probeer opnieuw.';
+          }
+        } catch (_e) {
+          $('eva-orb-btn').classList.remove('active');
+          $('eva-voice-status').textContent = 'Kon spraak niet verwerken.';
+        }
+      };
+      mr.start();
+      setTimeout(() => {
+        if (mr.state === 'recording') mr.stop();
+      }, 5200);
+    } catch (_err) {
+      voiceRecording = false;
+      $('eva-orb-btn').classList.remove('active');
+      $('eva-voice-status').textContent = 'Microfoontoegang geweigerd of niet beschikbaar.';
+    }
+  }
+
+  function pcm16ToBase64(chunks, totalSamples) {
+    const merged = new Int16Array(totalSamples);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.length;
+    }
+    const bytes = new Uint8Array(merged.buffer);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  async function startWakeWordSentinel() {
+    if (!wakeEnabled || wakeCtx || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      });
+      wakeStream = stream;
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new Ctx();
+      wakeCtx = ctx;
+      const src = ctx.createMediaStreamSource(stream);
+      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      const ratio = ctx.sampleRate / 16000;
+      let inSpeech = false;
+      let speechChunks = [];
+      let speechSamples = 0;
+      let silenceFrames = 0;
+      const preRoll = [];
+
+      proc.onaudioprocess = (ev) => {
+        if (!wakeEnabled || evaBusy || voiceRecording) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        const outLen = Math.max(1, Math.floor(input.length / ratio));
+        const int16 = new Int16Array(outLen);
+        let sumSq = 0;
+        for (let i = 0; i < outLen; i++) {
+          const s = Math.max(-1, Math.min(1, input[Math.min(input.length - 1, Math.floor(i * ratio))]));
+          int16[i] = s < 0 ? s * 32768 : s * 32767;
+          sumSq += s * s;
+        }
+        const rms = Math.sqrt(sumSq / outLen);
+        if (rms > 0.018) {
+          if (!inSpeech) {
+            inSpeech = true;
+            speechChunks = [...preRoll];
+            speechSamples = speechChunks.reduce((a, c) => a + c.length, 0);
+          }
+          silenceFrames = 0;
+          speechChunks.push(int16);
+          speechSamples += outLen;
+        } else if (inSpeech) {
+          speechChunks.push(int16);
+          speechSamples += outLen;
+          silenceFrames += 1;
+        } else {
+          preRoll.push(int16);
+          if (preRoll.length > 4) preRoll.shift();
+        }
+        if (inSpeech && (silenceFrames >= 3 || speechSamples >= 44800)) {
+          const captured = speechChunks;
+          const total = speechSamples;
+          inSpeech = false;
+          speechChunks = [];
+          speechSamples = 0;
+          silenceFrames = 0;
+          if (!wakeChecking && total >= 5600) {
+            wakeChecking = true;
+            const b64 = pcm16ToBase64(captured, total);
+            fetch('/internal/v1/appliance/living/wake-check', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ audio_pcm_b64: b64 })
+            }).then((r) => r.json()).then((d) => {
+              if (d && d.detected) {
+                touchActivity();
+                const rem = String(d.remainder_nl || '').trim();
+                if (rem.length >= 4) {
+                  sendEvaTextTurn(rem);
+                } else {
+                  captureShortVoiceCommand();
+                }
+              }
+            }).catch(() => {}).finally(() => { wakeChecking = false; });
+          }
+        }
+      };
+      const zeroGain = ctx.createGain();
+      zeroGain.gain.value = 0;
+      src.connect(proc);
+      proc.connect(zeroGain);
+      zeroGain.connect(ctx.destination);
+      $('eva-orb-btn').classList.add('listening');
+      $('wake-toggle-btn').classList.add('on');
+      $('eva-voice-status').textContent = '👂 Lokale "Hé Eva" waker actief (0 cloudverbruik in rust)';
+    } catch (_e) {
+      $('eva-voice-status').textContent = 'Tik op 🎙️ om microfoon & "Hé Eva" te activeren';
+    }
+  }
+
+  function stopWakeWordSentinel() {
+    if (wakeCtx) { try { wakeCtx.close(); } catch (_e) {} wakeCtx = null; }
+    if (wakeStream) { wakeStream.getTracks().forEach((t) => t.stop()); wakeStream = null; }
+    $('eva-orb-btn').classList.remove('listening');
+    $('wake-toggle-btn').classList.remove('on');
+  }
+
+  /* Bind UI Events */
+  ['pointerdown', 'keydown'].forEach((ev) => window.addEventListener(ev, touchActivity, { passive: true }));
+
+  $('eva-orb-btn').onclick = () => {
+    if (voiceRecording && mediaRecorder && mediaRecorder.state === 'recording') {
+      mediaRecorder.stop();
+      return;
+    }
+    if (wakeEnabled && !wakeCtx) startWakeWordSentinel();
+    captureShortVoiceCommand();
+  };
+
+  $('wake-toggle-btn').onclick = () => {
+    wakeEnabled = !wakeEnabled;
+    if (wakeEnabled) {
+      startWakeWordSentinel();
+    } else {
+      stopWakeWordSentinel();
+      $('eva-voice-status').textContent = '"Hé Eva" waker gepauzeerd · tik op 🎙️ om te praten';
+    }
+  };
+
+  $('eva-quick-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const val = e.target.value;
+      e.target.value = '';
+      sendEvaTextTurn(val);
+    }
+  });
+
+  $('eva-reply-close').onclick = () => $('eva-reply-banner').classList.remove('show');
+  $('btn-screensaver').onclick = () => $('screensaver').classList.add('open');
+  $('screensaver').onclick = touchActivity;
+  $('btn-customize').onclick = openDrawer;
+  $('drawer-close').onclick = () => $('drawer-backdrop').classList.remove('open');
+  $('drawer-backdrop').onclick = (e) => { if (e.target === $('drawer-backdrop')) $('drawer-backdrop').classList.remove('open'); };
+
+  $('add-member-btn').onclick = () => {
+    if (!draftConfig) return;
+    const name = ($('new-member-name').value || '').trim();
+    const color = $('new-member-color').value || '#38BDF8';
+    if (!name) return;
+    const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'lid';
+    draftConfig.members.push({ id, name, color, calendar_entity: '' });
+    $('new-member-name').value = '';
+    renderDrawerDynamic();
+  };
+
+  $('cfg-save-btn').onclick = async () => {
+    if (!draftConfig) return;
+    draftConfig.title = ($('cfg-title').value || 'Gezinsbord').trim();
+    draftConfig.wall_as_default_kiosk = $('cfg-default-kiosk').checked;
+    draftConfig.screensaver_after_minutes = parseInt($('cfg-screensaver').value || '0', 10);
+    await savePartialConfig(draftConfig);
+    $('drawer-backdrop').classList.remove('open');
+  };
+
+  $('native-open-setup').onclick = () => {
+    if (window.EvaDisplayNative && typeof window.EvaDisplayNative.openSetup === 'function') {
+      window.EvaDisplayNative.openSetup();
+    }
+  };
+
+  $('event-modal-close').onclick = () => $('event-modal').classList.remove('open');
+  $('event-modal-cancel').onclick = () => $('event-modal').classList.remove('open');
+  $('event-modal-save').onclick = async () => {
+    const title = ($('evt-title').value || '').trim();
+    const date = $('evt-date').value || '';
+    if (!title || !date) return;
+    await mutateEvent({
+      action: 'add',
+      title,
+      date,
+      start_time: $('evt-start').value || '',
+      end_time: $('evt-end').value || '',
+      member_id: $('evt-member').value || 'gezin',
+      note: ($('evt-note').value || '').trim()
+    });
+    $('event-modal').classList.remove('open');
+  };
+
+  /* Boot */
+  updateClock();
+  setInterval(updateClock, 1000);
+  fetchSnapshot(false).then(() => {
+    wakeEnabled = snapshot?.config?.wake_word_enabled !== false;
+    if (wakeEnabled) startWakeWordSentinel();
+  });
+  setInterval(() => fetchSnapshot(true), 8000);
+})();
+</script>
+</body>
+</html>
+"""

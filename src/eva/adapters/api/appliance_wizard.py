@@ -23,6 +23,7 @@ from eva.adapters.api.immersive_stage_html import (
     IMMERSIVE_STAGE_HTML,
     MEMBER_WELCOME_HTML,
 )
+from eva.adapters.api.wall_dashboard_html import WALL_DASHBOARD_HTML
 from eva.application.appliance_setup import ApplianceSetupPort
 
 
@@ -1323,7 +1324,20 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
         _require_lan(request)
         if not service.is_paired_session(request.cookies.get(_SESSION_COOKIE)):
             return HTMLResponse(_PAIR_HTML, status_code=401, headers=_SECURITY_HEADERS)
+        if (
+            request.query_params.get("kiosk") == "1"
+            and request.query_params.get("stage") != "1"
+            and service.wall_as_default_kiosk()
+        ):
+            return HTMLResponse(WALL_DASHBOARD_HTML, headers=_STAGE_SECURITY_HEADERS)
         return HTMLResponse(IMMERSIVE_STAGE_HTML, headers=_STAGE_SECURITY_HEADERS)
+
+    @app.get("/wand", response_class=HTMLResponse)
+    def wall_dashboard_page(request: Request) -> HTMLResponse:
+        _require_lan(request)
+        if not service.is_paired_session(request.cookies.get(_SESSION_COOKIE)):
+            return HTMLResponse(_PAIR_HTML, status_code=401, headers=_SECURITY_HEADERS)
+        return HTMLResponse(WALL_DASHBOARD_HTML, headers=_STAGE_SECURITY_HEADERS)
 
     @app.get("/beheer", response_class=HTMLResponse)
     def beheer_page(request: Request) -> HTMLResponse:
@@ -1874,6 +1888,29 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
         _require_session(request)
         _require_same_origin(request)
         return await _acall(service.wake_main_display)
+
+    @app.get("/internal/v1/appliance/wall-dashboard/snapshot")
+    async def get_wall_dashboard_snapshot(request: Request) -> JSONResponse:
+        _require_session(request)
+        return await _acall(service.wall_dashboard_snapshot)
+
+    @app.post("/internal/v1/appliance/wall-dashboard/config")
+    async def post_wall_dashboard_config(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(service.update_wall_dashboard_config, await _read_json(request))
+
+    @app.post("/internal/v1/appliance/wall-dashboard/events")
+    async def post_wall_dashboard_events(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(service.mutate_wall_dashboard_event, await _read_json(request))
+
+    @app.post("/internal/v1/appliance/wall-dashboard/ha-toggle")
+    async def post_wall_dashboard_ha_toggle(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(service.toggle_wall_ha_entity, await _read_json(request))
 
     @app.post("/internal/v1/appliance/living/vision-look")
     async def post_living_vision_look(request: Request) -> JSONResponse:
