@@ -27,7 +27,7 @@ def test_wall_dashboard_normalization_and_mcp_customization(tmp_path: Path) -> N
     assert initial["contract"] == WALL_DASHBOARD_CONTRACT
     assert initial["theme"] == "midnight-glass"
     assert initial["layout"] == "agenda-focus"
-    assert initial["wall_as_default_kiosk"] is False
+    assert initial["wall_as_default_kiosk"] is True
 
     # Invalid values fall back cleanly
     sanitized = normalize_wall_dashboard_config(
@@ -222,14 +222,7 @@ def test_wall_dashboard_api_routes_and_kiosk_default_toggle(tmp_path: Path) -> N
     assert snap_res.status_code == 200
     assert snap_res.json()["config"]["theme"] == "midnight-glass"
 
-    cfg_res = client.post(
-        "/internal/v1/appliance/wall-dashboard/config",
-        json={"theme": "warm-linen", "wall_as_default_kiosk": True},
-    )
-    assert cfg_res.status_code == 200
-    assert cfg_res.json()["config"]["theme"] == "warm-linen"
-
-    # Now /?kiosk=1 serves the Wall Dashboard directly while /?kiosk=1&stage=1 keeps 3D Stage!
+    # By default /?kiosk=1 opens the Wall Dashboard directly while /?kiosk=1&stage=1 keeps 3D Stage!
     kiosk_res = client.get("/?kiosk=1")
     assert kiosk_res.status_code == 200
     assert "Eva · Gezins-Hoofdscherm" in kiosk_res.text
@@ -237,6 +230,25 @@ def test_wall_dashboard_api_routes_and_kiosk_default_toggle(tmp_path: Path) -> N
     stage_res = client.get("/?kiosk=1&stage=1")
     assert stage_res.status_code == 200
     assert "Eva · Gezins-Hoofdscherm" not in stage_res.text
+    assert 'href="/wand"' in stage_res.text
+
+    # Toggling wall_as_default_kiosk=False returns /?kiosk=1 to 3D Stage
+    cfg_off = client.post(
+        "/internal/v1/appliance/wall-dashboard/config",
+        json={"wall_as_default_kiosk": False},
+    )
+    assert cfg_off.status_code == 200
+    kiosk_stage = client.get("/?kiosk=1")
+    assert kiosk_stage.status_code == 200
+    assert 'href="/wand"' in kiosk_stage.text
+
+    # Turn back on for wall dashboard default
+    cfg_res = client.post(
+        "/internal/v1/appliance/wall-dashboard/config",
+        json={"theme": "warm-linen", "wall_as_default_kiosk": True},
+    )
+    assert cfg_res.status_code == 200
+    assert cfg_res.json()["config"]["theme"] == "warm-linen"
 
     ev_res = client.post(
         "/internal/v1/appliance/wall-dashboard/events",

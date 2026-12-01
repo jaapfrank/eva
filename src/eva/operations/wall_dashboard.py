@@ -77,7 +77,7 @@ def default_wall_dashboard_config() -> dict[str, Any]:
         "theme": "midnight-glass",
         "layout": "agenda-focus",
         "calendar_view": "week",
-        "wall_as_default_kiosk": False,
+        "wall_as_default_kiosk": True,
         "wake_word_enabled": True,
         "screensaver_after_minutes": 15,
         "members": [

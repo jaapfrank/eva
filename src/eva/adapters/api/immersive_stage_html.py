@@ -736,6 +736,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         <span id="hud-pulse-tag" style="opacity:0.82; font-weight:500; padding-left:4px; border-left:1px solid rgba(148,163,184,0.28);">Warm &amp; betrokken</span>
       </button>
       <span class="pill static" id="kiosk-clock" hidden></span>
+      <a href="/wand" class="pill active-cyan" id="btn-wall-dashboard" style="text-decoration:none;" title="Schakel met 1 tik naar het aanpasbare Gezins-Hoofdscherm (agenda, boodschappen, weer, timers &amp; lampen)">
+        📅 <span>Wandscherm</span>
+      </a>
       <button type="button" class="pill active-cyan" id="btn-wizard" title="Open de 6-staps Kennismakings-Wizard">
         🪄 <span id="wiz-hud-label">Kennismakings-Wizard</span>
       </button>
