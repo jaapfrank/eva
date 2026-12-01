@@ -8,6 +8,7 @@ from contextlib import suppress, nullcontext
 from datetime import UTC, datetime, timedelta
 import hashlib
 import json
+from typing import Any
 
 from eva.adapters.connectors.delegated_completion import (
     completed_tool_evidence, recoverable_completion_context,
@@ -149,7 +150,7 @@ class _TaskModel:
             "Bewaarde bijsturing van de eigenaar, in volgorde; latere correcties vervangen eerdere alleen waar ze botsen: "
             + item["instruction"] for index, item in enumerate(corrections)
             if latest_instruction[item["instruction"]] == index)
-        self.continuation_feedback = ()
+        self.continuation_feedback: tuple[str, ...] = ()
         self.browser_context = browser_context
         self.budget_context = budget_context
         self.attempt_work_id = attempt_work_id
@@ -770,16 +771,17 @@ class DelegatedDigitalRunner:
                         reply = conversation.respond(source, before_step=checkpoint, model_journal=journal)
                         authorize(source)
                         if _INTERNAL_TOOL_REJECTION_MARKER in (reply.text or ""):
-                            actual = journal.model_usage(source)
-                            checkpoint(source, actual)
+                            turn_ref: Any = source
+                            actual = journal.model_usage(turn_ref)
+                            checkpoint(turn_ref, actual)
                             rej_key = ("tool_rejection", actions.calls)
                             if rej_key in prompted_states:
                                 raise _UnfinishedWorkPlan("background task stopped on invalid tool call arguments")
                             if actual.measurement != "measured":
                                 raise _UnfinishedWorkPlan("remaining attempt usage is not measured")
-                            if (actual.model_attempts >= spec.grant.maximum_model_runs
-                                    or actual.input_tokens >= spec.grant.maximum_input_tokens
-                                    or actual.output_tokens >= spec.grant.maximum_output_tokens
+                            if ((actual.model_attempts or 0) >= spec.grant.maximum_model_runs
+                                    or (actual.input_tokens or 0) >= spec.grant.maximum_input_tokens
+                                    or (actual.output_tokens or 0) >= spec.grant.maximum_output_tokens
                                     or actions.calls >= spec.grant.maximum_tool_calls
                                     or actions.dispatches >= spec.grant.maximum_tool_calls):
                                 raise _DigitalBudgetExceeded("remaining attempt budget cannot recover invalid tool call")

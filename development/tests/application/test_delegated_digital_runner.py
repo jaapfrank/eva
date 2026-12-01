@@ -2278,7 +2278,7 @@ def test_internal_tool_rejection_retries_and_succeeds_on_valid_recovery() -> Non
     _, spec, _, tools, _, runner, _ = fixture()
     tools.release.set()
 
-    class RecoveringModel:
+    class RecoveringModel(Model):
         def __init__(self) -> None:
             self.turns = 0
             self.saw_repair_feedback = False
@@ -2325,7 +2325,7 @@ def test_repeated_internal_tool_rejection_never_marks_task_succeeded() -> None:
     _, spec, _, tools, _, runner, _ = fixture()
     tools.release.set()
 
-    class StuckRejectionModel:
+    class StuckRejectionModel(Model):
         def __init__(self) -> None:
             self.turns = 0
 
