@@ -335,7 +335,7 @@ class LocalDutchWakeWordDaemon:
             raw_pcm = base64.b64decode(clean_b64, validate=False)
         except Exception:
             return {"ok": False, "detected": False, "latency_ms": 0}
-        if len(raw_pcm) < 4000 or len(raw_pcm) > 192_000:
+        if len(raw_pcm) < 4000 or len(raw_pcm) > 240_000:
             return {"ok": True, "detected": False, "latency_ms": 0}
 
         with self._lock:
@@ -384,7 +384,7 @@ class LocalDutchWakeWordDaemon:
             m = re.search(r"\beva\b[\s,!.:?-]*(.*)$", full_text, re.IGNORECASE)
             if m:
                 cand_rem = m.group(1).strip()
-                if len(cand_rem.split()) >= 2:
+                if len(cand_rem) >= 3:
                     remainder = cand_rem
 
         return {

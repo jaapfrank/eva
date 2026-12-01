@@ -3066,6 +3066,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       wakeSentinelActiveObj = null;
       if (!obj) return;
       obj.stopped = true;
+      if (obj.pendingWakeTimer) {
+        clearTimeout(obj.pendingWakeTimer);
+        obj.pendingWakeTimer = null;
+      }
       const hadSr = !!obj.sr;
       try {
         if (obj.sr) {
@@ -3158,10 +3162,24 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               const m = transcript.match(WAKE_PHRASE_RE);
               if (m) {
                 const rem = (m[1] || '').trim();
-                if (ev.results[i].isFinal || rem.split(/\\s+/).filter(Boolean).length === 0) {
+                if (ev.results[i].isFinal) {
+                  if (stateObj.pendingWakeTimer) {
+                    clearTimeout(stateObj.pendingWakeTimer);
+                    stateObj.pendingWakeTimer = null;
+                  }
                   triggerWake(rem);
                   return;
                 }
+                // Wait briefly on interim "Hey Eva..." so one-breath "Hey Eva, doe dit of dat" finishes first
+                stateObj.pendingWakeRem = rem;
+                if (stateObj.pendingWakeTimer) clearTimeout(stateObj.pendingWakeTimer);
+                stateObj.pendingWakeTimer = setTimeout(() => {
+                  const capturedRem = stateObj.pendingWakeRem || '';
+                  stateObj.pendingWakeTimer = null;
+                  stateObj.pendingWakeRem = '';
+                  if (!stateObj.stopped && !liveCallSession) triggerWake(capturedRem);
+                }, 700);
+                return;
               }
             }
           };
@@ -3242,8 +3260,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             if (preRoll.length > 4) preRoll.shift();
           }
 
-          // End of short human utterance (0.35s .. 2.8s) -> verify locally against offline Vosk NL!
-          if (inSpeech && (silenceFrames >= 3 || speechSamples >= 44800)) {
+          // End of one-breath wake+command utterance (~510ms pause or up to 5.0s) -> verify locally against offline Vosk NL!
+          if (inSpeech && (silenceFrames >= 6 || speechSamples >= 80000)) {
             const captured = speechChunks;
             const totalSmp = speechSamples;
             inSpeech = false;
@@ -3881,11 +3899,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         sess.initialUserPrompt = '';
         sendLivingTurn({ text: initP }).catch(() => {});
       } else if (!sess.isReconnect) {
-        speakDutch(
-          sess.wokenByVoice
-            ? `Ja ${stage?.household?.owner_name || 'Jaap'}, zeg het eens!`
-            : `Ik luister live met je mee, ${stage?.household?.owner_name || 'Jaap'}! Praat maar gewoon.`
-        );
+        // Silent ready state — no unsolicited greeting so the user can immediately state their request
+        $('eva-subtitle').textContent = '🟢 Ik luister — zeg je opdracht…';
       }
     }
 
@@ -3939,51 +3954,29 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const triggerInitialTurnOnce = () => {
           if (sess.initialTurnSent || sess.isReconnect || wire.dc.readyState !== 'open') return;
           sess.initialTurnSent = true;
-          if (isCodexV3) {
-            const ownerName = stage?.household?.owner_name || 'Jaap';
-            if (sess.initialUserPrompt) {
-              wire.dc.send(JSON.stringify({
-                type: 'session.context.append',
-                channel: 'commentary',
-                content: [{ type: 'input_text', text: `De spreker vroeg net: ${sess.initialUserPrompt}. Beantwoord dit direct of delegeer direct als het om huis/geheugen/tools gaat.` }]
-              }));
-              wire.dc.send(JSON.stringify({
-                type: 'session.context.append',
-                channel: 'speakable',
-                content: [{ type: 'input_text', text: sess.initialUserPrompt }]
-              }));
-            } else {
-              const greetLine = sess.wokenByVoice
-                ? `Ja ${ownerName}, zeg het eens!`
-                : `Hoi ${ownerName}, ik luister live met je mee!`;
-              wire.dc.send(JSON.stringify({
-                type: 'session.context.append',
-                channel: 'commentary',
-                content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(greetLine)}` }]
-              }));
-              wire.dc.send(JSON.stringify({
-                type: 'session.context.append',
-                channel: 'speakable',
-                content: [{ type: 'input_text', text: greetLine }]
-              }));
-            }
+          if (!sess.initialUserPrompt) {
+            // Silent ready state — no unsolicited greeting; wait for user's command directly
+            $('eva-subtitle').textContent = '🟢 Ik luister — zeg je opdracht…';
             return;
           }
-          if (sess.initialUserPrompt) {
+          if (isCodexV3) {
             wire.dc.send(JSON.stringify({
-              type: 'conversation.item.create',
-              item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: sess.initialUserPrompt }] }
+              type: 'session.context.append',
+              channel: 'commentary',
+              content: [{ type: 'input_text', text: `De spreker vroeg net: ${sess.initialUserPrompt}. Voer direct uit of beantwoord bondig zonder ongevraagde begroeting.` }]
             }));
-            wire.dc.send(JSON.stringify({ type: 'response.create' }));
-          } else {
-            const greetInstr = sess.wokenByVoice
-              ? `Je bent net gewekt met 'Hé Eva'. Reageer heel kort, warm en natuurlijk in het Nederlands (bijv. 'Ja ${stage?.household?.owner_name || 'Jaap'}, zeg het eens!').`
-              : `Zeg in één heel korte, vlotte Nederlandse zin gedag tegen ${stage?.household?.owner_name || 'Jaap'} (bijv. 'Hoi ${stage?.household?.owner_name || 'Jaap'}, ik luister mee!').`;
             wire.dc.send(JSON.stringify({
-              type: 'response.create',
-              response: { instructions: greetInstr }
+              type: 'session.context.append',
+              channel: 'speakable',
+              content: [{ type: 'input_text', text: sess.initialUserPrompt }]
             }));
+            return;
           }
+          wire.dc.send(JSON.stringify({
+            type: 'conversation.item.create',
+            item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: sess.initialUserPrompt }] }
+          }));
+          wire.dc.send(JSON.stringify({ type: 'response.create' }));
         };
         sess.triggerInitialTurnOnce = triggerInitialTurnOnce;
 
@@ -4031,10 +4024,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         try { msg = JSON.parse(ev.data); } catch (_e) { return; }
         if (msg.type === 'ready') {
           syncLiveCallUi(`🟢 Doorlopend gesprek actief (${msg.model}) — praat gewoon tegen Eva!`);
-          ws.send(JSON.stringify({
-            type: 'text',
-            text: `Hoi Eva! Begroet ${stage?.household?.owner_name || 'Jaap'} kort en warm in één Nederlandse zin.`
-          }));
+          if (sess.initialUserPrompt) {
+            const initP = sess.initialUserPrompt;
+            sess.initialUserPrompt = '';
+            ws.send(JSON.stringify({ type: 'text', text: initP }));
+          } else {
+            $('eva-subtitle').textContent = '🟢 Ik luister — zeg je opdracht…';
+          }
         } else if (msg.type === 'interrupted') {
           flushGeminiAudio();
           $('eva-subtitle').textContent = '🟢 Eva luistert…';

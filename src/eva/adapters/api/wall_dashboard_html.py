@@ -1880,7 +1880,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     setTimeout(() => { wakeTriggerLock = false; }, 1400);
     touchActivity();
     const rem = String(remainderText || '').trim();
-    if (rem.length >= 4) {
+    if (rem.length >= 3) {
       playWakeChime();
       sendEvaTextTurn(rem);
     } else {
@@ -1898,13 +1898,24 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       sr.interimResults = true;
       sr.maxAlternatives = 1;
       wakeSr = sr;
+      let pendingWakeTimer = null;
+      let pendingWakeRem = '';
+      const clearPendingWake = () => {
+        if (pendingWakeTimer) {
+          clearTimeout(pendingWakeTimer);
+          pendingWakeTimer = null;
+        }
+        pendingWakeRem = '';
+      };
       sr.onstart = () => { wallWebSpeechHealthy = true; };
       sr.onerror = (ev) => {
+        clearPendingWake();
         if (ev && ['service-not-allowed', 'not-allowed', 'language-not-supported', 'network'].includes(ev.error)) {
           wallWebSpeechHealthy = false;
         }
       };
       sr.onend = () => {
+        clearPendingWake();
         if (wakeEnabled && wakeSr === sr && wallWebSpeechHealthy && !evaBusy) {
           setTimeout(() => {
             if (wakeEnabled && wakeSr === sr && !evaBusy) {
@@ -1920,10 +1931,20 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           const m = transcript.match(WALL_WAKE_RE);
           if (m) {
             const rem = (m[1] || '').trim();
-            if (ev.results[i].isFinal || rem.split(/\\s+/).filter(Boolean).length === 0) {
+            if (ev.results[i].isFinal) {
+              clearPendingWake();
               handleWallWakeTrigger(rem);
               return;
             }
+            // Wait briefly on interim "Hey Eva..." so one-breath "Hey Eva, doe dit of dat" is captured whole
+            pendingWakeRem = rem;
+            if (pendingWakeTimer) clearTimeout(pendingWakeTimer);
+            pendingWakeTimer = setTimeout(() => {
+              const capturedRem = pendingWakeRem;
+              clearPendingWake();
+              handleWallWakeTrigger(capturedRem);
+            }, 700);
+            return;
           }
         }
       };
@@ -2061,7 +2082,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           preRoll.push(int16);
           if (preRoll.length > 4) preRoll.shift();
         }
-        if (inSpeech && (silenceFrames >= 3 || speechSamples >= 44800)) {
+        if (inSpeech && (silenceFrames >= 6 || speechSamples >= 80000)) {
           const captured = speechChunks;
           const total = speechSamples;
           inSpeech = false;
