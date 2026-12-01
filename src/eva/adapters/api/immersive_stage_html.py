@@ -7681,6 +7681,16 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if (!document.hidden) pollBackgroundWorkReturns();
     });
     window.addEventListener('online', () => pollBackgroundWorkReturns());
+    const resumeWakeAudioOnGesture = () => {
+      if (currentAudioCtx && currentAudioCtx.state === 'suspended') {
+        currentAudioCtx.resume().catch(() => {});
+      }
+      if (wakeSentinelEnabled && !liveCallSession && !wakeSentinelActiveObj) {
+        armWakeSentinelCapture().catch(() => {});
+      }
+    };
+    window.addEventListener('pointerdown', resumeWakeAudioOnGesture, { passive: true });
+    window.addEventListener('keydown', resumeWakeAudioOnGesture, { passive: true });
 
     window.addEventListener('pagehide', () => closeUnifiedVoiceWire(true));
 
