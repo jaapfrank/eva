@@ -602,7 +602,7 @@ class ApplianceFastPathEngine:
 
     def _fetch_ha_states(self, url: str, token: str, *, force_fresh: bool = False) -> list[dict[str, Any]]:
         now = time.monotonic()
-        if not force_fresh and self._states_cache is not None and (now - self._states_cache[0]) < 2.5:
+        if not force_fresh and self._states_cache is not None and (now - self._states_cache[0]) < 15.0:
             return self._states_cache[1]
         status, data = self._ha_request(url, token, "GET", "/api/states")
         if status == 200 and isinstance(data, list):
@@ -724,6 +724,21 @@ class ApplianceFastPathEngine:
             lights = self._rank_entities(states, "light.", target)
             if not lights:
                 return {"ok": False, "fout_nl": f"Geen lampen gevonden voor '{target or 'huis'}'."}
+            if target:
+                t_slug = re.sub(r"[^a-z0-9]+", "_", target.lower()).strip("_")
+                exact_lights = [
+                    r
+                    for r in lights
+                    if str(r.get("entity_id") or "").lower().removeprefix("light.") == t_slug
+                    or re.sub(
+                        r"[^a-z0-9]+",
+                        "_",
+                        str((r.get("attributes") or {}).get("friendly_name") or "").lower(),
+                    ).strip("_")
+                    == t_slug
+                ]
+                if exact_lights:
+                    lights = exact_lights
             eids = [str(r["entity_id"]) for r in lights[:12] if str(r["entity_id"]).partition(".")[0] not in _FORBIDDEN_HA_DOMAINS]
             svc = "turn_off" if actie == "lampen_uit" else "turn_on"
             svc_body: dict[str, Any] = {"entity_id": eids}
@@ -1536,35 +1551,121 @@ class ApplianceFastPathEngine:
                     "latency_ms": round((time.monotonic() - t0) * 1000),
                 }
 
-        # 4. Direct unambiguous light toggle ("Zet de lampen in <kamer> aan/uit") when effects are enabled
-        if allow_effects and "?" not in text and detected_room:
-            m_cmd = re.match(
-                r"^(?:eva[\s,]*)?(?:zet|doe)\s+(?:de\s+|het\s+|alle\s+)?(?:lamp(?:en)?|licht(?:en)?|verlichting)\s+(?:in\s+|op\s+|bij\s+)?(?:de\s+|het\s+)?[a-z0-9_\s-]{2,28}?\s+(aan|uit)[.!]*$",
-                low,
-            )
-            if m_cmd:
-                desired = m_cmd.group(1)
-                res = self._exec_fast_smart_home_tool(
-                    {
-                        "actie": "lampen_aan" if desired == "aan" else "lampen_uit",
-                        "kamer_of_apparaat": detected_room,
-                    }
-                )
-                if res.get("ok"):
-                    if res.get("verified") is True:
-                        reply_nl = f"Geregeld, het licht in de {detected_room} staat {desired} (geverifieerd)."
-                    elif res.get("readback_states"):
-                        reply_nl = f"Ik heb het schakelcommando voor de {detected_room} naar Home Assistant gestuurd, maar de terugleesstatus bevestigde '{desired}' nog niet helemaal."
-                    else:
-                        reply_nl = f"Geregeld, het licht in de {detected_room} is geschakeld ({desired})."
-                    return {
-                        "reply_text": reply_nl,
-                        "fastpath_kind": "ha_lights_control",
-                        "verified": bool(res.get("verified", False)),
-                        "latency_ms": round((time.monotonic() - t0) * 1000),
-                    }
+        # 4. Direct natural-Dutch light/switch toggle or dim (<180ms LAN FastPath — zero 16k-token Core roundtrip!)
+        if allow_effects:
+            parsed_light = self._parse_natural_light_command(low)
+            if parsed_light is not None:
+                actie, target_hint, dim_val = parsed_light
+                states = self._fetch_ha_states(url, token)
+                resolved_target = self._resolve_ha_light_target(states, detected_room, target_hint)
+                if resolved_target:
+                    res = self._exec_fast_smart_home_tool(
+                        {
+                            "actie": actie,
+                            "kamer_of_apparaat": resolved_target,
+                            "waarde": dim_val,
+                        }
+                    )
+                    if res.get("ok"):
+                        lamps = res.get("lampen") or []
+                        label_nl = (
+                            str(lamps[0])
+                            if len(lamps) == 1
+                            else (f"de {resolved_target}" if detected_room else resolved_target)
+                        )
+                        if actie == "dim_lampen":
+                            reply_nl = f"Het licht bij {label_nl} staat nu op {dim_val}."
+                        else:
+                            desired_nl = "aan" if actie == "lampen_aan" else "uit"
+                            if res.get("verified") is False and res.get("readback_states"):
+                                reply_nl = (
+                                    f"Ik heb het schakelcommando voor {label_nl} gestuurd, "
+                                    f"maar Home Assistant meldde nog niet direct '{desired_nl}'."
+                                )
+                            else:
+                                reply_nl = f"Klaar, {label_nl} staat {desired_nl}."
+                        return {
+                            "reply_text": reply_nl,
+                            "fastpath_kind": "ha_lights_control",
+                            "verified": bool(res.get("verified", False)),
+                            "latency_ms": round((time.monotonic() - t0) * 1000),
+                        }
 
         return None
+
+    @staticmethod
+    def _parse_natural_light_command(low: str) -> tuple[str, str, str] | None:
+        """Parse natural Dutch light/switch on/off/dim commands (including polite prefixes & compound verbs)."""
+        if not low or len(low) > 160:
+            return None
+        # Reject status questions, explanations, schedules, automations, or multi-step reasoning
+        if re.search(
+            r"\b(?:waarom|hoeveel|welke|wanneer|wat\s+is|staat\s+.{0,32}\b(?:aan|uit)|is\s+.{0,24}\b(?:aan|uit)|"
+            r"herinner|maak|bouw|zoek|verander|uitleg|vertel|automatisering|schema|timer|over\s+\d+\s*(?:min|sec|uur)|"
+            r"en\s+dan|daarna|gesprek|sessie|verbinding|waker|wakeword|wandscherm|dashboard|boodschap)\b",
+            low,
+        ):
+            return None
+
+        dim_m = re.search(r"\b(?:dim(?:men)?|zet\s+.{0,32}\bop)\b.{0,32}\b(\d{1,3})\s*(?:%|procent\b)", low)
+        has_on = bool(
+            re.search(
+                r"\b(?:aanzet(?:ten)?|aandoen?|inschakel(?:en)?|(?:zet|doe|mag|weer|maar|graag|even)\b.{0,45}\baan)\b"
+                r"|\baan\s+(?:in|op|bij)\b|\baan[.!?]*$",
+                low,
+            )
+        )
+        has_off = bool(
+            re.search(
+                r"\b(?:uitzet(?:ten)?|uitdoen?|uitschakel(?:en)?|(?:zet|doe|mag|weer|maar|graag|even)\b.{0,45}\buit)\b"
+                r"|\buit\s+(?:in|op|bij)\b|\buit[.!?]*$",
+                low,
+            )
+        )
+
+        if dim_m:
+            actie = "dim_lampen"
+            dim_val = f"{max(1, min(100, int(dim_m.group(1))))}%"
+        elif has_on and not has_off:
+            actie = "lampen_aan"
+            dim_val = ""
+        elif has_off and not has_on:
+            actie = "lampen_uit"
+            dim_val = ""
+        else:
+            return None
+
+        # Strip conversational filler words to isolate the target room/device phrase
+        cleaned = re.sub(
+            r"\b(?:eva|hey|h[eé]|hoi|hallo|nou|ok[eé]|ik|wil|graag|dat|je|jij|kun|kan|zou|mag|even|maar|weer|ook|nog|"
+            r"alle|het|de|een|in|op|bij|van|voor|naar|zet|doe|aanzet(?:ten)?|uitzet(?:ten)?|aandoen?|uitdoen?|"
+            r"inschakel(?:en)?|uitschakel(?:en)?|aan|uit|dim(?:men)?|licht(?:en|je)?|lamp(?:en|je)?|verlichting|"
+            r"alsjeblieft|aub|procent|\d+%?)\b",
+            " ",
+            low,
+        )
+        cleaned = re.sub(r"[^a-z0-9à-ÿ\s_-]+", " ", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        # Handle Dutch compound words like "keukenlamp" / "douchelamp" / "badkamerlicht"
+        if not cleaned:
+            comp_m = re.search(r"\b([a-zà-ÿ]{3,20})(?:lamp(?:en|je)?|licht(?:en|je)?|verlichting)\b", low)
+            if comp_m:
+                cleaned = comp_m.group(1)
+        if not cleaned and not re.search(r"\b(?:lamp(?:en)?|licht(?:en)?|verlichting)\b", low):
+            return None
+        return actie, cleaned, dim_val
+
+    def _resolve_ha_light_target(
+        self, states: list[dict[str, Any]], detected_room: str, target_hint: str
+    ) -> str:
+        """Resolve either a direct live Home Assistant `light.*` entity match or canonical room."""
+        for cand in (target_hint, detected_room):
+            c = (cand or "").strip()
+            if not c:
+                continue
+            if self._rank_entities(states, "light.", c):
+                return c
+        return ""
 
 
 __all__ = [
