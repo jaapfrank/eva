@@ -661,7 +661,8 @@ def build_wall_dashboard_snapshot(
                             continue
                         eid = str(row.get("entity_id") or "")
                         state_val = str(row.get("state") or "")
-                        attrs = row.get("attributes") if isinstance(row.get("attributes"), Mapping) else {}
+                        raw_attrs = row.get("attributes")
+                        attrs: Mapping[str, Any] = raw_attrs if isinstance(raw_attrs, Mapping) else {}
                         fname = str(attrs.get("friendly_name") or eid)
 
                         if eid.startswith("weather.") and not weather.get("available") and state_val not in {"unknown", "unavailable"}:

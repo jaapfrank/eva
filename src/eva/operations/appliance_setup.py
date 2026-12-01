@@ -9202,7 +9202,7 @@ class ApplianceSetupService:
             token,
             "POST",
             f"/api/services/{domain}/{service_name}",
-            payload={"entity_id": entity_id},
+            body={"entity_id": entity_id},
             timeout=3.5,
         )
         if st_code not in {200, 201}:
