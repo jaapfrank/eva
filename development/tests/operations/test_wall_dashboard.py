@@ -194,12 +194,18 @@ def test_wall_dashboard_snapshot_aggregates_local_board_and_home_assistant(tmp_p
 
 def test_wall_dashboard_api_routes_and_kiosk_default_toggle(tmp_path: Path) -> None:
     service = ApplianceSetupService(
+        workspace=tmp_path / "workspace",
         runtime_root=tmp_path / "runtime",
-        compose_file=tmp_path / "compose.yml",
+        repo_root=tmp_path / "repo",
+        codex_auth_file=tmp_path / "codex" / "auth.json",
         dry_run_apply=True,
     )
     app = create_appliance_wizard_app(service)
-    client = TestClient(app)
+    client = TestClient(
+        app,
+        headers={"host": "127.0.0.1:8765", "origin": "http://127.0.0.1:8765"},
+        client=("127.0.0.1", 51000),
+    )
 
     # Pair via loopback
     pair_res = client.post("/internal/v1/appliance/pair-local", json={})
