@@ -799,7 +799,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         🖥️ Hoofdscherm
       </button>
       <button type="button" class="pill" id="btn-hud-update" title="Controleer op nieuwe versie &amp; werk Eva met 1 klik bij">
-        🔄 <span id="hud-update-label">Update</span>
+        ⬆️ <span id="hud-update-label">Update</span>
+      </button>
+      <button type="button" class="pill" id="btn-hud-reload-page" title="Herlaad dit scherm zonder opnieuw opstarten">
+        🔄 <span>Herlaad scherm</span>
+      </button>
+      <button type="button" class="pill" id="btn-hud-restart-services" title="Herstart Eva's services (Core, Gateway, Worker, Telegram &amp; Wizard) netjes">
+        🛠️ <span>Herstart services</span>
       </button>
       <button type="button" class="pill" id="btn-cmd-open-wizard">
         🪄 Setup-Wizard
@@ -7415,6 +7421,64 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     $('btn-voice-engine').onclick = () => activeDrawer === 'voice_engine' ? closeDrawer() : openDrawer('voice_engine');
     $('btn-main-display').onclick = () => activeDrawer === 'main_display' ? closeDrawer() : openDrawer('main_display');
     $('btn-hud-update').onclick = () => activeDrawer === 'updater' ? closeDrawer() : openDrawer('updater');
+    if ($('btn-hud-reload-page')) {
+      $('btn-hud-reload-page').onclick = () => {
+        try {
+          const u = new URL(location.href);
+          u.searchParams.set('_r', String(Date.now()));
+          location.replace(u.toString());
+        } catch (_e) {
+          location.reload();
+        }
+      };
+    }
+    if ($('btn-hud-restart-services')) {
+      $('btn-hud-restart-services').onclick = async () => {
+        const triggerRestart = async (force = false) => {
+          $('eva-subtitle').textContent = 'Eva-services worden fris herstart (~6 sec)…';
+          try {
+            const res = await fetch('/internal/v1/appliance/services/restart', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ force: Boolean(force) })
+            });
+            const d = await res.json().catch(() => ({}));
+            if (d?.deferred_active_work && !force) {
+              $('eva-subtitle').textContent = d.detail || 'Eva is nog bezig met een opdracht.';
+              if (window.confirm((d.detail || 'Eva is nog bezig.') + '\\n\\nToch direct herstarten?')) {
+                return triggerRestart(true);
+              }
+              return;
+            }
+            $('eva-subtitle').textContent = d?.detail || 'Services herstarten — scherm ververst zodra Eva terug is…';
+            setTimeout(async () => {
+              const t0 = Date.now();
+              while (Date.now() - t0 < 45000) {
+                try {
+                  const pr = await fetch('/internal/v1/appliance/ping?_t=' + Date.now(), { cache: 'no-store' });
+                  if (pr.ok) break;
+                } catch (_e) {}
+                await new Promise(r => setTimeout(r, 1500));
+              }
+              try {
+                const u = new URL(location.href);
+                u.searchParams.set('_r', String(Date.now()));
+                location.replace(u.toString());
+              } catch (_e) {
+                location.reload();
+              }
+            }, 2200);
+          } catch (_e) {
+            $('eva-subtitle').textContent = 'Kon herstart niet bereiken — scherm ververst…';
+            setTimeout(() => location.reload(), 3000);
+          }
+        };
+        if (window.confirm('Eva-services (Core, Gateway, Worker, Telegram & Wizard) netjes herstarten?')) {
+          closeCommandPopover();
+          await triggerRestart(false);
+        }
+      };
+    }
     $('btn-wake-sentinel').onclick = () => toggleWakeSentinel();
     $('btn-live-call').onclick = () => toggleRealtimeLiveCall();
     $('btn-screen-share').onclick = () => toggleScreenShareCoPilot();

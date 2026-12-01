@@ -435,6 +435,7 @@ class LocalDutchWakeWordDaemon:
         return {
             "ok": bool(res.get("ok", True)),
             "transcript": transcript,
+            "text": transcript,
             "latency_ms": round((time.monotonic() - t0) * 1000),
         }
 
