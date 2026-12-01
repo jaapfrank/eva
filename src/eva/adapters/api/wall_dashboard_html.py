@@ -820,6 +820,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   let cmdSamples = 0;
   let cmdHeardSpeech = false;
   let cmdSilenceFrames = 0;
+  let cmdOpenedAtMs = 0;
   let cmdDeadlineMs = 0;
   let replyHideTimer = null;
   let initialServerBootId = null;
@@ -1870,7 +1871,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     cmdSamples = 0;
     cmdHeardSpeech = false;
     cmdSilenceFrames = 0;
-    cmdDeadlineMs = Date.now() + 7000;
+    cmdOpenedAtMs = Date.now();
+    cmdDeadlineMs = cmdOpenedAtMs + 5000;
     captureMode = 'command';
   }
 
@@ -1880,7 +1882,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     setTimeout(() => { wakeTriggerLock = false; }, 1400);
     touchActivity();
     const rem = String(remainderText || '').trim();
-    if (rem.length >= 4) {
+    if (rem.length >= 3) {
       playWakeChime();
       sendEvaTextTurn(rem);
     } else {
@@ -1898,13 +1900,24 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       sr.interimResults = true;
       sr.maxAlternatives = 1;
       wakeSr = sr;
+      let pendingWakeTimer = null;
+      let pendingWakeRem = '';
+      const clearPendingWake = () => {
+        if (pendingWakeTimer) {
+          clearTimeout(pendingWakeTimer);
+          pendingWakeTimer = null;
+        }
+        pendingWakeRem = '';
+      };
       sr.onstart = () => { wallWebSpeechHealthy = true; };
       sr.onerror = (ev) => {
+        clearPendingWake();
         if (ev && ['service-not-allowed', 'not-allowed', 'language-not-supported', 'network'].includes(ev.error)) {
           wallWebSpeechHealthy = false;
         }
       };
       sr.onend = () => {
+        clearPendingWake();
         if (wakeEnabled && wakeSr === sr && wallWebSpeechHealthy && !evaBusy) {
           setTimeout(() => {
             if (wakeEnabled && wakeSr === sr && !evaBusy) {
@@ -1920,10 +1933,20 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           const m = transcript.match(WALL_WAKE_RE);
           if (m) {
             const rem = (m[1] || '').trim();
-            if (ev.results[i].isFinal || rem.split(/\\s+/).filter(Boolean).length === 0) {
+            if (ev.results[i].isFinal) {
+              clearPendingWake();
               handleWallWakeTrigger(rem);
               return;
             }
+            // Wait briefly on interim "Hey Eva..." so one-breath "Hey Eva, doe dit of dat" is captured whole
+            pendingWakeRem = rem;
+            if (pendingWakeTimer) clearTimeout(pendingWakeTimer);
+            pendingWakeTimer = setTimeout(() => {
+              const capturedRem = pendingWakeRem;
+              clearPendingWake();
+              handleWallWakeTrigger(capturedRem);
+            }, 700);
+            return;
           }
         }
       };
@@ -2029,8 +2052,19 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           if (rms > cmdThresh) {
             cmdHeardSpeech = true;
             cmdSilenceFrames = 0;
+            cmdDeadlineMs = Math.max(cmdDeadlineMs, Date.now() + 2500);
           } else if (cmdHeardSpeech) {
             cmdSilenceFrames += 1;
+          }
+          if (!cmdHeardSpeech && Date.now() - cmdOpenedAtMs >= 5000) {
+            captureMode = 'wake';
+            cmdChunks = [];
+            cmdSamples = 0;
+            $('eva-orb-btn').classList.remove('active');
+            $('eva-voice-status').textContent = wakeEnabled
+              ? '👂 Lokale "Hé Eva" waker actief (0 cloudverbruik in rust)'
+              : 'Tik op de microfoon of typ een vraag';
+            return;
           }
           if ((cmdHeardSpeech && cmdSilenceFrames >= 8) || Date.now() >= cmdDeadlineMs || cmdSamples >= 112000) {
             finishCommandCapture();
@@ -2061,7 +2095,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           preRoll.push(int16);
           if (preRoll.length > 4) preRoll.shift();
         }
-        if (inSpeech && (silenceFrames >= 3 || speechSamples >= 44800)) {
+        if (inSpeech && (silenceFrames >= 6 || speechSamples >= 80000)) {
           const captured = speechChunks;
           const total = speechSamples;
           inSpeech = false;

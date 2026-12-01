@@ -1971,7 +1971,7 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
     async def post_living_wake_check(request: Request) -> JSONResponse:
         _require_session(request)
         _require_same_origin(request)
-        body = await _read_json(request, max_bytes=262_144)
+        body = await _read_json(request, max_bytes=360_000)
         return await _acall(service.check_wake_audio, body)
 
     @app.post("/internal/v1/appliance/living/stt")

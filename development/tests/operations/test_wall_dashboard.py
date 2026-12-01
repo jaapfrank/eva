@@ -396,3 +396,14 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     assert "server_boot_id" in WALL_DASHBOARD_HTML
     assert 'id="btn-hud-reload-page"' in IMMERSIVE_STAGE_HTML
     assert 'id="btn-hud-restart-services"' in IMMERSIVE_STAGE_HTML
+
+    # One-breath "Hey Eva, doe dit of dat" without unsolicited greetings
+    assert "zeg het eens!" not in IMMERSIVE_STAGE_HTML
+    assert "ik luister live met je mee" not in IMMERSIVE_STAGE_HTML
+    assert "Hoi Eva! Begroet" not in IMMERSIVE_STAGE_HTML
+    assert "speechSamples >= 80000" in IMMERSIVE_STAGE_HTML
+    assert "speechSamples >= 80000" in WALL_DASHBOARD_HTML
+    assert "pendingWakeTimer" in IMMERSIVE_STAGE_HTML
+    assert "pendingWakeTimer" in WALL_DASHBOARD_HTML
+    assert "const AUTO_SLEEP_IDLE_MS = 5000;" in IMMERSIVE_STAGE_HTML
+    assert "Date.now() - cmdOpenedAtMs >= 5000" in WALL_DASHBOARD_HTML
