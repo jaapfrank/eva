@@ -943,6 +943,21 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     let activeAtelierTab = '';
     let autonomyFastTimer = null;
     const transcriptHistory = [];
+    const evaClientId = (() => {
+      try {
+        const sp = new URLSearchParams(location.search);
+        const prefix = sp.get('kiosk') === '1' ? 'kiosk' : (sp.get('pocket') === '1' ? 'pocket' : 'web');
+        const key = 'eva_stage_client_id';
+        const existing = sessionStorage.getItem(key);
+        if (existing && existing.startsWith(prefix + '_')) return existing;
+        const fresh = `${prefix}_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
+        sessionStorage.setItem(key, fresh);
+        return fresh;
+      } catch (_e) {
+        return `web_${Math.random().toString(36).slice(2, 10)}`;
+      }
+    })();
+    let lastKnownActiveVoiceClient = '';
 
     // --- 1. Fullscreen 3D Eva Stage ---
     function buildSphereContouredMouth(T) {
@@ -1865,7 +1880,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           body: JSON.stringify({
             offer_sdp: fullOfferSdp,
             model: wantModel,
-            voice: wantVoice
+            voice: wantVoice,
+            client_id: evaClientId
           })
         });
         const data = await res.json().catch(() => ({}));
@@ -2021,7 +2037,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                     credentials: 'same-origin',
                     cache: 'no-store',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ since_ms: delegationStartedAt - 1000 })
+                    body: JSON.stringify({ since_ms: delegationStartedAt - 1000, client_id: evaClientId })
                   });
                   if (pr.ok) {
                     const pd = await pr.json();
@@ -3064,7 +3080,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               fetch('/internal/v1/appliance/living/wake-check', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ audio_pcm_b64: b64 })
+                body: JSON.stringify({ audio_pcm_b64: b64, client_id: evaClientId })
               }).then(r => r.json()).then(d => {
                 if (d?.detected) {
                   triggerWake(d.remainder_nl || '');
@@ -4917,8 +4933,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       try {
         const recentSp = liveCallSession?.currentSpeakerMatch || (window._lastEvaSpeakerMatch && (Date.now() - window._lastEvaSpeakerMatch.at < 28000) ? window._lastEvaSpeakerMatch.match : null);
         const turnPayload = (recentSp && !payload.speaker_match && liveCallSession)
-          ? { ...payload, speaker_match: recentSp }
-          : payload;
+          ? { ...payload, speaker_match: recentSp, client_id: evaClientId }
+          : { ...payload, client_id: evaClientId };
         const res = await fetch('/internal/v1/appliance/living/turn-stream', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -7513,12 +7529,19 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               summary: cleanSummary,
               undoable: false
             });
+            const targetAudioClient = lastKnownActiveVoiceClient || evaClientId;
+            const shouldSpeakWorkReturnHere = (
+              liveCallSession?.dc?.readyState === 'open'
+              || !lastKnownActiveVoiceClient
+              || lastKnownActiveVoiceClient === evaClientId
+            );
             pendingBroadcasts.push({
               id: 'wrk_' + r.operation_id,
               kind: 'work_return',
               title: cardTitle,
               text: cleanSummary,
-              outcome: r.outcome || 'completed'
+              outcome: r.outcome || 'completed',
+              target_client_id: targetAudioClient
             });
             if (!stage?.household?.guest_mode_active) {
               waveUntil = performance.now() + 2400;
@@ -7551,7 +7574,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                     }
                   }));
                 }
-              } else if (!ttsSpeaking) {
+              } else if (shouldSpeakWorkReturnHere && !ttsSpeaking) {
                 enqueueSpeechClause(announceTxt, { reset: false, updateSubtitle: false });
               }
             }
@@ -7560,8 +7583,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
         // Sync Eva's multi-tab broadcast ring (proactive inbox + voice delegation UI actions + background work returns!)
         const pollPayloads = pendingBroadcasts.length
-          ? pendingBroadcasts.map(ev => ({ since_ms: pageBootMs, broadcast_event: ev }))
-          : [{ since_ms: pageBootMs }];
+          ? pendingBroadcasts.map(ev => ({ since_ms: pageBootMs, client_id: evaClientId, broadcast_event: ev }))
+          : [{ since_ms: pageBootMs, client_id: evaClientId }];
         for (const reqBody of pollPayloads) {
           const pRes = await fetch('/internal/v1/appliance/living/proactive/poll', {
             method: 'POST',
@@ -7572,6 +7595,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           });
           if (!pRes.ok) continue;
           const pData = await pRes.json();
+          if (typeof pData?.active_voice_client_id === 'string') {
+            lastKnownActiveVoiceClient = pData.active_voice_client_id;
+          }
           let needsStageRefresh = false;
           for (const msg of (Array.isArray(pData?.messages) ? pData.messages : [])) {
             const msgId = String(msg?.id || '');
@@ -7580,6 +7606,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             const rawTxt = String(msg?.text || '').trim();
             const txt = stripSpokenMarkdown(rawTxt) || rawTxt;
             const kind = String(msg?.kind || 'proactive');
+            const targetClient = String(msg?.target_client_id || '');
+            const isMyDeviceTarget = targetClient
+              ? (targetClient === evaClientId)
+              : (!lastKnownActiveVoiceClient || lastKnownActiveVoiceClient === evaClientId);
             if (kind === 'voice_delegation' || kind === 'work_return') {
               needsStageRefresh = true;
             }
@@ -7592,11 +7622,19 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 undoable: false
               });
             }
-            if (!document.hidden && msg?.conjure_panel) {
+            if (!document.hidden && isMyDeviceTarget && msg?.open_spatial_tab) {
+              if (activeDrawer) closeDrawer();
+              spatialVisible = true;
+              activeSpatialTab = msg.open_spatial_tab;
+              lastSpatialSignature = '';
+              needsStageRefresh = true;
+              renderSpatialStage();
+            }
+            if (!document.hidden && isMyDeviceTarget && msg?.conjure_panel) {
               if (msg.conjure_preset) selectedIntegrationPreset = msg.conjure_preset;
               openDrawer(msg.conjure_panel, null, msg.conjure_preset || null);
             }
-            if (kind !== 'voice_delegation' && txt && !document.hidden && !stage?.household?.guest_mode_active && !ttsSpeaking && (!liveCallSession || kind === 'work_return')) {
+            if (isMyDeviceTarget && kind !== 'voice_delegation' && txt && !document.hidden && !stage?.household?.guest_mode_active && !ttsSpeaking && (!liveCallSession || kind === 'work_return')) {
               waveUntil = performance.now() + 2200;
               $('eva-subtitle').textContent = `💡 ${txt.slice(0, 260)}`;
               enqueueSpeechClause(txt.slice(0, 240), { reset: false, updateSubtitle: false });

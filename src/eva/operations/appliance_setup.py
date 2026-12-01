@@ -6690,7 +6690,8 @@ class ApplianceSetupService:
         self, payload: Mapping[str, Any], *, base_origin: str | None = None
     ) -> dict[str, Any]:
         """Process a natural spoken or typed living turn with in-flight & live-voice deduplication."""
-        raw_text = str(payload.get("text") or "").strip()
+        raw_text = str(payload.get("text") or payload.get("message") or "").strip()
+        self._record_active_voice_client(payload.get("client_id"))
         clicked_preset = str(payload.get("preset_id") or "").strip()
         audio_pcm_b64 = str(payload.get("audio_pcm_b64") or "").strip()
         complete_awakening = bool(payload.get("complete_awakening", False))
@@ -6777,7 +6778,8 @@ class ApplianceSetupService:
         self, payload: Mapping[str, Any], *, base_origin: str | None = None
     ) -> dict[str, Any]:
         """Process a natural spoken or typed living turn, apply immediate reversible preferences, and reply."""
-        raw_text = str(payload.get("text") or "").strip()
+        raw_text = str(payload.get("text") or payload.get("message") or "").strip()
+        self._record_active_voice_client(payload.get("client_id"))
         clicked_preset = str(payload.get("preset_id") or "").strip()
         audio_pcm_b64 = str(payload.get("audio_pcm_b64") or "").strip()
         complete_awakening = bool(payload.get("complete_awakening", False))
@@ -7925,10 +7927,27 @@ class ApplianceSetupService:
             },
         }
 
+    def _record_active_voice_client(self, raw_client_id: Any) -> str:
+        cid = re.sub(r"[^a-zA-Z0-9_.-]+", "", str(raw_client_id or "").strip())[:64]
+        if cid:
+            with self._lock:
+                self._active_voice_client_id = cid
+                self._active_voice_client_at = time.monotonic()
+        return cid
+
+    def _get_active_voice_client(self, *, max_age_s: float = 300.0) -> str:
+        with self._lock:
+            cid = str(getattr(self, "_active_voice_client_id", "") or "")
+            at = float(getattr(self, "_active_voice_client_at", 0.0) or 0.0)
+        if cid and (time.monotonic() - at) <= max_age_s:
+            return cid
+        return ""
+
     def start_realtime_webrtc_session(
         self, payload: Mapping[str, Any], *, base_origin: str | None = None
     ) -> dict[str, Any]:
         _ = base_origin
+        self._record_active_voice_client(payload.get("client_id"))
         offer_sdp = str(payload.get("offer_sdp") or "")
         state = self._load_state()
         rt_cfg = state.get("realtime_voice") if isinstance(state.get("realtime_voice"), Mapping) else {}
@@ -7970,6 +7989,8 @@ class ApplianceSetupService:
             "applied_changes": list(event.get("applied_changes") or []),
             "conjure_panel": event.get("conjure_panel"),
             "conjure_preset": event.get("conjure_preset"),
+            "open_spatial_tab": event.get("open_spatial_tab"),
+            "target_client_id": str(event.get("target_client_id") or "").strip()[:64],
         }
         cutoff_ms = now_ms - 600_000
         with self._lock:
@@ -7987,6 +8008,7 @@ class ApplianceSetupService:
         if not clean:
             return "Sorry, ik verstond je net niet helemaal. Kun je dat nog eens zeggen?"
         speaker_match = self._recent_live_speaker_match(max_age_s=28.0)
+        origin_client_id = self._get_active_voice_client()
         done_ev = threading.Event()
         result_box: list[dict[str, Any]] = []
         handed_off_async = False
@@ -8034,6 +8056,7 @@ class ApplianceSetupService:
                         "conjure_panel": res.get("conjure_panel"),
                         "conjure_preset": res.get("conjure_preset"),
                         "open_spatial_tab": res.get("open_spatial_tab"),
+                        "target_client_id": origin_client_id,
                     }
                 )
 
@@ -8053,7 +8076,10 @@ class ApplianceSetupService:
     def check_wake_audio(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Verify a short local speech burst for 'Hé Eva' offline via Vosk NL (`0` cloud tokens)."""
         pcm_b64 = str(payload.get("audio_pcm_b64") or "")
-        return self._wake_daemon.check_pcm16_b64(pcm_b64)
+        res = self._wake_daemon.check_pcm16_b64(pcm_b64)
+        if res.get("detected"):
+            self._record_active_voice_client(payload.get("client_id"))
+        return res
 
     def transcribe_speech_audio(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Transcribe a short Dutch speech utterance offline via local Vosk NL (`0` cloud tokens)."""
@@ -8746,7 +8772,8 @@ class ApplianceSetupService:
         from eva.application.holostage import SentenceBoundaryChunker
         from queue import Empty, SimpleQueue
 
-        raw_text = str(payload.get("text") or "").strip()
+        raw_text = str(payload.get("text") or payload.get("message") or "").strip()
+        self._record_active_voice_client(payload.get("client_id"))
         stream_channel = str(payload.get("channel") or "💬 Gesprek")
         state = self._load_state()
         owner_nm = str(state["profile"].get("owner_name") or "Jaap")
@@ -9096,6 +9123,7 @@ class ApplianceSetupService:
             if isinstance(active_fg, tuple) and len(active_fg) == 2
             else {"running": False, "elapsed_s": 0, "label": "", "latest_step": ""}
         )
+        active_voice_cid = self._get_active_voice_client()
         since_ms = int(payload.get("since_ms") or 0) if isinstance(payload, Mapping) else 0
         if since_ms > 0:
             now_ms = int(time.time() * 1000)
@@ -9106,8 +9134,18 @@ class ApplianceSetupService:
                     for x in self._stage_broadcast_events
                     if int(x.get("created_ms") or 0) >= max(since_ms, cutoff_ms)
                 ]
-            return {"ok": True, "messages": recent[-16:], "active_work": active_work_info}
-        return {"ok": True, "messages": fresh_rows[:10], "active_work": active_work_info}
+            return {
+                "ok": True,
+                "messages": recent[-16:],
+                "active_work": active_work_info,
+                "active_voice_client_id": active_voice_cid,
+            }
+        return {
+            "ok": True,
+            "messages": fresh_rows[:10],
+            "active_work": active_work_info,
+            "active_voice_client_id": active_voice_cid,
+        }
 
     def toggle_stage_spatial_card_item(
         self, card_id: str, payload: Mapping[str, Any], *, base_origin: str | None = None

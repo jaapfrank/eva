@@ -800,6 +800,18 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   let mediaRecorder = null;
   let voiceRecording = false;
   let replyHideTimer = null;
+  const wallClientId = (() => {
+    try {
+      const k = 'eva_wall_client_id';
+      const ex = sessionStorage.getItem(k);
+      if (ex) return ex;
+      const fresh = 'wall_' + Math.random().toString(36).slice(2, 10);
+      sessionStorage.setItem(k, fresh);
+      return fresh;
+    } catch (_e) {
+      return 'wall_' + Math.random().toString(36).slice(2, 10);
+    }
+  })();
 
   const $ = (id) => document.getElementById(id);
 
@@ -1507,7 +1519,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: clean })
+        body: JSON.stringify({ text: clean, channel: '🖥️ Wandscherm', client_id: wallClientId })
       });
       if (!res.ok) {
         showEvaReply('Eva kon dit nu niet verwerken (' + res.status + ').');
@@ -1684,7 +1696,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
               method: 'POST',
               credentials: 'same-origin',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ audio_pcm_b64: b64 })
+              body: JSON.stringify({ audio_pcm_b64: b64, client_id: wallClientId })
             }).then((r) => r.json()).then((d) => {
               if (d && d.detected) {
                 touchActivity();

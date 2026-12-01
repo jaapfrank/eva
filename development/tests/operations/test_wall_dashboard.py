@@ -257,3 +257,51 @@ def test_wall_dashboard_html_has_balanced_script_and_no_private_data() -> None:
     assert "<script>" in WALL_DASHBOARD_HTML and "</script>" in WALL_DASHBOARD_HTML
     assert "10.0.20." not in WALL_DASHBOARD_HTML
     assert "Lola" not in WALL_DASHBOARD_HTML
+
+
+def test_fastpath_show_shopping_list_opens_family_tab_and_routes_client_id(tmp_path: Path) -> None:
+    service = ApplianceSetupService(
+        workspace=tmp_path / "workspace",
+        runtime_root=tmp_path / "runtime",
+        repo_root=tmp_path / "repo",
+        codex_auth_file=tmp_path / "codex" / "auth.json",
+        dry_run_apply=True,
+    )
+    hub = service._integration_hub()
+    hub.handle_family_board_tool(
+        {"actie": "boodschap_toevoegen", "tekst": "Havermelk", "voor_wie": "Gezin", "detail": ""}
+    )
+
+    fast = service._fastpath
+    for phrase in (
+        "Laat mij ons boodschappenlijstje zien",
+        "Toon het boodschappenlijstje",
+        "Open het gezinsbord",
+    ):
+        hit = fast.try_fast_conversational_turn(phrase, owner_name="Bewoner")
+        assert hit is not None, f"Expected fastpath hit for: {phrase}"
+        assert hit["fastpath_kind"] == "family_board_grocery_read"
+        assert hit["open_spatial_tab"] == "gezin"
+        assert hit["stage_refresh"] is True
+        assert "Havermelk" in hit["reply_text"]
+
+    # Verify broadcast ring preserves open_spatial_tab + target_client_id and reports active voice client
+    service._record_active_voice_client("kiosk_unifi21")
+    ev = service._append_stage_broadcast_event(
+        {
+            "kind": "work_return",
+            "title": "Boodschappen",
+            "text": "Geopend",
+            "open_spatial_tab": "gezin",
+            "target_client_id": "kiosk_unifi21",
+        }
+    )
+    assert ev["open_spatial_tab"] == "gezin"
+    assert ev["target_client_id"] == "kiosk_unifi21"
+
+    polled = service.poll_proactive_stage_messages({"since_ms": 1, "client_id": "web_laptop1"})
+    assert polled["active_voice_client_id"] == "kiosk_unifi21"
+    matched = [m for m in polled["messages"] if m.get("id") == ev["id"]]
+    assert len(matched) == 1
+    assert matched[0]["open_spatial_tab"] == "gezin"
+    assert matched[0]["target_client_id"] == "kiosk_unifi21"
