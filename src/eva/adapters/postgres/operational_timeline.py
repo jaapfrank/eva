@@ -257,6 +257,24 @@ class PostgresOperationalTimeline:
     def apply_scope(self, connection: sa.Connection) -> None:
         self._scope(connection)
 
+    def existing_threads(self, thread_ids: tuple[str, ...] | list[str]) -> frozenset[str]:
+        """Batch-check which candidate thread_ids exist in one PK index lookup."""
+        unique = tuple(dict.fromkeys(tid for tid in thread_ids if tid))
+        if not unique:
+            return frozenset()
+        e = operational_events.c
+        with self._engine.begin() as connection:
+            self._scope(connection)
+            rows = connection.execute(
+                sa.select(e.thread_id).where(
+                    e.tenant_id == self._scope_value.tenant_id,
+                    e.installation_id == self._scope_value.installation_id,
+                    e.sequence == 1,
+                    e.thread_id.in_(unique),
+                )
+            ).scalars().all()
+        return frozenset(rows)
+
     def _scope(self, connection: sa.Connection) -> None:
         connection.exec_driver_sql(f"SET LOCAL ROLE {self._role}")
         connection.execute(

@@ -6993,13 +6993,21 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         $('btn-upd-apply').onclick = async () => {
           const applyBtn = $('btn-upd-apply');
           const msg = $('upd-msg');
+          const forceNow = applyBtn.dataset.forceNext === '1';
+          delete applyBtn.dataset.forceNext;
           applyBtn.disabled = true;
           applyBtn.textContent = '⏳ Eva bijwerken & herstarten…';
           msg.style.color = '#bae6fd';
-          msg.textContent = 'Nieuwste code binnenhalen en services herstarten (~6-10 sec)…';
+          msg.textContent = forceNow
+            ? 'Direct bijwerken en services herstarten (~6-10 sec)…'
+            : 'Controleren op lopend werk, code binnenhalen en herstarten (~6-10 sec)…';
           setBackgroundStatusBanner('🔄 Eva werkt zichzelf bij en herstart haar services…');
           try {
-            const r = await fetch('/internal/v1/appliance/update/apply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+            const r = await fetch('/internal/v1/appliance/update/apply', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ force: forceNow }),
+            });
             const d = await r.json();
             if (!r.ok) {
               setBackgroundStatusBanner('');
@@ -7007,6 +7015,15 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               msg.textContent = d.detail || 'Bijwerken mislukt.';
               applyBtn.disabled = false;
               applyBtn.textContent = '⬆️ Opnieuw proberen';
+              return;
+            }
+            if (d.deferred_active_work) {
+              setBackgroundStatusBanner('⏳ ' + (d.detail || 'Eva rondt eerst een actieve taak af…'));
+              msg.style.color = '#fcd34d';
+              msg.textContent = '⏳ ' + (d.detail || 'Eva is bezig met een taak of spraakbeurt.');
+              applyBtn.dataset.forceNext = '1';
+              applyBtn.disabled = false;
+              applyBtn.textContent = '⚡ Toch direct bijwerken';
               return;
             }
             msg.style.color = '#6ee7b7';
@@ -7579,10 +7596,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               if (msg.conjure_preset) selectedIntegrationPreset = msg.conjure_preset;
               openDrawer(msg.conjure_panel, null, msg.conjure_preset || null);
             }
-            if (kind !== 'voice_delegation' && txt && !document.hidden && !stage?.household?.guest_mode_active && !ttsSpeaking && !liveCallSession) {
+            if (kind !== 'voice_delegation' && txt && !document.hidden && !stage?.household?.guest_mode_active && !ttsSpeaking && (!liveCallSession || kind === 'work_return')) {
               waveUntil = performance.now() + 2200;
               $('eva-subtitle').textContent = `💡 ${txt.slice(0, 260)}`;
-              enqueueSpeechClause(txt.slice(0, 220), { reset: false, updateSubtitle: false });
+              enqueueSpeechClause(txt.slice(0, 240), { reset: false, updateSubtitle: false });
             }
           }
           if (needsStageRefresh) {

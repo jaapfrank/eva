@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+import json
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Any, Callable
 
 from eva.adapters.connectors.camera_snapshot_buffer import (
@@ -32,6 +34,32 @@ _MULTI_OTHER_RE = re.compile(
     r"\b(?:andere\s+camera|overige\s+camera|rest\s+van\s+de\s+camera|nog\s+meer\s+camera|andere\s+beelden)\b",
     re.IGNORECASE,
 )
+
+_JSON_MTIME_CACHE_LOCK = threading.Lock()
+_JSON_MTIME_CACHE: dict[str, tuple[int, int, Any]] = {}
+
+
+def _read_json_mtime_cached(path: Path) -> Any:
+    try:
+        if path.is_symlink():
+            return None
+        st = path.stat()
+    except OSError:
+        return None
+    key = str(path)
+    with _JSON_MTIME_CACHE_LOCK:
+        hit = _JSON_MTIME_CACHE.get(key)
+        if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+            return hit[2]
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    with _JSON_MTIME_CACHE_LOCK:
+        if len(_JSON_MTIME_CACHE) >= 64:
+            _JSON_MTIME_CACHE.pop(next(iter(_JSON_MTIME_CACHE)))
+        _JSON_MTIME_CACHE[key] = (st.st_mtime_ns, st.st_size, parsed)
+    return parsed
 
 SEND_CAMERA_PHOTO = ConversationToolDescriptor(
     name="send_camera_photo",
@@ -243,12 +271,10 @@ class CameraPhotoConversationActions:
 
         # 2. Recent Live Voice / FastPath exchanges so Dashboard, Stage & Telegram share seamless continuity
         try:
-            import json
-
             turns_file = mp_dir / "stage-recent-turns.json"
-            if turns_file.is_file() and not turns_file.is_symlink():
-                raw_turns = json.loads(turns_file.read_text(encoding="utf-8"))
-                rows_t = raw_turns.get("turns") if isinstance(raw_turns, dict) else None
+            raw_turns = _read_json_mtime_cached(turns_file)
+            if isinstance(raw_turns, dict):
+                rows_t = raw_turns.get("turns")
                 if isinstance(rows_t, list):
                     for item in rows_t[-4:]:
                         if not isinstance(item, dict):
@@ -276,12 +302,10 @@ class CameraPhotoConversationActions:
 
         # 3. Direct verbatim recall from Gezins-Kennisbank (`knowledge-bank.json`)
         try:
-            import json
-
             kb_file = mp_dir / "knowledge-bank.json"
-            if kb_file.is_file() and not kb_file.is_symlink():
-                kb_raw = json.loads(kb_file.read_text(encoding="utf-8"))
-                kb_items = kb_raw.get("items") if isinstance(kb_raw, dict) else None
+            kb_raw = _read_json_mtime_cached(kb_file)
+            if isinstance(kb_raw, dict):
+                kb_items = kb_raw.get("items")
                 if isinstance(kb_items, dict) and kb_items:
                     turn_txt = str(getattr(turn, "text", "") or "").lower()
                     q_tokens = [
@@ -329,18 +353,11 @@ class CameraPhotoConversationActions:
 
         # 4. Verified saved custom skills (`custom-capabilities/*.json`) bridged into Living Core awareness
         try:
-            import json
-
             caps_dir = mp_dir / "custom-capabilities"
             if caps_dir.is_dir():
                 cap_summaries: list[str] = []
                 for cap_path in sorted(caps_dir.glob("*.json"))[:12]:
-                    if cap_path.is_symlink():
-                        continue
-                    try:
-                        rec = json.loads(cap_path.read_text(encoding="utf-8"))
-                    except Exception:
-                        continue
+                    rec = _read_json_mtime_cached(cap_path)
                     if not isinstance(rec, dict) or not rec.get("capability_id") or not rec.get("verified"):
                         continue
                     cid = str(rec["capability_id"]).strip()
@@ -358,42 +375,37 @@ class CameraPhotoConversationActions:
 
         # 5. Live Gezinsbord (Boodschappen & Focuspunten voor Jaap & Lola) + Generative Spatial UI awareness
         try:
-            import json
-
             fb_file = mp_dir / "family-board.json"
-            if fb_file.is_file() and not fb_file.is_symlink():
-                fb_raw = json.loads(fb_file.read_text(encoding="utf-8"))
-                if isinstance(fb_raw, dict):
-                    open_g = [
-                        f"{g.get('label')}{(' (' + str(g.get('detail')) + ')') if g.get('detail') else ''}"
-                        for g in (fb_raw.get("groceries") or [])
-                        if isinstance(g, dict) and not g.get("done") and g.get("label")
-                    ]
-                    open_f = [
-                        f"[{f.get('for_whom', 'Gezin')}] {f.get('label')}{(' — ' + str(f.get('detail'))) if f.get('detail') else ''}"
-                        for f in (fb_raw.get("focus_items") or [])
-                        if isinstance(f, dict) and not f.get("done") and f.get("label")
-                    ]
-                    note_txt = str((fb_raw.get("pinned_note") or {}).get("text") or "").strip()
-                    fb_parts: list[str] = []
-                    if open_g:
-                        fb_parts.append("Open boodschappen: " + ", ".join(open_g[:10]))
-                    if open_f:
-                        fb_parts.append("Open focuspunten: " + "; ".join(open_f[:8]))
-                    if note_txt:
-                        fb_parts.append("Gezinsnotitie: " + note_txt[:140])
-                    if fb_parts:
-                        lines.append("Actueel Gezinsbord (`beheer_gezinsbord`): " + " | ".join(fb_parts))
+            fb_raw = _read_json_mtime_cached(fb_file)
+            if isinstance(fb_raw, dict):
+                open_g = [
+                    f"{g.get('label')}{(' (' + str(g.get('detail')) + ')') if g.get('detail') else ''}"
+                    for g in (fb_raw.get("groceries") or [])
+                    if isinstance(g, dict) and not g.get("done") and g.get("label")
+                ]
+                open_f = [
+                    f"[{f.get('for_whom', 'Gezin')}] {f.get('label')}{(' — ' + str(f.get('detail'))) if f.get('detail') else ''}"
+                    for f in (fb_raw.get("focus_items") or [])
+                    if isinstance(f, dict) and not f.get("done") and f.get("label")
+                ]
+                note_txt = str((fb_raw.get("pinned_note") or {}).get("text") or "").strip()
+                fb_parts: list[str] = []
+                if open_g:
+                    fb_parts.append("Open boodschappen: " + ", ".join(open_g[:10]))
+                if open_f:
+                    fb_parts.append("Open focuspunten: " + "; ".join(open_f[:8]))
+                if note_txt:
+                    fb_parts.append("Gezinsnotitie: " + note_txt[:140])
+                if fb_parts:
+                    lines.append("Actueel Gezinsbord (`beheer_gezinsbord`): " + " | ".join(fb_parts))
         except Exception:
             pass
 
         # 6. Eva's Published Creations (Atelier) & Active Autonomous Missions
         try:
-            import json
-
             cr_file = mp_dir / "creations-index.json"
-            if cr_file.is_file() and not cr_file.is_symlink():
-                cr_raw = json.loads(cr_file.read_text(encoding="utf-8"))
+            cr_raw = _read_json_mtime_cached(cr_file)
+            if isinstance(cr_raw, dict):
                 cr_list = [
                     f"{c.get('titel')} (/creaties/{c.get('slug')}, {c.get('soort')})"
                     for c in (cr_raw.get("creations") or [])[:6]
@@ -403,8 +415,8 @@ class CameraPhotoConversationActions:
                     lines.append("Jouw gepubliceerde creaties in het Atelier (`maak_en_publiceer_creatie`): " + " ; ".join(cr_list))
 
             ms_file = mp_dir / "autonomous-missions.json"
-            if ms_file.is_file() and not ms_file.is_symlink():
-                ms_raw = json.loads(ms_file.read_text(encoding="utf-8"))
+            ms_raw = _read_json_mtime_cached(ms_file)
+            if isinstance(ms_raw, dict):
                 act_m = [
                     f"{m.get('titel')} ({m.get('status')}): {str(m.get('volgende_stap_of_inzicht') or '')[:120]}"
                     for m in (ms_raw.get("missions") or [])[:5]
@@ -427,8 +439,8 @@ class CameraPhotoConversationActions:
                     )
 
             tl_file = mp_dir / "task-ledger.json"
-            if tl_file.is_file() and not tl_file.is_symlink():
-                tl_raw = json.loads(tl_file.read_text(encoding="utf-8"))
+            tl_raw = _read_json_mtime_cached(tl_file)
+            if isinstance(tl_raw, dict):
                 tl_rows = [
                     f"'{str(t.get('prompt') or '')[:70]}' -> {t.get('status')}"
                     for t in (tl_raw.get("tasks") or [])
@@ -438,9 +450,9 @@ class CameraPhotoConversationActions:
                     lines.append("Jouw meest recente afgeronde opdrachten: " + " ; ".join(tl_rows))
 
             cg_file = mp_dir / "connection-goals.json"
-            if cg_file.is_file() and not cg_file.is_symlink():
-                cg_raw = json.loads(cg_file.read_text(encoding="utf-8"))
-                cg_goals = cg_raw.get("goals") if isinstance(cg_raw, dict) else {}
+            cg_raw = _read_json_mtime_cached(cg_file)
+            if isinstance(cg_raw, dict):
+                cg_goals = cg_raw.get("goals")
                 if isinstance(cg_goals, dict):
                     cg_lines = []
                     for gv in list(cg_goals.values())[:4]:

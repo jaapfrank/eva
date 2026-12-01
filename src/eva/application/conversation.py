@@ -1168,15 +1168,24 @@ class LivingConversation:
                 excluded_reasons={}, projection_version=DEFERRED_MEMORY_PROJECTION,
                 scope_sha256=canonical_sha256(query.scope), created_at=turn.occurred_at,
             ), (), style_mirror)
-            if callable(contact_reader):
-                # Same source/revision checks as full recall; history is still
-                # deferred and remains available through the ordinary memory tool.
-                current = contact_reader(query)
-                memory = replace(current, recall=current.recall.model_copy(update={
-                    "projection_version": DEFERRED_MEMORY_PROJECTION,
-                }))
-            self_context = (() if self._actions is None
-                            else self._actions.active_context(turn))
+            if callable(contact_reader) and self._actions is not None:
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="eva-context") as preparation:
+                    context_fut = preparation.submit(copy_context().run, self._actions.active_context, turn)
+                    current = contact_reader(query)
+                    memory = replace(current, recall=current.recall.model_copy(update={
+                        "projection_version": DEFERRED_MEMORY_PROJECTION,
+                    }))
+                    self_context = context_fut.result()
+            else:
+                if callable(contact_reader):
+                    # Same source/revision checks as full recall; history is still
+                    # deferred and remains available through the ordinary memory tool.
+                    current = contact_reader(query)
+                    memory = replace(current, recall=current.recall.model_copy(update={
+                        "projection_version": DEFERRED_MEMORY_PROJECTION,
+                    }))
+                self_context = (() if self._actions is None
+                                else self._actions.active_context(turn))
         elif self._actions is None:
             self_context = ()
             memory = initial_memory()

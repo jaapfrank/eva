@@ -172,8 +172,11 @@ class LocalDutchWakeWordDaemon:
 
     MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-nl-0.22.zip"
     MODEL_DIR_NAME = "vosk-model-small-nl-0.22"
+    IDLE_REAP_SECONDS = 240.0
 
     def __init__(self, runtime_root: Path, *, auto_warm: bool = False) -> None:
+        import atexit
+
         self.runtime_root = Path(runtime_root)
         self.wake_dir = self.runtime_root / "wakeword"
         self.model_dir = self.wake_dir / self.MODEL_DIR_NAME
@@ -181,6 +184,9 @@ class LocalDutchWakeWordDaemon:
         self._proc: subprocess.Popen[str] | None = None
         self._available: bool | None = None
         self._download_started = False
+        self._last_used_mono = 0.0
+        self._reaper_running = False
+        atexit.register(self.close)
         if auto_warm and os.name != "nt":
             threading.Thread(
                 target=self._warm_background,
@@ -192,6 +198,70 @@ class LocalDutchWakeWordDaemon:
         time.sleep(1.5)
         with self._lock:
             self._ensure_worker_locked()
+
+    def close(self) -> None:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        self._terminate_proc(proc)
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[str] | None) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                if os.name != "nt":
+                    import signal
+
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    except OSError:
+                        proc.terminate()
+                else:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    if os.name != "nt":
+                        import signal
+
+                        try:
+                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        except OSError:
+                            proc.kill()
+                    else:
+                        proc.kill()
+        except Exception:
+            pass
+
+    def _ensure_reaper_locked(self) -> None:
+        if self._reaper_running:
+            return
+        self._reaper_running = True
+
+        def _reap_loop() -> None:
+            try:
+                while True:
+                    time.sleep(30.0)
+                    stale_proc: subprocess.Popen[str] | None = None
+                    with self._lock:
+                        if self._proc is None or self._proc.poll() is not None:
+                            self._proc = None
+                            self._reaper_running = False
+                            return
+                        if (time.monotonic() - self._last_used_mono) >= self.IDLE_REAP_SECONDS:
+                            stale_proc = self._proc
+                            self._proc = None
+                            self._reaper_running = False
+                    if stale_proc is not None:
+                        self._terminate_proc(stale_proc)
+                        return
+            except Exception:
+                with self._lock:
+                    self._reaper_running = False
+
+        threading.Thread(target=_reap_loop, daemon=True, name="eva-vosk-idle-reaper").start()
 
     def _ensure_model_async_if_missing(self) -> bool:
         if (self.model_dir / "conf").is_dir():
@@ -218,6 +288,7 @@ class LocalDutchWakeWordDaemon:
             self._download_started = False
 
     def _ensure_worker_locked(self) -> subprocess.Popen[str] | None:
+        self._last_used_mono = time.monotonic()
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
         if not self._ensure_model_async_if_missing():
@@ -230,16 +301,18 @@ class LocalDutchWakeWordDaemon:
                 stderr=subprocess.DEVNULL,
                 text=True,
                 bufsize=1,
+                start_new_session=(os.name != "nt"),
             )
             assert proc.stdout is not None
             ready_line = proc.stdout.readline().strip()
             info = json.loads(ready_line) if ready_line else {}
             if not info.get("ready"):
-                proc.kill()
+                self._terminate_proc(proc)
                 self._available = False
                 return None
             self._proc = proc
             self._available = True
+            self._ensure_reaper_locked()
             return proc
         except Exception:
             self._available = False

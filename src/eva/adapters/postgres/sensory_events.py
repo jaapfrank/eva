@@ -28,6 +28,7 @@ from eva.application.free_will import (
     FreeWillDecision,
     ProactiveExpressionClaim,
     SensoryDecisionClaim,
+    passive_sensory_state_key,
 )
 from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
@@ -109,6 +110,8 @@ class PostgresSensoryEventStore:
         private_capability_context_reader=None,
         attention_source_resolver=None,
         initiative_failure_context_reader=None,
+        deduplicate_silence_seconds: int = 3600,
+        max_historical_batch_age_seconds: int | None = None,
     ) -> None:
         self._timeline = PostgresOperationalTimeline(
             engine,
@@ -130,6 +133,19 @@ class PostgresSensoryEventStore:
             raise ValueError("recovery timestamp must be timezone-aware")
         self._observation_freshness = timedelta(seconds=observation_freshness_seconds)
         self._recovery_started_at = recovery_started_at
+        if isinstance(deduplicate_silence_seconds, bool) or not isinstance(deduplicate_silence_seconds, int) or deduplicate_silence_seconds < 0:
+            raise ValueError("deduplicate silence window must be non-negative seconds")
+        self._deduplicate_silence = timedelta(seconds=deduplicate_silence_seconds)
+        if max_historical_batch_age_seconds is not None and (
+            isinstance(max_historical_batch_age_seconds, bool)
+            or not isinstance(max_historical_batch_age_seconds, int)
+            or max_historical_batch_age_seconds < 60
+        ):
+            raise ValueError("max historical batch age must be at least 60 seconds")
+        self._max_historical_batch_age = (
+            None if max_historical_batch_age_seconds is None else timedelta(seconds=max_historical_batch_age_seconds)
+        )
+        self._recent_sensory_silences: dict[str, tuple[str, datetime]] = {}
         if (isinstance(historical_group_size, bool)
                 or not isinstance(historical_group_size, int)
                 or not 1 <= historical_group_size <= 16):
@@ -884,6 +900,113 @@ class PostgresSensoryEventStore:
             return None
         return {"input_sha256": input_digest, "decision_sha256": digest}
 
+    def stale_historical_observation(self, claim: SensoryDecisionClaim, *, now: datetime) -> bool:
+        """Deterministically retire aged historical batches or repeated pre-model reclaim loops."""
+        if self._context_reviews_only or self._household_binding is not None:
+            return False
+        event = claim.event
+        if event.source not in {"home-assistant", "home_assistant"}:
+            return False
+        history_events = self._timeline.events(claim.thread_id)
+        reclaim_count = sum(1 for item in history_events if item.event_type == "WILL_EVALUATION_RECLAIMED")
+        if reclaim_count >= 2:
+            return True
+        if self._max_historical_batch_age is None:
+            return False
+        cutoff = now - self._max_historical_batch_age
+        from eva.contracts.timestamps import parse_utc_timestamp
+
+        members = None
+        if event.event_type == "historical_observation_batch":
+            members = event.payload.get("historical_observations")
+        elif event.event_type == "observation_revalidated":
+            hist = event.payload.get("historical_observation")
+            if isinstance(hist, dict) and isinstance(hist.get("payload"), dict):
+                members = hist["payload"].get("historical_observations")
+            if members is None and history_events:
+                if history_events[0].occurred_at < cutoff:
+                    return True
+        if isinstance(members, list) and members:
+            newest_member_at: datetime | None = None
+            for member in members:
+                if not isinstance(member, dict) or not isinstance(member.get("occurred_at"), str):
+                    continue
+                try:
+                    parsed = parse_utc_timestamp(member["occurred_at"])
+                except Exception:
+                    continue
+                if newest_member_at is None or parsed > newest_member_at:
+                    newest_member_at = parsed
+            if newest_member_at is not None and newest_member_at < cutoff:
+                return True
+        elif event.event_type != "observation_revalidated" and event.occurred_at < cutoff:
+            return True
+        return False
+
+    def previous_sensory_silence(self, claim: SensoryDecisionClaim, *, now: datetime) -> dict[str, str] | None:
+        """Deduplicate passive `(entity_id, state_digest)` states that recently settled as silence."""
+        if (
+            self._context_reviews_only
+            or self._household_binding is not None
+            or self._deduplicate_silence.total_seconds() <= 0
+        ):
+            return None
+        key = passive_sensory_state_key(claim.event)
+        if key is None:
+            return None
+        entity_id, state_digest = key
+        cached = self._recent_sensory_silences.get(entity_id)
+        if cached is not None:
+            cached_digest, decided_at = cached
+            if cached_digest == state_digest and timedelta(0) <= now - decided_at <= self._deduplicate_silence:
+                return {"entity_id": entity_id, "state_digest": state_digest}
+        scope = self._timeline._scope_value
+        c, e = operational_checkpoints.c, operational_events.c
+        with self._timeline._engine.connect() as connection:
+            self._timeline._scope(connection)
+            row = connection.execute(
+                sa.select(c.thread_id, c.updated_at, e.payload, e.payload_sha256)
+                .join(
+                    operational_events,
+                    sa.and_(
+                        e.tenant_id == c.tenant_id,
+                        e.installation_id == c.installation_id,
+                        e.thread_id == c.thread_id,
+                        e.sequence == c.revision,
+                    ),
+                )
+                .where(
+                    c.tenant_id == scope.tenant_id,
+                    c.installation_id == scope.installation_id,
+                    c.thread_id.startswith(self._decision_prefix),
+                    c.thread_id != claim.thread_id,
+                    c.phase == "will_decided",
+                    c.status == "completed",
+                    c.updated_at <= now,
+                    c.updated_at >= now - self._deduplicate_silence,
+                    e.event_type == "WILL_DECIDED",
+                    e.payload["data"]["entity_id"].astext == entity_id,
+                )
+                .order_by(c.updated_at.desc(), c.thread_id.desc())
+                .limit(1)
+            ).first()
+        if row is None or canonical_sha256(row.payload) != bytes(row.payload_sha256).hex():
+            return None
+        data = row.payload.get("data") or {}
+        if data.get("disposition") != "silence" or data.get("provider") == "eva:proactive-cooldown":
+            return None
+        prior_digest = data.get("state_digest")
+        if not isinstance(prior_digest, str) or len(prior_digest) != 64:
+            try:
+                prior_key = passive_sensory_state_key(self._event_from_thread(row.thread_id, latest=True))
+                prior_digest = None if prior_key is None else prior_key[1]
+            except Exception:
+                prior_digest = None
+        if prior_digest != state_digest:
+            return None
+        self._recent_sensory_silences[entity_id] = (state_digest, row.updated_at)
+        return {"entity_id": entity_id, "state_digest": state_digest}
+
     def _maintenance_review_source_current(self, connection, source, *, now):
         if self._household_binding is not None or self._private_maintenance_context_reader is None:
             return False
@@ -1587,6 +1710,19 @@ class PostgresSensoryEventStore:
             elif observation != parent:
                 raise ValueError('retained household origin differs')
         expression_pending = decision.disposition == "respond"
+        sensory_key = (
+            None
+            if self._context_reviews_only or self._household_binding is not None
+            else passive_sensory_state_key(claim.event)
+        )
+        if (
+            sensory_key is not None
+            and decision.disposition == "silence"
+            and decision.provider != "eva:proactive-cooldown"
+        ):
+            self._recent_sensory_silences[sensory_key[0]] = (sensory_key[1], now)
+            while len(self._recent_sensory_silences) > 256:
+                self._recent_sensory_silences.pop(next(iter(self._recent_sensory_silences)))
         transition = dict(
             thread_id=claim.thread_id,
             expected_revision=claim.revision,
@@ -1604,6 +1740,7 @@ class PostgresSensoryEventStore:
                 "disposition": decision.disposition,
                 "entity_id": _observation_entity_id(claim.event),
                 "entity_ids": sorted(_observation_entity_ids(claim.event)),
+                **({"state_digest": sensory_key[1]} if sensory_key is not None else {}),
                 "expression": decision.expression,
                 "provider": decision.provider,
                 "reason": decision.reason,

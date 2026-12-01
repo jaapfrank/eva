@@ -122,6 +122,8 @@ Group=eva-runtime
 WorkingDirectory=$EVA_REPO_DIR
 EnvironmentFile=/var/lib/eva2-local/runtime.env
 ExecStart=$EVA_PY -m eva.bootstrap.delegated_work_service
+KillMode=control-group
+TimeoutStopSec=25
 Restart=on-failure
 RestartSec=3
 
@@ -131,6 +133,25 @@ EOFW
     systemctl daemon-reload 2>/dev/null || true
     systemctl enable eva2-local-worker.service 2>/dev/null || true
   fi
+
+  # Waarborg op bestaande installaties altijd KillMode=control-group en nette SIGTERM-drain (geen wees-codex-processen!)
+  NEED_DAEMON_RELOAD=0
+  for cg_svc in eva2-local-core.service eva2-local-worker.service eva2-appliance-wizard.service; do
+    if [ -f "/etc/systemd/system/$cg_svc" ] && [ ! -f "/etc/systemd/system/$cg_svc.d/10-clean-cgroup.conf" ]; then
+      mkdir -p "/etc/systemd/system/$cg_svc.d"
+      cat > "/etc/systemd/system/$cg_svc.d/10-clean-cgroup.conf" << EOFCG
+[Service]
+KillMode=control-group
+TimeoutStopSec=25
+EOFCG
+      NEED_DAEMON_RELOAD=1
+    fi
+  done
+  if [ "$NEED_DAEMON_RELOAD" -eq 1 ]; then
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+  # Ruim eventuele verweesde codex app-server processen (PPID=1) op uit oudere runs
+  ps -eo pid=,ppid=,args= 2>/dev/null | awk '$2 == 1 && /codex app-server/ { print $1 }' | xargs -r kill -TERM 2>/dev/null || true
 
   # Synchroniseer verzegelde MCP-catalogus & onderzoeksbeleid VOOR herstart van Core (voorkomt mcp_gateway.py:560 mismatch!)
   if [ -n "$EVA_PY" ] && [ -d "/var/lib/eva2-local" ]; then
@@ -194,7 +215,7 @@ if env_p.is_file():
             kv["EVA_CONVERSATION_CONTACT_MODEL"] = mdl
             kv["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "low"
         if "EVA_DELEGATED_WORK_POLL_SECONDS" in kv:
-            kv["EVA_DELEGATED_WORK_POLL_SECONDS"] = "0.35"
+            kv["EVA_DELEGATED_WORK_POLL_SECONDS"] = "0.5"
         kv.setdefault("EVA_WILL_MIN_INTERVAL_SECONDS", "2700")
         os.chmod(env_p, 0o600)
         atomic_write_private(env_p, ("\n".join(f"{k}={kv[k]}" for k in sorted(kv)) + "\n").encode("utf-8"))

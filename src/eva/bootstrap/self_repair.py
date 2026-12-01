@@ -75,6 +75,7 @@ class _ScheduledFailureRepair:
         self.loader = ScheduledFailureSource(self.service.store)
         self._after = ""
         self._observed = deque(maxlen=32)
+        self._next_observe_mono = 0.0
 
     def _markers(self):
         from eva.adapters.postgres.current_catalog import delegated_work_runs
@@ -224,7 +225,13 @@ class _ScheduledFailureRepair:
             marker = connection.execute(query.where(c.thread_id > self._after)
                                         .order_by(c.thread_id).limit(1)).mappings().one_or_none()
         self._after = marker["thread_id"] if marker is not None else ""
-        if marker is None or bytes(marker["payload_sha256"]) in self._observed:
+        if marker is None:
+            import time
+
+            self._next_observe_mono = time.monotonic() + 30.0
+            return
+        self._next_observe_mono = 0.0
+        if bytes(marker["payload_sha256"]) in self._observed:
             return
         work = store.load(marker["work_id"], **self.service._owner)
         if not _recovery_marker_matches(marker, work):
@@ -256,8 +263,10 @@ class _ScheduledFailureRepair:
                 self._observed.append(bytes(marker["payload_sha256"]))
 
     def run_once(self):
+        import time
+
         state = self.repair.run_once()
-        if state == "idle":
+        if state == "idle" and time.monotonic() >= self._next_observe_mono:
             try:
                 self._observe_one()
             except Exception:

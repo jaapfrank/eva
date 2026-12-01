@@ -620,6 +620,40 @@ class PostgresOwnerMemorySources:
                 if cursor:
                     query = query.where(sa.tuple_(e.occurred_at, e.event_id) < cursor)
                 PostgresOperationalTimeline(self._engine, self._scope)._scope(conn)
+                if _recent_learning:
+                    from eva.application.human_understanding import CONTENT_PREFIX
+
+                    cand_ids = conn.execute(
+                        sa.select(e.event_id)
+                        .select_from(
+                            operational_events.join(
+                                operational_checkpoints,
+                                sa.and_(
+                                    e.tenant_id == c.tenant_id,
+                                    e.installation_id == c.installation_id,
+                                    e.thread_id == c.thread_id,
+                                ),
+                            )
+                        )
+                        .where(
+                            e.tenant_id == self._scope.tenant_id,
+                            e.installation_id == self._scope.installation_id,
+                            e.event_type == "MEMORY_RETAIN_QUEUED",
+                            e.sequence == 1,
+                            e.thread_id.startswith("memory-retain:"),
+                            e.occurred_at <= now,
+                            c.phase == "memory_retained",
+                            c.status == "completed",
+                            data["trust"].astext == "model_inference_unconfirmed",
+                            data["evidence_ref"].astext.startswith("human-understanding:"),
+                            data["content"].astext.startswith(CONTENT_PREFIX),
+                        )
+                        .order_by(e.occurred_at.desc(), e.event_id.desc())
+                        .limit(MAX_LEARNING_RECORDS * 3 + 4)
+                    ).scalars().all()
+                    if not cand_ids:
+                        return ()
+                    query = query.where(e.event_id.in_(cand_ids))
                 if selected_refs is None:
                     query = query.order_by(e.occurred_at.desc(), e.event_id.desc())
                 rows = conn.execute(query.limit(limit + 1)).all()

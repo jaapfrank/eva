@@ -435,6 +435,8 @@ Group=eva-runtime
 WorkingDirectory=$EVA_REPO_DIR
 EnvironmentFile=$EVA_RUNTIME_ROOT/runtime.env
 ExecStart=$VENV_PY -m uvicorn eva.bootstrap.runtime:create_runtime_app --factory --host 127.0.0.1 --port 44710 --no-access-log
+KillMode=control-group
+TimeoutStopSec=25
 Restart=on-failure
 RestartSec=3
 
@@ -454,6 +456,8 @@ Group=eva-runtime
 WorkingDirectory=$EVA_REPO_DIR
 EnvironmentFile=$EVA_RUNTIME_ROOT/runtime.env
 ExecStart=$VENV_PY -m eva.bootstrap.delegated_work_service
+KillMode=control-group
+TimeoutStopSec=25
 Restart=on-failure
 RestartSec=3
 
@@ -514,6 +518,8 @@ SupplementaryGroups=eva-runtime
 WorkingDirectory=$EVA_REPO_DIR
 Environment=HOME=$EVA_HOME
 ExecStart=$VENV_PY -m eva.bootstrap.appliance_wizard_cli --host 0.0.0.0 --port 8765 --workspace $EVA_WIZARD_DIR --runtime-root $EVA_RUNTIME_ROOT --repo-root $EVA_REPO_DIR --codex-auth-file $EVA_HOME/.codex/auth.json
+KillMode=control-group
+TimeoutStopSec=20
 Restart=always
 RestartSec=3
 
