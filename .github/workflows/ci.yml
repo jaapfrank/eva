@@ -141,6 +141,8 @@ jobs:
           pathlib.Path("/tmp/ci-reqs.txt").write_text("\n".join(deps) + "\n", encoding="utf-8")
           PY
           uv pip install --python .venv-ci/bin/python -r /tmp/ci-reqs.txt
+          SITE_PKGS=$(.venv-ci/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+          printf '%s/src\n%s\n' "$PWD" "$PWD" > "$SITE_PKGS/eva2_local.pth"
 
       - name: Run fast Postgres-free unit and API tests
         env:
