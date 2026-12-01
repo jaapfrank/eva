@@ -5427,7 +5427,7 @@ class ApplianceSetupService:
         new_entry_id = str(res_entry.get("entry_id") or "")
 
         # Auto-register Eva's Wyoming STT + Speaker Recognition endpoint (`:10310`) in Home Assistant so Voice PE gets speaker ID without custom firmware!
-        wyoming_port = int(getattr(self, "wyoming_stt_port", 0) or os.environ.get("EVA_WYOMING_STT_PORT", "10310"))
+        wyoming_port = int(getattr(self, "wyoming_stt_port", 0) or 0)
         eva_lan_host = urlsplit(eva_voice_url).hostname or ""
         if eva_lan_host and eva_lan_host not in {"127.0.0.1", "localhost"} and wyoming_port > 0:
             has_eva_wyoming = False
