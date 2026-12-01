@@ -10,7 +10,7 @@ Deze werkafspraak zorgt ervoor dat **meerdere chats / laptops** veilig tegelijk 
 ## 2. Spelregels vóór je code aanpast
 1. **Haal eerst de laatste stand op:** `git fetch origin` en bekijk open issues + open PR's (`gh issue list`, `gh pr list`).
 2. **Claim een issue vóór je begint:**
-   - Voeg het label `in-progress` + jouw chatlabel (`agent-laptop-jaap` of `agent-dev-chat`) toe aan het issue.
+   - Voeg het label `in-progress` + jouw chatlabel (`agent-laptop-jaap` of `agent-dev-chat`) toe aan het issue **én** zet de kolom op het Kanban-bord (`Eva2 · Werkbord`, Project `#1`) direct op **`In Progress`** (en na merge/sluiten op **`Done`**, of bij heropenen terug naar **`Todo`**/`In Progress`).
    - Plaats een korte comment met welke bestanden je verwacht te raken.
    - Pak nooit een issue op dat al `in-progress` heeft of waarvan de bestanden overlappen met een andere actieve PR.
 3. **Werk altijd op een eigen branch** vanaf `origin/main`, bijv.:

@@ -2693,8 +2693,8 @@ class PydanticConversationModel:
         offer_tools = offer_memory or bool(available_actions)
         pydantic_catalog = (
             tuple(
-                ([_MEMORY_SEARCH_TOOL] if offer_memory else [])
-                + [action_tools[name] for name in available_actions]
+                [action_tools[name] for name in available_actions]
+                + ([_MEMORY_SEARCH_TOOL] if offer_memory else [])
             )
             if offer_tools
             else ()
@@ -4875,9 +4875,10 @@ class PydanticConversationModel:
                 "Beloof geen tijdstip of latere terugkoppeling zonder zichtbaar bewijs."
             )
         from eva.application.voice_context import current_voice_context, SPEAK_DESCRIPTOR
+        voice_preamble_guidance = ""
         if current_voice_context() is not None and SPEAK_DESCRIPTOR.name in available_actions:
-            action_guidance_parts.append(
-                "Vul bij een gewone toegelaten toolkeuze _spoken_preamble in met één korte "
+            voice_preamble_guidance = (
+                "\n\nVul bij een gewone toegelaten toolkeuze _spoken_preamble in met één korte "
                 "natuurlijke voorafzin, samen met de echte toolargumenten in dezelfde request. "
                 "Laat dit veld leeg als geen voorafzin past; het is geen argument voor de externe tool. "
                 "Als dat veld niet aangeboden is, kan expliciete commentary dezelfde rol vervullen. "
@@ -4895,6 +4896,7 @@ class PydanticConversationModel:
                 "Kun je nu al inhoudelijk antwoorden, antwoord dan direct zonder tussenreactie."
             )
         action_guidance = " ".join(action_guidance_parts)
+        dynamic_action_guidance = f"\n\n{action_guidance}" if action_guidance else ""
         voice = current_voice_context()
         spoken_contract = ("" if voice is None else
                            "\n\nActuele mondelinge antwoordvorm:\n" + voice.spoken_instructions())
@@ -4956,22 +4958,23 @@ class PydanticConversationModel:
             "aanbod toe, tenzij daarom wordt gevraagd. Claim een handeling alleen met "
             "werkelijk bewijs.\n\n"
             f"{self._identity_instructions(identity)}"
-            f"Duurzame stijlspiegel (afgeleid; verse correcties gaan voor):\n{style_mirror}\n\n"
             f"Antwoord in maximaal {identity.maximum_reply_words} woorden. "
             "Een lagere, toepasselijke expliciete woordlimiet van deze persoon gaat "
             "voor deze algemene bovengrens. Houd ook expliciete opmaakverboden aan; "
-            "controleer lengte en opmaak voordat je antwoordt."
-            f"\n\n{action_guidance}\n\n"
-            f"Jouw duurzame eigen toestand:\n{durable_self}\n\n"
-            "Actuele brongebonden persoonscontext (alleen deze selectie; geen volledig profiel):\n"
-            + json.dumps(person_context, ensure_ascii=False, separators=(",", ":")) + "\n"
+            "controleer lengte en opmaak voordat je antwoordt.\n\n"
             "Interpretaties blijven voorlopig. confirmed/refuted betreft de eerdere interpretatie, "
             "geen bewezen persoonsfeit. review_due vraagt herbeoordeling, geen nieuwe opdracht. "
             "Gebruik voor een herziening record_human_understanding met exact de nieuwste "
             "source_ref/evidence_ref als previous_source_ref/previous_evidence_ref en echte huidige "
-            "tegeninformatie. Open werk en beloften staan afzonderlijk in de actuele eigen toestand.\n\n"
+            "tegeninformatie. Open werk en beloften staan afzonderlijk in de actuele eigen toestand."
+            f"{voice_preamble_guidance}\n\n"
+            f"Duurzame stijlspiegel (afgeleid; verse correcties gaan voor):\n{style_mirror}\n\n"
             f"Relevante herinneringen:\n{memories}\n\n"
+            f"Jouw duurzame eigen toestand:\n{durable_self}\n\n"
+            "Actuele brongebonden persoonscontext (alleen deze selectie; geen volledig profiel):\n"
+            + json.dumps(person_context, ensure_ascii=False, separators=(",", ":")) + "\n\n"
             f"Recente gesprekstijdlijn:\n{recent}"
+            f"{dynamic_action_guidance}"
             f"{spoken_contract}"
         )
 
