@@ -9131,6 +9131,84 @@ class ApplianceSetupService:
         res["stage"] = self.living_stage_snapshot(base_origin=base_origin)
         return res
 
+    def _wall_dashboard_store(self) -> Any:
+        from eva.operations.wall_dashboard import WallDashboardStore
+
+        return WallDashboardStore(self._model_providers_dir() / "wall-dashboard-config.json")
+
+    def wall_as_default_kiosk(self) -> bool:
+        return bool(self._wall_dashboard_store().load().get("wall_as_default_kiosk", False))
+
+    def wall_dashboard_snapshot(self) -> dict[str, Any]:
+        from eva.operations.wall_dashboard import build_wall_dashboard_snapshot
+
+        state = self._load_state()
+        ha_url = str(state["modules"]["smart_home"].get("url") or "").strip().rstrip("/")
+        tok_path = self._secrets_dir() / "home-assistant-token"
+        ha_requester = None
+        if ha_url and tok_path.is_file() and not self.dry_run_apply:
+            token = tok_path.read_text(encoding="utf-8").strip()
+            if token and self._probe_ha_health_cached() == "ok":
+                def _ha_req(method: str, path: str, timeout: float) -> tuple[int, bytes]:
+                    st_code, _, raw = ha_http_request(
+                        ha_url, token, method, path, timeout=timeout, max_bytes=2 * 1024 * 1024
+                    )
+                    return st_code, raw
+
+                ha_requester = _ha_req
+
+        installation_name = str(state["profile"].get("installation_name") or "Eva thuis")
+        return build_wall_dashboard_snapshot(
+            store=self._wall_dashboard_store(),
+            family_board=self._integration_hub().get_family_board(),
+            ha_requester=ha_requester,
+            installation_name=installation_name,
+        )
+
+    def update_wall_dashboard_config(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        saved = self._wall_dashboard_store().update_config(payload, updated_by="owner")
+        return {"ok": True, "config": saved, "snapshot": self.wall_dashboard_snapshot()}
+
+    def mutate_wall_dashboard_event(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        action = str(payload.get("action") or "add").strip().lower()
+        store = self._wall_dashboard_store()
+        try:
+            if action == "remove":
+                res = store.remove_event(
+                    str(payload.get("id") or payload.get("title") or ""),
+                    updated_by="owner",
+                )
+            else:
+                res = store.add_event(payload, updated_by="owner")
+        except ValueError as exc:
+            raise ApplianceSetupError(str(exc), status_code=400) from exc
+        res["snapshot"] = self.wall_dashboard_snapshot()
+        return res
+
+    def toggle_wall_ha_entity(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        entity_id = str(payload.get("entity_id") or "").strip().lower()
+        if not re.match(r"^(light|switch|scene)\.[a-z0-9_]+$", entity_id):
+            raise ApplianceSetupError("Alleen light.*, switch.* of scene.* zijn toegestaan op het wandscherm.", status_code=400)
+        state = self._load_state()
+        ha_url = str(state["modules"]["smart_home"].get("url") or "").strip().rstrip("/")
+        tok_path = self._secrets_dir() / "home-assistant-token"
+        if not ha_url or not tok_path.is_file():
+            raise ApplianceSetupError("Home Assistant is nog niet gekoppeld.", status_code=400)
+        domain = entity_id.split(".", 1)[0]
+        service_name = "turn_on" if domain == "scene" else "toggle"
+        token = tok_path.read_text(encoding="utf-8").strip()
+        st_code, _, _ = ha_http_request(
+            ha_url,
+            token,
+            "POST",
+            f"/api/services/{domain}/{service_name}",
+            payload={"entity_id": entity_id},
+            timeout=3.5,
+        )
+        if st_code not in {200, 201}:
+            raise ApplianceSetupError(f"Home Assistant reageerde met status {st_code}.", status_code=502)
+        return {"ok": True, "entity_id": entity_id, "snapshot": self.wall_dashboard_snapshot()}
+
     def decide_stage_jarvis_action(
         self, action_id: str, payload: Mapping[str, Any], *, base_origin: str | None = None
     ) -> dict[str, Any]:

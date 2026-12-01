@@ -56,6 +56,7 @@ from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.operations.aide2_engine import Aide2SelfEvolutionEngine
 from eva.operations.github_issue_bridge import GitHubIssueBridge
 from eva.operations.installer_identity_storage import atomic_write_private
+from eva.operations.wall_dashboard import WallDashboardStore
 
 _SERVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
 _CAPABILITY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
@@ -1211,6 +1212,107 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "beheer_wandscherm",
+        "description": (
+            "Pas het aanpasbare Gezins-Hoofdscherm (`/wand`, Skylight/Burrow-stijl op het wandscherm) live aan: "
+            "thema (`skylight-light`, `midnight-glass`, `warm-linen`, `forest-burrow`), indeling (`agenda-focus`, "
+            "`burrow-grid`, `compact-portrait`), widgets aan/uit/groter/verplaatsen (`calendar`, `groceries`, `tasks`, "
+            "`notes`, `timers`, `home_status`, `weather_clock`), kleurgecodeerde gezinsleden, lokale agenda-afspraken "
+            "en vastgepinde Home Assistant-knoppen."
+        ),
+        "operation_kind": "invoke",
+        "completion_guidance": (
+            "Bevestig kort wat er op het wandscherm is aangepast (bijv. thema, widget, afspraak of gezinslid); "
+            "het scherm werkt zichzelf binnen enkele seconden automatisch live bij."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "actie": {
+                    "type": "string",
+                    "enum": [
+                        "overzicht",
+                        "stel_stijl_in",
+                        "beheer_widget",
+                        "beheer_gezinslid",
+                        "agenda_toevoegen",
+                        "agenda_verwijderen",
+                        "huis_knop_vastpinnen",
+                    ],
+                },
+                "titel": {
+                    "type": "string",
+                    "maxLength": 120,
+                    "description": "Titel van het bord, de widget of de agenda-afspraak (anders '').",
+                },
+                "thema": {
+                    "type": "string",
+                    "description": "Optioneel thema: skylight-light, midnight-glass, warm-linen of forest-burrow (anders '').",
+                },
+                "indeling": {
+                    "type": "string",
+                    "description": "Optionele indeling: agenda-focus, burrow-grid of compact-portrait (anders '').",
+                },
+                "agenda_weergave": {
+                    "type": "string",
+                    "description": "Optionele agendaweergave: day, 3day, week of agenda (anders '').",
+                },
+                "widget": {
+                    "type": "string",
+                    "description": "Widget-type bij `beheer_widget`: calendar, groceries, tasks, notes, timers, home_status, weather_clock.",
+                },
+                "zichtbaar": {
+                    "type": "boolean",
+                    "description": "Of de widget zichtbaar moet zijn bij `beheer_widget`.",
+                },
+                "kolom": {
+                    "type": "string",
+                    "description": "Optionele kolom bij `beheer_widget`: left of right (anders '').",
+                },
+                "grootte": {
+                    "type": "string",
+                    "description": "Optionele grootte bij `beheer_widget`: normal of large (anders '').",
+                },
+                "naam": {
+                    "type": "string",
+                    "maxLength": 40,
+                    "description": "Naam van gezinslid bij `beheer_gezinslid` of `agenda_toevoegen` (anders '').",
+                },
+                "kleur": {
+                    "type": "string",
+                    "maxLength": 12,
+                    "description": "Hex-kleurcode voor gezinslid (bijv. '#38BDF8', anders '').",
+                },
+                "datum": {
+                    "type": "string",
+                    "maxLength": 16,
+                    "description": "Datum YYYY-MM-DD bij `agenda_toevoegen` (anders '').",
+                },
+                "starttijd": {
+                    "type": "string",
+                    "maxLength": 8,
+                    "description": "Optionele starttijd HH:MM bij `agenda_toevoegen` (leeg = hele dag).",
+                },
+                "eindtijd": {
+                    "type": "string",
+                    "maxLength": 8,
+                    "description": "Optionele eindtijd HH:MM bij `agenda_toevoegen` (anders '').",
+                },
+                "entity_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "description": "Home Assistant entity_id (bijv. `light.woonkamer` of `calendar.gezin`, anders '').",
+                },
+                "verwijder": {
+                    "type": "boolean",
+                    "description": "Zet op true om gezinslid of vastgepinde huis-knop te verwijderen.",
+                },
+            },
+            "required": ["actie"],
+            "additionalProperties": True,
+        },
+    },
 )
 
 
@@ -1303,6 +1405,7 @@ class UniversalIntegrationHub:
         self.engineering_dir = _ensure_private_dir(self.mp_dir / "engineering-workspace")
         self.aide2 = Aide2SelfEvolutionEngine(runtime_root=self.runtime_root)
         self.github_issues = GitHubIssueBridge(runtime_root=self.runtime_root)
+        self.wall_dashboard = WallDashboardStore(self.mp_dir / "wall-dashboard-config.json")
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------------
@@ -1360,6 +1463,10 @@ class UniversalIntegrationHub:
             act = str(arguments.get("actie") or "status")
             tgt = str(arguments.get("titel") or "")[:30]
             lbl = f"🐙 GitHub Issues ({act}){': ' + tgt if tgt else ''}"
+        elif tool_name == "beheer_wandscherm":
+            act = str(arguments.get("actie") or "overzicht")
+            tgt = str(arguments.get("widget") or arguments.get("titel") or arguments.get("thema") or "")[:30]
+            lbl = f"🖥️ Wandscherm ({act}){': ' + tgt if tgt else ''}"
         else:
             lbl = f"🛠️ {tool_name[:42]}"
 
@@ -5474,6 +5581,13 @@ with sync_playwright() as pw:
             )
         return {"ok": False, "message_nl": f"Onbekende GitHub-actie: {actie}"}
 
+    def handle_wall_dashboard_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        """Allow Eva to inspect and customize the family wall dashboard (`/wand`, #37)."""
+        mapped = dict(args)
+        if mapped.get("entity_id") and not mapped.get("agenda_entity") and mapped.get("actie") == "beheer_gezinslid":
+            mapped["agenda_entity"] = mapped["entity_id"]
+        return self.wall_dashboard.handle_mcp_tool(mapped)
+
     def handle_engineering_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
         """Execute real LAN/USB/ESPHome discovery, full Python 3 engineering scripts, CLI tools, and Atelier binary publishing."""
         from concurrent.futures import ThreadPoolExecutor
@@ -6119,6 +6233,8 @@ class _GatewayRequestHandler(BaseHTTPRequestHandler):
             return hub.handle_engineering_tool(arguments)
         if tool_name == "beheer_github_issues":
             return hub.handle_github_issues_tool(arguments)
+        if tool_name == "beheer_wandscherm":
+            return hub.handle_wall_dashboard_tool(arguments)
         return {"ok": False, "message_nl": f"Onbekende gateway-tool: {tool_name}"}
 
 
