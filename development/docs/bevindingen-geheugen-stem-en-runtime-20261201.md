@@ -64,7 +64,14 @@ Volledige audit van de live WSL-installatie na de update naar commit `5027539e` 
 ### Fix-richting
 1. Koppel de stemherkenning **per uitspraak** (op de audio van de zojuist afgesloten spreekbeurt, zonder 12s-cooldown bij nieuwe spraak) en geef `speaker_match` (`member_id`, `display_name`, `similarity_pct`, `status`) expliciet mee in zowel de WebRTC-context (alle realtime-protocollen) als in `_execute_codex_voice_delegation()` / `handle_living_turn()` richting `eva2-local-core`.
 2. Fix de `member_id`-check in `dashboard_holostage.py:3750-3755` zodat die matcht op de actieve `member_id`'s uit `household-head-state.json` (niet hardcoded korte voornamen).
-3. Overweeg een echt lokaal neuraal speaker-embeddingmodel (bijv. ONNX ECAPA-TDNN / `ecapa192`, waar de opslagstructuur in `biometric_presence.py:544-546` al op voorbereid is) met multi-microfoon-enrollment (3–5 korte opnames per gezinslid).
+3. Vervang/vul `dsp64` aan met een robuust lokaal neuraal speaker-embeddingmodel (bijv. ONNX ECAPA-TDNN / `ecapa192`, waar de opslagstructuur in `biometric_presence.py:544-546` al op voorbereid is) met multi-microfoon-enrollment (3–5 korte opnames per gezinslid).
+4. **Stemherkenning op Home Assistant Voice PE-speakers (eigenaarwens 1 dec 2026 — bij voorkeur zónder custom firmware):**
+   - **Aanbevolen route (Wyoming STT-eindpunt op Eva):** De Voice PE stuurt via ESPHome al ruwe 16 kHz PCM-audio naar Home Assistant Assist; alleen ná de STT-stap krijgt `eva2_voice` nu uitsluitend tekst. Door een klein **Wyoming STT-eindpunt** in Eva aan te bieden en die als STT-provider in de `Eva2` Assist-pipeline te koppelen:
+     1. ontvangt Eva de ruwe 16 kHz audio van de Voice PE rechtstreeks via HA;
+     2. draait Eva op exact diezelfde audio zowel spraak-naar-tekst als de lokale stemherkenner (`ecapa192` / `biometric-voiceprints`);
+     3. bindt Eva de herkende spreker (met korte TTL, bijv. 5s, op transcript-hash/tijdvenster) aan de direct daaropvolgende `eva2_voice`-aanroep richting Core.
+   - **Voordeel:** De stabiele Voice PE-firmware (inclusief `Hey Eva` wake-word, echo-cancellation, LED-ring en knoppen) blijft 100% ongemoeid; geen custom ESPHome-firmware nodig.
+   - *(Alternatief voor later: directe audiostream vanuit custom ESPHome-firmware naar Eva kan alleen als extra optie voor lagere Realtime-latency, maar vereist alsnog host-side stemherkenning omdat de ESP32-S3 te klein is voor betrouwbare on-device speaker-embeddings.)*
 
 ---
 
