@@ -1,0 +1,32 @@
+{
+  "contract": "EvaLeanPolicyVectors/v1",
+  "access_vectors": [
+    {"name":"guest_public_stage","role":"guest","person_id":99,"guest_shield":false,"mandate_valid":false,"resource":{"kind":"public_stage","target_person_id":0},"expected":"allow"},
+    {"name":"guest_household_denied","role":"guest","person_id":99,"guest_shield":false,"mandate_valid":false,"resource":{"kind":"household_data","target_person_id":0},"expected":"deny"},
+    {"name":"family_household_allowed","role":"family","person_id":2,"guest_shield":false,"mandate_valid":false,"resource":{"kind":"household_data","target_person_id":0},"expected":"allow"},
+    {"name":"family_household_shield_denied","role":"family","person_id":2,"guest_shield":true,"mandate_valid":false,"resource":{"kind":"household_data","target_person_id":0},"expected":"deny"},
+    {"name":"owner_own_memory_allowed","role":"owner","person_id":1,"guest_shield":false,"mandate_valid":true,"resource":{"kind":"person_memory","target_person_id":1},"expected":"allow"},
+    {"name":"owner_other_person_memory_denied","role":"owner","person_id":1,"guest_shield":false,"mandate_valid":true,"resource":{"kind":"person_memory","target_person_id":2},"expected":"deny"},
+    {"name":"family_own_memory_allowed","role":"family","person_id":2,"guest_shield":false,"mandate_valid":false,"resource":{"kind":"person_memory","target_person_id":2},"expected":"allow"},
+    {"name":"family_vault_denied","role":"family","person_id":2,"guest_shield":false,"mandate_valid":true,"resource":{"kind":"vault_secret","target_person_id":0},"expected":"deny"},
+    {"name":"owner_sudo_without_mandate_denied","role":"owner","person_id":1,"guest_shield":false,"mandate_valid":false,"resource":{"kind":"sudo_action","target_person_id":0},"expected":"deny"},
+    {"name":"owner_sudo_with_mandate_allowed","role":"owner","person_id":1,"guest_shield":false,"mandate_valid":true,"resource":{"kind":"sudo_action","target_person_id":0},"expected":"allow"},
+    {"name":"owner_sudo_under_shield_denied","role":"owner","person_id":1,"guest_shield":true,"mandate_valid":true,"resource":{"kind":"sudo_action","target_person_id":0},"expected":"deny"},
+    {"name":"owner_system_exec_allowed","role":"owner","person_id":1,"guest_shield":false,"mandate_valid":true,"resource":{"kind":"system_exec","target_person_id":0},"expected":"allow"}
+  ],
+  "budget_vectors": [
+    {"name":"within_bounds_allowed","max_tokens":4000,"max_steps":6,"min_cooldown_sec":1800,"tokens_spent":1200,"steps_taken":2,"requested_tokens":800,"elapsed_cooldown_sec":1800,"duplicate_payload":false,"expected":"allow"},
+    {"name":"duplicate_denied","max_tokens":4000,"max_steps":6,"min_cooldown_sec":1800,"tokens_spent":0,"steps_taken":0,"requested_tokens":200,"elapsed_cooldown_sec":3600,"duplicate_payload":true,"expected":"deny"},
+    {"name":"token_overflow_denied","max_tokens":4000,"max_steps":6,"min_cooldown_sec":1800,"tokens_spent":3500,"steps_taken":1,"requested_tokens":600,"elapsed_cooldown_sec":2000,"duplicate_payload":false,"expected":"deny"},
+    {"name":"step_cap_denied","max_tokens":4000,"max_steps":6,"min_cooldown_sec":1800,"tokens_spent":1000,"steps_taken":6,"requested_tokens":200,"elapsed_cooldown_sec":2000,"duplicate_payload":false,"expected":"deny"},
+    {"name":"cooldown_too_short_denied","max_tokens":4000,"max_steps":6,"min_cooldown_sec":1800,"tokens_spent":500,"steps_taken":1,"requested_tokens":200,"elapsed_cooldown_sec":900,"duplicate_payload":false,"expected":"deny"}
+  ],
+  "edge_vectors": [
+    {"name":"loopback_same_origin_allowed","is_loopback":true,"valid_host_and_path":true,"has_origin":true,"origin_matches_expected":true,"is_voice_route_invalid":false,"is_voice_post":false,"is_package_callback":false,"is_embedded_dest":false,"is_dashboard_path":true,"is_shell_nav_path":false,"is_top_level_get_doc":false,"sec_fetch_site":"same-origin","expected":"allow"},
+    {"name":"non_loopback_denied","is_loopback":false,"valid_host_and_path":true,"has_origin":true,"origin_matches_expected":true,"is_voice_route_invalid":false,"is_voice_post":false,"is_package_callback":false,"is_embedded_dest":false,"is_dashboard_path":true,"is_shell_nav_path":false,"is_top_level_get_doc":false,"sec_fetch_site":"same-origin","expected":"deny"},
+    {"name":"voice_post_missing_origin_denied","is_loopback":true,"valid_host_and_path":true,"has_origin":false,"origin_matches_expected":false,"is_voice_route_invalid":false,"is_voice_post":true,"is_package_callback":false,"is_embedded_dest":false,"is_dashboard_path":true,"is_shell_nav_path":false,"is_top_level_get_doc":false,"sec_fetch_site":"same-origin","expected":"deny"},
+    {"name":"voice_post_matching_origin_allowed","is_loopback":true,"valid_host_and_path":true,"has_origin":true,"origin_matches_expected":true,"is_voice_route_invalid":false,"is_voice_post":true,"is_package_callback":false,"is_embedded_dest":false,"is_dashboard_path":true,"is_shell_nav_path":false,"is_top_level_get_doc":false,"sec_fetch_site":"same-origin","expected":"allow"},
+    {"name":"embedded_iframe_cross_site_denied","is_loopback":true,"valid_host_and_path":true,"has_origin":false,"origin_matches_expected":false,"is_voice_route_invalid":false,"is_voice_post":false,"is_package_callback":false,"is_embedded_dest":true,"is_dashboard_path":true,"is_shell_nav_path":true,"is_top_level_get_doc":false,"sec_fetch_site":"cross-site","expected":"deny"},
+    {"name":"top_level_shell_nav_cross_site_allowed","is_loopback":true,"valid_host_and_path":true,"has_origin":false,"origin_matches_expected":false,"is_voice_route_invalid":false,"is_voice_post":false,"is_package_callback":false,"is_embedded_dest":false,"is_dashboard_path":true,"is_shell_nav_path":true,"is_top_level_get_doc":true,"sec_fetch_site":"cross-site","expected":"allow"}
+  ]
+}

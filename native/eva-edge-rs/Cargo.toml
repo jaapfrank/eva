@@ -1,0 +1,14 @@
+[package]
+name = "eva-edge-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Always-on low-RAM Rust edge daemon for Eva2: owner-proxy, lease-publisher & wyoming-stt (#14, #19)"
+
+[dependencies]
+eva-native-rs = { path = "../eva-native-rs" }
+base64 = "0.22"
+serde_json = "1.0"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

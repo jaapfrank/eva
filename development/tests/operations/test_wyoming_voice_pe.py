@@ -495,3 +495,100 @@ def test_hermes_working_memory_person_isolation_and_on_demand_skills(
     assert loaded_explicit["skill"]["usage_count"] == 1
 
 
+def test_lean4_golden_vectors_and_native_rust_bridge_equivalence() -> None:
+    import json
+    import math
+    from pathlib import Path
+
+    from eva.domain.lean_policy_gate import (
+        AccessContext,
+        BudgetConfig,
+        BudgetRequest,
+        BudgetState,
+        OwnerEdgeRequest,
+        ResourceTarget,
+        decide_access,
+        decide_background_budget,
+        decide_owner_edge,
+    )
+    from eva.operations.native_rust_bridge import (
+        get_native_rust_lib,
+        native_cosine_similarity,
+        native_fft_power_512,
+        native_pcm_normalize_16k_mono,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    golden_path = repo_root / "native" / "eva-policy-lean" / "golden_vectors.json"
+    assert golden_path.is_file()
+    golden = json.loads(golden_path.read_text(encoding="utf-8"))
+    assert golden["contract"] == "EvaLeanPolicyVectors/v1"
+
+    for v in golden["access_vectors"]:
+        got = decide_access(
+            AccessContext(
+                role=v["role"],
+                person_id=int(v["person_id"]),
+                guest_shield=bool(v["guest_shield"]),
+                mandate_valid=bool(v["mandate_valid"]),
+            ),
+            ResourceTarget(
+                kind=v["resource"]["kind"],
+                target_person_id=int(v["resource"]["target_person_id"]),
+            ),
+        )
+        assert got == v["expected"], f"access vector mismatch: {v['name']}"
+
+    for v in golden["budget_vectors"]:
+        got = decide_background_budget(
+            BudgetConfig(
+                max_tokens=int(v["max_tokens"]),
+                max_steps=int(v["max_steps"]),
+                min_cooldown_sec=int(v["min_cooldown_sec"]),
+            ),
+            BudgetState(
+                tokens_spent=int(v["tokens_spent"]),
+                steps_taken=int(v["steps_taken"]),
+            ),
+            BudgetRequest(
+                requested_tokens=int(v["requested_tokens"]),
+                elapsed_cooldown_sec=int(v["elapsed_cooldown_sec"]),
+                duplicate_payload=bool(v["duplicate_payload"]),
+            ),
+        )
+        assert got == v["expected"], f"budget vector mismatch: {v['name']}"
+
+    for v in golden["edge_vectors"]:
+        got = decide_owner_edge(
+            OwnerEdgeRequest(
+                is_loopback=bool(v["is_loopback"]),
+                valid_host_and_path=bool(v["valid_host_and_path"]),
+                has_origin=bool(v["has_origin"]),
+                origin_matches_expected=bool(v["origin_matches_expected"]),
+                is_voice_route_invalid=bool(v["is_voice_route_invalid"]),
+                is_voice_post=bool(v["is_voice_post"]),
+                is_package_callback=bool(v["is_package_callback"]),
+                is_embedded_dest=bool(v["is_embedded_dest"]),
+                is_dashboard_path=bool(v["is_dashboard_path"]),
+                is_shell_nav_path=bool(v["is_shell_nav_path"]),
+                is_top_level_get_doc=bool(v["is_top_level_get_doc"]),
+                sec_fetch_site=str(v["sec_fetch_site"]),
+            )
+        )
+        assert got == v["expected"], f"edge vector mismatch: {v['name']}"
+
+    if get_native_rust_lib() is not None:
+        stereo_48k = struct.pack("<6h", 1000, 1000, 2000, 2000, 3000, 3000)
+        rs_pcm = native_pcm_normalize_16k_mono(stereo_48k, sample_rate=48000, width=2, channels=2)
+        assert rs_pcm == struct.pack("<1h", 1000)
+
+        sim = native_cosine_similarity([1.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+        assert sim is not None and abs(sim - 1.0) < 1e-9
+
+        win = [math.sin(2.0 * math.pi * 16.0 * n / 512.0) for n in range(512)]
+        pow_spec = native_fft_power_512(win)
+        assert pow_spec is not None and len(pow_spec) == 257
+        assert pow_spec[16] > 60000.0
+
+
+

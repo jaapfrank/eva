@@ -1,0 +1,10 @@
+name = "eva-policy-lean"
+version = "0.1.0"
+defaultTargets = ["EvaPolicy", "eva-policy-vectors"]
+
+[[lean_lib]]
+name = "EvaPolicy"
+
+[[lean_exe]]
+name = "eva-policy-vectors"
+root = "Main"

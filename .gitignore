@@ -84,3 +84,8 @@ Thumbs.db
 /development/archive/history/eva2/experiments/distroless-hindsight-api-v1/wheelhouse/*.whl
 
 /%SystemDrive%/
+
+# Native Rust & Lean 4 build caches
+/native/target/
+/native/eva-policy-lean/.lake/
+
