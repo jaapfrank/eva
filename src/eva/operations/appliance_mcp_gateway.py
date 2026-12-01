@@ -55,6 +55,7 @@ from eva.application.home_proprioception import (
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.operations.aide2_engine import Aide2SelfEvolutionEngine
 from eva.operations.github_issue_bridge import GitHubIssueBridge
+from eva.operations.hermes_working_memory import HermesWorkingMemoryStore
 from eva.operations.installer_identity_storage import atomic_write_private
 from eva.operations.wall_dashboard import WallDashboardStore
 
@@ -1330,6 +1331,85 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "beheer_werkgeheugen_en_skills",
+        "operation_kind": "invoke",
+        "description": (
+            "Beheer jouw parate Hermes-werkgeheugen (twee compacte kaarten met vaste karakterlimiet in je stabiele prompt-prefix) "
+            "én jouw zelflerende on-demand Skills-bibliotheek (#15): "
+            "- `actie='lees_werkgeheugen'`: bekijk beide werkgeheugenkaarten (`environment_and_active_jobs` + `person_preferences`), karaktertellers en beschikbare skills. "
+            "- `actie='werk_omgeving_en_klussen_bij'`: voeg een lopende technische klus, gekoppeld systeem of vervolgstap toe, vervang een bestaande regel (`zoek_of_vervang_tekst`), of ruim een afgeronde klus op (`operatie='verwijder_regel'`) binnen max 1.200 tekens. "
+            "- `actie='werk_persoonsvoorkeur_bij'`: bewaar, wijzig of verwijder een duurzame voorkeur voor één specifieke persoon (`persoon_sleutel='owner'` of `'person:<id>'`, strikt gescheiden per persoonsgrens, max 900 tekens). "
+            "- `actie='bewaar_skill'`: leg na het oplossen van een meerstaps klus of integratie het bewezen stappenplan vast als herbruikbare Markdown-skill (`doel_of_skill_id`, `titel`, `triggers_komma`, `inhoud_of_stappenplan`), of werk een bestaande skill bij naar een nieuwe versie. "
+            "- `actie='laad_skill'`: laad het volledige stappenplan van een eerder geleerde skill on-demand in het gesprek. "
+            "- `actie='verwijder_skill'`: verwijder een verouderde skill."
+        ),
+        "completion_guidance": (
+            "Bevestig kort en natuurlijk wat je hebt uitgevoerd of bijgewerkt zonder technische JSON-velden op te sommen."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "actie": {
+                    "type": "string",
+                    "enum": [
+                        "lees_werkgeheugen",
+                        "werk_omgeving_en_klussen_bij",
+                        "werk_persoonsvoorkeur_bij",
+                        "bewaar_skill",
+                        "laad_skill",
+                        "verwijder_skill",
+                    ],
+                },
+                "operatie": {
+                    "type": "string",
+                    "enum": ["voeg_toe_of_werk_bij", "verwijder_regel", "vervang_hele_kaart"],
+                    "description": "Mutatievorm bij werkgeheugen-acties (gebruik 'voeg_toe_of_werk_bij' bij overige acties).",
+                },
+                "persoon_sleutel": {
+                    "type": "string",
+                    "maxLength": 72,
+                    "description": "Persoonsgrens voor persoonsvoorkeuren ('owner' voor de eigenaar of 'person:<naam_of_id>' voor een gezinslid; anders 'owner').",
+                },
+                "doel_of_skill_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "description": "Skill-ID of zoekterm bij skill-acties (bijv. 'voice_pe_esphome_update'), anders ''.",
+                },
+                "titel": {
+                    "type": "string",
+                    "maxLength": 100,
+                    "description": "Korte titel bij `bewaar_skill` (of samenvattende naam), anders ''.",
+                },
+                "triggers_komma": {
+                    "type": "string",
+                    "maxLength": 240,
+                    "description": "Kommagescheiden trefwoorden bij `bewaar_skill` waarop de skill later on-demand triggert, anders ''.",
+                },
+                "zoek_of_vervang_tekst": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "Bestaand onderwerp/tekstfragment om te vervangen of te verwijderen uit een werkgeheugenkaart, anders ''.",
+                },
+                "inhoud_of_stappenplan": {
+                    "type": "string",
+                    "maxLength": 8000,
+                    "description": "Concrete regel voor de werkgeheugenkaart óf het herbruikbare Markdown-stappenplan bij `bewaar_skill` (anders '').",
+                },
+            },
+            "required": [
+                "actie",
+                "operatie",
+                "persoon_sleutel",
+                "doel_of_skill_id",
+                "titel",
+                "triggers_komma",
+                "zoek_of_vervang_tekst",
+                "inhoud_of_stappenplan",
+            ],
+            "additionalProperties": False,
+        },
+    },
 )
 
 
@@ -1484,6 +1564,10 @@ class UniversalIntegrationHub:
             act = str(arguments.get("actie") or "overzicht")
             tgt = str(arguments.get("widget") or arguments.get("titel") or arguments.get("thema") or "")[:30]
             lbl = f"🖥️ Wandscherm ({act}){': ' + tgt if tgt else ''}"
+        elif tool_name == "beheer_werkgeheugen_en_skills":
+            act = str(arguments.get("actie") or "status")
+            tgt = str(arguments.get("doel_of_skill_id") or arguments.get("titel") or "")[:30]
+            lbl = f"🧠 Werkgeheugen & Skills ({act}){': ' + tgt if tgt else ''}"
         else:
             lbl = f"🛠️ {tool_name[:42]}"
 
@@ -1788,6 +1872,7 @@ class UniversalIntegrationHub:
                 "contract": "EvaUnifiedSkillsIndex/v1",
                 "updated_at": _utc_now_iso(),
                 "custom_capabilities": self.list_capabilities(),
+                "learned_skills": HermesWorkingMemoryStore(self.mp_dir).list_skills(),
                 "vault_services": [
                     {
                         "service_id": s["service_id"],
@@ -6037,6 +6122,54 @@ with sync_playwright() as pw:
                 )
         return out
 
+    def handle_hermes_memory_and_skills_tool(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        store = HermesWorkingMemoryStore(self.mp_dir)
+        actie = str(arguments.get("actie") or "lees_werkgeheugen").strip()
+        operatie = str(arguments.get("operatie") or "voeg_toe_of_werk_bij").strip()
+        persoon_sleutel = str(arguments.get("persoon_sleutel") or "owner").strip() or "owner"
+        doel_id = str(arguments.get("doel_of_skill_id") or "").strip()
+        titel = str(arguments.get("titel") or "").strip()
+        triggers = str(arguments.get("triggers_komma") or "").strip()
+        zoek_vervang = str(arguments.get("zoek_of_vervang_tekst") or "").strip()
+        inhoud = str(arguments.get("inhoud_of_stappenplan") or "").strip()
+
+        if actie == "lees_werkgeheugen":
+            return store.status_snapshot(
+                person_key=persoon_sleutel if persoon_sleutel and persoon_sleutel != "*" else None
+            )
+        if actie == "werk_omgeving_en_klussen_bij":
+            return store.update_environment_card(
+                operation=operatie,
+                entry_text=inhoud or titel,
+                match_or_replace=zoek_vervang or doel_id,
+            )
+        if actie == "werk_persoonsvoorkeur_bij":
+            return store.update_person_card(
+                person_key=persoon_sleutel,
+                operation=operatie,
+                entry_text=inhoud or titel,
+                match_or_replace=zoek_vervang or doel_id,
+            )
+        if actie == "bewaar_skill":
+            res = store.save_skill(
+                skill_id=doel_id or titel,
+                title=titel or doel_id,
+                triggers=triggers,
+                summary=zoek_vervang or titel or doel_id,
+                content_md=inhoud,
+            )
+            if res.get("ok"):
+                self._sync_unified_skills_index()
+            return res
+        if actie == "laad_skill":
+            return store.load_skill(doel_id or titel or zoek_vervang or inhoud)
+        if actie == "verwijder_skill":
+            res = store.delete_skill(doel_id or titel)
+            if res.get("ok"):
+                self._sync_unified_skills_index()
+            return res
+        return {"ok": False, "message_nl": f"Onbekende actie '{actie}' voor beheer_werkgeheugen_en_skills."}
+
 
 # ---------------------------------------------------------------------------
 # Authenticated Local HTTP Server (`127.0.0.1:44712`)
@@ -6252,6 +6385,8 @@ class _GatewayRequestHandler(BaseHTTPRequestHandler):
             return hub.handle_github_issues_tool(arguments)
         if tool_name == "beheer_wandscherm":
             return hub.handle_wall_dashboard_tool(arguments)
+        if tool_name == "beheer_werkgeheugen_en_skills":
+            return hub.handle_hermes_memory_and_skills_tool(arguments)
         return {"ok": False, "message_nl": f"Onbekende gateway-tool: {tool_name}"}
 
 

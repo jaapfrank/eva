@@ -299,3 +299,199 @@ def test_immersive_stage_character_studio_and_rules_drawer_contracts() -> None:
     assert 'id="btn-char-speak-sample"' in html
     assert "personality_axes: draftCharAxes" in html
 
+
+def test_hermes_working_memory_person_isolation_and_on_demand_skills(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from eva.adapters.connectors.camera_snapshot_buffer import CameraSnapshotRingBuffer
+    from eva.application.conversation import ConversationTurn
+    from eva.bootstrap.camera_photo_runtime import CameraPhotoConversationActions
+    from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
+    from eva.operations.appliance_realtime_voice import build_codex_v3_eva_instructions
+    from eva.operations.hermes_working_memory import (
+        MAX_ENV_CARD_CHARS,
+        HermesWorkingMemoryStore,
+        render_prompt_prefix_working_memory,
+    )
+
+    runtime_root = tmp_path / "rt"
+    hub = UniversalIntegrationHub(runtime_root)
+    mp_dir = hub.mp_dir
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(mp_dir))
+
+    # 1. Environment & active jobs card: add, update in-place by prefix, reject raw secrets, enforce char cap & prune
+    r1 = hub.handle_hermes_memory_and_skills_tool(
+        {
+            "actie": "werk_omgeving_en_klussen_bij",
+            "operatie": "voeg_toe_of_werk_bij",
+            "persoon_sleutel": "owner",
+            "doel_of_skill_id": "",
+            "titel": "",
+            "triggers_komma": "",
+            "zoek_of_vervang_tekst": "",
+            "inhoud_of_stappenplan": "HA Voice PE keuken: firmware v26.4 staat klaar in engineering-workspace, nog flashen na USB-koppeling.",
+        }
+    )
+    assert r1["ok"] is True
+    assert r1["used_chars"] <= MAX_ENV_CARD_CHARS
+
+    # Updating the same prefix replaces in-place rather than duplicating
+    r2 = hub.handle_hermes_memory_and_skills_tool(
+        {
+            "actie": "werk_omgeving_en_klussen_bij",
+            "operatie": "voeg_toe_of_werk_bij",
+            "persoon_sleutel": "owner",
+            "doel_of_skill_id": "",
+            "titel": "",
+            "triggers_komma": "",
+            "zoek_of_vervang_tekst": "",
+            "inhoud_of_stappenplan": "HA Voice PE keuken: geflasht op v26.4, alleen nog wakeword-gevoeligheid testen.",
+        }
+    )
+    assert r2["ok"] is True
+    assert len(r2["items"]) == 1
+    assert "wakeword-gevoeligheid" in r2["items"][0]
+
+    # Raw API secret must be rejected before touching disk
+    sec_reject = hub.handle_hermes_memory_and_skills_tool(
+        {
+            "actie": "werk_omgeving_en_klussen_bij",
+            "operatie": "voeg_toe_of_werk_bij",
+            "persoon_sleutel": "owner",
+            "doel_of_skill_id": "",
+            "titel": "",
+            "triggers_komma": "",
+            "zoek_of_vervang_tekst": "",
+            "inhoud_of_stappenplan": "OpenAI sleutel sk-" + "proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456",
+        }
+    )
+    assert sec_reject["ok"] is False
+
+    # 2. Person preferences card: strict isolation across person boundaries & guest shield
+    assert hub.handle_hermes_memory_and_skills_tool(
+        {
+            "actie": "werk_persoonsvoorkeur_bij",
+            "operatie": "voeg_toe_of_werk_bij",
+            "persoon_sleutel": "owner",
+            "doel_of_skill_id": "",
+            "titel": "",
+            "triggers_komma": "",
+            "zoek_of_vervang_tekst": "",
+            "inhoud_of_stappenplan": "Geef technische samenvattingen altijd zonder inleidende beleefdheidszinnen.",
+        }
+    )["ok"] is True
+    assert hub.handle_hermes_memory_and_skills_tool(
+        {
+            "actie": "werk_persoonsvoorkeur_bij",
+            "operatie": "voeg_toe_of_werk_bij",
+            "persoon_sleutel": "person:partner_lid",
+            "doel_of_skill_id": "",
+            "titel": "",
+            "triggers_komma": "",
+            "zoek_of_vervang_tekst": "",
+            "inhoud_of_stappenplan": "Recepten graag in grammen en voor 2 personen.",
+        }
+    )["ok"] is True
+
+    owner_prefix = render_prompt_prefix_working_memory(
+        mp_dir=mp_dir,
+        principal_id="owner-alpha",
+        audience_kind="private_person",
+    )
+    assert "wakeword-gevoeligheid" in owner_prefix
+    assert "zonder inleidende beleefdheidszinnen" in owner_prefix
+    assert "Recepten graag in grammen" not in owner_prefix
+
+    partner_prefix = render_prompt_prefix_working_memory(
+        mp_dir=mp_dir,
+        principal_id="partner_lid",
+        audience_kind="private_person",
+    )
+    assert "Recepten graag in grammen" in partner_prefix
+    assert "zonder inleidende beleefdheidszinnen" not in partner_prefix
+    assert "wakeword-gevoeligheid" not in partner_prefix
+
+    # Live voice also receives active jobs when not in guest mode, and suppresses them in guest mode
+    v3_normal = build_codex_v3_eva_instructions({"household": {"owner_name": "Eigenaar", "guest_mode_active": False}})
+    v3_guest = build_codex_v3_eva_instructions({"household": {"owner_name": "Eigenaar", "guest_mode_active": True}})
+    assert "wakeword-gevoeligheid" in v3_normal
+    assert "wakeword-gevoeligheid" not in v3_guest
+
+    # 3. Self-learning on-demand Skills library: zero bloat on unrelated turns, full recipe on matching turns
+    sk_save = hub.handle_hermes_memory_and_skills_tool(
+        {
+            "actie": "bewaar_skill",
+            "operatie": "voeg_toe_of_werk_bij",
+            "persoon_sleutel": "owner",
+            "doel_of_skill_id": "zigbee_deursensor_herkoppelen",
+            "titel": "Zigbee deursensor herkoppelen in ZHA",
+            "triggers_komma": "zigbee, deursensor, zha herkoppelen",
+            "zoek_of_vervang_tekst": "Bewezen 3-staps ZHA permit-join recept",
+            "inhoud_of_stappenplan": (
+                "1. Roep `zha.permit` aan met `duration=60` via Home Assistant.\n"
+                "2. Houd de resetknop van de Aqara-deursensor 5 seconden ingedrukt.\n"
+                "3. Controleer `binary_sensor.*_contact` readback binnen 15 seconden."
+            ),
+        }
+    )
+    assert sk_save["ok"] is True
+    assert sk_save["skill"]["version"] == 1
+
+    # Refining the skill increments version to v2
+    sk_v2 = hub.handle_hermes_memory_and_skills_tool(
+        {
+            "actie": "bewaar_skill",
+            "operatie": "voeg_toe_of_werk_bij",
+            "persoon_sleutel": "owner",
+            "doel_of_skill_id": "zigbee_deursensor_herkoppelen",
+            "titel": "Zigbee deursensor herkoppelen in ZHA",
+            "triggers_komma": "zigbee, deursensor, zha herkoppelen",
+            "zoek_of_vervang_tekst": "Bewezen ZHA permit-join recept met ieee-filter",
+            "inhoud_of_stappenplan": (
+                "1. Roep `zha.permit` aan met `duration=90` op de dichtstbijzijnde router.\n"
+                "2. Druk 5s op reset en verifieer LQI > 80."
+            ),
+        }
+    )
+    assert sk_v2["ok"] is True
+    assert sk_v2["skill"]["version"] == 2
+
+    shared_buf = CameraSnapshotRingBuffer(mp_dir / "camera-snapshots")
+    rt_stub = SimpleNamespace(_dashboard_owner_principal_id="owner-alpha", _delegated_work_owner_service=None)
+    actions = CameraPhotoConversationActions(lambda: rt_stub, buffer_factory=lambda: shared_buf)
+    now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    unrelated_turn = ConversationTurn.private(
+        tenant_id="t1",
+        installation_id="i1",
+        principal_id="owner-alpha",
+        conversation_id="dashboard:owner",
+        message_id="m-weather",
+        text="Hoe warm is het vandaag buiten?",
+        occurred_at=now_iso,
+    )
+    unrelated_ctx = "\n".join(str(x) for x in actions.active_context(unrelated_turn))
+    assert "zigbee_deursensor_herkoppelen" in unrelated_ctx
+    assert "dichtstbijzijnde router" not in unrelated_ctx  # No prompt bloat when unrelated!
+
+    matching_turn = ConversationTurn.private(
+        tenant_id="t1",
+        installation_id="i1",
+        principal_id="owner-alpha",
+        conversation_id="dashboard:owner",
+        message_id="m-zigbee",
+        text="De zigbee deursensor bij de achterdeur is uitgevallen, kun je hem herkoppelen?",
+        occurred_at=now_iso,
+    )
+    matching_ctx = "\n".join(str(x) for x in actions.active_context(matching_turn))
+    assert "On-demand geladen eigen Skill" in matching_ctx
+    assert "dichtstbijzijnde router" in matching_ctx  # Loaded automatically on-demand!
+
+    loaded_explicit = HermesWorkingMemoryStore(mp_dir).load_skill("zigbee_deursensor_herkoppelen")
+    assert loaded_explicit["ok"] is True
+    assert loaded_explicit["skill"]["usage_count"] == 1
+
+

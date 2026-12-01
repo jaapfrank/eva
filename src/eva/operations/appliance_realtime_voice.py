@@ -152,6 +152,24 @@ def _load_owner_person_card_voice_lines() -> list[str]:
                     open_goals.append(f"{svc + ': ' if svc else ''}{goal_txt}")
             if open_goals:
                 out.append("Openstaande koppel- & vervolgklussen: " + " ; ".join(open_goals))
+    hwm_raw = _read_voice_json_mtime_cached(mp_dir / "hermes-working-memory.json")
+    if isinstance(hwm_raw, dict):
+        env_jobs = [
+            str(x).strip()[:200]
+            for x in (hwm_raw.get("environment_and_active_jobs") or [])[:8]
+            if isinstance(x, str) and str(x).strip()
+        ]
+        if env_jobs:
+            out.append("Actief werkgeheugen — omgeving & lopende klussen: " + " | ".join(env_jobs))
+        prefs_map = hwm_raw.get("person_preferences")
+        if isinstance(prefs_map, dict):
+            owner_prefs = [
+                str(x).strip()[:180]
+                for x in (prefs_map.get("owner") or [])[:6]
+                if isinstance(x, str) and str(x).strip()
+            ]
+            if owner_prefs:
+                out.append("Persoonlijke werkvoorkeuren van de eigenaar: " + " | ".join(owner_prefs))
     return out
 
 

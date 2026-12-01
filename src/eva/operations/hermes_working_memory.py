@@ -1,0 +1,802 @@
+"""Hermes-style self-maintained Working Memory & On-Demand Learned Skills Library (#15).
+
+Provides two high-leverage, zero-bloat memory mechanisms for Eva2:
+1. Bounded Two-Card Working Memory (`hermes-working-memory.json`, `EvaHermesWorkingMemory/v1`):
+   - Card A (`environment_and_active_jobs`, max 1,200 chars): coupled systems, LAN/HA/SMB/SSH topology
+     notes (secret-free), and ongoing multi-day technical/household follow-up jobs.
+   - Card B (`person_preferences`, max 900 chars per person): durable per-person preferences strictly
+     isolated across person boundaries (`owner` vs `person:<id>`).
+   Loaded into Eva's deterministic prompt-cache prefix (`<0.1ms` mtime-cached) so ongoing work stays
+   immediately available the next day without prompt churn.
+2. Self-Learning On-Demand Skills Library (`learned-skills/*.md` + `learned-skills-index.json`):
+   - Reusable Markdown playbooks created and refined by Eva after solving multi-step tasks.
+   - Zero prompt bloat: only a compact 1-line index is shown by default; full skill Markdown is loaded
+     on-demand either automatically when turn text matches a skill's triggers or explicitly via tool call.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import threading
+from typing import Any, Mapping
+
+MAX_ENV_CARD_CHARS = 1200
+MAX_ENV_CARD_ITEMS = 12
+MAX_PERSON_CARD_CHARS = 900
+MAX_PERSON_CARD_ITEMS = 10
+MAX_SKILL_MARKDOWN_CHARS = 8000
+MAX_SKILLS_COUNT = 64
+
+_SKILL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
+_SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
+    re.compile(r"\b(?:ghp_|gho_|github_pat_)[A-Za-z0-9_]{20,}"),
+    re.compile(r"\bsk-(?:proj-|live-|ant-)[A-Za-z0-9_-]{20,}"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    re.compile(r"\b[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\b"),
+)
+
+_STOPWORDS_NL = frozenset(
+    {
+        "het",
+        "een",
+        "van",
+        "voor",
+        "wat",
+        "waar",
+        "hoe",
+        "wie",
+        "kan",
+        "kun",
+        "mijn",
+        "onze",
+        "ons",
+        "met",
+        "naar",
+        "over",
+        "even",
+        "eva",
+        "wil",
+        "heb",
+        "hebt",
+        "zijn",
+        "niet",
+        "wel",
+        "ook",
+        "nog",
+        "dan",
+        "dat",
+        "deze",
+        "dit",
+        "doe",
+        "maak",
+        "zet",
+    }
+)
+
+_MTIME_CACHE_LOCK = threading.Lock()
+_MTIME_CACHE: dict[str, tuple[int, int, Any]] = {}
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _slugify_skill_id(raw: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9_-]+", "_", (raw or "").strip().lower()).strip("_-")
+    if len(cleaned) < 3:
+        cleaned = f"skill_{cleaned}" if cleaned else "skill_recept"
+    return cleaned[:63]
+
+
+def _contains_raw_secret(text: str) -> bool:
+    return any(pat.search(text) for pat in _SECRET_PATTERNS)
+
+
+def _ensure_private_dir(path: Path) -> Path:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        if path.stat().st_mode & 0o077:
+            os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+def _atomic_write_private_bytes(path: Path, data: bytes) -> None:
+    if path.is_symlink():
+        raise PermissionError(f"Refusing to write symlink: {path}")
+    parent = _ensure_private_dir(path.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(parent))
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb", closefd=True) as fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def read_json_mtime_cached(path: Path) -> dict[str, Any] | None:
+    try:
+        if path.is_symlink():
+            return None
+        st = path.stat()
+    except OSError:
+        return None
+    key = str(path)
+    with _MTIME_CACHE_LOCK:
+        hit = _MTIME_CACHE.get(key)
+        if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+            return hit[2] if isinstance(hit[2], dict) else None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    with _MTIME_CACHE_LOCK:
+        if len(_MTIME_CACHE) >= 64:
+            _MTIME_CACHE.clear()
+        _MTIME_CACHE[key] = (st.st_mtime_ns, st.st_size, parsed)
+    return parsed
+
+
+def read_text_mtime_cached(path: Path) -> str | None:
+    try:
+        if path.is_symlink():
+            return None
+        st = path.stat()
+    except OSError:
+        return None
+    key = f"txt:{path}"
+    with _MTIME_CACHE_LOCK:
+        hit = _MTIME_CACHE.get(key)
+        if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+            return hit[2] if isinstance(hit[2], str) else None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except Exception:
+        return None
+    with _MTIME_CACHE_LOCK:
+        if len(_MTIME_CACHE) >= 64:
+            _MTIME_CACHE.clear()
+        _MTIME_CACHE[key] = (st.st_mtime_ns, st.st_size, text)
+    return text
+
+
+def normalize_person_key(raw_key: str) -> str:
+    clean = (raw_key or "").strip()
+    if not clean or clean.lower() in {"owner", "eigenaar", "gezinshoofd"}:
+        return "owner"
+    if clean.startswith("owner-") or clean == "dashboard:owner":
+        return "owner"
+    slug = re.sub(r"[^a-z0-9_:-]+", "_", clean.lower()).strip("_:")
+    if not slug or slug == "owner":
+        return "owner"
+    if not slug.startswith("person:"):
+        slug = f"person:{slug}"
+    return slug[:72]
+
+
+def resolve_principal_person_key(principal_id: str, mp_dir: Path) -> str | None:
+    """Resolve a turn's `principal_id` to `'owner'` or `'person:<id>'` with strict person isolation."""
+    pid = (principal_id or "").strip()
+    if not pid:
+        return None
+    low = pid.lower()
+    if low.startswith(("guest", "visitor", "household:", "group:")):
+        return None
+    if low.startswith("owner") or low == "dashboard:owner":
+        return "owner"
+
+    # Check sealed owner mandate in `<runtime_root>/private/mcp-owner-mandate.json`
+    try:
+        if len(mp_dir.parents) >= 2:
+            mandate = read_json_mtime_cached(mp_dir.parents[1] / "private" / "mcp-owner-mandate.json")
+            if isinstance(mandate, dict):
+                owner_pid = str(mandate.get("owner_principal_id") or "").strip()
+                if owner_pid and pid == owner_pid:
+                    return "owner"
+    except Exception:
+        pass
+
+    hh = read_json_mtime_cached(mp_dir / "household-head-state.json")
+    if isinstance(hh, dict):
+        owner_pid2 = str(hh.get("owner_principal_id") or "").strip()
+        if owner_pid2 and pid == owner_pid2:
+            return "owner"
+
+    return normalize_person_key(pid)
+
+
+def is_guest_mode_active_in_mp_dir(mp_dir: Path) -> bool:
+    hh = read_json_mtime_cached(mp_dir / "household-head-state.json")
+    if not isinstance(hh, dict):
+        return False
+    if bool(hh.get("guest_mode_active", False)):
+        return True
+    gs = hh.get("guest_shield")
+    if isinstance(gs, dict) and bool(gs.get("manual_enabled", False)):
+        return True
+    return False
+
+
+class HermesWorkingMemoryStore:
+    """Atomic, character-bounded two-card working memory + on-demand Markdown skills library."""
+
+    def __init__(self, mp_dir: Path) -> None:
+        self.mp_dir = _ensure_private_dir(mp_dir)
+        self.memory_file = self.mp_dir / "hermes-working-memory.json"
+        self.skills_dir = _ensure_private_dir(self.mp_dir / "learned-skills")
+        self.skills_index_file = self.mp_dir / "learned-skills-index.json"
+        self._lock = threading.Lock()
+
+    # ------------------------------------------------------------------
+    # Working Memory (2 compact cards)
+    # ------------------------------------------------------------------
+
+    def _default_memory_doc(self) -> dict[str, Any]:
+        return {
+            "contract": "EvaHermesWorkingMemory/v1",
+            "updated_at": _utc_now_iso(),
+            "environment_and_active_jobs": [],
+            "person_preferences": {},
+        }
+
+    def load_working_memory(self) -> dict[str, Any]:
+        raw = read_json_mtime_cached(self.memory_file)
+        if not isinstance(raw, dict):
+            return self._default_memory_doc()
+        env_raw = raw.get("environment_and_active_jobs")
+        env_items = [
+            str(x).strip()
+            for x in (env_raw if isinstance(env_raw, list) else [])
+            if isinstance(x, str) and str(x).strip()
+        ][:MAX_ENV_CARD_ITEMS]
+        prefs_raw = raw.get("person_preferences")
+        prefs: dict[str, list[str]] = {}
+        if isinstance(prefs_raw, dict):
+            for k, v in prefs_raw.items():
+                if not isinstance(k, str) or not isinstance(v, list):
+                    continue
+                pkey = normalize_person_key(k)
+                cleaned_v = [
+                    str(item).strip()
+                    for item in v
+                    if isinstance(item, str) and str(item).strip()
+                ][:MAX_PERSON_CARD_ITEMS]
+                if cleaned_v:
+                    prefs[pkey] = cleaned_v
+        return {
+            "contract": "EvaHermesWorkingMemory/v1",
+            "updated_at": str(raw.get("updated_at") or _utc_now_iso()),
+            "environment_and_active_jobs": env_items,
+            "person_preferences": prefs,
+        }
+
+    def _save_working_memory_unlocked(self, doc: dict[str, Any]) -> None:
+        doc["contract"] = "EvaHermesWorkingMemory/v1"
+        doc["updated_at"] = _utc_now_iso()
+        encoded = (json.dumps(doc, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        _atomic_write_private_bytes(self.memory_file, encoded)
+
+    @staticmethod
+    def _joined_chars(items: list[str]) -> int:
+        return sum(len(x) for x in items) + max(0, len(items) - 1) * 3
+
+    def _mutate_card_items(
+        self,
+        existing: list[str],
+        *,
+        operation: str,
+        entry_text: str,
+        match_or_replace: str,
+        max_chars: int,
+        max_items: int,
+    ) -> tuple[bool, list[str], str]:
+        clean_entry = re.sub(r"\s+", " ", (entry_text or "")).strip()
+        clean_match = re.sub(r"\s+", " ", (match_or_replace or "")).strip().lower()
+        if clean_entry and _contains_raw_secret(clean_entry):
+            return False, existing, "Geweigerd: sla nooit ruwe API-sleutels, tokens of wachtwoorden op in het werkgeheugen (gebruik de kluis)."
+
+        items = list(existing)
+        if operation == "verwijder_regel":
+            target = clean_match or clean_entry.lower()
+            if not target:
+                return False, existing, "Geef een zoekterm of tekst op om een regel uit de kaart te verwijderen."
+            kept = [x for x in items if target not in x.lower()]
+            if len(kept) == len(items):
+                return False, existing, f"Geen regel gevonden met '{target[:60]}'."
+            return True, kept, f"{len(items) - len(kept)} regel(s) opgeschoond."
+
+        if operation == "vervang_hele_kaart":
+            raw_lines = [
+                re.sub(r"\s+", " ", ln.lstrip("-*• ").strip())
+                for ln in (entry_text or "").splitlines()
+                if ln.strip()
+            ]
+            deduped: list[str] = []
+            seen: set[str] = set()
+            for ln in raw_lines[:max_items]:
+                if _contains_raw_secret(ln):
+                    return False, existing, "Geweigerd: ruwe secret gedetecteerd."
+                if ln.lower() not in seen:
+                    seen.add(ln.lower())
+                    deduped.append(ln)
+            used = self._joined_chars(deduped)
+            if used > max_chars:
+                return (
+                    False,
+                    existing,
+                    f"Kaart overschrijdt de limiet ({used}/{max_chars} tekens). Maak de punten compacter.",
+                )
+            return True, deduped, f"Kaart vervangen ({len(deduped)} regels, {used}/{max_chars} tekens)."
+
+        # Default: voeg_toe_of_werk_bij
+        if not clean_entry:
+            return False, existing, "Geef een concrete tekst op voor het werkgeheugen."
+
+        replaced = False
+        topic_prefix = clean_entry.split(":", 1)[0].strip().lower() if ":" in clean_entry else ""
+        new_items: list[str] = []
+        for cur in items:
+            cur_low = cur.lower()
+            cur_prefix = cur.split(":", 1)[0].strip().lower() if ":" in cur else ""
+            if not replaced and (
+                (clean_match and clean_match in cur_low)
+                or (topic_prefix and len(topic_prefix) >= 4 and cur_prefix == topic_prefix)
+                or cur_low == clean_entry.lower()
+            ):
+                new_items.append(clean_entry)
+                replaced = True
+            else:
+                new_items.append(cur)
+        if not replaced:
+            if len(new_items) >= max_items:
+                return (
+                    False,
+                    existing,
+                    f"Kaart telt al het maximum van {max_items} regels. Verwijder of bundel eerst afgeronde punten.",
+                )
+            new_items.append(clean_entry)
+
+        used = self._joined_chars(new_items)
+        if used > max_chars:
+            return (
+                False,
+                existing,
+                f"Limiet bereikt ({used}/{max_chars} tekens). Schoon eerst afgeronde klussen op of formuleer korter.",
+            )
+        verb = "bijgewerkt" if replaced else "toegevoegd"
+        return True, new_items, f"Werkgeheugen {verb} ({used}/{max_chars} tekens in gebruik)."
+
+    def update_environment_card(
+        self,
+        *,
+        operation: str = "voeg_toe_of_werk_bij",
+        entry_text: str = "",
+        match_or_replace: str = "",
+    ) -> dict[str, Any]:
+        with self._lock:
+            doc = self.load_working_memory()
+            ok, updated, msg = self._mutate_card_items(
+                doc["environment_and_active_jobs"],
+                operation=operation,
+                entry_text=entry_text,
+                match_or_replace=match_or_replace,
+                max_chars=MAX_ENV_CARD_CHARS,
+                max_items=MAX_ENV_CARD_ITEMS,
+            )
+            if ok:
+                doc["environment_and_active_jobs"] = updated
+                self._save_working_memory_unlocked(doc)
+            used = self._joined_chars(doc["environment_and_active_jobs"])
+            return {
+                "ok": ok,
+                "card": "environment_and_active_jobs",
+                "items": doc["environment_and_active_jobs"],
+                "used_chars": used,
+                "max_chars": MAX_ENV_CARD_CHARS,
+                "summary_nl": msg,
+                "message_nl": msg,
+            }
+
+    def update_person_card(
+        self,
+        *,
+        person_key: str = "owner",
+        operation: str = "voeg_toe_of_werk_bij",
+        entry_text: str = "",
+        match_or_replace: str = "",
+    ) -> dict[str, Any]:
+        pkey = normalize_person_key(person_key)
+        with self._lock:
+            doc = self.load_working_memory()
+            prefs = dict(doc.get("person_preferences") or {})
+            cur_list = list(prefs.get(pkey) or [])
+            ok, updated, msg = self._mutate_card_items(
+                cur_list,
+                operation=operation,
+                entry_text=entry_text,
+                match_or_replace=match_or_replace,
+                max_chars=MAX_PERSON_CARD_CHARS,
+                max_items=MAX_PERSON_CARD_ITEMS,
+            )
+            if ok:
+                if updated:
+                    prefs[pkey] = updated
+                else:
+                    prefs.pop(pkey, None)
+                doc["person_preferences"] = prefs
+                self._save_working_memory_unlocked(doc)
+            final_list = list(prefs.get(pkey) or [])
+            used = self._joined_chars(final_list)
+            return {
+                "ok": ok,
+                "card": "person_preferences",
+                "person_key": pkey,
+                "items": final_list,
+                "used_chars": used,
+                "max_chars": MAX_PERSON_CARD_CHARS,
+                "summary_nl": msg,
+                "message_nl": msg,
+            }
+
+    def status_snapshot(self, *, person_key: str | None = None) -> dict[str, Any]:
+        doc = self.load_working_memory()
+        env_items = doc["environment_and_active_jobs"]
+        prefs = doc["person_preferences"]
+        if person_key is not None:
+            pkey = normalize_person_key(person_key)
+            scoped_prefs = {pkey: list(prefs.get(pkey) or [])}
+        else:
+            scoped_prefs = prefs
+        skills = self.list_skills()
+        return {
+            "ok": True,
+            "contract": "EvaHermesWorkingMemory/v1",
+            "environment_and_active_jobs": {
+                "items": env_items,
+                "used_chars": self._joined_chars(env_items),
+                "max_chars": MAX_ENV_CARD_CHARS,
+            },
+            "person_preferences": {
+                k: {
+                    "items": v,
+                    "used_chars": self._joined_chars(v),
+                    "max_chars": MAX_PERSON_CARD_CHARS,
+                }
+                for k, v in scoped_prefs.items()
+            },
+            "skills_count": len(skills),
+            "skills": skills,
+            "summary_nl": (
+                f"Werkgeheugen geladen ({len(env_items)} klus/omgevingsregels, "
+                f"{len(skills)} herbruikbare skills)."
+            ),
+        }
+
+    # ------------------------------------------------------------------
+    # Self-Learning On-Demand Skills Library
+    # ------------------------------------------------------------------
+
+    def _load_skills_index(self) -> dict[str, dict[str, Any]]:
+        raw = read_json_mtime_cached(self.skills_index_file)
+        if not isinstance(raw, dict):
+            return {}
+        skills_raw = raw.get("skills")
+        if not isinstance(skills_raw, dict):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for sid, meta in skills_raw.items():
+            if isinstance(sid, str) and _SKILL_ID_RE.match(sid) and isinstance(meta, dict):
+                out[sid] = dict(meta)
+        return out
+
+    def _save_skills_index_unlocked(self, skills_map: dict[str, dict[str, Any]]) -> None:
+        payload = {
+            "contract": "EvaLearnedSkillsIndex/v1",
+            "updated_at": _utc_now_iso(),
+            "skills": skills_map,
+        }
+        encoded = (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        _atomic_write_private_bytes(self.skills_index_file, encoded)
+
+    def list_skills(self) -> list[dict[str, Any]]:
+        skills_map = self._load_skills_index()
+        rows = sorted(
+            skills_map.values(),
+            key=lambda x: str(x.get("updated_at") or ""),
+            reverse=True,
+        )
+        return [
+            {
+                "skill_id": str(r.get("skill_id") or ""),
+                "title": str(r.get("title") or ""),
+                "triggers": list(r.get("triggers") or []),
+                "summary": str(r.get("summary") or ""),
+                "version": int(r.get("version") or 1),
+                "usage_count": int(r.get("usage_count") or 0),
+                "updated_at": str(r.get("updated_at") or ""),
+            }
+            for r in rows
+            if r.get("skill_id")
+        ]
+
+    def save_skill(
+        self,
+        *,
+        skill_id: str,
+        title: str,
+        triggers: list[str] | str,
+        summary: str,
+        content_md: str,
+    ) -> dict[str, Any]:
+        sid = _slugify_skill_id(skill_id or title)
+        clean_title = re.sub(r"\s+", " ", (title or sid)).strip()[:100]
+        clean_summary = re.sub(r"\s+", " ", (summary or clean_title)).strip()[:200]
+        clean_md = (content_md or "").strip()
+        if not clean_md:
+            return {"ok": False, "message_nl": "Geef het concrete stappenplan/recept op in `inhoud_of_stappenplan`."}
+        if len(clean_md) > MAX_SKILL_MARKDOWN_CHARS:
+            return {
+                "ok": False,
+                "message_nl": f"Skill-inhoud is te groot ({len(clean_md)}/{MAX_SKILL_MARKDOWN_CHARS} tekens). Houd het recept compact.",
+            }
+        if _contains_raw_secret(clean_md) or _contains_raw_secret(clean_summary):
+            return {
+                "ok": False,
+                "message_nl": "Geweigerd: sla geen ruwe wachtwoorden of API-sleutels op in een skill (verwijs naar het kluis-ID).",
+            }
+
+        if isinstance(triggers, str):
+            raw_trigs = [t.strip() for t in re.split(r"[,;\n]+", triggers) if t.strip()]
+        else:
+            raw_trigs = [str(t).strip() for t in triggers if str(t).strip()]
+        norm_trigs: list[str] = []
+        seen_t: set[str] = set()
+        for t in raw_trigs[:10]:
+            tl = t.lower()[:60]
+            if tl and tl not in seen_t:
+                seen_t.add(tl)
+                norm_trigs.append(tl)
+        if not norm_trigs:
+            norm_trigs = [w for w in re.split(r"\W+", clean_title.lower()) if len(w) >= 3 and w not in _STOPWORDS_NL][:5]
+
+        with self._lock:
+            skills_map = self._load_skills_index()
+            if sid not in skills_map and len(skills_map) >= MAX_SKILLS_COUNT:
+                return {
+                    "ok": False,
+                    "message_nl": f"Skills-bibliotheek bevat al {MAX_SKILLS_COUNT} skills; verwijder of bundel eerst een verouderde skill.",
+                }
+            prev = skills_map.get(sid)
+            version = (int(prev.get("version") or 1) + 1) if isinstance(prev, dict) else 1
+            usage_count = int(prev.get("usage_count") or 0) if isinstance(prev, dict) else 0
+            now_iso = _utc_now_iso()
+
+            md_path = self.skills_dir / f"{sid}.md"
+            header = (
+                f"# {clean_title}\n"
+                f"- **Skill-ID:** `{sid}` (v{version})\n"
+                f"- **Triggers:** {', '.join(norm_trigs)}\n"
+                f"- **Samenvatting:** {clean_summary}\n\n"
+            )
+            full_doc = clean_md if clean_md.lstrip().startswith("# ") else (header + clean_md)
+            _atomic_write_private_bytes(md_path, (full_doc.rstrip() + "\n").encode("utf-8"))
+
+            meta = {
+                "skill_id": sid,
+                "title": clean_title,
+                "triggers": norm_trigs,
+                "summary": clean_summary,
+                "version": version,
+                "usage_count": usage_count,
+                "updated_at": now_iso,
+            }
+            skills_map[sid] = meta
+            self._save_skills_index_unlocked(skills_map)
+
+        verb = "bijgewerkt naar v" + str(version) if version > 1 else "opgeslagen"
+        msg = f"Herbruikbare skill '{clean_title}' (`{sid}`) {verb}."
+        return {
+            "ok": True,
+            "skill": meta,
+            "summary_nl": msg,
+            "message_nl": msg,
+        }
+
+    def load_skill(self, skill_id_or_query: str, *, bump_usage: bool = True) -> dict[str, Any]:
+        target = (skill_id_or_query or "").strip()
+        if not target:
+            return {"ok": False, "message_nl": "Geef een `skill_id` of zoekterm op om te laden."}
+        sid_candidate = _slugify_skill_id(target)
+        with self._lock:
+            skills_map = self._load_skills_index()
+            meta = skills_map.get(target.lower()) or skills_map.get(sid_candidate)
+            if meta is None:
+                matches = self.match_skills_for_text(target, limit=1, max_chars_per_skill=MAX_SKILL_MARKDOWN_CHARS)
+                if matches:
+                    meta = skills_map.get(matches[0]["skill_id"])
+            if meta is None:
+                return {
+                    "ok": False,
+                    "available_skills": [s["skill_id"] for s in self.list_skills()[:16]],
+                    "message_nl": f"Geen skill gevonden voor '{target[:60]}'.",
+                }
+            sid = str(meta["skill_id"])
+            md_path = self.skills_dir / f"{sid}.md"
+            content = read_text_mtime_cached(md_path) or ""
+            if bump_usage:
+                meta = dict(meta)
+                meta["usage_count"] = int(meta.get("usage_count") or 0) + 1
+                skills_map[sid] = meta
+                self._save_skills_index_unlocked(skills_map)
+        return {
+            "ok": True,
+            "skill": meta,
+            "content_md": content,
+            "summary_nl": f"Skill '{meta.get('title')}' (`{sid}`, v{meta.get('version', 1)}) on-demand geladen.",
+            "message_nl": f"Skill '{meta.get('title')}' geladen.",
+        }
+
+    def delete_skill(self, skill_id: str) -> dict[str, Any]:
+        sid = _slugify_skill_id(skill_id)
+        with self._lock:
+            skills_map = self._load_skills_index()
+            target_id = skill_id.strip().lower() if skill_id.strip().lower() in skills_map else sid
+            if target_id not in skills_map:
+                return {"ok": False, "message_nl": f"Skill '{skill_id}' bestaat niet."}
+            removed = skills_map.pop(target_id)
+            self._save_skills_index_unlocked(skills_map)
+            (self.skills_dir / f"{target_id}.md").unlink(missing_ok=True)
+        msg = f"Skill '{removed.get('title', target_id)}' verwijderd."
+        return {"ok": True, "removed_skill_id": target_id, "summary_nl": msg, "message_nl": msg}
+
+    def compact_catalog_line(self, *, max_skills: int = 14) -> str:
+        skills = self.list_skills()[:max_skills]
+        if not skills:
+            return ""
+        parts = []
+        for s in skills:
+            trigs = ", ".join((s.get("triggers") or [])[:3])
+            parts.append(f"{s['skill_id']} ({s['title']}{': ' + trigs if trigs else ''})")
+        return (
+            "Zelfgeleerde on-demand Skills-bibliotheek (laad volledig stappenplan alleen wanneer nodig via "
+            "`beheer_werkgeheugen_en_skills(actie='laad_skill', doel_of_skill_id=...)`): "
+            + " ; ".join(parts)
+        )
+
+    def match_skills_for_text(
+        self,
+        query_text: str,
+        *,
+        limit: int = 2,
+        max_chars_per_skill: int = 1600,
+    ) -> list[dict[str, Any]]:
+        """Fast `<0.2ms` mtime-cached trigger matcher; loads `.md` ONLY for genuinely matching skills."""
+        q_low = (query_text or "").strip().lower()
+        if len(q_low) < 4:
+            return []
+        q_tokens = {
+            w
+            for w in re.split(r"\W+", q_low)
+            if len(w) >= 3 and w not in _STOPWORDS_NL
+        }
+        if not q_tokens:
+            return []
+
+        skills_map = self._load_skills_index()
+        if not skills_map:
+            return []
+
+        scored: list[tuple[int, dict[str, Any]]] = []
+        for sid, meta in skills_map.items():
+            score = 0
+            title_low = str(meta.get("title") or "").lower()
+            summary_low = str(meta.get("summary") or "").lower()
+            sid_words = set(re.split(r"[_-]+", sid.lower()))
+            if sid.lower() in q_low:
+                score += 80
+            if title_low and len(title_low) >= 4 and title_low in q_low:
+                score += 70
+            for trig in meta.get("triggers") or []:
+                trig_low = str(trig).strip().lower()
+                if not trig_low:
+                    continue
+                if trig_low in q_low:
+                    score += 45 if " " in trig_low else 30
+                else:
+                    trig_toks = {w for w in re.split(r"\W+", trig_low) if len(w) >= 3 and w not in _STOPWORDS_NL}
+                    overlap = len(q_tokens & trig_toks)
+                    if overlap >= 2:
+                        score += overlap * 18
+            hay_toks = (
+                {w for w in re.split(r"\W+", f"{title_low} {summary_low}") if len(w) >= 3 and w not in _STOPWORDS_NL}
+                | sid_words
+            )
+            score += len(q_tokens & hay_toks) * 12
+            if score >= 28:
+                scored.append((score, meta))
+
+        if not scored:
+            return []
+        scored.sort(key=lambda pair: (-pair[0], str(pair[1].get("updated_at") or "")))
+        results: list[dict[str, Any]] = []
+        for score, meta in scored[: max(1, limit)]:
+            sid = str(meta["skill_id"])
+            md = (read_text_mtime_cached(self.skills_dir / f"{sid}.md") or "").strip()
+            if not md:
+                continue
+            results.append(
+                {
+                    "skill_id": sid,
+                    "title": str(meta.get("title") or sid),
+                    "version": int(meta.get("version") or 1),
+                    "score": score,
+                    "content_md": md[:max_chars_per_skill],
+                }
+            )
+        return results
+
+
+def render_prompt_prefix_working_memory(*, mp_dir: Path, principal_id: str, audience_kind: str) -> str:
+    """Render Eva's deterministic prompt-prefix Working Memory (`<0.1ms` mtime-cached) with strict person isolation."""
+    if audience_kind != "private_person":
+        return ""
+    if is_guest_mode_active_in_mp_dir(mp_dir):
+        return ""
+    person_key = resolve_principal_person_key(principal_id, mp_dir)
+    if person_key is None:
+        return ""
+
+    raw = read_json_mtime_cached(mp_dir / "hermes-working-memory.json")
+    if not isinstance(raw, dict):
+        return ""
+
+    sections: list[str] = []
+    if person_key == "owner":
+        env_raw = raw.get("environment_and_active_jobs")
+        if isinstance(env_raw, list):
+            env_lines = [str(x).strip()[:280] for x in env_raw[:MAX_ENV_CARD_ITEMS] if isinstance(x, str) and str(x).strip()]
+            if env_lines:
+                sections.append(
+                    "Kaart 1 — Omgeving & lopende klussen (door jou zelf actueel gehouden via `beheer_werkgeheugen_en_skills`):\n"
+                    + "\n".join(f"  - {ln}" for ln in env_lines)
+                )
+
+    prefs_map = raw.get("person_preferences")
+    if isinstance(prefs_map, dict):
+        person_list = prefs_map.get(person_key)
+        if isinstance(person_list, list):
+            pref_lines = [
+                str(x).strip()[:240]
+                for x in person_list[:MAX_PERSON_CARD_ITEMS]
+                if isinstance(x, str) and str(x).strip()
+            ]
+            if pref_lines:
+                sections.append(
+                    f"Kaart 2 — Werkvoorkeuren voor deze persoon ({person_key}, strikt persoonlijk):\n"
+                    + "\n".join(f"  - {ln}" for ln in pref_lines)
+                )
+
+    if not sections:
+        return ""
+    return "Parate Hermes-werkgeheugenkaarten (stabiel prefix):\n" + "\n".join(sections) + "\n\n"
