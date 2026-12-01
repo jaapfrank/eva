@@ -102,6 +102,7 @@ from eva.adapters.model.openai_codex_provider import (
     CodexProviderError,
     OpenAICodexProvider,
     OpenAICodexProviderSettings,
+    RawUsageAttestation,
 )
 from eva.contracts.canonical_json import canonical_json_bytes
 from eva.contracts.runtime_budget import RuntimeResourceBudget

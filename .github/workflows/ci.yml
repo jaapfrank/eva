@@ -49,8 +49,8 @@ jobs:
               echo "No Python files changed in this PR."
             fi
           fi
-          echo "::group::Repo-wide critical Ruff audit (informational until legacy baseline is 0)"
-          uvx ruff check --select E9,F63,F7,F82 src || true
+          echo "::group::Repo-wide critical Ruff check (E9,F63,F7,F82)"
+          uvx ruff check --select E9,F63,F7,F82 src
           echo "::endgroup::"
 
       - name: Secret and credential leak guard
