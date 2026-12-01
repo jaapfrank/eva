@@ -155,8 +155,8 @@ def _load_owner_person_card_voice_lines() -> list[str]:
     return out
 
 
-def clean_spoken_dutch(text: str) -> str:
-    """Clean markdown, URLs, and emojis so neural TTS reads warm, natural Dutch prose."""
+def clean_spoken_dutch(text: str, *, max_chars: int = 12000) -> str:
+    """Clean markdown, URLs, and emojis so neural TTS reads warm, natural Dutch prose without mid-sentence truncation."""
     cleaned = re.sub(r"```[\s\S]*?```", " ", text or "")
     cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
     cleaned = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", cleaned)
@@ -168,15 +168,75 @@ def clean_spoken_dutch(text: str) -> str:
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if not re.search(r"[A-Za-z0-9À-ÿ]", cleaned):
         return ""
-    return cleaned[:1400]
+    if len(cleaned) <= max_chars:
+        return cleaned
+    clipped = cleaned[:max_chars]
+    last_sent = max(clipped.rfind(". "), clipped.rfind("! "), clipped.rfind("? "))
+    if last_sent >= max_chars // 2:
+        return clipped[: last_sent + 1].strip()
+    last_space = clipped.rfind(" ")
+    return (clipped[:last_space] if last_space > 0 else clipped).strip()
+
+
+def split_spoken_dutch_chunks(text: str, *, max_chunk_chars: int = 440) -> list[str]:
+    """Split arbitrarily long spoken Dutch prose on clean sentence boundaries (`~350-480` chars per chunk)."""
+    clean = clean_spoken_dutch(text, max_chars=12000)
+    if not clean:
+        return []
+    bound = max(120, max_chunk_chars)
+    if len(clean) <= bound:
+        return [clean]
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean) if s.strip()]
+    chunks: list[str] = []
+    current = ""
+    for sent in sentences:
+        if not current:
+            if len(sent) <= bound:
+                current = sent
+            else:
+                rem = sent
+                while len(rem) > bound:
+                    cut = rem.rfind(", ", 0, bound)
+                    if cut < bound // 3:
+                        cut = rem.rfind(" ", 0, bound)
+                    if cut <= 0:
+                        cut = bound
+                    else:
+                        cut += 1 if rem[cut] == "," else 0
+                    chunks.append(rem[:cut].strip())
+                    rem = rem[cut:].strip()
+                current = rem
+        elif len(current) + 1 + len(sent) <= bound:
+            current = f"{current} {sent}"
+        else:
+            chunks.append(current)
+            if len(sent) <= bound:
+                current = sent
+            else:
+                rem = sent
+                while len(rem) > bound:
+                    cut = rem.rfind(", ", 0, bound)
+                    if cut < bound // 3:
+                        cut = rem.rfind(" ", 0, bound)
+                    if cut <= 0:
+                        cut = bound
+                    else:
+                        cut += 1 if rem[cut] == "," else 0
+                    chunks.append(rem[:cut].strip())
+                    rem = rem[cut:].strip()
+                current = rem
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def synthesize_neural_dutch_mp3(text: str, *, voice: str = "nl-NL-FennaNeural") -> tuple[bytes, str] | None:
-    """Synthesize warm, natural female Dutch neural audio (`nl-NL-FennaNeural`) with bounded RAM cache."""
-    clean = clean_spoken_dutch(text)
-    if not clean:
+    """Synthesize warm, natural female Dutch neural audio (`nl-NL-FennaNeural`) across sentence chunks with bounded RAM cache."""
+    chunks_txt = split_spoken_dutch_chunks(text, max_chunk_chars=650)
+    if not chunks_txt:
         return None
-    cache_key = f"{voice}:{clean}"
+    full_key = " ".join(chunks_txt)
+    cache_key = f"{voice}:{full_key}"
     with _NEURAL_TTS_CACHE_LOCK:
         cached = _NEURAL_TTS_CACHE.get(cache_key)
         if cached is not None:
@@ -193,12 +253,13 @@ def synthesize_neural_dutch_mp3(text: str, *, voice: str = "nl-NL-FennaNeural") 
         for cand_voice in voices_to_try:
             try:
                 async def _synth_bytes(v_name: str = cand_voice) -> bytes:
-                    comm = edge_tts.Communicate(clean, voice=v_name, rate="+4%")
-                    chunks: list[bytes] = []
-                    async for chunk in comm.stream():
-                        if chunk.get("type") == "audio" and chunk.get("data"):
-                            chunks.append(chunk["data"])
-                    return b"".join(chunks)
+                    parts: list[bytes] = []
+                    for piece in chunks_txt:
+                        comm = edge_tts.Communicate(piece, voice=v_name, rate="+4%")
+                        async for chunk in comm.stream():
+                            if chunk.get("type") == "audio" and chunk.get("data"):
+                                parts.append(chunk["data"])
+                    return b"".join(parts)
 
                 audio_bytes = asyncio.run(_synth_bytes())
                 if len(audio_bytes) >= 256:
@@ -211,9 +272,10 @@ def synthesize_neural_dutch_mp3(text: str, *, voice: str = "nl-NL-FennaNeural") 
         return None
 
     with _NEURAL_TTS_CACHE_LOCK:
-        _NEURAL_TTS_CACHE[cache_key] = audio_bytes
-        while len(_NEURAL_TTS_CACHE) > _MAX_TTS_CACHE_ITEMS:
-            _NEURAL_TTS_CACHE.popitem(last=False)
+        if len(audio_bytes) <= 512_000:
+            _NEURAL_TTS_CACHE[cache_key] = audio_bytes
+            while len(_NEURAL_TTS_CACHE) > _MAX_TTS_CACHE_ITEMS:
+                _NEURAL_TTS_CACHE.popitem(last=False)
     return audio_bytes, "audio/mpeg"
 
 

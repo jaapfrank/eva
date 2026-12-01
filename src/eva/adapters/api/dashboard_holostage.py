@@ -3681,22 +3681,48 @@ def install_dashboard_holostage(
                         obs_ledger.record_reflex_hit(latency_ms=reflex_ms)
                     if shield_active:
                         return
+                    active_hh_map: dict[str, dict[str, Any]] = {}
+                    try:
+                        from datetime import UTC, datetime
+
+                        active_hh_map = mgr.biometrics.speaker._active_household_map(
+                            datetime.now(UTC).replace(microsecond=0)
+                        )
+                    except Exception:
+                        active_hh_map = {}
+
                     matched_member: str | None = None
                     if (
                         isinstance(speaker_match, dict)
                         and speaker_match.get("status") == "household_voice_candidate"
                     ):
                         raw_mid = str(speaker_match.get("member_id") or "").strip()
-                        if raw_mid == "jaap":
-                            raw_mid = "owner-jaap"
-                        elif raw_mid == "lola":
-                            raw_mid = "family-lola"
-                        if raw_mid.startswith(("owner-", "family-")):
+                        if raw_mid in active_hh_map:
                             matched_member = raw_mid
+                        elif raw_mid:
+                            raw_low = raw_mid.lower()
+                            for cand_id, cand_info in active_hh_map.items():
+                                cand_disp = str(cand_info.get("display_name") or "").strip().lower()
+                                cand_short = cand_id.removeprefix("owner-").removeprefix("family-").lower()
+                                if raw_low in {cand_disp, cand_short}:
+                                    matched_member = cand_id
+                                    break
+                            if matched_member is None and raw_mid.startswith(("owner-", "family-")):
+                                matched_member = raw_mid
                     elif viewer.kind == "owner" or viewer.allow_owner_voice:
-                        matched_member = "owner-jaap"
+                        matched_member = next(
+                            (
+                                cid
+                                for cid, cinfo in active_hh_map.items()
+                                if cinfo.get("role") in ("gezinshoofd", "owner") or cid.startswith("owner-")
+                            ),
+                            next(iter(active_hh_map), None),
+                        )
                     elif viewer.kind == "private_stage" and req_mode == "pocket":
-                        matched_member = "family-lola"
+                        matched_member = next(
+                            (cid for cid in active_hh_map if cid.startswith("family-")),
+                            None,
+                        )
                     if matched_member is not None:
                         obs_ledger.record_turn(
                             principal_id=matched_member,

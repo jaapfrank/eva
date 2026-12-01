@@ -209,6 +209,60 @@ def _fft_power_spectrum_512(windowed: list[float]) -> list[float]:
     return [re_buf[k] * re_buf[k] + im_buf[k] * im_buf[k] for k in range(FFT_SIZE // 2 + 1)]
 
 
+_ONNX_ECAPA_LOCK = threading.Lock()
+_ONNX_ECAPA_SESSION: Any | None = None
+_ONNX_ECAPA_PROBED_PATH: str | None = None
+
+
+def extract_ecapa192_onnx_if_available(pcm_bytes: bytes) -> tuple[float, ...] | None:
+    """Extract a 192-D neural ECAPA-TDNN speaker embedding via local ONNX Runtime when a model file is present."""
+    global _ONNX_ECAPA_SESSION, _ONNX_ECAPA_PROBED_PATH
+    if not isinstance(pcm_bytes, (bytes, bytearray)) or len(pcm_bytes) < 6400 or len(pcm_bytes) % 2 != 0:
+        return None
+    model_path_raw = os.environ.get("EVA_SPEAKER_ONNX_MODEL", "").strip()
+    if not model_path_raw:
+        default_cand = Path("/var/lib/eva2-local/models/ecapa_tdnn_192.onnx")
+        if default_cand.is_file():
+            model_path_raw = str(default_cand)
+    if not model_path_raw or not Path(model_path_raw).is_file():
+        return None
+    with _ONNX_ECAPA_LOCK:
+        if _ONNX_ECAPA_SESSION is None or _ONNX_ECAPA_PROBED_PATH != model_path_raw:
+            try:
+                import onnxruntime as ort  # type: ignore[import-not-found]
+
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = 2
+                opts.inter_op_num_threads = 1
+                _ONNX_ECAPA_SESSION = ort.InferenceSession(
+                    model_path_raw, sess_options=opts, providers=["CPUExecutionProvider"]
+                )
+                _ONNX_ECAPA_PROBED_PATH = model_path_raw
+            except Exception:
+                _ONNX_ECAPA_SESSION = None
+                _ONNX_ECAPA_PROBED_PATH = model_path_raw
+                return None
+        sess = _ONNX_ECAPA_SESSION
+    if sess is None:
+        return None
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+
+        wav = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32) / 32768.0
+        peak = float(np.max(np.abs(wav)))
+        if peak < 0.01:
+            return None
+        wav = (wav / peak).reshape(1, -1)
+        in_name = sess.get_inputs()[0].name
+        out = sess.run(None, {in_name: wav})[0]
+        flat = [float(x) for x in np.asarray(out).reshape(-1)]
+        if len(flat) == ECAPA_VOICEPRINT_DIM:
+            return _normalize_vector(flat, ECAPA_VOICEPRINT_DIM)
+    except Exception:
+        return None
+    return None
+
+
 def extract_pcm16_voiceprint(pcm_bytes: bytes) -> tuple[tuple[float, ...], dict[str, Any]]:
     """Extract a gain-invariant 64-D Mel-cepstral + prosodic voiceprint from 16 kHz mono s16le PCM."""
     if not isinstance(pcm_bytes, (bytes, bytearray)) or len(pcm_bytes) < 6400:
@@ -436,16 +490,28 @@ class LocalSpeakerBiometrics:
         ts = _utc_now(now)
         allowed = self._active_household_map(ts)
         if member_id not in allowed:
-            raise PermissionError("Steminscriptie is uitsluitend toegestaan voor actieve gezinsleden (Jaap & Lola)")
+            raise PermissionError("Steminscriptie is uitsluitend toegestaan voor actieve gezinsleden")
         vec, meta = extract_pcm16_voiceprint(pcm_bytes)
-        return self._upsert_vector(
+        disp = str(allowed[member_id]["display_name"])
+        res = self._upsert_vector(
             member_id=member_id,
-            display_name=str(allowed[member_id]["display_name"]),
+            display_name=disp,
             space="dsp64",
             vector=vec,
             meta=meta,
             now=ts,
         )
+        ecapa_vec = extract_ecapa192_onnx_if_available(pcm_bytes)
+        if ecapa_vec is not None:
+            res = self._upsert_vector(
+                member_id=member_id,
+                display_name=disp,
+                space="ecapa192",
+                vector=ecapa_vec,
+                meta={**meta, "source": "ecapa192_onnx"},
+                now=ts,
+            )
+        return res
 
     def enroll_embedding(
         self, *, member_id: str, embedding: list[float] | tuple[float, ...], now: datetime | None = None
@@ -453,7 +519,7 @@ class LocalSpeakerBiometrics:
         ts = _utc_now(now)
         allowed = self._active_household_map(ts)
         if member_id not in allowed:
-            raise PermissionError("Steminscriptie is uitsluitend toegestaan voor actieve gezinsleden (Jaap & Lola)")
+            raise PermissionError("Steminscriptie is uitsluitend toegestaan voor actieve gezinsleden")
         dim = len(embedding) if isinstance(embedding, (list, tuple)) else 0
         if dim not in (NATIVE_VOICEPRINT_DIM, ECAPA_VOICEPRINT_DIM):
             raise ValueError("Stem-embedding moet 64-D (DSP) of 192-D (ECAPA-TDNN) zijn")
@@ -500,11 +566,21 @@ class LocalSpeakerBiometrics:
             else:
                 count = 1
                 new_vec = vector
-            # Retain up to 6 per-microphone/room exemplars alongside centroid so cross-device matching stays sharp!
-            prev_exemplars.append(rounded_new)
+            # Retain up to 10 acoustically diverse per-microphone/room exemplars alongside centroid!
+            replaced_close = False
+            for idx, ex in enumerate(prev_exemplars):
+                ex_norm = _normalize_vector(ex, dim)
+                sim = sum(a * b for a, b in zip(vector, ex_norm))
+                if sim >= 0.975:
+                    blended_ex = _normalize_vector([ex_norm[i] * 0.5 + vector[i] * 0.5 for i in range(dim)], dim)
+                    prev_exemplars[idx] = [round(v, 6) for v in blended_ex]
+                    replaced_close = True
+                    break
+            if not replaced_close:
+                prev_exemplars.append(rounded_new)
             spaces[space] = {
                 "vector": [round(v, 6) for v in new_vec],
-                "exemplars": prev_exemplars[-6:],
+                "exemplars": prev_exemplars[-10:],
                 "samples": count,
                 "updated_at": _iso(now),
             }
@@ -542,6 +618,12 @@ class LocalSpeakerBiometrics:
     def match_pcm(self, pcm_bytes: bytes, *, now: datetime | None = None) -> dict[str, Any]:
         ts = _utc_now(now)
         vec, meta = extract_pcm16_voiceprint(pcm_bytes)
+        ecapa_vec = extract_ecapa192_onnx_if_available(pcm_bytes)
+        if ecapa_vec is not None:
+            ecapa_res = self._match_vector(ecapa_vec, space="ecapa192", now=ts)
+            if ecapa_res.get("status") != "unconfigured":
+                ecapa_res["voiced_frames"] = meta["voiced_frames"]
+                return ecapa_res
         res = self._match_vector(vec, space="dsp64", now=ts)
         res["voiced_frames"] = meta["voiced_frames"]
         return res
