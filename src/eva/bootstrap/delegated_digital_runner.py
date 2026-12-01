@@ -8,6 +8,7 @@ from contextlib import suppress, nullcontext
 from datetime import UTC, datetime, timedelta
 import hashlib
 import json
+from typing import Any
 
 from eva.adapters.connectors.delegated_completion import (
     completed_tool_evidence, recoverable_completion_context,
@@ -42,6 +43,12 @@ class _DigitalBudgetExceeded(ConversationConflict):
 
 class _UnfinishedWorkPlan(ConversationConflict):
     """Preserved progress exists, but this bounded attempt cannot finish it."""
+
+
+_INTERNAL_TOOL_REJECTION_MARKER = (
+    "Die stap is nog niet gestart omdat mijn eigen zoek- of toolopdracht intern niet goed was "
+    "opgebouwd."
+)
 
 
 class _BlockedWorkPlan(_UnfinishedWorkPlan):
@@ -143,7 +150,7 @@ class _TaskModel:
             "Bewaarde bijsturing van de eigenaar, in volgorde; latere correcties vervangen eerdere alleen waar ze botsen: "
             + item["instruction"] for index, item in enumerate(corrections)
             if latest_instruction[item["instruction"]] == index)
-        self.continuation_feedback = ()
+        self.continuation_feedback: tuple[str, ...] = ()
         self.browser_context = browser_context
         self.budget_context = budget_context
         self.attempt_work_id = attempt_work_id
@@ -203,7 +210,10 @@ class _TaskModel:
             "op verzoek of in het gevraagde document. Geen werkverslag, taaknummers, "
             "bewijsjargon, keuzemenu of herhaalde geruststelling. Benoem bij vastlopen de "
             "concrete oorzaak en het gedane werk; laat de bewoner geen taakstatus opzoeken "
-            "of opnieuw vragen wat er misging. ")
+            "of opnieuw vragen wat er misging. "
+            "Gebruik beschikbare directe systeem-, bron- of kluistools zonder onnodige omwegen; "
+            "als een echte eigenaarshandeling nodig is (zoals zelf inloggen via een officiële link), "
+            "markeer die stap als blocked met de directe link of concrete vervolgstap. ")
 
     def generate(self, *args, self_context=(), **kwargs):
         availability = () if self.browser_context is None else self.browser_context()
@@ -760,6 +770,29 @@ class DelegatedDigitalRunner:
                     while True:
                         reply = conversation.respond(source, before_step=checkpoint, model_journal=journal)
                         authorize(source)
+                        if _INTERNAL_TOOL_REJECTION_MARKER in (reply.text or ""):
+                            turn_ref: Any = source
+                            actual = journal.model_usage(turn_ref)
+                            checkpoint(turn_ref, actual)
+                            rej_key = ("tool_rejection", actions.calls)
+                            if rej_key in prompted_states:
+                                raise _UnfinishedWorkPlan("background task stopped on invalid tool call arguments")
+                            if actual.measurement != "measured":
+                                raise _UnfinishedWorkPlan("remaining attempt usage is not measured")
+                            if ((actual.model_attempts or 0) >= spec.grant.maximum_model_runs
+                                    or (actual.input_tokens or 0) >= spec.grant.maximum_input_tokens
+                                    or (actual.output_tokens or 0) >= spec.grant.maximum_output_tokens
+                                    or actions.calls >= spec.grant.maximum_tool_calls
+                                    or actions.dispatches >= spec.grant.maximum_tool_calls):
+                                raise _DigitalBudgetExceeded("remaining attempt budget cannot recover invalid tool call")
+                            prompted_states.add(rej_key)
+                            task_model.continuation_feedback = (
+                                "Je vorige tool-aanroep is geweigerd op ongeldige argumenten. "
+                                "Herstel de argumenten of kies een andere toegestane tool met geldige, "
+                                "concrete waarden en voer de opdracht alsnog uit. Sluit nooit af met "
+                                "een interne foutmelding over een niet-gestarte toolopdracht.",
+                            )
+                            continue
                         pending_packages = {}
                         for receipt in actions.receipts:
                             value = receipt.output.get('operation_result', {})
@@ -848,6 +881,8 @@ class DelegatedDigitalRunner:
             authorize(source)
             if not _has_completed_tool_evidence(actions.receipts):
                 raise _UnfinishedWorkPlan("background task lacks verified completed tool results")
+            if _INTERNAL_TOOL_REJECTION_MARKER in (reply.text or ""):
+                raise _UnfinishedWorkPlan("background task ended with internal tool rejection text")
             if actual.measurement != "measured":
                 raise ConversationConflict("background model token usage is incomplete")
             result = DelegatedDigitalWorkResult(contract="DelegatedDigitalWorkResult/v4", schema_version=4,
