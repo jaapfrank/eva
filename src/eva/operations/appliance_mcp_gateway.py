@@ -1342,7 +1342,8 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "- `actie='werk_persoonsvoorkeur_bij'`: bewaar, wijzig of verwijder een duurzame voorkeur voor één specifieke persoon (`persoon_sleutel='owner'` of `'person:<id>'`, strikt gescheiden per persoonsgrens, max 900 tekens). "
             "- `actie='bewaar_skill'`: leg na het oplossen van een meerstaps klus of integratie het bewezen stappenplan vast als herbruikbare Markdown-skill (`doel_of_skill_id`, `titel`, `triggers_komma`, `inhoud_of_stappenplan`), of werk een bestaande skill bij naar een nieuwe versie. "
             "- `actie='laad_skill'`: laad het volledige stappenplan van een eerder geleerde skill on-demand in het gesprek. "
-            "- `actie='verwijder_skill'`: verwijder een verouderde skill."
+            "- `actie='verwijder_skill'`: verwijder een verouderde skill. "
+            "- `actie='slaap_consolidatie_en_fase5b'`: draai de Letta-stijl geheugenconsolidatie (0 LLM-tokens) en bekijk de 7-daagse Fase 5B acceptatiestatus (#16)."
         ),
         "completion_guidance": (
             "Bevestig kort en natuurlijk wat je hebt uitgevoerd of bijgewerkt zonder technische JSON-velden op te sommen."
@@ -1359,6 +1360,7 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                         "bewaar_skill",
                         "laad_skill",
                         "verwijder_skill",
+                        "slaap_consolidatie_en_fase5b",
                     ],
                 },
                 "operatie": {
@@ -6168,6 +6170,15 @@ with sync_playwright() as pw:
             if res.get("ok"):
                 self._sync_unified_skills_index()
             return res
+        if actie == "slaap_consolidatie_en_fase5b":
+            from eva.operations.sleep_time_consolidation import SleepTimeConsolidator
+
+            consolidator = SleepTimeConsolidator(self.runtime_root)
+            if doel_id.lower() in ("status", "alleen_status", "read"):
+                return consolidator.status()
+            out = consolidator.run_consolidation(manual=True)
+            self._sync_unified_skills_index()
+            return out
         return {"ok": False, "message_nl": f"Onbekende actie '{actie}' voor beheer_werkgeheugen_en_skills."}
 
 

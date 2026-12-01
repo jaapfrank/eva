@@ -52,6 +52,12 @@ def main(argv: list[str] | None = None) -> int:
         pass
 
     hub = UniversalIntegrationHub(args.runtime_root)
+    try:
+        from eva.operations.sleep_time_consolidation import start_sleep_consolidation_daemon
+
+        start_sleep_consolidation_daemon(args.runtime_root)
+    except Exception:
+        pass
     server = ApplianceMcpGatewayServer(
         (args.host, args.port),
         hub=hub,
