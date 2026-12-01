@@ -1,0 +1,7 @@
+{
+  "include": ["src", "development/tests"],
+  "extraPaths": ["src"],
+  "pythonVersion": "3.12",
+  "typeCheckingMode": "basic",
+  "reportMissingTypeStubs": "none"
+}
