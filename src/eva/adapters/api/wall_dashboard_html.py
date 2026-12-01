@@ -2106,7 +2106,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
               : 'Tik op de microfoon of typ een vraag';
             return;
           }
-          if ((cmdHeardSpeech && cmdSilenceFrames >= 5) || Date.now() >= cmdDeadlineMs || cmdSamples >= 112000) {
+          if ((cmdHeardSpeech && cmdSilenceFrames >= 7) || Date.now() >= cmdDeadlineMs || cmdSamples >= 112000) {
             finishCommandCapture();
           }
           return;

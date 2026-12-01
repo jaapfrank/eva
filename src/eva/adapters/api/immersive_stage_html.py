@@ -3337,6 +3337,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           !liveCallSession.connected ||
           ttsSpeaking ||
           livingTurnInFlight ||
+          liveCallSession.sttBusy ||
           wire?.inFlightAssistantTurn ||
           wire?.awaitingNewAssistantTurn
         ) {
@@ -3645,7 +3646,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           const rms = Math.sqrt(sumSq / (inp.length / 4));
           const micEl = $('btn-mic');
           if (micEl) {
-            if (!ttsSpeaking && rms > 0.016) {
+            if (!ttsSpeaking && rms > 0.008) {
               touchConversationActivity();
               const glow = Math.min(28, Math.round(rms * 240));
               micEl.style.boxShadow = `0 0 ${glow}px rgba(16, 185, 129, 0.9)`;
@@ -3783,6 +3784,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           }
           const threshold = Math.max(0.014, noiseFloor * 2.5);
           if (rms > threshold) {
+            touchConversationActivity();
             if (!inSpeech) {
               inSpeech = true;
               speechChunks = [...preRoll];
@@ -3793,6 +3795,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             speechChunks.push(int16);
             speechSamples += int16.length;
           } else if (inSpeech) {
+            touchConversationActivity();
             speechChunks.push(int16);
             speechSamples += int16.length;
             silenceFrames += 1;
@@ -3811,6 +3814,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             silenceFrames = 0;
             if (!sttBusy && totalSmp >= 5600) {
               sttBusy = true;
+              sess.sttBusy = true;
+              touchConversationActivity();
               $('eva-subtitle').textContent = '🧠 Even verstaan…';
               const b64 = floatTo16BitPcmB64(captured, totalSmp);
               fetch('/internal/v1/appliance/living/stt', {
@@ -3818,8 +3823,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ audio_pcm_b64: b64 })
               }).then(r => r.json()).then(async d => {
-                const tr = String(d?.transcript || '').trim();
+                const tr = String(d?.transcript || d?.text || '').trim();
                 if (tr) {
+                  touchConversationActivity();
                   await dispatchUtterance(tr);
                 } else if (liveCallSession === sess) {
                   $('eva-subtitle').textContent = '🟢 Eva luistert (Lokale Spraak) — zeg gerust iets!';
@@ -3830,13 +3836,16 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 }
               }).finally(() => {
                 sttBusy = false;
+                sess.sttBusy = false;
+                touchConversationActivity();
               });
             }
           }
         };
       };
 
-      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      const isAndroidWebView = /EvaUnifiDisplay|; wv\\)/i.test(navigator.userAgent || '');
+      const SR = isAndroidWebView ? null : (window.SpeechRecognition || window.webkitSpeechRecognition);
       if (!SR) {
         startLocalVoskVoiceLoop();
       } else {

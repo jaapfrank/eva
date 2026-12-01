@@ -418,3 +418,11 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     assert service._wake_daemon.IDLE_REAP_SECONDS >= 1800.0
     assert "createDynamicsCompressor" not in WALL_DASHBOARD_HTML
     assert "createDynamicsCompressor" not in IMMERSIVE_STAGE_HTML
+    assert "liveCallSession.sttBusy" in IMMERSIVE_STAGE_HTML
+
+    # Dutch Vosk phonetic wake-phrase matching ("hij eva", "hee eva", "hey eva") + anti-'even' guard
+    from eva.operations.appliance_fastpath import _WAKE_RE
+
+    for ok_phrase in ("hey eva", "hé eva", "hij eva doe het licht aan", "hee eva", "ey eva", "hoi eva", "oké eva"):
+        assert _WAKE_RE.search(ok_phrase), f"Expected wake match for: {ok_phrase}"
+    assert _WAKE_RE.search("wacht even ik kom zo") is None
