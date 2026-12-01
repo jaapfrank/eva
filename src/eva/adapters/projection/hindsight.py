@@ -1793,10 +1793,11 @@ class HindsightMemoryEngine:
         if len({bank for bank, _ in base_prepared}) != 1:
             raise HindsightMemoryScopeError("dream batch spans different banks")
         bank_id = base_prepared[0][0]
-        base_items = [
+        base_items: list[Any] = [
             {**original, "strategy": strategy, "metadata": {**original["metadata"], "retention_mode": "dream"}}
             for _, original in base_prepared
         ]
+        items: list[Any]
         if self._exchange_context_resolver is not None:
             enriched_prepared = tuple(
                 self._conversation_item(d, _ensure_bank=False, _enrich_context=True)
@@ -1813,10 +1814,11 @@ class HindsightMemoryEngine:
         if len(canonical_json_bytes(items)) > 262_144:
             raise HindsightMemoryScopeError("dream batch serialized items exceed 256 KiB")
 
+        hash_payload: list[Any] = [bank_id, base_items]
         operation_id = str(uuid5(
-            NAMESPACE_URL, "EvaDreamMemoryBatchRetain/v1:" + canonical_sha256([bank_id, base_items]),
+            NAMESPACE_URL, "EvaDreamMemoryBatchRetain/v1:" + canonical_sha256(hash_payload),
         ))
-        request = {"items": items, "async": True, "operation_id": operation_id}
+        request: dict[str, Any] = {"items": items, "async": True, "operation_id": operation_id}
         if len(canonical_json_bytes(request)) > 262_144:
             if items is not base_items:
                 request = {"items": base_items, "async": True, "operation_id": operation_id}
