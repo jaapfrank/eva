@@ -795,6 +795,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   let wakeEnabled = true;
   let wakeCtx = null;
   let wakeStream = null;
+  let wakeNodes = null;
+  let wakeStarting = false;
   let wakeChecking = false;
   let evaBusy = false;
   let evaSpeaking = false;
@@ -838,7 +840,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
     if (wakeCtx && wakeCtx.state === 'suspended') {
       wakeCtx.resume().catch(() => {});
-    } else if (wakeEnabled && !wakeCtx) {
+    } else if (wakeEnabled && !wakeCtx && !wakeStarting) {
       startWakeWordSentinel().catch(() => {});
     }
   }
@@ -1696,7 +1698,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       return;
     }
     if (wakeCtx.state === 'suspended') {
-      await wakeCtx.resume().catch(() => {});
+      wakeCtx.resume().catch(() => {});
     }
     playWakeChime();
     cmdChunks = [];
@@ -1723,7 +1725,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   async function startWakeWordSentinel() {
-    if (wakeCtx || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    if (wakeCtx || wakeStarting || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    wakeStarting = true;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
@@ -1731,16 +1734,35 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       wakeStream = stream;
       const Ctx = window.AudioContext || window.webkitAudioContext;
       const ctx = new Ctx();
-      if (ctx.state === 'suspended') {
-        await ctx.resume().catch(() => {});
-      }
       wakeCtx = ctx;
+      // CRITICAL: Never `await ctx.resume()` here — on Android WebView/Chrome without a user gesture yet,
+      // `resume()` stays pending until first tap and would block connecting the audio graph forever!
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      const updateWakeStatusLine = () => {
+        if (evaBusy || captureMode === 'command') return;
+        if (!wakeEnabled) {
+          $('eva-voice-status').textContent = '"Hé Eva" waker gepauzeerd · tik op 🎙️ om te praten';
+        } else if (ctx.state === 'suspended') {
+          $('eva-voice-status').textContent = '👂 Tik 1× op het scherm om "Hé Eva" te activeren';
+        } else {
+          $('eva-voice-status').textContent = '👂 Lokale "Hé Eva" waker actief (0 cloudverbruik in rust)';
+        }
+      };
+      ctx.onstatechange = updateWakeStatusLine;
+
       const src = ctx.createMediaStreamSource(stream);
       const filter = ctx.createBiquadFilter();
       filter.type = 'bandpass';
       filter.frequency.value = 1350;
       filter.Q.value = 0.75;
       const proc = ctx.createScriptProcessor(4096, 1, 1);
+      const zeroGain = ctx.createGain();
+      zeroGain.gain.value = 0;
+      // Keep strong module-level references so Chromium/WebView never garbage-collects ScriptProcessorNode!
+      wakeNodes = { src, filter, proc, zeroGain };
+
       const ratio = (ctx.sampleRate || 48000) / 16000;
       let inSpeech = false;
       let speechChunks = [];
@@ -1788,6 +1810,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             inSpeech = true;
             speechChunks = [...preRoll];
             speechSamples = speechChunks.reduce((a, c) => a + c.length, 0);
+            $('wake-toggle-btn').textContent = '👂 Hoort spraak…';
           }
           silenceFrames = 0;
           speechChunks.push(int16);
@@ -1807,6 +1830,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           speechChunks = [];
           speechSamples = 0;
           silenceFrames = 0;
+          $('wake-toggle-btn').textContent = '👂 Hé Eva';
           if (!wakeChecking && total >= 5600) {
             wakeChecking = true;
             const b64 = pcm16ToBase64(captured, total);
@@ -1830,25 +1854,32 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           }
         }
       };
-      const zeroGain = ctx.createGain();
-      zeroGain.gain.value = 0;
       src.connect(filter);
       filter.connect(proc);
       proc.connect(zeroGain);
       zeroGain.connect(ctx.destination);
       $('eva-orb-btn').classList.add('listening');
       $('wake-toggle-btn').classList.add('on');
-      $('eva-voice-status').textContent = '👂 Lokale "Hé Eva" waker actief (0 cloudverbruik in rust)';
+      updateWakeStatusLine();
     } catch (_e) {
       $('eva-voice-status').textContent = 'Tik op 🎙️ om microfoon & "Hé Eva" te activeren';
+    } finally {
+      wakeStarting = false;
     }
   }
 
   function stopWakeWordSentinel() {
+    if (wakeNodes) {
+      try { wakeNodes.proc.disconnect(); } catch (_e) {}
+      try { wakeNodes.filter.disconnect(); } catch (_e) {}
+      try { wakeNodes.src.disconnect(); } catch (_e) {}
+      wakeNodes = null;
+    }
     if (wakeCtx) { try { wakeCtx.close(); } catch (_e) {} wakeCtx = null; }
     if (wakeStream) { wakeStream.getTracks().forEach((t) => t.stop()); wakeStream = null; }
     $('eva-orb-btn').classList.remove('listening');
     $('wake-toggle-btn').classList.remove('on');
+    $('wake-toggle-btn').textContent = '👂 Hé Eva';
   }
 
   /* Bind UI Events */
