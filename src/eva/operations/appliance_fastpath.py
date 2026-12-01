@@ -172,7 +172,7 @@ class LocalDutchWakeWordDaemon:
 
     MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-nl-0.22.zip"
     MODEL_DIR_NAME = "vosk-model-small-nl-0.22"
-    IDLE_REAP_SECONDS = 240.0
+    IDLE_REAP_SECONDS = 1800.0
 
     def __init__(self, runtime_root: Path, *, auto_warm: bool = False) -> None:
         import atexit

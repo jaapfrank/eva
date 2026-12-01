@@ -3131,8 +3131,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         }
       };
 
-      // Engine 1: Instant browser SpeechRecognition when available (Chrome/Edge desktop)
-      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      // Engine 1: Instant browser SpeechRecognition when available (desktop Chrome/Edge; skip GMS-free Android WebView!)
+      const isAndroidWebView = /EvaUnifiDisplay|; wv\\)/i.test(navigator.userAgent || '');
+      const SR = isAndroidWebView ? null : (window.SpeechRecognition || window.webkitSpeechRecognition);
       if (SR) {
         try {
           const sr = new SR();
@@ -3141,9 +3142,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           sr.interimResults = true;
           sr.maxAlternatives = 1;
           stateObj.sr = sr;
-          sr.onstart = () => { stateObj.webSpeechHealthy = true; };
+          // IMPORTANT: Do NOT set webSpeechHealthy=true in onstart — stub SpeechRecognition on WebView/Chromium
+          // can fire onstart while never emitting results! Only mark healthy once real transcript text arrives.
+          sr.onstart = () => {};
           sr.onerror = ev => {
-            if (ev?.error === 'service-not-allowed' || ev?.error === 'not-allowed' || ev?.error === 'language-not-supported') {
+            if (ev?.error === 'service-not-allowed' || ev?.error === 'not-allowed' || ev?.error === 'language-not-supported' || ev?.error === 'network') {
               stateObj.webSpeechHealthy = false;
             }
           };
@@ -3160,6 +3163,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             if (stateObj.stopped || ttsSpeaking || liveCallSession) return;
             for (let i = ev.resultIndex; i < ev.results.length; i++) {
               const transcript = String(ev.results[i][0]?.transcript || '').trim();
+              if (transcript) stateObj.webSpeechHealthy = true;
               const m = transcript.match(WAKE_PHRASE_RE);
               if (m) {
                 const rem = (m[1] || '').trim();
