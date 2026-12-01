@@ -2248,6 +2248,23 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
         body = await _read_json(request, max_bytes=65_536)
         return await _acall(service.execute_fast_action, body, base_origin=_request_origin(request))
 
+    @app.get("/internal/v1/appliance/living/sleep-consolidation")
+    def get_living_sleep_consolidation(request: Request) -> JSONResponse:
+        _require_session(request)
+        from eva.operations.sleep_time_consolidation import SleepTimeConsolidator
+
+        rt_root = Path(getattr(service, "runtime_root", "/var/lib/eva2-local"))
+        return _call(SleepTimeConsolidator(rt_root).status)
+
+    @app.post("/internal/v1/appliance/living/sleep-consolidation/run")
+    async def post_living_sleep_consolidation_run(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        from eva.operations.sleep_time_consolidation import SleepTimeConsolidator
+
+        rt_root = Path(getattr(service, "runtime_root", "/var/lib/eva2-local"))
+        return await _acall(SleepTimeConsolidator(rt_root).run_consolidation, manual=True)
+
     @app.post("/internal/v1/appliance/living/turn-stream")
     async def post_living_turn_stream(request: Request) -> StreamingResponse:
         _require_session(request)

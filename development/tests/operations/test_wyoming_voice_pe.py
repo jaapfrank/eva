@@ -591,4 +591,80 @@ def test_lean4_golden_vectors_and_native_rust_bridge_equivalence() -> None:
         assert pow_spec[16] > 60000.0
 
 
+def test_sleep_time_consolidation_and_fase5b_acceptance_tracker(tmp_path: Any) -> None:
+    from datetime import UTC, datetime, timedelta
+    import json
+
+    from eva.operations.sleep_time_consolidation import SleepTimeConsolidator
+
+    rt_root = tmp_path / "rt"
+    mp_dir = rt_root / "work" / "model-providers"
+    mp_dir.mkdir(parents=True, exist_ok=True)
+
+    # Seed duplicate person-card facts, completed + duplicate working-memory items, and orphaned skill
+    (mp_dir / "owner-person-card.json").write_text(
+        json.dumps(
+            {
+                "contract": "EvaOwnerPersonCard/v1",
+                "facts": [
+                    "Eigenaar werkt aan een Home Assistant Voice PE project in de keuken.",
+                    "Eigenaar werkt aan een Home Assistant Voice PE project in de keuken.",
+                    "Gezin gebruikt zonnepanelen en dynamische energieprijzen.",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (mp_dir / "hermes-working-memory.json").write_text(
+        json.dumps(
+            {
+                "contract": "EvaHermesWorkingMemory/v1",
+                "environment_and_active_jobs": [
+                    "[x] Oude Zigbee migratie afgerond",
+                    "Voice PE microfoon gain controleren",
+                    "Voice PE microfoon gain controleren",
+                ],
+                "person_preferences": {
+                    "owner": ["Korte antwoorden", "korte antwoorden"],
+                    "person:partner": ["Recepten voor 2 personen"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (mp_dir / "learned-skills-index.json").write_text(
+        json.dumps({"contract": "EvaLearnedSkillsIndex/v1", "skills": {"ghost_skill": {"skill_id": "ghost_skill"}}}),
+        encoding="utf-8",
+    )
+
+    cons = SleepTimeConsolidator(rt_root, time_zone="UTC")
+
+    # Daytime automatic check must NOT run
+    daytime = datetime(2026, 12, 2, 14, 30, tzinfo=UTC)
+    assert cons.maybe_run_nightly(now=daytime)["ran"] is False
+
+    # Nightly 03:20 UTC quiet window runs cleanly at 0 LLM tokens and prunes duplicates + completed items
+    night1 = datetime(2026, 12, 2, 3, 20, tzinfo=UTC)
+    res1 = cons.maybe_run_nightly(now=night1)
+    assert res1["ran"] is True
+    assert res1["summary"]["llm_tokens_spent"] == 0
+    assert res1["summary"]["pruned_person_facts"] == 1
+    assert res1["summary"]["pruned_working_memory"] == 3
+    assert res1["summary"]["reconciled_skills"] == 1
+    assert res1["fase5b_acceptance"]["consecutive_healthy_days"] == 1
+    assert res1["fase5b_acceptance"]["ready_for_owner_signoff"] is False
+
+    # Second automatic attempt 30 minutes later is blocked by the 20h Lean budget/cooldown gate
+    assert cons.maybe_run_nightly(now=night1 + timedelta(minutes=30))["ran"] is False
+
+    # Simulate 6 additional consecutive healthy nights -> reaches 7/7 Fase 5B target!
+    for day_offset in range(1, 7):
+        r_day = cons.maybe_run_nightly(now=night1 + timedelta(days=day_offset))
+        assert r_day["ran"] is True
+    final_status = cons.status(now=night1 + timedelta(days=6))
+    assert final_status["fase5b_acceptance"]["consecutive_healthy_days"] == 7
+    assert final_status["fase5b_acceptance"]["ready_for_owner_signoff"] is True
+
+
+
 
