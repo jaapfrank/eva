@@ -62,3 +62,30 @@ def test_temporary_model_refusal_does_not_hide_real_execution_uncertainty(state)
     else:
         assert "niet nog eens" in notice.output
     assert notice.state == state and work.result is None
+
+
+def test_long_incomplete_work_report_preserves_concise_human_reason_and_strips_work_ids():
+    report = (
+        "Geen geregistreerde Eva GitHub App gevonden; open https://github.com/settings/apps om zelf in te loggen "
+        "voor work:eva-chat:secret-id-123. "
+        + ("Extra achtergronddetails over eerdere controles en logregels. " * 20)
+    )
+    work = SimpleNamespace(
+        state="failed",
+        error_code="incomplete_work",
+        failure_report=report,
+        title="GitHub-inloglink voorbereiden",
+        stop_requested_at=None,
+        result=None,
+        updated_at=datetime(2026, 12, 1, tzinfo=UTC),
+        spec=SimpleNamespace(work_id="work:private-internal-id", sha256="b" * 64),
+    )
+    notice = delivery_outcome(work)
+    assert isinstance(notice, WorkFailureNotice)
+    assert notice.state == "failed"
+    assert len(notice.output) < 400
+    assert "Het is nog niet af:" in notice.output
+    assert "https://github.com/settings/apps" in notice.output
+    assert "Ik liep vast bij het uitvoeren" not in notice.output
+    assert "work:" not in notice.output
+    assert report not in notice.output

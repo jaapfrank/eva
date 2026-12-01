@@ -2272,3 +2272,83 @@ def test_task_model_keeps_static_prefix_before_dynamic_budget_for_prompt_caching
     assert second[-1].endswith("step=2")
 
 
+def test_internal_tool_rejection_retries_and_succeeds_on_valid_recovery() -> None:
+    from eva.bootstrap.delegated_digital_runner import _INTERNAL_TOOL_REJECTION_MARKER
+
+    _, spec, _, tools, _, runner, _ = fixture()
+    tools.release.set()
+
+    class RecoveringModel:
+        def __init__(self) -> None:
+            self.turns = 0
+            self.saw_repair_feedback = False
+
+        def generate(self, turn, identity, memory, recent_messages, **kwargs):
+            self.turns += 1
+            ctx = " ".join(str(x) for x in kwargs.get("self_context", ()))
+            if "Herstel de argumenten" in ctx:
+                self.saw_repair_feedback = True
+            completed = kwargs.get("completed_action")
+            if self.turns == 1 and completed is None:
+                return ConversationModelResult(
+                    None,
+                    "controlled",
+                    ConversationActionCall("c1", "use_connector_tool", {}),
+                    usage=ConversationModelUsage.measured(tool_calls=1, input_tokens=30, output_tokens=10),
+                )
+            if self.turns == 2:
+                return ConversationModelResult(
+                    f"{_INTERNAL_TOOL_REJECTION_MARKER} Zal ik het meteen opnieuw voor je uitvoeren?",
+                    "controlled",
+                    None,
+                    usage=ConversationModelUsage.measured(tool_calls=0, input_tokens=30, output_tokens=10),
+                )
+            return ConversationModelResult(
+                "Oorzaak vastgesteld in live code en geverifieerd.",
+                "controlled",
+                None,
+                usage=ConversationModelUsage.measured(tool_calls=0, input_tokens=30, output_tokens=10),
+            )
+
+    model = RecoveringModel()
+    runner.model = model
+    outcome = asyncio.run(runner.run(spec, call_id="call:recover-rejection"))
+    assert outcome.status == "succeeded"
+    assert model.saw_repair_feedback is True
+    assert outcome.result is not None
+    assert "Oorzaak vastgesteld" in outcome.result.output
+
+
+def test_repeated_internal_tool_rejection_never_marks_task_succeeded() -> None:
+    from eva.bootstrap.delegated_digital_runner import _INTERNAL_TOOL_REJECTION_MARKER
+
+    _, spec, _, tools, _, runner, _ = fixture()
+    tools.release.set()
+
+    class StuckRejectionModel:
+        def __init__(self) -> None:
+            self.turns = 0
+
+        def generate(self, turn, identity, memory, recent_messages, **kwargs):
+            self.turns += 1
+            if self.turns == 1 and kwargs.get("completed_action") is None:
+                return ConversationModelResult(
+                    None,
+                    "controlled",
+                    ConversationActionCall("c1", "use_connector_tool", {}),
+                    usage=ConversationModelUsage.measured(tool_calls=1, input_tokens=30, output_tokens=10),
+                )
+            return ConversationModelResult(
+                f"{_INTERNAL_TOOL_REJECTION_MARKER} Zal ik het meteen opnieuw voor je uitvoeren?",
+                "controlled",
+                None,
+                usage=ConversationModelUsage.measured(tool_calls=0, input_tokens=30, output_tokens=10),
+            )
+
+    runner.model = StuckRejectionModel()
+    outcome = asyncio.run(runner.run(spec, call_id="call:stuck-rejection"))
+    assert outcome.status == "incomplete_work"
+    assert outcome.result is None
+
+
+
