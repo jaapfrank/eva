@@ -441,7 +441,7 @@ class ApplianceSetupService:
             delegated_turn_handler=self._execute_codex_voice_delegation,
         )
         self._wake_daemon = LocalDutchWakeWordDaemon(
-            self.runtime_root, auto_warm=False
+            self.runtime_root, auto_warm=(not dry_run_apply)
         )
         self._fastpath = ApplianceFastPathEngine(
             runtime_root=self.runtime_root,

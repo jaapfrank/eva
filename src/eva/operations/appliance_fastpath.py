@@ -102,6 +102,28 @@ rec_gram = KaldiRecognizer(model, 16000, WAKE_GRAMMAR)
 rec_gram.SetWords(True)
 rec_full = KaldiRecognizer(model, 16000)
 
+from array import array as _pcm_array
+
+
+def _normalize_far_field_pcm16(raw_pcm: bytes) -> bytes:
+    # Boost quiet far-field wall/room speech (peak 320..18000) cleanly up to ~21000 without amplifying silence
+    n_bytes = len(raw_pcm) - (len(raw_pcm) % 2)
+    if n_bytes < 4:
+        return raw_pcm
+    samples = _pcm_array("h")
+    samples.frombytes(raw_pcm[:n_bytes])
+    if not samples:
+        return raw_pcm
+    peak = max(abs(min(samples)), abs(max(samples)))
+    if peak < 320 or peak >= 18000:
+        return raw_pcm
+    gain = min(6.0, 21000.0 / float(peak))
+    if gain <= 1.15:
+        return raw_pcm
+    out = _pcm_array("h", (max(-32768, min(32767, int(s * gain))) for s in samples))
+    return out.tobytes()
+
+
 sys.stdout.write(json.dumps({"ready": True}) + "\n")
 sys.stdout.flush()
 
@@ -111,7 +133,7 @@ for raw_line in sys.stdin:
         continue
     try:
         req = json.loads(line)
-        pcm = base64.b64decode(req.get("pcm_b64") or "")
+        pcm = _normalize_far_field_pcm16(base64.b64decode(req.get("pcm_b64") or ""))
         if req.get("mode") == "transcribe":
             rec_full.Reset()
             rec_full.AcceptWaveform(pcm)
@@ -130,7 +152,7 @@ for raw_line in sys.stdin:
         best_eva_conf = max(eva_confs) if eva_confs else 0.0
 
         full_text = ""
-        if best_eva_conf >= 0.58 and "eva" in gram_text.split():
+        if best_eva_conf >= 0.50 and "eva" in gram_text.split():
             rec_full.Reset()
             rec_full.AcceptWaveform(pcm)
             full_res = json.loads(rec_full.FinalResult() or "{}")
@@ -172,7 +194,7 @@ class LocalDutchWakeWordDaemon:
 
     MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-nl-0.22.zip"
     MODEL_DIR_NAME = "vosk-model-small-nl-0.22"
-    IDLE_REAP_SECONDS = 240.0
+    IDLE_REAP_SECONDS = 1800.0
 
     def __init__(self, runtime_root: Path, *, auto_warm: bool = False) -> None:
         import atexit
@@ -376,7 +398,7 @@ class LocalDutchWakeWordDaemon:
             }
 
         # Require two-word wake match in grammar + anti-'even' check on full Dutch decode
-        gram_has_wake = bool(_WAKE_RE.search(gram_text)) and eva_conf >= 0.58
+        gram_has_wake = bool(_WAKE_RE.search(gram_text)) and eva_conf >= 0.50
         full_veto = bool(full_text and "eva" not in full_text.lower().split() and "even" in full_text.lower().split())
         detected = gram_has_wake and not full_veto
         remainder = ""

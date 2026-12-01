@@ -1692,12 +1692,56 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     } catch (_e) {}
   }
 
-  async function speakShortReply(text) {
-    const clean = String(text || '')
+  function sanitizeSpeechClause(text) {
+    return String(text || '')
       .replace(/[*_`#]+/g, '')
       .replace(/\\s+/g, ' ')
       .trim()
       .slice(0, 700);
+  }
+
+  function fetchSpeechBlob(cleanText) {
+    return fetch('/internal/v1/appliance/living/speech', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: cleanText })
+    }).then((res) => (res.ok ? res.blob() : null)).catch(() => null);
+  }
+
+  async function playSpeechBlob(blob, fallbackText) {
+    if (blob && blob.size > 256) {
+      const objUrl = URL.createObjectURL(blob);
+      const audio = new Audio(objUrl);
+      currentSpeechAudio = audio;
+      await new Promise((resolve) => {
+        const done = () => {
+          try { URL.revokeObjectURL(objUrl); } catch (_e) {}
+          if (currentSpeechAudio === audio) currentSpeechAudio = null;
+          resolve();
+        };
+        audio.onended = done;
+        audio.onerror = done;
+        audio.play().catch(done);
+      });
+      return;
+    }
+    try {
+      if (window.speechSynthesis && fallbackText) {
+        window.speechSynthesis.cancel();
+        await new Promise((resolve) => {
+          const u = new SpeechSynthesisUtterance(fallbackText);
+          u.lang = 'nl-NL';
+          u.onend = resolve;
+          u.onerror = resolve;
+          window.speechSynthesis.speak(u);
+        });
+      }
+    } catch (_e) {}
+  }
+
+  async function speakShortReply(text) {
+    const clean = sanitizeSpeechClause(text);
     if (!clean) return;
     if (currentSpeechAudio) {
       try { currentSpeechAudio.pause(); } catch (_e) {}
@@ -1705,45 +1749,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
     evaSpeaking = true;
     try {
-      const res = await fetch('/internal/v1/appliance/living/speech', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: clean })
-      });
-      if (res.ok) {
-        const blob = await res.blob();
-        if (blob && blob.size > 256) {
-          const objUrl = URL.createObjectURL(blob);
-          const audio = new Audio(objUrl);
-          currentSpeechAudio = audio;
-          await new Promise((resolve) => {
-            const done = () => {
-              try { URL.revokeObjectURL(objUrl); } catch (_e) {}
-              if (currentSpeechAudio === audio) currentSpeechAudio = null;
-              resolve();
-            };
-            audio.onended = done;
-            audio.onerror = done;
-            audio.play().catch(done);
-          });
-          evaSpeaking = false;
-          return;
-        }
-      }
-    } catch (_e) {}
-    try {
-      if (window.speechSynthesis) {
-        window.speechSynthesis.cancel();
-        const u = new SpeechSynthesisUtterance(clean);
-        u.lang = 'nl-NL';
-        u.onend = () => { evaSpeaking = false; };
-        u.onerror = () => { evaSpeaking = false; };
-        window.speechSynthesis.speak(u);
-        return;
-      }
-    } catch (_e) {}
-    evaSpeaking = false;
+      const blob = await fetchSpeechBlob(clean);
+      await playSpeechBlob(blob, clean);
+    } finally {
+      evaSpeaking = false;
+    }
   }
 
   async function sendEvaTextTurn(messageText) {
@@ -1753,6 +1763,26 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     evaBusy = true;
     $('eva-orb-btn').classList.add('active');
     $('eva-voice-status').textContent = 'Eva luistert & werkt bij…';
+    if (currentSpeechAudio) {
+      try { currentSpeechAudio.pause(); } catch (_e) {}
+      currentSpeechAudio = null;
+    }
+    let spokenClauses = 0;
+    let playbackChain = Promise.resolve();
+    const enqueueClauseSpeech = (clauseText) => {
+      const cleanClause = sanitizeSpeechClause(clauseText);
+      if (!cleanClause) return;
+      spokenClauses += 1;
+      // Prefetch neural MP3 immediately while previous sentence or LLM stream is still running!
+      const blobPromise = fetchSpeechBlob(cleanClause);
+      playbackChain = playbackChain.then(async () => {
+        evaSpeaking = true;
+        try {
+          const blob = await blobPromise;
+          await playSpeechBlob(blob, cleanClause);
+        } catch (_e) {}
+      });
+    };
     try {
       const res = await fetch('/internal/v1/appliance/living/turn-stream', {
         method: 'POST',
@@ -1782,6 +1812,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
               if (ev.type === 'delta' && ev.text) {
                 fullReply += ev.text;
                 showEvaReply(fullReply);
+              } else if (ev.type === 'speech_clause' && ev.text) {
+                enqueueClauseSpeech(ev.text);
               } else if (ev.type === 'final' && (ev.reply || ev.reply_text)) {
                 fullReply = ev.reply || ev.reply_text;
                 showEvaReply(fullReply);
@@ -1793,16 +1825,19 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           }
         }
       }
-      if (fullReply) {
-        await speakShortReply(fullReply);
+      if (fullReply && spokenClauses === 0) {
+        enqueueClauseSpeech(fullReply);
       }
+      await playbackChain;
+      evaSpeaking = false;
       await fetchSnapshot(true);
     } catch (_err) {
       showEvaReply('Verbinding met Eva viel even weg.');
     } finally {
+      evaSpeaking = false;
       evaBusy = false;
       $('eva-orb-btn').classList.remove('active');
-      $('eva-voice-status').textContent = wakeEnabled ? '👂 Zeg "Hé Eva" of tik op de microfoon' : 'Tik op de microfoon of typ een vraag';
+      $('eva-voice-status').textContent = wakeEnabled ? '👂 Lokale "Hé Eva" waker actief (0 cloudverbruik in rust)' : 'Tik op de microfoon of typ een vraag';
     }
   }
 
@@ -1891,7 +1926,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   function startWallWebSpeechEngine() {
-    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    // CRITICAL: Skip SpeechRecognition on GMS-free Android WebView (UC-Display21) where stub onstart fires
+    // without ever delivering results — offline Vosk /wake-check MUST remain active!
+    const isAndroidWebView = /EvaUnifiDisplay|; wv\\)/i.test(navigator.userAgent || '');
+    const SR = isAndroidWebView ? null : (window.SpeechRecognition || window.webkitSpeechRecognition);
     if (!SR || wakeSr) return;
     try {
       const sr = new SR();
@@ -1909,7 +1947,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }
         pendingWakeRem = '';
       };
-      sr.onstart = () => { wallWebSpeechHealthy = true; };
+      // Only mark healthy once real transcript text arrives in onresult (never blindly in onstart!)
+      sr.onstart = () => {};
       sr.onerror = (ev) => {
         clearPendingWake();
         if (ev && ['service-not-allowed', 'not-allowed', 'language-not-supported', 'network'].includes(ev.error)) {
@@ -1930,6 +1969,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         if (!wakeEnabled || evaBusy || evaSpeaking || captureMode === 'command') return;
         for (let i = ev.resultIndex; i < ev.results.length; i++) {
           const transcript = String((ev.results[i] && ev.results[i][0] && ev.results[i][0].transcript) || '').trim();
+          if (transcript) wallWebSpeechHealthy = true;
           const m = transcript.match(WALL_WAKE_RE);
           if (m) {
             const rem = (m[1] || '').trim();
@@ -2013,23 +2053,31 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       // Engine 1: Instant browser SpeechRecognition when supported (Chrome/Edge)
       startWallWebSpeechEngine();
 
-      // Engine 2: Zero-Network WebAudio + Offline Vosk NL Verifier (essential for GMS-free UC-Display21!)
+      // Engine 2: Zero-Network WebAudio Far-Field Pre-Amp + Limiter + Offline Vosk NL Verifier
       const src = ctx.createMediaStreamSource(stream);
       const filter = ctx.createBiquadFilter();
       filter.type = 'highpass';
       filter.frequency.value = 120;
+      const preamp = ctx.createGain();
+      preamp.gain.value = 3.2; // +10 dB far-field boost for normal voice at 2-4 m wall distance
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -24;
+      comp.knee.value = 18;
+      comp.ratio.value = 6;
+      comp.attack.value = 0.003;
+      comp.release.value = 0.15;
       const proc = ctx.createScriptProcessor(4096, 1, 1);
       const zeroGain = ctx.createGain();
       zeroGain.gain.value = 0;
       // Keep strong module-level references so Chromium/WebView never garbage-collects ScriptProcessorNode!
-      wakeNodes = { src, filter, proc, zeroGain };
+      wakeNodes = { src, filter, preamp, comp, proc, zeroGain };
 
       const ratio = (ctx.sampleRate || 48000) / 16000;
       let inSpeech = false;
       let speechChunks = [];
       let speechSamples = 0;
       let silenceFrames = 0;
-      let noiseFloor = 0.005;
+      let noiseFloor = 0.004;
       const preRoll = [];
 
       proc.onaudioprocess = (ev) => {
@@ -2048,7 +2096,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         if (captureMode === 'command') {
           cmdChunks.push(int16);
           cmdSamples += outLen;
-          const cmdThresh = Math.max(0.007, noiseFloor * 2.0);
+          const cmdThresh = Math.max(0.006, noiseFloor * 1.8);
           if (rms > cmdThresh) {
             cmdHeardSpeech = true;
             cmdSilenceFrames = 0;
@@ -2066,7 +2114,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
               : 'Tik op de microfoon of typ een vraag';
             return;
           }
-          if ((cmdHeardSpeech && cmdSilenceFrames >= 8) || Date.now() >= cmdDeadlineMs || cmdSamples >= 112000) {
+          if ((cmdHeardSpeech && cmdSilenceFrames >= 5) || Date.now() >= cmdDeadlineMs || cmdSamples >= 112000) {
             finishCommandCapture();
           }
           return;
@@ -2074,9 +2122,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
         if (!wakeEnabled || wallWebSpeechHealthy) return;
         if (!inSpeech) {
-          noiseFloor = noiseFloor * 0.97 + Math.min(rms, 0.04) * 0.03;
+          noiseFloor = noiseFloor * 0.97 + Math.min(rms, 0.035) * 0.03;
         }
-        const threshold = Math.max(0.007, noiseFloor * 2.1);
+        const threshold = Math.max(0.006, noiseFloor * 1.9);
         if (rms > threshold) {
           if (!inSpeech) {
             inSpeech = true;
@@ -2095,7 +2143,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           preRoll.push(int16);
           if (preRoll.length > 4) preRoll.shift();
         }
-        if (inSpeech && (silenceFrames >= 6 || speechSamples >= 80000)) {
+        if (inSpeech && (silenceFrames >= 5 || speechSamples >= 80000)) {
           const captured = speechChunks;
           const total = speechSamples;
           inSpeech = false;
@@ -2125,7 +2173,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }
       };
       src.connect(filter);
-      filter.connect(proc);
+      filter.connect(preamp);
+      preamp.connect(comp);
+      comp.connect(proc);
       proc.connect(zeroGain);
       zeroGain.connect(ctx.destination);
       $('eva-orb-btn').classList.add('listening');
@@ -2147,6 +2197,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
     if (wakeNodes) {
       try { wakeNodes.proc.disconnect(); } catch (_e) {}
+      try { if (wakeNodes.comp) wakeNodes.comp.disconnect(); } catch (_e) {}
+      try { if (wakeNodes.preamp) wakeNodes.preamp.disconnect(); } catch (_e) {}
       try { wakeNodes.filter.disconnect(); } catch (_e) {}
       try { wakeNodes.src.disconnect(); } catch (_e) {}
       wakeNodes = null;
