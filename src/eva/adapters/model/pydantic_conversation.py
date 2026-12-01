@@ -2108,6 +2108,8 @@ class PydanticConversationModel:
             model_backend: Model,
             output_started: list[bool],
             maximum_output_tokens: int | None,
+            *,
+            force_plain_text: bool = False,
         ) -> tuple[
             str,
             ConversationActionCall | None,
@@ -2172,6 +2174,7 @@ class PydanticConversationModel:
                                 final_answer=final_answer,
                             )
 
+            active_tools = () if force_plain_text else tools
             definitions = [
                 ToolDefinition(
                     name=tool["name"],
@@ -2182,14 +2185,14 @@ class PydanticConversationModel:
                     # Injected backends retain their framework-native discovery.
                     defer_loading=injected_backend is not None and getattr(injected_backend, "supports_deferred_loading", True) and function_defer_loading(tool["name"]),
                 )
-                for tool in tools
+                for tool in active_tools
             ]
             toolsets = (
                 [ExternalToolset(definitions, id="eva-durable-actions")]
                 if definitions
                 else []
             )
-            output_type: Any = [str, DeferredToolRequests] if tools else str
+            output_type: Any = [str, DeferredToolRequests] if active_tools else str
             message_history = None
             deferred_results = None
             user_prompt: str | None = prompt
@@ -2210,10 +2213,19 @@ class PydanticConversationModel:
                 message_history.append(ModelResponse(
                     parts=[ToolCallPart(call.name, call.arguments, call.call_id)]
                 ))
-                deferred_results = DeferredToolResults(
-                    calls={call.call_id: receipt_views[-1]}
-                )
-                user_prompt = None
+                if force_plain_text:
+                    message_history.append(ModelRequest(parts=[ToolReturnPart(
+                        call.name, receipt_views[-1], call.call_id,
+                    )]))
+                    deferred_results = None
+                    user_prompt = (
+                        "Geef nu een kort, feitelijk antwoord op basis van het zojuist geverifieerde resultaat."
+                    )
+                else:
+                    deferred_results = DeferredToolResults(
+                        calls={call.call_id: receipt_views[-1]}
+                    )
+                    user_prompt = None
             agent = Agent(model_backend, instructions=instructions, retries=0)
             try:
                 result = await agent.run(
@@ -2224,12 +2236,12 @@ class PydanticConversationModel:
                     toolsets=toolsets,
                     model_settings=(
                         {"openai_prompt_cache_key": cache_key}
-                        if cache_key is not None
+                        if cache_key is not None and not force_plain_text
                         else None
                     ),
                     usage_limits=UsageLimits(
                         request_limit=1,
-                        tool_calls_limit=1 if tools else None,
+                        tool_calls_limit=1 if active_tools else None,
                         input_tokens_limit=(
                             self._resource_budget.max_input_tokens
                             if self._resource_budget is not None
@@ -2347,6 +2359,7 @@ class PydanticConversationModel:
             dispatched_attempts = 0
             unavailable_failure: CodexProviderError | ConversationModelError | None = None
             prior_raw_usage: RawUsageAttestation | None = None
+            retry_force_plain_text = False
             for attempt in range(2):
                 check_cancellation()
                 # Refresh before admission: retries and language repair spend
@@ -2404,7 +2417,12 @@ class PydanticConversationModel:
                     if injected_backend is not None:
                         request_id = begin_current_model_request()
                         dispatched_attempts += 1
-                        phase = await run(injected_backend, output_started, maximum_output_tokens)
+                        phase = await run(
+                            injected_backend,
+                            output_started,
+                            maximum_output_tokens,
+                            force_plain_text=retry_force_plain_text,
+                        )
                     else:
                         provider = OpenAICodexProvider(
                             OpenAICodexProviderSettings(
@@ -2421,7 +2439,12 @@ class PydanticConversationModel:
                         async with provider as session:
                             request_id = begin_current_model_request()
                             dispatched_attempts += 1
-                            phase = await run(session.model, output_started, maximum_output_tokens)
+                            phase = await run(
+                                session.model,
+                                output_started,
+                                maximum_output_tokens,
+                                force_plain_text=retry_force_plain_text,
+                            )
                             raw_usage_consumed = True
                             raw_usage = session.consume_raw_usage()
                         usage = phase[2]
@@ -2467,24 +2490,28 @@ class PydanticConversationModel:
                     record_failure(error)
                     if (
                         attempt == 0
-                        and session is not None
+                        and (session is not None or completed_action is not None)
                         and not output_started[0]
                         and isinstance(error, ConversationModelError)
                         and isinstance(error.__cause__, UnexpectedModelBehavior)
                     ):
                         unavailable_failure = error
                         prior_raw_usage = raw_usage
+                        if completed_action is not None:
+                            retry_force_plain_text = True
                         continue
                     raise
                 complete_current_model_request(
                     request_id, phase[2],
                     local_stream_closed=getattr(session, "local_stream_closed", None),
                 )
-                if dispatched_attempts == 2:
+                if (
+                    dispatched_attempts == 2
+                    and phase[2].input_tokens is not None
+                    and phase[2].output_tokens is not None
+                    and phase[2].tool_calls is not None
+                ):
                     usage = phase[2]
-                    assert usage.input_tokens is not None
-                    assert usage.output_tokens is not None
-                    assert usage.tool_calls is not None
                     phase = (
                         phase[0],
                         phase[1],
