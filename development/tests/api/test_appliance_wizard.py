@@ -1875,6 +1875,7 @@ def test_codex_v3_voice_bridge_protocol_and_local_stt(tmp_path: Path) -> None:
         _clean_dutch_voice_fact,
         build_codex_v3_dutch_initial_items,
         build_codex_v3_eva_instructions,
+        resolve_language_profile,
     )
 
     assert REALTIME_MODEL_CATALOG[0]["default_voice"] == "juniper"
@@ -1892,6 +1893,38 @@ def test_codex_v3_voice_bridge_protocol_and_local_stt(tmp_path: Path) -> None:
     assert [it["role"] for it in init_items] == ["developer", "user", "assistant"]
     assert "Nederlands" in init_items[0]["text"]
     assert "Hoi Jaap" in init_items[2]["text"]
+
+    # Multi-language first-run installation contract (en-US, de-DE, fr-FR, es-ES, nl-NL)
+    en_instr = build_codex_v3_eva_instructions({"household": {"owner_name": "Alex", "language": "en-US"}})
+    assert en_instr.startswith("STRICT LANGUAGE RULE:")
+    assert en_instr.endswith("natural English (en-US).")
+    en_items = build_codex_v3_dutch_initial_items({"household": {"owner_name": "Alex", "language": "en-US"}})
+    assert "English (en-US)" in en_items[0]["text"]
+    assert "Hey Alex" in en_items[2]["text"]
+    assert resolve_language_profile("de-DE").tts_voice == "de-DE-KatjaNeural"
+    assert resolve_language_profile("fr-FR").short_code == "fr"
+    assert "wiz-lang-step1" in IMMERSIVE_STAGE_HTML
+    assert "/internal/v1/appliance/language" in IMMERSIVE_STAGE_HTML
+
+    lang_res = client.post(
+        "/internal/v1/appliance/language",
+        json={"language": "en-US"},
+        headers={"Origin": "http://testserver"},
+    )
+    assert lang_res.status_code == 200
+    assert lang_res.json()["language"] == "en-US"
+    st_en = client.get("/internal/v1/appliance/living/state").json()
+    assert st_en["household"]["language"] == "en-US"
+    assert any(opt["code"] == "en-US" for opt in st_en["household"]["supported_languages"])
+    # Restore nl-NL so subsequent assertions in this test keep Dutch defaults
+    assert (
+        client.post(
+            "/internal/v1/appliance/language",
+            json={"language": "nl-NL"},
+            headers={"Origin": "http://testserver"},
+        ).status_code
+        == 200
+    )
     for marker in (
         "canUseUnifiedCodexVoice",
         "ensureUnifiedVoiceWire",

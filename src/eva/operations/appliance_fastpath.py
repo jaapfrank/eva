@@ -168,13 +168,15 @@ for raw_line in sys.stdin:
                 continue
             n_b = len(pcm) - (len(pcm) % 2)
             audio_f32 = np_mod.frombuffer(pcm[:n_b], dtype=np_mod.int16).astype(np_mod.float32) / 32768.0
+            req_lang = str(req.get("language") or "nl").strip().lower()[:4] or "nl"
+            req_prompt = str(req.get("initial_prompt") or "Nederlands gesprek met Eva, niet even.").strip()
             segs, _ = whisper_model.transcribe(
                 audio_f32,
-                language="nl",
+                language=req_lang,
                 beam_size=1,
                 vad_filter=False,
                 condition_on_previous_text=False,
-                initial_prompt="Nederlands gesprek met Eva, niet even.",
+                initial_prompt=req_prompt,
             )
             parts = []
             for seg in segs:
@@ -462,7 +464,13 @@ class LocalDutchWakeWordDaemon:
         except Exception:
             return True, raw_pcm
 
-    def check_pcm16_b64(self, audio_pcm_b64: str) -> dict[str, Any]:
+    def check_pcm16_b64(
+        self,
+        audio_pcm_b64: str,
+        *,
+        language: str = "nl",
+        initial_prompt: str = "Nederlands gesprek met Eva, niet even.",
+    ) -> dict[str, Any]:
         t0 = time.monotonic()
         clean_b64 = (audio_pcm_b64 or "").strip()
         if not clean_b64:
@@ -494,7 +502,16 @@ class LocalDutchWakeWordDaemon:
                     "latency_ms": round((time.monotonic() - t0) * 1000),
                 }
             try:
-                proc.stdin.write(json.dumps({"pcm_b64": send_b64}) + "\n")
+                proc.stdin.write(
+                    json.dumps(
+                        {
+                            "pcm_b64": send_b64,
+                            "language": (language or "nl").split("-", 1)[0].strip().lower()[:4] or "nl",
+                            "initial_prompt": (initial_prompt or "Nederlands gesprek met Eva, niet even.").strip(),
+                        }
+                    )
+                    + "\n"
+                )
                 proc.stdin.flush()
                 resp_line = proc.stdout.readline().strip()
                 res = json.loads(resp_line) if resp_line else {}

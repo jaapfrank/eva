@@ -6079,7 +6079,30 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const codexOk = stage.model?.codex?.logged_in;
         const apiConns = stage.model?.configured_api_connections || [];
         const readyApi = apiConns.find(c => c.check_state === 'ready');
+        const curLang = (hh.language || 'nl-NL');
+        const langOpts = (hh.supported_languages && hh.supported_languages.length)
+          ? hh.supported_languages
+          : [
+              { code: 'nl-NL', label: 'Nederlands (Nederland)' },
+              { code: 'en-US', label: 'English (United States)' },
+              { code: 'en-GB', label: 'English (United Kingdom)' },
+              { code: 'de-DE', label: 'Deutsch (Deutschland)' },
+              { code: 'fr-FR', label: 'Français (France)' },
+              { code: 'es-ES', label: 'Español (España)' }
+            ];
         contentHtml = `
+          <div class="card-sec" style="margin-bottom:10px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+              <strong>🌍 Language / Taal</strong>
+              <span id="wiz-lang-status" style="font-size:0.78rem; color:#7dd3fc;">${escapeHtml(curLang)}</span>
+            </div>
+            <p style="margin:6px 0 8px; font-size:0.8rem; color:var(--muted); line-height:1.4;">
+              Choose the language Eva speaks and listens in (speech, wake word &amp; assistant) / Kies de taal waarin Eva spreekt en luistert.
+            </p>
+            <select id="wiz-lang-step1" style="width:100%;">
+              ${langOpts.map(l => `<option value="${escapeHtml(l.code)}" ${l.code === curLang ? 'selected' : ''}>${escapeHtml(l.label)}</option>`).join('')}
+            </select>
+          </div>
           <div class="card-sec">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
               <strong>🧠 Stap 1 — Eva's AI-Brein</strong>
@@ -6142,6 +6165,19 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             <div class="field">
               <label>Hoe wil je mij noemen?</label>
               <input id="wiz-eva-name" type="text" value="${escapeHtml(eva.display_name || 'Eva')}" />
+            </div>
+            <div class="field">
+              <label>🌍 Taal / Language</label>
+              <select id="wiz-lang">
+                ${((hh.supported_languages && hh.supported_languages.length) ? hh.supported_languages : [
+                  { code: 'nl-NL', label: 'Nederlands (Nederland)' },
+                  { code: 'en-US', label: 'English (United States)' },
+                  { code: 'en-GB', label: 'English (United Kingdom)' },
+                  { code: 'de-DE', label: 'Deutsch (Deutschland)' },
+                  { code: 'fr-FR', label: 'Français (France)' },
+                  { code: 'es-ES', label: 'Español (España)' }
+                ]).map(l => `<option value="${escapeHtml(l.code)}" ${l.code === (hh.language || 'nl-NL') ? 'selected' : ''}>${escapeHtml(l.label)}</option>`).join('')}
+              </select>
             </div>
             <div class="field">
               <label>Gedetecteerde machine (${escapeHtml(detHw.cpu_count || '?')} CPU-cores · ${escapeHtml(detHw.ram_gib || '?')} GB RAM)</label>
@@ -6298,6 +6334,27 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       // Step-specific handlers
       if (wizardStep === 1) {
+        const langSel1 = $('wiz-lang-step1');
+        if (langSel1) {
+          langSel1.onchange = async () => {
+            const chosen = langSel1.value || 'nl-NL';
+            if ($('wiz-lang-status')) $('wiz-lang-status').textContent = '…';
+            try {
+              const lr = await fetch('/internal/v1/appliance/language', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ language: chosen })
+              });
+              if (lr.ok) {
+                if (!stage.household) stage.household = {};
+                stage.household.language = chosen;
+                if ($('wiz-lang-status')) $('wiz-lang-status').textContent = `✓ ${chosen}`;
+              }
+            } catch (_e) {
+              if ($('wiz-lang-status')) $('wiz-lang-status').textContent = chosen;
+            }
+          };
+        }
         const sel = $('wiz-api-preset');
         const presets = stage.model?.api_presets || [];
         presets.forEach((p, idx) => {
@@ -6408,6 +6465,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             const ownerNm = $('wiz-owner').value.trim() || 'Jaap';
             const famNm = $('wiz-family').value.trim();
             const evaNm = $('wiz-eva-name').value.trim() || 'Eva';
+            const langVal = ($('wiz-lang') && $('wiz-lang').value) || (stage.household && stage.household.language) || 'nl-NL';
             const tierVal = $('wiz-tier').value;
             const r1 = await fetch('/internal/v1/appliance/profile', {
               method: 'POST',
@@ -6416,6 +6474,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 owner_name: ownerNm,
                 family_members: famNm,
                 installation_name: `Eva bij ${ownerNm}`,
+                language: langVal,
                 tier: tierVal
               })
             });
