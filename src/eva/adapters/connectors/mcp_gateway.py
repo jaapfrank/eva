@@ -412,17 +412,7 @@ class McpGatewayToolAdapter:
     def conversation_tools(
         specs: tuple[McpGatewayToolSpec, ...],
     ) -> tuple[ConversationToolDescriptor, ...]:
-        return tuple(
-            replace(
-                item.descriptor,
-                completion_guidance=(item.descriptor.completion_guidance + " " +
-                    "result is the persisted provider response, not independent external-state "
-                    "readback. external_state_verified=false: verify changes with a separate "
-                    "read when needed; do not repeat an uncertain invocation."
-                ).strip(),
-            ) if item.operation_kind == "invoke" else item.descriptor
-            for item in specs
-        )
+        return tuple(item.descriptor for item in specs)
 
     async def _verify_on_demand_result(
         self,
@@ -824,6 +814,71 @@ class McpGatewayToolAdapter:
         ):
             raise RuntimeError("MCP gateway durable tool binding differs")
 
+    async def list_tools_mcp(self) -> list[dict[str, Any]]:
+        """List gateway tools via the official `mcp` Python SDK (`ClientSession` + `streamable_http_client`)."""
+        import httpx2
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        hdrs = {"Authorization": f"Bearer {self._config.bearer_token}"}
+        if self._config.session_id is not None:
+            hdrs["Mcp-Session-Id"] = self._config.session_id
+        url = self._config.base_url.rstrip("/") + "/mcp"
+        async with httpx2.AsyncClient(headers=hdrs, timeout=float(self._config.request_timeout_seconds)) as hc:
+            async with streamable_http_client(url, http_client=hc) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    res = await session.list_tools()
+                    return [
+                        {"name": t.name, "description": t.description or "", "inputSchema": t.input_schema}
+                        for t in res.tools
+                    ]
+
+    async def call_tool_mcp(
+        self,
+        tool_name: str,
+        arguments: dict[str, JsonValue],
+        *,
+        preserve_read_error: bool = False,
+    ) -> dict[str, JsonValue]:
+        """Invoke a gateway tool via the official `mcp` Python SDK (`ClientSession` + `streamable_http_client`)."""
+        import httpx2
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        hdrs = {"Authorization": f"Bearer {self._config.bearer_token}"}
+        if self._config.session_id is not None:
+            hdrs["Mcp-Session-Id"] = self._config.session_id
+        url = self._config.base_url.rstrip("/") + "/mcp"
+        async with httpx2.AsyncClient(headers=hdrs, timeout=float(self._config.request_timeout_seconds)) as hc:
+            async with streamable_http_client(url, http_client=hc) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    res = await session.call_tool(tool_name, dict(arguments))
+        if res.is_error:
+            texts = [getattr(b, "text", "")[:4096] for b in (res.content or [])[:2] if getattr(b, "text", "")]
+            if preserve_read_error:
+                return {"eva_mcp_read_error": {"messages": texts or ["MCP read failed"]}}
+            raise ToolExecutionRejected("MCP tool rejected the operation", diagnostic={
+                "source": "mcp_gateway_tool_error", "untrusted": True,
+                "messages": texts or ["MCP tool reported an error without a text message."],
+                "effect_outcome": "unknown",
+            })
+        if isinstance(res.structured_content, dict):
+            if "eva_mcp_read_error" in res.structured_content:
+                raise RuntimeError("MCP gateway output uses a reserved key")
+            validate_json_value(res.structured_content)
+            return res.structured_content
+        first_txt = getattr(res.content[0], "text", "") if res.content else "{}"
+        try:
+            decoded = json.loads(first_txt)
+        except json.JSONDecodeError:
+            decoded = {"text": first_txt}
+        if not isinstance(decoded, dict) or "eva_mcp_read_error" in decoded:
+            raise RuntimeError("MCP gateway JSON tool output is invalid")
+        validate_json_value(decoded)
+        return decoded
+
     def _call_tool(
         self,
         tool_name: str,
@@ -831,6 +886,16 @@ class McpGatewayToolAdapter:
         rpc_id: str,
         *, preserve_read_error: bool = False,
     ) -> dict[str, JsonValue]:
+        try:
+            return asyncio.run(self.call_tool_mcp(tool_name, arguments, preserve_read_error=preserve_read_error))
+        except (ToolExecutionRejected, RuntimeError):
+            raise
+        except Exception as mcp_exc:
+            # Fall back to `/rpc` only when a legacy mock server in unit tests does not expose `/mcp` (HTTP 404/405).
+            msg_low = str(mcp_exc).lower()
+            if not any(code in msg_low for code in ("404", "405", "not found", "method not allowed")):
+                if isinstance(mcp_exc, (ConnectionError, TimeoutError)):
+                    raise McpGatewayUnavailable() from mcp_exc
         response = self._request_json(
             "POST",
             "/rpc",

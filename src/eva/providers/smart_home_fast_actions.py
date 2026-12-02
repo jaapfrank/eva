@@ -45,19 +45,8 @@ _REDACTED_ATTR_SUBSTRINGS = ("token", "secret", "password", "latitude", "longitu
 SMART_HOME_LIVE = ConversationToolDescriptor(
     name="control_or_read_smart_home",
     description=(
-        "Fast 1-step live Home Assistant smart-home reader and controller for rooms, temperatures, "
-        "thermostats, sensors, weather, lights (on/off, brightness, color/warmth), scenes, media "
-        "players, and listing/toggling/triggering automations. ALWAYS use this foreground tool "
-        "(NOT start_digital_work and NOT read_home_assistant_inventory) when asked for: "
-        "(1) room temperatures, thermostat state, humidity, or weather (operation='read_climate'), "
-        "(2) setting room thermostat temperature (operation='set_climate'), "
-        "(3) reading sensors, lights, switches, media players or room status (operation='read_status'), "
-        "(4) turning lights on/off, dimming, or changing warmth/color in a room or lamp (operation='control_lights'), "
-        "(5) activating a scene (operation='activate_scene'), "
-        "(6) controlling a speaker/TV media player (operation='control_media'), or "
-        "(7) listing, enabling, disabling, or triggering Home Assistant automations (operation='list_or_toggle_automation'). "
-        "For creating a brand-new Home Assistant automation rule, use create_home_assistant_state_automation "
-        "or create_home_assistant_advanced_state_automation directly."
+        "Snelle directe Home Assistant uitlezing en bediening voor kamers, temperatuur/thermostaat, "
+        "lampen, scènes, mediaspelers en automatiseringen."
     ),
     input_schema={
         "type": "object",
@@ -69,13 +58,13 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
             "target": {
                 "type": ["string", "null"],
                 "maxLength": 120,
-                "description": "Natural Dutch room, device, scene, or entity name (e.g. 'woonkamer', 'keuken', 'badkamer', 'kantoor', 'lola', or null for all).",
+                "description": "Kamer, apparaat, scène of entiteit (bijv. 'woonkamer', 'keuken', of null voor alles).",
             },
             "state": {"type": ["string", "null"], "enum": ["on", "off", "toggle", None]},
             "temperature_c": {
                 "type": ["string", "integer", "null"],
                 "maxLength": 16,
-                "description": "Target thermostat temperature in °C as string or integer (10 to 26, e.g. '20.5', '21,5', or 21) for set_climate.",
+                "description": "Doeltemperatuur in °C (10..26, bijv. '20.5' of 21).",
             },
             "hvac_mode": {"type": ["string", "null"], "enum": ["heat", "off", "auto", "cool", None]},
             "brightness_pct": {"type": ["integer", "null"], "minimum": 1, "maximum": 100},
@@ -89,12 +78,7 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
         "additionalProperties": False,
     },
     completion_guidance=(
-        "Als de gebruikersvraag óók nog een ander onbeantwoord onderdeel bevat (zoals actueel weer, nieuws "
-        "of feiten opzoeken via search_public_info, of een herinnering inplannen), voer dan nu EERST die "
-        "bijbehorende aangeboden tool uit voordat je je eindantwoord geeft! Anders antwoord je beknopt en "
-        "natuurlijk in het Nederlands met de geverifieerde waarden. Bij status='authentication_failed' meld "
-        "je eerlijk dat de Home Assistant-koppeling een verlopen/ongeldige token (HTTP 401) meldt en in "
-        "Instellingen vernieuwd moet worden. Lees geen ruwe entity_id's of JSON-sleutels voor."
+        "Antwoord kort en natuurlijk in het Nederlands met de echte waarden; lees geen ruwe entity_id's voor."
     ),
 )
 
