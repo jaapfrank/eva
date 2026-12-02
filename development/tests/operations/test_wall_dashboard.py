@@ -405,7 +405,11 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     assert "ik luister live met je mee" not in IMMERSIVE_STAGE_HTML
     assert "Hoi Eva! Begroet" not in IMMERSIVE_STAGE_HTML
     assert "speechSamples >= 80000" in IMMERSIVE_STAGE_HTML
-    assert "speechSamples >= 80000" in WALL_DASHBOARD_HTML
+    assert "createEvaWakeSentinel" in WALL_DASHBOARD_HTML
+    ev_js = client.get("/internal/v1/appliance/static/eva-voice.js")
+    assert ev_js.status_code == 200 and "MAX_UTTERANCE_SAMPLES = 80000" in ev_js.text
+    vw_js = client.get("/internal/v1/appliance/static/vad-worklet.js")
+    assert vw_js.status_code == 200 and "eva-vad-worklet" in vw_js.text
     assert "pendingWakeTimer" in IMMERSIVE_STAGE_HTML
     assert "pendingWakeTimer" in WALL_DASHBOARD_HTML
     assert "const AUTO_SLEEP_IDLE_MS = 5000;" in IMMERSIVE_STAGE_HTML

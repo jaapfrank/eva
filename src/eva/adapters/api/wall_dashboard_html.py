@@ -14,6 +14,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>Eva · Gezins-Hoofdscherm</title>
+<script src="/internal/v1/appliance/static/eva-voice.js"></script>
 <style>
   :root {
     --bg: #070c18;
@@ -2422,107 +2423,35 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       // Engine 1: Instant browser SpeechRecognition when supported (Chrome/Edge)
       startWallWebSpeechEngine();
 
-      // Engine 2: Zero-Network WebAudio Clean Capture + Offline Vosk NL Verifier (server handles linear peak normalization)
-      const src = ctx.createMediaStreamSource(stream);
-      const filter = ctx.createBiquadFilter();
-      filter.type = 'highpass';
-      filter.frequency.value = 100;
-      const proc = ctx.createScriptProcessor(4096, 1, 1);
-      const zeroGain = ctx.createGain();
-      zeroGain.gain.value = 0;
-      // Keep strong module-level references so Chromium/WebView never garbage-collects ScriptProcessorNode!
-      wakeNodes = { src, filter, proc, zeroGain };
-
-      const ratio = (ctx.sampleRate || 16000) / 16000;
-      let inSpeech = false;
-      let speechChunks = [];
-      let speechSamples = 0;
-      let silenceFrames = 0;
-      let noiseFloor = 0.008;
-      const preRoll = [];
-
-      proc.onaudioprocess = (ev) => {
-        if (evaBusy || evaSpeaking || wallLiveSession) return;
-        const input = ev.inputBuffer.getChannelData(0);
-        const outLen = Math.max(1, Math.floor(input.length / ratio));
-        const int16 = new Int16Array(outLen);
-        let sumSq = 0;
-        if (Math.abs(ratio - 1.0) < 0.02) {
-          for (let i = 0; i < outLen; i++) {
-            const s = Math.max(-1, Math.min(1, input[i]));
-            int16[i] = s < 0 ? s * 32768 : s * 32767;
-            sumSq += s * s;
-          }
-        } else {
-          // Anti-aliasing boxcar averaging downsampler (eliminates high-frequency aliasing noise!)
-          for (let i = 0; i < outLen; i++) {
-            const start = Math.floor(i * ratio);
-            const end = Math.min(input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
-            let acc = 0;
-            for (let j = start; j < end; j++) acc += input[j];
-            const s = Math.max(-1, Math.min(1, acc / (end - start)));
-            int16[i] = s < 0 ? s * 32768 : s * 32767;
-            sumSq += s * s;
-          }
-        }
-        const rms = Math.sqrt(sumSq / outLen);
-
-        if (!wakeEnabled || wallWebSpeechHealthy) return;
-        if (!inSpeech) {
-          noiseFloor = noiseFloor * 0.96 + Math.min(rms, 0.08) * 0.04;
-        }
-        const threshold = Math.max(0.012, noiseFloor * 2.5);
-        if (rms > threshold) {
-          if (!inSpeech) {
-            inSpeech = true;
-            speechChunks = [...preRoll];
-            speechSamples = speechChunks.reduce((a, c) => a + c.length, 0);
-            $('wake-toggle-btn').textContent = '👂 Hoort spraak…';
-          }
-          silenceFrames = 0;
-          speechChunks.push(int16);
-          speechSamples += outLen;
-        } else if (inSpeech) {
-          speechChunks.push(int16);
-          speechSamples += outLen;
-          silenceFrames += 1;
-        } else {
-          preRoll.push(int16);
-          if (preRoll.length > 4) preRoll.shift();
-        }
-        if (inSpeech && (silenceFrames >= 5 || speechSamples >= 80000)) {
-          const captured = speechChunks;
-          const total = speechSamples;
-          inSpeech = false;
-          speechChunks = [];
-          speechSamples = 0;
-          silenceFrames = 0;
-          if (!wakeChecking && total >= 4800) {
-            wakeChecking = true;
-            $('wake-toggle-btn').textContent = '🔎 Checkt…';
-            const b64 = pcm16ToBase64(captured, total);
-            fetch('/internal/v1/appliance/living/wake-check', {
-              method: 'POST',
-              credentials: 'same-origin',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ audio_pcm_b64: b64, client_id: wallClientId, src_sample_rate: ctx.sampleRate || 0 })
-            }).then((r) => r.json()).then((d) => {
-              if (d && d.detected) {
-                handleWallWakeTrigger(d.remainder_nl || '');
-              }
-            }).catch(() => {}).finally(() => {
-              wakeChecking = false;
-              $('wake-toggle-btn').textContent = '👂 Hé Eva';
-            });
-          } else {
+      // Engine 2: Shared AudioWorklet + adaptive noise-floor + 2.5s pre-roll ring buffer (#72)
+      wakeNodes = await window.createEvaWakeSentinel({
+        ctx,
+        stream,
+        workletUrl: '/internal/v1/appliance/static/vad-worklet.js',
+        isPaused: () => evaBusy || evaSpeaking || Boolean(wallLiveSession) || !wakeEnabled || wallWebSpeechHealthy,
+        onSpeechState: (st) => {
+          if (st === 'speech') $('wake-toggle-btn').textContent = '👂 Hoort spraak…';
+          else if (st === 'checking') $('wake-toggle-btn').textContent = '🔎 Checkt…';
+          else $('wake-toggle-btn').textContent = '👂 Hé Eva';
+        },
+        onUtterance: (b64, sr) => {
+          if (wakeChecking) return;
+          wakeChecking = true;
+          fetch('/internal/v1/appliance/living/wake-check', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ audio_pcm_b64: b64, client_id: wallClientId, src_sample_rate: sr })
+          }).then((r) => r.json()).then((d) => {
+            if (d && d.detected) {
+              handleWallWakeTrigger(d.remainder_nl || '');
+            }
+          }).catch(() => {}).finally(() => {
+            wakeChecking = false;
             $('wake-toggle-btn').textContent = '👂 Hé Eva';
-          }
+          });
         }
-      };
-      src.connect(filter);
-      filter.connect(proc);
-      proc.connect(zeroGain);
-      zeroGain.connect(ctx.destination);
+      });
       $('eva-orb-btn').classList.add('listening');
       $('wake-toggle-btn').classList.add('on');
       updateWakeStatusLine();

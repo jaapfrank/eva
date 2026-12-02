@@ -444,7 +444,7 @@ class ApplianceSetupService:
         if not dry_run_apply and lease_p.is_file():
             self._realtime_hub.warm_standby_async(lease_p)
         self._wake_daemon = LocalDutchWakeWordDaemon(
-            self.runtime_root, auto_warm=(not dry_run_apply)
+            self.runtime_root, auto_warm=False
         )
         self._fastpath = ApplianceFastPathEngine(
             runtime_root=self.runtime_root,

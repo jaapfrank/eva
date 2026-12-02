@@ -30,6 +30,8 @@ from eva.application.appliance_setup import ApplianceSetupPort
 _SESSION_COOKIE = "eva_appliance_session"
 _WELCOME_COOKIE = "eva_welcome_stage"
 _CORTEX_STATIC_DIR = Path(__file__).resolve().parent / "cortex_static"
+_DASHBOARD_STATIC_DIR = Path(__file__).resolve().parent / "dashboard_static"
+_ALLOWED_DASHBOARD_STATIC = {"eva-voice.js", "vad-worklet.js"}
 _STAGE_ASSETS: dict[str, str] = {
     "eva.glb": "model/gltf-binary",
     "three.module.min.js": "application/javascript",
@@ -1910,6 +1912,20 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
             return await _acall(service.apply_appliance_update, force=force)
         except TypeError:
             return await _acall(service.apply_appliance_update)
+
+    @app.get("/internal/v1/appliance/static/{asset_name}")
+    def get_dashboard_static_asset(asset_name: str, request: Request) -> Response:
+        _require_lan(request)
+        if asset_name not in _ALLOWED_DASHBOARD_STATIC:
+            raise HTTPException(status_code=404, detail="asset niet gevonden")
+        asset_path = _DASHBOARD_STATIC_DIR / asset_name
+        if not asset_path.is_file():
+            raise HTTPException(status_code=404, detail="asset ontbreekt")
+        return Response(
+            content=asset_path.read_bytes(),
+            media_type="application/javascript; charset=utf-8",
+            headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
+        )
 
     @app.get("/internal/v1/appliance/reality-check")
     def get_appliance_reality_check(request: Request) -> JSONResponse:

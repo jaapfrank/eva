@@ -175,7 +175,6 @@ for raw_line in sys.stdin:
                 vad_filter=False,
                 condition_on_previous_text=False,
                 no_speech_threshold=0.72,
-                initial_prompt="Hé Eva, Hey Eva, Hoi Eva, Eva, doe het licht aan, boodschappenlijstje, wandscherm.",
             )
             parts = []
             for seg in segs:
@@ -265,7 +264,7 @@ class LocalDutchWakeWordDaemon:
 
     MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-nl-0.22.zip"
     MODEL_DIR_NAME = "vosk-model-small-nl-0.22"
-    IDLE_REAP_SECONDS = 1800.0
+    IDLE_REAP_SECONDS = 120.0
 
     def __init__(self, runtime_root: Path, *, auto_warm: bool = False) -> None:
         import atexit
@@ -428,6 +427,33 @@ class LocalDutchWakeWordDaemon:
             "wake_phrases": ["Hé Eva", "Hey Eva", "Hoi Eva", "Hallo Eva"],
         }
 
+    @staticmethod
+    def _silero_vad_trim_pcm16(raw_pcm: bytes) -> tuple[bool, bytes]:
+        """Fast (~5ms) in-process Silero VAD ONNX gate to reject ambient hum without spawning Whisper (#72)."""
+        try:
+            import numpy as _np
+            from faster_whisper import vad as _fw_vad
+
+            n_b = len(raw_pcm) - (len(raw_pcm) % 2)
+            if n_b < 3200:
+                return False, raw_pcm
+            audio = _np.frombuffer(raw_pcm[:n_b], dtype=_np.int16).astype(_np.float32) / 32768.0
+            segs = _fw_vad.get_speech_timestamps(
+                audio,
+                vad_options=_fw_vad.VadOptions(threshold=0.45, min_speech_duration_ms=160),
+            )
+            if not segs:
+                return False, b""
+            chunks, _ = _fw_vad.collect_chunks(audio, segs)
+            if chunks:
+                clipped = _np.concatenate(chunks)
+                pcm_out = _np.clip(clipped * 32768.0, -32768, 32767).astype(_np.int16).tobytes()
+                if len(pcm_out) >= 3200:
+                    return True, pcm_out
+            return True, raw_pcm
+        except Exception:
+            return True, raw_pcm
+
     def check_pcm16_b64(self, audio_pcm_b64: str) -> dict[str, Any]:
         t0 = time.monotonic()
         clean_b64 = (audio_pcm_b64 or "").strip()
@@ -440,6 +466,16 @@ class LocalDutchWakeWordDaemon:
         if len(raw_pcm) < 4000 or len(raw_pcm) > 240_000:
             return {"ok": True, "detected": False, "latency_ms": 0}
 
+        has_speech, trimmed_pcm = self._silero_vad_trim_pcm16(raw_pcm)
+        if not has_speech:
+            return {
+                "ok": True,
+                "detected": False,
+                "engine": "silero-vad-gate",
+                "latency_ms": round((time.monotonic() - t0) * 1000),
+            }
+        send_b64 = base64.b64encode(trimmed_pcm).decode("ascii") if trimmed_pcm and trimmed_pcm != raw_pcm else clean_b64
+
         with self._lock:
             proc = self._ensure_worker_locked()
             if proc is None or proc.stdin is None or proc.stdout is None:
@@ -450,7 +486,7 @@ class LocalDutchWakeWordDaemon:
                     "latency_ms": round((time.monotonic() - t0) * 1000),
                 }
             try:
-                proc.stdin.write(json.dumps({"pcm_b64": clean_b64}) + "\n")
+                proc.stdin.write(json.dumps({"pcm_b64": send_b64}) + "\n")
                 proc.stdin.flush()
                 resp_line = proc.stdout.readline().strip()
                 res = json.loads(resp_line) if resp_line else {}
