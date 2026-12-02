@@ -1914,7 +1914,8 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
     @app.get("/internal/v1/appliance/reality-check")
     def get_appliance_reality_check(request: Request) -> JSONResponse:
         _require_session(request)
-        p = Path(service.runtime_root) / "work" / "model-providers" / "live-reality-check.json"
+        rt_root = getattr(service, "runtime_root", None)
+        p = (Path(rt_root) if rt_root is not None else Path("/var/lib/eva2-local")) / "work" / "model-providers" / "live-reality-check.json"
         if p.is_file() and not p.is_symlink():
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
