@@ -232,12 +232,13 @@ class PostgresMemoryBankStore:
         return {"config": _json_loads(r[0], {}) if r else {}}
 
     def _patch_config(self, bank_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        updates = payload.get("updates") if isinstance(payload.get("updates"), dict) else payload
+        raw_updates = payload.get("updates")
+        updates: dict[str, Any] = raw_updates if isinstance(raw_updates, dict) else payload
         self._upsert_bank(bank_id, {})
         now = _utc_now_iso()
         with self._engine.begin() as conn:
             r = conn.execute(sa.text(f"SELECT config_json FROM {self._tbl('banks')} WHERE bank_id = :b"), {"b": bank_id}).fetchone()
-            cfg = _json_loads(r[0], {}) if r else {}
+            cfg: dict[str, Any] = _json_loads(r[0], {}) if r else {}
             cfg.update(updates)
             conn.execute(sa.text(f"UPDATE {self._tbl('banks')} SET config_json=:c, updated_at=:u WHERE bank_id=:b"), {"b": bank_id, "c": _json_dumps(cfg), "u": now})
         return {"config": cfg}
@@ -250,7 +251,8 @@ class PostgresMemoryBankStore:
         )
 
     def _retain_memories(self, bank_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        items = payload.get("items") if isinstance(payload.get("items"), list) else []
+        raw_items = payload.get("items")
+        items: list[Any] = raw_items if isinstance(raw_items, list) else []
         self._upsert_bank(bank_id, {})
         now = _utc_now_iso()
         op_id = str(payload.get("operation_id") or uuid4())
@@ -264,7 +266,8 @@ class PostgresMemoryBankStore:
                     continue
                 doc_id = str(item.get("document_id") or "").strip() or None
                 fact_id = str(item.get("id") or (uuid5(NAMESPACE_URL, f"eva-pg-fact:{bank_id}:{doc_id}:{idx}") if doc_id else uuid4()))
-                tags = [str(t) for t in item.get("tags", []) if isinstance(t, str)] if isinstance(item.get("tags"), list) else []
+                raw_itags = item.get("tags")
+                tags = [str(t) for t in raw_itags if isinstance(t, str)] if isinstance(raw_itags, list) else []
                 metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
                 entities = item.get("entities") if isinstance(item.get("entities"), list) else []
                 ts = str(item.get("timestamp") or item.get("mentioned_at") or now)
@@ -327,9 +330,12 @@ class PostgresMemoryBankStore:
 
     def _recall_memories(self, bank_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         query = str(payload.get("query") or "").strip()
-        req_tags = [str(t) for t in payload.get("tags", []) if isinstance(t, str)] if isinstance(payload.get("tags"), list) else []
+        raw_tags = payload.get("tags")
+        req_tags = [str(t) for t in raw_tags if isinstance(t, str)] if isinstance(raw_tags, list) else []
         tags_match = str(payload.get("tags_match") or "all_strict")
-        req_types = {str(t) for t in payload.get("types", ["world", "experience", "observation"]) if isinstance(t, str)}
+        raw_types = payload.get("types")
+        type_list = raw_types if isinstance(raw_types, list) else ["world", "experience", "observation"]
+        req_types = {str(t) for t in type_list if isinstance(t, str)}
         char_budget = max(800, int(payload.get("max_tokens") or 2048) * 4)
         with self._engine.begin() as conn:
             if self._is_pg and query:
