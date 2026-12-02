@@ -95,6 +95,8 @@
       ],
       "allowedExternalImports": [
         "connector_sdk",
+        "httpx2",
+        "mcp",
         "websockets"
       ]
     },
@@ -178,7 +180,10 @@
       "allowedExternalImports": [
         "alembic",
         "cryptography",
-        "sqlalchemy"
+        "mcp",
+        "sqlalchemy",
+        "uvicorn",
+        "websockets"
       ]
     },
     "providers": {

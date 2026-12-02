@@ -1,0 +1,161 @@
+"""UniFi Network/Protect, CalDAV/ICS, IMAP/SMTP, REST API & loopback module drivers."""
+
+from __future__ import annotations
+
+import base64
+from datetime import UTC, datetime, timedelta
+import email
+from email.header import decode_header
+from email.message import EmailMessage
+import http.client
+import imaplib
+import json
+import os
+from pathlib import Path
+import re
+import smtplib
+from typing import Any
+from urllib.parse import quote, urlsplit
+from uuid import uuid4
+
+
+class VaultProtocolsMixin:
+    runtime_root: Path
+    vault: Any
+    _get_credentials: Any
+    _http_request: Any
+
+    def _unifi_headers(self, cfg: dict[str, Any], user: str, secret: str) -> dict[str, str]:
+        if str(cfg.get("auth_mode") or "api_key") == "api_key" or not user:
+            return {"X-API-KEY": secret, "Accept": "application/json"}
+        body = json.dumps({"username": user, "password": secret, "rememberMe": False}).encode("utf-8")
+        for lp in ("/api/auth/login", "/api/login"):
+            st, hdrs, _ = self._http_request(str(cfg["base_url"]).rstrip("/"), "POST", lp, headers={"Content-Type": "application/json", "Accept": "application/json"}, body_bytes=body, verify_tls=bool(cfg.get("verify_tls", False)))
+            if st in {200, 204}:
+                cookie = hdrs.get("set-cookie", "").split(";", 1)[0]
+                csrf = hdrs.get("x-csrf-token") or hdrs.get("x-updated-csrf-token")
+                return {"Accept": "application/json", **({"Cookie": cookie} if cookie else {}), **({"X-CSRF-Token": csrf} if csrf else {})}
+        raise ValueError("Inloggen op UniFi Console geweigerd")
+
+    def _exec_unifi_network(self, sid: str, cfg: dict[str, Any], op: str, params: dict[str, Any]) -> dict[str, Any]:
+        hdrs = self._unifi_headers(cfg, *self._get_credentials(sid))
+        base_url, vtls = str(cfg["base_url"]).rstrip("/"), bool(cfg.get("verify_tls", False))
+        if op == "request":
+            body = params.get("body")
+            b_raw = json.dumps(body).encode("utf-8") if body is not None else None
+            st, _, raw = self._http_request(base_url, str(params.get("method") or "GET"), str(params.get("path") or "/proxy/network/api/s/default/stat/health"), headers={**hdrs, **({"Content-Type": "application/json"} if b_raw else {})}, body_bytes=b_raw, verify_tls=vtls)
+            return {"ok": st < 400, "http_status": st, "data": json.loads(raw.decode("utf-8", errors="replace")) if raw else {}}
+        ep = "sta" if op == "clients" else ("device" if op == "devices" else "health")
+        for p in (f"/proxy/network/api/s/default/stat/{ep}", f"/api/s/default/stat/{ep}"):
+            st, _, raw = self._http_request(base_url, "GET", p, headers=hdrs, verify_tls=vtls)
+            if st == 200 and raw:
+                rows = (json.loads(raw.decode("utf-8", errors="replace")) or {}).get("data") or []
+                return {"ok": True, "count": len(rows), "items": rows[:40], "summary_nl": f"UniFi Netwerk ({op}): {len(rows)} items."}
+        raise ValueError(f"UniFi Network gaf geen geldige respons op {base_url}")
+
+    def _exec_unifi_protect(self, sid: str, cfg: dict[str, Any], op: str, params: dict[str, Any]) -> dict[str, Any]:
+        hdrs = self._unifi_headers(cfg, *self._get_credentials(sid))
+        base_url, vtls = str(cfg["base_url"]).rstrip("/"), bool(cfg.get("verify_tls", False))
+        path = str(params.get("path") or "/proxy/protect/integration/v1/cameras") if op == "request" else ("/proxy/protect/api/events?limit=15&orderDirection=DESC" if op == "events" else "/proxy/protect/integration/v1/cameras")
+        st, _, raw = self._http_request(base_url, str(params.get("method") or "GET") if op == "request" else "GET", path, headers=hdrs, verify_tls=vtls)
+        if st != 200 and op != "request":
+            st, _, raw = self._http_request(base_url, "GET", "/proxy/protect/api/bootstrap", headers=hdrs, verify_tls=vtls)
+        if st >= 400:
+            raise ValueError(f"UniFi Protect HTTP {st}")
+        parsed = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
+        cams = parsed.get("cameras") if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+        return {"ok": True, "cameras": (cams or [])[:32], "data": parsed if op in {"request", "events"} else {}, "summary_nl": f"UniFi Protect verbonden op {base_url}."}
+
+    def _exec_calendar(self, sid: str, cfg: dict[str, Any], op: str, params: dict[str, Any]) -> dict[str, Any]:
+        base_url = str(cfg["base_url"]).strip()
+        base_url = ("https://" + base_url[9:]) if base_url.startswith("webcal://") else base_url
+        auth_mode, vtls, hdrs = str(cfg.get("auth_mode") or "basic_auth"), bool(cfg.get("verify_tls", True)), {}
+        if auth_mode != "ics_url" and sid in self.vault.list_metadata():
+            u, s = self._get_credentials(sid)
+            hdrs["Authorization"] = f"Bearer {s}" if (auth_mode == "bearer_token" or not u) else f"Basic {base64.b64encode(f'{u}:{s}'.encode()).decode('ascii')}"
+        if op == "create_event":
+            if auth_mode == "ics_url":
+                return {"ok": False, "message_nl": "Alleen-lezen ICS-link ondersteunt geen schrijfacties; gebruik CalDAV."}
+            uid, stamp = f"eva-{uuid4()}@local", datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            s_iso = re.sub(r"[-:]", "", str(params.get("start_iso") or "")).split(".")[0]
+            e_iso = re.sub(r"[-:]", "", str(params.get("end_iso") or s_iso)).split(".")[0] or s_iso
+            summary = str(params.get("summary") or "Afspraak").strip()[:140]
+            ics = f"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:{stamp}\r\nDTSTART:{s_iso}\r\nDTEND:{e_iso}\r\nSUMMARY:{summary}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n".encode("utf-8")
+            put_u = base_url.rstrip("/") + f"/{quote(uid)}.ics"
+            st, _, _ = self._http_request(put_u, "PUT", put_u, headers={**hdrs, "Content-Type": "text/calendar; charset=utf-8"}, body_bytes=ics, verify_tls=vtls)
+            if st not in {200, 201, 204}:
+                raise ValueError(f"CalDAV HTTP {st}")
+            return {"ok": True, "uid": uid, "summary_nl": f"Afspraak '{summary}' toegevoegd."}
+        days = 1 if op == "today" else int(params.get("days") or 14)
+        st, _, raw = self._http_request(base_url, "GET", base_url, headers=hdrs, verify_tls=vtls)
+        unfolded = re.sub(r"\r?\n[ \t]", "", raw.decode("utf-8", errors="replace") if st == 200 else "")
+        now_s, cut_s = datetime.now(UTC).strftime("%Y%m%d"), (datetime.now(UTC) + timedelta(days=max(1, min(days, 90)))).strftime("%Y%m%d")
+        events: list[dict[str, str]] = []
+        for blk in re.findall(r"BEGIN:VEVENT.*?END:VEVENT", unfolded, flags=re.DOTALL):
+            m_sum = re.search(r"SUMMARY[^:]*:(.*)", blk)
+            m_dt = re.search(r"DTSTART[^:]*:(.*)", blk)
+            events.append({"summary": m_sum.group(1).strip()[:140] if m_sum else "(Afspraak)", "start": m_dt.group(1).strip()[:32] if m_dt else ""})
+        events = [e for e in events if not e["start"] or now_s <= re.sub(r"[^0-9]", "", e["start"])[:8] <= cut_s][:30]
+        return {"ok": st < 400, "events": events, "summary_nl": f"Agenda ({len(events)} afspraken)."}
+
+    def _exec_email(self, sid: str, cfg: dict[str, Any], op: str, params: dict[str, Any]) -> dict[str, Any]:
+        user, secret = self._get_credentials(sid)
+        p_imap = urlsplit(cfg["base_url"] if "://" in str(cfg["base_url"]) else f"imaps://{cfg['base_url']}")
+        host, port = p_imap.hostname or "", p_imap.port or 993
+        if op == "send_email":
+            msg = EmailMessage()
+            msg["From"], msg["To"], msg["Subject"] = user, str(params.get("to") or "").strip(), str(params.get("subject") or "").strip()[:200]
+            msg.set_content(str(params.get("text") or params.get("body") or "")[:8000])
+            with smtplib.SMTP_SSL(host.replace("imap.", "smtp."), 465, timeout=10.0) as srv:
+                srv.login(user, secret)
+                srv.send_message(msg)
+            return {"ok": True, "summary_nl": f"E-mail verzonden naar {msg['To']}."}
+        with imaplib.IMAP4_SSL(host, port, timeout=9.0) as cl:
+            cl.login(user, secret)
+            cl.select("INBOX", readonly=True)
+            _, unseen = cl.uid("search", "UNSEEN")
+            u_ids = unseen[0].decode("ascii", errors="ignore").split() if unseen and unseen[0] else []
+            _, all_d = cl.uid("search", "ALL")
+            uids = (all_d[0].decode("ascii", errors="ignore").split() if all_d and all_d[0] else [])[-8:]
+            msgs = []
+            for uid in reversed(uids):
+                _, hd = cl.uid("fetch", uid, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
+                m = email.message_from_bytes(hd[0][1] if hd and isinstance(hd[0], tuple) else b"")
+                dec = lambda s: "".join(c.decode(e or "utf-8", errors="replace") if isinstance(c, bytes) else str(c) for c, e in decode_header(s or "")).strip()
+                msgs.append({"uid": uid, "unread": uid in u_ids, "from": dec(m.get("From", ""))[:120], "subject": dec(m.get("Subject", ""))[:160]})
+            return {"ok": True, "unread_count": len(u_ids), "recent_messages": msgs, "summary_nl": f"E-mail ({len(u_ids)} ongelezen)."}
+
+    def _exec_rest_api(self, sid: str, cfg: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+        base_url, auth_mode, vtls = str(cfg["base_url"]).rstrip("/"), str(cfg.get("auth_mode") or "api_key"), bool(cfg.get("verify_tls", False))
+        hdrs: dict[str, str] = {"Accept": "application/json"}
+        if sid in self.vault.list_metadata():
+            u, s = self._get_credentials(sid)
+            ch = str(cfg.get("header_name") or "").strip()
+            hdrs[ch or ("X-API-Key" if auth_mode == "api_key" else "Authorization")] = s if (ch or auth_mode == "api_key") else (f"Basic {base64.b64encode(f'{u}:{s}'.encode()).decode('ascii')}" if auth_mode == "basic_auth" and u else f"Bearer {s}")
+        method, path = str(params.get("method") or "GET").upper(), str(params.get("path") or "/")
+        if path.startswith(("http://", "https://")) and not path.startswith(base_url):
+            raise PermissionError("Pad buiten goedgekeurd basisadres")
+        b_raw = json.dumps(params["body"]).encode("utf-8") if params.get("body") is not None else None
+        st, _, raw = self._http_request(base_url, method, path, headers={**hdrs, **({"Content-Type": "application/json"} if b_raw else {})}, body_bytes=b_raw, verify_tls=vtls)
+        txt = raw.decode("utf-8", errors="replace")[:32_000]
+        try:
+            data: Any = json.loads(txt) if txt else {}
+        except ValueError:
+            data = {"raw_text": txt[:8000]}
+        return {"ok": st < 400, "http_status": st, "data": data, "summary_nl": f"Verbonden met {cfg.get('title') or sid} (HTTP {st})."}
+
+    def _call_loopback_module_action(self, operation: str, params: dict[str, Any]) -> dict[str, Any]:
+        gw_tok = self.runtime_root / "secrets" / "mcp-gateway-token"
+        if not gw_tok.is_file():
+            return {"ok": False, "message_nl": "Interne module-autorisatie nog niet klaar."}
+        parsed = urlsplit(os.environ.get("EVA_APPLIANCE_WIZARD_URL", "http://127.0.0.1:8765").rstrip("/"))
+        conn = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port or 8765, timeout=25.0)
+        try:
+            conn.request("POST", "/internal/v1/appliance/loopback/module-action", body=json.dumps({"operation": operation, **params}).encode("utf-8"), headers={"Authorization": f"Bearer {gw_tok.read_text(encoding='utf-8').strip()}", "Content-Type": "application/json"})
+            resp = conn.getresponse()
+            data = json.loads(resp.read(262_144).decode("utf-8", errors="replace") or "{}")
+            return data if isinstance(data, dict) else {"ok": resp.status < 400}
+        except Exception as exc:
+            return {"ok": False, "message_nl": f"Module-actie '{operation}' mislukt: {exc}"}
+        finally:
+            conn.close()

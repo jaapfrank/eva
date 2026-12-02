@@ -102,6 +102,15 @@ EOF
         chown "$EVA_USER:$EVA_GROUP" "$SITE_PKGS/eva2_local.pth" 2>/dev/null || true
       fi
     fi
+    if ! "$EVA_PY" -c "import mcp.server.mcpserver" >/dev/null 2>&1; then
+      echo "==> [FastMCP] Officiële mcp==2.3.0 Python SDK installeren in $EVA_PY..."
+      UV_BIN="$(command -v uv 2>/dev/null || echo "/home/$EVA_USER/.local/bin/uv")"
+      if [ -x "$UV_BIN" ]; then
+        "$UV_BIN" pip install --python "$EVA_PY" "mcp==2.3.0"
+      else
+        "$EVA_PY" -m pip install -q "mcp==2.3.0"
+      fi
+    fi
   fi
   case "$EVA_REPO_DIR" in
     /mnt/*) ;;

@@ -2432,7 +2432,7 @@ class PydanticConversationModel:
                                 reasoning_effort=self._reasoning_effort,
                                 maximum_request_bytes=_MAX_STREAM_BYTES,
                                 maximum_response_bytes=_MAX_STREAM_BYTES,
-                                namespace_functions=True,
+                                namespace_functions=False,
                             ),
                             credential_loader=self._load_auth,
                         )
@@ -2704,16 +2704,17 @@ class PydanticConversationModel:
         checkpoint_due = self._research_checkpoint_due(receipts, available_actions)
         # The runtime identifies exact duplicate gateway descriptors that remain
         # accessible through the authorized connector discovery route.
+        _disc_triggers = _CONNECTOR_DISCOVERY_ACTIONS | {"discover_tools"}
         compact_catalog = (
-            not any(r.call.name in _CONNECTOR_DISCOVERY_ACTIONS for r in receipts)
-            and _CONNECTOR_DISCOVERY_ACTIONS.issubset(available_actions)
+            not any(r.call.name in _disc_triggers for r in receipts)
+            and ("discover_tools" in available_actions or _CONNECTOR_DISCOVERY_ACTIONS.issubset(available_actions))
             and bool(self._discoverable_action_names.intersection(available_actions))
         )
         if compact_catalog:
             available_actions = tuple(
                 name for name in available_actions
                 if name not in self._discoverable_action_names
-                or name in _CONNECTOR_DISCOVERY_ACTIONS
+                or name in _disc_triggers
             )
         # A spoken thinking turn is delivery, not a completed memory lookup.
         # Keep the existing one-search opportunity until substantive work starts.
