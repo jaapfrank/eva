@@ -94,6 +94,8 @@
         "eva.contracts"
       ],
       "allowedExternalImports": [
+        "aiogram",
+        "aiohttp",
         "connector_sdk",
         "httpx2",
         "mcp",
@@ -161,6 +163,7 @@
         "eva"
       ],
       "allowedExternalImports": [
+        "aiogram",
         "dbos",
         "fastapi",
         "pydantic_ai",

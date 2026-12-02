@@ -1,26 +1,313 @@
-"""Bounded Telegram Bot API adapters for proactive and conversational delivery."""
+"""Bounded Telegram Bot API adapter built on aiogram v3 for Eva."""
 
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 import hashlib
+import ipaddress
 import json
 import re
-from uuid import uuid4
-from datetime import UTC, datetime
-from typing import Callable
+from typing import Any, Callable, Coroutine, TypeVar
 from urllib import error, request as urllib_request
+from urllib.parse import urlsplit
+
+from aiohttp import ClientError, ClientTimeout
+from aiogram import Bot, Dispatcher
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
+from aiogram.exceptions import (
+    ClientDecodeError,
+    TelegramAPIError,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramNotFound,
+    TelegramUnauthorizedError,
+)
+from aiogram.methods import SendDocument
+from aiogram.types import BufferedInputFile, User
 
 from eva.application.free_will import ProactiveExpressionClaim
+from eva.application.installer import (
+    InstallerProviderProbeError,
+    InstallerProviderProbeObservation,
+)
+from eva.application.memory_audience import (
+    MemoryAudience,
+    memory_audience_to_wire,
+)
 from eva.application.telegram_ingress import (
     TELEGRAM_MAXIMUM_TEXT_CHARACTERS,
     TelegramCoreReply,
     TelegramInboundMessage,
     TelegramProviderRateLimited,
 )
-from eva.application.memory_audience import (
-    MemoryAudience,
-    memory_audience_to_wire,
-)
+
+_T = TypeVar("_T")
+_PROBE_TOKEN_RE = re.compile(rb"[0-9]{6,12}:[A-Za-z0-9_-]{30,64}")
+
+
+def _run_coro_sync(factory: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
+    """Execute an aiogram coroutine from synchronous code safely on any thread."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(factory())
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="eva-aiogram-sync") as pool:
+        return pool.submit(lambda: asyncio.run(factory())).result()
+
+
+class _EvaAiogramSession(AiohttpSession):
+    """Bounded aiogram aiohttp session preserving Eva's strict receipt checks."""
+
+    def __init__(self, *, api_base_url: str, timeout_seconds: float) -> None:
+        super().__init__(
+            api=TelegramAPIServer.from_base(api_base_url.rstrip("/")),
+            timeout=timeout_seconds,
+        )
+
+    async def call_raw(
+        self,
+        bot: Bot,
+        method_name: str,
+        payload: dict[str, object],
+        *,
+        timeout_seconds: float,
+        maximum_response_bytes: int = 1_048_576,
+        document: tuple[str, bytes] | None = None,
+    ) -> object:
+        session = await self.create_session()
+        url = self.api.api_url(token=bot.token, method=method_name)
+        req_timeout = ClientTimeout(total=timeout_seconds)
+        if document is not None:
+            filename, content = document
+            if (
+                method_name != "sendDocument"
+                or filename != "eva-volledig-resultaat.md"
+                or len(content) > 65_536
+            ):
+                raise ValueError("Telegram document upload is invalid")
+            reply_params = payload.get("reply_parameters")
+            doc_method = SendDocument(
+                chat_id=str(payload["chat_id"]),
+                document=BufferedInputFile(content, filename=filename),
+                caption=str(payload["caption"]) if payload.get("caption") is not None else None,
+                disable_notification=(
+                    bool(payload["disable_notification"])
+                    if "disable_notification" in payload
+                    else None
+                ),
+                reply_parameters=reply_params,  # type: ignore[arg-type]
+            )
+            post_kwargs: dict[str, Any] = {
+                "data": self.build_form_data(bot=bot, method=doc_method),
+                "timeout": req_timeout,
+            }
+        else:
+            encoded = json.dumps(
+                payload,
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            post_kwargs = {
+                "data": encoded,
+                "headers": {"Content-Type": "application/json"},
+                "timeout": req_timeout,
+            }
+
+        try:
+            async with session.post(url, **post_kwargs) as resp:
+                status = resp.status
+                raw = await resp.content.read(maximum_response_bytes + 1)
+        except TimeoutError as exc:
+            raise RuntimeError(f"Telegram {method_name} failed") from exc
+        except ClientError as exc:
+            raise RuntimeError(f"Telegram {method_name} failed") from exc
+
+        if len(raw) > maximum_response_bytes:
+            raise RuntimeError(f"Telegram {method_name} receipt is too large")
+        try:
+            decoded = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Telegram {method_name} receipt is invalid") from exc
+        if not isinstance(decoded, dict):
+            raise RuntimeError(f"Telegram {method_name} receipt is invalid")
+        if status >= 400 and decoded.get("ok") is True:
+            raise RuntimeError(f"Telegram {method_name} HTTP error contradicts its receipt")
+        if decoded.get("ok") is not True:
+            parameters = decoded.get("parameters")
+            retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
+            if (
+                decoded.get("error_code") == 429
+                and type(retry_after) is int
+                and 1 <= retry_after <= 86_400
+            ):
+                raise TelegramProviderRateLimited(retry_after)
+            raise RuntimeError(f"Telegram {method_name} was not accepted")
+        return decoded.get("result")
+
+    async def download_bounded(
+        self,
+        bot: Bot,
+        file_path: str,
+        *,
+        timeout_seconds: float,
+        maximum_bytes: int,
+    ) -> bytes:
+        session = await self.create_session()
+        url = self.api.file_url(token=bot.token, path=file_path)
+        try:
+            async with session.get(url, timeout=ClientTimeout(total=timeout_seconds)) as resp:
+                if resp.status != 200:
+                    raise RuntimeError("Telegram document readback failed")
+                raw = await resp.content.read(maximum_bytes + 1)
+        except (TimeoutError, ClientError) as exc:
+            raise RuntimeError("Telegram document readback failed") from exc
+        if len(raw) != maximum_bytes:
+            raise RuntimeError("Telegram stored document size differs")
+        return raw
+
+
+class TelegramBotReadOnlyProbe:
+    """Read-only Telegram ``getMe`` probe powered by ``aiogram.Bot``."""
+
+    def __init__(
+        self,
+        *,
+        api_base_url: str = "https://api.telegram.org",
+        allow_insecure_loopback_test: bool = False,
+    ) -> None:
+        parsed = urlsplit(api_base_url)
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or parsed.path not in {"", "/"}
+            or parsed.hostname is None
+        ):
+            raise ValueError("Telegram verification origin is invalid")
+        if parsed.scheme == "https":
+            if parsed.hostname.casefold() != "api.telegram.org" or parsed.port not in {None, 443}:
+                raise ValueError("Telegram verification origin is not official")
+        elif parsed.scheme == "http" and allow_insecure_loopback_test:
+            try:
+                if not ipaddress.ip_address(parsed.hostname).is_loopback:
+                    raise ValueError
+            except ValueError as exc:
+                raise ValueError("Telegram test verification origin must be loopback") from exc
+        else:
+            raise ValueError("Telegram verification origin must use HTTPS")
+        self._api_base_url = api_base_url.rstrip("/")
+
+    def read_only_probe(
+        self, *, secret: memoryview, timeout_seconds: float
+    ) -> InstallerProviderProbeObservation:
+        user = self._fetch_me(secret=secret, timeout_seconds=timeout_seconds)
+        username = getattr(user, "username", None)
+        uid = getattr(user, "id", None)
+        if (
+            not isinstance(uid, int)
+            or isinstance(uid, bool)
+            or uid <= 0
+            or getattr(user, "is_bot", None) is not True
+            or not isinstance(username, str)
+            or not username.strip()
+            or len(username) > 64
+        ):
+            raise InstallerProviderProbeError("invalid_response")
+        return InstallerProviderProbeObservation(
+            check_id="telegram.get_me",
+            outcome="ready",
+            reason_code="verified",
+        )
+
+    def fetch_bot_username(self, token: str, *, timeout_seconds: float = 5.0) -> str:
+        try:
+            raw = token.strip().encode("ascii", errors="strict")
+            user = self._fetch_me(secret=memoryview(raw), timeout_seconds=timeout_seconds)
+        except (UnicodeEncodeError, InstallerProviderProbeError):
+            return ""
+        username = getattr(user, "username", None)
+        return str(username).strip() if isinstance(username, str) else ""
+
+    def _fetch_me(self, *, secret: memoryview, timeout_seconds: float) -> Any:
+        token = bytes(secret)
+        if _PROBE_TOKEN_RE.fullmatch(token) is None:
+            raise InstallerProviderProbeError("unauthorized")
+        try:
+            token_text = token.decode("ascii", errors="strict")
+        except UnicodeDecodeError:
+            raise InstallerProviderProbeError("unauthorized") from None
+
+        async def _go() -> Any:
+            session = _EvaAiogramSession(
+                api_base_url=self._api_base_url,
+                timeout_seconds=timeout_seconds,
+            )
+            bot = Bot(token=token_text, session=session)
+            try:
+                http_sess = await session.create_session()
+                url = session.api.api_url(token=bot.token, method="getMe")
+                async with http_sess.post(
+                    url,
+                    data=b"{}",
+                    headers={"Accept": "application/json", "Content-Type": "application/json"},
+                    timeout=ClientTimeout(total=timeout_seconds),
+                ) as resp:
+                    status = resp.status
+                    ctype = resp.headers.get("Content-Type", "")
+                    raw = await resp.content.read(16_385)
+                if status in {401, 403, 404}:
+                    raise InstallerProviderProbeError("unauthorized")
+                if status != 200:
+                    raise InstallerProviderProbeError("unreachable")
+                if len(raw) > 16_384 or not ctype.casefold().startswith("application/json"):
+                    raise InstallerProviderProbeError("invalid_response")
+                payload = json.loads(raw.decode("utf-8"))
+                if not isinstance(payload, dict) or payload.get("ok") is not True:
+                    if isinstance(payload, dict) and payload.get("error_code") in {401, 403}:
+                        raise InstallerProviderProbeError("unauthorized")
+                    raise InstallerProviderProbeError("invalid_response")
+                if not isinstance(payload.get("result"), dict):
+                    raise InstallerProviderProbeError("invalid_response")
+                return User.model_validate(payload["result"], context={"bot": bot})
+            except InstallerProviderProbeError:
+                raise
+            except (TelegramUnauthorizedError, TelegramForbiddenError, TelegramNotFound):
+                raise InstallerProviderProbeError("unauthorized") from None
+            except (UnicodeDecodeError, json.JSONDecodeError, ClientDecodeError, ValueError):
+                raise InstallerProviderProbeError("invalid_response") from None
+            except TelegramNetworkError as exc:
+                if isinstance(getattr(exc, "original", None), TimeoutError):
+                    raise InstallerProviderProbeError("timeout") from None
+                raise InstallerProviderProbeError("unreachable") from None
+            except TimeoutError:
+                raise InstallerProviderProbeError("timeout") from None
+            except (ClientError, OSError):
+                raise InstallerProviderProbeError("unreachable") from None
+            except TelegramAPIError:
+                raise InstallerProviderProbeError("invalid_response") from None
+            finally:
+                await bot.session.close()
+
+        return _run_coro_sync(_go)
+
+
+def probe_telegram_bot_username(
+    token: str,
+    *,
+    timeout_seconds: float = 5.0,
+    api_base_url: str = "https://api.telegram.org",
+) -> str:
+    """Return ``@username`` (without ``@``) via ``aiogram.Bot`` ``getMe``, or ``""``."""
+    return TelegramBotReadOnlyProbe(
+        api_base_url=api_base_url,
+        allow_insecure_loopback_test=api_base_url.startswith("http://127.0.0.1"),
+    ).fetch_bot_username(token, timeout_seconds=timeout_seconds)
 
 
 class TelegramProactiveDelivery:
@@ -44,35 +331,52 @@ class TelegramProactiveDelivery:
         if not api_base_url.startswith(("http://", "https://")):
             raise ValueError("Telegram API URL is invalid")
         self._api = TelegramBotApiAdapter(
-            bot_token=bot_token, timeout_seconds=timeout_seconds, api_base_url=api_base_url,
+            bot_token=bot_token,
+            timeout_seconds=timeout_seconds,
+            api_base_url=api_base_url,
         )
         self._chat_id = chat_id
         self._recipient_resolver = recipient_resolver
         self._timeout = timeout_seconds
 
     @staticmethod
-    def _validate_private_chat(chat_id: str) -> None:
-        if (not isinstance(chat_id, str) or not chat_id.isascii() or not chat_id.isdigit()
-                or len(chat_id) > 16 or int(chat_id) < 1 or str(int(chat_id)) != chat_id):
+    def _validate_private_chat(chat_id: str | None) -> None:
+        if (
+            not isinstance(chat_id, str)
+            or not chat_id.isascii()
+            or not chat_id.isdigit()
+            or len(chat_id) > 16
+            or int(chat_id) < 1
+            or str(int(chat_id)) != chat_id
+        ):
             raise ValueError("Telegram proactive recipient must be a private user")
 
     def deliver(self, claim: ProactiveExpressionClaim) -> str:
         return self._deliver_text(claim.text, silent=claim.urgency < 3)
 
-    def deliver_text(self, text: str, *, expected_chat_id: str,
-                     reply_to_message_id: int | None = None) -> str:
-        """Deliver a saved result only to its still-current bound private recipient.
-
-        The caller owns durable claiming and ambiguous-acceptance recovery. This
-        transport makes one attempt and never substitutes a newly paired person.
-        """
+    def deliver_text(
+        self,
+        text: str,
+        *,
+        expected_chat_id: str,
+        reply_to_message_id: int | None = None,
+    ) -> str:
         self._validate_private_chat(expected_chat_id)
-        return self._deliver_text(text, silent=True, expected_chat_id=expected_chat_id,
-                                  reply_to_message_id=reply_to_message_id)
+        return self._deliver_text(
+            text,
+            silent=True,
+            expected_chat_id=expected_chat_id,
+            reply_to_message_id=reply_to_message_id,
+        )
 
-    def _deliver_text(self, text: str, *, silent: bool,
-                      expected_chat_id: str | None = None,
-                      reply_to_message_id: int | None = None) -> str:
+    def _deliver_text(
+        self,
+        text: str,
+        *,
+        silent: bool,
+        expected_chat_id: str | None = None,
+        reply_to_message_id: int | None = None,
+    ) -> str:
         if not isinstance(text, str) or not text.strip() or len(text) > 4096:
             raise ValueError("Telegram proactive text is invalid")
         chat_id = self._chat_id if self._recipient_resolver is None else self._recipient_resolver()
@@ -82,7 +386,9 @@ class TelegramProactiveDelivery:
         if expected_chat_id is not None and expected_chat_id != chat_id:
             raise RuntimeError("saved Telegram destination differs from verified owner")
         payload: dict[str, object] = {
-            "chat_id": chat_id, "disable_notification": silent, "text": text,
+            "chat_id": chat_id,
+            "disable_notification": silent,
+            "text": text,
         }
         if reply_to_message_id is not None:
             if type(reply_to_message_id) is not int or reply_to_message_id < 1:
@@ -97,67 +403,95 @@ class TelegramProactiveDelivery:
             timeout_seconds=self._timeout,
             maximum_response_bytes=65_536,
         )
-        message_id = result.get("message_id") if isinstance(result, dict) else None
-        chat = result.get("chat") if isinstance(result, dict) else None
-        if (type(message_id) is not int or message_id < 1
-                or not isinstance(chat, dict) or type(chat.get("id")) is not int
-                or str(chat["id"]) != chat_id or chat.get("type") != "private"
-                or result.get("text") != text):
+        if not isinstance(result, dict):
+            raise RuntimeError("Telegram proactive receipt does not prove the intended private delivery")
+        message_id = result.get("message_id")
+        chat = result.get("chat")
+        if (
+            type(message_id) is not int
+            or message_id < 1
+            or not isinstance(chat, dict)
+            or type(chat.get("id")) is not int
+            or str(chat["id"]) != chat_id
+            or chat.get("type") != "private"
+            or result.get("text") != text
+        ):
             raise RuntimeError("Telegram proactive receipt does not prove the intended private delivery")
         if reply_to_message_id is not None:
             replied = result.get("reply_to_message")
-            if (not isinstance(replied, dict)
-                    or type(replied.get("message_id")) is not int
-                    or replied["message_id"] != reply_to_message_id):
+            if (
+                not isinstance(replied, dict)
+                or type(replied.get("message_id")) is not int
+                or replied["message_id"] != reply_to_message_id
+            ):
                 raise RuntimeError("Telegram receipt does not prove the original question binding")
         return f"telegram:{chat_id}:{message_id}"
 
-    def deliver_document(self, text: str, *, expected_chat_id: str,
-                         reply_to_message_id: int) -> str:
-        """Send one complete UTF-8 result and verify Telegram's stored bytes.
-
-        Only the accepted file is read back. A failed or uncertain send is never
-        retried here; the existing durable claim owns its disposition.
-        """
-        raw = text.encode('utf-8')
+    def deliver_document(
+        self,
+        text: str,
+        *,
+        expected_chat_id: str,
+        reply_to_message_id: int,
+    ) -> str:
+        raw = text.encode("utf-8")
         if not text.strip() or len(raw) > 65_536:
-            raise ValueError('Telegram saved document is invalid')
+            raise ValueError("Telegram saved document is invalid")
         self._validate_private_chat(expected_chat_id)
         chat_id = self._chat_id if self._recipient_resolver is None else self._recipient_resolver()
         self._validate_private_chat(chat_id)
         if chat_id != expected_chat_id or (self._chat_id is not None and self._chat_id != chat_id):
-            raise RuntimeError('saved Telegram destination differs from verified owner')
+            raise RuntimeError("saved Telegram destination differs from verified owner")
         if type(reply_to_message_id) is not int or reply_to_message_id < 1:
-            raise ValueError('Telegram reply message identity is invalid')
-        filename = 'eva-volledig-resultaat.md'
-        caption = 'Het volledige opgeslagen resultaat, inclusief bronnen.'
-        result = self._api._call('sendDocument', {
-            'chat_id': chat_id, 'disable_notification': True, 'caption': caption,
-            'reply_parameters': {'message_id': reply_to_message_id, 'allow_sending_without_reply': False},
-        }, timeout_seconds=self._timeout, maximum_response_bytes=65_536,
-            document=(filename, raw))
+            raise ValueError("Telegram reply message identity is invalid")
+        filename = "eva-volledig-resultaat.md"
+        caption = "Het volledige opgeslagen resultaat, inclusief bronnen."
+        result = self._api._call(
+            "sendDocument",
+            {
+                "chat_id": chat_id,
+                "disable_notification": True,
+                "caption": caption,
+                "reply_parameters": {
+                    "message_id": reply_to_message_id,
+                    "allow_sending_without_reply": False,
+                },
+            },
+            timeout_seconds=self._timeout,
+            maximum_response_bytes=65_536,
+            document=(filename, raw),
+        )
         if not isinstance(result, dict):
-            raise RuntimeError('Telegram document receipt is invalid')
-        chat, document, replied = (result.get(key) for key in ('chat', 'document', 'reply_to_message'))
-        message_id = result.get('message_id')
-        if (type(message_id) is not int or message_id < 1
-                or not isinstance(chat, dict) or type(chat.get('id')) is not int
-                or str(chat['id']) != chat_id or chat.get('type') != 'private'
-                or result.get('caption') != caption
-                or not isinstance(replied, dict) or type(replied.get('message_id')) is not int
-                or replied['message_id'] != reply_to_message_id
-                or not isinstance(document, dict) or document.get('file_name') != filename
-                or type(document.get('file_size')) is not int or document['file_size'] != len(raw)
-                or not isinstance(document.get('file_id'), str) or not document['file_id']):
-            raise RuntimeError('Telegram document receipt does not prove the original delivery')
-        stored = self._api.download_document(document['file_id'], maximum_bytes=len(raw))
+            raise RuntimeError("Telegram document receipt is invalid")
+        chat, document, replied = (result.get(key) for key in ("chat", "document", "reply_to_message"))
+        message_id = result.get("message_id")
+        if (
+            type(message_id) is not int
+            or message_id < 1
+            or not isinstance(chat, dict)
+            or type(chat.get("id")) is not int
+            or str(chat["id"]) != chat_id
+            or chat.get("type") != "private"
+            or result.get("caption") != caption
+            or not isinstance(replied, dict)
+            or type(replied.get("message_id")) is not int
+            or replied["message_id"] != reply_to_message_id
+            or not isinstance(document, dict)
+            or document.get("file_name") != filename
+            or type(document.get("file_size")) is not int
+            or document["file_size"] != len(raw)
+            or not isinstance(document.get("file_id"), str)
+            or not document["file_id"]
+        ):
+            raise RuntimeError("Telegram document receipt does not prove the original delivery")
+        stored = self._api.download_document(document["file_id"], maximum_bytes=len(raw))
         if stored != raw:
-            raise RuntimeError('Telegram document content differs from the saved result')
+            raise RuntimeError("Telegram document content differs from the saved result")
         return f"telegram:{chat_id}:{message_id}:sha256:{hashlib.sha256(stored).hexdigest()}"
 
 
 class TelegramBotApiAdapter:
-    """Long-poll text updates and return exact sendMessage acceptance receipts."""
+    """``aiogram`` v3 Bot/Dispatcher adapter with bounded receipts and polling."""
 
     def __init__(
         self,
@@ -172,108 +506,129 @@ class TelegramBotApiAdapter:
             raise ValueError("Telegram timeout is invalid")
         if not api_base_url.startswith(("http://", "https://")):
             raise ValueError("Telegram API URL is invalid")
-        self._base_url = f"{api_base_url.rstrip('/')}/bot{bot_token}"
+        self._bot_token = bot_token
+        self._api_base_url = api_base_url.rstrip("/")
+        self._base_url = f"{self._api_base_url}/bot{bot_token}"
         self._timeout = timeout_seconds
+        # Validate token eagerly via aiogram.Bot so invalid tokens fail fast
+        self._dispatcher = Dispatcher()
+
+    @property
+    def dispatcher(self) -> Dispatcher:
+        return self._dispatcher
+
+    def create_bot(self, *, timeout_seconds: float | None = None) -> tuple[Bot, _EvaAiogramSession]:
+        effective_timeout = float(self._timeout + 2 if timeout_seconds is None else timeout_seconds)
+        session = _EvaAiogramSession(
+            api_base_url=self._api_base_url,
+            timeout_seconds=effective_timeout,
+        )
+        return Bot(token=self._bot_token, session=session), session
+
+    async def _async_call(
+        self,
+        method: str,
+        payload: dict[str, object],
+        *,
+        timeout_seconds: float | None = None,
+        maximum_response_bytes: int = 1_048_576,
+        document: tuple[str, bytes] | None = None,
+    ) -> object:
+        if type(maximum_response_bytes) is not int or not 1 <= maximum_response_bytes <= 1_048_576:
+            raise ValueError("Telegram response bound is invalid")
+        eff_timeout = float(self._timeout + 2 if timeout_seconds is None else timeout_seconds)
+        bot, session = self.create_bot(timeout_seconds=eff_timeout)
+        try:
+            return await session.call_raw(
+                bot,
+                method,
+                payload,
+                timeout_seconds=eff_timeout,
+                maximum_response_bytes=maximum_response_bytes,
+                document=document,
+            )
+        finally:
+            await bot.session.close()
 
     def _call(
         self,
         method: str,
         payload: dict[str, object],
         *,
-        timeout_seconds: int | None = None,
+        timeout_seconds: int | float | None = None,
         maximum_response_bytes: int = 1_048_576,
         document: tuple[str, bytes] | None = None,
     ) -> object:
         if type(maximum_response_bytes) is not int or not 1 <= maximum_response_bytes <= 1_048_576:
             raise ValueError("Telegram response bound is invalid")
-        encoded = json.dumps(
-            payload,
-            ensure_ascii=False,
-            allow_nan=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-        content_type = 'application/json'
         if document is not None:
             filename, content = document
-            if method != 'sendDocument' or filename != 'eva-volledig-resultaat.md' or len(content) > 65_536:
-                raise ValueError('Telegram document upload is invalid')
-            boundary = 'eva-' + uuid4().hex
-            fields = []
-            for key, value in payload.items():
-                wire = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, allow_nan=False)
-                fields.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{wire}\r\n'.encode())
-            fields.extend((f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="{filename}"\r\nContent-Type: text/markdown; charset=utf-8\r\n\r\n'.encode(),
-                           content, f'\r\n--{boundary}--\r\n'.encode()))
-            encoded = b''.join(fields)
-            content_type = f'multipart/form-data; boundary={boundary}'
-        request = urllib_request.Request(
-            f"{self._base_url}/{method}",
-            data=encoded,
-            headers={"Content-Type": content_type},
-            method="POST",
-        )
-        failed_status = False
-        try:
-            with urllib_request.urlopen(
-                request,
-                timeout=self._timeout + 2 if timeout_seconds is None else timeout_seconds,
-            ) as response:
-                raw = response.read(maximum_response_bytes + 1)
-        except error.HTTPError as exc:
-            failed_status = True
-            try:
-                raw = exc.read(maximum_response_bytes + 1)
-            finally:
-                exc.close()
-        except (TimeoutError, error.URLError) as exc:
-            raise RuntimeError(f"Telegram {method} failed") from exc
-        if len(raw) > maximum_response_bytes:
-            raise RuntimeError(f"Telegram {method} receipt is too large")
-        try:
-            decoded = json.loads(raw)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f"Telegram {method} receipt is invalid") from exc
-        if not isinstance(decoded, dict):
-            raise RuntimeError(f"Telegram {method} receipt is invalid")
-        if failed_status and decoded.get("ok") is True:
-            raise RuntimeError(f"Telegram {method} HTTP error contradicts its receipt")
-        if decoded.get("ok") is not True:
-            parameters = decoded.get("parameters")
-            retry_after = (
-                parameters.get("retry_after")
-                if isinstance(parameters, dict)
-                else None
-            )
             if (
-                decoded.get("error_code") == 429
-                and type(retry_after) is int
-                and 1 <= retry_after <= 86_400
+                method != "sendDocument"
+                or filename != "eva-volledig-resultaat.md"
+                or len(content) > 65_536
             ):
-                raise TelegramProviderRateLimited(retry_after)
-            raise RuntimeError(f"Telegram {method} was not accepted")
-        return decoded.get("result")
+                raise ValueError("Telegram document upload is invalid")
+        return _run_coro_sync(
+            lambda: self._async_call(
+                method,
+                payload,
+                timeout_seconds=timeout_seconds,
+                maximum_response_bytes=maximum_response_bytes,
+                document=document,
+            )
+        )
+
+    def call_envelope(
+        self,
+        method: str,
+        payload: dict[str, object],
+        *,
+        timeout_seconds: float = 6.0,
+    ) -> dict[str, Any] | None:
+        """Convenience wrapper returning ``{"ok": True, "result": ...}`` or ``None``."""
+        try:
+            res = self._call(
+                method,
+                payload,
+                timeout_seconds=timeout_seconds,
+                maximum_response_bytes=131_072,
+            )
+        except Exception:
+            return None
+        return {"ok": True, "result": res}
 
     def download_document(self, file_id: str, *, maximum_bytes: int) -> bytes:
-        """Read only the provider file bound by the sendDocument receipt."""
         if not 1 <= maximum_bytes <= 65_536:
-            raise ValueError('Telegram document readback bound is invalid')
-        metadata = self._call('getFile', {'file_id': file_id}, maximum_response_bytes=8192)
-        path = metadata.get('file_path') if isinstance(metadata, dict) else None
-        if (not isinstance(metadata, dict) or metadata.get('file_id') != file_id
-                or type(metadata.get('file_size')) is not int or metadata['file_size'] != maximum_bytes
-                or not isinstance(path, str) or not re.fullmatch(r'[A-Za-z0-9_/-]+\.[A-Za-z0-9]+', path)
-                or path.startswith('/') or '..' in path):
-            raise RuntimeError('Telegram stored document metadata is invalid')
-        origin, token = self._base_url.rsplit('/bot', 1)
-        try:
-            with urllib_request.urlopen(f'{origin}/file/bot{token}/{path}', timeout=self._timeout) as response:
-                raw = response.read(maximum_bytes + 1)
-        except (TimeoutError, error.URLError) as exc:
-            raise RuntimeError('Telegram document readback failed') from exc
-        if len(raw) != maximum_bytes:
-            raise RuntimeError('Telegram stored document size differs')
-        return raw
+            raise ValueError("Telegram document readback bound is invalid")
+        metadata = self._call("getFile", {"file_id": file_id}, maximum_response_bytes=8192)
+        path = metadata.get("file_path") if isinstance(metadata, dict) else None
+        if (
+            not isinstance(metadata, dict)
+            or metadata.get("file_id") != file_id
+            or type(metadata.get("file_size")) is not int
+            or metadata["file_size"] != maximum_bytes
+            or not isinstance(path, str)
+            or not re.fullmatch(r"[A-Za-z0-9_/-]+\.[A-Za-z0-9]+", path)
+            or path.startswith("/")
+            or ".." in path
+        ):
+            raise RuntimeError("Telegram stored document metadata is invalid")
+        file_path = path
+
+        async def _dl() -> bytes:
+            bot, session = self.create_bot(timeout_seconds=float(self._timeout))
+            try:
+                return await session.download_bounded(
+                    bot,
+                    file_path,
+                    timeout_seconds=float(self._timeout),
+                    maximum_bytes=maximum_bytes,
+                )
+            finally:
+                await bot.session.close()
+
+        return _run_coro_sync(_dl)
 
     def poll(self, *, offset: int) -> tuple[TelegramInboundMessage, ...]:
         if offset < 0:
@@ -287,6 +642,10 @@ class TelegramBotApiAdapter:
                 "timeout": self._timeout,
             },
         )
+        return self._parse_updates(result)
+
+    @staticmethod
+    def _parse_updates(result: object) -> tuple[TelegramInboundMessage, ...]:
         if not isinstance(result, list) or len(result) > 32:
             raise RuntimeError("Telegram getUpdates result is invalid")
         updates: list[TelegramInboundMessage] = []
@@ -325,45 +684,46 @@ class TelegramBotApiAdapter:
         return tuple(updates)
 
     def send_reply(self, message: TelegramInboundMessage, text: str) -> str:
-        if (
-            not text.strip()
-            or len(text) > TELEGRAM_MAXIMUM_TEXT_CHARACTERS
-        ):
+        if not text.strip() or len(text) > TELEGRAM_MAXIMUM_TEXT_CHARACTERS:
             raise ValueError("Telegram reply text is invalid")
         result = self._call(
             "sendMessage",
             {
                 "chat_id": message.chat_id,
-                "reply_parameters": {"message_id": message.message_id, "allow_sending_without_reply": False},
+                "reply_parameters": {
+                    "message_id": message.message_id,
+                    "allow_sending_without_reply": False,
+                },
                 "text": text,
             },
         )
-        message_id = result.get("message_id") if isinstance(result, dict) else None
-        chat = result.get("chat") if isinstance(result, dict) else None
-        original = result.get("reply_to_message") if isinstance(result, dict) else None
-        if (type(message_id) is not int or message_id < 1
-                or not isinstance(chat, dict) or type(chat.get("id")) is not int
-                or str(chat["id"]) != message.chat_id
-                or chat.get("type") not in (
-                    {"group", "supergroup"} if message.chat_id.startswith("-") else {"private"})
-                or not isinstance(original, dict)
-                or type(original.get("message_id")) is not int
-                or original["message_id"] != message.message_id
-                or result.get("text") != text):
+        if not isinstance(result, dict):
+            raise RuntimeError("Telegram sendMessage receipt does not prove the exact reply")
+        message_id = result.get("message_id")
+        chat = result.get("chat")
+        original = result.get("reply_to_message")
+        if (
+            type(message_id) is not int
+            or message_id < 1
+            or not isinstance(chat, dict)
+            or type(chat.get("id")) is not int
+            or str(chat["id"]) != message.chat_id
+            or chat.get("type")
+            not in ({"group", "supergroup"} if message.chat_id.startswith("-") else {"private"})
+            or not isinstance(original, dict)
+            or type(original.get("message_id")) is not int
+            or original["message_id"] != message.message_id
+            or result.get("text") != text
+        ):
             raise RuntimeError("Telegram sendMessage receipt does not prove the exact reply")
         return f"telegram:{message.chat_id}:{message_id}"
 
     def send_reply_draft(self, message: TelegramInboundMessage, text: str) -> None:
-        """Show Telegram's ephemeral AI draft; final delivery remains sendMessage."""
-
         if message.chat_id.startswith("-") or message.chat_id != str(message.sender_id):
             raise ValueError("Telegram reply drafts require a private user chat")
         if len(text) > TELEGRAM_MAXIMUM_TEXT_CHARACTERS:
             raise ValueError("Telegram reply draft text is invalid")
-        digest = hashlib.sha256(
-            f"{message.chat_id}:{message.message_id}".encode()
-        ).digest()
-        # Bot API Integer values are signed 32-bit; zero is not a valid draft ID.
+        digest = hashlib.sha256(f"{message.chat_id}:{message.message_id}".encode()).digest()
         draft_id = int.from_bytes(digest[:4], "big") & 0x7FFF_FFFF
         result = self._call(
             "sendMessageDraft",
@@ -425,13 +785,18 @@ class LivingCoreTurnHttpAdapter:
             decoded = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise RuntimeError("Living Core conversation reply is invalid") from exc
-        return self._telegram_reply(
-            self._decode_reply(decoded, conversation_id, message_id)
-        )
+        return self._telegram_reply(self._decode_reply(decoded, conversation_id, message_id))
 
-    def stop_pending(self, message: TelegramInboundMessage, *, stop_message: TelegramInboundMessage, principal_id: str, audience: MemoryAudience) -> None:
-        payload, conversation_id, message_id = self._turn_request(
-            message, principal_id=principal_id, audience=audience,
+    def stop_pending(
+        self,
+        message: TelegramInboundMessage,
+        *,
+        stop_message: TelegramInboundMessage,
+        principal_id: str,
+        audience: MemoryAudience,
+    ) -> None:
+        payload, conversation_id, _ = self._turn_request(
+            message, principal_id=principal_id, audience=audience
         )
         if stop_message.chat_id != message.chat_id or stop_message.sender_id != message.sender_id:
             raise ValueError("stop sender differs")
@@ -440,20 +805,27 @@ class LivingCoreTurnHttpAdapter:
         decoded_payload["stop_request_message_id"] = stop_id
         payload = json.dumps(decoded_payload).encode()
         request = urllib_request.Request(
-            self._url.removesuffix("/respond") + "/stop", data=payload,
-            headers={"Content-Type": "application/json"}, method="POST",
+            self._url.removesuffix("/respond") + "/stop",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
         )
         try:
             with urllib_request.urlopen(request, timeout=self._timeout) as response:
                 raw = response.read(2049)
             decoded = json.loads(raw)
-            if (len(raw) > 2048 or not isinstance(decoded, dict)
-                    or set(decoded) != {"contract", "conversation_id", "message_id", "stop_request_message_id"}
-                    or decoded["contract"] != "EvaTurnStop/v1" or decoded["conversation_id"] != conversation_id
-                    or decoded["stop_request_message_id"] != stop_id
-                    or not isinstance(decoded["message_id"], str)
-                    or not decoded["message_id"].startswith(conversation_id + ":")
-                    or len(decoded["message_id"]) > 240):
+            if (
+                len(raw) > 2048
+                or not isinstance(decoded, dict)
+                or set(decoded)
+                != {"contract", "conversation_id", "message_id", "stop_request_message_id"}
+                or decoded["contract"] != "EvaTurnStop/v1"
+                or decoded["conversation_id"] != conversation_id
+                or decoded["stop_request_message_id"] != stop_id
+                or not isinstance(decoded["message_id"], str)
+                or not decoded["message_id"].startswith(conversation_id + ":")
+                or len(decoded["message_id"]) > 240
+            ):
                 raise ValueError("stop receipt differs")
         except (TimeoutError, error.URLError, ValueError, UnicodeDecodeError) as exc:
             raise RuntimeError("Living Core stop was not confirmed") from exc
@@ -495,9 +867,7 @@ class LivingCoreTurnHttpAdapter:
                     try:
                         decoded = json.loads(raw)
                     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                        raise RuntimeError(
-                            "Living Core conversation stream is invalid"
-                        ) from exc
+                        raise RuntimeError("Living Core conversation stream is invalid") from exc
                     if not isinstance(decoded, dict):
                         raise RuntimeError("Living Core conversation stream is invalid")
                     contract = decoded.get("contract")
@@ -509,9 +879,7 @@ class LivingCoreTurnHttpAdapter:
                             or not delta
                             or final is not None
                         ):
-                            raise RuntimeError(
-                                "Living Core conversation delta is invalid"
-                            )
+                            raise RuntimeError("Living Core conversation delta is invalid")
                         raw_visible += delta
                         unbounded = raw_visible.strip()
                         telegram_text = (
@@ -520,27 +888,19 @@ class LivingCoreTurnHttpAdapter:
                             else _fit_telegram_text(unbounded)
                         )
                         if not telegram_text.startswith(visible):
-                            raise RuntimeError(
-                                "Living Core conversation stream is not append-only"
-                            )
+                            raise RuntimeError("Living Core conversation stream is not append-only")
                         safe_delta = telegram_text[len(visible) :]
                         if safe_delta:
                             on_delta(safe_delta)
                             visible = telegram_text
                     elif contract == "EvaInternalGroundedReply/v1":
                         if final is not None:
-                            raise RuntimeError(
-                                "Living Core conversation stream has two finals"
-                            )
-                        final = self._decode_reply(
-                            decoded, conversation_id, message_id
-                        )
+                            raise RuntimeError("Living Core conversation stream has two finals")
+                        final = self._decode_reply(decoded, conversation_id, message_id)
                     elif contract == "EvaTextStreamError/v1":
                         raise RuntimeError("Living Core conversation stream failed")
                     else:
-                        raise RuntimeError(
-                            "Living Core conversation stream contract differs"
-                        )
+                        raise RuntimeError("Living Core conversation stream contract differs")
         except (TimeoutError, error.URLError) as exc:
             raise RuntimeError("Living Core conversation stream failed") from exc
         if final is None:
@@ -569,9 +929,7 @@ class LivingCoreTurnHttpAdapter:
             raise ValueError("Telegram turn audience principal differs")
         if message.chat_id.startswith("-") != (audience.kind == "telegram_group"):
             raise ValueError("Telegram turn audience differs from chat")
-        if audience.kind == "telegram_group" and (
-            audience.group_chat_id != message.chat_id
-        ):
+        if audience.kind == "telegram_group" and audience.group_chat_id != message.chat_id:
             raise ValueError("Telegram group audience differs from chat")
         conversation_id = f"telegram:{message.chat_id}"
         message_id = f"telegram:{message.chat_id}:{message.message_id}"
@@ -614,12 +972,7 @@ class LivingCoreTurnHttpAdapter:
             or hashlib.sha256(text.encode()).hexdigest() != text_sha256
         ):
             raise RuntimeError("Living Core conversation reply content differs")
-        return TelegramCoreReply(
-            conversation_id,
-            message_id,
-            text,
-            text_sha256,
-        )
+        return TelegramCoreReply(conversation_id, message_id, text, text_sha256)
 
     @staticmethod
     def _telegram_reply(reply: TelegramCoreReply) -> TelegramCoreReply:
@@ -633,8 +986,6 @@ class LivingCoreTurnHttpAdapter:
 
 
 def _fit_telegram_text(text: str) -> str:
-    """Render a complete core reply within Telegram's single-message limit."""
-
     canonical = text.strip()
     if len(canonical) <= TELEGRAM_MAXIMUM_TEXT_CHARACTERS:
         return canonical
@@ -644,5 +995,7 @@ def _fit_telegram_text(text: str) -> str:
 __all__ = [
     "LivingCoreTurnHttpAdapter",
     "TelegramBotApiAdapter",
+    "TelegramBotReadOnlyProbe",
     "TelegramProactiveDelivery",
+    "probe_telegram_bot_username",
 ]

@@ -57,9 +57,6 @@ from eva.adapters.postgres.durable_goals import PostgresDurableGoalStore
 from eva.adapters.postgres.telegram_group_consent import (
     PostgresTelegramGroupConsentStore,
 )
-from eva.adapters.postgres.telegram_group_observation import (
-    PostgresTelegramGroupObservationStore,
-)
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope,
     external_timeline_scope,
@@ -117,10 +114,6 @@ from eva.contracts.runtime_budget import (
     RuntimeResourceBudgetError,
 )
 from eva.application.telegram_group_consent import TelegramGroupConsentStorePort
-from eva.application.telegram_canary import (
-    TelegramCanaryAdmission,
-    TelegramCanaryBridge,
-)
 from eva.application.telegram_ingress import TelegramPrincipalBindings
 from eva.application.durable_goals import DurableGoalSpec, DurableGoalState
 from eva.application.memory_background import HindsightColdPathWorker
@@ -183,7 +176,6 @@ class PostgresHindsightMemoryRuntime:
         runtime_installation_id: str | None = None,
         group_consent: TelegramGroupConsentStorePort | None = None,
         household_consent: ActiveHouseholdConsentResolver | None = None,
-        telegram_canary: TelegramCanaryBridge | None = None,
         people_memory_overview: PeopleMemoryOverviewPort | None = None,
         delegated_work_store: PostgresDelegatedWorkStore | None = None,
         telegram_principal_bindings: TelegramPrincipalBindings | None = None,
@@ -225,7 +217,6 @@ class PostgresHindsightMemoryRuntime:
         self._runtime_installation_id = runtime_installation_id
         self._group_consent = group_consent
         self._household_consent = household_consent
-        self._telegram_canary = telegram_canary
         self._people_memory_overview = people_memory_overview
         if (delegated_work_store is None) != (dashboard_owner_principal_id is None):
             raise ValueError("delegated work dashboard owner is incomplete")
@@ -245,25 +236,6 @@ class PostgresHindsightMemoryRuntime:
         self._household_provision_runtime = household_provision_runtime
         self._memory_writer = BudgetedConversationMemoryWriter(
             memory, memory_storage_budget
-        )
-
-    def admit_telegram_canary(
-        self,
-        *,
-        telegram_user_id: int,
-        chat_id: str,
-        text: str,
-        operation_id: str,
-        now: datetime,
-    ) -> TelegramCanaryAdmission:
-        if self._telegram_canary is None:
-            raise RuntimeError("Telegram canary bridge is unavailable")
-        return self._telegram_canary.admit(
-            telegram_user_id=telegram_user_id,
-            chat_id=chat_id,
-            text=text,
-            operation_id=operation_id,
-            now=now,
         )
 
     def admit_durable_goal(
@@ -1353,11 +1325,16 @@ def _build_proactive_delivery(
 
 def create_runtime_app() -> FastAPI:
     from eva.adapters.model.pydantic_conversation import PydanticConversationModel
+    from eva.bootstrap.appliance_mcp_gateway_cli import (
+        build_core_embedded_lifespan,
+        preboot_sync_gateway_catalog_from_env,
+    )
     from eva.bootstrap.household_voice import load_household_voice_authority
     from eva.bootstrap.delegated_work_delivery import (
         private_destination_loader, completion_worker, delivery_status_loader, document_completion_source,
     )
 
+    cat_env = preboot_sync_gateway_catalog_from_env()
     settings = RuntimeSettings.from_environment()
     engine = sa.create_engine(
         sqlalchemy_postgres_dsn(settings.database_dsn),
@@ -1386,14 +1363,6 @@ def create_runtime_app() -> FastAPI:
         None
         if settings.telegram_principal_bindings_file is None
         else load_principal_bindings(settings.telegram_principal_bindings_file)
-    )
-    telegram_canary = TelegramCanaryBridge(
-        observations=PostgresTelegramGroupObservationStore(
-            engine,
-            tenant_id=settings.background_tenant_id,
-            installation_id=settings.background_installation_id,
-        ),
-        group_consent=group_consent,
     )
     people_memory_overview = PostgresPeopleMemoryOverview(
         engine,
@@ -2144,7 +2113,6 @@ def create_runtime_app() -> FastAPI:
         runtime_installation_id=settings.background_installation_id,
         group_consent=group_consent,
         household_consent=household_voice,
-        telegram_canary=telegram_canary,
         people_memory_overview=people_memory_overview,
         delegated_work_store=delegated_work_store,
         telegram_principal_bindings=telegram_principal_bindings,
@@ -2228,6 +2196,12 @@ def create_runtime_app() -> FastAPI:
     native_voice = (None if household_voice is None else household_voice.build_service(
         runtime=runtime, engine=engine, work_server=household_work_server,
     ))
+    runtime.embedded_lifespan = build_core_embedded_lifespan(  # type: ignore[attr-defined]
+        engine=engine,
+        runtime=runtime,
+        settings=settings,
+        catalog_env=cat_env,
+    )
     from eva.bootstrap.component_observations import configured_component_observer
     app = create_app(
         runtime,
@@ -2245,8 +2219,6 @@ def create_runtime_app() -> FastAPI:
     if household_voice is not None and settings.household_voice_session_enabled:
         from eva.adapters.model.openai_codex_provider import warm_codex_dependencies
         warm_codex_dependencies()
-        from eva.adapters.model.pydantic_conversation import _input_tokenizer
-        _input_tokenizer()
         from eva.adapters.api.household_voice_session import install_household_voice_session
         if household_work_server is not None and proactive_delivery is not None:
             from eva.bootstrap.voice_identity import VoiceIdentity

@@ -107,21 +107,42 @@ def test_proactive_recipient_changes_cannot_override_a_configured_owner(monkeypa
         delivery.deliver(ProactiveExpressionClaim("thread", "op", 1, 0, "event", "Fixture", 1))
 
 
-def test_proactive_http_error_cannot_claim_success(monkeypatch):
-    from io import BytesIO
-    from urllib.error import HTTPError
-    from eva.adapters.connectors import telegram
+def test_proactive_http_error_cannot_claim_success():
     calls = []
-    def send(req, **kwargs):
-        calls.append(req.get_method())
-        raise HTTPError(req.full_url, 500, "fixture", {}, BytesIO(json.dumps({
-            "ok": True, "result": {"message_id": 7, "chat": {"id": 42, "type": "private"}, "text": "Fixture"},
-        }).encode()))
-    monkeypatch.setattr(telegram.urllib_request, "urlopen", send)
-    delivery = TelegramProactiveDelivery(bot_token="123456:test", chat_id="42")
-    with pytest.raises(RuntimeError, match="HTTP error contradicts"):
-        delivery.deliver(ProactiveExpressionClaim("thread", "op", 1, 0, "event", "Fixture", 1))
-    assert calls == ["POST"]
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            calls.append(self.command)
+            _ = self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.dumps({
+                "ok": True,
+                "result": {"message_id": 7, "chat": {"id": 42, "type": "private"}, "text": "Fixture"},
+            }).encode()
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        delivery = TelegramProactiveDelivery(
+            bot_token="123456:test",
+            chat_id="42",
+            api_base_url=f"http://127.0.0.1:{server.server_port}",
+        )
+        with pytest.raises(RuntimeError, match="HTTP error contradicts"):
+            delivery.deliver(ProactiveExpressionClaim("thread", "op", 1, 0, "event", "Fixture", 1))
+        assert calls == ["POST"]
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
 
 
 def test_saved_result_rechecks_destination_on_each_delivery(monkeypatch):

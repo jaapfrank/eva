@@ -22,8 +22,8 @@ from typing import Iterator
 import uvicorn
 
 from eva.adapters.api.installer_wizard import InstallerBootstrap, create_installer_wizard
-from eva.adapters.connectors.installer_telegram_probe import (
-    TelegramInstallerReadOnlyProbe,
+from eva.adapters.connectors.telegram import (
+    TelegramBotReadOnlyProbe as TelegramInstallerReadOnlyProbe,
 )
 from eva.operations.installer_capability_workflow import InstallerCapabilityWorkflow
 from eva.operations.installer_provider_verification import InstallerProviderVerifier

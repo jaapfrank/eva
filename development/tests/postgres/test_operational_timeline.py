@@ -34,9 +34,6 @@ from eva.adapters.postgres.telegram_pairing import PostgresTelegramPairingStore
 from eva.adapters.postgres.telegram_group_consent import (
     PostgresTelegramGroupConsentStore,
 )
-from eva.adapters.postgres.telegram_group_observation import (
-    PostgresTelegramGroupObservationStore,
-)
 from eva.adapters.postgres.external_conversation_tools import (
     PostgresExternalConversationTools,
 )
@@ -2244,51 +2241,6 @@ def test_telegram_group_consent_is_durable_person_scoped_and_revocable(
     ] == ["TELEGRAM_GROUP_CONSENT_GRANTED", "TELEGRAM_GROUP_CONSENT_REVOKED"]
 
 
-def test_telegram_group_observation_is_durable_bounded_and_contains_no_text(
-    timeline_engine: Engine,
-) -> None:
-    store = PostgresTelegramGroupObservationStore(
-        timeline_engine,
-        tenant_id="telegram-observation-tenant",
-        installation_id="telegram-observation-home",
-    )
-    store.observe(
-        principal_id="telegram:7",
-        group_chat_id="-100127",
-        operation_id="telegram-group-observation:telegram-canary:-100127:1",
-        now=NOW,
-        expires_at=NOW + timedelta(hours=24),
-    )
-    restarted = PostgresTelegramGroupObservationStore(
-        timeline_engine,
-        tenant_id="telegram-observation-tenant",
-        installation_id="telegram-observation-home",
-    )
-    assert restarted.recently_observed(
-        principal_id="telegram:7", group_chat_id="-100127", now=NOW
-    )
-    assert not restarted.recently_observed(
-        principal_id="telegram:8", group_chat_id="-100127", now=NOW
-    )
-    assert not restarted.recently_observed(
-        principal_id="telegram:7",
-        group_chat_id="-100127",
-        now=NOW + timedelta(hours=24, seconds=1),
-    )
-    events = restarted._timeline.events(  # noqa: SLF001
-        "telegram-group-observation:telegram:7:-100127"
-    )
-    assert [event.event_type for event in events] == [
-        "TELEGRAM_GROUP_MEMBERSHIP_OBSERVED"
-    ]
-    assert set(events[0].payload["data"]) == {
-        "expires_at",
-        "group_chat_id",
-        "observed_at",
-        "principal_id",
-    }
-
-
 def test_telegram_group_consent_replay_never_renews_a_private_decision(
     timeline_engine: Engine,
 ) -> None:
@@ -2991,7 +2943,22 @@ def test_telegram_bridge_accepts_stop_while_an_http_answer_is_running(timeline_e
     from fastapi.testclient import TestClient
     from eva.adapters.api.app import create_app
     from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime
-    from tests.api.test_telegram_canary_api import _Runtime, _payload
+
+    def _turn_payload(*, message_id: int, text: str) -> dict[str, object]:
+        return {
+            "audience": {
+                "audience_id": "person:telegram:7",
+                "kind": "private_person",
+                "principal_id": "telegram:7",
+            },
+            "conversation_id": "telegram:7",
+            "installation_id": "home",
+            "message_id": f"telegram:7:{message_id}",
+            "occurred_at": "2026-08-28T10:00:00Z",
+            "principal_id": "telegram:7",
+            "tenant_id": "family",
+            "text": text,
+        }
 
     entered, release = Event(), Event()
     model_turns = []
@@ -3007,18 +2974,19 @@ def test_telegram_bridge_accepts_stop_while_an_http_answer_is_running(timeline_e
     runtime._runtime_tenant_id = "family"
     runtime._runtime_installation_id = "home"
     runtime._telegram_principal_bindings = None
+    runtime._telegram_principal_bindings_loader = None
     runtime._delegated_work_commands = None
     runtime._conversation = Conversation()
-    runtime.admit_telegram_canary = _Runtime().bridge.admit
+    runtime.admit_turn_audience = lambda turn: None  # type: ignore[method-assign]
     runtime.after_response = lambda *args: None
     runtime.start_background_work = lambda: None
     runtime.stop_background_work = lambda: None
     with TestClient(create_app(runtime)) as client, ThreadPoolExecutor(max_workers=2) as executor:
-        url = "/internal/v1/telegram/canary/respond"
-        running = executor.submit(client.post, url, json=_payload(message_id=101, text="Voer de opdracht uit."))
+        url = "/internal/v1/turns/respond"
+        running = executor.submit(client.post, url, json=_turn_payload(message_id=101, text="Voer de opdracht uit."))
         try:
             assert entered.wait(2)
-            stop = executor.submit(client.post, url, json=_payload(message_id=102, text="/stop")).result(timeout=2)
+            stop = executor.submit(client.post, url, json=_turn_payload(message_id=102, text="/stop")).result(timeout=2)
             assert stop.status_code == 200
             assert stop.json()["provider"] == "runtime:conversation-stop-command"
         finally:

@@ -37,8 +37,10 @@ from eva.adapters.connectors.installer_agentmail_probe import (
 from eva.adapters.connectors.installer_home_assistant_probe import (
     HomeAssistantInstallerReadOnlyProbe,
 )
-from eva.adapters.connectors.installer_telegram_probe import (
-    TelegramInstallerReadOnlyProbe,
+from eva.adapters.connectors.telegram import (
+    TelegramBotApiAdapter,
+    TelegramBotReadOnlyProbe,
+    probe_telegram_bot_username,
 )
 from eva.adapters.objects.identity_verifier import load_current_identity_pack
 from eva.adapters.postgres.connection import sqlalchemy_postgres_dsn
@@ -514,7 +516,7 @@ class ApplianceSetupService:
         return changed
 
     def _boot_self_heal_services(self, contracts_repaired: bool) -> None:
-        """Auto-heal `eva2-local-gateway`, `eva2-local-core`, and `eva2-local-worker` on startup if sealed contracts drifted, commit updated, or services are down."""
+        """Auto-heal `eva2-local-core` and `eva2-local-worker` on startup if sealed contracts drifted, commit updated, or services are down."""
         time.sleep(1.5)
         if self.dry_run_apply or os.name == "nt" or not (self.runtime_root / "runtime.env").is_file():
             return
@@ -582,8 +584,6 @@ class ApplianceSetupService:
             if contracts_repaired or not health.get("core_ready"):
                 self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service"])
                 self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-worker.service"])
-                self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-gateway.service"])
-                time.sleep(1.0)
                 self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
                 if worker_enabled:
                     self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-worker.service"])
@@ -2170,12 +2170,13 @@ class ApplianceSetupService:
     def _poll_telegram_magic_updates(
         self, session: _TelegramMagicLinkSession, bot_token: str
     ) -> None:
-        paused_service = False
+        pause_marker = self.runtime_root / "work" / "telegram-magic-link.pause"
         if not self.dry_run_apply:
-            chk = self._run(["systemctl", "is-active", "eva2-local-telegram.service"])
-            if chk.returncode == 0 and chk.stdout.strip() == "active":
-                self._run(["sudo", "-n", "systemctl", "stop", "eva2-local-telegram.service"])
-                paused_service = True
+            try:
+                pause_marker.parent.mkdir(parents=True, exist_ok=True)
+                pause_marker.write_text(_utc_now_iso() + "\n", encoding="utf-8")
+            except OSError:
+                pass
         offset: int | None = None
         expected_texts = {
             f"/start {session.token}",
@@ -2245,21 +2246,23 @@ class ApplianceSetupService:
                         session.linked_contact = linked
                         session.status = "linked"
                         session.stop_flag = True
-                    paused_service = True
                     return
             with self._lock:
                 if session.status == "waiting" and not session.stop_flag:
                     session.status = "expired"
         finally:
+            try:
+                pause_marker.unlink(missing_ok=True)
+            except OSError:
+                pass
             if (
                 not self.dry_run_apply
-                and (paused_service or session.status == "linked")
+                and session.status == "linked"
                 and (self._secrets_dir() / "telegram-principal-bindings.json").is_file()
                 and (self.runtime_root / "runtime.env").is_file()
             ):
                 self._sync_telegram_env_if_installed()
-                self._run(["sudo", "-n", "systemctl", "enable", "eva2-local-telegram.service"])
-                self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-telegram.service"])
+                self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
 
     def _complete_telegram_magic_link(
         self, *, uid: int, person_name: str, role: str, tg_username: str
@@ -2329,25 +2332,12 @@ class ApplianceSetupService:
     def _telegram_api_post(
         token: str, method: str, payload: Mapping[str, Any], *, timeout: float = 6.0
     ) -> dict[str, Any] | None:
-        conn = http.client.HTTPSConnection("api.telegram.org", timeout=timeout)
         try:
-            raw_req = json.dumps(dict(payload)).encode("utf-8")
-            conn.request(
-                "POST",
-                f"/bot{token}/{method}",
-                body=raw_req,
-                headers={"Content-Type": "application/json"},
-            )
-            resp = conn.getresponse()
-            body = resp.read(128 * 1024)
-            if resp.status != 200:
-                return None
-            decoded = json.loads(body.decode("utf-8"))
-            return decoded if isinstance(decoded, dict) and decoded.get("ok") else None
-        except (OSError, ssl.SSLError, http.client.HTTPException, ValueError):
+            bounded_timeout = max(2, min(20, int(round(timeout))))
+            api = TelegramBotApiAdapter(bot_token=token.strip(), timeout_seconds=bounded_timeout)
+        except ValueError:
             return None
-        finally:
-            conn.close()
+        return api.call_envelope(method, dict(payload), timeout_seconds=timeout)
 
     def poll_telegram_magic_link(self) -> dict[str, Any]:
         contacts = self._load_telegram_contacts()
@@ -2358,7 +2348,7 @@ class ApplianceSetupService:
             if isinstance(cached_tg, tuple) and (now_m - cached_tg[0]) < 15.0:
                 tg_active = bool(cached_tg[1])
             else:
-                chk = self._run(["systemctl", "is-active", "eva2-local-telegram.service"])
+                chk = self._run(["systemctl", "is-active", "eva2-local-core.service"])
                 tg_active = chk.returncode == 0 and chk.stdout.strip() == "active"
                 self._tg_svc_cache = (now_m, tg_active)
         with self._lock:
@@ -2407,7 +2397,7 @@ class ApplianceSetupService:
             if not tok_path.is_file():
                 raise ApplianceSetupError("vul eerst het Telegram bot-token in")
             token = tok_path.read_text(encoding="utf-8").strip()
-            probe = TelegramInstallerReadOnlyProbe()
+            probe = TelegramBotReadOnlyProbe()
             try:
                 obs = probe.read_only_probe(secret=memoryview(token.encode("ascii")), timeout_seconds=6.0)
             except InstallerProviderProbeError as exc:
@@ -2456,19 +2446,7 @@ class ApplianceSetupService:
 
     @staticmethod
     def _fetch_telegram_bot_username(token: str) -> str:
-        conn = http.client.HTTPSConnection("api.telegram.org", timeout=5.0)
-        try:
-            conn.request("POST", f"/bot{token}/getMe", body=b"{}", headers={"Content-Type": "application/json"})
-            resp = conn.getresponse()
-            if resp.status != 200:
-                return ""
-            data = json.loads(resp.read(16_384).decode("utf-8"))
-            username = (data.get("result") or {}).get("username")
-            return str(username) if isinstance(username, str) else ""
-        except (OSError, http.client.HTTPException, ValueError):
-            return ""
-        finally:
-            conn.close()
+        return probe_telegram_bot_username(token, timeout_seconds=5.0)
 
     # ------------------------------------------------------------------
     # Step 5: Apply installation / reconfigure & portable export
@@ -2972,15 +2950,9 @@ class ApplianceSetupService:
             except Exception as exc:
                 steps.append({"step": "authority", "status": "warning", "detail": f"Eigenaar-autoriteit controle: {exc}"})
 
-            # Start local authenticated MCP Gateway & Universal Capability Host BEFORE Living Core
-            self._run(["sudo", "-n", "systemctl", "enable", "eva2-local-gateway.service"])
-            self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-gateway.service"])
-            gw_deadline = time.monotonic() + 5.0
-            while time.monotonic() < gw_deadline:
-                gw_st, _ = self._http_get_json("http://127.0.0.1:44712/health")
-                if gw_st == 200:
-                    break
-                time.sleep(0.25)
+            for retired_unit in ("eva2-local-gateway.service", "eva2-local-telegram.service"):
+                self._run(["sudo", "-n", "systemctl", "stop", retired_unit])
+                self._run(["sudo", "-n", "systemctl", "disable", retired_unit])
 
             self._run(
                 [
@@ -3012,7 +2984,7 @@ class ApplianceSetupService:
                     {
                         "step": "core_restart",
                         "status": "ok",
-                        "detail": "Eva Living Core en dashboard herstart met nieuwe instellingen",
+                        "detail": "Eva Living Core (incl. MCP Gateway & Telegram) en dashboard herstart",
                     }
                 )
             else:
@@ -3039,19 +3011,15 @@ class ApplianceSetupService:
                 and (secrets_dir / "telegram-principal-bindings.json").is_file()
             )
             if tg_can_run:
-                self._run(["sudo", "-n", "systemctl", "enable", "eva2-local-telegram.service"])
-                tg_res = self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-telegram.service"])
                 steps.append(
                     {
                         "step": "telegram_ingress",
-                        "status": "ok" if tg_res.returncode == 0 else "manual",
-                        "detail": "Telegram ontvangstservice actief"
-                        if tg_res.returncode == 0
-                        else "Telegram instellingen klaar; eva2-local-telegram.service niet gestart",
+                        "status": "ok" if restart_res.returncode == 0 else "manual",
+                        "detail": "Telegram ontvangst actief in Eva Living Core"
+                        if restart_res.returncode == 0
+                        else "Telegram instellingen klaar; herstart eva2-local-core.service",
                     }
                 )
-            else:
-                self._run(["sudo", "-n", "systemctl", "stop", "eva2-local-telegram.service"])
 
         state["last_applied_at"] = _utc_now_iso()
         self._save_state(state)
@@ -3649,7 +3617,11 @@ class ApplianceSetupService:
         )
 
     def _integration_hub(self) -> UniversalIntegrationHub:
-        return UniversalIntegrationHub(self.runtime_root)
+        cached = getattr(self, "_cached_integration_hub", None)
+        if cached is None:
+            cached = UniversalIntegrationHub(self.runtime_root)
+            self._cached_integration_hub = cached
+        return cached
 
     def _pulse_engine(self) -> Any:
         inst = getattr(self, "_living_pulse_instance", None)
@@ -6347,29 +6319,19 @@ class ApplianceSetupService:
         restarted: list[str] = []
         self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service"])
         self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-worker.service"])
-        for unit, post_delay in (
-            ("eva2-local-gateway.service", 0.8),
-            ("eva2-local-core.service", 0.0),
-            ("eva2-local-worker.service", 0.0),
-            ("eva2-local-owner.service", 0.0),
+        for unit in (
+            "eva2-local-core.service",
+            "eva2-local-worker.service",
+            "eva2-local-owner.service",
         ):
             res = self._run(["sudo", "-n", "systemctl", "restart", unit])
             if res.returncode == 0:
                 restarted.append(unit)
-            if post_delay > 0:
-                time.sleep(post_delay)
         for opt_unit in (
-            "eva2-local-telegram.service",
             "eva2-local-model-lease.service",
             "eva2-local-hindsight-lease.service",
         ):
-            if (
-                self._run(["systemctl", "is-active", "--quiet", opt_unit]).returncode == 0
-                or (
-                    opt_unit == "eva2-local-telegram.service"
-                    and self._run(["systemctl", "is-enabled", "--quiet", opt_unit]).returncode == 0
-                )
-            ):
+            if self._run(["systemctl", "is-active", "--quiet", opt_unit]).returncode == 0:
                 res = self._run(["sudo", "-n", "systemctl", "restart", opt_unit])
                 if res.returncode == 0:
                     restarted.append(opt_unit)
@@ -6429,7 +6391,6 @@ class ApplianceSetupService:
                 "ok": True,
                 "restarting": False,
                 "restarted_services": [
-                    "eva2-local-gateway.service",
                     "eva2-local-core.service",
                     "eva2-local-worker.service",
                     "eva2-appliance-wizard.service",
@@ -7700,8 +7661,6 @@ class ApplianceSetupService:
                 try:
                     self._ensure_runtime_contracts_synced()
                     self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service"])
-                    self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-gateway.service"])
-                    time.sleep(0.6)
                     self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
                     deadline = time.monotonic() + 8.0
                     while time.monotonic() < deadline:
