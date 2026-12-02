@@ -118,6 +118,25 @@ def _read_voice_json_mtime_cached(path: Path) -> Any:
     return parsed
 
 
+_HINDSIGHT_META_SUFFIX_RE = re.compile(
+    r"\s*\|\s*(?:Involving|Where|When|Who|What|Why|Context|Source)\b.*$",
+    re.IGNORECASE,
+)
+
+
+def _clean_dutch_voice_fact(raw: str, *, max_chars: int = 160) -> str:
+    """Strip English Hindsight metadata suffixes (`| Involving:`, `| Where:`, `| When:`) and clip cleanly."""
+    cleaned = _HINDSIGHT_META_SUFFIX_RE.sub("", str(raw or "")).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+    clipped = cleaned[:max_chars]
+    last_space = clipped.rfind(" ")
+    return (clipped[:last_space] if last_space >= max_chars // 2 else clipped).rstrip(" ,;:-|")
+
+
 def _load_owner_person_card_voice_lines() -> list[str]:
     """Load the compact 0600 owner person & project card + open connection goals in <0.2ms for Live Voice."""
     mp_dir_raw = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
@@ -127,19 +146,29 @@ def _load_owner_person_card_voice_lines() -> list[str]:
     if isinstance(pc_raw, dict):
         facts_raw = pc_raw.get("facts")
         if isinstance(facts_raw, list):
-            facts = [
-                str(f).strip()[:200]
-                for f in facts_raw[:12]
-                if isinstance(f, str) and str(f).strip()
-            ]
+            seen_facts: set[str] = set()
+            facts: list[str] = []
+            for f in facts_raw:
+                if not isinstance(f, str):
+                    continue
+                clean_f = _clean_dutch_voice_fact(f, max_chars=160)
+                key = clean_f.lower()
+                if clean_f and key not in seen_facts:
+                    seen_facts.add(key)
+                    facts.append(clean_f)
+                    if len(facts) >= 8:
+                        break
             if facts:
                 out.append(
                     "Parate persoons- & projectkennis over de eigenaar (uit jouw geheugen): "
-                    + " | ".join(facts)
+                    + " · ".join(facts)
                 )
         style_raw = pc_raw.get("style_mirror")
         if isinstance(style_raw, str) and style_raw.strip():
-            out.append("Bekende spreek- & communicatievoorkeur van de eigenaar: " + style_raw.strip()[:360])
+            out.append(
+                "Bekende spreek- & communicatievoorkeur van de eigenaar: "
+                + _clean_dutch_voice_fact(style_raw, max_chars=340)
+            )
     cg_raw = _read_voice_json_mtime_cached(mp_dir / "connection-goals.json")
     if isinstance(cg_raw, dict):
         goals_map = cg_raw.get("goals")
@@ -148,28 +177,29 @@ def _load_owner_person_card_voice_lines() -> list[str]:
             for gv in list(goals_map.values())[:4]:
                 if isinstance(gv, dict) and gv.get("goal_nl") and gv.get("status") != "completed":
                     svc = str(gv.get("service_or_integration") or "").strip()
-                    goal_txt = str(gv.get("goal_nl") or "").strip()[:140]
-                    open_goals.append(f"{svc + ': ' if svc else ''}{goal_txt}")
+                    goal_txt = _clean_dutch_voice_fact(str(gv.get("goal_nl") or ""), max_chars=140)
+                    if goal_txt:
+                        open_goals.append(f"{svc + ': ' if svc else ''}{goal_txt}")
             if open_goals:
                 out.append("Openstaande koppel- & vervolgklussen: " + " ; ".join(open_goals))
     hwm_raw = _read_voice_json_mtime_cached(mp_dir / "hermes-working-memory.json")
     if isinstance(hwm_raw, dict):
         env_jobs = [
-            str(x).strip()[:200]
-            for x in (hwm_raw.get("environment_and_active_jobs") or [])[:8]
-            if isinstance(x, str) and str(x).strip()
+            _clean_dutch_voice_fact(x, max_chars=160)
+            for x in (hwm_raw.get("environment_and_active_jobs") or [])[:6]
+            if isinstance(x, str) and _clean_dutch_voice_fact(x, max_chars=160)
         ]
         if env_jobs:
-            out.append("Actief werkgeheugen — omgeving & lopende klussen: " + " | ".join(env_jobs))
+            out.append("Actief werkgeheugen — omgeving & lopende klussen: " + " · ".join(env_jobs))
         prefs_map = hwm_raw.get("person_preferences")
         if isinstance(prefs_map, dict):
             owner_prefs = [
-                str(x).strip()[:180]
-                for x in (prefs_map.get("owner") or [])[:6]
-                if isinstance(x, str) and str(x).strip()
+                _clean_dutch_voice_fact(x, max_chars=160)
+                for x in (prefs_map.get("owner") or [])[:5]
+                if isinstance(x, str) and _clean_dutch_voice_fact(x, max_chars=160)
             ]
             if owner_prefs:
-                out.append("Persoonlijke werkvoorkeuren van de eigenaar: " + " | ".join(owner_prefs))
+                out.append("Persoonlijke werkvoorkeuren van de eigenaar: " + " · ".join(owner_prefs))
     return out
 
 
@@ -338,6 +368,36 @@ def _load_live_character_voice_fallback() -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
+_DUTCH_LANGUAGE_LOCK_TOP = (
+    "HARD VERPLICHTE TAALREGEL: Je spreekt ALTIJD en UITSLUITEND vloeiend, natuurlijk Nederlands "
+    "(Nederland, nl-NL) met authentieke Nederlandse uitspraak — NOOIT Engels en NOOIT een Engels accent, "
+    "ook niet wanneer iemand 'Hey Eva', losse klanken of Engelse techwoorden gebruikt."
+)
+_DUTCH_LANGUAGE_LOCK_BOTTOM = (
+    "HERINNERING TAAL: Spreek elke beurt uitsluitend in natuurlijk Nederlands (Nederland, nl-NL), nooit in het Engels."
+)
+
+
+def build_codex_v3_dutch_initial_items(stage_snapshot: Mapping[str, Any] | None = None) -> list[dict[str, str]]:
+    """Anchor Codex `v3` Frameless Bidi sessions in Dutch (`nl-NL`) before the first live audio frame arrives."""
+    hh = (stage_snapshot or {}).get("household") or {}
+    owner_name = str(hh.get("owner_name") or "Jaap").strip() or "Jaap"
+    return [
+        {
+            "role": "developer",
+            "text": _DUTCH_LANGUAGE_LOCK_TOP,
+        },
+        {
+            "role": "user",
+            "text": "Hey Eva, hoor je mij?",
+        },
+        {
+            "role": "assistant",
+            "text": f"Hoi {owner_name}! Ja hoor, ik hoor je luid en duidelijk — zeg het maar.",
+        },
+    ]
+
+
 def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     """Build Eva's full-duplex Dutch system instructions grounded in her household & connected tools."""
     eva = dict(stage_snapshot.get("eva") or {})
@@ -415,6 +475,7 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     )
 
     lines = [
+        _DUTCH_LANGUAGE_LOCK_TOP,
         f"Je bent {eva_name}, de levende, warme en slimme digitale huisgenoot van {owner_name}{fam_str}.",
         f"Karakter & spreekstijl: {temperament}. Stemkwaliteit & klankprofiel: {voice_qualities}. Humor: {humour}.",
         *([f"JOUW KARAKTERKERN: {persona_summary}"] if persona_summary else []),
@@ -443,6 +504,7 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         )
     if rules:
         lines.append("Actieve huisafspraken: " + "; ".join(rules))
+    lines.append(_DUTCH_LANGUAGE_LOCK_BOTTOM)
     return "\n".join(lines)
 
 
@@ -470,6 +532,7 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     guest_on = bool(hh.get("guest_mode_active", False))
 
     lines = [
+        _DUTCH_LANGUAGE_LOCK_TOP,
         f"Je bent {eva_name}, de warme, vlotte digitale huisgenoot van {owner_name}{fam_str}.",
         f"Karakter: {temperament}. Stemprofiel & klank: {voice_qualities}. Humor: {humour}.",
         *([f"Karakterkern: {persona_summary}"] if persona_summary else []),
@@ -491,6 +554,7 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         lines.append("LET OP: Visite-modus (Privéschild) staat AAN — deel geen privézaken of agenda's hardop.")
     if rules:
         lines.append("Actieve huisafspraken: " + "; ".join(rules))
+    lines.append(_DUTCH_LANGUAGE_LOCK_BOTTOM)
     return "\n".join(lines)
 
 
@@ -1432,7 +1496,7 @@ class RealtimeVoiceHub:
                 thread_params["model"] = "gpt-6.1-sol"
                 thread_params["modelProvider"] = "eva_voice"
                 thread_params["baseInstructions"] = (
-                    "EVA owns all reasoning and actions through the configured local provider. Do not use tools."
+                    "Eva voert alle redenering en acties uit via de lokale Nederlandse provider. Gebruik geen ingebouwde tools."
                 )
 
             worker.seq += 1
@@ -1630,11 +1694,13 @@ class RealtimeVoiceHub:
         if acc_tok and acc_id:
             v3_instructions = build_codex_v3_eva_instructions(stage_snapshot)
             v3_voice = normalize_codex_v3_voice(safe_voice)
+            v3_initial_items = build_codex_v3_dutch_initial_items(stage_snapshot)
             return self._negotiate_codex_oauth_webrtc(
                 offer_sdp=offer_sdp,
                 requested_model=target_model,
                 voice=v3_voice,
                 instructions=v3_instructions,
+                initial_items=v3_initial_items,
                 session_update_payload=None,
                 codex_lease_path=codex_lease_path,
                 codex_fallback_auth_path=codex_fallback_auth_path,
@@ -1694,6 +1760,7 @@ class RealtimeVoiceHub:
         requested_model: str,
         voice: str,
         instructions: str,
+        initial_items: list[dict[str, str]] | None = None,
         session_update_payload: dict[str, Any] | None,
         codex_lease_path: Path,
         codex_fallback_auth_path: Path | None = None,
@@ -1756,23 +1823,26 @@ class RealtimeVoiceHub:
             resolved_model = requested_model
             for cand_model in model_candidates:
                 worker.seq += 1
+                rt_start_params: dict[str, Any] = {
+                    "threadId": thread_id,
+                    "outputModality": "audio",
+                    "version": "v3",
+                    "transport": {"type": "webrtc", "sdp": offer_sdp},
+                    "clientManagedHandoffs": not use_loopback_delegation,
+                    "delegationAckFiller": False,
+                    "codexResponseHandoffMode": "commentary",
+                    "model": cand_model,
+                    "voice": v3_voice,
+                    "includeStartupContext": False,
+                    "prompt": instructions,
+                }
+                if initial_items:
+                    rt_start_params["initialItems"] = initial_items
                 worker.send_obj(
                     {
                         "id": worker.seq,
                         "method": "thread/realtime/start",
-                        "params": {
-                            "threadId": thread_id,
-                            "outputModality": "audio",
-                            "version": "v3",
-                            "transport": {"type": "webrtc", "sdp": offer_sdp},
-                            "clientManagedHandoffs": not use_loopback_delegation,
-                            "delegationAckFiller": False,
-                            "codexResponseHandoffMode": "commentary",
-                            "model": cand_model,
-                            "voice": v3_voice,
-                            "includeStartupContext": False,
-                            "prompt": instructions,
-                        },
+                        "params": rt_start_params,
                     }
                 )
                 try:
@@ -1832,6 +1902,11 @@ class RealtimeVoiceHub:
                 )
                 self._ensure_reaper_unlocked()
 
+            print(
+                f"Eva realtime codex_v3 started model={resolved_model} voice={v3_voice} "
+                f"instr_len={len(instructions)} initial_items={len(initial_items or ())}",
+                flush=True,
+            )
             return {
                 "ok": True,
                 "session_id": session_id,
