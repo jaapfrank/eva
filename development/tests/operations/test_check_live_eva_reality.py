@@ -107,3 +107,64 @@ def test_check_rust_edge_active_and_live_consolidation_probe() -> None:
     ):
         assert SleepTimeConsolidator._probe_live_rust_edge_active() is True
 
+
+def test_check_proactive_and_tokens_handles_hosts_with_and_without_telegram(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    rt = tmp_path / "rt"
+    (rt / "private").mkdir(parents=True)
+    (rt / "private" / "initiative-mandate.json").write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "private_contact": {"enabled": True, "channel": "telegram"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Host WITHOUT Telegram configured: setting delivery=true crashes Core at boot
+    (rt / "runtime.env").write_text(
+        "EVA_DELEGATED_WORK_ENABLED=true\nEVA_DELEGATED_RESULT_DELIVERY_ENABLED=true\n",
+        encoding="utf-8",
+    )
+    with mock.patch.object(mod, "_run", return_value=(0, "0|0\n", "")):
+        bad_no_tg = mod.check_proactive_and_tokens(repo, rt)
+        assert bad_no_tg["ok"] is False
+        assert any("Core boot crash" in msg for msg in bad_no_tg["issues"])
+
+        # Host WITHOUT Telegram configured & delivery=false -> healthy
+        (rt / "runtime.env").write_text(
+            "EVA_DELEGATED_WORK_ENABLED=true\nEVA_DELEGATED_RESULT_DELIVERY_ENABLED=false\n",
+            encoding="utf-8",
+        )
+        ok_no_tg = mod.check_proactive_and_tokens(repo, rt)
+        assert ok_no_tg["ok"] is True
+
+        # Host WITH Telegram configured -> delivery=false is flagged, delivery=true passes
+        tok_f = rt / "private" / "tg-token"
+        bind_f = rt / "private" / "tg-bindings.json"
+        tok_f.write_text("123456:ABCDEF\n", encoding="utf-8")
+        bind_f.write_text("{}\n", encoding="utf-8")
+        (rt / "runtime.env").write_text(
+            f"EVA_DELEGATED_WORK_ENABLED=true\n"
+            f"EVA_TELEGRAM_BOT_TOKEN_FILE={tok_f}\n"
+            f"EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE={bind_f}\n"
+            f"EVA_DELEGATED_RESULT_DELIVERY_ENABLED=false\n",
+            encoding="utf-8",
+        )
+        bad_with_tg = mod.check_proactive_and_tokens(repo, rt)
+        assert bad_with_tg["ok"] is False
+
+        (rt / "runtime.env").write_text(
+            f"EVA_DELEGATED_WORK_ENABLED=true\n"
+            f"EVA_TELEGRAM_BOT_TOKEN_FILE={tok_f}\n"
+            f"EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE={bind_f}\n"
+            f"EVA_DELEGATED_RESULT_DELIVERY_ENABLED=true\n",
+            encoding="utf-8",
+        )
+        ok_with_tg = mod.check_proactive_and_tokens(repo, rt)
+        assert ok_with_tg["ok"] is True
+
+

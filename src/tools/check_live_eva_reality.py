@@ -275,8 +275,20 @@ def check_voice_and_transport(repo_root: Path) -> dict[str, Any]:
 def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str, Any]:
     issues: list[str] = []
     env_map = _parse_env_file(runtime_root / "runtime.env")
-    if env_map.get("EVA_DELEGATED_RESULT_DELIVERY_ENABLED", "").lower() != "true":
+    tg_tok_f = env_map.get("EVA_TELEGRAM_BOT_TOKEN_FILE", "").strip()
+    tg_bind_f = env_map.get("EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE", "").strip()
+    has_telegram_route = (
+        env_map.get("EVA_DELEGATED_WORK_ENABLED", "").lower() == "true"
+        and bool(tg_tok_f and Path(tg_tok_f).is_file() and Path(tg_tok_f).stat().st_size > 0)
+        and bool(tg_bind_f and Path(tg_bind_f).is_file())
+    )
+    deliv_enabled = env_map.get("EVA_DELEGATED_RESULT_DELIVERY_ENABLED", "").lower() == "true"
+    if has_telegram_route and not deliv_enabled:
         issues.append("EVA_DELEGATED_RESULT_DELIVERY_ENABLED != true (#67)")
+    elif not has_telegram_route and deliv_enabled:
+        issues.append(
+            "EVA_DELEGATED_RESULT_DELIVERY_ENABLED == true zonder geldige Telegram-route (Core boot crash)"
+        )
 
     mandate_p = runtime_root / "private" / "initiative-mandate.json"
     tg_contact_enabled = False
@@ -285,7 +297,9 @@ def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str,
             m = json.loads(mandate_p.read_text(encoding="utf-8"))
             pc = m.get("private_contact") if isinstance(m, dict) else None
             tg_contact_enabled = bool(isinstance(pc, dict) and pc.get("enabled") and pc.get("channel") == "telegram")
-            if not (bool(m.get("enabled")) and tg_contact_enabled):
+            if not bool(m.get("enabled") if isinstance(m, dict) else False):
+                issues.append("initiative-mandate.json staat uit (#67)")
+            elif has_telegram_route and not tg_contact_enabled:
                 issues.append("initiative-mandate.json private_contact telegram staat uit (#67)")
         except Exception as exc:
             issues.append(f"initiative-mandate.json onleesbaar: {exc}")
@@ -318,18 +332,20 @@ def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str,
     if will_1h_tokens > 30_000:
         issues.append(f"WILL_DECIDED verbrandt {will_1h_tokens:,} tokens/uur ({will_1h_count} calls) (#67)")
 
+    tg_summary = "Telegram-delivery aan" if has_telegram_route else "geen Telegram op host (veilig uit)"
     return {
         "ok": not issues,
         "label": "Huis & Telegram",
         "summary": (
-            f"WILL 1u: {will_1h_count} calls / {will_1h_tokens:,} tok, Telegram-delivery aan"
+            f"WILL 1u: {will_1h_count} calls / {will_1h_tokens:,} tok, {tg_summary}"
             if will_1h_count >= 0 and not issues
-            else "; ".join(issues[:2])
+            else (tg_summary if not issues else "; ".join(issues[:2]))
         ),
         "issues": issues,
         "metrics": {
             "will_1h_count": will_1h_count,
             "will_1h_tokens": will_1h_tokens,
+            "has_telegram_route": has_telegram_route,
             "telegram_private_contact_enabled": tg_contact_enabled,
         },
     }

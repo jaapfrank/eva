@@ -174,15 +174,48 @@ EOFCG
       ln -sf /usr/local/lib/eva2/libeva_native_rs.so /usr/local/lib/libeva_native_rs.so 2>/dev/null || true
     else
       RUST_READY=0
-      # Poging 1: Download voorgebouwde Linux x86_64 binaries + SHA256SUMS van GitHub Release `rust-edge-latest` (<1s, geen cargo/gcc nodig!)
-      if [ "$(uname -m)" = "x86_64" ] && command -v curl >/dev/null 2>&1; then
-        PREBUILT_BASE="${EVA_RUST_RELEASE_BASE_URL:-https://github.com/jaapfrank/eva/releases/download/rust-edge-latest}"
+      # Poging 1: Download voorgebouwde Linux x86_64 binaries + SHA256SUMS (<1s, geen cargo/gcc nodig!)
+      if [ "$(uname -m)" = "x86_64" ]; then
         TMP_DL="$(mktemp -d /tmp/eva-rust-dl.XXXXXX)"
-        if curl -fsSL --connect-timeout 5 --max-time 25 "$PREBUILT_BASE/SHA256SUMS" -o "$TMP_DL/SHA256SUMS" 2>/dev/null \
-          && grep -q "native_src_sha256=$NATIVE_SRC_SHA" "$TMP_DL/SHA256SUMS"; then
-          echo "==> [Rust Edge] Voorgebouwde x86_64 release ophalen & SHA-256 verifiëren (${NATIVE_SRC_SHA:0:12})..."
-          if curl -fsSL --connect-timeout 5 --max-time 45 "$PREBUILT_BASE/eva-rust-linux-x86_64.tar.gz" -o "$TMP_DL/eva-rust-linux-x86_64.tar.gz" \
-            && (cd "$TMP_DL" && grep "eva-rust-linux-x86_64.tar.gz" SHA256SUMS | sha256sum -c --status) \
+        chmod 0755 "$TMP_DL"
+        # Poging 1a: Geauthenticeerde git-fetch van 1-commit orphan branch `origin/rust-edge-dist` (werkt op private repo zonder gh/cargo!)
+        if command -v git >/dev/null 2>&1; then
+          ORIGIN_URL="$(git -c safe.directory="$EVA_REPO_DIR" -C "$EVA_REPO_DIR" remote get-url origin 2>/dev/null || echo "$REPO_URL")"
+          mkdir -p "$TMP_DL/git"
+          git -C "$TMP_DL/git" init -q
+          DIST_FETCHED=0
+          if env GIT_TERMINAL_PROMPT=0 git -C "$TMP_DL/git" fetch --depth=1 --quiet "$ORIGIN_URL" refs/heads/rust-edge-dist 2>/dev/null; then
+            DIST_FETCHED=1
+          elif [ "$EVA_USER" != "root" ]; then
+            chown -R "$EVA_USER:$EVA_GROUP" "$TMP_DL/git"
+            if sudo -u "$EVA_USER" env GIT_TERMINAL_PROMPT=0 git -C "$TMP_DL/git" fetch --depth=1 --quiet "$ORIGIN_URL" refs/heads/rust-edge-dist 2>/dev/null; then
+              DIST_FETCHED=1
+            fi
+          fi
+          if [ "$DIST_FETCHED" -eq 1 ]; then
+            git -c safe.directory="$TMP_DL/git" -C "$TMP_DL/git" show FETCH_HEAD:SHA256SUMS > "$TMP_DL/SHA256SUMS" 2>/dev/null || true
+            if grep -q "native_src_sha256=$NATIVE_SRC_SHA" "$TMP_DL/SHA256SUMS" 2>/dev/null; then
+              echo "==> [Rust Edge] Voorgebouwde x86_64 bundel uit origin/rust-edge-dist ophalen & SHA-256 verifiëren (${NATIVE_SRC_SHA:0:12})..."
+              git -c safe.directory="$TMP_DL/git" -C "$TMP_DL/git" show FETCH_HEAD:eva-rust-linux-x86_64.tar.gz > "$TMP_DL/eva-rust-linux-x86_64.tar.gz" 2>/dev/null || true
+            else
+              rm -f "$TMP_DL/SHA256SUMS"
+            fi
+          fi
+          rm -rf "$TMP_DL/git"
+        fi
+
+        # Poging 1b: HTTP release fallback (`EVA_RUST_RELEASE_BASE_URL` of GitHub Release `rust-edge-latest`)
+        if [ ! -f "$TMP_DL/eva-rust-linux-x86_64.tar.gz" ] && command -v curl >/dev/null 2>&1; then
+          PREBUILT_BASE="${EVA_RUST_RELEASE_BASE_URL:-https://github.com/jaapfrank/eva/releases/download/rust-edge-latest}"
+          if curl -fsSL --connect-timeout 5 --max-time 25 "$PREBUILT_BASE/SHA256SUMS" -o "$TMP_DL/SHA256SUMS" 2>/dev/null \
+            && grep -q "native_src_sha256=$NATIVE_SRC_SHA" "$TMP_DL/SHA256SUMS"; then
+            echo "==> [Rust Edge] Voorgebouwde x86_64 release ophalen & SHA-256 verifiëren (${NATIVE_SRC_SHA:0:12})..."
+            curl -fsSL --connect-timeout 5 --max-time 45 "$PREBUILT_BASE/eva-rust-linux-x86_64.tar.gz" -o "$TMP_DL/eva-rust-linux-x86_64.tar.gz" 2>/dev/null || true
+          fi
+        fi
+
+        if [ -f "$TMP_DL/eva-rust-linux-x86_64.tar.gz" ] && [ -f "$TMP_DL/SHA256SUMS" ]; then
+          if (cd "$TMP_DL" && grep "eva-rust-linux-x86_64.tar.gz" SHA256SUMS | sha256sum -c --status) \
             && tar -xzf "$TMP_DL/eva-rust-linux-x86_64.tar.gz" -C "$TMP_DL" \
             && (cd "$TMP_DL" && sha256sum -c --status SHA256SUMS); then
             mkdir -p /usr/local/lib/eva2
@@ -377,7 +410,14 @@ if env_p.is_file():
         if "EVA_DELEGATED_WORK_POLL_SECONDS" in kv:
             kv["EVA_DELEGATED_WORK_POLL_SECONDS"] = "0.5"
         kv.setdefault("EVA_WILL_MIN_INTERVAL_SECONDS", "2700")
-        kv["EVA_DELEGATED_RESULT_DELIVERY_ENABLED"] = "true"
+        tg_tok_f = kv.get("EVA_TELEGRAM_BOT_TOKEN_FILE", "").strip()
+        tg_bind_f = kv.get("EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE", "").strip()
+        has_tg_route = (
+            kv.get("EVA_DELEGATED_WORK_ENABLED", "").lower() == "true"
+            and bool(tg_tok_f and Path(tg_tok_f).is_file() and Path(tg_tok_f).stat().st_size > 0)
+            and bool(tg_bind_f and Path(tg_bind_f).is_file())
+        )
+        kv["EVA_DELEGATED_RESULT_DELIVERY_ENABLED"] = "true" if has_tg_route else "false"
         os.chmod(env_p, 0o600)
         atomic_write_private(env_p, ("\n".join(f"{k}={kv[k]}" for k in sorted(kv)) + "\n").encode("utf-8"))
 try:
