@@ -440,8 +440,9 @@ class ApplianceSetupService:
             self.runtime_root,
             delegated_turn_handler=self._execute_codex_voice_delegation,
         )
-        if not dry_run_apply:
-            self._realtime_hub.warm_standby_async()
+        lease_p = self.runtime_root / "model-lease" / "auth.json"
+        if not dry_run_apply and lease_p.is_file():
+            self._realtime_hub.warm_standby_async(lease_p)
         self._wake_daemon = LocalDutchWakeWordDaemon(
             self.runtime_root, auto_warm=(not dry_run_apply)
         )
@@ -7229,7 +7230,7 @@ class ApplianceSetupService:
                             "eva_reply": early_reply,
                         }
                     )
-                    return {
+                    out_early: dict[str, Any] = {
                         "ok": True,
                         "reply_text": early_reply,
                         "fastpath_kind": str(fast_early.get("fastpath_kind") or "snelpad"),
@@ -7240,6 +7241,9 @@ class ApplianceSetupService:
                         "voice_enrolled": False,
                         "speaker_match": passed_spk,
                     }
+                    if not bool(payload.get("_voice_fast_only", False)):
+                        out_early["stage"] = self.living_stage_snapshot(base_origin=base_origin)
+                    return out_early
 
         pre_snap = self.living_stage_snapshot(base_origin=base_origin)
         owner_member = next(
@@ -8419,6 +8423,7 @@ class ApplianceSetupService:
                         "text": clean[:1800],
                         "channel": "🎙️ Live Gesprek",
                         "speaker_match": speaker_match,
+                        "_voice_fast_only": True,
                     }
                 )
             except Exception:
