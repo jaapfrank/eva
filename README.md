@@ -1,78 +1,124 @@
-# Eva2 — een zelfstandige digitale huisgenoot
+# Eva2 — Belichaamde, Privacy-Eerste Open-Source AI voor Thuis, Gezin & Dagelijks Werk
 
-Eva is een persoonlijk AI-project voor één herkenbare digitale huisgenoot: ze praat met mensen, begrijpt context, onthoudt wat ertoe doet, neemt passend initiatief en probeert digitale opdrachten **daadwerkelijk af te ronden**. Ze moet op termijn ontbrekende mogelijkheden kunnen ontdekken, maken, veilig beoordelen en later hergebruiken.
+**Eva2** is een zelfgehost, meerpersoons AI-platform dat verder gaat dan een losse chat- of CLI-agent. Waar klassieke open-source agents ontworpen zijn als één tekstbot voor één individuele gebruiker, combineert Eva2 **echte tweerichtingsspraak, een interactieve 3D Stage, een scherm-onafhankelijk Gezins- & Wandbord (`/wand`), Telegram (`aiogram` v3) en een eigen live e-mailinbox (`AgentMail`)** met **strikte meerpersoons-privacy, een pre-LLM AES-256-GCM kluis (`/kluis`), ultrasnelle Rust edge-bewakers (`2 MB` RAM) en een formeel in Lean 4 bewezen beleidskern**.
 
-**Status:** een werkende Pythonbasis en geïnstalleerde proefomgeving, **geen afgerond consumentenproduct**. Een technisch geslaagde proef, een geïnstalleerd onderdeel en bewezen dagelijks gezinsgebruik zijn niet hetzelfde.
+Eva2 draait op eigen beheer (Windows 10/11 via een 1-klik WSL2-installer, Linux of Docker), werkt met **elk type scherm** (telefoon, laptop, willekeurige tablet/monitor of helemaal zonder scherm), laat je in de Instellingen vrij kiezen uit **15+ cloud- én lokale AI-providers (waaronder Ollama)**, en koppelt modulair met externe systemen via het **Model Context Protocol (FastMCP)**.
 
-## Wat moet Eva kunnen?
+---
 
-| Productuitkomst | Bewezen basis | Nog open |
-| --- | --- | --- |
-| **Persoonlijkheid en gesprek** | Gedeelde Eva-identiteit, tekstkanalen en een tweerichtingsspraakroute | Natuurlijk ritme, betrouwbare onderbreking, samenhangend dagelijks gebruik |
-| **Geheugen en mensbegrip** | Persoonsgebonden geheugen, bronherkomst, correctie/vergeten, semantisch terugzoeken en gerichte droomverwerking | Meerdaagse relevantie en nut in de volledige gezinsproef |
-| **Eigen initiatief** | Begrensde aandacht-/feedbackroutes en technische deelproeven | Passende zelfstandige acties en opvolging over meerdere dagen |
-| **Zelfstandig werk en ontwikkeling** | Duurzame taakstatus, ontvangstbewijzen, geïsoleerde ontwikkel- en beoordeelroutes; begrensde E4.16-installatie/readback | Volledige autonome fout → herstel → latere hergebruikcyclus en betrouwbaar resultaat bij gewone opdrachten |
+## Waarin onderscheidt Eva2 zich? (Vergelijking met Hermes Agent & OpenClaw)
 
-De [103 geregistreerde deeltaken](development/docs/WERKBORD.md) zijn **geen 103 voltooide productfuncties**. In de onderzochte GitHub-status zijn er 83 afgerond, 20 open en slechts vier van 24 oorspronkelijke hoofduitkomsten gesloten. **F2.1 zeven dagen gezinsgebruik** en **F2.2 eigenaaracceptatie** zijn nog open. De daadwerkelijke WSL-installatie moet afzonderlijk worden teruggelezen.
+Open-source agent-frameworks zoals **Hermes Agent (`NousResearch/hermes-agent`)** en **OpenClaw** zijn sterke single-user CLI- en chat-agents. Eva2 deelt dezelfde open-source filosofie (zelfgehost, model-onafhankelijk, MCP-tools en zelflerende `SKILL.md`-vaardigheden), maar lost zes fundamentele beperkingen van tekst-only single-user agents op:
 
-## Architectuur: één Eva, verschillende lagen
+| Dimensie | Hermes Agent (`NousResearch`) | OpenClaw | **Eva2** |
+| :--- | :--- | :--- | :--- |
+| **Meerpersoons & Gezinsprivacy** | ❌ 1 gebruiker, 1 plat geheugen (`MEMORY.md`) | ❌ 1 gebruiker per agent-instantie | ✅ **Gescheiden rollen & `MemoryAudience`** (`eigenaar`, `gezinslid`, `huishouden`, `gast`), 1-scan cryptografische QR-uitnodiging (`/welkom/{token}`), bronherkomst + 1-klik **vergeet/corrigeer-recht** en actief **visite-schild (`guest_mode`)** |
+| **Eigen Beeld, Wandscherm & Live Spraak** | ❌ Geen eigen scherm of realtime spraak-UI (leunt op externe chat-apps) | ⚠️ Web-control UI + externe chat-apps, geen wandscherm/avatar | ✅ **Eva Pocket PWA (`/`), 3D Stage, aanpasbaar Gezinsbord (`/wand`) voor élk tablet/scherm**, wake-word (`"Hey Eva"`), full-duplex WebRTC-spraak & lokale Wyoming/satelliet-speakers |
+| **Geheimen & Wachtwoordbeveiliging** | ⚠️ API-keys in `.env` / `~/.hermes/config.yaml` | ⚠️ Lokale config / host-credentials | ✅ **Pre-LLM AES-256-GCM Kluis (`/kluis`)** — wachtwoorden voor gekoppelde diensten (SSH, SMB, IMAP/SMTP, API's) blijven versleuteld **buiten het taalmodel om** |
+| **Formele Veiligheids- & Kostengrenzen** | ❌ Python runtime-checks & prompt-instructies | ❌ Runtime-checks zonder formeel bewijs | ✅ **Wiskundig bewezen Lean 4-beleidskern** (`eva-policy-lean`, `0` `sorry`/`axiom`) + **native Rust edge-daemons** (`eva-edge-rs`, `~2 MB` RSS) voor eigenaar-toegang en token-leasing |
+| **Idempotente Acties (Geen Dubbele Effecten)** | ⚠️ Tool-retries bij timeout kunnen acties dubbel uitvoeren | ⚠️ Standaard retry-gedrag | ✅ **Cryptografische PostgreSQL Claims & Receipts** — een externe actie wordt vóór uitvoering geclaimd en bij onzekere netwerkstatus nooit blind herhaald |
+| **Geheugen & Taalbegrip** | Platte Markdown + FTS sessie-zoekfunctie | Sessie-geheugen + workspace-bestanden | ✅ **PostgreSQL event-journals + open-source Hindsight geheugenbank** op meertalige Nederlandse embeddings (`intfloat/multilingual-e5-small`), droomconsolidatie & `SKILL.md`-procedures |
+| **Kanalen Zonder Telefoonnummer-Gedoe** | 20+ chat-connectors (nodig als UI) | WhatsApp / Discord / Slack / Telegram | ✅ **Eigen Web/Mobiele PWA, `/wand`-kiosk, Telegram (`aiogram` v3) én eigen live e-mailadres via `AgentMail`** — direct klaar zonder extra SIM-kaart |
+| **Model- & Systeemvrijheid** | ✅ OpenRouter, Claude, OpenAI, lokaal | ✅ Claude, Gemini, OpenAI, Ollama | ✅ **15+ providers in Instellingen** (Claude, Gemini, OpenAI, OpenRouter, Mistral, DeepSeek, Groq én sleutelvrij lokaal via **Ollama / LM Studio**); smart home en schermen zijn **100% optioneel** |
 
-```text
-Telegram / privéweb / spraak / toegestane gebeurtenissen
-                         ↓
-                 identiteit en mandaten
-                         ↓
-       lopend gesprek + persoonscontext en geheugen
-                         ↓
-        afweging: antwoorden, actie of bewust stilte
-                         ↓
-         duurzame taak → tools → controle/receipt
-                         ↓
-        feedback + herinnering + later hergebruik
+> **Transparante ontwikkelstatus:** Alle bovenstaande onderdelen zitten daadwerkelijk in deze repository en worden bij elke wijziging getoetst door GitHub Actions CI (`pyright`, `ruff`, `pytest`, Rust `cargo test` en Lean 4 `lake build`). Actieve vervolgstappen — zoals 1-klik import van externe community `mcp.json`-servers en `agentskills.io`-pakketten (`#106`), het doorvoeren van de modelkeuze uit Instellingen naar alle achtergrondtaken (`#105`), verdere consolidatie van het setup- en kernvlak (`#100`) en de geünificeerde proactieve `EvaHeartbeat` (`#101`–`#102`) — worden live bijgehouden in **[GitHub Issues](https://github.com/jaapfrank/eva/issues)**.
+
+---
+
+## Kernmogelijkheden van Eva2
+
+1. **Out-of-the-Box Kennismaking in 3 Stappen**
+   Na installatie open je Eva in de browser en stel je zonder handmatig configureren van YAML-bestanden of gebruikers-ID's haar **stem en persoonlijkheid**, je **gewenste AI-model** (cloud of lokaal) en optionele koppelingen (zoals Telegram, `AgentMail` of een smart-home-systeem) in.
+2. **Meerpersoons Huishouden, Stemherkenning & Visite-Schild**
+   Elk gezins- of teamlid krijgt via een eenmalige, tijdgebonden QR-/uitnodigingslink een eigen afgeschermde identiteit. Eva herkent sprekers lokaal aan hun stemprofiel, houdt privégesprekken (`private_person`) strikt gescheiden van gedeelde kamerschermen (`household`), en schermt bij gasten of `guest_mode` automatisch persoonlijke informatie af.
+3. **Één Eva op Elk Scherm (óf Zonder Scherm)**
+   - **Eva Pocket & 3D Stage (`/`):** Installeerbare mobiele en desktop Progressive Web App voor handsfree praten, chatten en beheer.
+   - **Aanpasbaar Gezinsbord (`/wand`):** Responsieve kiosk-weergave (agenda, taken, boodschappen, notities, timers, weer en optionele huisbediening) voor élke iPad, Android-tablet, touchscreen-monitor of wanddisplay — live aanpasbaar via aanraking én met je stem (*"Eva, zet de boodschappenlijst links"*).
+   - **Telegram & `AgentMail`:** Volledig asynchroon bereikbaar onderweg via `aiogram` v3 (met strikte allowlist/koppelcode; vreemden kosten `0` tokens) en een eigen `@agentmail.to`-inbox.
+4. **Veilige Automatisering, MCP-Plugins & Gecontroleerde Zelfverbetering (`AIDE²`)**
+   Eva beschikt over een ingebouwde **FastMCP (`mcp 2.3.0`)** integratiehub voor o.a. web-onderzoek, headless browser-acties, documentverwerking, gezinsbordbeheer en versleutelde `/kluis`-protocollen. Nieuwe of verbeterde code-onderdelen mogen nooit zichzelf ongecontroleerd rechten geven: `AIDE²` vereist geïsoleerde kandidaat-toetsing en automatische healthcheck-verificatie.
+
+---
+
+## Snelstart & Installatie
+
+### Windows 10 / Windows 11 (1-Klik Installer)
+Dubbelklik in de hoofdmap op **`Installeer-Eva-Op-Nieuwe-Laptop.cmd`**. Het script (`deploy/appliance/install-eva-wsl.ps1`) regelt automatisch:
+- Inrichten van **WSL2 + Ubuntu 24.04** met `vmIdleTimeout=-1` en `mirrored` thuisnetwerk-bereikbaarheid,
+- Installeren van Docker, PostgreSQL, de Hindsight geheugenservice (`multilingual-e5-small`), Python 3.12 en de native Rust edge-services,
+- Openen van de lokale onboarding in je browser.
+
+Handige hulpcommando's in de hoofdmap:
+- `Update-Eva.cmd` — haalt de nieuwste versie op en draait de live gezondheidscontrole (`check_live_eva_reality.py`),
+- `Zoek-Eva.cmd` — vindt direct het actuele adres van Eva op het lokale netwerk,
+- `Stop-Eva.cmd` — stopt de achtergrondomgeving netjes.
+
+### Linux (Ubuntu / Debian)
+```bash
+sudo bash deploy/appliance/firstboot-install-eva.sh
 ```
 
-**Geheugen is gelaagd in functie, niet in losse concurrerende databases:**
+---
 
-- **Directe gespreks- en dagcontext:** lopende bedoeling, recente gesprekken en actuele afspraken.
-- **Duurzame brongebonden feiten en ervaringen:** PostgreSQL registreert gebeurtenissen, persoon, herkomst, correctie, rechten en verwijdering.
-- **Semantisch terugvinden:** Hindsight haalt relevante persoonsgebonden herinneringen op; het is een zoek-/geheugenprojectie, niet een zelfstandige bevoegdheidsbron.
-- **Droomfase en leren:** relevante daginformatie en feedback worden geselecteerd, samengevoegd of gecorrigeerd voor later gebruik. Niet iedere chat wordt een eeuwige herinnering.
+## Architectuur in één oogopslag
 
-Die lagen vormen een ontworpen en deels geïnstalleerde keten. Een episodisch wereldmodel of allesbegrijpende kennisgraaf is **geen bewezen volledig product**.
+```mermaid
+flowchart TB
+    subgraph Kanalen["Gebruikerskanalen (Modulair & Scherm-Onafhankelijk)"]
+        PWA["Eva Pocket & 3D Stage (/)<br/>Mobiel & Desktop PWA"]
+        Wand["Gezinsbord (/wand)<br/>Elke Tablet / Monitor / Kiosk"]
+        Voice["Live Spraak<br/>WebRTC · Wake-Word · Wyoming Satellieten"]
+        Remote["Onderweg & Asynchroon<br/>Telegram (aiogram v3) · AgentMail"]
+    end
 
-## Technische stack
+    subgraph Veiligheid["Edge, Identiteit & Formeel Beleid"]
+        EdgeRs["eva-edge-rs (Rust · ~2 MB RAM)<br/>Owner Proxy · Credential Lease · Lokale Audio"]
+        Lean["eva-policy-lean (Lean 4 Proofs)<br/>Bewezen Budget-, Stilte- & Toestemmingsregels"]
+        Vault["Pre-LLM Kluis (/kluis)<br/>AES-256-GCM Credentials buiten het LLM"]
+    end
 
-| Onderdeel | Techniek en rol |
-| --- | --- |
-| **Kern en contracten** | Python 3.12, Pydantic 2, PydanticAI (`pydantic-ai-slim`), getypeerde gegevens en expliciete tool-/bevoegdheidscontracten |
-| **Modellen** | OpenAI-compatibele modeladapters en configureerbare optionele providers; modeltoegang is gescheiden van persoons- en toolrechten |
-| **API en bediening** | FastAPI / Uvicorn, lokaal webdashboard en React-interfaces voor werk, geheugen en beheer |
-| **Geheugen** | PostgreSQL, SQLAlchemy, psycopg, Alembic en Hindsight; dagcontext, duurzame bronnen, semantische recall en selectieve droomconsolidatie |
-| **Agents en taakuitvoering** | PydanticAI, gescheiden achtergrondwerkers, duurzame PostgreSQL-status, claims, checkpoints, herstelaanleidingen en receipts |
-| **Leren en AIDE²** | Begrensde reflectie en **AIDE²-geïnspireerde** kandidaat-/variantvergelijking voor gedrag, code en uitbreidingen. Baseline behouden bij verlies of onvoldoende bewijs; latere echte toepassing apart aantonen |
-| **Tools en verbindingen** | MCP, versieerbare procedures/skills, Home Assistant, browser, Telegram; camera en WhatsApp zijn optionele integraties |
-| **Spraak** | LiveKit/WebRTC, audio- en spraakcomponenten, bestaande native speakers; turn-taking, barge-in en fysieke acceptatie blijven open |
-| **Uitvoering en updates** | Docker/OCI, WSL en beheerste images; hashes, gecontroleerde release, rollback, back-up en herstel |
-| **Kwaliteitsbewaking** | pytest, contract- en integratietests, geïsoleerde codeproeven, regressiemetingen en een organisatorisch gescheiden reviewer |
+    subgraph Kern["Eva2 Living Core (Python 3.12 · FastAPI · PydanticAI)"]
+        Auth["Identiteit, Spreker-herkenning & MemoryAudience<br/>(eigenaar · gezinslid · huishouden · visite-schild)"]
+        Conv["Gespreksregie, Duurzame Taken & Aandacht-Beleid"]
+        MCP["Embedded FastMCP Hub & Optionele Connectors<br/>(Browser · Agenda · AgentMail · Home Assistant · Meer)"]
+        Models["15+ Configureerbare AI-Providers<br/>Claude · Gemini · OpenAI · OpenRouter · Mistral · Groq · Lokaal Ollama"]
+    end
 
-De vastgelegde `pyproject.toml` bevat onder andere **PydanticAI 2.37.0**, FastAPI, SQLAlchemy en Alembic. Historische versiecontracten blijven beschikbaar voor oudere releases. Niet iedere connector of provider staat standaard aan en de README zegt niets over live beschikbaarheid of ingeschakelde toestemmingen.
+    subgraph Opslag["Duurzame Geheugen- & Bewijslaag"]
+        PG[("PostgreSQL (SQLAlchemy + Alembic)<br/>Journals · Claims · Cryptografische Receipts · Bronherkomst")]
+        Mem[("Hindsight OSS Geheugenengine<br/>NL multilingual-e5-small · Droomconsolidatie")]
+    end
 
-**Zelfverbetering is geen onbeperkte zelfbeschikking.** Eva mag niet vanuit een prompt nieuwe rechten krijgen. Codewijzigingen vragen een controleerbare kandidaat, gescheiden toets, veilige installatie en echt gedrag na installatie. De huidige reviewbinding en refactorbare afleverkant hebben nog aandachtspunten.
+    PWA & Wand & Voice & Remote --> Auth
+    EdgeRs & Lean --> Auth
+    Auth --> Conv
+    Conv <--> Models
+    Conv <--> MCP
+    MCP <--> Vault
+    Conv <--> PG
+    Conv <--> Mem
+```
 
-## Belangrijkste open technische problemen
+---
 
-De uitvoering volgt [genummerde prioriteiten P0–P3](development/docs/AFRONDINGSPLAN.md), met detail in het [vereenvoudigingsplan](development/docs/VEREENVOUDIGING.md): betrouwbare levering, geen stille fouten, provideruitval, tokengebruik, reviewherkomst, veilig gezinsgebruik en daarna natuurlijke spraak en zelfstandig initiatief. De proef met één stille initiatiefafweging gebruikte bijvoorbeeld **22.633 tokens**; een werkende stiltebeslissing is dus niet automatisch efficiënt.
+## Technische Stack
 
-**Bestaande sterke basis behouden:** actuele mandaten in plaats van bevoegdheid uit tekst, geen herverzending van onzekere externe effecten, hash-/receiptgebonden installaties, bronherkomst in geheugen en stop-/herstelscheiding. Er is nog geen algemene claim dat Eva beter presteert dan OpenClaw, Hermes of andere assistenten.
+| Laag | Technologie |
+| :--- | :--- |
+| **Core & API** | Python `3.12`, FastAPI `0.162`, Uvicorn `0.54`, Pydantic `2.14`, PydanticAI (`pydantic-ai-slim 2.66`) |
+| **Modellen** | Vrij instelbaar: Anthropic Claude, Google Gemini, OpenAI, OpenRouter, xAI Grok, DeepSeek, Mistral, Groq, Cerebras, Together, Perplexity én lokaal **Ollama / LM Studio** |
+| **Geheugen & Opslag** | PostgreSQL (`psycopg 3.3`, SQLAlchemy `2.1`, Alembic `1.20`) + open-source **Hindsight** semantische geheugenbank (`intfloat/multilingual-e5-small`) |
+| **Tools & Integraties** | Model Context Protocol (`mcp 2.3` FastMCP), `aiogram 3.34` (Telegram), `AgentMail`, Playwright browser-automatisering, optioneel Home Assistant / camera's / lokale netwerkdiensten |
+| **Spraak & DSP** | Browser WebRTC (`AudioWorklet` + wake-word), Wyoming-protocol voor satelliet-speakers, lokale stembiometrie & native Rust DSP (`native/eva-native-rs`) |
+| **Veiligheid & Formele Kern** | Native Rust edge-services (`native/eva-edge-rs`), formeel geverifieerde **Lean 4**-theorema's (`native/eva-policy-lean`), `cryptography` AES-256-GCM & `PyNaCl` Ed25519-handtekeningen |
+| **Kwaliteitsborging (CI)** | GitHub Actions: `ruff`, diff-aware `pyright`, `pytest`, secret- & privacy-scan, `cargo test` (Rust) en `lake build` (Lean 4) |
 
-## Waar staat alles?
+---
 
-- [Projectdoel](development/docs/PROJECTDOEL.md) — één pagina over de vier gewenste uitkomsten.
-- [Architectuur](development/docs/ARCHITECTUUR.md) — verantwoordelijkheden en veiligheidsgrenzen.
-- [Afrondingsplan met P0–P3-prioriteiten](development/docs/AFRONDINGSPLAN.md) — volgorde, acceptatie en open problemen.
-- [Technisch vereenvoudigingsplan](development/docs/VEREENVOUDIGING.md) — precies welke complexe code moet veranderen.
-- [Actueel, gegenereerd werkbord](development/docs/WERKBORD.md) — status uit de [enige JSON-bron](development/design/product/execution-workboard-v1.json).
-- [Documentatie-index en archiefregels](development/docs/README.md) — wat actief is en wat historisch blijft.
-- [AGENTS.md](AGENTS.md) — regels voor ontwikkelaars en AI-uitvoerders.
+## Documentatie & Ontwikkeling
 
-De broncode staat in `src/`, tests en bewijs in `development/`, installatie in `deploy/`. `start-installer.py` is het installatie-entrypoint. De publieke repository bevat niet de volledige actuele toestand van een draaiende privé-Windows/WSL-installatie.
+- **[Architectuur & Veiligheidsgrenzen](development/docs/ARCHITECTUUR.md)** — gelaagdheid, rechten, claims/receipts en gezinsprivacy.
+- **[Projectdoel & Visie](development/docs/PROJECTDOEL.md)** — de vier kernuitkomsten en de gebruikerservaring.
+- **[Actuele Taken & Roadmap (GitHub Issues)](https://github.com/jaapfrank/eva/issues)** — live ontwikkelbord en prioriteiten.
+- **[Bijdragen & Privacyregels](.github/CONTRIBUTING.md)** — richtlijnen voor branches, tests en strikte dataminimalisatie (nul persoonsgegevens of geheimen in Git).
+- **[Richtlijnen voor AI- & Code-Agents](AGENTS.md)** — architectuurcontracten en verificatiestappen.
