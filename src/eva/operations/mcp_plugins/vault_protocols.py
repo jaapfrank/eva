@@ -90,11 +90,11 @@ class VaultProtocolsMixin:
         st, _, raw = self._http_request(base_url, "GET", base_url, headers=hdrs, verify_tls=vtls)
         unfolded = re.sub(r"\r?\n[ \t]", "", raw.decode("utf-8", errors="replace") if st == 200 else "")
         now_s, cut_s = datetime.now(UTC).strftime("%Y%m%d"), (datetime.now(UTC) + timedelta(days=max(1, min(days, 90)))).strftime("%Y%m%d")
-        events = [
-            {"summary": re.search(r"SUMMARY[^:]*:(.*)", blk).group(1).strip()[:140] if re.search(r"SUMMARY[^:]*:(.*)", blk) else "(Afspraak)",
-             "start": (re.search(r"DTSTART[^:]*:(.*)", blk).group(1).strip()[:32] if re.search(r"DTSTART[^:]*:(.*)", blk) else "")}
-            for blk in re.findall(r"BEGIN:VEVENT.*?END:VEVENT", unfolded, flags=re.DOTALL)
-        ]
+        events: list[dict[str, str]] = []
+        for blk in re.findall(r"BEGIN:VEVENT.*?END:VEVENT", unfolded, flags=re.DOTALL):
+            m_sum = re.search(r"SUMMARY[^:]*:(.*)", blk)
+            m_dt = re.search(r"DTSTART[^:]*:(.*)", blk)
+            events.append({"summary": m_sum.group(1).strip()[:140] if m_sum else "(Afspraak)", "start": m_dt.group(1).strip()[:32] if m_dt else ""})
         events = [e for e in events if not e["start"] or now_s <= re.sub(r"[^0-9]", "", e["start"])[:8] <= cut_s][:30]
         return {"ok": st < 400, "events": events, "summary_nl": f"Agenda ({len(events)} afspraken)."}
 
@@ -113,9 +113,9 @@ class VaultProtocolsMixin:
         with imaplib.IMAP4_SSL(host, port, timeout=9.0) as cl:
             cl.login(user, secret)
             cl.select("INBOX", readonly=True)
-            _, unseen = cl.uid("search", None, "UNSEEN")
+            _, unseen = cl.uid("search", "UNSEEN")
             u_ids = unseen[0].decode("ascii", errors="ignore").split() if unseen and unseen[0] else []
-            _, all_d = cl.uid("search", None, "ALL")
+            _, all_d = cl.uid("search", "ALL")
             uids = (all_d[0].decode("ascii", errors="ignore").split() if all_d and all_d[0] else [])[-8:]
             msgs = []
             for uid in reversed(uids):

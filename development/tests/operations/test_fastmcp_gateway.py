@@ -96,7 +96,9 @@ def test_official_mcp_streamable_http_client_list_and_call(tmp_path: Path) -> No
 
         disc = asyncio.run(adapter.call_tool_mcp("discover_tools", {"query": "wandscherm"}))
         assert disc["ok"] is True
-        assert any(item["name"] == "beheer_wandscherm" for item in disc["tools"])
+        disc_tools = disc.get("tools")
+        assert isinstance(disc_tools, list)
+        assert any(isinstance(item, dict) and item.get("name") == "beheer_wandscherm" for item in disc_tools)
 
         saved = adapter._call_tool(
             "beheer_gezins_kennisbank",

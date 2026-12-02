@@ -30,7 +30,8 @@ class FamilyAndMemoryMixin:
                 lbl = str(hs_item["label"]).strip()
                 seen.add(lbl.casefold())
                 groceries.append({"id": "grc_" + re.sub(r"[^a-z0-9]+", "", str(hs_item.get("item_id") or lbl).lower())[:10], "label": lbl, "detail": str(hs_item.get("quantity") or ""), "for_whom": str(hs_item.get("added_by") or "Gezin")[:40], "done": bool(hs_item.get("checked", False)), "updated_at": str(hs_item.get("updated_at") or "")})
-        pinned = raw.get("pinned_note") if isinstance(raw.get("pinned_note"), dict) else {}
+        raw_pin = raw.get("pinned_note")
+        pinned: dict[str, Any] = dict(raw_pin) if isinstance(raw_pin, dict) else {}
         return {"contract": "EvaFamilyBoard/v1", "groceries": groceries[:36], "focus_items": [dict(x) for x in (raw.get("focus_items") or []) if isinstance(x, dict) and x.get("label")][:24], "pinned_note": {"text": str(pinned.get("text") or ""), "for_whom": str(pinned.get("for_whom") or "Gezin"), "updated_at": str(pinned.get("updated_at") or "")}}
 
     def handle_family_board_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:

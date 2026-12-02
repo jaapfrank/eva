@@ -132,7 +132,8 @@ class VaultServicesMixin:
         write_private_json(self.pending_file, req)
         with self._lock:
             goals_map = dict(read_private_json(self.connection_goals_file, {"goals": {}}).get("goals") or {})
-            prev_g = goals_map.get(sid) if isinstance(goals_map.get(sid), dict) else {}
+            raw_pg = goals_map.get(sid)
+            prev_g: dict[str, Any] = dict(raw_pg) if isinstance(raw_pg, dict) else {}
             goal_txt = str(args.get("doel_na_koppeling") or args.get("reason_nl") or args.get("why_nl") or args.get("goal_nl") or "").strip()[:360]
             goals_map[sid] = {
                 "service_id": sid, "service_kind": kind, "title": req["title"], "default_url": req["default_url"],
@@ -164,7 +165,8 @@ class VaultServicesMixin:
             raise ValueError("Vul de API-sleutel of het wachtwoord in")
         with self._lock:
             services = dict(read_private_json(self.services_file, {"services": {}}).get("services") or {})
-            prev = services.get(sid) if isinstance(services.get(sid), dict) else {}
+            raw_ps = services.get(sid)
+            prev: dict[str, Any] = dict(raw_ps) if isinstance(raw_ps, dict) else {}
             services[sid] = {
                 "service_id": sid, "title": (title.strip() or prev.get("title") or sid)[:80], "service_kind": service_kind,
                 "base_url": clean_url[:260], "auth_mode": auth_mode, "smtp_url": (smtp_url.strip() or prev.get("smtp_url") or "")[:260],

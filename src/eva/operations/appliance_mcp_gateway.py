@@ -196,12 +196,15 @@ class ApplianceMcpGatewayServer:
                 return
             req = await _read_json(receive)
             rpc_id, m = req.get("id"), req.get("method")
-            params = req.get("params") if isinstance(req.get("params"), dict) else {}
+            raw_p = req.get("params")
+            params: dict[str, Any] = dict(raw_p) if isinstance(raw_p, dict) else {}
             if m == "tools/list":
                 await _send_json(send, 200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": gateway_tool_rows()}})
                 return
             if m == "tools/call":
-                out = dispatch_hub_tool(self.hub, str(params.get("name") or ""), params.get("arguments") if isinstance(params.get("arguments"), dict) else {})
+                raw_a = params.get("arguments")
+                call_args: dict[str, Any] = dict(raw_a) if isinstance(raw_a, dict) else {}
+                out = dispatch_hub_tool(self.hub, str(params.get("name") or ""), call_args)
                 txt = json.dumps(out, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                 await _send_json(send, 200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"isError": False, "content": [{"type": "text", "text": txt}]}})
                 return
