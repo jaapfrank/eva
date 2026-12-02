@@ -20,10 +20,6 @@ from eva.adapters.connectors.home_assistant import HomeAssistantToolAdapter
 from eva.adapters.connectors.home_assistant_automations import (
     HomeAssistantConversationAutomationPlanner,
 )
-from eva.adapters.connectors.home_assistant_management import (
-    HomeAssistantConversationHacsPlanner,
-    HomeAssistantConversationMigrationPlanner,
-)
 from eva.adapters.model.contracts import ConversationModelError
 from eva.adapters.model.pydantic_conversation import PydanticConversationModel
 from eva.application.conversation import (
@@ -165,30 +161,6 @@ def test_action_tool_catalog_remains_canonically_byte_equal() -> None:
     ]
     assert canonical_sha256(automation_tools) == (
         "1750683bef20a235a99e340d86b08ce814d02138b30b90f7328332b4ee733adc"
-    )
-    management_tools = [
-        {
-            "completion_guidance": descriptor.completion_guidance,
-            "description": descriptor.description,
-            "input_schema": descriptor.input_schema,
-            "name": descriptor.name,
-        }
-        for descriptor in HomeAssistantConversationMigrationPlanner.conversation_tools()
-    ]
-    assert canonical_sha256(management_tools) == (
-        "52cb6f8c8c041f02b88f5f1b9b4f9a9e32903ca3f819b3db49a0d80d6031c04e"
-    )
-    hacs_tools = [
-        {
-            "completion_guidance": descriptor.completion_guidance,
-            "description": descriptor.description,
-            "input_schema": descriptor.input_schema,
-            "name": descriptor.name,
-        }
-        for descriptor in HomeAssistantConversationHacsPlanner.conversation_tools()
-    ]
-    assert canonical_sha256(hacs_tools) == (
-        "9e9740cb5b32560fdf313334c2672783b07b8ef5f43c3d9c4365f53fd57a289d"
     )
     assert {
         name: canonical_sha256(getattr(conversation_module, name))
@@ -671,8 +643,6 @@ def test_runtime_budget_admits_only_the_exact_deferred_catalog(tmp_path: Path) -
     provider_tools = (
         *HomeAssistantToolAdapter.conversation_tools(),
         *HomeAssistantConversationAutomationPlanner.conversation_tools(),
-        *HomeAssistantConversationMigrationPlanner.conversation_tools(),
-        *HomeAssistantConversationHacsPlanner.conversation_tools(),
         *McpDiscoveryToolAdapter.conversation_tools(),
         *registration_descriptors(),
         *PostgresDelegatedWorkActions.conversation_tools(),
@@ -1871,188 +1841,6 @@ def test_verified_automation_receipt_is_evidence_not_a_robotic_reply_template(
     assert "één of twee natuurlijke zinnen" in instructions
     assert phases[0]["tools"] == ()
     assert phases[0]["completed_action"] == receipt
-
-
-def test_full_tuya_request_selects_read_only_advanced_plan_first(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    model = PydanticConversationModel(
-        auth_file=tmp_path / "unused-auth.json",
-        conversation_tools=HomeAssistantConversationMigrationPlanner.conversation_tools(),
-    )
-    call = ConversationActionCall(
-        "tuya-plan-call-1",
-        "plan_tuya_to_localtuya_migration",
-        {"scope": "all_tuya_devices"},
-    )
-    phases = _script_pydantic_phases(monkeypatch, model, ("", call))
-    result = model.generate(
-        ConversationTurn.private(
-            "tenant",
-            "installation",
-            "jaap",
-            "conversation",
-            "message-tuya",
-            "Zet alles van Tuya naar LocalTuya.",
-            NOW,
-        ),
-        IdentityProfile(
-            "Eva", "Je bent een digitale huisgenoot.", ("Wees eerlijk.",), 80
-        ),
-        _memory(),
-        (),
-        available_actions=("plan_tuya_to_localtuya_migration",),
-    )
-
-    assert result.action_call == call
-    assert _deferred_tool(phases[0], "plan_tuya_to_localtuya_migration")
-    assert (
-        "migreert nog niets"
-        in _deferred_tool(phases[0], "plan_tuya_to_localtuya_migration")["description"]
-    )
-
-
-def test_tuya_receipt_is_factual_input_not_a_robotic_script(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    model = PydanticConversationModel(
-        auth_file=tmp_path / "unused-auth.json",
-        conversation_tools=HomeAssistantConversationMigrationPlanner.conversation_tools(),
-    )
-    phases = _script_pydantic_phases(
-        monkeypatch,
-        model,
-        ("Ik heb de inventaris bekeken; er is nog niets veranderd.", None),
-    )
-    call = ConversationActionCall(
-        "tuya-plan-call-2",
-        "plan_tuya_to_localtuya_migration",
-        {"scope": "all_tuya_devices"},
-    )
-    receipt = ConversationActionReceipt(
-        call,
-        {
-            "plan": {
-                "devices": [
-                    {"route": "localtuya_candidate"},
-                    {"route": "matter_review"},
-                    {"route": "rebuild_scene"},
-                ],
-                "blockers": ["localtuya_package_not_installed"],
-            }
-        },
-    )
-
-    result = model.generate(
-        ConversationTurn.private(
-            "tenant",
-            "installation",
-            "jaap",
-            "conversation",
-            "message-tuya-receipt",
-            "Zet alles van Tuya naar LocalTuya.",
-            NOW,
-        ),
-        IdentityProfile(
-            "Eva", "Je bent een digitale huisgenoot.", ("Wees eerlijk.",), 80
-        ),
-        _memory(),
-        (),
-        completed_action=receipt,
-    )
-
-    assert result.text == "Ik heb de inventaris bekeken; er is nog niets veranderd."
-    instructions = phases[0]["instructions"]
-    assert "aantallen, routes en blokkades uit plan als feiten" in instructions
-    assert "nog niets is gemigreerd" in instructions
-
-
-def test_explicit_followup_can_select_exact_localtuya_package_install(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    model = PydanticConversationModel(
-        auth_file=tmp_path / "unused-auth.json",
-        conversation_tools=HomeAssistantConversationHacsPlanner.conversation_tools(),
-    )
-    call = ConversationActionCall(
-        "localtuya-package-call-1",
-        "install_approved_localtuya_package",
-        {"version": "v5.2.5"},
-    )
-    phases = _script_pydantic_phases(monkeypatch, model, ("", call))
-    result = model.generate(
-        ConversationTurn.private(
-            "tenant",
-            "installation",
-            "jaap",
-            "conversation",
-            "message-localtuya-package",
-            "Ik geef expliciet toestemming: installeer LocalTuya v5.2.5.",
-            NOW,
-        ),
-        IdentityProfile(
-            "Eva", "Je bent een digitale huisgenoot.", ("Wees eerlijk.",), 80
-        ),
-        _memory(),
-        (),
-        available_actions=("install_approved_localtuya_package",),
-    )
-
-    assert result.action_call == call
-    assert _deferred_tool(phases[0], "install_approved_localtuya_package")
-    assert (
-        "expliciet verzoek met de exacte versie"
-        in _deferred_tool(phases[0], "install_approved_localtuya_package")[
-            "description"
-        ]
-    )
-
-
-def test_explicit_followup_can_register_only_exact_localtuya_repository(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    model = PydanticConversationModel(
-        auth_file=tmp_path / "unused-auth.json",
-        conversation_tools=HomeAssistantConversationHacsPlanner.conversation_tools(),
-    )
-    call = ConversationActionCall(
-        "localtuya-repository-call-1",
-        "register_approved_localtuya_repository",
-        {
-            "expected_version": "2026.7.0",
-            "repository_full_name": "xZetsubou/hass-localtuya",
-        },
-    )
-    phases = _script_pydantic_phases(monkeypatch, model, ("", call))
-    result = model.generate(
-        ConversationTurn.private(
-            "tenant",
-            "installation",
-            "jaap",
-            "conversation",
-            "message-localtuya-repository",
-            (
-                "Voeg xZetsubou/hass-localtuya 2026.7.0 als HACS-repository toe; "
-                "installeer nog niets."
-            ),
-            NOW,
-        ),
-        IdentityProfile(
-            "Eva", "Je bent een digitale huisgenoot.", ("Wees eerlijk.",), 80
-        ),
-        _memory(),
-        (),
-        available_actions=("register_approved_localtuya_repository",),
-    )
-
-    assert result.action_call == call
-    assert _deferred_tool(phases[0], "register_approved_localtuya_repository")
-    assert (
-        "Dit installeert niets"
-        in _deferred_tool(phases[0], "register_approved_localtuya_repository")[
-            "description"
-        ]
-    )
 
 
 def test_explicit_fanout_request_selects_one_multi_recipient_action(

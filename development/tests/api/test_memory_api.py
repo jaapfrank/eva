@@ -16,12 +16,6 @@ from eva.application.conversation import (
     GroundedReply,
     publish_conversation_text,
 )
-from eva.adapters.connectors.home_assistant_advanced_tasks import (
-    AdvancedTaskBlocked,
-    AdvancedTaskPackageApproval,
-    AdvancedTaskPlan,
-    AdvancedTaskRepositoryApproval,
-)
 from eva.application.memory import (
     ConversationMemoryDocument,
     MemoryRetentionReceipt,
@@ -84,7 +78,6 @@ class _Runtime:
         self.documents: list[ConversationMemoryDocument] = []
         self.turns: list[ConversationTurn] = []
         self.after: list[tuple[ConversationTurn, GroundedReply]] = []
-        self.localtuya_probe_called = False
         self.proactive_claim: ProactiveExpressionClaim | None = None
         self.proactive_acks: list[dict[str, object]] = []
         self.commerce_calls: list[tuple[str, dict[str, str]]] = []
@@ -326,137 +319,6 @@ class _Runtime:
                 datetime(2026, 8, 24, 14, 0, tzinfo=UTC),
             ),
         )
-
-    async def plan_tuya_to_localtuya(self, **request: str) -> AdvancedTaskPlan:
-        return AdvancedTaskPlan(
-            "advanced:test",
-            request["operation_id"],
-            "migrate_tuya_to_localtuya",
-            "a" * 64,
-            "blocked_preflight",
-            ("localtuya_integration_not_loaded",),
-            (),
-            (),
-            request["principal_id"],
-            datetime(2026, 8, 23, 14, 0, tzinfo=UTC),
-        )
-
-    async def refresh_tuya_to_localtuya_plan(self, **request: str) -> dict[str, object]:
-        return {
-            "disposition": "refreshed",
-            "plan": AdvancedTaskPlan(
-                request["plan_id"],
-                "operation:tuya-plan",
-                "migrate_tuya_to_localtuya",
-                "c" * 64,
-                "blocked_preflight",
-                ("local_device_credentials_not_collected",),
-                (),
-                (),
-                PRINCIPAL,
-                datetime(2026, 8, 23, 14, 5, tzinfo=UTC),
-            ).to_payload(),
-        }
-
-    def approve_tuya_to_localtuya_canary(self, **request: str) -> None:
-        raise AdvancedTaskBlocked(
-            "canary approval is forbidden while preflight blockers remain"
-        )
-
-    def approve_localtuya_package(self, **request: str) -> AdvancedTaskPackageApproval:
-        return AdvancedTaskPackageApproval(
-            "approval:package",
-            request["plan_id"],
-            request["plan_sha256"],
-            request["inventory_sha256"],
-            request["repository_id"],
-            "c" * 64,
-            request["version"],
-            request["approved_by"],
-            datetime(2026, 8, 23, 15, 0, tzinfo=UTC),
-            datetime(2026, 8, 23, 15, 15, tzinfo=UTC),
-        )
-
-    async def install_approved_localtuya_package(
-        self, **request: str
-    ) -> dict[str, object]:
-        return {
-            "approval_sha256": request["approval_sha256"],
-            "disposition": "verified",
-            "installed_version": "v5.2.5",
-            "plan_id": request["plan_id"],
-            "repository_id": "249381778",
-            "repository_sha256": "d" * 64,
-        }
-
-    def approve_localtuya_repository(
-        self, **request: str
-    ) -> AdvancedTaskRepositoryApproval:
-        return AdvancedTaskRepositoryApproval(
-            "approval:repository",
-            request["plan_id"],
-            request["plan_sha256"],
-            request["inventory_sha256"],
-            request["repository_full_name"],
-            request["expected_version"],
-            request["approved_by"],
-            datetime(2026, 8, 24, 8, 0, tzinfo=UTC),
-            datetime(2026, 8, 24, 8, 15, tzinfo=UTC),
-        )
-
-    async def register_approved_localtuya_repository(
-        self, **request: str
-    ) -> dict[str, object]:
-        return {
-            "approval_sha256": request["approval_sha256"],
-            "disposition": "verified",
-            "repository_full_name": "xZetsubou/hass-localtuya",
-            "repository_id": "maintained-1",
-            "repository_sha256": "f" * 64,
-            "version": "2026.7.0",
-        }
-
-    async def probe_localtuya_canary(self, **request: str) -> dict[str, object]:
-        assert request["local_key"] == "0123456789abcdef"
-        self.localtuya_probe_called = True
-        return {
-            "disposition": "verified",
-            "preflight": {
-                "contract": "EvaAdvancedTaskDevicePreflight/v1",
-                "device_id": request["device_id"],
-                "local_device_id_sha256": "a" * 64,
-                "local_host_sha256": "b" * 64,
-                "preflight_sha256": "c" * 64,
-            },
-        }
-
-    async def prepare_localtuya_canary_execution(
-        self, **request: str
-    ) -> dict[str, object]:
-        return {"disposition": "prepared", **request}
-
-    async def execute_prepared_localtuya_canary(
-        self, **request: object
-    ) -> dict[str, object]:
-        assert request["local_key"] == "0123456789abcdef"
-        entities = request["entities"]
-        assert isinstance(entities, tuple) and entities[0].platform == "switch"
-        return {
-            "disposition": "verified",
-            "proof": {"contract": "EvaAdvancedTaskCanaryProof/v1"},
-            "provider_receipt": {
-                "contract": "EvaLocalTuyaCreationReceipt/v1",
-                "configuration_sha256": "d" * 64,
-            },
-        }
-
-    async def reconcile_localtuya_canary_execution(
-        self, **request: str
-    ) -> dict[str, object]:
-        return {
-            "disposition": "already_verified",
-            "plan_id": request["plan_id"],
-        }
 
     def claim_proactive_expression(self) -> ProactiveExpressionClaim | None:
         claim = self.proactive_claim
