@@ -59,7 +59,7 @@ _WEATHER_STATE_NL: dict[str, str] = {
 }
 
 _WAKE_RE = re.compile(
-    r"(?:^|\b)(?:h[eéè]y?|hee|hij|hi|ey|ei|hoi|hallo|dag|lieve|luister|ok[eé])\s+eva\b[\s,!.:?-]*(.*)$",
+    r"(?:^|\b)(?:h[eéè]y?|hee|hij|hi|ey|ei|hoi|hallo|dag|lieve|luister|ok[eé])[\s,.:;-]+(?:eva|efa)\b[\s,!.:?-]*(.*)$",
     re.IGNORECASE,
 )
 _SLEEP_RE = re.compile(
@@ -174,13 +174,13 @@ for raw_line in sys.stdin:
                 beam_size=1,
                 vad_filter=False,
                 condition_on_previous_text=False,
-                no_speech_threshold=0.72,
+                initial_prompt="Nederlands gesprek met Eva, niet even.",
             )
             parts = []
             for seg in segs:
-                if float(getattr(seg, "no_speech_prob", 0.0)) > 0.65:
+                if float(getattr(seg, "no_speech_prob", 0.0)) > 0.72:
                     continue
-                if float(getattr(seg, "avg_logprob", 0.0)) < -1.35:
+                if float(getattr(seg, "avg_logprob", 0.0)) < -1.45:
                     continue
                 t = (getattr(seg, "text", "") or "").strip()
                 if t:
@@ -429,7 +429,11 @@ class LocalDutchWakeWordDaemon:
 
     @staticmethod
     def _silero_vad_trim_pcm16(raw_pcm: bytes) -> tuple[bool, bytes]:
-        """Fast (~5ms) in-process Silero VAD ONNX gate to reject ambient hum without spawning Whisper (#72)."""
+        """Fast (~5ms) in-process Silero VAD ONNX gate to reject ambient hum without spawning Whisper (#72).
+
+        Applies far-field gain before Silero so quiet wall-mic speech passes, and preserves the full
+        un-chopped pre-roll/post-roll clip for Whisper (stripping silence padding mangles short "Hey Eva").
+        """
         try:
             import importlib
 
@@ -439,19 +443,21 @@ class LocalDutchWakeWordDaemon:
             n_b = len(raw_pcm) - (len(raw_pcm) % 2)
             if n_b < 3200:
                 return False, raw_pcm
-            audio = _np.frombuffer(raw_pcm[:n_b], dtype=_np.int16).astype(_np.float32) / 32768.0
+            samples = _np.frombuffer(raw_pcm[:n_b], dtype=_np.int16).astype(_np.float32)
+            peak = float(_np.max(_np.abs(samples))) if samples.size else 0.0
+            if peak < 320.0:
+                return False, b""
+            if peak < 18000.0:
+                gain = min(6.0, 21000.0 / peak)
+                if gain > 1.15:
+                    samples = _np.clip(samples * gain, -32768.0, 32767.0)
+            audio = samples / 32768.0
             segs = _fw_vad.get_speech_timestamps(
                 audio,
-                vad_options=_fw_vad.VadOptions(threshold=0.45, min_speech_duration_ms=160),
+                vad_options=_fw_vad.VadOptions(threshold=0.38, min_speech_duration_ms=140),
             )
             if not segs:
                 return False, b""
-            chunks, _ = _fw_vad.collect_chunks(audio, segs)
-            if chunks:
-                clipped = _np.concatenate(chunks)
-                pcm_out = _np.clip(clipped * 32768.0, -32768, 32767).astype(_np.int16).tobytes()
-                if len(pcm_out) >= 3200:
-                    return True, pcm_out
             return True, raw_pcm
         except Exception:
             return True, raw_pcm
@@ -521,10 +527,12 @@ class LocalDutchWakeWordDaemon:
         full_has_wake = bool(_WAKE_RE.search(full_text)) or bool(
             re.match(r"^eva\b", full_text, re.IGNORECASE)
         )
+        words = re.findall(r"[a-z]+", full_text.lower()) if full_text else []
         full_veto = bool(
-            full_text
-            and "eva" not in full_text.lower().split()
-            and "even" in full_text.lower().split()
+            words
+            and "eva" not in words
+            and "efa" not in words
+            and "even" in words
         )
         detected = (gram_has_wake or full_has_wake) and not full_veto
         wake_phrase_matched = (
@@ -532,7 +540,7 @@ class LocalDutchWakeWordDaemon:
         )
         remainder = ""
         if detected and full_text:
-            m = re.search(r"\beva\b[\s,!.:?-]*(.*)$", full_text, re.IGNORECASE)
+            m = re.search(r"\b(?:eva|efa)\b[\s,!.:?-]*(.*)$", full_text, re.IGNORECASE)
             if m:
                 cand_rem = m.group(1).strip()
                 if len(cand_rem) >= 3:

@@ -2470,9 +2470,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       wallWebSpeechHealthy = false;
     }
     if (wakeNodes) {
+      try { if (wakeNodes.proc && wakeNodes.proc.port) wakeNodes.proc.port.onmessage = null; } catch (_e) {}
       try { wakeNodes.proc.disconnect(); } catch (_e) {}
       try { wakeNodes.filter.disconnect(); } catch (_e) {}
       try { wakeNodes.src.disconnect(); } catch (_e) {}
+      try { if (wakeNodes.zeroGain) wakeNodes.zeroGain.disconnect(); } catch (_e) {}
       wakeNodes = null;
     }
     if (wakeCtx) { try { wakeCtx.close(); } catch (_e) {} wakeCtx = null; }
