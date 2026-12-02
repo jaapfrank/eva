@@ -8819,7 +8819,9 @@ class ApplianceSetupService:
         now_dt = datetime.now(UTC)
         if ca_cert_path.is_file() and ca_key_path.is_file():
             ca_cert = x509.load_pem_x509_certificate(ca_cert_path.read_bytes())
-            ca_key = serialization.load_pem_private_key(ca_key_path.read_bytes(), password=None)
+            loaded_ca_key = serialization.load_pem_private_key(ca_key_path.read_bytes(), password=None)
+            assert isinstance(loaded_ca_key, rsa.RSAPrivateKey)
+            ca_key = loaded_ca_key
         else:
             ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
             ca_subject = x509.Name(
