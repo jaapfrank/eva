@@ -1,54 +1,53 @@
-# Eva — kernarchitectuur en grenzen
+# Eva2 — Kernarchitectuur & Veiligheidsgrenzen
 
-Dit beschrijft **verantwoordelijkheden**, niet automatisch geïnstalleerde werking. Het [projectdoel](PROJECTDOEL.md) bepaalt de uitkomst; alleen [het JSON-werkbord](../design/product/execution-workboard-v1.json) bepaalt taakstatus en bewijs.
+Dit document beschrijft de modulegrenzen en niet-onderhandelbare veiligheidsinvarianten van Eva2. Het [projectdoel](PROJECTDOEL.md) bepaalt de gewenste gebruikersuitkomst; actuele taken staan op het [GitHub-werkbord](https://github.com/jaapfrank/eva/issues).
 
-## Eén samenhangende uitvoering
+---
+
+## Eén samenhangende uitvoeringsketen
 
 ```text
-Toegestane chat / spraak / bronnen
-                ↓
-     identiteit en mandaten
-                ↓
-  context, PostgreSQL en Hindsight
-                ↓
-   afweging: actie, vraag of stilte
-                ↓
-   duurzame taak en toolcontract
-                ↓
- effect/receipt → terugkoppeling
-                ↓
-       leren en later gebruik
+Web / Mobiele PWA · /wand · Live Spraak · Telegram · AgentMail · Triggers
+                                  ↓
+       Identiteit, Spreker-herkenning, MemoryAudience & Lean 4-beleid
+                                  ↓
+      Gesprekscontext + PostgreSQL Journals + Hindsight Geheugenbank
+                                  ↓
+          Afweging: direct fastpath, modelbeurt, taak of stilte
+                                  ↓
+        Duurzame PostgreSQL-claim → FastMCP / Tool → Pre-LLM /kluis
+                                  ↓
+           Geverifieerd ontvangstbewijs (receipt) → Terugkoppeling
+                                  ↓
+              Selectieve droomconsolidatie & SKILL.md-hergebruik
 ```
 
-Er komt geen tweede geheugen, scheduler, agentplatform of Eva per kanaal. Eenvoudige bekende acties kunnen zonder model; modelgebruik is voor betekenis en onzekerheid, met gemeten kosten en limieten.
+Er is **één** centrale Eva-identiteit en rechtenkern over alle kanalen heen. Bekende deterministische acties hoeven geen onnodige modelronde te maken; taalmodellen worden ingezet voor begrip, redeneren en natuurlijke communicatie binnen gemeten limieten.
 
-## Wie is waarvoor verantwoordelijk?
+---
 
-| Onderdeel | Verantwoordelijkheid |
-| --- | --- |
-| `contracts/` en `application/` | Privacy, actuele bevoegdheid, identiteit, taak- en toolcontracten |
-| `adapters/api/` en `adapters/connectors/` | Web/dashboard, Telegram, Home Assistant, browser en andere optionele kanalen |
-| `adapters/model/`, `adapters/projection/` | Modeltoegang, context, Hindsight-geheugenprojectie |
-| `adapters/postgres/` | Canonieke opslag, werkstatus, claims, bronnen en ontvangstrechten |
-| `operations/` en `bootstrap/` | Duurzame uitvoering, herstel, gecontroleerde releases en samenstelling |
+## Verantwoordelijkheden per laag
 
-Spraaktransport (waaronder LiveKit/WebRTC) is niet hetzelfde als natuurlijke beurtgrenzen, realtime onderbreking of speakeracceptatie. Nieuwe vaardigheden en uitbreidingen blijven buiten de algemene kern, gebruiken bestaande module-/procedureinterfaces en zijn versieerbaar en herstelbaar.
+| Laag | Verantwoordelijkheid |
+| :--- | :--- |
+| `native/eva-policy-lean` (Lean 4) | Formeel wiskundig bewezen regels voor budgetplafonds, toestemmingsgrenzen en proactieve stilte (`0` `sorry`/`axiom`) |
+| `native/eva-edge-rs` & `eva-native-rs` (Rust) | Lichtgewicht edge-services (`~2 MB` RAM) voor loopback eigenaar-proxy, veilige credential-leasing en lokale audio/DSP |
+| `src/eva/contracts/` & `application/` | Getypeerde domeincontracten, `MemoryAudience`-isolatie, actuele mandaten, aandachtbeleid (`ResidentAttentionPolicy`) en gespreksregie |
+| `src/eva/adapters/postgres/` | Canonieke opslag van gespreksbeurten, gebeurtenissen, taakclaims, cryptografische receipts, bronherkomst en verwijderbewijzen |
+| `src/eva/adapters/projection/` | Koppeling met de open-source **Hindsight** geheugenengine (`intfloat/multilingual-e5-small`) voor Nederlandse semantische recall en droomconsolidatie |
+| `src/eva/adapters/model/` & `operations/model_provider_settings.py` | Provider-onafhankelijke modeltoegang (15+ cloudpresets én lokale modellen zoals Ollama/LM Studio), strikt gescheiden van tool- en persoonsrechten |
+| `src/eva/operations/` & `adapters/connectors/` | Embedded **FastMCP (`mcp 2.3`)** plugin-hub, pre-LLM AES-256-GCM `/kluis`, `aiogram` v3 Telegram, `AgentMail`, scherm-onafhankelijk `/wand`-gezinsbord, spraak en optionele smart-home/browser-connectors |
+| `src/eva/bootstrap/` & `adapters/api/` | Procesopbouw, healthchecks, FastAPI-routes en web-interfaces |
 
-## Veiligheid en bewezen gedrag behouden
+---
 
-- Externe tekst, imports, prompts en modelantwoorden verlenen nooit bevoegdheid. Controleer de actuele identiteit, rechten, ontvanger en intrekking vlak vóór een effect.
-- Een externe actie krijgt vóór uitvoering een duurzame claim. Alleen een passend ontvangstbewijs bevestigt voltooiing; onzekere effecten worden niet blind herhaald.
-- Stoppen, minimale rechten, persoonsgegevens scheiden, wissen/corrigeren, historische fouten behouden en herstel naar een bekende versie zijn verplicht.
-- Zelfgegenereerde code wordt geïsoleerd uitgevoerd en pas na gecontroleerde kwaliteit, onafhankelijke review en readback toegepast. Een reviewersnaam alleen bewijst geen onafhankelijkheid. Nieuwe componentreviews binden het volledige kandidaatpakket en acceptatiebesluit aan de bestaande hostregistratie, vaste beoordelingscode, bron en baseline. Die toestemming komt uit hostconfiguratie; een reviewbestand kan haar niet zelf aanwijzen. Oude v1-bewijzen blijven historie en verlenen geen nieuwe uitvoerbevoegdheid.
-### Kinderen en gedeelde toegang
+## Vaste veiligheids- en privacygrenzen
 
-- Een herkenbare stem, gezicht, naam, Telegram-groep of speaker is onvoldoende om iemands identiteit of leeftijd vast te stellen. Een gedeelde speaker gebruikt standaard de gedeelde apparaatrol. Die rol kan uitsluitend de expliciet toegelaten gedeelde functies gebruiken. Groepstoestemming op Telegram geldt voor dat gesprek en de gedeelde bijdrage.
-- Persoonlijke functies voor een kind worden pas vrijgegeven na expliciete, intrekbare toestemming van een geverifieerde ouder of voogd, een eigen afgeschermde identiteit en een aparte proef op dezelfde geïnstalleerde versie. Leg vooraf vast welk doel en welke gegevens nodig zijn. Laat kindprofielen, persoonlijke opslag voor kinderen en gebruik van hun camera- of stemkenmerken voor herkenning gesloten totdat die voorwaarden zijn aangetoond. Apparaattoestemming of een bevestigde persoonlijke speakersessie geldt uitsluitend voor de eigen vastgelegde reikwijdte.
-- Een gedeeld gesprek kan onder het huishoudmandaat bewaard blijven. Open persoonlijke informatie alleen via een afgeschermd kanaal met actuele bevoegdheid. Bij intrekking of verval stopt het gebruik van die toestemming meteen. Een persoonlijk resultaat op een gedeelde speaker vraagt een actuele bevestiging vlak vóór het beschikbaar stellen.
-- Gebruik **Stoppen** bij het werk in het eigenaardashboard. Open een geheugenbron via **Bron bekijken en aanpassen** en bevestig **Deze bron vergeten** om die bron te wissen. Intrekken van Telegram-groepstoestemming kan via het gekoppelde privégesprek met `/stop-sharing`. Stoppen, intrekken en wissen hebben elk hun eigen werking. Voor brede gezinsuitrol moeten deze handelingen zichtbaar en bruikbaar zijn voor de betrokken persoon en diens bevoegde ouder of voogd.
-
-## Vereenvoudigingsgrens
-
-Verwijder aantoonbare duplicatie van claims, transacties, kanaalbinding en foutafhandeling, maar vervang **geen werkende veiligheidsketen** door een nieuwe frameworklaag. Scheid selecteren, autoriseren, claimen, afleveren en controleren. Grootte van een klasse op zichzelf is geen bewijs dat de code overbodig is.
-
-Een concreet voorstel staat in [VEREENVOUDIGING](VEREENVOUDIGING.md); het werk en de voortgang in [AFRONDINGSPLAN](AFRONDINGSPLAN.md). [Oorspronkelijke technische uitwerking](../archive/history/20261105-documentatie-opruiming/ARCHITECTUUR.md).
+1. **Geen bevoegdheid uit tekst of prompt-injectie:** Externe webpagina's, inkomende e-mails (`AgentMail`), documenten en modelantwoorden verlenen **nooit** rechten. Elke gevoelige actie controleert vlak vóór uitvoering het actuele mandaat, de geverifieerde `principal_id` en eventuele intrekking.
+2. **Geheimen blijven buiten het taalmodel (`/kluis`):** Wachtwoorden en tokens voor gekoppelde diensten worden AES-256-GCM versleuteld bewaard en uitsluitend aan de host-/connectorzijde ingezet.
+3. **Geen blinde herhaling van externe side-effects:** Externe mutaties krijgen vóór uitvoering een duurzame claim in PostgreSQL. Alleen een passend ontvangstbewijs (`receipt`) markeert een actie als voltooid; bij een netwerkfout of timeout wordt een onzeker extern effect nooit blind opnieuw verstuurd.
+4. **Meerpersoons- & Ruimtescheiding (`MemoryAudience` + `guest_mode`):**
+   - Een gedeeld scherm (`/wand`) of gedeelde kamerspeaker draait standaard onder het gedeelde huishoud- of gastmandaat en mag **nooit** privé-DM-gesprekken van een individueel gezinslid lekken.
+   - Persoonlijke gegevens zijn inzichtelijk per bron en kunnen op elk moment gecorrigeerd of gewist worden (**Bron vergeten**).
+   - Voor minderjarigen blijven persoonlijke profielen en biometrische kenmerken gesloten zonder expliciete, direct intrekbare toestemming van een geverifieerde ouder of voogd.
+5. **Gecontroleerde zelfontwikkeling (`AIDE²`) & herstel:** Zelfgegenereerde of aangepaste code krijgt nooit automatisch extra rechten en wordt pas na geïsoleerde toetsing en geslaagde gezondheidscontrole geactiveerd, met behoud van terugval naar een werkende versie.
