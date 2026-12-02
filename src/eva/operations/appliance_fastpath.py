@@ -431,8 +431,10 @@ class LocalDutchWakeWordDaemon:
     def _silero_vad_trim_pcm16(raw_pcm: bytes) -> tuple[bool, bytes]:
         """Fast (~5ms) in-process Silero VAD ONNX gate to reject ambient hum without spawning Whisper (#72)."""
         try:
-            import numpy as _np
-            from faster_whisper import vad as _fw_vad
+            import importlib
+
+            _np = importlib.import_module("numpy")
+            _fw_vad = importlib.import_module("faster_whisper.vad")
 
             n_b = len(raw_pcm) - (len(raw_pcm) % 2)
             if n_b < 3200:
