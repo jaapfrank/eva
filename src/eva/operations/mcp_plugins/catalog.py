@@ -172,6 +172,22 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         }),
     },
     {
+        "name": "beheer_dagelijkse_automatiseringen",
+        "operation_kind": "invoke",
+        "description": "Plan, bekijk, draai of pauzeer terugkerende dagelijkse of periodieke automatiseringen (Python-skill of systeemcommando, 0 LLM-tokens per run).",
+        "completion_guidance": "Meld welke automatisering is ingepland of uitgevoerd.",
+        "input_schema": _obj({
+            "actie": _str(24, enum=["overzicht", "plan", "nu_uitvoeren", "pauzeer", "hervat", "verwijder"]),
+            "automation_id": _str(48),
+            "titel": _str(120),
+            "soort": _str(20, enum=["capability", "commando"]),
+            "doel": _str(1000),
+            "dagelijks_om": _str(64),
+            "interval_minuten": {"type": "integer"},
+            "params_json": _str(2000),
+        }),
+    },
+    {
         "name": "voer_systeem_en_engineering_uit",
         "operation_kind": "invoke",
         "description": "Voer LAN/USB-scan, Python 3 scripts, CLI-taken of Atelier-bestandspublicatie uit.",

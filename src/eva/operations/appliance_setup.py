@@ -9661,6 +9661,9 @@ class ApplianceSetupService:
         )
         snap["server_boot_id"] = self._server_boot_id
         snap["language"] = resolve_language_profile(str(state["profile"].get("language") or "nl-NL")).code
+        hub = self._integration_hub()
+        snap["live_tasks"] = hub.get_task_ledger()
+        snap["automations"] = hub.list_scheduled_automations()
         return snap
 
     def update_wall_dashboard_config(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -10398,15 +10401,19 @@ class ApplianceSetupService:
             self._auto_mind_lock.release()
 
     def _autonomous_mind_daemon_loop(self) -> None:
-        """Background free-will heartbeat: wakes Eva autonomously during daytime when ready."""
+        """Background heartbeat: runs due daily automations every 60s (0 LLM tokens) and wakes Eva during daytime."""
         from zoneinfo import ZoneInfo
 
         time.sleep(28.0)
         while True:
             try:
-                now_nl = datetime.now(ZoneInfo("Europe/Amsterdam"))
+                state = self._load_state()
+                tz_name = str(state.get("profile", {}).get("time_zone") or "Europe/Amsterdam")
+                # 1. Deterministic scheduled daily/interval automations (0 LLM tokens, live-logged to task-ledger)
+                self._integration_hub().run_due_scheduled_automations(tz_name=tz_name)
+                # 2. Periodic daytime free-will heartbeat
+                now_nl = datetime.now(ZoneInfo(tz_name))
                 if 7 <= now_nl.hour <= 22:
-                    state = self._load_state()
                     char = self._load_character()
                     if (
                         not bool(state.get("guest_mode_active", False))
@@ -10427,7 +10434,7 @@ class ApplianceSetupService:
                             self._execute_autonomous_mind_cycle_sync(force=False)
             except Exception:
                 pass
-            time.sleep(150.0)
+            time.sleep(60.0)
 
 
 __all__ = [

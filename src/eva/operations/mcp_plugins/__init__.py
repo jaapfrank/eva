@@ -15,6 +15,7 @@ from eva.operations.mcp_plugins.engineering_runner import EngineeringRunnerMixin
 from eva.operations.mcp_plugins.family_and_memory import FamilyAndMemoryMixin
 from eva.operations.mcp_plugins.household_tools import HouseholdToolsMixin
 from eva.operations.mcp_plugins.ops_sandbox_tools import OpsSandboxMixin
+from eva.operations.mcp_plugins.scheduled_automations import ScheduledAutomationsMixin
 from eva.operations.mcp_plugins.task_ledger import TaskLedgerMixin
 from eva.operations.mcp_plugins.vault_protocols import VaultProtocolsMixin
 from eva.operations.mcp_plugins.vault_services import VaultServicesMixin
@@ -33,6 +34,7 @@ class UniversalIntegrationHub(
     AtelierMissionsMixin,
     EngineeringRunnerMixin,
     OpsSandboxMixin,
+    ScheduledAutomationsMixin,
 ):
     """Lightweight modular hub wiring Eva's pre-LLM vault, household, browser, and sandbox plugins."""
 
@@ -51,6 +53,7 @@ class UniversalIntegrationHub(
         self.creations_dir = ensure_private_dir(self.mp_dir / "creations")
         self.creations_index_file = self.mp_dir / "creations-index.json"
         self.missions_file = self.mp_dir / "autonomous-missions.json"
+        self.automations_file = self.mp_dir / "scheduled-automations.json"
         self.browser_profile_dir = ensure_private_dir(self.mp_dir / "chromium-profile")
         self.browser_state_file = self.mp_dir / "browser-live-state.json"
         self.browser_shot_file = self.mp_dir / "browser-live-shot.jpg"

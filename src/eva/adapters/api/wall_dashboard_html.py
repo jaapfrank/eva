@@ -282,6 +282,82 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     flex: 1;
   }
 
+  /* Live Autonomous Work Progress Panel */
+  .eva-live-work {
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    background: var(--card);
+    border: 1px solid rgba(56, 189, 248, 0.55);
+    border-radius: 16px;
+    padding: 12px 16px;
+    box-shadow: var(--shadow);
+    flex-shrink: 0;
+  }
+  .eva-live-work.show { display: flex; }
+  .eva-live-work-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .eva-live-work-title {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-weight: 700;
+    font-size: 0.96rem;
+    color: var(--text);
+  }
+  .eva-work-pulse {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #38bdf8;
+    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.7);
+    animation: evaWorkPulse 1.4s infinite;
+    flex-shrink: 0;
+  }
+  .eva-work-pulse.done { background: #10b981; animation: none; }
+  .eva-work-pulse.failed { background: #f59e0b; animation: none; }
+  @keyframes evaWorkPulse {
+    0% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.65); }
+    70% { box-shadow: 0 0 0 9px rgba(56, 189, 248, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); }
+  }
+  .eva-live-work-act {
+    font-size: 0.86rem;
+    color: #7dd3fc;
+  }
+  .eva-live-steps {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 132px;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+  .eva-live-step {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 0.83rem;
+    color: var(--text);
+    line-height: 1.3;
+  }
+  .eva-live-step .step-meta {
+    color: var(--muted);
+    font-size: 0.76rem;
+    margin-left: auto;
+    white-space: nowrap;
+  }
+  .eva-live-outcome {
+    font-size: 0.88rem;
+    color: var(--text);
+    padding-top: 4px;
+    border-top: 1px solid rgba(148, 163, 184, 0.22);
+  }
+
   /* Main Board Layouts */
   .board-main {
     flex: 1;
@@ -668,6 +744,21 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   <section class="eva-reply-banner" id="eva-reply-banner" aria-live="polite">
     <div class="eva-reply-text" id="eva-reply-text"></div>
     <button type="button" class="btn btn-sm" id="eva-reply-close">Sluit</button>
+  </section>
+  <section class="eva-live-work" id="eva-live-work" aria-live="polite">
+    <div class="eva-live-work-head">
+      <div class="eva-live-work-title">
+        <span class="eva-work-pulse" id="eva-work-pulse"></span>
+        <span id="eva-work-title">Eva is bezig…</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="muted" id="eva-work-elapsed" style="font-size:0.82rem;"></span>
+        <button type="button" class="btn btn-sm" id="eva-work-close">✕</button>
+      </div>
+    </div>
+    <div class="eva-live-work-act" id="eva-work-activity"></div>
+    <div class="eva-live-steps" id="eva-work-steps"></div>
+    <div class="eva-live-outcome" id="eva-work-outcome" hidden></div>
   </section>
   <audio id="wall-rt-audio" autoplay playsinline hidden></audio>
 
@@ -1068,6 +1159,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       }
       snapshot = data;
       renderAll();
+      renderLiveWorkPanel();
     } catch (_err) {
       if (!silent) {
         $('eva-voice-status').textContent = 'Verbinding even kwijt — automatisch opnieuw proberen…';
@@ -2656,7 +2748,80 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   });
 
+  let dismissedWorkTaskId = '';
+  let liveWorkFastPollTimer = null;
+
+  function renderLiveWorkPanel() {
+    const panel = $('eva-live-work');
+    if (!panel || !snapshot || !snapshot.live_tasks) return;
+    const items = Array.isArray(snapshot.live_tasks.items) ? snapshot.live_tasks.items : [];
+    const running = items.find((t) => t && t.status === 'running');
+    const nowMs = Date.now();
+    const recentDone = !running
+      ? items.find((t) => {
+          if (!t || t.status === 'running' || t.task_id === dismissedWorkTaskId) return false;
+          const updMs = Number(t.updated_epoch_ms || 0);
+          const isRealWork =
+            String(t.task_id || '').startsWith('work_') ||
+            String(t.channel || '').indexOf('Zelfstandig') !== -1 ||
+            String(t.channel || '').indexOf('automatisering') !== -1 ||
+            (Array.isArray(t.steps) && t.steps.length >= 2);
+          return isRealWork && updMs > 0 && (nowMs - updMs) <= 95000;
+        })
+      : null;
+
+    const active = running || recentDone;
+    if (!active) {
+      panel.classList.remove('show');
+      if (liveWorkFastPollTimer) { clearInterval(liveWorkFastPollTimer); liveWorkFastPollTimer = null; }
+      return;
+    }
+
+    panel.classList.add('show');
+    const pulse = $('eva-work-pulse');
+    pulse.classList.remove('done', 'failed');
+    if (active.status === 'completed') pulse.classList.add('done');
+    else if (active.status === 'failed') pulse.classList.add('failed');
+
+    const statusPrefix = active.status === 'running' ? '🛠️ Eva werkt live aan:' : (active.status === 'completed' ? '✅ Afgerond:' : '⚠️ Gestopt / hulp nodig:');
+    const cleanPrompt = String(active.prompt || 'Opdracht').slice(0, 120);
+    $('eva-work-title').textContent = `${statusPrefix} ${cleanPrompt}`;
+    $('eva-work-elapsed').textContent = active.elapsed_s ? `⏱️ ${active.elapsed_s}s` : '';
+    $('eva-work-activity').textContent = active.current_activity || (active.status === 'running' ? '🧠 Eva voert stappen uit…' : '');
+    $('eva-work-activity').hidden = !$('eva-work-activity').textContent;
+
+    const stepsBox = $('eva-work-steps');
+    const steps = Array.isArray(active.steps) ? active.steps.slice(-8) : [];
+    stepsBox.innerHTML = steps.map((st) => {
+      const icon = st.state === 'running' ? '⏳' : (st.ok === false || st.state === 'failed' ? '❌' : '✅');
+      const msTxt = st.elapsed_ms ? (st.elapsed_ms >= 1000 ? `${(st.elapsed_ms / 1000).toFixed(1)}s` : `${st.elapsed_ms}ms`) : '';
+      const det = st.detail ? ` — ${escapeHtml(String(st.detail).slice(0, 95))}` : '';
+      return `<div class="eva-live-step"><span>${icon} <strong>${escapeHtml(st.label || st.tool || 'Stap')}</strong>${det}</span><span class="step-meta">${escapeHtml(msTxt)}</span></div>`;
+    }).join('');
+    stepsBox.scrollTop = stepsBox.scrollHeight;
+
+    const outBox = $('eva-work-outcome');
+    if (active.status !== 'running' && active.outcome) {
+      outBox.textContent = String(active.outcome);
+      outBox.hidden = false;
+    } else {
+      outBox.hidden = true;
+    }
+
+    if (running && !liveWorkFastPollTimer) {
+      liveWorkFastPollTimer = setInterval(() => fetchSnapshot(true), 2000);
+    } else if (!running && liveWorkFastPollTimer) {
+      clearInterval(liveWorkFastPollTimer);
+      liveWorkFastPollTimer = null;
+    }
+  }
+
   $('eva-reply-close').onclick = () => $('eva-reply-banner').classList.remove('show');
+  $('eva-work-close').onclick = () => {
+    const items = (snapshot && snapshot.live_tasks && snapshot.live_tasks.items) || [];
+    if (items[0] && items[0].task_id) dismissedWorkTaskId = items[0].task_id;
+    $('eva-live-work').classList.remove('show');
+  };
   $('btn-screensaver').onclick = () => $('screensaver').classList.add('open');
   $('screensaver').onclick = touchActivity;
   $('btn-customize').onclick = openDrawer;
