@@ -19,6 +19,7 @@ from eva.application.conversation import (
     ConversationActionReceipt,
     ConversationConflict,
     ConversationModelResult,
+    ConversationModelUsage,
     ConversationTurn,
     IdentityProfile,
     LivingConversation,
