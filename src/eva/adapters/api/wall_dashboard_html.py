@@ -1798,24 +1798,29 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     replyHideTimer = setTimeout(() => banner.classList.remove('show'), 22000);
   }
 
-  function playWakeChime() {
+  function playWakeChime(phase = 'full') {
     try {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (!Ctx) return;
+      const owned = !wakeCtx;
       const ctx = wakeCtx || new Ctx();
       if (ctx.state === 'suspended') ctx.resume().catch(() => {});
-      [587.33, 880.0].forEach((freq, idx) => {
+      const notes = phase === 'wake' ? [587.33] : (phase === 'ready' ? [880.0] : [587.33, 880.0]);
+      notes.forEach((freq, idx) => {
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
         osc.type = 'sine';
         osc.frequency.value = freq;
         gain.gain.setValueAtTime(0.08, ctx.currentTime + idx * 0.1);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + idx * 0.1 + 0.22);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + idx * 0.1 + 0.18);
         osc.connect(gain);
         gain.connect(ctx.destination);
         osc.start(ctx.currentTime + idx * 0.1);
-        osc.stop(ctx.currentTime + idx * 0.1 + 0.24);
+        osc.stop(ctx.currentTime + idx * 0.1 + 0.2);
       });
+      if (owned) {
+        setTimeout(() => { try { ctx.close(); } catch (_e) {} }, 450);
+      }
     } catch (_e) {}
   }
 
@@ -2038,7 +2043,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
     $('eva-orb-btn').classList.add('active');
     $('eva-voice-status').textContent = '🟢 Verbinden met ChatGPT Live…';
-    if (wokenByVoice) playWakeChime();
+    if (wokenByVoice) playWakeChime('wake');
 
     let stream;
     try {
@@ -2121,7 +2126,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       sess.connected = true;
       touchWallLiveActivity();
       if (!sess.initialPrompt) {
-        // Silent ready state — zero unsolicited greeting!
+        // Silent ready state — crisp ready ping (only if woken by voice) so user knows exact instant mic is live!
+        if (wokenByVoice) playWakeChime('ready');
         $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt na 5s stilte)';
         return;
       }
@@ -2422,15 +2428,30 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (pc.iceGatheringState !== 'complete') {
         await new Promise((resolve) => {
           let done = false;
-          const fin = () => { if (!done) { done = true; resolve(); } };
-          pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') fin(); });
-          pc.addEventListener('icecandidate', (e) => {
+          let hostTmr = null;
+          const fin = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(hardTmr);
+            if (hostTmr) clearTimeout(hostTmr);
+            pc.removeEventListener('icegatheringstatechange', onGather);
+            pc.removeEventListener('icecandidate', onCand);
+            resolve();
+          };
+          const onGather = () => { if (pc.iceGatheringState === 'complete') fin(); };
+          const onCand = (e) => {
             if (!e.candidate) { fin(); return; }
-            if (e.candidate.candidate && e.candidate.candidate.indexOf('typ srflx') !== -1) {
-              setTimeout(fin, 60);
+            const c = e.candidate.candidate || '';
+            if (c.indexOf('typ srflx') !== -1) {
+              fin();
+            } else if (c && !hostTmr) {
+              // OpenAI Realtime is ice-lite: host candidate punches NAT immediately if STUN lags on Wi-Fi
+              hostTmr = setTimeout(fin, 180);
             }
-          });
-          setTimeout(fin, 900);
+          };
+          const hardTmr = setTimeout(fin, 350);
+          pc.addEventListener('icegatheringstatechange', onGather);
+          pc.addEventListener('icecandidate', onCand);
         });
       }
       const offerSdp = (pc.localDescription && pc.localDescription.sdp) || offer.sdp;

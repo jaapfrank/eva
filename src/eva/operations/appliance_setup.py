@@ -8515,6 +8515,14 @@ class ApplianceSetupService:
             )
         if res.get("detected"):
             self._record_active_voice_client(payload.get("client_id"))
+            if not self.dry_run_apply:
+                lease_p = self.runtime_root / "model-lease" / "auth.json"
+                if lease_p.is_file() or self.codex_auth_file.is_file():
+                    self._realtime_hub.warm_standby_async(
+                        lease_p,
+                        self.codex_auth_file,
+                        target_count=1,
+                    )
         return res
 
     def transcribe_speech_audio(self, payload: Mapping[str, Any]) -> dict[str, Any]:
