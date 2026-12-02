@@ -73,6 +73,7 @@ def _invoke_raw(hub: UniversalIntegrationHub, tool_name: str, args: dict[str, An
         "bestuur_echte_browser": hub.handle_browser_tool,
         "maak_en_publiceer_creatie": hub.handle_creation_tool,
         "beheer_autonome_missies": hub.handle_missions_tool,
+        "beheer_dagelijkse_automatiseringen": hub.handle_scheduled_automations_tool,
         "aide2_zelfontwikkeling_en_herstel": hub.handle_aide2_tool,
         "voer_systeem_en_engineering_uit": hub.handle_engineering_tool,
         "beheer_github_issues": hub.handle_github_issues_tool,

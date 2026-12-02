@@ -475,6 +475,15 @@ if mp_dir.is_dir() and os.environ.get("AFTER_SHA_ENV"):
     systemctl restart eva2-local-core.service 2>/dev/null || true
   fi
   if systemctl is-enabled --quiet eva2-local-worker.service 2>/dev/null || systemctl is-active --quiet eva2-local-worker.service 2>/dev/null || [ -f /etc/systemd/system/eva2-local-worker.service ]; then
+    # Wacht tot 20s als een zelfstandige achtergrondtaak (`call_started`) actief loopt, zodat die niet halverwege afgebroken wordt
+    if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'eva2-local-postgres'; then
+      for _w in 1 2 3 4 5 6 7 8 9 10; do
+        ACTIVE_RUNS=$(docker exec eva2-local-postgres psql -U postgres -d eva2 -t -A -c "SELECT count(*) FROM eva_core.delegated_work_runs WHERE state = 'call_started';" 2>/dev/null || echo "0")
+        if [ "${ACTIVE_RUNS:-0}" = "0" ]; then break; fi
+        echo "==> Wacht kort op ${ACTIVE_RUNS} lopende achtergrondtaak vóór worker-herstart..."
+        sleep 2
+      done
+    fi
     systemctl restart eva2-local-worker.service 2>/dev/null || true
   fi
   if [ -f /etc/systemd/system/eva2-local-owner.service ]; then

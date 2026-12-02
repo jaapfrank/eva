@@ -56,6 +56,17 @@ class TaskLedgerMixin:
             lbl = f"✨ Kaart tonen: {str(arguments.get('titel') or 'overzicht')[:34]}"
         elif tool_name == "beheer_autonome_missies":
             lbl = f"🎯 Missie ({arguments.get('actie') or 'update'}): {str(arguments.get('titel') or '')[:30]}"
+        elif tool_name == "beheer_dagelijkse_automatiseringen":
+            lbl = f"⏰ Automatisering ({arguments.get('actie') or 'overzicht'}): {str(arguments.get('titel') or arguments.get('automation_id') or '')[:30]}"
+        elif tool_name == "research_current_options":
+            q_txt = str(arguments.get("query") or arguments.get("question") or arguments.get("topic") or "")[:36]
+            lbl = f"🌐 Webonderzoek{': ' + q_txt if q_txt else ''}"
+        elif tool_name in {"home_assistant_request", "read_home_assistant_inventory"}:
+            lbl = "🏠 Home Assistant inspecteren" if tool_name == "read_home_assistant_inventory" else f"🏠 Home Assistant ({str(arguments.get('path') or arguments.get('action') or 'actie')[:28]})"
+        elif tool_name in {"connect_service", "discover_connector_tools", "manage_connected_services"}:
+            lbl = f"🔌 Koppelingen ({str(arguments.get('service_id') or arguments.get('action') or tool_name)[:32]})"
+        elif tool_name == "save_work_progress":
+            lbl = "📋 Uitvoerplan & voortgang bijwerken"
         elif tool_name == "beheer_github_issues":
             lbl = f"🐙 GitHub Issues ({arguments.get('actie') or 'status'})"
         elif tool_name == "beheer_wandscherm":
@@ -111,7 +122,7 @@ class TaskLedgerMixin:
         tid = task_id or f"tsk_{int(time.time() * 1000)}_{secrets.token_hex(3)}"
         now_iso, now_ms = utc_now_iso(), int(time.time() * 1000)
         with self._lock:
-            tasks = self._load_task_ledger_unlocked()
+            tasks = [t for t in self._load_task_ledger_unlocked() if t.get("task_id") != tid]
             tasks.insert(0, {
                 "task_id": tid, "prompt": clean_p, "channel": str(channel or "Gesprek")[:40],
                 "status": "running", "current_activity": "🧠 Eva analyseert je opdracht…",
@@ -134,7 +145,9 @@ class TaskLedgerMixin:
                     self._save_task_ledger_unlocked(tasks)
                     break
 
-    def begin_task_step(self, *, tool_name: str, arguments: Mapping[str, Any]) -> tuple[str, str]:
+    def begin_task_step(
+        self, *, tool_name: str, arguments: Mapping[str, Any], task_id: str = ""
+    ) -> tuple[str, str]:
         lbl, detail = self._format_tool_step_nl(tool_name, arguments, {})
         now_iso, now_ms = utc_now_iso(), int(time.time() * 1000)
         step_id = f"stp_{now_ms}_{secrets.token_hex(2)}"
@@ -142,7 +155,13 @@ class TaskLedgerMixin:
         step_obj = {"step_id": step_id, "at": now_iso, "tool": tool_name, "label": lbl, "state": "running", "ok": True, "elapsed_ms": 0, "detail": detail or "bezig…"}
         with self._lock:
             tasks = self._load_task_ledger_unlocked()
-            target = next((t for t in tasks if t.get("status") == "running" and not str(t.get("task_id", "")).startswith("tsk_bg_")), None)
+            target = (
+                next((t for t in tasks if t.get("task_id") == task_id and t.get("status") == "running"), None)
+                if task_id
+                else None
+            )
+            if target is None:
+                target = next((t for t in tasks if t.get("status") == "running" and not str(t.get("task_id", "")).startswith("tsk_bg_")), None)
             if target is None:
                 auto_tid = f"tsk_bg_{now_ms}_{secrets.token_hex(2)}"
                 target = {

@@ -864,6 +864,7 @@ def test_persistent_sessions_loopback_auto_pair_universal_vault_and_self_buildin
             "bestuur_echte_browser",
             "maak_en_publiceer_creatie",
             "beheer_autonome_missies",
+            "beheer_dagelijkse_automatiseringen",
             "aide2_zelfontwikkeling_en_herstel",
             "voer_systeem_en_engineering_uit",
             "beheer_github_issues",
@@ -1926,8 +1927,56 @@ def test_codex_v3_voice_bridge_protocol_and_local_stt(tmp_path: Path) -> None:
         )
         is None
     )
-    for wall_guard in ("WALL_LIVE_INITIAL_LISTEN_MS", "awaitingAssistantReply", "delegationRunning", "userSpeaking"):
-        assert wall_guard in WALL_DASHBOARD_HTML, f"missing wall idle guard: {wall_guard}"
+    for wall_guard in (
+        "WALL_LIVE_INITIAL_LISTEN_MS",
+        "awaitingAssistantReply",
+        "delegationRunning",
+        "userSpeaking",
+        "eva-live-work",
+        "renderLiveWorkPanel",
+    ):
+        assert wall_guard in WALL_DASHBOARD_HTML, f"missing wall live guard: {wall_guard}"
+
+    # Daily scheduled automations + worker live task-ledger step streaming
+    from eva.operations.mcp_plugins import UniversalIntegrationHub
+
+    auto_hub = UniversalIntegrationHub(service.runtime_root)
+    plan_res = auto_hub.handle_scheduled_automations_tool(
+        {
+            "actie": "plan",
+            "titel": "Somtoday dagelijkse sync",
+            "soort": "commando",
+            "doel": "echo somtoday-ok",
+            "dagelijks_om": "07:30, 16:30",
+        }
+    )
+    assert plan_res["ok"] is True
+    assert plan_res["automation"]["dagelijks_om"] == ["07:30", "16:30"]
+    run_now = auto_hub.handle_scheduled_automations_tool(
+        {"actie": "nu_uitvoeren", "automation_id": plan_res["automation"]["automation_id"]}
+    )
+    assert run_now["ok"] is True
+    assert "somtoday-ok" in run_now["summary_nl"]
+    wsnap = service.wall_dashboard_snapshot()
+    assert "live_tasks" in wsnap and isinstance(wsnap["live_tasks"].get("items"), list)
+    assert any(a.get("titel") == "Somtoday dagelijkse sync" for a in wsnap.get("automations") or [])
+    tid = auto_hub.start_task_entry(prompt="Somtoday koppeling bouwen", channel="🛠️ Zelfstandig werk", task_id="work_test123")
+    sid, _ = auto_hub.begin_task_step(
+        tool_name="research_current_options",
+        arguments={"query": "Somtoday API"},
+        task_id=tid,
+    )
+    auto_hub.complete_task_step(
+        sid,
+        tool_name="research_current_options",
+        arguments={"query": "Somtoday API"},
+        result={"ok": True, "summary_nl": "Officiële Somtoday OAuth route gevonden"},
+        elapsed_ms=420,
+    )
+    auto_hub.finish_task_entry(tid, status="completed", outcome="Koppeling gebouwd.")
+    led = auto_hub.get_task_ledger()
+    hit_t = next(t for t in led["items"] if t["task_id"] == "work_test123")
+    assert hit_t["steps"] and "Webonderzoek" in hit_t["steps"][0]["label"]
 
     lang_res = client.post(
         "/internal/v1/appliance/language",
