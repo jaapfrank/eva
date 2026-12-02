@@ -10,7 +10,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import UTC, datetime
 import hashlib
-import http.client
 import json
 import os
 from pathlib import Path
@@ -18,7 +17,6 @@ import re
 import secrets
 import threading
 from typing import Any, Iterator
-from urllib.parse import urlsplit
 
 try:
     import fcntl
@@ -322,37 +320,25 @@ _CAM_SYNONYMS: dict[str, tuple[str, ...]] = {
 
 
 def _fetch_ha_state_cameras(base_url: str, token: str) -> dict[str, str]:
-    parsed = urlsplit(base_url.rstrip("/"))
-    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-    port = parsed.port or (443 if parsed.scheme == "https" else 8123)
-    base_path = parsed.path.rstrip("/")
-    conn = conn_cls(parsed.hostname or "127.0.0.1", port, timeout=3.5)
+    from eva.adapters.connectors.home_assistant_rooms import ha_http_request
+
+    status, _, raw = ha_http_request(base_url, token, "GET", "/api/states", timeout=3.5, max_bytes=2 * 1024 * 1024)
     labels: dict[str, str] = {}
+    if status != 200 or not raw:
+        return labels
     try:
-        conn.request(
-            "GET",
-            f"{base_path}/api/states",
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        )
-        resp = conn.getresponse()
-        raw = resp.read(2 * 1024 * 1024)
-        if resp.status == 200 and raw:
-            rows = json.loads(raw.decode("utf-8", errors="replace"))
-            if isinstance(rows, list):
-                for row in rows:
-                    if not isinstance(row, dict):
-                        continue
-                    eid = str(row.get("entity_id") or "")
-                    if not eid.startswith("camera.") or "valetudo" in eid or "low_resolution" in eid:
-                        continue
-                    if str(row.get("state") or "") == "unavailable":
-                        continue
-                    attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
-                    labels[eid] = str(attrs.get("friendly_name") or eid)
-    except Exception:
-        pass
-    finally:
-        conn.close()
+        rows = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError:
+        return labels
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            eid = str(row.get("entity_id") or "")
+            if not eid.startswith("camera.") or "valetudo" in eid or "low_resolution" in eid or str(row.get("state") or "") == "unavailable":
+                continue
+            attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+            labels[eid] = str(attrs.get("friendly_name") or eid)
     return labels
 
 

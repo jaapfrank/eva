@@ -11,11 +11,12 @@ import hashlib
 import json
 import re
 from typing import TYPE_CHECKING, Any
-from urllib import error, parse, request as urllib_request
+from urllib import error, parse
 
 from eva.adapters.connectors.home_assistant_rooms import (
     ROOM_STOP_WORDS as _STOP_WORDS,
     ROOM_SYNONYMS as _ROOM_SYNONYMS,
+    ha_http_request,
     normalize_room_tokens as _normalize_room_tokens,
     rank_ha_entities as _rank_ha_entities,
     score_entity_match as _score_entity_match,
@@ -32,12 +33,6 @@ if TYPE_CHECKING:
     from eva.providers.home_assistant import HomeAssistantProviderSettings
 
 
-class _NoRedirectHandler(urllib_request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        raise error.HTTPError(req.full_url, code, "redirects disallowed", headers, fp)
-
-
-_SAFE_OPENER = urllib_request.build_opener(_NoRedirectHandler())
 _READABLE_DOMAINS = frozenset({"climate", "weather", "sensor", "binary_sensor", "light", "switch", "scene", "media_player", "automation", "fan"})
 _FORBIDDEN_DOMAINS = frozenset({"lock", "alarm_control_panel", "script", "shell_command"})
 _REDACTED_ATTR_SUBSTRINGS = ("token", "secret", "password", "latitude", "longitude", "gps", "entity_picture")
@@ -237,13 +232,14 @@ class SmartHomeFastActions:
         assert self._ha is not None
         if not path.startswith("/api/"):
             raise ValueError("invalid Home Assistant API path")
-        body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        headers = {"Authorization": f"Bearer {self._ha.credential}", "Accept": "application/json"}
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-        req = urllib_request.Request(f"{self._ha.endpoint_url.rstrip('/')}{path}", data=body, method=method, headers=headers)
-        with _SAFE_OPENER.open(req, timeout=4.5) as resp:
-            raw = resp.read(8_000_000)
+        status, _, raw = ha_http_request(
+            self._ha.endpoint_url, self._ha.credential, method, path,
+            body=payload, timeout=4.5, max_bytes=8_000_000,
+        )
+        if status == 0:
+            raise RuntimeError("Home Assistant unreachable")
+        if status >= 400:
+            raise error.HTTPError(f"{self._ha.endpoint_url.rstrip('/')}{path}", status, f"HTTP {status}", None, None)  # type: ignore[arg-type]
         return json.loads(raw.decode("utf-8")) if raw else None
 
     def _fetch_states(self) -> list[dict[str, Any]]:

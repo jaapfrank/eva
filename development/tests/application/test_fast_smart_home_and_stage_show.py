@@ -104,38 +104,38 @@ def test_smart_home_fast_climate_lights_automations_and_security(
     ]
     service_calls: list[tuple[str, str, dict[str, Any]]] = []
 
-    class FakeOpener:
-        def open(self, req: urllib.request.Request, timeout: float = 4.5) -> _FakeHTTPResponse:
-            url = req.full_url
-            if req.get_method() == "GET" and url.endswith("/api/states"):
-                return _FakeHTTPResponse(states)
-            if req.get_method() == "GET" and "/api/states/" in url:
-                ent_id = url.rsplit("/api/states/", 1)[1]
-                for item in states:
-                    if item["entity_id"] == ent_id:
-                        return _FakeHTTPResponse(item)
-                return _FakeHTTPResponse({}, status=404)
-            if req.get_method() == "POST" and "/api/services/" in url:
-                rest = url.rsplit("/api/services/", 1)[1]
-                domain, service = rest.split("/", 1)
-                payload = json.loads((req.data or b"{}").decode("utf-8"))
-                service_calls.append((domain, service, payload))
-                target_ids = payload.get("entity_id")
-                targets = [target_ids] if isinstance(target_ids, str) else list(target_ids or [])
-                for item in states:
-                    if item["entity_id"] in targets:
-                        if domain == "climate" and service == "set_temperature":
-                            item["attributes"]["temperature"] = payload["temperature"]
-                        elif domain == "light" and service == "turn_on":
-                            item["state"] = "on"
-                            if "brightness_pct" in payload:
-                                item["attributes"]["brightness"] = round(payload["brightness_pct"] * 2.55)
-                        elif domain == "light" and service == "turn_off":
-                            item["state"] = "off"
-                return _FakeHTTPResponse([])
-            raise AssertionError(f"Unexpected HA call: {req.get_method()} {url}")
+    def fake_ha_http(
+        _base_url: str, _token: str, method: str, path: str, *, body: Any = None, **_kwargs: Any
+    ) -> tuple[int, dict[str, str], bytes]:
+        if method == "GET" and path == "/api/states":
+            return 200, {}, json.dumps(states).encode("utf-8")
+        if method == "GET" and path.startswith("/api/states/"):
+            ent_id = path.rsplit("/api/states/", 1)[1]
+            for item in states:
+                if item["entity_id"] == ent_id:
+                    return 200, {}, json.dumps(item).encode("utf-8")
+            return 404, {}, b"{}"
+        if method == "POST" and path.startswith("/api/services/"):
+            rest = path.rsplit("/api/services/", 1)[1]
+            domain, service = rest.split("/", 1)
+            payload = dict(body or {})
+            service_calls.append((domain, service, payload))
+            target_ids = payload.get("entity_id")
+            targets = [target_ids] if isinstance(target_ids, str) else list(target_ids or [])
+            for item in states:
+                if item["entity_id"] in targets:
+                    if domain == "climate" and service == "set_temperature":
+                        item["attributes"]["temperature"] = payload["temperature"]
+                    elif domain == "light" and service == "turn_on":
+                        item["state"] = "on"
+                        if "brightness_pct" in payload:
+                            item["attributes"]["brightness"] = round(payload["brightness_pct"] * 2.55)
+                    elif domain == "light" and service == "turn_off":
+                        item["state"] = "off"
+            return 200, {}, b"[]"
+        raise AssertionError(f"Unexpected HA call: {method} {path}")
 
-    monkeypatch.setattr("eva.providers.smart_home_fast_actions._SAFE_OPENER", FakeOpener())
+    monkeypatch.setattr("eva.providers.smart_home_fast_actions.ha_http_request", fake_ha_http)
 
     owner_sha = hashlib.sha256(b"owner-jaap").hexdigest()
     settings = HomeAssistantProviderSettings(
