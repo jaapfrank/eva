@@ -388,8 +388,6 @@ class HomeAssistantProviderFactory:
             *HomeAssistantHouseholdTool.conversation_tools(),
             *HomeAssistantToolAdapter.conversation_tools(),
             *HomeAssistantConversationAutomationPlanner.conversation_tools(),
-            *HomeAssistantConversationMigrationPlanner.conversation_tools(),
-            *HomeAssistantConversationHacsPlanner.conversation_tools(),
         )
         return ProviderContribution(
             provider_id=HomeAssistantProviderFactory.provider_id,
