@@ -294,9 +294,7 @@ class HindsightMemoryEngine:
         person_card_tenant_id: str | None = None,
         person_card_installation_id: str | None = None,
         skip_unchanged_reflections: bool = False,
-        local_bank_store: Any | None = None,
     ) -> None:
-        self._local_bank_store = local_bank_store
         self._development_projection = development_projection
         self._private_alias_resolver = private_alias_resolver
         self._private_source_resolver = private_source_resolver
@@ -1101,22 +1099,6 @@ class HindsightMemoryEngine:
         data = None
         if method == "POST" and path.endswith("/memories/recall") and body is not None:
             body = {**body, "query": _bounded_recall_query(body["query"])}
-        if self._local_bank_store is not None:
-            try:
-                status_code, decoded = self._local_bank_store.dispatch_request(method, path, body)
-            except Exception as error:
-                raise HindsightProjectionUnavailable(
-                    f"Postgres memory store {method} {path} failed: {error}"
-                ) from error
-            if status_code >= 400 and status_code not in allowed_statuses:
-                if status_code == 429 or 500 <= status_code <= 599:
-                    raise HindsightProjectionUnavailable(
-                        f"Postgres memory store {method} {path} is unavailable (HTTP {status_code})"
-                    )
-                raise HindsightProjectionProtocolError(
-                    f"Postgres memory store {method} {path} returned HTTP {status_code}: {decoded}"
-                )
-            return status_code, decoded
         if body is not None:
             data = json.dumps(
                 body,

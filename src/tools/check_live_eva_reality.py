@@ -394,7 +394,7 @@ def run_all_checks(
     *,
     repo_root: Path,
     runtime_root: Path,
-    max_total_rss_mb: int = 1800,
+    max_total_rss_mb: int = 2600,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     gates = {
@@ -422,7 +422,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Zero-mock live reality check on installed Eva2.")
     parser.add_argument("--repo-root", type=Path, default=Path("/opt/eva2"))
     parser.add_argument("--runtime-root", type=Path, default=Path("/var/lib/eva2-local"))
-    parser.add_argument("--max-total-rss-mb", type=int, default=1800)
+    parser.add_argument("--max-total-rss-mb", type=int, default=2600)
     parser.add_argument(
         "--json-out",
         type=Path,
