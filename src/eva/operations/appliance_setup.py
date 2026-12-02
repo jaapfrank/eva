@@ -9872,7 +9872,8 @@ class ApplianceSetupService:
         )
         snap["server_boot_id"] = self._server_boot_id
         snap["language"] = resolve_language_profile(str(state["profile"].get("language") or "nl-NL")).code
-        rt_cfg = state.get("realtime_voice") if isinstance(state.get("realtime_voice"), Mapping) else {}
+        raw_rt_cfg = state.get("realtime_voice")
+        rt_cfg: Mapping[str, Any] = raw_rt_cfg if isinstance(raw_rt_cfg, Mapping) else {}
         rt_model = str(rt_cfg.get("model") or "gpt-realtime-2.1")
         rt_spec = VALID_REALTIME_MODELS.get(rt_model) or VALID_REALTIME_MODELS["gpt-realtime-2.1"]
         snap["realtime_voice"] = {
