@@ -1945,12 +1945,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           if (sharedVoiceWire !== wire) return;
           liveReconnectAttempts = 0;
           if (isCodexV3) {
-            // Codex v3 prompt/voice are already configured in `thread/realtime/start`; wait cleanly for `session.started` (or 900ms fallback).
+            // Codex v3 prompt/voice are configured in `thread/realtime/start`; wait for `session.started` (3.5s safety fallback, #66).
             setTimeout(() => {
               if (sharedVoiceWire === wire && dc.readyState === 'open' && !wire.ready) {
                 resolveReady();
               }
-            }, 900);
+            }, 3500);
             return;
           }
           if (data.session_update) {
@@ -2083,7 +2083,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                       wire.delegationWatchdog = setTimeout(checkDelegationProgress, 1500);
                       return;
                     }
-                    const doneVoiceEv = (pd?.messages || []).find(m => m.kind === 'voice_delegation' && (m.created_ms || 0) >= delegationStartedAt - 500);
+                    const doneVoiceEv = (pd?.messages || []).find(m => (m.kind === 'voice_delegation' || m.kind === 'work_return') && (m.created_ms || 0) >= delegationStartedAt - 500);
                     if (doneVoiceEv?.open_spatial_tab) {
                       if (activeDrawer) closeDrawer();
                       spatialVisible = true;
@@ -4000,10 +4000,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             return;
           }
           if (isCodexV3) {
+            wire.inFlightAssistantTurn = true;
+            wire.awaitingNewAssistantTurn = true;
+            touchConversationActivity();
             wire.dc.send(JSON.stringify({
               type: 'session.context.append',
               channel: 'commentary',
-              content: [{ type: 'input_text', text: `De spreker vroeg net: ${sess.initialUserPrompt}. Voer direct uit of beantwoord bondig zonder ongevraagde begroeting.` }]
+              content: [{ type: 'input_text', text: `De spreker zei net direct na het wakeword: "${sess.initialUserPrompt}". Reageer hier NU direct hardop op in het Nederlands.` }]
             }));
             wire.dc.send(JSON.stringify({
               type: 'session.context.append',
@@ -4012,6 +4015,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             }));
             return;
           }
+          wire.inFlightAssistantTurn = true;
+          wire.awaitingNewAssistantTurn = true;
+          touchConversationActivity();
           wire.dc.send(JSON.stringify({
             type: 'conversation.item.create',
             item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: sess.initialUserPrompt }] }
@@ -4023,7 +4029,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         touchConversationActivity();
         syncLiveCallUi(`🟢 Doorlopend gesprek actief (${wire.model}) — praat maar!`);
         waveUntil = performance.now() + 2000;
-        triggerInitialTurnOnce();
+        if (!isCodexV3 || wire.v3Started) {
+          triggerInitialTurnOnce();
+        }
       } catch (err) {
         if (liveCallSession === sess) {
           startHybridContinuousVoiceSession(sess, err?.message || 'webrtc_fout');

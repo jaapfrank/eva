@@ -440,6 +440,8 @@ class ApplianceSetupService:
             self.runtime_root,
             delegated_turn_handler=self._execute_codex_voice_delegation,
         )
+        if not dry_run_apply:
+            self._realtime_hub.warm_standby_async()
         self._wake_daemon = LocalDutchWakeWordDaemon(
             self.runtime_root, auto_warm=(not dry_run_apply)
         )
@@ -7185,6 +7187,60 @@ class ApplianceSetupService:
 
         state = self._load_state()
         char = self._load_character()
+
+        # Instant FastPath short-circuit BEFORE 2-3x slow living_stage_snapshot() probes (#66)
+        if (
+            raw_text
+            and len(raw_text) <= 280
+            and not audio_pcm_b64
+            and not explicit_enroll
+            and not clicked_preset
+            and not complete_awakening
+            and not bool(state.get("guest_mode_active", False))
+            and not raw_text.lstrip().startswith("/")
+        ):
+            passed_spk = payload.get("speaker_match") if isinstance(payload.get("speaker_match"), Mapping) else None
+            unknown_passed = bool(passed_spk and passed_spk.get("matched") is False and passed_spk.get("enrolled_count", 0) > 0)
+            if not unknown_passed:
+                owner_nm_fast = str(
+                    (passed_spk.get("display_name") if passed_spk and passed_spk.get("matched") else None)
+                    or (state.get("profile") or {}).get("owner_name")
+                    or "Jaap"
+                )
+                fast_early = self._fastpath.try_fast_conversational_turn(
+                    raw_text,
+                    owner_name=owner_nm_fast,
+                    guest_mode=False,
+                )
+                if fast_early is not None and fast_early.get("reply_text"):
+                    early_reply = str(fast_early["reply_text"])
+                    early_changes = list(fast_early.get("applied_changes") or [])
+                    if turn_task_id:
+                        self._integration_hub().finish_task_entry(
+                            turn_task_id,
+                            status="completed",
+                            outcome=early_reply[:240],
+                            fastpath_kind=str(fast_early.get("fastpath_kind") or "snelpad"),
+                        )
+                    self.record_stage_recent_turn(
+                        {
+                            "channel": turn_channel,
+                            "user_text": raw_text,
+                            "eva_reply": early_reply,
+                        }
+                    )
+                    return {
+                        "ok": True,
+                        "reply_text": early_reply,
+                        "fastpath_kind": str(fast_early.get("fastpath_kind") or "snelpad"),
+                        "applied_changes": early_changes,
+                        "conjure_panel": None,
+                        "open_spatial_tab": fast_early.get("open_spatial_tab"),
+                        "navigate_url": fast_early.get("navigate_url"),
+                        "voice_enrolled": False,
+                        "speaker_match": passed_spk,
+                    }
+
         pre_snap = self.living_stage_snapshot(base_origin=base_origin)
         owner_member = next(
             (

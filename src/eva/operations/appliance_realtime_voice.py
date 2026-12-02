@@ -1195,9 +1195,9 @@ class _LoopbackEvaVoiceBridge:
 class RealtimeVoiceHub:
     """Negotiates WebRTC (`gpt-realtime-2.1`, `gpt-realtime-2.1-mini`, Codex OAuth) & Gemini 3.8 Live WebSockets."""
 
-    _STANDBY_POOL_TARGET = 0
+    _STANDBY_POOL_TARGET = 1
     _ACTIVE_STANDBY_TARGET = 1
-    _STANDBY_MAX_IDLE_SECONDS = 180.0
+    _STANDBY_MAX_IDLE_SECONDS = 900.0
     _SESSION_MAX_AGE_SECONDS = 1200.0
 
     def __init__(
