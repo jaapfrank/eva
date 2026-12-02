@@ -421,7 +421,7 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     assert "isAndroidWebView" in IMMERSIVE_STAGE_HTML
     assert "ev.type === 'speech_clause'" in WALL_DASHBOARD_HTML
     assert "enqueueClauseSpeech" in WALL_DASHBOARD_HTML
-    assert service._wake_daemon.IDLE_REAP_SECONDS >= 1800.0
+    assert 60.0 <= service._wake_daemon.IDLE_REAP_SECONDS <= 180.0
     assert "createDynamicsCompressor" not in WALL_DASHBOARD_HTML
     assert "createDynamicsCompressor" not in IMMERSIVE_STAGE_HTML
     assert "liveCallSession.sttBusy" in IMMERSIVE_STAGE_HTML
