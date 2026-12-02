@@ -2238,6 +2238,10 @@ def create_runtime_app() -> FastAPI:
         browser_session=browser_session_from_environment(),
         component_observer=configured_component_observer(),
     )
+    local_bank_store = getattr(memory, "_local_bank_store", None)
+    if local_bank_store is not None:
+        from eva.adapters.postgres.memory_bank_store import install_memory_bank_routes
+        install_memory_bank_routes(app, local_bank_store)
     if household_voice is not None and settings.household_voice_session_enabled:
         from eva.adapters.model.openai_codex_provider import warm_codex_dependencies
         warm_codex_dependencies()
