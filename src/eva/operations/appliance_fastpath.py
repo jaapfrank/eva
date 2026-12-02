@@ -1614,12 +1614,47 @@ class ApplianceFastPathEngine:
                     "latency_ms": round((time.monotonic() - t0) * 1000),
                 }
 
-        # 4. Direct natural-Dutch light/switch toggle or dim (<180ms LAN FastPath — zero 16k-token Core roundtrip!)
+        # 4. Direct natural-Dutch/English light/switch toggle or dim (<180ms LAN FastPath — zero Core roundtrip!)
         if allow_effects:
             parsed_light = self._parse_natural_light_command(low)
             if parsed_light is not None:
                 actie, target_hint, dim_val = parsed_light
                 states = self._fetch_ha_states(url, token)
+                # Detect all mentioned canonical rooms (supports multi-room commands like "keuken en woonkamer")
+                from eva.adapters.connectors.home_assistant_rooms import ROOM_SYNONYMS
+
+                mentioned_rooms: list[str] = []
+                for canonical, syns in ROOM_SYNONYMS.items():
+                    if any(re.search(rf"\b{re.escape(s)}\b", low) for s in syns):
+                        mentioned_rooms.append(canonical)
+                if len(mentioned_rooms) >= 2:
+                    all_eids: list[str] = []
+                    all_names: list[str] = []
+                    for rm in mentioned_rooms[:4]:
+                        for r in self._rank_entities(states, "light.", rm)[:6]:
+                            eid = str(r["entity_id"])
+                            if eid not in all_eids and eid.partition(".")[0] not in _FORBIDDEN_HA_DOMAINS:
+                                all_eids.append(eid)
+                                all_names.append(str((r.get("attributes") or {}).get("friendly_name") or eid))
+                    if all_eids:
+                        svc = "turn_off" if actie == "lampen_uit" else "turn_on"
+                        svc_body: dict[str, Any] = {"entity_id": all_eids[:16]}
+                        if actie == "dim_lampen":
+                            nums = re.findall(r"\d+", dim_val)
+                            if nums:
+                                svc_body["brightness_pct"] = max(1, min(100, int(nums[0])))
+                        st_code, _ = self._ha_request(url, token, "POST", f"/api/services/light/{svc}", svc_body)
+                        self._states_cache = None
+                        if 200 <= st_code < 300:
+                            rooms_nl = " en ".join(mentioned_rooms[:4])
+                            desired_nl = "aan" if actie == "lampen_aan" else ("uit" if actie == "lampen_uit" else f"op {dim_val}")
+                            return {
+                                "reply_text": f"Klaar, de lampen in de {rooms_nl} staan {desired_nl}.",
+                                "fastpath_kind": "ha_lights_control",
+                                "verified": True,
+                                "latency_ms": round((time.monotonic() - t0) * 1000),
+                            }
+
                 resolved_target = self._resolve_ha_light_target(states, detected_room, target_hint)
                 if resolved_target:
                     res = self._exec_fast_smart_home_tool(
@@ -1657,32 +1692,38 @@ class ApplianceFastPathEngine:
         return None
 
     @staticmethod
-    def _parse_natural_light_command(low: str) -> tuple[str, str, str] | None:
-        """Parse natural Dutch light/switch on/off/dim commands (including polite prefixes & compound verbs)."""
-        if not low or len(low) > 160:
+    def _parse_light_clause(clause: str) -> tuple[str, str, str] | None:
+        """Parse a single natural Dutch/English light command clause into `(actie, target_hint, dim_val)`."""
+        if not clause:
             return None
         # Reject status questions, explanations, schedules, automations, or multi-step reasoning
         if re.search(
             r"\b(?:waarom|hoeveel|welke|wanneer|wat\s+is|staat\s+.{0,32}\b(?:aan|uit)|is\s+.{0,24}\b(?:aan|uit)|"
             r"herinner|maak|bouw|zoek|verander|uitleg|vertel|automatisering|schema|timer|over\s+\d+\s*(?:min|sec|uur)|"
-            r"en\s+dan|daarna|gesprek|sessie|verbinding|waker|wakeword|wandscherm|dashboard|boodschap)\b",
-            low,
+            r"en\s+dan|daarna|gesprek|sessie|verbinding|waker|wakeword|wandscherm|dashboard|boodschap|nagaan|duurde)\b",
+            clause,
         ):
             return None
 
-        dim_m = re.search(r"\b(?:dim(?:men)?|zet\s+.{0,32}\bop)\b.{0,32}\b(\d{1,3})\s*(?:%|procent\b)", low)
+        dim_m = re.search(r"\b(?:dim(?:men)?|zet\s+.{0,32}\bop)\b.{0,32}\b(\d{1,3})\s*(?:%|procent\b)", clause)
         has_on = bool(
             re.search(
-                r"\b(?:aanzet(?:ten)?|aandoen?|inschakel(?:en)?|(?:zet|doe|mag|weer|maar|graag|even)\b.{0,45}\baan)\b"
+                r"\b(?:aanzet(?:ten)?|aandoen?|inschakel(?:en)?|"
+                r"aan\s+(?:willen|kunnen|mogen)?\s*(?:zet(?:ten)?|doen?)|"
+                r"(?:zet|doe|mag|weer|maar|graag|even)\b.{0,55}\baan|"
+                r"(?:turn|switch)\s+on|(?:turn|switch)\b.{0,40}\bon)\b"
                 r"|\baan\s+(?:in|op|bij)\b|\baan[.!?]*$",
-                low,
+                clause,
             )
         )
         has_off = bool(
             re.search(
-                r"\b(?:uitzet(?:ten)?|uitdoen?|uitschakel(?:en)?|(?:zet|doe|mag|weer|maar|graag|even)\b.{0,45}\buit)\b"
+                r"\b(?:uitzet(?:ten)?|uitdoen?|uitschakel(?:en)?|"
+                r"uit\s+(?:willen|kunnen|mogen)?\s*(?:zet(?:ten)?|doen?)|"
+                r"(?:zet|doe|mag|weer|maar|graag|even)\b.{0,55}\buit|"
+                r"(?:turn|switch)\s+off|(?:turn|switch)\b.{0,40}\boff)\b"
                 r"|\buit\s+(?:in|op|bij)\b|\buit[.!?]*$",
-                low,
+                clause,
             )
         )
 
@@ -1698,31 +1739,53 @@ class ApplianceFastPathEngine:
         else:
             return None
 
-        # Strip conversational filler words to isolate the target room/device phrase
+        # Strip conversational & modal filler words to isolate the target room/device phrase
         cleaned = re.sub(
-            r"\b(?:eva|hey|h[eé]|hoi|hallo|nou|ok[eé]|ik|wil|graag|dat|je|jij|kun|kan|zou|mag|even|maar|weer|ook|nog|"
-            r"alle|het|de|een|in|op|bij|van|voor|naar|zet|doe|aanzet(?:ten)?|uitzet(?:ten)?|aandoen?|uitdoen?|"
-            r"inschakel(?:en)?|uitschakel(?:en)?|aan|uit|dim(?:men)?|licht(?:en|je)?|lamp(?:en|je)?|verlichting|"
-            r"alsjeblieft|aub|procent|\d+%?)\b",
+            r"\b(?:eva|hey|h[eé]|hoi|hallo|nou|ok[eé]|ja|ik|wil|willen|kunnen|mogen|graag|dat|je|jij|kun|kan|zou|mag|"
+            r"even|maar|weer|ook|nog|nu|wel|een|paar|wat|alle|het|de|in|op|bij|van|voor|naar|is|en|opdracht|geven|"
+            r"zet|zetten|doe|doen|aanzet(?:ten)?|uitzet(?:ten)?|aandoen?|uitdoen?|inschakel(?:en)?|uitschakel(?:en)?|"
+            r"aan|uit|dim(?:men)?|licht(?:en|je)?|lamp(?:en|je)?|verlichting|alsjeblieft|aub|procent|"
+            r"please|turn|switch|the|lights?|lamps?|on|off|\d+%?)\b",
             " ",
-            low,
+            clause,
         )
         cleaned = re.sub(r"[^a-z0-9à-ÿ\s_-]+", " ", cleaned)
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         # Handle Dutch compound words like "keukenlamp" / "douchelamp" / "badkamerlicht"
         if not cleaned:
-            comp_m = re.search(r"\b([a-zà-ÿ]{3,20})(?:lamp(?:en|je)?|licht(?:en|je)?|verlichting)\b", low)
+            comp_m = re.search(r"\b([a-zà-ÿ]{3,20})(?:lamp(?:en|je)?|licht(?:en|je)?|verlichting)\b", clause)
             if comp_m:
                 cleaned = comp_m.group(1)
-        if not cleaned and not re.search(r"\b(?:lamp(?:en)?|licht(?:en)?|verlichting)\b", low):
+        if not cleaned and not re.search(r"\b(?:lamp(?:en)?|licht(?:en)?|verlichting|lights?|lamps?)\b", clause):
             return None
         return actie, cleaned, dim_val
+
+    @classmethod
+    def _parse_natural_light_command(cls, low: str) -> tuple[str, str, str] | None:
+        """Parse natural Dutch/English light/switch on/off/dim commands (including polite prefixes & modal verbs)."""
+        if not low or len(low) > 280:
+            return None
+        # Reject explicit meta-questions about why/how long something took across the whole utterance
+        if re.search(r"\b(?:waarom|nagaan|duurde|automatisering|schema|timer|over\s+\d+\s*(?:min|sec|uur))\b", low):
+            return None
+        # First try focused trailing clause (strips conversational lead-ins like "Ja dat lijkt me beter. En dat is, zou jij...")
+        clauses = [c.strip() for c in re.split(r"(?:[.!?;]+|\ben\s+dat\s+is\b|,\s*)", low) if c.strip()]
+        if len(clauses) >= 2:
+            for tail in (clauses[-1], " ".join(clauses[-2:])):
+                if re.search(r"\b(?:lamp|licht|verlichting|light|dim)\w*", tail):
+                    parsed_tail = cls._parse_light_clause(tail)
+                    if parsed_tail is not None:
+                        return parsed_tail
+        return cls._parse_light_clause(low)
 
     def _resolve_ha_light_target(
         self, states: list[dict[str, Any]], detected_room: str, target_hint: str
     ) -> str:
         """Resolve either a direct live Home Assistant `light.*` entity match or canonical room."""
-        for cand in (target_hint, detected_room):
+        # Prefer canonical room when target_hint is noisy multi-word filler, else exact hint first
+        hint = (target_hint or "").strip()
+        cands = (detected_room, hint) if (detected_room and len(hint.split()) > 3) else (hint, detected_room)
+        for cand in cands:
             c = (cand or "").strip()
             if not c:
                 continue

@@ -3344,6 +3344,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         if (
           !liveCallSession.connected ||
           ttsSpeaking ||
+          evaThinkingNow ||
           livingTurnInFlight ||
           liveCallSession.sttBusy ||
           wire?.inFlightAssistantTurn ||
