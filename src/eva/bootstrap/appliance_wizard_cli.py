@@ -51,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
                     hindsight_url = line.split("=", 1)[1].strip().strip('"').strip("'")
                     break
     if not hindsight_url:
-        hindsight_url = "http://127.0.0.1:44710"
+        hindsight_url = "http://127.0.0.1:44672"
 
     service = ApplianceSetupService(
         workspace=args.workspace,

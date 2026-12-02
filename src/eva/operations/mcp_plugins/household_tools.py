@@ -32,9 +32,9 @@ class HouseholdToolsMixin:
 
     @staticmethod
     def _hindsight_kb_request(method: str, path: str, body: dict[str, Any] | None = None, *, timeout: float = 2.5) -> tuple[int, dict[str, Any]]:
-        hs_url = (os.environ.get("EVA_HINDSIGHT_URL", "http://127.0.0.1:44710").strip() or "http://127.0.0.1:44710").rstrip("/")
+        hs_url = (os.environ.get("EVA_HINDSIGHT_URL", "http://127.0.0.1:44672").strip() or "http://127.0.0.1:44672").rstrip("/")
         parsed = urlsplit(hs_url)
-        conn = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port or 44710, timeout=timeout)
+        conn = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port or 44672, timeout=timeout)
         try:
             raw_b = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
             hdrs = {"Accept": "application/json", **({"Content-Type": "application/json"} if raw_b is not None else {})}
