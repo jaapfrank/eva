@@ -31,10 +31,10 @@
     zeroGain.gain.value = 0;
 
     // 20 ms frames @ 16 kHz (320 samples/frame):
-    // - 380 ms end-of-speech cutoff (~19 silent frames, down from 1,280 ms!)
+    // - 300 ms end-of-speech cutoff (~15 silent frames; fast wake without splitting "Hey Eva")
     // - 2.5s max pre-roll ring buffer (keep last 400 ms pre-speech on utterance start, max 5s utterance)
     const FRAME_MS = 20;
-    const SILENCE_CUTOFF_MS = 380;
+    const SILENCE_CUTOFF_MS = 300;
     const MAX_UTTERANCE_SAMPLES = 80000; // 5.0 s @ 16 kHz
     const MIN_UTTERANCE_SAMPLES = 4800;  // 0.30 s @ 16 kHz
     const PRE_ROLL_MAX_SAMPLES = 40000;  // 2.5 s circular ring buffer

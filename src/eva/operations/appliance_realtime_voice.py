@@ -1966,6 +1966,7 @@ class RealtimeVoiceHub:
 
         tok_sha = hashlib.sha256(f"{account_id}:{access_token}".encode("utf-8")).hexdigest()[:24]
 
+        t_start = time.monotonic()
         # Claim a pre-warmed standby worker immediately (~0.0s boot!), or wait briefly if one is already mid-boot
         worker: _WarmCodexWorker | None = None
         stale_workers: list[_WarmCodexWorker] = []
@@ -1987,18 +1988,12 @@ class RealtimeVoiceHub:
         for sw in stale_workers:
             sw.close()
 
+        warm_hit = worker is not None
         if worker is None:
             worker = self._spawn_warm_codex_worker(
                 codex_lease_path=codex_lease_path,
                 codex_fallback_auth_path=codex_fallback_auth_path,
             )
-
-        # Replenish at most 1 warm standby worker during active voice use (auto-reaped after 180s idle)
-        self.warm_standby_async(
-            codex_lease_path,
-            codex_fallback_auth_path,
-            target_count=self._ACTIVE_STANDBY_TARGET,
-        )
 
         from queue import Empty
 
@@ -2096,8 +2091,17 @@ class RealtimeVoiceHub:
                 )
                 self._ensure_reaper_unlocked()
 
+            # Replenish at most 1 warm standby worker AFTER SDP answer is ready (avoids CPU contention during handshake)
+            self.warm_standby_async(
+                codex_lease_path,
+                codex_fallback_auth_path,
+                target_count=self._ACTIVE_STANDBY_TARGET,
+            )
+
+            elapsed_ms = int((time.monotonic() - t_start) * 1000)
             print(
                 f"Eva realtime codex_v3 started model={resolved_model} voice={v3_voice} "
+                f"warm_hit={warm_hit} elapsed_ms={elapsed_ms} "
                 f"instr_len={len(instructions)} initial_items={len(initial_items or ())}",
                 flush=True,
             )
