@@ -2226,7 +2226,7 @@ class PydanticConversationModel:
                         calls={call.call_id: receipt_views[-1]}
                     )
                     user_prompt = None
-            agent = Agent(model_backend, instructions=instructions, retries=0)
+            agent = Agent(model_backend, instructions=instructions, retries=1)
             try:
                 result = await agent.run(
                     user_prompt,
@@ -2236,11 +2236,11 @@ class PydanticConversationModel:
                     toolsets=toolsets,
                     model_settings=(
                         {"openai_prompt_cache_key": cache_key}
-                        if cache_key is not None and not force_plain_text
+                        if cache_key is not None
                         else None
                     ),
                     usage_limits=UsageLimits(
-                        request_limit=1,
+                        request_limit=2,
                         tool_calls_limit=1 if active_tools else None,
                         input_tokens_limit=(
                             self._resource_budget.max_input_tokens
@@ -2497,8 +2497,7 @@ class PydanticConversationModel:
                     ):
                         unavailable_failure = error
                         prior_raw_usage = raw_usage
-                        if completed_action is not None:
-                            retry_force_plain_text = True
+                        retry_force_plain_text = True
                         continue
                     raise
                 complete_current_model_request(
@@ -2537,18 +2536,22 @@ class PydanticConversationModel:
             async with asyncio.timeout(max(0.0, phase_deadline - monotonic())):
                 return await run_cancellable(execute)
 
+        has_running_loop = False
         try:
             asyncio.get_running_loop()
+            has_running_loop = True
         except RuntimeError:
-            try:
-                return asyncio.run(bounded_execute())
-            except TimeoutError as error:
-                raise ConversationModelDeadlineExceeded(
-                    "conversation provider deadline exceeded"
-                ) from error
-        raise ConversationModelError(
-            "synchronous conversation port cannot run inside an event loop"
-        )
+            has_running_loop = False
+        if has_running_loop:
+            raise ConversationModelError(
+                "synchronous conversation port cannot run inside an event loop"
+            )
+        try:
+            return asyncio.run(bounded_execute())
+        except TimeoutError as error:
+            raise ConversationModelDeadlineExceeded(
+                "conversation provider deadline exceeded"
+            ) from error
 
     def generate_tool_free_text(
         self, *, prompt: str, instructions: str
@@ -2702,8 +2705,7 @@ class PydanticConversationModel:
         # The runtime identifies exact duplicate gateway descriptors that remain
         # accessible through the authorized connector discovery route.
         compact_catalog = (
-            completed_action is None
-            and not prior_actions
+            not any(r.call.name in _CONNECTOR_DISCOVERY_ACTIONS for r in receipts)
             and _CONNECTOR_DISCOVERY_ACTIONS.issubset(available_actions)
             and bool(self._discoverable_action_names.intersection(available_actions))
         )
@@ -4698,11 +4700,10 @@ class PydanticConversationModel:
             "nodig heeft kun je direct antwoorden of de beschikbare passende actie kiezen."
             if memory_deferred else "- Geen relevante herinnering."
         ))
-        style_mirror = (
-            memory.style_mirror.strip()
+        style_mirror_section = (
+            f"Duurzame stijlspiegel (afgeleid; verse correcties gaan voor):\n{memory.style_mirror.strip()}\n\n"
             if memory.style_mirror is not None and memory.style_mirror.strip()
-            else ("Geen afzonderlijke duurzame stijlspiegel meegegeven." if memory_deferred
-                  else "Geen afzonderlijke duurzame stijlspiegel beschikbaar.")
+            else ""
         )
         labels = {}
         for message in recent_messages[-12:]:
@@ -4998,7 +4999,7 @@ class PydanticConversationModel:
             "source_ref/evidence_ref als previous_source_ref/previous_evidence_ref en echte huidige "
             "tegeninformatie. Open werk en beloften staan afzonderlijk in de actuele eigen toestand."
             f"{voice_preamble_guidance}\n\n"
-            f"Duurzame stijlspiegel (afgeleid; verse correcties gaan voor):\n{style_mirror}\n\n"
+            f"{style_mirror_section}"
             f"Relevante herinneringen:\n{memories}\n\n"
             f"Jouw duurzame eigen toestand:\n{durable_self}\n\n"
             "Actuele brongebonden persoonscontext (alleen deze selectie; geen volledig profiel):\n"

@@ -96,6 +96,8 @@ def _is_failover_eligible_error(error: BaseException) -> bool:
         cause = error.__cause__
         if isinstance(cause, CodexProviderError):
             return cause.category in _FAILOVER_CODEX_CATEGORIES
+        if type(cause).__name__ == "UnexpectedModelBehavior":
+            return True
         msg = str(error).lower()
         if any(
             marker in msg
