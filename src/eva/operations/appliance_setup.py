@@ -9872,6 +9872,14 @@ class ApplianceSetupService:
         )
         snap["server_boot_id"] = self._server_boot_id
         snap["language"] = resolve_language_profile(str(state["profile"].get("language") or "nl-NL")).code
+        rt_cfg = state.get("realtime_voice") if isinstance(state.get("realtime_voice"), Mapping) else {}
+        rt_model = str(rt_cfg.get("model") or "gpt-realtime-2.1")
+        rt_spec = VALID_REALTIME_MODELS.get(rt_model) or VALID_REALTIME_MODELS["gpt-realtime-2.1"]
+        snap["realtime_voice"] = {
+            "model": rt_model if rt_model in VALID_REALTIME_MODELS else "gpt-realtime-2.1",
+            "voice": str(rt_cfg.get("voice") or rt_spec["default_voice"]),
+            "voices": list(rt_spec["voices"]),
+        }
         hub = self._integration_hub()
         snap["live_tasks"] = hub.get_task_ledger()
         snap["automations"] = hub.list_scheduled_automations()

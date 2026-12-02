@@ -2676,12 +2676,17 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           if (safetyTimer) clearTimeout(safetyTimer);
           wire.resetSafetyTimer = null;
           if (wire.ttsDoneResolve === done) wire.ttsDoneResolve = null;
+          // Mute & close the WebRTC wire BEFORE falling back to Edge TTS so two different voices can NEVER overlap!
+          wire.mutedByStop = true;
+          const remEl = $('rt-remote-audio');
+          if (remEl) remEl.muted = true;
+          if (!liveCallSession) closeUnifiedVoiceWire();
           sharedVoiceWireFailed = true;
           sharedVoiceWireRetryAfter = Date.now() + 25000;
           reject(new Error('webrtc_tts_no_turn'));
         };
         wire.ttsDoneResolve = done;
-        const turnStartTimer = setTimeout(failStart, 3200);
+        const turnStartTimer = setTimeout(failStart, 6500);
         safetyTimer = setTimeout(done, safetyMs);
         wire.resetSafetyTimer = () => {
           if (!finished) {
@@ -6972,9 +6977,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           </div>
           <div class="field">
             <label>Stemklank</label>
-            <select id="rt-voice-sel">
-              ${(curSpec.voices || ['juniper']).map(v => `<option value="${escapeHtml(v)}" ${v === selVoice ? 'selected' : ''}>${escapeHtml(v)}</option>`).join('')}
-            </select>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <select id="rt-voice-sel" style="flex:1;">
+                ${(curSpec.voices || ['juniper']).map(v => `<option value="${escapeHtml(v)}" ${v === selVoice ? 'selected' : ''}>${escapeHtml(v)}</option>`).join('')}
+              </select>
+              <button type="button" class="btn-ghost" id="btn-rt-preview-voice" style="white-space:nowrap;">🔊 Test stem</button>
+            </div>
           </div>
           <div class="field">
             <label id="rt-key-label">${isGemini
@@ -7071,6 +7079,26 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       };
 
       $('btn-rt-save').onclick = saveRt;
+      if ($('btn-rt-preview-voice')) {
+        $('btn-rt-preview-voice').onclick = async () => {
+          userUnlockedAudio = true;
+          const btn = $('btn-rt-preview-voice');
+          const pickedVoice = $('rt-voice-sel') ? $('rt-voice-sel').value : '';
+          if (btn) { btn.disabled = true; btn.textContent = '⏳ Verbinden…'; }
+          try {
+            const ok = await saveRt();
+            if (!ok) return;
+            const activeLang = (stage?.household?.language || 'nl-NL').toLowerCase();
+            const sample = activeLang.startsWith('nl')
+              ? `Hoi! Dit is de stem ${pickedVoice || 'Eva'}. Vind je deze fijn klinken?`
+              : `Hi! This is the ${pickedVoice || 'Eva'} voice. Do you like how this sounds?`;
+            speakDutch(sample);
+          } finally {
+            const curBtn = $('btn-rt-preview-voice');
+            if (curBtn) { curBtn.disabled = false; curBtn.textContent = '🔊 Test stem'; }
+          }
+        };
+      }
       if ($('btn-rt-toggle-wake')) {
         $('btn-rt-toggle-wake').onclick = async () => {
           await toggleWakeSentinel();
