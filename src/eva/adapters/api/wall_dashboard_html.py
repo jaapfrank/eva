@@ -2036,7 +2036,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         dc.send(JSON.stringify({
           type: 'session.context.append',
           channel: 'commentary',
-          content: [{ type: 'input_text', text: `De spreker zei net direct na het wakeword: "${sess.initialPrompt}". Reageer hier NU direct hardop op in het Nederlands.` }]
+          content: [{ type: 'input_text', text: `De spreker zei net in het Nederlands direct na het wakeword: "${sess.initialPrompt}". Reageer hier NU direct hardop op — uitsluitend in natuurlijk Nederlands (Nederland), nooit in het Engels.` }]
         }));
         dc.send(JSON.stringify({
           type: 'session.context.append',

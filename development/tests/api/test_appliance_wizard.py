@@ -1872,12 +1872,26 @@ def test_codex_v3_voice_bridge_protocol_and_local_stt(tmp_path: Path) -> None:
     from eva.adapters.api.immersive_stage_html import IMMERSIVE_STAGE_HTML
     from eva.operations.appliance_realtime_voice import (
         REALTIME_MODEL_CATALOG,
+        _clean_dutch_voice_fact,
+        build_codex_v3_dutch_initial_items,
         build_codex_v3_eva_instructions,
     )
 
     assert REALTIME_MODEL_CATALOG[0]["default_voice"] == "juniper"
     instr = build_codex_v3_eva_instructions({"household": {"owner_name": "Jaap"}})
     assert "Spreek exact uit:" in instr
+    assert instr.startswith("HARD VERPLICHTE TAALREGEL:")
+    assert instr.endswith("nooit in het Engels.")
+    assert (
+        _clean_dutch_voice_fact(
+            "Het kastje werkt in de woonkamer. | Where: In de woonkamer | Involving: De gebruiker | When: Maandag"
+        )
+        == "Het kastje werkt in de woonkamer."
+    )
+    init_items = build_codex_v3_dutch_initial_items({"household": {"owner_name": "Jaap"}})
+    assert [it["role"] for it in init_items] == ["developer", "user", "assistant"]
+    assert "Nederlands" in init_items[0]["text"]
+    assert "Hoi Jaap" in init_items[2]["text"]
     for marker in (
         "canUseUnifiedCodexVoice",
         "ensureUnifiedVoiceWire",
