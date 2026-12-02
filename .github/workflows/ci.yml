@@ -37,6 +37,13 @@ jobs:
         run: |
           uv run --no-project --python 3.12 python development/tools/check_inline_js.py
 
+      - name: Codebase hygiene & monolith bloat-ratchet (#80)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          uv run --no-project --python 3.12 python src/tools/check_codebase_hygiene.py
+
       - name: Critical Ruff check (syntax & undefined names)
         env:
           EVENT_NAME: ${{ github.event_name }}
