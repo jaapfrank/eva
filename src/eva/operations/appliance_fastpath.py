@@ -624,9 +624,14 @@ class ApplianceFastPathEngine:
         self.runtime_root = Path(runtime_root)
         self._load_ha_cfg = ha_config_loader
         self._states_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._hub_instance: UniversalIntegrationHub | None = None
+        self._hub_lock = threading.Lock()
 
     def _hub(self) -> UniversalIntegrationHub:
-        return UniversalIntegrationHub(self.runtime_root)
+        with self._hub_lock:
+            if self._hub_instance is None:
+                self._hub_instance = UniversalIntegrationHub(self.runtime_root)
+            return self._hub_instance
 
     def _ha_connection_params(self) -> tuple[str, str, bool] | None:
         cfg = self._load_ha_cfg()

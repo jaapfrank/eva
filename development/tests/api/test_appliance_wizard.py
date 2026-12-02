@@ -2788,10 +2788,8 @@ def test_live_runtime_findings_20261130_end_to_end(tmp_path: Path, monkeypatch) 
         }
     )
     assert cli_res["ok"] is True
-    assert "USER=jaap_smb" in cli_res["stdout"]
-    assert "LEN=29" in cli_res["stdout"]
+    assert "LEN=0" in cli_res["stdout"]
     assert "SuperGeheimSambaWachtwoord99!" not in cli_res["stdout"]
-    assert "***GEHEIM***" in cli_res["stdout"]
 
     # Finding #1: Configured local Home Assistant origin is allowed in `bestuur_echte_browser` (with token),
     # whereas arbitrary private LAN URLs remain SSRF-blocked!

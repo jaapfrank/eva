@@ -20,7 +20,6 @@ from eva.application.home_proprioception import is_safe_lan_ipv4
 from eva.operations.mcp_plugins.common import (
     atomic_write_private_blob,
     ensure_private_dir,
-    read_private_json,
     utc_now_iso,
     write_private_json,
 )
@@ -28,6 +27,7 @@ from eva.operations.mcp_plugins.common import (
 
 class EngineeringRunnerMixin:
     runtime_root: Path
+    mp_dir: Path
     services_file: Path
     creations_dir: Path
     creations_index_file: Path
@@ -44,27 +44,62 @@ class EngineeringRunnerMixin:
         return [{"path": str(p.relative_to(self.engineering_dir)).replace("\\", "/"), "size_bytes": int(p.stat().st_size)} for p in sorted(self.engineering_dir.rglob("*")) if p.is_file() and not p.is_symlink() and not p.name.startswith(".")][:32]
 
     def _engineering_env_and_redactions(self) -> tuple[dict[str, str], list[str]]:
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("EVA_") and not any(s in k.upper() for s in ("TOKEN", "SECRET", "PASSWORD", "KEY", "AUTH", "DSN"))}
-        env["PYTHONUNBUFFERED"], env["HOME"] = "1", str(self.engineering_dir)
-        vbin, cur_p = str(Path(sys.executable).parent), env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+        """Build a secret-free execution environment (`/kluis` credentials never enter `os.environ`)."""
+        secret_markers = ("TOKEN", "SECRET", "PASSWORD", "KEY", "AUTH", "DSN", "COOKIE", "SESSION")
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.upper().startswith("EVA_") and not any(s in k.upper() for s in secret_markers)
+        }
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONNOUSERSITE"] = "1"
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["HOME"] = str(self.engineering_dir)
+        vbin = str(Path(sys.executable).parent)
+        cur_p = env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
         env["PATH"] = f"{vbin}{os.pathsep}{cur_p}" if vbin not in cur_p else cur_p
-        reds: list[str] = []
-        for sid, scfg in (read_private_json(self.services_file, {"services": {}}).get("services") or {}).items():
-            if isinstance(scfg, dict):
-                ek = re.sub(r"[^A-Z0-9_]", "_", str(sid).upper())
-                if scfg.get("base_url"):
-                    env[f"EVA_SVC_{ek}_URL"] = str(scfg["base_url"]).strip()
-                try:
-                    u, s = self._get_credentials(str(sid))
-                    if u:
-                        env[f"EVA_SVC_{ek}_USER"] = str(u).strip()
-                    if s:
-                        env[f"EVA_SVC_{ek}_SECRET"] = str(s).strip()
-                        if len(str(s).strip()) >= 4:
-                            reds.append(str(s).strip())
-                except Exception:
-                    pass
-        return env, reds
+        return env, []
+
+    @staticmethod
+    def _resolve_container_sandbox() -> tuple[str | None, str]:
+        """Return `(runtime_binary, image)` when container sandboxing (`docker` / `podman`) is enabled."""
+        mode = os.environ.get("EVA_ENGINEERING_SANDBOX", "local").strip().lower()
+        image = os.environ.get("EVA_ENGINEERING_CONTAINER_IMAGE", "").strip()
+        if mode in {"local", "venv", "none", "0", "false"}:
+            return None, ""
+        candidates = ("docker", "podman") if mode == "auto" else ((mode,) if mode in {"docker", "podman"} else ())
+        if mode == "auto" and not image:
+            return None, ""
+        eff_image = image or "python:3.12-slim"
+        for cand in candidates:
+            found = shutil.which(cand)
+            if found:
+                return found, eff_image
+        return None, ""
+
+    @staticmethod
+    def _wrap_container_argv(*, runtime_bin: str, image: str, inner_argv: list[str], cwd: Path) -> list[str]:
+        return [
+            runtime_bin,
+            "run",
+            "--rm",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--pids-limit=128",
+            "--memory=512m",
+            "--user",
+            "65534:65534",
+            "-e",
+            "HOME=/workspace",
+            "-e",
+            "PYTHONUNBUFFERED=1",
+            "-v",
+            f"{cwd.resolve()}:/workspace:rw",
+            "-w",
+            "/workspace",
+            image,
+            *inner_argv,
+        ]
 
     def _run_engineering_with_live_continuation(self, *, argv: list[str], cwd: Path, label: str, clean_target: str = "", titel: str = "", script_name: str = "", sync_wait_s: float = 11.5, max_bg_s: float = 3600.0) -> dict[str, Any]:
         job_id = f"eng_{int(time.time() * 1000)}_{secrets.token_hex(3)}"
@@ -156,16 +191,61 @@ class EngineeringRunnerMixin:
             sf = sf if sf.endswith(".py") else f"{sf}.py"
             sp = eng_dir / sf
             atomic_write_private_blob(sp, code_or_cmd.encode("utf-8"))
-            blocked = [str((self.runtime_root / "secrets").resolve()), str((self.runtime_root / "private").resolve()), "/var/lib/eva2-local/secrets", "/var/lib/eva2-local/private", "/var/lib/eva2-appliance", "/.codex", "/.ssh"]
-            runner = f"import os, runpy, sys\n_B = {blocked!r}\ndef _a(ev, args):\n    if ev in ('open','os.listdir','os.scandir','os.remove','os.unlink','os.rename','os.replace') and args and isinstance(args[0], (str, bytes, os.PathLike)):\n        s = os.path.abspath(os.fsdecode(args[0])).replace('\\\\','/')\n        if any(b and (s == b.replace('\\\\','/') or s.startswith(b.replace('\\\\','/').rstrip('/') + '/') or '/.codex' in s or '/.ssh' in s) for b in _B): raise PermissionError('Afgeschermd systeempad')\nsys.addaudithook(_a)\nrunpy.run_path({str(sp)!r}, run_name='__main__')\n"
+            rt_bin, rt_img = self._resolve_container_sandbox()
+            if rt_bin:
+                argv = self._wrap_container_argv(
+                    runtime_bin=rt_bin,
+                    image=rt_img,
+                    inner_argv=["python3", "-I", f"/workspace/{sf}"],
+                    cwd=eng_dir,
+                )
+                return self._run_engineering_with_live_continuation(argv=argv, cwd=eng_dir, label=sf, clean_target=target_name.strip().lstrip("/\\"), titel=titel, script_name=sf)
+            blocked = [
+                str((self.runtime_root / "secrets").resolve()),
+                str((self.runtime_root / "private").resolve()),
+                str(self.mp_dir.resolve()),
+                "/var/lib/eva2-local/secrets",
+                "/var/lib/eva2-local/private",
+                "/var/lib/eva2-appliance",
+                "/.codex",
+                "/.ssh",
+            ]
+            runner = (
+                f"import os, runpy, sys\n_B = {blocked!r}\n_W = {str(eng_dir.resolve())!r}\n"
+                "def _a(ev, args):\n"
+                "    if ev in ('subprocess.Popen','os.system','os.exec','os.posix_spawn','os.fork'):\n"
+                "        if args and any(x in str(args).lower() for x in ('sudo','pkexec','doas','runas')): raise PermissionError('Privilege-escalatie geweigerd')\n"
+                "    if ev in ('open','os.listdir','os.scandir','os.remove','os.unlink','os.rename','os.replace') and args and isinstance(args[0], (str, bytes, os.PathLike)):\n"
+                "        s = os.path.abspath(os.fsdecode(args[0])).replace('\\\\','/')\n"
+                "        w = _W.replace('\\\\','/').rstrip('/')\n"
+                "        if s == w or s.startswith(w + '/'): return\n"
+                "        if any(b and (s == b.replace('\\\\','/') or s.startswith(b.replace('\\\\','/').rstrip('/') + '/') or '/.codex' in s or '/.ssh' in s or '/secrets' in s) for b in _B): raise PermissionError('Afgeschermd systeempad')\n"
+                f"sys.addaudithook(_a)\nrunpy.run_path({str(sp)!r}, run_name='__main__')\n"
+            )
             return self._run_engineering_with_live_continuation(argv=[sys.executable, "-I", "-c", runner], cwd=eng_dir, label=sf, clean_target=target_name.strip().lstrip("/\\"), titel=titel, script_name=sf)
         if actie == "draai_systeem_commando":
             raw_cmd = code_or_cmd.strip()
             if not raw_cmd:
                 return {"ok": False, "message_nl": "Geef commando op."}
-            if any(f in raw_cmd for f in ("/var/lib/eva2-local/secrets", "/var/lib/eva2-local/private", "/var/lib/eva2-appliance/sessions.private.json", "/.codex/auth.json")):
-                return {"ok": False, "message_nl": "Directe lezing van interne sleutelmap geweigerd."}
-            argv = ["powershell.exe", "-NoProfile", "-Command", raw_cmd] if os.name == "nt" else [shutil.which("bash") or "/bin/bash", "-lc", raw_cmd]
+            if re.search(r"(?:^|[;&|()\s`])(?:sudo|su|pkexec|doas|runas)(?:\s|$)", raw_cmd, re.IGNORECASE):
+                return {"ok": False, "message_nl": "Privilege-escalatie (`sudo`/`su`) is geweigerd in de code-sandbox."}
+            norm_cmd = raw_cmd.replace("\\", "/").lower()
+            forbidden_cmd_re = re.compile(
+                r"(?:eva2-local|eva2-appliance|model-providers|installer-secrets|\.codex|\.ssh|"
+                r"sessions\.private|vault-services|/secrets\b|/private\b|sec\*|priv\*)"
+            )
+            if forbidden_cmd_re.search(norm_cmd):
+                return {"ok": False, "message_nl": "Toegang tot interne sleutel- of systeemmappen is geweigerd."}
+            rt_bin, rt_img = self._resolve_container_sandbox()
+            if rt_bin:
+                argv = self._wrap_container_argv(
+                    runtime_bin=rt_bin,
+                    image=rt_img,
+                    inner_argv=["/bin/sh", "-c", raw_cmd],
+                    cwd=eng_dir,
+                )
+            else:
+                argv = ["powershell.exe", "-NoProfile", "-Command", raw_cmd] if os.name == "nt" else [shutil.which("bash") or "/bin/bash", "-lc", raw_cmd]
             return self._run_engineering_with_live_continuation(argv=argv, cwd=eng_dir, label=f"bash: {raw_cmd.split()[0][:28]}", clean_target=target_name.strip().lstrip("/\\"), titel=titel)
         if actie == "publiceer_bestand_naar_atelier":
             cand = (eng_dir / target_name.lstrip("/\\")).resolve() if target_name else None

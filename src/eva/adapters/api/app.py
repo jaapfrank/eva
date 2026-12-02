@@ -897,6 +897,83 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.post("/internal/v1/dashboard/conversation/room-respond")
+    def dashboard_room_conversation_respond(
+        request: Request, payload: dict[str, Any], background_tasks: BackgroundTasks
+    ) -> Response:
+        """Submit one shared-room or visitor turn isolated from private owner memory & tools."""
+
+        dashboard_access.require(request)
+        allowed_keys = {"text", "audience_mode", "member_id"}
+        if (
+            not set(payload).issubset(allowed_keys)
+            or not isinstance(payload.get("text"), str)
+            or payload.get("audience_mode") not in {"guest", "household_member"}
+            or (
+                payload.get("member_id") is not None
+                and not isinstance(payload.get("member_id"), str)
+            )
+        ):
+            raise HTTPException(status_code=422, detail="room conversation is invalid")
+        if _PRE_LLM_VAULT_CMD_RE.match(payload["text"].strip()) is not None:
+            raise HTTPException(status_code=403, detail="vault commands require authenticated owner")
+        build_room_turn = getattr(runtime, "build_shared_room_turn", None)
+        if not callable(build_room_turn):
+            raise HTTPException(status_code=503, detail="room conversation unavailable")
+        try:
+            turn = build_room_turn(
+                payload["text"],
+                audience_mode=str(payload["audience_mode"]),
+                member_id=payload.get("member_id"),
+            )
+            if not isinstance(turn, ConversationTurn):
+                raise ValueError("room conversation turn is invalid")
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail="room conversation is invalid") from error
+        except RuntimeError as error:
+            raise HTTPException(status_code=503, detail="room conversation unavailable") from error
+        obs_ledger = getattr(runtime, "_household_observation", None)
+        if "application/x-ndjson" in request.headers.get("accept", ""):
+            if obs_ledger is not None:
+                try:
+                    obs_ledger.record_turn(
+                        principal_id=turn.principal_id, channel="room", used_model=True
+                    )
+                except Exception:
+                    pass
+            return conversation_stream_response(runtime, turn, ())
+        try:
+            reply = runtime.respond(turn)
+            if not isinstance(reply, GroundedReply):
+                raise ValueError("room conversation result is invalid")
+        except ConversationConflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail="room conversation is invalid") from error
+        except RuntimeError as error:
+            raise HTTPException(status_code=503, detail="room conversation unavailable") from error
+        if obs_ledger is not None:
+            try:
+                obs_ledger.record_turn(
+                    principal_id=turn.principal_id, channel="room", used_model=True
+                )
+            except Exception:
+                pass
+        background_tasks.add_task(runtime.after_response, turn, reply)
+        return JSONResponse(
+            {
+                "contract": "EvaDashboardGroundedReply/v1",
+                "conversation_id": reply.conversation_id,
+                "evidence_memory_ids": list(reply.evidence_memory_ids),
+                "generated_at": reply.generated_at,
+                "message_id": reply.message_id,
+                "provider": reply.provider,
+                "text": reply.text,
+                "text_sha256": reply.text_sha256,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.post("/internal/v1/dashboard/conversation/stop")
     def dashboard_conversation_stop(request: Request, payload: dict[str, Any]) -> JSONResponse:
         dashboard_access.require(request)

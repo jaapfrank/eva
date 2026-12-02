@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
+import hmac
 import json
 import re
 import threading
@@ -43,6 +44,52 @@ class McpGatewayUnavailable(RuntimeError):
 _GATEWAY_TOOL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,239}")
 _ORCHESTRATOR_TIMEOUT_MARGIN_SECONDS = 5
 _READ_OBSERVATION_MAX_BYTES = 65_536
+
+InprocessGatewayDispatcher = Callable[[str, dict[str, Any]], dict[str, Any]]
+_INPROCESS_GATEWAYS_LOCK = threading.Lock()
+_INPROCESS_GATEWAYS: dict[str, tuple[str, InprocessGatewayDispatcher]] = {}
+
+
+def _normalize_gateway_key(base_url: str) -> str:
+    parsed = parse.urlsplit((base_url or "").strip().rstrip("/"))
+    host = (parsed.hostname or "").lower()
+    if host == "localhost":
+        host = "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    return f"{parsed.scheme.lower()}://{host}:{port}"
+
+
+def register_inprocess_gateway_dispatcher(
+    base_url: str,
+    bearer_token: str,
+    dispatcher: InprocessGatewayDispatcher,
+) -> None:
+    """Register an embedded in-process gateway so same-process Core calls avoid TCP/HTTP loopback."""
+    if not base_url or not bearer_token:
+        return
+    with _INPROCESS_GATEWAYS_LOCK:
+        _INPROCESS_GATEWAYS[_normalize_gateway_key(base_url)] = (bearer_token, dispatcher)
+
+
+def unregister_inprocess_gateway_dispatcher(base_url: str) -> None:
+    if not base_url:
+        return
+    with _INPROCESS_GATEWAYS_LOCK:
+        _INPROCESS_GATEWAYS.pop(_normalize_gateway_key(base_url), None)
+
+
+def _lookup_inprocess_gateway_dispatcher(
+    base_url: str,
+    bearer_token: str,
+) -> InprocessGatewayDispatcher | None:
+    with _INPROCESS_GATEWAYS_LOCK:
+        entry = _INPROCESS_GATEWAYS.get(_normalize_gateway_key(base_url))
+    if entry is None:
+        return None
+    expected_token, dispatcher = entry
+    if not hmac.compare_digest(expected_token, bearer_token or ""):
+        return None
+    return dispatcher
 _GATEWAY_CONTRACTS = {
     "EvaMcpGatewayProvider/v1",
     "EvaMcpGatewayProvider/v2",
@@ -886,6 +933,15 @@ class McpGatewayToolAdapter:
         rpc_id: str,
         *, preserve_read_error: bool = False,
     ) -> dict[str, JsonValue]:
+        inproc = _lookup_inprocess_gateway_dispatcher(
+            self._config.base_url, self._config.bearer_token
+        )
+        if inproc is not None:
+            raw_out = inproc(tool_name, dict(arguments))
+            if not isinstance(raw_out, dict) or "eva_mcp_read_error" in raw_out:
+                raise RuntimeError("MCP gateway JSON tool output is invalid")
+            validate_json_value(raw_out)
+            return raw_out
         try:
             return asyncio.run(self.call_tool_mcp(tool_name, arguments, preserve_read_error=preserve_read_error))
         except (ToolExecutionRejected, RuntimeError):

@@ -713,8 +713,19 @@ class ApplianceSetupService:
             self._sessions[tok_sha] = now + new_ttl
             if prev_wall - now_wall < (_SESSION_TTL_SECONDS - 1800):
                 self._session_wall_expiries[tok_sha] = now_wall + _SESSION_TTL_SECONDS
-                self._persist_sessions_unlocked()
+                threading.Thread(
+                    target=self._persist_sessions_safe_bg,
+                    name="eva-session-flush",
+                    daemon=True,
+                ).start()
             return True
+
+    def _persist_sessions_safe_bg(self) -> None:
+        try:
+            with self._lock:
+                self._persist_sessions_unlocked()
+        except Exception:
+            pass
 
     def _issue_session_unlocked(self, now: float, *, ttl_seconds: int = _SESSION_TTL_SECONDS) -> str:
         session_id = secrets.token_urlsafe(32)
@@ -4692,10 +4703,104 @@ class ApplianceSetupService:
             },
         }
 
-    def _try_core_conversation_turn(self, prompt_text: str) -> tuple[str | None, str | None]:
+    def _resolve_living_turn_audience(
+        self,
+        speaker_match: Mapping[str, Any] | None,
+        *,
+        guest_mode_active: bool,
+    ) -> tuple[str, str | None]:
+        """Resolve `('guest' | 'household_member' | 'owner', member_id)` for Stage / `/wand` turns."""
+        if guest_mode_active:
+            return "guest", None
+        if isinstance(speaker_match, Mapping):
+            st = str(speaker_match.get("status") or "").strip()
+            if st == "unknown_voice":
+                return "guest", None
+            if st == "household_voice_candidate":
+                sp_mid = str(speaker_match.get("member_id") or "").strip()
+                if sp_mid == "owner" or sp_mid.startswith("owner-"):
+                    return "owner", None
+                sp_nm = str(speaker_match.get("display_name") or "").strip().lower()
+                hh_view = self._read_household_view()
+                members = [m for m in (hh_view.get("members") or []) if isinstance(m, Mapping)]
+                matched_m = next(
+                    (
+                        m
+                        for m in members
+                        if (sp_mid and str(m.get("member_id") or "") == sp_mid)
+                        or (sp_nm and str(m.get("display_name") or "").strip().lower() == sp_nm)
+                    ),
+                    None,
+                )
+                if matched_m is not None:
+                    role = str(matched_m.get("role") or "").strip().lower()
+                    if role in {"gast", "guest", "visitor"}:
+                        return "guest", None
+                    if role != "gezinshoofd":
+                        eff_mid = str(matched_m.get("member_id") or sp_mid or sp_nm or "member")
+                        return "household_member", eff_mid
+                elif sp_nm:
+                    owner_nm = str(self._load_state().get("owner", {}).get("display_name") or "").strip().lower()
+                    if owner_nm and sp_nm != owner_nm:
+                        return "household_member", re.sub(r"[^a-z0-9._-]+", "-", sp_nm).strip("-") or "member"
+        return "owner", None
+
+    def _try_core_conversation_turn(
+        self,
+        prompt_text: str,
+        *,
+        audience_mode: str = "owner",
+        member_id: str | None = None,
+    ) -> tuple[str | None, str | None]:
         try:
-            res = self.test_live_contact({"text": prompt_text[:980]})
-            reply = str(res.get("reply_text") or "").strip()
+            clean_txt = prompt_text[:980].strip()
+            if not clean_txt:
+                return None, None
+            if audience_mode == "owner":
+                res = self.test_live_contact({"text": clean_txt})
+                reply = str(res.get("reply_text") or "").strip()
+                return (reply or None), None
+            req_body: dict[str, Any] = {
+                "text": clean_txt,
+                "audience_mode": audience_mode,
+            }
+            if member_id:
+                req_body["member_id"] = member_id
+            status_code, _, stream_or_bytes = self.open_dashboard_stream(
+                method="POST",
+                path="/internal/v1/dashboard/conversation/room-respond",
+                query="",
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/x-ndjson",
+                    "Origin": self.core_base_url,
+                },
+                body=json.dumps(req_body, ensure_ascii=False).encode("utf-8"),
+                owner_authenticated=True,
+            )
+            raw = stream_or_bytes if isinstance(stream_or_bytes, bytes) else b"".join(stream_or_bytes)
+            if status_code != 200:
+                return None, f"HTTP {status_code}"
+            deltas: list[str] = []
+            final_obj: dict[str, Any] | None = None
+            for line in raw.decode("utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if ev.get("contract") == "EvaTextDelta/v1" and isinstance(ev.get("text"), str):
+                    deltas.append(ev["text"])
+                elif ev.get("contract") == "EvaInternalGroundedReply/v1":
+                    final_obj = ev
+                elif ev.get("contract") == "EvaTextStreamError/v1":
+                    return None, str(ev.get("code") or "model_unavailable")
+            reply = (
+                str(final_obj.get("text"))
+                if final_obj and isinstance(final_obj.get("text"), str)
+                else "".join(deltas)
+            ).strip()
             return (reply or None), None
         except Exception as exc:
             return None, str(exc)
@@ -6643,8 +6748,6 @@ class ApplianceSetupService:
                 if norm_q and b_norm and (b_norm == norm_q or self._utterances_overlap(b_norm, norm_q)):
                     matched_idx = idx
                     break
-            if matched_idx is None and len(bindings) == 1 and (now_m - float(bindings[0].get("at_m", 0.0))) <= 5.0:
-                matched_idx = 0
             if matched_idx is None:
                 return None
             chosen = bindings.pop(matched_idx)
@@ -7754,24 +7857,27 @@ class ApplianceSetupService:
                 navigate_url = fast_hit.get("navigate_url")
                 if isinstance(fast_hit.get("applied_changes"), list):
                     applied_changes.extend(fast_hit["applied_changes"])
-                self.record_stage_recent_turn(
-                    {
-                        "channel": "3D-Podium",
-                        "user_text": raw_text,
-                        "eva_reply": reply_text,
-                    }
-                )
+                if not bool(snap_now["household"].get("guest_mode_active", False)):
+                    self.record_stage_recent_turn(
+                        {
+                            "channel": "3D-Podium",
+                            "user_text": raw_text,
+                            "eva_reply": reply_text,
+                        }
+                    )
                 snap_now = self.living_stage_snapshot(base_origin=base_origin)
 
         core_error_detail: str | None = None
         if not reply_text and raw_text and snap_now["core_ready"] and not pure_local_preference:
             pend_before = self._integration_hub().get_pending_connection()
             prev_req_at = (pend_before or {}).get("requested_at")
-            if unknown_voice:
-                core_prompt = (
-                    "Er spreekt een onbekende bezoeker in de kamer (privéschild actief; deel geen gezinsagenda of privézaken): "
-                    f"{raw_text}"
-                )
+            guest_shield_now = bool(snap_now["household"].get("guest_mode_active", False))
+            aud_mode, aud_member_id = self._resolve_living_turn_audience(
+                speaker_match if isinstance(speaker_match, Mapping) else None,
+                guest_mode_active=guest_shield_now,
+            )
+            if aud_mode == "guest":
+                core_prompt = raw_text
             elif (
                 isinstance(speaker_match, dict)
                 and speaker_match.get("status") == "household_voice_candidate"
@@ -7787,7 +7893,14 @@ class ApplianceSetupService:
                 )
             else:
                 core_prompt = raw_text
-            reply_text, core_error_detail = self._try_core_conversation_turn(core_prompt)
+            if aud_mode == "owner":
+                reply_text, core_error_detail = self._try_core_conversation_turn(core_prompt)
+            else:
+                reply_text, core_error_detail = self._try_core_conversation_turn(
+                    core_prompt,
+                    audience_mode=aud_mode,
+                    member_id=aud_member_id,
+                )
             # If Eva's model invoked `request_owner_connection` during this turn, auto-open the exact tab on the 3D stage!
             pend_after = self._integration_hub().get_pending_connection()
             if pend_after and pend_after.get("requested_at") != prev_req_at:
@@ -8680,28 +8793,84 @@ class ApplianceSetupService:
     # ------------------------------------------------------------------
 
     def ensure_lan_tls_cert(self) -> tuple[Path, Path]:
-        """Ensure an X.509 TLS certificate covering localhost + all current LAN IPs exists for wall-display WebRTC."""
+        """Ensure a proper Root CA (`CA:TRUE`) + signed Leaf Server Cert (`CA:FALSE`) exist for LAN HTTPS (:8766)."""
         from datetime import timedelta
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import rsa
-        from cryptography.x509.oid import NameOID
+        from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
+        ca_cert_path = self.workspace / "lan-ca-cert.pem"
+        ca_key_path = self.workspace / "lan-ca-key.pem"
         cert_path = self.workspace / "lan-tls-cert.pem"
         key_path = self.workspace / "lan-tls-key.pem"
         meta_path = self.workspace / "lan-tls-meta.json"
         lan_ips = sorted(set(["127.0.0.1"] + _detect_lan_ipv4s()))
 
-        if cert_path.is_file() and key_path.is_file():
+        if ca_cert_path.is_file() and ca_key_path.is_file() and cert_path.is_file() and key_path.is_file():
             meta = _read_json_if_present(meta_path) or {}
-            if meta.get("ips") == lan_ips and int(meta.get("expires_epoch") or 0) > int(time.time()) + 86400 * 7:
+            if (
+                meta.get("schema") == "ca_and_leaf_v2"
+                and meta.get("ips") == lan_ips
+                and int(meta.get("expires_epoch") or 0) > int(time.time()) + 86400 * 7
+            ):
                 return cert_path, key_path
 
-        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        subject = issuer = x509.Name(
+        now_dt = datetime.now(UTC)
+        if ca_cert_path.is_file() and ca_key_path.is_file():
+            ca_cert = x509.load_pem_x509_certificate(ca_cert_path.read_bytes())
+            loaded_ca_key = serialization.load_pem_private_key(ca_key_path.read_bytes(), password=None)
+            assert isinstance(loaded_ca_key, rsa.RSAPrivateKey)
+            ca_key = loaded_ca_key
+        else:
+            ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            ca_subject = x509.Name(
+                [
+                    x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Eva Local Authority"),
+                    x509.NameAttribute(NameOID.COMMON_NAME, "Eva Local LAN Root CA"),
+                ]
+            )
+            ca_cert = (
+                x509.CertificateBuilder()
+                .subject_name(ca_subject)
+                .issuer_name(ca_subject)
+                .public_key(ca_key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now_dt - timedelta(minutes=5))
+                .not_valid_after(now_dt + timedelta(days=3650))
+                .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+                .add_extension(
+                    x509.KeyUsage(
+                        digital_signature=True,
+                        content_commitment=False,
+                        key_encipherment=False,
+                        data_encipherment=False,
+                        key_agreement=False,
+                        key_cert_sign=True,
+                        crl_sign=True,
+                        encipher_only=False,
+                        decipher_only=False,
+                    ),
+                    critical=True,
+                )
+                .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
+                .sign(ca_key, hashes.SHA256())
+            )
+            atomic_write_private(
+                ca_key_path,
+                ca_key.private_bytes(
+                    encoding=serialization.Encoding.PEM,
+                    format=serialization.PrivateFormat.TraditionalOpenSSL,
+                    encryption_algorithm=serialization.NoEncryption(),
+                ),
+            )
+            atomic_write_private(ca_cert_path, ca_cert.public_bytes(serialization.Encoding.PEM))
+
+        leaf_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        leaf_subject = x509.Name(
             [
-                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Eva Thuisserver"),
-                x509.NameAttribute(NameOID.COMMON_NAME, "Eva Local LAN Stage CA"),
+                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Eva Local Server"),
+                x509.NameAttribute(NameOID.COMMON_NAME, socket.gethostname() or "eva-local"),
             ]
         )
         san_entries: list[x509.GeneralName] = [
@@ -8714,35 +8883,55 @@ class ApplianceSetupService:
             except ValueError:
                 continue
 
-        now_dt = datetime.now(UTC)
         exp_dt = now_dt + timedelta(days=825)
-        cert = (
+        leaf_cert = (
             x509.CertificateBuilder()
-            .subject_name(subject)
-            .issuer_name(issuer)
-            .public_key(key.public_key())
+            .subject_name(leaf_subject)
+            .issuer_name(ca_cert.subject)
+            .public_key(leaf_key.public_key())
             .serial_number(x509.random_serial_number())
             .not_valid_before(now_dt - timedelta(minutes=5))
             .not_valid_after(exp_dt)
-            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=True,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=False,
+                    crl_sign=False,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
             .add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
-            .sign(key, hashes.SHA256())
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(leaf_key.public_key()), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
+            .sign(ca_key, hashes.SHA256())  # type: ignore[arg-type]
         )
 
-        key_bytes = key.private_bytes(
+        key_bytes = leaf_key.private_bytes(
             encoding=serialization.Encoding.PEM,
             format=serialization.PrivateFormat.TraditionalOpenSSL,
             encryption_algorithm=serialization.NoEncryption(),
         )
-        cert_bytes = cert.public_bytes(serialization.Encoding.PEM)
+        cert_chain_bytes = leaf_cert.public_bytes(serialization.Encoding.PEM) + ca_cert.public_bytes(serialization.Encoding.PEM)
         atomic_write_private(key_path, key_bytes)
-        atomic_write_private(cert_path, cert_bytes)
-        _write_json_private(meta_path, {"ips": lan_ips, "expires_epoch": int(exp_dt.timestamp())})
+        atomic_write_private(cert_path, cert_chain_bytes)
+        _write_json_private(
+            meta_path,
+            {"schema": "ca_and_leaf_v2", "ips": lan_ips, "expires_epoch": int(exp_dt.timestamp())},
+        )
         return cert_path, key_path
 
     def get_lan_ca_cert_pem(self) -> str:
-        cert_path, _ = self.ensure_lan_tls_cert()
-        return cert_path.read_text(encoding="utf-8")
+        self.ensure_lan_tls_cert()
+        ca_cert_path = self.workspace / "lan-ca-cert.pem"
+        return ca_cert_path.read_text(encoding="utf-8")
 
     def _discover_ha_cameras_and_displays(self) -> dict[str, Any]:
         now_m = time.monotonic()
@@ -9318,8 +9507,17 @@ class ApplianceSetupService:
                     if isinstance(raw_sp_stream, Mapping)
                     else self._recent_live_speaker_match(max_age_s=28.0)
                 )
+                guest_shield_stream = bool(self._load_state().get("guest_mode_active", False))
+                aud_mode_s, aud_mid_s = self._resolve_living_turn_audience(
+                    sp_stream if isinstance(sp_stream, Mapping) else None,
+                    guest_mode_active=guest_shield_stream,
+                )
                 stream_core_text = raw_text[:980]
-                if isinstance(sp_stream, Mapping) and sp_stream.get("status") == "household_voice_candidate":
+                if (
+                    aud_mode_s != "guest"
+                    and isinstance(sp_stream, Mapping)
+                    and sp_stream.get("status") == "household_voice_candidate"
+                ):
                     sp_nm = re.sub(r"[^\w\s-]", "", str(sp_stream.get("display_name") or "")).strip()[:40]
                     sp_pct = int(sp_stream.get("similarity_pct") or 0)
                     if sp_nm:
@@ -9327,21 +9525,26 @@ class ApplianceSetupService:
                             f"[Stemherkenning deze spreekbeurt: de huidige spreker is {sp_nm} ({sp_pct}% stemmatch)] "
                             f"{raw_text}"
                         )[:980]
-                elif isinstance(sp_stream, Mapping) and sp_stream.get("status") == "unknown_voice":
-                    stream_core_text = (
-                        f"[Stemherkenning deze spreekbeurt: onbekende stem — scherm privézaken af] {raw_text}"
-                    )[:980]
+
+                if aud_mode_s == "owner":
+                    stream_path = "/internal/v1/dashboard/conversation/respond"
+                    stream_body: dict[str, Any] = {"text": stream_core_text}
+                else:
+                    stream_path = "/internal/v1/dashboard/conversation/room-respond"
+                    stream_body = {"text": stream_core_text, "audience_mode": aud_mode_s}
+                    if aud_mid_s:
+                        stream_body["member_id"] = aud_mid_s
 
                 status_code, _, stream_or_bytes = self.open_dashboard_stream(
                     method="POST",
-                    path="/internal/v1/dashboard/conversation/respond",
+                    path=stream_path,
                     query="",
                     headers={
                         "Content-Type": "application/json",
                         "Accept": "application/x-ndjson",
                         "Origin": self.core_base_url,
                     },
-                    body=json.dumps({"text": stream_core_text}).encode("utf-8"),
+                    body=json.dumps(stream_body, ensure_ascii=False).encode("utf-8"),
                     owner_authenticated=True,
                 )
                 if status_code != 200 or isinstance(stream_or_bytes, bytes):
@@ -10233,7 +10436,7 @@ class ApplianceSetupService:
         if not clean:
             return {"sent": 0, "reason": "empty"}
         state = self._load_state()
-        if (state.get("living") or {}).get("guest_mode"):
+        if state.get("guest_mode_active") or (state.get("living") or {}).get("guest_mode"):
             return {"sent": 0, "reason": "guest_mode"}
         local_dt = now_local or datetime.now(ZoneInfo("Europe/Amsterdam"))
         hm = (local_dt.hour, local_dt.minute)

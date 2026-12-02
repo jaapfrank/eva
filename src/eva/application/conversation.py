@@ -1031,6 +1031,28 @@ class LivingConversation:
 
         def recall(query_text: str, *, fast: bool = False) -> PresenceMemory:
             query = recall_query(query_text)
+            if turn.conversation_id.startswith("household:guest:") or turn.principal_id == "guest-room-visitor":
+                return PresenceMemory(
+                    MemoryRecall(
+                        schema_version=1,
+                        contract="MemoryRecall/v1",
+                        recall_id=query.recall_id,
+                        query_purpose=query.query_purpose,
+                        tenant_id=query.tenant_id,
+                        principal_id=query.principal_id,
+                        conversation_id=query.conversation_id,
+                        project_id=query.project_id,
+                        requested_valid_at=query.requested_valid_at,
+                        admitted_fact_ids_sha256=canonical_sha256([]),
+                        selected=[],
+                        excluded_reasons={},
+                        projection_version=DEFERRED_MEMORY_PROJECTION,
+                        scope_sha256=canonical_sha256(query.scope),
+                        created_at=turn.occurred_at,
+                    ),
+                    (),
+                    None,
+                )
             fast_recall = getattr(self._memory, "recall_for_presence_fast", None)
             recalled = (
                 fast_recall(query)
@@ -1137,7 +1159,11 @@ class LivingConversation:
                         provider="eva:verified-reuse", model_usage=ConversationModelUsage.measured(
                             model_attempts=0, tool_calls=0, input_tokens=0, output_tokens=0))
         available_names: tuple[str, ...] = ()
-        if self._actions is not None:
+        is_ephemeral_guest = (
+            turn.conversation_id.startswith("household:guest:")
+            or turn.principal_id == "guest-room-visitor"
+        )
+        if self._actions is not None and not is_ephemeral_guest:
             if completed is None:
                 action_selector = getattr(self._actions, "available_action_names", None)
                 available_names = (
@@ -1174,7 +1200,10 @@ class LivingConversation:
         defer_memory = (contact_model is not None and not receipts
                         and turn.observation_binding is None
                         and not _needs_eager_personal_memory_recall(turn.text))
-        if defer_memory:
+        if is_ephemeral_guest:
+            self_context = ()
+            memory = recall(turn.text, fast=True)
+        elif defer_memory:
             query = recall_query(turn.text)  # Retain the same scope validation.
             contact_reader = getattr(self._memory, "read_contact_context", None)
             style_reader = getattr(self._memory, "read_style_context", None)
