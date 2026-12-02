@@ -3613,7 +3613,7 @@ class UniversalIntegrationHub:
         *,
         timeout: float = 2.5,
     ) -> tuple[int, dict[str, Any]]:
-        parsed_hs = urllib.parse.urlsplit(
+        parsed_hs = urlsplit(
             os.environ.get("EVA_HINDSIGHT_URL", "http://127.0.0.1:44710").strip()
             or "http://127.0.0.1:44710"
         )

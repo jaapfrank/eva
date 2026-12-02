@@ -106,7 +106,7 @@ def migrate(
                 "occurred_end": m.get("occurred_end"),
             }
             for m in memories
-            if (m.get("state") or "active") == "active" and str(m.get("text") or "").strip()
+            if (m.get("state") or "valid") in {"active", "valid"} and str(m.get("text") or "").strip()
         ]
         # Import per-item idempotently without wiping sibling facts that share a document_id
         for item in retain_items:
