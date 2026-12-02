@@ -588,6 +588,51 @@ def build_codex_v3_dutch_initial_items(stage_snapshot: Mapping[str, Any] | None 
 
 build_codex_v3_initial_items = build_codex_v3_dutch_initial_items
 
+_RECENT_CONTEXT_MAX_CHARS = 1800
+_REFERENCE_RULE_NL = (
+    "VERWIJZINGEN: Woorden als 'waar je net mee bezig was', 'die koppeling', 'dat', 'die synchronisatie' "
+    "verwijzen naar de RECENTE CONTEXT. Bij delegatie stuur je ALTIJD een volledig, zelfstandig verzoek mét "
+    "onderwerp (bijv. 'de schoolportaal-koppeling voor de agenda: wat heb je van mij nodig om de synchronisatie "
+    "te starten?'), nooit een los zinsfragment."
+)
+
+
+def _build_recent_context_lines(stage_snapshot: Mapping[str, Any]) -> list[str]:
+    """Render bounded recent turns + recent work so a fresh voice session understands references."""
+    hh = stage_snapshot.get("household") or {}
+    if bool(hh.get("guest_mode_active", False)):
+        return []
+    owner_name = str(hh.get("owner_name") or "Jaap")
+    body: list[str] = []
+    for w in stage_snapshot.get("recent_work") or []:
+        if not isinstance(w, Mapping):
+            continue
+        prompt = str(w.get("prompt") or "").strip()
+        outcome = str(w.get("outcome") or "").strip()
+        if prompt or outcome:
+            body.append(
+                f"- Lopend/recent werk ({w.get('status') or 'onbekend'}, {int(w.get('steps') or 0)} stappen): "
+                f"{prompt} → {outcome}"
+            )
+    for t in stage_snapshot.get("recent_turns") or []:
+        if not isinstance(t, Mapping):
+            continue
+        user_txt = str(t.get("user") or "").strip()
+        eva_txt = str(t.get("eva") or "").strip()
+        if user_txt or eva_txt:
+            body.append(f"- {owner_name}: {user_txt} / Eva: {eva_txt}")
+    if not body:
+        return []
+    header = "RECENTE CONTEXT (waar jullie het net over hadden — gebruik dit om verwijzingen te begrijpen):"
+    out = [header]
+    used = len(header)
+    for line in body:
+        if used + len(line) + 1 > _RECENT_CONTEXT_MAX_CHARS:
+            break
+        out.append(line)
+        used += len(line) + 1
+    return out if len(out) > 1 else []
+
 
 def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     """Build Eva's full-duplex Dutch system instructions grounded in her household & connected tools."""
@@ -696,6 +741,7 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         )
     if rules:
         lines.append("Actieve huisafspraken: " + "; ".join(rules))
+    lines.extend(_build_recent_context_lines(stage_snapshot))
     lines.append(lang_profile.lock_bottom)
     return "\n".join(lines)
 
@@ -747,6 +793,8 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         lines.append("LET OP: Visite-modus (Privéschild) staat AAN — deel geen privézaken of agenda's hardop.")
     if rules:
         lines.append("Actieve huisafspraken: " + "; ".join(rules))
+    lines.append(_REFERENCE_RULE_NL)
+    lines.extend(_build_recent_context_lines(stage_snapshot))
     lines.append(lang_profile.lock_bottom)
     return "\n".join(lines)
 
