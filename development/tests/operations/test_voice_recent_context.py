@@ -27,7 +27,7 @@ def test_codex_v3_instructions_include_recent_context_for_owner() -> None:
 
     base = build_codex_v3_eva_instructions(_snapshot(guest=False, with_context=False))
     instr = build_codex_v3_eva_instructions(_snapshot(guest=False, with_context=True))
-    assert "RECENTE CONTEXT" in instr
+    assert "RECENTE CONTEXT (waar" in instr
     assert "Schoolportaal naar agenda koppelen" in instr
     assert "10 stappen" in instr
     assert instr.startswith("HARD VERPLICHTE TAALREGEL:")
@@ -35,7 +35,7 @@ def test_codex_v3_instructions_include_recent_context_for_owner() -> None:
     assert len(instr) - len(base) <= 1800
     # Reference rule is always present, also without any context
     assert "VERWIJZINGEN:" in base
-    assert "RECENTE CONTEXT" not in base
+    assert "RECENTE CONTEXT (waar" not in base
 
 
 def test_recent_context_is_suppressed_in_guest_mode() -> None:
@@ -46,11 +46,11 @@ def test_recent_context_is_suppressed_in_guest_mode() -> None:
 
     guest_v3 = build_codex_v3_eva_instructions(_snapshot(guest=True, with_context=True))
     guest_rt = build_realtime_eva_instructions(_snapshot(guest=True, with_context=True))
-    assert "RECENTE CONTEXT" not in guest_v3
+    assert "RECENTE CONTEXT (waar" not in guest_v3
     assert "Schoolportaal" not in guest_v3
-    assert "RECENTE CONTEXT" not in guest_rt
+    assert "RECENTE CONTEXT (waar" not in guest_rt
     owner_rt = build_realtime_eva_instructions(_snapshot(guest=False, with_context=True))
-    assert "RECENTE CONTEXT" in owner_rt
+    assert "RECENTE CONTEXT (waar" in owner_rt
 
 
 def test_recent_context_block_is_bounded() -> None:
