@@ -829,6 +829,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   let wallLiveLastActivityMs = 0;
   let wallLiveIdleTimer = null;
   const WALL_LIVE_IDLE_MS = 5000;
+  const WALL_LIVE_INITIAL_LISTEN_MS = 10000;
+  const WALL_LIVE_THINKING_MAX_MS = 32000;
   let captureMode = 'wake'; // 'wake' | 'command'
   let cmdChunks = [];
   let cmdSamples = 0;
@@ -1890,6 +1892,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     $('eva-orb-btn').classList.remove('active');
     if (sess) {
       if (sess.connectTimer) clearTimeout(sess.connectTimer);
+      if (sess.delegationPoller) clearTimeout(sess.delegationPoller);
       try { if (sess.dc) sess.dc.close(); } catch (_e) {}
       try { if (sess.pc) sess.pc.close(); } catch (_e) {}
       try { if (sess.stream) sess.stream.getTracks().forEach((t) => t.stop()); } catch (_e) {}
@@ -1972,7 +1975,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       connected: false,
       ready: false,
       inFlightAssistantTurn: false,
+      userSpeaking: false,
+      awaitingAssistantReply: false,
+      awaitingReplySinceMs: 0,
+      hasAssistantSpoken: false,
       hadDelegation: false,
+      delegationRunning: false,
+      delegationStartedAtMs: 0,
+      delegationPoller: null,
       initialSent: false,
       initialPrompt: String(initialPrompt || '').trim(),
       evaBuf: '',
@@ -2089,9 +2099,13 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           const role = (ev.turn && ev.turn.role) || '';
           touchWallLiveActivity();
           if (role === 'user') {
+            sess.userSpeaking = true;
+            sess.awaitingAssistantReply = false;
             sess.evaBuf = '';
             $('eva-voice-status').textContent = '🟢 Eva hoort je…';
           } else if (role === 'assistant') {
+            sess.userSpeaking = false;
+            sess.awaitingAssistantReply = false;
             sess.inFlightAssistantTurn = true;
             evaSpeaking = true;
             sess.evaBuf = '';
@@ -2100,12 +2114,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }
         if (t === 'input_transcript.added') {
           touchWallLiveActivity();
+          sess.userSpeaking = true;
           const txt = String(ev.transcript || ev.delta || ev.text || '').trim();
           if (txt) $('eva-voice-status').textContent = `🎙️ "${txt}"`;
           return;
         }
         if (t === 'output_transcript.added') {
           touchWallLiveActivity();
+          sess.awaitingAssistantReply = false;
           const piece = String(ev.delta || ev.transcript || ev.text || '');
           if (piece) {
             evaSpeaking = true;
@@ -2116,16 +2132,90 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }
         if (t === 'delegation.created') {
           sess.hadDelegation = true;
+          sess.delegationRunning = true;
+          sess.awaitingAssistantReply = true;
+          sess.awaitingReplySinceMs = Date.now();
+          sess.delegationStartedAtMs = Date.now();
           touchWallLiveActivity();
           $('eva-voice-status').textContent = '⏳ Eva voert je opdracht uit…';
+          if (sess.delegationPoller) clearTimeout(sess.delegationPoller);
+          const startedAt = sess.delegationStartedAtMs;
+          const pollDelegation = async () => {
+            sess.delegationPoller = null;
+            if (wallLiveSession !== sess || !sess.delegationRunning) return;
+            try {
+              const pr = await fetch('/internal/v1/appliance/living/proactive/poll', {
+                method: 'POST',
+                credentials: 'same-origin',
+                cache: 'no-store',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ since_ms: startedAt - 1000, client_id: wallClientId })
+              });
+              if (pr.ok) {
+                const pd = await pr.json();
+                if (pd && pd.active_work && pd.active_work.running) {
+                  touchWallLiveActivity();
+                  const secs = pd.active_work.elapsed_s || Math.round((Date.now() - startedAt) / 1000);
+                  $('eva-voice-status').textContent = `🛠️ Eva is bezig (${secs}s)…`;
+                  if (Date.now() - startedAt < 45000) {
+                    sess.delegationPoller = setTimeout(pollDelegation, 1500);
+                  } else {
+                    sess.delegationRunning = false;
+                    sess.hadDelegation = false;
+                  }
+                  return;
+                }
+                const doneEv = (pd && Array.isArray(pd.messages) ? pd.messages : []).find(
+                  (m) => (m.kind === 'voice_delegation' || m.kind === 'work_return') && (m.created_ms || 0) >= startedAt - 500
+                );
+                if (doneEv) {
+                  sess.delegationRunning = false;
+                  sess.hadDelegation = false;
+                  fetchSnapshot(true).catch(() => {});
+                  if (doneEv.kind === 'work_return' && doneEv.text && dc.readyState === 'open' && !sess.inFlightAssistantTurn) {
+                    const cleanDone = sanitizeSpeechClause(doneEv.text) || String(doneEv.text);
+                    showEvaReply(cleanDone);
+                    sess.awaitingAssistantReply = true;
+                    sess.awaitingReplySinceMs = Date.now();
+                    touchWallLiveActivity();
+                    dc.send(JSON.stringify({
+                      type: 'session.context.append',
+                      channel: 'commentary',
+                      content: [{ type: 'input_text', text: `Spreek exact uit: ${cleanDone}` }]
+                    }));
+                    dc.send(JSON.stringify({
+                      type: 'session.context.append',
+                      channel: 'speakable',
+                      content: [{ type: 'input_text', text: cleanDone }]
+                    }));
+                  }
+                  return;
+                }
+              }
+            } catch (_e) {}
+            if (wallLiveSession === sess && sess.delegationRunning && Date.now() - startedAt < 45000) {
+              sess.delegationPoller = setTimeout(pollDelegation, 1500);
+            } else if (wallLiveSession === sess) {
+              sess.delegationRunning = false;
+              sess.hadDelegation = false;
+            }
+          };
+          sess.delegationPoller = setTimeout(pollDelegation, 1500);
           return;
         }
         if (t === 'turn.done') {
           const role = (ev.turn && ev.turn.role) || '';
           touchWallLiveActivity();
-          if (role === 'assistant') {
+          if (role === 'user') {
+            sess.userSpeaking = false;
+            sess.awaitingAssistantReply = true;
+            sess.awaitingReplySinceMs = Date.now();
+            $('eva-voice-status').textContent = '🤔 Eva denkt na…';
+          } else if (role === 'assistant') {
             sess.inFlightAssistantTurn = false;
-            if (sess.hadDelegation) {
+            sess.awaitingAssistantReply = false;
+            sess.hasAssistantSpoken = true;
+            if (sess.hadDelegation && !sess.delegationRunning) {
               sess.hadDelegation = false;
               fetchSnapshot(true).catch(() => {});
             }
@@ -2135,7 +2225,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
               if (wallLiveSession === sess && !sess.inFlightAssistantTurn) {
                 evaSpeaking = false;
                 touchWallLiveActivity();
-                $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt na 5s stilte)';
+                if (!sess.delegationRunning) {
+                  $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt 5s na stilte)';
+                }
               }
             }, 1400);
           }
@@ -2146,15 +2238,26 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
       // OpenAI Realtime WebRTC protocol
       if (t === 'input_audio_buffer.speech_started') {
+        sess.userSpeaking = true;
+        sess.awaitingAssistantReply = false;
         touchWallLiveActivity();
         $('eva-voice-status').textContent = '🟢 Eva hoort je…';
+      } else if (t === 'input_audio_buffer.speech_stopped') {
+        sess.userSpeaking = false;
+        sess.awaitingAssistantReply = true;
+        sess.awaitingReplySinceMs = Date.now();
+        touchWallLiveActivity();
+        $('eva-voice-status').textContent = '🤔 Eva denkt na…';
       } else if (t === 'response.created') {
+        sess.userSpeaking = false;
+        sess.awaitingAssistantReply = false;
         sess.inFlightAssistantTurn = true;
         evaSpeaking = true;
         sess.evaBuf = '';
         touchWallLiveActivity();
       } else if (t === 'response.audio_transcript.delta' || t === 'response.output_audio_transcript.delta') {
         touchWallLiveActivity();
+        sess.awaitingAssistantReply = false;
         const piece = String(ev.delta || '');
         if (piece) {
           evaSpeaking = true;
@@ -2163,9 +2266,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }
       } else if (t === 'output_audio_buffer.stopped' || t === 'response.done') {
         sess.inFlightAssistantTurn = false;
+        sess.awaitingAssistantReply = false;
+        sess.hasAssistantSpoken = true;
         evaSpeaking = false;
         touchWallLiveActivity();
-        $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt na 5s stilte)';
+        $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt 5s na stilte)';
       } else if (t === 'response.function_call_arguments.done') {
         sess.hadDelegation = true;
         touchWallLiveActivity();
@@ -2263,14 +2368,27 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       }, 10500);
       await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
 
-      // 5-second silence auto-stop watchdog (never counts down while connecting, speaking, or running a tool!)
+      // Auto-stop silence watchdog: 5s AFTER Eva finishes speaking (10s initial listen window before first reply),
+      // and NEVER counts down while user is speaking, Eva is thinking, speaking, or running a delegation!
       wallLiveIdleTimer = setInterval(() => {
         if (wallLiveSession !== sess) return;
-        if (!sess.ready || evaSpeaking || sess.inFlightAssistantTurn || sess.hadDelegation) {
+        const stillWaitingReply = Boolean(
+          sess.awaitingAssistantReply && (Date.now() - (sess.awaitingReplySinceMs || 0)) < WALL_LIVE_THINKING_MAX_MS
+        );
+        if (
+          !sess.ready ||
+          evaSpeaking ||
+          sess.userSpeaking ||
+          sess.inFlightAssistantTurn ||
+          stillWaitingReply ||
+          sess.hadDelegation ||
+          sess.delegationRunning
+        ) {
           wallLiveLastActivityMs = Date.now();
           return;
         }
-        if (Date.now() - wallLiveLastActivityMs >= WALL_LIVE_IDLE_MS) {
+        const idleLimitMs = sess.hasAssistantSpoken ? WALL_LIVE_IDLE_MS : WALL_LIVE_INITIAL_LISTEN_MS;
+        if (Date.now() - wallLiveLastActivityMs >= idleLimitMs) {
           stopWallLiveCall(
             wakeEnabled
               ? '💤 Na 5s stilte gestopt — zeg "Hé Eva" of tik op 🎙️'

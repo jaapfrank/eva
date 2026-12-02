@@ -1905,6 +1905,29 @@ def test_codex_v3_voice_bridge_protocol_and_local_stt(tmp_path: Path) -> None:
     assert resolve_language_profile("fr-FR").short_code == "fr"
     assert "wiz-lang-step1" in IMMERSIVE_STAGE_HTML
     assert "/internal/v1/appliance/language" in IMMERSIVE_STAGE_HTML
+    assert "STANDAARD = GEWOON GESPREK" in instr
+
+    # FastPath natural light command parser: modal Dutch, multi-clause preamble, English, and negative meta-question
+    from eva.adapters.api.wall_dashboard_html import WALL_DASHBOARD_HTML
+    from eva.operations.appliance_fastpath import ApplianceFastPathEngine
+
+    p_modal = ApplianceFastPathEngine._parse_natural_light_command(
+        "ja. ja, dat lijkt me een stuk beter. maar dan ga ik je nu wel een opdracht geven. "
+        "en dat is, zou jij de lamp in de keuken aan willen zetten"
+    )
+    assert p_modal is not None and p_modal[0] == "lampen_aan" and "keuken" in p_modal[1]
+    p_off = ApplianceFastPathEngine._parse_natural_light_command("kun je de lampen in de woonkamer uit willen doen")
+    assert p_off is not None and p_off[0] == "lampen_uit" and "woonkamer" in p_off[1]
+    p_en = ApplianceFastPathEngine._parse_natural_light_command("please turn on the kitchen lights")
+    assert p_en is not None and p_en[0] == "lampen_aan" and "kitchen" in p_en[1]
+    assert (
+        ApplianceFastPathEngine._parse_natural_light_command(
+            "het werkte zeker, kun je alleen nagaan waarom het best wel lang duurde"
+        )
+        is None
+    )
+    for wall_guard in ("WALL_LIVE_INITIAL_LISTEN_MS", "awaitingAssistantReply", "delegationRunning", "userSpeaking"):
+        assert wall_guard in WALL_DASHBOARD_HTML, f"missing wall idle guard: {wall_guard}"
 
     lang_res = client.post(
         "/internal/v1/appliance/language",
