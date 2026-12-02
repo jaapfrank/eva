@@ -260,8 +260,8 @@ def check_voice_and_transport(repo_root: Path) -> dict[str, Any]:
             issues.append("wall_dashboard_html.py heeft nog 900ms premature-fire codex_v3 race (#66)")
     if rt_p.is_file():
         rt_txt = rt_p.read_text(encoding="utf-8", errors="replace")
-        if "_STANDBY_POOL_TARGET: int = 0" in rt_txt or "_STANDBY_POOL_TARGET = 0" in rt_txt:
-            issues.append("RealtimeVoiceHub._STANDBY_POOL_TARGET == 0 (koude spawn #66)")
+        if "_STANDBY_MAX_IDLE_SECONDS = 180.0" in rt_txt:
+            issues.append("RealtimeVoiceHub._STANDBY_MAX_IDLE_SECONDS te kort (180s -> koude spawn #66)")
 
     return {
         "ok": not issues,

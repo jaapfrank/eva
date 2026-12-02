@@ -1990,7 +1990,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (audioEl && ev.streams && ev.streams[0]) {
         audioEl.srcObject = ev.streams[0];
         audioEl.muted = false;
-        audioEl.play().catch(() => {});
+        audioEl.play().catch(() => {
+          $('eva-voice-status').textContent = '🔇 Tik eenmaal op het scherm voor Eva-geluid';
+          const unlock = () => {
+            audioEl.play().catch(() => {});
+            document.removeEventListener('pointerdown', unlock);
+          };
+          document.addEventListener('pointerdown', unlock, { once: true });
+        });
       }
     };
 
@@ -2015,12 +2022,20 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt na 5s stilte)';
         return;
       }
+      // Keep 5s idle watchdog paused while Eva answers the wake utterance (#66)
+      sess.inFlightAssistantTurn = true;
+      setTimeout(() => {
+        if (wallLiveSession === sess && sess.inFlightAssistantTurn && !evaSpeaking) {
+          sess.inFlightAssistantTurn = false;
+          touchWallLiveActivity();
+        }
+      }, 9500);
       $('eva-voice-status').textContent = `🎙️ "${sess.initialPrompt}"`;
       if (sess.protocol === 'codex_v3') {
         dc.send(JSON.stringify({
           type: 'session.context.append',
           channel: 'commentary',
-          content: [{ type: 'input_text', text: `De spreker vroeg net: ${sess.initialPrompt}. Voer direct uit of beantwoord bondig zonder begroeting.` }]
+          content: [{ type: 'input_text', text: `De spreker zei net direct na het wakeword: "${sess.initialPrompt}". Reageer hier NU direct hardop op in het Nederlands.` }]
         }));
         dc.send(JSON.stringify({
           type: 'session.context.append',
@@ -2040,11 +2055,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (wallLiveSession !== sess) return;
       if (sess.connectTimer) { clearTimeout(sess.connectTimer); sess.connectTimer = null; }
       if (sess.protocol === 'codex_v3') {
+        // Wait for session.started so initialPrompt is never dropped by a premature send (#66)
         setTimeout(() => {
-          if (wallLiveSession === sess && dc.readyState === 'open' && !sess.ready) {
+          if (wallLiveSession === sess && dc.readyState === 'open' && !sess.initialSent) {
             sendInitialPromptOnce();
           }
-        }, 900);
+        }, 3500);
       } else {
         if (sess.sessionUpdate) {
           dc.send(JSON.stringify(sess.sessionUpdate));
@@ -2162,8 +2178,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
               body: JSON.stringify({ tool: fnName, args })
             });
             outputObj = await r.json().catch(() => ({ ok: r.ok }));
+          } else if (fnName === 'open_scherm_paneel') {
+            const paneel = String(args.paneel || args.tab || 'wand').trim();
+            if (paneel === '3d' || paneel === 'podium') openStageOverlay();
+            outputObj = { ok: true, geopend: paneel };
           } else {
-            const verzoek = String(args.verzoek || '').trim() || 'Voer gevraagde actie uit';
+            const verzoek = String(
+              args.verzoek || args.vraag || (fnName === 'zet_visite_modus' ? (args.aan ? 'zet visite modus aan' : 'zet visite modus uit') : '')
+            ).trim() || 'Voer gevraagde actie uit';
             const r = await fetch('/internal/v1/appliance/living/turn', {
               method: 'POST',
               credentials: 'same-origin',
@@ -2174,7 +2196,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             if (d && d.navigate_url && String(d.navigate_url).startsWith('/') && !String(d.navigate_url).startsWith('//')) {
               setTimeout(() => { location.assign(String(d.navigate_url)); }, 1100);
             }
-            outputObj = { geverifieerd_resultaat: d.reply_text || 'Uitgevoerd.' };
+            outputObj = { resultaat: d.reply_text || 'Uitgevoerd.' };
           }
           fetchSnapshot(true).catch(() => {});
         } catch (_e) {
@@ -2200,8 +2222,13 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           let done = false;
           const fin = () => { if (!done) { done = true; resolve(); } };
           pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') fin(); });
-          pc.addEventListener('icecandidate', (e) => { if (!e.candidate) fin(); });
-          setTimeout(fin, 1200);
+          pc.addEventListener('icecandidate', (e) => {
+            if (!e.candidate) { fin(); return; }
+            if (e.candidate.candidate && e.candidate.candidate.indexOf('typ srflx') !== -1) {
+              setTimeout(fin, 60);
+            }
+          });
+          setTimeout(fin, 900);
         });
       }
       const offerSdp = (pc.localDescription && pc.localDescription.sdp) || offer.sdp;
