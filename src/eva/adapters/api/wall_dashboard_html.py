@@ -1764,7 +1764,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         window.speechSynthesis.cancel();
         await new Promise((resolve) => {
           const u = new SpeechSynthesisUtterance(fallbackText);
-          u.lang = 'nl-NL';
+          u.lang = (snapshot && snapshot.language) || 'nl-NL';
           u.onend = resolve;
           u.onerror = resolve;
           window.speechSynthesis.speak(u);
@@ -2033,10 +2033,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       }, 9500);
       $('eva-voice-status').textContent = `🎙️ "${sess.initialPrompt}"`;
       if (sess.protocol === 'codex_v3') {
+        const activeLang = (snapshot && snapshot.language) || 'nl-NL';
+        const commentaryText = activeLang.toLowerCase().startsWith('nl')
+          ? `De spreker zei net in het Nederlands direct na het wakeword: "${sess.initialPrompt}". Reageer hier NU direct hardop op — uitsluitend in natuurlijk Nederlands (Nederland), nooit in het Engels.`
+          : `The speaker just said right after the wake word: "${sess.initialPrompt}". Respond aloud immediately and exclusively in ${activeLang}.`;
         dc.send(JSON.stringify({
           type: 'session.context.append',
           channel: 'commentary',
-          content: [{ type: 'input_text', text: `De spreker zei net in het Nederlands direct na het wakeword: "${sess.initialPrompt}". Reageer hier NU direct hardop op — uitsluitend in natuurlijk Nederlands (Nederland), nooit in het Engels.` }]
+          content: [{ type: 'input_text', text: commentaryText }]
         }));
         dc.send(JSON.stringify({
           type: 'session.context.append',
@@ -2297,7 +2301,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (!SR || wakeSr) return;
     try {
       const sr = new SR();
-      sr.lang = 'nl-NL';
+      sr.lang = (snapshot && snapshot.language) || 'nl-NL';
       sr.continuous = true;
       sr.interimResults = true;
       sr.maxAlternatives = 1;

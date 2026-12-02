@@ -14,6 +14,7 @@ from __future__ import annotations
 import atexit
 import asyncio
 from collections import OrderedDict
+from dataclasses import dataclass
 import hmac
 import http.client
 import http.server
@@ -278,13 +279,20 @@ def split_spoken_dutch_chunks(text: str, *, max_chunk_chars: int = 440) -> list[
     return chunks
 
 
-def synthesize_neural_dutch_mp3(text: str, *, voice: str = "nl-NL-FennaNeural") -> tuple[bytes, str] | None:
-    """Synthesize warm, natural female Dutch neural audio (`nl-NL-FennaNeural`) across sentence chunks with bounded RAM cache."""
+def synthesize_neural_dutch_mp3(
+    text: str,
+    *,
+    voice: str | None = None,
+    language: str | None = None,
+) -> tuple[bytes, str] | None:
+    """Synthesize warm, natural neural speech audio matched to the configured household language with bounded RAM cache."""
+    lang_profile = resolve_language_profile(language)
+    primary_voice = (voice or "").strip() or lang_profile.tts_voice
     chunks_txt = split_spoken_dutch_chunks(text, max_chunk_chars=650)
     if not chunks_txt:
         return None
     full_key = " ".join(chunks_txt)
-    cache_key = f"{voice}:{full_key}"
+    cache_key = f"{primary_voice}:{full_key}"
     with _NEURAL_TTS_CACHE_LOCK:
         cached = _NEURAL_TTS_CACHE.get(cache_key)
         if cached is not None:
@@ -295,9 +303,9 @@ def synthesize_neural_dutch_mp3(text: str, *, voice: str = "nl-NL-FennaNeural") 
     try:
         import edge_tts
 
-        voices_to_try = [voice]
-        if "nl-NL-ColetteNeural" not in voices_to_try:
-            voices_to_try.append("nl-NL-ColetteNeural")
+        voices_to_try = [primary_voice]
+        if lang_profile.tts_fallback_voice and lang_profile.tts_fallback_voice not in voices_to_try:
+            voices_to_try.append(lang_profile.tts_fallback_voice)
         for cand_voice in voices_to_try:
             try:
                 async def _synth_bytes(v_name: str = cand_voice) -> bytes:
@@ -368,6 +376,22 @@ def _load_live_character_voice_fallback() -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
+@dataclass(frozen=True)
+class LanguageProfile:
+    code: str
+    short_code: str
+    label: str
+    native_name: str
+    tts_voice: str
+    tts_fallback_voice: str
+    wake_prompt: str
+    lock_top: str
+    lock_bottom: str
+    primer_user: str
+    primer_assistant_tpl: str
+    openai_tts_instruction: str
+
+
 _DUTCH_LANGUAGE_LOCK_TOP = (
     "HARD VERPLICHTE TAALREGEL: Je spreekt ALTIJD en UITSLUITEND vloeiend, natuurlijk Nederlands "
     "(Nederland, nl-NL) met authentieke Nederlandse uitspraak — NOOIT Engels en NOOIT een Engels accent, "
@@ -377,25 +401,192 @@ _DUTCH_LANGUAGE_LOCK_BOTTOM = (
     "HERINNERING TAAL: Spreek elke beurt uitsluitend in natuurlijk Nederlands (Nederland, nl-NL), nooit in het Engels."
 )
 
+SUPPORTED_LANGUAGE_PROFILES: tuple[LanguageProfile, ...] = (
+    LanguageProfile(
+        code="nl-NL",
+        short_code="nl",
+        label="Nederlands (Nederland)",
+        native_name="Nederlands",
+        tts_voice="nl-NL-FennaNeural",
+        tts_fallback_voice="nl-NL-ColetteNeural",
+        wake_prompt="Nederlands gesprek met Eva, niet even.",
+        lock_top=_DUTCH_LANGUAGE_LOCK_TOP,
+        lock_bottom=_DUTCH_LANGUAGE_LOCK_BOTTOM,
+        primer_user="Hey Eva, hoor je mij?",
+        primer_assistant_tpl="Hoi {owner}! Ja hoor, ik hoor je luid en duidelijk — zeg het maar.",
+        openai_tts_instruction="Spreek warm, helder en natuurlijk Nederlands (Nederland).",
+    ),
+    LanguageProfile(
+        code="en-US",
+        short_code="en",
+        label="English (United States)",
+        native_name="English",
+        tts_voice="en-US-JennyNeural",
+        tts_fallback_voice="en-US-AriaNeural",
+        wake_prompt="English conversation with Eva.",
+        lock_top=(
+            "STRICT LANGUAGE RULE: Always speak ONLY fluent, natural English (en-US) with authentic pronunciation. "
+            "Never switch to Dutch or another language unless explicitly asked."
+        ),
+        lock_bottom="LANGUAGE REMINDER: Respond on every turn exclusively in natural English (en-US).",
+        primer_user="Hey Eva, can you hear me?",
+        primer_assistant_tpl="Hey {owner}! Loud and clear — what's up?",
+        openai_tts_instruction="Speak warm, clear, natural American English (en-US).",
+    ),
+    LanguageProfile(
+        code="en-GB",
+        short_code="en",
+        label="English (United Kingdom)",
+        native_name="English (UK)",
+        tts_voice="en-GB-SoniaNeural",
+        tts_fallback_voice="en-GB-LibbyNeural",
+        wake_prompt="English conversation with Eva.",
+        lock_top=(
+            "STRICT LANGUAGE RULE: Always speak ONLY fluent, natural British English (en-GB) with authentic pronunciation. "
+            "Never switch to Dutch or another language unless explicitly asked."
+        ),
+        lock_bottom="LANGUAGE REMINDER: Respond on every turn exclusively in natural British English (en-GB).",
+        primer_user="Hey Eva, can you hear me?",
+        primer_assistant_tpl="Hi {owner}! Loud and clear — go ahead.",
+        openai_tts_instruction="Speak warm, clear, natural British English (en-GB).",
+    ),
+    LanguageProfile(
+        code="de-DE",
+        short_code="de",
+        label="Deutsch (Deutschland)",
+        native_name="Deutsch",
+        tts_voice="de-DE-KatjaNeural",
+        tts_fallback_voice="de-DE-AmalaNeural",
+        wake_prompt="Deutsches Gespräch mit Eva.",
+        lock_top=(
+            "STRIKTE SPRACHREGEL: Sprich IMMER und AUSSCHLIESSLICH fließendes, natürliches Deutsch (de-DE) "
+            "mit authentischer Aussprache — niemals Englisch oder Niederländisch."
+        ),
+        lock_bottom="SPRACHERINNERUNG: Antworte in jeder Runde ausschließlich auf natürlichem Deutsch (de-DE).",
+        primer_user="Hey Eva, hörst du mich?",
+        primer_assistant_tpl="Hi {owner}! Ja klar, ich höre dich gut — sag einfach Bescheid.",
+        openai_tts_instruction="Sprich warmes, klares und natürliches Deutsch (de-DE).",
+    ),
+    LanguageProfile(
+        code="fr-FR",
+        short_code="fr",
+        label="Français (France)",
+        native_name="Français",
+        tts_voice="fr-FR-DeniseNeural",
+        tts_fallback_voice="fr-FR-EloiseNeural",
+        wake_prompt="Conversation en français avec Eva.",
+        lock_top=(
+            "RÈGLE DE LANGUE STRICTE : Parle TOUJOURS et UNIQUEMENT en français naturel et fluide (fr-FR) "
+            "avec une prononciation authentique — jamais en anglais ni en néerlandais."
+        ),
+        lock_bottom="RAPPEL LANGUE : Réponds à chaque tour uniquement en français naturel (fr-FR).",
+        primer_user="Hey Eva, tu m'entends ?",
+        primer_assistant_tpl="Salut {owner} ! Oui, je t'entends très bien — je t'écoute.",
+        openai_tts_instruction="Parle un français naturel, chaleureux et clair (fr-FR).",
+    ),
+    LanguageProfile(
+        code="es-ES",
+        short_code="es",
+        label="Español (España)",
+        native_name="Español",
+        tts_voice="es-ES-ElviraNeural",
+        tts_fallback_voice="es-ES-AbrilNeural",
+        wake_prompt="Conversación en español con Eva.",
+        lock_top=(
+            "REGLA ESTRICTA DE IDIOMA: Habla SIEMPRE y EXCLUSIVAMENTE español natural y fluido (es-ES) "
+            "con pronunciación auténtica — nunca en inglés ni en neerlandés."
+        ),
+        lock_bottom="RECORDATORIO DE IDIOMA: Responde en cada turno exclusivamente en español natural (es-ES).",
+        primer_user="Hey Eva, ¿me escuchas?",
+        primer_assistant_tpl="¡Hola {owner}! Sí, te escucho perfectamente — dime.",
+        openai_tts_instruction="Habla un español natural, cálido y claro (es-ES).",
+    ),
+)
+
+_LANGUAGE_BY_CODE: dict[str, LanguageProfile] = {p.code.lower(): p for p in SUPPORTED_LANGUAGE_PROFILES}
+_LANGUAGE_BY_SHORT: dict[str, LanguageProfile] = {
+    "nl": SUPPORTED_LANGUAGE_PROFILES[0],
+    "en": SUPPORTED_LANGUAGE_PROFILES[1],
+    "de": SUPPORTED_LANGUAGE_PROFILES[3],
+    "fr": SUPPORTED_LANGUAGE_PROFILES[4],
+    "es": SUPPORTED_LANGUAGE_PROFILES[5],
+}
+
+SUPPORTED_LANGUAGES_PUBLIC: tuple[dict[str, str], ...] = tuple(
+    {"code": p.code, "short_code": p.short_code, "label": p.label, "native_name": p.native_name}
+    for p in SUPPORTED_LANGUAGE_PROFILES
+)
+
+
+def resolve_language_profile(language: str | None) -> LanguageProfile:
+    """Resolve a BCP-47 locale (`nl-NL`, `en-US`, `de-DE`, ...) to its voice, TTS, and wake-word profile."""
+    raw = (language or "").strip().replace("_", "-")
+    if not raw:
+        return SUPPORTED_LANGUAGE_PROFILES[0]
+    exact = _LANGUAGE_BY_CODE.get(raw.lower())
+    if exact is not None:
+        return exact
+    short = raw.split("-", 1)[0].lower()
+    by_short = _LANGUAGE_BY_SHORT.get(short)
+    if by_short is not None:
+        return by_short
+    safe_short = re.sub(r"[^a-z]+", "", short)[:4] or "en"
+    safe_code = re.sub(r"[^a-zA-Z0-9-]+", "", raw)[:16] or "en-US"
+    return LanguageProfile(
+        code=safe_code,
+        short_code=safe_short,
+        label=safe_code,
+        native_name=safe_code,
+        tts_voice="en-US-JennyNeural",
+        tts_fallback_voice="en-US-AriaNeural",
+        wake_prompt=f"Conversation with Eva ({safe_code}).",
+        lock_top=(
+            f"STRICT LANGUAGE RULE: Always speak ONLY fluent, natural {safe_code} with authentic pronunciation. "
+            "Never switch languages unless explicitly asked."
+        ),
+        lock_bottom=f"LANGUAGE REMINDER: Respond on every turn exclusively in natural {safe_code}.",
+        primer_user="Hey Eva?",
+        primer_assistant_tpl="Hi {owner}! I'm listening.",
+        openai_tts_instruction=f"Speak warm, clear, natural {safe_code}.",
+    )
+
+
+def _snapshot_language(stage_snapshot: Mapping[str, Any] | None) -> LanguageProfile:
+    snap = stage_snapshot or {}
+    hh = snap.get("household") or {}
+    eva = snap.get("eva") or {}
+    live_char = _load_live_character_voice_fallback()
+    raw = (
+        (hh.get("language") if isinstance(hh, Mapping) else None)
+        or (eva.get("language") if isinstance(eva, Mapping) else None)
+        or live_char.get("language")
+        or "nl-NL"
+    )
+    return resolve_language_profile(str(raw))
+
 
 def build_codex_v3_dutch_initial_items(stage_snapshot: Mapping[str, Any] | None = None) -> list[dict[str, str]]:
-    """Anchor Codex `v3` Frameless Bidi sessions in Dutch (`nl-NL`) before the first live audio frame arrives."""
+    """Anchor Codex `v3` Frameless Bidi sessions in the configured household language before live audio starts."""
     hh = (stage_snapshot or {}).get("household") or {}
     owner_name = str(hh.get("owner_name") or "Jaap").strip() or "Jaap"
+    lang = _snapshot_language(stage_snapshot)
     return [
         {
             "role": "developer",
-            "text": _DUTCH_LANGUAGE_LOCK_TOP,
+            "text": lang.lock_top,
         },
         {
             "role": "user",
-            "text": "Hey Eva, hoor je mij?",
+            "text": lang.primer_user,
         },
         {
             "role": "assistant",
-            "text": f"Hoi {owner_name}! Ja hoor, ik hoor je luid en duidelijk — zeg het maar.",
+            "text": lang.primer_assistant_tpl.format(owner=owner_name),
         },
     ]
+
+
+build_codex_v3_initial_items = build_codex_v3_dutch_initial_items
 
 
 def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
@@ -474,8 +665,9 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         else ("module AAN (klaar om te koppelen)" if hv_info.get("enabled") else "module staat nog UIT")
     )
 
+    lang_profile = _snapshot_language(stage_snapshot)
     lines = [
-        _DUTCH_LANGUAGE_LOCK_TOP,
+        lang_profile.lock_top,
         f"Je bent {eva_name}, de levende, warme en slimme digitale huisgenoot van {owner_name}{fam_str}.",
         f"Karakter & spreekstijl: {temperament}. Stemkwaliteit & klankprofiel: {voice_qualities}. Humor: {humour}.",
         *([f"JOUW KARAKTERKERN: {persona_summary}"] if persona_summary else []),
@@ -504,7 +696,7 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         )
     if rules:
         lines.append("Actieve huisafspraken: " + "; ".join(rules))
-    lines.append(_DUTCH_LANGUAGE_LOCK_BOTTOM)
+    lines.append(lang_profile.lock_bottom)
     return "\n".join(lines)
 
 
@@ -531,8 +723,9 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     rules = [str(r) for r in (hh.get("custom_rules") or [])[:8]]
     guest_on = bool(hh.get("guest_mode_active", False))
 
+    lang_profile = _snapshot_language(stage_snapshot)
     lines = [
-        _DUTCH_LANGUAGE_LOCK_TOP,
+        lang_profile.lock_top,
         f"Je bent {eva_name}, de warme, vlotte digitale huisgenoot van {owner_name}{fam_str}.",
         f"Karakter: {temperament}. Stemprofiel & klank: {voice_qualities}. Humor: {humour}.",
         *([f"Karakterkern: {persona_summary}"] if persona_summary else []),
@@ -554,7 +747,7 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         lines.append("LET OP: Visite-modus (Privéschild) staat AAN — deel geen privézaken of agenda's hardop.")
     if rules:
         lines.append("Actieve huisafspraken: " + "; ".join(rules))
-    lines.append(_DUTCH_LANGUAGE_LOCK_BOTTOM)
+    lines.append(lang_profile.lock_bottom)
     return "\n".join(lines)
 
 
@@ -1624,6 +1817,7 @@ class RealtimeVoiceHub:
             "interrupt_response": True,
         }
 
+        lang_short = _snapshot_language(stage_snapshot).short_code
         # OpenAI Realtime GA schema (used by Codex `v3` WebRTC)
         session_update_ga = {
             "type": "session.update",
@@ -1633,7 +1827,7 @@ class RealtimeVoiceHub:
                 "audio": {
                     "input": {
                         "noise_reduction": nr_cfg,
-                        "transcription": {"model": "gpt-4o-mini-transcribe", "language": "nl"},
+                        "transcription": {"model": "gpt-4o-mini-transcribe", "language": lang_short},
                         "turn_detection": fast_vad,
                     }
                 },
@@ -1648,7 +1842,7 @@ class RealtimeVoiceHub:
                 "instructions": instructions,
                 "voice": safe_voice,
                 "input_audio_noise_reduction": nr_cfg,
-                "input_audio_transcription": {"model": "gpt-4o-mini-transcribe", "language": "nl"},
+                "input_audio_transcription": {"model": "gpt-4o-mini-transcribe", "language": lang_short},
                 "turn_detection": fast_vad,
                 "tools": tools,
                 "tool_choice": "auto",

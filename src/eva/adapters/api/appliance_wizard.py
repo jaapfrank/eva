@@ -360,7 +360,17 @@ _APP_HTML = """<!doctype html>
         <div class="field"><label for="family-members">Gezinsleden (optioneel, komma-gescheiden)</label><input id="family-members" placeholder="bijv. Lola"></div>
         <div class="field"><label for="install-name">Naam van deze plek</label><input id="install-name" maxlength="80" value="Eva thuis"></div>
         <div class="grid2">
-          <div class="field"><label for="profile-lang">Taal</label><input id="profile-lang" value="nl-NL"></div>
+          <div class="field">
+            <label for="profile-lang">Taal / Language</label>
+            <select id="profile-lang">
+              <option value="nl-NL">Nederlands (Nederland)</option>
+              <option value="en-US">English (United States)</option>
+              <option value="en-GB">English (United Kingdom)</option>
+              <option value="de-DE">Deutsch (Deutschland)</option>
+              <option value="fr-FR">Français (France)</option>
+              <option value="es-ES">Español (España)</option>
+            </select>
+          </div>
           <div class="field"><label for="profile-tz">Tijdzone</label><input id="profile-tz" value="Europe/Amsterdam"></div>
         </div>
       </div>
@@ -674,7 +684,15 @@ _APP_HTML = """<!doctype html>
     $('owner-name').value = snap.profile.owner_name || '';
     $('family-members').value = (snap.profile.family_members || []).join(', ');
     $('install-name').value = snap.profile.installation_name || 'Eva thuis';
-    $('profile-lang').value = snap.profile.language || 'nl-NL';
+    const curLang = snap.profile.language || 'nl-NL';
+    const langSel = $('profile-lang');
+    if (langSel && !Array.from(langSel.options).some((o) => o.value === curLang)) {
+      const opt = document.createElement('option');
+      opt.value = curLang;
+      opt.textContent = curLang;
+      langSel.appendChild(opt);
+    }
+    langSel.value = curLang;
     $('profile-tz').value = snap.profile.time_zone || 'Europe/Amsterdam';
     const hw = snap.hardware;
     $('hw-detected').textContent = `${hw.hostname} · ${hw.architecture} · ${hw.cpu_count} cores · ${hw.ram_gib} GB RAM · ${hw.disk_free_gib} GB vrije schijf (aanbevolen: ${hw.recommended_tier})`;
@@ -1620,6 +1638,12 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
     def get_status(request: Request) -> JSONResponse:
         _require_session(request)
         return _call(service.status_snapshot)
+
+    @app.post("/internal/v1/appliance/language")
+    async def post_language(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(service.save_language_preference, await _read_json(request))
 
     @app.post("/internal/v1/appliance/profile")
     async def post_profile(request: Request) -> JSONResponse:

@@ -86,9 +86,11 @@ from eva.operations.appliance_mcp_gateway import (
 )
 from eva.operations.appliance_realtime_voice import (
     REALTIME_MODEL_CATALOG,
+    SUPPORTED_LANGUAGES_PUBLIC,
     RealtimeVoiceHub,
     VALID_REALTIME_MODELS,
     pick_dutch_filler_phrase,
+    resolve_language_profile,
     run_gemini_live_bridge,
     synthesize_neural_dutch_mp3,
 )
@@ -1387,11 +1389,38 @@ class ApplianceSetupService:
     # Step 1: Owner profile & hardware
     # ------------------------------------------------------------------
 
+    def save_language_preference(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Save the household's preferred language during first-run setup or settings and sync character/voice."""
+        raw_lang = str(payload.get("language") or "").strip()
+        if not raw_lang or len(raw_lang) > 24:
+            raise ApplianceSetupError("kies een geldige taal (bijv. nl-NL, en-US, de-DE)")
+        lang_profile = resolve_language_profile(raw_lang)
+        state = self._load_state()
+        state["profile"]["language"] = lang_profile.code
+        self._save_state(state)
+        character = self._load_character()
+        character["language"] = lang_profile.code
+        character.pop("pack_version", None)
+        character.pop("can_rollback", None)
+        _write_json_private(self._character_path(), character)
+        self._write_live_character_projection(character, state)
+        self._sync_household_head_settings()
+        self._refresh_core_identity_async()
+        return {
+            "ok": True,
+            "language": lang_profile.code,
+            "short_code": lang_profile.short_code,
+            "label": lang_profile.label,
+            "supported_languages": list(SUPPORTED_LANGUAGES_PUBLIC),
+        }
+
     def save_profile_and_hardware(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         state = self._load_state()
         owner_name = str(payload.get("owner_name", "")).strip()
         installation_name = str(payload.get("installation_name", "Eva thuis")).strip()
-        language = str(payload.get("language", "nl-NL")).strip() or "nl-NL"
+        existing_lang = str(state.get("profile", {}).get("language") or "nl-NL").strip() or "nl-NL"
+        raw_lang = str(payload.get("language") or existing_lang).strip() or existing_lang
+        language = resolve_language_profile(raw_lang).code
         time_zone = str(payload.get("time_zone", "Europe/Amsterdam")).strip() or "Europe/Amsterdam"
         raw_family = payload.get("family_members", [])
         if isinstance(raw_family, str):
@@ -1423,6 +1452,13 @@ class ApplianceSetupService:
         }
         state["hardware"]["tier"] = tier
         self._save_state(state)
+        character = self._load_character()
+        if character.get("language") != language:
+            character["language"] = language
+            character.pop("pack_version", None)
+            character.pop("can_rollback", None)
+            _write_json_private(self._character_path(), character)
+            self._write_live_character_projection(character, state)
         self._write_budget_file(state)
         self._sync_household_head_settings()
         self._refresh_core_identity_async()
@@ -4624,6 +4660,8 @@ class ApplianceSetupService:
             "household": {
                 "owner_name": state["profile"].get("owner_name", "Jaap"),
                 "installation_name": state["profile"].get("installation_name", "Eva thuis"),
+                "language": resolve_language_profile(str(state["profile"].get("language") or "nl-NL")).code,
+                "supported_languages": list(SUPPORTED_LANGUAGES_PUBLIC),
                 "family_members": list(state["profile"].get("family_members") or []),
                 "members": members_out,
                 "custom_rules": user_rules,
@@ -5289,8 +5327,10 @@ class ApplianceSetupService:
         conv_entity_id: str,
         old_entry_ids: list[str],
         states_list: list[dict[str, Any]] | None = None,
+        language: str = "nl-NL",
     ) -> dict[str, Any]:
         """Build or update Home Assistant's complete 'Eva2' Assist voice pipeline (STT -> Eva -> TTS + Wake Word) via WS."""
+        lang_short = resolve_language_profile(language).short_code
         out: dict[str, Any] = {
             "synced": False,
             "pipeline_id": "",
@@ -5330,7 +5370,7 @@ class ApplianceSetupService:
                 if not eid.startswith("tts.") or r.get("state") == "unavailable":
                     continue
                 langs = (r.get("attributes") or {}).get("supported_languages") or []
-                if any(str(x).lower().startswith("nl") for x in langs):
+                if any(str(x).lower().startswith(lang_short) for x in langs):
                     return eid
             return tts_cands[0] if tts_cands else None
 
@@ -5477,13 +5517,13 @@ class ApplianceSetupService:
                         "type": "assist_pipeline/pipeline/update",
                         "pipeline_id": p["id"],
                         "name": pname or "Eva2",
-                        "language": "nl",
+                        "language": lang_short,
                         "conversation_engine": conv_entity_id,
-                        "conversation_language": "nl",
+                        "conversation_language": lang_short,
                         "stt_engine": stt_e,
-                        "stt_language": (p.get("stt_language") or "nl") if stt_e else None,
+                        "stt_language": (p.get("stt_language") or lang_short) if stt_e else None,
                         "tts_engine": tts_e,
-                        "tts_language": (p.get("tts_language") or "nl") if tts_e else None,
+                        "tts_language": (p.get("tts_language") or lang_short) if tts_e else None,
                         "tts_voice": p.get("tts_voice"),
                         "wake_word_entity": ww_e,
                         "wake_word_id": ww_id,
@@ -5518,13 +5558,13 @@ class ApplianceSetupService:
                     "id": msg_id,
                     "type": "assist_pipeline/pipeline/create",
                     "name": "Eva2",
-                    "language": "nl",
+                    "language": lang_short,
                     "conversation_engine": conv_entity_id,
-                    "conversation_language": "nl",
+                    "conversation_language": lang_short,
                     "stt_engine": stt_e,
-                    "stt_language": (tmpl.get("stt_language") if isinstance(tmpl, dict) and tmpl.get("stt_language") else "nl") if stt_e else None,
+                    "stt_language": (tmpl.get("stt_language") if isinstance(tmpl, dict) and tmpl.get("stt_language") else lang_short) if stt_e else None,
                     "tts_engine": tts_e,
-                    "tts_language": (tmpl.get("tts_language") if isinstance(tmpl, dict) and tmpl.get("tts_language") else "nl") if tts_e else None,
+                    "tts_language": (tmpl.get("tts_language") if isinstance(tmpl, dict) and tmpl.get("tts_language") else lang_short) if tts_e else None,
                     "tts_voice": tmpl.get("tts_voice") if isinstance(tmpl, dict) else None,
                     "wake_word_entity": ww_e,
                     "wake_word_id": ww_id,
@@ -5687,6 +5727,7 @@ class ApplianceSetupService:
             conv_entity_id=conv_entity_id or "conversation.eva2",
             old_entry_ids=old_entry_ids,
             states_list=states_list if isinstance(states_list, list) else None,
+            language=str(self._load_state().get("profile", {}).get("language") or "nl-NL"),
         )
         pipeline_synced = bool(pl_info.get("synced")) if isinstance(pl_info, dict) else bool(pl_info)
 
@@ -8062,17 +8103,20 @@ class ApplianceSetupService:
         }
 
     def synthesize_living_speech(self, text: str) -> tuple[bytes, str] | None:
-        """Synthesize natural spoken Dutch audio via cached `nl-NL-FennaNeural` or configured cloud TTS."""
+        """Synthesize natural spoken audio matched to the configured household language via Edge TTS or cloud TTS."""
         clean_text = re.sub(r"\s+", " ", (text or "").strip())[:1400]
         if not clean_text:
             return None
+        lang_profile = resolve_language_profile(
+            str(self._load_state().get("profile", {}).get("language") or "nl-NL")
+        )
 
-        # 1. Primary: Warm Dutch neural female voice (`nl-NL-FennaNeural` / `nl-NL-ColetteNeural`, <1ms from LRU RAM cache!)
-        neural = synthesize_neural_dutch_mp3(clean_text, voice="nl-NL-FennaNeural")
+        # 1. Primary: Neural female voice matched to the configured household language (<1ms from LRU RAM cache!)
+        neural = synthesize_neural_dutch_mp3(clean_text, language=lang_profile.code)
         if neural is not None:
             return neural
 
-        # 2. Fallback: Direct OpenAI Nederlandstalige `gpt-4o-mini-tts` (`marin`) if an active api.openai.com key is stored
+        # 2. Fallback: Direct OpenAI `gpt-4o-mini-tts` (`marin`) if an active api.openai.com key is stored
         try:
             api_key = self._find_realtime_api_key("openai") or ""
             if api_key:
@@ -8082,7 +8126,7 @@ class ApplianceSetupService:
                         {
                             "model": "gpt-4o-mini-tts",
                             "voice": "marin",
-                            "instructions": "Spreek warm, helder en natuurlijk Nederlands (Nederland).",
+                            "instructions": lang_profile.openai_tts_instruction,
                             "input": clean_text,
                             "response_format": "mp3",
                         }
@@ -8246,6 +8290,7 @@ class ApplianceSetupService:
             },
             "household": {
                 "owner_name": str(state["profile"].get("owner_name") or "Jaap"),
+                "language": resolve_language_profile(str(state["profile"].get("language") or "nl-NL")).code,
                 "family_members": list(state["profile"].get("family_members") or []),
                 "custom_rules": user_rules,
                 "guest_mode_active": bool(state.get("guest_mode_active", False)),
@@ -8436,9 +8481,16 @@ class ApplianceSetupService:
         return "Ik pak het meteen voor je op en laat het je zo horen zodra het klaar is!"
 
     def check_wake_audio(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Verify a short local speech burst for 'Hé Eva' offline via Vosk NL (`0` cloud tokens)."""
+        """Verify a short local speech burst for 'Hey Eva' offline via local Silero + Whisper (`0` cloud tokens)."""
         pcm_b64 = str(payload.get("audio_pcm_b64") or "")
-        res = self._wake_daemon.check_pcm16_b64(pcm_b64)
+        lang_profile = resolve_language_profile(
+            str(self._load_state().get("profile", {}).get("language") or "nl-NL")
+        )
+        res = self._wake_daemon.check_pcm16_b64(
+            pcm_b64,
+            language=lang_profile.short_code,
+            initial_prompt=lang_profile.wake_prompt,
+        )
         client_tag = re.sub(r"[^a-zA-Z0-9_.-]+", "", str(payload.get("client_id") or "anon"))[:32] or "anon"
         if not self.dry_run_apply:
             peak_val = 0
@@ -9608,6 +9660,7 @@ class ApplianceSetupService:
             installation_name=installation_name,
         )
         snap["server_boot_id"] = self._server_boot_id
+        snap["language"] = resolve_language_profile(str(state["profile"].get("language") or "nl-NL")).code
         return snap
 
     def update_wall_dashboard_config(self, payload: Mapping[str, Any]) -> dict[str, Any]:
