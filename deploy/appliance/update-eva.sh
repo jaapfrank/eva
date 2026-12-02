@@ -348,3 +348,16 @@ if mp_dir.is_dir() and os.environ.get("AFTER_SHA_ENV"):
 fi
 
 echo "==> Klaar! Eva staat op versie $AFTER_SHA (was $BEFORE_SHA)."
+
+# Live-realiteitscheck (#71): altijd luid rapporteren, nooit stilzwijgend inslikken
+if [ -n "${EVA_PY:-}" ] && [ -f "$EVA_REPO_DIR/src/tools/check_live_eva_reality.py" ]; then
+  sleep 2
+  "$EVA_PY" "$EVA_REPO_DIR/src/tools/check_live_eva_reality.py" \
+    --repo-root "$EVA_REPO_DIR" \
+    --runtime-root /var/lib/eva2-local \
+    --warn-only
+  if [ -f /var/lib/eva2-local/work/model-providers/live-reality-check.json ]; then
+    chown "$EVA_USER:$EVA_GROUP" /var/lib/eva2-local/work/model-providers/live-reality-check.json 2>/dev/null || true
+    chmod 0600 /var/lib/eva2-local/work/model-providers/live-reality-check.json 2>/dev/null || true
+  fi
+fi

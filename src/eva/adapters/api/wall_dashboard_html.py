@@ -731,6 +731,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     <div class="drawer-section" id="wall-system-section">
       <h3>Systeem &amp; Services</h3>
       <div id="sys-status-line" style="font-size:0.82rem;color:var(--muted);">Versie en service-status laden…</div>
+      <div id="sys-reality-badges" class="pill-row" style="margin:6px 0 8px 0;"></div>
       <div class="pill-row">
         <button type="button" class="btn btn-sm" id="sys-reload-page-btn">🔄 Scherm herladen</button>
         <button type="button" class="btn btn-sm" id="sys-restart-services-btn">🛠️ Services herstarten</button>
@@ -939,6 +940,23 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       }
     } catch (_e) {
       line.textContent = 'Kon versie niet ophalen.';
+    }
+    const badges = $('sys-reality-badges');
+    if (badges) {
+      try {
+        const rr = await fetch('/internal/v1/appliance/reality-check', { credentials: 'same-origin', cache: 'no-store' });
+        const rd = rr.ok ? await rr.json() : null;
+        const gates = (rd && rd.gates) || {};
+        const keys = Object.keys(gates);
+        if (keys.length) {
+          badges.innerHTML = keys.map((k) => {
+            const g = gates[k] || {};
+            const dot = g.ok ? '🟢' : '🔴';
+            const title = escapeHtml((g.summary || '') + (g.issues && g.issues.length ? ' — ' + g.issues.join('; ') : ''));
+            return `<span class="pill" title="${title}">${dot} ${escapeHtml(g.label || k)}</span>`;
+          }).join('');
+        }
+      } catch (_e) {}
     }
   }
 

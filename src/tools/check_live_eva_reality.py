@@ -1,0 +1,438 @@
+"""Zero-mock post-deploy live reality verifier for Eva2 (#71).
+
+Runs directly on the installed host (`/opt/eva2`, `/var/lib/eva2-local`) using
+Python stdlib only (no heavy imports) and reports honest PASS/FAIL gates across:
+  1. deploy_parity         - git HEAD matches synced commit, core units active, 0 orphan codex
+  2. rust_edge_active      - eva-edge-rs & libeva_native_rs.so installed and actually running
+  3. resources_idle_budget - total Eva + Docker RSS and idle wake-word CPU/RAM within bounds
+  4. voice_and_transport   - live HTTP/TLS/Wyoming sockets + no codex_v3 900ms silence race
+  5. proactive_and_tokens  - WILL token burn bounded, mandate & Telegram delivery unblocked
+  6. brain_and_persona     - live character active, style_mirror intact, 0 recent Core crashes
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+import urllib.error
+import urllib.request
+
+CONTRACT = "EvaLiveRealityCheck/v1"
+
+
+def _run(cmd: list[str], *, timeout: float = 8.0) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 127, "", str(exc)
+
+
+def _tcp_open(host: str, port: int, *, timeout: float = 2.0, tls: bool = False) -> tuple[bool, str]:
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            if tls:
+                ctx = ssl.create_default_context()
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+                with ctx.wrap_socket(sock, server_hostname=host):
+                    return True, "tls_ok"
+            return True, "tcp_ok"
+    except OSError as exc:
+        return False, str(exc)
+
+
+def _http_status(url: str, *, timeout: float = 2.5) -> tuple[int, str]:
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return int(resp.status), "ok"
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), f"http_{exc.code}"
+    except Exception as exc:
+        return 0, str(exc)
+
+
+def _atomic_write_json_0600(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=".reality-", suffix=".tmp", dir=str(path.parent))
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        os.write(fd, raw)
+        os.close(fd)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _parse_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def check_deploy_parity(repo_root: Path, runtime_root: Path) -> dict[str, Any]:
+    issues: list[str] = []
+    rc, head, _ = _run(["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"])
+    head = head if rc == 0 else "unknown"
+    sync_file = runtime_root / "work" / "model-providers" / "last-synced-commit.txt"
+    synced = sync_file.read_text(encoding="utf-8", errors="replace").strip() if sync_file.is_file() else ""
+    if synced and head != "unknown" and not head.startswith(synced[:7]) and not synced.startswith(head[:7]):
+        issues.append(f"git HEAD {head} != synced {synced}")
+
+    required_units = [
+        "eva2-appliance-wizard.service",
+        "eva2-local-core.service",
+        "eva2-local-worker.service",
+    ]
+    unit_states: dict[str, str] = {}
+    for unit in required_units:
+        _, st, _ = _run(["systemctl", "is-active", unit])
+        unit_states[unit] = st or "unknown"
+        if st != "active":
+            issues.append(f"{unit}={st or 'missing'}")
+
+    _, ps_out, _ = _run(["ps", "-eo", "ppid,args"])
+    orphans = [ln for ln in ps_out.splitlines() if "codex app-server" in ln and ln.strip().startswith("1 ")]
+    if orphans:
+        issues.append(f"orphan_codex_app_server={len(orphans)}")
+
+    return {
+        "ok": not issues,
+        "label": "Deploy & Services",
+        "summary": f"HEAD {head}, {sum(v == 'active' for v in unit_states.values())}/{len(required_units)} kern-units actief",
+        "issues": issues,
+        "metrics": {"git_head": head, "synced_commit": synced, "units": unit_states, "orphan_codex": len(orphans)},
+    }
+
+
+def check_rust_edge_active() -> dict[str, Any]:
+    issues: list[str] = []
+    bin_path = Path("/usr/local/bin/eva-edge-rs")
+    lib_path = Path("/usr/local/lib/eva2/libeva_native_rs.so")
+    bin_ok = bin_path.is_file() and os.access(bin_path, os.X_OK)
+    lib_ok = lib_path.is_file()
+    if not bin_ok:
+        issues.append("missing /usr/local/bin/eva-edge-rs")
+    if not lib_ok:
+        issues.append("missing /usr/local/lib/eva2/libeva_native_rs.so")
+
+    execs: dict[str, str] = {}
+    for unit in ("eva2-local-owner.service", "eva2-local-model-lease.service"):
+        _, out, _ = _run(["systemctl", "show", "-p", "ExecStart", "--value", unit])
+        execs[unit] = out
+        if "eva-edge-rs" not in out:
+            issues.append(f"{unit} draait geen eva-edge-rs")
+
+    for legacy in ("eva2-local-hindsight-lease.service", "eva2-local-hindsight-starter.service"):
+        _, st, _ = _run(["systemctl", "is-active", legacy])
+        if st == "active":
+            issues.append(f"legacy {legacy} nog actief")
+
+    code, _ = _http_status("http://127.0.0.1:44711/metrics")
+    if code != 200:
+        issues.append(f"owner-proxy :44711/metrics HTTP {code}")
+
+    return {
+        "ok": not issues,
+        "label": "Rust Edge & DSP",
+        "summary": "eva-edge-rs + .so live actief" if not issues else "; ".join(issues[:2]),
+        "issues": issues,
+        "metrics": {"bin_present": bin_ok, "lib_present": lib_ok, "metrics_http": code},
+    }
+
+
+def check_resources_idle_budget(max_total_rss_mb: int) -> dict[str, Any]:
+    issues: list[str] = []
+    _, ps_out, _ = _run(["ps", "-eo", "pid,%cpu,rss,args"])
+    eva_rss_kb = 0
+    wake_cpu = 0.0
+    wake_rss_mb = 0.0
+    proc_count = 0
+    for line in ps_out.splitlines()[1:]:
+        parts = line.strip().split(None, 3)
+        if len(parts) < 4:
+            continue
+        _pid, cpu_s, rss_s, cmd = parts
+        if not any(tok in cmd for tok in ("eva.", "eva2", "eva-edge-rs", "hindsight-api", "local-owner.mjs", "faster_whisper", "vosk")):
+            continue
+        if "check_live_eva_reality" in cmd:
+            continue
+        try:
+            cpu = float(cpu_s)
+            rss_kb = int(rss_s)
+        except ValueError:
+            continue
+        eva_rss_kb += rss_kb
+        proc_count += 1
+        if "faster_whisper" in cmd or "vosk-model-small" in cmd:
+            wake_cpu += cpu
+            wake_rss_mb += rss_kb / 1024.0
+
+    # Add docker postgres container RSS if not already matched by cmdline
+    docker_rss_mb = 0.0
+    rc, d_out, _ = _run(["docker", "stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}"])
+    if rc == 0:
+        for ln in d_out.splitlines():
+            if not ln.startswith("eva2-local-postgres"):
+                continue
+            m = re.search(r"([0-9.]+)\s*(MiB|GiB)", ln)
+            if m:
+                val = float(m.group(1))
+                docker_rss_mb += val * 1024.0 if m.group(2) == "GiB" else val
+
+    total_rss_mb = round((eva_rss_kb / 1024.0) + docker_rss_mb, 1)
+    wake_rss_mb = round(wake_rss_mb, 1)
+    wake_cpu = round(wake_cpu, 1)
+
+    if total_rss_mb > float(max_total_rss_mb):
+        issues.append(f"totaal RAM {total_rss_mb} MB > plafond {max_total_rss_mb} MB")
+    if wake_cpu > 8.0 or wake_rss_mb > 120.0:
+        issues.append(f"wake-worker te zwaar ({wake_cpu}% CPU, {wake_rss_mb} MB RAM)")
+
+    return {
+        "ok": not issues,
+        "label": "RAM & Idle CPU",
+        "summary": f"{total_rss_mb} MB RAM ({proc_count} proc), wake {wake_cpu}% CPU / {wake_rss_mb} MB",
+        "issues": issues,
+        "metrics": {
+            "total_rss_mb": total_rss_mb,
+            "max_total_rss_mb": max_total_rss_mb,
+            "process_count": proc_count,
+            "wake_cpu_pct": wake_cpu,
+            "wake_rss_mb": wake_rss_mb,
+        },
+    }
+
+
+def check_voice_and_transport(repo_root: Path) -> dict[str, Any]:
+    issues: list[str] = []
+    endpoints = {
+        "wizard_http_8765": _http_status("http://127.0.0.1:8765/pair")[0] == 200,
+        "wizard_tls_8766": _tcp_open("127.0.0.1", 8766, tls=True)[0],
+        "core_44710": _tcp_open("127.0.0.1", 44710)[0],
+        "wyoming_10310": _tcp_open("127.0.0.1", 10310)[0],
+    }
+    for name, ok in endpoints.items():
+        if not ok:
+            issues.append(f"{name} onbereikbaar")
+
+    # Guard against the exact #66 codex_v3 silence bugs in live deployed code
+    wall_p = repo_root / "src" / "eva" / "adapters" / "api" / "wall_dashboard_html.py"
+    rt_p = repo_root / "src" / "eva" / "operations" / "appliance_realtime_voice.py"
+    if wall_p.is_file():
+        wall_txt = wall_p.read_text(encoding="utf-8", errors="replace")
+        if "if (wallLiveSession === sess && dc.readyState === 'open' && !sess.ready)" in wall_txt:
+            issues.append("wall_dashboard_html.py heeft nog 900ms premature-fire codex_v3 race (#66)")
+    if rt_p.is_file():
+        rt_txt = rt_p.read_text(encoding="utf-8", errors="replace")
+        if "_STANDBY_POOL_TARGET: int = 0" in rt_txt or "_STANDBY_POOL_TARGET = 0" in rt_txt:
+            issues.append("RealtimeVoiceHub._STANDBY_POOL_TARGET == 0 (koude spawn #66)")
+
+    return {
+        "ok": not issues,
+        "label": "Spraak & Transport",
+        "summary": "Alle poorten open & codex_v3 race vrij" if not issues else "; ".join(issues[:2]),
+        "issues": issues,
+        "metrics": {"endpoints": endpoints},
+    }
+
+
+def check_proactive_and_tokens(runtime_root: Path) -> dict[str, Any]:
+    issues: list[str] = []
+    env_map = _parse_env_file(runtime_root / "runtime.env")
+    if env_map.get("EVA_DELEGATED_RESULT_DELIVERY_ENABLED", "").lower() != "true":
+        issues.append("EVA_DELEGATED_RESULT_DELIVERY_ENABLED != true (#67)")
+
+    mandate_p = runtime_root / "private" / "initiative-mandate.json"
+    mandate_caps = 0
+    if mandate_p.is_file():
+        try:
+            m = json.loads(mandate_p.read_text(encoding="utf-8"))
+            mandate_caps = len(m.get("capabilities") or [])
+            if mandate_caps == 0:
+                issues.append("initiative-mandate.json heeft lege capabilities: [] (#67)")
+        except Exception as exc:
+            issues.append(f"initiative-mandate.json onleesbaar: {exc}")
+    else:
+        issues.append("initiative-mandate.json ontbreekt")
+
+    tg_state_p = runtime_root / "work" / "model-providers" / "proactive-telegram-state.json"
+    if not tg_state_p.is_file():
+        issues.append("proactive-telegram-state.json ontbreekt (nog 0 proactieve Telegrams #67)")
+
+    will_24h_count = -1
+    will_24h_tokens = -1
+    sql = (
+        "SELECT count(*), COALESCE(sum(COALESCE((payload->'data'->'usage'->>'input_tokens')::bigint, 0)), 0) "
+        "FROM eva_core.operational_events "
+        "WHERE event_type = 'WILL_DECIDED' AND occurred_at > now() - interval '24 hours';"
+    )
+    rc, out, _ = _run(["docker", "exec", "eva2-local-postgres", "psql", "-U", "postgres", "-d", "eva2", "-tAc", sql])
+    if rc == 0 and "|" in out:
+        c_s, t_s = out.strip().split("|", 1)
+        try:
+            will_24h_count = int(c_s)
+            will_24h_tokens = int(t_s)
+        except ValueError:
+            pass
+    if will_24h_tokens > 250_000:
+        issues.append(f"WILL_DECIDED verbrandt {will_24h_tokens:,} tokens/24u ({will_24h_count} calls) (#67)")
+
+    return {
+        "ok": not issues,
+        "label": "Huis & Telegram",
+        "summary": (
+            f"WILL 24u: {will_24h_count} calls / {will_24h_tokens:,} tok, mandate={mandate_caps} caps"
+            if will_24h_count >= 0
+            else "; ".join(issues[:2])
+        ),
+        "issues": issues,
+        "metrics": {
+            "will_24h_count": will_24h_count,
+            "will_24h_tokens": will_24h_tokens,
+            "mandate_capabilities": mandate_caps,
+            "telegram_state_exists": tg_state_p.is_file(),
+        },
+    }
+
+
+def check_brain_and_persona(repo_root: Path, runtime_root: Path) -> dict[str, Any]:
+    issues: list[str] = []
+    char_p = runtime_root / "work" / "model-providers" / "eva-character-live.json"
+    if not char_p.is_file():
+        issues.append("eva-character-live.json ontbreekt")
+
+    cam_p = repo_root / "src" / "eva" / "bootstrap" / "camera_photo_runtime.py"
+    if cam_p.is_file() and "IJZEREN DOORTASTENDHEIDS-WET" in cam_p.read_text(encoding="utf-8", errors="replace"):
+        issues.append("IJZEREN DOORTASTENDHEIDS-WET (1.252 tok) drukt persoonlijkheid weg (#73)")
+
+    hs_p = repo_root / "src" / "eva" / "adapters" / "projection" / "hindsight.py"
+    if hs_p.is_file() and (
+        "self._private_source_resolver is not None and query.audience.kind == \"private_person\""
+        in hs_p.read_text(encoding="utf-8", errors="replace")
+    ):
+        issues.append("hindsight.py wist style_mirror naar None op privé-beurten (#73)")
+
+    rc, j_out, _ = _run(
+        ["journalctl", "-u", "eva2-local-core.service", "--since", "15 minutes ago", "--no-pager"]
+    )
+    core_crashes = 0
+    if rc == 0:
+        for ln in j_out.splitlines():
+            if "UnexpectedModelBehavior" in ln or "conversation_stream_failure" in ln:
+                core_crashes += 1
+    if core_crashes > 0:
+        issues.append(f"eva2-local-core had {core_crashes} model-crash(es) in laatste 15m (#73)")
+
+    return {
+        "ok": not issues,
+        "label": "Brein & Persoonlijkheid",
+        "summary": "Karakter actief & 0 recente Core-crashes" if not issues else "; ".join(issues[:2]),
+        "issues": issues,
+        "metrics": {"character_live": char_p.is_file(), "core_crashes_15m": core_crashes},
+    }
+
+
+def run_all_checks(
+    *,
+    repo_root: Path,
+    runtime_root: Path,
+    max_total_rss_mb: int = 1800,
+) -> dict[str, Any]:
+    t0 = time.monotonic()
+    gates = {
+        "deploy_parity": check_deploy_parity(repo_root, runtime_root),
+        "rust_edge_active": check_rust_edge_active(),
+        "resources_idle_budget": check_resources_idle_budget(max_total_rss_mb),
+        "voice_and_transport": check_voice_and_transport(repo_root),
+        "proactive_and_tokens": check_proactive_and_tokens(runtime_root),
+        "brain_and_persona": check_brain_and_persona(repo_root, runtime_root),
+    }
+    passed = sum(1 for g in gates.values() if g["ok"])
+    total = len(gates)
+    return {
+        "contract": CONTRACT,
+        "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "duration_ms": int((time.monotonic() - t0) * 1000),
+        "all_ok": passed == total,
+        "passed_count": passed,
+        "total_count": total,
+        "gates": gates,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Zero-mock live reality check on installed Eva2.")
+    parser.add_argument("--repo-root", type=Path, default=Path("/opt/eva2"))
+    parser.add_argument("--runtime-root", type=Path, default=Path("/var/lib/eva2-local"))
+    parser.add_argument("--max-total-rss-mb", type=int, default=1800)
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        default=Path("/var/lib/eva2-local/work/model-providers/live-reality-check.json"),
+    )
+    parser.add_argument("--warn-only", action="store_true", help="Exit 0 after printing red gates loudly.")
+    args = parser.parse_args(argv)
+
+    report = run_all_checks(
+        repo_root=args.repo_root,
+        runtime_root=args.runtime_root,
+        max_total_rss_mb=args.max_total_rss_mb,
+    )
+    try:
+        if args.json_out and args.json_out.parent.is_dir():
+            _atomic_write_json_0600(args.json_out, report)
+    except OSError as exc:
+        print(f"WARN: kon {args.json_out} niet opslaan: {exc}", file=sys.stderr)
+
+    print(
+        f"=== Eva2 Live Reality Check ({report['passed_count']}/{report['total_count']} GROEN, {report['duration_ms']} ms) ==="
+    )
+    for key, gate in report["gates"].items():
+        icon = "GROEN" if gate["ok"] else "ROOD "
+        print(f"  [{icon}] {gate['label']:24s} | {gate['summary']}")
+        for iss in gate["issues"]:
+            print(f"           -> {iss}")
+
+    if report["all_ok"] or args.warn_only:
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
