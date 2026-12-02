@@ -121,12 +121,14 @@ add-apt-repository -y universe || true
 apt-get update
 apt-get install -y \
   avahi-daemon \
+  build-essential \
   ca-certificates \
   curl \
   docker.io \
   docker-compose-v2 \
   ffmpeg \
   git \
+  pkg-config \
   sudo \
   ufw \
   unzip || true

@@ -153,36 +153,102 @@ EOFCG
   # Ruim eventuele verweesde codex app-server processen (PPID=1) op uit oudere runs
   ps -eo pid=,ppid=,args= 2>/dev/null | awk '$2 == 1 && /codex app-server/ { print $1 }' | xargs -r kill -TERM 2>/dev/null || true
 
-  # Bouw en activeer de native Rust edge-daemon (`eva-edge-rs`) & DSP-bibliotheek (`libeva_native_rs.so`) (#14)
-  CARGO_BIN=""
-  for cand_cargo in "/home/$EVA_USER/.cargo/bin/cargo" "/root/.cargo/bin/cargo" "$(command -v cargo 2>/dev/null || true)"; do
-    if [ -n "$cand_cargo" ] && [ -x "$cand_cargo" ]; then
-      CARGO_BIN="$cand_cargo"
-      break
-    fi
-  done
-  if [ -n "$CARGO_BIN" ] && [ -f "$EVA_REPO_DIR/native/Cargo.toml" ]; then
-    CARGO_DIR="$(dirname "$CARGO_BIN")"
-    mkdir -p /tmp/eva-cargo-target && chmod 1777 /tmp/eva-cargo-target 2>/dev/null || true
-    if [ "$EVA_USER" != "root" ]; then
-      sudo -u "$EVA_USER" env PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR=/tmp/eva-cargo-target \
-        "$CARGO_BIN" build --release --workspace --manifest-path "$EVA_REPO_DIR/native/Cargo.toml" >/dev/null 2>&1 || true
+  # Bouw of download de native Rust edge-daemon (`eva-edge-rs`) & DSP-bibliotheek (`libeva_native_rs.so`) — fail-loud (#14, #68)
+  if [ -f "$EVA_REPO_DIR/native/Cargo.toml" ]; then
+    NATIVE_SRC_SHA="$(
+      for nf in \
+        native/Cargo.toml \
+        native/Cargo.lock \
+        native/eva-edge-rs/Cargo.toml \
+        native/eva-edge-rs/src/main.rs \
+        native/eva-native-rs/Cargo.toml \
+        native/eva-native-rs/src/lib.rs; do
+        printf '%s:' "$nf"
+        tr -d '\r' < "$EVA_REPO_DIR/$nf" | sha256sum | awk '{print $1}'
+      done | sha256sum | awk '{print $1}'
+    )"
+    INSTALLED_SHA="$(cat /usr/local/lib/eva2/native-src.sha256 2>/dev/null | tr -d ' \r\n' || true)"
+
+    if [ -x /usr/local/bin/eva-edge-rs ] && [ -f /usr/local/lib/eva2/libeva_native_rs.so ] && [ "$INSTALLED_SHA" = "$NATIVE_SRC_SHA" ]; then
+      echo "==> [Rust Edge] Binaries zijn al actueel (${NATIVE_SRC_SHA:0:12})."
+      ln -sf /usr/local/lib/eva2/libeva_native_rs.so /usr/local/lib/libeva_native_rs.so 2>/dev/null || true
     else
-      env PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR=/tmp/eva-cargo-target \
-        "$CARGO_BIN" build --release --workspace --manifest-path "$EVA_REPO_DIR/native/Cargo.toml" >/dev/null 2>&1 || true
+      RUST_READY=0
+      # Poging 1: Download voorgebouwde Linux x86_64 binaries + SHA256SUMS van GitHub Release `rust-edge-latest` (<1s, geen cargo/gcc nodig!)
+      if [ "$(uname -m)" = "x86_64" ] && command -v curl >/dev/null 2>&1; then
+        PREBUILT_BASE="${EVA_RUST_RELEASE_BASE_URL:-https://github.com/jaapfrank/eva/releases/download/rust-edge-latest}"
+        TMP_DL="$(mktemp -d /tmp/eva-rust-dl.XXXXXX)"
+        if curl -fsSL --connect-timeout 5 --max-time 25 "$PREBUILT_BASE/SHA256SUMS" -o "$TMP_DL/SHA256SUMS" 2>/dev/null \
+          && grep -q "native_src_sha256=$NATIVE_SRC_SHA" "$TMP_DL/SHA256SUMS"; then
+          echo "==> [Rust Edge] Voorgebouwde x86_64 release ophalen & SHA-256 verifiëren (${NATIVE_SRC_SHA:0:12})..."
+          if curl -fsSL --connect-timeout 5 --max-time 45 "$PREBUILT_BASE/eva-rust-linux-x86_64.tar.gz" -o "$TMP_DL/eva-rust-linux-x86_64.tar.gz" \
+            && (cd "$TMP_DL" && grep "eva-rust-linux-x86_64.tar.gz" SHA256SUMS | sha256sum -c --status) \
+            && tar -xzf "$TMP_DL/eva-rust-linux-x86_64.tar.gz" -C "$TMP_DL" \
+            && (cd "$TMP_DL" && sha256sum -c --status SHA256SUMS); then
+            mkdir -p /usr/local/lib/eva2
+            install -m 0755 "$TMP_DL/eva-edge-rs" /usr/local/bin/eva-edge-rs
+            install -m 0755 "$TMP_DL/libeva_native_rs.so" /usr/local/lib/eva2/libeva_native_rs.so
+            ln -sf /usr/local/lib/eva2/libeva_native_rs.so /usr/local/lib/libeva_native_rs.so
+            printf '%s\n' "$NATIVE_SRC_SHA" > /usr/local/lib/eva2/native-src.sha256
+            RUST_READY=1
+            echo "==> [Rust Edge] Voorgebouwde binaries geverifieerd en geïnstalleerd."
+          else
+            echo "==> [Rust Edge] Waarschuwing: voorgebouwde bundel faalde verificatie; schakel over naar lokale cargo-build..."
+          fi
+        fi
+        rm -rf "$TMP_DL"
+      fi
+
+      # Poging 2: Lokale compilatie (installeert zo nodig zichtbaar build-essential + rustup, zonder stille foutonderdrukking!)
+      if [ "$RUST_READY" -eq 0 ]; then
+        echo "==> [Rust Edge] Lokaal compileren vanuit $EVA_REPO_DIR/native/Cargo.toml..."
+        if ! command -v cc >/dev/null 2>&1; then
+          echo "==> [Rust Edge] C-linker (build-essential) ontbreekt; installeren via apt-get..."
+          DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config curl
+        fi
+        CARGO_BIN=""
+        for cand_cargo in "/home/$EVA_USER/.cargo/bin/cargo" "/root/.cargo/bin/cargo" "$(command -v cargo 2>/dev/null || true)"; do
+          if [ -n "$cand_cargo" ] && [ -x "$cand_cargo" ]; then
+            CARGO_BIN="$cand_cargo"
+            break
+          fi
+        done
+        if [ -z "$CARGO_BIN" ]; then
+          echo "==> [Rust Edge] Rust-toolchain (cargo) ontbreekt op host; rustup minimal installeren..."
+          if [ "$EVA_USER" != "root" ] && [ -d "/home/$EVA_USER" ]; then
+            sudo -u "$EVA_USER" sh -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'
+            CARGO_BIN="/home/$EVA_USER/.cargo/bin/cargo"
+          else
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            CARGO_BIN="/root/.cargo/bin/cargo"
+          fi
+        fi
+        CARGO_DIR="$(dirname "$CARGO_BIN")"
+        mkdir -p /tmp/eva-cargo-target && chmod 1777 /tmp/eva-cargo-target
+        if [ "$EVA_USER" != "root" ]; then
+          sudo -u "$EVA_USER" env PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR=/tmp/eva-cargo-target \
+            "$CARGO_BIN" build --release --workspace --locked --manifest-path "$EVA_REPO_DIR/native/Cargo.toml"
+        else
+          env PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR=/tmp/eva-cargo-target \
+            "$CARGO_BIN" build --release --workspace --locked --manifest-path "$EVA_REPO_DIR/native/Cargo.toml"
+        fi
+        mkdir -p /usr/local/lib/eva2
+        install -m 0755 /tmp/eva-cargo-target/release/eva-edge-rs /usr/local/bin/eva-edge-rs
+        install -m 0755 /tmp/eva-cargo-target/release/libeva_native_rs.so /usr/local/lib/eva2/libeva_native_rs.so
+        ln -sf /usr/local/lib/eva2/libeva_native_rs.so /usr/local/lib/libeva_native_rs.so
+        printf '%s\n' "$NATIVE_SRC_SHA" > /usr/local/lib/eva2/native-src.sha256
+      fi
     fi
-    if [ -f /tmp/eva-cargo-target/release/eva-edge-rs ]; then
-      install -m 0755 /tmp/eva-cargo-target/release/eva-edge-rs /usr/local/bin/eva-edge-rs
-    fi
-    if [ -f /tmp/eva-cargo-target/release/libeva_native_rs.so ]; then
-      mkdir -p /usr/local/lib/eva2
-      install -m 0755 /tmp/eva-cargo-target/release/libeva_native_rs.so /usr/local/lib/eva2/libeva_native_rs.so
+
+    if ! /usr/local/bin/eva-edge-rs --version >/dev/null 2>&1 || [ ! -f /usr/local/lib/eva2/libeva_native_rs.so ]; then
+      echo "FOUT: /usr/local/bin/eva-edge-rs of /usr/local/lib/eva2/libeva_native_rs.so niet beschikbaar na installatie!" >&2
+      exit 1
     fi
   fi
 
   if [ -x /usr/local/bin/eva-edge-rs ]; then
     RUST_UNIT_RELOAD=0
-    if [ -f /etc/systemd/system/eva2-local-owner.service ] && grep -q "local-owner\.mjs" /etc/systemd/system/eva2-local-owner.service 2>/dev/null; then
+    if [ -f /etc/systemd/system/eva2-local-owner.service ] && ! grep -q "/usr/local/bin/eva-edge-rs owner-proxy" /etc/systemd/system/eva2-local-owner.service 2>/dev/null; then
       cat > /etc/systemd/system/eva2-local-owner.service << EOFO
 [Unit]
 Description=Eva2 local owner dashboard proxy (Rust eva-edge-rs)
@@ -204,7 +270,7 @@ EOFO
       RUST_UNIT_RELOAD=1
     fi
 
-    if [ -f /etc/systemd/system/eva2-local-model-lease.service ] && grep -q "eva\.operations\.model_credentials" /etc/systemd/system/eva2-local-model-lease.service 2>/dev/null; then
+    if [ -f /etc/systemd/system/eva2-local-model-lease.service ] && ! grep -q "/usr/local/bin/eva-edge-rs lease-publisher" /etc/systemd/system/eva2-local-model-lease.service 2>/dev/null; then
       AUTH_SRC="$(sed -n 's/.*--source[= ]\([^ ]*\).*/\1/p' /etc/systemd/system/eva2-local-model-lease.service | head -n1 | tr -d '\r')"
       [ -z "$AUTH_SRC" ] && AUTH_SRC="/home/$EVA_USER/.codex/auth.json"
       SUPP_GROUPS="eva-runtime"
@@ -230,13 +296,17 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 EOFL
       RUST_UNIT_RELOAD=1
-      for legacy_lease in eva2-local-hindsight-lease.service eva2-local-hindsight-starter.service; do
-        if systemctl is-active --quiet "$legacy_lease" 2>/dev/null || systemctl is-enabled --quiet "$legacy_lease" 2>/dev/null; then
-          systemctl stop "$legacy_lease" 2>/dev/null || true
-          systemctl disable "$legacy_lease" 2>/dev/null || true
-        fi
-      done
     fi
+
+    # Schakel en verwijder de vervallen Python lease-/starter-units definitief uit zodat geen script ze herstart (#68)
+    for legacy_lease in eva2-local-hindsight-lease.service eva2-local-hindsight-starter.service; do
+      if systemctl is-active --quiet "$legacy_lease" 2>/dev/null || systemctl is-enabled --quiet "$legacy_lease" 2>/dev/null || [ -f "/etc/systemd/system/$legacy_lease" ]; then
+        systemctl stop "$legacy_lease" 2>/dev/null || true
+        systemctl disable "$legacy_lease" 2>/dev/null || true
+        rm -f "/etc/systemd/system/$legacy_lease"
+        RUST_UNIT_RELOAD=1
+      fi
+    done
 
     if [ "$RUST_UNIT_RELOAD" -eq 1 ]; then
       systemctl daemon-reload 2>/dev/null || true
@@ -323,12 +393,14 @@ if mp_dir.is_dir() and os.environ.get("AFTER_SHA_ENV"):
 ' 2>/dev/null || true
   fi
 
-  systemctl reset-failed eva2-local-gateway.service eva2-local-core.service eva2-local-worker.service eva2-local-owner.service eva2-local-telegram.service 2>/dev/null || true
-  for lease_svc in eva2-local-model-lease.service eva2-local-hindsight-lease.service; do
-    if systemctl is-active --quiet "$lease_svc" 2>/dev/null; then
-      systemctl restart "$lease_svc" 2>/dev/null || true
-    fi
-  done
+  systemctl reset-failed eva2-local-gateway.service eva2-local-core.service eva2-local-worker.service eva2-local-owner.service eva2-local-model-lease.service eva2-local-telegram.service 2>/dev/null || true
+  if [ -f /etc/systemd/system/eva2-local-model-lease.service ]; then
+    systemctl enable eva2-local-model-lease.service 2>/dev/null || true
+    systemctl restart eva2-local-model-lease.service 2>/dev/null || true
+  fi
+  if [ -f /etc/systemd/system/eva2-local-hindsight-lease.service ]; then
+    systemctl restart eva2-local-hindsight-lease.service 2>/dev/null || true
+  fi
   systemctl restart eva2-local-gateway.service 2>/dev/null || true
   sleep 1
   if systemctl is-enabled --quiet eva2-local-core.service 2>/dev/null || systemctl is-active --quiet eva2-local-core.service 2>/dev/null || [ -f /etc/systemd/system/eva2-local-core.service ]; then
@@ -337,7 +409,8 @@ if mp_dir.is_dir() and os.environ.get("AFTER_SHA_ENV"):
   if systemctl is-enabled --quiet eva2-local-worker.service 2>/dev/null || systemctl is-active --quiet eva2-local-worker.service 2>/dev/null || [ -f /etc/systemd/system/eva2-local-worker.service ]; then
     systemctl restart eva2-local-worker.service 2>/dev/null || true
   fi
-  if systemctl is-active --quiet eva2-local-owner.service 2>/dev/null; then
+  if [ -f /etc/systemd/system/eva2-local-owner.service ]; then
+    systemctl enable eva2-local-owner.service 2>/dev/null || true
     systemctl restart eva2-local-owner.service 2>/dev/null || true
   fi
   if systemctl is-enabled --quiet eva2-local-telegram.service 2>/dev/null || systemctl is-active --quiet eva2-local-telegram.service 2>/dev/null; then
