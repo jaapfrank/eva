@@ -342,7 +342,7 @@ jobs:
           name: eva-rust-linux-x86_64
           path: /tmp/eva-rust-dist
 
-      - name: Publish rolling `rust-edge-latest` GitHub Release for `/opt/eva2` appliances (#68)
+      - name: Publish rolling `rust-edge-latest` release & `rust-edge-dist` branch for `/opt/eva2` appliances (#68)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -361,5 +361,17 @@ jobs:
               --clobber \
               --repo "${GITHUB_REPOSITORY}"
           fi
+          # Also publish a 1-commit orphan git branch `rust-edge-dist` so private-repo hosts can fetch via existing git credentials without `gh` or `cargo`
+          WORK_TMP="$(mktemp -d)"
+          cp eva-rust-linux-x86_64.tar.gz SHA256SUMS "$WORK_TMP/"
+          cd "$WORK_TMP"
+          git init -q
+          git checkout --orphan rust-edge-dist
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add eva-rust-linux-x86_64.tar.gz SHA256SUMS
+          git commit -q -m "chore(rust-edge): prebuilt x86_64 binaries for ${GITHUB_SHA}"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/rust-edge-dist
+          rm -rf "$WORK_TMP"
 
 
