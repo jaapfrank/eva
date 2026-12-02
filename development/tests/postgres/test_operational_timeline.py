@@ -2977,7 +2977,7 @@ def test_telegram_bridge_accepts_stop_while_an_http_answer_is_running(timeline_e
     runtime._telegram_principal_bindings_loader = None
     runtime._delegated_work_commands = None
     runtime._conversation = Conversation()
-    runtime.admit_turn_audience = lambda _turn: None
+    runtime.admit_turn_audience = lambda turn: None  # type: ignore[method-assign]
     runtime.after_response = lambda *args: None
     runtime.start_background_work = lambda: None
     runtime.stop_background_work = lambda: None
