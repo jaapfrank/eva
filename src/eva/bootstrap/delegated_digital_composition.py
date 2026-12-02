@@ -86,7 +86,6 @@ _EXECUTION_SOURCES = (
     "bootstrap/owned_package_host.py",
     "operations/owned_package.py",
     "operations/owned_package_application.py",
-    "operations/owned_package_handoff.py",
     "adapters/postgres/owned_package_context.py",
     "operations/component_application_runtime.py",
     "adapters/connectors/mcp_registration.py",
