@@ -167,9 +167,15 @@ fi
 
 npm install -g @openai/codex@latest || true
 
-# Beperk sudoers strikt tot expliciet toegestane Eva-service en update-commando's (geen NOPASSWD: ALL).
+# Beperk sudoers strikt tot expliciet toegestane Eva-service en update-commando's (geen NOPASSWD: ALL en geen wildcards i.v.m. sudo 1.9.15+).
 cat > /etc/sudoers.d/eva2-appliance << EOF
-$EVA_USER ALL=(root) NOPASSWD: /usr/local/bin/update-eva, /usr/bin/systemctl start eva2-*, /usr/bin/systemctl stop eva2-*, /usr/bin/systemctl restart eva2-*, /usr/bin/systemctl status eva2-*, /usr/bin/systemctl reset-failed eva2-*
+Cmnd_Alias EVA2_ADMIN_CMDS = /usr/local/bin/update-eva, \\
+  /usr/bin/systemctl start eva2-local-core.service, /usr/bin/systemctl stop eva2-local-core.service, /usr/bin/systemctl restart eva2-local-core.service, /usr/bin/systemctl status eva2-local-core.service, /usr/bin/systemctl is-active eva2-local-core.service, /usr/bin/systemctl reset-failed eva2-local-core.service, \\
+  /usr/bin/systemctl start eva2-appliance-wizard.service, /usr/bin/systemctl stop eva2-appliance-wizard.service, /usr/bin/systemctl restart eva2-appliance-wizard.service, /usr/bin/systemctl status eva2-appliance-wizard.service, /usr/bin/systemctl is-active eva2-appliance-wizard.service, /usr/bin/systemctl reset-failed eva2-appliance-wizard.service, \\
+  /usr/bin/systemctl start eva2-local-worker.service, /usr/bin/systemctl stop eva2-local-worker.service, /usr/bin/systemctl restart eva2-local-worker.service, /usr/bin/systemctl status eva2-local-worker.service, /usr/bin/systemctl is-active eva2-local-worker.service, /usr/bin/systemctl reset-failed eva2-local-worker.service, \\
+  /usr/bin/systemctl start eva2-local-owner.service, /usr/bin/systemctl stop eva2-local-owner.service, /usr/bin/systemctl restart eva2-local-owner.service, /usr/bin/systemctl status eva2-local-owner.service, /usr/bin/systemctl is-active eva2-local-owner.service, /usr/bin/systemctl reset-failed eva2-local-owner.service, \\
+  /usr/bin/systemctl start eva2-local-model-lease.service, /usr/bin/systemctl stop eva2-local-model-lease.service, /usr/bin/systemctl restart eva2-local-model-lease.service, /usr/bin/systemctl status eva2-local-model-lease.service, /usr/bin/systemctl is-active eva2-local-model-lease.service, /usr/bin/systemctl reset-failed eva2-local-model-lease.service
+$EVA_USER ALL=(root) NOPASSWD: EVA2_ADMIN_CMDS
 EOF
 chmod 0440 /etc/sudoers.d/eva2-appliance
 

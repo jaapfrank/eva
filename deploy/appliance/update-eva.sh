@@ -81,7 +81,13 @@ if [ "$(id -u)" -eq 0 ]; then
   fi
   if [ "$EVA_USER" != "root" ] && [ -d /etc/sudoers.d ]; then
     cat > /etc/sudoers.d/eva2-appliance << EOF
-$EVA_USER ALL=(root) NOPASSWD: /usr/local/bin/update-eva, /usr/bin/systemctl start eva2-*, /usr/bin/systemctl stop eva2-*, /usr/bin/systemctl restart eva2-*, /usr/bin/systemctl status eva2-*, /usr/bin/systemctl reset-failed eva2-*
+Cmnd_Alias EVA2_ADMIN_CMDS = /usr/local/bin/update-eva, \\
+  /usr/bin/systemctl start eva2-local-core.service, /usr/bin/systemctl stop eva2-local-core.service, /usr/bin/systemctl restart eva2-local-core.service, /usr/bin/systemctl status eva2-local-core.service, /usr/bin/systemctl is-active eva2-local-core.service, /usr/bin/systemctl reset-failed eva2-local-core.service, \\
+  /usr/bin/systemctl start eva2-appliance-wizard.service, /usr/bin/systemctl stop eva2-appliance-wizard.service, /usr/bin/systemctl restart eva2-appliance-wizard.service, /usr/bin/systemctl status eva2-appliance-wizard.service, /usr/bin/systemctl is-active eva2-appliance-wizard.service, /usr/bin/systemctl reset-failed eva2-appliance-wizard.service, \\
+  /usr/bin/systemctl start eva2-local-worker.service, /usr/bin/systemctl stop eva2-local-worker.service, /usr/bin/systemctl restart eva2-local-worker.service, /usr/bin/systemctl status eva2-local-worker.service, /usr/bin/systemctl is-active eva2-local-worker.service, /usr/bin/systemctl reset-failed eva2-local-worker.service, \\
+  /usr/bin/systemctl start eva2-local-owner.service, /usr/bin/systemctl stop eva2-local-owner.service, /usr/bin/systemctl restart eva2-local-owner.service, /usr/bin/systemctl status eva2-local-owner.service, /usr/bin/systemctl is-active eva2-local-owner.service, /usr/bin/systemctl reset-failed eva2-local-owner.service, \\
+  /usr/bin/systemctl start eva2-local-model-lease.service, /usr/bin/systemctl stop eva2-local-model-lease.service, /usr/bin/systemctl restart eva2-local-model-lease.service, /usr/bin/systemctl status eva2-local-model-lease.service, /usr/bin/systemctl is-active eva2-local-model-lease.service, /usr/bin/systemctl reset-failed eva2-local-model-lease.service
+$EVA_USER ALL=(root) NOPASSWD: EVA2_ADMIN_CMDS
 EOF
     chmod 0440 /etc/sudoers.d/eva2-appliance
   fi
@@ -497,9 +503,14 @@ fi
 
 echo "==> Klaar! Eva staat op versie $AFTER_SHA (was $BEFORE_SHA)."
 
-# Live-realiteitscheck (#71): altijd luid rapporteren, nooit stilzwijgend inslikken
+# Live-realiteitscheck (#71): wacht kort tot herstarte services luisteren (tot 20s op WSL/koude start)
 if [ -n "${EVA_PY:-}" ] && [ -f "$EVA_REPO_DIR/src/tools/check_live_eva_reality.py" ]; then
-  sleep 2
+  for _wait_r in $(seq 1 20); do
+    if curl -fsS --max-time 1 http://127.0.0.1:44710/healthz >/dev/null 2>&1 && curl -fsS --max-time 1 http://127.0.0.1:8765/pair >/dev/null 2>&1; then
+      break
+    fi
+    sleep 1
+  done
   "$EVA_PY" "$EVA_REPO_DIR/src/tools/check_live_eva_reality.py" \
     --repo-root "$EVA_REPO_DIR" \
     --runtime-root /var/lib/eva2-local \
