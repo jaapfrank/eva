@@ -1972,9 +1972,11 @@ def create_runtime_app() -> FastAPI:
             nonlocal _will_last_sensory_mono
             if decision_worker is None:
                 return "idle"
+            if _in_will_quiet_hours():
+                return "idle"
             now_mono = time.monotonic()
             if _will_last_sensory_mono > 0.0 and _will_min_interval_s > 0.0:
-                if (now_mono - _will_last_sensory_mono) < _will_min_interval_s or _in_will_quiet_hours():
+                if (now_mono - _will_last_sensory_mono) < _will_min_interval_s:
                     return "idle"
             outcome = decision_worker.run_once(
                 now=datetime.now(tz=UTC).replace(microsecond=0)

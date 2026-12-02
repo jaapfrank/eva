@@ -3676,13 +3676,21 @@ class PydanticConversationModel:
                     else ""
                 )
             )),
-            "model": self._model,
-            "parallel_tool_calls": False,
-            "prompt_cache_key": (
-                "eva-free-will-"
-                f"{hashlib.sha256(event.source_event_id.encode()).hexdigest()[:32]}"
+            "model": (
+                (os.environ.get("EVA_CONVERSATION_CONTACT_MODEL", "").strip() or self._model)
+                if event.source != "initiative-review"
+                else self._model
             ),
-            "reasoning": {"effort": self._reasoning_effort, "summary": "auto"},
+            "parallel_tool_calls": False,
+            "prompt_cache_key": f"eva-free-will-{event.source or 'sensory'}-v1",
+            "reasoning": {
+                "effort": (
+                    (os.environ.get("EVA_CONVERSATION_CONTACT_REASONING_EFFORT", "").strip() or "low")
+                    if event.source != "initiative-review" and os.environ.get("EVA_CONVERSATION_CONTACT_MODEL", "").strip()
+                    else self._reasoning_effort
+                ),
+                "summary": "auto",
+            },
             "store": False,
             "stream": True,
             "tool_choice": {"name": _FREE_WILL_ACTION, "type": "function"},

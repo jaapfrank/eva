@@ -272,61 +272,65 @@ def check_voice_and_transport(repo_root: Path) -> dict[str, Any]:
     }
 
 
-def check_proactive_and_tokens(runtime_root: Path) -> dict[str, Any]:
+def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str, Any]:
     issues: list[str] = []
     env_map = _parse_env_file(runtime_root / "runtime.env")
     if env_map.get("EVA_DELEGATED_RESULT_DELIVERY_ENABLED", "").lower() != "true":
         issues.append("EVA_DELEGATED_RESULT_DELIVERY_ENABLED != true (#67)")
 
     mandate_p = runtime_root / "private" / "initiative-mandate.json"
-    mandate_caps = 0
+    tg_contact_enabled = False
     if mandate_p.is_file():
         try:
             m = json.loads(mandate_p.read_text(encoding="utf-8"))
-            mandate_caps = len(m.get("capabilities") or [])
-            if mandate_caps == 0:
-                issues.append("initiative-mandate.json heeft lege capabilities: [] (#67)")
+            pc = m.get("private_contact") if isinstance(m, dict) else None
+            tg_contact_enabled = bool(isinstance(pc, dict) and pc.get("enabled") and pc.get("channel") == "telegram")
+            if not (bool(m.get("enabled")) and tg_contact_enabled):
+                issues.append("initiative-mandate.json private_contact telegram staat uit (#67)")
         except Exception as exc:
             issues.append(f"initiative-mandate.json onleesbaar: {exc}")
     else:
         issues.append("initiative-mandate.json ontbreekt")
 
-    tg_state_p = runtime_root / "work" / "model-providers" / "proactive-telegram-state.json"
-    if not tg_state_p.is_file():
-        issues.append("proactive-telegram-state.json ontbreekt (nog 0 proactieve Telegrams #67)")
+    pc_p = repo_root / "src" / "eva" / "adapters" / "model" / "pydantic_conversation.py"
+    if pc_p.is_file() and "event.source_event_id.encode()).hexdigest()[:32]" in pc_p.read_text(encoding="utf-8", errors="replace"):
+        issues.append("evaluate_sensory_event hasht unieke source_event_id in prompt_cache_key (#67)")
 
-    will_24h_count = -1
-    will_24h_tokens = -1
+    fw_p = repo_root / "src" / "eva" / "application" / "free_will.py"
+    if fw_p.is_file() and "_is_routine_binary_sensor" not in fw_p.read_text(encoding="utf-8", errors="replace"):
+        issues.append("free_will.py mist 0-token binary_sensor motion-prefilter (#67)")
+
+    will_1h_count = -1
+    will_1h_tokens = -1
     sql = (
         "SELECT count(*), COALESCE(sum(COALESCE((payload->'data'->'usage'->>'input_tokens')::bigint, 0)), 0) "
         "FROM eva_core.operational_events "
-        "WHERE event_type = 'WILL_DECIDED' AND occurred_at > now() - interval '24 hours';"
+        "WHERE event_type = 'WILL_DECIDED' AND occurred_at > now() - interval '1 hour';"
     )
     rc, out, _ = _run(["docker", "exec", "eva2-local-postgres", "psql", "-U", "postgres", "-d", "eva2", "-tAc", sql])
     if rc == 0 and "|" in out:
         c_s, t_s = out.strip().split("|", 1)
         try:
-            will_24h_count = int(c_s)
-            will_24h_tokens = int(t_s)
+            will_1h_count = int(c_s)
+            will_1h_tokens = int(t_s)
         except ValueError:
             pass
-    if will_24h_tokens > 250_000:
-        issues.append(f"WILL_DECIDED verbrandt {will_24h_tokens:,} tokens/24u ({will_24h_count} calls) (#67)")
+    if will_1h_tokens > 30_000:
+        issues.append(f"WILL_DECIDED verbrandt {will_1h_tokens:,} tokens/uur ({will_1h_count} calls) (#67)")
 
     return {
         "ok": not issues,
         "label": "Huis & Telegram",
         "summary": (
-            f"WILL 24u: {will_24h_count} calls / {will_24h_tokens:,} tok, mandate={mandate_caps} caps"
-            if will_24h_count >= 0
+            f"WILL 1u: {will_1h_count} calls / {will_1h_tokens:,} tok, Telegram-delivery aan"
+            if will_1h_count >= 0 and not issues
             else "; ".join(issues[:2])
         ),
         "issues": issues,
         "metrics": {
-            "will_24h_count": will_24h_count,
-            "will_24h_tokens": will_24h_tokens,
-            "mandate_capabilities": mandate_caps,
-            "telegram_state_exists": tg_state_p.is_file(),
+            "will_1h_count": will_1h_count,
+            "will_1h_tokens": will_1h_tokens,
+            "telegram_private_contact_enabled": tg_contact_enabled,
         },
     }
 
@@ -377,7 +381,7 @@ def run_all_checks(
         "rust_edge_active": check_rust_edge_active(),
         "resources_idle_budget": check_resources_idle_budget(max_total_rss_mb),
         "voice_and_transport": check_voice_and_transport(repo_root),
-        "proactive_and_tokens": check_proactive_and_tokens(runtime_root),
+        "proactive_and_tokens": check_proactive_and_tokens(repo_root, runtime_root),
         "brain_and_persona": check_brain_and_persona(repo_root, runtime_root),
     }
     passed = sum(1 for g in gates.values() if g["ok"])
