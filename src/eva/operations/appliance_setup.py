@@ -8457,7 +8457,8 @@ class ApplianceSetupService:
         """Return the last recent conversation turns (local JSON only) so new voice sessions keep continuity."""
         try:
             doc = _read_json_if_present(self._model_providers_dir() / "stage-recent-turns.json") or {}
-            rows = doc.get("turns") if isinstance(doc.get("turns"), list) else []
+            raw_rows = doc.get("turns")
+            rows: list[Any] = raw_rows if isinstance(raw_rows, list) else []
             now_dt = datetime.now(UTC)
             out: list[dict[str, str]] = []
             for row in rows[-(max_rows * 3):]:
