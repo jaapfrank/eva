@@ -864,6 +864,7 @@ def test_persistent_sessions_loopback_auto_pair_universal_vault_and_self_buildin
             "bestuur_echte_browser",
             "maak_en_publiceer_creatie",
             "beheer_autonome_missies",
+            "beheer_dagelijkse_automatiseringen",
             "aide2_zelfontwikkeling_en_herstel",
             "voer_systeem_en_engineering_uit",
             "beheer_github_issues",

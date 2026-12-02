@@ -92,7 +92,8 @@ def test_official_mcp_streamable_http_client_list_and_call(tmp_path: Path) -> No
         names = {row["name"] for row in tools}
         assert "discover_tools" in names
         assert "use_vault_service" in names
-        assert len(names) == 17
+        assert "beheer_dagelijkse_automatiseringen" in names
+        assert len(names) == 18
 
         disc = asyncio.run(adapter.call_tool_mcp("discover_tools", {"query": "wandscherm"}))
         assert disc["ok"] is True
