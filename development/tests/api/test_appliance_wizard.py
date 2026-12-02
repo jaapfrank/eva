@@ -1909,7 +1909,6 @@ def test_codex_v3_voice_bridge_protocol_and_local_stt(tmp_path: Path) -> None:
     lang_res = client.post(
         "/internal/v1/appliance/language",
         json={"language": "en-US"},
-        headers={"Origin": "http://testserver"},
     )
     assert lang_res.status_code == 200
     assert lang_res.json()["language"] == "en-US"
@@ -1921,7 +1920,6 @@ def test_codex_v3_voice_bridge_protocol_and_local_stt(tmp_path: Path) -> None:
         client.post(
             "/internal/v1/appliance/language",
             json={"language": "nl-NL"},
-            headers={"Origin": "http://testserver"},
         ).status_code
         == 200
     )

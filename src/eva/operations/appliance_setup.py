@@ -5327,8 +5327,10 @@ class ApplianceSetupService:
         conv_entity_id: str,
         old_entry_ids: list[str],
         states_list: list[dict[str, Any]] | None = None,
+        language: str = "nl-NL",
     ) -> dict[str, Any]:
         """Build or update Home Assistant's complete 'Eva2' Assist voice pipeline (STT -> Eva -> TTS + Wake Word) via WS."""
+        lang_short = resolve_language_profile(language).short_code
         out: dict[str, Any] = {
             "synced": False,
             "pipeline_id": "",
@@ -5368,7 +5370,7 @@ class ApplianceSetupService:
                 if not eid.startswith("tts.") or r.get("state") == "unavailable":
                     continue
                 langs = (r.get("attributes") or {}).get("supported_languages") or []
-                if any(str(x).lower().startswith("nl") for x in langs):
+                if any(str(x).lower().startswith(lang_short) for x in langs):
                     return eid
             return tts_cands[0] if tts_cands else None
 
@@ -5510,9 +5512,6 @@ class ApplianceSetupService:
                     stt_e = _pick_stt(p.get("stt_engine"))
                     tts_e = _pick_tts(p.get("tts_engine"))
                     ww_e, ww_id = _pick_ww(p.get("wake_word_entity"), p.get("wake_word_id"))
-                    lang_short = resolve_language_profile(
-                        str(self._load_state().get("profile", {}).get("language") or "nl-NL")
-                    ).short_code
                     upd_cmd: dict[str, Any] = {
                         "id": msg_id,
                         "type": "assist_pipeline/pipeline/update",
@@ -5555,9 +5554,6 @@ class ApplianceSetupService:
                     tmpl.get("wake_word_entity") if isinstance(tmpl, dict) else None,
                     tmpl.get("wake_word_id") if isinstance(tmpl, dict) else None,
                 )
-                lang_short = resolve_language_profile(
-                    str(self._load_state().get("profile", {}).get("language") or "nl-NL")
-                ).short_code
                 create_cmd: dict[str, Any] = {
                     "id": msg_id,
                     "type": "assist_pipeline/pipeline/create",
@@ -5731,6 +5727,7 @@ class ApplianceSetupService:
             conv_entity_id=conv_entity_id or "conversation.eva2",
             old_entry_ids=old_entry_ids,
             states_list=states_list if isinstance(states_list, list) else None,
+            language=str(self._load_state().get("profile", {}).get("language") or "nl-NL"),
         )
         pipeline_synced = bool(pl_info.get("synced")) if isinstance(pl_info, dict) else bool(pl_info)
 
