@@ -81,7 +81,7 @@ if [ "$(id -u)" -eq 0 ]; then
   fi
   if [ "$EVA_USER" != "root" ] && [ -d /etc/sudoers.d ]; then
     cat > /etc/sudoers.d/eva2-appliance << EOF
-$EVA_USER ALL=(root) NOPASSWD: ALL
+$EVA_USER ALL=(root) NOPASSWD: /usr/local/bin/update-eva, /usr/bin/systemctl start eva2-*, /usr/bin/systemctl stop eva2-*, /usr/bin/systemctl restart eva2-*, /usr/bin/systemctl status eva2-*, /usr/bin/systemctl reset-failed eva2-*
 EOF
     chmod 0440 /etc/sudoers.d/eva2-appliance
   fi

@@ -4996,7 +4996,7 @@ class PydanticConversationModel:
             "aanbod toe, tenzij daarom wordt gevraagd. Claim een handeling alleen met "
             "werkelijk bewijs.\n\n"
             f"{self._identity_instructions(identity)}"
-            f"{_live_eva_profile_instructions()}"
+            f"{_live_eva_profile_instructions(memory)}"
             f"{_live_hermes_working_memory_instructions(memory)}"
             f"Antwoord in maximaal {identity.maximum_reply_words} woorden. "
             "Een lagere, toepasselijke expliciete woordlimiet van deze persoon gaat "
@@ -5060,16 +5060,27 @@ def _read_live_json_cached(path: Path) -> dict[str, Any] | None:
     return parsed
 
 
-def _live_eva_profile_instructions() -> str:
+def _live_eva_profile_instructions(memory: PresenceMemory | None = None) -> str:
     """Load `eva-character-live.json` + `household-head-state.json` (`eva_profile`) in <0.1ms for Core & Telegram."""
     mp_raw = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
     if not mp_raw:
         return ""
     mp_dir = Path(mp_raw)
+    recall = getattr(memory, "recall", None) if memory is not None else None
+    conv_id = str(getattr(recall, "conversation_id", "") or "")
+    principal_id = str(getattr(recall, "principal_id", "") or "")
+    is_guest_turn = conv_id.startswith("household:guest:") or principal_id == "guest-room-visitor"
+    try:
+        from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
+
+        if is_guest_mode_active_in_mp_dir(mp_dir):
+            is_guest_turn = True
+    except Exception:
+        pass
     live_char = _read_live_json_cached(mp_dir / "eva-character-live.json")
     hh_state = _read_live_json_cached(mp_dir / "household-head-state.json")
     eva_prof = hh_state.get("eva_profile") if isinstance(hh_state, dict) else None
-    if not isinstance(live_char, dict) and not isinstance(eva_prof, dict):
+    if not isinstance(live_char, dict) and not isinstance(eva_prof, dict) and not is_guest_turn:
         return ""
 
     persona = ""
@@ -5120,8 +5131,13 @@ def _live_eva_profile_instructions() -> str:
         lines.append(f"- Stemkwaliteiten: {', '.join(voice_q)}")
     if examples:
         lines.append("- Concrete toonvoorbeelden (spiegel deze sfeer en ritmiek, kopieer niet letterlijk):\n" + "\n".join(examples))
-    if human_rules:
+    if human_rules and not is_guest_turn:
         lines.append("- Persoonlijke huisafspraken: " + " ; ".join(human_rules[:8]))
+    if is_guest_turn:
+        lines.append(
+            "- Actieve gast-/visitegrens: deze beurt valt onder het gasten-/privéschild; "
+            "wees gastvrij maar deel nooit privé-agenda's, persoonlijke feiten of gekoppelde systeemgegevens."
+        )
     if not lines:
         return ""
     return "Levend karakterprofiel & huisstijl:\n" + "\n".join(lines) + "\n\n"
@@ -5137,7 +5153,11 @@ def _live_hermes_working_memory_instructions(memory: PresenceMemory) -> str:
 
         recall = getattr(memory, "recall", None)
         principal_id = str(getattr(recall, "principal_id", "") or "")
-        audience_kind = str(getattr(getattr(recall, "audience", None), "kind", "") or "")
+        conv_id = str(getattr(recall, "conversation_id", "") or "")
+        if conv_id.startswith("household:") or principal_id == "guest-room-visitor" or ":-" in conv_id:
+            audience_kind = "household"
+        else:
+            audience_kind = str(getattr(getattr(recall, "audience", None), "kind", "") or "private_person")
         return render_prompt_prefix_working_memory(
             mp_dir=Path(mp_raw),
             principal_id=principal_id,

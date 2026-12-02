@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import UTC, datetime
 import hashlib
 import json
@@ -12,10 +13,26 @@ import secrets
 import socket
 import ssl
 import tempfile
-from typing import Any
+import threading
+from typing import Any, Iterator
+
+_fcntl: Any
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows
+    _fcntl = None
+
+_msvcrt: Any
+try:
+    import msvcrt as _msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    _msvcrt = None
 
 from eva.contracts.canonical_json import canonical_json_bytes
 from eva.operations.installer_identity_storage import atomic_write_private
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.RLock] = {}
 
 SERVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
 CAPABILITY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
@@ -59,14 +76,69 @@ def ensure_private_dir(path: Path) -> Path:
     return path
 
 
+def _thread_lock_for(path: Path) -> threading.RLock:
+    key = str(path.resolve())
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            if len(_THREAD_LOCKS) > 256:
+                _THREAD_LOCKS.clear()
+            lock = threading.RLock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def private_file_lock(path: Path) -> Iterator[None]:
+    """Cross-thread and cross-process advisory file lock (`fcntl.flock` on POSIX, `msvcrt` on Windows)."""
+    tlock = _thread_lock_for(path)
+    with tlock:
+        parent = ensure_private_dir(path.parent)
+        lock_path = parent / f".{path.name}.lock"
+        fd: int | None = None
+        try:
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(lock_path, flags, 0o600)
+            if _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_EX)
+            elif _msvcrt is not None:  # pragma: no cover - Windows
+                os.lseek(fd, 0, os.SEEK_SET)
+                _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+        except OSError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                fd = None
+        try:
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    if _fcntl is not None:
+                        _fcntl.flock(fd, _fcntl.LOCK_UN)
+                    elif _msvcrt is not None:  # pragma: no cover - Windows
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+
 def read_private_json(path: Path, default: dict[str, Any]) -> dict[str, Any]:
-    if not path.is_file() or path.is_symlink():
-        return dict(default)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else dict(default)
-    except (OSError, ValueError):
-        return dict(default)
+    with private_file_lock(path):
+        if not path.is_file() or path.is_symlink():
+            return dict(default)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else dict(default)
+        except (OSError, ValueError):
+            return dict(default)
 
 
 def atomic_write_private_blob(path: Path, raw: bytes) -> None:
@@ -98,7 +170,8 @@ def write_private_json(path: Path, payload: dict[str, Any]) -> None:
     encoded = (
         json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
     ).encode("utf-8")
-    atomic_write_private_blob(path, encoded)
+    with private_file_lock(path):
+        atomic_write_private_blob(path, encoded)
 
 
 def detect_local_unifi_console() -> dict[str, Any]:

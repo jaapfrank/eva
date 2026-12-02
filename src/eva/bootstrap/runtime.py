@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
+import re
 import time
 from typing import TYPE_CHECKING, Callable
 from uuid import UUID, uuid4
@@ -636,6 +637,58 @@ class PostgresHindsightMemoryRuntime:
             conversation_id=f"dashboard:{self._dashboard_principal_binding_id}",
         )
 
+    def build_shared_room_turn(
+        self,
+        text: str,
+        *,
+        audience_mode: str = "guest",
+        member_id: str | None = None,
+    ) -> ConversationTurn:
+        """Build a strict non-owner room/guest turn isolated from private owner memory & tools."""
+        if self._runtime_tenant_id is None or self._runtime_installation_id is None:
+            raise RuntimeError("shared room conversation is unavailable")
+        if (
+            not isinstance(text, str)
+            or not text.strip()
+            or len(text.encode("utf-8")) > 4_096
+        ):
+            raise ValueError("shared room conversation text is invalid")
+        stamp = datetime.now(tz=UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if audience_mode == "guest":
+            return ConversationTurn.private(
+                self._runtime_tenant_id,
+                self._runtime_installation_id,
+                "guest-room-visitor",
+                f"household:guest:{uuid4()}",
+                f"guest:{uuid4()}",
+                text.strip(),
+                stamp,
+            )
+        if audience_mode == "household_member":
+            safe_member = re.sub(r"[^a-z0-9._-]+", "-", (member_id or "member").strip().lower()).strip("._-")[:64] or "member"
+            return ConversationTurn.private(
+                self._runtime_tenant_id,
+                self._runtime_installation_id,
+                f"household-member:{safe_member}",
+                f"household:member:{safe_member}",
+                f"room:{uuid4()}",
+                text.strip(),
+                stamp,
+            )
+        raise ValueError("shared room audience mode is invalid")
+
+    def shared_room_turn(
+        self,
+        text: str,
+        *,
+        audience_mode: str = "guest",
+        member_id: str | None = None,
+    ) -> tuple[ConversationTurn, GroundedReply]:
+        turn = self.build_shared_room_turn(
+            text, audience_mode=audience_mode, member_id=member_id
+        )
+        return turn, self.respond(turn)
+
     def dashboard_turn(self, text: str) -> tuple[ConversationTurn, GroundedReply]:
         """Create one private owner turn without trusting browser-supplied scope.
 
@@ -906,8 +959,11 @@ class PostgresHindsightMemoryRuntime:
     def after_response(self, turn: ConversationTurn, reply: GroundedReply) -> None:
         """Queue semantic retention only after the reply is durably committed."""
 
-        if turn.conversation_id.startswith("initiative-task:"):
-            # Native proposals and model results are not direct owner testimony.
+        if (
+            turn.conversation_id.startswith(("initiative-task:", "household:guest:"))
+            or turn.principal_id == "guest-room-visitor"
+        ):
+            # Native proposals, model results, and ephemeral room-visitor turns are never retained.
             return
         if turn.audience.kind == "household":
             self.admit_turn_audience(turn)

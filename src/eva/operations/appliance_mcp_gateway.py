@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
+import inspect
 import json
 import socket
 import time
@@ -12,18 +14,11 @@ from urllib.parse import parse_qs
 from mcp.server.mcpserver import MCPServer
 import uvicorn
 
+from eva.adapters.connectors.mcp_gateway import register_inprocess_gateway_dispatcher, unregister_inprocess_gateway_dispatcher
 from eva.operations.mcp_plugins import UniversalIntegrationHub
 from eva.operations.mcp_plugins.atelier_and_missions import validate_capability_python_ast
-from eva.operations.mcp_plugins.catalog import (
-    BUILTIN_TOOL_DEFINITIONS,
-    build_appliance_gateway_catalog,
-    gateway_tool_rows,
-)
-from eva.operations.mcp_plugins.common import (
-    canonical_safe_value,
-    detect_local_unifi_console,
-    ensure_gateway_runtime_files,
-)
+from eva.operations.mcp_plugins.catalog import BUILTIN_TOOL_DEFINITIONS, build_appliance_gateway_catalog, gateway_tool_rows
+from eva.operations.mcp_plugins.common import canonical_safe_value, detect_local_unifi_console, ensure_gateway_runtime_files
 
 
 def dispatch_hub_tool(hub: UniversalIntegrationHub, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -86,8 +81,6 @@ def _invoke_raw(hub: UniversalIntegrationHub, tool_name: str, args: dict[str, An
 
 def create_fastmcp_server(hub: UniversalIntegrationHub) -> MCPServer:
     """Build an official `mcp` `MCPServer` (`FastMCP` v2) registering typed handlers for all gateway tools."""
-    import inspect
-
     mcp = MCPServer("eva-appliance-gateway")
     py_types = {"string": str, "boolean": bool, "integer": int}
     for spec in BUILTIN_TOOL_DEFINITIONS:
@@ -105,8 +98,8 @@ def create_fastmcp_server(hub: UniversalIntegrationHub) -> MCPServer:
 
 
 def _make_tool_fn(hub: UniversalIntegrationHub, name: str) -> Any:
-    def _handler(**kwargs: Any) -> dict[str, Any]:
-        return dispatch_hub_tool(hub, name, dict(kwargs))
+    async def _handler(**kwargs: Any) -> dict[str, Any]:
+        return await asyncio.to_thread(dispatch_hub_tool, hub, name, dict(kwargs))
 
     return _handler
 
@@ -175,7 +168,11 @@ class ApplianceMcpGatewayServer:
                 await _send_json(send, 401, {"error": "unauthorized"})
                 return
             gw_id = (parse_qs(scope.get("query_string", b"").decode("latin1")).get("gateway_id") or [""])[0]
-            rows = self.hub.discover_upstream_tools(gw_id) if gw_id else gateway_tool_rows()
+            rows = (
+                await asyncio.to_thread(self.hub.discover_upstream_tools, gw_id)
+                if gw_id
+                else gateway_tool_rows()
+            )
             await _send_json(send, 200, {"tools": rows, "nextCursor": None})
             return
         if path == "/gateways":
@@ -183,11 +180,12 @@ class ApplianceMcpGatewayServer:
                 await _send_json(send, 401, {"error": "unauthorized"})
                 return
             if method == "GET":
-                await _send_json(send, 200, {"gateways": self.hub.list_registered_gateways()})
+                await _send_json(send, 200, {"gateways": await asyncio.to_thread(self.hub.list_registered_gateways)})
                 return
             if method == "POST":
                 try:
-                    await _send_json(send, 200, self.hub.register_gateway(await _read_json(receive)))
+                    req_body = await _read_json(receive)
+                    await _send_json(send, 200, await asyncio.to_thread(self.hub.register_gateway, req_body))
                 except Exception as exc:
                     await _send_json(send, 400, {"error": str(exc)[:180]})
                 return
@@ -205,7 +203,7 @@ class ApplianceMcpGatewayServer:
             if m == "tools/call":
                 raw_a = params.get("arguments")
                 call_args: dict[str, Any] = dict(raw_a) if isinstance(raw_a, dict) else {}
-                out = dispatch_hub_tool(self.hub, str(params.get("name") or ""), call_args)
+                out = await asyncio.to_thread(dispatch_hub_tool, self.hub, str(params.get("name") or ""), call_args)
                 txt = json.dumps(out, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                 await _send_json(send, 200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"isError": False, "content": [{"type": "text", "text": txt}]}})
                 return
@@ -227,9 +225,13 @@ class ApplianceMcpGatewayServer:
 
     async def serve_async(self) -> None:
         setattr(self._uvicorn, "install_signal_handlers", lambda: None)
+        h, p = (self.server_address[0], int(self.server_address[1])) if isinstance(self.server_address, tuple) else ("127.0.0.1", 44712)
+        base_url = f"http://{h}:{p}"
+        register_inprocess_gateway_dispatcher(base_url, self.gateway_token, lambda n, a: dispatch_hub_tool(self.hub, n, a))
         try:
             await self._uvicorn.serve(sockets=[self._sock])
         finally:
+            unregister_inprocess_gateway_dispatcher(base_url)
             self._close_sock()
 
     def shutdown(self) -> None:

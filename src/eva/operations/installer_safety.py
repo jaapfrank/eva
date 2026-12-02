@@ -6,13 +6,24 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-import fcntl
 import hmac
 import os
 from pathlib import Path
 import re
 import stat
-from typing import Generic, Literal, TypeVar
+from typing import Any, Generic, Literal, TypeVar
+
+fcntl: Any
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
+_msvcrt: Any
+try:
+    import msvcrt as _msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    _msvcrt = None
 
 from eva.contracts.canonical_json import canonical_json_bytes, require_canonical_bytes
 from eva.operations.identity_pack_lifecycle import IdentityPackLifecycleError
@@ -79,6 +90,12 @@ def require_utc_timestamp(
     return value
 
 
+def _strict_posix_permissions_required() -> bool:
+    if os.name == "nt" or not hasattr(os, "geteuid"):
+        return False
+    return os.environ.get("EVA_ALLOW_MOUNTED_VOLUME_PERMS", "").strip() not in {"1", "true", "yes"}
+
+
 def require_owner_only_directory(
     path: Path,
     *,
@@ -92,11 +109,11 @@ def require_owner_only_directory(
         metadata = path.lstat()
     except OSError as exc:
         raise error(unavailable_message) from exc
-    if (
-        stat.S_ISLNK(metadata.st_mode)
-        or not stat.S_ISDIR(metadata.st_mode)
-        or metadata.st_uid != os.geteuid()
-        or metadata.st_mode & 0o077
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+        raise error(invalid_message)
+    geteuid = getattr(os, "geteuid", None)
+    if _strict_posix_permissions_required() and callable(geteuid) and (
+        metadata.st_uid != geteuid() or metadata.st_mode & 0o077
     ):
         raise error(invalid_message)
 
@@ -111,18 +128,34 @@ def owner_only_lock(
     """Hold one owner-only, non-linked regular-file lock for a workflow."""
 
     descriptor: int | None = None
+    strict_posix = _strict_posix_permissions_required()
+    geteuid = getattr(os, "geteuid", None)
+    fchmod = getattr(os, "fchmod", None)
     try:
-        descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags, 0o600)
         metadata = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_uid != os.geteuid()
-            or metadata.st_mode & 0o077
-            or metadata.st_nlink != 1
+        if not stat.S_ISREG(metadata.st_mode) or (
+            strict_posix
+            and callable(geteuid)
+            and (
+                metadata.st_uid != geteuid()
+                or metadata.st_mode & 0o077
+                or metadata.st_nlink != 1
+            )
         ):
             raise OSError("installer lock is not a private regular file")
-        os.fchmod(descriptor, 0o600)
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        if callable(fchmod):
+            try:
+                fchmod(descriptor, 0o600)
+            except OSError:
+                if strict_posix:
+                    raise
+        if fcntl is not None:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        elif _msvcrt is not None:  # pragma: no cover - Windows
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            _msvcrt.locking(descriptor, _msvcrt.LK_LOCK, 1)
     except OSError as exc:
         if descriptor is not None:
             try:
@@ -135,7 +168,11 @@ def owner_only_lock(
         yield
     finally:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            elif _msvcrt is not None:  # pragma: no cover - Windows
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                _msvcrt.locking(descriptor, _msvcrt.LK_UNLCK, 1)
         finally:
             os.close(descriptor)
 
