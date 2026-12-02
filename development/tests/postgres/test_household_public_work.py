@@ -31,7 +31,28 @@ from tests.postgres.test_delegated_work_store import (
     _id,
 )
 from tests.postgres.test_delegated_research import Research, PUBLIC, NOW
-from tests.operations.test_installer_runtime_budget import _values
+
+
+def _values() -> dict[str, int]:
+    return {
+        "background_reflections_per_installation_day": 40,
+        "background_reflections_per_person_day": 4,
+        "external_monthly_spend_cap_eur_cents": 0,
+        "max_input_tokens": 12_000,
+        "max_output_tokens": 1_200,
+        "memory_bytes_per_person": 20_971_520,
+        "memory_bytes_per_group": 20_971_520,
+        "memory_bytes_per_installation": 209_715_200,
+        "memory_bytes_per_project": 20_971_520,
+        "memory_records_per_person": 2_000,
+        "memory_records_per_group": 2_000,
+        "memory_records_per_installation": 20_000,
+        "memory_records_per_project": 2_000,
+        "profile_context_tokens": 800,
+        "recall_context_tokens": 3_000,
+        "retention_days": 365,
+        "retrieval_nodes": 50,
+    }
 
 from tests.postgres import test_delegated_work_store as store_fixtures
 
