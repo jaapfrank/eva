@@ -337,7 +337,8 @@ def _fetch_ha_state_cameras(base_url: str, token: str) -> dict[str, str]:
             eid = str(row.get("entity_id") or "")
             if not eid.startswith("camera.") or "valetudo" in eid or "low_resolution" in eid or str(row.get("state") or "") == "unavailable":
                 continue
-            attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+            raw_attrs = row.get("attributes")
+            attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
             labels[eid] = str(attrs.get("friendly_name") or eid)
     return labels
 

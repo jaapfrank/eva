@@ -116,7 +116,8 @@ class HoloStageSpeechBridge:
                     eid = str(row.get("entity_id") or "")
                     if not eid.startswith("tts.") or row.get("state") == "unavailable":
                         continue
-                    attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+                    raw_attrs = row.get("attributes")
+                    attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
                     langs = attrs.get("supported_languages") or []
                     if isinstance(langs, list):
                         nl_match = next((str(lg) for lg in langs if str(lg).lower().startswith("nl")), "")
