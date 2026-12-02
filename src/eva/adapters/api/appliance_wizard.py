@@ -1911,6 +1911,22 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
         except TypeError:
             return await _acall(service.apply_appliance_update)
 
+    @app.get("/internal/v1/appliance/reality-check")
+    def get_appliance_reality_check(request: Request) -> JSONResponse:
+        _require_session(request)
+        p = Path(service.runtime_root) / "work" / "model-providers" / "live-reality-check.json"
+        if p.is_file() and not p.is_symlink():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+            except (OSError, ValueError):
+                pass
+        return JSONResponse(
+            {"contract": "EvaLiveRealityCheck/v1", "available": False, "gates": {}},
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.post("/internal/v1/appliance/services/restart")
     async def post_appliance_services_restart(request: Request) -> JSONResponse:
         _require_session(request)
