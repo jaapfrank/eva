@@ -10152,14 +10152,16 @@ class ApplianceSetupService:
                 }
             )
             _write_text_private(inbox, json.dumps(rows[-10:], ensure_ascii=False) + "\n")
+        import logging as _logging
+
         try:
             tg_res = self.deliver_proactive_telegram_to_owner(clean, source=source)
             if isinstance(tg_res, dict) and not tg_res.get("sent"):
-                logging.getLogger(__name__).info(
+                _logging.getLogger(__name__).info(
                     "Proactive Telegram skipped (%s): %s", source, tg_res.get("reason")
                 )
         except Exception as exc:
-            logging.getLogger(__name__).warning(
+            _logging.getLogger(__name__).warning(
                 "Proactive Telegram delivery error (%s): %s", source, exc
             )
         try:
