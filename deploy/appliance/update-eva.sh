@@ -307,6 +307,7 @@ if env_p.is_file():
         if "EVA_DELEGATED_WORK_POLL_SECONDS" in kv:
             kv["EVA_DELEGATED_WORK_POLL_SECONDS"] = "0.5"
         kv.setdefault("EVA_WILL_MIN_INTERVAL_SECONDS", "2700")
+        kv["EVA_DELEGATED_RESULT_DELIVERY_ENABLED"] = "true"
         os.chmod(env_p, 0o600)
         atomic_write_private(env_p, ("\n".join(f"{k}={kv[k]}" for k in sorted(kv)) + "\n").encode("utf-8"))
 try:

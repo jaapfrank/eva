@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from copy import deepcopy
 from datetime import datetime
-from typing import Callable, Literal, Protocol
+from typing import Any, Callable, Literal, Mapping, Protocol
 
 from eva.application.conversation import ConversationModelUsage, IdentityProfile
 from eva.application.memory import PresenceMemory, RecallCurrentFacts
@@ -1090,8 +1090,30 @@ def passive_sensory_state_key(event: SensoryEvent) -> tuple[str, str] | None:
     return entity_id, hashlib.sha256(encoded).hexdigest()
 
 
+_ROUTINE_BINARY_SENSOR_TOKENS = (
+    "motion",
+    "occupancy",
+    "presence",
+    "connectivity",
+    "update",
+    "battery",
+    "moving",
+)
+
+
+def _is_routine_binary_sensor(entity_id: str, payload: Mapping[str, Any]) -> bool:
+    if not entity_id.startswith("binary_sensor."):
+        return False
+    if payload.get("camera_observation") is not None:
+        return False
+    low = entity_id.lower()
+    if any(urg in low for urg in ("smoke", "rook", "gas", "co_", "water", "leak", "lek", "alarm", "doorbell", "bel")):
+        return False
+    return any(tok in low for tok in _ROUTINE_BINARY_SENSOR_TOKENS)
+
+
 def _bounded_routine_decision(event: SensoryEvent) -> FreeWillDecision | None:
-    """Silence ordinary actuator telemetry without spending recall/model budget."""
+    """Silence ordinary actuator & routine motion telemetry without spending recall/model budget."""
 
     if event.event_type == "historical_observation_batch":
         members = event.payload.get("historical_observations")
@@ -1114,12 +1136,15 @@ def _bounded_routine_decision(event: SensoryEvent) -> FreeWillDecision | None:
         current_state = event.payload.get("current_state")
         if (
             isinstance(entity_id, str)
-            and entity_id.split(".", 1)[0] in {"light", "switch"}
+            and (
+                entity_id.split(".", 1)[0] in {"light", "switch"}
+                or _is_routine_binary_sensor(entity_id, event.payload)
+            )
             and current_state in {"on", "off"}
         ):
             return FreeWillDecision(
                 "silence",
-                "Gewone bediening van een lamp of schakelaar vraagt niet om aandacht.",
+                "Gewone lamp-, schakelaar- of routinematige bewegingssensor vraagt niet om aandacht.",
                 0,
                 "eva:bounded-prefilter",
             )
@@ -1141,13 +1166,16 @@ def _bounded_routine_decision(event: SensoryEvent) -> FreeWillDecision | None:
         )
     if (
         isinstance(entity_id, str)
-        and entity_id.split(".", 1)[0] in {"light", "switch"}
-        and old_state in {"on", "off"}
+        and (
+            entity_id.split(".", 1)[0] in {"light", "switch"}
+            or _is_routine_binary_sensor(entity_id, event.payload)
+        )
+        and old_state in {"on", "off", None}
         and new_state in {"on", "off"}
     ):
         return FreeWillDecision(
             "silence",
-            "Gewone bediening van een lamp of schakelaar vraagt niet om aandacht.",
+            "Gewone lamp-, schakelaar- of routinematige bewegingssensor vraagt niet om aandacht.",
             0,
             "eva:bounded-prefilter",
         )
