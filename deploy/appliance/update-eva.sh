@@ -303,7 +303,25 @@ EOFO
       RUST_UNIT_RELOAD=1
     fi
 
-    if [ -f /etc/systemd/system/eva2-local-model-lease.service ] && ! grep -q "/usr/local/bin/eva-edge-rs lease-publisher" /etc/systemd/system/eva2-local-model-lease.service 2>/dev/null; then
+    HS_URL_CFG=""
+    if [ -f /var/lib/eva2-local/runtime.env ]; then
+      HS_URL_CFG="$(grep '^EVA_HINDSIGHT_URL=' /var/lib/eva2-local/runtime.env 2>/dev/null | head -n1 | cut -d= -f2- | tr -d '"\r' || true)"
+    fi
+    LEASE_HS_ARGS="--hindsight-target /var/lib/eva2-local/hindsight-access/auth.json --hindsight-port 44672 --hindsight-container eva2-local-hindsight"
+    case "$HS_URL_CFG" in
+      *:44710*|postgres*|local-postgres*)
+        LEASE_HS_ARGS=""
+        ;;
+    esac
+    LEASE_NEEDS_UPDATE=0
+    if [ -f /etc/systemd/system/eva2-local-model-lease.service ]; then
+      if ! grep -q "/usr/local/bin/eva-edge-rs lease-publisher" /etc/systemd/system/eva2-local-model-lease.service 2>/dev/null; then
+        LEASE_NEEDS_UPDATE=1
+      elif [ -z "$LEASE_HS_ARGS" ] && grep -q "eva2-local-hindsight" /etc/systemd/system/eva2-local-model-lease.service 2>/dev/null; then
+        LEASE_NEEDS_UPDATE=1
+      fi
+    fi
+    if [ "$LEASE_NEEDS_UPDATE" -eq 1 ]; then
       AUTH_SRC="$(sed -n 's/.*--source[= ]\([^ ]*\).*/\1/p' /etc/systemd/system/eva2-local-model-lease.service | head -n1 | tr -d '\r')"
       [ -z "$AUTH_SRC" ] && AUTH_SRC="/home/$EVA_USER/.codex/auth.json"
       SUPP_GROUPS="eva-runtime"
@@ -312,7 +330,7 @@ EOFO
       fi
       cat > /etc/systemd/system/eva2-local-model-lease.service << EOFL
 [Unit]
-Description=Eva2 unified model & Hindsight credential lease publisher (Rust eva-edge-rs)
+Description=Eva2 unified model credential lease publisher (Rust eva-edge-rs)
 After=network.target docker.service
 
 [Service]
@@ -320,7 +338,7 @@ User=$EVA_USER
 Group=$EVA_GROUP
 SupplementaryGroups=$SUPP_GROUPS
 WorkingDirectory=$EVA_REPO_DIR
-ExecStart=/usr/local/bin/eva-edge-rs lease-publisher --source $AUTH_SRC --model-target /var/lib/eva2-local/model-lease/auth.json --hindsight-target /var/lib/eva2-local/hindsight-access/auth.json --hindsight-port 44672 --hindsight-container eva2-local-hindsight
+ExecStart=/usr/local/bin/eva-edge-rs lease-publisher --source $AUTH_SRC --model-target /var/lib/eva2-local/model-lease/auth.json $LEASE_HS_ARGS
 Restart=always
 RestartSec=2
 NoNewPrivileges=true

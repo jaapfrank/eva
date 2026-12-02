@@ -3613,7 +3613,15 @@ class UniversalIntegrationHub:
         *,
         timeout: float = 2.5,
     ) -> tuple[int, dict[str, Any]]:
-        conn = http.client.HTTPConnection("127.0.0.1", 44672, timeout=timeout)
+        parsed_hs = urlsplit(
+            os.environ.get("EVA_HINDSIGHT_URL", "http://127.0.0.1:44710").strip()
+            or "http://127.0.0.1:44710"
+        )
+        conn = http.client.HTTPConnection(
+            parsed_hs.hostname or "127.0.0.1",
+            parsed_hs.port or 44710,
+            timeout=timeout,
+        )
         try:
             headers = {"Accept": "application/json"}
             payload: bytes | None = None

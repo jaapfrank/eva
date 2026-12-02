@@ -35,12 +35,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--codex-auth-file", type=Path)
     parser.add_argument("--core-url", default="http://127.0.0.1:44710")
     parser.add_argument("--dashboard-url", default="http://127.0.0.1:44711")
-    parser.add_argument("--hindsight-url", default="http://127.0.0.1:44672")
+    parser.add_argument("--hindsight-url", default=None)
     parser.add_argument("--print-pairing-link", action="store_true")
     args = parser.parse_args(argv)
 
     if not 1024 <= args.port <= 65535:
         parser.error("poort moet tussen 1024 en 65535 liggen")
+
+    hindsight_url = args.hindsight_url or os.environ.get("EVA_HINDSIGHT_URL", "").strip()
+    if not hindsight_url:
+        env_file = args.runtime_root / "runtime.env"
+        if env_file.is_file():
+            for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("EVA_HINDSIGHT_URL="):
+                    hindsight_url = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    break
+    if not hindsight_url:
+        hindsight_url = "http://127.0.0.1:44710"
 
     service = ApplianceSetupService(
         workspace=args.workspace,
@@ -49,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
         codex_auth_file=args.codex_auth_file,
         core_base_url=args.core_url,
         dashboard_proxy_url=args.dashboard_url,
-        hindsight_url=args.hindsight_url,
+        hindsight_url=hindsight_url,
     )
     if args.print_pairing_link:
         link_file = args.workspace / "pairing-link.private.txt"

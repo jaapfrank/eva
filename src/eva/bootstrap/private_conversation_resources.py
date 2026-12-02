@@ -181,8 +181,17 @@ def build_private_conversation_resources(settings, engine, *, group_consent,
         else None
     )
 
+    from eva.adapters.postgres.memory_bank_store import (
+        PostgresMemoryBankStore,
+        is_postgres_memory_url,
+    )
     from eva.bootstrap.housemate_development import configured_housemate_development
     development = configured_housemate_development(settings, engine)
+    local_bank_store = (
+        PostgresMemoryBankStore(engine)
+        if is_postgres_memory_url(settings.hindsight_url)
+        else None
+    )
     memory = HindsightMemoryEngine(
         HindsightProjectionConfig(
             settings.hindsight_url,
@@ -202,6 +211,7 @@ def build_private_conversation_resources(settings, engine, *, group_consent,
         person_card_tenant_id=getattr(settings, "background_tenant_id", None),
         person_card_installation_id=getattr(settings, "background_installation_id", None),
         skip_unchanged_reflections=True,
+        local_bank_store=local_bank_store,
     )
     if person_card_path is not None:
         memory._maybe_schedule_person_card_refresh(
