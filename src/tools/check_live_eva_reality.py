@@ -126,6 +126,11 @@ def check_deploy_parity(repo_root: Path, runtime_root: Path) -> dict[str, Any]:
         if st != "active":
             issues.append(f"{unit}={st or 'missing'}")
 
+    for retired in ("eva2-local-gateway.service", "eva2-local-telegram.service"):
+        _, r_st, _ = _run(["systemctl", "is-active", retired])
+        if r_st == "active":
+            issues.append(f"retired {retired} nog actief buiten Core")
+
     _, ps_out, _ = _run(["ps", "-eo", "ppid,args"])
     orphans = [ln for ln in ps_out.splitlines() if "codex app-server" in ln and ln.strip().startswith("1 ")]
     if orphans:

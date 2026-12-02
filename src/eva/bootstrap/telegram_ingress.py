@@ -1,15 +1,16 @@
-"""Compose and run the opt-in B-native Telegram polling connector.
-
-This executable wiring belongs at the composition root: it selects concrete
-transport and persistence adapters but adds no Telegram rules to Eva's core.
-"""
+"""Compose and run Eva's aiogram v3 Telegram polling ingress (embedded or standalone)."""
 
 from __future__ import annotations
 
-import json
+import asyncio
+import hashlib
 import os
+from pathlib import Path
+import re
 import signal
-from threading import Event
+from threading import Event, Thread
+import traceback
+from typing import Any, Callable
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -18,29 +19,183 @@ from eva.adapters.connectors.telegram import (
     LivingCoreTurnHttpAdapter,
     TelegramBotApiAdapter,
 )
-from eva.adapters.postgres.telegram_ingress import PostgresTelegramIngressStore
-from eva.adapters.postgres.telegram_group_consent import (
-    PostgresTelegramGroupConsentStore,
+from eva.adapters.credentials.runtime_files import (
+    read_runtime_secret_file,
+    required_environment as _required_environment,
 )
-from eva.adapters.postgres.telegram_pairing import PostgresTelegramPairingStore
+from eva.adapters.credentials.telegram_bindings import load_principal_bindings
 from eva.adapters.postgres.connection import sqlalchemy_postgres_dsn
 from eva.adapters.postgres.delegated_work import PostgresDelegatedWorkStore
 from eva.adapters.postgres.operational_timeline import external_timeline_scope
+from eva.adapters.postgres.telegram_group_consent import (
+    PostgresTelegramGroupConsentStore,
+)
+from eva.adapters.postgres.telegram_ingress import PostgresTelegramIngressStore
+from eva.adapters.postgres.telegram_pairing import PostgresTelegramPairingStore
+from eva.application.conversation import (
+    ConversationTurn,
+    stream_conversation_text,
+)
+from eva.application.memory_audience import MemoryAudience
+from eva.application.telegram_group_consent import TelegramGroupConsentResponder
 from eva.application.telegram_ingress import (
+    TELEGRAM_MAXIMUM_TEXT_CHARACTERS,
+    TelegramCoreReply,
+    TelegramInboundMessage,
     TelegramIngressWorker,
-    TelegramPrincipalBinding,
     TelegramPrincipalBindings,
 )
-from eva.application.telegram_group_consent import TelegramGroupConsentResponder
 from eva.application.telegram_pairing import TelegramPairingResponder
-from eva.adapters.credentials.runtime_files import read_runtime_secret_file
-from eva.adapters.credentials.runtime_files import (
-    required_environment as _required_environment,
-)
 from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands
 
 
-from eva.adapters.credentials.telegram_bindings import load_principal_bindings
+def _fit_text(text: str) -> str:
+    canonical = text.strip()
+    if len(canonical) <= TELEGRAM_MAXIMUM_TEXT_CHARACTERS:
+        return canonical
+    return canonical[: TELEGRAM_MAXIMUM_TEXT_CHARACTERS - 1] + "…"
+
+
+class InProcessLivingCoreTurnAdapter:
+    """Zero-hop in-process Core turn adapter for embedded Telegram ingress."""
+
+    def __init__(
+        self,
+        runtime: Any,
+        *,
+        tenant_id: str,
+        installation_id: str,
+    ) -> None:
+        self._runtime = runtime
+        self._tenant_id = tenant_id
+        self._installation_id = installation_id
+
+    def _build_turn(
+        self,
+        message: TelegramInboundMessage,
+        *,
+        principal_id: str,
+        audience: MemoryAudience,
+    ) -> ConversationTurn:
+        if audience.principal_id != principal_id:
+            raise ValueError("Telegram turn audience principal differs")
+        if message.chat_id.startswith("-") != (audience.kind == "telegram_group"):
+            raise ValueError("Telegram turn audience differs from chat")
+        if audience.kind == "telegram_group" and audience.group_chat_id != message.chat_id:
+            raise ValueError("Telegram group audience differs from chat")
+        conversation_id = f"telegram:{message.chat_id}"
+        message_id = f"telegram:{message.chat_id}:{message.message_id}"
+        return ConversationTurn(
+            tenant_id=self._tenant_id,
+            installation_id=self._installation_id,
+            principal_id=principal_id,
+            conversation_id=conversation_id,
+            message_id=message_id,
+            text=message.text or "",
+            occurred_at=message.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            audience=audience,
+        )
+
+    def _finish_reply(self, turn: ConversationTurn, reply: Any, *, run_after: bool) -> TelegramCoreReply:
+        if run_after:
+            Thread(
+                target=self._runtime.after_response,
+                args=(turn, reply),
+                daemon=True,
+                name="eva-tg-after-response",
+            ).start()
+        fitted = _fit_text(reply.text)
+        return TelegramCoreReply(
+            turn.conversation_id,
+            turn.message_id,
+            fitted,
+            hashlib.sha256(fitted.encode("utf-8")).hexdigest(),
+        )
+
+    def respond(
+        self,
+        message: TelegramInboundMessage,
+        *,
+        principal_id: str,
+        audience: MemoryAudience,
+    ) -> TelegramCoreReply:
+        turn = self._build_turn(message, principal_id=principal_id, audience=audience)
+        self._runtime.admit_turn_audience(turn)
+        if message.chat_id.isdigit() and int(message.chat_id) > 0:
+            delegated = getattr(self._runtime, "respond_telegram_delegated_work", None)
+            if callable(delegated):
+                d_reply = delegated(
+                    turn,
+                    telegram_user_id=int(message.chat_id),
+                    chat_id=message.chat_id,
+                )
+                if d_reply is not None:
+                    return self._finish_reply(turn, d_reply, run_after=False)
+        reply = self._runtime.respond(turn, ())
+        return self._finish_reply(turn, reply, run_after=True)
+
+    def respond_stream(
+        self,
+        message: TelegramInboundMessage,
+        *,
+        principal_id: str,
+        audience: MemoryAudience,
+        on_delta: Callable[[str], None],
+    ) -> TelegramCoreReply:
+        turn = self._build_turn(message, principal_id=principal_id, audience=audience)
+        self._runtime.admit_turn_audience(turn)
+        if message.chat_id.isdigit() and int(message.chat_id) > 0:
+            delegated = getattr(self._runtime, "respond_telegram_delegated_work", None)
+            if callable(delegated):
+                d_reply = delegated(
+                    turn,
+                    telegram_user_id=int(message.chat_id),
+                    chat_id=message.chat_id,
+                )
+                if d_reply is not None:
+                    return self._finish_reply(turn, d_reply, run_after=False)
+        raw_visible = ""
+        visible = ""
+
+        def _emit(chunk: str) -> None:
+            nonlocal raw_visible, visible
+            if not chunk:
+                return
+            raw_visible += chunk
+            unbounded = raw_visible.strip()
+            tg_text = (
+                unbounded[:-1]
+                if len(unbounded) == TELEGRAM_MAXIMUM_TEXT_CHARACTERS
+                else _fit_text(unbounded)
+            )
+            if tg_text.startswith(visible):
+                safe = tg_text[len(visible) :]
+                if safe:
+                    on_delta(safe)
+                    visible = tg_text
+
+        with stream_conversation_text(_emit):
+            reply = self._runtime.respond(turn, ())
+        final_reply = self._finish_reply(turn, reply, run_after=True)
+        if raw_visible and final_reply.text.startswith(visible):
+            tail = final_reply.text[len(visible) :]
+            if tail:
+                on_delta(tail)
+        return final_reply
+
+    def stop_pending(
+        self,
+        message: TelegramInboundMessage,
+        *,
+        stop_message: TelegramInboundMessage,
+        principal_id: str,
+        audience: MemoryAudience,
+    ) -> None:
+        if stop_message.chat_id != message.chat_id or stop_message.sender_id != message.sender_id:
+            raise ValueError("stop sender differs")
+        turn = self._build_turn(message, principal_id=principal_id, audience=audience)
+        stop_turn = self._build_turn(stop_message, principal_id=principal_id, audience=audience)
+        self._runtime.request_turn_stop(turn, request_message_id=stop_turn.message_id)
 
 
 def _delegated_commands(
@@ -82,6 +237,137 @@ def _delegated_commands(
     )
 
 
+def _log_redacted_retry(error: BaseException) -> None:
+    raw_detail = str(error) or ""
+    if getattr(error, "__cause__", None) is not None:
+        cause = error.__cause__
+        raw_detail = f"{raw_detail} (cause={type(cause).__name__}: {cause})"
+    safe_detail = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot[REDACTED]", raw_detail)
+    safe_detail = re.sub(
+        r"(Bearer\s+)[A-Za-z0-9._-]+", r"\1[REDACTED]", safe_detail, flags=re.I
+    )
+    safe_detail = re.sub(r"\s+", " ", safe_detail).strip()[:240]
+    frames = traceback.extract_tb(error.__traceback__)
+    loc = (
+        f"{frames[-1].filename.rsplit('/', 1)[-1].rsplit(chr(92), 1)[-1]}:{frames[-1].lineno}"
+        if frames
+        else "unknown"
+    )
+    print(
+        f"Telegram ingress retry after {type(error).__name__} ({loc}): {safe_detail or 'no detail'}",
+        flush=True,
+    )
+
+
+def _compose_worker(
+    *,
+    engine: sa.Engine,
+    provider: TelegramBotApiAdapter,
+    core: Any,
+    bindings: TelegramPrincipalBindings,
+    pairing_secret: bytes,
+    tenant_id: str,
+    installation_id: str,
+) -> TelegramIngressWorker:
+    pairing_store = PostgresTelegramPairingStore(
+        engine,
+        tenant_id=tenant_id,
+        installation_id=installation_id,
+        trusted_bindings=bindings,
+    )
+    delegated_commands = _delegated_commands(
+        engine,
+        tenant_id=tenant_id,
+        installation_id=installation_id,
+        bindings=bindings,
+    )
+    return TelegramIngressWorker(
+        provider,
+        core,
+        PostgresTelegramIngressStore(
+            engine,
+            tenant_id=tenant_id,
+            installation_id=installation_id,
+        ),
+        bindings,
+        TelegramPairingResponder(
+            pairing_store,
+            derivation_secret=pairing_secret,
+        ),
+        TelegramGroupConsentResponder(
+            PostgresTelegramGroupConsentStore(
+                engine, tenant_id=tenant_id, installation_id=installation_id
+            )
+        ),
+        dynamic_bindings=pairing_store,
+        delegated_work_commands=delegated_commands,
+        tenant_id=tenant_id,
+        installation_id=installation_id,
+        reply_drafts=provider,
+        streaming_core=core,
+    )
+
+
+async def run_embedded_telegram_ingress(
+    *,
+    engine: sa.Engine,
+    runtime: Any,
+    bot_token: str,
+    bindings_file: str,
+    pairing_secret_file: str,
+    tenant_id: str,
+    installation_id: str,
+    stop_event: Event,
+    pause_marker: Path | None = None,
+) -> None:
+    """Run aiogram-backed Telegram polling inside ``eva2-local-core`` lifespan."""
+    pairing_secret = read_runtime_secret_file(
+        pairing_secret_file,
+        setting_name="EVA_TELEGRAM_PAIRING_SECRET_FILE",
+    ).encode("utf-8")
+    provider = TelegramBotApiAdapter(
+        bot_token=bot_token,
+        api_base_url=os.environ.get("EVA_TELEGRAM_API_BASE_URL", "https://api.telegram.org"),
+        timeout_seconds=5,
+    )
+    core = InProcessLivingCoreTurnAdapter(
+        runtime,
+        tenant_id=tenant_id,
+        installation_id=installation_id,
+    )
+    bindings_path = Path(bindings_file)
+    loaded_mtime: int | None = None
+    worker: TelegramIngressWorker | None = None
+
+    while not stop_event.is_set():
+        if pause_marker is not None and pause_marker.is_file():
+            await asyncio.sleep(1.0)
+            continue
+        try:
+            cur_mtime = bindings_path.stat().st_mtime_ns
+            if worker is None or cur_mtime != loaded_mtime:
+                bindings = load_principal_bindings(bindings_file)
+                worker = _compose_worker(
+                    engine=engine,
+                    provider=provider,
+                    core=core,
+                    bindings=bindings,
+                    pairing_secret=pairing_secret,
+                    tenant_id=tenant_id,
+                    installation_id=installation_id,
+                )
+                loaded_mtime = cur_mtime
+            await asyncio.to_thread(worker.run_once_interruptible, stop_event)
+        except asyncio.CancelledError:
+            stop_event.set()
+            raise
+        except Exception as error:
+            if stop_event.is_set():
+                break
+            _log_redacted_retry(error)
+            await asyncio.sleep(2.0)
+
+
 def main() -> int:
     database_dsn = read_runtime_secret_file(
         _required_environment("EVA_DATABASE_DSN_FILE"),
@@ -115,47 +401,19 @@ def main() -> int:
         ),
         timeout_seconds=10,
     )
-    pairing_store = PostgresTelegramPairingStore(
-        engine,
-        tenant_id=tenant_id,
-        installation_id=installation_id,
-        trusted_bindings=bindings,
-    )
-    delegated_commands = _delegated_commands(
-        engine,
-        tenant_id=tenant_id,
-        installation_id=installation_id,
-        bindings=bindings,
-    )
     core = LivingCoreTurnHttpAdapter(
         base_url=os.environ.get("EVA_LIVING_CORE_URL", "http://core:8080"),
         tenant_id=tenant_id,
         installation_id=installation_id,
     )
-    worker = TelegramIngressWorker(
-        provider,
-        core,
-        PostgresTelegramIngressStore(
-            engine,
-            tenant_id=tenant_id,
-            installation_id=installation_id,
-        ),
-        bindings,
-        TelegramPairingResponder(
-            pairing_store,
-            derivation_secret=pairing_secret,
-        ),
-        TelegramGroupConsentResponder(
-            PostgresTelegramGroupConsentStore(
-                engine, tenant_id=tenant_id, installation_id=installation_id
-            )
-        ),
-        dynamic_bindings=pairing_store,
-        delegated_work_commands=delegated_commands,
+    worker = _compose_worker(
+        engine=engine,
+        provider=provider,
+        core=core,
+        bindings=bindings,
+        pairing_secret=pairing_secret,
         tenant_id=tenant_id,
         installation_id=installation_id,
-        reply_drafts=provider,
-        streaming_core=core,
     )
     stop = Event()
 
@@ -169,26 +427,7 @@ def main() -> int:
             try:
                 worker.run_once_interruptible(stop)
             except Exception as error:
-                import re as _re
-                import traceback as _tb
-
-                raw_detail = str(error) or ""
-                if getattr(error, "__cause__", None) is not None:
-                    cause = error.__cause__
-                    raw_detail = f"{raw_detail} (cause={type(cause).__name__}: {cause})"
-                safe_detail = _re.sub(
-                    r"bot\d+:[A-Za-z0-9_-]+", "bot[REDACTED]", raw_detail
-                )
-                safe_detail = _re.sub(
-                    r"(Bearer\s+)[A-Za-z0-9._-]+", r"\1[REDACTED]", safe_detail, flags=_re.I
-                )
-                safe_detail = _re.sub(r"\s+", " ", safe_detail).strip()[:240]
-                frames = _tb.extract_tb(error.__traceback__)
-                loc = f"{frames[-1].filename.rsplit('/', 1)[-1].rsplit(chr(92), 1)[-1]}:{frames[-1].lineno}" if frames else "unknown"
-                print(
-                    f"Telegram ingress retry after {type(error).__name__} ({loc}): {safe_detail or 'no detail'}",
-                    flush=True,
-                )
+                _log_redacted_retry(error)
                 if stop.wait(2):
                     break
     finally:
@@ -200,4 +439,9 @@ if __name__ == "__main__":
     raise SystemExit(main())
 
 
-__all__ = ["load_principal_bindings", "main"]
+__all__ = [
+    "InProcessLivingCoreTurnAdapter",
+    "load_principal_bindings",
+    "main",
+    "run_embedded_telegram_ingress",
+]

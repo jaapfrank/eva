@@ -406,30 +406,11 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 
-cat > /etc/systemd/system/eva2-local-gateway.service << EOF
-[Unit]
-Description=Eva2 local authenticated MCP Gateway & Universal Capability Host
-After=network.target
-StartLimitIntervalSec=0
-
-[Service]
-User=$EVA_USER
-Group=eva-runtime
-WorkingDirectory=$EVA_REPO_DIR
-ExecStart=$VENV_PY -m eva.bootstrap.appliance_mcp_gateway_cli --host 127.0.0.1 --port 44712 --runtime-root $EVA_RUNTIME_ROOT
-Restart=always
-RestartSec=2
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
 cat > /etc/systemd/system/eva2-local-core.service << EOF
 [Unit]
-Description=Eva2 local Living Core runtime
-After=network.target docker.service eva2-local-gateway.service
+Description=Eva2 local Living Core runtime (incl. embedded MCP Gateway & Telegram)
+After=network.target docker.service
 Requires=docker.service
-Wants=eva2-local-gateway.service
 
 [Service]
 User=$EVA_USER
@@ -449,8 +430,8 @@ EOF
 cat > /etc/systemd/system/eva2-local-worker.service << EOF
 [Unit]
 Description=Eva2 local Delegated Research & Digital Worker
-After=network.target docker.service eva2-local-gateway.service eva2-local-core.service
-Wants=eva2-local-gateway.service
+After=network.target docker.service eva2-local-core.service
+Wants=eva2-local-core.service
 
 [Service]
 User=$EVA_USER
@@ -482,25 +463,6 @@ Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
 PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-cat > /etc/systemd/system/eva2-local-telegram.service << EOF
-[Unit]
-Description=Eva2 private Telegram polling ingress
-After=network-online.target eva2-local-core.service
-Wants=network-online.target
-
-[Service]
-User=$EVA_USER
-Group=eva-runtime
-WorkingDirectory=$EVA_REPO_DIR
-EnvironmentFile=$EVA_RUNTIME_ROOT/runtime.env
-ExecStart=$VENV_PY -m eva.bootstrap.telegram_ingress
-Restart=on-failure
-RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
@@ -569,13 +531,11 @@ systemctl enable \
   eva2-local-model-lease.service \
   eva2-local-hindsight-lease.service \
   eva2-local-hindsight-starter.service \
-  eva2-local-gateway.service \
   eva2-appliance-wizard.service
 systemctl restart \
   eva2-local-model-lease.service \
   eva2-local-hindsight-lease.service \
   eva2-local-hindsight-starter.service \
-  eva2-local-gateway.service \
   eva2-appliance-wizard.service
 for extra_svc in eva2-local-core.service eva2-local-owner.service eva2-local-worker.service; do
   if systemctl is-enabled --quiet "$extra_svc" 2>/dev/null || systemctl is-active --quiet "$extra_svc" 2>/dev/null; then

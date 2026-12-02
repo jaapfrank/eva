@@ -1,12 +1,21 @@
-"""CLI entrypoint for Eva's local authenticated MCP Gateway & Universal Capability Host."""
+"""CLI and embedded Core helpers for Eva's local authenticated MCP Gateway."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+from contextlib import asynccontextmanager
+import os
 from pathlib import Path
 import secrets
 import sys
+from threading import Event
+from typing import Any, AsyncIterator, Callable
+from urllib.parse import urlsplit
 
+import sqlalchemy as sa
+
+from eva.bootstrap.telegram_ingress import run_embedded_telegram_ingress
 from eva.contracts.canonical_json import canonical_json_bytes
 from eva.operations.appliance_mcp_gateway import (
     ApplianceMcpGatewayServer,
@@ -23,23 +32,10 @@ def _read_or_create_token(path: Path) -> str:
     return path.read_text(encoding="utf-8").strip()
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="eva-appliance-mcp-gateway")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=44712)
-    parser.add_argument("--runtime-root", type=Path, default=Path("/var/lib/eva2-local"))
-    args = parser.parse_args(argv)
-
-    secrets_dir = args.runtime_root / "secrets"
-    gw_token = _read_or_create_token(secrets_dir / "mcp-gateway-token")
-    reg_token = _read_or_create_token(secrets_dir / "mcp-registration-token")
-
-    # Always keep the sealed on-disk catalog synchronized with BUILTIN_TOOL_DEFINITIONS on gateway startup
-    # so `eva2-local-core` never fails `verify_catalog()` (`mcp_gateway.py:560`) after a git update!
-    priv_dir = args.runtime_root / "private"
+def sync_appliance_gateway_catalog(runtime_root: Path) -> None:
+    """Ensure ``mcp-gateway-catalog.json`` matches ``BUILTIN_TOOL_DEFINITIONS``."""
+    priv_dir = runtime_root / "private"
     try:
-        import os
-
         priv_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(priv_dir, 0o700)
         catalog_file = priv_dir / "mcp-gateway-catalog.json"
@@ -51,19 +47,154 @@ def main(argv: list[str] | None = None) -> int:
     except OSError:
         pass
 
-    hub = UniversalIntegrationHub(args.runtime_root)
+
+def preboot_sync_gateway_catalog_from_env() -> str:
+    """Sync local MCP gateway catalog prior to loading runtime settings."""
+    cat_env = os.environ.get("EVA_MCP_GATEWAY_CATALOG_FILE", "").strip()
+    toggle = os.environ.get("EVA_EMBEDDED_GATEWAY_ENABLED", "true").strip().lower()
+    if cat_env and toggle not in {"0", "false", "no", "off"}:
+        cand_rt = Path(cat_env).resolve().parent.parent
+        if (cand_rt / "secrets").is_dir():
+            sync_appliance_gateway_catalog(cand_rt)
+    return cat_env
+
+
+def build_embedded_gateway_server(
+    runtime_root: Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 44712,
+) -> ApplianceMcpGatewayServer | None:
+    """Build an in-process FastMCP gateway server for ``eva2-local-core``."""
+    secrets_dir = runtime_root / "secrets"
+    gw_token = _read_or_create_token(secrets_dir / "mcp-gateway-token")
+    reg_token = _read_or_create_token(secrets_dir / "mcp-registration-token")
+    sync_appliance_gateway_catalog(runtime_root)
+    hub = UniversalIntegrationHub(runtime_root)
     try:
         from eva.operations.sleep_time_consolidation import start_sleep_consolidation_daemon
 
-        start_sleep_consolidation_daemon(args.runtime_root)
+        start_sleep_consolidation_daemon(runtime_root)
     except Exception:
         pass
-    server = ApplianceMcpGatewayServer(
-        (args.host, args.port),
-        hub=hub,
-        gateway_token=gw_token,
-        registration_token=reg_token,
-    )
+    try:
+        return ApplianceMcpGatewayServer(
+            (host, port),
+            hub=hub,
+            gateway_token=gw_token,
+            registration_token=reg_token,
+        )
+    except OSError:
+        return None
+
+
+def build_embedded_gateway_server_from_env() -> ApplianceMcpGatewayServer | None:
+    """Build embedded `:44712` gateway when Core runs against the local appliance gateway."""
+    toggle = os.environ.get("EVA_EMBEDDED_GATEWAY_ENABLED", "true").strip().lower()
+    if toggle in {"0", "false", "no", "off"}:
+        return None
+    gw_url = os.environ.get("EVA_MCP_GATEWAY_URL", "").strip()
+    cat_path_raw = os.environ.get("EVA_MCP_GATEWAY_CATALOG_FILE", "").strip()
+    if not gw_url or not cat_path_raw:
+        return None
+    parsed = urlsplit(gw_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 44712
+    if toggle != "force" and (
+        parsed.scheme != "http"
+        or host not in {"127.0.0.1", "localhost"}
+        or port != 44712
+    ):
+        return None
+    runtime_root = Path(cat_path_raw).resolve().parent.parent
+    if toggle != "force" and not (runtime_root / "secrets").is_dir():
+        return None
+    return build_embedded_gateway_server(runtime_root, host=host, port=port)
+
+
+def build_core_embedded_lifespan(
+    *,
+    engine: sa.Engine,
+    runtime: Any,
+    settings: Any,
+    catalog_env: str,
+) -> Callable[[], Any]:
+    """Compose async lifespan hosting embedded FastMCP `:44712` & aiogram polling inside Core."""
+
+    @asynccontextmanager
+    async def _lifespan() -> AsyncIterator[None]:
+        gw_server = build_embedded_gateway_server_from_env()
+        gw_task = (
+            asyncio.create_task(gw_server.serve_async(), name="eva-embedded-mcp-gateway")
+            if gw_server is not None
+            else None
+        )
+        tg_stop = Event()
+        tg_task = None
+        tg_toggle = os.environ.get("EVA_EMBEDDED_TELEGRAM_ENABLED", "true").strip().lower()
+        pairing_secret_file = os.environ.get("EVA_TELEGRAM_PAIRING_SECRET_FILE", "").strip()
+        if (
+            tg_toggle not in {"0", "false", "no", "off"}
+            and settings.telegram_bot_token is not None
+            and settings.telegram_principal_bindings_file is not None
+            and Path(settings.telegram_principal_bindings_file).is_file()
+            and pairing_secret_file
+            and Path(pairing_secret_file).is_file()
+            and settings.background_tenant_id is not None
+            and settings.background_installation_id is not None
+        ):
+            pause_marker = (
+                Path(catalog_env).resolve().parent.parent / "work" / "telegram-magic-link.pause"
+                if catalog_env
+                else None
+            )
+            tg_task = asyncio.create_task(
+                run_embedded_telegram_ingress(
+                    engine=engine,
+                    runtime=runtime,
+                    bot_token=settings.telegram_bot_token,
+                    bindings_file=settings.telegram_principal_bindings_file,
+                    pairing_secret_file=pairing_secret_file,
+                    tenant_id=settings.background_tenant_id,
+                    installation_id=settings.background_installation_id,
+                    stop_event=tg_stop,
+                    pause_marker=pause_marker,
+                ),
+                name="eva-embedded-telegram-ingress",
+            )
+        try:
+            yield
+        finally:
+            tg_stop.set()
+            if tg_task is not None:
+                tg_task.cancel()
+                try:
+                    await tg_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            if gw_server is not None:
+                gw_server.shutdown()
+            if gw_task is not None:
+                try:
+                    await asyncio.wait_for(gw_task, timeout=3.0)
+                except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                    gw_task.cancel()
+            if gw_server is not None:
+                gw_server.server_close()
+
+    return _lifespan
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="eva-appliance-mcp-gateway")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=44712)
+    parser.add_argument("--runtime-root", type=Path, default=Path("/var/lib/eva2-local"))
+    args = parser.parse_args(argv)
+
+    server = build_embedded_gateway_server(args.runtime_root, host=args.host, port=args.port)
+    if server is None:
+        return 1
     try:
         server.serve_forever()
     except KeyboardInterrupt:

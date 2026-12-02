@@ -212,14 +212,24 @@ class ApplianceMcpGatewayServer:
             return
         await _send_json(send, 404, {"error": "not_found"})
 
+    def _close_sock(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
     def serve_forever(self) -> None:
         try:
             self._uvicorn.run(sockets=[self._sock])
         finally:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
+            self._close_sock()
+
+    async def serve_async(self) -> None:
+        setattr(self._uvicorn, "install_signal_handlers", lambda: None)
+        try:
+            await self._uvicorn.serve(sockets=[self._sock])
+        finally:
+            self._close_sock()
 
     def shutdown(self) -> None:
         self._uvicorn.should_exit = True
@@ -227,21 +237,7 @@ class ApplianceMcpGatewayServer:
     def server_close(self) -> None:
         self._uvicorn.should_exit = True
         if not getattr(self._uvicorn, "started", False):
-            try:
-                self._sock.close()
-            except OSError:
-                pass
+            self._close_sock()
 
 
-__all__ = [
-    "ApplianceMcpGatewayServer",
-    "BUILTIN_TOOL_DEFINITIONS",
-    "UniversalIntegrationHub",
-    "build_appliance_gateway_catalog",
-    "create_fastmcp_server",
-    "detect_local_unifi_console",
-    "dispatch_hub_tool",
-    "ensure_gateway_runtime_files",
-    "gateway_tool_rows",
-    "validate_capability_python_ast",
-]
+__all__ = ["ApplianceMcpGatewayServer", "BUILTIN_TOOL_DEFINITIONS", "UniversalIntegrationHub", "build_appliance_gateway_catalog", "create_fastmcp_server", "detect_local_unifi_console", "dispatch_hub_tool", "ensure_gateway_runtime_files", "gateway_tool_rows", "validate_capability_python_ast"]

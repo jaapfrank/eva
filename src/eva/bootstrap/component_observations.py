@@ -11,14 +11,14 @@ from threading import Lock
 from time import monotonic
 
 from eva.adapters.credentials.runtime_files import read_runtime_secret_file
-from eva.adapters.connectors.installer_telegram_probe import TelegramInstallerReadOnlyProbe
+from eva.adapters.connectors.telegram import TelegramBotReadOnlyProbe
 from eva.adapters.connectors.installer_home_assistant_probe import HomeAssistantInstallerReadOnlyProbe
 
 
 def configured_component_observer():
     channels = {
         "telegram": (os.environ.get("EVA_TELEGRAM_BOT_TOKEN_FILE", "").strip(),
-                     TelegramInstallerReadOnlyProbe,
+                     TelegramBotReadOnlyProbe,
                      "Telegram-API en bottoegang gecontroleerd; berichtontvangst en aflevering niet getest."),
         "home_assistant": (os.environ.get("EVA_HOME_ASSISTANT_TOKEN_FILE", "").strip(),
                            lambda: HomeAssistantInstallerReadOnlyProbe(

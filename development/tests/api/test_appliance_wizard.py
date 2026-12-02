@@ -2831,8 +2831,9 @@ def test_live_runtime_findings_20261130_end_to_end(tmp_path: Path, monkeypatch) 
     if os.name != "nt":
         assert (svc_live.runtime_root / "private" / "mcp-gateway-catalog.json").is_file()
         flat_restarts = [" ".join(c) for c in restarted_cmds]
-        assert any("restart eva2-local-telegram.service" in s for s in flat_restarts)
+        assert any("restart eva2-local-core.service" in s for s in flat_restarts)
         assert any("restart eva2-local-model-lease.service" in s for s in flat_restarts)
+        assert not any("eva2-local-telegram.service" in s or "eva2-local-gateway.service" in s for s in flat_restarts)
 
 
 def test_geheugen_stem_en_runtime_20261201_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

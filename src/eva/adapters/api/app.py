@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import secrets
 import time
-from typing import Any, Callable, Protocol
+from typing import Any, AsyncContextManager, Callable, Protocol, cast
 from uuid import UUID
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
@@ -63,7 +63,6 @@ from eva.application.memory_audience import (
     memory_audience_from_wire,
     memory_audience_to_wire,
 )
-from eva.application.telegram_canary import TelegramCanaryAdmission
 from eva.application.people_memory_overview import PeopleMemoryOverview
 from eva.contracts.workboard import WorkBoard
 from eva.application.personal_interests import (
@@ -117,17 +116,6 @@ _RETAIN_KEYS = {
     "trust",
 }
 
-_TELEGRAM_CANARY_KEYS = {
-    "chat_id",
-    "installation_id",
-    "message_id",
-    "occurred_at",
-    "recent_messages",
-    "telegram_user_id",
-    "tenant_id",
-    "text",
-}
-_TELEGRAM_CANARY_OPTIONAL_KEYS = {"media_context", "reply_context"}
 _RETAIN_OPTIONAL_KEYS = {"project_id"}
 
 _TURN_REQUIRED_KEYS = {
@@ -257,16 +245,6 @@ class MemoryRecallRuntime(Protocol):
     ) -> GroundedReply: ...
 
     def after_response(self, turn: ConversationTurn, reply: GroundedReply) -> None: ...
-
-    def admit_telegram_canary(
-        self,
-        *,
-        telegram_user_id: int,
-        chat_id: str,
-        text: str,
-        operation_id: str,
-        now: datetime,
-    ) -> TelegramCanaryAdmission: ...
 
     def latest_personal_prototype(
         self, tenant_id: str, installation_id: str, principal_id: str
@@ -543,17 +521,24 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):  # type: ignore[no-untyped-def]
-        if callable(start_background):
-            start_background()
-        try:
-            yield
-        finally:
+        embedded_cm = getattr(runtime, "embedded_lifespan", None)
+        cm: AsyncContextManager[Any] = (
+            cast(AsyncContextManager[Any], embedded_cm())
+            if callable(embedded_cm)
+            else nullcontext()
+        )
+        async with cm:
+            if callable(start_background):
+                start_background()
             try:
-                if native_voice is not None:
-                    await native_voice.close()
+                yield
             finally:
-                if callable(stop_background):
-                    stop_background()
+                try:
+                    if native_voice is not None:
+                        await native_voice.close()
+                finally:
+                    if callable(stop_background):
+                        stop_background()
 
     app = FastAPI(title="Eva Living Core", version="0.1.0", lifespan=lifespan)
     install_native_voice(app, native_voice)
@@ -1202,6 +1187,19 @@ def create_app(
         try:
             turn, recent_messages = _turn_from_wire(payload)
             runtime.admit_turn_audience(turn)
+            chat_tail = turn.conversation_id.removeprefix("telegram:")
+            if (
+                turn.conversation_id.startswith("telegram:")
+                and chat_tail.isdigit()
+                and int(chat_tail) > 0
+            ):
+                delegated = getattr(runtime, "respond_telegram_delegated_work", None)
+                if callable(delegated):
+                    delegated_reply = delegated(
+                        turn, telegram_user_id=int(chat_tail), chat_id=chat_tail
+                    )
+                    if isinstance(delegated_reply, GroundedReply):
+                        return grounded_reply_wire(delegated_reply)
             if turn.audience.kind == "private_person" and _accepts_ndjson(request):
                 return conversation_stream_response(runtime, turn, recent_messages)
             reply = runtime.respond(turn, recent_messages)
@@ -1231,234 +1229,6 @@ def create_app(
             if directory is not None:
                 return HouseholdHeadSettings(directory)
         return HouseholdHeadSettings()
-
-    @app.post("/internal/v1/telegram/canary/respond")
-    def respond_telegram_canary(
-        payload: dict[str, Any], background_tasks: BackgroundTasks, request: Request
-    ) -> Any:
-        try:
-            if (not _TELEGRAM_CANARY_KEYS <= set(payload)
-                    or set(payload) - _TELEGRAM_CANARY_KEYS - _TELEGRAM_CANARY_OPTIONAL_KEYS):
-                raise ValueError("Telegram canary request differs")
-            telegram_user_id = payload["telegram_user_id"]
-            chat_id = payload["chat_id"]
-            message_id = payload["message_id"]
-            occurred_at = payload["occurred_at"]
-            text = payload["text"]
-            if (
-                not isinstance(telegram_user_id, int)
-                or isinstance(telegram_user_id, bool)
-                or telegram_user_id < 1
-                or not isinstance(chat_id, str)
-                or not isinstance(message_id, int)
-                or isinstance(message_id, bool)
-                or message_id < 1
-                or not isinstance(occurred_at, str)
-                or not isinstance(text, str)
-            ):
-                raise ValueError("Telegram canary request is invalid")
-            now = datetime.strptime(occurred_at, "%Y-%m-%dT%H:%M:%SZ").replace(
-                tzinfo=UTC
-            )
-            obs_ledger = getattr(runtime, "_household_observation", None)
-            t0_tg = time.perf_counter()
-            hh_settings = _runtime_household_settings()
-            sender_status = hh_settings.resolve_telegram_sender(
-                telegram_user_id, now=now
-            )
-            if not sender_status["admitted"]:
-                if obs_ledger is not None:
-                    try:
-                        obs_ledger.record_turn(
-                            principal_id="rejected-stranger",
-                            channel="telegram",
-                            used_model=False,
-                        )
-                    except Exception:
-                        pass
-                raise HTTPException(status_code=403, detail="Telegram sender is not admitted")
-            tg_role = sender_status.get("role")
-            tg_member = (
-                "owner-jaap"
-                if tg_role == "gezinshoofd"
-                else "family-lola"
-                if tg_role == "gezin"
-                else None
-            )
-            conversation_id = f"telegram:{chat_id}"
-            durable_message_id = f"telegram:{chat_id}:{message_id}"
-            owner_cmd_reply = hh_settings.handle_owner_telegram_command(
-                telegram_user_id=telegram_user_id,
-                chat_id=chat_id,
-                text=text,
-                now=now,
-            )
-            if owner_cmd_reply is not None:
-                if obs_ledger is not None and tg_member is not None:
-                    try:
-                        obs_ledger.record_reflex_hit(
-                            latency_ms=(time.perf_counter() - t0_tg) * 1000.0
-                        )
-                        obs_ledger.record_turn(
-                            principal_id=tg_member, channel="telegram", used_model=False
-                        )
-                    except Exception:
-                        pass
-                return {
-                    "contract": "EvaInternalGroundedReply/v1",
-                    "conversation_id": conversation_id,
-                    "evidence_memory_ids": [],
-                    "generated_at": occurred_at,
-                    "message_id": durable_message_id,
-                    "provider": "gezinshoofd-local",
-                    "text": owner_cmd_reply,
-                    "text_sha256": hashlib.sha256(owner_cmd_reply.encode()).hexdigest(),
-                }
-            if _PRE_LLM_VAULT_CMD_RE.match(text.strip()) is not None:
-                if obs_ledger is not None and tg_member is not None:
-                    try:
-                        obs_ledger.record_reflex_hit(
-                            latency_ms=(time.perf_counter() - t0_tg) * 1000.0
-                        )
-                        obs_ledger.record_turn(
-                            principal_id=tg_member, channel="telegram", used_model=False
-                        )
-                    except Exception:
-                        pass
-                refusal_text = (
-                    "Alleen het gezinshoofd mag apparaat-wachtwoorden in de kluis opslaan (via een privéchat). "
-                    "Verwijder dit bericht uit de chat."
-                )
-                return {
-                    "contract": "EvaInternalGroundedReply/v1",
-                    "conversation_id": conversation_id,
-                    "evidence_memory_ids": [],
-                    "generated_at": occurred_at,
-                    "message_id": durable_message_id,
-                    "provider": "vault-pre-llm",
-                    "text": refusal_text,
-                    "text_sha256": hashlib.sha256(refusal_text.encode("utf-8")).hexdigest(),
-                }
-            operation_id = f"telegram-canary:{chat_id}:{message_id}"
-            admission = runtime.admit_telegram_canary(
-                telegram_user_id=telegram_user_id,
-                chat_id=chat_id,
-                text=text,
-                operation_id=operation_id,
-                now=now,
-            )
-            if admission.local_reply is not None:
-                if obs_ledger is not None and tg_member is not None:
-                    try:
-                        obs_ledger.record_reflex_hit(
-                            latency_ms=(time.perf_counter() - t0_tg) * 1000.0
-                        )
-                        obs_ledger.record_turn(
-                            principal_id=tg_member, channel="telegram", used_model=False
-                        )
-                    except Exception:
-                        pass
-                local_text = admission.local_reply
-                return {
-                    "contract": "EvaInternalGroundedReply/v1",
-                    "conversation_id": conversation_id,
-                    "evidence_memory_ids": [],
-                    "generated_at": occurred_at,
-                    "message_id": durable_message_id,
-                    "provider": "telegram-canary-local",
-                    "text": local_text,
-                    "text_sha256": hashlib.sha256(local_text.encode()).hexdigest(),
-                }
-            assert admission.audience is not None
-            recent_messages = (
-                payload["recent_messages"]
-                if admission.audience.kind == "private_person"
-                else []
-            )
-            turn, recent = _turn_from_wire(
-                {
-                    "audience": memory_audience_to_wire(admission.audience),
-                    "conversation_id": conversation_id,
-                    "installation_id": payload["installation_id"],
-                    "message_id": durable_message_id,
-                    "occurred_at": occurred_at,
-                    "principal_id": admission.principal_id,
-                    "recent_messages": recent_messages,
-                    "tenant_id": payload["tenant_id"],
-                    "text": text,
-                    **({"reply_context": payload["reply_context"]}
-                       if payload.get("reply_context") is not None else {}),
-                }
-            )
-            if payload.get("media_context") is not None:
-                from dataclasses import replace
-                from eva.application.conversation_media import ConversationMediaContext
-                media = payload["media_context"]
-                if (not isinstance(media, dict) or set(media) != {
-                    "source_ref", "media_sha256", "media_type", "description"
-                }):
-                    raise ValueError("Telegram media context differs")
-                turn = replace(turn, media_context=ConversationMediaContext(**media))
-            runtime.admit_turn_audience(turn)
-            delegated_reply = None
-            delegated = (
-                getattr(runtime, "respond_telegram_delegated_work", None)
-                if sender_status["role"] in ("gezinshoofd", "gezin")
-                else None
-            )
-            if delegated is not None:
-                delegated_reply = delegated(
-                    turn,
-                    telegram_user_id=telegram_user_id,
-                    chat_id=chat_id,
-                )
-            if delegated_reply is not None:
-                if obs_ledger is not None and tg_member is not None:
-                    try:
-                        obs_ledger.record_turn(
-                            principal_id=tg_member, channel="telegram", used_model=True
-                        )
-                    except Exception:
-                        pass
-                return grounded_reply_wire(delegated_reply)
-            if "application/x-ndjson" in request.headers.get(
-                "accept", ""
-            ) and not chat_id.startswith("-"):
-                if obs_ledger is not None and tg_member is not None:
-                    try:
-                        obs_ledger.record_turn(
-                            principal_id=tg_member, channel="telegram", used_model=True
-                        )
-                    except Exception:
-                        pass
-                return conversation_stream_response(runtime, turn, recent)
-            reply = runtime.respond(turn, recent)
-            if obs_ledger is not None and tg_member is not None:
-                try:
-                    obs_ledger.record_turn(
-                        principal_id=tg_member, channel="telegram", used_model=True
-                    )
-                except Exception:
-                    pass
-        except HTTPException:
-            raise
-        except ConversationConflict as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        except (KeyError, TypeError, ValueError) as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
-        except RuntimeError as error:
-            obs_ledger = getattr(runtime, "_household_observation", None)
-            if obs_ledger is not None:
-                try:
-                    obs_ledger.record_runtime_fault(critical=False)
-                except Exception:
-                    pass
-            raise HTTPException(
-                status_code=503,
-                detail="Eva's Telegram canary is tijdelijk unavailable",
-            ) from error
-        background_tasks.add_task(runtime.after_response, turn, reply)
-        return grounded_reply_wire(reply)
 
     @app.get("/internal/v1/telegram/bindings/active")
     def get_active_telegram_bindings() -> JSONResponse:

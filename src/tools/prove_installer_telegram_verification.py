@@ -24,8 +24,8 @@ import tempfile
 import threading
 from typing import Iterator
 
-from eva.adapters.connectors.installer_telegram_probe import (
-    TelegramInstallerReadOnlyProbe,
+from eva.adapters.connectors.telegram import (
+    TelegramBotReadOnlyProbe as TelegramInstallerReadOnlyProbe,
 )
 from eva.operations.installer_capability_workflow import InstallerCapabilityWorkflow
 from tools.installer_provider_verification_cli import (

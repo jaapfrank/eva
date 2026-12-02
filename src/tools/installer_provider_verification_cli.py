@@ -16,8 +16,8 @@ from eva.adapters.connectors.installer_agentmail_probe import (
 from eva.adapters.connectors.installer_home_assistant_probe import (
     HomeAssistantInstallerReadOnlyProbe,
 )
-from eva.adapters.connectors.installer_telegram_probe import (
-    TelegramInstallerReadOnlyProbe,
+from eva.adapters.connectors.telegram import (
+    TelegramBotReadOnlyProbe as TelegramInstallerReadOnlyProbe,
 )
 from eva.operations.installer_capability_workflow import (
     InstallerCapabilityWorkflow,

@@ -102,13 +102,13 @@ EOF
         chown "$EVA_USER:$EVA_GROUP" "$SITE_PKGS/eva2_local.pth" 2>/dev/null || true
       fi
     fi
-    if ! "$EVA_PY" -c "import mcp.server.mcpserver" >/dev/null 2>&1; then
-      echo "==> [FastMCP] Officiële mcp==2.3.0 Python SDK installeren in $EVA_PY..."
+    if ! "$EVA_PY" -c "import mcp.server.mcpserver, aiogram" >/dev/null 2>&1; then
+      echo "==> [Runtime SDKs] Officiële mcp==2.3.0 & aiogram==3.34.0 Python SDKs installeren in $EVA_PY..."
       UV_BIN="$(command -v uv 2>/dev/null || echo "/home/$EVA_USER/.local/bin/uv")"
       if [ -x "$UV_BIN" ]; then
-        "$UV_BIN" pip install --python "$EVA_PY" "mcp==2.3.0"
+        "$UV_BIN" pip install --python "$EVA_PY" "mcp==2.3.0" "aiogram==3.34.0"
       else
-        "$EVA_PY" -m pip install -q "mcp==2.3.0"
+        "$EVA_PY" -m pip install -q "mcp==2.3.0" "aiogram==3.34.0"
       fi
     fi
   fi
@@ -122,8 +122,8 @@ EOF
     cat > /etc/systemd/system/eva2-local-worker.service << EOFW
 [Unit]
 Description=Eva2 local Delegated Research & Digital Worker
-After=network.target docker.service eva2-local-gateway.service eva2-local-core.service
-Wants=eva2-local-gateway.service
+After=network.target docker.service eva2-local-core.service
+Wants=eva2-local-core.service
 
 [Service]
 User=$EVA_USER
@@ -460,7 +460,28 @@ if mp_dir.is_dir() and os.environ.get("AFTER_SHA_ENV"):
 ' 2>/dev/null || true
   fi
 
-  systemctl reset-failed eva2-local-gateway.service eva2-local-core.service eva2-local-worker.service eva2-local-owner.service eva2-local-model-lease.service eva2-local-telegram.service 2>/dev/null || true
+  # Schakel en verwijder de samengevoegde gateway- en telegram-units definitief uit (#78: draaien nu in eva2-local-core.service!)
+  CONSOL_RELOAD=0
+  for retired_svc in eva2-local-gateway.service eva2-local-telegram.service; do
+    if systemctl is-active --quiet "$retired_svc" 2>/dev/null || systemctl is-enabled --quiet "$retired_svc" 2>/dev/null || [ -f "/etc/systemd/system/$retired_svc" ]; then
+      systemctl stop "$retired_svc" 2>/dev/null || true
+      systemctl disable "$retired_svc" 2>/dev/null || true
+      rm -f "/etc/systemd/system/$retired_svc"
+      rm -rf "/etc/systemd/system/$retired_svc.d"
+      CONSOL_RELOAD=1
+    fi
+  done
+  for dep_unit in /etc/systemd/system/eva2-local-core.service /etc/systemd/system/eva2-local-worker.service; do
+    if [ -f "$dep_unit" ] && grep -q "eva2-local-gateway.service" "$dep_unit" 2>/dev/null; then
+      sed -i -e 's/ eva2-local-gateway\.service//g' -e '/^Wants=eva2-local-gateway\.service$/d' "$dep_unit"
+      CONSOL_RELOAD=1
+    fi
+  done
+  if [ "$CONSOL_RELOAD" -eq 1 ]; then
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+
+  systemctl reset-failed eva2-local-core.service eva2-local-worker.service eva2-local-owner.service eva2-local-model-lease.service 2>/dev/null || true
   if [ -f /etc/systemd/system/eva2-local-model-lease.service ]; then
     systemctl enable eva2-local-model-lease.service 2>/dev/null || true
     systemctl restart eva2-local-model-lease.service 2>/dev/null || true
@@ -468,8 +489,6 @@ if mp_dir.is_dir() and os.environ.get("AFTER_SHA_ENV"):
   if [ -f /etc/systemd/system/eva2-local-hindsight-lease.service ]; then
     systemctl restart eva2-local-hindsight-lease.service 2>/dev/null || true
   fi
-  systemctl restart eva2-local-gateway.service 2>/dev/null || true
-  sleep 1
   if systemctl is-enabled --quiet eva2-local-core.service 2>/dev/null || systemctl is-active --quiet eva2-local-core.service 2>/dev/null || [ -f /etc/systemd/system/eva2-local-core.service ]; then
     systemctl restart eva2-local-core.service 2>/dev/null || true
   fi
@@ -479,9 +498,6 @@ if mp_dir.is_dir() and os.environ.get("AFTER_SHA_ENV"):
   if [ -f /etc/systemd/system/eva2-local-owner.service ]; then
     systemctl enable eva2-local-owner.service 2>/dev/null || true
     systemctl restart eva2-local-owner.service 2>/dev/null || true
-  fi
-  if systemctl is-enabled --quiet eva2-local-telegram.service 2>/dev/null || systemctl is-active --quiet eva2-local-telegram.service 2>/dev/null; then
-    systemctl restart eva2-local-telegram.service 2>/dev/null || true
   fi
   if [ "$SKIP_WIZARD_RESTART" -eq 0 ]; then
     systemctl restart eva2-appliance-wizard.service 2>/dev/null || true
