@@ -341,12 +341,9 @@ def check_brain_and_persona(repo_root: Path, runtime_root: Path) -> dict[str, An
     if cam_p.is_file() and "IJZEREN DOORTASTENDHEIDS-WET" in cam_p.read_text(encoding="utf-8", errors="replace"):
         issues.append("IJZEREN DOORTASTENDHEIDS-WET (1.252 tok) drukt persoonlijkheid weg (#73)")
 
-    hs_p = repo_root / "src" / "eva" / "adapters" / "projection" / "hindsight.py"
-    if hs_p.is_file() and (
-        "self._private_source_resolver is not None and query.audience.kind == \"private_person\""
-        in hs_p.read_text(encoding="utf-8", errors="replace")
-    ):
-        issues.append("hindsight.py wist style_mirror naar None op privé-beurten (#73)")
+    pc_p = repo_root / "src" / "eva" / "adapters" / "model" / "pydantic_conversation.py"
+    if pc_p.is_file() and "Agent(model_backend, instructions=instructions, retries=0)" in pc_p.read_text(encoding="utf-8", errors="replace"):
+        issues.append("pydantic_conversation.py heeft nog retries=0 (UnexpectedModelBehavior #73)")
 
     rc, j_out, _ = _run(
         ["journalctl", "-u", "eva2-local-core.service", "--since", "15 minutes ago", "--no-pager"]
