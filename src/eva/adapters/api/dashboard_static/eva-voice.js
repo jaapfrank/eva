@@ -1,0 +1,169 @@
+// Shared browser wake-word AudioWorklet + adaptive noise-floor + 2.5s pre-roll ring buffer (#72).
+(function () {
+  function pcm16ChunksToBase64(chunks, totalSamples) {
+    const merged = new Int16Array(totalSamples);
+    let offset = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      merged.set(chunks[i], offset);
+      offset += chunks[i].length;
+    }
+    const bytes = new Uint8Array(merged.buffer);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin);
+  }
+
+  window.createEvaWakeSentinel = async function createEvaWakeSentinel(opts) {
+    const ctx = opts.ctx;
+    const stream = opts.stream;
+    const workletUrl = opts.workletUrl || '/internal/v1/appliance/static/vad-worklet.js';
+    const isPaused = opts.isPaused || (() => false);
+    const onSpeechState = opts.onSpeechState || (() => {});
+    const onUtterance = opts.onUtterance || (() => {});
+
+    const src = ctx.createMediaStreamSource(stream);
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'highpass';
+    filter.frequency.value = 110;
+    const zeroGain = ctx.createGain();
+    zeroGain.gain.value = 0;
+
+    // 20 ms frames @ 16 kHz (320 samples/frame):
+    // - 380 ms end-of-speech cutoff (~19 silent frames, down from 1,280 ms!)
+    // - 2.5s max pre-roll ring buffer (keep last 400 ms pre-speech on utterance start, max 5s utterance)
+    const FRAME_MS = 20;
+    const SILENCE_CUTOFF_MS = 380;
+    const MAX_UTTERANCE_SAMPLES = 80000; // 5.0 s @ 16 kHz
+    const MIN_UTTERANCE_SAMPLES = 4800;  // 0.30 s @ 16 kHz
+    const PRE_ROLL_MAX_SAMPLES = 40000;  // 2.5 s circular ring buffer
+
+    let inSpeech = false;
+    let speechChunks = [];
+    let speechSamples = 0;
+    let speechActiveMs = 0;
+    let silenceMs = 0;
+    let noiseFloor = 0.008;
+    const ring = [];
+    let ringSamples = 0;
+
+    function pushRing(pcm16) {
+      ring.push(pcm16);
+      ringSamples += pcm16.length;
+      while (ringSamples > PRE_ROLL_MAX_SAMPLES && ring.length > 1) {
+        ringSamples -= ring.shift().length;
+      }
+    }
+
+    function takeRecentPreRoll(maxSamples) {
+      const out = [];
+      let total = 0;
+      for (let i = ring.length - 1; i >= 0; i--) {
+        const c = ring[i];
+        if (total + c.length > maxSamples && out.length > 0) break;
+        out.unshift(c);
+        total += c.length;
+      }
+      return { chunks: out, total };
+    }
+
+    function handleFrame(pcm16, rms, frameMs) {
+      if (isPaused()) {
+        inSpeech = false;
+        speechChunks = [];
+        speechSamples = 0;
+        speechActiveMs = 0;
+        silenceMs = 0;
+        return;
+      }
+      if (!inSpeech) {
+        // Track steady room hum slowly so fan/AC never false-triggers
+        noiseFloor = noiseFloor * 0.985 + Math.min(rms, 0.06) * 0.015;
+      }
+      const threshold = Math.max(0.015, noiseFloor * 2.8);
+      if (rms > threshold) {
+        if (!inSpeech) {
+          inSpeech = true;
+          const pre = takeRecentPreRoll(6400); // 400 ms lead-in so first syllable never clips
+          speechChunks = pre.chunks.slice();
+          speechSamples = pre.total;
+          speechActiveMs = 0;
+          silenceMs = 0;
+          onSpeechState('speech');
+        }
+        silenceMs = 0;
+        speechActiveMs += frameMs;
+        speechChunks.push(pcm16);
+        speechSamples += pcm16.length;
+      } else if (inSpeech) {
+        silenceMs += frameMs;
+        speechChunks.push(pcm16);
+        speechSamples += pcm16.length;
+      } else {
+        pushRing(pcm16);
+      }
+
+      if (inSpeech && (silenceMs >= SILENCE_CUTOFF_MS || speechSamples >= MAX_UTTERANCE_SAMPLES)) {
+        const captured = speechChunks;
+        const total = speechSamples;
+        const activeMs = speechActiveMs;
+        inSpeech = false;
+        speechChunks = [];
+        speechSamples = 0;
+        speechActiveMs = 0;
+        silenceMs = 0;
+        if (total >= MIN_UTTERANCE_SAMPLES && activeMs >= 160) {
+          onSpeechState('checking');
+          onUtterance(pcm16ChunksToBase64(captured, total), ctx.sampleRate || 16000);
+        } else {
+          onSpeechState('idle');
+        }
+      }
+    }
+
+    let procNode = null;
+    if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+      try {
+        await ctx.audioWorklet.addModule(workletUrl);
+        procNode = new AudioWorkletNode(ctx, 'eva-vad-worklet');
+        procNode.port.onmessage = (ev) => {
+          const d = ev.data;
+          if (d && d.pcm16) handleFrame(d.pcm16, d.rms || 0, FRAME_MS);
+        };
+      } catch (_workletErr) {
+        procNode = null;
+      }
+    }
+
+    if (!procNode) {
+      // Safe fallback for older WebViews lacking AudioWorklet
+      const ratio = (ctx.sampleRate || 16000) / 16000;
+      const sp = ctx.createScriptProcessor(2048, 1, 1);
+      const spMs = Math.round((2048 / (ctx.sampleRate || 16000)) * 1000);
+      sp.onaudioprocess = (ev) => {
+        const input = ev.inputBuffer.getChannelData(0);
+        const outLen = Math.max(1, Math.floor(input.length / ratio));
+        const int16 = new Int16Array(outLen);
+        let sumSq = 0;
+        for (let i = 0; i < outLen; i++) {
+          const start = Math.floor(i * ratio);
+          const end = Math.min(input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+          let acc = 0;
+          for (let j = start; j < end; j++) acc += input[j];
+          const s = Math.max(-1, Math.min(1, acc / (end - start)));
+          int16[i] = s < 0 ? s * 32768 : s * 32767;
+          sumSq += s * s;
+        }
+        handleFrame(int16, Math.sqrt(sumSq / outLen), spMs);
+      };
+      procNode = sp;
+    }
+
+    src.connect(filter);
+    filter.connect(procNode);
+    procNode.connect(zeroGain);
+    zeroGain.connect(ctx.destination);
+    return { src, filter, proc: procNode, zeroGain };
+  };
+})();
