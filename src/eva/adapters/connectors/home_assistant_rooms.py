@@ -7,11 +7,41 @@ so room recognition, entity matching, and HA REST transport behave identically o
 from __future__ import annotations
 
 import http.client
+import importlib
 import json
 import re
 import ssl
+import threading
 from typing import Any, Mapping
 from urllib.parse import urlsplit
+
+_HA_POOL_LOCK = threading.Lock()
+_HA_POOLS: dict[str, Any] = {}
+
+
+def _get_pooled_httpx_client(origin: str) -> Any | None:
+    try:
+        httpx_mod = importlib.import_module("httpx")
+    except Exception:
+        return None
+    with _HA_POOL_LOCK:
+        client = _HA_POOLS.get(origin)
+        if client is None:
+            if len(_HA_POOLS) >= 8:
+                for old in _HA_POOLS.values():
+                    try:
+                        old.close()
+                    except Exception:
+                        pass
+                _HA_POOLS.clear()
+            client = httpx_mod.Client(
+                base_url=origin,
+                follow_redirects=False,
+                trust_env=False,
+                limits=httpx_mod.Limits(max_connections=12, max_keepalive_connections=6, keepalive_expiry=45.0),
+            )
+            _HA_POOLS[origin] = client
+        return client
 
 ROOM_SYNONYMS: dict[str, tuple[str, ...]] = {
     "woonkamer": ("woonkamer", "huiskamer", "beneden", "living", "zithoek", "pui", "stalamp", "ledsteip"),
@@ -144,10 +174,11 @@ def ha_http_request(
     max_bytes: int = 2 * 1024 * 1024,
     extra_headers: Mapping[str, str] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
-    """Perform one clean stdlib HTTP/HTTPS request against a Home Assistant REST endpoint."""
+    """Perform one keep-alive pooled HTTP/HTTPS request against a Home Assistant REST endpoint."""
     parsed = urlsplit((base_url or "").strip().rstrip("/"))
+    scheme = "https" if parsed.scheme == "https" else "http"
     host = parsed.hostname or "127.0.0.1"
-    is_https = parsed.scheme == "https"
+    is_https = scheme == "https"
     port = parsed.port or (443 if is_https else 8123)
     base_path = parsed.path.rstrip("/")
     rel_path = path if path.startswith("/") else f"/{path}"
@@ -161,10 +192,32 @@ def ha_http_request(
     if isinstance(body, (bytes, bytearray)):
         raw_body = bytes(body)
     elif body is not None:
-        raw_body = json.dumps(dict(body)).encode("utf-8")
+        raw_body = json.dumps(dict(body), ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
     if extra_headers:
         headers.update({str(k): str(v) for k, v in extra_headers.items()})
+
+    origin = f"{scheme}://{host}:{port}"
+    client = _get_pooled_httpx_client(origin)
+    if client is not None:
+        try:
+            with client.stream(
+                method.upper(),
+                full_path,
+                content=raw_body,
+                headers=headers,
+                timeout=timeout,
+            ) as resp:
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                buf = bytearray()
+                for chunk in resp.iter_bytes():
+                    remaining = max_bytes - len(buf)
+                    if remaining <= 0:
+                        break
+                    buf.extend(chunk[:remaining])
+                return int(resp.status_code), resp_headers, bytes(buf)
+        except Exception:
+            return 0, {}, b""
 
     conn = (
         http.client.HTTPSConnection(host, port=port, timeout=timeout)
