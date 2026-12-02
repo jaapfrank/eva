@@ -53,3 +53,57 @@ def test_check_live_eva_reality_reports_red_and_exits_nonzero(tmp_path: Path) ->
             ]
         )
         assert rc_warn == 0
+
+
+def test_check_rust_edge_active_and_live_consolidation_probe() -> None:
+    import io
+    from pathlib import Path as _Path
+
+    from eva.operations.sleep_time_consolidation import SleepTimeConsolidator
+
+    def _fake_run(cmd: list[str], *, timeout: float = 8.0) -> tuple[int, str, str]:
+        _ = timeout
+        if cmd[:3] == ["systemctl", "show", "-p"]:
+            return (0, "path=/usr/local/bin/eva-edge-rs", "")
+        if cmd[:2] == ["systemctl", "is-active"]:
+            return (3, "inactive", "")
+        return (0, "", "")
+
+    with (
+        mock.patch.object(_Path, "is_file", return_value=True),
+        mock.patch("os.access", return_value=True),
+        mock.patch.object(mod, "_run", side_effect=_fake_run),
+        mock.patch.object(mod, "_http_status", return_value=(200, "ok")),
+    ):
+        gate = mod.check_rust_edge_active()
+        assert gate["ok"] is True
+        assert gate["metrics"]["metrics_http"] == 200
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self, _n: int = -1) -> bytes:
+            return io.BytesIO(b'{"contract":"EvaEdgeMetrics/v1","rust_edge_active":true}').read()
+
+    with (
+        mock.patch("eva.operations.sleep_time_consolidation.Path.is_file", return_value=True),
+        mock.patch("os.access", return_value=True),
+        mock.patch("eva.operations.native_rust_bridge.get_native_rust_lib", return_value=object()),
+        mock.patch("urllib.request.urlopen", side_effect=OSError("down")),
+    ):
+        assert SleepTimeConsolidator._probe_live_rust_edge_active() is False
+
+    with (
+        mock.patch("eva.operations.sleep_time_consolidation.Path.is_file", return_value=True),
+        mock.patch("os.access", return_value=True),
+        mock.patch("eva.operations.native_rust_bridge.get_native_rust_lib", return_value=object()),
+        mock.patch("urllib.request.urlopen", return_value=_FakeResp()),
+    ):
+        assert SleepTimeConsolidator._probe_live_rust_edge_active() is True
+

@@ -59,8 +59,6 @@ if systemctl list-unit-files eva2-local-gateway.service --no-legend 2>/dev/null 
 fi
 for svc in \
   eva2-local-model-lease.service \
-  eva2-local-hindsight-lease.service \
-  eva2-local-hindsight-starter.service \
   eva2-appliance-wizard.service \
   eva2-local-core.service \
   eva2-local-worker.service \
@@ -69,6 +67,13 @@ for svc in \
     systemctl start "$svc" 2>/dev/null || true
   fi
 done
+if ! systemctl show -p ExecStart --value eva2-local-model-lease.service 2>/dev/null | grep -q "eva-edge-rs"; then
+  for legacy_svc in eva2-local-hindsight-lease.service eva2-local-hindsight-starter.service; do
+    if [ -f "/etc/systemd/system/$legacy_svc" ]; then
+      systemctl start "$legacy_svc" 2>/dev/null || true
+    fi
+  done
+fi
 systemctl is-active eva2-appliance-wizard.service || systemctl restart eva2-appliance-wizard.service
 '@ -replace "`r`n", "`n"
 $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($startSh))

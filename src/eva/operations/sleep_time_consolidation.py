@@ -476,7 +476,7 @@ class SleepTimeConsolidator:
         )
         skills_cnt = len(sk_doc.get("skills") or {}) if isinstance(sk_doc.get("skills"), dict) else 0
         voice_members = len(vp_doc.get("profiles") or {}) if isinstance(vp_doc.get("profiles"), dict) else 0
-        rust_edge_installed = Path("/usr/local/bin/eva-edge-rs").is_file()
+        rust_edge_live = self._probe_live_rust_edge_active()
 
         day_entry = {
             "date": local_date,
@@ -488,7 +488,7 @@ class SleepTimeConsolidator:
             "enrolled_voiceprint_members": voice_members,
             "failed_tasks_24h": failed_24h,
             "consolidation_pruned": pruned_today,
-            "rust_edge_active": rust_edge_installed,
+            "rust_edge_active": rust_edge_live,
         }
 
         existing = _read_json(self.fase5b_file) or {}
@@ -520,6 +520,27 @@ class SleepTimeConsolidator:
         if persist:
             _atomic_write_json_0600(self.fase5b_file, snap)
         return snap
+
+    @staticmethod
+    def _probe_live_rust_edge_active() -> bool:
+        """Verify `eva-edge-rs` AND `libeva_native_rs.so` are actually loaded and responding live (#68)."""
+        import urllib.request
+
+        from eva.operations.native_rust_bridge import get_native_rust_lib
+
+        bin_p = Path("/usr/local/bin/eva-edge-rs")
+        if not (bin_p.is_file() and os.access(bin_p, os.X_OK)):
+            return False
+        if get_native_rust_lib() is None:
+            return False
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:44711/metrics", timeout=1.5) as resp:
+                if int(resp.status) != 200:
+                    return False
+                payload = json.loads(resp.read(4096).decode("utf-8", errors="replace"))
+                return bool(isinstance(payload, dict) and payload.get("rust_edge_active") is True)
+        except Exception:
+            return False
 
 
 def start_sleep_consolidation_daemon(runtime_root: Path, *, interval_sec: float = 900.0) -> threading.Thread:

@@ -29,6 +29,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const VOICE_PREFIX: &str = "/internal/v1/dashboard/holostage/voice";
 const WYOMING_VERSION: &str = "1.5.3";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+static PROXY_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static PROXY_STARTED_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -129,6 +131,7 @@ fn cmd_owner_proxy(args: &[String]) -> Result<(), String> {
         .local_addr()
         .map_err(|e| format!("local_addr: {e}"))?
         .port();
+    PROXY_STARTED_EPOCH.store(now_epoch_secs() as u64, Ordering::Relaxed);
 
     let cfg = Arc::new(OwnerProxyConfig {
         listen_addr: format!("{listen_host}:{actual_port}"),
@@ -402,7 +405,43 @@ pub fn handle_owner_connection(mut client: TcpStream, cfg: &OwnerProxyConfig) ->
     let sec_mode_str = sec_mode_res.unwrap_or(None).unwrap_or("").trim().to_ascii_lowercase();
     let sec_dest_str = sec_dest_res.unwrap_or(None).unwrap_or("").trim().to_ascii_lowercase();
 
+    let req_seq = PROXY_REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
     let has_upgrade = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("upgrade"));
+
+    // Loopback-only zero-secret health & metrics probe for `check_live_eva_reality.py` (#68, #71)
+    if (method == "GET" || method == "HEAD")
+        && (pathname == "/metrics" || pathname == "/healthz")
+        && !has_upgrade
+        && (raw_origin.is_none() || normalized_origin == expected_origin)
+        && matches!(sec_site_str.as_str(), "" | "none" | "same-origin")
+    {
+        let started = PROXY_STARTED_EPOCH.load(Ordering::Relaxed);
+        let now_s = now_epoch_secs() as u64;
+        let uptime_s = if started > 0 && now_s >= started {
+            now_s - started
+        } else {
+            0
+        };
+        let payload = serde_json::to_vec(&json!({
+            "contract": "EvaEdgeMetrics/v1",
+            "rust_edge_active": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "requests_total": req_seq,
+            "uptime_seconds": uptime_s,
+            "upstream_port": cfg.upstream_port,
+        }))
+        .unwrap_or_default();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        let _ = client.write_all(head.as_bytes());
+        if method != "HEAD" {
+            let _ = client.write_all(&payload);
+        }
+        let _ = client.flush();
+        return Ok(());
+    }
     let voice_route = resolve_voice_path(&method, &pathname, &search);
     let is_voice_invalid = matches!(voice_route, VoiceRoute::Invalid);
     let is_voice_post = matches!(voice_route, VoiceRoute::Valid(_)) && method == "POST";
@@ -1433,5 +1472,18 @@ mod tests {
         let mut r3 = String::new();
         c3.read_to_string(&mut r3).unwrap();
         assert!(r3.starts_with("HTTP/1.1 403"));
+
+        // 4. Loopback GET /metrics returns 200 OK EvaEdgeMetrics/v1 without leaking token
+        let mut c4 = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        write!(
+            c4,
+            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:{proxy_port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut r4 = String::new();
+        c4.read_to_string(&mut r4).unwrap();
+        assert!(r4.starts_with("HTTP/1.1 200 OK"));
+        assert!(r4.contains("\"rust_edge_active\":true"));
+        assert!(!r4.contains(&token));
     }
 }

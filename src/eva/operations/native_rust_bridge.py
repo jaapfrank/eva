@@ -27,6 +27,7 @@ def _candidate_library_paths() -> list[Path]:
     cands.extend(
         [
             Path("/usr/local/lib/eva2/libeva_native_rs.so"),
+            Path("/usr/local/lib/libeva_native_rs.so"),
             Path("/tmp/eva-cargo-target/release/libeva_native_rs.so"),
             Path(__file__).resolve().parents[3] / "native" / "target" / "release" / "libeva_native_rs.so",
             Path(__file__).resolve().parents[3] / "native" / "target" / "release" / "eva_native_rs.dll",

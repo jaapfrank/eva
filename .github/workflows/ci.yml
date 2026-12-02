@@ -166,6 +166,7 @@ jobs:
             development/tests/application/test_fase4_holostage_biometrics_and_cast.py \
             development/tests/application/test_holostage_vision_copilot.py \
             development/tests/domain \
+            development/tests/operations/test_check_live_eva_reality.py \
             development/tests/operations/test_github_issue_bridge.py \
             development/tests/operations/test_proactive_telegram_and_vision.py \
             development/tests/operations/test_wall_dashboard.py \
@@ -299,7 +300,66 @@ jobs:
 
       - name: Build & test Rust workspace (`eva-edge-rs` + `eva-native-rs`)
         run: |
+          NATIVE_SRC_SHA=$(for f in native/Cargo.toml native/Cargo.lock native/eva-edge-rs/Cargo.toml native/eva-edge-rs/src/main.rs native/eva-native-rs/Cargo.toml native/eva-native-rs/src/lib.rs; do printf '%s:' "$f"; tr -d '\r' < "$f" | sha256sum | awk '{print $1}'; done | sha256sum | awk '{print $1}')
           cd native
           cargo test --workspace --locked
           cargo build --release --workspace --locked
+          mkdir -p /tmp/eva-rust-dist
+          cp target/release/eva-edge-rs /tmp/eva-rust-dist/eva-edge-rs
+          cp target/release/libeva_native_rs.so /tmp/eva-rust-dist/libeva_native_rs.so
+          chmod 0755 /tmp/eva-rust-dist/eva-edge-rs /tmp/eva-rust-dist/libeva_native_rs.so
+          echo "$NATIVE_SRC_SHA" > /tmp/eva-rust-dist/native-src.sha256
+          (
+            cd /tmp/eva-rust-dist
+            tar -czf eva-rust-linux-x86_64.tar.gz eva-edge-rs libeva_native_rs.so native-src.sha256
+            printf '# native_src_sha256=%s\n' "$NATIVE_SRC_SHA" > SHA256SUMS
+            sha256sum eva-rust-linux-x86_64.tar.gz eva-edge-rs libeva_native_rs.so >> SHA256SUMS
+          )
+
+      - name: Upload prebuilt Linux x86_64 Rust binaries (`eva-edge-rs` + `libeva_native_rs.so`)
+        uses: actions/upload-artifact@v4
+        with:
+          name: eva-rust-linux-x86_64
+          path: |
+            /tmp/eva-rust-dist/eva-rust-linux-x86_64.tar.gz
+            /tmp/eva-rust-dist/SHA256SUMS
+          retention-days: 30
+
+  publish-rust-edge:
+    name: Publish Prebuilt Rust Edge Binaries
+    needs: [lean4-and-rust]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download prebuilt Rust bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: eva-rust-linux-x86_64
+          path: /tmp/eva-rust-dist
+
+      - name: Publish rolling `rust-edge-latest` GitHub Release for `/opt/eva2` appliances (#68)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd /tmp/eva-rust-dist
+          sha256sum -c --ignore-missing SHA256SUMS
+          if ! gh release view rust-edge-latest --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create rust-edge-latest \
+              eva-rust-linux-x86_64.tar.gz SHA256SUMS \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "Eva2 Prebuilt Rust Edge & DSP (x86_64-unknown-linux-gnu)" \
+              --notes "Automated rolling Linux x86_64 build of eva-edge-rs and libeva_native_rs.so for zero-cargo appliance updates (#68)."
+          else
+            gh release upload rust-edge-latest \
+              eva-rust-linux-x86_64.tar.gz SHA256SUMS \
+              --clobber \
+              --repo "${GITHUB_REPOSITORY}"
+          fi
+
 
