@@ -4718,6 +4718,8 @@ class ApplianceSetupService:
                 return "guest", None
             if st == "household_voice_candidate":
                 sp_mid = str(speaker_match.get("member_id") or "").strip()
+                if sp_mid == "owner" or sp_mid.startswith("owner-"):
+                    return "owner", None
                 sp_nm = str(speaker_match.get("display_name") or "").strip().lower()
                 hh_view = self._read_household_view()
                 members = [m for m in (hh_view.get("members") or []) if isinstance(m, Mapping)]
@@ -7891,11 +7893,14 @@ class ApplianceSetupService:
                 )
             else:
                 core_prompt = raw_text
-            reply_text, core_error_detail = self._try_core_conversation_turn(
-                core_prompt,
-                audience_mode=aud_mode,
-                member_id=aud_member_id,
-            )
+            if aud_mode == "owner":
+                reply_text, core_error_detail = self._try_core_conversation_turn(core_prompt)
+            else:
+                reply_text, core_error_detail = self._try_core_conversation_turn(
+                    core_prompt,
+                    audience_mode=aud_mode,
+                    member_id=aud_member_id,
+                )
             # If Eva's model invoked `request_owner_connection` during this turn, auto-open the exact tab on the 3D stage!
             pend_after = self._integration_hub().get_pending_connection()
             if pend_after and pend_after.get("requested_at") != prev_req_at:
