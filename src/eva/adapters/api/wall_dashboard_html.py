@@ -820,6 +820,16 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       <button type="button" class="btn" id="native-open-setup">🖥️ Eva-server &amp; Netwerk kiezen</button>
     </div>
 
+    <div class="drawer-section" id="wall-voice-section">
+      <h3>🎙️ Eva-stem kiezen &amp; testen</h3>
+      <div class="inline-form">
+        <select class="input" id="wall-voice-sel" style="flex:1;"></select>
+        <button type="button" class="btn btn-sm" id="wall-voice-test-btn">🔊 Test stem</button>
+        <button type="button" class="btn btn-sm" id="wall-voice-save-btn">💾 Bewaar</button>
+      </div>
+      <div id="wall-voice-msg" style="font-size:0.8rem;color:var(--muted);"></div>
+    </div>
+
     <div class="drawer-section" id="wall-system-section">
       <h3>Systeem &amp; Services</h3>
       <div id="sys-status-line" style="font-size:0.82rem;color:var(--muted);">Versie en service-status laden…</div>
@@ -1674,6 +1684,29 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     $('cfg-title').value = draftConfig.title || 'Gezinsbord';
     $('cfg-default-kiosk').checked = !!draftConfig.wall_as_default_kiosk;
     $('cfg-screensaver').value = String(draftConfig.screensaver_after_minutes || 0);
+    const rv = (snapshot && snapshot.realtime_voice) || {};
+    const vSel = $('wall-voice-sel');
+    if (vSel) {
+      const voiceHints = {
+        juniper: 'juniper · Warm & natuurlijk',
+        sol: 'sol · Helder & energiek',
+        vale: 'vale · Rustig & zacht',
+        breeze: 'breeze · Licht & vriendelijk',
+        cove: 'cove · Diep & kalm',
+        spruce: 'spruce · Helder & zakelijk',
+        ember: 'ember · Warm & expressief',
+        maple: 'maple · Zacht & vrolijk',
+        arbor: 'arbor · Rustig & laag'
+      };
+      const voices = Array.isArray(rv.voices) && rv.voices.length
+        ? rv.voices
+        : ['juniper', 'sol', 'vale', 'breeze', 'cove', 'spruce', 'ember', 'maple', 'arbor'];
+      const curVoice = rv.voice || 'juniper';
+      vSel.innerHTML = voices
+        .map((v) => `<option value="${escapeHtml(v)}" ${v === curVoice ? 'selected' : ''}>${escapeHtml(voiceHints[v] || v)}</option>`)
+        .join('');
+    }
+    if ($('wall-voice-msg')) $('wall-voice-msg').textContent = '';
     renderDrawerDynamic();
 
     if (window.EvaDisplayNative && typeof window.EvaDisplayNative.openSetup === 'function') {
@@ -2858,6 +2891,54 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     draftConfig.members.push({ id, name, color, calendar_entity: '' });
     $('new-member-name').value = '';
     renderDrawerDynamic();
+  };
+
+  async function saveWallVoiceSelection() {
+    const sel = $('wall-voice-sel');
+    const msg = $('wall-voice-msg');
+    if (!sel) return null;
+    const voice = sel.value || 'juniper';
+    const model = (snapshot && snapshot.realtime_voice && snapshot.realtime_voice.model) || 'gpt-realtime-2.1';
+    try {
+      const res = await fetch('/internal/v1/appliance/living/realtime/config', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, voice })
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (msg) msg.textContent = d.detail || 'Kon stem niet opslaan.';
+        return null;
+      }
+      if (snapshot) {
+        snapshot.realtime_voice = Object.assign({}, snapshot.realtime_voice || {}, { model, voice });
+      }
+      if (msg) msg.textContent = `✓ Stem opgeslagen: ${voice}`;
+      return voice;
+    } catch (_e) {
+      if (msg) msg.textContent = 'Verbinding mislukt bij opslaan van stem.';
+      return null;
+    }
+  }
+
+  $('wall-voice-save-btn').onclick = () => saveWallVoiceSelection();
+  $('wall-voice-test-btn').onclick = async () => {
+    const btn = $('wall-voice-test-btn');
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ Verbinden…'; }
+    try {
+      const voice = await saveWallVoiceSelection();
+      if (!voice) return;
+      if (wallLiveSession) stopWallLiveCall();
+      const activeLang = ((snapshot && snapshot.language) || 'nl-NL').toLowerCase();
+      const sample = activeLang.startsWith('nl')
+        ? `Spreek alleen deze ene proefzin warm uit in het Nederlands: Hoi! Dit is de stem ${voice}. Vind je deze fijn klinken?`
+        : `Speak only this one sample sentence aloud: Hi! This is the ${voice} voice. Do you like how this sounds?`;
+      $('drawer-backdrop').classList.remove('open');
+      await startWallLiveCall({ wokenByVoice: false, initialPrompt: sample });
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '🔊 Test stem'; }
+    }
   };
 
   $('cfg-save-btn').onclick = async () => {
