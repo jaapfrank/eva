@@ -19,19 +19,11 @@ from eva.adapters.connectors.home_assistant_automations import (
     HomeAssistantConversationAutomationPlanner,
 )
 from eva.adapters.connectors.home_assistant_events import HomeAssistantEventStream
-from eva.adapters.connectors.home_assistant_hacs import HomeAssistantHacsAdapter
-from eva.adapters.connectors.home_assistant_management import (
-    HomeAssistantConversationHacsPlanner,
-    HomeAssistantConversationMigrationPlanner,
-    HomeAssistantHacsManagementAdapter,
-    HomeAssistantMigrationPlanAdapter,
-)
 from eva.adapters.credentials.runtime_files import environment_secret
 from eva.adapters.postgres.external_conversation_tools import (
     PostgresExternalConversationTools,
 )
 from eva.application.conversation import ConversationExternalToolPort, ConversationConflict
-from eva.providers.home_assistant_advanced_store import PostgresAdvancedTaskStore
 from eva.providers.contracts import ProviderContribution
 from eva.adapters.connectors.home_assistant_api import HomeAssistantApiTool
 from eva.adapters.connectors.local_vision import LocalVisionHttpAnalyzer, visual_interpretation
@@ -273,22 +265,6 @@ class HomeAssistantProviderFactory:
         provider._command_cache = HomeAssistantCommandCache(engine,
             configuration_sha256=reuse_configuration, device_context=device_context,
             capability_profile=capability_profile)
-        management_reader = (
-            HomeAssistantAdminAdapter(
-                base_url=settings.endpoint_url,
-                token=settings.credential,
-            )
-            if settings.effects_enabled
-            else None
-        )
-        management_writer = (
-            HomeAssistantHacsAdapter(
-                base_url=settings.endpoint_url,
-                token=settings.credential,
-            )
-            if settings.effects_enabled
-            else None
-        )
         automation = (
             HomeAssistantAutomationAdapter(
                 HomeAssistantAutomationConfig(
@@ -299,15 +275,6 @@ class HomeAssistantProviderFactory:
             if settings.effects_enabled
             else None
         )
-
-        def store_factory(
-            tenant_id: str, installation_id: str
-        ) -> PostgresAdvancedTaskStore:
-            return PostgresAdvancedTaskStore(
-                engine,
-                tenant_id=tenant_id,
-                installation_id=installation_id,
-            )
 
         effect_allowlist = frozenset(
             tuple(value.split(":", 1)) for value in settings.effect_allowlist
@@ -365,28 +332,6 @@ class HomeAssistantProviderFactory:
                     engine,
                     HomeAssistantConversationAutomationPlanner(provider),
                     automation,
-                )
-            )
-        if management_reader is not None:
-            external_tools.append(
-                PostgresExternalConversationTools(
-                    engine,
-                    HomeAssistantConversationMigrationPlanner(management_reader),
-                    HomeAssistantMigrationPlanAdapter(store_factory),
-                )
-            )
-        if management_reader is not None and management_writer is not None:
-            external_tools.append(
-                PostgresExternalConversationTools(
-                    engine,
-                    HomeAssistantConversationHacsPlanner(
-                        management_reader, store_factory
-                    ),
-                    HomeAssistantHacsManagementAdapter(
-                        management_writer,
-                        management_reader,
-                        store_factory,
-                    ),
                 )
             )
         if settings.api_enabled:
