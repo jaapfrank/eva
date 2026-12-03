@@ -2545,6 +2545,7 @@ class ApplianceSetupService:
                 '      HINDSIGHT_API_RECENCY_ALPHA: "0.25"',
                 "      HINDSIGHT_API_EMBEDDINGS_PROVIDER: onnx",
                 "      HINDSIGHT_API_EMBEDDINGS_ONNX_MODEL_ID: intfloat/multilingual-e5-small",
+                "      HINDSIGHT_API_EMBEDDINGS_ONNX_FILE: onnx/model_qint8_avx512_vnni.onnx",
                 "      HINDSIGHT_API_EMBEDDINGS_ONNX_POOLING: mean",
                 '      HINDSIGHT_API_EMBEDDINGS_ONNX_NORMALIZE: "true"',
                 '      HINDSIGHT_API_EMBEDDINGS_ONNX_QUERY_PREFIX: "query: "',
@@ -4872,6 +4873,21 @@ class ApplianceSetupService:
             return None
         return dict(m_dict)
 
+    def _client_speaker_match(self, client_id: Any, *, max_age_s: float) -> dict[str, Any] | None:
+        """Latest voiceprint result for exactly this live client (never another device's match)."""
+        cid = re.sub(r"[^a-zA-Z0-9_.-]+", "", str(client_id or "").strip())[:64]
+        if not cid:
+            return None
+        with self._lock:
+            per_client = getattr(self, "_live_speaker_by_client", None)
+            rec = per_client.get(cid) if isinstance(per_client, dict) else None
+        if not isinstance(rec, tuple) or len(rec) != 2:
+            return None
+        ts_m, m_dict = rec
+        if (time.monotonic() - float(ts_m)) > max_age_s or not isinstance(m_dict, dict):
+            return None
+        return dict(m_dict)
+
     def check_living_voice(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Test live speaker recognition against enrolled household voiceprints without mutating profiles."""
         audio_pcm_b64 = str(payload.get("audio_pcm_b64") or "").strip()
@@ -4885,7 +4901,17 @@ class ApplianceSetupService:
                 raise ApplianceSetupError("stemopname was te kort voor herkenning (spreek ~0,5–2 sec)")
             if match.get("status") in {"household_voice_candidate", "unknown_voice"}:
                 self._latest_live_speaker_match = (time.monotonic(), dict(match))
-                self._record_active_voice_client(payload.get("client_id"))
+                cid = self._record_active_voice_client(payload.get("client_id"))
+                if cid:
+                    with self._lock:
+                        per_client = getattr(self, "_live_speaker_by_client", None)
+                        if not isinstance(per_client, dict):
+                            per_client = {}
+                            self._live_speaker_by_client = per_client
+                        per_client[cid] = (time.monotonic(), dict(match))
+                        if len(per_client) > 32:
+                            oldest = min(per_client, key=lambda k: per_client[k][0])
+                            per_client.pop(oldest, None)
         finally:
             inflight_ev.set()
             if getattr(self, "_voice_check_inflight", None) is inflight_ev:
@@ -8813,6 +8839,7 @@ class ApplianceSetupService:
                             prev["eva_reply"] = eva_txt
                         merged_existing = True
                         break
+            new_turn_id = secrets.token_hex(8)
             if not merged_existing:
                 rows.append(
                     {
@@ -8820,6 +8847,7 @@ class ApplianceSetupService:
                         "user_text": user_txt,
                         "eva_reply": eva_txt,
                         "occurred_at": now_iso,
+                        "turn_id": new_turn_id,
                     }
                 )
             _write_json_private(
@@ -8836,8 +8864,105 @@ class ApplianceSetupService:
                 )
             except Exception:
                 pass
+            if channel == "Live Spraak" and not self.dry_run_apply:
+                self._schedule_voice_memory(
+                    turn_id=new_turn_id,
+                    speaker_match=self._client_speaker_match(
+                        payload.get("client_id"), max_age_s=self.VOICE_MEMORY_SPEAKER_WINDOW_S
+                    ),
+                )
         return {"ok": True, "stored": True, "merged": merged_existing, "count": min(60, len(rows))}
 
+    VOICE_MEMORY_DELAY_S = 40.0
+    # Voiceprint result must come from the same live client (per-utterance checks on the stage page).
+    VOICE_MEMORY_SPEAKER_WINDOW_S = 90.0
+    # Stricter than routing: with a single enrolled voice the routing threshold is permissive.
+    VOICE_MEMORY_MIN_SIMILARITY_PPM = 700_000
+
+    def _schedule_voice_memory(self, *, turn_id: str, speaker_match: Mapping[str, Any] | None) -> None:
+        """Queue a pure live-voice utterance for long-term memory once its partial transcripts are merged."""
+        timer = threading.Timer(
+            self.VOICE_MEMORY_DELAY_S,
+            self._retain_voice_turn_now,
+            kwargs={"turn_id": turn_id, "speaker_match": speaker_match},
+        )
+        timer.daemon = True
+        timer.start()
+
+    def _retain_voice_turn_now(self, *, turn_id: str, speaker_match: Mapping[str, Any] | None) -> str:
+        """Send one verified-owner live-voice exchange to Core's normal journal + memory route."""
+        turns_path = self._model_providers_dir() / "stage-recent-turns.json"
+
+        def _set_flag(flag: str | None) -> None:
+            with self._lock:
+                doc_f = _read_json_if_present(turns_path) or {}
+                raw_f = doc_f.get("turns")
+                rows_f: list[Any] = raw_f if isinstance(raw_f, list) else []
+                for r in rows_f:
+                    if isinstance(r, dict) and r.get("turn_id") == turn_id:
+                        r.pop("memory_pending", None)
+                        if flag:
+                            r[flag] = True
+                _write_json_private(turns_path, {"contract": "EvaStageRecentTurns/v1", "turns": rows_f[-60:]})
+
+        try:
+            state = self._load_state()
+            # Fail closed: only a positive voiceprint match that resolves to the owner is stored as owner memory.
+            if not isinstance(speaker_match, Mapping) or speaker_match.get("status") != "household_voice_candidate":
+                return "skipped_unverified"
+            aud_mode, _ = self._resolve_living_turn_audience(
+                speaker_match,
+                guest_mode_active=bool(state.get("guest_mode_active", False)),
+            )
+            if aud_mode != "owner":
+                return f"skipped_{aud_mode}"
+            try:
+                sim_ppm = int(speaker_match.get("similarity_ppm") or 0)
+            except (TypeError, ValueError):
+                sim_ppm = 0
+            if sim_ppm < self.VOICE_MEMORY_MIN_SIMILARITY_PPM:
+                return "skipped_low_confidence"
+            with self._lock:
+                doc = _read_json_if_present(turns_path) or {}
+                raw_rows = doc.get("turns")
+                rows: list[Any] = raw_rows if isinstance(raw_rows, list) else []
+                row = next((r for r in rows if isinstance(r, dict) and r.get("turn_id") == turn_id), None)
+                if row is None or row.get("memory_queued") or row.get("memory_pending"):
+                    return "skipped_missing_or_done"
+                if row.get("channel") != "Live Spraak":
+                    return "skipped_core_turn"  # merged into a Core action turn, already retained there
+                text = re.sub(r"\s+", " ", str(row.get("user_text") or "")).strip()
+                reply = re.sub(r"\s+", " ", str(row.get("eva_reply") or "")).strip()
+                if text.startswith("[") or len(text.split()) < 4:
+                    return "skipped_trivial"
+                row["memory_pending"] = True
+                _write_json_private(turns_path, {"contract": "EvaStageRecentTurns/v1", "turns": rows[-60:]})
+            status_code, _, raw = self.open_dashboard_stream(
+                method="POST",
+                path="/internal/v1/dashboard/conversation/remember-voice",
+                query="",
+                headers={"Content-Type": "application/json", "Origin": self.core_base_url},
+                body=json.dumps({"text": text[:1200], "reply": reply[:1200]}, ensure_ascii=False).encode("utf-8"),
+                owner_authenticated=True,
+            )
+            body = raw if isinstance(raw, bytes) else b"".join(raw)
+            queued = False
+            if status_code == 200:
+                try:
+                    queued = bool(json.loads(body.decode("utf-8")).get("queued"))
+                except ValueError:
+                    queued = False
+            _set_flag("memory_queued" if queued else None)
+            outcome = "queued" if queued else ("not_admitted" if status_code == 200 else f"http_{status_code}")
+            print(f"Eva voice memory outcome={outcome} words={len(text.split())}", flush=True)
+            return outcome
+        except Exception as exc:
+            try:
+                _set_flag(None)
+            except Exception:
+                pass
+            print(f"Eva voice memory failed: {type(exc).__name__}", flush=True)
+            return "failed"
     async def bridge_gemini_live_websocket(
         self, websocket: Any, *, model: str, voice: str, base_origin: str | None = None
     ) -> None:

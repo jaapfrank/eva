@@ -1706,7 +1706,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         body: JSON.stringify({
           channel: 'Live Spraak',
           user_text: cleanUser,
-          eva_reply: cleanEva
+          eva_reply: cleanEva,
+          client_id: evaClientId
         })
       }).catch(() => {});
     }

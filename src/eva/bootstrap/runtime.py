@@ -722,6 +722,47 @@ class PostgresHindsightMemoryRuntime:
         )
         return turn, self.respond(turn)
 
+    def dashboard_retain_voice_utterance(self, text: str, reply: str | None = None) -> bool:
+        """Record one verified-owner live-voice exchange through the normal journal + retention route.
+
+        Same path as an owner dashboard turn (journal ingress, committed reply, after_response),
+        so erasure, revalidation and dream batching keep working. Only the owner's own words are
+        retained semantically; Eva's realtime reply is kept in the journal for continuity only.
+        """
+
+        if (
+            self._runtime_tenant_id is None
+            or self._runtime_installation_id is None
+            or self._dashboard_owner_principal_id is None
+            or self._dashboard_principal_binding_id is None
+        ):
+            raise RuntimeError("owner voice memory is unavailable")
+        if (
+            not isinstance(text, str)
+            or not text.strip()
+            or len(text.encode("utf-8")) > 4_096
+        ):
+            raise ValueError("owner voice memory text is invalid")
+        reply_text = (reply or "").strip()[:4_000] or "(live spraak)"
+        turn = ConversationTurn.private(
+            self._runtime_tenant_id,
+            self._runtime_installation_id,
+            str(self._dashboard_owner_principal_id),
+            f"dashboard:{self._dashboard_principal_binding_id}",
+            f"dashboard:{uuid4()}",
+            text.strip(),
+            datetime.now(tz=UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        journal = self._journal(turn)
+        journal.admit(turn)
+        committed = journal.commit_reply(turn, GroundedReply(
+            conversation_id=turn.conversation_id, message_id=turn.message_id,
+            text=reply_text, generated_at=turn.occurred_at,
+            provider="live-voice-transcript", evidence_memory_ids=(),
+        ))
+        self.after_response(turn, committed)
+        return journal.load(turn).phase == "memory_queued"
+
     def dashboard_erase_conversation_message(self, message_id: str) -> bool:
         """Erase one owner-dashboard exchange without accepting browser scope."""
 
