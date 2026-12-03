@@ -201,7 +201,8 @@ def test_client_speaker_match_is_scoped_to_the_same_client() -> None:
         _live_speaker_by_client={"kiosk_a": (time.monotonic(), dict(_OWNER_MATCH))},
     )
     get = ApplianceSetupService._client_speaker_match
-    assert get(cast(Any, fake), "kiosk_a", max_age_s=90)["member_id"] == "owner-jaap"
+    hit = get(cast(Any, fake), "kiosk_a", max_age_s=90)
+    assert hit is not None and hit["member_id"] == "owner-jaap"
     assert get(cast(Any, fake), "kiosk_b", max_age_s=90) is None
     assert get(cast(Any, fake), None, max_age_s=90) is None
     fake._live_speaker_by_client["kiosk_a"] = (time.monotonic() - 120, dict(_OWNER_MATCH))
