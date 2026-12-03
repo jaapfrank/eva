@@ -722,6 +722,55 @@ class PostgresHindsightMemoryRuntime:
         )
         return turn, self.respond(turn)
 
+    def dashboard_retain_voice_utterance(self, text: str) -> bool:
+        """Queue one owner live-voice utterance for long-term memory via the existing outbox.
+
+        Only direct owner testimony is retained (never Eva's own reply), with the same
+        private-person audience, trust and dream batching as an ordinary dashboard turn.
+        """
+
+        if (
+            self._runtime_tenant_id is None
+            or self._runtime_installation_id is None
+            or self._dashboard_owner_principal_id is None
+            or self._dashboard_principal_binding_id is None
+        ):
+            raise RuntimeError("owner voice memory is unavailable")
+        if (
+            not isinstance(text, str)
+            or not text.strip()
+            or len(text.encode("utf-8")) > 4_096
+        ):
+            raise ValueError("owner voice memory text is invalid")
+        turn = ConversationTurn.private(
+            self._runtime_tenant_id,
+            self._runtime_installation_id,
+            str(self._dashboard_owner_principal_id),
+            f"dashboard:{self._dashboard_principal_binding_id}",
+            f"voice:{uuid4()}",
+            text.strip(),
+            datetime.now(tz=UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        document = ConversationMemoryDocument(
+            tenant_id=turn.tenant_id,
+            installation_id=turn.installation_id,
+            principal_id=turn.principal_id,
+            conversation_id=turn.conversation_id,
+            document_id=f"{turn.conversation_id}:exchange:{turn.message_id}",
+            content=f"Gebruiker (directe bron, live spraak): {turn.text}",
+            occurred_at=turn.occurred_at,
+            source_ref=turn.message_id,
+            evidence_ref=f"conversation-reply:{turn.message_id}",
+            privacy_class="internal",
+            trust="direct_user",
+            audience=turn.audience,
+            project_id=turn.project_id,
+            retention_mode="dream",
+        )
+        admission = self._cold_path.submit(document)
+        admitted = None if admission is None else getattr(admission, "admitted", None)
+        return admitted is not False
+
     def dashboard_erase_conversation_message(self, message_id: str) -> bool:
         """Erase one owner-dashboard exchange without accepting browser scope."""
 

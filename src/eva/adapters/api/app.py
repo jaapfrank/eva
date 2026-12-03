@@ -974,6 +974,29 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.post("/internal/v1/dashboard/conversation/remember-voice")
+    def dashboard_conversation_remember_voice(request: Request, payload: dict[str, Any]) -> JSONResponse:
+        """Queue one owner live-voice utterance for long-term memory; scope is bound server-side."""
+
+        dashboard_access.require(request)
+        if set(payload) != {"text"} or not isinstance(payload["text"], str):
+            raise HTTPException(status_code=422, detail="voice memory is invalid")
+        if _PRE_LLM_VAULT_CMD_RE.match(payload["text"].strip()) is not None:
+            raise HTTPException(status_code=422, detail="vault commands are never retained")
+        remember = getattr(runtime, "dashboard_retain_voice_utterance", None)
+        if not callable(remember):
+            raise HTTPException(status_code=503, detail="voice memory unavailable")
+        try:
+            queued = bool(remember(payload["text"]))
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail="voice memory is invalid") from error
+        except RuntimeError as error:
+            raise HTTPException(status_code=503, detail="voice memory unavailable") from error
+        return JSONResponse(
+            {"contract": "EvaVoiceMemoryQueued/v1", "queued": queued},
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.post("/internal/v1/dashboard/conversation/stop")
     def dashboard_conversation_stop(request: Request, payload: dict[str, Any]) -> JSONResponse:
         dashboard_access.require(request)

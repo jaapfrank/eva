@@ -2545,6 +2545,7 @@ class ApplianceSetupService:
                 '      HINDSIGHT_API_RECENCY_ALPHA: "0.25"',
                 "      HINDSIGHT_API_EMBEDDINGS_PROVIDER: onnx",
                 "      HINDSIGHT_API_EMBEDDINGS_ONNX_MODEL_ID: intfloat/multilingual-e5-small",
+                "      HINDSIGHT_API_EMBEDDINGS_ONNX_FILE: onnx/model_qint8_avx512_vnni.onnx",
                 "      HINDSIGHT_API_EMBEDDINGS_ONNX_POOLING: mean",
                 '      HINDSIGHT_API_EMBEDDINGS_ONNX_NORMALIZE: "true"',
                 '      HINDSIGHT_API_EMBEDDINGS_ONNX_QUERY_PREFIX: "query: "',
@@ -8836,7 +8837,70 @@ class ApplianceSetupService:
                 )
             except Exception:
                 pass
+            if channel == "Live Spraak" and not self.dry_run_apply:
+                self._schedule_voice_memory(
+                    occurred_at=now_iso,
+                    speaker_match=self._recent_live_speaker_match(max_age_s=28.0),
+                )
         return {"ok": True, "stored": True, "merged": merged_existing, "count": min(60, len(rows))}
+
+    VOICE_MEMORY_DELAY_S = 40.0
+
+    def _schedule_voice_memory(self, *, occurred_at: str, speaker_match: Mapping[str, Any] | None) -> None:
+        """Queue a pure live-voice utterance for long-term memory once its partial transcripts are merged."""
+        timer = threading.Timer(
+            self.VOICE_MEMORY_DELAY_S,
+            self._retain_voice_turn_now,
+            kwargs={"occurred_at": occurred_at, "speaker_match": speaker_match},
+        )
+        timer.daemon = True
+        timer.start()
+
+    def _retain_voice_turn_now(self, *, occurred_at: str, speaker_match: Mapping[str, Any] | None) -> str:
+        """Send one owner live-voice utterance to Core's existing memory outbox; returns the outcome label."""
+        try:
+            state = self._load_state()
+            aud_mode, _ = self._resolve_living_turn_audience(
+                speaker_match,
+                guest_mode_active=bool(state.get("guest_mode_active", False)),
+            )
+            if aud_mode != "owner":
+                return f"skipped_{aud_mode}"
+            turns_path = self._model_providers_dir() / "stage-recent-turns.json"
+            with self._lock:
+                doc = _read_json_if_present(turns_path) or {}
+                raw_rows = doc.get("turns")
+                rows: list[Any] = raw_rows if isinstance(raw_rows, list) else []
+                row = next(
+                    (
+                        r
+                        for r in reversed(rows)
+                        if isinstance(r, dict)
+                        and r.get("occurred_at") == occurred_at
+                        and r.get("channel") == "Live Spraak"
+                    ),
+                    None,
+                )
+                if row is None or row.get("memory_queued"):
+                    return "skipped_missing_or_done"
+                text = re.sub(r"\s+", " ", str(row.get("user_text") or "")).strip()
+                if text.startswith("[") or len(text.split()) < 4:
+                    return "skipped_trivial"
+                row["memory_queued"] = True
+                _write_json_private(turns_path, {"contract": "EvaStageRecentTurns/v1", "turns": rows[-60:]})
+            status_code, _, _ = self.open_dashboard_stream(
+                method="POST",
+                path="/internal/v1/dashboard/conversation/remember-voice",
+                query="",
+                headers={"Content-Type": "application/json", "Origin": self.core_base_url},
+                body=json.dumps({"text": text[:1200]}, ensure_ascii=False).encode("utf-8"),
+                owner_authenticated=True,
+            )
+            print(f"Eva voice memory queued status={status_code} words={len(text.split())}", flush=True)
+            return "queued" if status_code == 200 else f"http_{status_code}"
+        except Exception as exc:
+            print(f"Eva voice memory failed: {type(exc).__name__}", flush=True)
+            return "failed"
 
     async def bridge_gemini_live_websocket(
         self, websocket: Any, *, model: str, voice: str, base_origin: str | None = None
