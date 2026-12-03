@@ -4873,6 +4873,21 @@ class ApplianceSetupService:
             return None
         return dict(m_dict)
 
+    def _client_speaker_match(self, client_id: Any, *, max_age_s: float) -> dict[str, Any] | None:
+        """Latest voiceprint result for exactly this live client (never another device's match)."""
+        cid = re.sub(r"[^a-zA-Z0-9_.-]+", "", str(client_id or "").strip())[:64]
+        if not cid:
+            return None
+        with self._lock:
+            per_client = getattr(self, "_live_speaker_by_client", None)
+            rec = per_client.get(cid) if isinstance(per_client, dict) else None
+        if not isinstance(rec, tuple) or len(rec) != 2:
+            return None
+        ts_m, m_dict = rec
+        if (time.monotonic() - float(ts_m)) > max_age_s or not isinstance(m_dict, dict):
+            return None
+        return dict(m_dict)
+
     def check_living_voice(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Test live speaker recognition against enrolled household voiceprints without mutating profiles."""
         audio_pcm_b64 = str(payload.get("audio_pcm_b64") or "").strip()
@@ -4886,7 +4901,17 @@ class ApplianceSetupService:
                 raise ApplianceSetupError("stemopname was te kort voor herkenning (spreek ~0,5–2 sec)")
             if match.get("status") in {"household_voice_candidate", "unknown_voice"}:
                 self._latest_live_speaker_match = (time.monotonic(), dict(match))
-                self._record_active_voice_client(payload.get("client_id"))
+                cid = self._record_active_voice_client(payload.get("client_id"))
+                if cid:
+                    with self._lock:
+                        per_client = getattr(self, "_live_speaker_by_client", None)
+                        if not isinstance(per_client, dict):
+                            per_client = {}
+                            self._live_speaker_by_client = per_client
+                        per_client[cid] = (time.monotonic(), dict(match))
+                        if len(per_client) > 32:
+                            oldest = min(per_client, key=lambda k: per_client[k][0])
+                            per_client.pop(oldest, None)
         finally:
             inflight_ev.set()
             if getattr(self, "_voice_check_inflight", None) is inflight_ev:
@@ -8842,13 +8867,17 @@ class ApplianceSetupService:
             if channel == "Live Spraak" and not self.dry_run_apply:
                 self._schedule_voice_memory(
                     turn_id=new_turn_id,
-                    speaker_match=self._recent_live_speaker_match(max_age_s=self.VOICE_MEMORY_SPEAKER_WINDOW_S),
+                    speaker_match=self._client_speaker_match(
+                        payload.get("client_id"), max_age_s=self.VOICE_MEMORY_SPEAKER_WINDOW_S
+                    ),
                 )
         return {"ok": True, "stored": True, "merged": merged_existing, "count": min(60, len(rows))}
 
     VOICE_MEMORY_DELAY_S = 40.0
-    # A live session starts with a voiceprint check of the wake utterance; that match covers the session.
-    VOICE_MEMORY_SPEAKER_WINDOW_S = 180.0
+    # Voiceprint result must come from the same live client (per-utterance checks on the stage page).
+    VOICE_MEMORY_SPEAKER_WINDOW_S = 90.0
+    # Stricter than routing: with a single enrolled voice the routing threshold is permissive.
+    VOICE_MEMORY_MIN_SIMILARITY_PPM = 700_000
 
     def _schedule_voice_memory(self, *, turn_id: str, speaker_match: Mapping[str, Any] | None) -> None:
         """Queue a pure live-voice utterance for long-term memory once its partial transcripts are merged."""
@@ -8887,6 +8916,12 @@ class ApplianceSetupService:
             )
             if aud_mode != "owner":
                 return f"skipped_{aud_mode}"
+            try:
+                sim_ppm = int(speaker_match.get("similarity_ppm") or 0)
+            except (TypeError, ValueError):
+                sim_ppm = 0
+            if sim_ppm < self.VOICE_MEMORY_MIN_SIMILARITY_PPM:
+                return "skipped_low_confidence"
             with self._lock:
                 doc = _read_json_if_present(turns_path) or {}
                 raw_rows = doc.get("turns")

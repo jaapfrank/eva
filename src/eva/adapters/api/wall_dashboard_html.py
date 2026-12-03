@@ -2713,13 +2713,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           }).then((r) => r.json()).then((d) => {
             if (d && d.detected) {
               handleWallWakeTrigger(d.remainder_nl || '');
-              // Verify who woke Eva (voiceprint) so only the owner's own live talk is kept in long-term memory
-              fetch('/internal/v1/appliance/living/voice-check', {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ audio_pcm_b64: b64, client_id: wallClientId })
-              }).catch(() => {});
             }
           }).catch(() => {}).finally(() => {
             wakeChecking = false;

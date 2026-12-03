@@ -92,7 +92,7 @@ def test_runtime_voice_turn_uses_journal_and_normal_retention() -> None:
     assert events[1][1].text == "Wat leuk!"
 
 
-_OWNER_MATCH = {"status": "household_voice_candidate", "member_id": "owner-jaap", "display_name": "Jaap"}
+_OWNER_MATCH = {"status": "household_voice_candidate", "member_id": "owner-jaap", "display_name": "Jaap", "similarity_ppm": 820_000}
 
 
 def _wizard_fake(tmp_path: Any, *, guest: bool, user_text: str, response: bytes = b'{"queued": true}') -> Any:
@@ -159,10 +159,15 @@ def test_wizard_voice_memory_fails_closed_on_boundaries(tmp_path: Any) -> None:
         (_wizard_fake(tmp_path / "guest", guest=True, user_text=text), _OWNER_MATCH, "skipped_guest"),
         (
             _wizard_fake(tmp_path / "member", guest=False, user_text=text),
-            {"status": "household_voice_candidate", "member_id": "family-kid", "display_name": "Kind"},
+            {"status": "household_voice_candidate", "member_id": "family-kid", "display_name": "Kind", "similarity_ppm": 900_000},
             "skipped_household_member",
         ),
         (_wizard_fake(tmp_path / "trivial", guest=False, user_text="ja hoor"), _OWNER_MATCH, "skipped_trivial"),
+        (
+            _wizard_fake(tmp_path / "weak", guest=False, user_text=text),
+            {**_OWNER_MATCH, "similarity_ppm": 600_000},
+            "skipped_low_confidence",
+        ),
     ]
     for fake, match, expected in cases:
         if expected == "skipped_household_member":
@@ -183,3 +188,20 @@ def test_wizard_retries_when_core_does_not_admit(tmp_path: Any) -> None:
     # Not flagged as stored, so a later attempt may try again
     assert retain(fake, turn_id="t1", speaker_match=_OWNER_MATCH) == "not_admitted"
     assert len(fake.calls) == 2
+
+def test_client_speaker_match_is_scoped_to_the_same_client() -> None:
+    import threading
+    import time
+
+    from eva.operations.appliance_setup import ApplianceSetupService
+
+    fake = SimpleNamespace(
+        _lock=threading.Lock(),
+        _live_speaker_by_client={"kiosk_a": (time.monotonic(), dict(_OWNER_MATCH))},
+    )
+    get = ApplianceSetupService._client_speaker_match
+    assert get(cast(Any, fake), "kiosk_a", max_age_s=90)["member_id"] == "owner-jaap"
+    assert get(cast(Any, fake), "kiosk_b", max_age_s=90) is None
+    assert get(cast(Any, fake), None, max_age_s=90) is None
+    fake._live_speaker_by_client["kiosk_a"] = (time.monotonic() - 120, dict(_OWNER_MATCH))
+    assert get(cast(Any, fake), "kiosk_a", max_age_s=90) is None
