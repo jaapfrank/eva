@@ -8814,6 +8814,7 @@ class ApplianceSetupService:
                             prev["eva_reply"] = eva_txt
                         merged_existing = True
                         break
+            new_turn_id = secrets.token_hex(8)
             if not merged_existing:
                 rows.append(
                     {
@@ -8821,6 +8822,7 @@ class ApplianceSetupService:
                         "user_text": user_txt,
                         "eva_reply": eva_txt,
                         "occurred_at": now_iso,
+                        "turn_id": new_turn_id,
                     }
                 )
             _write_json_private(
@@ -8839,69 +8841,93 @@ class ApplianceSetupService:
                 pass
             if channel == "Live Spraak" and not self.dry_run_apply:
                 self._schedule_voice_memory(
-                    occurred_at=now_iso,
-                    speaker_match=self._recent_live_speaker_match(max_age_s=28.0),
+                    turn_id=new_turn_id,
+                    speaker_match=self._recent_live_speaker_match(max_age_s=self.VOICE_MEMORY_SPEAKER_WINDOW_S),
                 )
         return {"ok": True, "stored": True, "merged": merged_existing, "count": min(60, len(rows))}
 
     VOICE_MEMORY_DELAY_S = 40.0
+    # A live session starts with a voiceprint check of the wake utterance; that match covers the session.
+    VOICE_MEMORY_SPEAKER_WINDOW_S = 180.0
 
-    def _schedule_voice_memory(self, *, occurred_at: str, speaker_match: Mapping[str, Any] | None) -> None:
+    def _schedule_voice_memory(self, *, turn_id: str, speaker_match: Mapping[str, Any] | None) -> None:
         """Queue a pure live-voice utterance for long-term memory once its partial transcripts are merged."""
         timer = threading.Timer(
             self.VOICE_MEMORY_DELAY_S,
             self._retain_voice_turn_now,
-            kwargs={"occurred_at": occurred_at, "speaker_match": speaker_match},
+            kwargs={"turn_id": turn_id, "speaker_match": speaker_match},
         )
         timer.daemon = True
         timer.start()
 
-    def _retain_voice_turn_now(self, *, occurred_at: str, speaker_match: Mapping[str, Any] | None) -> str:
-        """Send one owner live-voice utterance to Core's existing memory outbox; returns the outcome label."""
+    def _retain_voice_turn_now(self, *, turn_id: str, speaker_match: Mapping[str, Any] | None) -> str:
+        """Send one verified-owner live-voice exchange to Core's normal journal + memory route."""
+        turns_path = self._model_providers_dir() / "stage-recent-turns.json"
+
+        def _set_flag(flag: str | None) -> None:
+            with self._lock:
+                doc_f = _read_json_if_present(turns_path) or {}
+                raw_f = doc_f.get("turns")
+                rows_f: list[Any] = raw_f if isinstance(raw_f, list) else []
+                for r in rows_f:
+                    if isinstance(r, dict) and r.get("turn_id") == turn_id:
+                        r.pop("memory_pending", None)
+                        if flag:
+                            r[flag] = True
+                _write_json_private(turns_path, {"contract": "EvaStageRecentTurns/v1", "turns": rows_f[-60:]})
+
         try:
             state = self._load_state()
+            # Fail closed: only a positive voiceprint match that resolves to the owner is stored as owner memory.
+            if not isinstance(speaker_match, Mapping) or speaker_match.get("status") != "household_voice_candidate":
+                return "skipped_unverified"
             aud_mode, _ = self._resolve_living_turn_audience(
                 speaker_match,
                 guest_mode_active=bool(state.get("guest_mode_active", False)),
             )
             if aud_mode != "owner":
                 return f"skipped_{aud_mode}"
-            turns_path = self._model_providers_dir() / "stage-recent-turns.json"
             with self._lock:
                 doc = _read_json_if_present(turns_path) or {}
                 raw_rows = doc.get("turns")
                 rows: list[Any] = raw_rows if isinstance(raw_rows, list) else []
-                row = next(
-                    (
-                        r
-                        for r in reversed(rows)
-                        if isinstance(r, dict)
-                        and r.get("occurred_at") == occurred_at
-                        and r.get("channel") == "Live Spraak"
-                    ),
-                    None,
-                )
-                if row is None or row.get("memory_queued"):
+                row = next((r for r in rows if isinstance(r, dict) and r.get("turn_id") == turn_id), None)
+                if row is None or row.get("memory_queued") or row.get("memory_pending"):
                     return "skipped_missing_or_done"
+                if row.get("channel") != "Live Spraak":
+                    return "skipped_core_turn"  # merged into a Core action turn, already retained there
                 text = re.sub(r"\s+", " ", str(row.get("user_text") or "")).strip()
+                reply = re.sub(r"\s+", " ", str(row.get("eva_reply") or "")).strip()
                 if text.startswith("[") or len(text.split()) < 4:
                     return "skipped_trivial"
-                row["memory_queued"] = True
+                row["memory_pending"] = True
                 _write_json_private(turns_path, {"contract": "EvaStageRecentTurns/v1", "turns": rows[-60:]})
-            status_code, _, _ = self.open_dashboard_stream(
+            status_code, _, raw = self.open_dashboard_stream(
                 method="POST",
                 path="/internal/v1/dashboard/conversation/remember-voice",
                 query="",
                 headers={"Content-Type": "application/json", "Origin": self.core_base_url},
-                body=json.dumps({"text": text[:1200]}, ensure_ascii=False).encode("utf-8"),
+                body=json.dumps({"text": text[:1200], "reply": reply[:1200]}, ensure_ascii=False).encode("utf-8"),
                 owner_authenticated=True,
             )
-            print(f"Eva voice memory queued status={status_code} words={len(text.split())}", flush=True)
-            return "queued" if status_code == 200 else f"http_{status_code}"
+            body = raw if isinstance(raw, bytes) else b"".join(raw)
+            queued = False
+            if status_code == 200:
+                try:
+                    queued = bool(json.loads(body.decode("utf-8")).get("queued"))
+                except ValueError:
+                    queued = False
+            _set_flag("memory_queued" if queued else None)
+            outcome = "queued" if queued else ("not_admitted" if status_code == 200 else f"http_{status_code}")
+            print(f"Eva voice memory outcome={outcome} words={len(text.split())}", flush=True)
+            return outcome
         except Exception as exc:
+            try:
+                _set_flag(None)
+            except Exception:
+                pass
             print(f"Eva voice memory failed: {type(exc).__name__}", flush=True)
             return "failed"
-
     async def bridge_gemini_live_websocket(
         self, websocket: Any, *, model: str, voice: str, base_origin: str | None = None
     ) -> None:

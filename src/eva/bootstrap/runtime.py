@@ -722,11 +722,12 @@ class PostgresHindsightMemoryRuntime:
         )
         return turn, self.respond(turn)
 
-    def dashboard_retain_voice_utterance(self, text: str) -> bool:
-        """Queue one owner live-voice utterance for long-term memory via the existing outbox.
+    def dashboard_retain_voice_utterance(self, text: str, reply: str | None = None) -> bool:
+        """Record one verified-owner live-voice exchange through the normal journal + retention route.
 
-        Only direct owner testimony is retained (never Eva's own reply), with the same
-        private-person audience, trust and dream batching as an ordinary dashboard turn.
+        Same path as an owner dashboard turn (journal ingress, committed reply, after_response),
+        so erasure, revalidation and dream batching keep working. Only the owner's own words are
+        retained semantically; Eva's realtime reply is kept in the journal for continuity only.
         """
 
         if (
@@ -742,34 +743,25 @@ class PostgresHindsightMemoryRuntime:
             or len(text.encode("utf-8")) > 4_096
         ):
             raise ValueError("owner voice memory text is invalid")
+        reply_text = (reply or "").strip()[:4_000] or "(live spraak)"
         turn = ConversationTurn.private(
             self._runtime_tenant_id,
             self._runtime_installation_id,
             str(self._dashboard_owner_principal_id),
             f"dashboard:{self._dashboard_principal_binding_id}",
-            f"voice:{uuid4()}",
+            f"dashboard:{uuid4()}",
             text.strip(),
             datetime.now(tz=UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ"),
         )
-        document = ConversationMemoryDocument(
-            tenant_id=turn.tenant_id,
-            installation_id=turn.installation_id,
-            principal_id=turn.principal_id,
-            conversation_id=turn.conversation_id,
-            document_id=f"{turn.conversation_id}:exchange:{turn.message_id}",
-            content=f"Gebruiker (directe bron, live spraak): {turn.text}",
-            occurred_at=turn.occurred_at,
-            source_ref=turn.message_id,
-            evidence_ref=f"conversation-reply:{turn.message_id}",
-            privacy_class="internal",
-            trust="direct_user",
-            audience=turn.audience,
-            project_id=turn.project_id,
-            retention_mode="dream",
-        )
-        admission = self._cold_path.submit(document)
-        admitted = None if admission is None else getattr(admission, "admitted", None)
-        return admitted is not False
+        journal = self._journal(turn)
+        journal.admit(turn)
+        committed = journal.commit_reply(turn, GroundedReply(
+            conversation_id=turn.conversation_id, message_id=turn.message_id,
+            text=reply_text, generated_at=turn.occurred_at,
+            provider="live-voice-transcript", evidence_memory_ids=(),
+        ))
+        self.after_response(turn, committed)
+        return journal.load(turn).phase == "memory_queued"
 
     def dashboard_erase_conversation_message(self, message_id: str) -> bool:
         """Erase one owner-dashboard exchange without accepting browser scope."""

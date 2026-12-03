@@ -979,7 +979,12 @@ def create_app(
         """Queue one owner live-voice utterance for long-term memory; scope is bound server-side."""
 
         dashboard_access.require(request)
-        if set(payload) != {"text"} or not isinstance(payload["text"], str):
+        if (
+            "text" not in payload
+            or not set(payload) <= {"text", "reply"}
+            or not isinstance(payload["text"], str)
+            or not isinstance(payload.get("reply", ""), str)
+        ):
             raise HTTPException(status_code=422, detail="voice memory is invalid")
         if _PRE_LLM_VAULT_CMD_RE.match(payload["text"].strip()) is not None:
             raise HTTPException(status_code=422, detail="vault commands are never retained")
@@ -987,7 +992,9 @@ def create_app(
         if not callable(remember):
             raise HTTPException(status_code=503, detail="voice memory unavailable")
         try:
-            queued = bool(remember(payload["text"]))
+            queued = bool(remember(payload["text"], payload.get("reply") or None))
+        except ConversationConflict as error:
+            raise HTTPException(status_code=409, detail="voice memory conflicted") from error
         except ValueError as error:
             raise HTTPException(status_code=422, detail="voice memory is invalid") from error
         except RuntimeError as error:

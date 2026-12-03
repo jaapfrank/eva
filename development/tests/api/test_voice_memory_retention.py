@@ -21,7 +21,7 @@ class _VoiceRuntime:
     def health(self) -> RuntimeHealth:
         return RuntimeHealth(ready=True, database="ok", memory_projection="ok", detail="", model_provider="ok")
 
-    def dashboard_retain_voice_utterance(self, text: str) -> bool:
+    def dashboard_retain_voice_utterance(self, text: str, reply: str | None = None) -> bool:
         if not text.strip():
             raise ValueError("empty")
         self.retained.append(text)
@@ -52,52 +52,69 @@ def test_remember_voice_endpoint_reports_missing_runtime_support() -> None:
     assert client.post(URL, json={"text": "Hallo daar Eva hoe gaat het"}, headers=HEADERS).status_code == 503
 
 
-def test_runtime_voice_document_is_owner_private_direct_testimony() -> None:
+def test_runtime_voice_turn_uses_journal_and_normal_retention() -> None:
+    from eva.application.conversation import ConversationTurn, GroundedReply
     from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime
 
-    submitted: list[Any] = []
+    events: list[tuple[str, Any]] = []
+
+    class _Journal:
+        def admit(self, turn: ConversationTurn) -> None:
+            events.append(("admit", turn))
+
+        def commit_reply(self, turn: ConversationTurn, reply: GroundedReply) -> GroundedReply:
+            events.append(("reply", reply))
+            return reply
+
+        def load(self, turn: ConversationTurn) -> Any:
+            return SimpleNamespace(phase="memory_queued")
+
     fake = SimpleNamespace(
         _runtime_tenant_id="tenant:t",
         _runtime_installation_id="installation:i",
         _dashboard_owner_principal_id="person:owner",
         _dashboard_principal_binding_id="binding-1",
-        _cold_path=SimpleNamespace(
-            submit=lambda doc: submitted.append(doc) or SimpleNamespace(admitted=True)
-        ),
+        _journal=lambda turn: _Journal(),
+        after_response=lambda turn, reply: events.append(("after", turn)),
     )
-    queued = PostgresHindsightMemoryRuntime.dashboard_retain_voice_utterance(cast(Any, fake), "  Ik hou van wandelen in de duinen.  ")
+    queued = PostgresHindsightMemoryRuntime.dashboard_retain_voice_utterance(
+        cast(Any, fake), "  Ik hou van wandelen in de duinen.  ", "Wat leuk!"
+    )
     assert queued is True
-    doc = submitted[0]
-    assert doc.principal_id == "person:owner"
-    assert doc.audience.kind == "private_person"
-    assert doc.trust == "direct_user"
-    assert doc.retention_mode == "dream"
-    assert doc.conversation_id == "dashboard:binding-1"
-    assert doc.document_id == f"{doc.conversation_id}:exchange:{doc.source_ref}"
-    assert doc.content == "Gebruiker (directe bron, live spraak): Ik hou van wandelen in de duinen."
+    assert [kind for kind, _ in events] == ["admit", "reply", "after"]
+    turn = events[0][1]
+    assert turn.principal_id == "person:owner"
+    assert turn.audience.kind == "private_person"
+    assert turn.conversation_id == "dashboard:binding-1"
+    assert turn.message_id.startswith("dashboard:")  # erasable via the normal dashboard erase route
+    assert turn.text == "Ik hou van wandelen in de duinen."
+    assert events[1][1].provider == "live-voice-transcript"
+    assert events[1][1].text == "Wat leuk!"
 
 
-def _wizard_fake(tmp_path: Any, *, guest: bool, user_text: str) -> Any:
+_OWNER_MATCH = {"status": "household_voice_candidate", "member_id": "owner-jaap", "display_name": "Jaap"}
+
+
+def _wizard_fake(tmp_path: Any, *, guest: bool, user_text: str, response: bytes = b'{"queued": true}') -> Any:
     import threading
+
+    from eva.operations.appliance_setup import ApplianceSetupService, _write_json_private
 
     mp_dir = tmp_path / "mp"
     mp_dir.mkdir(parents=True)
-    from eva.operations.appliance_setup import _write_json_private
-
     mp_dir.chmod(0o700)
     _write_json_private(
         mp_dir / "stage-recent-turns.json",
         {"contract": "EvaStageRecentTurns/v1", "turns": [
-            {"channel": "Live Spraak", "user_text": user_text, "eva_reply": "Leuk!", "occurred_at": "2026-12-02T12:00:00Z"},
+            {"channel": "Live Spraak", "user_text": user_text, "eva_reply": "Leuk!",
+             "occurred_at": "2026-12-02T12:00:00Z", "turn_id": "t1"},
         ]},
     )
     calls: list[dict[str, Any]] = []
 
     def _stream(**kw: Any) -> tuple[int, dict[str, str], bytes]:
         calls.append(kw)
-        return 200, {}, b"{}"
-
-    from eva.operations.appliance_setup import ApplianceSetupService
+        return 200, {}, response
 
     fake = SimpleNamespace(
         _load_state=lambda: {"guest_mode_active": guest, "owner": {}},
@@ -106,7 +123,6 @@ def _wizard_fake(tmp_path: Any, *, guest: bool, user_text: str) -> Any:
         open_dashboard_stream=_stream,
         core_base_url="http://127.0.0.1:44710",
         calls=calls,
-        mp_dir=mp_dir,
     )
     fake._resolve_living_turn_audience = (
         lambda m, *, guest_mode_active: ApplianceSetupService._resolve_living_turn_audience(
@@ -116,24 +132,54 @@ def _wizard_fake(tmp_path: Any, *, guest: bool, user_text: str) -> Any:
     return fake
 
 
-def test_wizard_retains_owner_voice_once_and_respects_boundaries(tmp_path: Any) -> None:
+def test_wizard_retains_only_verified_owner_voice_once(tmp_path: Any) -> None:
     import json
 
     from eva.operations.appliance_setup import ApplianceSetupService
 
     retain = ApplianceSetupService._retain_voice_turn_now
-    owner = _wizard_fake(tmp_path / "a", guest=False, user_text="Ik ben deze week druk bezig om jou te verbeteren")
-    assert retain(owner, occurred_at="2026-12-02T12:00:00Z", speaker_match=None) == "queued"
+    text = "Ik ben deze week druk bezig om jou te verbeteren"
+    owner = _wizard_fake(tmp_path / "a", guest=False, user_text=text)
+    assert retain(owner, turn_id="t1", speaker_match=_OWNER_MATCH) == "queued"
+    sent = json.loads(owner.calls[0]["body"])
     assert owner.calls[0]["path"] == "/internal/v1/dashboard/conversation/remember-voice"
-    assert json.loads(owner.calls[0]["body"])["text"].startswith("Ik ben deze week")
-    # Second attempt for the same turn is a no-op (stored once)
-    assert retain(owner, occurred_at="2026-12-02T12:00:00Z", speaker_match=None) == "skipped_missing_or_done"
+    assert sent == {"text": text, "reply": "Leuk!"}
+    assert retain(owner, turn_id="t1", speaker_match=_OWNER_MATCH) == "skipped_missing_or_done"
     assert len(owner.calls) == 1
 
-    guest = _wizard_fake(tmp_path / "b", guest=True, user_text="Ik ben deze week druk bezig om jou te verbeteren")
-    assert retain(guest, occurred_at="2026-12-02T12:00:00Z", speaker_match=None) == "skipped_guest"
-    unknown = _wizard_fake(tmp_path / "c", guest=False, user_text="Ik ben deze week druk bezig om jou te verbeteren")
-    assert retain(unknown, occurred_at="2026-12-02T12:00:00Z", speaker_match={"status": "unknown_voice"}) == "skipped_guest"
-    trivial = _wizard_fake(tmp_path / "d", guest=False, user_text="ja hoor")
-    assert retain(trivial, occurred_at="2026-12-02T12:00:00Z", speaker_match=None) == "skipped_trivial"
-    assert guest.calls == unknown.calls == trivial.calls == []
+
+def test_wizard_voice_memory_fails_closed_on_boundaries(tmp_path: Any) -> None:
+    from eva.operations.appliance_setup import ApplianceSetupService
+
+    retain = ApplianceSetupService._retain_voice_turn_now
+    text = "Ik ben deze week druk bezig om jou te verbeteren"
+    cases = [
+        (_wizard_fake(tmp_path / "none", guest=False, user_text=text), None, "skipped_unverified"),
+        (_wizard_fake(tmp_path / "unknown", guest=False, user_text=text), {"status": "unknown_voice"}, "skipped_unverified"),
+        (_wizard_fake(tmp_path / "guest", guest=True, user_text=text), _OWNER_MATCH, "skipped_guest"),
+        (
+            _wizard_fake(tmp_path / "member", guest=False, user_text=text),
+            {"status": "household_voice_candidate", "member_id": "family-kid", "display_name": "Kind"},
+            "skipped_household_member",
+        ),
+        (_wizard_fake(tmp_path / "trivial", guest=False, user_text="ja hoor"), _OWNER_MATCH, "skipped_trivial"),
+    ]
+    for fake, match, expected in cases:
+        if expected == "skipped_household_member":
+            fake._read_household_view = lambda: {"members": [{"member_id": "family-kid", "role": "kind"}]}
+        assert retain(fake, turn_id="t1", speaker_match=match) == expected
+        assert fake.calls == []
+
+
+def test_wizard_retries_when_core_does_not_admit(tmp_path: Any) -> None:
+    from eva.operations.appliance_setup import ApplianceSetupService
+
+    retain = ApplianceSetupService._retain_voice_turn_now
+    fake = _wizard_fake(
+        tmp_path / "refused", guest=False, user_text="Ik ben deze week druk bezig om jou te verbeteren",
+        response=b'{"queued": false}',
+    )
+    assert retain(fake, turn_id="t1", speaker_match=_OWNER_MATCH) == "not_admitted"
+    # Not flagged as stored, so a later attempt may try again
+    assert retain(fake, turn_id="t1", speaker_match=_OWNER_MATCH) == "not_admitted"
+    assert len(fake.calls) == 2
