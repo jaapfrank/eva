@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 from fastapi.testclient import TestClient
 
@@ -30,7 +30,7 @@ class _VoiceRuntime:
 
 def test_remember_voice_endpoint_is_owner_gated_and_strict() -> None:
     runtime = _VoiceRuntime()
-    client = TestClient(create_app(runtime, dashboard_access_token=TOKEN))
+    client = TestClient(create_app(cast(Any, runtime), dashboard_access_token=TOKEN))
     assert client.post(URL, json={"text": "Ik werk graag 's avonds aan Eva."}).status_code == 401
     assert client.post(URL, json={"text": "x", "principal_id": "other"}, headers=HEADERS).status_code == 422
     assert client.post(URL, json={"text": 5}, headers=HEADERS).status_code == 422
@@ -48,7 +48,7 @@ def test_remember_voice_endpoint_reports_missing_runtime_support() -> None:
         def health(self) -> RuntimeHealth:
             return _VoiceRuntime().health()
 
-    client = TestClient(create_app(Bare(), dashboard_access_token=TOKEN))
+    client = TestClient(create_app(cast(Any, Bare()), dashboard_access_token=TOKEN))
     assert client.post(URL, json={"text": "Hallo daar Eva hoe gaat het"}, headers=HEADERS).status_code == 503
 
 
@@ -65,8 +65,7 @@ def test_runtime_voice_document_is_owner_private_direct_testimony() -> None:
             submit=lambda doc: submitted.append(doc) or SimpleNamespace(admitted=True)
         ),
     )
-    queued = PostgresHindsightMemoryRuntime.dashboard_retain_voice_utterance(  # type: ignore[arg-type]
-        fake, "  Ik hou van wandelen in de duinen.  ")
+    queued = PostgresHindsightMemoryRuntime.dashboard_retain_voice_utterance(cast(Any, fake), "  Ik hou van wandelen in de duinen.  ")
     assert queued is True
     doc = submitted[0]
     assert doc.principal_id == "person:owner"
@@ -111,7 +110,7 @@ def _wizard_fake(tmp_path: Any, *, guest: bool, user_text: str) -> Any:
     )
     fake._resolve_living_turn_audience = (
         lambda m, *, guest_mode_active: ApplianceSetupService._resolve_living_turn_audience(
-            fake, m, guest_mode_active=guest_mode_active
+            cast(Any, fake), m, guest_mode_active=guest_mode_active
         )
     )
     return fake
