@@ -83,7 +83,7 @@ def _wizard_fake(tmp_path: Any, *, guest: bool, user_text: str) -> Any:
     import threading
 
     mp_dir = tmp_path / "mp"
-    mp_dir.mkdir()
+    mp_dir.mkdir(parents=True)
     (mp_dir / "stage-recent-turns.json").write_text(
         json.dumps({"contract": "EvaStageRecentTurns/v1", "turns": [
             {"channel": "Live Spraak", "user_text": user_text, "eva_reply": "Leuk!", "occurred_at": "2026-12-02T12:00:00Z"},
