@@ -123,6 +123,7 @@ def _wizard_fake(tmp_path: Any, *, guest: bool, user_text: str, response: bytes 
         open_dashboard_stream=_stream,
         core_base_url="http://127.0.0.1:44710",
         calls=calls,
+        VOICE_MEMORY_MIN_SIMILARITY_PPM=ApplianceSetupService.VOICE_MEMORY_MIN_SIMILARITY_PPM,
     )
     fake._resolve_living_turn_audience = (
         lambda m, *, guest_mode_active: ApplianceSetupService._resolve_living_turn_audience(
