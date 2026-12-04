@@ -1099,8 +1099,17 @@ def test_telegram_send_guidance_matches_the_current_action_catalog(send_availabl
         def active_context(self, turn):
             return ()
 
-        def pending(self, turn):
+        def pending(self, turn: ConversationTurn) -> ConversationActionReceipt | None:
             return None
+
+        def available_action_names(self, turn: ConversationTurn) -> tuple[str, ...]:
+            return self.action_names
+
+        def memory_query_hints(self, turn: ConversationTurn) -> tuple[str, ...]:
+            return ()
+
+        def execute(self, turn: ConversationTurn, call: ConversationActionCall) -> ConversationActionReceipt:
+            raise AssertionError("This fixture must not call an external action")
 
     class Model(_Model):
         def generate(self, *args, **kwargs):
