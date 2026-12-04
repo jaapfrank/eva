@@ -137,8 +137,62 @@ class _TaskMemory:
         return recall(self._query(query))
 
 
+def _prior_model_timing_context(engine, source) -> tuple[str, ...]:
+    """Project at most three recent same-private-conversation timings, without text."""
+    if (engine is None or source.audience.kind != "private_person"
+            or source.audience.principal_id != source.principal_id or source.project_id is not None
+            or source.observation_binding is not None):
+        return ()
+    import sqlalchemy as sa
+    from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline, operational_events
+    from sqlalchemy.exc import SQLAlchemyError
+    from eva.application.conversation import ConversationModelTiming
+
+    scope = external_timeline_scope(source.tenant_id, source.installation_id,
+                                    "diagnostic conversation scope is required")
+    cutoff = parse_utc_timestamp(source.occurred_at)
+    data = operational_events.c.payload["data"]
+    statement = sa.select(operational_events.c.occurred_at, data["model_timing"]).where(
+        operational_events.c.tenant_id == scope.tenant_id,
+        operational_events.c.installation_id == scope.installation_id,
+        operational_events.c.event_type == "REPLY_COMMITTED",
+        operational_events.c.occurred_at >= cutoff - timedelta(minutes=15),
+        operational_events.c.occurred_at < cutoff,
+        data["principal_id"].astext == source.principal_id,
+        data["conversation_id"].astext == source.conversation_id,
+        data["message_id"].astext != source.message_id,
+        data["project_id"].astext.is_(None),
+        sa.not_(data.has_key("content_compaction")),
+        sa.not_(data.has_key("content_erasure")),
+    ).order_by(operational_events.c.occurred_at.desc(),
+               operational_events.c.event_id.desc()).limit(3)
+    try:
+        with engine.begin() as conn:
+            PostgresOperationalTimeline(engine, scope)._scope(conn)
+            rows = conn.execute(statement).all()
+    except SQLAlchemyError:
+        # Optional evidence never blocks the underlying authorized task.
+        return ()
+    measured = []
+    for occurred_at, raw_timing in rows:
+        try:
+            timing = ConversationModelTiming.from_wire(raw_timing)
+        except (ValueError, TypeError):
+            continue
+        if timing.completed_ms is not None:
+            measured.append({"reply_recorded_at": occurred_at.isoformat(), **timing.to_wire()})
+    if not measured:
+        return ()
+    return (
+        "Indien relevant voor deze diagnose: gemeten modeltijd uit maximaal drie eerdere beurten in hetzelfde "
+        "privégesprek. Dit meet alleen de modelprovider, niet de totale tijd van spreken tot antwoord, "
+        "connectorwachttijd of de oorzaak. Koppel een waarde alleen aan de gemelde beurt als dat verifieerbaar is. "
+        + json.dumps(measured, separators=(",", ":")),
+    )
+
+
 class _TaskModel:
-    def __init__(self, model, task, browser_context=None, corrections=(), budget_context=None, attempt_work_id=None, repair_context=()):
+    def __init__(self, model, task, browser_context=None, corrections=(), budget_context=None, attempt_work_id=None, prior_timing=(), repair_context=()):
         self.repair_context = tuple(repair_context)
         self.model, self.task = model, task
         # Keep the last occurrence: A, B, A must still present B before A.
@@ -155,6 +209,7 @@ class _TaskModel:
         self.browser_context = browser_context
         self.budget_context = budget_context
         self.attempt_work_id = attempt_work_id
+        self.prior_timing = prior_timing
         self.journals_provider_requests = getattr(model, "journals_provider_requests", False)
 
     def _work_strategy(self):
@@ -245,7 +300,19 @@ class _TaskModel:
             "geen nieuwe opdracht of toestemming. Herhaal geen eerdere externe handelingen alleen "
             "om hun resultaat opnieuw te lezen.",
             self._work_strategy(),
-            "Bij een gevraagde verbetering van je eigen code: lees de echte component met "
+            "Bij eigenaarfeedback over vertraging of mislukking: vind eerst de route en het falende stadium "
+            "via beschikbare geautoriseerde resultaten of begrensde, alleen-lezen metingen. Vermeld apart "
+            "gemelde wachttijd, gemeten model-/tooltijd en totale tijd; verwissel die niet. Behandel "
+            "doorlooptijd van de sandbox als testlooptijd, niet als winst in het gebruikerspad. Leg de "
+            "nulmeting en hypothese vast of zeg precies welk bewijs ontbreekt. Herhaal een externe "
+            "handeling niet voor diagnose, verruim geen rechten en start geen tool die ook kan herstellen "
+            "of wijzigen wanneer alleen onderzoek is toegelaten. Is een bron-, toegangs- of configuratiegrens "
+            "de oorzaak, ga dan niet programmeren om die grens te omzeilen. Blijkt een codewijziging nodig "
+            "en laat de eigenaaropdracht dat toe, volg onderstaande kandidaatroute en vergelijk dezelfde "
+            "veilige gebruikersroute of fixtures vóór en na. Bewaar een concreet voorstel met exacte bestanden, "
+            "tests en gemeten verschil of het nog ontbrekende bewijs; meld niet dat een voorstel al draait. "
+            "Als nog geen verbetering aantoonbaar is, geef de bruikbare diagnose en vervolgactie.",
+            "Bij een aangetoonde voorbereiding van een verbetering van je eigen code: lees de echte component met "
             "read_own_component_source, onderzoek de oorzaak en relevante bestaande oplossingen, "
             "en maak alleen bij een concrete tekortkoming een wijziging. Voor een door de "
             "vaste evaluator ondersteunde component gebruik je draft_own_component_improvement. "
@@ -302,7 +369,7 @@ class _TaskModel:
             "het resultaat via de documenttool. Een exitcode is geen inhoudelijk bewijs. "
             "Meld alleen een bewaarde of toegepaste werkwijze "
             "wanneer de bijbehorende toolresultaten dat bevestigen.",
-            *self.repair_context, *availability, *self.continuation_feedback, *budget), **kwargs)
+            *self.repair_context, *self.prior_timing, *availability, *self.continuation_feedback, *budget), **kwargs)
 
 
 def _recorded_action_slots(engine, spec, source, *, connection=None):
@@ -849,8 +916,12 @@ class DelegatedDigitalRunner:
                 from eva.adapters.model.programming_history import ProgrammingHistoryModel
                 scoped_model = ProgrammingHistoryModel(scoped_model, actions.archive_model_context,
                     lambda: frozenset(actions.recovered_call_ids))
+            prior_timing = (_prior_model_timing_context(self.store._engine, source)
+                            if native_guard is None else ())
+            authorize(source)
             task_model = _TaskModel(scoped_model, spec.task, None if is_repair else self.browser_context,
                                     corrections=corrections,
+                                    prior_timing=prior_timing,
                                     repair_context=(() if native_guard is None or native_guard._repair_incident_id is None else (
                                         "Deze opdracht is één fase van automatisch herstel. Volg de specifieke "
                                         "faseopdracht boven de algemene componentinstructies. Een beoordelingsfase "
