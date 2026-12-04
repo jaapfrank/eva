@@ -2352,3 +2352,65 @@ def test_repeated_internal_tool_rejection_never_marks_task_succeeded() -> None:
 
 
 
+
+
+def test_diagnostic_worker_context_distinguishes_evidence_from_speedup() -> None:
+    from eva.bootstrap.delegated_digital_runner import _TaskModel
+
+    class Capture:
+        def generate(self, *args, self_context=(), **kwargs):
+            return " ".join(self_context)
+
+    context = _TaskModel(Capture(), "Zoek uit waarom een alledaagse opdracht zo lang duurt.",
+                         prior_timing=("model-only-metric",)).generate()
+    assert "de route en het falende stadium" in context
+    assert "testlooptijd, niet als winst in het gebruikerspad" in context
+    assert "Herhaal een externe handeling niet voor diagnose" in context
+    assert "geen rechten" in context
+    assert "exacte bestanden" in context
+    assert "model-only-metric" in context
+    assert "Wijzig of installeer geen draaiende component" in context
+
+
+def test_prior_model_timing_context_is_scoped_read_only_and_projects_no_content(monkeypatch) -> None:
+    from contextlib import nullcontext
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from sqlalchemy.dialects import postgresql
+    from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline
+    from eva.bootstrap.delegated_digital_runner import _prior_model_timing_context
+
+    scoped = Mock()
+    monkeypatch.setattr(PostgresOperationalTimeline, "_scope", scoped)
+    stamp = datetime(2026, 12, 4, 14, 35, tzinfo=UTC)
+    conn = Mock()
+    conn.execute.return_value.all.return_value = [
+        (stamp, {"first_content_ms": 240, "completed_ms": 580}),
+        (stamp, {"first_content_ms": None, "completed_ms": None}),
+        (stamp, {"first_content_ms": 500, "completed_ms": 100}),
+    ]
+    engine = SimpleNamespace(begin=lambda: nullcontext(conn),
+                             url=SimpleNamespace(get_backend_name=lambda: "postgresql"))
+    source = ConversationTurn.private("tenant", "installation", "owner", "private-chat",
+                                      "diagnostic-request", "This is not projected.",
+                                      "2026-12-04T14:37:00Z")
+    context = _prior_model_timing_context(engine, source)
+    assert len(context) == 1
+    assert '"completed_ms":580' in context[0]
+    assert '"completed_ms":100' not in context[0]
+    assert "niet de totale tijd" in context[0]
+    assert all(value not in context[0] for value in ("private-chat", "diagnostic-request", "This is not"))
+    scoped.assert_called_once_with(conn)
+    statement = conn.execute.call_args.args[0]
+    compiled = statement.compile(dialect=postgresql.dialect())
+    assert str(compiled).lstrip().startswith("SELECT")
+    assert set(compiled.params.values()) >= {
+        "owner", "private-chat", "diagnostic-request", "REPLY_COMMITTED", "model_timing",
+        "content_compaction", "content_erasure", 3,
+    }
+    conn.reset_mock()
+    denied = SimpleNamespace(audience=SimpleNamespace(kind="household", principal_id=source.principal_id),
+                             principal_id=source.principal_id)
+    assert _prior_model_timing_context(engine, denied) == ()
+    conn.execute.assert_not_called()

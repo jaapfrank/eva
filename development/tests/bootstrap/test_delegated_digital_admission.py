@@ -114,3 +114,13 @@ def test_digital_tool_and_descriptor_require_explicit_composition():
     service.digital_profile = None
     with pytest.raises(DelegatedWorkConflict, match="configured profile"):
         service.execute("resume", turn, work_id=result["work"]["work_id"], request_key="action:resume")
+
+
+def test_digital_descriptor_admits_concrete_diagnostics_without_replaying_effects():
+    descriptors = PostgresDelegatedWorkActions.conversation_tools(include_digital=True)
+    description = next(tool.description for tool in descriptors if tool.name == "start_digital_work")
+    assert "concrete eigenaarsfeedback" in description
+    assert "gemelde symptoom" in description
+    assert "Herhaal de eerdere actie niet als die een effect kan hebben" in description
+    assert "Laat eerst meten" in description
+    assert "zonder live installatie" in description
