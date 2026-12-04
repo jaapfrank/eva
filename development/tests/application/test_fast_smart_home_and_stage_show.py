@@ -802,11 +802,16 @@ def test_model_selected_home_observations_are_read_only_and_do_not_leak_location
     assert lights["status"] == "verified"
     assert lights["matching_state_count"] == 1
     assert lights["unknown_count"] == 1
-    assert [r["entity_id"] for r in lights["entities"]] == ["light.desk"]
+    light_entities = lights["entities"]
+    assert isinstance(light_entities, list)
+    assert [r.get("entity_id") for r in light_entities if isinstance(r, dict)] == ["light.desk"]
     weather = fast.execute(owner, ConversationActionCall("weather", SMART_HOME_LIVE.name,
         {"operation": "read_status", "domain": "weather"})).output
-    assert weather["entities"][0]["temperature_unit"] == "°F"
-    assert "temperature_c" not in weather["entities"][0]
+    weather_entities = weather["entities"]
+    assert isinstance(weather_entities, list) and len(weather_entities) == 1
+    weather_entity = weather_entities[0]
+    assert isinstance(weather_entity, dict) and weather_entity.get("temperature_unit") == "°F"
+    assert "temperature_c" not in weather_entity
     with pytest.raises(ConversationConflict):
         fast.execute(other, ConversationActionCall("deny-presence", SMART_HOME_LIVE.name,
             {"operation": "read_presence"}))

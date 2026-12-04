@@ -116,7 +116,8 @@ def _scalar(val: Any) -> Any:
 def _safe_summary(row: dict[str, Any]) -> dict[str, Any]:
     eid = str(row.get("entity_id") or "")
     domain = eid.partition(".")[0]
-    attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+    raw_attrs = row.get("attributes")
+    attrs = raw_attrs if isinstance(raw_attrs, dict) else {}
     out: dict[str, Any] = {"entity_id": eid, "name": str(attrs.get("friendly_name") or eid), "state": str(row.get("state") or "unknown")}
     if domain == "climate":
         out["current_temperature_c"] = _scalar(attrs.get("current_temperature"))
