@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 from datetime import UTC, datetime, timedelta
 import email
-from email.header import decode_header
 from email.message import EmailMessage
 import http.client
 import imaplib
@@ -18,6 +17,18 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
+
+from eva.operations.mcp_plugins.vault_imap import (
+    _IMAP_MAX_BODY_CHARACTERS,
+    _IMAP_MAX_MATCHES,
+    _IMAP_MAX_MESSAGE_BYTES,
+    _imap_search,
+    _imap_search_terms,
+    _mail_body_from_prefix,
+    _mail_fetch_literal,
+    _mail_header,
+    _mail_uid,
+)
 
 class VaultProtocolsMixin:
     runtime_root: Path
@@ -99,6 +110,15 @@ class VaultProtocolsMixin:
         return {"ok": st < 400, "events": events, "summary_nl": f"Agenda ({len(events)} afspraken)."}
 
     def _exec_email(self, sid: str, cfg: dict[str, Any], op: str, params: dict[str, Any]) -> dict[str, Any]:
+        if op not in {"inbox_summary", "search", "read_message", "send_email"}:
+            raise ValueError("Onbekende e-mailactie; gebruik inbox_summary, search, read_message of send_email.")
+        criteria = _imap_search_terms(params.get("query")) if op == "search" else ()
+        uid, expected_validity = "", ""
+        if op == "read_message":
+            if set(params) != {"uid", "uidvalidity"}:
+                raise ValueError("Gebruik de exacte uid en uidvalidity uit inbox_summary of search.")
+            uid = _mail_uid(params["uid"])
+            expected_validity = _mail_uid(params["uidvalidity"])
         user, secret = self._get_credentials(sid)
         p_imap = urlsplit(cfg["base_url"] if "://" in str(cfg["base_url"]) else f"imaps://{cfg['base_url']}")
         host, port = p_imap.hostname or "", p_imap.port or 993
@@ -112,18 +132,52 @@ class VaultProtocolsMixin:
             return {"ok": True, "summary_nl": f"E-mail verzonden naar {msg['To']}."}
         with imaplib.IMAP4_SSL(host, port, timeout=9.0) as cl:
             cl.login(user, secret)
-            cl.select("INBOX", readonly=True)
-            _, unseen = cl.uid("search", "UNSEEN")
-            u_ids = unseen[0].decode("ascii", errors="ignore").split() if unseen and unseen[0] else []
-            _, all_d = cl.uid("search", "ALL")
-            uids = (all_d[0].decode("ascii", errors="ignore").split() if all_d and all_d[0] else [])[-8:]
-            msgs = []
-            for uid in reversed(uids):
-                _, hd = cl.uid("fetch", uid, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
-                m = email.message_from_bytes(hd[0][1] if hd and isinstance(hd[0], tuple) else b"")
-                dec = lambda s: "".join(c.decode(e or "utf-8", errors="replace") if isinstance(c, bytes) else str(c) for c, e in decode_header(s or "")).strip()
-                msgs.append({"uid": uid, "unread": uid in u_ids, "from": dec(m.get("From", ""))[:120], "subject": dec(m.get("Subject", ""))[:160]})
-            return {"ok": True, "unread_count": len(u_ids), "recent_messages": msgs, "summary_nl": f"E-mail ({len(u_ids)} ongelezen)."}
+            status, _ = cl.select("INBOX", readonly=True)
+            if status != "OK":
+                raise ValueError("Postvak INBOX kan niet worden geopend.")
+            _, validity_rows = cl.response("UIDVALIDITY")
+            validity = _mail_uid(validity_rows[0] if validity_rows else None)
+            if op == "read_message":
+                if validity != expected_validity:
+                    raise ValueError("Het postvak is gewijzigd; zoek dit bericht eerst opnieuw op.")
+                status, rows = cl.uid("fetch", uid, f"(UID RFC822.SIZE BODY.PEEK[]<0.{_IMAP_MAX_MESSAGE_BYTES}>)")
+                if status != "OK":
+                    raise ValueError("Het bericht kon niet worden opgehaald.")
+                metadata, raw = _mail_fetch_literal(rows, uid)
+                size = re.search(rb"\bRFC822\.SIZE ([0-9]+)\b", metadata, re.IGNORECASE)
+                if size is None or not raw or len(raw) > _IMAP_MAX_MESSAGE_BYTES or len(raw) > int(size[1]):
+                    raise ValueError("De mailbox gaf geen geldige berichttekst terug.")
+                message, body = _mail_body_from_prefix(raw)
+                return {
+                    "ok": True,
+                    "uid": uid,
+                    "uidvalidity": validity,
+                    "from": _mail_header(message.get("From"), 120),
+                    "subject": _mail_header(message.get("Subject"), 160),
+                    "body_text": body[:_IMAP_MAX_BODY_CHARACTERS],
+                    "body_truncated": len(raw) < int(size[1]) or len(body) > _IMAP_MAX_BODY_CHARACTERS,
+                    "summary_nl": "Berichttekst opgehaald.",
+                }
+
+            unseen = _imap_search(cl, "UNSEEN")
+            uids = (_imap_search(cl, *criteria) if op == "search"
+                    else _imap_search(cl, "ALL"))
+            msgs: list[dict[str, Any]] = []
+            unread = set(unseen)
+            for msg_uid in reversed(uids[-_IMAP_MAX_MATCHES:]):
+                status, rows = cl.uid("fetch", msg_uid, "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
+                if status != "OK":
+                    raise ValueError("De berichtkoppen konden niet worden opgehaald.")
+                _, raw = _mail_fetch_literal(rows, msg_uid)
+                message = email.message_from_bytes(raw)
+                msgs.append({"uid": msg_uid, "uidvalidity": validity, "unread": msg_uid in unread,
+                             "from": _mail_header(message.get("From"), 120),
+                             "subject": _mail_header(message.get("Subject"), 160)})
+            result = {"ok": True, "unread_count": len(unseen), "recent_messages": msgs,
+                      "summary_nl": f"E-mail ({len(unseen)} ongelezen)."}
+            if op == "search":
+                result["matches_truncated"] = len(uids) > _IMAP_MAX_MATCHES
+            return result
 
     def _exec_rest_api(self, sid: str, cfg: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
         base_url, auth_mode, vtls = str(cfg["base_url"]).rstrip("/"), str(cfg.get("auth_mode") or "api_key"), bool(cfg.get("verify_tls", False))
