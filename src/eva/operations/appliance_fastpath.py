@@ -973,6 +973,7 @@ class ApplianceFastPathEngine:
         *,
         owner_name: str = "Jaap",
         guest_mode: bool = False,
+        allow_home_assistant: bool = True,
     ) -> dict[str, Any] | None:
         """Attempt sub-second verified execution for unambiguous HA or saved-skill turns.
 
@@ -1058,7 +1059,7 @@ class ApplianceFastPathEngine:
                 return sys_hit
 
         # D. Check unambiguous local LAN Home Assistant reads & controls
-        if not guest_mode:
+        if not guest_mode and allow_home_assistant:
             ha_hit = self._try_fast_home_assistant_turn(text, low, owner_name=owner_name)
             if ha_hit is not None:
                 return ha_hit

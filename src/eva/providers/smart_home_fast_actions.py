@@ -7,12 +7,18 @@ or multi-round inventory discovery.
 
 from __future__ import annotations
 
+from datetime import date, datetime
 import hashlib
 import json
 import re
+import os
 from typing import TYPE_CHECKING, Any
 from urllib import error, parse
+from zoneinfo import ZoneInfo
 
+from eva.adapters.connectors.home_assistant_family_calendar import (
+    configured_family_calendar_entity, read_family_calendar,
+)
 from eva.adapters.connectors.home_assistant_rooms import (
     ROOM_STOP_WORDS as _STOP_WORDS,
     ROOM_SYNONYMS as _ROOM_SYNONYMS,
@@ -39,28 +45,20 @@ _REDACTED_ATTR_SUBSTRINGS = ("token", "secret", "password", "latitude", "longitu
 
 SMART_HOME_LIVE = ConversationToolDescriptor(
     name="control_or_read_smart_home",
-    description=(
-        "Snelle directe Home Assistant uitlezing en bediening voor kamers, temperatuur/thermostaat, "
-        "lampen, scènes, mediaspelers en automatiseringen."
-    ),
+    description="Read and control authorized Home Assistant state.",
     input_schema={
         "type": "object",
         "properties": {
             "operation": {
                 "type": "string",
-                "enum": ["read_climate", "set_climate", "read_status", "control_lights", "activate_scene", "control_media", "list_or_toggle_automation"],
+                "enum": ["read_climate", "set_climate", "read_status", "read_presence", "read_family_calendar", "control_lights", "activate_scene", "control_media", "list_or_toggle_automation"],
             },
-            "target": {
-                "type": ["string", "null"],
-                "maxLength": 120,
-                "description": "Kamer, apparaat, scène of entiteit (bijv. 'woonkamer', 'keuken', of null voor alles).",
-            },
+            "target": {"type": ["string", "null"], "maxLength": 120},
+            "calendar_date": {"type": ["string", "null"], "maxLength": 10},
+            "calendar_limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 5},
+            "domain": {"type": ["string", "null"], "maxLength": 32},
             "state": {"type": ["string", "null"], "enum": ["on", "off", "toggle", None]},
-            "temperature_c": {
-                "type": ["string", "integer", "null"],
-                "maxLength": 16,
-                "description": "Doeltemperatuur in °C (10..26, bijv. '20.5' of 21).",
-            },
+            "temperature_c": {"type": ["string", "integer", "null"], "maxLength": 16},
             "hvac_mode": {"type": ["string", "null"], "enum": ["heat", "off", "auto", "cool", None]},
             "brightness_pct": {"type": ["integer", "null"], "minimum": 1, "maximum": 100},
             "color_temp_kelvin": {"type": ["integer", "null"], "minimum": 2000, "maximum": 6500},
@@ -73,7 +71,8 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
         "additionalProperties": False,
     },
     completion_guidance=(
-        "Antwoord kort en natuurlijk in het Nederlands met de echte waarden; lees geen ruwe entity_id's voor."
+        "Antwoord kort met gemeten waarden en eenheden. Geen aannames bij unknown, unavailable of geen match. "
+        "Aanwezigheid is een Home Assistant-indicatie, geen zekerheid of locatie. Lees geen ruwe entity ID's voor."
     ),
 )
 
@@ -117,7 +116,8 @@ def _scalar(val: Any) -> Any:
 def _safe_summary(row: dict[str, Any]) -> dict[str, Any]:
     eid = str(row.get("entity_id") or "")
     domain = eid.partition(".")[0]
-    attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+    raw_attrs = row.get("attributes")
+    attrs = raw_attrs if isinstance(raw_attrs, dict) else {}
     out: dict[str, Any] = {"entity_id": eid, "name": str(attrs.get("friendly_name") or eid), "state": str(row.get("state") or "unknown")}
     if domain == "climate":
         out["current_temperature_c"] = _scalar(attrs.get("current_temperature"))
@@ -127,7 +127,12 @@ def _safe_summary(row: dict[str, Any]) -> dict[str, Any]:
         if attrs.get("current_humidity") is not None:
             out["humidity_pct"] = _scalar(attrs["current_humidity"])
     elif domain == "weather":
-        out.update(temperature_c=_scalar(attrs.get("temperature")), humidity_pct=_scalar(attrs.get("humidity")), wind_speed=_scalar(attrs.get("wind_speed")))
+        out.update(temperature=_scalar(attrs.get("temperature")), humidity_pct=_scalar(attrs.get("humidity")),
+                   wind_speed=_scalar(attrs.get("wind_speed")))
+        if isinstance(attrs.get("temperature_unit"), str):
+            out["temperature_unit"] = attrs["temperature_unit"]
+        if attrs.get("temperature_unit") == "°C":
+            out["temperature_c"] = out["temperature"]
     elif domain == "sensor":
         if attrs.get("unit_of_measurement"):
             out["unit"] = str(attrs["unit_of_measurement"])
@@ -195,12 +200,18 @@ class SmartHomeFastActions:
         if SMART_HOME_LIVE.name not in available_names or not self.available_for(turn):
             return ()
         return (
-            "Voor directe vragen over kamertemperaturen, thermostaten, luchtvochtigheid, sensoren, weer, "
-            "lampen (aan/uit/dimmen/kleur), scènes, mediaspelers of bestaande automatiseringen gebruik je "
-            "direct `control_or_read_smart_home` in deze beurt — delegeer dit NIET naar `start_digital_work` "
-            "en roep niet eerst `read_home_assistant_inventory` aan. Voor het aanmaken van één nieuwe "
-            "Home Assistant-automatisering gebruik je direct `create_home_assistant_state_automation` of "
-            "`create_home_assistant_advanced_state_automation`.",
+            "Kies uit actuele Home Assistant-acties op basis van de betekenis van de vraag. "
+            "Gebruik control_or_read_smart_home direct bij huisstatus: read_climate voor temperatuur, "
+            "read_status met optioneel domain (zoals light, weather of sensor) en state (on/off) voor status, "
+            "en read_presence voor de geaggregeerde thuisindicatie. Target selecteert een genoemde kamer of entiteit; "
+            "gebruik geen effect voor een vraag die alleen leest. Gebruik geen inventaris of achtergrondtaak als "
+            "de aangeboden actie de vraag rechtstreeks kan beantwoorden. Als het om een voorspelling op de "
+            "locatie van de installatie gaat, gebruik indien beschikbaar de Home Assistant API-response-service "
+            "weather/get_forecasts; gebruik geen actuele stand als voorspelling. Een expliciet genoemde andere "
+            "plaats hoort bij een publieke bron, niet bij het weer van thuis. Vermoed geen privéagenda: bij twijfel "
+            "vraag of de gezinsagenda of de persoonlijke agenda is bedoeld. Kies read_family_calendar alleen "
+            "voor de gezinsagenda. Kies calendar_date als lokale YYYY-MM-DD wanneer om een kalenderdag "
+            "wordt gevraagd; laat leeg voor de volgende afspraak. Kies nooit een andere agenda bij ontbrekende configuratie.",
         )
 
     def contact_reply_allowed(self, turn: Any, receipt: ConversationActionReceipt) -> bool:
@@ -269,6 +280,18 @@ class SmartHomeFastActions:
 
         op = str(args.get("operation") or "")
         auto_act = str(args.get("automation_action") or "list")
+        if op == "read_presence" and (
+            getattr(turn.audience, "kind", None) != "private_person" or not self._principal_in_allowlist(turn)
+        ):
+            raise ConversationConflict("Presence requires private household authority")
+        if op == "read_presence" and any(value is not None for key, value in args.items() if key != "operation"):
+            raise ConversationActionInputRejected(("operation",), prompt="Presence only supports aggregate household status.")
+        if op == "read_status" and (
+            (args.get("domain") is not None and
+             (not isinstance(args["domain"], str) or args["domain"] not in _READABLE_DOMAINS))
+            or args.get("state") not in (None, "on", "off")
+        ):
+            raise ConversationActionInputRejected(("domain", "state"))
         if op == "list_or_toggle_automation" and not self._principal_in_allowlist(turn):
             raise ConversationConflict("Automation inventory and control require an authorized household/owner principal")
         if (op in {"set_climate", "control_lights", "activate_scene", "control_media"} or (op == "list_or_toggle_automation" and auto_act != "list")) and not self._is_authorized(turn, write_effect=True):
@@ -277,6 +300,8 @@ class SmartHomeFastActions:
             raise ConversationConflict("General Home Assistant API is required for this smart-home domain write")
 
         try:
+            if op == "read_family_calendar":
+                return self._read_family_calendar(turn, call, args)
             return self._dispatch(call, args, op=op)
         except (ConversationActionInputRejected, ConversationConflict):
             raise
@@ -294,6 +319,38 @@ class SmartHomeFastActions:
             return ConversationActionReceipt(call, {"status": "unavailable", "operation": op, "http_status": int(exc.code), "reason": "HTTPError"})
         except Exception as exc:
             return ConversationActionReceipt(call, {"status": "unavailable", "operation": op, "reason": type(exc).__name__})
+
+    def _read_family_calendar(self, turn: Any, call: Any, args: dict[str, Any]) -> ConversationActionReceipt:
+        if not self._principal_in_allowlist(turn):
+            raise ConversationConflict("The family calendar requires an authorized household principal")
+        if any(value is not None for key, value in args.items()
+               if key not in {"operation", "calendar_date", "calendar_limit"}):
+            raise ConversationActionInputRejected(("operation", "calendar_date", "calendar_limit"))
+        label = args.get("calendar_date")
+        limit = args.get("calendar_limit")
+        if (label is not None and (not isinstance(label, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", label))
+                or limit is not None and (type(limit) is not int or not 1 <= limit <= 5)):
+            raise ConversationActionInputRejected(("calendar_date", "calendar_limit"))
+        try:
+            local_day = date.fromisoformat(label) if isinstance(label, str) else None
+        except ValueError:
+            raise ConversationActionInputRejected(("calendar_date",)) from None
+        assert self._ha is not None
+        settings = self._ha
+
+        def request(method: str, path: str, timeout: float) -> tuple[int, bytes]:
+            status, _, raw = ha_http_request(settings.endpoint_url, settings.credential, method, path,
+                                             timeout=timeout, max_bytes=256 * 1024 + 1)
+            return status, raw
+
+        now = datetime.fromisoformat(turn.occurred_at.replace("Z", "+00:00")).astimezone(
+            ZoneInfo(os.environ.get("EVA_CONVERSATION_TIMEZONE", "UTC")))
+        if local_day is not None and abs((local_day - now.date()).days) > 31:
+            raise ConversationActionInputRejected(("calendar_date",))
+        result = read_family_calendar(request, entity_id=configured_family_calendar_entity(), now=now,
+                                      local_day=local_day, limit=(1 if local_day is None else 5) if limit is None else limit)
+        return ConversationActionReceipt(call, {"status": "verified" if result["ok"] else "unavailable",
+                                                "operation": "read_family_calendar", **result})
 
     def _dispatch(self, call: Any, args: dict[str, Any], *, op: str) -> ConversationActionReceipt:
         raw_needle, tokens = _normalize_tokens(args.get("target"))
@@ -345,16 +402,39 @@ class SmartHomeFastActions:
                 self._ha_request("POST", "/api/services/climate/set_temperature", {"entity_id": chosen_id, "temperature": round(parsed_temp * 2.0) / 2.0})
             return ConversationActionReceipt(call, {"status": "verified", "operation": "set_climate", "climate": _safe_summary(self._fetch_entity_state(chosen_id) or candidates[0])})
 
+        if op == "read_presence":
+            # Never return a person's name, zone, coordinates or tracker attributes.
+            indications = [r.get("state") for r in states if str(r["entity_id"]).startswith("person.")]
+            at_home = indications.count("home")
+            unknown = sum(not isinstance(v, str) or v in {"unknown", "unavailable", ""} for v in indications)
+            return ConversationActionReceipt(call, {
+                "status": "verified" if len(indications) > unknown else "unavailable",
+                "operation": op, "tracked_people": len(indications), "home_indications": at_home,
+                "unknown_indications": unknown, "coverage": "configured_person_entities_only",
+            })
+
         if op == "read_status":
-            matched = [
-                (_matches_entity(r, raw_needle, tokens), _safe_summary(r))
-                for r in states
-                if str(r["entity_id"]).partition(".")[0] in _READABLE_DOMAINS - _FORBIDDEN_DOMAINS
-                and str(r.get("state") or "") != "unavailable"
-            ]
-            matched = [m for m in matched if m[0] > 0]
-            matched.sort(key=lambda x: (-x[0], x[1]["entity_id"]))
-            return ConversationActionReceipt(call, {"status": "verified", "operation": "read_status", "target": raw_needle or "huis", "entities": [x[1] for x in matched[:20]]})
+            domain, state_filter = args.get("domain"), args.get("state")
+            matched = []
+            for row in states:
+                row_domain = str(row["entity_id"]).partition(".")[0]
+                if row_domain not in _READABLE_DOMAINS or (domain is not None and row_domain != domain):
+                    continue
+                score = _matches_entity(row, raw_needle, tokens) if raw_needle else 1
+                if score > 0:
+                    matched.append((score, row))
+            known = [(score, row) for score, row in matched
+                     if row.get("state") and row["state"] not in ("unknown", "unavailable")]
+            selected = [(score, _safe_summary(row)) for score, row in known
+                        if state_filter is None or row["state"] == state_filter]
+            selected.sort(key=lambda item: (-item[0], item[1]["entity_id"]))
+            return ConversationActionReceipt(call, {
+                "status": "target_not_found" if not matched else "unavailable" if not known else "verified",
+                "operation": op, "target": raw_needle or "huis", "domain": domain,
+                "state_filter": state_filter, "matched_count": len(matched),
+                "unknown_count": len(matched) - len(known), "matching_state_count": len(selected),
+                "entities": [summary for _, summary in selected[:20]],
+            })
 
         if op == "control_lights":
             if not raw_needle:

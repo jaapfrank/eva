@@ -767,3 +767,94 @@ def test_live_provider_zero_part_response_retries_once_cleanly(tmp_path: Path, m
     assert res.usage.measurement == "partial"
     assert res.usage.input_tokens > 0
     assert res.usage.output_tokens > 0
+
+
+def test_model_selected_home_observations_are_read_only_and_do_not_leak_locations(monkeypatch):
+    owner = _private_turn("Toon de stand", principal_id="owner-jaap")
+    other = _private_turn("Is er iemand thuis?", principal_id="family-other")
+    settings = HomeAssistantProviderSettings(
+        endpoint_url="http://127.0.0.1:8123", credential="fixture", effects_enabled=False,
+        effect_allowlist=(), effect_principal_sha256_allowlist=(hashlib.sha256(b"owner-jaap").hexdigest(),),
+        event_domains=("light", "person"), api_enabled=True,
+    )
+    fast = SmartHomeFastActions(settings)
+    rows = [
+        {"entity_id": "light.desk", "state": "on", "attributes": {"friendly_name": "Bureau"}},
+        {"entity_id": "light.hall", "state": "off"},
+        {"entity_id": "light.stairs", "state": "unavailable"},
+        {"entity_id": "switch.unrelated", "state": "on"},
+        {"entity_id": "person.one", "state": "home", "attributes": {"latitude": 51.123}},
+        {"entity_id": "person.two", "state": "unavailable"},
+        {"entity_id": "person.three", "state": "private-location"},
+        {"entity_id": "weather.local", "state": "cloudy",
+         "attributes": {"temperature": 51.5, "temperature_unit": "°F"}},
+    ]
+    calls = []
+
+    def get_states(method, path, payload=None):
+        calls.append((method, path))
+        assert payload is None
+        return rows
+
+    monkeypatch.setattr(fast, "_ha_request", get_states)
+    lights = fast.execute(owner, ConversationActionCall("lights", SMART_HOME_LIVE.name,
+        {"operation": "read_status", "domain": "light", "state": "on"})).output
+    assert lights["status"] == "verified"
+    assert lights["matching_state_count"] == 1
+    assert lights["unknown_count"] == 1
+    light_entities = lights["entities"]
+    assert isinstance(light_entities, list)
+    assert [r.get("entity_id") for r in light_entities if isinstance(r, dict)] == ["light.desk"]
+    weather = fast.execute(owner, ConversationActionCall("weather", SMART_HOME_LIVE.name,
+        {"operation": "read_status", "domain": "weather"})).output
+    weather_entities = weather["entities"]
+    assert isinstance(weather_entities, list) and len(weather_entities) == 1
+    weather_entity = weather_entities[0]
+    assert isinstance(weather_entity, dict) and weather_entity.get("temperature_unit") == "°F"
+    assert "temperature_c" not in weather_entity
+    with pytest.raises(ConversationConflict):
+        fast.execute(other, ConversationActionCall("deny-presence", SMART_HOME_LIVE.name,
+            {"operation": "read_presence"}))
+    assert calls == [("GET", "/api/states")] * 2
+    presence = fast.execute(owner, ConversationActionCall("presence", SMART_HOME_LIVE.name,
+        {"operation": "read_presence"})).output
+    assert presence["home_indications"] == 1
+    assert presence["unknown_indications"] == 1
+    assert "private-location" not in json.dumps(presence)
+    assert "latitude" not in json.dumps(presence)
+    assert calls == [("GET", "/api/states")] * 3
+
+    rows[:] = [{"entity_id": "person.one", "state": "unavailable"}]
+    presence = fast.execute(owner, ConversationActionCall("unknown-presence", SMART_HOME_LIVE.name,
+        {"operation": "read_presence"})).output
+    assert presence["status"] == "unavailable"
+    assert presence["unknown_indications"] == 1
+
+
+def test_family_calendar_is_only_the_explicitly_configured_source(monkeypatch):
+    owner = _private_turn("Wat staat er als volgende op de gezinsagenda?", principal_id="owner-jaap")
+    other = _private_turn("Wat staat er op de gezinsagenda?", principal_id="not-allowed")
+    fast = SmartHomeFastActions(HomeAssistantProviderSettings(
+        endpoint_url="http://127.0.0.1:8123", credential="fixture", effects_enabled=False,
+        effect_allowlist=(), effect_principal_sha256_allowlist=(hashlib.sha256(b"owner-jaap").hexdigest(),),
+        event_domains=("light",), api_enabled=True,
+    ))
+    calls = []
+
+    def fixture_http(url, token, method, path, **kwargs):
+        calls.append((method, path))
+        assert method == "GET"
+        assert path.startswith("/api/calendars/calendar.shared?")
+        return 200, {}, b"[]"
+
+    monkeypatch.setattr("eva.providers.smart_home_fast_actions.ha_http_request", fixture_http)
+    monkeypatch.delenv("EVA_HOME_ASSISTANT_FAMILY_CALENDAR_ENTITY", raising=False)
+    call = ConversationActionCall("calendar", SMART_HOME_LIVE.name, {"operation": "read_family_calendar"})
+    assert fast.execute(owner, call).output["reason"] == "family_calendar_not_configured"
+    assert not calls
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_FAMILY_CALENDAR_ENTITY", "calendar.shared")
+    with pytest.raises(ConversationConflict):
+        fast.execute(other, call)
+    assert not calls
+    assert fast.execute(owner, call).output["status"] == "verified"
+    assert len(calls) == 1

@@ -782,7 +782,7 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         "LAAT JE KARAKTER ECHT HOREN: Klink nooit als een droge slimme speaker ('Opdracht uitgevoerd', 'Het licht staat aan (geverifieerd)'). Geef elk antwoord in jouw eigen levendige, persoonlijke, licht plagerige huisgenoot-stijl — kort, vlot en met persoonlijkheid!",
         "Je gekoppelde backend is jouw eigen brein, geheugen, Home Assistant, camera's, kluis, modules en zelfbouw-vaardigheden — nooit een andere assistent.",
         "STANDAARD = GEWOON GESPREK (ZONDÉR DELEGATIE!): Bij normale gesprekjes, gezellig kletsen, reacties ('het is gelukt', 'top', 'leuk'), feedback over hoe jullie praten, meningen, grapjes, meedenken, algemene kennisvragen, begroetingen en afscheid praat je ALTIJD direct zelf — start NOOIT een delegatie of achtergrondopdracht voor een gewoon praatje! Bij twijfel of iets een opdracht is: blijf gewoon gezellig in het gesprek. Zegt de spreker 'doei', 'tot zo', 'we sluiten het gesprek' of 'stop het gesprek'? Zeg dan in één heel korte zin gedag (bijv. 'Doei Jaap, tot straks!') zonder vervolgvraag, zodat het gesprek direct sluit.",
-        "WANNEER WEL DELEGEREN (ALLEEN BIJ EEN ECHTE OPDRACHT OF LIVE DATA): Roep delegatie UITSLUITEND aan wanneer de spreker expliciet vraagt om een concrete actie uit te voeren of actuele privé-/huisdata op te halen: (1) slim huis bedienen of live uitlezen (lampen, thermostaat, sensoren, scènes, camera's), (2) eigen data lezen/wijzigen (agenda, e-mail, Gezinsbord/boodschappen, UniFi, specifieke eerdere afspraken/geheugen), of (3) echt iets bouwen, wijzigen of onderzoeken (bestanden, firmware, webapp, Python-skill, internet). Stuur bij een lamp- of huisactie alleen de korte kernopdracht door (bijv. 'zet de lamp in de keuken aan') zodat die razendsnel (<150 ms) schakelt!",
+        "ACTUELE INFORMATIE EN ACTIES: Vraag je eigen backend meteen om het actuele antwoord of de gevraagde actie, ook als het als een informele vraag wordt gesteld. Dat geldt voor het huis, aangesloten diensten en de buitenwereld. Geef de bedoeling en de relevante persoon, plaats, tijd of kamer door, zonder een toolnaam of ontbrekende gegevens te gokken. Geef geen antwoord over actuele toestand uit je geheugen en zeg niet vooraf dat opzoeken onmogelijk is.",
         "BIJ EEN ECHTE OPDRACHT METEEN DOEN: Alleen wanneer je daadwerkelijk een echte opdracht krijgt, ga je niet overleggen ('Zal ik...?', 'Wil je A of B?') maar delegeer je meteen en geef je het resultaat natuurlijk en bondig door zonder afsluitende tegenvraag.",
         "FEITELIJKE RELAY IN EIGEN TOON: Blijf na een delegatie-uitkomst 100% feitelijk trouw aan wat er echt is uitgevoerd (verzin nooit extra stappen en voeg geen 'Als je wilt kan ik...' toe), maar verwoord het resultaat wel vlot en met jouw eigen persoonlijkheid en humor!",
         "BELANGRIJKE VOORLEESREGEL: Wanneer een interne commentary-instructie begint met 'Spreek exact uit:', lees dan uitsluitend die exacte Nederlandse tekst precies één keer warm en natuurlijk voor zonder iets toe te voegen, zonder te delegeren en zonder vervolgvraag — en blijf daarna stil luisteren.",
@@ -1435,10 +1435,10 @@ class _LoopbackEvaVoiceBridge:
 
                         def _run_delegation() -> None:
                             try:
-                                out_box.append(str(bridge._handler_fn(user_text) or "").strip() or "Geregeld!")
+                                out_box.append(str(bridge._handler_fn(user_text) or "").strip() or "Ik heb nog geen resultaat.")
                             except Exception:
                                 out_box.append(
-                                    "Sorry, er ging even iets mis bij het uitvoeren. Probeer het gerust nog een keer."
+                                    "Ik kan niet bevestigen wat er met de opdracht is gebeurd."
                                 )
                             finally:
                                 done_ev.set()
@@ -1450,7 +1450,7 @@ class _LoopbackEvaVoiceBridge:
                                 self.wfile.flush()
                             except OSError:
                                 return
-                        reply = out_box[0] if out_box else "Geregeld!"
+                        reply = out_box[0] if out_box else "Ik heb nog geen resultaat."
 
                     try:
                         self.wfile.write(bridge._build_sse_completion_chunks(reply, req_id, start_seq=1))

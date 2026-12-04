@@ -3277,3 +3277,40 @@ def test_lazy_voice_pools_async_voice_ack_and_graceful_update_drain(
 
 
 
+
+
+@pytest.mark.parametrize("request_text", (
+    "Wat wordt het weer vandaag?", "Hoe warm is het in de woonkamer?",
+    "Is er iemand thuis?", "Welke lampen staan nog aan?",
+))
+def test_live_voice_delegates_the_intent_without_selecting_a_home_tool_by_phrase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request_text: str,
+) -> None:
+    svc = _service(tmp_path)
+    monkeypatch.setattr(svc._fastpath, "_try_fast_home_assistant_turn",
+                        lambda *_, **__: pytest.fail("Legacy utterance rules intercepted live voice."))
+    original = svc._fastpath.try_fast_conversational_turn
+    calls: list[str] = []
+
+    def spy_fast(text: str, **kwargs: object) -> dict[str, object] | None:
+        assert kwargs["allow_home_assistant"] is False
+        return original(text, owner_name=str(kwargs["owner_name"]), guest_mode=bool(kwargs["guest_mode"]),
+                        allow_home_assistant=False)
+
+    def fake_core(text: str, **_: object) -> tuple[str, None]:
+        calls.append(text)
+        return "Antwoord uit de actuele bron.", None
+
+    monkeypatch.setattr(svc._fastpath, "try_fast_conversational_turn", spy_fast)
+    monkeypatch.setattr(svc, "_runtime_health", lambda: {
+        "core_alive": True, "core_ready": True, "dashboard_ready": True, "model_ready": True,
+    })
+    monkeypatch.setattr(svc, "_try_core_conversation_turn", fake_core)
+    assert svc._execute_codex_voice_delegation(request_text) == "Antwoord uit de actuele bron."
+    assert calls == [request_text]
+
+
+def test_live_voice_does_not_claim_success_when_no_reply_was_returned(tmp_path, monkeypatch):
+    svc = _service(tmp_path)
+    monkeypatch.setattr(svc, "handle_living_turn", lambda _: {"ok": False})
+    assert svc._execute_codex_voice_delegation("Voer mijn opdracht uit") == "Ik heb nog geen resultaat voor die opdracht."
