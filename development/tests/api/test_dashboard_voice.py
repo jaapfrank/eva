@@ -340,3 +340,30 @@ def test_loopback_owner_proxy_origin_accepted_while_forwarded_or_remote_rejected
                 with denied_client.websocket_connect(PATH, headers=hdrs):
                     pass
             assert exc.value.code == 1008
+
+
+def test_private_effect_is_admitted_by_authenticated_voice_and_revoked_during_turn(monkeypatch):
+    from eva.application.conversation import ConversationConflict
+    from eva.application.private_voice_effects import require_current_private_voice_effect
+
+    client, runtime, _, _, valid = setup()
+    original = runtime.respond
+    seen = []
+
+    def check_in_model(turn):
+        require_current_private_voice_effect(turn)
+        seen.append(turn)
+        valid[0] = False
+        with pytest.raises(ConversationConflict, match="no longer current"):
+            require_current_private_voice_effect(turn)
+        return original(turn)
+
+    monkeypatch.setattr(runtime, "respond", check_in_model)
+    with client, client.websocket_connect(PATH, headers=HEADERS) as ws:
+        receive(ws)
+        speak(ws)
+        assert receive(ws)["type"] == "error"
+        assert receive(ws)["type"] == "turn_finished"
+    assert len(seen) == 1
+    with pytest.raises(ConversationConflict, match="verified private voice"):
+        require_current_private_voice_effect(seen[0])

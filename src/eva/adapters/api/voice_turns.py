@@ -1,12 +1,13 @@
 """Owner-bound LiveKit connector endpoint; no client-selectable principal."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 import json
 from queue import SimpleQueue
-from threading import Thread
+from threading import Event, Thread
 from typing import Literal
 from uuid import UUID
 
@@ -113,7 +114,8 @@ def install_voice_turns(app: FastAPI, *, access: DashboardAccess,
 
 
 def stream_voice_turn(*, runtime, payload: VoiceRequest, turn: ConversationTurn,
-                      message_id, check, user_label: str = "Jaap", admit=None, request_identity=None):
+                      message_id, check, user_label: str = "Jaap", admit=None, request_identity=None,
+                      check_private_effect: Callable[[], None] | None = None):
     """Shared task/context stream; callers must supply a server-admitted turn."""
     obs_ledger = getattr(runtime, "_household_observation", None)
     try:
@@ -130,6 +132,7 @@ def stream_voice_turn(*, runtime, payload: VoiceRequest, turn: ConversationTurn,
     except ValueError:
         raise HTTPException(422, "voice context invalid") from None
     events: SimpleQueue = SimpleQueue()
+    stream_closed = Event()
     delivery_closed = False
     def event(value):
         nonlocal delivery_closed
@@ -151,6 +154,11 @@ def stream_voice_turn(*, runtime, payload: VoiceRequest, turn: ConversationTurn,
         stop=stop, event=event,
         known_results=tuple((message_id(item.message_id), item.text) for item in payload.work_results),
         allow_interim_speech=False)
+    def current_private_effect() -> None:
+        if stream_closed.is_set() or delivery_closed or check_private_effect is None:
+            raise ValueError("Private voice stream ended")
+        check_private_effect()
+
     def run():
         nonlocal turn
         stage = "respond"
@@ -177,7 +185,10 @@ def stream_voice_turn(*, runtime, payload: VoiceRequest, turn: ConversationTurn,
             text_stream = (stream_conversation_text(
                 lambda text: event({"type": "delta", "text": text})
             ) if payload.stream_deltas else nullcontext())
-            with silent_completion_scope(), voice_context(context), text_stream:
+            from eva.application.private_voice_effects import private_voice_effect_scope
+            private_effect = (private_voice_effect_scope(turn, current_private_effect)
+                              if check_private_effect is not None else nullcontext())
+            with silent_completion_scope(), voice_context(context), text_stream, private_effect:
                 reply = runtime.respond(turn)
             if reply.conversation_id != turn.conversation_id or reply.message_id != turn.message_id:
                 raise ValueError("Voice reply crossed its request binding")
@@ -196,14 +207,17 @@ def stream_voice_turn(*, runtime, payload: VoiceRequest, turn: ConversationTurn,
             _record_stream_failure(error, turn, stage)
     def stream():
         Thread(target=run, daemon=True, name="eva-voice-turn").start()
-        while True:
-            item = events.get()
-            try:
-                check()
-            except (ValueError, RuntimeError, OSError):
-                item = {"type": "error", "code": "voice_authority_changed"}
-            yield json.dumps(item, ensure_ascii=False).encode() + b"\n"
-            if item["type"] in {"final", "error"}:
-                return
+        try:
+            while True:
+                item = events.get()
+                try:
+                    check()
+                except (ValueError, RuntimeError, OSError):
+                    item = {"type": "error", "code": "voice_authority_changed"}
+                yield json.dumps(item, ensure_ascii=False).encode() + b"\n"
+                if item["type"] in {"final", "error"}:
+                    return
+        finally:
+            stream_closed.set()
     return StreamingResponse(stream(), media_type="application/x-ndjson",
                              headers={"Cache-Control": "no-store"})
