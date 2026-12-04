@@ -524,13 +524,18 @@ class HindsightMemoryEngine:
             if not isinstance(raw_text, str):
                 continue
             cleaned = re.sub(r"\s+", " ", raw_text).strip()
+            # Strip trailing English Hindsight metadata tags (e.g. "| Involving: ... | Where: ...")
+            cleaned = re.sub(r"\s*\|\s*(?:Involving|Where|When|Context)\s*:.*$", "", cleaned).strip()
             if not cleaned:
                 continue
             norm = cleaned.casefold().rstrip(".")
             if norm in seen_norm:
                 continue
             seen_norm.add(norm)
-            facts.append(cleaned[:220])
+            if len(cleaned) > 360:
+                cut = cleaned[:360].rsplit(" ", 1)[0].rstrip(" ,;:-")
+                cleaned = (cut or cleaned[:360]) + "…"
+            facts.append(cleaned)
             if len(facts) >= 14:
                 break
         payload: dict[str, Any] = {

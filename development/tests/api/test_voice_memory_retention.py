@@ -207,3 +207,38 @@ def test_client_speaker_match_is_scoped_to_the_same_client() -> None:
     assert get(cast(Any, fake), None, max_age_s=90) is None
     fake._live_speaker_by_client["kiosk_a"] = (time.monotonic() - 120, dict(_OWNER_MATCH))
     assert get(cast(Any, fake), "kiosk_a", max_age_s=90) is None
+
+
+def test_wall_dashboard_syncs_live_voice_turns_to_memory() -> None:
+    from eva.adapters.api.wall_dashboard_html import WALL_DASHBOARD_HTML
+
+    assert "/internal/v1/appliance/living/memory-sync" in WALL_DASHBOARD_HTML
+    assert "function syncWallSpokenTurnMemory(" in WALL_DASHBOARD_HTML
+    assert "client_id: wallClientId" in WALL_DASHBOARD_HTML
+
+
+def test_reality_check_does_not_double_count_postgres_backends(monkeypatch: Any) -> None:
+    from tools import check_live_eva_reality as probe
+
+    ps_fake = "\n".join([
+        "  PID %CPU    RSS COMMAND",
+        " 1001  0.5 1048576 /app/api/.venv/bin/python /app/api/.venv/bin/hindsight-api",
+        " 1002  0.1  204800 postgres: postgres eva2 172.18.0.1(47308) idle",
+        " 1003  0.1  204800 postgres: postgres eva2 172.18.0.1(47309) idle",
+        " 1004  0.1  204800 postgres: postgres eva2 172.18.0.1(47310) idle",
+    ])
+    docker_fake = "eva2-local-postgres 200MiB / 31.08GiB"
+
+    def _fake_run(cmd: list[str], *, timeout: float = 8.0) -> tuple[int, str, str]:
+        if cmd[0] == "ps":
+            return 0, ps_fake, ""
+        if cmd[0] == "docker":
+            return 0, docker_fake, ""
+        return 1, "", ""
+
+    monkeypatch.setattr(probe, "_run", _fake_run)
+    res = probe.check_resources_idle_budget(max_total_rss_mb=2600)
+    assert res["ok"] is True
+    # 1024 MB hindsight + 200 MB docker postgres = 1224 MB (NOT +600 MB from 3 idle postgres backends!)
+    assert res["metrics"]["total_rss_mb"] == 1224.0
+    assert res["metrics"]["process_count"] == 1
