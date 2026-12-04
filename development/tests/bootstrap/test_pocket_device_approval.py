@@ -206,7 +206,9 @@ def test_only_canonical_exact_owner_pocket_grant_is_adapted():
 
 @pytest.mark.parametrize("route", ["approved", "denied", "unbound", "group", "disabled", "broken", "expired"])
 def test_private_pocket_confirmation_stays_out_of_telegram_history(device, route):
+    from eva.application.memory_audience import MemoryAudience
     from eva.application.telegram_ingress import (
+        TelegramCoreReply,
         TelegramInboundMessage,
         TelegramIngressJob,
         TelegramIngressWorker,
@@ -230,38 +232,65 @@ def test_private_pocket_confirmation_stays_out_of_telegram_history(device, route
     handlers = []
 
     class Provider:
-        def poll(self, *, offset):
+        def poll(self, *, offset: int) -> tuple[TelegramInboundMessage, ...]:
             return (update,)
 
-        def send_reply(self, message, text):
+        def send_reply(self, message: TelegramInboundMessage, text: str) -> str:
             assert message.text == "[Pocket-bevestiging]"
             assert challenge.code not in text
             replies.append(text)
             return "30"
 
     class Core:
-        def respond(self, *_args, **_kwargs):
+        def respond(
+            self, message: TelegramInboundMessage, *,
+            principal_id: str, audience: MemoryAudience,
+        ) -> TelegramCoreReply:
             pytest.fail("A Pocket confirmation must not go into conversation")
 
+        def stop_pending(
+            self, message: TelegramInboundMessage, *, stop_message: TelegramInboundMessage,
+            principal_id: str, audience: MemoryAudience,
+        ) -> None:
+            pytest.fail("A Pocket confirmation is not a stop request")
+
     class Store:
-        def next_offset(self):
+        def next_offset(self) -> int:
             return 0
 
-        def reject(self, message, *, reason):
+        def reject(self, message: TelegramInboundMessage, *, reason: str) -> str:
             seen.append((message.text, reason))
+            return "rejected"
 
-        def admit(self, message, *, principal_id):
+        def admit(
+            self, message: TelegramInboundMessage, *, principal_id: str,
+        ) -> TelegramIngressJob:
             seen.append((message.text, principal_id))
             return TelegramIngressJob(message, principal_id, "admitted", 1)
 
-        def prepare_reply(self, job, reply, *, now):
+        def reject_admitted(self, job: TelegramIngressJob, *, reason: str, now: datetime) -> str:
+            pytest.fail("Group confirmation must be rejected before admission")
+
+        def prepare_reply(
+            self, job: TelegramIngressJob, reply: TelegramCoreReply, *, now: datetime,
+        ) -> TelegramIngressJob:
             return replace(job, reply=reply)
 
-        def claim_delivery(self, job, *, now):
+        def fail_processing(self, job: TelegramIngressJob, error: Exception, *, now: datetime) -> None:
+            pytest.fail("A handled confirmation must not enter the processing retry path")
+
+        def claim_delivery(self, job: TelegramIngressJob, *, now: datetime) -> TelegramIngressJob:
             return job
 
-        def acknowledge_delivery(self, job, receipt, *, now):
-            assert receipt == "30"
+        def acknowledge_delivery(
+            self, job: TelegramIngressJob, provider_message_id: str, *, now: datetime,
+        ) -> None:
+            assert provider_message_id == "30"
+
+        def mark_delivery_ambiguous(
+            self, job: TelegramIngressJob, error: Exception, *, now: datetime,
+        ) -> None:
+            pytest.fail("The synthetic delivery always returns a receipt")
 
     def verifier(turn, user, observed_chat):
         assert turn.audience.principal_id == principal
