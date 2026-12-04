@@ -163,6 +163,7 @@ jobs:
         run: |
           .venv-ci/bin/pytest -q \
             development/tests/api/test_appliance_wizard.py \
+            development/tests/api/test_live_voice_followup_queue.py \
             development/tests/application/test_fase4_holostage_biometrics_and_cast.py \
             development/tests/application/test_fast_smart_home_and_stage_show.py \
             development/tests/operations/test_home_assistant_family_calendar.py \

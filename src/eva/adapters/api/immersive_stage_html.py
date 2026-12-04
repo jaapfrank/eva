@@ -2095,6 +2095,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                     if (doneVoiceEv?.navigate_url) {
                       scheduleLocalNavigation(doneVoiceEv.navigate_url);
                     }
+                    if (doneVoiceEv?.live_followup) {
+                      queueLiveVoiceFollowup(doneVoiceEv);
+                      wire.hadDelegation = false;
+                      evaThinkingNow = false;
+                      return;
+                    }
                     if (doneVoiceEv && (Date.now() - delegationStartedAt) < 42000) {
                       refreshStage().catch(() => {});
                       // Backend finished; give Codex v3 stream a moment to deliver spoken audio!
@@ -2128,46 +2134,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 }
                 wire.hadDelegation = false;
                 evaThinkingNow = false;
-                const fallbackPrompt = String(sess?.lastUserTranscript || sess?.partialUserTranscript || '').trim();
-                const recentFallbackAge = Date.now() - (wire.lastFallbackDispatchMs || 0);
-                if (fallbackPrompt && recentFallbackAge > 18000) {
-                  wire.lastFallbackDispatchMs = Date.now();
-                  wire.lastDelegationAtMs = Date.now();
-                  if (sess) {
-                    sess.lastUserTranscript = '';
-                    sess.partialUserTranscript = '';
-                  }
-                  $('eva-subtitle').textContent = '⚙️ Eva rondt je opdracht rechtstreeks af…';
-                  try {
-                    const activeSp = sess?.currentSpeakerMatch || (window._lastEvaSpeakerMatch && (Date.now() - window._lastEvaSpeakerMatch.at < 28000) ? window._lastEvaSpeakerMatch.match : null);
-                    const fbRes = await fetch('/internal/v1/appliance/living/turn', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ text: fallbackPrompt, channel: '🎙️ Live Spraak', speaker_match: activeSp, client_id: evaClientId })
-                    });
-                    const fbData = await fbRes.json().catch(() => ({}));
-                    if (fbRes.ok && fbData) {
-                      if (fbData.stage) applyStageState(fbData.stage, { preserveDrawerInputs: !!activeDrawer });
-                      if (Array.isArray(fbData.applied_changes)) fbData.applied_changes.forEach(pushHeardCard);
-                      if (fbData.conjure_preset) selectedIntegrationPreset = fbData.conjure_preset;
-                      if (fbData.conjure_panel) openDrawer(fbData.conjure_panel, null, fbData.conjure_preset || null);
-                      setBackgroundStatusBanner('✅ Opdracht afgerond!', { isDone: true });
-                      setTimeout(() => { if (!bgApplyRunning) setBackgroundStatusBanner(''); }, 3200);
-                      const cleanReply = stripSpokenMarkdown(fbData.reply_text || '') || (fbData.reply_text || '');
-                      if (cleanReply) {
-                        $('eva-subtitle').textContent = cleanReply;
-                        appendTranscriptTurn(fallbackPrompt, fbData.reply_text || cleanReply, '🎙️ Live');
-                        if (wire.dc?.readyState === 'open') {
-                          sendExactSpeechOverLiveSession(wire, cleanReply);
-                        } else {
-                          enqueueSpeechClause(cleanReply, { reset: false, updateSubtitle: false });
-                        }
-                        return;
-                      }
-                    }
-                  } catch (_e) {}
-                }
-                setBackgroundStatusBanner('');
+                // Lack of audio is not evidence that the underlying command never ran.
+                // Keep watching for its existing result; never send the same command a second time.
+                setBackgroundStatusBanner('Ik kan nog niet bevestigen wat er met je opdracht is gebeurd.');
                 refreshStage().catch(() => {});
                 pollBackgroundWorkReturns().catch(() => {});
               };
@@ -2224,6 +2193,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                   if (pendingDoneFn) {
                     try { pendingDoneFn(); } catch (_e) {}
                   }
+                  drainLiveVoiceFollowups().catch(() => {});
                   if (sess && sess.sleepAfterReply && liveCallSession === sess) {
                     stopRealtimeLiveCall(
                       wakeSentinelEnabled
@@ -2584,7 +2554,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         await waitForWebrtcPlaybackDrain(wire, 9000);
       }
       for (const piece of chunks) {
-        if (myGen !== speechGen || !wire.dc || wire.dc.readyState !== 'open' || wire.mutedByStop) break;
+        if (myGen !== speechGen || !audioEnabled || !wire.dc || wire.dc.readyState !== 'open' || wire.mutedByStop) break;
         const proto = wire.protocol || 'codex_v3';
         await new Promise(resolve => {
           let settled = false;
@@ -3547,6 +3517,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         stream,
         sessionId: null,
         connected: false,
+        startedAtMs: Date.now(),
         transport: 'webrtc',
         isReconnect: !!isAutoReconnect,
         wokenByVoice: !!wokenByVoice,
@@ -8190,6 +8161,49 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     const pageBootMs = Date.now() - 4000;
     const seenWorkOps = new Set();
     let workReturnPolling = false;
+    const liveReturnQueue = new Map();
+    const seenLiveReturns = new Set();
+    let liveReturnPlaying = false;
+
+    function queueLiveVoiceFollowup(msg) {
+      const session = liveCallSession;
+      const id = String(msg?.id || '');
+      const text = stripSpokenMarkdown(String(msg?.text || ''));
+      const created = Number(msg?.created_ms);
+      if (!msg?.live_followup || msg.kind !== 'work_return' || !session || !id || !text
+          || msg.target_client_id !== evaClientId || !Number.isFinite(created) || created < session.startedAtMs
+          || stage?.household?.guest_mode_active || seenLiveReturns.has(id)) return;
+      seenLiveReturns.add(id);
+      liveReturnQueue.set(id, { session, text, queuedAt: Date.now(), generation: speechGen });
+      while (liveReturnQueue.size > 12) liveReturnQueue.delete(liveReturnQueue.keys().next().value);
+      if (seenLiveReturns.size > 250) seenLiveReturns.delete(seenLiveReturns.values().next().value);
+    }
+
+    async function drainLiveVoiceFollowups() {
+      if (liveReturnPlaying) return;
+      for (const [id, item] of liveReturnQueue) {
+        const session = liveCallSession;
+        const wire = session?.wire;
+        if (item.session !== session || item.generation !== speechGen || Date.now() - item.queuedAt > 45000
+            || stage?.household?.guest_mode_active) {
+          liveReturnQueue.delete(id);
+          continue;
+        }
+        // An event may arrive during the spoken acknowledgement; retry once playback has drained.
+        if (document.hidden || !audioEnabled || wire?.dc?.readyState !== 'open'
+            || ttsSpeaking || wire.inFlightAssistantTurn || wire.ttsDoneResolve || wire.mutedByStop) return;
+        liveReturnPlaying = true;
+        liveReturnQueue.delete(id);
+        try {
+          $('eva-subtitle').textContent = item.text;
+          await sendExactSpeechOverLiveSession(wire, item.text);
+        } finally {
+          liveReturnPlaying = false;
+        }
+        return;
+      }
+    }
+
     async function pollBackgroundWorkReturns() {
       if (workReturnPolling || stage?.household?.guest_mode_active) return;
       workReturnPolling = true;
@@ -8296,6 +8310,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           }
           let needsStageRefresh = false;
           for (const msg of (Array.isArray(pData?.messages) ? pData.messages : [])) {
+            queueLiveVoiceFollowup(msg);
             const msgId = String(msg?.id || '');
             if (!msgId || seenWorkOps.has(msgId)) continue;
             seenWorkOps.add(msgId);
@@ -8334,7 +8349,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               if (msg.conjure_preset) selectedIntegrationPreset = msg.conjure_preset;
               openDrawer(msg.conjure_panel, null, msg.conjure_preset || null);
             }
-            if (isMyDeviceTarget && kind !== 'voice_delegation' && txt && !document.hidden && !stage?.household?.guest_mode_active && !ttsSpeaking && (!liveCallSession || kind === 'work_return')) {
+            if (!msg.live_followup && isMyDeviceTarget && kind !== 'voice_delegation' && txt && !document.hidden && !stage?.household?.guest_mode_active && !ttsSpeaking && (!liveCallSession || kind === 'work_return')) {
               waveUntil = performance.now() + 2200;
               $('eva-subtitle').textContent = `💡 ${txt.slice(0, 320)}`;
               if (liveCallSession?.wire?.dc?.readyState === 'open') {
@@ -8351,6 +8366,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       } catch (_e) {
       } finally {
         workReturnPolling = false;
+        drainLiveVoiceFollowups().catch(() => {});
       }
     }
 

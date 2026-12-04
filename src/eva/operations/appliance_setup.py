@@ -8676,7 +8676,9 @@ class ApplianceSetupService:
         sid = str(payload.get("session_id") or "").strip() or None
         return self._realtime_hub.stop_session(sid)
 
-    def _append_stage_broadcast_event(self, event: Mapping[str, Any]) -> dict[str, Any]:
+    def _append_stage_broadcast_event(
+        self, event: Mapping[str, Any], *, live_followup: bool = False,
+    ) -> dict[str, Any]:
         """Append a completion/action notification to the rolling 10-minute broadcast ring shared across tabs/phones."""
         now_ms = int(time.time() * 1000)
         ev_id = str(event.get("id") or f"ev_{now_ms}_{secrets.token_hex(4)}")
@@ -8694,6 +8696,7 @@ class ApplianceSetupService:
             "open_spatial_tab": event.get("open_spatial_tab"),
             "navigate_url": str(event.get("navigate_url") or "").strip()[:120] or None,
             "target_client_id": str(event.get("target_client_id") or "").strip()[:64],
+            "live_followup": live_followup,
         }
         cutoff_ms = now_ms - 600_000
         with self._lock:
@@ -8777,7 +8780,8 @@ class ApplianceSetupService:
                         "open_spatial_tab": res.get("open_spatial_tab"),
                         "navigate_url": res.get("navigate_url"),
                         "target_client_id": origin_client_id,
-                    }
+                    },
+                    live_followup=is_async_followup,
                 )
 
         threading.Thread(target=_worker, daemon=True, name="eva-voice-core-turn").start()
