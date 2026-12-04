@@ -76,6 +76,7 @@ from eva.operations.identity_pack_lifecycle import (
 from eva.operations.appliance_fastpath import (
     ApplianceFastPathEngine,
     LocalDutchWakeWordDaemon,
+    is_local_weather_question,
 )
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request
 from eva.operations.appliance_mcp_gateway import (
@@ -7321,6 +7322,8 @@ class ApplianceSetupService:
         char = self._load_character()
 
         # Instant FastPath short-circuit BEFORE 2-3x slow living_stage_snapshot() probes (#66)
+        weather_question = bool(raw_text and is_local_weather_question(raw_text))
+        fast_guest = bool(state.get("guest_mode_active", False))
         if (
             raw_text
             and len(raw_text) <= 280
@@ -7328,12 +7331,13 @@ class ApplianceSetupService:
             and not explicit_enroll
             and not clicked_preset
             and not complete_awakening
-            and not bool(state.get("guest_mode_active", False))
+            and (weather_question or not fast_guest)
             and not raw_text.lstrip().startswith("/")
         ):
             passed_spk = payload.get("speaker_match") if isinstance(payload.get("speaker_match"), Mapping) else None
             unknown_passed = bool(passed_spk and passed_spk.get("matched") is False and passed_spk.get("enrolled_count", 0) > 0)
-            if not unknown_passed:
+            unknown_passed = unknown_passed or bool(passed_spk and passed_spk.get("status") == "unknown_voice")
+            if weather_question or not unknown_passed:
                 owner_nm_fast = str(
                     (passed_spk.get("display_name") if passed_spk and passed_spk.get("matched") else None)
                     or (state.get("profile") or {}).get("owner_name")
@@ -7342,7 +7346,7 @@ class ApplianceSetupService:
                 fast_early = self._fastpath.try_fast_conversational_turn(
                     raw_text,
                     owner_name=owner_nm_fast,
-                    guest_mode=False,
+                    guest_mode=fast_guest or unknown_passed,
                 )
                 if fast_early is not None and fast_early.get("reply_text"):
                     early_reply = str(fast_early["reply_text"])
@@ -7354,13 +7358,10 @@ class ApplianceSetupService:
                             outcome=early_reply[:240],
                             fastpath_kind=str(fast_early.get("fastpath_kind") or "snelpad"),
                         )
-                    self.record_stage_recent_turn(
-                        {
-                            "channel": turn_channel,
-                            "user_text": raw_text,
-                            "eva_reply": early_reply,
-                        }
-                    )
+                    if not (fast_guest or unknown_passed):
+                        self.record_stage_recent_turn(
+                            {"channel": turn_channel, "user_text": raw_text, "eva_reply": early_reply}
+                        )
                     out_early: dict[str, Any] = {
                         "ok": True,
                         "reply_text": early_reply,
@@ -8624,6 +8625,7 @@ class ApplianceSetupService:
             f"speaker_status={(speaker_match or {}).get('status', 'none')}",
             flush=True,
         )
+        no_reply = "Ik heb nog geen resultaat voor die opdracht."
         done_ev = threading.Event()
         result_box: list[dict[str, Any]] = []
         handed_off_async = False
@@ -8644,12 +8646,13 @@ class ApplianceSetupService:
             except Exception:
                 res = {
                     "reply_text": "Sorry, er ging op de achtergrond even iets mis bij het uitvoeren.",
+                    "ok": False,
                     "coalesced_duplicate": False,
                 }
             finally:
                 self._active_foreground_work = None
 
-            reply_txt = str(res.get("reply_text") or "Geregeld!").strip()
+            reply_txt = (str(res.get("reply_text") or "").strip() or no_reply)
             with async_lock:
                 result_box.append(res)
                 is_async_followup = handed_off_async
@@ -8669,6 +8672,8 @@ class ApplianceSetupService:
                         "title": "✅ Klus uit Live Gesprek afgerond" if is_async_followup else "🎙️ Uitgevoerd via Live Gesprek",
                         "user_text": clean[:1200],
                         "text": reply_txt,
+                        "outcome": ("unknown" if reply_txt == no_reply
+                                    else "failed" if res.get("ok") is False else "succeeded"),
                         "applied_changes": res.get("applied_changes") or [],
                         "conjure_panel": res.get("conjure_panel"),
                         "conjure_preset": res.get("conjure_preset"),
@@ -8682,11 +8687,11 @@ class ApplianceSetupService:
         fast_window_s = float(os.environ.get("EVA_VOICE_FAST_ACK_SECONDS", "2.6"))
         if done_ev.wait(timeout=max(0.4, fast_window_s)):
             res_done = result_box[0] if result_box else {}
-            return str(res_done.get("reply_text") or "Geregeld!").strip()
+            return (str(res_done.get("reply_text") or "").strip() or no_reply)
 
         with async_lock:
             if result_box:
-                return str(result_box[0].get("reply_text") or "Geregeld!").strip()
+                return (str(result_box[0].get("reply_text") or "").strip() or no_reply)
             handed_off_async = True
 
         return "Ik pak het meteen voor je op en laat het je zo horen zodra het klaar is!"

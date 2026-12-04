@@ -58,6 +58,20 @@ _WEATHER_STATE_NL: dict[str, str] = {
     "windy-variant": "winderig en bewolkt",
 }
 
+# Match complete local current-weather questions, not named places or forecasts.
+_LOCAL_WEATHER_QUESTION = re.compile(
+    r"(?:(?:hey|hé|hee) eva[ ,]+)?(?:"
+    r"(?:wat|hoe) is het weer(?: (?:nu|buiten|thuis))?"
+    r"|wat is de buitentemperatuur|hoe (?:koud|warm) is het buiten"
+    r")[?.! ]*"
+)
+_WEATHER_REQUEST_TIMEOUT = 1.25
+
+
+def is_local_weather_question(text: str) -> bool:
+    return _LOCAL_WEATHER_QUESTION.fullmatch(" ".join(text.casefold().split())) is not None
+
+
 _WAKE_RE = re.compile(
     r"(?:^|\b)(?:h[eéè]y?|hee|hij|hi|ey|ei|hoi|hallo|dag|lieve|luister|ok[eé])[\s,.:;-]+(?:eva|efa)\b[\s,!.:?-]*(.*)$",
     re.IGNORECASE,
@@ -651,9 +665,10 @@ class ApplianceFastPathEngine:
         return url, token, bool(cfg.get("allow_effects", False))
 
     def _ha_request(
-        self, url: str, token: str, method: str, path: str, body: dict[str, Any] | None = None
+        self, url: str, token: str, method: str, path: str, body: dict[str, Any] | None = None,
+        *, timeout: float = 3.5,
     ) -> tuple[int, Any]:
-        status, _, raw = ha_http_request(url, token, method, path, body=body, timeout=3.5)
+        status, _, raw = ha_http_request(url, token, method, path, body=body, timeout=timeout)
         if 200 <= status < 300 and raw:
             try:
                 return status, json.loads(raw.decode("utf-8", errors="replace"))
@@ -672,11 +687,12 @@ class ApplianceFastPathEngine:
                 rows.append(data)
         return rows
 
-    def _fetch_ha_states(self, url: str, token: str, *, force_fresh: bool = False) -> list[dict[str, Any]]:
+    def _fetch_ha_states(self, url: str, token: str, *, force_fresh: bool = False, timeout: float | None = None) -> list[dict[str, Any]]:
         now = time.monotonic()
         if not force_fresh and self._states_cache is not None and (now - self._states_cache[0]) < 15.0:
             return self._states_cache[1]
-        status, data = self._ha_request(url, token, "GET", "/api/states")
+        status, data = self._ha_request(url, token, "GET", "/api/states",
+                                        **({"timeout": timeout} if timeout is not None else {}))
         if status == 200 and isinstance(data, list):
             rows = [r for r in data if isinstance(r, dict) and isinstance(r.get("entity_id"), str)]
             self._states_cache = (now, rows)
@@ -967,6 +983,37 @@ class ApplianceFastPathEngine:
     # 2. Conversational Stage Fast-Path (`<250ms` for unambiguous turns)
     # ------------------------------------------------------------------
 
+    def _local_weather_turn(self, *, guest_mode: bool) -> dict[str, Any]:
+        started = time.monotonic()
+        answer = "Voor welke plaats wil je het weer weten?"
+        kind = "weather_location_needed"
+        if not guest_mode:
+            try:
+                connection = self._ha_connection_params()
+                if connection is not None:
+                    url, token, _ = connection
+                    states = self._fetch_ha_states(url, token, timeout=_WEATHER_REQUEST_TIMEOUT)
+                    rows = self._rank_entities(states, "weather.", "")
+                    for row in rows:
+                        condition = _WEATHER_STATE_NL.get(str(row.get("state") or ""))
+                        attrs = row.get("attributes")
+                        attrs = attrs if isinstance(attrs, dict) else {}
+                        temp = attrs.get("temperature")
+                        unit = attrs.get("temperature_unit")
+                        findings = [condition] if condition else []
+                        if type(temp) in (float, int) and -200 <= temp <= 200 and unit in {"°C", "°F"}:
+                            findings.append(f"{_fmt_nl_num(temp)} {unit}")
+                        if findings:
+                            answer = "Buiten is het nu " + " en ".join(findings) + "."
+                            kind = "ha_weather"
+                            break
+                    if kind != "ha_weather":
+                        answer = "Ik krijg het actuele weer thuis nu niet binnen. Voor welke plaats wil je het weten?"
+            except (OSError, ValueError):
+                answer = "Ik krijg het actuele weer thuis nu niet binnen. Voor welke plaats wil je het weten?"
+        return {"reply_text": answer, "fastpath_kind": kind,
+                "latency_ms": round((time.monotonic() - started) * 1000)}
+
     def try_fast_conversational_turn(
         self,
         raw_text: str,
@@ -983,6 +1030,8 @@ class ApplianceFastPathEngine:
         if not text or len(text) > 280:
             return None
         low = text.lower()
+        if is_local_weather_question(text):
+            return self._local_weather_turn(guest_mode=guest_mode)
 
         # 0. Instant goodbye / close-session handling + capability confirmation (<15ms!)
         if re.fullmatch(
@@ -1545,20 +1594,6 @@ class ApplianceFastPathEngine:
 
         # Detect target room if mentioned (shared canonical synonyms across Core & FastPath)
         detected_room = detect_room_in_text(low)
-
-        # 1. Direct outdoor weather / temperature question
-        if re.search(r"\b(?:hoe\s+(?:koud|warm)\s+is\s+het\s+buiten|wat\s+is\s+de\s+buitentemperatuur|hoe\s+is\s+het\s+weer\s+(?:nu|buiten|thuis))\b", low):
-            states = self._fetch_ha_states(url, token)
-            weathers = self._rank_entities(states, "weather.", "")
-            if weathers:
-                attrs = weathers[0].get("attributes") or {}
-                cond = _WEATHER_STATE_NL.get(str(weathers[0].get("state") or ""), str(weathers[0].get("state") or ""))
-                temp_s = _fmt_nl_num(attrs.get("temperature"), 1)
-                return {
-                    "reply_text": f"Buiten is het op dit moment {cond} en {temp_s} graden, {owner_name}.",
-                    "fastpath_kind": "ha_weather",
-                    "latency_ms": round((time.monotonic() - t0) * 1000),
-                }
 
         # 2. Direct indoor temperature / thermostat read
         if (

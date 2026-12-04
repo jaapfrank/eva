@@ -3277,3 +3277,53 @@ def test_lazy_voice_pools_async_voice_ack_and_graceful_update_drain(
 
 
 
+
+
+@pytest.mark.parametrize("question", ("Wat is het weer?", "Hoe is het weer buiten?", "Hé Eva, wat is het weer?"))
+def test_live_voice_local_weather_uses_home_assistant_without_core(tmp_path, monkeypatch, question):
+    svc = _service(tmp_path)
+    fast = svc._fastpath
+    monkeypatch.setattr(fast, "_ha_connection_params", lambda: ("http://example.test", "fake", False))
+
+    def states(_url, _token, method, path, *, timeout):
+        assert (method, path) == ("GET", "/api/states")
+        assert 0 < timeout <= 1.25
+        return 200, [{"entity_id": "weather.home", "state": "cloudy",
+                      "attributes": {"temperature": 7.5, "temperature_unit": "°C"}}]
+
+    monkeypatch.setattr(fast, "_ha_request", states)
+    monkeypatch.setattr(svc, "living_stage_snapshot", lambda **_: pytest.fail("slow Stage snapshot"))
+    monkeypatch.setattr(svc, "_try_core_conversation_turn", lambda *_, **__: pytest.fail("Core was called"))
+    assert svc._execute_codex_voice_delegation(question) == "Buiten is het nu bewolkt en 7,5 °C."
+
+
+@pytest.mark.parametrize("speaker_match", (None, {"status": "unknown_voice"}))
+def test_live_voice_weather_without_usable_local_source(tmp_path, monkeypatch, speaker_match):
+    svc = _service(tmp_path)
+    monkeypatch.setattr(svc, "_recent_live_speaker_match", lambda **_: speaker_match)
+    monkeypatch.setattr(svc, "_try_core_conversation_turn", lambda *_, **__: pytest.fail("Core was called"))
+    if speaker_match is None:
+        monkeypatch.setattr(svc._fastpath, "_ha_connection_params", lambda: ("http://example.test", "fake", False))
+        monkeypatch.setattr(svc._fastpath, "_ha_request", lambda *_, **__: (0, None))
+        assert svc._execute_codex_voice_delegation("Wat is het weer?") == (
+            "Ik krijg het actuele weer thuis nu niet binnen. Voor welke plaats wil je het weten?"
+        )
+    else:
+        monkeypatch.setattr(svc._fastpath, "_ha_connection_params", lambda: pytest.fail("guest used household weather"))
+        assert svc._execute_codex_voice_delegation("Wat is het weer?") == "Voor welke plaats wil je het weer weten?"
+
+
+@pytest.mark.parametrize("question", (
+    "Wat is het weer in Utrecht?", "Hoe is het weer buiten in Utrecht?",
+    "Wat is het weer morgen?", "Wat is het weer en zet de lamp aan", "Hoe warm is het in de woonkamer?",
+))
+def test_local_weather_match_keeps_explicit_requests_on_the_normal_route(question):
+    from eva.operations.appliance_fastpath import is_local_weather_question
+
+    assert not is_local_weather_question(question)
+
+
+def test_live_voice_does_not_claim_success_when_no_reply_was_returned(tmp_path, monkeypatch):
+    svc = _service(tmp_path)
+    monkeypatch.setattr(svc, "handle_living_turn", lambda _: {"ok": False})
+    assert svc._execute_codex_voice_delegation("Voer mijn opdracht uit") == "Ik heb nog geen resultaat voor die opdracht."
