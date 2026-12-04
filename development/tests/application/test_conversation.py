@@ -1089,3 +1089,29 @@ def test_reply_exactly_at_word_limit_keeps_text_and_reference():
     reply = conversation.respond(ConversationTurn.private("tenant", "installation", "jaap",
         "telegram:jaap", "telegram:exact", "Geef een toelichting.", NOW))
     assert reply.text == text
+
+
+@pytest.mark.parametrize("send_available", [True, False])
+def test_telegram_send_guidance_matches_the_current_action_catalog(send_available):
+    class Actions:
+        action_names = ("list_telegram_contacts", "send_telegram_message") if send_available else ()
+
+        def active_context(self, turn):
+            return ()
+
+        def pending(self, turn):
+            return None
+
+    class Model(_Model):
+        def generate(self, *args, **kwargs):
+            context = " ".join(kwargs.get("self_context", ()))
+            assert ("use list_telegram_contacts" in context) == send_available
+            assert ("does not establish that their Telegram bot is disconnected" in context) != send_available
+            return ConversationModelResult("Ik begrijp je vraag.", "fixture-model")
+
+    actions = Actions()
+    reply = LivingConversation(_Memory(), Model(),
+        IdentityProfile("Eva", "Digitale huisgenoot.", ("Wees eerlijk.",), 80), actions,
+    ).respond(ConversationTurn.private("tenant", "installation", "jaap", "conversation",
+        "telegram-guidance", "Stuur mij een testbericht op Telegram.", NOW))
+    assert reply.text

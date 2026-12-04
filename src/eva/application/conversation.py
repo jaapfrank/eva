@@ -1262,6 +1262,18 @@ class LivingConversation:
                 "Keep work_id; do not wait or poll. New work does not stop old work. Use the stop "
                 "tool for an explicit stop or incompatible correction; clarify an ambiguous target. "
                 "Delegate only context authorized for both this person and audience.")
+        if "send_telegram_message" in available_names:
+            self_context = (*self_context,
+                "For a single explicitly requested Telegram message, use list_telegram_contacts "
+                "and send_telegram_message directly, not Home Assistant or background discovery. "
+                "Confirm only a verified send receipt. When the call's status is unknown, do not resend.")
+        elif "telegram" in turn.text.casefold():
+            self_context = (*self_context,
+                "If asked to send a Telegram message, its sending action is not available in this "
+                "turn. Do not start background work or try another service to get around that. "
+                "Tell the user you cannot initiate the send here; this does not establish that "
+                "their Telegram bot is disconnected. If request_private_voice_session is offered, "
+                "use it only within its stated identity-confirmation rules.")
         if "start_digital_work" in available_names:
             self_context = (*self_context,
                 "Use start_digital_work BEFORE discovery or partial execution for multi-step "
