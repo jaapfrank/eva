@@ -1,0 +1,104 @@
+'''Bounded read of the operator-selected shared Home Assistant calendar.
+
+This connector does not grant tool authority or choose what counts as shared.
+The caller must already be authorized for the family calendar, and pass only
+the entity resolved from trusted installation configuration, never model input.
+'''
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from datetime import date, datetime, time, timedelta, tzinfo
+import json
+import os
+import re
+from typing import Any
+from urllib.parse import urlencode
+
+
+FAMILY_CALENDAR_ENV = "EVA_HOME_ASSISTANT_FAMILY_CALENDAR_ENTITY"
+_HOME_ASSISTANT_CALENDAR_ENTITY = re.compile(r"calendar\.[a-z0-9_]{1,120}")
+_MAX_CALENDAR_RESPONSE_BYTES = 256 * 1024
+_MAX_RESULTS_FOR_SORTING = 250
+_TIMEOUT_SECONDS = 2.0
+
+
+def configured_family_calendar_entity(explicit_entity: str | None = None) -> str | None:
+    '''Return only an explicitly selected calendar from operator configuration.'''
+    raw = os.environ.get(FAMILY_CALENDAR_ENV, "") if explicit_entity is None else explicit_entity
+    entity_id = raw.strip()
+    if not _HOME_ASSISTANT_CALENDAR_ENTITY.fullmatch(entity_id):
+        return None
+    return entity_id
+
+
+def _failure(reason: str) -> dict[str, Any]:
+    return {"ok": False, "reason": reason, "events": []}
+
+
+def _calendar_time(value: object, zone: tzinfo) -> tuple[datetime, bool]:
+    if not isinstance(value, Mapping):
+        raise ValueError("Invalid calendar event time")
+    if set(value) == {"date"} and isinstance(raw_date := value["date"], str) and len(raw_date) == 10:
+        return datetime.combine(date.fromisoformat(raw_date), time.min, tzinfo=zone), True
+    if set(value) == {"dateTime"} and isinstance(raw_dt := value["dateTime"], str) and len(raw_dt) <= 48:
+        dt = datetime.fromisoformat(raw_dt)
+        if dt.utcoffset() is not None:
+            return dt.astimezone(zone), False
+    raise ValueError("Invalid calendar event time")
+
+
+def read_family_calendar(
+    request: Callable[[str, str, float], tuple[int, bytes]],
+    *,
+    entity_id: str | None,
+    now: datetime,
+    days: int = 14,
+    limit: int = 1,
+) -> dict[str, Any]:
+    '''Fetch future, sorted events from exactly one pre-authorized entity.
+
+    Includes only European-style dates/times as represented by the supplied
+    local zone and no descriptions, locations, identifiers or other calendars.
+    HTTP errors are never reported as an empty calendar.
+    '''
+    if not isinstance(entity_id, str) or not _HOME_ASSISTANT_CALENDAR_ENTITY.fullmatch(entity_id):
+        return _failure("family_calendar_not_configured")
+    zone = now.tzinfo
+    if (zone is None or now.utcoffset() is None or type(days) is not int or not 1 <= days <= 31
+            or type(limit) is not int or not 1 <= limit <= 5):
+        raise ValueError("Calendar query requires local time, 1..31 days and 1..5 results")
+    cutoff = now + timedelta(days=days)
+    params = urlencode({"start": now.isoformat(), "end": cutoff.isoformat()})
+    try:
+        status, raw = request("GET", f"/api/calendars/{entity_id}?{params}", _TIMEOUT_SECONDS)
+    except OSError:
+        return _failure("family_calendar_unavailable")
+    if status != 200:
+        return _failure("family_calendar_unavailable")
+    if not isinstance(raw, bytes) or len(raw) > _MAX_CALENDAR_RESPONSE_BYTES:
+        return _failure("family_calendar_invalid_response")
+    try:
+        rows = json.loads(raw)
+        if not isinstance(rows, list) or len(rows) > _MAX_RESULTS_FOR_SORTING:
+            raise ValueError("Invalid calendar response")
+        results: list[tuple[datetime, dict[str, Any]]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("Invalid calendar event")
+            start, all_day = _calendar_time(row.get("start"), zone)
+            end, end_all_day = _calendar_time(row.get("end"), zone)
+            if all_day != end_all_day or end < start:
+                raise ValueError("Invalid calendar event range")
+            if not now <= start < cutoff:
+                continue
+            summary = row.get("summary")
+            title = " ".join(summary.split())[:120] if isinstance(summary, str) else ""
+            results.append((start, {"summary": title or "(Afspraak zonder titel)",
+                                    "start_iso": start.date().isoformat() if all_day else start.isoformat(),
+                                    "end_iso": end.date().isoformat() if all_day else end.isoformat(),
+                                    "all_day": all_day}))
+    except ValueError:
+        return _failure("family_calendar_invalid_response")
+    results.sort(key=lambda result: result[0])
+    return {"ok": True, "events": [row for _, row in results[:limit]]}

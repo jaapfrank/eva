@@ -7,12 +7,18 @@ or multi-round inventory discovery.
 
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
 import json
 import re
+import os
 from typing import TYPE_CHECKING, Any
 from urllib import error, parse
+from zoneinfo import ZoneInfo
 
+from eva.adapters.connectors.home_assistant_family_calendar import (
+    configured_family_calendar_entity, read_family_calendar,
+)
 from eva.adapters.connectors.home_assistant_rooms import (
     ROOM_STOP_WORDS as _STOP_WORDS,
     ROOM_SYNONYMS as _ROOM_SYNONYMS,
@@ -39,31 +45,20 @@ _REDACTED_ATTR_SUBSTRINGS = ("token", "secret", "password", "latitude", "longitu
 
 SMART_HOME_LIVE = ConversationToolDescriptor(
     name="control_or_read_smart_home",
-    description=(
-        "Snelle directe Home Assistant uitlezing en bediening voor kamers, temperatuur/thermostaat, "
-        "lampen, scènes, mediaspelers en automatiseringen, plus geautoriseerde geaggregeerde aanwezigheid."
-    ),
+    description="Read and control authorized Home Assistant state.",
     input_schema={
         "type": "object",
         "properties": {
             "operation": {
                 "type": "string",
-                "enum": ["read_climate", "set_climate", "read_status", "read_presence", "control_lights", "activate_scene", "control_media", "list_or_toggle_automation"],
+                "enum": ["read_climate", "set_climate", "read_status", "read_presence", "read_family_calendar", "control_lights", "activate_scene", "control_media", "list_or_toggle_automation"],
             },
-            "target": {
-                "type": ["string", "null"],
-                "maxLength": 120,
-                "description": "Kamer, apparaat, scène of entiteit (bijv. 'woonkamer', 'keuken', of null voor alles).",
-            },
-            "domain": {"type": ["string", "null"], "enum": [*sorted(_READABLE_DOMAINS), None],
-                       "description": "Optional Home Assistant domain for read_status; do not infer a room from it."},
-            "state": {"type": ["string", "null"], "enum": ["on", "off", "toggle", None],
-                      "description": "For read_status, optional on/off filter. For control_lights, requested effect."},
-            "temperature_c": {
-                "type": ["string", "integer", "null"],
-                "maxLength": 16,
-                "description": "Doeltemperatuur in °C (10..26, bijv. '20.5' of 21).",
-            },
+            "target": {"type": ["string", "null"], "maxLength": 120},
+            "calendar_days": {"type": ["integer", "null"], "minimum": 1, "maximum": 31},
+            "calendar_limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 5},
+            "domain": {"type": ["string", "null"], "maxLength": 32},
+            "state": {"type": ["string", "null"], "enum": ["on", "off", "toggle", None]},
+            "temperature_c": {"type": ["string", "integer", "null"], "maxLength": 16},
             "hvac_mode": {"type": ["string", "null"], "enum": ["heat", "off", "auto", "cool", None]},
             "brightness_pct": {"type": ["integer", "null"], "minimum": 1, "maximum": 100},
             "color_temp_kelvin": {"type": ["integer", "null"], "minimum": 2000, "maximum": 6500},
@@ -206,13 +201,15 @@ class SmartHomeFastActions:
         return (
             "Kies uit actuele Home Assistant-acties op basis van de betekenis van de vraag. "
             "Gebruik control_or_read_smart_home direct bij huisstatus: read_climate voor temperatuur, "
-            "read_status met het relevante domain en eventueel een toestandfilter voor apparaten of huidig lokaal weer, "
+            "read_status met optioneel domain (zoals light, weather of sensor) en state (on/off) voor status, "
             "en read_presence voor de geaggregeerde thuisindicatie. Target selecteert een genoemde kamer of entiteit; "
             "gebruik geen effect voor een vraag die alleen leest. Gebruik geen inventaris of achtergrondtaak als "
             "de aangeboden actie de vraag rechtstreeks kan beantwoorden. Als het om een voorspelling op de "
             "locatie van de installatie gaat, gebruik indien beschikbaar de Home Assistant API-response-service "
             "weather/get_forecasts; gebruik geen actuele stand als voorspelling. Een expliciet genoemde andere "
-            "plaats hoort bij een publieke bron, niet bij het weer van thuis.",
+            "plaats hoort bij een publieke bron, niet bij het weer van thuis. Vermoed geen privéagenda: bij twijfel "
+            "vraag of de gezinsagenda of de persoonlijke agenda is bedoeld. Kies read_family_calendar alleen "
+            "voor de gezinsagenda. Er wordt nooit een andere agenda gekozen bij ontbrekende configuratie.",
         )
 
     def contact_reply_allowed(self, turn: Any, receipt: ConversationActionReceipt) -> bool:
@@ -301,6 +298,8 @@ class SmartHomeFastActions:
             raise ConversationConflict("General Home Assistant API is required for this smart-home domain write")
 
         try:
+            if op == "read_family_calendar":
+                return self._read_family_calendar(turn, call, args)
             return self._dispatch(call, args, op=op)
         except (ConversationActionInputRejected, ConversationConflict):
             raise
@@ -318,6 +317,32 @@ class SmartHomeFastActions:
             return ConversationActionReceipt(call, {"status": "unavailable", "operation": op, "http_status": int(exc.code), "reason": "HTTPError"})
         except Exception as exc:
             return ConversationActionReceipt(call, {"status": "unavailable", "operation": op, "reason": type(exc).__name__})
+
+    def _read_family_calendar(self, turn: Any, call: Any, args: dict[str, Any]) -> ConversationActionReceipt:
+        if not self._principal_in_allowlist(turn):
+            raise ConversationConflict("The family calendar requires an authorized household principal")
+        if any(value is not None for key, value in args.items()
+               if key not in {"operation", "calendar_days", "calendar_limit"}):
+            raise ConversationActionInputRejected(("operation", "calendar_days", "calendar_limit"))
+        days = args.get("calendar_days")
+        limit = args.get("calendar_limit")
+        if (days is not None and (type(days) is not int or not 1 <= days <= 31)
+                or limit is not None and (type(limit) is not int or not 1 <= limit <= 5)):
+            raise ConversationActionInputRejected(("calendar_days", "calendar_limit"))
+        assert self._ha is not None
+        settings = self._ha
+
+        def request(method: str, path: str, timeout: float) -> tuple[int, bytes]:
+            status, _, raw = ha_http_request(settings.endpoint_url, settings.credential, method, path,
+                                             timeout=timeout, max_bytes=256 * 1024 + 1)
+            return status, raw
+
+        now = datetime.fromisoformat(turn.occurred_at.replace("Z", "+00:00")).astimezone(
+            ZoneInfo(os.environ.get("EVA_CONVERSATION_TIMEZONE", "UTC")))
+        result = read_family_calendar(request, entity_id=configured_family_calendar_entity(), now=now,
+                                      days=14 if days is None else days, limit=1 if limit is None else limit)
+        return ConversationActionReceipt(call, {"status": "verified" if result["ok"] else "unavailable",
+                                                "operation": "read_family_calendar", **result})
 
     def _dispatch(self, call: Any, args: dict[str, Any], *, op: str) -> ConversationActionReceipt:
         raw_needle, tokens = _normalize_tokens(args.get("target"))

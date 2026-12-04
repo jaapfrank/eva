@@ -824,3 +824,32 @@ def test_model_selected_home_observations_are_read_only_and_do_not_leak_location
         {"operation": "read_presence"})).output
     assert presence["status"] == "unavailable"
     assert presence["unknown_indications"] == 1
+
+
+def test_family_calendar_is_only_the_explicitly_configured_source(monkeypatch):
+    owner = _private_turn("Wat staat er als volgende op de gezinsagenda?", principal_id="owner-jaap")
+    other = _private_turn("Wat staat er op de gezinsagenda?", principal_id="not-allowed")
+    fast = SmartHomeFastActions(HomeAssistantProviderSettings(
+        endpoint_url="http://127.0.0.1:8123", credential="fixture", effects_enabled=False,
+        effect_allowlist=(), effect_principal_sha256_allowlist=(hashlib.sha256(b"owner-jaap").hexdigest(),),
+        event_domains=("light",), api_enabled=True,
+    ))
+    calls = []
+
+    def fixture_http(url, token, method, path, **kwargs):
+        calls.append((method, path))
+        assert method == "GET"
+        assert path.startswith("/api/calendars/calendar.shared?")
+        return 200, {}, b"[]"
+
+    monkeypatch.setattr("eva.providers.smart_home_fast_actions.ha_http_request", fixture_http)
+    monkeypatch.delenv("EVA_HOME_ASSISTANT_FAMILY_CALENDAR_ENTITY", raising=False)
+    call = ConversationActionCall("calendar", SMART_HOME_LIVE.name, {"operation": "read_family_calendar"})
+    assert fast.execute(owner, call).output["reason"] == "family_calendar_not_configured"
+    assert not calls
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_FAMILY_CALENDAR_ENTITY", "calendar.shared")
+    with pytest.raises(ConversationConflict):
+        fast.execute(other, call)
+    assert not calls
+    assert fast.execute(owner, call).output["status"] == "verified"
+    assert len(calls) == 1
