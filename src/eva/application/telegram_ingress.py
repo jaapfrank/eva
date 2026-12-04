@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import re
 import logging
 from time import monotonic
-from typing import Callable, Protocol
+from typing import Callable, Literal, Protocol
 from uuid import UUID
 
 from eva.application.conversation import ConversationTurn, GroundedReply
@@ -22,6 +22,16 @@ from eva.application.memory_audience import MemoryAudience
 
 
 _PRINCIPAL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$")
+_POCKET_CONFIRM = re.compile(r"/?(?i:pocket)\s+(?i:ja|nee)(?=\s|$)")
+_POCKET_CONFIRM_REDACTED = "[Pocket-bevestiging]"
+PocketDecision = Literal["approved", "denied", "invalid"]
+
+
+def is_pocket_confirmation(text: str) -> bool:
+    """Reserve only the Pocket confirmation command, including malformed codes."""
+    return _POCKET_CONFIRM.match(text.strip()) is not None
+
+
 _LINK_CONFIRM = re.compile(r"^/link\s+(EVA-[A-Z2-9]{12})$")
 _DRAFT_CHUNK_CHARACTERS = 256
 _DRAFT_MINIMUM_INTERVAL_SECONDS = 1.0
@@ -260,6 +270,7 @@ class TelegramIngressWorker:
         reply_drafts: TelegramReplyDraftPort | None = None,
         streaming_core: TelegramStreamingCorePort | None = None,
         draft_clock: Callable[[], float] = monotonic,
+        pocket_confirmation: Callable[[TelegramInboundMessage, str], PocketDecision] | None = None,
     ) -> None:
         if delegated_work_commands is not None and (
             tenant_id is None or installation_id is None
@@ -278,6 +289,7 @@ class TelegramIngressWorker:
         self._reply_drafts = reply_drafts
         self._streaming_core = streaming_core
         self._draft_clock = draft_clock
+        self._pocket_confirmation = pocket_confirmation
         self._next_draft_at = 0.0
         self._active_lock = Lock()
         self._active_reply: tuple[TelegramInboundMessage, str, MemoryAudience] | None = None
@@ -344,7 +356,17 @@ class TelegramIngressWorker:
             if message.text is None:
                 self._store.reject(message, reason="unsupported_non_text_message")
                 continue
+            confirmation = message if is_pocket_confirmation(message.text) else None
+            if confirmation is not None:
+                # Store and deliver only the redacted update; never send raw codes to Core.
+                message = replace(message, text=_POCKET_CONFIRM_REDACTED)
             principal_id, identity_conflict = self._resolve_principal(message)
+            if confirmation is not None and (
+                message.chat_id != str(message.sender_id)
+                or self._bindings.resolve_binding_id(message.sender_id, message.chat_id) is None
+            ):
+                self._store.reject(message, reason="sender_or_chat_not_authorized")
+                continue
             if identity_conflict:
                 self._store.reject(message, reason="sender_or_chat_not_authorized")
                 continue
@@ -384,6 +406,8 @@ class TelegramIngressWorker:
                 continue
             if job.reply is None:
                 try:
+                    if confirmation is not None:
+                        reply = self._pocket_confirmation_reply(confirmation, principal_id)
                     if reply is None and message.chat_id.startswith("-"):
                         consent_ref = (
                             None
@@ -449,6 +473,27 @@ class TelegramIngressWorker:
             with self._active_lock:
                 self._observed_stops.discard(message.update_id)
         return "processed"
+
+    def _pocket_confirmation_reply(
+        self, message: TelegramInboundMessage, principal_id: str,
+    ) -> TelegramCoreReply:
+        handler = self._pocket_confirmation
+        if handler is None:
+            return self._local_reply(message, "Privé-Pocket bevestigen is nog niet beschikbaar.")
+        try:
+            decision = handler(message, principal_id)
+        except Exception:
+            # The handler sees the code; its exception must not reach logs or storage.
+            return self._local_reply(
+                message, "De Pocket-bevestiging is tijdelijk niet te controleren.",
+            )
+        if decision == "approved":
+            text = "Dit Pocket-toestel is als privé bevestigd."
+        elif decision == "denied":
+            text = "De Pocket-aanvraag is afgewezen."
+        else:
+            text = "Deze Pocket-code is ongeldig, verlopen of al verwerkt. Controleer de status in Pocket."
+        return self._local_reply(message, text)
 
     def _core_reply_with_optional_draft(
         self, message: TelegramInboundMessage, *, principal_id: str, audience: MemoryAudience,

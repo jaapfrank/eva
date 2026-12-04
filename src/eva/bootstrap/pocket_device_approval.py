@@ -28,6 +28,7 @@ from eva.adapters.postgres.operational_timeline import (
     external_timeline_scope,
 )
 from eva.application.conversation import ConversationTurn
+from eva.application.telegram_ingress import PocketDecision, is_pocket_confirmation
 from eva.contracts.base import JsonValue
 
 
@@ -37,7 +38,6 @@ _ISSUE_COOLDOWN = timedelta(minutes=1)
 _MAX_WRONG_CODES = 3
 _PAIRED_GRANT_RE = re.compile(r"aps_([a-f0-9]{32})")
 _CODE_RE = re.compile(r"[A-Za-z0-9_-]{38}")
-_COMMAND_RE = re.compile(r"/?(?i:pocket)\s+(?i:ja|nee)(?=\s|$)")
 _VALID_COMMAND_RE = re.compile(r"/?(?i:pocket)[ ]+((?i:ja|nee))[ ]+([A-Za-z0-9_-]{38})")
 _DIGEST_RE = re.compile(r"[a-f0-9]{64}")
 
@@ -83,7 +83,6 @@ class PocketPrivateDeviceGrant:
     expires_at: datetime
 
 
-PocketDecision = Literal["approved", "denied", "invalid"]
 PairingLoader = Callable[[UUID], PocketPairing | None]
 TelegramOwnerVerifier = Callable[[ConversationTurn, int, str], UUID | None]
 
@@ -231,16 +230,17 @@ class PocketDeviceApproval:
     ) -> PocketDecision | None:
         """Return None only for unrelated chat. Consume even a rejected command."""
         text = turn.text.strip()
-        if _COMMAND_RE.match(text) is None:
+        if not is_pocket_confirmation(text):
             return None
         command = _VALID_COMMAND_RE.fullmatch(text)
         if command is None:
             return "invalid"
-        principal = f"telegram:{telegram_user_id}"
+        private_chat = f"telegram:{telegram_user_id}"
         if (type(telegram_user_id) is not int or telegram_user_id <= 0 or chat_id != str(telegram_user_id)
                 or turn.tenant_id != self.tenant_id or turn.installation_id != self.installation_id
-                or turn.principal_id != principal or turn.conversation_id != principal
-                or turn.audience.kind != "private_person"):
+                or turn.conversation_id != private_chat
+                or turn.audience.kind != "private_person"
+                or turn.audience.principal_id != turn.principal_id):
             return "invalid"
         try:
             owner = self._current_owner()

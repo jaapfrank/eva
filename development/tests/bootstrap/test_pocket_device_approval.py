@@ -202,3 +202,103 @@ def test_only_canonical_exact_owner_pocket_grant_is_adapted():
     ):
         with pytest.raises(PocketDeviceApprovalError, match="concrete owner Pocket"):
             PocketPairing.from_owner_pocket_record(grant_id=invalid_id, form_factor=form)
+
+
+@pytest.mark.parametrize("route", ["approved", "denied", "unbound", "group", "disabled", "broken", "expired"])
+def test_private_pocket_confirmation_stays_out_of_telegram_history(device, route):
+    from eva.application.telegram_ingress import (
+        TelegramInboundMessage,
+        TelegramIngressJob,
+        TelegramIngressWorker,
+        TelegramPrincipalBinding,
+        TelegramPrincipalBindings,
+    )
+    from eva.bootstrap.telegram_ingress import _pocket_confirmation_handler
+
+    approval, timeline, pairing, _, stamp, owner, _ = device
+    challenge = approval.begin(pairing)
+    now = stamp[0]
+    if route == "expired":
+        stamp[0] = challenge.expires_at
+    command = "NEE" if route == "denied" else "JA"
+    sender = 101 if route == "unbound" else 100
+    chat = "-42" if route == "group" else str(sender)
+    update = TelegramInboundMessage(10, chat, 20, sender, now, f"/Pocket {command} {challenge.code}")
+    principal = "mapped-private-owner"
+    seen = []
+    replies = []
+    handlers = []
+
+    class Provider:
+        def poll(self, *, offset):
+            return (update,)
+
+        def send_reply(self, message, text):
+            assert message.text == "[Pocket-bevestiging]"
+            assert challenge.code not in text
+            replies.append(text)
+            return "30"
+
+    class Core:
+        def respond(self, *_args, **_kwargs):
+            pytest.fail("A Pocket confirmation must not go into conversation")
+
+    class Store:
+        def next_offset(self):
+            return 0
+
+        def reject(self, message, *, reason):
+            seen.append((message.text, reason))
+
+        def admit(self, message, *, principal_id):
+            seen.append((message.text, principal_id))
+            return TelegramIngressJob(message, principal_id, "admitted", 1)
+
+        def prepare_reply(self, job, reply, *, now):
+            return replace(job, reply=reply)
+
+        def claim_delivery(self, job, *, now):
+            return job
+
+        def acknowledge_delivery(self, job, receipt, *, now):
+            assert receipt == "30"
+
+    def verifier(turn, user, observed_chat):
+        assert turn.audience.principal_id == principal
+        assert turn.principal_id == principal
+        handlers.append((user, observed_chat))
+        if route == "broken":
+            raise RuntimeError(turn.text)
+        return owner[0]
+
+    approval._verify_telegram_owner = verifier
+    handler = _pocket_confirmation_handler(
+        approval, tenant_id="test-tenant", installation_id="test-install",
+    )
+    bindings = TelegramPrincipalBindings((
+        TelegramPrincipalBinding(100, principal, ("-42", "100"), str(owner[0])),
+    ))
+    worker = TelegramIngressWorker(
+        Provider(), Core(), Store(), bindings,
+        pocket_confirmation=None if route == "disabled" else handler,
+    )
+
+    assert worker.run_once() == "processed"
+    assert seen and challenge.code not in repr(seen)
+    assert challenge.code not in repr(timeline.rows)
+    if route == "approved":
+        assert approval.require_current(pairing)
+        assert replies == ["Dit Pocket-toestel is als privé bevestigd."]
+    else:
+        with pytest.raises(PocketDeviceApprovalError):
+            approval.require_current(pairing)
+    if route in {"unbound", "group"}:
+        assert handlers == [] and replies == []
+    elif route == "denied":
+        assert replies == ["De Pocket-aanvraag is afgewezen."]
+    elif route == "broken":
+        assert replies == ["De Pocket-bevestiging is tijdelijk niet te controleren."]
+    elif route == "expired":
+        assert "ongeldig, verlopen of al verwerkt" in replies[0]
+    elif route == "disabled":
+        assert replies == ["Privé-Pocket bevestigen is nog niet beschikbaar."]
