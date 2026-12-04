@@ -2006,6 +2006,23 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
+  function syncWallSpokenTurnMemory(spokenUser, finishedEva) {
+    const cleanUser = String(spokenUser || '').trim();
+    const cleanEva = String(finishedEva || '').trim();
+    if (!cleanUser && !cleanEva) return;
+    fetch('/internal/v1/appliance/living/memory-sync', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'Live Spraak',
+        user_text: cleanUser,
+        eva_reply: cleanEva,
+        client_id: wallClientId
+      })
+    }).catch(() => {});
+  }
+
   function touchWallLiveActivity() {
     wallLiveLastActivityMs = Date.now();
     touchActivity();
@@ -2115,6 +2132,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       delegationPoller: null,
       initialSent: false,
       initialPrompt: String(initialPrompt || '').trim(),
+      userBuf: String(initialPrompt || '').trim(),
       evaBuf: '',
       connectTimer: null
     };
@@ -2232,6 +2250,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           if (role === 'user') {
             sess.userSpeaking = true;
             sess.awaitingAssistantReply = false;
+            sess.userBuf = '';
             sess.evaBuf = '';
             $('eva-voice-status').textContent = '🟢 Eva hoort je…';
           } else if (role === 'assistant') {
@@ -2247,7 +2266,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           touchWallLiveActivity();
           sess.userSpeaking = true;
           const txt = String(ev.transcript || ev.delta || ev.text || '').trim();
-          if (txt) $('eva-voice-status').textContent = `🎙️ "${txt}"`;
+          if (txt) {
+            sess.userBuf = sess.userBuf ? `${sess.userBuf} ${txt}`.trim() : txt;
+            $('eva-voice-status').textContent = `🎙️ "${txt}"`;
+          }
           return;
         }
         if (t === 'output_transcript.added') {
@@ -2341,6 +2363,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             sess.userSpeaking = false;
             sess.awaitingAssistantReply = true;
             sess.awaitingReplySinceMs = Date.now();
+            const userFinal = String((ev.turn && ev.turn.transcript) || '').trim();
+            if (userFinal) sess.userBuf = userFinal;
             $('eva-voice-status').textContent = '🤔 Eva denkt na…';
           } else if (role === 'assistant') {
             sess.inFlightAssistantTurn = false;
@@ -2352,6 +2376,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             }
             const finalEva = String((ev.turn && ev.turn.transcript) || sess.evaBuf || '').trim();
             if (finalEva) showEvaReply(finalEva);
+            if (sess.userBuf || finalEva) {
+              syncWallSpokenTurnMemory(sess.userBuf, finalEva);
+              sess.userBuf = '';
+            }
             setTimeout(() => {
               if (wallLiveSession === sess && !sess.inFlightAssistantTurn) {
                 evaSpeaking = false;

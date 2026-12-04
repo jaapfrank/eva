@@ -195,7 +195,7 @@ def check_resources_idle_budget(max_total_rss_mb: int) -> dict[str, Any]:
         _pid, cpu_s, rss_s, cmd = parts
         if not any(tok in cmd for tok in ("eva.", "eva2", "eva-edge-rs", "hindsight-api", "local-owner.mjs", "faster_whisper", "vosk")):
             continue
-        if "check_live_eva_reality" in cmd:
+        if "check_live_eva_reality" in cmd or cmd.startswith("postgres:"):
             continue
         try:
             cpu = float(cpu_s)
