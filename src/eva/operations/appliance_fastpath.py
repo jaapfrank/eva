@@ -691,8 +691,10 @@ class ApplianceFastPathEngine:
         now = time.monotonic()
         if not force_fresh and self._states_cache is not None and (now - self._states_cache[0]) < 15.0:
             return self._states_cache[1]
-        status, data = self._ha_request(url, token, "GET", "/api/states",
-                                        **({"timeout": timeout} if timeout is not None else {}))
+        if timeout is None:
+            status, data = self._ha_request(url, token, "GET", "/api/states")
+        else:
+            status, data = self._ha_request(url, token, "GET", "/api/states", timeout=timeout)
         if status == 200 and isinstance(data, list):
             rows = [r for r in data if isinstance(r, dict) and isinstance(r.get("entity_id"), str)]
             self._states_cache = (now, rows)
@@ -1001,7 +1003,8 @@ class ApplianceFastPathEngine:
                         temp = attrs.get("temperature")
                         unit = attrs.get("temperature_unit")
                         findings = [condition] if condition else []
-                        if type(temp) in (float, int) and -200 <= temp <= 200 and unit in {"°C", "°F"}:
+                        if (isinstance(temp, (int, float)) and not isinstance(temp, bool)
+                                and -200 <= temp <= 200 and unit in {"°C", "°F"}):
                             findings.append(f"{_fmt_nl_num(temp)} {unit}")
                         if findings:
                             answer = "Buiten is het nu " + " en ".join(findings) + "."
