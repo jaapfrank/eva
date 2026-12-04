@@ -76,7 +76,6 @@ from eva.operations.identity_pack_lifecycle import (
 from eva.operations.appliance_fastpath import (
     ApplianceFastPathEngine,
     LocalDutchWakeWordDaemon,
-    is_local_weather_question,
 )
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request
 from eva.operations.appliance_mcp_gateway import (
@@ -7322,8 +7321,8 @@ class ApplianceSetupService:
         char = self._load_character()
 
         # Instant FastPath short-circuit BEFORE 2-3x slow living_stage_snapshot() probes (#66)
-        weather_question = bool(raw_text and is_local_weather_question(raw_text))
         fast_guest = bool(state.get("guest_mode_active", False))
+        model_selects_home_action = bool(payload.get("_voice_fast_only", False))
         if (
             raw_text
             and len(raw_text) <= 280
@@ -7331,13 +7330,13 @@ class ApplianceSetupService:
             and not explicit_enroll
             and not clicked_preset
             and not complete_awakening
-            and (weather_question or not fast_guest)
+            and not fast_guest
             and not raw_text.lstrip().startswith("/")
         ):
             passed_spk = payload.get("speaker_match") if isinstance(payload.get("speaker_match"), Mapping) else None
             unknown_passed = bool(passed_spk and passed_spk.get("matched") is False and passed_spk.get("enrolled_count", 0) > 0)
             unknown_passed = unknown_passed or bool(passed_spk and passed_spk.get("status") == "unknown_voice")
-            if weather_question or not unknown_passed:
+            if not unknown_passed:
                 owner_nm_fast = str(
                     (passed_spk.get("display_name") if passed_spk and passed_spk.get("matched") else None)
                     or (state.get("profile") or {}).get("owner_name")
@@ -7347,6 +7346,7 @@ class ApplianceSetupService:
                     raw_text,
                     owner_name=owner_nm_fast,
                     guest_mode=fast_guest or unknown_passed,
+                    allow_home_assistant=not model_selects_home_action,
                 )
                 if fast_early is not None and fast_early.get("reply_text"):
                     early_reply = str(fast_early["reply_text"])
@@ -7876,6 +7876,7 @@ class ApplianceSetupService:
                 raw_text,
                 owner_name=speaker_nm,
                 guest_mode=bool(snap_now["household"].get("guest_mode_active", False)),
+                allow_home_assistant=not model_selects_home_action,
             )
             if fast_hit is not None and fast_hit.get("reply_text"):
                 reply_text = str(fast_hit["reply_text"])
@@ -8669,7 +8670,7 @@ class ApplianceSetupService:
                 self._append_stage_broadcast_event(
                     {
                         "kind": "work_return" if is_async_followup else "voice_delegation",
-                        "title": "✅ Klus uit Live Gesprek afgerond" if is_async_followup else "🎙️ Uitgevoerd via Live Gesprek",
+                        "title": "Vervolg uit Live Gesprek" if is_async_followup else "Antwoord uit Live Gesprek",
                         "user_text": clean[:1200],
                         "text": reply_txt,
                         "outcome": ("unknown" if reply_txt == no_reply

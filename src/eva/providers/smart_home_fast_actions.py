@@ -41,21 +41,24 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
     name="control_or_read_smart_home",
     description=(
         "Snelle directe Home Assistant uitlezing en bediening voor kamers, temperatuur/thermostaat, "
-        "lampen, scènes, mediaspelers en automatiseringen."
+        "lampen, scènes, mediaspelers en automatiseringen, plus geautoriseerde geaggregeerde aanwezigheid."
     ),
     input_schema={
         "type": "object",
         "properties": {
             "operation": {
                 "type": "string",
-                "enum": ["read_climate", "set_climate", "read_status", "control_lights", "activate_scene", "control_media", "list_or_toggle_automation"],
+                "enum": ["read_climate", "set_climate", "read_status", "read_presence", "control_lights", "activate_scene", "control_media", "list_or_toggle_automation"],
             },
             "target": {
                 "type": ["string", "null"],
                 "maxLength": 120,
                 "description": "Kamer, apparaat, scène of entiteit (bijv. 'woonkamer', 'keuken', of null voor alles).",
             },
-            "state": {"type": ["string", "null"], "enum": ["on", "off", "toggle", None]},
+            "domain": {"type": ["string", "null"], "enum": [*sorted(_READABLE_DOMAINS), None],
+                       "description": "Optional Home Assistant domain for read_status; do not infer a room from it."},
+            "state": {"type": ["string", "null"], "enum": ["on", "off", "toggle", None],
+                      "description": "For read_status, optional on/off filter. For control_lights, requested effect."},
             "temperature_c": {
                 "type": ["string", "integer", "null"],
                 "maxLength": 16,
@@ -73,7 +76,8 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
         "additionalProperties": False,
     },
     completion_guidance=(
-        "Antwoord kort en natuurlijk in het Nederlands met de echte waarden; lees geen ruwe entity_id's voor."
+        "Antwoord kort met gemeten waarden en eenheden. Geen aannames bij unknown, unavailable of geen match. "
+        "Aanwezigheid is een Home Assistant-indicatie, geen zekerheid of locatie. Lees geen ruwe entity ID's voor."
     ),
 )
 
@@ -127,7 +131,12 @@ def _safe_summary(row: dict[str, Any]) -> dict[str, Any]:
         if attrs.get("current_humidity") is not None:
             out["humidity_pct"] = _scalar(attrs["current_humidity"])
     elif domain == "weather":
-        out.update(temperature_c=_scalar(attrs.get("temperature")), humidity_pct=_scalar(attrs.get("humidity")), wind_speed=_scalar(attrs.get("wind_speed")))
+        out.update(temperature=_scalar(attrs.get("temperature")), humidity_pct=_scalar(attrs.get("humidity")),
+                   wind_speed=_scalar(attrs.get("wind_speed")))
+        if isinstance(attrs.get("temperature_unit"), str):
+            out["temperature_unit"] = attrs["temperature_unit"]
+        if attrs.get("temperature_unit") == "°C":
+            out["temperature_c"] = out["temperature"]
     elif domain == "sensor":
         if attrs.get("unit_of_measurement"):
             out["unit"] = str(attrs["unit_of_measurement"])
@@ -195,12 +204,15 @@ class SmartHomeFastActions:
         if SMART_HOME_LIVE.name not in available_names or not self.available_for(turn):
             return ()
         return (
-            "Voor directe vragen over kamertemperaturen, thermostaten, luchtvochtigheid, sensoren, weer, "
-            "lampen (aan/uit/dimmen/kleur), scènes, mediaspelers of bestaande automatiseringen gebruik je "
-            "direct `control_or_read_smart_home` in deze beurt — delegeer dit NIET naar `start_digital_work` "
-            "en roep niet eerst `read_home_assistant_inventory` aan. Voor het aanmaken van één nieuwe "
-            "Home Assistant-automatisering gebruik je direct `create_home_assistant_state_automation` of "
-            "`create_home_assistant_advanced_state_automation`.",
+            "Kies uit actuele Home Assistant-acties op basis van de betekenis van de vraag. "
+            "Gebruik control_or_read_smart_home direct bij huisstatus: read_climate voor temperatuur, "
+            "read_status met het relevante domain en eventueel een toestandfilter voor apparaten of huidig lokaal weer, "
+            "en read_presence voor de geaggregeerde thuisindicatie. Target selecteert een genoemde kamer of entiteit; "
+            "gebruik geen effect voor een vraag die alleen leest. Gebruik geen inventaris of achtergrondtaak als "
+            "de aangeboden actie de vraag rechtstreeks kan beantwoorden. Als het om een voorspelling op de "
+            "locatie van de installatie gaat, gebruik indien beschikbaar de Home Assistant API-response-service "
+            "weather/get_forecasts; gebruik geen actuele stand als voorspelling. Een expliciet genoemde andere "
+            "plaats hoort bij een publieke bron, niet bij het weer van thuis.",
         )
 
     def contact_reply_allowed(self, turn: Any, receipt: ConversationActionReceipt) -> bool:
@@ -269,6 +281,18 @@ class SmartHomeFastActions:
 
         op = str(args.get("operation") or "")
         auto_act = str(args.get("automation_action") or "list")
+        if op == "read_presence" and (
+            getattr(turn.audience, "kind", None) != "private_person" or not self._principal_in_allowlist(turn)
+        ):
+            raise ConversationConflict("Presence requires private household authority")
+        if op == "read_presence" and any(value is not None for key, value in args.items() if key != "operation"):
+            raise ConversationActionInputRejected(("operation",), prompt="Presence only supports aggregate household status.")
+        if op == "read_status" and (
+            (args.get("domain") is not None and
+             (not isinstance(args["domain"], str) or args["domain"] not in _READABLE_DOMAINS))
+            or args.get("state") not in (None, "on", "off")
+        ):
+            raise ConversationActionInputRejected(("domain", "state"))
         if op == "list_or_toggle_automation" and not self._principal_in_allowlist(turn):
             raise ConversationConflict("Automation inventory and control require an authorized household/owner principal")
         if (op in {"set_climate", "control_lights", "activate_scene", "control_media"} or (op == "list_or_toggle_automation" and auto_act != "list")) and not self._is_authorized(turn, write_effect=True):
@@ -345,16 +369,39 @@ class SmartHomeFastActions:
                 self._ha_request("POST", "/api/services/climate/set_temperature", {"entity_id": chosen_id, "temperature": round(parsed_temp * 2.0) / 2.0})
             return ConversationActionReceipt(call, {"status": "verified", "operation": "set_climate", "climate": _safe_summary(self._fetch_entity_state(chosen_id) or candidates[0])})
 
+        if op == "read_presence":
+            # Never return a person's name, zone, coordinates or tracker attributes.
+            indications = [r.get("state") for r in states if str(r["entity_id"]).startswith("person.")]
+            at_home = indications.count("home")
+            unknown = sum(not isinstance(v, str) or v in {"unknown", "unavailable", ""} for v in indications)
+            return ConversationActionReceipt(call, {
+                "status": "verified" if len(indications) > unknown else "unavailable",
+                "operation": op, "tracked_people": len(indications), "home_indications": at_home,
+                "unknown_indications": unknown, "coverage": "configured_person_entities_only",
+            })
+
         if op == "read_status":
-            matched = [
-                (_matches_entity(r, raw_needle, tokens), _safe_summary(r))
-                for r in states
-                if str(r["entity_id"]).partition(".")[0] in _READABLE_DOMAINS - _FORBIDDEN_DOMAINS
-                and str(r.get("state") or "") != "unavailable"
-            ]
-            matched = [m for m in matched if m[0] > 0]
-            matched.sort(key=lambda x: (-x[0], x[1]["entity_id"]))
-            return ConversationActionReceipt(call, {"status": "verified", "operation": "read_status", "target": raw_needle or "huis", "entities": [x[1] for x in matched[:20]]})
+            domain, state_filter = args.get("domain"), args.get("state")
+            matched = []
+            for row in states:
+                row_domain = str(row["entity_id"]).partition(".")[0]
+                if row_domain not in _READABLE_DOMAINS or (domain is not None and row_domain != domain):
+                    continue
+                score = _matches_entity(row, raw_needle, tokens) if raw_needle else 1
+                if score > 0:
+                    matched.append((score, row))
+            known = [(score, row) for score, row in matched
+                     if row.get("state") and row["state"] not in ("unknown", "unavailable")]
+            selected = [(score, _safe_summary(row)) for score, row in known
+                        if state_filter is None or row["state"] == state_filter]
+            selected.sort(key=lambda item: (-item[0], item[1]["entity_id"]))
+            return ConversationActionReceipt(call, {
+                "status": "target_not_found" if not matched else "unavailable" if not known else "verified",
+                "operation": op, "target": raw_needle or "huis", "domain": domain,
+                "state_filter": state_filter, "matched_count": len(matched),
+                "unknown_count": len(matched) - len(known), "matching_state_count": len(selected),
+                "entities": [summary for _, summary in selected[:20]],
+            })
 
         if op == "control_lights":
             if not raw_needle:
