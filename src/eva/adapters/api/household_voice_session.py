@@ -86,5 +86,6 @@ def install_household_voice_session(app: FastAPI, *, runtime, authority, work_se
         return stream_voice_turn(runtime=runtime, payload=payload, turn=turn,
                                  message_id=message_id, check=check, user_label="Spreker",
                                  admit=runtime.admit_voice_turn if personal is not None else None,
+                                 check_private_effect=check if personal is not None else None,
                                  request_identity=(lambda:verification.request(service.binding))
                                      if service is not None and verification is not None and personal is None else None)

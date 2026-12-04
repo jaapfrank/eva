@@ -24,6 +24,7 @@ from eva.adapters.api.dashboard_voice_client import DASHBOARD_VOICE_CLIENT_JS
 
 from eva.adapters.api.dashboard_access import DashboardAccess
 from eva.application.conversation import ConversationTurn, GroundedReply, silent_completion_scope
+from eva.application.private_voice_effects import private_voice_effect_scope
 from eva.application.voice import SpeechAudioChunk, admit_final_voice_turn
 from eva.contracts.voice import VoiceSession, VoiceTurn
 
@@ -263,8 +264,13 @@ class _Connection:
             turn = admit_final_voice_turn(session=self.session, turn=final)
             # Cancelling a to_thread await does not stop tools. Keep ownership until
             # respond AND the canonical memory callback finish, even on disconnect.
+            def check_private_effect() -> None:
+                if not self.connected or self.suppressed:
+                    raise ValueError("Private dashboard voice session ended")
+                self.config.check(self.session)
+
             def respond() -> GroundedReply:
-                with silent_completion_scope():
+                with silent_completion_scope(), private_voice_effect_scope(turn, check_private_effect):
                     reply = self.runtime.respond(turn)
                 self.runtime.after_response(turn, reply)
                 return reply

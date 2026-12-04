@@ -205,3 +205,51 @@ def test_voice_respond_records_voice_realtime_turn_while_work_open_does_not_doub
     assert res_denied.status_code == 403
     assert ledger.snapshot(include_external_probe=False)["symbiotic_metrics"]["turns_jaap"] == 1
 
+
+
+@pytest.mark.parametrize("private_verified", [True, False])
+def test_private_voice_effect_scope_needs_authenticated_connector_hook(private_verified):
+    from datetime import UTC, datetime
+
+    from eva.adapters.api.voice_turns import VoiceRequest, stream_voice_turn
+    from eva.application.conversation import ConversationConflict, ConversationTurn
+    from eva.application.private_voice_effects import require_current_private_voice_effect
+
+    checked = []
+    effects = []
+
+    def authorize():
+        checked.append(1)
+
+    class Runtime:
+        def respond(self, turn):
+            if private_verified:
+                require_current_private_voice_effect(turn)
+                effects.append(turn)
+            else:
+                with pytest.raises(ConversationConflict, match="verified private voice"):
+                    require_current_private_voice_effect(turn)
+            return GroundedReply(turn.conversation_id, turn.message_id, "In orde.", (),
+                                 turn.occurred_at, "test")
+
+        def after_response(self, turn, reply):
+            pass
+
+    app = FastAPI()
+
+    @app.post("/stream-fixture")
+    def fixture_route(payload: VoiceRequest):
+        prefix = f"voice:{payload.session_id}"
+        turn = ConversationTurn.private("tenant:001", "installation:001", "person:owner",
+            prefix, f"{prefix}:{payload.message_id}", payload.text,
+            datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        return stream_voice_turn(runtime=Runtime(), payload=payload, turn=turn,
+            message_id=lambda msg: f"{prefix}:{msg}", check=lambda: None,
+            check_private_effect=authorize if private_verified else None)
+
+    data = {**payload(), "active_work": []}
+    response = TestClient(app).post("/stream-fixture", json=data)
+    rows = [json.loads(line) for line in response.text.splitlines()]
+    assert [row["type"] for row in rows] == ["final"]
+    assert bool(checked) is private_verified
+    assert bool(effects) is private_verified

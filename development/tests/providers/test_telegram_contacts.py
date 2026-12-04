@@ -243,3 +243,89 @@ def test_existing_durable_orchestrator_replay_does_not_send_twice(monkeypatch, u
         assert first.status != "verified" and resumed.status != "verified"
     else:
         assert first.status == resumed.status == "verified"
+
+
+def _set_verified_voice_only(provider):
+    provider.authority = TelegramContactAuthority(
+        lambda source: "owner", tenant_id="11111111-1111-4111-8111-111111111111",
+        installation_id="22222222-2222-4222-8222-222222222222", owner_id="owner",
+        verified_voice_only=True,
+    )
+
+
+def test_voice_only_contact_requires_exact_live_turn_not_a_prefix(monkeypatch):
+    from eva.application.private_voice_effects import private_voice_effect_scope
+
+    provider, turn, _, calls, _ = fixture(monkeypatch)
+    _set_verified_voice_only(provider)
+    with pytest.raises(ConversationConflict, match="verified private voice"):
+        command(provider, turn, LIST, {})
+    with private_voice_effect_scope(turn, lambda: None):
+        with pytest.raises(ConversationConflict, match="verified private voice"):
+            command(provider, replace(turn, message_id="different"), LIST, {})
+        req = send_command(provider, turn)
+        dispatch = asyncio.run(provider.execute(req))
+        assert asyncio.run(provider.observe(req, dispatch)).disposition == "verified"
+    with pytest.raises(ConversationConflict, match="verified private voice"):
+        asyncio.run(provider.execute(req))
+    assert [method for method, _ in calls] == ["sendMessage"]
+
+
+def test_voice_only_contact_rechecks_session_after_preparation(monkeypatch):
+    from eva.application.private_voice_effects import private_voice_effect_scope
+
+    provider, turn, _, calls, _ = fixture(monkeypatch)
+    _set_verified_voice_only(provider)
+    active = True
+
+    def current():
+        if not active:
+            raise ValueError("fixture revoked")
+
+    with private_voice_effect_scope(turn, current):
+        req = send_command(provider, turn)
+        active = False
+        with pytest.raises(ConversationConflict, match="no longer current"):
+            asyncio.run(provider.execute(req))
+    assert calls == []
+
+
+def test_voice_only_uncertain_send_does_not_retry(monkeypatch):
+    from eva.application.private_voice_effects import private_voice_effect_scope
+
+    provider, turn, _, _, _ = fixture(monkeypatch)
+    _set_verified_voice_only(provider)
+    attempts = []
+
+    def lost(*args, **kwargs):
+        attempts.append(1)
+        raise TimeoutError("fixture simulated a lost result")
+
+    monkeypatch.setattr("eva.providers.telegram_contacts.TelegramBotApiAdapter._call", lost)
+    with private_voice_effect_scope(turn, lambda: None):
+        req = send_command(provider, turn)
+        with pytest.raises(TimeoutError):
+            asyncio.run(provider.execute(req))
+        assert asyncio.run(provider.observe(req, None)).disposition == "conflict"
+    assert attempts == [1]
+
+
+@pytest.mark.parametrize("voice_only,expected", [("true", ()), ("false", (LIST, SEND))])
+def test_voice_only_factory_has_no_worker_grants(monkeypatch, voice_only, expected):
+    for name in (
+        "EVA_TELEGRAM_BOT_TOKEN_FILE", "EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE",
+        "EVA_RUNTIME_TENANT_ID", "EVA_RUNTIME_INSTALLATION_ID", "EVA_RUNTIME_PRINCIPAL_ID",
+    ):
+        monkeypatch.setenv(name, "11111111-1111-4111-8111-111111111111")
+    monkeypatch.setenv("EVA_TELEGRAM_CONTACTS_ENABLED", "true")
+    monkeypatch.setenv("EVA_TELEGRAM_CONTACTS_VERIFIED_VOICE_ONLY", voice_only)
+    monkeypatch.setattr("eva.providers.telegram_contacts.read_runtime_secret_file",
+                        lambda *_, **__: "synthetic-token")
+    monkeypatch.setattr("eva.providers.telegram_contacts.configured_private_owner_resolver",
+                        lambda *_, **__: lambda source: source.principal_id)
+    from sqlalchemy import create_engine
+
+    settings = TelegramContactsProviderFactory.load_settings()
+    engine = create_engine("postgresql+psycopg://localhost/synthetic")
+    contribution = TelegramContactsProviderFactory.build(settings, engine)
+    assert contribution.digital_action_names == expected
