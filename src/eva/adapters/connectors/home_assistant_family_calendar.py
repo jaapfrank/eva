@@ -55,8 +55,9 @@ def read_family_calendar(
     now: datetime,
     days: int = 14,
     limit: int = 1,
+    local_day: date | None = None,
 ) -> dict[str, Any]:
-    '''Fetch future, sorted events from exactly one pre-authorized entity.
+    '''Fetch upcoming events or an explicit local-day window from one authorized source.
 
     Includes only European-style dates/times as represented by the supplied
     local zone and no descriptions, locations, identifiers or other calendars.
@@ -68,8 +69,14 @@ def read_family_calendar(
     if (zone is None or now.utcoffset() is None or type(days) is not int or not 1 <= days <= 31
             or type(limit) is not int or not 1 <= limit <= 5):
         raise ValueError("Calendar query requires local time, 1..31 days and 1..5 results")
-    cutoff = now + timedelta(days=days)
-    params = urlencode({"start": now.isoformat(), "end": cutoff.isoformat()})
+    if local_day is None:
+        lower, cutoff = now, now + timedelta(days=days)
+    else:
+        if type(local_day) is not date or abs((local_day - now.date()).days) > 31:
+            raise ValueError("Calendar day is outside the bounded selection")
+        lower = datetime.combine(local_day, time.min, tzinfo=zone)
+        cutoff = datetime.combine(local_day + timedelta(days=1), time.min, tzinfo=zone)
+    params = urlencode({"start": lower.isoformat(), "end": cutoff.isoformat()})
     try:
         status, raw = request("GET", f"/api/calendars/{entity_id}?{params}", _TIMEOUT_SECONDS)
     except OSError:
@@ -90,7 +97,8 @@ def read_family_calendar(
             end, end_all_day = _calendar_time(row.get("end"), zone)
             if all_day != end_all_day or end < start:
                 raise ValueError("Invalid calendar event range")
-            if not now <= start < cutoff:
+            in_window = lower <= start < cutoff if local_day is None else start < cutoff and end > lower
+            if not in_window:
                 continue
             summary = row.get("summary")
             title = " ".join(summary.split())[:120] if isinstance(summary, str) else ""
@@ -101,4 +109,7 @@ def read_family_calendar(
     except ValueError:
         return _failure("family_calendar_invalid_response")
     results.sort(key=lambda result: result[0])
-    return {"ok": True, "events": [row for _, row in results[:limit]]}
+    output: dict[str, Any] = {"ok": True, "events": [row for _, row in results[:limit]]}
+    if local_day is not None:
+        output.update(local_date=local_day.isoformat(), truncated=len(results) > limit)
+    return output

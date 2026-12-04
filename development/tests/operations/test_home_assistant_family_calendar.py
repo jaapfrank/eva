@@ -74,3 +74,29 @@ def test_family_calendar_transport_and_payload_failure_is_not_empty(status: int,
 def test_family_calendar_successful_empty_window_is_an_empty_calendar() -> None:
     result = read_family_calendar(lambda *_: (200, b"[]"), entity_id="calendar.shared", now=NOW)
     assert result == {"ok": True, "events": []}
+
+
+def test_local_day_includes_all_day_and_overlapping_events():
+    from datetime import date
+    from zoneinfo import ZoneInfo
+    from urllib.parse import parse_qs, urlsplit
+
+    zone = ZoneInfo("Europe/Amsterdam")
+    now = datetime(2026, 12, 4, 15, 0, tzinfo=zone)
+    day = date(2026, 12, 4)
+    fixtures = [
+        {"summary": "All day", "start": {"date": "2026-12-04"}, "end": {"date": "2026-12-05"}},
+        {"summary": "In progress", "start": {"dateTime": "2026-12-04T14:00:00+01:00"},
+         "end": {"dateTime": "2026-12-04T16:00:00+01:00"}},
+        {"summary": "At midnight next day", "start": {"date": "2026-12-05"}, "end": {"date": "2026-12-06"}},
+        {"summary": "Ends at the day boundary", "start": {"date": "2026-12-03"}, "end": {"date": "2026-12-04"}},
+    ]
+
+    def source(method: str, path: str, timeout: float) -> tuple[int, bytes]:
+        assert parse_qs(urlsplit(path).query) == {
+            "start": ["2026-12-04T00:00:00+01:00"], "end": ["2026-12-05T00:00:00+01:00"]}
+        return 200, json.dumps(fixtures).encode()
+
+    output = read_family_calendar(source, entity_id="calendar.shared", now=now, local_day=day, limit=5)
+    assert [event["summary"] for event in output["events"]] == ["All day", "In progress"]
+    assert output["truncated"] is False

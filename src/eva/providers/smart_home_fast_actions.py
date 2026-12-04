@@ -7,7 +7,7 @@ or multi-round inventory discovery.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 import hashlib
 import json
 import re
@@ -54,7 +54,7 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
                 "enum": ["read_climate", "set_climate", "read_status", "read_presence", "read_family_calendar", "control_lights", "activate_scene", "control_media", "list_or_toggle_automation"],
             },
             "target": {"type": ["string", "null"], "maxLength": 120},
-            "calendar_days": {"type": ["integer", "null"], "minimum": 1, "maximum": 31},
+            "calendar_date": {"type": ["string", "null"], "maxLength": 10},
             "calendar_limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 5},
             "domain": {"type": ["string", "null"], "maxLength": 32},
             "state": {"type": ["string", "null"], "enum": ["on", "off", "toggle", None]},
@@ -210,7 +210,8 @@ class SmartHomeFastActions:
             "weather/get_forecasts; gebruik geen actuele stand als voorspelling. Een expliciet genoemde andere "
             "plaats hoort bij een publieke bron, niet bij het weer van thuis. Vermoed geen privéagenda: bij twijfel "
             "vraag of de gezinsagenda of de persoonlijke agenda is bedoeld. Kies read_family_calendar alleen "
-            "voor de gezinsagenda. Er wordt nooit een andere agenda gekozen bij ontbrekende configuratie.",
+            "voor de gezinsagenda. Kies calendar_date als lokale YYYY-MM-DD wanneer om een kalenderdag "
+            "wordt gevraagd; laat leeg voor de volgende afspraak. Kies nooit een andere agenda bij ontbrekende configuratie.",
         )
 
     def contact_reply_allowed(self, turn: Any, receipt: ConversationActionReceipt) -> bool:
@@ -323,13 +324,17 @@ class SmartHomeFastActions:
         if not self._principal_in_allowlist(turn):
             raise ConversationConflict("The family calendar requires an authorized household principal")
         if any(value is not None for key, value in args.items()
-               if key not in {"operation", "calendar_days", "calendar_limit"}):
-            raise ConversationActionInputRejected(("operation", "calendar_days", "calendar_limit"))
-        days = args.get("calendar_days")
+               if key not in {"operation", "calendar_date", "calendar_limit"}):
+            raise ConversationActionInputRejected(("operation", "calendar_date", "calendar_limit"))
+        label = args.get("calendar_date")
         limit = args.get("calendar_limit")
-        if (days is not None and (type(days) is not int or not 1 <= days <= 31)
+        if (label is not None and (not isinstance(label, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", label))
                 or limit is not None and (type(limit) is not int or not 1 <= limit <= 5)):
-            raise ConversationActionInputRejected(("calendar_days", "calendar_limit"))
+            raise ConversationActionInputRejected(("calendar_date", "calendar_limit"))
+        try:
+            local_day = date.fromisoformat(label) if isinstance(label, str) else None
+        except ValueError:
+            raise ConversationActionInputRejected(("calendar_date",)) from None
         assert self._ha is not None
         settings = self._ha
 
@@ -340,8 +345,10 @@ class SmartHomeFastActions:
 
         now = datetime.fromisoformat(turn.occurred_at.replace("Z", "+00:00")).astimezone(
             ZoneInfo(os.environ.get("EVA_CONVERSATION_TIMEZONE", "UTC")))
+        if local_day is not None and abs((local_day - now.date()).days) > 31:
+            raise ConversationActionInputRejected(("calendar_date",))
         result = read_family_calendar(request, entity_id=configured_family_calendar_entity(), now=now,
-                                      days=14 if days is None else days, limit=1 if limit is None else limit)
+                                      local_day=local_day, limit=(1 if local_day is None else 5) if limit is None else limit)
         return ConversationActionReceipt(call, {"status": "verified" if result["ok"] else "unavailable",
                                                 "operation": "read_family_calendar", **result})
 
