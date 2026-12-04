@@ -399,6 +399,23 @@ class _TelegramMagicLinkSession:
     stop_flag: bool = False
 
 
+_PAIRED_OWNER_FORMS = frozenset({"owner_pocket", "owner_browser"})
+_PAIRED_SESSION_GRANT = re.compile(r"aps_[0-9a-f]{32}")
+
+
+@dataclass(frozen=True)
+class _ApplianceDevice:
+    grant_id: str
+    label: str
+    form_factor: str
+
+
+@dataclass(frozen=True)
+class _ApplianceInvite:
+    expires_at: float
+    device: tuple[str, str] | None = None  # (label, form factor)
+
+
 class ApplianceSetupService:
     """Stateful, fail-closed backend for the 1-click character, module, and appliance wizard."""
 
@@ -435,7 +452,8 @@ class ApplianceSetupService:
         self._lock = threading.Lock()
         self._sessions: dict[str, float] = {}
         self._session_wall_expiries: dict[str, int] = {}
-        self._device_invites: dict[str, float] = {}
+        self._paired_devices: dict[str, _ApplianceDevice] = {}
+        self._device_invites: dict[str, _ApplianceInvite] = {}
         self._failed_attempts: dict[str, list[float]] = {}
         self._codex_login: _CodexLoginProcess | None = None
         self._telegram_magic: _TelegramMagicLinkSession | None = None
@@ -649,6 +667,20 @@ class ApplianceSetupService:
                 rem = exp_val - now_wall
                 self._sessions[tok_sha] = now_mono + rem
                 self._session_wall_expiries[tok_sha] = exp_val
+        # Older stores only have sessions. Keep those cookies valid, without
+        # guessing which physical device a browser cookie belongs to.
+        devices = raw.get("paired_devices")
+        if isinstance(devices, dict):
+            seen_ids: set[str] = set()
+            for tok_sha, entry in devices.items():
+                if tok_sha not in self._sessions or not isinstance(entry, dict):
+                    continue
+                grant_id, label, mode = (entry.get(k) for k in ("grant_id", "label", "form_factor"))
+                if (isinstance(grant_id, str) and _PAIRED_SESSION_GRANT.fullmatch(grant_id)
+                        and grant_id not in seen_ids and isinstance(label, str) and 0 < len(label) <= 80
+                        and isinstance(mode, str) and mode in _PAIRED_OWNER_FORMS):
+                    self._paired_devices[tok_sha] = _ApplianceDevice(grant_id, label, mode)
+                    seen_ids.add(grant_id)
 
     def _persist_sessions_unlocked(self) -> None:
         now_wall = int(time.time())
@@ -661,11 +693,20 @@ class ApplianceSetupService:
         if len(active) > 32:
             top_keys = sorted(active, key=lambda k: active[k], reverse=True)[:32]
             active = {k: active[k] for k in top_keys}
-        self._session_wall_expiries = active
+        devices = {k: v for k, v in self._paired_devices.items() if k in active}
         _write_json_private(
             self._sessions_path(),
-            {"contract": "EvaApplianceSessions/v1", "sessions": active},
+            {"contract": "EvaApplianceSessions/v1", "sessions": active, "paired_devices": {
+                k: {"grant_id": v.grant_id, "label": v.label, "form_factor": v.form_factor}
+                for k, v in devices.items()
+            }},
         )
+        # A tracked session must not stay valid without its management record
+        # when the existing retention cap or expiry removes it.
+        for key in self._paired_devices.keys() - devices.keys():
+            self._sessions.pop(key, None)
+        self._session_wall_expiries = active
+        self._paired_devices = devices
 
     def _ensure_pairing_record(self) -> dict[str, Any]:
         record = _read_json_if_present(self._pairing_path())
@@ -705,6 +746,7 @@ class ApplianceSetupService:
             for key in expired:
                 self._sessions.pop(key, None)
                 self._session_wall_expiries.pop(key, None)
+                self._paired_devices.pop(key, None)
             expiry = self._sessions.get(tok_sha)
             if expiry is None or expiry <= now:
                 return False
@@ -727,12 +769,25 @@ class ApplianceSetupService:
         except Exception:
             pass
 
-    def _issue_session_unlocked(self, now: float, *, ttl_seconds: int = _SESSION_TTL_SECONDS) -> str:
+    def _issue_session_unlocked(
+        self, now: float, *, ttl_seconds: int = _SESSION_TTL_SECONDS,
+        device: tuple[str, str] | None = None,
+    ) -> str:
         session_id = secrets.token_urlsafe(32)
         tok_sha = self._session_key_sha256(session_id)
         self._sessions[tok_sha] = now + ttl_seconds
         self._session_wall_expiries[tok_sha] = int(time.time()) + ttl_seconds
-        self._persist_sessions_unlocked()
+        if device is not None:
+            self._paired_devices[tok_sha] = _ApplianceDevice(
+                "aps_" + secrets.token_hex(16), device[0], device[1],
+            )
+        try:
+            self._persist_sessions_unlocked()
+        except (OSError, ValueError, RuntimeError):
+            self._sessions.pop(tok_sha, None)
+            self._session_wall_expiries.pop(tok_sha, None)
+            self._paired_devices.pop(tok_sha, None)
+            raise
         return session_id
 
     def exchange_loopback_session(self, *, remote_host: str | None) -> str:
@@ -774,13 +829,14 @@ class ApplianceSetupService:
                 _hash_pairing_secret(candidate, str(record["salt"])),
                 str(record["code_sha256"]),
             )
+            device = None
             if not matched:
-                expired_inv = [k for k, exp in self._device_invites.items() if exp <= now]
+                expired_inv = [k for k, inv in self._device_invites.items() if inv.expires_at <= now]
                 for k in expired_inv:
                     self._device_invites.pop(k, None)
                 for inv_code in list(self._device_invites):
                     if hmac.compare_digest(candidate, inv_code):
-                        self._device_invites.pop(inv_code, None)
+                        device = self._device_invites.pop(inv_code).device
                         matched = True
                         break
             if not matched:
@@ -804,7 +860,7 @@ class ApplianceSetupService:
                 ttl = 30 * 86400
             else:
                 ttl = _SESSION_TTL_SECONDS
-            return self._issue_session_unlocked(now, ttl_seconds=ttl)
+            return self._issue_session_unlocked(now, ttl_seconds=ttl, device=device)
 
     # ------------------------------------------------------------------
     # Persistent wizard state helpers
@@ -3137,6 +3193,22 @@ class ApplianceSetupService:
             if isinstance(g, dict) and g.get("status") == "active"
         ]
 
+    def _device_grants_list(self) -> list[dict[str, Any]]:
+        # The management ID is independent of the cookie and its digest.
+        with self._lock:
+            now = self._clock()
+            wall_now = int(time.time())
+            owner_devices = [
+                {"grant_id": row.grant_id, "label": row.label, "form_factor": row.form_factor,
+                 "status": "active",
+                 "expires_at": datetime.fromtimestamp(
+                     self._session_wall_expiries[key], UTC
+                 ).isoformat().replace("+00:00", "Z")}
+                for key, row in self._paired_devices.items()
+                if self._sessions.get(key, 0) > now and self._session_wall_expiries.get(key, 0) > wall_now
+            ]
+        return owner_devices + self._holostage_grants_list()
+
     def contact_hub_snapshot(self, *, base_origin: str | None = None) -> dict[str, Any]:
         primary_origin, all_origins = self._preferred_lan_origin(base_origin)
         tg_state = self.poll_telegram_magic_link()
@@ -3148,7 +3220,7 @@ class ApplianceSetupService:
             "owner_name": state["profile"].get("owner_name", "Jaap"),
             "family_members": list(state["profile"].get("family_members") or []),
             "eva_name": self._load_character().get("display_name", "Eva"),
-            "device_grants": self._holostage_grants_list(),
+            "device_grants": self._device_grants_list(),
             "telegram": {
                 "bot_username": state["modules"]["telegram"].get("bot_username", ""),
                 "token_saved": (self._secrets_dir() / "telegram-bot-token").is_file(),
@@ -3163,6 +3235,7 @@ class ApplianceSetupService:
         redirect_path: str,
         label: str,
         issue_owner_session: bool = False,
+        owner_form: str | None = None,
         cookie_ttl_s: int = 30 * 86400,
         ttl_s: float = 300.0,
     ) -> str:
@@ -3184,6 +3257,7 @@ class ApplianceSetupService:
                 "redirect_path": redirect_path,
                 "label": label,
                 "issue_owner_session": bool(issue_owner_session),
+                "owner_form": owner_form,
                 "cookie_ttl_s": int(cookie_ttl_s),
                 "expires_at": now_c + ttl_s,
             }
@@ -3220,8 +3294,10 @@ class ApplianceSetupService:
             self._failed_attempts.pop(client_key, None)
             session_id = ""
             if rec.get("issue_owner_session"):
+                mode = rec.get("owner_form")
+                form = (str(rec["label"]), mode) if isinstance(mode, str) and mode in _PAIRED_OWNER_FORMS else None
                 session_id = self._issue_session_unlocked(
-                    now_c, ttl_seconds=int(rec.get("cookie_ttl_s") or 30 * 86400)
+                    now_c, ttl_seconds=int(rec.get("cookie_ttl_s") or 30 * 86400), device=form,
                 )
         return {
             "ok": True,
@@ -3240,18 +3316,19 @@ class ApplianceSetupService:
         if not label:
             label = "Mijn Telefoon"
 
-        if mode in {"owner_browser", "owner_pocket"}:
+        if mode in _PAIRED_OWNER_FORMS:
             alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
             prefix = "EVA-PKT-" if mode == "owner_pocket" else "EVA-DEV-"
             code = prefix + "".join(secrets.choice(alphabet) for _ in range(10))
             with self._lock:
-                self._device_invites[code] = self._clock() + 900.0
+                self._device_invites[code] = _ApplianceInvite(self._clock() + 900.0, (label, mode))
             suffix = f"/pair?pocket=1#{code}" if mode == "owner_pocket" else f"/pair#{code}"
             url = f"{primary_origin}{suffix}"
             short_code = self._issue_short_pair_code(
                 redirect_path="/?pocket=1" if mode == "owner_pocket" else "/",
                 label=label,
                 issue_owner_session=True,
+                owner_form=mode,
                 cookie_ttl_s=30 * 86400,
             )
             return {
@@ -3264,7 +3341,7 @@ class ApplianceSetupService:
                 "alternate_urls": [f"{orig}{suffix}" for orig in all_origins],
                 "qr_svg": render_qr_svg(url),
                 "expires_in_minutes": 15,
-                "device_grants": self._holostage_grants_list(),
+                "device_grants": self._device_grants_list(),
             }
 
         if mode not in {"pocket", "unifi_screen", "tv_cast", "cockpit"}:
@@ -3328,13 +3405,32 @@ class ApplianceSetupService:
             "alternate_urls": [f"{orig}{pair_path}" for orig in all_origins],
             "qr_svg": render_qr_svg(url),
             "grant": grant_info,
-            "device_grants": self._holostage_grants_list(),
+            "device_grants": self._device_grants_list(),
         }
 
     def revoke_device_pairing(self, grant_id: str) -> dict[str, Any]:
         clean_id = str(grant_id).strip()
         if not clean_id:
             raise ApplianceSetupError("grant_id ontbreekt")
+        if _PAIRED_SESSION_GRANT.fullmatch(clean_id):
+            with self._lock:
+                for key, row in self._paired_devices.items():
+                    if row.grant_id != clean_id:
+                        continue
+                    expiry = self._sessions.pop(key)
+                    wall_expiry = self._session_wall_expiries.pop(key)
+                    revoked = self._paired_devices.pop(key)
+                    try:
+                        self._persist_sessions_unlocked()
+                    except (OSError, ValueError, RuntimeError):
+                        self._paired_devices[key] = revoked
+                        self._sessions[key] = expiry
+                        self._session_wall_expiries[key] = wall_expiry
+                        raise
+                    break
+                else:
+                    raise ApplianceSetupError("gekoppeld apparaat niet gevonden", status_code=404)
+            return {"ok": True, "device_grants": self._device_grants_list()}
         mp_dir = _ensure_private_dir(self.runtime_root / "work" / "model-providers")
         if os.name != "nt":
             from eva.application.holostage import HoloStageManager
@@ -3348,7 +3444,7 @@ class ApplianceSetupService:
                 if isinstance(g, dict) and g.get("grant_id") == clean_id:
                     g["status"] = "revoked"
             _write_json_private(stage_file, existing_stage)
-        return {"ok": True, "device_grants": self._holostage_grants_list()}
+        return {"ok": True, "device_grants": self._device_grants_list()}
 
     def test_live_contact(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Send an immediate real greeting turn to Eva Living Core and return reply + latency."""
@@ -4684,7 +4780,7 @@ class ApplianceSetupService:
             },
             "discovered_devices": devices[:24],
             "member_welcomes": welcome_summaries[:16],
-            "device_grants": self._holostage_grants_list(),
+            "device_grants": self._device_grants_list(),
             "model": {
                 **state["model"],
                 "codex": codex_status,
@@ -9342,7 +9438,7 @@ class ApplianceSetupService:
         alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         code = "EVA-DISP-" + "".join(secrets.choice(alphabet) for _ in range(12))
         with self._lock:
-            self._device_invites[code] = self._clock() + 86400.0
+            self._device_invites[code] = _ApplianceInvite(self._clock() + 86400.0)
 
         status = self._main_display_status(state, base_origin=base_origin)
         kiosk_https_url = f"{status['https_origin']}/pair?kiosk=1#{code}"
