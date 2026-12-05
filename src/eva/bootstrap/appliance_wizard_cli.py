@@ -30,6 +30,11 @@ def _configured_pocket_browser(workspace: Path, runtime_root: Path) -> BrowserPo
     engine = None
     try:
         env = _parse_env_file(runtime_root / "runtime.env")
+        # A managed test may give Core and Wizard the same temporary host
+        # override without rewriting the existing appliance configuration.
+        opt_in = "EVA_PRIVATE_POCKET_WIZARD_WORKSPACE"
+        if opt_in in os.environ:
+            env[opt_in] = os.environ[opt_in]
         configured = Path(env.get("EVA_PRIVATE_POCKET_WIZARD_WORKSPACE", ""))
         if not configured.is_absolute() or configured.resolve() != workspace.resolve():
             return None

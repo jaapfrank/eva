@@ -152,7 +152,13 @@ def test_managed_wizard_loads_the_same_explicit_workspace_without_network(tmp_pa
         }
         (runtime / "runtime.env").write_text("".join(f"{key}={value}\n" for key, value in config.items()))
 
+    monkeypatch.delenv("EVA_PRIVATE_POCKET_WIZARD_WORKSPACE", raising=False)
     write_env()
+    assert cli._configured_pocket_browser(workspace, runtime) is None
+    with monkeypatch.context() as temporary:
+        temporary.setenv("EVA_PRIVATE_POCKET_WIZARD_WORKSPACE", str(workspace))
+        assert cli._configured_pocket_browser(workspace, runtime) is not None
+        assert cli._configured_pocket_browser(tmp_path / "other", runtime) is None
     assert cli._configured_pocket_browser(workspace, runtime) is None
     write_env(EVA_PRIVATE_POCKET_WIZARD_WORKSPACE=str(workspace))
     assert cli._configured_pocket_browser(workspace, runtime) is not None
