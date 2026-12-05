@@ -52,3 +52,26 @@ Schrijf `deploy\appliance\eva-usb-output\eva2-hp-mini-autoinstall.iso` met **Ruf
 | `eva2-local-hindsight` (Docker) | `:44672` (loopback) | Langetermijngeheugen (Hindsight) |
 
 *Oudere Managed-B/LiveKit-modules (`start-installer.py`, `installer_wizard.py`, `eva.voice_service`, `deploy/dashboard/holostage-lan.mjs`) blijven alleen staan voor historische release-bewijzen en worden door de appliance-services niet gestart.*
+
+## Privé Eva Pocket met Telegram
+
+Deze opt-in is voor een beheerde Linux/WSL-appliance met de ingebouwde Telegram-poller,
+een geverifieerde Telegram-eigenaarschat en het HTTPS-Pocket-scherm. Zet in de bestaande
+`runtime.env` de expliciete instelling `EVA_PRIVATE_POCKET_WIZARD_WORKSPACE` op exact
+dezelfde absolute privé-map als de `--workspace` van de Wizard. Gebruik niet een
+geraden standaardpad voor een bestaande installatie. Laat voor de beperkte Pocket-modus
+`EVA_TELEGRAM_CONTACTS_ENABLED` ongezet; een expliciete `false` blijft gerespecteerd.
+Er is geen reden de algemene Telegram-contactmodus in te schakelen.
+
+Pas na de gebruikelijke, geplande herstart van Core en Wizard: open Eva Pocket
+via HTTPS, ga in Regie naar **Privé op deze telefoon**, vraag de eenmalige code aan
+en plak de opdracht alleen in je eigen privéchat met Eva in Telegram. Controleer
+de status na terugkeer, en start daarna een nieuw Live Gesprek op diezelfde telefoon.
+Dit maakt een bestaand gekoppeld toestel nooit automatisch privé. De kortste
+geldigheid van koppeling en privébevestiging geldt; intrekken blokkeert ook een
+nog niet uitgevoerde actie in een bestaand gesprek. Een bestaande algemene Telegram-
+of schermkoppeling geeft geen toegang tot deze route.
+
+Een bevestigde aflevering betekent dat Telegram het bericht heeft geaccepteerd;
+dat zegt niet dat de ontvanger het heeft gelezen. Stuur bij een onzekere uitkomst
+niet automatisch opnieuw.

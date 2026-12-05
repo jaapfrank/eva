@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import asyncio
 import os
+from pathlib import Path
 
 from eva.adapters.connectors.telegram import TelegramBotApiAdapter, TelegramProactiveDelivery
 from eva.adapters.credentials.runtime_files import read_runtime_secret_file
@@ -35,9 +36,11 @@ def _source(turn):
 
 
 class TelegramContactAuthority:
-    def __init__(self, resolver, *, tenant_id, installation_id, owner_id, verified_voice_only=False):
+    def __init__(self, resolver, *, tenant_id, installation_id, owner_id,
+                 verified_voice_only=False, pocket_only=False):
         self.resolver, self.owner_id = resolver, owner_id
-        self.verified_voice_only = verified_voice_only
+        self.verified_voice_only = verified_voice_only or pocket_only
+        self.pocket_only = pocket_only
         self.scope = external_timeline_scope(tenant_id, installation_id, "Telegram owner scope required")
 
     def authorize_turn(self, turn):
@@ -45,6 +48,8 @@ class TelegramContactAuthority:
                 or turn.observation_binding is not None
                 or turn.conversation_id.startswith("initiative-task:")):
             raise ConversationConflict("Telegram contact requires the current private owner instruction")
+        if self.pocket_only and not turn.conversation_id.startswith("voice:pocket:"):
+            raise ConversationConflict("Telegram contact requires the current private Pocket turn")
         if self.verified_voice_only:
             require_current_private_voice_effect(turn)
 
@@ -216,6 +221,7 @@ class TelegramContactSettings:
     installation_id: str
     owner_id: str
     verified_voice_only: bool = False
+    pocket_only: bool = False
 
 
 class TelegramContactsProviderFactory:
@@ -229,19 +235,25 @@ class TelegramContactsProviderFactory:
     @staticmethod
     def load_settings():
         enabled = os.environ.get("EVA_TELEGRAM_CONTACTS_ENABLED", "").strip().lower()
-        if enabled in {"", "false"}:
+        pocket_only = enabled == "" and Path(
+            os.environ.get("EVA_PRIVATE_POCKET_WIZARD_WORKSPACE", "").strip()
+        ).is_absolute()
+        if enabled == "false" or (enabled == "" and not pocket_only):
             return None
-        if enabled != "true":
+        if not pocket_only and enabled != "true":
             raise RuntimeError("Telegram contacts enable setting is invalid")
         values = [os.environ.get(name, "").strip() for name in (
             "EVA_TELEGRAM_BOT_TOKEN_FILE", "EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE",
             "EVA_RUNTIME_TENANT_ID", "EVA_RUNTIME_INSTALLATION_ID", "EVA_RUNTIME_PRINCIPAL_ID")]
         if not all(values):
+            if pocket_only:
+                return None
             raise RuntimeError("Telegram contacts require existing token, bindings and private owner")
         voice_only = os.environ.get("EVA_TELEGRAM_CONTACTS_VERIFIED_VOICE_ONLY", "").strip().lower()
         if voice_only not in {"", "false", "true"}:
             raise RuntimeError("Telegram contacts verified voice setting is invalid")
-        return TelegramContactSettings(*values, verified_voice_only=voice_only == "true")
+        return TelegramContactSettings(*values, verified_voice_only=pocket_only or voice_only == "true",
+                                       pocket_only=pocket_only)
 
     @staticmethod
     def build(settings, engine):
@@ -251,7 +263,7 @@ class TelegramContactsProviderFactory:
             raise RuntimeError("Telegram contacts require current private owner authority")
         authority = TelegramContactAuthority(resolver, tenant_id=settings.tenant_id,
             installation_id=settings.installation_id, owner_id=settings.owner_id,
-            verified_voice_only=settings.verified_voice_only)
+            verified_voice_only=settings.verified_voice_only, pocket_only=settings.pocket_only)
         credential = lambda: read_runtime_secret_file(settings.token_file, setting_name="EVA_TELEGRAM_BOT_TOKEN_FILE")
         adapter = TelegramContacts(authority=authority, load_source=_SourceTurnLoader(engine, authority),
             bindings=lambda: load_principal_bindings(settings.bindings_file), credential=credential,
@@ -260,7 +272,8 @@ class TelegramContactsProviderFactory:
                 "tenant": settings.tenant_id, "installation": settings.installation_id,
                 "owner": settings.owner_id, "credential_sha256": canonical_sha256(credential()),
                 "bindings_file": settings.bindings_file,
-                **({"verified_voice_only": True} if settings.verified_voice_only else {})}))
+                **({"verified_voice_only": True} if settings.verified_voice_only else {}),
+                **({"pocket_only": True} if settings.pocket_only else {})}))
         return ProviderContribution(provider_id="telegram_contacts", conversation_tools=adapter.conversation_tools(),
             external_tools=(PostgresExternalConversationTools(engine, adapter, adapter,
                 authorize_turn=adapter.authorize_turn, configuration_sha256=adapter.configuration_sha256),),

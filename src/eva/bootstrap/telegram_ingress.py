@@ -40,6 +40,7 @@ from eva.application.memory_audience import MemoryAudience
 from eva.application.telegram_group_consent import TelegramGroupConsentResponder
 from eva.application.telegram_ingress import (
     TELEGRAM_MAXIMUM_TEXT_CHARACTERS,
+    PocketDecision,
     TelegramCoreReply,
     TelegramInboundMessage,
     TelegramIngressWorker,
@@ -47,6 +48,7 @@ from eva.application.telegram_ingress import (
 )
 from eva.application.telegram_pairing import TelegramPairingResponder
 from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands
+from eva.bootstrap.pocket_device_approval import PocketDeviceApproval
 
 
 def _fit_text(text: str) -> str:
@@ -259,6 +261,30 @@ def _log_redacted_retry(error: BaseException) -> None:
     )
 
 
+def _pocket_confirmation_handler(
+    approval: PocketDeviceApproval, *, tenant_id: str, installation_id: str,
+) -> Callable[[TelegramInboundMessage, str], PocketDecision]:
+    """Only embedded trusted polling supplies real provider sender and chat metadata."""
+
+    def handle(message: TelegramInboundMessage, principal_id: str) -> PocketDecision:
+        if message.text is None or message.chat_id != str(message.sender_id):
+            return "invalid"
+        turn = ConversationTurn.private(
+            tenant_id=tenant_id,
+            installation_id=installation_id,
+            principal_id=principal_id,
+            conversation_id=f"telegram:{message.chat_id}",
+            message_id=f"telegram:{message.chat_id}:{message.message_id}",
+            text=message.text,
+            occurred_at=message.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        return approval.confirm_message(
+            turn, telegram_user_id=message.sender_id, chat_id=message.chat_id,
+        ) or "invalid"
+
+    return handle
+
+
 def _compose_worker(
     *,
     engine: sa.Engine,
@@ -268,6 +294,7 @@ def _compose_worker(
     pairing_secret: bytes,
     tenant_id: str,
     installation_id: str,
+    pocket_approval: PocketDeviceApproval | None = None,
 ) -> TelegramIngressWorker:
     pairing_store = PostgresTelegramPairingStore(
         engine,
@@ -305,6 +332,11 @@ def _compose_worker(
         installation_id=installation_id,
         reply_drafts=provider,
         streaming_core=core,
+        pocket_confirmation=(
+            None if pocket_approval is None else _pocket_confirmation_handler(
+                pocket_approval, tenant_id=tenant_id, installation_id=installation_id,
+            )
+        ),
     )
 
 
@@ -319,6 +351,7 @@ async def run_embedded_telegram_ingress(
     installation_id: str,
     stop_event: Event,
     pause_marker: Path | None = None,
+    pocket_approval: PocketDeviceApproval | None = None,
 ) -> None:
     """Run aiogram-backed Telegram polling inside ``eva2-local-core`` lifespan."""
     pairing_secret = read_runtime_secret_file(
@@ -355,6 +388,7 @@ async def run_embedded_telegram_ingress(
                     pairing_secret=pairing_secret,
                     tenant_id=tenant_id,
                     installation_id=installation_id,
+                    pocket_approval=pocket_approval,
                 )
                 loaded_mtime = cur_mtime
             await asyncio.to_thread(worker.run_once_interruptible, stop_event)

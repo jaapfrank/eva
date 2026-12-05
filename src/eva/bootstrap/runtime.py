@@ -2309,6 +2309,8 @@ def create_runtime_app() -> FastAPI:
         browser_session=browser_session_from_environment(),
         component_observer=configured_component_observer(),
     )
+    from eva.bootstrap.appliance_mcp_gateway_cli import install_runtime_pocket_voice
+    install_runtime_pocket_voice(app, engine=engine, runtime=runtime, settings=settings)
     if household_voice is not None and settings.household_voice_session_enabled:
         from eva.adapters.model.openai_codex_provider import warm_codex_dependencies
         warm_codex_dependencies()

@@ -1,10 +1,13 @@
 """The Contact/Family device list tracks redeemed browser and Pocket sessions."""
 import json
 from pathlib import Path
+from uuid import UUID
 
 from fastapi.testclient import TestClient
 
 from eva.adapters.api.appliance_wizard import create_appliance_wizard_app
+from eva.bootstrap.pocket_device_approval import current_appliance_pocket_pairing_loader
+from eva.operations.appliance_pocket_pairing import CurrentOwnerPocketPairings
 from eva.operations.appliance_setup import ApplianceSetupService
 
 
@@ -96,3 +99,28 @@ def test_legacy_cookie_survives_without_inventing_a_device_label(tmp_path: Path)
     restarted = _client(_service(tmp_path), cookie)
     assert restarted.get(STATUS).status_code == 200
     assert restarted.get(CONTACT).json()["device_grants"] == []
+
+
+def test_core_pairing_reader_observes_real_wizard_pair_and_revoke(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    reader = CurrentOwnerPocketPairings(tmp_path / "workspace")
+    load_core_pairing = current_appliance_pocket_pairing_loader(reader)
+    owner = _client(service)
+    pocket = _client(service)
+    assert owner.post(PAIR, json={"code": service.initial_pairing_code()}).status_code == 204
+    assert reader.for_browser(owner.cookies[COOKIE]) is None
+
+    generated = owner.post(CONTACT + "/device", json={"label": "Phone", "mode": "owner_pocket"}).json()
+    assert pocket.post(PAIR, json={"code": generated["url"].split("#", 1)[1]}).status_code == 204
+    cookie = pocket.cookies[COOKIE]
+    record = reader.for_browser(cookie)
+    assert record is not None
+    device = UUID(hex=record.grant_id.removeprefix("aps_"))
+    pairing = load_core_pairing(device)
+    assert pairing is not None and pairing.device_id == device
+
+    revoke = owner.post(CONTACT + "/device/" + record.grant_id + "/revoke", json={})
+    assert revoke.status_code == 200
+    assert reader.for_browser(cookie) is None
+    assert load_core_pairing(device) is None
+    assert pocket.get(STATUS).status_code == 401
