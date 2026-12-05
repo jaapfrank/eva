@@ -19,6 +19,7 @@ from typing import Literal
 from uuid import UUID
 
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 
 from eva.adapters.postgres.operational_timeline import (
     CheckpointConflict,
@@ -28,6 +29,7 @@ from eva.adapters.postgres.operational_timeline import (
     external_timeline_scope,
 )
 from eva.application.conversation import ConversationTurn
+from eva.application.pocket_browser import PocketBrowserRejected
 from eva.application.telegram_ingress import PocketDecision, is_pocket_confirmation
 from eva.contracts.base import JsonValue
 from eva.operations.appliance_pocket_pairing import CurrentOwnerPocketPairings
@@ -362,3 +364,70 @@ class PocketDeviceApproval:
             pairing.device_id, pairing_digest, owner_digest,
             min(state.deadline, pairing.expires_at),
         )
+
+
+class BrowserPocketApproval:
+    """Resolve the actual cookie afresh, never a browser-provided device ID."""
+
+    def __init__(self, records: CurrentOwnerPocketPairings, approval: PocketDeviceApproval) -> None:
+        self._records = records
+        self._approval = approval
+
+    def _pairing(self, cookie: str | None) -> PocketPairing:
+        record = self._records.for_browser(cookie)
+        if record is None:
+            raise PocketBrowserRejected("re_pair", 403)
+        try:
+            return PocketPairing.from_owner_pocket_record(
+                grant_id=record.grant_id, form_factor="owner_pocket", expires_at_epoch=record.expires_at_epoch,
+            )
+        except PocketDeviceApprovalError as error:
+            raise PocketBrowserRejected("unavailable", 503) from error
+
+    def _check(self, pairing: PocketPairing) -> UUID:
+        try:
+            self._approval._require_pairing(pairing)
+        except PocketDeviceApprovalError as error:
+            raise PocketBrowserRejected("re_pair", 403) from error
+        try:
+            return self._approval._current_owner()
+        except (SQLAlchemyError, PocketDeviceApprovalError) as error:
+            raise PocketBrowserRejected("unavailable", 503) from error
+
+    def status(self, cookie: str | None) -> dict[str, JsonValue]:
+        pairing = self._pairing(cookie)
+        try:
+            owner = self._check(pairing)
+            current = self._approval._read(pairing.device_id)
+            if self._check(pairing) != owner:
+                raise PocketBrowserRejected("unavailable", 503)
+            if current is None:
+                return {"state": "needs_confirmation"}
+            state, values = current
+            if (state.deadline is None or self._approval._now() >= state.deadline
+                    or values["pairing_sha256"] != self._approval._pair_digest(pairing)
+                    or values["owner_binding_sha256"] != _digest("owner-binding", owner.hex)):
+                return {"state": "needs_confirmation"}
+            if state.phase == "approved":
+                grant = self._approval.require_current(pairing)
+                return {"state": "approved", "expires_at": grant.expires_at.isoformat()}
+            if state.phase in {"pending", "blocked"}:
+                return {"state": state.phase, "expires_at": min(state.deadline, pairing.expires_at).isoformat()}
+            return {"state": "needs_confirmation"}
+        except (SQLAlchemyError, PocketDeviceApprovalError) as error:
+            raise PocketBrowserRejected("unavailable", 503) from error
+
+    def begin(self, cookie: str | None) -> dict[str, JsonValue]:
+        pairing = self._pairing(cookie)
+        try:
+            owner = self._check(pairing)
+            challenge = self._approval.begin(pairing)
+            if self._check(pairing) != owner:
+                raise PocketBrowserRejected("unavailable", 503)
+        except PocketDeviceApprovalError as error:
+            # Expected contention or an existing approval; never expose storage details.
+            self._check(pairing)
+            raise PocketBrowserRejected("conflict", 409) from error
+        except SQLAlchemyError as error:
+            raise PocketBrowserRejected("unavailable", 503) from error
+        return {"state": "pending", "code": challenge.code, "expires_at": challenge.expires_at.isoformat()}

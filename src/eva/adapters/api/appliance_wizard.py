@@ -25,6 +25,7 @@ from eva.adapters.api.immersive_stage_html import (
 )
 from eva.adapters.api.wall_dashboard_html import WALL_DASHBOARD_HTML
 from eva.application.appliance_setup import ApplianceSetupPort
+from eva.application.pocket_browser import PocketBrowserPort, PocketBrowserRejected
 
 
 _SESSION_COOKIE = "eva_appliance_session"
@@ -1313,7 +1314,9 @@ _APP_HTML = """<!doctype html>
 </html>"""
 
 
-def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
+def create_appliance_wizard_app(
+    service: ApplianceSetupPort, *, pocket_approval: PocketBrowserPort | None = None,
+) -> FastAPI:
     """Create the FastAPI application for the 1-click Eva appliance & character wizard."""
     app = FastAPI(title="Eva Appliance Wizard", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -2145,6 +2148,35 @@ def create_appliance_wizard_app(service: ApplianceSetupPort) -> FastAPI:
         _require_session(request)
         _require_same_origin(request)
         return await _acall(service.save_realtime_voice_preference, await _read_json(request))
+
+    async def _pocket_question(request: Request, *, begin: bool) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        if request.url.scheme != "https":
+            raise HTTPException(status_code=403, detail="Pocket-bevestiging vereist HTTPS")
+        # No body, query parameter, or device ID is authority. Require an
+        # explicit same-origin Origin header for the state-changing request.
+        if begin:
+            if not request.headers.get("origin") or not request.headers.get("host"):
+                raise HTTPException(status_code=403, detail="herkomst geweigerd")
+            if await _read_json(request, max_bytes=1024):
+                raise HTTPException(status_code=400, detail="Geen Pocket-invoer verwacht")
+        if pocket_approval is None:
+            return JSONResponse({"state": "unavailable"}, status_code=503, headers=_SECURITY_HEADERS)
+        try:
+            action = pocket_approval.begin if begin else pocket_approval.status
+            payload = await asyncio.to_thread(action, request.cookies.get(_SESSION_COOKIE))
+        except PocketBrowserRejected as error:
+            return JSONResponse({"state": error.state}, status_code=error.status_code, headers=_SECURITY_HEADERS)
+        return JSONResponse(payload, status_code=201 if begin else 200, headers=_SECURITY_HEADERS)
+
+    @app.get("/internal/v1/appliance/pocket/private")
+    async def get_pocket_private(request: Request) -> JSONResponse:
+        return await _pocket_question(request, begin=False)
+
+    @app.post("/internal/v1/appliance/pocket/private")
+    async def post_pocket_private(request: Request) -> JSONResponse:
+        return await _pocket_question(request, begin=True)
 
     @app.post("/internal/v1/appliance/living/realtime/webrtc")
     async def post_living_realtime_webrtc(request: Request) -> JSONResponse:
