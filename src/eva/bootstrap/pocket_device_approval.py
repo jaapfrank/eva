@@ -30,6 +30,7 @@ from eva.adapters.postgres.operational_timeline import (
 from eva.application.conversation import ConversationTurn
 from eva.application.telegram_ingress import PocketDecision, is_pocket_confirmation
 from eva.contracts.base import JsonValue
+from eva.operations.appliance_pocket_pairing import CurrentOwnerPocketPairings
 
 
 _CHALLENGE_TTL = timedelta(minutes=5)
@@ -85,6 +86,20 @@ class PocketPrivateDeviceGrant:
 
 PairingLoader = Callable[[UUID], PocketPairing | None]
 TelegramOwnerVerifier = Callable[[ConversationTurn, int, str], UUID | None]
+
+
+def current_appliance_pocket_pairing_loader(records: CurrentOwnerPocketPairings) -> PairingLoader:
+    """Use only the Wizard's current persisted records as Core pairing authority."""
+
+    def load(device_id: UUID) -> PocketPairing | None:
+        record = records.for_device(device_id)
+        if record is None:
+            return None
+        return PocketPairing.from_owner_pocket_record(
+            grant_id=record.grant_id, form_factor="owner_pocket",
+        )
+
+    return load
 
 
 def _digest(kind: str, value: str) -> str:
