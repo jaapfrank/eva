@@ -126,3 +126,36 @@ def test_actual_embedded_lifespan_wires_only_opted_in_pocket(authority, tmp_path
         assert approval._load_pairing(uuid4()) is None
     else:
         assert approval is None
+
+def test_managed_wizard_loads_the_same_explicit_workspace_without_network(tmp_path, monkeypatch, authority):
+    from eva.bootstrap import appliance_wizard_cli as cli
+
+    engine, resolver, _, _, _, turn = authority
+    workspace = tmp_path / "existing-nondefault-workspace"
+    runtime = tmp_path / "runtime"
+    workspace.mkdir()
+    runtime.mkdir()
+    secret = runtime / "synthetic-secret"
+    secret.write_text("postgresql://localhost/synthetic")
+    secret.chmod(0o600)
+    monkeypatch.setattr(cli, "configured_private_owner_resolver", lambda *_a, **_kw: resolver)
+    monkeypatch.setattr(cli.sa, "create_engine", lambda *_a, **_kw: engine)
+
+    def write_env(**changes):
+        config = {**{k: str(secret) for k in (
+            "EVA_TELEGRAM_BOT_TOKEN_FILE", "EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE",
+            "EVA_TELEGRAM_PAIRING_SECRET_FILE", "EVA_DATABASE_DSN_FILE",
+        )},
+            "EVA_RUNTIME_TENANT_ID": turn().tenant_id,
+            "EVA_RUNTIME_INSTALLATION_ID": turn().installation_id,
+            **changes,
+        }
+        (runtime / "runtime.env").write_text("".join(f"{key}={value}\n" for key, value in config.items()))
+
+    write_env()
+    assert cli._configured_pocket_browser(workspace, runtime) is None
+    write_env(EVA_PRIVATE_POCKET_WIZARD_WORKSPACE=str(workspace))
+    assert cli._configured_pocket_browser(workspace, runtime) is not None
+    assert cli._configured_pocket_browser(tmp_path / "other", runtime) is None
+    write_env(EVA_PRIVATE_POCKET_WIZARD_WORKSPACE=str(workspace), EVA_EMBEDDED_TELEGRAM_ENABLED="false")
+    assert cli._configured_pocket_browser(workspace, runtime) is None

@@ -84,7 +84,9 @@ from eva.operations.appliance_mcp_gateway import (
     detect_local_unifi_console,
     ensure_gateway_runtime_files,
 )
+from eva.operations.appliance_pocket_voice import PocketVoiceHandoff
 from eva.operations.appliance_realtime_voice import (
+    current_codex_voice_call,
     REALTIME_MODEL_CATALOG,
     SUPPORTED_LANGUAGES_PUBLIC,
     RealtimeVoiceHub,
@@ -458,6 +460,7 @@ class ApplianceSetupService:
         self._codex_login: _CodexLoginProcess | None = None
         self._telegram_magic: _TelegramMagicLinkSession | None = None
         self._pairing_code_plain: str | None = None
+        self.private_pocket_handoff: PocketVoiceHandoff | None = None
         self._realtime_hub = RealtimeVoiceHub(
             self.runtime_root,
             delegated_turn_handler=self._execute_codex_voice_delegation,
@@ -8645,7 +8648,8 @@ class ApplianceSetupService:
         return ""
 
     def start_realtime_webrtc_session(
-        self, payload: Mapping[str, Any], *, base_origin: str | None = None
+        self, payload: Mapping[str, Any], *, base_origin: str | None = None,
+        private_pocket_cookie: str | None = None,
     ) -> dict[str, Any]:
         _ = base_origin
         if bool(payload.get("for_live_call", True)):
@@ -8660,7 +8664,7 @@ class ApplianceSetupService:
         snap = self._fast_realtime_stage_snapshot(state)
         lease_path = self.runtime_root / "model-lease" / "auth.json"
         try:
-            return self._realtime_hub.negotiate_openai_or_codex_webrtc(
+            response = self._realtime_hub.negotiate_openai_or_codex_webrtc(
                 offer_sdp=offer_sdp,
                 model=req_model,
                 voice=req_voice,
@@ -8669,11 +8673,18 @@ class ApplianceSetupService:
                 codex_lease_path=lease_path,
                 codex_fallback_auth_path=self.codex_auth_file,
             )
+            if (self.private_pocket_handoff is not None and private_pocket_cookie
+                    and response.get("backend") == "chatgpt_codex_webrtc"
+                    and bool(payload.get("for_live_call", True))):
+                self.private_pocket_handoff.bind(str(response.get("session_id") or ""), private_pocket_cookie)
+            return response
         except (ValueError, RuntimeError, TimeoutError) as exc:
             raise ApplianceSetupError(str(exc), status_code=502) from exc
 
     def stop_realtime_voice_session(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         sid = str(payload.get("session_id") or "").strip() or None
+        if sid and self.private_pocket_handoff is not None:
+            self.private_pocket_handoff.revoke(sid)
         return self._realtime_hub.stop_session(sid)
 
     def _append_stage_broadcast_event(
@@ -8708,11 +8719,44 @@ class ApplianceSetupService:
             ][-32:]
         return entry
 
+    def _send_pocket_voice_to_core(self, ticket: str, text: str) -> str:
+        # Dedicated internal destination; never forward a bearer through the
+        # public Dashboard proxy or follow redirects.
+        core = urlsplit(self.core_base_url)
+        if (core.scheme != "http" or core.hostname not in {"127.0.0.1", "::1"}
+                or core.username or core.password or core.path not in {"", "/"}):
+            raise ValueError("Invalid local Pocket Core destination")
+        conn = http.client.HTTPConnection(core.hostname, core.port or 80, timeout=100)
+        try:
+            conn.request("POST", "/internal/v1/pocket-voice/turn",
+                body=json.dumps({"text": text}, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": "Bearer " + ticket})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise RuntimeError("Pocket voice result is not confirmed")
+            result = json.loads(response.read(24577))
+            reply = result.get("text") if isinstance(result, dict) else None
+            if not isinstance(reply, str) or not reply:
+                raise ValueError("Pocket voice reply unavailable")
+            return reply
+        finally:
+            conn.close()
+
     def _execute_codex_voice_delegation(self, text: str) -> str:
         """Bridge Codex v3 WebRTC voice delegation into FastPath + Living Core with `<2.6s` async spoken ack."""
         clean = str(text or "").strip()
         if not clean:
             return "Sorry, ik verstond je net niet helemaal. Kun je dat nog eens zeggen?"
+        call = current_codex_voice_call()
+        if call is not None and self.private_pocket_handoff is not None:
+            try:
+                private_text = clean[:1800]
+                with self.private_pocket_handoff.issue(call, private_text) as ticket:
+                    if ticket is not None:
+                        # Return over the same authenticated voice call, never the shared broadcast ring.
+                        return self._send_pocket_voice_to_core(ticket, private_text)
+            except (OSError, RuntimeError, ValueError):
+                return "Ik kan niet bevestigen wat er met je privéopdracht is gebeurd."
         speaker_match = self._recent_live_speaker_match(max_age_s=28.0)
         origin_client_id = self._get_active_voice_client()
         ctx_rows = self._recent_voice_turns(max_rows=4, max_age_s=1200.0)

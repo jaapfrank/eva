@@ -688,6 +688,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       width: 48px; height: 48px; font-size: 1.25rem;
     }
 
+    #pocket-private-panel[hidden], #pocket-private-panel [hidden] { display: none !important; }
     /* Unified Eva Pocket Mobile Mode (/?pocket=1) */
     body.pocket-mode #btn-main-display,
     body.pocket-mode #btn-screen-share,
@@ -784,6 +785,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       <button type="button" class="pill active-cyan" id="mob-btn-audio">🔊 <span id="mob-audio-lbl">Stem aan</span></button>
       <button type="button" class="pill" id="mob-btn-guest">🥂 <span id="mob-guest-lbl">Visite</span></button>
     </div>
+    <details id="pocket-private-panel" hidden>
+      <summary>Privé op deze telefoon</summary>
+      <p id="pocket-private-status" role="status" aria-live="polite"></p>
+      <button type="button" class="pill" id="pocket-private-begin" hidden>Maak bevestigingscode</button>
+      <p id="pocket-private-instructions" hidden>Plak dit alleen in je eigen privéchat met Eva in Telegram:</p>
+      <code id="pocket-private-command" style="overflow-wrap:anywhere" hidden></code>
+      <button type="button" class="pill" id="pocket-private-copy" hidden>Kopieer opdracht</button>
+    </details>
     <div class="cmd-grid">
       <button type="button" class="pill" id="btn-smart-home" title="Koppel UniFi, Protect, Agenda, E-mail, Home Assistant of bekijk Eva's eigen vaardigheden">
         🔌 <span id="ha-hud-label">Koppelingen &amp; Kluis</span>
@@ -8147,6 +8156,114 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     if (isPocketMode) {
       document.body.classList.add('pocket-mode');
     }
+    /* POCKET_PRIVATE_UI_START */
+    if (isPocketMode) {
+      const panel = $('pocket-private-panel');
+      const status = $('pocket-private-status');
+      const begin = $('pocket-private-begin');
+      const command = $('pocket-private-command');
+      const instructions = $('pocket-private-instructions');
+      const copy = $('pocket-private-copy');
+      const path = '/internal/v1/appliance/pocket/private';
+      let busy = false;
+      let expiryTimer = null;
+      let refreshAfterBusy = false;
+      function clearCommand() {
+        clearTimeout(expiryTimer);
+        command.textContent = '';
+        command.hidden = instructions.hidden = copy.hidden = true;
+      }
+      function setState(data) {
+        const expires = Date.parse(data.expires_at || '');
+        const deadline = Number.isFinite(expires) ? new Date(expires).toLocaleString('nl-NL') : '';
+        const state = data.state;
+        if (!['pending', 'conflict'].includes(state)) clearCommand();
+        begin.hidden = state !== 'needs_confirmation';
+        switch (state) {
+          case 'needs_confirmation':
+            status.textContent = 'Bevestig deze telefoon eenmalig via je eigen Telegram-chat met Eva.';
+            break;
+          case 'approved':
+            status.textContent = deadline ? 'Privé bevestigd tot ' + deadline + '.' : 'Privé bevestigd.';
+            break;
+          case 'pending':
+            status.textContent = command.hidden
+              ? 'Er staat al een code open. Bevestig die in Telegram of wacht tot hij verloopt.'
+              : 'Wacht op je bevestiging in Telegram.';
+            break;
+          case 'blocked':
+            status.textContent = 'Deze code is geblokkeerd. Probeer het opnieuw nadat hij is verlopen.';
+            break;
+          case 're_pair':
+            status.textContent = 'Deze browser is niet meer als persoonlijke Pocket gekoppeld.';
+            break;
+          case 'conflict':
+            status.textContent = 'De status is intussen gewijzigd. Even opnieuw controleren.';
+            refreshAfterBusy = true;
+            break;
+          default:
+            status.textContent = 'Privé bevestigen is nu niet beschikbaar. Controleer het straks opnieuw.';
+        }
+        if (['pending', 'blocked'].includes(state) && Number.isFinite(expires)) {
+          clearTimeout(expiryTimer);
+          expiryTimer = setTimeout(() => {
+            clearCommand();
+            if (panel.open) refresh(false);
+          }, Math.max(1000, Math.min(300000, expires - Date.now() + 1000)));
+        }
+      }
+      async function refresh(start) {
+        if (busy) {
+          if (!start) refreshAfterBusy = true;
+          return;
+        }
+        busy = true;
+        begin.disabled = true;
+        try {
+          const options = {method: start ? 'POST' : 'GET', credentials: 'same-origin', cache: 'no-store'};
+          if (start) {
+            options.headers = {'Content-Type':'application/json'};
+            options.body = '{}';
+          }
+          const response = await fetch(path, options);
+          const data = await response.json();
+          if (response.status === 401) data.state = 're_pair';
+          if (start && response.status === 201 && /^[A-Za-z0-9_-]{38}$/.test(data.code)
+              && Date.parse(data.expires_at) > Date.now()) {
+            command.textContent = '/pocket ja ' + data.code;
+            command.hidden = instructions.hidden = copy.hidden = false;
+          }
+          setState(data);
+        } catch (_error) {
+          setState({state: 'unavailable'});
+        } finally {
+          busy = false;
+          begin.disabled = false;
+          if (refreshAfterBusy) {
+            refreshAfterBusy = false;
+            if (panel.open && start) refresh(false);
+          }
+        }
+      }
+      panel.hidden = false;
+      panel.addEventListener('toggle', () => { if (panel.open) refresh(false); });
+      document.addEventListener('visibilitychange', () => {
+        if (panel.open && document.visibilityState === 'visible') refresh(false);
+      });
+      window.addEventListener('pagehide', clearCommand);
+      begin.addEventListener('click', () => refresh(true));
+      copy.addEventListener('click', async () => {
+        try {
+          if (!command.hidden && command.textContent) {
+            await navigator.clipboard.writeText(command.textContent);
+            status.textContent = 'Opdracht gekopieerd. Open je eigen privéchat met Eva in Telegram.';
+          }
+        } catch (_error) {
+          status.textContent = 'Kopiëren lukte niet. Selecteer de opdracht hierboven om die handmatig te kopiëren.';
+        }
+      });
+    }
+    /* POCKET_PRIVATE_UI_END */
     if (isKioskMode) {
       document.body.classList.add('kiosk-mode');
       const clk = $('kiosk-clock');

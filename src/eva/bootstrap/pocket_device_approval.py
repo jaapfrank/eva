@@ -394,6 +394,14 @@ class BrowserPocketApproval:
         except (SQLAlchemyError, PocketDeviceApprovalError) as error:
             raise PocketBrowserRejected("unavailable", 503) from error
 
+    def current_voice_device(self, cookie: str) -> UUID | None:
+        """Server-only check; this never serializes a grant into the browser."""
+        try:
+            pairing = self._pairing(cookie)
+            return self._approval.require_current(pairing).device_id
+        except (SQLAlchemyError, PocketBrowserRejected, PocketDeviceApprovalError):
+            return None
+
     def status(self, cookie: str | None) -> dict[str, JsonValue]:
         pairing = self._pairing(cookie)
         try:

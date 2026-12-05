@@ -63,11 +63,11 @@ def appliance(tmp_path, monkeypatch):
         )
         return approval.confirm_message(turn, telegram_user_id=100, chat_id="100")
 
-    return service, admin, paired, client, confirm, timeline, current_owner, stamp
+    return service, admin, paired, client, confirm, timeline, current_owner, stamp, adapter
 
 
 def test_exact_paired_browser_sees_private_challenge_once_and_revocation(appliance):
-    _, admin, paired, _, confirm, timeline, _, stamp = appliance
+    _, admin, paired, _, confirm, timeline, _, stamp, _ = appliance
     phone = paired()
     first_id = admin.get(CONTACT).json()["device_grants"][0]["grant_id"]
     second = paired()
@@ -93,7 +93,7 @@ def test_exact_paired_browser_sees_private_challenge_once_and_revocation(applian
 
 
 def test_cannot_initiate_from_non_pocket_missing_origin_http_or_without_authority(appliance):
-    service, admin, paired, client, _, timeline, current_owner, _ = appliance
+    service, admin, paired, client, _, timeline, current_owner, _, _ = appliance
     phone = paired()
     laptop = paired("owner_browser")
     assert client().post(PATH, json={}).status_code == 401
@@ -113,3 +113,117 @@ def test_cannot_initiate_from_non_pocket_missing_origin_http_or_without_authorit
     assert phone.get(PATH).status_code == 503
     assert phone.post(PATH, json={}).json() == {"state": "unavailable"}
     assert timeline.rows == {}
+
+@pytest.mark.parametrize("revoke_before_dispatch", [False, True])
+def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path, monkeypatch, revoke_before_dispatch):
+    import asyncio
+    from hashlib import sha256
+    from fastapi import FastAPI
+    from eva.adapters.api.pocket_voice import install_pocket_voice
+    from eva.application.conversation import GroundedReply
+    from eva.operations.appliance_pocket_voice import PocketVoiceHandoff, confirm_pocket_voice_witness
+    from eva.operations.appliance_realtime_voice import CodexVoiceCall, _CURRENT_CODEX_VOICE_CALL
+    from eva.providers.telegram_contacts import TelegramContactAuthority
+    from tests.providers.test_telegram_contacts import fixture as telegram_fixture, send_command
+
+    service, admin, paired, _, confirm, _, _, _, approval = appliance
+    phone = paired()
+    laptop = paired("owner_browser")
+    assert confirm(phone.post(PATH, json={}).json()["code"]) == "approved"
+    grant_id = next(x["grant_id"] for x in admin.get(CONTACT).json()["device_grants"]
+        if x["form_factor"] == "owner_pocket")
+    workspace = tmp_path / "workspace"
+    workspace.chmod(0o700)
+    bridge = PocketVoiceHandoff(workspace, approval.current_voice_device)
+    monkeypatch.setattr(service, "private_pocket_handoff", bridge)
+    accepted, original, _, delivery, _ = telegram_fixture(monkeypatch)
+    transcript = original.text
+    received = []
+    observed = []
+
+    class Runtime:
+        def admit_voice_turn(self, turn):
+            return turn
+
+        def respond(self, turn):
+            received.append(turn.conversation_id)
+            accepted.load_source = lambda _source: turn
+            accepted.ensure_running = lambda _source: None
+            accepted.authority = TelegramContactAuthority(
+                lambda _: "owner", tenant_id=str(uuid4()), installation_id=str(uuid4()),
+                owner_id="owner", pocket_only=True,
+            )
+            request = send_command(accepted, turn)
+            if revoke_before_dispatch:
+                assert admin.post(CONTACT + "/device/" + grant_id + "/revoke", json={}).status_code == 200
+            dispatch = asyncio.run(accepted.execute(request))
+            proof = asyncio.run(accepted.observe(request, dispatch))
+            assert proof.disposition == "verified"
+            observed.append(dispatch.provider_ref)
+            return GroundedReply(turn.conversation_id, turn.message_id, "Telegram heeft het bericht aangenomen.",
+                (), "2026-12-05T00:00:00Z", "fixture")
+
+        def after_response(self, _turn, _reply):
+            pass
+
+    core = FastAPI(docs_url=None)
+    def claim(ticket, digest):
+        return confirm_pocket_voice_witness(workspace, ticket=ticket, digest=digest, operation="claim")
+
+    def check(ticket, digest, device):
+        assert confirm_pocket_voice_witness(workspace, ticket=ticket, digest=digest, operation="check") == device
+
+    install_pocket_voice(core, runtime=Runtime(), tenant_id="test-tenant", installation_id="test-install",
+                        principal_id="owner", claim=claim, check=check)
+    client = TestClient(core, client=("127.0.0.1", 51000))
+    seen = []
+
+    def respond_to_core(ticket, text):
+        seen.append((ticket, text))
+        result = client.post("/internal/v1/pocket-voice/turn", json={"text": text},
+                             headers={"Authorization": "Bearer " + ticket})
+        if result.status_code != 200:
+            raise RuntimeError("unconfirmed")
+        return result.json()["text"]
+
+    monkeypatch.setattr(service, "_send_pocket_voice_to_core", respond_to_core)
+    monkeypatch.setattr(service, "_find_realtime_api_key", lambda _provider: None)
+    monkeypatch.setattr(service, "_fast_realtime_stage_snapshot", lambda _state: {})
+
+    def negotiate(**kwargs):
+        return {"backend": "chatgpt_codex_webrtc", "session_id": kwargs["offer_sdp"]}
+    monkeypatch.setattr(service._realtime_hub, "negotiate_openai_or_codex_webrtc", negotiate)
+    path = "/internal/v1/appliance/living/realtime/webrtc"
+    try:
+        assert laptop.post(path, json={"offer_sdp": "desk", "private_pocket_cookie": phone.cookies[COOKIE]}).status_code == 200
+        shared_call = CodexVoiceCall("desk", lambda: None)
+        with bridge.issue(shared_call, transcript) as rejected:
+            assert rejected is None
+        assert phone.post(path, json={"offer_sdp": "phone"}).status_code == 200
+        active_call = CodexVoiceCall("phone", lambda: None)
+        with bridge.issue(active_call, transcript) as ticket:
+            assert ticket is not None
+            wrong = client.post("/internal/v1/pocket-voice/turn", json={"text": "Other words"},
+                headers={"Authorization": "Bearer " + ticket})
+            assert wrong.status_code == 403
+            assert claim(ticket, sha256(transcript.encode()).hexdigest())
+            replay = client.post("/internal/v1/pocket-voice/turn", json={"text": transcript},
+                headers={"Authorization": "Bearer " + ticket})
+            assert replay.status_code == 403
+        token = _CURRENT_CODEX_VOICE_CALL.set(active_call)
+        try:
+            reply = service._execute_codex_voice_delegation(transcript)
+        finally:
+            _CURRENT_CODEX_VOICE_CALL.reset(token)
+        assert len(received) == len(seen) == 1
+        assert received[0].startswith("voice:pocket:")
+        if revoke_before_dispatch:
+            assert "niet bevestigen" in reply
+            assert not delivery and not observed
+        else:
+            assert reply == "Telegram heeft het bericht aangenomen."
+            assert delivery == [("sendMessage", {"chat_id": "123", "disable_notification": True,
+                                                "text": "Wat wil je eten?"})]
+            assert observed == ["telegram:123:77"]
+    finally:
+        bridge.close()

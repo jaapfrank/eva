@@ -2183,10 +2183,16 @@ def create_appliance_wizard_app(
         _require_session(request)
         _require_same_origin(request)
         body = await _read_json(request, max_bytes=262_144)
+        pocket_cookie = (
+            request.cookies.get(_SESSION_COOKIE)
+            if pocket_approval is not None and request.url.scheme == "https"
+            and request.headers.get("origin") and request.headers.get("host") else None
+        )
         return await _acall(
             service.start_realtime_webrtc_session,
             body,
             base_origin=_request_origin(request),
+            **({"private_pocket_cookie": pocket_cookie} if pocket_cookie else {}),
         )
 
     @app.post("/internal/v1/appliance/living/realtime/stop")

@@ -142,6 +142,39 @@ def build_embedded_pocket_approval(
         return None
 
 
+def install_runtime_pocket_voice(app, *, engine: sa.Engine, runtime: Any, settings: Any) -> None:
+    """Compose the separate host-only route without turning on public voice effects."""
+    if (settings.background_tenant_id is None or settings.background_installation_id is None
+            or not os.environ.get("EVA_RUNTIME_PRINCIPAL_ID")
+            or os.environ.get("EVA_TELEGRAM_CONTACTS_ENABLED", "").strip().lower() == "false"):
+        return
+    from eva.adapters.api.pocket_voice import install_pocket_voice
+    from eva.operations.appliance_pocket_voice import confirm_pocket_voice_witness
+
+    approval = build_embedded_pocket_approval(
+        engine, tenant_id=settings.background_tenant_id, installation_id=settings.background_installation_id,
+    )
+    if approval is None:
+        return
+    workspace = Path(os.environ["EVA_PRIVATE_POCKET_WIZARD_WORKSPACE"].strip())
+    load = current_appliance_pocket_pairing_loader(CurrentOwnerPocketPairings(workspace))
+
+    def claim(ticket, digest):
+        return confirm_pocket_voice_witness(workspace, ticket=ticket, digest=digest, operation="claim")
+
+    def check(ticket, digest, device):
+        if confirm_pocket_voice_witness(workspace, ticket=ticket, digest=digest, operation="check") != device:
+            raise ValueError("Pocket voice device changed")
+        pairing = load(device)
+        if pairing is None:
+            raise ValueError("Pocket device is not currently paired")
+        approval.require_current(pairing)
+
+    install_pocket_voice(app, runtime=runtime, tenant_id=settings.background_tenant_id,
+        installation_id=settings.background_installation_id, principal_id=os.environ["EVA_RUNTIME_PRINCIPAL_ID"],
+        claim=claim, check=check)
+
+
 def build_core_embedded_lifespan(
     *,
     engine: sa.Engine,

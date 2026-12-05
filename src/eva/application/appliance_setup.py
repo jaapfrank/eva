@@ -533,7 +533,8 @@ class ApplianceSetupPort(Protocol):
     def save_realtime_voice_preference(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
 
     def start_realtime_webrtc_session(
-        self, payload: Mapping[str, Any], *, base_origin: str | None = None
+        self, payload: Mapping[str, Any], *, base_origin: str | None = None,
+        private_pocket_cookie: str | None = None,
     ) -> dict[str, Any]: ...
 
     def stop_realtime_voice_session(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
