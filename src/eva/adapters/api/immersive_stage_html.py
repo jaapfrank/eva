@@ -1921,7 +1921,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             model: wantModel,
             voice: wantVoice,
             client_id: evaClientId,
-            for_live_call: Boolean(liveCallSession || userIntendedLiveCall)
+            for_live_call: isPocketMode ? Boolean(wantMic && liveSess)
+              : Boolean(liveCallSession || userIntendedLiveCall)
           })
         });
         const data = await res.json().catch(() => ({}));
@@ -3480,8 +3481,24 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       return url.href;
     }
 
+    function admitPocketVoiceUi(sess, wire) {
+      if (!isPocketMode || liveCallSession !== sess || wire.data?.private_pocket !== true) return false;
+      sess.privatePocket = true;
+      if (sess.bioDiagnosticTimer) {
+        clearTimeout(sess.bioDiagnosticTimer);
+        sess.bioDiagnosticTimer = null;
+      }
+      const pill = $('hud-speaker-pill');
+      if (pill) {
+        pill.hidden = false;
+        pill.textContent = 'Privé via dit toestel';
+        pill.title = 'Deze Pocket is vooraf bevestigd. Eva controleert de toestemming opnieuw bij iedere actie.';
+      }
+      return true;
+    }
+
     function showPocketSpeakerDiagnostic(sess, reason, status = 0) {
-      if (!isPocketMode || liveCallSession !== sess) return;
+      if (!isPocketMode || liveCallSession !== sess || sess.privatePocket) return;
       const pill = $('hud-speaker-pill');
       if (!pill) return;
       let text, detail;
@@ -3635,13 +3652,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ audio_pcm_b64: b64, client_id: evaClientId })
           }).then(async r => {
-            if (liveCallSession !== sess) return;
+            if (liveCallSession !== sess || sess.privatePocket) return;
             if (!r.ok) {
               showPocketSpeakerDiagnostic(sess, 'check_failed', r.status);
               return;
             }
             const sp = (await r.json())?.match;
-            if (liveCallSession !== sess) return;
+            if (liveCallSession !== sess || sess.privatePocket) return;
             if (!sp) {
               showPocketSpeakerDiagnostic(sess, 'check_failed');
               return;
@@ -3732,7 +3749,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
           }
           if (sess.onPcm16Chunk) sess.onPcm16Chunk(int16, rms);
-          if (!hasEnrolledSpeaker() || ttsSpeaking) {
+          if (sess.privatePocket || !hasEnrolledSpeaker() || ttsSpeaking) {
             bioSilenceFrames = 0;
             return;
           }
@@ -4046,6 +4063,16 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         sess.sessionId = wire.sessionId;
         sess.protocol = wire.protocol;
         sess.connected = true;
+        if (admitPocketVoiceUi(sess, wire) && wire.dc.readyState === 'open' && wire.protocol === 'codex_v3') {
+          try {
+            wire.dc.send(JSON.stringify({
+              type: 'session.context.append',
+              channel: 'commentary',
+              content: [{type: 'input_text', text:
+                'Deze verbinding komt van een expliciet bevestigd privétoestel. Gebruik de normale Eva-delegatie voor opdrachten en actuele bronnen. De server controleert rechten en aflevering; meld geen onbevestigde uitvoering.'}]
+            }));
+          } catch (_closed) {}
+        }
         liveReconnectAttempts = 0;
 
         const audioEl = $('rt-remote-audio');

@@ -8676,7 +8676,8 @@ class ApplianceSetupService:
             if (self.private_pocket_handoff is not None and private_pocket_cookie
                     and response.get("backend") == "chatgpt_codex_webrtc"
                     and bool(payload.get("for_live_call", True))):
-                self.private_pocket_handoff.bind(str(response.get("session_id") or ""), private_pocket_cookie)
+                if self.private_pocket_handoff.bind(str(response.get("session_id") or ""), private_pocket_cookie):
+                    response["private_pocket"] = True
             return response
         except (ValueError, RuntimeError, TimeoutError) as exc:
             raise ApplianceSetupError(str(exc), status_code=502) from exc

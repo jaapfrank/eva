@@ -195,11 +195,15 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
     monkeypatch.setattr(service._realtime_hub, "negotiate_openai_or_codex_webrtc", negotiate)
     path = "/internal/v1/appliance/living/realtime/webrtc"
     try:
-        assert laptop.post(path, json={"offer_sdp": "desk", "private_pocket_cookie": phone.cookies[COOKIE]}).status_code == 200
+        desk = laptop.post(path, json={"offer_sdp": "desk", "private_pocket_cookie": phone.cookies[COOKIE]})
+        assert desk.status_code == 200 and "private_pocket" not in desk.json()
         shared_call = CodexVoiceCall("desk", lambda: None)
         with bridge.issue(shared_call, transcript) as rejected:
             assert rejected is None
-        assert phone.post(path, json={"offer_sdp": "phone"}).status_code == 200
+        warm = phone.post(path, json={"offer_sdp": "warm", "for_live_call": False})
+        assert warm.status_code == 200 and "private_pocket" not in warm.json()
+        start = phone.post(path, json={"offer_sdp": "phone"})
+        assert start.status_code == 200 and start.json()["private_pocket"] is True
         active_call = CodexVoiceCall("phone", lambda: None)
         with bridge.issue(active_call, transcript) as ticket:
             assert ticket is not None

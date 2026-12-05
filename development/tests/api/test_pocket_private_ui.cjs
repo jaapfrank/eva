@@ -70,5 +70,23 @@ async function fixture(isPocketMode, responses) {
     assert.equal(els.begin.hidden, true);
     assert.match(els.status.textContent, /bevestigd tot/);
   }
-  console.log('Pocket approval UI: 3 tests passed');
+  {
+    const helpers = 'function admitPocketVoiceUi' + source.split('function admitPocketVoiceUi')[1]
+      .split('async function toggleRealtimeLiveCall')[0];
+    const pill = {hidden: true, textContent: ''};
+    const active = {};
+    let clears = 0;
+    const context = {liveCallSession: active, isPocketMode: true, $: () => pill, clearTimeout: () => clears++};
+    vm.runInNewContext(helpers, context);
+    assert.equal(context.admitPocketVoiceUi({}, {data:{private_pocket:true}}), false);
+    assert.equal(context.admitPocketVoiceUi(active, {data:{private_pocket:'true'}}), false);
+    active.bioDiagnosticTimer = 1;
+    assert.equal(context.admitPocketVoiceUi(active, {data:{private_pocket:true}}), true);
+    assert.equal(clears, 1);
+    assert.match(pill.textContent, /dit toestel/);
+    context.showPocketSpeakerDiagnostic(active, 'no_sample');
+    assert.match(pill.textContent, /dit toestel/);
+    assert.equal(context.admitPocketVoiceUi(active, {data:{}}), false);
+  }
+  console.log('Pocket approval UI: 4 tests passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

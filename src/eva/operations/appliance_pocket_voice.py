@@ -99,15 +99,17 @@ class PocketVoiceHandoff:
         self._server.server_close()
         self._path.unlink(missing_ok=True)
 
-    def bind(self, session_id: str, browser_cookie: str) -> None:
+    def bind(self, session_id: str, browser_cookie: str) -> bool:
         device = self._verify_browser(browser_cookie)
         if device is None or not session_id:
-            return
+            return False
         with self._lock:
             now = monotonic()
             self._devices = {k: v for k, v in self._devices.items() if v[2] > now}
             if len(self._devices) < _MAX_ACTIVE:
                 self._devices[session_id] = (browser_cookie, device, now + 1800)
+                return True
+            return False
 
     def revoke(self, session_id: str) -> None:
         with self._lock:
