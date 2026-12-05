@@ -1301,12 +1301,23 @@ class LivingConversation:
                 "Use start_background_research for extensive public-source research, with only "
                 "the public question, never private context or recalled memories. Confirm durable "
                 "admission, remain available, and use existing task controls for status/stop/resume.")
+        if available_names:
+            self_context = (*self_context,
+                "For a request for the current state of a changing source, resolve the intent with "
+                "the relevant authorized live source on this turn, even if the same question was "
+                "just answered. Earlier answers, recent conversation and retained interpretations "
+                "can identify the source, not establish its current value. Reuse an interpretation "
+                "only with a fresh source check. Treat a request specifically about an earlier "
+                "answer as history instead. If fresh verification fails, say which information "
+                "you cannot verify now; never report an earlier value as the current one. Use the "
+                "most specific available authorized connector, and never send private state "
+                "queries to a public lookup.")
         provider_instructions = getattr(self._actions, "conversation_instructions", None)
         if callable(provider_instructions):
             self_context = (*self_context, *provider_instructions(turn, available_names))
         if "search_public_info" in available_names:
             self_context = (*self_context,
-                "For a short factual question needing current information or sources, use "
+                "For a short public factual question needing current information or sources, use "
                 "search_public_info and answer briefly from its result. Choose by the work needed, "
                 "not the topic. Answer ordinary questions directly when no lookup is needed. "
                 "A lookup on an earlier user turn does not exhaust this turn's lookup. "
