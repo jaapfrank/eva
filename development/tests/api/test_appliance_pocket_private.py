@@ -147,12 +147,12 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
 
         def respond(self, turn):
             received.append(turn.conversation_id)
-            accepted.load_source = lambda _source: turn
-            accepted.ensure_running = lambda _source: None
-            accepted.authority = TelegramContactAuthority(
+            monkeypatch.setattr(accepted, "load_source", lambda _source: turn)
+            monkeypatch.setattr(accepted, "ensure_running", lambda _source: None)
+            monkeypatch.setattr(accepted, "authority", TelegramContactAuthority(
                 lambda _: "owner", tenant_id=str(uuid4()), installation_id=str(uuid4()),
                 owner_id="owner", pocket_only=True,
-            )
+            ))
             request = send_command(accepted, turn)
             if revoke_before_dispatch:
                 assert admin.post(CONTACT + "/device/" + grant_id + "/revoke", json={}).status_code == 200

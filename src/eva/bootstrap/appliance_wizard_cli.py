@@ -9,6 +9,7 @@ import sys
 import threading
 
 import sqlalchemy as sa
+from sqlalchemy.exc import SQLAlchemyError
 import uvicorn
 
 from eva.adapters.api.appliance_wizard import create_appliance_wizard_app
@@ -56,7 +57,7 @@ def _configured_pocket_browser(workspace: Path, runtime_root: Path) -> BrowserPo
                 current_owner_binding=owner.current_private_telegram_owner,
                 verify_telegram_owner=owner.verify_private_telegram_owner,
             ))
-    except (OSError, RuntimeError, ValueError, KeyError, sa.exc.SQLAlchemyError):
+    except (OSError, RuntimeError, ValueError, KeyError, SQLAlchemyError):
         # Bad optional configuration must not stop the rest of the appliance.
         pass
     if engine is not None:
