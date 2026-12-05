@@ -53,9 +53,12 @@ class PocketPairing:
 
     device_id: UUID
     pairing_id: UUID
+    expires_at: datetime
 
     @classmethod
-    def from_owner_pocket_record(cls, *, grant_id: str, form_factor: str) -> PocketPairing:
+    def from_owner_pocket_record(
+        cls, *, grant_id: str, form_factor: str, expires_at_epoch: int,
+    ) -> PocketPairing:
         """Adapt the exact server-issued grant after resolving the real cookie.
 
         This does not read or authenticate cookies and is not a public-ID lookup.
@@ -65,7 +68,13 @@ class PocketPairing:
         if form_factor != "owner_pocket" or match is None:
             raise PocketDeviceApprovalError("Expected a concrete owner Pocket grant")
         grant = UUID(hex=match[1])
-        return cls(grant, grant)
+        if type(expires_at_epoch) is not int:
+            raise PocketDeviceApprovalError("Invalid owner Pocket pairing deadline")
+        try:
+            expires_at = datetime.fromtimestamp(expires_at_epoch, UTC)
+        except (OverflowError, OSError, TypeError, ValueError) as exc:
+            raise PocketDeviceApprovalError("Invalid owner Pocket pairing deadline") from exc
+        return cls(grant, grant, expires_at)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +106,7 @@ def current_appliance_pocket_pairing_loader(records: CurrentOwnerPocketPairings)
             return None
         return PocketPairing.from_owner_pocket_record(
             grant_id=record.grant_id, form_factor="owner_pocket",
+            expires_at_epoch=record.expires_at_epoch,
         )
 
     return load
@@ -166,7 +176,9 @@ class PocketDeviceApproval:
         return owner
 
     def _require_pairing(self, pairing: PocketPairing) -> None:
-        if not isinstance(pairing, PocketPairing) or self._load_pairing(pairing.device_id) != pairing:
+        if (not isinstance(pairing, PocketPairing)
+                or self._load_pairing(pairing.device_id) != pairing
+                or self._now() >= pairing.expires_at):
             raise PocketDeviceApprovalError("Private Pocket pairing is not current")
 
     def _read(self, device: UUID) -> tuple[CheckpointState, dict[str, JsonValue]] | None:
@@ -207,7 +219,7 @@ class PocketDeviceApproval:
         """Explicit browser initiation; code is returned once and never persisted."""
         self._require_pairing(pairing)
         now = self._now()
-        deadline = now + _CHALLENGE_TTL
+        deadline = min(now + _CHALLENGE_TTL, pairing.expires_at)
         owner = self._current_owner()
         binding = {
             "pairing_sha256": self._pair_digest(pairing),
@@ -295,7 +307,8 @@ class PocketDeviceApproval:
             self._advance(
                 pairing, state, phase="approved" if accepted else "denied", occurred_at=now,
                 data={"pairing_sha256": pairing_digest, "owner_binding_sha256": owner_digest},
-                deadline=(now + _APPROVAL_TTL) if accepted else None, unexpired=True,
+                deadline=min(now + _APPROVAL_TTL, pairing.expires_at) if accepted else None,
+                unexpired=True,
             )
             return "approved" if accepted else "denied"
         except (CheckpointConflict, PocketDeviceApprovalError):
@@ -345,4 +358,7 @@ class PocketDeviceApproval:
         self._require_pairing(pairing)
         if self._current_owner() != owner:
             raise PocketDeviceApprovalError("Private Pocket owner authority changed")
-        return PocketPrivateDeviceGrant(pairing.device_id, pairing_digest, owner_digest, state.deadline)
+        return PocketPrivateDeviceGrant(
+            pairing.device_id, pairing_digest, owner_digest,
+            min(state.deadline, pairing.expires_at),
+        )

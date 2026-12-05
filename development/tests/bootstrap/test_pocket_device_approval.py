@@ -64,6 +64,7 @@ def device(monkeypatch):
     trusted = [True]
     pairing = PocketPairing.from_owner_pocket_record(
         grant_id=f"aps_{uuid4().hex}", form_factor="owner_pocket",
+        expires_at_epoch=int((stamp[0] + timedelta(days=90)).timestamp()),
     )
     pairings = {pairing.device_id: pairing}
     fixture = FakeTimeline()
@@ -143,7 +144,7 @@ def test_real_unpair_is_immediate_and_revoke_cannot_target_another_generation(de
         store.require_current(pairing)
     assert store.revoke(pairing)
     assert not store.revoke(pairing)
-    replacement = PocketPairing(pairing.device_id, uuid4())
+    replacement = replace(pairing, pairing_id=uuid4())
     pairings[replacement.device_id] = replacement
     stamp[0] += timedelta(minutes=2)
     assert confirm(store, store.begin(replacement).code) == "approved"
@@ -163,6 +164,32 @@ def test_approval_expires_and_can_be_explicitly_renewed(device):
         store.require_current(pairing)
     assert confirm(store, store.begin(pairing).code) == "approved"
     assert store.require_current(pairing).expires_at > grant.expires_at
+
+
+def test_late_approval_cannot_outlive_pairing_or_renew_after_unpair(device):
+    store, _, pairing, pairings, stamp, _, _ = device
+    pairing = replace(pairing, expires_at=stamp[0] + timedelta(days=30))
+    pairings[pairing.device_id] = pairing
+    stamp[0] += timedelta(days=2)
+    assert confirm(store, store.begin(pairing).code) == "approved"
+    grant = store.require_current(pairing)
+    assert grant.expires_at == pairing.expires_at
+    assert grant.expires_at - stamp[0] == timedelta(days=28)
+    stamp[0] = pairing.expires_at
+    with pytest.raises(PocketDeviceApprovalError, match="pairing is not current"):
+        store.require_current(pairing)
+    with pytest.raises(PocketDeviceApprovalError, match="pairing is not current"):
+        store.begin(pairing)
+
+
+def test_open_challenge_expires_with_pairing(device):
+    store, _, pairing, pairings, stamp, _, _ = device
+    pairing = replace(pairing, expires_at=stamp[0] + timedelta(seconds=30))
+    pairings[pairing.device_id] = pairing
+    challenge = store.begin(pairing)
+    assert challenge.expires_at == pairing.expires_at
+    stamp[0] = challenge.expires_at
+    assert confirm(store, challenge.code) == "invalid"
 
 
 def test_parallel_confirmation_can_commit_only_once(device):
@@ -192,7 +219,7 @@ def test_post_revocation_new_issue_is_rate_limited(device):
 def test_only_canonical_exact_owner_pocket_grant_is_adapted():
     grant = uuid4()
     record = PocketPairing.from_owner_pocket_record(
-        grant_id=f"aps_{grant.hex}", form_factor="owner_pocket",
+        grant_id=f"aps_{grant.hex}", form_factor="owner_pocket", expires_at_epoch=2_000_000_000,
     )
     assert record.device_id == record.pairing_id == grant
     for invalid_id, form in (
@@ -201,7 +228,9 @@ def test_only_canonical_exact_owner_pocket_grant_is_adapted():
         ("ordinary-browser-cookie", "owner_pocket"),
     ):
         with pytest.raises(PocketDeviceApprovalError, match="concrete owner Pocket"):
-            PocketPairing.from_owner_pocket_record(grant_id=invalid_id, form_factor=form)
+            PocketPairing.from_owner_pocket_record(
+                grant_id=invalid_id, form_factor=form, expires_at_epoch=2_000_000_000,
+            )
 
 
 @pytest.mark.parametrize("route", ["approved", "denied", "unbound", "group", "disabled", "broken", "expired"])
