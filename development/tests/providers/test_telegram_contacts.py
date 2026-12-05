@@ -329,3 +329,16 @@ def test_voice_only_factory_has_no_worker_grants(monkeypatch, voice_only, expect
     engine = create_engine("postgresql+psycopg://localhost/synthetic")
     contribution = TelegramContactsProviderFactory.build(settings, engine)
     assert contribution.digital_action_names == expected
+
+def test_managed_pocket_opt_in_is_private_voice_only_and_explicit_disable_wins(monkeypatch, tmp_path):
+    for name in (
+        "EVA_TELEGRAM_BOT_TOKEN_FILE", "EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE",
+        "EVA_RUNTIME_TENANT_ID", "EVA_RUNTIME_INSTALLATION_ID", "EVA_RUNTIME_PRINCIPAL_ID",
+    ):
+        monkeypatch.setenv(name, "11111111-1111-4111-8111-111111111111")
+    monkeypatch.delenv("EVA_TELEGRAM_CONTACTS_ENABLED", raising=False)
+    monkeypatch.setenv("EVA_PRIVATE_POCKET_WIZARD_WORKSPACE", str(tmp_path))
+    settings = TelegramContactsProviderFactory.load_settings()
+    assert settings is not None and settings.verified_voice_only and settings.pocket_only
+    monkeypatch.setenv("EVA_TELEGRAM_CONTACTS_ENABLED", "false")
+    assert TelegramContactsProviderFactory.load_settings() is None

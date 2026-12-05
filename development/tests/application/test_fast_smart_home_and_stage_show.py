@@ -858,3 +858,101 @@ def test_family_calendar_is_only_the_explicitly_configured_source(monkeypatch):
     assert not calls
     assert fast.execute(owner, call).output["status"] == "verified"
     assert len(calls) == 1
+
+@pytest.mark.parametrize("op,first,last,summarize", [
+    ({"operation": "read_climate", "target": "woonkamer"},
+     {"entity_id": "climate.woonkamer", "state": "heat", "attributes": {"current_temperature": 21.5}},
+     {"entity_id": "climate.woonkamer", "state": "heat", "attributes": {"current_temperature": 19.5}},
+     lambda r: str(r["climate_zones"][0]["current_temperature_c"])),
+    ({"operation": "read_status", "domain": "light"},
+     {"entity_id": "light.lamp", "state": "on"},
+     {"entity_id": "light.lamp", "state": "off"},
+     lambda r: str(r["entities"][0]["state"])),
+    ({"operation": "read_status", "domain": "weather"},
+     {"entity_id": "weather.thuis", "state": "sunny"},
+     {"entity_id": "weather.thuis", "state": "rainy"},
+     lambda r: str(r["entities"][0]["state"])),
+    ({"operation": "read_presence"},
+     {"entity_id": "person.fixture", "state": "home"},
+     {"entity_id": "person.fixture", "state": "away"},
+     lambda r: str(r["home_indications"])),
+])
+def test_repeated_current_query_reads_live_source_and_history_is_distinct(
+    monkeypatch, op, first, last, summarize,
+):
+    from dataclasses import replace
+    from eva.application.conversation import RecentConversationMessage
+    from tests.application.test_conversation import _Memory
+
+    snapshot: list[Any] = [first]
+    fetched: list[Any] = []
+
+    def fixture_http(_origin, _token, method, path, **_kwargs):
+        assert (method, path) == ("GET", "/api/states")
+        fetched.append(snapshot[0])
+        if snapshot[0] is None:
+            raise TimeoutError("synthetic outage")
+        return 200, {}, json.dumps(snapshot).encode()
+    monkeypatch.setattr("eva.providers.smart_home_fast_actions.ha_http_request", fixture_http)
+    fast = SmartHomeFastActions(HomeAssistantProviderSettings(
+        endpoint_url="http://127.0.0.1:8123", credential="fixture", effects_enabled=False,
+        effect_allowlist=(), effect_principal_sha256_allowlist=(hashlib.sha256(b"owner-jaap").hexdigest(),),
+        event_domains=("light",), api_enabled=True,
+    ))
+    results = []
+
+    class Actions:
+        action_names = (SMART_HOME_LIVE.name,)
+        contact_reply_allowed = staticmethod(fast.contact_reply_allowed)
+
+        def pending(self, turn: ConversationTurn) -> None:
+            return None
+
+        def active_context(self, turn: ConversationTurn) -> tuple[str, ...]:
+            return ()
+
+        def available_action_names(self, turn: ConversationTurn) -> tuple[str, ...]:
+            return self.action_names
+
+        def memory_query_hints(self, turn: ConversationTurn) -> tuple[str, ...]:
+            return ()
+
+        def execute(self, turn: ConversationTurn, call: ConversationActionCall) -> ConversationActionReceipt:
+            receipt = fast.execute(turn, call)
+            results.append(receipt)
+            return receipt
+
+    class ScriptedTestModel:
+        def generate(self, turn, identity, memory, recent_messages=(), **context: Any):
+            instructions = " ".join(context["self_context"])
+            assert "even if the same question was just answered" in instructions
+            assert "never report an earlier value as the current one" in instructions
+            if turn.message_id == "history":
+                assert recent_messages[0].text == f"Actueel: {summarize(results[0].output)}."
+                return ConversationModelResult(f"Eerder: {summarize(results[0].output)}.", "fixture")
+            completed = context["completed_action"]
+            if completed is None:
+                assert SMART_HOME_LIVE.name in context["available_actions"]
+                return ConversationModelResult(None, "fixture",
+                    ConversationActionCall("read-" + turn.message_id, SMART_HOME_LIVE.name, op))
+            output = completed.output
+            reply = f"Actueel: {summarize(output)}." if output["status"] == "verified" else "Bron onbereikbaar."
+            return ConversationModelResult(reply, "fixture")
+
+    conv = LivingConversation(_Memory(), ScriptedTestModel(), IdentityProfile("Eva", "Huisgenoot.", ("Eerlijk.",), 80), Actions())
+    question = _private_turn("Hoe staat het er op dit moment mee?")
+    reply1 = conv.respond(replace(question, message_id="first")).text
+    recent = (RecentConversationMessage("Eva", reply1, question.occurred_at),)
+    snapshot[0] = last
+    reply2 = conv.respond(replace(question, message_id="second"), recent).text
+    assert reply1 != reply2
+    assert fetched == [first, last]
+    assert [r.output["status"] for r in results] == ["verified", "verified"]
+    assert reply2 == f"Actueel: {summarize(results[1].output)}."
+    history = replace(question, message_id="history", text="Wat zei je daarnet?")
+    assert conv.respond(history, recent).text == f"Eerder: {summarize(results[0].output)}."
+    assert fetched == [first, last]
+    snapshot[0] = None
+    assert conv.respond(replace(question, message_id="outage"), recent).text == "Bron onbereikbaar."
+    assert fetched == [first, last, None]
+    assert results[-1].output["status"] != "verified"

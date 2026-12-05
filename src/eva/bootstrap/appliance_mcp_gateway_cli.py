@@ -15,6 +15,10 @@ from urllib.parse import urlsplit
 
 import sqlalchemy as sa
 
+from eva.bootstrap.pocket_device_approval import (
+    PocketDeviceApproval,
+    current_appliance_pocket_pairing_loader,
+)
 from eva.bootstrap.telegram_ingress import run_embedded_telegram_ingress
 from eva.contracts.canonical_json import canonical_json_bytes
 from eva.operations.appliance_mcp_gateway import (
@@ -22,7 +26,9 @@ from eva.operations.appliance_mcp_gateway import (
     UniversalIntegrationHub,
     build_appliance_gateway_catalog,
 )
+from eva.operations.appliance_pocket_pairing import CurrentOwnerPocketPairings
 from eva.operations.installer_identity_storage import atomic_write_private
+from eva.providers.private_owner_authority import configured_private_owner_resolver
 
 
 def _read_or_create_token(path: Path) -> str:
@@ -112,6 +118,63 @@ def build_embedded_gateway_server_from_env() -> ApplianceMcpGatewayServer | None
     return build_embedded_gateway_server(runtime_root, host=host, port=port)
 
 
+def build_embedded_pocket_approval(
+    engine: sa.Engine, *, tenant_id: str, installation_id: str,
+) -> PocketDeviceApproval | None:
+    """Require the explicit Wizard workspace; never guess a pairing authority."""
+    workspace = Path(os.environ.get("EVA_PRIVATE_POCKET_WIZARD_WORKSPACE", "").strip())
+    if not workspace.is_absolute():
+        return None
+    try:
+        owner = configured_private_owner_resolver(
+            engine, tenant_id=tenant_id, installation_id=installation_id,
+        )
+        if owner is None:
+            return None
+        return PocketDeviceApproval(
+            engine, tenant_id=tenant_id, installation_id=installation_id,
+            load_pairing=current_appliance_pocket_pairing_loader(CurrentOwnerPocketPairings(workspace)),
+            current_owner_binding=owner.current_private_telegram_owner,
+            verify_telegram_owner=owner.verify_private_telegram_owner,
+        )
+    except (ValueError, KeyError):
+        # A missing/invalid Pocket configuration must not stop ordinary Telegram.
+        return None
+
+
+def install_runtime_pocket_voice(app, *, engine: sa.Engine, runtime: Any, settings: Any) -> None:
+    """Compose the separate host-only route without turning on public voice effects."""
+    if (settings.background_tenant_id is None or settings.background_installation_id is None
+            or not os.environ.get("EVA_RUNTIME_PRINCIPAL_ID")
+            or os.environ.get("EVA_TELEGRAM_CONTACTS_ENABLED", "").strip().lower() == "false"):
+        return
+    from eva.adapters.api.pocket_voice import install_pocket_voice
+    from eva.operations.appliance_pocket_voice import confirm_pocket_voice_witness
+
+    approval = build_embedded_pocket_approval(
+        engine, tenant_id=settings.background_tenant_id, installation_id=settings.background_installation_id,
+    )
+    if approval is None:
+        return
+    workspace = Path(os.environ["EVA_PRIVATE_POCKET_WIZARD_WORKSPACE"].strip())
+    load = current_appliance_pocket_pairing_loader(CurrentOwnerPocketPairings(workspace))
+
+    def claim(ticket, digest):
+        return confirm_pocket_voice_witness(workspace, ticket=ticket, digest=digest, operation="claim")
+
+    def check(ticket, digest, device):
+        if confirm_pocket_voice_witness(workspace, ticket=ticket, digest=digest, operation="check") != device:
+            raise ValueError("Pocket voice device changed")
+        pairing = load(device)
+        if pairing is None:
+            raise ValueError("Pocket device is not currently paired")
+        approval.require_current(pairing)
+
+    install_pocket_voice(app, runtime=runtime, tenant_id=settings.background_tenant_id,
+        installation_id=settings.background_installation_id, principal_id=os.environ["EVA_RUNTIME_PRINCIPAL_ID"],
+        claim=claim, check=check)
+
+
 def build_core_embedded_lifespan(
     *,
     engine: sa.Engine,
@@ -148,6 +211,10 @@ def build_core_embedded_lifespan(
                 if catalog_env
                 else None
             )
+            pocket_approval = build_embedded_pocket_approval(
+                engine, tenant_id=settings.background_tenant_id,
+                installation_id=settings.background_installation_id,
+            )
             tg_task = asyncio.create_task(
                 run_embedded_telegram_ingress(
                     engine=engine,
@@ -159,6 +226,7 @@ def build_core_embedded_lifespan(
                     installation_id=settings.background_installation_id,
                     stop_event=tg_stop,
                     pause_marker=pause_marker,
+                    pocket_approval=pocket_approval,
                 ),
                 name="eva-embedded-telegram-ingress",
             )
