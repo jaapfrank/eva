@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Callable
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from sqlalchemy.engine import Engine
 
 from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline, TimelineScope
 from eva.adapters.postgres.people_memory_overview import require_private_owner_binding
+from eva.application.conversation import ConversationTurn
+from eva.application.people_memory_overview import PeopleMemoryOverviewError
 from eva.application.telegram_ingress import TelegramPrincipalBindings
 
 
@@ -51,7 +53,38 @@ class PostgresPrivateOwnerResolver:
             return ()
         return (str(self._owner), alias)
 
-    def _current_binding(self):
+    def _current_private_telegram_owner(self, chat: str | None = None) -> UUID | None:
+        """Check the unique owner route and current database binding together."""
+        try:
+            alias = self._bindings_loader().private_bridge_principal(
+                principal_id=str(self._owner), principal_binding_id=self._binding,
+            )
+            if alias is None or (chat is not None and chat != alias) or not self._current_binding():
+                return None
+        except (OSError, RuntimeError, ValueError, PeopleMemoryOverviewError):
+            return None
+        # A rebind to another Telegram account also invalidates old Pocket grants.
+        return uuid5(self._binding, f"eva-pocket-private-telegram-owner:v1:{alias}")
+
+    def current_private_telegram_owner(self) -> UUID | None:
+        """Return the current Pocket approval marker, not a principal or bearer token."""
+        return self._current_private_telegram_owner()
+
+    def verify_private_telegram_owner(
+        self, turn: ConversationTurn, telegram_user_id: int, chat_id: str,
+    ) -> UUID | None:
+        """Only for ingress that has already verified the Telegram event metadata."""
+        if type(telegram_user_id) is not int or telegram_user_id < 1 or chat_id != str(telegram_user_id):
+            return None
+        alias = f"telegram:{chat_id}"
+        if (turn.tenant_id != self._tenant or turn.installation_id != self._installation
+                or turn.conversation_id != alias or turn.principal_id != str(self._owner)
+                or turn.audience.kind != "private_person"
+                or turn.audience.principal_id != turn.principal_id):
+            return None
+        return self._current_private_telegram_owner(alias)
+
+    def _current_binding(self) -> bool:
         with self._engine.connect() as conn:
             with conn.begin():
                 PostgresOperationalTimeline(self._engine, self._scope)._scope(conn)
