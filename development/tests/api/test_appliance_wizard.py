@@ -1812,6 +1812,8 @@ def test_codex_v3_voice_bridge_protocol_and_local_stt(tmp_path: Path) -> None:
     # 2. Loopback Eva voice bridge parses <realtime_delegation> and streams valid Responses SSE
     seen_inputs: list[str] = []
     bridge = _LoopbackEvaVoiceBridge(lambda text: (seen_inputs.append(text), f"Gezien: {text}")[1])
+    lease = bridge.new_worker()
+    lease.activate("synthetic-session", is_worker_alive=lambda: True, lifetime_seconds=60)
     base_url = bridge.ensure_started()
     parsed = urlsplit(base_url)
 
@@ -1845,7 +1847,7 @@ def test_codex_v3_voice_bridge_protocol_and_local_stt(tmp_path: Path) -> None:
             "POST",
             "/v1/responses",
             body=body,
-            headers={"Content-Type": "application/json", "X-Eva-Voice-Bridge": bridge.secret},
+            headers={"Content-Type": "application/json", "X-Eva-Voice-Bridge": lease.secret},
         )
         resp = conn2.getresponse()
         raw_sse = resp.read().decode("utf-8")
@@ -1856,6 +1858,7 @@ def test_codex_v3_voice_bridge_protocol_and_local_stt(tmp_path: Path) -> None:
         assert seen_inputs == ["Zet de lamp in de woonkamer aan"]
     finally:
         conn2.close()
+        lease.revoke()
 
     # 3. Local STT route `/internal/v1/appliance/living/stt` works cleanly
     service = _service(tmp_path)

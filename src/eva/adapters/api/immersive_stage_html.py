@@ -2095,6 +2095,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                     if (doneVoiceEv?.navigate_url) {
                       scheduleLocalNavigation(doneVoiceEv.navigate_url);
                     }
+                    if (doneVoiceEv?.live_followup) {
+                      queueLiveVoiceFollowup(doneVoiceEv);
+                      wire.hadDelegation = false;
+                      evaThinkingNow = false;
+                      return;
+                    }
                     if (doneVoiceEv && (Date.now() - delegationStartedAt) < 42000) {
                       refreshStage().catch(() => {});
                       // Backend finished; give Codex v3 stream a moment to deliver spoken audio!
@@ -2128,46 +2134,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 }
                 wire.hadDelegation = false;
                 evaThinkingNow = false;
-                const fallbackPrompt = String(sess?.lastUserTranscript || sess?.partialUserTranscript || '').trim();
-                const recentFallbackAge = Date.now() - (wire.lastFallbackDispatchMs || 0);
-                if (fallbackPrompt && recentFallbackAge > 18000) {
-                  wire.lastFallbackDispatchMs = Date.now();
-                  wire.lastDelegationAtMs = Date.now();
-                  if (sess) {
-                    sess.lastUserTranscript = '';
-                    sess.partialUserTranscript = '';
-                  }
-                  $('eva-subtitle').textContent = '⚙️ Eva rondt je opdracht rechtstreeks af…';
-                  try {
-                    const activeSp = sess?.currentSpeakerMatch || (window._lastEvaSpeakerMatch && (Date.now() - window._lastEvaSpeakerMatch.at < 28000) ? window._lastEvaSpeakerMatch.match : null);
-                    const fbRes = await fetch('/internal/v1/appliance/living/turn', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ text: fallbackPrompt, channel: '🎙️ Live Spraak', speaker_match: activeSp, client_id: evaClientId })
-                    });
-                    const fbData = await fbRes.json().catch(() => ({}));
-                    if (fbRes.ok && fbData) {
-                      if (fbData.stage) applyStageState(fbData.stage, { preserveDrawerInputs: !!activeDrawer });
-                      if (Array.isArray(fbData.applied_changes)) fbData.applied_changes.forEach(pushHeardCard);
-                      if (fbData.conjure_preset) selectedIntegrationPreset = fbData.conjure_preset;
-                      if (fbData.conjure_panel) openDrawer(fbData.conjure_panel, null, fbData.conjure_preset || null);
-                      setBackgroundStatusBanner('✅ Opdracht afgerond!', { isDone: true });
-                      setTimeout(() => { if (!bgApplyRunning) setBackgroundStatusBanner(''); }, 3200);
-                      const cleanReply = stripSpokenMarkdown(fbData.reply_text || '') || (fbData.reply_text || '');
-                      if (cleanReply) {
-                        $('eva-subtitle').textContent = cleanReply;
-                        appendTranscriptTurn(fallbackPrompt, fbData.reply_text || cleanReply, '🎙️ Live');
-                        if (wire.dc?.readyState === 'open') {
-                          sendExactSpeechOverLiveSession(wire, cleanReply);
-                        } else {
-                          enqueueSpeechClause(cleanReply, { reset: false, updateSubtitle: false });
-                        }
-                        return;
-                      }
-                    }
-                  } catch (_e) {}
-                }
-                setBackgroundStatusBanner('');
+                // Lack of audio is not evidence that the underlying command never ran.
+                // Keep watching for its existing result; never send the same command a second time.
+                setBackgroundStatusBanner('Ik kan nog niet bevestigen wat er met je opdracht is gebeurd.');
                 refreshStage().catch(() => {});
                 pollBackgroundWorkReturns().catch(() => {});
               };
@@ -2224,6 +2193,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                   if (pendingDoneFn) {
                     try { pendingDoneFn(); } catch (_e) {}
                   }
+                  drainLiveVoiceFollowups().catch(() => {});
                   if (sess && sess.sleepAfterReply && liveCallSession === sess) {
                     stopRealtimeLiveCall(
                       wakeSentinelEnabled
@@ -2584,7 +2554,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         await waitForWebrtcPlaybackDrain(wire, 9000);
       }
       for (const piece of chunks) {
-        if (myGen !== speechGen || !wire.dc || wire.dc.readyState !== 'open' || wire.mutedByStop) break;
+        if (myGen !== speechGen || !audioEnabled || !wire.dc || wire.dc.readyState !== 'open' || wire.mutedByStop) break;
         const proto = wire.protocol || 'codex_v3';
         await new Promise(resolve => {
           let settled = false;
@@ -3413,6 +3383,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         if (sess.hangupSafetyTimer) { clearTimeout(sess.hangupSafetyTimer); sess.hangupSafetyTimer = null; }
         if (sess.connectTimer) clearTimeout(sess.connectTimer);
         if (sess.bioTimer) clearInterval(sess.bioTimer);
+        if (sess.bioDiagnosticTimer) clearTimeout(sess.bioDiagnosticTimer);
+        if (isPocketMode && $('hud-speaker-pill')) $('hud-speaker-pill').hidden = true;
         if (sess.hybridSr) {
           try {
             sess.hybridSr.onend = null;
@@ -3491,6 +3463,40 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
     });
 
+    function evaSecureVoiceUrl(httpsPort, href = window.location.href) {
+      const url = new URL(href);
+      url.protocol = 'https:';
+      url.port = String(httpsPort);
+      url.hash = '';
+      return url.href;
+    }
+
+    function showPocketSpeakerDiagnostic(sess, reason, status = 0) {
+      if (!isPocketMode || liveCallSession !== sess) return;
+      const pill = $('hud-speaker-pill');
+      if (!pill) return;
+      let text, detail;
+      if (reason === 'no_sample') {
+        text = '🎙️ Geen bruikbaar stemfragment';
+        detail = 'Zeg een volledige zin dicht bij de microfoon terwijl Eva stil is.';
+      } else if (reason === 'capture_unavailable') {
+        text = '🎙️ Geen invoer voor stemherkenning';
+        detail = 'De browser geeft geen microfoongegevens door aan de stemherkenning. Open Pocket rechtstreeks in je browser.';
+      } else if (reason === 'unconfigured') {
+        text = '🎙️ Geen stemprofiel beschikbaar';
+        detail = 'Er is geen geschikt stemprofiel beschikbaar. Controleer je gezinsinstellingen.';
+      } else if (status === 401 || status === 403) {
+        text = '🎙️ Stemcheck niet toegestaan';
+        detail = 'Open Eva opnieuw op hetzelfde gekoppelde HTTPS-adres.';
+      } else {
+        text = '🎙️ Stemcheck niet gelukt';
+        detail = 'De stemcontrole kon niet worden afgerond. Probeer nog één volledige zin.';
+      }
+      pill.hidden = false;
+      pill.textContent = text;
+      pill.title = detail;
+    }
+
     async function toggleRealtimeLiveCall({ isAutoReconnect = false, wokenByVoice = false, initialUserPrompt = '', preferHybridFallback = false } = {}) {
       userUnlockedAudio = true;
       if (liveCallSession && !isAutoReconnect) {
@@ -3516,9 +3522,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
 
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        const httpsPort = stage?.main_display?.https_port || 8766;
-        const secureUrl = `https://${location.hostname}:${httpsPort}/`;
-        $('eva-subtitle').innerHTML = `⚠️ Je browser blokkeert de microfoon op onbeveiligde HTTP. Open Eva via <a href="${escapeHtml(secureUrl)}" style="color:#38bdf8; text-decoration:underline;">${escapeHtml(secureUrl)}</a> of op <code>http://127.0.0.1:8765</code>.`;
+        if (window.isSecureContext) {
+          $('eva-subtitle').textContent = '⚠️ Deze browser geeft Eva geen toegang tot de microfoon. Open Pocket rechtstreeks in je browser en controleer de microfoontoestemming.';
+        } else {
+          const secureUrl = evaSecureVoiceUrl(stage?.main_display?.https_port || 8766);
+          $('eva-subtitle').innerHTML = `⚠️ Je browser blokkeert de microfoon op onbeveiligde HTTP. Open Eva via <a href="${escapeHtml(secureUrl)}" style="color:#38bdf8; text-decoration:underline;">${escapeHtml(secureUrl)}</a>.`;
+        }
         return;
       }
 
@@ -3547,6 +3556,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         stream,
         sessionId: null,
         connected: false,
+        startedAtMs: Date.now(),
         transport: 'webrtc',
         isReconnect: !!isAutoReconnect,
         wokenByVoice: !!wokenByVoice,
@@ -3592,9 +3602,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             sess.ws.send(JSON.stringify({ type: 'text', text: noteText }));
           }
         };
+        const hasEnrolledSpeaker = () => (stage?.household?.members || []).some(m => m.voice_enrolled);
         const flushBioVoiceCheck = (forceUtteranceEnd = false) => {
           const minSamples = forceUtteranceEnd ? 6800 : 10400;
           if (bioInFlight || bioSamples < minSamples) {
+            if (forceUtteranceEnd && !bioInFlight && hasEnrolledSpeaker()
+                && Date.now() - lastBioCheck > 2200 && !ttsSpeaking) {
+              showPocketSpeakerDiagnostic(sess, 'no_sample');
+            }
             if (!forceUtteranceEnd && bioSamples < minSamples && bioSilenceFrames >= 14) {
               bioChunks = [];
               bioSamples = 0;
@@ -3610,9 +3625,19 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ audio_pcm_b64: b64, client_id: evaClientId })
-          }).then(r => r.json()).then(d => {
-            const sp = d?.match;
-            if (!sp || liveCallSession !== sess) return;
+          }).then(async r => {
+            if (liveCallSession !== sess) return;
+            if (!r.ok) {
+              showPocketSpeakerDiagnostic(sess, 'check_failed', r.status);
+              return;
+            }
+            const sp = (await r.json())?.match;
+            if (liveCallSession !== sess) return;
+            if (!sp) {
+              showPocketSpeakerDiagnostic(sess, 'check_failed');
+              return;
+            }
+            if (sp.status === 'unconfigured') showPocketSpeakerDiagnostic(sess, 'unconfigured');
             sess.currentSpeakerMatch = sp;
             window._lastEvaSpeakerMatch = { at: Date.now(), match: sp };
             const spKey = `${sp.status}:${sp.member_id || sp.display_name || ''}`;
@@ -3621,6 +3646,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               const pill = $('hud-speaker-pill');
               pill.hidden = false;
               pill.textContent = `🎙️ Stem herkend: ${sp.display_name} (${sp.similarity_pct}%)`;
+              pill.title = '';
               if (window.innerWidth <= 760 && $('live-call-label')) {
                 $('live-call-label').textContent = `Live · ${sp.display_name}`;
               }
@@ -3634,9 +3660,18 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             } else if (sp.status === 'unknown_voice') {
               const pill = $('hud-speaker-pill');
               pill.hidden = false;
-              pill.textContent = '🛡️ Onbekende stem · Privéschild actief';
+              // The matcher counts voiced analysis frames at 16 ms hops. This
+              // only gives a retry hint; unknown always remains a guest result.
+              const littleVoicedAudio = isPocketMode && Number.isInteger(sp.voiced_frames)
+                && sp.voiced_frames < 38;
+              pill.textContent = littleVoicedAudio
+                ? '🛡️ Onbekende stem · spreek iets langer'
+                : '🛡️ Onbekende stem · Privéschild actief';
+              pill.title = littleVoicedAudio
+                ? 'Er was weinig bruikbaar stemgeluid. Zeg rustig een volledige zin dicht bij de microfoon; Eva houdt privézaken afgeschermd.'
+                : '';
               if (window.innerWidth <= 760 && $('live-call-label')) {
-                $('live-call-label').textContent = 'Live · 🛡️ Gast';
+                $('live-call-label').textContent = littleVoicedAudio ? 'Live · 🛡️ Gast (spreek langer)' : 'Live · 🛡️ Gast';
               }
               if (sess.lastSpeakerKey !== spKey || sinceLastPush > 45000) {
                 sess.lastSpeakerKey = spKey;
@@ -3646,7 +3681,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 );
               }
             }
-          }).catch(() => {}).finally(() => {
+          }).catch(() => showPocketSpeakerDiagnostic(sess, 'check_failed')).finally(() => {
             bioInFlight = false;
             if (sess.pendingBioCheckPromise === p) sess.pendingBioCheckPromise = null;
           });
@@ -3654,8 +3689,18 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           return p;
         };
         sess.flushBioVoiceCheck = flushBioVoiceCheck;
+        if (isPocketMode && hasEnrolledSpeaker()) {
+          sess.bioDiagnosticTimer = setTimeout(() => {
+            sess.bioDiagnosticTimer = null;
+            showPocketSpeakerDiagnostic(sess, 'capture_unavailable');
+          }, 6000);
+        }
         bioProc.onaudioprocess = ev => {
           if (liveCallSession !== sess) return;
+          if (sess.bioDiagnosticTimer) {
+            clearTimeout(sess.bioDiagnosticTimer);
+            sess.bioDiagnosticTimer = null;
+          }
           const inp = ev.inputBuffer.getChannelData(0);
           let sumSq = 0;
           for (let i = 0; i < inp.length; i += 4) sumSq += inp[i] * inp[i];
@@ -3678,8 +3723,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
           }
           if (sess.onPcm16Chunk) sess.onPcm16Chunk(int16, rms);
-          const anyVoiceEnrolled = (stage?.household?.members || []).some(m => m.voice_enrolled);
-          if (!anyVoiceEnrolled || ttsSpeaking) {
+          if (!hasEnrolledSpeaker() || ttsSpeaking) {
             bioSilenceFrames = 0;
             return;
           }
@@ -3702,7 +3746,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         micSrc.connect(bioProc);
         bioProc.connect(silentGain);
         silentGain.connect(ctx.destination);
-      } catch (_e) {}
+      } catch (_e) {
+        if (sess.bioDiagnosticTimer) clearTimeout(sess.bioDiagnosticTimer);
+        sess.bioDiagnosticTimer = null;
+        showPocketSpeakerDiagnostic(sess, 'capture_unavailable');
+      }
 
       if (selModel.startsWith('gemini')) {
         await startGeminiLiveWsSession(sess, ctx);
@@ -8190,6 +8238,49 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     const pageBootMs = Date.now() - 4000;
     const seenWorkOps = new Set();
     let workReturnPolling = false;
+    const liveReturnQueue = new Map();
+    const seenLiveReturns = new Set();
+    let liveReturnPlaying = false;
+
+    function queueLiveVoiceFollowup(msg) {
+      const session = liveCallSession;
+      const id = String(msg?.id || '');
+      const text = stripSpokenMarkdown(String(msg?.text || ''));
+      const created = Number(msg?.created_ms);
+      if (!msg?.live_followup || msg.kind !== 'work_return' || !session || !id || !text
+          || msg.target_client_id !== evaClientId || !Number.isFinite(created) || created < session.startedAtMs
+          || stage?.household?.guest_mode_active || seenLiveReturns.has(id)) return;
+      seenLiveReturns.add(id);
+      liveReturnQueue.set(id, { session, text, queuedAt: Date.now(), generation: speechGen });
+      while (liveReturnQueue.size > 12) liveReturnQueue.delete(liveReturnQueue.keys().next().value);
+      if (seenLiveReturns.size > 250) seenLiveReturns.delete(seenLiveReturns.values().next().value);
+    }
+
+    async function drainLiveVoiceFollowups() {
+      if (liveReturnPlaying) return;
+      for (const [id, item] of liveReturnQueue) {
+        const session = liveCallSession;
+        const wire = session?.wire;
+        if (item.session !== session || item.generation !== speechGen || Date.now() - item.queuedAt > 45000
+            || stage?.household?.guest_mode_active) {
+          liveReturnQueue.delete(id);
+          continue;
+        }
+        // An event may arrive during the spoken acknowledgement; retry once playback has drained.
+        if (document.hidden || !audioEnabled || wire?.dc?.readyState !== 'open'
+            || ttsSpeaking || wire.inFlightAssistantTurn || wire.ttsDoneResolve || wire.mutedByStop) return;
+        liveReturnPlaying = true;
+        liveReturnQueue.delete(id);
+        try {
+          $('eva-subtitle').textContent = item.text;
+          await sendExactSpeechOverLiveSession(wire, item.text);
+        } finally {
+          liveReturnPlaying = false;
+        }
+        return;
+      }
+    }
+
     async function pollBackgroundWorkReturns() {
       if (workReturnPolling || stage?.household?.guest_mode_active) return;
       workReturnPolling = true;
@@ -8296,6 +8387,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           }
           let needsStageRefresh = false;
           for (const msg of (Array.isArray(pData?.messages) ? pData.messages : [])) {
+            queueLiveVoiceFollowup(msg);
             const msgId = String(msg?.id || '');
             if (!msgId || seenWorkOps.has(msgId)) continue;
             seenWorkOps.add(msgId);
@@ -8334,7 +8426,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               if (msg.conjure_preset) selectedIntegrationPreset = msg.conjure_preset;
               openDrawer(msg.conjure_panel, null, msg.conjure_preset || null);
             }
-            if (isMyDeviceTarget && kind !== 'voice_delegation' && txt && !document.hidden && !stage?.household?.guest_mode_active && !ttsSpeaking && (!liveCallSession || kind === 'work_return')) {
+            if (!msg.live_followup && isMyDeviceTarget && kind !== 'voice_delegation' && txt && !document.hidden && !stage?.household?.guest_mode_active && !ttsSpeaking && (!liveCallSession || kind === 'work_return')) {
               waveUntil = performance.now() + 2200;
               $('eva-subtitle').textContent = `💡 ${txt.slice(0, 320)}`;
               if (liveCallSession?.wire?.dc?.readyState === 'open') {
@@ -8351,6 +8443,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       } catch (_e) {
       } finally {
         workReturnPolling = false;
+        drainLiveVoiceFollowups().catch(() => {});
       }
     }
 
@@ -8393,8 +8486,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const d = await refreshStage();
       if (!d) return;
       if (!window.isSecureContext && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) {
-        const httpsPort = d.main_display?.https_port || 8766;
-        const secureHref = `https://${location.hostname}:${httpsPort}${location.pathname}${location.search}`;
+        const secureHref = evaSecureVoiceUrl(d.main_display?.https_port || 8766);
         const stack = $('heard-stack');
         if (stack) {
           const card = document.createElement('div');

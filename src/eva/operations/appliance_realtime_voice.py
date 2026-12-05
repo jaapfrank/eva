@@ -14,8 +14,9 @@ from __future__ import annotations
 import atexit
 import asyncio
 from collections import OrderedDict
-from dataclasses import dataclass
-import hmac
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from hashlib import sha256
 import http.client
 import http.server
 import json
@@ -1102,16 +1103,88 @@ def _terminate_process_tree(proc: subprocess.Popen[Any] | None, *, timeout_s: fl
         pass
 
 
+@dataclass(frozen=True)
+class CodexVoiceCall:
+    """Host-proven transport identity for just one live call; not owner authority."""
+
+    session_id: str
+    _check_live: Callable[[], None] = field(repr=False)
+
+    def check_live(self) -> None:
+        self._check_live()
+
+
+_CURRENT_CODEX_VOICE_CALL: ContextVar[CodexVoiceCall | None] = ContextVar(
+    "eva_current_codex_voice_call", default=None,
+)
+
+
+def current_codex_voice_call() -> CodexVoiceCall | None:
+    """Internal handoff only; pairing, speech or this context cannot verify an owner."""
+    return _CURRENT_CODEX_VOICE_CALL.get()
+
+
+class _VoiceBridgeLease:
+    """A worker's single-use binding; a warm worker has no active delegation rights."""
+
+    def __init__(self, bridge: _LoopbackEvaVoiceBridge) -> None:
+        self.secret = secrets.token_urlsafe(32)
+        self._bridge = bridge
+        self._lock = threading.Lock()
+        self._live: CodexVoiceCall | None = None
+        self._revoked = False
+
+    def activate(
+        self, session_id: str, *, is_worker_alive: Callable[[], bool], lifetime_seconds: float,
+    ) -> None:
+        if not session_id or lifetime_seconds <= 0:
+            raise ValueError("Invalid Codex voice lease")
+        deadline = time.monotonic() + lifetime_seconds
+
+        def check_live() -> None:
+            with self._lock:
+                if self._revoked or time.monotonic() >= deadline or not is_worker_alive():
+                    raise RuntimeError("Codex voice call is no longer live")
+
+        with self._lock:
+            if self._revoked or self._live is not None or not is_worker_alive():
+                raise RuntimeError("Codex voice worker cannot acquire another call")
+            self._live = CodexVoiceCall(session_id, check_live)
+            self._bridge._activate_worker(self)
+
+    def current(self) -> CodexVoiceCall:
+        with self._lock:
+            live = self._live
+        if live is None:
+            raise RuntimeError("Codex voice worker has no live call")
+        live.check_live()
+        return live
+
+    def revoke(self) -> None:
+        with self._lock:
+            self._revoked = True
+        self._bridge._remove_worker(self)
+
+
 class _CodexWebrtcProcessSession:
     """Manages an active `codex app-server` WebRTC realtime session bridged to browser SDP."""
 
-    def __init__(self, *, session_id: str, proc: subprocess.Popen[str], temp_dir: tempfile.TemporaryDirectory[str]) -> None:
+    def __init__(
+        self, *, session_id: str, proc: subprocess.Popen[str],
+        temp_dir: tempfile.TemporaryDirectory[str], bridge_lease: _VoiceBridgeLease | None = None,
+    ) -> None:
+        self.bridge_lease = bridge_lease
         self.session_id = session_id
         self.proc = proc
         self.temp_dir = temp_dir
         self.created_at = time.monotonic()
 
+    def revoke_delegation(self) -> None:
+        if self.bridge_lease is not None:
+            self.bridge_lease.revoke()
+
     def close(self) -> None:
+        self.revoke_delegation()
         _terminate_process_tree(self.proc, timeout_s=1.8)
         try:
             self.temp_dir.cleanup()
@@ -1129,6 +1202,7 @@ class _WarmCodexWorker:
         temp_dir: tempfile.TemporaryDirectory[str],
         token_sha: str,
         token_loader: Callable[[], tuple[str, str]],
+        bridge_lease: _VoiceBridgeLease | None = None,
     ) -> None:
         from queue import SimpleQueue
 
@@ -1136,6 +1210,7 @@ class _WarmCodexWorker:
         self.temp_dir = temp_dir
         self.token_sha = token_sha
         self._token_loader = token_loader
+        self.bridge_lease = bridge_lease
         self._write_lock = threading.Lock()
         self.inbox: SimpleQueue[dict[str, Any] | None] = SimpleQueue()
         self.capturing_inbox = True
@@ -1198,6 +1273,8 @@ class _WarmCodexWorker:
         except Exception:
             pass
         finally:
+            if self.bridge_lease is not None:
+                self.bridge_lease.revoke()
             self.inbox.put(None)
 
     def set_capturing(self, enabled: bool) -> None:
@@ -1245,6 +1322,8 @@ class _WarmCodexWorker:
     def close(self) -> None:
         self._closed = True
         self.capturing_inbox = False
+        if self.bridge_lease is not None:
+            self.bridge_lease.revoke()
         _terminate_process_tree(self.proc, timeout_s=1.5)
         try:
             self.temp_dir.cleanup()
@@ -1257,10 +1336,35 @@ class _LoopbackEvaVoiceBridge:
 
     def __init__(self, handler_fn: Callable[[str], str]) -> None:
         self._handler_fn = handler_fn
-        self.secret = secrets.token_urlsafe(32)
+        self._leases: dict[bytes, _VoiceBridgeLease] = {}
         self._server: http.server.ThreadingHTTPServer | None = None
         self.base_url: str = ""
         self._lock = threading.Lock()
+
+    def new_worker(self) -> _VoiceBridgeLease:
+        return _VoiceBridgeLease(self)
+
+    def _activate_worker(self, lease: _VoiceBridgeLease) -> None:
+        with self._lock:
+            self._leases[sha256(lease.secret.encode("ascii")).digest()] = lease
+
+    def _remove_worker(self, lease: _VoiceBridgeLease) -> None:
+        key = sha256(lease.secret.encode("ascii")).digest()
+        with self._lock:
+            if self._leases.get(key) is lease:
+                self._leases.pop(key)
+
+    def _current_call(self, credential: str) -> CodexVoiceCall | None:
+        if len(credential) != 43 or not credential.isascii():
+            return None
+        with self._lock:
+            lease = self._leases.get(sha256(credential.encode("ascii")).digest())
+        if lease is None:
+            return None
+        try:
+            return lease.current()
+        except RuntimeError:
+            return None
 
     @staticmethod
     def _extract_delegation_text(body: Mapping[str, Any]) -> str:
@@ -1399,7 +1503,8 @@ class _LoopbackEvaVoiceBridge:
                         self.end_headers()
                         return
                     hdr_secret = self.headers.get("X-Eva-Voice-Bridge") or ""
-                    if not hmac.compare_digest(hdr_secret, bridge.secret):
+                    call = bridge._current_call(hdr_secret)
+                    if call is None:
                         self.send_response(401)
                         self.send_header("Content-Length", "0")
                         self.end_headers()
@@ -1434,13 +1539,18 @@ class _LoopbackEvaVoiceBridge:
                         done_ev = threading.Event()
 
                         def _run_delegation() -> None:
+                            token = _CURRENT_CODEX_VOICE_CALL.set(call)
                             try:
-                                out_box.append(str(bridge._handler_fn(user_text) or "").strip() or "Ik heb nog geen resultaat.")
+                                call.check_live()
+                                text = bridge._handler_fn(user_text)
+                                call.check_live()
+                                out_box.append(str(text or "").strip() or "Ik heb nog geen resultaat.")
                             except Exception:
                                 out_box.append(
                                     "Ik kan niet bevestigen wat er met de opdracht is gebeurd."
                                 )
                             finally:
+                                _CURRENT_CODEX_VOICE_CALL.reset(token)
                                 done_ev.set()
 
                         threading.Thread(target=_run_delegation, daemon=True, name="eva-voice-deleg-work").start()
@@ -1466,7 +1576,7 @@ class _LoopbackEvaVoiceBridge:
             self.base_url = f"http://127.0.0.1:{port}/v1"
             return self.base_url
 
-    def config_toml_text(self) -> str:
+    def config_toml_text(self, lease: _VoiceBridgeLease) -> str:
         url = self.ensure_started()
         return "\n".join(
             [
@@ -1491,7 +1601,7 @@ class _LoopbackEvaVoiceBridge:
                 "stream_max_retries = 0",
                 "",
                 "[model_providers.eva_voice.http_headers]",
-                f'"X-Eva-Voice-Bridge" = {json.dumps(self.secret)}',
+                f'"X-Eva-Voice-Bridge" = {json.dumps(lease.secret)}',
                 "",
             ]
         )
@@ -1544,6 +1654,7 @@ class RealtimeVoiceHub:
                         for sid in exp_sids:
                             s_obj = self._codex_sessions.pop(sid, None)
                             if s_obj is not None:
+                                s_obj.revoke_delegation()
                                 to_close_sess.append(s_obj)
                         kept_pool: list[_WarmCodexWorker] = []
                         for w in self._standby_pool:
@@ -1588,6 +1699,8 @@ class RealtimeVoiceHub:
         workers_to_close: list[_WarmCodexWorker] = []
         with self._lock:
             sessions_to_close.extend(self._codex_sessions.values())
+            for sess in sessions_to_close:
+                sess.revoke_delegation()
             self._codex_sessions.clear()
             workers_to_close.extend(self._standby_pool)
             self._standby_pool.clear()
@@ -1606,6 +1719,8 @@ class RealtimeVoiceHub:
             else:
                 sessions_to_close.extend(self._codex_sessions.values())
                 self._codex_sessions.clear()
+            for sess in sessions_to_close:
+                sess.revoke_delegation()
         for sess in sessions_to_close:
             sess.close()
         return {"ok": True}
@@ -1648,8 +1763,10 @@ class RealtimeVoiceHub:
         # Write lean config.toml disabling extraneous MCP apps/plugins (~1s faster boot)
         # and wiring loopback Eva delegation bridge when attached.
         cfg_path = Path(temp_dir.name) / "config.toml"
-        if self._delegation_bridge is not None:
-            cfg_path.write_text(self._delegation_bridge.config_toml_text(), encoding="utf-8")
+        bridge = self._delegation_bridge
+        bridge_lease = None if bridge is None else bridge.new_worker()
+        if bridge is not None and bridge_lease is not None:
+            cfg_path.write_text(bridge.config_toml_text(bridge_lease), encoding="utf-8")
         else:
             cfg_path.write_text(
                 "\n".join(
@@ -1690,6 +1807,7 @@ class RealtimeVoiceHub:
         worker = _WarmCodexWorker(
             proc=proc,
             temp_dir=temp_dir,
+            bridge_lease=bridge_lease,
             token_sha=token_sha,
             token_loader=lambda: (
                 self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)[0] or access_token,
@@ -2048,7 +2166,8 @@ class RealtimeVoiceHub:
         thread_id = worker.thread_id
         worker.set_capturing(True)
         v3_voice = normalize_codex_v3_voice(voice)
-        use_loopback_delegation = self._delegation_bridge is not None
+        use_loopback_delegation = worker.bridge_lease is not None
+        session_id = f"rt_cdx_{secrets.token_hex(16)}"
 
         try:
             # Try requested model (gpt-realtime-2.1 / gpt-realtime-2.1-mini) first, then ChatGPT's gpt-live-1-codex alias
@@ -2122,7 +2241,6 @@ class RealtimeVoiceHub:
 
             # Switch back to drain-only mode (worker's _reader_loop keeps answering auth refresh during the call!)
             worker.set_capturing(False)
-            session_id = f"rt_cdx_{secrets.token_hex(8)}"
 
             with self._lock:
                 self._cleanup_expired_unlocked()
@@ -2136,7 +2254,18 @@ class RealtimeVoiceHub:
                     session_id=session_id,
                     proc=worker.proc,
                     temp_dir=worker.temp_dir,
+                    bridge_lease=worker.bridge_lease,
                 )
+                if worker.bridge_lease is not None:
+                    try:
+                        process = worker.proc
+                        worker.bridge_lease.activate(
+                            session_id, is_worker_alive=lambda: process.poll() is None,
+                            lifetime_seconds=self._SESSION_MAX_AGE_SECONDS,
+                        )
+                    except Exception:
+                        self._codex_sessions.pop(session_id, None)
+                        raise
                 self._ensure_reaper_unlocked()
 
             # Replenish at most 1 warm standby worker AFTER SDP answer is ready (avoids CPU contention during handshake)
