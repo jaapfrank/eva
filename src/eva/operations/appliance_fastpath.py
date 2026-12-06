@@ -266,31 +266,48 @@ def _fmt_nl_num(val: Any, decimals: int = 1) -> str:
 
 
 class LocalDutchWakeWordDaemon:
-    """Zero-cloud offline 16 kHz PCM wake-word detector ('Hé Eva') backed by Vosk NL."""
+    """Zero-cloud offline 16 kHz PCM wake-word detector ('Hé Eva'), preferring native Rust/ONNX (#77)."""
 
     MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-nl-0.22.zip"
     MODEL_DIR_NAME = "vosk-model-small-nl-0.22"
+    RUST_EDGE_BIN = Path("/usr/local/bin/eva-edge-rs")
     IDLE_REAP_SECONDS = 120.0
+    STT_IDLE_REAP_SECONDS = 60.0
 
     def __init__(self, runtime_root: Path, *, auto_warm: bool = False) -> None:
         import atexit
 
         self.runtime_root = Path(runtime_root)
         self.wake_dir = self.runtime_root / "wakeword"
+        self.sherpa_dir = self.wake_dir / "sherpa"
         self.model_dir = self.wake_dir / self.MODEL_DIR_NAME
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
+        self._proc_is_rust = False
+        self._stt_proc: subprocess.Popen[str] | None = None
         self._available: bool | None = None
         self._download_started = False
         self._last_used_mono = 0.0
+        self._stt_last_used_mono = 0.0
         self._reaper_running = False
         atexit.register(self.close)
         if auto_warm and os.name != "nt":
             threading.Thread(
                 target=self._warm_background,
                 daemon=True,
-                name="eva-vosk-nl-warm",
+                name="eva-wake-warm",
             ).start()
+
+    def _rust_assets_ready(self) -> bool:
+        if os.name == "nt":
+            return False
+        if not (self.RUST_EDGE_BIN.is_file() and os.access(self.RUST_EDGE_BIN, os.X_OK)):
+            return False
+        return (
+            (self.sherpa_dir / "lib" / "libsherpa-onnx-c-api.so").is_file()
+            and (self.sherpa_dir / "lib" / "libonnxruntime.so").is_file()
+            and (self.sherpa_dir / "kws" / "tokens.txt").is_file()
+        )
 
     def _warm_background(self) -> None:
         time.sleep(1.5)
@@ -300,8 +317,12 @@ class LocalDutchWakeWordDaemon:
     def close(self) -> None:
         with self._lock:
             proc = self._proc
+            stt_proc = self._stt_proc
             self._proc = None
+            self._proc_is_rust = False
+            self._stt_proc = None
         self._terminate_proc(proc)
+        self._terminate_proc(stt_proc)
 
     @staticmethod
     def _terminate_proc(proc: subprocess.Popen[str] | None) -> None:
@@ -343,17 +364,33 @@ class LocalDutchWakeWordDaemon:
                 while True:
                     time.sleep(30.0)
                     stale_proc: subprocess.Popen[str] | None = None
+                    stale_stt: subprocess.Popen[str] | None = None
+                    now = time.monotonic()
                     with self._lock:
-                        if self._proc is None or self._proc.poll() is not None:
+                        if self._proc is not None and self._proc.poll() is not None:
                             self._proc = None
-                            self._reaper_running = False
-                            return
-                        if (time.monotonic() - self._last_used_mono) >= self.IDLE_REAP_SECONDS:
+                            self._proc_is_rust = False
+                        elif self._proc is not None and (now - self._last_used_mono) >= self.IDLE_REAP_SECONDS:
                             stale_proc = self._proc
                             self._proc = None
+                            self._proc_is_rust = False
+
+                        if self._stt_proc is not None and self._stt_proc.poll() is not None:
+                            self._stt_proc = None
+                        elif self._stt_proc is not None and (now - self._stt_last_used_mono) >= self.STT_IDLE_REAP_SECONDS:
+                            stale_stt = self._stt_proc
+                            self._stt_proc = None
+
+                        if self._proc is None and self._stt_proc is None:
                             self._reaper_running = False
+                            stop_loop = True
+                        else:
+                            stop_loop = False
                     if stale_proc is not None:
                         self._terminate_proc(stale_proc)
+                    if stale_stt is not None:
+                        self._terminate_proc(stale_stt)
+                    if stop_loop:
                         return
             except Exception:
                 with self._lock:
@@ -385,15 +422,12 @@ class LocalDutchWakeWordDaemon:
         except Exception:
             self._download_started = False
 
-    def _ensure_worker_locked(self) -> subprocess.Popen[str] | None:
+    def _spawn_python_worker_locked(self) -> tuple[subprocess.Popen[str] | None, str]:
         import importlib.util
 
-        self._last_used_mono = time.monotonic()
-        if self._proc is not None and self._proc.poll() is None:
-            return self._proc
         has_whisper = importlib.util.find_spec("faster_whisper") is not None
         if not has_whisper and not self._ensure_model_async_if_missing():
-            return None
+            return None, ""
         whisper_dir = self.wake_dir / "whisper"
         whisper_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -411,58 +445,116 @@ class LocalDutchWakeWordDaemon:
             info = json.loads(ready_line) if ready_line else {}
             if not info.get("ready"):
                 self._terminate_proc(proc)
-                self._available = False
-                return None
-            self._proc = proc
-            self._available = True
-            self._engine_name = str(info.get("engine") or "vosk-nl-small")
-            self._ensure_reaper_locked()
-            return proc
+                return None, ""
+            return proc, str(info.get("engine") or "vosk-nl-small")
         except Exception:
+            return None, ""
+
+    def _ensure_worker_locked(self) -> subprocess.Popen[str] | None:
+        self._last_used_mono = time.monotonic()
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+
+        # Prefer native Rust/ONNX Silero VAD + 3.3M Zipformer KWS (~50 MB RAM, <2% CPU, #77).
+        if self._rust_assets_ready():
+            cmd = [
+                str(self.RUST_EDGE_BIN),
+                "wake-worker",
+                "--model-dir",
+                str(self.sherpa_dir / "kws"),
+                "--lib-dir",
+                str(self.sherpa_dir / "lib"),
+                "--threads",
+                "1",
+            ]
+            vad_path = self.sherpa_dir / "silero_vad.onnx"
+            if vad_path.is_file():
+                cmd.extend(["--vad-model", str(vad_path)])
+            try:
+                proc = subprocess.Popen(  # noqa: S603 - pinned native eva-edge-rs binary
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                    start_new_session=True,
+                )
+                assert proc.stdout is not None
+                ready_line = proc.stdout.readline().strip()
+                info = json.loads(ready_line) if ready_line else {}
+                if info.get("ready"):
+                    self._proc = proc
+                    self._proc_is_rust = True
+                    self._available = True
+                    self._engine_name = str(info.get("engine") or "rust-sherpa-kws-3.3m")
+                    self._ensure_reaper_locked()
+                    return proc
+                self._terminate_proc(proc)
+            except Exception:
+                pass
+
+        proc, engine = self._spawn_python_worker_locked()
+        if proc is None:
             self._available = False
             return None
+        self._proc = proc
+        self._proc_is_rust = False
+        self._available = True
+        self._engine_name = engine
+        self._ensure_reaper_locked()
+        return proc
+
+    def _ensure_stt_worker_locked(self) -> subprocess.Popen[str] | None:
+        self._stt_last_used_mono = time.monotonic()
+        if self._stt_proc is not None and self._stt_proc.poll() is None:
+            return self._stt_proc
+        if self._proc is not None and not self._proc_is_rust and self._proc.poll() is None:
+            self._last_used_mono = time.monotonic()
+            return self._proc
+        proc, _engine = self._spawn_python_worker_locked()
+        if proc is None:
+            return None
+        self._stt_proc = proc
+        self._ensure_reaper_locked()
+        return proc
 
     def status(self) -> dict[str, Any]:
         import importlib.util
 
+        rust_ready = self._rust_assets_ready()
         has_whisper = importlib.util.find_spec("faster_whisper") is not None
-        model_present = has_whisper or (self.model_dir / "conf").is_dir()
+        model_present = rust_ready or has_whisper or (self.model_dir / "conf").is_dir()
+        default_engine = (
+            "rust-sherpa-kws-3.3m"
+            if rust_ready
+            else ("faster-whisper-base" if has_whisper else "vosk-nl-small")
+        )
         return {
             "offline_model_ready": model_present,
-            "engine": getattr(self, "_engine_name", "faster-whisper-base" if has_whisper else "vosk-nl-small"),
+            "engine": getattr(self, "_engine_name", default_engine),
             "wake_phrases": ["Hé Eva", "Hey Eva", "Hoi Eva", "Hallo Eva"],
         }
 
     @staticmethod
     def _silero_vad_trim_pcm16(raw_pcm: bytes) -> tuple[bool, bytes]:
-        """Fast (~5ms) in-process Silero VAD ONNX gate to reject ambient hum without spawning Whisper (#72).
+        """Zero-dependency (<0.1ms, 0 MB RAM) PCM16 peak energy pre-gate (#77).
 
-        Applies far-field gain before Silero so quiet wall-mic speech passes, and preserves the full
-        un-chopped pre-roll/post-roll clip for Whisper (stripping silence padding mangles short "Hey Eva").
+        Real Silero VAD ONNX runs inside the isolated `eva-edge-rs wake-worker` subprocess so
+        `eva2-appliance-wizard` never loads `libctranslate2`, `onnxruntime`, or `numpy` in-process.
         """
         try:
-            import importlib
-
-            _np = importlib.import_module("numpy")
-            _fw_vad = importlib.import_module("faster_whisper.vad")
+            import array
 
             n_b = len(raw_pcm) - (len(raw_pcm) % 2)
             if n_b < 3200:
                 return False, raw_pcm
-            samples = _np.frombuffer(raw_pcm[:n_b], dtype=_np.int16).astype(_np.float32)
-            peak = float(_np.max(_np.abs(samples))) if samples.size else 0.0
-            if peak < 320.0:
-                return False, b""
-            if peak < 18000.0:
-                gain = min(6.0, 21000.0 / peak)
-                if gain > 1.15:
-                    samples = _np.clip(samples * gain, -32768.0, 32767.0)
-            audio = samples / 32768.0
-            segs = _fw_vad.get_speech_timestamps(
-                audio,
-                vad_options=_fw_vad.VadOptions(threshold=0.38, min_speech_duration_ms=140),
-            )
-            if not segs:
+            samples = array.array("h")
+            samples.frombytes(raw_pcm[:n_b])
+            if sys.byteorder != "little":
+                samples.byteswap()
+            peak = max(abs(min(samples)), abs(max(samples))) if samples else 0
+            if peak < 320:
                 return False, b""
             return True, raw_pcm
         except Exception:
@@ -527,11 +619,23 @@ class LocalDutchWakeWordDaemon:
                 self._proc = None
                 return {"ok": False, "detected": False, "latency_ms": round((time.monotonic() - t0) * 1000)}
 
+        latency_ms = round((time.monotonic() - t0) * 1000)
+        if "detected" in res:
+            detected = bool(res.get("detected"))
+            return {
+                "ok": bool(res.get("ok", True)),
+                "detected": detected,
+                "engine": str(res.get("engine") or getattr(self, "_engine_name", "rust-sherpa-kws-3.3m")),
+                "wake_phrase": str(res.get("wake_phrase") or "") if detected else "",
+                "remainder_nl": str(res.get("remainder_nl") or ""),
+                "sleep_requested": bool(res.get("sleep_requested")),
+                "latency_ms": latency_ms,
+            }
+
         gram_text = str(res.get("grammar_text") or "").replace("[unk]", "").strip()
         gram_text = re.sub(r"\s+", " ", gram_text)
         eva_conf = float(res.get("eva_conf") or 0.0)
         full_text = str(res.get("full_text") or "").strip()
-        latency_ms = round((time.monotonic() - t0) * 1000)
 
         if eva_conf >= 0.58 and (_SLEEP_RE.search(gram_text) or _SLEEP_RE.search(full_text)):
             return {
@@ -591,7 +695,7 @@ class LocalDutchWakeWordDaemon:
             return {"ok": True, "transcript": "", "latency_ms": 0}
 
         with self._lock:
-            proc = self._ensure_worker_locked()
+            proc = self._ensure_stt_worker_locked()
             if proc is None or proc.stdin is None or proc.stdout is None:
                 return {
                     "ok": False,
@@ -609,7 +713,11 @@ class LocalDutchWakeWordDaemon:
                     proc.kill()
                 except Exception:
                     pass
-                self._proc = None
+                if proc is self._stt_proc:
+                    self._stt_proc = None
+                if proc is self._proc:
+                    self._proc = None
+                    self._proc_is_rust = False
                 return {"ok": False, "transcript": "", "latency_ms": round((time.monotonic() - t0) * 1000)}
 
         transcript = re.sub(r"\s+", " ", str(res.get("full_text") or "")).strip()

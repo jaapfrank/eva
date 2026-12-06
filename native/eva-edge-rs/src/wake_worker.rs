@@ -1,0 +1,789 @@
+//! Native Rust/ONNX wake-word & Silero VAD worker (`eva-edge-rs wake-worker`, #77).
+//!
+//! Replaces the 274 MB / 38% CPU Python `faster-whisper-base` wake-word subprocess and
+//! in-process `faster_whisper.vad` import with a ~50 MB RSS / <2% CPU native worker backed
+//! by `sherpa-onnx` (`libsherpa-onnx-c-api.so` + `libonnxruntime.so`) loaded via `dlopen`.
+//!
+//! Protocol (JSON lines over stdin/stdout):
+//!   Startup stdout: {"ready":true,"engine":"rust-sherpa-kws-3.3m","vad":true,"keywords":11}
+//!   Request stdin:  {"pcm_b64":"<16kHz mono s16le PCM>","language":"nl"}
+//!   Response stdout:{"ok":true,"detected":true,"engine":"rust-sherpa-kws-3.3m","vad":true,"wake_phrase":"hey eva","keyword_id":"hey_eva","sleep_requested":false,"latency_ms":23}
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const MIN_PCM_BYTES: usize = 3_200;
+const MAX_PCM_BYTES: usize = 256_000;
+const ENERGY_PEAK_THRESHOLD: f32 = 320.0;
+const AGC_TARGET_PEAK: f32 = 21_000.0;
+const AGC_TRIGGER_PEAK: f32 = 18_000.0;
+const AGC_MAX_GAIN: f32 = 6.0;
+const AGC_MIN_GAIN: f32 = 1.15;
+
+/// Default BPE keyword definitions for `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01`.
+/// Each line is validated against `tokens.txt` before passing to sherpa-onnx so missing
+/// BPE pieces can never abort spotter creation.
+pub const DEFAULT_KEYWORDS: &[&str] = &[
+    "▁HE Y ▁E V A :1.8 #0.20 @hey_eva",
+    "▁HE ▁E V A :1.8 #0.20 @he_eva",
+    "▁HE Y ▁A V A :1.8 #0.20 @hey_ava",
+    "▁HO I ▁E V A :2.0 #0.20 @hoi_eva",
+    "▁HO Y ▁E V A :2.0 #0.20 @hoy_eva",
+    "▁HA L LO ▁E V A :2.0 #0.20 @hallo_eva",
+    "▁HE L LO ▁E V A :1.8 #0.20 @hello_eva",
+    "▁HI ▁E V A :1.8 #0.20 @hi_eva",
+    "▁O K A Y ▁E V A :2.0 #0.20 @okay_eva",
+    "▁O K ▁E V A :2.0 #0.20 @ok_eva",
+    "▁O KE ▁E V A :2.0 #0.20 @oke_eva",
+];
+
+/// Convert 16 kHz mono signed 16-bit little-endian PCM bytes into normalized `f32` samples
+/// (`[-1.0, 1.0]`) with far-field peak AGC. Returns `None` if the clip is below the silence
+/// peak gate (`< 320`), avoiding any ONNX inference on digital silence.
+pub fn pcm16_le_to_f32_with_agc(raw_pcm: &[u8]) -> Option<Vec<f32>> {
+    let n_bytes = raw_pcm.len() - (raw_pcm.len() % 2);
+    if n_bytes < MIN_PCM_BYTES {
+        return None;
+    }
+    let n_samples = n_bytes / 2;
+    let mut peak: f32 = 0.0;
+    let mut samples = Vec::with_capacity(n_samples);
+    for chunk in raw_pcm[..n_bytes].chunks_exact(2) {
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f32;
+        let abs = s.abs();
+        if abs > peak {
+            peak = abs;
+        }
+        samples.push(s);
+    }
+    if peak < ENERGY_PEAK_THRESHOLD {
+        return None;
+    }
+    let gain = if peak < AGC_TRIGGER_PEAK {
+        let g = (AGC_TARGET_PEAK / peak).min(AGC_MAX_GAIN);
+        if g > AGC_MIN_GAIN { g } else { 1.0 }
+    } else {
+        1.0
+    };
+    for s in &mut samples {
+        let boosted = (*s * gain).clamp(-32768.0, 32767.0);
+        *s = boosted / 32768.0;
+    }
+    Some(samples)
+}
+
+/// Filter candidate BPE keyword lines against the model's `tokens.txt` vocabulary.
+pub fn filter_keywords_against_tokens(candidates: &[&str], tokens_txt: &str) -> (String, usize) {
+    let vocab: HashSet<&str> = tokens_txt
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    let mut valid = Vec::new();
+    for line in candidates {
+        let ok = line
+            .split_whitespace()
+            .filter(|tok| !tok.starts_with(':') && !tok.starts_with('#') && !tok.starts_with('@'))
+            .all(|tok| vocab.contains(tok));
+        if ok {
+            valid.push(*line);
+        }
+    }
+    let count = valid.len();
+    let mut buf = valid.join("\n");
+    if !buf.is_empty() {
+        buf.push('\n');
+    }
+    (buf, count)
+}
+
+/// Map a sherpa-onnx keyword label to `(detected, sleep_requested, human_phrase)`.
+pub fn map_keyword_hit(keyword_id: &str) -> (bool, bool, &'static str) {
+    let trimmed = keyword_id.trim();
+    if trimmed.is_empty() {
+        return (false, false, "");
+    }
+    if trimmed.starts_with("sleep_") {
+        return (false, true, "slaap eva");
+    }
+    let phrase = match trimmed {
+        "hey_eva" | "hey_ava" => "hey eva",
+        "he_eva" => "hé eva",
+        "hoi_eva" | "hoy_eva" => "hoi eva",
+        "hallo_eva" | "hello_eva" => "hallo eva",
+        "hi_eva" => "hi eva",
+        "okay_eva" | "ok_eva" | "oke_eva" => "oké eva",
+        _ => "hey eva",
+    };
+    (true, false, phrase)
+}
+
+struct WorkerArgs {
+    model_dir: PathBuf,
+    lib_dir: PathBuf,
+    vad_model: Option<PathBuf>,
+    threads: i32,
+    keywords_score: f32,
+    keywords_threshold: f32,
+    vad_threshold: f32,
+}
+
+fn parse_args(args: &[String]) -> Result<WorkerArgs, String> {
+    let mut model_dir: Option<PathBuf> = None;
+    let mut lib_dir: Option<PathBuf> = None;
+    let mut vad_model: Option<PathBuf> = None;
+    let mut threads: i32 = 1;
+    let mut keywords_score: f32 = 1.8;
+    let mut keywords_threshold: f32 = 0.20;
+    let mut vad_threshold: f32 = 0.38;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model-dir" if i + 1 < args.len() => {
+                model_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--lib-dir" if i + 1 < args.len() => {
+                lib_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--vad-model" if i + 1 < args.len() => {
+                vad_model = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--threads" if i + 1 < args.len() => {
+                threads = args[i + 1].parse().map_err(|_| "invalid --threads")?;
+                i += 2;
+            }
+            "--keywords-score" if i + 1 < args.len() => {
+                keywords_score = args[i + 1].parse().map_err(|_| "invalid --keywords-score")?;
+                i += 2;
+            }
+            "--keywords-threshold" if i + 1 < args.len() => {
+                keywords_threshold = args[i + 1]
+                    .parse()
+                    .map_err(|_| "invalid --keywords-threshold")?;
+                i += 2;
+            }
+            "--vad-threshold" if i + 1 < args.len() => {
+                vad_threshold = args[i + 1].parse().map_err(|_| "invalid --vad-threshold")?;
+                i += 2;
+            }
+            other => return Err(format!("unknown wake-worker flag: {other}")),
+        }
+    }
+
+    let model_dir = model_dir.ok_or_else(|| "--model-dir is required".to_string())?;
+    let lib_dir = lib_dir.ok_or_else(|| "--lib-dir is required".to_string())?;
+    Ok(WorkerArgs {
+        model_dir,
+        lib_dir,
+        vad_model,
+        threads: threads.clamp(1, 4),
+        keywords_score,
+        keywords_threshold,
+        vad_threshold,
+    })
+}
+
+fn find_model_file(model_dir: &Path, prefix: &str) -> Result<PathBuf, String> {
+    let entries = fs::read_dir(model_dir)
+        .map_err(|e| format!("cannot read model dir {}: {e}", model_dir.display()))?;
+    let mut fallback: Option<PathBuf> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(prefix) && name_str.ends_with(".onnx") {
+            if name_str.ends_with(".int8.onnx") {
+                return Ok(entry.path());
+            }
+            if fallback.is_none() {
+                fallback = Some(entry.path());
+            }
+        }
+    }
+    fallback.ok_or_else(|| {
+        format!(
+            "missing {prefix}*.onnx in model dir {}",
+            model_dir.display()
+        )
+    })
+}
+
+#[cfg(unix)]
+mod sherpa_ffi {
+    use super::*;
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_float, c_int, c_void};
+    use std::ptr;
+
+    #[repr(C)]
+    struct SherpaOnnxFeatureConfig {
+        sample_rate: c_int,
+        feature_dim: c_int,
+    }
+
+    #[repr(C)]
+    struct SherpaOnnxOnlineTransducerModelConfig {
+        encoder: *const c_char,
+        decoder: *const c_char,
+        joiner: *const c_char,
+    }
+
+    #[repr(C)]
+    struct SherpaOnnxOnlineParaformerModelConfig {
+        encoder: *const c_char,
+        decoder: *const c_char,
+    }
+
+    #[repr(C)]
+    struct SherpaOnnxOnlineZipformer2CtcModelConfig {
+        model: *const c_char,
+    }
+
+    #[repr(C)]
+    struct SherpaOnnxOnlineNemoCtcModelConfig {
+        model: *const c_char,
+    }
+
+    #[repr(C)]
+    struct SherpaOnnxOnlineToneCtcModelConfig {
+        model: *const c_char,
+    }
+
+    #[repr(C)]
+    struct SherpaOnnxOnlineModelConfig {
+        transducer: SherpaOnnxOnlineTransducerModelConfig,
+        paraformer: SherpaOnnxOnlineParaformerModelConfig,
+        zipformer2_ctc: SherpaOnnxOnlineZipformer2CtcModelConfig,
+        tokens: *const c_char,
+        num_threads: c_int,
+        provider: *const c_char,
+        debug: c_int,
+        model_type: *const c_char,
+        modeling_unit: *const c_char,
+        bpe_vocab: *const c_char,
+        tokens_buf: *const c_char,
+        tokens_buf_size: c_int,
+        nemo_ctc: SherpaOnnxOnlineNemoCtcModelConfig,
+        t_one_ctc: SherpaOnnxOnlineToneCtcModelConfig,
+    }
+
+    #[repr(C)]
+    struct SherpaOnnxKeywordSpotterConfig {
+        feat_config: SherpaOnnxFeatureConfig,
+        model_config: SherpaOnnxOnlineModelConfig,
+        max_active_paths: c_int,
+        num_trailing_blanks: c_int,
+        keywords_score: c_float,
+        keywords_threshold: c_float,
+        keywords_file: *const c_char,
+        keywords_buf: *const c_char,
+        keywords_buf_size: c_int,
+    }
+
+    #[repr(C)]
+    struct SherpaOnnxKeywordResult {
+        keyword: *const c_char,
+        tokens: *const c_char,
+        tokens_arr: *const *const c_char,
+        count: c_int,
+        timestamps: *const c_float,
+        start_time: c_float,
+        json: *const c_char,
+    }
+
+    #[repr(C)]
+    struct SherpaOnnxSileroVadModelConfig {
+        model: *const c_char,
+        threshold: c_float,
+        min_silence_duration: c_float,
+        min_speech_duration: c_float,
+        window_size: c_int,
+        max_speech_duration: c_float,
+    }
+
+    #[repr(C)]
+    struct SherpaOnnxTenVadModelConfig {
+        model: *const c_char,
+        threshold: c_float,
+        min_silence_duration: c_float,
+        min_speech_duration: c_float,
+        window_size: c_int,
+        max_speech_duration: c_float,
+    }
+
+    #[repr(C)]
+    struct SherpaOnnxVadModelConfig {
+        silero_vad: SherpaOnnxSileroVadModelConfig,
+        sample_rate: c_int,
+        num_threads: c_int,
+        provider: *const c_char,
+        debug: c_int,
+        ten_vad: SherpaOnnxTenVadModelConfig,
+    }
+
+    type FnCreateKws = unsafe extern "C" fn(*const SherpaOnnxKeywordSpotterConfig) -> *mut c_void;
+    type FnDestroyKws = unsafe extern "C" fn(*mut c_void);
+    type FnCreateStream = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type FnDestroyStream = unsafe extern "C" fn(*mut c_void);
+    type FnAcceptWaveform = unsafe extern "C" fn(*mut c_void, c_int, *const c_float, c_int);
+    type FnInputFinished = unsafe extern "C" fn(*mut c_void);
+    type FnIsReady = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+    type FnDecodeStream = unsafe extern "C" fn(*mut c_void, *mut c_void);
+    type FnGetResult =
+        unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const SherpaOnnxKeywordResult;
+    type FnDestroyResult = unsafe extern "C" fn(*const SherpaOnnxKeywordResult);
+
+    type FnCreateVad =
+        unsafe extern "C" fn(*const SherpaOnnxVadModelConfig, c_float) -> *mut c_void;
+    type FnDestroyVad = unsafe extern "C" fn(*mut c_void);
+    type FnVadAccept = unsafe extern "C" fn(*mut c_void, *const c_float, c_int);
+    type FnVadEmpty = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FnVadDetected = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FnVadFlush = unsafe extern "C" fn(*mut c_void);
+    type FnVadReset = unsafe extern "C" fn(*mut c_void);
+
+    struct SherpaApi {
+        _ort_handle: *mut c_void,
+        _api_handle: *mut c_void,
+        create_kws: FnCreateKws,
+        destroy_kws: FnDestroyKws,
+        create_stream: FnCreateStream,
+        destroy_stream: FnDestroyStream,
+        accept_waveform: FnAcceptWaveform,
+        input_finished: FnInputFinished,
+        is_ready: FnIsReady,
+        decode_stream: FnDecodeStream,
+        get_result: FnGetResult,
+        destroy_result: FnDestroyResult,
+        create_vad: FnCreateVad,
+        destroy_vad: FnDestroyVad,
+        vad_accept: FnVadAccept,
+        vad_empty: FnVadEmpty,
+        vad_detected: FnVadDetected,
+        vad_flush: FnVadFlush,
+        vad_reset: FnVadReset,
+    }
+
+    unsafe fn dlopen_path(path: &Path, flags: c_int) -> Result<*mut c_void, String> {
+        let c_path = CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| format!("invalid path with NUL: {}", path.display()))?;
+        let handle = libc::dlopen(c_path.as_ptr(), flags);
+        if handle.is_null() {
+            let err_ptr = libc::dlerror();
+            let err = if err_ptr.is_null() {
+                "unknown dlopen error".to_string()
+            } else {
+                CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+            };
+            return Err(format!("dlopen({}) failed: {err}", path.display()));
+        }
+        Ok(handle)
+    }
+
+    unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &str) -> Result<T, String> {
+        let c_name = CString::new(name).map_err(|_| format!("invalid symbol: {name}"))?;
+        let sym = libc::dlsym(handle, c_name.as_ptr());
+        if sym.is_null() {
+            return Err(format!("missing symbol {name} in libsherpa-onnx-c-api.so"));
+        }
+        Ok(std::mem::transmute_copy(&sym))
+    }
+
+    impl SherpaApi {
+        fn load(lib_dir: &Path) -> Result<Self, String> {
+            let ort_path = lib_dir.join("libonnxruntime.so");
+            let api_path = lib_dir.join("libsherpa-onnx-c-api.so");
+            unsafe {
+                let ort_handle = dlopen_path(&ort_path, libc::RTLD_NOW | libc::RTLD_GLOBAL)?;
+                let api_handle = dlopen_path(&api_path, libc::RTLD_NOW | libc::RTLD_LOCAL)?;
+                Ok(Self {
+                    _ort_handle: ort_handle,
+                    _api_handle: api_handle,
+                    create_kws: load_sym(api_handle, "SherpaOnnxCreateKeywordSpotter")?,
+                    destroy_kws: load_sym(api_handle, "SherpaOnnxDestroyKeywordSpotter")?,
+                    create_stream: load_sym(api_handle, "SherpaOnnxCreateKeywordStream")?,
+                    destroy_stream: load_sym(api_handle, "SherpaOnnxDestroyOnlineStream")?,
+                    accept_waveform: load_sym(api_handle, "SherpaOnnxOnlineStreamAcceptWaveform")?,
+                    input_finished: load_sym(api_handle, "SherpaOnnxOnlineStreamInputFinished")?,
+                    is_ready: load_sym(api_handle, "SherpaOnnxIsKeywordStreamReady")?,
+                    decode_stream: load_sym(api_handle, "SherpaOnnxDecodeKeywordStream")?,
+                    get_result: load_sym(api_handle, "SherpaOnnxGetKeywordResult")?,
+                    destroy_result: load_sym(api_handle, "SherpaOnnxDestroyKeywordResult")?,
+                    create_vad: load_sym(api_handle, "SherpaOnnxCreateVoiceActivityDetector")?,
+                    destroy_vad: load_sym(api_handle, "SherpaOnnxDestroyVoiceActivityDetector")?,
+                    vad_accept: load_sym(
+                        api_handle,
+                        "SherpaOnnxVoiceActivityDetectorAcceptWaveform",
+                    )?,
+                    vad_empty: load_sym(api_handle, "SherpaOnnxVoiceActivityDetectorEmpty")?,
+                    vad_detected: load_sym(api_handle, "SherpaOnnxVoiceActivityDetectorDetected")?,
+                    vad_flush: load_sym(api_handle, "SherpaOnnxVoiceActivityDetectorFlush")?,
+                    vad_reset: load_sym(api_handle, "SherpaOnnxVoiceActivityDetectorReset")?,
+                })
+            }
+        }
+    }
+
+    pub struct WakeEngine {
+        api: SherpaApi,
+        kws: *mut c_void,
+        vad: *mut c_void,
+        pub keyword_count: usize,
+    }
+
+    impl WakeEngine {
+        pub fn new(args: &WorkerArgs) -> Result<Self, String> {
+            let api = SherpaApi::load(&args.lib_dir)?;
+
+            let encoder_path = find_model_file(&args.model_dir, "encoder-")?;
+            let decoder_path = find_model_file(&args.model_dir, "decoder-")?;
+            let joiner_path = find_model_file(&args.model_dir, "joiner-")?;
+            let tokens_path = args.model_dir.join("tokens.txt");
+            let tokens_txt = fs::read_to_string(&tokens_path)
+                .map_err(|e| format!("cannot read {}: {e}", tokens_path.display()))?;
+            let (kw_buf, keyword_count) =
+                filter_keywords_against_tokens(DEFAULT_KEYWORDS, &tokens_txt);
+            if keyword_count == 0 {
+                return Err("no valid BPE wake keywords matched tokens.txt".to_string());
+            }
+
+            let c_encoder = CString::new(encoder_path.to_string_lossy().as_bytes())
+                .map_err(|_| "invalid encoder path")?;
+            let c_decoder = CString::new(decoder_path.to_string_lossy().as_bytes())
+                .map_err(|_| "invalid decoder path")?;
+            let c_joiner = CString::new(joiner_path.to_string_lossy().as_bytes())
+                .map_err(|_| "invalid joiner path")?;
+            let c_tokens = CString::new(tokens_path.to_string_lossy().as_bytes())
+                .map_err(|_| "invalid tokens path")?;
+            let c_provider = CString::new("cpu").unwrap();
+            let c_kw_buf = CString::new(kw_buf.as_bytes()).map_err(|_| "invalid keyword buffer")?;
+
+            let cfg = SherpaOnnxKeywordSpotterConfig {
+                feat_config: SherpaOnnxFeatureConfig {
+                    sample_rate: 16_000,
+                    feature_dim: 80,
+                },
+                model_config: SherpaOnnxOnlineModelConfig {
+                    transducer: SherpaOnnxOnlineTransducerModelConfig {
+                        encoder: c_encoder.as_ptr(),
+                        decoder: c_decoder.as_ptr(),
+                        joiner: c_joiner.as_ptr(),
+                    },
+                    paraformer: SherpaOnnxOnlineParaformerModelConfig {
+                        encoder: ptr::null(),
+                        decoder: ptr::null(),
+                    },
+                    zipformer2_ctc: SherpaOnnxOnlineZipformer2CtcModelConfig { model: ptr::null() },
+                    tokens: c_tokens.as_ptr(),
+                    num_threads: args.threads,
+                    provider: c_provider.as_ptr(),
+                    debug: 0,
+                    model_type: ptr::null(),
+                    modeling_unit: ptr::null(),
+                    bpe_vocab: ptr::null(),
+                    tokens_buf: ptr::null(),
+                    tokens_buf_size: 0,
+                    nemo_ctc: SherpaOnnxOnlineNemoCtcModelConfig { model: ptr::null() },
+                    t_one_ctc: SherpaOnnxOnlineToneCtcModelConfig { model: ptr::null() },
+                },
+                max_active_paths: 4,
+                num_trailing_blanks: 1,
+                keywords_score: args.keywords_score,
+                keywords_threshold: args.keywords_threshold,
+                keywords_file: ptr::null(),
+                keywords_buf: c_kw_buf.as_ptr(),
+                keywords_buf_size: kw_buf.len() as c_int,
+            };
+
+            let kws = unsafe { (api.create_kws)(&cfg) };
+            if kws.is_null() {
+                return Err("SherpaOnnxCreateKeywordSpotter returned NULL".to_string());
+            }
+
+            let mut vad = ptr::null_mut();
+            if let Some(vad_path) = &args.vad_model {
+                if vad_path.is_file() {
+                    let c_vad = CString::new(vad_path.to_string_lossy().as_bytes())
+                        .map_err(|_| "invalid vad path")?;
+                    let vcfg = SherpaOnnxVadModelConfig {
+                        silero_vad: SherpaOnnxSileroVadModelConfig {
+                            model: c_vad.as_ptr(),
+                            threshold: args.vad_threshold,
+                            min_silence_duration: 0.25,
+                            min_speech_duration: 0.14,
+                            window_size: 512,
+                            max_speech_duration: 15.0,
+                        },
+                        sample_rate: 16_000,
+                        num_threads: 1,
+                        provider: c_provider.as_ptr(),
+                        debug: 0,
+                        ten_vad: SherpaOnnxTenVadModelConfig {
+                            model: ptr::null(),
+                            threshold: 0.5,
+                            min_silence_duration: 0.25,
+                            min_speech_duration: 0.14,
+                            window_size: 256,
+                            max_speech_duration: 15.0,
+                        },
+                    };
+                    vad = unsafe { (api.create_vad)(&vcfg, 30.0) };
+                }
+            }
+
+            Ok(Self {
+                api,
+                kws,
+                vad,
+                keyword_count,
+            })
+        }
+
+        pub fn has_vad(&self) -> bool {
+            !self.vad.is_null()
+        }
+
+        pub fn has_speech(&self, samples: &[f32]) -> bool {
+            if self.vad.is_null() {
+                return true;
+            }
+            unsafe {
+                (self.api.vad_reset)(self.vad);
+                let mut offset = 0usize;
+                while offset < samples.len() {
+                    let chunk = (samples.len() - offset).min(512);
+                    (self.api.vad_accept)(self.vad, samples.as_ptr().add(offset), chunk as c_int);
+                    offset += chunk;
+                }
+                (self.api.vad_flush)(self.vad);
+                (self.api.vad_empty)(self.vad) == 0 || (self.api.vad_detected)(self.vad) != 0
+            }
+        }
+
+        pub fn spot_keyword(&self, samples: &[f32]) -> Option<String> {
+            unsafe {
+                let stream = (self.api.create_stream)(self.kws);
+                if stream.is_null() {
+                    return None;
+                }
+                (self.api.accept_waveform)(
+                    stream,
+                    16_000,
+                    samples.as_ptr(),
+                    samples.len() as c_int,
+                );
+                let tail = [0.0f32; 4_800];
+                (self.api.accept_waveform)(stream, 16_000, tail.as_ptr(), tail.len() as c_int);
+                (self.api.input_finished)(stream);
+
+                let mut hit: Option<String> = None;
+                while (self.api.is_ready)(self.kws, stream) != 0 {
+                    (self.api.decode_stream)(self.kws, stream);
+                    let res = (self.api.get_result)(self.kws, stream);
+                    if !res.is_null() {
+                        let kw_ptr = (*res).keyword;
+                        if !kw_ptr.is_null() {
+                            let kw = CStr::from_ptr(kw_ptr).to_string_lossy().trim().to_string();
+                            if !kw.is_empty() && hit.is_none() {
+                                hit = Some(kw);
+                            }
+                        }
+                        (self.api.destroy_result)(res);
+                    }
+                }
+                (self.api.destroy_stream)(stream);
+                hit
+            }
+        }
+    }
+
+    impl Drop for WakeEngine {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.vad.is_null() {
+                    (self.api.destroy_vad)(self.vad);
+                }
+                if !self.kws.is_null() {
+                    (self.api.destroy_kws)(self.kws);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn cmd_wake_worker(args: &[String]) -> Result<(), String> {
+    let parsed = parse_args(args)?;
+    let engine = sherpa_ffi::WakeEngine::new(&parsed)?;
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let ready = json!({
+        "ready": true,
+        "engine": "rust-sherpa-kws-3.3m",
+        "vad": engine.has_vad(),
+        "keywords": engine.keyword_count,
+    });
+    writeln!(out, "{ready}").map_err(|e| format!("stdout write failed: {e}"))?;
+    out.flush().map_err(|e| format!("stdout flush failed: {e}"))?;
+
+    let stdin = io::stdin();
+    for line_res in stdin.lock().lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let t0 = Instant::now();
+        let response = match serde_json::from_str::<Value>(trimmed) {
+            Ok(req) => {
+                let b64 = req.get("pcm_b64").and_then(|v| v.as_str()).unwrap_or("");
+                match BASE64_STANDARD.decode(b64.trim()) {
+                    Ok(raw_pcm) if raw_pcm.len() >= MIN_PCM_BYTES && raw_pcm.len() <= MAX_PCM_BYTES => {
+                        match pcm16_le_to_f32_with_agc(&raw_pcm) {
+                            None => json!({
+                                "ok": true,
+                                "detected": false,
+                                "engine": "rust-energy-gate",
+                                "vad": false,
+                                "sleep_requested": false,
+                                "latency_ms": t0.elapsed().as_millis() as u64,
+                            }),
+                            Some(samples) => {
+                                if !engine.has_speech(&samples) {
+                                    json!({
+                                        "ok": true,
+                                        "detected": false,
+                                        "engine": "rust-silero-vad-gate",
+                                        "vad": false,
+                                        "sleep_requested": false,
+                                        "latency_ms": t0.elapsed().as_millis() as u64,
+                                    })
+                                } else {
+                                    let kw_id = engine.spot_keyword(&samples).unwrap_or_default();
+                                    let (detected, sleep_requested, phrase) = map_keyword_hit(&kw_id);
+                                    json!({
+                                        "ok": true,
+                                        "detected": detected,
+                                        "engine": "rust-sherpa-kws-3.3m",
+                                        "vad": true,
+                                        "wake_phrase": phrase,
+                                        "keyword_id": kw_id,
+                                        "sleep_requested": sleep_requested,
+                                        "latency_ms": t0.elapsed().as_millis() as u64,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => json!({
+                        "ok": true,
+                        "detected": false,
+                        "engine": "rust-energy-gate",
+                        "vad": false,
+                        "sleep_requested": false,
+                        "latency_ms": t0.elapsed().as_millis() as u64,
+                    }),
+                    Err(e) => json!({
+                        "ok": false,
+                        "detected": false,
+                        "error": format!("invalid base64: {e}"),
+                        "latency_ms": t0.elapsed().as_millis() as u64,
+                    }),
+                }
+            }
+            Err(e) => json!({
+                "ok": false,
+                "detected": false,
+                "error": format!("invalid json: {e}"),
+                "latency_ms": t0.elapsed().as_millis() as u64,
+            }),
+        };
+        if writeln!(out, "{response}").is_err() || out.flush().is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn cmd_wake_worker(_args: &[String]) -> Result<(), String> {
+    Err("wake-worker is supported on Unix/Linux appliances only".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_is_rejected_before_onnx() {
+        let zeros = vec![0u8; 6400];
+        assert!(pcm16_le_to_f32_with_agc(&zeros).is_none());
+
+        // Quiet hum below 320 peak
+        let mut quiet = Vec::with_capacity(6400);
+        for _ in 0..3200 {
+            quiet.extend_from_slice(&200i16.to_le_bytes());
+        }
+        assert!(pcm16_le_to_f32_with_agc(&quiet).is_none());
+    }
+
+    #[test]
+    fn far_field_speech_is_boosted_and_normalized() {
+        let mut pcm = Vec::with_capacity(6400);
+        for i in 0..3200 {
+            let v: i16 = if i % 2 == 0 { 3500 } else { -3500 };
+            pcm.extend_from_slice(&v.to_le_bytes());
+        }
+        let samples = pcm16_le_to_f32_with_agc(&pcm).expect("speech should pass energy gate");
+        assert_eq!(samples.len(), 3200);
+        // 3500 * 6.0 = 21000 -> 21000 / 32768 = ~0.6408
+        assert!(samples[0] > 0.60 && samples[0] < 0.68);
+        assert!(samples[1] < -0.60 && samples[1] > -0.68);
+    }
+
+    #[test]
+    fn loud_speech_is_not_over_amplified() {
+        let mut pcm = Vec::with_capacity(6400);
+        for _ in 0..3200 {
+            pcm.extend_from_slice(&24000i16.to_le_bytes());
+        }
+        let samples = pcm16_le_to_f32_with_agc(&pcm).expect("loud speech should pass");
+        let expected = 24000.0 / 32768.0;
+        assert!((samples[0] - expected).abs() < 1e-4);
+    }
+
+    #[test]
+    fn keyword_filter_drops_unknown_bpe_pieces() {
+        let tokens = "<blk> 0\n▁HE 1\nY 2\n▁E 3\nV 4\nA 5\n";
+        let (buf, count) = filter_keywords_against_tokens(
+            &[
+                "▁HE Y ▁E V A :1.8 #0.20 @hey_eva",
+                "▁MISSING ▁E V A :1.8 #0.20 @bad",
+            ],
+            tokens,
+        );
+        assert_eq!(count, 1);
+        assert_eq!(buf, "▁HE Y ▁E V A :1.8 #0.20 @hey_eva\n");
+    }
+
+    #[test]
+    fn keyword_mapping_distinguishes_wake_and_sleep() {
+        assert_eq!(map_keyword_hit("hey_eva"), (true, false, "hey eva"));
+        assert_eq!(map_keyword_hit("he_eva"), (true, false, "hé eva"));
+        assert_eq!(map_keyword_hit("hoi_eva"), (true, false, "hoi eva"));
+        assert_eq!(map_keyword_hit("sleep_eva"), (false, true, "slaap eva"));
+        assert_eq!(map_keyword_hit(""), (false, false, ""));
+    }
+}

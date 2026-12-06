@@ -497,6 +497,7 @@ EOFCG
         native/Cargo.lock \
         native/eva-edge-rs/Cargo.toml \
         native/eva-edge-rs/src/main.rs \
+        native/eva-edge-rs/src/wake_worker.rs \
         native/eva-native-rs/Cargo.toml \
         native/eva-native-rs/src/lib.rs; do
         printf '%s:' "$nf"
@@ -612,6 +613,55 @@ EOFCG
     if ! /usr/local/bin/eva-edge-rs --version >/dev/null 2>&1 || [ ! -f /usr/local/lib/eva2/libeva_native_rs.so ]; then
       echo "FOUT: /usr/local/bin/eva-edge-rs of /usr/local/lib/eva2/libeva_native_rs.so niet beschikbaar na installatie!" >&2
       exit 1
+    fi
+
+    # Zorg dat native Rust/ONNX wake-word assets (`sherpa-onnx` 3.3M int8 KWS + Silero VAD) klaarstaan (#77)
+    SHERPA_DIR="/var/lib/eva2-local/wakeword/sherpa"
+    if [ "$(uname -m)" = "x86_64" ] && { [ ! -f "$SHERPA_DIR/lib/libsherpa-onnx-c-api.so" ] || [ ! -f "$SHERPA_DIR/kws/tokens.txt" ] || [ ! -f "$SHERPA_DIR/silero_vad.onnx" ]; }; then
+      echo "==> [Rust Wake-Word] Native ONNX KWS (5 MB int8) + Silero VAD (0.6 MB) installeren in $SHERPA_DIR..."
+      mkdir -p "$SHERPA_DIR/lib" "$SHERPA_DIR/kws"
+      python3 - "$SHERPA_DIR" <<'EVA_SHERPA_FETCH_PY' || echo "==> [Rust Wake-Word] Waarschuwing: download overgeslagen (offline?); lazy retry bij start."
+import os, shutil, sys, tarfile, tempfile, urllib.request
+from pathlib import Path
+
+dest = Path(sys.argv[1])
+lib_dir = dest / "lib"
+kws_dir = dest / "kws"
+lib_dir.mkdir(parents=True, exist_ok=True)
+kws_dir.mkdir(parents=True, exist_ok=True)
+
+def fetch(url: str, target: Path) -> None:
+    req = urllib.request.Request(url, headers={"User-Agent": "Eva-appliance-updater"})
+    with urllib.request.urlopen(req, timeout=60) as resp, open(target, "wb") as out:
+        shutil.copyfileobj(resp, out)
+
+with tempfile.TemporaryDirectory(prefix="eva-sherpa-") as tmp:
+    tmp_p = Path(tmp)
+    if not (lib_dir / "libsherpa-onnx-c-api.so").is_file() or not (lib_dir / "libonnxruntime.so").is_file():
+        arc = tmp_p / "sherpa-lib.tar.bz2"
+        fetch("https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-linux-x64-shared-no-tts-lib.tar.bz2", arc)
+        with tarfile.open(arc, "r:bz2") as tf:
+            for m in tf.getmembers():
+                base = os.path.basename(m.name)
+                if base in ("libsherpa-onnx-c-api.so", "libonnxruntime.so") and m.isfile():
+                    with tf.extractfile(m) as src, open(lib_dir / base, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    os.chmod(lib_dir / base, 0o755)
+    if not (kws_dir / "tokens.txt").is_file():
+        arc = tmp_p / "sherpa-kws.tar.bz2"
+        fetch("https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2", arc)
+        with tarfile.open(arc, "r:bz2") as tf:
+            for m in tf.getmembers():
+                base = os.path.basename(m.name)
+                if (base == "tokens.txt" or base.endswith(".int8.onnx")) and m.isfile():
+                    with tf.extractfile(m) as src, open(kws_dir / base, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+    if not (dest / "silero_vad.onnx").is_file():
+        fetch("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx", dest / "silero_vad.onnx")
+EVA_SHERPA_FETCH_PY
+      if [ -d "$SHERPA_DIR" ] && [ "${EVA_USER:-root}" != "root" ]; then
+        chown -R "$EVA_USER:$EVA_GROUP" "/var/lib/eva2-local/wakeword" 2>/dev/null || true
+      fi
     fi
   fi
 
