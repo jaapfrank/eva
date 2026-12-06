@@ -24,11 +24,9 @@ Deze map bevat de complete out-of-the-box installatie-, kluis- en 3D-contactomge
 3. Dagelijks openen na installatie: dubbelklik op **[`Start-Eva-Installer.cmd`](../../Start-Eva-Installer.cmd)**.
 
 ### Optie 2 — Nieuwe laptop of mini-pc draait rechtstreeks Ubuntu 24.04 LTS
-Voer in de terminal één commando uit:
-```bash
-curl -fsSL https://raw.githubusercontent.com/jaapfrank/eva/feat/immersive-eva-onboarding/deploy/appliance/firstboot-install-eva.sh | sudo bash
-```
-Open daarna `http://127.0.0.1:8765/pair` in je browser.
+Volg de [Linux-snelstart in de hoofdhandleiding](../../README.md#linux-ubuntu--debian).
+Gebruik het installatiescript uit een vertrouwde checkout van `main`, niet een
+script van een oude ontwikkelbranch. Open daarna `http://127.0.0.1:8765/pair` in je browser.
 
 ### Optioneel: Je huidige karakter & gezinsinstellingen meenemen (`.json`)
 - Open op deze laptop `http://127.0.0.1:8765/beheer` → tabblad **5. Activeren** → klik op **Exporteer profiel (.json)** en klik op de nieuwe laptop op **Importeer profiel (.json)** (of doorloop op maandag lekker vers de 6-staps 3D Wizard!).

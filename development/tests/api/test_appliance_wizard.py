@@ -3512,14 +3512,21 @@ def test_wizard_apply_uses_exact_installer_service_permissions(tmp_path, monkeyp
     units = ("eva2-local-core.service", "eva2-local-owner.service")
     service = _service(tmp_path)
     service.dry_run_apply = False
-    installer = (service.repo_root / "deploy/appliance/firstboot-install-eva.sh").read_text()
+    appliance = service.repo_root / "deploy/appliance"
+    policy_marker = "Cmnd_Alias EVA2_ADMIN_CMDS = "
+    policy_end = "$EVA_USER ALL=(root) NOPASSWD: EVA2_ADMIN_CMDS"
+    policies = [
+        (appliance / name).read_text().split(policy_marker, 1)[1].split(policy_end, 1)[0]
+        for name in ("firstboot-install-eva.sh", "update-eva.sh")
+    ]
+    assert policies[0] == policies[1]  # Regular updates must retain the fresh install's policy.
     controls = []
 
     def strict_systemctl(command):
         if command[:4] in (["sudo", "-n", "systemctl", "enable"], ["sudo", "-n", "systemctl", "restart"]):
             controls.append(command[3:])
             exact_command = "/usr/bin/" + " ".join(command[2:]) + ","
-            granted = exact_command in installer
+            granted = exact_command in policies[0]
             succeeded = granted and not (command[3] == "restart" and command[4] == failed_unit)
             return CompletedProcess(command, 0 if succeeded else 1, "", "")
         return CompletedProcess(command, 0, "", "")
