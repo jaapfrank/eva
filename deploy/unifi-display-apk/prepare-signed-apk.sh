@@ -8,7 +8,10 @@ usage() {
 }
 (( $# == 5 || $# == 6 )) || usage
 input=$1 output=$2 keystore=$3 alias=$4 mode=$5
-[[ -f "$input" && -f "$keystore" && -n "$alias" && ! -e "$output" && ! -L "$output" ]] || usage
+[[ -n "$alias" ]] || usage
+[[ -f "$input" ]] || { echo 'Input APK not found.' >&2; exit 2; }
+[[ -f "$keystore" ]] || { echo 'Signing keystore not found.' >&2; exit 2; }
+[[ ! -e "$output" && ! -L "$output" ]] || { echo 'Output already exists; refusing to replace it.' >&2; exit 2; }
 case "$mode" in
     --upgrade-from) [[ $# == 6 && -f "$6" ]] || usage; old=$6 ;;
     --fresh-install) [[ $# == 5 ]] || usage ;;
