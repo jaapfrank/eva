@@ -1,4 +1,6 @@
 # Experimental capability check, not an Eva setup or a release requirement.
+param([switch]$FreshInstall)
+
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
@@ -21,6 +23,54 @@ function Get-PidOne {
 function Get-WslConfigHash {
     $path = Join-Path $env:USERPROFILE '.wslconfig'
     if (Test-Path -LiteralPath $path) { (Get-FileHash -LiteralPath $path).Hash }
+}
+
+function Test-FreshEvaInstallation {
+    $expected = (& git.exe rev-parse --verify HEAD | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $expected -cnotmatch '^[a-f0-9]{40}$') {
+        throw 'Missing exact CI Git checkout.'
+    }
+    # The disposable checkout may be detached. The production installer reads local main.
+    & git.exe update-ref refs/heads/main $expected
+    if ($LASTEXITCODE -ne 0) { throw 'Could not pin fixture main to the exact CI commit.' }
+    $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+    $installer = Join-Path $root 'deploy\appliance\install-eva-wsl.ps1'
+    & powershell.exe -NoProfile -File $installer -DistroName $distro -SkipFirewall -NoBrowser
+    if ($LASTEXITCODE -ne 0) { throw "Production installer failed ($LASTEXITCODE)." }
+
+    $prefix = 'http://127.0.0.1:8765'
+    $ping = Invoke-RestMethod -Uri "$prefix/internal/v1/appliance/ping" -NoProxy -TimeoutSec 5
+    if ($ping.eva_appliance -ne $true -or -not $ping.phase -or $ping.phase -eq 'bootstrapping') {
+        throw 'The post-installer Windows request did not reach the running Wizard.'
+    }
+    $proof = (Invoke-Ubuntu @('/usr/bin/curl', '--fail', '--silent', '--max-time', '5',
+        "$prefix/internal/v1/runtime/source-commit") | Out-String).Trim()
+    if ($proof -cne $expected) { throw 'Wizard is not serving from the exact tested Git commit.' }
+    Write-Output 'Fresh Eva install finished; Windows can reach the Wizard and its exact source SHA.'
+
+    $pair = @(Invoke-Ubuntu @('/usr/bin/cat', '/var/lib/eva2-appliance/pairing-link.private.txt'))
+    $match = [regex]::Match([string]$pair[0], '^[^=]+=(?<Code>[A-Z0-9-]+)$')
+    if (-not $match.Success) { throw 'The fresh Wizard did not create an isolated pairing code.' }
+    $code = $match.Groups['Code'].Value
+    Write-Output "::add-mask::$code"
+    $body = ConvertTo-Json -Compress @{code=$code}
+    $opts = @{Uri="$prefix/internal/v1/appliance/pair";NoProxy=$true;TimeoutSec=5
+        Method='Post';ContentType='application/json';Body=$body;SessionVariable='Paired'}
+    $result = Invoke-WebRequest @opts
+    if ($result.StatusCode -ne 204) { throw 'Pairing fixture was not accepted.' }
+    $opts = @{Uri="$prefix/beheer";NoProxy=$true;TimeoutSec=5;MaximumRedirection=0;WebSession=$Paired}
+    $before = Invoke-WebRequest @opts
+    if ($before.StatusCode -ne 200) { throw 'The paired Windows session did not reach local management.' }
+    Invoke-Ubuntu @('/usr/bin/systemctl', 'restart', 'eva2-appliance-wizard.service')
+    $after = $false
+    for ($i = 0; $i -lt 12 -and -not $after; $i++) {
+        try {
+            $response = Invoke-WebRequest @opts
+            $after = ($response.StatusCode -eq 200)
+        } catch { Start-Sleep -Seconds 1 }
+    }
+    if (-not $after) { throw 'Wizard restart did not recover the already paired Windows session.' }
+    Write-Output 'The paired Windows session survived a real WSL Wizard service restart.'
 }
 
 Invoke-VerifiedWsl @('--version')
@@ -62,6 +112,12 @@ try {
     }
     if (-not $received) { throw 'Windows could not read the probe from the WSL localhost service.' }
     Write-Output 'Windows reached a real Ubuntu WSL2 localhost service.'
+    if ($FreshInstall) {
+        Stop-Process -Id $service.Id
+        Test-FreshEvaInstallation
+        return
+    }
+
 
     # Test the production guard with a synthetic existing path, not a real installation.
     Invoke-Ubuntu @('/bin/sh', '-c', "mkdir /opt/eva2 && echo $receipt > /opt/eva2/fixture-receipt")
