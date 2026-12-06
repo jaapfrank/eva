@@ -103,6 +103,24 @@ proef, 1 betekent geweigerde kandidaat met gecontroleerd herstel, 2 betekent
 geblokkeerde of niet-verifieerbare proef. Dit voert **geen live update of
 productierollback** uit. Ook een geslaagde proef bewijst niets over echte providers.
 
+## Een bestaande Docker-installatie bijwerken met terugval
+
+Voor een gezonde lokale installatie die draait met de standaard `compose.yaml`
+(zonder overrides), en twee vertrouwde, al lokaal beschikbare Eva-images:
+
+```bash
+python3 development/tools/update_compose_runtime.py --apply <projectnaam> sha256:<huidig-id> sha256:<kandidaat-id>
+```
+
+Kies een onderhoudsmoment: Core en daarna Wizard worden zo nodig kort herstart.
+Het hulpprogramma weigert een gewijzigde database- of opslaginrichting, een
+afwijkende configuratie of een onbetrouwbare uitgangssituatie. Het vervangt geen
+database, volumes of installatieservices. Bij een bevestigde mislukte start blijft
+of wordt het vorige image hersteld; exitcode `1` betekent dat dat herstel ook is
+gecontroleerd. Exitcode `2` betekent dat de wijziging is geblokkeerd of herstel
+niet kon worden bevestigd. Voer tegelijk geen andere Compose-commando's uit.
+Dit is geen schema-upgrade, back-up of Windows/WSL-terugval.
+
 ## Architectuur in één oogopslag
 
 ```mermaid

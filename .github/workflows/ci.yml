@@ -182,6 +182,7 @@ jobs:
             development/tests/api/test_runtime_source.py \
             development/tests/operations/test_appliance_data_paths.py \
             development/tests/operations/test_compose_appliance.py \
+            development/tests/operations/test_compose_runtime_update.py \
             development/tests/operations/test_install_schema.py \
             development/tests/api/test_appliance_pocket_private.py \
             development/tests/api/test_voice_memory_retention.py \

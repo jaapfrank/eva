@@ -268,3 +268,34 @@ grep -q 'Persistence contract changed' "$work/incompatible-stage"
 [[ "$parent_containers" == "$(docker compose ps -a -q | sort)" ]]
 [[ "$(curl --silent --show-error --max-time 5 --cookie "$work/cookies" --output /dev/null --write-out '%{http_code}' "$base/herstel")" == 200 ]]
 echo "Exact image rehearsal, rejected startup, baseline recovery and unchanged existing Compose project verified."
+
+# Exercise the opt-in updater on the already-existing CI project, not on the
+# disposable rehearsal stack. A stopped service is refused before any change.
+runtime_update() {
+  python3 development/tools/update_compose_runtime.py --apply --wait 45 \
+    "$COMPOSE_PROJECT_NAME" "$1" "$2"
+}
+working="$(image_id working)"
+failing="$(image_id failing)"
+incompatible="$(image_id incompatible)"
+runtime_update "$baseline" "$working" > "$work/not-healthy" 2>&1 && exit 1
+[[ "$(docker image inspect --format '{{.Id}}' "$fixture_base")" == "$baseline" ]]
+docker compose up -d --wait --wait-timeout 60 --no-build --pull never
+
+active_support="$(for service in postgres schema prepare; do docker compose ps --all -q "$service"; done)"
+before_wizard="$(docker compose ps --all -q wizard)"
+runtime_update "$baseline" "$incompatible" > "$work/refused" 2>&1 && exit 1
+grep -q 'persistence contract differs' "$work/refused"
+runtime_update "$baseline" "$working" > "$work/switched" 2>&1 || { cat "$work/switched"; exit 1; }
+grep -q 'Exact candidate healthy on the existing project.' "$work/switched"
+[[ "$(docker compose ps --all -q wizard)" != "$before_wizard" ]]
+preserved_wizard="$(docker compose ps --all -q wizard)"
+result=0
+runtime_update "$working" "$failing" > "$work/recovered" 2>&1 || result=$?
+[[ "$result" == 1 ]] || { cat "$work/recovered"; exit 1; }
+grep -q 'Candidate rejected; exact baseline recovered on the existing project.' "$work/recovered"
+[[ "$(docker compose ps --all -q wizard)" == "$preserved_wizard" ]]
+[[ "$(for service in postgres schema prepare; do docker compose ps --all -q "$service"; done)" == "$active_support" ]]
+[[ "$(docker image inspect --format '{{.Id}}' "$fixture_base")" == "$working" ]]
+curl --fail --silent --show-error --max-time 5 --cookie "$work/cookies" "$base/herstel" -o /dev/null
+echo "Verified a guarded runtime update and exact rollback on the already-running Compose project."
