@@ -9,7 +9,8 @@ from pathlib import Path
 import json
 import runpy
 import os
-from playwright.sync_api import sync_playwright
+# Playwright is installed only by the dedicated Chromium fixture job.
+from playwright.sync_api import sync_playwright  # pyright: ignore[reportMissingImports]
 repo=Path(__file__).resolve().parents[2]
 p=repo/'src/eva/adapters/api/wall_dashboard_html.py'
 payload=runpy.run_path(str(p))['WALL_DASHBOARD_HTML']
