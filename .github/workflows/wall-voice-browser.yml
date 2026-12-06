@@ -1,0 +1,37 @@
+name: Isolated Chromium wall voice
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/wall-voice-browser.yml'
+      - 'development/tools/test_wall_voice_browser.py'
+      - 'development/tests/api/test_wall_voice_opening.cjs'
+      - 'src/eva/adapters/api/wall_dashboard_html.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eva-wall-browser-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  chromium:
+    name: Wall first reply with isolated local WebRTC
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Play a synthetic first reply without opening a second microphone
+        run: |
+          export EVA_FIXTURE_CHROMIUM="$(command -v google-chrome)"
+          test -x "$EVA_FIXTURE_CHROMIUM"
+          "$EVA_FIXTURE_CHROMIUM" --version
+          uv run --no-project --python 3.12 --with playwright==1.62.0 python development/tools/test_wall_voice_browser.py

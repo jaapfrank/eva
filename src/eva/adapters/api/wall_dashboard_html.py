@@ -927,6 +927,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   let evaSpeaking = false;
   let currentSpeechAudio = null;
   let wallLiveSession = null;
+  let wallLiveOpening = false;
   let wallLiveLastActivityMs = 0;
   let wallLiveIdleTimer = null;
   const WALL_LIVE_IDLE_MS = 5000;
@@ -2062,6 +2063,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   async function startWallLiveCall({ wokenByVoice = false, initialPrompt = '' } = {}) {
+    if (wallLiveOpening) return;
     if (wallLiveSession) {
       stopWallLiveCall();
       return;
@@ -2079,13 +2081,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       try { currentSpeechAudio.pause(); } catch (_e) {}
       currentSpeechAudio = null;
     }
-    // Pause wake sentinel so hardware mic is cleanly dedicated to native WebRTC (no audio contention on Android 9!)
     stopWakeWordSentinel();
 
     $('eva-orb-btn').classList.add('active');
     $('eva-voice-status').textContent = '🟢 Verbinden met ChatGPT Live…';
     if (wokenByVoice) playWakeChime('wake');
 
+    // A second wake or tap must not take over while the first microphone request is pending.
+    wallLiveOpening = true;
     let stream;
     try {
       try {
@@ -2100,6 +2103,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       const errName = (err && err.name) ? err.name : 'fout';
       stopWallLiveCall(`Microfoontoegang geweigerd (${errName}).`);
       return;
+    } finally {
+      wallLiveOpening = false;
     }
 
     const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
@@ -2172,12 +2177,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       sess.connected = true;
       touchWallLiveActivity();
       if (!sess.initialPrompt) {
-        // Silent ready state — crisp ready ping (only if woken by voice) so user knows exact instant mic is live!
         if (wokenByVoice) playWakeChime('ready');
         $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt na 5s stilte)';
         return;
       }
-      // Keep 5s idle watchdog paused while Eva answers the wake utterance (#66)
       sess.inFlightAssistantTurn = true;
       setTimeout(() => {
         if (wallLiveSession === sess && sess.inFlightAssistantTurn && !evaSpeaking) {
@@ -2212,7 +2215,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
     dc.onopen = () => {
       if (wallLiveSession !== sess) return;
-      // Opening the data channel does not guarantee that Codex can consume context.
       if (sess.protocol !== 'codex_v3' && sess.sessionUpdate) {
         dc.send(JSON.stringify(sess.sessionUpdate));
       }
@@ -2535,8 +2537,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       }, 10500);
       await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
 
-      // Auto-stop silence watchdog: 5s AFTER Eva finishes speaking (10s initial listen window before first reply),
-      // and NEVER counts down while user is speaking, Eva is thinking, speaking, or running a delegation!
       wallLiveIdleTimer = setInterval(() => {
         if (wallLiveSession !== sess) return;
         const stillWaitingReply = Boolean(
@@ -2569,12 +2569,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   function handleWallWakeTrigger(remainderText) {
-    if (wakeTriggerLock || evaBusy || wallLiveSession) return;
+    if (wakeTriggerLock || evaBusy || wallLiveOpening || wallLiveSession) return;
     wakeTriggerLock = true;
     setTimeout(() => { wakeTriggerLock = false; }, 1400);
     touchActivity();
     const rem = String(remainderText || '').trim();
-    // Connect DIRECTLY to ChatGPT Live WebRTC (zero Vosk STT for conversations!)
     startWallLiveCall({ wokenByVoice: true, initialPrompt: rem });
   }
 

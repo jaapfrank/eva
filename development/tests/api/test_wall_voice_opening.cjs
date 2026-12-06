@@ -10,9 +10,10 @@ const start = source.indexOf('  async function startWallLiveCall(');
 const end = source.indexOf('  function handleWallWakeTrigger(', start);
 assert.ok(start >= 0 && end > start);
 
-async function fixture({ codex = true, status = 200, result = {} } = {}) {
+async function fixture({ codex = true, status = 200, result = {}, launch = true,
+  microphone = async () => ({ getAudioTracks: () => [] }) } = {}) {
   const timers = new Map(), sent = [], actions = [], stopped = [], chimes = [];
-  let timer = 0;
+  let timer = 0, microphoneRequests = 0, offers = 0;
   const dc = { readyState: 'connecting', send: raw => sent.push(JSON.parse(raw)) };
   const button = { classList: { add() {} } };
   const statusEl = {};
@@ -26,8 +27,8 @@ async function fixture({ codex = true, status = 200, result = {} } = {}) {
       get iceGatheringState() { return 'complete'; }
       addTrack() {}
     },
-    navigator: { mediaDevices: { getUserMedia: async () => ({ getAudioTracks: () => [] }) } },
-    wallLiveSession: null, wallLiveIdleTimer: null, currentSpeechAudio: null,
+    navigator: { mediaDevices: { getUserMedia: () => { microphoneRequests++; return microphone(); } } },
+    wallLiveSession: null, wallLiveOpening: false, wallLiveIdleTimer: null, currentSpeechAudio: null,
     wallClientId: 'fixture', evaSpeaking: false, snapshot: { language: 'nl-NL' },
     touchActivity() {}, touchWallLiveActivity() {}, stopWakeWordSentinel() {},
     playWakeChime: kind => chimes.push(kind),
@@ -36,16 +37,20 @@ async function fixture({ codex = true, status = 200, result = {} } = {}) {
     clearTimeout: id => timers.delete(id), setInterval() {},
     fetchSnapshot: async () => {},
     fetch: async (url, opts) => {
-      if (url.endsWith('/webrtc')) return {
-        ok: true, json: async () => ({ answer_sdp: 'fixture', protocol: codex ? 'codex_v3' : 'openai_realtime' })
-      };
+      if (url.endsWith('/webrtc')) {
+        offers++;
+        return { ok: true, json: async () => ({
+          answer_sdp: 'fixture', protocol: codex ? 'codex_v3' : 'openai_realtime'
+        }) };
+      }
       actions.push({ url, body: JSON.parse(opts.body) });
       return { ok: status === 200, status, json: async () => result };
     },
   });
   vm.runInContext(source.slice(start, end), sandbox);
-  await sandbox.startWallLiveCall({ wokenByVoice: true, initialPrompt: 'hallo' });
-  return { dc, sent, actions, stopped, chimes, timers,
+  const launchCall = (initialPrompt = 'hallo') => sandbox.startWallLiveCall({ wokenByVoice: true, initialPrompt });
+  if (launch) await launchCall();
+  return { start: launchCall, get microphoneRequests() { return microphoneRequests; }, get offers() { return offers; }, dc, sent, actions, stopped, chimes, timers,
     message: data => dc.onmessage({ data: JSON.stringify(data) }),
     open: () => { dc.readyState = 'open'; dc.onopen(); },
     elapse: ms => { for (const [id, t] of [...timers]) if (t.ms <= ms) { timers.delete(id); t.callback(); } },
@@ -112,3 +117,36 @@ for (const status of [200, 503]) {
     assert.doesNotMatch(output.item.output, /Uitgevoerd/);
   });
 }
+
+
+test('second wake while the mic is pending cannot supersede the first utterance', async () => {
+  let release;
+  const microphone = new Promise(resolve => { release = resolve; });
+  const f = await fixture({ launch: false, microphone: () => microphone });
+  const first = f.start('hallo');
+  const second = f.start('dit is een dubbele wake');
+  release({ getAudioTracks: () => [] });
+  await Promise.all([first, second]);
+  assert.equal(f.microphoneRequests, 1);
+  assert.equal(f.offers, 1);
+  f.open();
+  await f.message({ type: 'session.started' });
+  assert.deepEqual(f.sent.filter(m => m.channel === 'speakable').map(m => m.content[0].text), ['hallo']);
+});
+
+test('a microphone rejection releases the opening guard for the next wake', async () => {
+  let failed = true;
+  const f = await fixture({ launch: false, microphone: async () => {
+    if (failed) throw new Error('test microphone denial');
+    return { getAudioTracks: () => [] };
+  } });
+  await f.start();
+  assert.match(f.stopped[0], /Microfoontoegang geweigerd/);
+  assert.equal(f.offers, 0);
+  failed = false;
+  await f.start('nieuw');
+  assert.equal(f.offers, 1);
+  f.open();
+  await f.message({ type: 'session.started' });
+  assert.equal(f.sent.find(m => m.channel === 'speakable').content[0].text, 'nieuw');
+});
