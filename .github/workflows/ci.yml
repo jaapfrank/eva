@@ -177,6 +177,7 @@ jobs:
             development/tests/api/test_appliance_stage_tasks.py \
             development/tests/api/test_runtime_source.py \
             development/tests/operations/test_appliance_data_paths.py \
+            development/tests/operations/test_compose_appliance.py \
             development/tests/api/test_appliance_pocket_private.py \
             development/tests/bootstrap/test_embedded_pocket_owner.py \
             development/tests/bootstrap/test_pocket_device_approval.py \
@@ -358,6 +359,18 @@ jobs:
             /tmp/eva-rust-dist/eva-rust-linux-x86_64.tar.gz
             /tmp/eva-rust-dist/SHA256SUMS
           retention-days: 30
+
+  clean-compose:
+    name: Clean Docker Compose & Offline Wizard
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Boot and exercise fresh isolated containers
+        env:
+          COMPOSE_PROJECT_NAME: eva-compose-ci-${{ github.run_id }}-${{ github.run_attempt }}
+        run: bash development/tools/test_clean_compose.sh
 
   publish-rust-edge:
     name: Publish Prebuilt Rust Edge Binaries
