@@ -568,28 +568,22 @@ class ApplianceSetupService:
             stamp_file = mp_dir / "last-synced-commit.txt"
             last_sha = stamp_file.read_text(encoding="utf-8").strip() if stamp_file.is_file() else ""
             if cur_sha and cur_sha != last_sha and mp_dir.is_dir():
-                stamp_file.write_text(cur_sha + "\n", encoding="utf-8")
+                from eva.operations.appliance_update_git import SAFE_HELPER_MARK
+
                 helper_bin = Path("/usr/local/bin/update-eva")
-                if helper_bin.is_file():
-                    h_sha_before = hashlib.sha256(helper_bin.read_bytes()).hexdigest()
-                    h1 = subprocess.run(  # noqa: S603
+                if helper_bin.is_file() and SAFE_HELPER_MARK in helper_bin.read_bytes():
+                    synced = subprocess.run(  # noqa: S603
                         ["sudo", "-n", str(helper_bin), "--skip-wizard-restart"],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                        timeout=45.0,
+                        capture_output=True, text=True, check=False, timeout=120.0,
                     )
-                    if h1.returncode == 0:
-                        h_sha_after = hashlib.sha256(helper_bin.read_bytes()).hexdigest() if helper_bin.is_file() else h_sha_before
-                        if h_sha_after != h_sha_before:
-                            # Helper script just upgraded itself on disk; run the NEW helper once so all new sync steps run!
-                            subprocess.run(  # noqa: S603
-                                ["sudo", "-n", str(helper_bin), "--skip-wizard-restart"],
-                                capture_output=True,
-                                text=True,
-                                check=False,
-                                timeout=45.0,
-                            )
+                    if synced.returncode == 0:
+                        actual = subprocess.run(
+                            [git_bin, "-c", f"safe.directory={repo_dir}", "-C", str(repo_dir),
+                             "rev-parse", "--short", "HEAD"],
+                            capture_output=True, text=True, check=False, timeout=3.0,
+                        )
+                        if actual.returncode == 0 and actual.stdout.strip():
+                            stamp_file.write_text(actual.stdout.strip() + "\n", encoding="utf-8")
                         return
 
             env_txt = (self.runtime_root / "runtime.env").read_text(encoding="utf-8", errors="ignore")
@@ -6428,61 +6422,13 @@ class ApplianceSetupService:
                         "Wacht een paar seconden tot dit klaar is, of klik op 'Toch direct bijwerken'."
                     ),
                 }
+        from eva.operations.appliance_update_git import ApplianceSourceUpdateError, update_checkout
+
         repo_dir = self._effective_git_repo_dir()
-        git_bin = shutil.which("git") or "git"
-
-        def _git_rw(args: list[str], timeout_s: float = 18.0) -> subprocess.CompletedProcess[str]:
-            return subprocess.run(  # noqa: S603
-                [git_bin, "-c", f"safe.directory={repo_dir}", "-C", str(repo_dir), *args],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=timeout_s,
-            )
-
-        prev_sha = (_git_rw(["rev-parse", "--short", "HEAD"], timeout_s=3.0).stdout or "").strip()
-        helper_bin = Path("/usr/local/bin/update-eva")
-        used_helper = False
-        if os.name != "nt" and helper_bin.is_file():
-            # IMPORTANT: pass `--skip-wizard-restart` WITHOUT trailing path first so existing `/etc/sudoers.d/eva2-appliance`
-            # rules on all laptops allow passwordless execution immediately! (`update-eva` auto-detects `WorkingDirectory=` from systemd.)
-            h_sha_before = hashlib.sha256(helper_bin.read_bytes()).hexdigest()
-            h_res = subprocess.run(  # noqa: S603
-                ["sudo", "-n", str(helper_bin), "--skip-wizard-restart"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=45.0,
-            )
-            if h_res.returncode == 0:
-                used_helper = True
-                h_sha_after = hashlib.sha256(helper_bin.read_bytes()).hexdigest() if helper_bin.is_file() else h_sha_before
-                if h_sha_after != h_sha_before:
-                    # Helper updated itself on disk from git; run the NEW helper once so new worker/env/.pth steps execute too!
-                    subprocess.run(  # noqa: S603
-                        ["sudo", "-n", str(helper_bin), "--skip-wizard-restart"],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                        timeout=45.0,
-                    )
-
-        if not used_helper:
-            f_res = _git_rw(["fetch", "origin", "main"], timeout_s=15.0)
-            if f_res.returncode != 0:
-                raise ApplianceSetupError(
-                    "Kon GitHub niet bereiken of schrijfrechten op de map ontbreken. "
-                    "Gebruik eenmalig `Update-Eva.cmd` (Windows) of `sudo bash /opt/eva2/deploy/appliance/update-eva.sh` (Ubuntu)."
-                )
-            if not str(repo_dir).startswith("/mnt/"):
-                _git_rw(["config", "core.autocrlf", "false"], timeout_s=5.0)
-                _git_rw(["checkout", "-f", "-B", "main", "origin/main"], timeout_s=15.0)
-                m_res = _git_rw(["reset", "--hard", "origin/main"], timeout_s=15.0)
-            else:
-                m_res = _git_rw(["merge", "--ff-only", "origin/main"], timeout_s=15.0)
-            if m_res.returncode != 0:
-                err_s = (m_res.stderr or m_res.stdout or "").strip()[:240]
-                raise ApplianceSetupError(f"Kon update niet samenvoegen: {err_s}")
+        try:
+            prev_sha, new_sha = update_checkout(repo_dir, Path("/usr/local/bin/update-eva"))
+        except ApplianceSourceUpdateError as exc:
+            raise ApplianceSetupError(str(exc), status_code=409) from exc
 
         # Always synchronize `.pth`, clear stale `.pyc`, update `runtime.env`, regenerate `mcp-gateway-catalog.json`,
         # and restart Gateway + Core + Worker + Owner BEFORE scheduling Wizard restart!
@@ -6555,7 +6501,6 @@ class ApplianceSetupService:
         else:
             restarted_units, restarting = [], False
 
-        new_sha = (_git_rw(["rev-parse", "--short", "HEAD"], timeout_s=3.0).stdout or "").strip() or prev_sha
         try:
             mp_dir = self.runtime_root / "work" / "model-providers"
             if mp_dir.is_dir() and new_sha:
@@ -6567,9 +6512,9 @@ class ApplianceSetupService:
 
         updated = prev_sha != new_sha
         detail = (
-            f"Eva is bijgewerkt van {prev_sha} naar {new_sha} en herstart nu (~6 sec)!"
+            f"Eva-broncode bijgewerkt van {prev_sha} naar {new_sha}. De services worden herstart; gereedheid is nog niet bevestigd."
             if updated
-            else f"Eva stond al op de nieuwste versie ({new_sha}); services worden fris herstart."
+            else f"Eva stond al op versie {new_sha}; de services worden herstart."
         )
         return {
             "ok": True,

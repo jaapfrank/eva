@@ -3,18 +3,83 @@
 set -euo pipefail
 
 SKIP_WIZARD_RESTART=0
+CHECK_SOURCE_ONLY=0
+CHECK_READINESS_ONLY=0
 CUSTOM_REPO=""
 for arg in "$@"; do
-  if [ "$arg" = "--skip-wizard-restart" ]; then
-    SKIP_WIZARD_RESTART=1
-  elif [ -z "$CUSTOM_REPO" ]; then
-    CUSTOM_REPO="$arg"
-  fi
+  case "$arg" in
+    --skip-wizard-restart) SKIP_WIZARD_RESTART=1 ;;
+    --check-source-only) CHECK_SOURCE_ONLY=1 ;;
+    --check-readiness-only) CHECK_READINESS_ONLY=1 ;;
+    -*) printf 'Onbekende updateroptie: %s\n' "$arg" >&2; exit 2 ;;
+    *) if [ -n "$CUSTOM_REPO" ]; then echo "Geef hoogstens één Eva-map op." >&2; exit 2; fi
+       CUSTOM_REPO="$arg" ;;
+  esac
 done
 
 REPO_URL="${EVA_REPO_URL:-https://github.com/jaapfrank/eva.git}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO="$(cd "$SCRIPT_DIR/../.." 2>/dev/null && pwd || echo /opt/eva2)"
+
+# EVA_SAFE_FAST_FORWARD_V1: this updater never forcibly replaces a checkout.
+eva_git() {
+  local -a command=(git -c "safe.directory=$EVA_REPO_DIR" -c core.hooksPath=/dev/null
+    -c core.fsmonitor=false -C "$EVA_REPO_DIR")
+  if [ "$(id -u)" -eq 0 ] && [ "${EVA_USER:-root}" != root ]; then
+    runuser -u "$EVA_USER" -- "${command[@]}" "$@"
+  else
+    "${command[@]}" "$@"
+  fi
+}
+
+update_abort() {
+  printf 'Eva niet bijgewerkt: %s\n' "$1" >&2
+  exit 1
+}
+
+check_source() {
+  local repo_top branch dirty
+  repo_top="$(eva_git rev-parse --show-toplevel)" || update_abort "geen bruikbare Git-werkmap; bestaande bestanden blijven staan."
+  [ "$(cd "$repo_top" && pwd -P)" = "$(cd "$EVA_REPO_DIR" && pwd -P)" ] || update_abort "kies de hoofdmap van Eva."
+  branch="$(eva_git symbolic-ref --quiet --short HEAD)" || update_abort "de werkmap staat niet op de branch main."
+  [ "$branch" = main ] || update_abort "de werkmap staat niet op de branch main."
+  dirty="$(eva_git status --porcelain --untracked-files=normal)" || update_abort "lokale Git-status is onbekend."
+  [ -z "$dirty" ] || update_abort "lokale wijzigingen of nieuwe bestanden blijven behouden; gebruik een schone werkmap."
+  BEFORE_SHA="$(eva_git rev-parse --verify HEAD)" || update_abort "geen bestaande Git-versie; laat de installatie eerst veilig migreren."
+}
+
+plan_source_update() {
+  check_source
+  GIT_TERMINAL_PROMPT=0 eva_git fetch --no-tags --quiet origin refs/heads/main:refs/remotes/origin/main ||
+    update_abort "GitHub-main kon niet veilig worden opgehaald."
+  AFTER_SHA="$(eva_git rev-parse --verify refs/remotes/origin/main)" || update_abort "de nieuwe Git-versie ontbreekt."
+  eva_git merge-base --is-ancestor "$BEFORE_SHA" "$AFTER_SHA" ||
+    update_abort "lokale en externe geschiedenis wijken af; lokale commits blijven behouden."
+}
+
+local_entrypoints_ready() {
+  curl -fsS --max-time 1 http://127.0.0.1:44710/healthz >/dev/null 2>&1 &&
+    curl -fsS --max-time 1 http://127.0.0.1:8765/pair >/dev/null 2>&1
+}
+
+if [ "$CHECK_READINESS_ONLY" -eq 1 ]; then
+  [ "$CHECK_SOURCE_ONLY" -eq 0 ] && [ -z "$CUSTOM_REPO" ] ||
+    { echo "Gebruik --check-readiness-only zonder andere voorcontrole of map." >&2; exit 2; }
+  if local_entrypoints_ready; then
+    echo "Eva Core en de lokale koppelpagina reageren."
+    exit 0
+  fi
+  echo "Eva Core en Wizard zijn niet allebei bereikbaar." >&2
+  exit 1
+fi
+
+if [ "$CHECK_SOURCE_ONLY" -eq 1 ]; then
+  [ -n "$CUSTOM_REPO" ] && [ -d "$CUSTOM_REPO" ] || { echo "Geef voor --check-source-only eerst de Eva-map op." >&2; exit 2; }
+  EVA_REPO_DIR="$(cd "$CUSTOM_REPO" && pwd -P)"
+  plan_source_update
+  printf 'Git-voorcontrole geslaagd: %s -> %s. Geen werkbestanden of services gewijzigd.\n' "$BEFORE_SHA" "$AFTER_SHA"
+  exit 0
+fi
 
 # Detecteer uit de draaiende systemd-service uit welke map Eva écht draait (/opt/eva2 vs /mnt/c/...)
 SVC_REPO=""
@@ -43,34 +108,23 @@ fi
 
 echo "==> Eva bijwerken in $EVA_REPO_DIR..."
 
-git config --global --add safe.directory "$EVA_REPO_DIR" 2>/dev/null || true
-
-# Herstel oudere /opt/eva2-installaties zonder .git (van eerdere git-archive installaties) automatisch naar een echte git-repo
-if [ ! -d "$EVA_REPO_DIR/.git" ]; then
-  echo "==> $EVA_REPO_DIR miste .git; git-koppeling automatisch herstellen..."
-  git -C "$EVA_REPO_DIR" init -q
-  git -C "$EVA_REPO_DIR" config core.autocrlf false
-  git -C "$EVA_REPO_DIR" remote add origin "$REPO_URL" 2>/dev/null || git -C "$EVA_REPO_DIR" remote set-url origin "$REPO_URL"
-fi
-
-# Op /opt/eva2 (appliance-kopie): altijd schoon gelijkzetten aan origin/main zodat CRLF/rechten nooit blokkeren.
-# Op /mnt/* (Windows-hostmap): Update-Eva.cmd heeft git al razendsnel onder Windows bijgewerkt; sla trage 9P git-fetch over!
+# Windows werkt de /mnt-map zelf bij. Controleer haar wel voordat services
+# of systeembestanden worden aangepast, zonder een tweede trage fetch te doen.
 case "$EVA_REPO_DIR" in
   /mnt/*)
-    BEFORE_SHA="$(head -c 8 "$EVA_REPO_DIR/.git/refs/heads/main" 2>/dev/null || echo 'win-dev')"
+    check_source
     AFTER_SHA="$BEFORE_SHA"
     ;;
   *)
-    BEFORE_SHA="$(git -C "$EVA_REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo 'onbekend')"
-    git -C "$EVA_REPO_DIR" fetch origin main --quiet
-    git -C "$EVA_REPO_DIR" config core.autocrlf false
-    git -C "$EVA_REPO_DIR" checkout -f -B main origin/main --quiet
-    git -C "$EVA_REPO_DIR" reset --hard origin/main --quiet
-    find "$EVA_REPO_DIR" -type f \( -name '*.py' -o -name '*.sh' -o -name '*.mjs' -o -name '*.js' -o -name '*.cjs' -o -name '*.html' -o -name '*.css' -o -name '*.json' -o -name '*.sql' -o -name '*.txt' -o -name '*.md' \) -exec sed -i 's/\r$//' {} + 2>/dev/null || true
+    plan_source_update
+    planned_before="$BEFORE_SHA"
+    check_source
+    [ "$BEFORE_SHA" = "$planned_before" ] || update_abort "de lokale versie veranderde tijdens de voorcontrole."
+    eva_git merge --ff-only --no-overwrite-ignore --quiet "$AFTER_SHA" ||
+      update_abort "de nieuwe versie kon niet zonder overschrijven worden samengevoegd."
     if [ "$(id -u)" -eq 0 ] && [ "$EVA_USER" != "root" ]; then
       chown -R "$EVA_USER:$EVA_GROUP" "$EVA_REPO_DIR" 2>/dev/null || true
     fi
-    AFTER_SHA="$(git -C "$EVA_REPO_DIR" rev-parse --short HEAD)"
     ;;
 esac
 
@@ -501,16 +555,23 @@ if mp_dir.is_dir() and os.environ.get("AFTER_SHA_ENV"):
   fi
 fi
 
-echo "==> Klaar! Eva staat op versie $AFTER_SHA (was $BEFORE_SHA)."
+# Do not call a checkout/API restart healthy until both local entrypoints answer.
+healthy=0
+for _wait_r in $(seq 1 20); do
+  if local_entrypoints_ready; then
+    healthy=1
+    break
+  fi
+  sleep 1
+done
+if [ "$healthy" -ne 1 ]; then
+  printf 'Eva versie %.12s staat op schijf, maar Core en Wizard zijn niet allebei bereikbaar. Vorige versie: %.12s. Geen automatische terugval uitgevoerd.\n' "$AFTER_SHA" "$BEFORE_SHA" >&2
+  exit 1
+fi
+printf 'Eva op versie %.12s (was %.12s): Core en de koppelpagina reageren.\n' "$AFTER_SHA" "$BEFORE_SHA"
 
-# Live-realiteitscheck (#71): wacht kort tot herstarte services luisteren (tot 20s op WSL/koude start)
+# Extra diagnostics are informative, not a substitute for the readiness gate.
 if [ -n "${EVA_PY:-}" ] && [ -f "$EVA_REPO_DIR/src/tools/check_live_eva_reality.py" ]; then
-  for _wait_r in $(seq 1 20); do
-    if curl -fsS --max-time 1 http://127.0.0.1:44710/healthz >/dev/null 2>&1 && curl -fsS --max-time 1 http://127.0.0.1:8765/pair >/dev/null 2>&1; then
-      break
-    fi
-    sleep 1
-  done
   "$EVA_PY" "$EVA_REPO_DIR/src/tools/check_live_eva_reality.py" \
     --repo-root "$EVA_REPO_DIR" \
     --runtime-root /var/lib/eva2-local \
