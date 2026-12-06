@@ -2151,8 +2151,8 @@ def create_appliance_wizard_app(
     async def post_living_memory_sync(request: Request) -> JSONResponse:
         _require_session(request)
         _require_same_origin(request)
-        body = await _read_json(request, max_bytes=16_384)
-        return await _acall(service.record_stage_recent_turn, body)
+        await _read_json(request, max_bytes=16_384)
+        return await _acall(service.record_stage_activity)
 
     @app.post("/internal/v1/appliance/living/realtime/config")
     async def post_living_realtime_config(request: Request) -> JSONResponse:
@@ -2512,6 +2512,8 @@ def create_appliance_wizard_app(
             raise HTTPException(status_code=401, detail="koppeling vereist")
         if request.method not in {"GET", "HEAD"}:
             _require_same_origin(request)
+        if path.rstrip("/") == "/internal/v1/dashboard/conversation/remember-voice":
+            raise HTTPException(status_code=410, detail="Ongebonden spraakgeheugen is uitgefaseerd")
         raw = await request.body()
         if len(raw) > 10 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="invoer te groot")

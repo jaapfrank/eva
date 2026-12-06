@@ -1705,19 +1705,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
     }
 
-    function syncSpokenTurnMemory(spokenUser, finishedEva) {
-      const cleanEva = String(finishedEva || '').trim();
-      const cleanUser = String(spokenUser || '').trim();
-      if (!cleanEva && !cleanUser) return;
+    function noteSpokenTurnActivity() {
       fetch('/internal/v1/appliance/living/memory-sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          channel: 'Live Spraak',
-          user_text: cleanUser,
-          eva_reply: cleanEva,
-          client_id: evaClientId
-        })
+        body: '{}'
       }).catch(() => {});
     }
 
@@ -2219,7 +2211,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                     $('eva-subtitle').textContent = finishedEva;
                     sess.lastUserTranscript = '';
                     appendTranscriptTurn(spokenUser, finishedEva, '🎙️ Live');
-                    syncSpokenTurnMemory(spokenUser, finishedEva);
+                    noteSpokenTurnActivity();
                   }
                   if (sess.sleepAfterReply) {
                     // Handled after playback drain above so farewell speech never cuts off!
@@ -2352,9 +2344,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             if (sess) {
               touchConversationActivity();
               if (finishedEva) {
-                const spokenUser = (sess.lastUserTranscript || '').trim();
                 sess.lastUserTranscript = '';
-                syncSpokenTurnMemory(spokenUser, finishedEva);
+                noteSpokenTurnActivity();
               }
             }
             waitForWebrtcPlaybackDrain(wire, 14000).then(() => {
@@ -8499,10 +8490,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 : `Ik ben klaar op de achtergrond! ${cleanSummary.slice(0, 220)}`;
               $('eva-subtitle').textContent = `${isFailure ? '⚠️' : '✨'} ${cleanSummary}`;
               appendTranscriptTurn(r.title ? `[Achtergrond: ${r.title.slice(0, 80)}]` : '[Achtergrondtaak]', cleanSummary, '⚙️ Worker');
-              syncSpokenTurnMemory(
-                r.title ? `[Afgeronde achtergrondtaak: ${r.title.slice(0, 120)}]` : '[Afgeronde achtergrondtaak]',
-                cleanSummary
-              );
               if (shouldSpeakWorkReturnHere && liveCallSession?.wire?.dc?.readyState === 'open') {
                 sendExactSpeechOverLiveSession(liveCallSession.wire, announceTxt);
               } else if (shouldSpeakWorkReturnHere && !ttsSpeaking) {

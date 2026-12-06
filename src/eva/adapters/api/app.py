@@ -977,34 +977,9 @@ def create_app(
         )
 
     @app.post("/internal/v1/dashboard/conversation/remember-voice")
-    def dashboard_conversation_remember_voice(request: Request, payload: dict[str, Any]) -> JSONResponse:
-        """Queue one owner live-voice utterance for long-term memory; scope is bound server-side."""
-
+    def dashboard_conversation_remember_voice(request: Request) -> None:
         dashboard_access.require(request)
-        if (
-            "text" not in payload
-            or not set(payload) <= {"text", "reply"}
-            or not isinstance(payload["text"], str)
-            or not isinstance(payload.get("reply", ""), str)
-        ):
-            raise HTTPException(status_code=422, detail="voice memory is invalid")
-        if _PRE_LLM_VAULT_CMD_RE.match(payload["text"].strip()) is not None:
-            raise HTTPException(status_code=422, detail="vault commands are never retained")
-        remember = getattr(runtime, "dashboard_retain_voice_utterance", None)
-        if not callable(remember):
-            raise HTTPException(status_code=503, detail="voice memory unavailable")
-        try:
-            queued = bool(remember(payload["text"], payload.get("reply") or None))
-        except ConversationConflict as error:
-            raise HTTPException(status_code=409, detail="voice memory conflicted") from error
-        except ValueError as error:
-            raise HTTPException(status_code=422, detail="voice memory is invalid") from error
-        except RuntimeError as error:
-            raise HTTPException(status_code=503, detail="voice memory unavailable") from error
-        return JSONResponse(
-            {"contract": "EvaVoiceMemoryQueued/v1", "queued": queued},
-            headers={"Cache-Control": "no-store"},
-        )
+        raise HTTPException(status_code=410, detail="Unbound voice retention is retired")
 
     @app.post("/internal/v1/dashboard/conversation/stop")
     def dashboard_conversation_stop(request: Request, payload: dict[str, Any]) -> JSONResponse:

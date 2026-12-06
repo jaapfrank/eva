@@ -1578,7 +1578,7 @@ def test_phase1_phase2_universal_tools_memory_and_privacy_shield(tmp_path: Path)
     expected_dev_sha = hashlib.sha256(f"household-device:{dev_hex}".encode("utf-8")).hexdigest()
     assert expected_dev_sha in env_txt
 
-    # 3. Memory sync still accepts transcript fragments for verified retention, not broad replay.
+    # 3. Old browsers may still send text, but only the activity timestamp is recorded.
     sync_r = client.post(
         "/internal/v1/appliance/living/memory-sync",
         json={
@@ -1588,7 +1588,10 @@ def test_phase1_phase2_universal_tools_memory_and_privacy_shield(tmp_path: Path)
         },
     )
     assert sync_r.status_code == 200
-    assert sync_r.json()["stored"] is True
+    assert sync_r.json() == {"ok": True, "stored": False, "reason": "activity_only"}
+    mp_dir = tmp_path / "runtime" / "work" / "model-providers"
+    assert (mp_dir / "stage-last-active.txt").read_text(encoding="utf-8").strip().endswith("Z")
+    assert not (mp_dir / "stage-recent-turns.json").exists()
     assert svc._fast_realtime_stage_snapshot(svc._load_state())["recent_turns"] == []
     history = svc._integration_hub().handle_knowledge_bank_tool(
         {"action": "zoek_gespreksgeschiedenis", "query": "sfeerlamp"}
@@ -2823,31 +2826,11 @@ def test_live_runtime_findings_20261130_end_to_end(tmp_path: Path, monkeypatch) 
     assert blocked_other["ok"] is False
     assert "blokkeerde" in blocked_other["message_nl"].lower()
 
-    # Finding #4: `record_stage_recent_turn` preserves long 600+ char prompts AND deduplicates `Live Spraak` + `Live Spraak-actie`!
-    long_prompt = (
-        "Eva kun je op het keukenscherm een brede donkere 1080p indeling maken met vier kolommen, "
-        "bovenin de compacte temperatuurbadges voor woonkamer keuken kantoor en slaapkamer herstellen, "
-        "en onderzoeken waarom de tweede camera kaart nog entity not found laat zien terwijl de stream in Home Assistant wel op recording staat?"
-        " Controleer daarna ook meteen of de twee camera kaarten volledig zonder afsnijden in beeld passen!"
-    )
-    assert len(long_prompt) > 380
-    r1 = svc.record_stage_recent_turn(
-        {"channel": "Live Spraak-actie", "user_text": long_prompt[:390], "eva_reply": "Het keukenscherm is bijgewerkt en opgeslagen."}
-    )
-    assert r1["stored"] is True
-    r2 = svc.record_stage_recent_turn(
-        {
-            "channel": "Live Spraak",
-            "user_text": long_prompt,
-            "eva_reply": "Het keukenscherm is bijgewerkt! Als je wilt kan ik ook nog een HTML-formulier openen.",
-        }
-    )
-    assert r2["merged"] is True
-    turns_doc = json.loads((svc._model_providers_dir() / "stage-recent-turns.json").read_text(encoding="utf-8"))
-    assert len(turns_doc["turns"]) == 1
-    assert turns_doc["turns"][0]["user_text"] == long_prompt
-    # Core's factual `Live Spraak-actie` reply was preserved over Realtime's extra offer!
-    assert turns_doc["turns"][0]["eva_reply"] == "Het keukenscherm is bijgewerkt en opgeslagen."
+    # Activity does not overwrite existing transcript files.
+    legacy = svc._model_providers_dir() / "stage-recent-turns.json"
+    legacy.write_text('{"turns": ["old synthetic content"]}', encoding="utf-8")
+    assert svc.record_stage_activity()["stored"] is False
+    assert legacy.read_text(encoding="utf-8") == '{"turns": ["old synthetic content"]}'
 
     # Finding #10: Concurrent & rapid overlapping `Live Gesprek` / `Live Spraak` turns coalesce to 1 execution!
     call_counter = {"n": 0}

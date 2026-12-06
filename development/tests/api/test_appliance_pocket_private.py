@@ -103,6 +103,33 @@ def test_exact_paired_browser_sees_private_challenge_once_and_revocation(applian
     assert phone.get(PATH).status_code == 401
 
 
+def test_legacy_voice_upload_cannot_enter_core_from_any_appliance_session(appliance, monkeypatch):
+    service, admin, paired, client, confirm, _, _, _, _ = appliance
+    phone = paired()
+    other = paired("owner_browser")
+    grant = next(row["grant_id"] for row in admin.get(CONTACT).json()["device_grants"]
+                 if row["form_factor"] == "owner_pocket")
+    assert confirm(phone.post(PATH, json={}).json()["code"]) == "approved"
+
+    def unexpected_proxy(**_kwargs):
+        pytest.fail("A legacy upload must not contact Core")
+    monkeypatch.setattr(service, "open_dashboard_stream", unexpected_proxy)
+
+    sync = "/internal/v1/appliance/living/memory-sync"
+    retired = "/internal/v1/dashboard/conversation/remember-voice"
+    body = {"channel": "Live Spraak", "client_id": "test-client", "user_text": "synthetic input"}
+    assert client().post(sync, json=body).status_code == 401
+    assert client().post(retired, json=body).status_code == 401
+    for browser in (phone, other):
+        assert browser.post(sync, json=body).json() == {
+            "ok": True, "stored": False, "reason": "activity_only",
+        }
+        assert browser.post(retired, json=body).status_code == 410
+    assert not (service._model_providers_dir() / "stage-recent-turns.json").exists()
+    assert admin.post(CONTACT + "/device/" + grant + "/revoke", json={}).status_code == 200
+    assert phone.post(sync, json=body).status_code == 401
+
+
 def test_cannot_initiate_from_non_pocket_missing_origin_http_or_without_authority(appliance):
     service, admin, paired, client, _, timeline, current_owner, _, _ = appliance
     phone = paired()
@@ -154,6 +181,7 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
     transcript = original.text
     received = []
     observed = []
+    retained = []
 
     class Runtime:
         def admit_voice_turn(self, turn):
@@ -177,8 +205,11 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
             return GroundedReply(turn.conversation_id, turn.message_id, "Telegram heeft het bericht aangenomen.",
                 (), "2026-12-05T00:00:00Z", "fixture")
 
-        def after_response(self, _turn, _reply):
-            pass
+        def after_response(self, turn, reply):
+            assert turn.audience.kind == "private_person"
+            assert turn.principal_id == "owner"
+            assert turn.conversation_id == reply.conversation_id
+            retained.append(turn.message_id)
 
     core = FastAPI(docs_url=None)
     def claim(ticket, digest):
@@ -238,11 +269,12 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
         assert received[0].startswith("voice:pocket:")
         if revoke_before_dispatch:
             assert "niet bevestigen" in reply
-            assert not delivery and not observed
+            assert not delivery and not observed and not retained
         else:
             assert reply == "Telegram heeft het bericht aangenomen."
             assert delivery == [("sendMessage", {"chat_id": "123", "disable_notification": True,
                                                 "text": "Wat wil je eten?"})]
             assert observed == ["telegram:123:77"]
+            assert len(retained) == 1 and retained[0].startswith("voice:pocket:")
     finally:
         bridge.close()

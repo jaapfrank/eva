@@ -2006,20 +2006,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
-  function syncWallSpokenTurnMemory(spokenUser, finishedEva) {
-    const cleanUser = String(spokenUser || '').trim();
-    const cleanEva = String(finishedEva || '').trim();
-    if (!cleanUser && !cleanEva) return;
+  function noteWallSpokenTurnActivity() {
     fetch('/internal/v1/appliance/living/memory-sync', {
       method: 'POST',
-      credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        channel: 'Live Spraak',
-        user_text: cleanUser,
-        eva_reply: cleanEva,
-        client_id: wallClientId
-      })
+      body: '{}'
     }).catch(() => {});
   }
 
@@ -2373,7 +2364,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             const finalEva = String((ev.turn && ev.turn.transcript) || sess.evaBuf || '').trim();
             if (finalEva) showEvaReply(finalEva);
             if (sess.userBuf || finalEva) {
-              syncWallSpokenTurnMemory(sess.userBuf, finalEva);
+              noteWallSpokenTurnActivity();
               sess.userBuf = '';
             }
             setTimeout(() => {
