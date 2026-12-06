@@ -60,6 +60,23 @@ sudo bash deploy/appliance/firstboot-install-eva.sh
 
 ---
 
+## Een Docker-update oefenen vóór installatie
+
+Op een Docker-host met Compose v2 en twee vertrouwde, lokaal beschikbare Eva-images:
+
+```bash
+python3 development/tools/rehearse_compose_update.py sha256:<huidig-image-id> sha256:<kandidaat-id>
+```
+
+Gebruik de volledige image-ID's uit `docker image inspect`. De proef maakt een
+apart tijdelijk project zonder hostpoorten, productiedata of providerkoppelingen.
+Het start de referentie, beproeft de kandidaat met dezelfde proefdatabase en
+herstelt bij een fout de exacte referentie. Bij een gewijzigde schema- of
+inrichtingscode weigert deze runtimeproef. Exitcode 0 betekent geslaagde
+proef, 1 betekent geweigerde kandidaat met gecontroleerd herstel, 2 betekent
+geblokkeerde of niet-verifieerbare proef. Dit voert **geen live update of
+productierollback** uit. Ook een geslaagde proef bewijst niets over echte providers.
+
 ## Architectuur in één oogopslag
 
 ```mermaid
