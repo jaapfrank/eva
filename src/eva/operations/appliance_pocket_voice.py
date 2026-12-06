@@ -42,7 +42,10 @@ class _Turn:
 class PocketVoiceHandoff:
     """Pairings and one-use tickets stay in the Wizard's process."""
 
-    def __init__(self, workspace: Path, verify_browser: Callable[[str], UUID | None]) -> None:
+    def __init__(
+        self, workspace: Path, verify_browser: Callable[[str], UUID | None], *,
+        current_pairing: Callable[[str], UUID | None] | None = None,
+    ) -> None:
         factory = getattr(socketserver, "ThreadingUnixStreamServer", None)
         if factory is None:
             raise OSError("Pocket voice requires local Unix sockets")
@@ -54,6 +57,9 @@ class PocketVoiceHandoff:
         self._devices: dict[str, tuple[str, UUID, float]] = {}
         self._turns: dict[str, _Turn] = {}
         self._verify_browser = verify_browser
+        # Core checks approval at admission and before each effect. Its witness
+        # lookup must not call Core back; Wizard attests only its current pairing.
+        self._current_pairing = current_pairing or verify_browser
         self._path = root / _SOCKET
         self._recover_socket_path()
 
@@ -124,7 +130,7 @@ class PocketVoiceHandoff:
             else:
                 cookie, device, deadline = binding
                 call.check_live()
-                if deadline <= monotonic() or self._verify_browser(cookie) != device:
+                if deadline <= monotonic() or self._current_pairing(cookie) != device:
                     raise ValueError("Pocket voice approval is no longer current")
                 self._turns = {k: v for k, v in self._turns.items() if v.deadline > monotonic()}
                 if len(self._turns) >= _MAX_ACTIVE:
@@ -151,7 +157,7 @@ class PocketVoiceHandoff:
                     or binding[:2] != (turn.browser_cookie, turn.device) or binding[2] <= monotonic()):
                 return None
             turn.call.check_live()
-            if self._verify_browser(turn.browser_cookie) != turn.device:
+            if self._current_pairing(turn.browser_cookie) != turn.device:
                 return None
             turn.call.check_live()
             if claim:

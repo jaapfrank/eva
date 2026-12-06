@@ -12,6 +12,7 @@ from eva.application.conversation import ConversationTurn
 from eva.bootstrap.pocket_device_approval import (
     BrowserPocketApproval, PocketDeviceApproval, current_appliance_pocket_pairing_loader,
 )
+from eva.operations.appliance_pocket_approval_ipc import PocketApprovalClient, PocketApprovalServer
 from eva.operations.appliance_pocket_pairing import CurrentOwnerPocketPairings
 from tests.api.test_appliance_paired_devices import CONTACT, COOKIE, PAIR, _service
 from tests.bootstrap.test_pocket_device_approval import FakeTimeline
@@ -21,8 +22,8 @@ PATH = "/internal/v1/appliance/pocket/private"
 ORIGIN = "https://127.0.0.1:8766"
 
 
-@pytest.fixture
-def appliance(tmp_path, monkeypatch):
+@pytest.fixture(params=["direct", "ipc"])
+def appliance(tmp_path, monkeypatch, request):
     service = _service(tmp_path)
     records = CurrentOwnerPocketPairings(tmp_path / "workspace")
     owner, tenant, installation = uuid4(), str(uuid4()), str(uuid4())
@@ -40,7 +41,17 @@ def appliance(tmp_path, monkeypatch):
     monkeypatch.setattr(approval.timeline, "load_with_events", timeline.load)
     monkeypatch.setattr(approval.timeline, "create_thread", timeline.create_thread)
     monkeypatch.setattr(approval.timeline, "transition", timeline.transition)
-    adapter = BrowserPocketApproval(records, approval)
+    backend = BrowserPocketApproval(records, approval)
+    workspace = tmp_path / "workspace"
+    workspace.chmod(0o700)
+    bridge = None
+    if request.param == "ipc":
+        bridge = PocketApprovalServer(workspace, backend.dispatch_from_wizard)
+        adapter = PocketApprovalClient(workspace)
+    else:
+        adapter = backend
+    if bridge is not None:
+        request.addfinalizer(bridge.close)
     app = create_appliance_wizard_app(service, pocket_approval=adapter)
     origin = {"origin": ORIGIN}
 
@@ -63,7 +74,7 @@ def appliance(tmp_path, monkeypatch):
         )
         return approval.confirm_message(turn, telegram_user_id=100, chat_id="100")
 
-    return service, admin, paired, client, confirm, timeline, current_owner, stamp, adapter
+    return service, admin, paired, client, confirm, timeline, current_owner, stamp, (adapter, backend)
 
 
 def test_exact_paired_browser_sees_private_challenge_once_and_revocation(appliance):
@@ -126,7 +137,7 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
     from eva.providers.telegram_contacts import TelegramContactAuthority
     from tests.providers.test_telegram_contacts import fixture as telegram_fixture, send_command
 
-    service, admin, paired, _, confirm, _, _, _, approval = appliance
+    service, admin, paired, _, confirm, _, _, _, (approval, backend) = appliance
     phone = paired()
     laptop = paired("owner_browser")
     assert confirm(phone.post(PATH, json={}).json()["code"]) == "approved"
@@ -134,7 +145,10 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
         if x["form_factor"] == "owner_pocket")
     workspace = tmp_path / "workspace"
     workspace.chmod(0o700)
-    bridge = PocketVoiceHandoff(workspace, approval.current_voice_device)
+    bridge = PocketVoiceHandoff(
+        workspace, approval.current_voice_device,
+        current_pairing=approval.current_pairing_device if isinstance(approval, PocketApprovalClient) else None,
+    )
     monkeypatch.setattr(service, "private_pocket_handoff", bridge)
     accepted, original, _, delivery, _ = telegram_fixture(monkeypatch)
     transcript = original.text
@@ -172,6 +186,7 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
 
     def check(ticket, digest, device):
         assert confirm_pocket_voice_witness(workspace, ticket=ticket, digest=digest, operation="check") == device
+        assert backend.dispatch_from_wizard("voice", device) == {"approved": True}
 
     install_pocket_voice(core, runtime=Runtime(), tenant_id="test-tenant", installation_id="test-install",
                         principal_id="owner", claim=claim, check=check)

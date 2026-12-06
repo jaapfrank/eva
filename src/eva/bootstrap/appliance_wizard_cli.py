@@ -8,66 +8,29 @@ from pathlib import Path
 import sys
 import threading
 
-import sqlalchemy as sa
-from sqlalchemy.exc import SQLAlchemyError
 import uvicorn
 
 from eva.adapters.api.appliance_wizard import create_appliance_wizard_app
-from eva.adapters.credentials.runtime_files import read_runtime_secret_file
-from eva.adapters.postgres.connection import sqlalchemy_postgres_dsn
-from eva.bootstrap.pocket_device_approval import (
-    BrowserPocketApproval, PocketDeviceApproval, current_appliance_pocket_pairing_loader,
-)
-from eva.operations.appliance_pocket_pairing import CurrentOwnerPocketPairings
+from eva.operations.appliance_pocket_approval_ipc import PocketApprovalClient
 from eva.operations.appliance_pocket_voice import PocketVoiceHandoff
 from eva.operations.appliance_setup import ApplianceSetupService, _parse_env_file
-from eva.providers.private_owner_authority import configured_private_owner_resolver
 from eva.operations.wyoming_voice_pe import DEFAULT_WYOMING_STT_PORT, WyomingVoicePeServer
 
 
-def _configured_pocket_browser(workspace: Path, runtime_root: Path) -> BrowserPocketApproval | None:
-    """Use exactly the same explicit workspace and owner configuration as managed Core."""
-    engine = None
+def _configured_pocket_browser(workspace: Path, runtime_root: Path) -> PocketApprovalClient | None:
+    """Use Core's approval even if Wizard starts first. No database or credentials here."""
     try:
         env = _parse_env_file(runtime_root / "runtime.env")
-        # A managed test may give Core and Wizard the same temporary host
-        # override without rewriting the existing appliance configuration.
         opt_in = "EVA_PRIVATE_POCKET_WIZARD_WORKSPACE"
-        if opt_in in os.environ:
-            env[opt_in] = os.environ[opt_in]
-        configured = Path(env.get("EVA_PRIVATE_POCKET_WIZARD_WORKSPACE", ""))
+        configured = Path(os.environ.get(opt_in, env.get(opt_in, "")))
         if not configured.is_absolute() or configured.resolve() != workspace.resolve():
             return None
         if (env.get("EVA_EMBEDDED_TELEGRAM_ENABLED", "true").strip().lower() in {"0", "false", "no", "off"}
                 or env.get("EVA_TELEGRAM_CONTACTS_ENABLED", "").strip().lower() == "false"):
             return None
-        required = (
-            "EVA_TELEGRAM_BOT_TOKEN_FILE", "EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE",
-            "EVA_TELEGRAM_PAIRING_SECRET_FILE", "EVA_DATABASE_DSN_FILE",
-        )
-        if any(not env.get(key) or not Path(env[key]).is_file() for key in required):
-            return None
-        tenant_id = env["EVA_RUNTIME_TENANT_ID"]
-        installation_id = env["EVA_RUNTIME_INSTALLATION_ID"]
-        database = read_runtime_secret_file(env["EVA_DATABASE_DSN_FILE"], setting_name="EVA_DATABASE_DSN_FILE")
-        engine = sa.create_engine(sqlalchemy_postgres_dsn(database), pool_pre_ping=True)
-        owner = configured_private_owner_resolver(
-            engine, tenant_id=tenant_id, installation_id=installation_id, environ=env,
-        )
-        if owner is not None:
-            records = CurrentOwnerPocketPairings(workspace)
-            return BrowserPocketApproval(records, PocketDeviceApproval(
-                engine, tenant_id=tenant_id, installation_id=installation_id,
-                load_pairing=current_appliance_pocket_pairing_loader(records),
-                current_owner_binding=owner.current_private_telegram_owner,
-                verify_telegram_owner=owner.verify_private_telegram_owner,
-            ))
-    except (OSError, RuntimeError, ValueError, KeyError, SQLAlchemyError):
-        # Bad optional configuration must not stop the rest of the appliance.
-        pass
-    if engine is not None:
-        engine.dispose()
-    return None
+        return PocketApprovalClient(workspace)
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -148,7 +111,9 @@ def main(argv: list[str] | None = None) -> int:
             pocket = _configured_pocket_browser(args.workspace, args.runtime_root)
             if pocket is not None:
                 try:
-                    handoff = PocketVoiceHandoff(args.workspace, pocket.current_voice_device)
+                    handoff = PocketVoiceHandoff(
+                        args.workspace, pocket.current_voice_device, current_pairing=pocket.current_pairing_device,
+                    )
                     service.private_pocket_handoff = handoff
                 except OSError:
                     pocket = None
