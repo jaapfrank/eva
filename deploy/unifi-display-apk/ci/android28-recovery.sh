@@ -7,6 +7,8 @@ FIXTURE="$(mktemp -d)"
 PKG=nl.jaapfrank.eva.display
 APK_SIGNER="$ANDROID_HOME/build-tools/34.0.0/apksigner"
 AAPT="$ANDROID_HOME/build-tools/34.0.0/aapt2"
+SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit)
+"$SDKMANAGER" "platforms;android-33" "build-tools;34.0.0"
 
 # Build both disposable APKs with the same per-run debug signing material.
 git -C "$GITHUB_WORKSPACE" worktree add --detach "$BASE" 27b30c4593c32691f6e64a3b369f0aedbefcdb0e
@@ -48,6 +50,8 @@ for attempt in $(seq 1 30); do
 done
 [[ -e "$FIXTURE/paired" ]]
 touch "$FIXTURE/existing-session-only"
+# The legacy WebView flushes cookies at onPageFinished; allow its callback to finish.
+sleep 2
 adb shell am force-stop "$PKG"
 adb install -r "$candidate"
 adb install -t "$testapk"

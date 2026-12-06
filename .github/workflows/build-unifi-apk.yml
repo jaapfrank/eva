@@ -150,7 +150,4 @@ jobs:
           arch: x86_64
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
-          script: |
-            SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit)
-            "$SDKMANAGER" "platforms;android-33" "build-tools;34.0.0"
-            bash deploy/unifi-display-apk/ci/android28-recovery.sh
+          script: bash deploy/unifi-display-apk/ci/android28-recovery.sh
