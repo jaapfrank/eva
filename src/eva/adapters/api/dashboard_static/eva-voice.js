@@ -81,13 +81,23 @@
       return { chunks: out, total };
     }
 
+    function clearRing() {
+      ring.length = 0;
+      ringSamples = 0;
+    }
+
+    function discardPausedAudio() {
+      inSpeech = false;
+      speechChunks = [];
+      speechSamples = 0;
+      speechActiveMs = 0;
+      silenceMs = 0;
+      clearRing();
+    }
+
     function handleFrame(pcm16, rms, frameMs) {
       if (isPaused()) {
-        inSpeech = false;
-        speechChunks = [];
-        speechSamples = 0;
-        speechActiveMs = 0;
-        silenceMs = 0;
+        discardPausedAudio();
         return;
       }
       if (!inSpeech) {
@@ -99,7 +109,8 @@
         if (!inSpeech) {
           inSpeech = true;
           const pre = takeRecentPreRoll(6400); // 400 ms lead-in so first syllable never clips
-          speechChunks = pre.chunks.slice();
+          clearRing(); // A lead-in belongs to exactly one contiguous utterance.
+          speechChunks = pre.chunks;
           speechSamples = pre.total;
           speechActiveMs = 0;
           silenceMs = 0;
@@ -157,6 +168,14 @@
       let frame = new Int16Array(frameSamples), count = 0, sumSq = 0;
       let windowLeft = sourceRate, weighted = 0;
       sp.onaudioprocess = (ev) => {
+        if (isPaused()) {
+          discardPausedAudio();
+          count = 0;
+          sumSq = 0;
+          windowLeft = sourceRate;
+          weighted = 0;
+          return;
+        }
         for (const value of ev.inputBuffer.getChannelData(0)) {
           let remaining = PCM_RATE;
           while (remaining > 0) {

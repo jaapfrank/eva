@@ -41,7 +41,7 @@ function graphNode() {
   return { connect() {}, gain: {}, frequency: {} };
 }
 
-async function newSentinel(rate, fallback = false) {
+async function newSentinel(rate, fallback = false, isPaused = () => false) {
   const events = [], window = {};
   const ctx = {
     sampleRate: rate,
@@ -54,7 +54,7 @@ async function newSentinel(rate, fallback = false) {
     btoa: binary => Buffer.from(binary, 'binary').toString('base64'),
   });
   const nodes = await window.createEvaWakeSentinel({
-    ctx, stream: {}, onUtterance: (b64, sr) => events.push({pcm: Buffer.from(b64, 'base64'), sr}),
+    ctx, stream: {}, isPaused, onUtterance: (b64, sr) => events.push({pcm: Buffer.from(b64, 'base64'), sr}),
   });
   return {events, nodes};
 }
@@ -83,6 +83,73 @@ for (const fallback of [false, true]) {
     assert.ok(voicedSamples.filter(x => Math.abs(x) > 500).length > 5900);
   });
 }
+
+// Feed distinguishable synthetic PCM for each boundary; no microphone or live endpoint.
+for (const fallback of [false, true]) {
+  const mode = fallback ? 'legacy' : 'worklet';
+
+  function feed(nodes, value, frames) {
+    for (let i = 0; i < frames; i++) {
+      if (fallback) {
+        const input = new Float32Array(320).fill(value);
+        nodes.proc.onaudioprocess({inputBuffer: {getChannelData: () => input}});
+      } else {
+        const pcm16 = new Int16Array(320).fill(Math.trunc(value * 32767));
+        nodes.proc.port.onmessage({data: {pcm16, rms: Math.abs(value)}});
+      }
+    }
+  }
+
+  test(mode + ' clears stale pre-roll and incomplete speech on pause', async () => {
+    let paused = false;
+    const {events, nodes} = await newSentinel(16000, fallback, () => paused);
+    feed(nodes, -0.007, 25);  // pre-pause ambient audio
+    feed(nodes, -0.15, 11);   // interrupted speech, without an endpoint
+    paused = true;
+    feed(nodes, -0.08, 20);   // not eligible for any utterance
+    assert.deepEqual(events, []);
+    paused = false;
+    feed(nodes, 0.006, 5);    // exactly 100 ms of new pre-roll
+    feed(nodes, 0.15, 20);
+    feed(nodes, 0, 15);
+    assert.equal(events.length, 1);
+    const {pcm} = events[0];
+    assert.equal(pcm.length, (5 + 20 + 15) * 320 * 2);
+    assert.ok(pcm.readInt16LE(0) > 0);
+    for (let i = 0; i < pcm.length; i += 2) assert.ok(pcm.readInt16LE(i) >= 0);
+  });
+
+  test(mode + ' never adds the prior utterance lead-in to a second utterance', async () => {
+    const {events, nodes} = await newSentinel(16000, fallback);
+    feed(nodes, -0.007, 25);
+    feed(nodes, 0.15, 20);
+    feed(nodes, 0, 15);
+    assert.equal(events.length, 1);
+    assert.ok(events[0].pcm.readInt16LE(0) < 0);
+    feed(nodes, 0.15, 20); // starts without new idle frames
+    feed(nodes, 0, 15);
+    assert.equal(events.length, 2);
+    assert.equal(events[1].pcm.length, (20 + 15) * 320 * 2);
+    assert.ok(events[1].pcm.readInt16LE(0) > 4000);
+  });
+}
+
+test('legacy pause also discards a partial frame before resuming', async () => {
+  let paused = false;
+  const {events, nodes} = await newSentinel(16000, true, () => paused);
+  const feed = (count, value) => nodes.proc.onaudioprocess({
+    inputBuffer: {getChannelData: () => new Float32Array(count).fill(value)},
+  });
+  feed(160, -0.15);
+  paused = true;
+  feed(80, -0.15);
+  paused = false;
+  feed(6400, 0.15);
+  feed(4800, 0);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].pcm.length, 11200 * 2);
+  assert.ok(events[0].pcm.readInt16LE(0) > 4000);
+});
 
 test('steady low-level noise does not request wake decoding', async () => {
   const rate = 48000;
