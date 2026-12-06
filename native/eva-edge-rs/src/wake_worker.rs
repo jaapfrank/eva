@@ -568,7 +568,7 @@ mod sherpa_ffi {
             }
         }
 
-        pub fn spot_keyword(&self, samples: &[f32]) -> Option<String> {
+        pub fn spot_keyword(&self, samples: &[f32]) -> Option<(String, u64)> {
             unsafe {
                 let stream = (self.api.create_stream)(self.kws);
                 if stream.is_null() {
@@ -584,7 +584,7 @@ mod sherpa_ffi {
                 (self.api.accept_waveform)(stream, 16_000, tail.as_ptr(), tail.len() as c_int);
                 (self.api.input_finished)(stream);
 
-                let mut hit: Option<String> = None;
+                let mut hit: Option<(String, u64)> = None;
                 while (self.api.is_ready)(self.kws, stream) != 0 {
                     (self.api.decode_stream)(self.kws, stream);
                     let res = (self.api.get_result)(self.kws, stream);
@@ -593,7 +593,15 @@ mod sherpa_ffi {
                         if !kw_ptr.is_null() {
                             let kw = CStr::from_ptr(kw_ptr).to_string_lossy().trim().to_string();
                             if !kw.is_empty() && hit.is_none() {
-                                hit = Some(kw);
+                                let count = (*res).count;
+                                let ts_ptr = (*res).timestamps;
+                                let end_sec = if count > 0 && !ts_ptr.is_null() {
+                                    let last_ts = *ts_ptr.add((count - 1) as usize);
+                                    (last_ts.max(0.0) + 0.18) as f64
+                                } else {
+                                    ((*res).start_time.max(0.0) + 0.75) as f64
+                                };
+                                hit = Some((kw, (end_sec * 1000.0).round() as u64));
                             }
                         }
                         (self.api.destroy_result)(res);
@@ -671,7 +679,10 @@ pub fn cmd_wake_worker(args: &[String]) -> Result<(), String> {
                                         "latency_ms": t0.elapsed().as_millis() as u64,
                                     })
                                 } else {
-                                    let kw_id = engine.spot_keyword(&samples).unwrap_or_default();
+                                    let audio_duration_ms = (samples.len() as u64 * 1000) / 16_000;
+                                    let (kw_id, keyword_end_ms) = engine
+                                        .spot_keyword(&samples)
+                                        .unwrap_or_else(|| (String::new(), 0));
                                     let (detected, sleep_requested, phrase) = map_keyword_hit(&kw_id);
                                     json!({
                                         "ok": true,
@@ -680,6 +691,8 @@ pub fn cmd_wake_worker(args: &[String]) -> Result<(), String> {
                                         "vad": true,
                                         "wake_phrase": phrase,
                                         "keyword_id": kw_id,
+                                        "keyword_end_ms": keyword_end_ms,
+                                        "audio_duration_ms": audio_duration_ms,
                                         "sleep_requested": sleep_requested,
                                         "latency_ms": t0.elapsed().as_millis() as u64,
                                     })

@@ -281,20 +281,33 @@ class PostgresOwnerMemorySources:
 
     def _learning_context(self, connection, query: RecallCurrentFacts, *,
                           principal_id: str, source_ref: str, evidence_ref: str,
-                          now: datetime, follow_revisions: bool = True) -> dict[str, object] | None:
+                          now: datetime, follow_revisions: bool = True,
+                          _verified_auth=None, _learning_successor_map=None,
+                          _initial_doc=None, _learning_doc_cache=None) -> dict[str, object] | None:
         """Validate the entire bounded chain in the same current authority snapshot."""
         selected_reference = (principal_id, source_ref, evidence_ref)
         records = []
         seen = set()
         child = None
+        first_step = True
         while source_ref is not None:
             reference = (principal_id, source_ref, evidence_ref)
             if reference in seen or len(records) >= MAX_LEARNING_RECORDS:
                 return None
             seen.add(reference)
-            found = self._read(now=now, limit=1, selected_refs=(reference,),
-                               selected_query=query, _connection=connection,
-                               _learning_document=True)
+            if first_step and _initial_doc is not None:
+                found = _initial_doc
+                if _learning_doc_cache is not None:
+                    _learning_doc_cache[reference] = found
+            elif _learning_doc_cache is not None and reference in _learning_doc_cache:
+                found = _learning_doc_cache[reference]
+            else:
+                found = self._read(now=now, limit=1, selected_refs=(reference,),
+                                   selected_query=query, _connection=connection,
+                                   _learning_document=True, _verified_auth=_verified_auth)
+                if _learning_doc_cache is not None:
+                    _learning_doc_cache[reference] = found
+            first_step = False
             if found is None:
                 return None
             document, original_digest, original_time = found
@@ -330,7 +343,8 @@ class PostgresOwnerMemorySources:
             head = context["records"][0]
             references = self._learning_successors(connection, query,
                 principal_id=principal_id, source_ref=head["source_ref"],
-                evidence_ref=head["evidence_ref"], now=now)
+                evidence_ref=head["evidence_ref"], now=now,
+                _learning_successor_map=_learning_successor_map)
             if references is None:
                 return None
             if not references:
@@ -339,7 +353,10 @@ class PostgresOwnerMemorySources:
             for reference in references:
                 revised = self._learning_context(connection, query,
                     principal_id=principal_id, source_ref=reference[0], evidence_ref=reference[1],
-                    now=now, follow_revisions=False)
+                    now=now, follow_revisions=False,
+                    _verified_auth=_verified_auth,
+                    _learning_successor_map=_learning_successor_map,
+                    _learning_doc_cache=_learning_doc_cache)
                 if (revised is None or not any((principal_id, item["source_ref"], item["evidence_ref"])
                         == selected_reference for item in revised["records"])):
                     return None
@@ -348,8 +365,75 @@ class PostgresOwnerMemorySources:
                 item["records"][0]["record"]["recorded_at"], item["records"][0]["evidence_ref"]))
         return None
 
+    def _build_learning_successor_map(
+        self, connection, query: RecallCurrentFacts, *, owners: list[str], now: datetime
+    ) -> dict[tuple[str, str, str], tuple[tuple[str, str], ...] | None]:
+        """Batch-load all learning successor edges in 1 query inside the active REPEATABLE READ snapshot."""
+        from eva.application.human_understanding import CONTENT_PREFIX
+        e, c = operational_events.c, operational_checkpoints.c
+        data = e.payload["data"]
+        rows = connection.execute(sa.select(e.event_type, e.payload, e.payload_sha256).join(
+            operational_checkpoints, sa.and_(c.tenant_id == e.tenant_id,
+                c.installation_id == e.installation_id, c.thread_id == e.thread_id)).where(
+            e.tenant_id == self._scope.tenant_id, e.installation_id == self._scope.installation_id,
+            e.sequence == 1, e.occurred_at <= now,
+            e.event_type.in_(("HUMAN_UNDERSTANDING_ADMITTED", "MEMORY_RETAIN_QUEUED")),
+            data["principal_id"].astext.in_(owners),
+            data["project_id"].astext.is_not_distinct_from(query.project_id),
+            sa.or_(
+                e.event_type == "HUMAN_UNDERSTANDING_ADMITTED",
+                sa.and_(
+                    e.event_type == "MEMORY_RETAIN_QUEUED",
+                    data["evidence_ref"].astext.startswith("human-understanding:"),
+                    data["content"].astext.startswith(CONTENT_PREFIX),
+                ),
+            ),
+        )).all()
+        edges: dict[tuple[str, str, str], set[tuple[str, str]]] = {}
+        invalid_keys: set[tuple[str, str, str]] = set()
+        for row in rows:
+            if canonical_sha256(row.payload) != bytes(row.payload_sha256).hex():
+                raise PeopleMemoryOverviewError("learning successor hash differs")
+            value = row.payload["data"]
+            pid = value.get("principal_id")
+            src_ref = value.get("source_ref")
+            ev_ref = value.get("evidence_ref")
+            prev_src = None
+            prev_ev = None
+            if row.event_type == "HUMAN_UNDERSTANDING_ADMITTED":
+                prev_src = value.get("previous_source_ref")
+                prev_ev = value.get("previous_evidence_ref")
+            else:
+                content = value.get("content")
+                if isinstance(content, str) and content.startswith(CONTENT_PREFIX):
+                    try:
+                        parsed = parse_human_understanding_record(content, evidence_ref=str(ev_ref or ""))
+                        prev_src = parsed.get("previous_source_ref")
+                        prev_ev = parsed.get("previous_evidence_ref")
+                    except ValueError:
+                        continue
+            if not isinstance(pid, str) or not isinstance(prev_src, str) or not isinstance(prev_ev, str):
+                continue
+            key = (pid, prev_src, prev_ev)
+            if not isinstance(src_ref, str) or not is_human_understanding_reference(ev_ref):
+                invalid_keys.add(key)
+                continue
+            edges.setdefault(key, set()).add((src_ref, ev_ref))
+        result: dict[tuple[str, str, str], tuple[tuple[str, str], ...] | None] = {}
+        for key, refs in edges.items():
+            if key in invalid_keys or len(refs) > MAX_LEARNING_RECORDS * 2:
+                result[key] = None
+            else:
+                result[key] = tuple(sorted(refs))
+        for key in invalid_keys:
+            result[key] = None
+        return result
+
     def _learning_successors(self, connection, query, *, principal_id, source_ref,
-                             evidence_ref, now):
+                             evidence_ref, now, _learning_successor_map=None):
+        if _learning_successor_map is not None:
+            key = (principal_id, source_ref, evidence_ref)
+            return _learning_successor_map.get(key, ())
         from eva.application.human_understanding import CONTENT_PREFIX
         from eva.contracts.canonical_json import canonical_json_bytes
         e, c = operational_events.c, operational_checkpoints.c
@@ -397,7 +481,8 @@ class PostgresOwnerMemorySources:
               selected_refs=None, selected_query: RecallCurrentFacts | None = None,
               _connection=None, _learning_document: bool = False,
               _follow_learning_revisions: bool = True, _recent_learning: bool = False,
-              _reference_lookup=None, _recent_private_exchanges: bool = False):
+              _reference_lookup=None, _recent_private_exchanges: bool = False,
+              _verified_auth=None):
         cursor = memory_source_page_request(limit, before)
         if now.tzinfo is None or now.utcoffset() != timedelta(0) or now.microsecond:
             raise ValueError("memory source time must be whole-second UTC")
@@ -411,21 +496,25 @@ class PostgresOwnerMemorySources:
             with (conn.begin() if _connection is None else nullcontext()):
                 if _connection is None:
                     conn.exec_driver_sql("SET TRANSACTION READ ONLY")
-                # Local dashboard authority and conversation storage have distinct
-                # namespaces on an existing installation. Never infer one from the other.
-                PostgresOperationalTimeline(self._engine, self._authority_scope)._scope(conn)
-                authority = require_private_owner_binding(
-                    conn, scope=self._authority_scope, owner=self._owner,
-                    binding=self._binding, now=now,
-                )
-                alias = None if self._bindings is None else self._bindings.private_bridge_principal(
-                    principal_id=str(self._owner), principal_binding_id=self._binding
-                )
-                if (authority.provider_id, authority.channel_id) not in {
-                    ("telegram", "private"), ("eva-dashboard", "owner-local"),
-                }:
-                    raise PeopleMemoryOverviewError("owner bridge provider is not verified")
-                owners = [str(self._owner)] + ([alias] if alias else [])
+                if _connection is not None and _verified_auth is not None:
+                    authority, alias, owners = _verified_auth
+                else:
+                    # Local dashboard authority and conversation storage have distinct
+                    # namespaces on an existing installation. Never infer one from the other.
+                    PostgresOperationalTimeline(self._engine, self._authority_scope)._scope(conn)
+                    authority = require_private_owner_binding(
+                        conn, scope=self._authority_scope, owner=self._owner,
+                        binding=self._binding, now=now,
+                    )
+                    alias = None if self._bindings is None else self._bindings.private_bridge_principal(
+                        principal_id=str(self._owner), principal_binding_id=self._binding
+                    )
+                    if (authority.provider_id, authority.channel_id) not in {
+                        ("telegram", "private"), ("eva-dashboard", "owner-local"),
+                    }:
+                        raise PeopleMemoryOverviewError("owner bridge provider is not verified")
+                    owners = [str(self._owner)] + ([alias] if alias else [])
+                    _verified_auth = (authority, alias, owners)
                 private = sa.or_(
                     sa.and_(audience["kind"].astext == "private_person",
                             audience["principal_id"].astext == data["principal_id"].astext),
@@ -619,7 +708,8 @@ class PostgresOwnerMemorySources:
                     query = query.where(e.event_id == UUID(source_id))
                 if cursor:
                     query = query.where(sa.tuple_(e.occurred_at, e.event_id) < cursor)
-                PostgresOperationalTimeline(self._engine, self._scope)._scope(conn)
+                if _connection is None or _verified_auth is None:
+                    PostgresOperationalTimeline(self._engine, self._scope)._scope(conn)
                 if _recent_learning:
                     from eva.application.human_understanding import CONTENT_PREFIX
 
@@ -659,6 +749,13 @@ class PostgresOwnerMemorySources:
                 rows = conn.execute(query.limit(limit + 1)).all()
                 if _learning_document and len(rows) != 1:
                     return None
+                learning_successor_map = None
+                learning_doc_cache = None
+                if _recent_learning and rows and selected_query is not None:
+                    learning_successor_map = self._build_learning_successor_map(
+                        conn, selected_query, owners=owners, now=now
+                    )
+                    learning_doc_cache = {}
                 sources = []
                 for row in rows[:limit]:
                     if canonical_sha256(row.payload) != bytes(row.payload_sha256).hex():
@@ -704,7 +801,8 @@ class PostgresOwnerMemorySources:
                             # model-supplied hash or a copy of expired day text.
                             found = self._read(now=now, limit=1, _connection=conn,
                                 _reference_lookup=(doc.principal_id, doc.source_ref,
-                                    "conversation-reply:" + doc.source_ref))
+                                    "conversation-reply:" + doc.source_ref),
+                                _verified_auth=_verified_auth)
                             if found is None or not isinstance(found[1], CompactedPrivateMemorySource):
                                 if _learning_document:
                                     return None
@@ -764,10 +862,22 @@ class PostgresOwnerMemorySources:
                             source.update(raw_state="compacted", compacted_at=learning_proof.compacted_at,
                                 content_sha256=learning_proof.ingress_text_sha256)
                         if is_human_understanding_reference(doc.evidence_ref):
+                            raw_orig_text = original.get("text")
+                            digest = (
+                                learning_proof.ingress_text_sha256
+                                if learning_proof
+                                else hashlib.sha256(
+                                    (raw_orig_text if isinstance(raw_orig_text, str) else "").encode("utf-8")
+                                ).hexdigest()
+                            )
                             context = self._learning_context(conn, selected_query,
                                 principal_id=doc.principal_id, source_ref=doc.source_ref,
                                 evidence_ref=doc.evidence_ref, now=now,
-                                follow_revisions=_follow_learning_revisions)
+                                follow_revisions=_follow_learning_revisions,
+                                _verified_auth=_verified_auth,
+                                _learning_successor_map=learning_successor_map,
+                                _initial_doc=(doc, digest, source_time),
+                                _learning_doc_cache=learning_doc_cache)
                             if context is not None:
                                 source["learning_context"] = context
                             elif _recent_learning:
