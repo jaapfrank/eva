@@ -532,14 +532,29 @@ pub fn handle_owner_connection(mut client: TcpStream, cfg: &OwnerProxyConfig) ->
     let mut out_head = format!("{method} {target_path} HTTP/1.1\r\n");
     out_head.push_str(&format!("Host: localhost:{target_port}\r\n"));
     out_head.push_str(&format!("Authorization: Bearer {}\r\n", cfg.token));
-    if method == "POST" && search.is_empty() {
-        if let Some(operation @ ("poll" | "ack" | "history")) =
-            pathname.strip_prefix("/internal/v1/dashboard/work/return/")
-        {
+    if search.is_empty() {
+        let returned = pathname.strip_prefix("/internal/v1/dashboard/work/return/");
+        let action = pathname
+            .strip_prefix("/internal/v1/dashboard/work/")
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'));
+        let read = method == "GET"
+            && matches!(
+                pathname.as_str(),
+                "/internal/v1/dashboard/work" | "/internal/v1/dashboard/conversation/work"
+            );
+        let proof_input = match (method.as_str(), returned) {
+            ("POST", Some(op @ ("poll" | "ack" | "history"))) => {
+                Some(format!("eva-local-work-return-v1\n{op}"))
+            }
+            _ if read || (method == "POST" && action) => {
+                Some(format!("eva-local-work-route-v1\n{method}\n{pathname}"))
+            }
+            _ => None,
+        };
+        if let Some(input) = proof_input {
             let mut mac = Hmac::<Sha256>::new_from_slice(cfg.token.as_bytes())
                 .map_err(|_| "invalid local work credential".to_string())?;
-            mac.update(b"eva-local-work-return-v1\n");
-            mac.update(operation.as_bytes());
+            mac.update(input.as_bytes());
             out_head.push_str(&format!(
                 "{OWNER_WORK_PROOF_HEADER}: {:x}\r\n",
                 mac.finalize().into_bytes()
@@ -1428,7 +1443,9 @@ mod tests {
                     let proof = single_header(&hdrs, OWNER_WORK_PROOF_HEADER).unwrap();
                     let proof_state = match proof {
                         None => "none",
-                        Some("268f51bdf456d2f1580bb85c84aeaf4b6a1f5437e870ac2a5632ff284cee6d9b") => "valid",
+                        Some("268f51bdf456d2f1580bb85c84aeaf4b6a1f5437e870ac2a5632ff284cee6d9b") => "return-valid",
+                        Some("6a0ecba9cfff6e521350ca685003e1d0bfc422ef8b3ac1ae107f608de33eeda7") => "list-valid",
+                        Some("ddc626af9337e1684acee2493fd8ea29b80c609e67cc5d67557711087f5bd326") => "result-valid",
                         Some(_) => "unexpected",
                     };
                     let body = format!("{req_l}|auth={auth}|cookie={cookie_present}|proof={proof_state}");
@@ -1497,7 +1514,23 @@ mod tests {
         let mut private_result = String::new();
         private.read_to_string(&mut private_result).unwrap();
         assert!(private_result.starts_with("HTTP/1.1 200"));
-        assert!(private_result.contains("proof=valid"));
+        assert!(private_result.contains("proof=return-valid"));
+
+        for (request, proof) in [
+            ("GET /internal/v1/dashboard/work", "proof=list-valid"),
+            ("POST /internal/v1/dashboard/work/result", "proof=result-valid"),
+        ] {
+            let mut work = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+            write!(
+                work,
+                "{request} HTTP/1.1\r\nHost: 127.0.0.1:{proxy_port}\r\nX-Eva-Local-Work-Proof: caller-value\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .unwrap();
+            let mut result = String::new();
+            work.read_to_string(&mut result).unwrap();
+            assert!(result.starts_with("HTTP/1.1 200"));
+            assert!(result.contains(proof));
+        }
 
 
         // 3. Cross-origin request is rejected with 403

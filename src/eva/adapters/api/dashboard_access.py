@@ -45,16 +45,25 @@ class DashboardAccess:
         )
 
 
+    def require_local_work(self, request: Request) -> None:
+        """Authorize a method and path selected by the real host owner proxy."""
+        message = f"eva-local-work-route-v1\n{request.method}\n{request.url.path}"
+        self._require_local_work_proof(request, message)
+
     def require_local_work_return(self, request: Request, *, operation: str) -> None:
-        """Require the host owner connector's proof, not a proxied pairing token."""
+        """Keep the original return proof compatible across a rolling update."""
+        self._require_local_work_proof(request, f"eva-local-work-return-v1\n{operation}")
+
+    def _require_local_work_proof(self, request: Request, message: str) -> None:
         self.require(request)
         proof = request.headers.get("x-eva-local-work-proof", "")
         host = request.client.host if request.client else None
-        if self.token is not None and host in {"127.0.0.1", "::1", "::ffff:127.0.0.1"} and re.fullmatch(r"[0-9a-f]{64}", proof):
-            expected = hmac.new(
-                self.token.encode("utf-8"), f"eva-local-work-return-v1\n{operation}".encode("utf-8"),
-                "sha256",
-            ).hexdigest()
+        if (
+            self.token is not None
+            and host in {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+            and re.fullmatch(r"[0-9a-f]{64}", proof)
+        ):
+            expected = hmac.new(self.token.encode("utf-8"), message.encode("utf-8"), "sha256").hexdigest()
             if hmac.compare_digest(proof, expected):
                 return
         raise HTTPException(403, "host owner work access required", headers={"Cache-Control": "no-store"})
