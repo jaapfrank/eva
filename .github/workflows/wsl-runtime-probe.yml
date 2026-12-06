@@ -1,0 +1,51 @@
+name: Isolated WSL2 capability
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/wsl-runtime-probe.yml'
+      - 'development/tools/test_wsl_runtime.ps1'
+  workflow_dispatch:
+
+concurrency:
+  group: eva-wsl-runtime-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  wsl2:
+    name: Windows to Ubuntu 24.04 WSL2
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Checkout without persistent credentials
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Provision Ubuntu 24.04 in WSL2
+        timeout-minutes: 5
+        shell: pwsh
+        run: .\development\tools\test_wsl_runtime.ps1 -ProvisionOnly
+      - name: Verify the real WSL runtime and Eva's existing-install guard
+        shell: pwsh
+        run: .\development\tools\test_wsl_runtime.ps1
+
+  fresh-eva:
+    name: Fresh Eva install and pairing on WSL2
+    runs-on: windows-2025
+    timeout-minutes: 22
+    steps:
+      - name: Checkout without persistent credentials
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Provision Ubuntu 24.04 in WSL2
+        timeout-minutes: 5
+        shell: pwsh
+        run: .\development\tools\test_wsl_runtime.ps1 -ProvisionOnly
+      - name: Run the production installer and verify the existing pairing after restart
+        shell: pwsh
+        run: .\development\tools\test_wsl_runtime.ps1 -FreshInstall
