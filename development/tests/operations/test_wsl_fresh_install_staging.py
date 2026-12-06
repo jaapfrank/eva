@@ -1,4 +1,5 @@
 """Prove the shell entry point never deletes an existing WSL installation."""
+import os
 from pathlib import Path
 import subprocess
 
@@ -83,3 +84,36 @@ def test_parallel_archive_attempts_commit_exactly_one_complete_install(tmp_path)
     assert (target / "deploy/appliance/firstboot-install-eva.sh").read_bytes() == b"#!/bin/bash\n"
     assert (target / "deploy/appliance/update-eva.sh").read_bytes() == b"#!/bin/bash\n"
     assert not list(tmp_path.glob(".eva-fresh.*"))
+
+
+
+def test_package_outage_does_not_publish_install_and_same_path_can_retry(tmp_path):
+    source = archive(tmp_path)
+    target = tmp_path / "install"
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    receipt = tmp_path / "apt-receipt"
+    apt = commands / "apt-get"
+    apt.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$@" > "$FIXTURE_APT_RECEIPT"\n'
+        'exit "$FIXTURE_APT_RESULT"\n'
+    )
+    apt.chmod(0o755)
+    env = {**os.environ, "PATH": f"{commands}:{os.environ['PATH']}",
+           "FIXTURE_APT_RECEIPT": str(receipt), "FIXTURE_APT_RESULT": "100"}
+    args = ["bash", str(STAGER), str(source), str(target), "--check-apt"]
+    failed = subprocess.run(args, env=env, capture_output=True, timeout=15, check=False)
+    assert failed.returncode == 1 and b"niet aangemaakt" in failed.stderr
+    assert receipt.read_text().splitlines() == [
+        "-o", "APT::Update::Error-Mode=any", "-o", "Acquire::Retries=1",
+        "-o", "Acquire::http::Timeout=15", "-o", "Acquire::https::Timeout=15", "update",
+    ]
+    assert not target.exists() and not list(tmp_path.glob(".eva-fresh.*"))
+
+    resumed = subprocess.run(args, env={**env, "FIXTURE_APT_RESULT": "0"},
+                             capture_output=True, timeout=15, check=False)
+    assert resumed.returncode == 0, resumed.stderr
+    assert (target / "sentinel.txt").read_text() == source.name
+    receipt.unlink()
+    assert subprocess.run(args, env=env, capture_output=True, timeout=15, check=False).returncode == 1
+    assert not receipt.exists()

@@ -134,7 +134,7 @@ Write-Host "[3/5] Eva-broncode klaarzetten in snelle Linux-opslag (/opt/eva2)...
 $wslRepoPath = ((& $wslExe -d $DistroName -u root -- wslpath -a ($RepoRoot.Replace('\', '/'))) | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or -not $wslRepoPath) { throw "Windows-bronmap is niet bereikbaar vanuit WSL2." }
 $stager = "$wslRepoPath/deploy/appliance/stage-fresh-wsl-install.sh"
-& $wslExe -d $DistroName -u root -- bash $stager $wslRepoPath /opt/eva2
+& $wslExe -d $DistroName -u root -- bash $stager $wslRepoPath /opt/eva2 --check-apt
 if ($LASTEXITCODE -ne 0) {
     throw "Synchroniseren van Eva-broncode naar /opt/eva2 is mislukt (code $LASTEXITCODE)."
 }

@@ -18,7 +18,7 @@ Deze map bevat de complete out-of-the-box installatie-, kluis- en 3D-contactomge
 2. Dubbelklik op **[`Installeer-Eva-Op-Nieuwe-Laptop.cmd`](../../Installeer-Eva-Op-Nieuwe-Laptop.cmd)**.
    - Staat WSL2 + Ubuntu 24.04 nog niet aan op de nieuwe laptop? Dan zet het script dit automatisch aan (herstart eenmalig als Windows daarom vraagt en dubbelklik nog één keer).
    - Op Windows 11 activeert het script automatisch `networkingMode=mirrored` zodat Lola's welkomst-QR en Eva Pocket direct vanaf je telefoon op jullie thuis-wifi werken.
-   - De eerste installatie gebruikt de gecommitte lokale Git-branch `main` (of de inhoud van de uitgepakte export). De Windows-bronmap blijft onaangeroerd. Staat Eva al in `/opt/eva2`, gebruik dan de gewone updater of lokaal herstel: de nieuwe installatie overschrijft die map niet.
+   - De eerste installatie gebruikt de gecommitte lokale Git-branch `main` (of de inhoud van de uitgepakte export). De Windows-bronmap blijft onaangeroerd. Staat Eva al in `/opt/eva2`, gebruik dan de gewone updater of lokaal herstel: de nieuwe installatie overschrijft die map niet. Zijn de Ubuntu-pakketbronnen niet bereikbaar, dan maakt de installer de Eva-map nog niet aan en kun je opnieuw beginnen zodra het netwerk werkt.
    - Zodra de installatie klaar is, springt je browser vanzelf open in de **3D Kennismakings-Wizard** (`http://127.0.0.1:8765/pair` → `/`)!
 3. Dagelijks openen na installatie: dubbelklik op **[`Start-Eva-Installer.cmd`](../../Start-Eva-Installer.cmd)**.
 
