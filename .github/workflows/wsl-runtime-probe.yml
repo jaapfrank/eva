@@ -6,6 +6,10 @@ on:
     paths:
       - '.github/workflows/wsl-runtime-probe.yml'
       - 'development/tools/test_wsl_runtime.ps1'
+      - 'deploy/appliance/install-eva-wsl.ps1'
+      - 'deploy/appliance/stage-fresh-wsl-install.sh'
+      - 'deploy/appliance/run-wsl-firstboot.sh'
+      - 'deploy/appliance/firstboot-install-eva.sh'
   workflow_dispatch:
 
 concurrency:
