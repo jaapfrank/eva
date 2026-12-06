@@ -1,0 +1,26 @@
+name: Isolated WSL2 capability
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/wsl-runtime-probe.yml'
+      - 'development/tools/test_wsl_runtime.ps1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wsl2:
+    name: Windows to Ubuntu 24.04 WSL2
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Checkout without persistent credentials
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the real WSL runtime and Eva's existing-install guard
+        shell: pwsh
+        run: .\development\tools\test_wsl_runtime.ps1
