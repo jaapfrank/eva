@@ -107,3 +107,43 @@ grep -q 'Lokaal herstel' "$work/recovery"
   --output "$work/offline" --write-out '%{http_code}' "$base/internal/v1/dashboard/conversation")" == 503 ]]
 grep -q 'Eva is tijdelijk niet bereikbaar' "$work/offline"
 echo "Clean Compose build, database bootstrap, Core liveness, local pairing after restart and offline recovery verified."
+
+# Test the public rehearsal entry point using distinct immutable images.
+# The failing CI image really exits at Core startup. No mock Docker or live state.
+fixture_base="eva-compose:${COMPOSE_PROJECT_NAME}"
+baseline="$(docker image inspect --format '{{.Id}}' "$fixture_base")"
+docker build --quiet --build-arg "BASE=$fixture_base" -t "${COMPOSE_PROJECT_NAME}-working" -f - "$work" <<'DOCKER'
+ARG BASE
+FROM ${BASE}
+LABEL org.eva.rehearsal.fixture="working"
+DOCKER
+docker build --quiet --build-arg "BASE=$fixture_base" -t "${COMPOSE_PROJECT_NAME}-failing" -f - "$work" <<'DOCKER'
+ARG BASE
+FROM ${BASE}
+ENTRYPOINT ["/bin/sh", "-c", "if [ \"$1\" = core ]; then echo fixture-Core-exit-42 >&2; exit 42; fi; exec python -m eva.bootstrap.compose_appliance \"$@\"", "fixture"]
+DOCKER
+docker build --quiet --build-arg "BASE=$fixture_base" -t "${COMPOSE_PROJECT_NAME}-incompatible" -f - "$work" <<'DOCKER'
+ARG BASE
+FROM ${BASE}
+USER 0:0
+RUN echo '# rehearsal fixture changed the persistence contract' >> /opt/eva/src/eva/bootstrap/compose_appliance.py
+USER 10001:10001
+DOCKER
+image_id() { docker image inspect --format '{{.Id}}' "${COMPOSE_PROJECT_NAME}-$1"; }
+rehearse() { python3 development/tools/rehearse_compose_update.py "$baseline" "$(image_id "$1")" --wait 60; }
+parent_containers="$(docker compose ps -a -q | sort)"
+rehearse working | tee "$work/staged"
+grep -q 'Both candidate services passed staging' "$work/staged"
+result=0
+rehearse failing > "$work/failed-stage" 2>&1 || result=$?
+cat "$work/failed-stage"
+[[ "$result" == 1 ]]
+grep -q 'Candidate core: exited, exit code 42' "$work/failed-stage"
+grep -q 'Verified exact baseline recovery' "$work/failed-stage"
+result=0
+rehearse incompatible > "$work/incompatible-stage" 2>&1 || result=$?
+[[ "$result" == 2 ]]
+grep -q 'Persistence contract changed' "$work/incompatible-stage"
+[[ "$parent_containers" == "$(docker compose ps -a -q | sort)" ]]
+[[ "$(curl --silent --show-error --max-time 5 --cookie "$work/cookies" --output /dev/null --write-out '%{http_code}' "$base/herstel")" == 200 ]]
+echo "Exact image rehearsal, rejected startup, baseline recovery and unchanged existing Compose project verified."
