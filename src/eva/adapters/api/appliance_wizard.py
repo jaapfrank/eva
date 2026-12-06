@@ -19,12 +19,13 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
+from eva.adapters.api.appliance_recovery import recovery_html, requests_html_document
 from eva.adapters.api.immersive_stage_html import (
     IMMERSIVE_STAGE_HTML,
     MEMBER_WELCOME_HTML,
 )
 from eva.adapters.api.wall_dashboard_html import WALL_DASHBOARD_HTML
-from eva.application.appliance_setup import ApplianceSetupPort
+from eva.application.appliance_setup import DASHBOARD_DOCUMENT_PATHS, ApplianceSetupPort
 from eva.application.pocket_browser import PocketBrowserPort, PocketBrowserRejected
 
 
@@ -1436,6 +1437,13 @@ def create_appliance_wizard_app(
             return HTMLResponse(_PAIR_HTML, status_code=401, headers=_SECURITY_HEADERS)
         return HTMLResponse(WALL_DASHBOARD_HTML, headers=_STAGE_SECURITY_HEADERS)
 
+    @app.get("/herstel", response_class=HTMLResponse)
+    def recovery_page(request: Request) -> Response:
+        _require_lan(request)
+        if not service.is_paired_session(request.cookies.get(_SESSION_COOKIE)):
+            return RedirectResponse(url="/pair", status_code=302, headers=_SECURITY_HEADERS)
+        return HTMLResponse(recovery_html(), headers=_SECURITY_HEADERS)
+
     @app.get("/beheer", response_class=HTMLResponse)
     def beheer_page(request: Request) -> HTMLResponse:
         _require_lan(request)
@@ -2455,6 +2463,15 @@ def create_appliance_wizard_app(
         _require_lan(request)
         is_owner = service.is_paired_session(request.cookies.get(_SESSION_COOKIE))
         path = request.url.path
+        can_show_recovery = (
+            is_owner and request.method == "GET" and path in DASHBOARD_DOCUMENT_PATHS
+            and requests_html_document(
+                request.headers.get("accept", ""), request.headers.get("sec-fetch-dest", ""),
+            )
+        )
+
+        def _offline_document() -> HTMLResponse:
+            return HTMLResponse(recovery_html(unavailable=True), status_code=503, headers={**_SECURITY_HEADERS, "Retry-After": "5"})
         is_holostage_subpath = path == "/internal/v1/dashboard/holostage" or path.startswith(
             "/internal/v1/dashboard/holostage/"
         )
@@ -2487,11 +2504,7 @@ def create_appliance_wizard_app(
                     headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
                 )
         if not is_owner and not is_holostage_subpath:
-            if request.method == "GET" and path in {
-                "/internal/v1/dashboard",
-                "/internal/v1/dashboard/",
-                "/internal/v1/dashboard/conversation",
-            }:
+            if request.method == "GET" and path in DASHBOARD_DOCUMENT_PATHS:
                 return RedirectResponse(url="/pair", status_code=302, headers=_SECURITY_HEADERS)
             raise HTTPException(status_code=401, detail="koppeling vereist")
         if request.method not in {"GET", "HEAD"}:
@@ -2511,6 +2524,8 @@ def create_appliance_wizard_app(
             )
         except Exception as exc:
             err_status = getattr(exc, "status_code", None)
+            if can_show_recovery and err_status in {502, 503, 504}:
+                return _offline_document()
             if path == "/internal/v1/dashboard/work/return/poll" and err_status in {502, 503}:
                 return JSONResponse(
                     {"contract": "EvaPrivateWorkReturn/v1", "status": "empty"},
@@ -2520,6 +2535,8 @@ def create_appliance_wizard_app(
                 raise HTTPException(status_code=err_status, detail=str(exc)) from exc
             raise
         if isinstance(body_or_iter, (bytes, bytearray)):
+            if can_show_recovery and status_code in {502, 503, 504}:
+                return _offline_document()
             return Response(content=bytes(body_or_iter), status_code=status_code, headers=resp_headers)
         return StreamingResponse(body_or_iter, status_code=status_code, headers=resp_headers)
 
