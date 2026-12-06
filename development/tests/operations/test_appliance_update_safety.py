@@ -294,7 +294,7 @@ def test_appliance_lock_serializes_independent_update_attempts(tmp_path: Path) -
 
 def test_ready_stamp_preserves_previous_known_healthy_and_does_not_follow_links(tmp_path: Path) -> None:
     definition = updater_function("READY_STAMP")
-    healthy = tmp_path / "last-known-healthy-commit.txt"
+    healthy = tmp_path / "last-runtime-verified-commit.txt"
     synced = tmp_path / "last-synced-commit.txt"
     healthy.write_text("a" * 40 + "\n")
     other = tmp_path / "other-file"
@@ -333,3 +333,53 @@ def test_required_restart_failure_cannot_mark_update_healthy(tmp_path: Path) -> 
         )
         assert (proc.returncode == 0) == bool(result)
         assert ("ready" in proc.stdout) == bool(result)
+
+
+@pytest.mark.parametrize(("core", "wizard", "deferred", "expect_sync", "expect_full"), [
+    ("candidate", "candidate", 0, True, True),
+    ("candidate", "previous", 0, False, False),
+    ("previous", "candidate", 0, False, False),
+    ("missing", "candidate", 0, False, False),
+    ("candidate", "bad-sha", 0, False, False),
+    ("candidate", "redirect", 0, False, False),
+    ("candidate", "missing", 0, False, False),
+    ("candidate", "missing", 1, True, False),
+    ("candidate", "offline", 1, False, False),
+    ("previous", "candidate", 1, False, False),
+])
+def test_stamp_requires_exact_versions(
+    tmp_path: Path, core: str, wizard: str, deferred: int, expect_sync: bool, expect_full: bool,
+) -> None:
+    definition = "".join(updater_function(block) for block in ("RUNTIME_READINESS", "READY_STAMP", "RUNTIME_GATE"))
+    previous, candidate = "a" * 40, "b" * 40
+    values = {"candidate": candidate, "previous": previous, "bad-sha": "b" * 39}
+    old_marker = tmp_path / "last-known-healthy-commit.txt"
+    old_marker.write_text("c" * 40 + "\n")
+    synced = tmp_path / "last-synced-commit.txt"
+    verified = tmp_path / "last-runtime-verified-commit.txt"
+    for path in (synced, verified):
+        path.write_text(previous + "\n")
+    cmd = ["bash", "-ec", definition + """
+sleep() { :; }
+curl() {
+  case "${*: -1}" in
+    */healthz) return 0 ;;
+    */pair) [ "$WIZARD_FIXTURE" != offline ] ;;
+    *:44710/internal/v1/runtime/source-commit)
+      [ "$CORE_FIXTURE" != missing ] && printf '%s\\n200' "$CORE_FIXTURE" ;;
+    *:8765/internal/v1/runtime/source-commit)
+      if [ "$WIZARD_FIXTURE" = redirect ]; then printf '%s\\n302' "$CANDIDATE_FIXTURE"
+      else [ "$WIZARD_FIXTURE" != missing ] && printf '%s\\n200' "$WIZARD_FIXTURE"; fi ;;
+    *) return 2 ;;
+  esac
+}
+verify_and_record_appliance_runtime "$1" "$2" "$3" "$4"
+""", "test", str(tmp_path), candidate, previous, str(deferred)]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False, env={
+        **os.environ, "EVA_USER": "root", "CANDIDATE_FIXTURE": candidate,
+        "CORE_FIXTURE": values.get(core, core), "WIZARD_FIXTURE": values.get(wizard, wizard),
+    })
+    assert (result.returncode == 0) == expect_sync, result.stderr
+    assert synced.read_text() == (candidate if expect_sync else previous) + "\n"
+    assert verified.read_text() == (candidate if expect_full else previous) + "\n"
+    assert old_marker.read_text() == "c" * 40 + "\n"

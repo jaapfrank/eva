@@ -20,6 +20,7 @@ from fastapi.responses import (
 )
 
 from eva.adapters.api.appliance_recovery import recovery_html, requests_html_document
+from eva.adapters.api.runtime_source import install_runtime_source_route
 from eva.adapters.api.immersive_stage_html import (
     IMMERSIVE_STAGE_HTML,
     MEMBER_WELCOME_HTML,
@@ -1320,6 +1321,7 @@ def create_appliance_wizard_app(
 ) -> FastAPI:
     """Create the FastAPI application for the 1-click Eva appliance & character wizard."""
     app = FastAPI(title="Eva Appliance Wizard", docs_url=None, redoc_url=None, openapi_url=None)
+    install_runtime_source_route(app, __file__)
 
     def _client_host(request: Request) -> str | None:
         return request.client.host if request.client else None

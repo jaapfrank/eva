@@ -35,6 +35,7 @@ from eva.adapters.api.dashboard_work import install_dashboard_work
 from eva.adapters.api.dashboard_memory import install_dashboard_memory
 from eva.adapters.api.browser_session import BrowserSession, install_browser_session_routes
 from eva.adapters.api.dashboard_access import DashboardAccess
+from eva.adapters.api.runtime_source import install_runtime_source_route
 from eva.adapters.api.native_voice import NativeVoiceService, install_native_voice
 from eva.adapters.api.dashboard_voice import DashboardVoice, install_dashboard_voice
 
@@ -541,6 +542,7 @@ def create_app(
                         stop_background()
 
     app = FastAPI(title="Eva Living Core", version="0.1.0", lifespan=lifespan)
+    install_runtime_source_route(app, __file__)
     install_native_voice(app, native_voice)
     dashboard_access = DashboardAccess(dashboard_access_token)
     from eva.adapters.api.dashboard_health import install_dashboard_health
