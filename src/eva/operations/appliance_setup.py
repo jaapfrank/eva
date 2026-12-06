@@ -7854,12 +7854,6 @@ class ApplianceSetupService:
                 )
             else:
                 core_prompt = raw_text
-            voice_ctx = str(payload.get("_voice_recent_context") or "").strip()
-            if aud_mode == "owner" and voice_ctx:
-                ctx_prefix = "\n\n[Ter verwijzing — waar we het net over hadden: "
-                room = 960 - len(core_prompt) - len(ctx_prefix) - 1
-                if room > 40:
-                    core_prompt = f"{core_prompt}{ctx_prefix}{voice_ctx[-room:]}]"
             if aud_mode == "owner":
                 reply_text, core_error_detail = self._try_core_conversation_turn(core_prompt)
             else:
@@ -8568,16 +8562,6 @@ class ApplianceSetupService:
                 return "Ik kan niet bevestigen wat er met je privéopdracht is gebeurd."
         speaker_match = self._recent_live_speaker_match(max_age_s=28.0)
         origin_client_id = self._get_active_voice_client()
-        ctx_rows = self._recent_voice_turns(max_rows=4, max_age_s=1200.0)
-        ctx_owner = str((self._load_state().get("profile") or {}).get("owner_name") or "Eigenaar")
-        recent_ctx = " | ".join(
-            f"{ctx_owner}: {r['user'][:110]} / Eva: {r['eva'][:110]}" for r in ctx_rows
-        )[-520:]
-        print(
-            f"Eva voice delegation ctx_turns={len(ctx_rows)} "
-            f"speaker_status={(speaker_match or {}).get('status', 'none')}",
-            flush=True,
-        )
         no_reply = "Ik heb nog geen resultaat voor die opdracht."
         done_ev = threading.Event()
         result_box: list[dict[str, Any]] = []
@@ -8593,7 +8577,6 @@ class ApplianceSetupService:
                         "channel": "🎙️ Live Gesprek",
                         "speaker_match": speaker_match,
                         "_voice_fast_only": True,
-                        "_voice_recent_context": recent_ctx,
                     }
                 )
             except Exception:

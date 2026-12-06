@@ -3025,6 +3025,7 @@ def test_geheugen_stem_en_runtime_20261201_end_to_end(tmp_path: Path, monkeypatc
         json={
             "text": "Wie praat er nu tegen jou?",
             "channel": "🎙️ Live Spraak",
+            "_voice_recent_context": "SYNTHETIC_UNBOUND_CONTEXT",
             "speaker_match": {
                 "status": "household_voice_candidate",
                 "member_id": "owner-jaap",
@@ -3036,6 +3037,7 @@ def test_geheugen_stem_en_runtime_20261201_end_to_end(tmp_path: Path, monkeypatc
     )
     assert turn_resp.status_code == 200
     assert captured_core_prompts
+    assert "SYNTHETIC_UNBOUND_CONTEXT" not in captured_core_prompts[-1]
     assert "Stemherkenning deze spreekbeurt: de huidige spreker is Jaap (99% stemmatch)" in captured_core_prompts[-1]
 
     # 6. AIDE² auto-closes stale `engineering:*.py` scratch script incidents & supports `sluit_incident`
