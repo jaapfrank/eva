@@ -33,6 +33,7 @@
     // 20 ms frames @ 16 kHz (320 samples/frame):
     // - 300 ms end-of-speech cutoff (~15 silent frames; fast wake without splitting "Hey Eva")
     // - 2.5s max pre-roll ring buffer (keep last 400 ms pre-speech on utterance start, max 5s utterance)
+    const PCM_RATE = 16000;
     const FRAME_MS = 20;
     const SILENCE_CUTOFF_MS = 300;
     const MAX_UTTERANCE_SAMPLES = 80000; // 5.0 s @ 16 kHz
@@ -115,7 +116,7 @@
         silenceMs = 0;
         if (total >= MIN_UTTERANCE_SAMPLES && activeMs >= 160) {
           onSpeechState('checking');
-          onUtterance(pcm16ChunksToBase64(captured, total), ctx.sampleRate || 16000);
+          onUtterance(pcm16ChunksToBase64(captured, total), PCM_RATE);
         } else {
           onSpeechState('idle');
         }
@@ -138,24 +139,33 @@
 
     if (!procNode) {
       // Safe fallback for older WebViews lacking AudioWorklet
-      const ratio = (ctx.sampleRate || 16000) / 16000;
+      const sourceRate = ctx.sampleRate || PCM_RATE;
       const sp = ctx.createScriptProcessor(2048, 1, 1);
-      const spMs = Math.round((2048 / (ctx.sampleRate || 16000)) * 1000);
+      const frameSamples = PCM_RATE * FRAME_MS / 1000;
+      let frame = new Int16Array(frameSamples), count = 0, sumSq = 0;
+      let windowLeft = sourceRate, weighted = 0;
       sp.onaudioprocess = (ev) => {
-        const input = ev.inputBuffer.getChannelData(0);
-        const outLen = Math.max(1, Math.floor(input.length / ratio));
-        const int16 = new Int16Array(outLen);
-        let sumSq = 0;
-        for (let i = 0; i < outLen; i++) {
-          const start = Math.floor(i * ratio);
-          const end = Math.min(input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
-          let acc = 0;
-          for (let j = start; j < end; j++) acc += input[j];
-          const s = Math.max(-1, Math.min(1, acc / (end - start)));
-          int16[i] = s < 0 ? s * 32768 : s * 32767;
-          sumSq += s * s;
+        for (const value of ev.inputBuffer.getChannelData(0)) {
+          let remaining = PCM_RATE;
+          while (remaining > 0) {
+            const weight = Math.min(remaining, windowLeft);
+            weighted += value * weight;
+            windowLeft -= weight;
+            remaining -= weight;
+            if (windowLeft > 0) continue;
+            const s = Math.max(-1, Math.min(1, weighted / sourceRate));
+            weighted = 0;
+            windowLeft = sourceRate;
+            frame[count++] = s < 0 ? s * 32768 : s * 32767;
+            sumSq += s * s;
+            if (count === frameSamples) {
+              handleFrame(frame, Math.sqrt(sumSq / frameSamples), FRAME_MS);
+              frame = new Int16Array(frameSamples);
+              count = 0;
+              sumSq = 0;
+            }
+          }
         }
-        handleFrame(int16, Math.sqrt(sumSq / outLen), spMs);
       };
       procNode = sp;
     }

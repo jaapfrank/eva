@@ -57,8 +57,8 @@ jobs:
           uvx ruff check --select E9,F63,F7,F82 src
           echo "::endgroup::"
 
-      - name: Pocket speaker and wall voice regressions
-        run: node --test development/tests/api/test_pocket_speaker_diagnostic.cjs development/tests/api/test_wall_voice_opening.cjs
+      - name: Pocket speaker, wall voice and wake-audio regressions
+        run: node --test development/tests/api/test_pocket_speaker_diagnostic.cjs development/tests/api/test_wall_voice_opening.cjs development/tests/api/test_wake_audio_clock.cjs
 
       - name: Secret and credential leak guard
         env:
