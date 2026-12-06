@@ -2131,6 +2131,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       delegationStartedAtMs: 0,
       delegationPoller: null,
       initialSent: false,
+      providerStarted: false,
+      claimedToolCalls: new Set(),
       initialPrompt: String(initialPrompt || '').trim(),
       userBuf: String(initialPrompt || '').trim(),
       evaBuf: '',
@@ -2172,8 +2174,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
     const sendInitialPromptOnce = () => {
       if (sess.initialSent || wallLiveSession !== sess || dc.readyState !== 'open') return;
+      if (sess.protocol === 'codex_v3' && !sess.providerStarted) return;
       sess.initialSent = true;
       sess.ready = true;
+      if (sess.connectTimer) { clearTimeout(sess.connectTimer); sess.connectTimer = null; }
       sess.connected = true;
       touchWallLiveActivity();
       if (!sess.initialPrompt) {
@@ -2217,20 +2221,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
     dc.onopen = () => {
       if (wallLiveSession !== sess) return;
-      if (sess.connectTimer) { clearTimeout(sess.connectTimer); sess.connectTimer = null; }
-      if (sess.protocol === 'codex_v3') {
-        // Wait for session.started so initialPrompt is never dropped by a premature send (#66)
-        setTimeout(() => {
-          if (wallLiveSession === sess && dc.readyState === 'open' && !sess.initialSent) {
-            sendInitialPromptOnce();
-          }
-        }, 3500);
-      } else {
-        if (sess.sessionUpdate) {
-          dc.send(JSON.stringify(sess.sessionUpdate));
-        }
-        sendInitialPromptOnce();
+      // Opening the data channel does not guarantee that Codex can consume context.
+      if (sess.protocol !== 'codex_v3' && sess.sessionUpdate) {
+        dc.send(JSON.stringify(sess.sessionUpdate));
       }
+      sendInitialPromptOnce();
     };
 
     dc.onmessage = async (msgEv) => {
@@ -2241,6 +2236,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
       if (sess.protocol === 'codex_v3') {
         if (t === 'session.started') {
+          sess.providerStarted = true;
           sendInitialPromptOnce();
           return;
         }
@@ -2431,13 +2427,17 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         touchWallLiveActivity();
         $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt 5s na stilte)';
       } else if (t === 'response.function_call_arguments.done') {
+        if (!sess.ready) return;
+        const callId = ev.call_id || '';
+        // Claim before awaiting I/O. A repeated provider event must not repeat a device action.
+        if (!callId || sess.claimedToolCalls.has(callId) || sess.claimedToolCalls.size >= 128) return;
+        sess.claimedToolCalls.add(callId);
         sess.hadDelegation = true;
         touchWallLiveActivity();
         const fnName = ev.name || '';
-        const callId = ev.call_id || '';
         let args = {};
         try { args = JSON.parse(ev.arguments || '{}'); } catch (_e) {}
-        let outputObj = { ok: true };
+        let outputObj = { fout: 'Eva kon de uitvoering niet bevestigen.' };
         try {
           if (fnName === 'snel_huis_lezen_of_bedienen' || fnName === 'gebruik_eigen_vaardigheid_of_kluis') {
             const r = await fetch('/internal/v1/appliance/living/fast-action', {
@@ -2446,7 +2446,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ tool: fnName, args })
             });
-            outputObj = await r.json().catch(() => ({ ok: r.ok }));
+            const result = await r.json().catch(() => null);
+            if (r.ok && result && typeof result === 'object') outputObj = result;
           } else if (fnName === 'open_scherm_paneel') {
             const paneel = String(args.paneel || args.tab || 'wand').trim();
             if (paneel === '3d' || paneel === 'podium') openStageOverlay();
@@ -2461,11 +2462,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ text: verzoek, channel: '🖥️ Wandscherm', client_id: wallClientId })
             });
-            const d = await r.json().catch(() => ({}));
-            if (d && d.navigate_url && String(d.navigate_url).startsWith('/') && !String(d.navigate_url).startsWith('//')) {
+            const d = await r.json().catch(() => null);
+            if (r.ok && d && d.navigate_url && String(d.navigate_url).startsWith('/') && !String(d.navigate_url).startsWith('//')) {
               setTimeout(() => { location.assign(String(d.navigate_url)); }, 1100);
             }
-            outputObj = { resultaat: d.reply_text || 'Uitgevoerd.' };
+            const reply = typeof d?.reply_text === 'string' ? d.reply_text.trim() : '';
+            if (r.ok && reply) outputObj = { resultaat: reply };
           }
           fetchSnapshot(true).catch(() => {});
         } catch (_e) {
@@ -2473,7 +2475,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }
         sess.hadDelegation = false;
         touchWallLiveActivity();
-        if (dc.readyState === 'open' && callId) {
+        if (wallLiveSession === sess && dc.readyState === 'open') {
           dc.send(JSON.stringify({
             type: 'conversation.item.create',
             item: { type: 'function_call_output', call_id: callId, output: JSON.stringify(outputObj) }
