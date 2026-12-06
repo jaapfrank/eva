@@ -927,6 +927,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   let evaSpeaking = false;
   let currentSpeechAudio = null;
   let wallLiveSession = null;
+  let wallLiveOpening = false;
   let wallLiveLastActivityMs = 0;
   let wallLiveIdleTimer = null;
   const WALL_LIVE_IDLE_MS = 5000;
@@ -2062,6 +2063,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   async function startWallLiveCall({ wokenByVoice = false, initialPrompt = '' } = {}) {
+    if (wallLiveOpening) return;
     if (wallLiveSession) {
       stopWallLiveCall();
       return;
@@ -2086,6 +2088,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     $('eva-voice-status').textContent = '🟢 Verbinden met ChatGPT Live…';
     if (wokenByVoice) playWakeChime('wake');
 
+    // A second wake or tap must not take over while the first microphone request is pending.
+    wallLiveOpening = true;
     let stream;
     try {
       try {
@@ -2100,6 +2104,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       const errName = (err && err.name) ? err.name : 'fout';
       stopWallLiveCall(`Microfoontoegang geweigerd (${errName}).`);
       return;
+    } finally {
+      wallLiveOpening = false;
     }
 
     const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
@@ -2569,7 +2575,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   function handleWallWakeTrigger(remainderText) {
-    if (wakeTriggerLock || evaBusy || wallLiveSession) return;
+    if (wakeTriggerLock || evaBusy || wallLiveOpening || wallLiveSession) return;
     wakeTriggerLock = true;
     setTimeout(() => { wakeTriggerLock = false; }, 1400);
     touchActivity();
