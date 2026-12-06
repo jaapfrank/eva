@@ -299,3 +299,38 @@ grep -q 'Candidate rejected; exact baseline recovered on the existing project.' 
 [[ "$(docker image inspect --format '{{.Id}}' "$fixture_base")" == "$working" ]]
 curl --fail --silent --show-error --max-time 5 --cookie "$work/cookies" "$base/herstel" -o /dev/null
 echo "Verified a guarded runtime update and exact rollback on the already-running Compose project."
+
+# Lose the client receipt immediately after the real Docker daemon mutates
+# the project tag. Exact recovery must not restart any existing service.
+before_tag_recovery="$(for service in postgres schema prepare core wizard; do docker compose ps --all -q "$service"; done)"
+python3 - "$COMPOSE_PROJECT_NAME" "$working" "$baseline" <<'PY'
+import functools
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path("development/tools").resolve()))
+import update_compose_runtime as updater
+
+project, baseline, candidate = sys.argv[1:]
+original = updater.command
+expected_args = ("docker", "image", "tag", candidate, f"eva-compose:{project}")
+lost_receipt = False
+
+@functools.wraps(original)
+def command(*args, **kwargs):
+    global lost_receipt
+    result = original(*args, **kwargs)
+    if args == expected_args and not lost_receipt:
+        lost_receipt = True
+        assert updater.image_id(expected_args[-1]) == candidate
+        raise subprocess.TimeoutExpired(args, 1)
+    return result
+
+updater.command = command
+assert updater.update(project, baseline, candidate, 45) == 1
+assert lost_receipt and updater.image_id(expected_args[-1]) == baseline
+PY
+[[ "$(for service in postgres schema prepare core wizard; do docker compose ps --all -q "$service"; done)" == "$before_tag_recovery" ]]
+curl --fail --silent --show-error --max-time 5 --cookie "$work/cookies" "$base/herstel" -o /dev/null
+echo "Recovered the exact project tag after an unacknowledged real write without replacing any container."

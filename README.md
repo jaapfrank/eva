@@ -115,11 +115,13 @@ python3 development/tools/update_compose_runtime.py --apply <projectnaam> sha256
 Kies een onderhoudsmoment: Core en daarna Wizard worden zo nodig kort herstart.
 Het hulpprogramma weigert een gewijzigde database- of opslaginrichting, een
 afwijkende configuratie of een onbetrouwbare uitgangssituatie. Het vervangt geen
-database, volumes of installatieservices. Bij een bevestigde mislukte start blijft
-of wordt het vorige image hersteld; exitcode `1` betekent dat dat herstel ook is
-gecontroleerd. Exitcode `2` betekent dat de wijziging is geblokkeerd of herstel
-niet kon worden bevestigd. Voer tegelijk geen andere Compose-commando's uit.
-Dit is geen schema-upgrade, back-up of Windows/WSL-terugval.
+database, volumes of installatieservices. Bij een mislukte start of uitblijvende
+bevestiging van de imagewissel controleert het waar mogelijk de echte toestand en
+herstelt het vorige image. Exitcode `1` betekent dat het herstel is gecontroleerd;
+`2` betekent dat de wijziging is geblokkeerd of herstel niet bevestigd is.
+Voer tegelijk geen andere Compose-commando's uit. Een harde stop van de computer
+of een uitgevallen Docker-daemon is hiermee niet afgedekt. Dit is geen
+schema-upgrade, back-up of Windows/WSL-terugval.
 
 ## Architectuur in één oogopslag
 
