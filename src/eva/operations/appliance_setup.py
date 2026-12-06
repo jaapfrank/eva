@@ -8443,7 +8443,7 @@ class ApplianceSetupService:
     def _recent_voice_work(self, *, max_items: int) -> list[dict[str, Any]]:
         """Return the most recent substantive tasks from the live task ledger (worker tasks first)."""
         try:
-            items = self._integration_hub().get_task_ledger().get("items") or []
+            items = self._integration_hub().get_task_ledger(stage_only=True).get("items") or []
             picked: list[dict[str, Any]] = []
             for it in items:
                 if not isinstance(it, Mapping):
@@ -9886,7 +9886,7 @@ class ApplianceSetupService:
                         secs = int(round(elapsed_now))
                         latest_step_lbl = ""
                         try:
-                            led = self._integration_hub().get_task_ledger()
+                            led = self._integration_hub().get_task_ledger(stage_only=True)
                             act_item = next((x for x in (led.get("items") or []) if x.get("status") == "running"), None)
                             if act_item and act_item.get("steps"):
                                 latest_step_lbl = str(act_item["steps"][-1].get("label") or "")
@@ -9957,7 +9957,7 @@ class ApplianceSetupService:
         active_fg = getattr(self, "_active_foreground_work", None)
         latest_step_now = ""
         try:
-            led_now = self._integration_hub().get_task_ledger()
+            led_now = self._integration_hub().get_task_ledger(stage_only=True)
             act_rec = next((x for x in (led_now.get("items") or []) if x.get("status") == "running"), None)
             if act_rec and act_rec.get("steps"):
                 latest_step_now = str(act_rec["steps"][-1].get("label") or "")
@@ -10064,7 +10064,7 @@ class ApplianceSetupService:
             "voices": list(rt_spec["voices"]),
         }
         hub = self._integration_hub()
-        snap["live_tasks"] = hub.get_task_ledger()
+        snap["live_tasks"] = hub.get_task_ledger(stage_only=True)
         snap["automations"] = hub.list_scheduled_automations()
         return snap
 
@@ -10141,228 +10141,18 @@ class ApplianceSetupService:
                 return False
         return True
 
-    def _fetch_delegated_worker_tasks_cached(self) -> list[dict[str, Any]]:
-        now_m = time.monotonic()
-        cached = getattr(self, "_worker_runs_cache", None)
-        if cached is not None:
-            ttl = 0.8 if any(x.get("status") == "running" for x in cached[1]) else 4.0
-            if (now_m - cached[0]) < ttl:
-                return list(cached[1])
-        dsn_file = self._secrets_dir() / "database-dsn"
-        if self.dry_run_apply or not dsn_file.is_file():
-            return []
-        out: list[dict[str, Any]] = []
-        try:
-            dsn = dsn_file.read_text(encoding="utf-8").strip()
-            engine = getattr(self, "_worker_db_engine", None)
-            if engine is None or getattr(self, "_worker_db_dsn", "") != dsn:
-                if engine is not None:
-                    try:
-                        engine.dispose()
-                    except Exception:
-                        pass
-                engine = sa.create_engine(
-                    sqlalchemy_postgres_dsn(dsn),
-                    pool_pre_ping=True,
-                    connect_args={"connect_timeout": 2},
-                )
-                self._worker_db_engine = engine
-                self._worker_db_dsn = dsn
-            ev_rows: list[Any] = []
-            with engine.connect() as conn:
-                rows = conn.execute(
-                    sa.text(
-                        "SELECT work_id, title, summary, state, result_payload, usage_payload, error_code, "
-                        "created_at, call_started_at, completed_at, updated_at "
-                        "FROM eva_core.delegated_work_runs "
-                        "ORDER BY updated_at DESC LIMIT 8"
-                    )
-                ).mappings().all()
-                if rows:
-                    c_times = [r["created_at"] for r in rows if hasattr(r.get("created_at"), "astimezone")]
-                    if c_times:
-                        ev_rows_desc = conn.execute(
-                            sa.text(
-                                "SELECT event_type, thread_id, operation_id, payload, occurred_at "
-                                "FROM eva_core.operational_events "
-                                "WHERE occurred_at >= :min_t "
-                                "AND (event_type LIKE 'CONVERSATION_MODEL_%' OR event_type LIKE '%WORK%' OR event_type LIKE '%ACTION%') "
-                                "ORDER BY occurred_at DESC LIMIT 240"
-                            ),
-                            {"min_t": min(c_times)},
-                        ).mappings().all()
-                        ev_rows = list(reversed(ev_rows_desc))
-            now_dt = datetime.now(UTC)
-            for r in rows:
-                work_id_str = str(r.get("work_id") or "")
-                st_raw = str(r.get("state") or "")
-                # CRITICAL: PostgreSQL `delegated_work_runs.state` uses `'admitted'` & `'call_started'` for running work,
-                # and `'succeeded'` & `'verified'` for completed work!
-                is_run = st_raw in {"admitted", "call_started", "queued", "claimed", "running"}
-                is_ok = st_raw in {"succeeded", "verified", "completed", "delivered"}
-                status = "running" if is_run else ("completed" if is_ok else "failed")
-                c_at = r.get("created_at")
-                s_at = r.get("call_started_at") or c_at
-                fin_at = r.get("completed_at")
-                started_iso = s_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if hasattr(s_at, "astimezone") else _utc_now_iso()
-                elapsed_s = 0.0
-                if hasattr(s_at, "astimezone"):
-                    end_ref = fin_at if hasattr(fin_at, "astimezone") else now_dt
-                    elapsed_s = round(max(1.0, (end_ref - s_at).total_seconds()), 1)
-                res_p = r.get("result_payload")
-                outcome_txt = ""
-                if isinstance(res_p, Mapping):
-                    outcome_txt = str(res_p.get("summary") or res_p.get("output") or "").strip()[:360]
-                if not outcome_txt and r.get("error_code"):
-                    outcome_txt = f"Worker-status: {st_raw} ({r['error_code']})"
-                elif not outcome_txt and is_run:
-                    outcome_txt = (
-                        "Wachtrij geaccepteerd — achtergrond-worker pakt taak op…"
-                        if st_raw == "admitted"
-                        else f"Achtergrond-worker voert stappen uit ({int(round(elapsed_s))}s bezig, limiet 20 min)…"
-                    )
-                usage_p = r.get("usage_payload")
-                tool_calls_cnt = int(usage_p.get("tool_calls") or 0) if isinstance(usage_p, Mapping) else 0
-                model_att_cnt = (
-                    int((usage_p.get("completed_model_responses") or usage_p.get("model_attempts")) or 0)
-                    if isinstance(usage_p, Mapping)
-                    else 0
-                )
-
-                steps_list: list[dict[str, Any]] = [
-                    {
-                        "step_id": "wk_admit",
-                        "at": c_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if hasattr(c_at, "astimezone") else started_iso,
-                        "tool": "delegated_work",
-                        "state": "running" if st_raw == "admitted" else "done",
-                        "label": "📥 Opdracht aangenomen in achtergrond-worker",
-                        "ok": True,
-                        "elapsed_ms": 0,
-                        "detail": str(r.get("summary") or "")[:110],
-                    }
-                ]
-                cur_activity = (
-                    "📥 Taak klaargezet voor achtergrond-worker…"
-                    if st_raw == "admitted"
-                    else ("🧠 Diepe kern denkt na en voert tools uit…" if is_run else "")
-                )
-                if hasattr(s_at, "astimezone"):
-                    end_win = fin_at if hasattr(fin_at, "astimezone") else now_dt
-                    step_no = 0
-                    for ev in ev_rows:
-                        occ = ev.get("occurred_at")
-                        if not hasattr(occ, "astimezone") or occ < c_at or occ > end_win:
-                            continue
-                        et = str(ev.get("event_type") or "")
-                        pl = ev.get("payload") if isinstance(ev.get("payload"), Mapping) else {}
-                        pdata = pl.get("data") if isinstance(pl.get("data"), Mapping) else {}
-                        if et.startswith("CONVERSATION_MODEL_"):
-                            ev_conv = str(pdata.get("conversation_id") or "")
-                            ev_msg = str(pdata.get("message_id") or "")
-                            if not ev_conv.startswith(("background-accounting:", "initiative-task:")):
-                                continue
-                            if work_id_str and (work_id_str not in ev_conv and work_id_str not in ev_msg):
-                                continue
-                        if et == "CONVERSATION_MODEL_ADMITTED":
-                            step_no += 1
-                            steps_list.append(
-                                {
-                                    "step_id": f"wk_mdl_{step_no}",
-                                    "at": occ.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                                    "tool": "model_step",
-                                    "state": "running" if is_run else "done",
-                                    "label": f"🧠 Denk- & planstap {step_no} gestart",
-                                    "ok": True,
-                                    "elapsed_ms": 0,
-                                    "detail": "",
-                                }
-                            )
-                            if is_run:
-                                cur_activity = f"🧠 Denk- & planstap {step_no} wordt nu uitgevoerd…"
-                        elif et == "CONVERSATION_MODEL_RECORDED":
-                            u_ev = pdata.get("usage") if isinstance(pdata.get("usage"), Mapping) else {}
-                            tc_ev = int(u_ev.get("tool_calls") or 0)
-                            if steps_list and str(steps_list[-1].get("step_id", "")).startswith("wk_mdl_"):
-                                steps_list[-1]["state"] = "done"
-                                steps_list[-1]["label"] = f"✓ Denkstap {step_no or 1} voltooid"
-                                steps_list[-1]["detail"] = f"{tc_ev} tool-actie(s)" if tc_ev else "analyse gereed"
-                            if is_run:
-                                cur_activity = "🛠️ Tools uitvoeren / volgende stap voorbereiden…"
-                if not is_run and (tool_calls_cnt or model_att_cnt) and len(steps_list) == 1:
-                    steps_list.append(
-                        {
-                            "step_id": "wk_done_sum",
-                            "at": fin_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if hasattr(fin_at, "astimezone") else started_iso,
-                            "tool": "delegated_work",
-                            "state": "done" if status == "completed" else "failed",
-                            "label": f"{'✓' if status == 'completed' else '⚠️'} Uitgevoerd ({model_att_cnt} denkstappen, {tool_calls_cnt} tool-aanroepen)",
-                            "ok": status == "completed",
-                            "elapsed_ms": int(elapsed_s * 1000),
-                            "detail": "",
-                        }
-                    )
-
-                title_txt = str(r.get("title") or r.get("summary") or r.get("work_id") or "Achtergrondtaak").strip()
-                s_epoch_ms = int(s_at.timestamp() * 1000) if hasattr(s_at, "timestamp") else int(time.time() * 1000)
-                f_epoch_ms = int(fin_at.timestamp() * 1000) if hasattr(fin_at, "timestamp") else int(now_dt.timestamp() * 1000)
-                out.append(
-                    {
-                        "task_id": str(r.get("work_id") or ""),
-                        "prompt": title_txt[:260],
-                        "channel": "⚙️ Achtergrond-Worker",
-                        "status": status,
-                        "current_activity": cur_activity,
-                        "started_at": started_iso,
-                        "started_epoch_ms": s_epoch_ms,
-                        "_end_epoch_ms": f_epoch_ms,
-                        "updated_at": r["updated_at"].astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if hasattr(r.get("updated_at"), "astimezone") else started_iso,
-                        "completed_at": fin_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if hasattr(fin_at, "astimezone") else None,
-                        "duration_s": elapsed_s if not is_run else None,
-                        "elapsed_s": int(round(elapsed_s)) if is_run else elapsed_s,
-                        "steps": steps_list[-10:],
-                        "outcome": outcome_txt,
-                    }
-                )
-        except Exception:
-            pass
-        self._worker_runs_cache = (now_m, out)
-        return out
-
     def _tasks_stage_summary(self, *, guest_mode: bool = False) -> dict[str, Any]:
         if guest_mode:
             return {"active_count": 0, "items": []}
-        led = self._integration_hub().get_task_ledger()
-        led_items = [dict(x) for x in (led.get("items") or [])]
-        worker_items = [dict(x) for x in self._fetch_delegated_worker_tasks_cached()]
-
-        # Merge standalone `tsk_bg_...` MCP Gateway tool steps into the matching active/recent worker card
-        # so the user sees EVERY exact Python/shell/Atelier/AIDE² tool call live inside the worker task!
-        consumed_bg_ids: set[str] = set()
-        for wk in worker_items:
-            w_start = int(wk.get("started_epoch_ms") or 0) - 2000
-            w_end = int(wk.get("_end_epoch_ms") or int(time.time() * 1000)) + 2000
-            merged_steps = list(wk.get("steps") or [])
-            for li in led_items:
-                ltid = str(li.get("task_id") or "")
-                if not ltid.startswith("tsk_bg_"):
-                    continue
-                l_start = int(li.get("started_epoch_ms") or 0)
-                if w_start <= l_start <= w_end:
-                    consumed_bg_ids.add(ltid)
-                    for st in (li.get("steps") or []):
-                        merged_steps.append(st)
-                    if wk.get("status") == "running" and li.get("current_activity"):
-                        wk["current_activity"] = li["current_activity"]
-            merged_steps.sort(key=lambda s: str(s.get("at") or ""))
-            wk["steps"] = merged_steps[-10:]
-
-        filtered_led = [x for x in led_items if str(x.get("task_id") or "") not in consumed_bg_ids]
-        combined = filtered_led + worker_items
-        combined.sort(
+        # Private delegated-work runs and their events belong to Core's
+        # owner-scoped work view, not a paired household panel or its cache.
+        led = self._integration_hub().get_task_ledger(stage_only=True)
+        combined = sorted(
+            (dict(x) for x in (led.get("items") or [])),
             key=lambda x: (
                 0 if x.get("status") == "running" else 1,
                 -int(x.get("started_epoch_ms") or 0),
-            )
+            ),
         )
         seen_ids: set[str] = set()
         deduped: list[dict[str, Any]] = []
@@ -10381,7 +10171,7 @@ class ApplianceSetupService:
         }
 
     def clear_stage_tasks(self, *, base_origin: str | None = None) -> dict[str, Any]:
-        res = self._integration_hub().clear_finished_tasks()
+        res = self._integration_hub().clear_finished_tasks(stage_only=True)
         res["stage"] = self.living_stage_snapshot(base_origin=base_origin)
         return res
 

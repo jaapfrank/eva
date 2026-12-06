@@ -4704,7 +4704,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               </div>
             </div>
             ${taskItems.length === 0 ? `
-              <div class="sp-sub">Nog geen opdrachten uitgevoerd. Zodra je Eva iets vraagt te doen of bouwen, zie je hier live elke stap én de uitkomst.</div>
+              <div class="sp-sub">Nog geen opdrachten op dit scherm. Voor je privé-achtergrondopdrachten open je de eigenaarcockpit op de Eva-pc.</div>
             ` : `
               <div style="max-height:${activeSpatialTab === 'opdrachten' ? '420px' : '260px'};overflow-y:auto;display:flex;flex-direction:column;gap:7px;padding-right:2px;">
                 ${taskItems.slice(0, activeSpatialTab === 'opdrachten' ? 12 : 4).map(tk => {

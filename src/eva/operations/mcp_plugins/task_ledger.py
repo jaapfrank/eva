@@ -18,6 +18,12 @@ _STEP_LABELS = {
 }
 
 
+def _visible_on_stage(item: Mapping[str, Any]) -> bool:
+    # Delegated runner work_* and unbound worker/tool fragments are retained
+    # for diagnostics, but do not carry a trusted Stage audience.
+    return not str(item.get("task_id") or "").startswith(("work_", "tsk_bg_"))
+
+
 class TaskLedgerMixin:
     task_ledger_file: Path
     _lock: threading.Lock
@@ -215,19 +221,26 @@ class TaskLedgerMixin:
                     break
             self._save_task_ledger_unlocked(tasks)
 
-    def clear_finished_tasks(self) -> dict[str, Any]:
+    def clear_finished_tasks(self, *, stage_only: bool = False) -> dict[str, Any]:
         with self._lock:
-            active = [t for t in self._load_task_ledger_unlocked() if t.get("status") == "running"]
-            self._save_task_ledger_unlocked(active)
-        return {"ok": True, "remaining": len(active)}
+            rows = self._load_task_ledger_unlocked()
+            retained = [
+                row for row in rows
+                if row.get("status") == "running" or (stage_only and not _visible_on_stage(row))
+            ]
+            self._save_task_ledger_unlocked(retained)
+        remaining = sum(1 for row in retained if not stage_only or _visible_on_stage(row))
+        return {"ok": True, "remaining": remaining}
 
-    def get_task_ledger(self) -> dict[str, Any]:
+    def get_task_ledger(self, *, stage_only: bool = False) -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
         with self._lock:
             tasks = self._load_task_ledger_unlocked()
         enriched: list[dict[str, Any]] = []
         active_cnt = 0
         for rec in tasks:
+            if stage_only and not _visible_on_stage(rec):
+                continue
             item = dict(rec)
             if item.get("status") == "running":
                 active_cnt += 1

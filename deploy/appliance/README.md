@@ -83,6 +83,13 @@ dat zegt niet dat de ontvanger het heeft gelezen. Stuur bij een onzekere uitkoms
 niet automatisch opnieuw.
 
 
+### Opdrachten op het scherm en in de eigenaarcockpit
+
+Het gedeelde scherm toont zijn lokale opdrachtweergave en geen losse
+werkstappen uit de achtergrondwerker. Open op de Eva-pc zelf
+`http://localhost:44711/` en kies **Opdrachten** voor je privé-achtergrondwerk.
+**Wis klaar** op het scherm wist alleen afgeronde zichtbare schermopdrachten.
+
 ### Voorcontrole bij een update
 
 Eva werkt een Git-werkmap alleen bij vanaf een schone `main` en alleen als de

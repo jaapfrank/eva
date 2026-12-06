@@ -1081,7 +1081,7 @@ class ApplianceFastPathEngine:
             )
             and not re.search(r"\b(?:wis|verwijder|maak\s+leeg)\b", low)
         ):
-            led = hub.get_task_ledger()
+            led = hub.get_task_ledger(stage_only=True)
             items = [t for t in (led.get("items") or []) if t.get("prompt") != text]
             running = [t for t in items if t.get("status") == "running"]
             done = [t for t in items if t.get("status") != "running"]
@@ -1101,7 +1101,7 @@ class ApplianceFastPathEngine:
                         for d in done[:3]
                     ]
                     parts_t.append(f"{len(done)} afgerond, waaronder {', '.join(recent_titles)}")
-                reply = f"Hier staan al je {len(items)} opdrachten rechts op je scherm: " + "; ".join(parts_t) + "."
+                reply = f"Op dit scherm staan {len(items)} opdrachten: " + "; ".join(parts_t) + "."
             else:
                 reply = f"Er staan op dit moment nog geen opdrachten in het overzicht, {owner_name} — ik heb de kaart rechts voor je geopend!"
             return {
@@ -1118,7 +1118,7 @@ class ApplianceFastPathEngine:
             low,
         ):
             target_tab = "atelier" if ("atelier" in low or "creatie" in low) else "opdrachten"
-            led = hub.get_task_ledger()
+            led = hub.get_task_ledger(stage_only=True)
             items_cnt = len([t for t in (led.get("items") or []) if t.get("prompt") != text])
             cr_cnt = len(hub.list_creations(include_hidden=False))
             if target_tab == "atelier":
