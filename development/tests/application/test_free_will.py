@@ -185,14 +185,10 @@ def test_sensory_worker_silences_routine_light_without_memory_or_model() -> None
     )
 
     assert worker.run_once(now=NOW) == "silence"
-    assert completed == [
-        FreeWillDecision(
-            "silence",
-            "Gewone bediening van een lamp of schakelaar vraagt niet om aandacht.",
-            0,
-            "eva:bounded-prefilter",
-        )
-    ]
+    assert len(completed) == 1
+    assert (completed[0].disposition, completed[0].provider, completed[0].usage) == (
+        "silence", "eva:bounded-prefilter", None
+    )
 
 
 def test_proactive_worker_commits_receipt_only_after_delivery() -> None:
@@ -445,3 +441,40 @@ def test_sensory_worker_deduplicates_and_retires_stale_history_before_memory_or_
         "eva:stale-sensory-history",
         "eva:bounded-prefilter",
     ]
+
+
+@pytest.mark.parametrize(("entity_id", "device_class", "camera", "silenced"), [
+    ("binary_sensor.pir_hal", "motion", False, True),
+    ("binary_sensor.eetkamer_bezetting", "occupancy", False, True),
+    ("binary_sensor.entree_aanwezigheid", None, False, True),
+    ("binary_sensor.hal_bewegingsmelder", None, False, True),
+    ("binary_sensor.motion_combo", "smoke", False, False),
+    ("binary_sensor.moving_frontdoor", "door", False, False),
+    ("binary_sensor.rook_motion", "motion", False, False),
+    ("binary_sensor.water_motion", None, False, False),
+    ("binary_sensor.camera_pir", "motion", True, False),
+    ("binary_sensor.pir_hal", "unexpected_class", False, False),
+])
+@pytest.mark.parametrize("event_type", ["state_changed", "observation_revalidated"])
+def test_initiative_budget_filters_only_confirmed_routine_home_assistant_sensors(
+    entity_id: str, device_class: str | None, camera: bool, silenced: bool, event_type: str,
+) -> None:
+    from eva.application.free_will import _bounded_routine_decision
+    from eva.contracts.base import JsonValue
+
+    payload: dict[str, JsonValue] = {
+        "entity_id": entity_id, "device_class": device_class,
+        "new_state": "on", "old_state": "off", "current_state": "on",
+    }
+    if camera:
+        payload["camera_observation"] = {}
+    decision = _bounded_routine_decision(SensoryEvent(
+        "home_assistant", "ha:test-ordinary-or-safety", event_type, NOW, payload,
+    ))
+    if silenced:
+        assert decision is not None
+        assert (decision.disposition, decision.provider, decision.usage) == (
+            "silence", "eva:bounded-prefilter", None
+        )
+    else:
+        assert decision is None

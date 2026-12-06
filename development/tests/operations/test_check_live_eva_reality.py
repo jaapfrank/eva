@@ -129,7 +129,7 @@ def test_check_proactive_and_tokens_handles_hosts_with_and_without_telegram(
         "EVA_DELEGATED_WORK_ENABLED=true\nEVA_DELEGATED_RESULT_DELIVERY_ENABLED=true\n",
         encoding="utf-8",
     )
-    with mock.patch.object(mod, "_run", return_value=(0, "0|0\n", "")):
+    with mock.patch.object(mod, "_run", return_value=(0, "0|0|0\n", "")):
         bad_no_tg = mod.check_proactive_and_tokens(repo, rt)
         assert bad_no_tg["ok"] is False
         assert any("Core boot crash" in msg for msg in bad_no_tg["issues"])
@@ -212,3 +212,38 @@ def test_brain_gate_counts_structured_core_failures_and_not_mentions(tmp_path: P
         healthy_gate = mod.check_brain_and_persona(repo, runtime)
     assert healthy_gate["ok"]
     assert healthy_gate["metrics"]["core_failure_events_15m"] == 0
+
+
+def test_proactive_budget_reports_missing_or_invalid_metering_without_false_green(tmp_path: Path) -> None:
+    rt = tmp_path / "rt"
+    (rt / "private").mkdir(parents=True)
+    (rt / "private" / "initiative-mandate.json").write_text('{"enabled":true}', encoding="utf-8")
+    for result in [(1, "", "database down"), (0, "", ""), (0, "-1|0|0", ""), (0, "0|bogus|0", "")]:
+        with mock.patch.object(mod, "_run", return_value=result):
+            gate = mod.check_proactive_and_tokens(tmp_path, rt)
+        assert not gate["ok"]
+        assert gate["metrics"]["will_1h_tokens"] is None
+        assert "database down" not in repr(gate)
+
+
+def test_proactive_meter_counts_prepared_expressions_and_accepts_real_zero(tmp_path: Path) -> None:
+    rt = tmp_path / "rt"
+    (rt / "private").mkdir(parents=True)
+    (rt / "private" / "initiative-mandate.json").write_text('{"enabled":true}', encoding="utf-8")
+    with mock.patch.object(mod, "_run", return_value=(0, "0|0|0", "")) as run:
+        gate = mod.check_proactive_and_tokens(tmp_path, rt)
+    assert gate["ok"]
+    assert gate["metrics"]["will_1h_tokens"] == 0
+    sql = run.call_args.args[0][-1]
+    assert "PROACTIVE_EXPRESSION_PREPARED" in sql and "WILL_DECIDED" in sql
+    with mock.patch.object(mod, "_run", return_value=(0, "42|30001|0", "")):
+        gate = mod.check_proactive_and_tokens(tmp_path, rt)
+    assert not gate["ok"]
+    assert gate["metrics"]["will_1h_tokens"] == 30001
+
+    assert "IS DISTINCT FROM 'measured'" in sql
+    with mock.patch.object(mod, "_run", return_value=(0, "4|20|1", "")):
+        gate = mod.check_proactive_and_tokens(tmp_path, rt)
+    assert not gate["ok"]
+    assert gate["metrics"]["will_1h_tokens"] == 20
+    assert gate["metrics"]["will_1h_usage_incomplete"] == 1
