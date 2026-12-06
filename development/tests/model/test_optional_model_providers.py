@@ -188,7 +188,7 @@ def test_remote_http_is_rejected_and_missing_usage_is_not_zero_success(tmp_path)
 
 
 
-def test_core_health_uses_selected_private_text_credentials_without_subscription(tmp_path):
+def test_core_health_uses_selected_private_text_credentials_without_subscription(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime
 
@@ -198,9 +198,9 @@ def test_core_health_uses_selected_private_text_credentials_without_subscription
     baseline, control, identifier = configured(tmp_path, "openai_compatible", unexpected_request)
     runtime = object.__new__(PostgresHindsightMemoryRuntime)
     runtime.database_available = lambda: True
-    runtime._memory = SimpleNamespace(health=lambda: None)
-    runtime._conversation_model = baseline
-    runtime._model_provider_control = control
+    monkeypatch.setattr(runtime, "_memory", SimpleNamespace(health=lambda: None), raising=False)
+    monkeypatch.setattr(runtime, "_conversation_model", baseline, raising=False)
+    monkeypatch.setattr(runtime, "_model_provider_control", control, raising=False)
 
     assert not runtime.health().ready
     control.settings.record_check(identifier, ready=True, usage={"source": "fixture"})
