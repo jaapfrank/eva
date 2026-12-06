@@ -2493,9 +2493,11 @@ def test_task_ledger_live_steps_outcomes_and_goodbye_hangup(tmp_path: Path) -> N
     assert st_running["tasks"]["active_count"] == 1
     top_task = st_running["tasks"]["items"][0]
     assert top_task["status"] == "running"
-    assert "Voice PE" in top_task["prompt"]
-    assert len(top_task["steps"]) == 1
-    assert "Netwerk" in top_task["steps"][0]["label"]
+    assert top_task["prompt"] == "Opdracht"
+    assert top_task["steps"] == [{"label": "Stap 1", "state": "done", "ok": True}]
+    raw_task = hub.get_task_ledger()["items"][0]
+    assert "Voice PE" in raw_task["prompt"]
+    assert "Netwerk" in raw_task["steps"][0]["label"]
 
     hub.finish_task_entry(
         tid,
@@ -2505,7 +2507,8 @@ def test_task_ledger_live_steps_outcomes_and_goodbye_hangup(tmp_path: Path) -> N
     st_done = client.get("/internal/v1/appliance/living/state").json()
     assert st_done["tasks"]["active_count"] == 0
     assert st_done["tasks"]["items"][0]["status"] == "completed"
-    assert "ESPHome" in st_done["tasks"]["items"][0]["outcome"]
+    assert st_done["tasks"]["items"][0]["outcome"] == ""
+    assert "ESPHome" in hub.get_task_ledger()["items"][0]["outcome"]
 
     # Privacy shield hides task history in Guest Mode
     gm = client.post("/internal/v1/appliance/living/guest-mode", json={"enabled": True}).json()
