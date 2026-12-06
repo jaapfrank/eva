@@ -153,7 +153,9 @@ maakt unieke installatiegegevens in Docker-volumes; gebruik bij herstart
 `docker compose restart`, en verwijder de volumes niet voor een update.
 `EVA_COMPOSE_HTTP_PORT` kan een conflicterende lokale poort vervangen.
 
-De Wizard blijft lokaal bereikbaar zodra Core of PostgreSQL uitstaat.
+De Wizard blijft lokaal bereikbaar zodra Core of PostgreSQL uitstaat. De dashboard-
+en gesprekspagina tonen lokaal herstel als PostgreSQL uitvalt terwijl Core nog
+draait. Zodra PostgreSQL terug is, kun je dezelfde gekoppelde sessie blijven gebruiken.
 `/healthz` op Core zegt alleen dat de kern draait. Zonder modeltoegang en een
 eigen bereikbare Hindsight-service betekent `/readyz` nog niet gebruiksklaar.
 De Linux/WSL-updater markeert een versie pas als geverifieerd als Core en de

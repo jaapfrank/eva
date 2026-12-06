@@ -88,3 +88,29 @@ def test_unproven_install_stays_healthy_without_release_evidence(checkout, monke
     assert capture_source_commit(str(core_file)) == first
     monkeypatch.setenv("PATH", str(repo / "absent"))
     assert capture_source_commit(str(core_file)) is None
+
+
+@pytest.mark.parametrize("path", ["/internal/v1/dashboard", "/internal/v1/dashboard/conversation"])
+def test_dashboard_documents_keep_liveness_separate_from_storage(path):
+    available = True
+    queried = []
+    def database_available():
+        queried.append(True)
+        return available
+
+    token = "fixture-dashboard-" + "x" * 40
+    core_app = core.create_app(cast(core.MemoryRecallRuntime, object()),
+                               dashboard_access_token=token, database_available=database_available)
+    client = TestClient(core_app)
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.get(path).status_code == 401
+    assert queried == []
+    assert client.get(path, headers=headers).status_code == 200
+    available = False
+    response = client.get(path, headers=headers)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Core conversation storage unavailable"}
+    assert response.headers["Cache-Control"] == "no-store"
+    assert client.get("/healthz").json() == {"status": "alive"}
+    available = True
+    assert client.get(path, headers=headers).status_code == 200

@@ -338,13 +338,17 @@ class PostgresHindsightMemoryRuntime:
             now=datetime.now(tz=UTC).replace(microsecond=0),
         )
 
-    def health(self) -> RuntimeHealth:
+    def database_available(self) -> bool:
+        """Check storage on the existing pool, without consulting other dependencies."""
         try:
             with self._engine.connect() as connection:
-                if connection.scalar(sa.text("SELECT 1")) != 1:
-                    raise RuntimeError("PostgreSQL readiness query differed")
-        except Exception as error:
-            return RuntimeHealth(False, "unavailable", "unknown", str(error), "unknown")
+                return connection.scalar(sa.text("SELECT 1")) == 1
+        except Exception:
+            return False
+
+    def health(self) -> RuntimeHealth:
+        if not self.database_available():
+            return RuntimeHealth(False, "unavailable", "unknown", "PostgreSQL readiness unavailable", "unknown")
         try:
             self._memory.health()
         except SemanticMemoryProviderError as error:
@@ -2215,6 +2219,7 @@ def create_runtime_app() -> FastAPI:
         dashboard_voice=dashboard_voice,
         browser_session=browser_session_from_environment(),
         component_observer=configured_component_observer(),
+        database_available=runtime.database_available,
     )
     if delegated_work_store is not None and settings.dashboard_access_token is not None:
         from eva.adapters.api.appliance_maintenance_status import install_appliance_maintenance_status
