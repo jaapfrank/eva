@@ -342,8 +342,6 @@ def test_fastpath_show_shopping_list_opens_family_tab_and_routes_client_id(tmp_p
 
 
 def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
-    import time
-
     from eva.adapters.api.immersive_stage_html import IMMERSIVE_STAGE_HTML
 
     service = ApplianceSetupService(
@@ -373,7 +371,7 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     assert "eva2-local-core.service" in body_ok["restarted_services"]
 
     # Active foreground work defers restart unless force=True
-    service._active_foreground_work = (time.monotonic(), "spraaktaak")
+    active = service._foreground_work.begin()
     try:
         res_def = client.post("/internal/v1/appliance/services/restart", json={})
         assert res_def.status_code == 200
@@ -385,7 +383,7 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
         assert res_force.status_code == 200
         assert res_force.json().get("deferred_active_work") is not True
     finally:
-        service._active_foreground_work = None
+        service._foreground_work.finish(active)
 
     # UI guards: wall reload button, service restart controls, direct ChatGPT Live WebRTC & dual-engine wake
     assert 'id="btn-wall-reload"' in WALL_DASHBOARD_HTML

@@ -3236,7 +3236,77 @@ def test_lazy_voice_pools_async_voice_ack_and_graceful_update_drain(
     deferred = svc.apply_appliance_update(force=False)
     assert deferred["updated"] is False
     assert deferred["deferred_active_work"] is True
-    assert "Belangrijke achtergrondtaak" in deferred["detail"]
+    assert deferred["active_summary"] == "een lopende opdracht"
+    assert "Belangrijke achtergrondtaak" not in json.dumps(deferred)
+    restart = svc.restart_appliance_services(force=False)
+    assert restart["deferred_active_work"] is True
+    assert "Belangrijke achtergrondtaak" not in json.dumps(restart)
+
+
+def test_update_and_restart_keep_overlapping_turns_private_and_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Thread
+
+    svc = _service(tmp_path)
+    svc.dry_run_apply = False
+    monkeypatch.setattr(svc._foreground_work, "wait", lambda _timeout: None)
+    monkeypatch.setattr(svc, "_should_log_as_task", lambda _prompt: False)
+    monkeypatch.setattr(svc, "_detect_module_or_hey_eva_intent", lambda _prompt: "fixture")
+    entered_voice, release_voice, entered_stream, release_stream = (Event() for _ in range(4))
+    voice_text = "privéproef eerste invoer"
+    stream_text = "Check privéproef tweede invoer"
+
+    def turn(payload, **_kwargs):
+        entered, release = ((entered_voice, release_voice) if payload["text"] == voice_text
+                            else (entered_stream, release_stream))
+        entered.set()
+        if not release.wait(5):
+            raise RuntimeError("fixture turn was not released")
+        return {"ok": True, "reply_text": "synthetisch antwoord"}
+
+    monkeypatch.setattr(svc, "handle_living_turn", turn)
+
+    def unexpected_install(*_args, **_kwargs):
+        pytest.fail("active turn must defer before invoking installation commands")
+
+    monkeypatch.setattr("eva.operations.appliance_update_git.update_checkout", unexpected_install)
+    monkeypatch.setattr(svc, "_ensure_runtime_contracts_synced", unexpected_install)
+    monkeypatch.setattr(svc, "_restart_eva_systemd_services", unexpected_install)
+    voice = Thread(target=svc._execute_codex_voice_delegation, args=(voice_text,), daemon=True)
+    stream = svc.stream_living_turn_ndjson({"text": stream_text})
+
+    voice.start()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first_item = pool.submit(next, stream)
+        try:
+            assert entered_voice.wait(3) and entered_stream.wait(3)
+            release_voice.set()
+            voice.join(2)
+            assert not voice.is_alive()
+            assert json.loads(first_item.result(timeout=3))["type"] == "filler"
+            stream.close()
+            # A browser closing its stream does not cancel the underlying work.
+            assert svc.poll_proactive_stage_messages()["active_work"]["running"] is True
+            for action in (svc.apply_appliance_update, svc.restart_appliance_services):
+                result = action(force=False)
+                assert result["deferred_active_work"] is True
+                assert result["active_summary"] == "een actieve gespreksbeurt"
+                assert voice_text not in json.dumps(result, ensure_ascii=False)
+                assert stream_text not in json.dumps(result, ensure_ascii=False)
+        finally:
+            release_voice.set()
+            release_stream.set()
+            voice.join(2)
+
+    import time
+    deadline = time.monotonic() + 2
+    while svc._foreground_work.age() is not None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert svc._foreground_work.age() is None
+    assert svc.poll_proactive_stage_messages()["active_work"]["running"] is False
+
 
 
 
