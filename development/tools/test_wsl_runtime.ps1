@@ -1,5 +1,5 @@
 # Experimental capability check, not an Eva setup or a release requirement.
-param([switch]$ProvisionOnly, [switch]$NetworkOnly, [switch]$InstallOnly, [switch]$VerifyOnly, [switch]$ActivateCore)
+param([switch]$ProvisionOnly, [switch]$NetworkOnly, [switch]$InstallOnly, [switch]$VerifyOnly, [switch]$PrepareNat, [switch]$ActivateCore)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -25,16 +25,45 @@ function Get-WslConfigHash {
     if (Test-Path -LiteralPath $path) { (Get-FileHash -LiteralPath $path).Hash }
 }
 
-function Set-FreshRunnerNetwork {
-    # The hosted Windows Server image is not the Windows 11 mirrored-networking target.
-    # Keep the test guest on NAT and prove package DNS before running the production installer.
+function Prepare-FreshRunnerNetwork {
+    # Apply NAT before installing or starting the disposable guest. Changing
+    # .wslconfig after provisioning can require a VM shutdown that hangs on CI.
     $cfgPath = Join-Path $env:USERPROFILE '.wslconfig'
     if (Test-Path -LiteralPath $cfgPath) { throw 'Unexpected existing configuration on fresh CI runner.' }
     [System.IO.File]::WriteAllText($cfgPath, "[wsl2]`nvmIdleTimeout=-1`nnetworkingMode=nat`ndnsTunneling=true`nautoProxy=false`n")
-    Invoke-VerifiedWsl @('--shutdown')
+    Write-Output 'Configured runner-only NAT before provisioning Ubuntu.'
+}
+
+function Invoke-BoundedNetworkProbe {
+    param([string]$File, [string[]]$Arguments, [string]$Description, [int]$Seconds = 25)
+    $info = [System.Diagnostics.ProcessStartInfo]::new($File)
+    $info.UseShellExecute = $false
+    foreach ($arg in $Arguments) { $info.ArgumentList.Add($arg) }
+    $process = [System.Diagnostics.Process]::Start($info)
+    if (-not $process) { throw "Could not start network probe: $Description" }
+    try {
+        if (-not $process.WaitForExit($Seconds * 1000)) {
+            try { $process.Kill($true) } catch { }
+            throw "Network probe exceeded $Seconds seconds: $Description"
+        }
+        if ($process.ExitCode -ne 0) { throw "Network probe failed: $Description (exit $($process.ExitCode))." }
+    } finally { $process.Dispose() }
+}
+
+function Confirm-FreshRunnerNetwork {
+    $prepared = $env:EVA_CI_WSL_NAT_PREPARED
+    if ($prepared -cne $env:GITHUB_RUN_ID -or -not $prepared) {
+        throw 'Runner NAT was not prepared before provisioning.'
+    }
+    $pwsh = (Get-Process -Id $PID).Path
     foreach ($mirror in @('archive.ubuntu.com', 'security.ubuntu.com')) {
-        Resolve-DnsName -Name $mirror -DnsOnly -QuickTimeout -ErrorAction Stop | Out-Null
-        Invoke-Ubuntu @('/usr/bin/timeout', '12', '/usr/bin/getent', 'ahostsv4', $mirror) | Out-Null
+        Write-Output "Checking Windows package DNS: $mirror"
+        $command = "Resolve-DnsName -Name '$mirror' -Type A -DnsOnly -QuickTimeout -ErrorAction Stop | Out-Null"
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        Invoke-BoundedNetworkProbe -File $pwsh -Arguments @('-NoProfile','-EncodedCommand',$encoded) -Description "Windows DNS for $mirror"
+        Write-Output "Checking Ubuntu package DNS: $mirror"
+        Invoke-BoundedNetworkProbe -File $wsl -Arguments @('-d',$distro,'-u','root','--exec',
+            '/usr/bin/timeout','12','/usr/bin/getent','ahostsv4',$mirror) -Description "Ubuntu DNS for $mirror"
     }
     Write-Output 'Ubuntu package mirror DNS works from the disposable NAT WSL guest.'
     "EVA_CI_WSL_NETWORK_READY=$env:GITHUB_RUN_ID" | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -184,15 +213,19 @@ if ($ProvisionOnly) {
     if (($existing -split '\r?\n' | ForEach-Object { $_.Trim() }) -contains $distro) {
         throw 'Refusing to modify an existing distribution.'
     }
+    if ($PrepareNat) { Prepare-FreshRunnerNetwork }
     Invoke-VerifiedWsl @('--set-default-version', '2')
     Invoke-VerifiedWsl @('--install', '-d', $distro, '--web-download', '--no-launch')
+    if ($PrepareNat) {
+        "EVA_CI_WSL_NAT_PREPARED=$env:GITHUB_RUN_ID" | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+    }
     "EVA_CI_WSL_READY=$env:GITHUB_RUN_ID" | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
     return
 }
 if ($env:EVA_CI_WSL_READY -cne $env:GITHUB_RUN_ID -or -not $env:GITHUB_RUN_ID) {
     throw 'The Ubuntu distribution was not provisioned by this workflow.'
 }
-if ($NetworkOnly) { Set-FreshRunnerNetwork; return }
+if ($NetworkOnly) { Confirm-FreshRunnerNetwork; return }
 if ($InstallOnly -or $VerifyOnly) {
     if ($env:EVA_CI_WSL_NETWORK_READY -cne $env:GITHUB_RUN_ID) { throw 'No verified runner NAT and DNS receipt.' }
     if ($InstallOnly) { Install-FreshEva } else { Confirm-FreshEva }

@@ -51,7 +51,7 @@ jobs:
       - name: Provision Ubuntu 24.04 in WSL2
         timeout-minutes: 5
         shell: pwsh
-        run: .\development\tools\test_wsl_runtime.ps1 -ProvisionOnly
+        run: .\development\tools\test_wsl_runtime.ps1 -ProvisionOnly -PrepareNat
       - name: Verify the disposable runner NAT and both package mirrors
         timeout-minutes: 3
         shell: pwsh
