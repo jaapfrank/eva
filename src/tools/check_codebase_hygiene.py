@@ -95,7 +95,7 @@ def _imports(source: bytes, module: str, *, is_package: bool) -> set[str]:
 def _reachable(repo: Path, head: str, paths: set[str]) -> set[str]:
     modules = {_module(path): path for path in paths}
     seen: set[str] = set()
-    queue = list(ENTRYPOINTS)
+    queue: list[str] = list(ENTRYPOINTS)
     while queue:
         name = queue.pop()
         if name in seen:
