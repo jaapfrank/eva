@@ -2414,3 +2414,36 @@ def test_prior_model_timing_context_is_scoped_read_only_and_projects_no_content(
                              principal_id=source.principal_id)
     assert _prior_model_timing_context(engine, denied) == ()
     conn.execute.assert_not_called()
+
+
+def test_worker_keeps_private_content_out_of_the_legacy_status_file(tmp_path, monkeypatch):
+    import json
+    from eva.operations.mcp_plugins import UniversalIntegrationHub
+
+    hub = UniversalIntegrationHub(tmp_path)
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(hub.mp_dir))
+    _, spec, _, tools, _, runner, _ = fixture()
+
+    async def run():
+        task = asyncio.create_task(runner.run(spec, call_id="call:one"))
+        try:
+            assert await asyncio.to_thread(tools.started.wait, 2)
+            active = hub.get_task_ledger()["items"][0]
+            assert active["status"] == "running"
+            assert active["steps"] == []
+            assert hub.get_task_ledger(stage_only=True)["items"] == []
+        finally:
+            tools.release.set()
+        outcome = await asyncio.wait_for(task, 3)
+        assert outcome.status == "succeeded"
+        assert outcome.result is not None
+        assert outcome.result.output == "The comparison was stored and read back."
+        assert len(tools.calls) == 2
+
+    asyncio.run(run())
+    raw = hub.task_ledger_file.read_text(encoding="utf-8")
+    row, = json.loads(raw)["tasks"]
+    assert row["status"] == "completed"
+    assert row["steps"] == [] and row["outcome"] == ""
+    for private_text in (spec.task, "discover_connector_tools", "use_connector_tool", "comparison was stored", "read back"):
+        assert private_text not in raw
