@@ -75,3 +75,18 @@ of schermkoppeling geeft geen toegang tot deze route.
 Een bevestigde aflevering betekent dat Telegram het bericht heeft geaccepteerd;
 dat zegt niet dat de ontvanger het heeft gelezen. Stuur bij een onzekere uitkomst
 niet automatisch opnieuw.
+
+
+### Voorcontrole bij een update
+
+Eva werkt een Git-werkmap alleen bij vanaf een schone `main` en alleen als de
+nieuwe commit daar rechtstreeks op voortbouwt. Lokale of afwijkende bestanden
+worden niet geforceerd overschreven. Oude archiefinstallaties zonder Git-geschiedenis
+worden niet automatisch omgezet; bewaar de bestaande installatie bij migratie.
+
+De Git-voorcontrole draait desgewenst zonder de werkmap of services te wijzigen:
+`bash deploy/appliance/update-eva.sh --check-source-only /pad/naar/eva`.
+De equivalent op Windows is `update-eva-wsl.ps1 -CheckSourceOnly`.
+Zonder opties controleert de Linux-updater na een update of Core en de lokale
+koppelpagina allebei reageren. Een fout betekent niet dat Eva automatisch is
+teruggezet.

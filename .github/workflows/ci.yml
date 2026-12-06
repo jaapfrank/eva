@@ -183,6 +183,7 @@ jobs:
             development/tests/application/test_holostage_vision_copilot.py \
             development/tests/domain \
             development/tests/operations/test_check_live_eva_reality.py \
+            development/tests/operations/test_appliance_update_safety.py \
             development/tests/operations/test_aiogram_and_core_consolidation.py \
             development/tests/operations/test_fastmcp_gateway.py \
             development/tests/operations/test_github_issue_bridge.py \

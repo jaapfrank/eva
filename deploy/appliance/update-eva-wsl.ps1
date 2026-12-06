@@ -1,6 +1,7 @@
 param(
     [string]$DistroName = "",
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [switch]$CheckSourceOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,32 +39,41 @@ function Ensure-WslKeepalive {
     }
 }
 
-# 1. Werk de lokale Windows-map bij naar de nieuwste origin/main (indien het een git-repo is en niet vuil met lokale dev-wijzigingen)
-Write-Host "[1/3] Nieuwste versie ophalen van GitHub..." -ForegroundColor Cyan
+# 1. Validate and pin the Windows checkout before handing anything to WSL.
+Write-Host "[1/3] Git-bron controleren..." -ForegroundColor Cyan
 $gitCmd = Get-Command git -ErrorAction SilentlyContinue
 if ($gitCmd -and (Test-Path (Join-Path $RepoRoot ".git"))) {
     Push-Location $RepoRoot
     try {
-        & git fetch origin main
-        if ($LASTEXITCODE -eq 0) {
-            $dirty = & git status --porcelain --untracked-files=no
-            if (-not $dirty) {
-                & git merge --ff-only origin/main 2>$null
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Host "      Overschakelen op origin/main..." -ForegroundColor Yellow
-                    & git checkout -f -B main origin/main
-                }
-            } else {
-                Write-Host "      Lokale tracked wijzigingen gedetecteerd in $RepoRoot; Windows-werkmap wordt niet overschreven." -ForegroundColor Yellow
-            }
-            $winSha = (& git log -1 --oneline).Trim()
-            Write-Host "      Windows-map staat op: $winSha" -ForegroundColor Green
+        $branch = & git symbolic-ref --quiet --short HEAD
+        if ($LASTEXITCODE -ne 0 -or $branch -ne "main") {
+            throw "De Windows-werkmap staat niet op main; bestanden blijven behouden."
         }
+        $dirty = & git -c core.fsmonitor=false status --porcelain --untracked-files=normal
+        if ($LASTEXITCODE -ne 0 -or $dirty) {
+            throw "Lokale wijzigingen of nieuwe bestanden blijven behouden; gebruik een schone Windows-werkmap."
+        }
+        & git fetch --no-tags --quiet origin refs/heads/main:refs/remotes/origin/main
+        if ($LASTEXITCODE -ne 0) { throw "GitHub-main kon niet veilig worden opgehaald." }
+        $candidate = & git rev-parse --verify refs/remotes/origin/main
+        if ($LASTEXITCODE -ne 0) { throw "De nieuwe Git-versie ontbreekt." }
+        & git merge-base --is-ancestor HEAD $candidate
+        if ($LASTEXITCODE -ne 0) { throw "Lokale en externe geschiedenis wijken af; lokale commits blijven behouden." }
+        if ($CheckSourceOnly) {
+            Write-Host "Git-voorcontrole geslaagd. Geen werkbestanden of WSL-services gewijzigd."
+            return
+        }
+        & git -c core.hooksPath=/dev/null -c core.fsmonitor=false merge --ff-only --no-overwrite-ignore --quiet $candidate
+        if ($LASTEXITCODE -ne 0) { throw "Windows-werkmap kon niet zonder overschrijven worden bijgewerkt." }
+        $winSha = (& git log -1 --oneline).Trim()
+        Write-Host "      Windows-map staat op: $winSha" -ForegroundColor Green
     } finally {
         Pop-Location
     }
+} elseif ($CheckSourceOnly) {
+    throw "Geen Windows Git-werkmap beschikbaar voor de voorcontrole."
 } else {
-    Write-Host "      Geen Windows git-map; WSL2 haalt rechtstreeks van GitHub op." -ForegroundColor DarkCyan
+    Write-Host "      Geen Windows git-map; WSL2 controleert de geïnstalleerde werkmap." -ForegroundColor DarkCyan
 }
 
 # 2. Maak WSL2 wakker, werk de draaiende Eva-map (/opt/eva2 of /mnt/c/...) bij en herstart services
@@ -79,18 +89,27 @@ $wslPrefix = if ($distro) { @("-d", $distro, "-u", "root", "--") } else { @("-u"
 Ensure-WslKeepalive -WslExe $wslExe -Distro $distro
 
 $wslRepoPath = (& $wslExe @wslPrefix wslpath -a ($RepoRoot -replace "\\", "/")).Trim()
+$wslRepoB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($wslRepoPath))
 $updSh = @'
 set -euo pipefail
-WIN_REPO="__WIN_REPO__"
+WIN_REPO="$(printf '%s' '__WIN_REPO_B64__' | base64 -d)"
 if [ -f "$WIN_REPO/deploy/appliance/update-eva.sh" ]; then
-  sed 's/\r$//' "$WIN_REPO/deploy/appliance/update-eva.sh" > /usr/local/bin/update-eva
-  chmod 0755 /usr/local/bin/update-eva
+  source_script="$WIN_REPO/deploy/appliance/update-eva.sh"
 elif [ -f /opt/eva2/deploy/appliance/update-eva.sh ]; then
-  sed 's/\r$//' /opt/eva2/deploy/appliance/update-eva.sh > /usr/local/bin/update-eva
-  chmod 0755 /usr/local/bin/update-eva
+  source_script=/opt/eva2/deploy/appliance/update-eva.sh
+else
+  echo "Geen Eva-updatescript gevonden." >&2
+  exit 1
 fi
-/usr/local/bin/update-eva "$WIN_REPO"
-'@.Replace("__WIN_REPO__", $wslRepoPath).Replace("`r`n", "`n")
+if ! grep -Fq 'EVA_SAFE_FAST_FORWARD_V1' "$source_script"; then
+  echo "De bronupdater mist de veilige Git-voorcontrole; er is niets geïnstalleerd." >&2
+  exit 1
+fi
+staged="$(mktemp)"
+trap 'rm -f -- "$staged"' EXIT
+sed 's/\r$//' "$source_script" > "$staged"
+bash "$staged" "$WIN_REPO"
+'@.Replace("__WIN_REPO_B64__", $wslRepoB64).Replace("`r`n", "`n")
 
 $updB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($updSh))
 & $wslExe @wslPrefix bash -lc "echo $updB64 | base64 -d | bash"
