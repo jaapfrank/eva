@@ -16,15 +16,19 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.util.TypedValue;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.SslErrorHandler;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -56,7 +60,7 @@ import java.util.List;
  */
 public final class MainActivity extends Activity {
 
-    private static final String APP_VERSION = "2.0.0";
+    private static final String APP_VERSION = "2.1.0";
     private static final String PREFS_NAME = "eva_unifi_display_prefs";
     private static final String KEY_STAGE_URL = "stage_https_url";
     private static final int REQ_RECORD_AUDIO = 1001;
@@ -64,6 +68,9 @@ public final class MainActivity extends Activity {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private WebView webView;
+    private FrameLayout stageRoot;
+    private boolean destroying;
+    private final RendererRecoveryBudget rendererRecovery = new RendererRecoveryBudget();
     private EvaLanDiscovery discovery;
 
     // Native Discovery / Setup overlay
@@ -109,15 +116,9 @@ public final class MainActivity extends Activity {
         discovery = new EvaLanDiscovery(this);
 
         FrameLayout root = new FrameLayout(this);
+        stageRoot = root;
         root.setBackgroundColor(Color.parseColor("#050914"));
-
-        webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor("#050914"));
-        configureWebView(webView);
-        root.addView(webView, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-        ));
+        createStageWebView();
 
         reconnectOverlay = buildReconnectOverlay();
         reconnectOverlay.setVisibility(View.GONE);
@@ -164,12 +165,69 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void createStageWebView() {
+        WebView view = new WebView(this);
+        view.setBackgroundColor(Color.parseColor("#050914"));
+        configureWebView(view);
+        webView = view;
+        stageRoot.addView(view, 0, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+        ));
+    }
+
+    private void disposeStageWebView(WebView view) {
+        if (view == null) return;
+        if (view == webView) webView = null;
+        if (view.getParent() instanceof ViewGroup) {
+            ((ViewGroup) view.getParent()).removeView(view);
+        }
+        // Never navigate, stop loading, or evaluate JS on a terminated renderer.
+        view.destroy();
+    }
+
+    private void rendererGone(WebView view, boolean crashed) {
+        // A callback queued for an already-replaced view must not touch the new one.
+        if (view != webView) return;
+        disposeStageWebView(view);
+        if (destroying) return;
+        Log.w("EvaDisplay", crashed ? "renderer_crash" : "renderer_system_exit");
+        mainHandler.removeCallbacks(reconnectRetryRunnable);
+        if (autoRediscoveryRunning) discovery.cancel();
+        autoRediscoveryRunning = false;
+        consecutiveLoadErrors = 0;
+        String saved = getSavedStageUrl();
+        if (saved.isEmpty() || setupOverlay.getVisibility() == View.VISIBLE) return;
+        reconnectOverlay.setVisibility(View.VISIBLE);
+        long delay = rendererRecovery.nextDelayMs(SystemClock.elapsedRealtime());
+        if (delay < 0L) {
+            reconnectStatusText.setText("Het Eva-scherm is herhaaldelijk uitgevallen. Kies Eva-server om opnieuw te verbinden.");
+            return;
+        }
+        reconnectStatusText.setText("Het Eva-scherm is uitgevallen. Opnieuw verbinden…");
+        mainHandler.postDelayed(recoverRendererRunnable, delay);
+    }
+
+    private final Runnable recoverRendererRunnable = () -> {
+        if (!destroying && webView == null && setupOverlay.getVisibility() != View.VISIBLE) {
+            String saved = getSavedStageUrl();
+            if (!saved.isEmpty()) loadStage(saved);
+        }
+    };
+
+    private void loadStage(String url) {
+        if (destroying) return;
+        mainHandler.removeCallbacks(recoverRendererRunnable);
+        if (webView == null) createStageWebView();
+        webView.loadUrl(url);
+    }
+
     @Override
     protected void onDestroy() {
-        mainHandler.removeCallbacks(reconnectRetryRunnable);
-        if (discovery != null) {
-            discovery.cancel();
-        }
+        destroying = true;
+        mainHandler.removeCallbacksAndMessages(null);
+        if (discovery != null) discovery.cancel();
+        disposeStageWebView(webView);
         super.onDestroy();
     }
 
@@ -238,6 +296,10 @@ public final class MainActivity extends Activity {
             public void onPermissionRequest(final PermissionRequest request) {
                 runOnUiThread(() -> {
                     try {
+                        if (destroying || webView != wv) {
+                            request.deny();
+                            return;
+                        }
                         enableHardwareEchoCancellation();
                         request.grant(request.getResources());
                     } catch (Exception ignored) {
@@ -262,6 +324,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                if (destroying || view != webView) return;
                 CookieManager.getInstance().flush();
                 if (url != null && (url.startsWith("https://") || url.startsWith("http://"))) {
                     consecutiveLoadErrors = 0;
@@ -277,9 +340,15 @@ public final class MainActivity extends Activity {
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (request != null && request.isForMainFrame()) {
+                if (!destroying && view == webView && request != null && request.isForMainFrame()) {
                     handleMainFrameLoadError();
                 }
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                rendererGone(view, detail.didCrash());
+                return true;
             }
         });
     }
@@ -403,14 +472,17 @@ public final class MainActivity extends Activity {
         reloadSetupButton = createActionButton("Herlaad nu", "#1E293B", "#E2E8F0");
         reloadSetupButton.setOnClickListener(v -> {
             hideSetupOverlay();
-            if (webView != null) {
-                webView.reload();
-            }
+            String saved = getSavedStageUrl();
+            if (!saved.isEmpty()) loadStage(saved);
         });
         actionsRow.addView(reloadSetupButton, actionBtnParams());
 
         closeSetupButton = createActionButton("Terug naar Eva", "#0F766E", "#F0FDFA");
-        closeSetupButton.setOnClickListener(v -> hideSetupOverlay());
+        closeSetupButton.setOnClickListener(v -> {
+            hideSetupOverlay();
+            String saved = getSavedStageUrl();
+            if (webView == null && !saved.isEmpty()) loadStage(saved);
+        });
         actionsRow.addView(closeSetupButton, actionBtnParams());
 
         TextView footer = new TextView(this);
@@ -445,6 +517,7 @@ public final class MainActivity extends Activity {
 
     private void openDiscoverySetupOverlay(boolean firstRun) {
         mainHandler.removeCallbacks(reconnectRetryRunnable);
+        mainHandler.removeCallbacks(recoverRendererRunnable);
         autoRediscoveryRunning = false;
         reconnectOverlay.setVisibility(View.GONE);
 
@@ -473,7 +546,7 @@ public final class MainActivity extends Activity {
         discovery.startScan(hintHost, new EvaLanDiscovery.Listener() {
             @Override
             public void onServerFound(DiscoveredEvaServer server) {
-                if (setupOverlay.getVisibility() != View.VISIBLE) {
+                if (destroying || setupOverlay.getVisibility() != View.VISIBLE) {
                     return;
                 }
                 addDiscoveredServerCard(server);
@@ -483,7 +556,7 @@ public final class MainActivity extends Activity {
 
             @Override
             public void onScanFinished(List<DiscoveredEvaServer> servers) {
-                if (setupOverlay.getVisibility() != View.VISIBLE) {
+                if (destroying || setupOverlay.getVisibility() != View.VISIBLE) {
                     return;
                 }
                 if (servers == null || servers.isEmpty()) {
@@ -524,7 +597,7 @@ public final class MainActivity extends Activity {
             String targetUrl = server.getPairUrl();
             saveStageUrl(targetUrl);
             hideSetupOverlay();
-            webView.loadUrl(targetUrl);
+            loadStage(targetUrl);
         });
 
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -555,7 +628,7 @@ public final class MainActivity extends Activity {
                     if (!normalized.isEmpty()) {
                         saveStageUrl(normalized);
                         hideSetupOverlay();
-                        webView.loadUrl(normalized);
+                        loadStage(normalized);
                     }
                     enterImmersiveFullscreen();
                 })
