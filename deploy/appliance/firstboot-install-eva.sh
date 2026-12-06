@@ -170,14 +170,15 @@ npm install -g @openai/codex@latest || true
 # Beperk sudoers strikt tot expliciet toegestane Eva-service en update-commando's (geen NOPASSWD: ALL en geen wildcards i.v.m. sudo 1.9.15+).
 cat > /etc/sudoers.d/eva2-appliance << EOF
 Cmnd_Alias EVA2_ADMIN_CMDS = /usr/local/bin/update-eva, \\
-  /usr/bin/systemctl start eva2-local-core.service, /usr/bin/systemctl stop eva2-local-core.service, /usr/bin/systemctl restart eva2-local-core.service, /usr/bin/systemctl status eva2-local-core.service, /usr/bin/systemctl is-active eva2-local-core.service, /usr/bin/systemctl reset-failed eva2-local-core.service, \\
+  /usr/bin/systemctl enable eva2-local-core.service, /usr/bin/systemctl start eva2-local-core.service, /usr/bin/systemctl stop eva2-local-core.service, /usr/bin/systemctl restart eva2-local-core.service, /usr/bin/systemctl status eva2-local-core.service, /usr/bin/systemctl is-active eva2-local-core.service, /usr/bin/systemctl reset-failed eva2-local-core.service, \\
   /usr/bin/systemctl start eva2-appliance-wizard.service, /usr/bin/systemctl stop eva2-appliance-wizard.service, /usr/bin/systemctl restart eva2-appliance-wizard.service, /usr/bin/systemctl status eva2-appliance-wizard.service, /usr/bin/systemctl is-active eva2-appliance-wizard.service, /usr/bin/systemctl reset-failed eva2-appliance-wizard.service, \\
   /usr/bin/systemctl start eva2-local-worker.service, /usr/bin/systemctl stop eva2-local-worker.service, /usr/bin/systemctl restart eva2-local-worker.service, /usr/bin/systemctl status eva2-local-worker.service, /usr/bin/systemctl is-active eva2-local-worker.service, /usr/bin/systemctl reset-failed eva2-local-worker.service, \\
-  /usr/bin/systemctl start eva2-local-owner.service, /usr/bin/systemctl stop eva2-local-owner.service, /usr/bin/systemctl restart eva2-local-owner.service, /usr/bin/systemctl status eva2-local-owner.service, /usr/bin/systemctl is-active eva2-local-owner.service, /usr/bin/systemctl reset-failed eva2-local-owner.service, \\
+  /usr/bin/systemctl enable eva2-local-owner.service, /usr/bin/systemctl start eva2-local-owner.service, /usr/bin/systemctl stop eva2-local-owner.service, /usr/bin/systemctl restart eva2-local-owner.service, /usr/bin/systemctl status eva2-local-owner.service, /usr/bin/systemctl is-active eva2-local-owner.service, /usr/bin/systemctl reset-failed eva2-local-owner.service, \\
   /usr/bin/systemctl start eva2-local-model-lease.service, /usr/bin/systemctl stop eva2-local-model-lease.service, /usr/bin/systemctl restart eva2-local-model-lease.service, /usr/bin/systemctl status eva2-local-model-lease.service, /usr/bin/systemctl is-active eva2-local-model-lease.service, /usr/bin/systemctl reset-failed eva2-local-model-lease.service
 $EVA_USER ALL=(root) NOPASSWD: EVA2_ADMIN_CMDS
 EOF
 chmod 0440 /etc/sudoers.d/eva2-appliance
+visudo -cf /etc/sudoers.d/eva2-appliance
 
 set_step 52 "Stap 3/6 · Eva2-broncode klaarzetten..."
 if [ -f "$EVA_REPO_DIR/src/eva/bootstrap/appliance_wizard_cli.py" ]; then

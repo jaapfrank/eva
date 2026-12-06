@@ -3501,3 +3501,44 @@ def test_apply_returns_unavailable_without_restarting_when_db_proof_fails(
     assert raw_error not in response.text
     assert seen == (["database"] if failure_stage == "database" else ["database", "owner"])
     assert svc._load_state().get("last_applied_at") == ts_before
+
+
+@pytest.mark.parametrize("failed_unit", [None, "eva2-local-owner.service", "eva2-local-core.service"])
+def test_wizard_apply_uses_exact_installer_service_permissions(tmp_path, monkeypatch, failed_unit):
+    from subprocess import CompletedProcess
+
+    from eva.operations import appliance_database_install
+
+    units = ("eva2-local-core.service", "eva2-local-owner.service")
+    service = _service(tmp_path)
+    service.dry_run_apply = False
+    appliance = service.repo_root / "deploy/appliance"
+    policy_marker = "Cmnd_Alias EVA2_ADMIN_CMDS = "
+    policy_end = "$EVA_USER ALL=(root) NOPASSWD: EVA2_ADMIN_CMDS"
+    policies = [
+        (appliance / name).read_text().split(policy_marker, 1)[1].split(policy_end, 1)[0]
+        for name in ("firstboot-install-eva.sh", "update-eva.sh")
+    ]
+    assert policies[0] == policies[1]  # Regular updates must retain the fresh install's policy.
+    controls = []
+
+    def strict_systemctl(command):
+        if command[:4] in (["sudo", "-n", "systemctl", "enable"], ["sudo", "-n", "systemctl", "restart"]):
+            controls.append(command[3:])
+            exact_command = "/usr/bin/" + " ".join(command[2:]) + ","
+            granted = exact_command in policies[0]
+            succeeded = granted and not (command[3] == "restart" and command[4] == failed_unit)
+            return CompletedProcess(command, 0 if succeeded else 1, "", "")
+        return CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(service, "_run", strict_systemctl)
+    monkeypatch.setattr(service, "_runtime_health", lambda: {"core_alive": True})
+    monkeypatch.setattr(appliance_database_install, "install_host_database", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(appliance_database_install, "ensure_host_owner", lambda *_args, **_kwargs: True)
+    applied = _paired_client(service).post("/internal/v1/appliance/apply", json={})
+    assert applied.status_code == 200
+    assert applied.json()["restart_requested"] is (failed_unit is None)
+    assert controls == [[operation, unit] for operation in ("enable", "restart") for unit in units]
+    steps = {step["step"]: step["status"] for step in applied.json()["steps"]}
+    assert "core_enable" not in steps  # Both exact enable commands are authorized.
+    assert steps["core_restart"] == ("ok" if failed_unit is None else "manual")

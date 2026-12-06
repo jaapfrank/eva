@@ -54,6 +54,7 @@ Handige hulpcommando's in de hoofdmap:
 - `Stop-Eva.cmd` — stopt de achtergrondomgeving netjes.
 
 ### Linux (Ubuntu / Debian)
+Gebruik een checkout van de officiële `main`-branch. Voer dit vanuit de hoofdmap van die checkout uit:
 ```bash
 sudo bash deploy/appliance/firstboot-install-eva.sh
 ```
