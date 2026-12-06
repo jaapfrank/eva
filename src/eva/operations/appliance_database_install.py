@@ -7,6 +7,7 @@ import time
 from typing import Mapping
 
 import sqlalchemy as sa
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import NullPool
 
 from eva.adapters.postgres.connection import sqlalchemy_postgres_dsn
@@ -28,7 +29,7 @@ def _wait_for_postgres(dsn: str, *, timeout_s: float = 30) -> None:
                 with engine.connect() as connection:
                     connection.exec_driver_sql("SELECT 1")
                 return
-            except sa.exc.OperationalError:
+            except OperationalError:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise
