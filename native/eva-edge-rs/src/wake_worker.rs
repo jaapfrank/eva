@@ -30,17 +30,32 @@ const AGC_MIN_GAIN: f32 = 1.15;
 /// Each line is validated against `tokens.txt` before passing to sherpa-onnx so missing
 /// BPE pieces can never abort spotter creation.
 pub const DEFAULT_KEYWORDS: &[&str] = &[
-    "▁HE Y ▁E V A :1.8 #0.20 @hey_eva",
-    "▁HE ▁E V A :1.8 #0.20 @he_eva",
-    "▁HE Y ▁A V A :1.8 #0.20 @hey_ava",
-    "▁HO I ▁E V A :2.0 #0.20 @hoi_eva",
-    "▁HO Y ▁E V A :2.0 #0.20 @hoy_eva",
-    "▁HA L LO ▁E V A :2.0 #0.20 @hallo_eva",
-    "▁HE L LO ▁E V A :1.8 #0.20 @hello_eva",
-    "▁HI ▁E V A :1.8 #0.20 @hi_eva",
-    "▁O K A Y ▁E V A :2.0 #0.20 @okay_eva",
-    "▁O K ▁E V A :2.0 #0.20 @ok_eva",
-    "▁O KE ▁E V A :2.0 #0.20 @oke_eva",
+    "▁HE Y ▁E V A :2.2 #0.12 @hey_eva",
+    "▁HE ▁E V A :2.2 #0.12 @he_eva",
+    "▁HE Y ▁A V A :2.2 #0.12 @hey_ava",
+    "▁HE ▁A V A :2.2 #0.12 @he_ava",
+    "▁HA Y ▁E V A :2.2 #0.12 @hay_eva",
+    "▁HA Y ▁A V A :2.2 #0.12 @hay_ava",
+    "▁E Y ▁E V A :2.2 #0.12 @ey_eva",
+    "▁E Y ▁A V A :2.2 #0.12 @ey_ava",
+    "▁HE Y ▁E F A :2.2 #0.12 @hey_efa",
+    "▁HE ▁E F A :2.2 #0.12 @he_efa",
+    "▁HO I ▁E V A :2.2 #0.12 @hoi_eva",
+    "▁HO I ▁A V A :2.2 #0.12 @hoi_ava",
+    "▁HO Y ▁E V A :2.2 #0.12 @hoy_eva",
+    "▁HO Y ▁A V A :2.2 #0.12 @hoy_ava",
+    "▁HA L LO ▁E V A :2.2 #0.12 @hallo_eva",
+    "▁HA L LO ▁A V A :2.2 #0.12 @hallo_ava",
+    "▁HE L LO ▁E V A :2.2 #0.12 @hello_eva",
+    "▁HE L LO ▁A V A :2.2 #0.12 @hello_ava",
+    "▁HI ▁E V A :2.2 #0.12 @hi_eva",
+    "▁HI ▁A V A :2.2 #0.12 @hi_ava",
+    "▁O K A Y ▁E V A :2.2 #0.12 @okay_eva",
+    "▁O K A Y ▁A V A :2.2 #0.12 @okay_ava",
+    "▁O K ▁E V A :2.2 #0.12 @ok_eva",
+    "▁O K ▁A V A :2.2 #0.12 @ok_ava",
+    "▁O KE ▁E V A :2.2 #0.12 @oke_eva",
+    "▁O KE ▁A V A :2.2 #0.12 @oke_ava",
 ];
 
 /// Convert 16 kHz mono signed 16-bit little-endian PCM bytes into normalized `f32` samples
@@ -112,12 +127,12 @@ pub fn map_keyword_hit(keyword_id: &str) -> (bool, bool, &'static str) {
         return (false, true, "slaap eva");
     }
     let phrase = match trimmed {
-        "hey_eva" | "hey_ava" => "hey eva",
-        "he_eva" => "hé eva",
-        "hoi_eva" | "hoy_eva" => "hoi eva",
-        "hallo_eva" | "hello_eva" => "hallo eva",
-        "hi_eva" => "hi eva",
-        "okay_eva" | "ok_eva" | "oke_eva" => "oké eva",
+        "hey_eva" | "hey_ava" | "hay_eva" | "hay_ava" | "ey_eva" | "ey_ava" | "hey_efa" => "hey eva",
+        "he_eva" | "he_ava" | "he_efa" => "hé eva",
+        "hoi_eva" | "hoi_ava" | "hoy_eva" | "hoy_ava" => "hoi eva",
+        "hallo_eva" | "hallo_ava" | "hello_eva" | "hello_ava" => "hallo eva",
+        "hi_eva" | "hi_ava" => "hi eva",
+        "okay_eva" | "okay_ava" | "ok_eva" | "ok_ava" | "oke_eva" | "oke_ava" => "oké eva",
         _ => "hey eva",
     };
     (true, false, phrase)
@@ -138,8 +153,8 @@ fn parse_args(args: &[String]) -> Result<WorkerArgs, String> {
     let mut lib_dir: Option<PathBuf> = None;
     let mut vad_model: Option<PathBuf> = None;
     let mut threads: i32 = 1;
-    let mut keywords_score: f32 = 1.8;
-    let mut keywords_threshold: f32 = 0.20;
+    let mut keywords_score: f32 = 2.2;
+    let mut keywords_threshold: f32 = 0.12;
     let mut vad_threshold: f32 = 0.38;
 
     let mut i = 0;
