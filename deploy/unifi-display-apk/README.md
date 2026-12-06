@@ -50,3 +50,22 @@ Open **UniFi Connect** op je UniFi Console → kies je **`UC-Display21`** → **
 3. Pas na een geslaagde vergelijking: gebruik de normale UniFi-update zonder eerst de app te verwijderen. De Android 9-emulatortest gebruikt dezelfde tijdelijke ondertekening voor beide versies en controleert de behouden bestemming, HTTPS-aanmelding en microfoontoestemming.
 
 Bij verschillende certificaten: **niet verwijderen** om de update te forceren. Gebruik zo mogelijk de oorspronkelijke sleutel voor een nieuwe kandidaat. Als die niet meer bestaat, is een afzonderlijk migratiemoment met opnieuw koppelen nodig. Bewaar eerst de vorige APK en controleer de herstelroute. De publieke GitHub-versie 2 en de vroege GitHub-kandidaat voor versie 3 zijn onder verschillende sleutels uitgegeven.
+
+
+### Zelf een stabiel ondertekende APK voorbereiden
+
+Bewaar een privésleutel buiten de repo. Gebruik voor een update de **oorspronkelijke**
+sleutel en de APK van de bestaande installatie. Laat het hulpmiddel naar het wachtwoord
+vragen; zet het niet in de opdracht, repo of chat.
+
+```bash
+bash prepare-signed-apk.sh testbuild.apk eva-uniFi-signed.apk /veilig/pad/keystore.p12 alias --upgrade-from bestaande.apk
+```
+
+Het hulpmiddel schrijft alleen een nieuw APK-bestand nadat ondertekening én de
+Android 9-upgradecontrole slagen. Het installeert niets en overschrijft geen bestand.
+Voor een leeg of bewust opnieuw gekoppeld scherm kun je met een bewaarde nieuwe
+sleutel `--fresh-install` kiezen. Dat is geen upgrade van een bestaande installatie.
+Is de oorspronkelijke sleutel verloren, dan kan geen nieuwe handtekening een bestaande
+Android-installatie ongemerkt vervangen. Plan in dat geval een aparte, goedgekeurde
+migratie; verwijder niets zolang behoud of herstel van de koppeling niet geregeld is.
