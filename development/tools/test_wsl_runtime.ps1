@@ -46,7 +46,7 @@ if ((Get-PidOne) -cne 'systemd') { throw 'WSL did not start systemd as PID 1.' }
 Write-Output 'systemd confirmed as PID 1.'
 
 $receipt = 'eva-wsl-' + [guid]::NewGuid().ToString('N')
-Invoke-Ubuntu @('/bin/sh', '-c', "mkdir -p /tmp/eva-wsl-probe && echo $receipt > /tmp/eva-wsl-probe/receipt")
+Invoke-Ubuntu @('/bin/sh', '-c', "mkdir -p /tmp/eva-wsl-probe && echo $receipt > /tmp/eva-wsl-probe/receipt.txt")
 $service = Start-Process -FilePath $wsl -ArgumentList @('-d', $distro, '-u', 'root', '--exec',
     '/usr/bin/python3', '-m', 'http.server', '18765', '--bind', '127.0.0.1',
     '--directory', '/tmp/eva-wsl-probe') -PassThru -NoNewWindow
@@ -54,9 +54,11 @@ try {
     $received = $false
     for ($i = 0; $i -lt 12 -and -not $received; $i++) {
         try {
-            $reply = Invoke-WebRequest -Uri 'http://127.0.0.1:18765/receipt' -NoProxy -TimeoutSec 2
-            $received = ($reply.StatusCode -eq 200 -and $reply.Content.Trim() -ceq $receipt)
-        } catch { Start-Sleep -Seconds 1 }
+            $reply = Invoke-WebRequest -Uri 'http://127.0.0.1:18765/receipt.txt' -NoProxy -TimeoutSec 2
+            $body = if ($reply.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($reply.Content) } else { [string]$reply.Content }
+            $received = ($reply.StatusCode -eq 200 -and $body.Trim() -ceq $receipt)
+        } catch { Write-Output "Windows probe not ready: $($_.Exception.Message)" }
+        if (-not $received) { Start-Sleep -Seconds 1 }
     }
     if (-not $received) { throw 'Windows could not read the probe from the WSL localhost service.' }
     Write-Output 'Windows reached a real Ubuntu WSL2 localhost service.'
