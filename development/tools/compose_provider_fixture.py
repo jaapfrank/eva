@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sys
 import threading
+import traceback
 from typing import Any
 
 PORT = 18089
@@ -117,6 +118,32 @@ def main() -> int:
         def __init__(self, **kwargs: Any) -> None:
             super().__init__(endpoint=f"http://127.0.0.1:{PORT}/responses", **kwargs)
 
+    # Report where the synthetic handler failed, without dumping source or
+    # credentials. The normal Core API intentionally returns a generic error.
+    from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime
+
+    turn = PostgresHindsightMemoryRuntime.dashboard_turn
+
+    def trace_fixture_turn(self: Any, text: str) -> Any:
+        try:
+            return turn(self, text)
+        except Exception as error:
+            chain = []
+            problem: BaseException | None = error
+            for _ in range(6):
+                if problem is None:
+                    break
+                frames = traceback.extract_tb(problem.__traceback__)
+                name = type(problem).__name__
+                if frames:
+                    location = frames[-1]
+                    name += f" at {Path(location.filename).name}:{location.lineno} {location.name}"
+                chain.append(name)
+                problem = problem.__cause__ or problem.__context__
+            print("Fixture Core turn failed: " + " <- ".join(chain), flush=True)
+            raise
+
+    PostgresHindsightMemoryRuntime.dashboard_turn = trace_fixture_turn
     pydantic_conversation.PydanticConversationModel = ComposeFixtureModel
     sys.argv = [__file__, "core"]
     with ThreadingHTTPServer(("127.0.0.1", PORT), ProviderFixture) as server:

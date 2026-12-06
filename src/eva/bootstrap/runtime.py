@@ -1345,7 +1345,7 @@ def create_runtime_app() -> FastAPI:
         pool_pre_ping=True,
         connect_args={
             "prepare_threshold": None,
-            "options": "-c plan_cache_mode=force_custom_plan",
+            "options": "-c plan_cache_mode=force_custom_plan -c timezone=UTC",
         },
     )
     try:
