@@ -142,11 +142,19 @@ export function createLocalOwner({ token, port = 44711, upstreamPort = 44710, vo
     delete headers['proxy-authorization'];
     delete headers['forwarded'];
     delete headers['x-eva-local-work-proof'];
-    if (req.method === 'POST' && !urlObj.search) {
-      const match = /^\/internal\/v1\/dashboard\/work\/return\/(poll|ack|history)$/.exec(urlObj.pathname);
-      if (match) {
-        headers['x-eva-local-work-proof'] = createHmac('sha256', token)
-          .update(`eva-local-work-return-v1\n${match[1]}`).digest('hex');
+    if (!urlObj.search) {
+      const path = urlObj.pathname;
+      const returned = req.method === 'POST'
+        && /^\/internal\/v1\/dashboard\/work\/return\/(poll|ack|history)$/.exec(path);
+      const read = req.method === 'GET'
+        && (path === '/internal/v1/dashboard/work' || path === '/internal/v1/dashboard/conversation/work');
+      const action = req.method === 'POST'
+        && /^\/internal\/v1\/dashboard\/work\/[a-z_]+$/.test(path);
+      const proofInput = returned
+        ? `eva-local-work-return-v1\n${returned[1]}`
+        : (read || action ? `eva-local-work-route-v1\n${req.method}\n${path}` : null);
+      if (proofInput) {
+        headers['x-eva-local-work-proof'] = createHmac('sha256', token).update(proofInput).digest('hex');
       }
     }
     for (const key of Object.keys(headers)) if (key.startsWith('x-forwarded-')) delete headers[key];

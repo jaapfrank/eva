@@ -44,6 +44,7 @@ def test_http_runtime_and_existing_service_share_saved_stop_and_private_result(m
     from fastapi.testclient import TestClient
     from eva.adapters.api.dashboard_access import DashboardAccess
     from eva.adapters.api.dashboard_work import install_dashboard_work
+    from tests.api.test_dashboard_work import FIXTURE_TOKEN, owner_work_headers
     from eva.bootstrap.delegated_work_owner_service import DelegatedWorkOwnerService
     from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime
     from tests.bootstrap.test_delegated_work_commands import FakeStore, OWNER, BINDING, NOW
@@ -79,17 +80,17 @@ def test_http_runtime_and_existing_service_share_saved_stop_and_private_result(m
     )
     assert runtime._delegated_work_owner_service is service
     app = FastAPI()
-    install_dashboard_work(app, access=DashboardAccess(), runtime=runtime)
-    client = TestClient(app)
+    install_dashboard_work(app, access=DashboardAccess(FIXTURE_TOKEN), runtime=runtime)
+    client = TestClient(app, client=("127.0.0.1", 51000))
     url = "/internal/v1/dashboard/work"
-    assert client.get(url).json()["jobs"][0]["state"] == "admitted"
-    assert client.post(url + "/stop", json={"work_id": "work:fake"}).json()["work"]["state"] == "stopped"
-    assert client.get(url).json()["jobs"][0]["state"] == "stopped"
+    assert client.get(url, headers=owner_work_headers("GET", url)).json()["jobs"][0]["state"] == "admitted"
+    assert client.post(url + "/stop", headers=owner_work_headers("POST", url + "/stop"), json={"work_id": "work:fake"}).json()["work"]["state"] == "stopped"
+    assert client.get(url, headers=owner_work_headers("GET", url)).json()["jobs"][0]["state"] == "stopped"
     row = store.owned_work[0]
     row.state = "succeeded"
     row.result = SimpleNamespace(output="Bewaard privéresultaat", output_sha256="a" * 64,
         completed_at="2026-08-26T14:00:00Z")
-    assert client.post(url + "/result", json={"work_id": "work:fake"}).json()["work"]["result"]["output"] == "Bewaard privéresultaat"
+    assert client.post(url + "/result", headers=owner_work_headers("POST", url + "/result"), json={"work_id": "work:fake"}).json()["work"]["result"]["output"] == "Bewaard privéresultaat"
     store.revoked = True
-    response = client.post(url + "/result", json={"work_id": "work:fake"})
+    response = client.post(url + "/result", headers=owner_work_headers("POST", url + "/result"), json={"work_id": "work:fake"})
     assert response.status_code == 503 and "Bewaard privéresultaat" not in response.text

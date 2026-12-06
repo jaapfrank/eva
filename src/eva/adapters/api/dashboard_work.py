@@ -1,4 +1,7 @@
 """Thin owner dashboard adapter for the existing delegated-work lifecycle."""
+from posixpath import normpath
+from urllib.parse import unquote
+
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
@@ -7,8 +10,15 @@ from fastapi.responses import JSONResponse
 DASHBOARD_WORK_RETURN_PREFIX = "/internal/v1/dashboard/work/return"
 
 
-def is_private_work_return_path(path: str) -> bool:
-    return path == DASHBOARD_WORK_RETURN_PREFIX or path.startswith(DASHBOARD_WORK_RETURN_PREFIX + "/")
+def is_private_work_path(path: str) -> bool:
+    # ASGI has already decoded the browser path. Treat a further decoding
+    # consistently with the upstream HTTP server before forwarding it.
+    clean = normpath(unquote(path))
+    return (
+        clean == "/internal/v1/dashboard/work"
+        or clean.startswith("/internal/v1/dashboard/work/")
+        or clean == "/internal/v1/dashboard/conversation/work"
+    )
 
 
 def install_dashboard_work(app, *, access, runtime):
@@ -46,7 +56,7 @@ def install_dashboard_work(app, *, access, runtime):
 
     @app.get("/internal/v1/dashboard/conversation/work")
     def conversation_work(request: Request):
-        access.require(request)
+        access.require_local_work(request)
         if request.query_params: raise HTTPException(422, "conversation scope is server-bound")
         from eva.bootstrap.dashboard_work_context import conversation_jobs
         try: result = conversation_jobs(runtime)
@@ -55,7 +65,7 @@ def install_dashboard_work(app, *, access, runtime):
 
     @app.post("/internal/v1/dashboard/work/context")
     def context(request: Request, payload: dict):
-        access.require(request)
+        access.require_local_work(request)
         if request.query_params or set(payload) != {"work_id"} or not isinstance(payload["work_id"], str) or not 1 <= len(payload["work_id"]) <= 240:
             raise HTTPException(422, "work context request is invalid")
         if request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}:
@@ -68,14 +78,14 @@ def install_dashboard_work(app, *, access, runtime):
 
     @app.get("/internal/v1/dashboard/work")
     def jobs(request: Request):
-        access.require(request)
+        access.require_local_work(request)
         if request.query_params:
             raise HTTPException(422, "work scope is server-bound")
         return invoke("list")
 
     @app.post("/internal/v1/dashboard/work/search")
     def search_jobs(request: Request, payload: dict):
-        access.require(request)
+        access.require_local_work(request)
         if (request.query_params or not {"query"} <= set(payload) <= {"query", "before_work_id"}
                 or not isinstance(payload["query"], str) or not 1 <= len(payload["query"].strip()) <= 200
                 or ("before_work_id" in payload and (
@@ -86,7 +96,7 @@ def install_dashboard_work(app, *, access, runtime):
 
     @app.post("/internal/v1/dashboard/work/revise_digital")
     def revise(request: Request, payload: dict):
-        access.require(request)
+        access.require_local_work(request)
         if (request.query_params or set(payload) != {"work_id", "instruction"}
                 or not isinstance(payload["work_id"], str)
                 or not 1 <= len(payload["work_id"]) <= 240
@@ -97,7 +107,7 @@ def install_dashboard_work(app, *, access, runtime):
 
     @app.post("/internal/v1/dashboard/work/{operation}")
     def operation(request: Request, operation: str, payload: dict):
-        access.require(request)
+        access.require_local_work(request)
         key = "schedule_id" if operation in {"schedule_cancel", "schedule_cancel_chain"} else "work_id"
         if (request.query_params or operation not in {"stop_related", "related", "get", "result", "stop", "resume", "schedule_cancel", "schedule_cancel_chain"}
                 or set(payload) != {key}

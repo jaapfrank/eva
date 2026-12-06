@@ -3366,7 +3366,7 @@ def test_dashboard_document_timeout_does_not_cut_long_turns(
 
 
 
-def test_paired_wizard_never_proxies_private_work_returns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_paired_wizard_never_proxies_private_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     service = _service(tmp_path)
     client = _paired_client(service)
     calls = []
@@ -3376,8 +3376,11 @@ def test_paired_wizard_never_proxies_private_work_returns(tmp_path: Path, monkey
         return 200, {"Content-Type": "application/json"}, b'{"ok":true}'
 
     monkeypatch.setattr(service, "open_dashboard_stream", external)
-    for operation in ("poll", "ack", "history"):
-        response = client.post("/internal/v1/dashboard/work/return/" + operation, json={})
+    for path in ("/internal/v1/dashboard/work", "/internal/v1/dashboard/conversation/work"):
+        assert client.get(path).status_code == 403
+    suffixes = ("return/poll", "return/ack", "return/history", "context", "result", "search", "stop")
+    for suffix in suffixes:
+        response = client.post("/internal/v1/dashboard/work/" + suffix, json={})
         assert response.status_code == 403
         assert "lokale eigenaarsdashboard" in response.text
     assert not calls

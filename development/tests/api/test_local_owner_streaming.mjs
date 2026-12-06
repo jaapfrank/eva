@@ -389,8 +389,8 @@ test('only the host owner connector supplies work-return proof to Core', {timeou
   upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
   const proxy = createLocalOwner({token, port:0, upstreamPort:upstream.address().port});
   proxy.listen(0, '127.0.0.1'); await once(proxy, 'listening');
-  const call = (path) => new Promise((resolve, reject) => {
-    const req = http.request({hostname:'127.0.0.1', port:proxy.address().port, path, method:'POST',
+  const call = (path, method = 'POST') => new Promise((resolve, reject) => {
+    const req = http.request({hostname:'127.0.0.1', port:proxy.address().port, path, method,
       headers:{host:'localhost:0','x-eva-local-work-proof':'caller-value'}}, res => {
         res.resume();
         res.on('end',()=>resolve([res.statusCode, res.headers['x-eva-local-work-proof']]));
@@ -400,9 +400,15 @@ test('only the host owner connector supplies work-return proof to Core', {timeou
   });
   try {
     assert.deepEqual(await call('/internal/v1/dashboard/work/return/poll'), [200, undefined]);
+    assert.deepEqual(await call('/internal/v1/dashboard/work', 'GET'), [200, undefined]);
+    assert.deepEqual(await call('/internal/v1/dashboard/conversation/work', 'GET'), [200, undefined]);
+    assert.deepEqual(await call('/internal/v1/dashboard/work/result'), [200, undefined]);
     assert.deepEqual(await call('/internal/v1/dashboard/conversation/respond'), [200, undefined]);
     assert.deepEqual(seen, [
       ['/internal/v1/dashboard/work/return/poll', '268f51bdf456d2f1580bb85c84aeaf4b6a1f5437e870ac2a5632ff284cee6d9b'],
+      ['/internal/v1/dashboard/work', '6a0ecba9cfff6e521350ca685003e1d0bfc422ef8b3ac1ae107f608de33eeda7'],
+      ['/internal/v1/dashboard/conversation/work', '5f17ac97e6b43df86060e729de9b0def158df2da306fe040ab14de802399571c'],
+      ['/internal/v1/dashboard/work/result', 'ddc626af9337e1684acee2493fd8ea29b80c609e67cc5d67557711087f5bd326'],
       ['/internal/v1/dashboard/conversation/respond', undefined],
     ]);
   } finally {

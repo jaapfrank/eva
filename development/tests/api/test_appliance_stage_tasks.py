@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from eva.adapters.api.dashboard_access import DashboardAccess
 from eva.adapters.api.dashboard_work import install_dashboard_work
 from tests.api.test_appliance_wizard import _paired_client, _service
+from tests.api.test_dashboard_work import FIXTURE_TOKEN, owner_work_headers
 
 
 def test_stage_and_wall_use_local_tasks_without_worker_backend(tmp_path: Path, monkeypatch) -> None:
@@ -94,12 +95,11 @@ def test_scoped_core_owner_work_is_still_available_without_stage_pool() -> None:
             return {"status": "ok", "items": [{"title": "Eigen privéopdracht"}]}
 
     app = FastAPI()
-    token = "x" * 36
-    install_dashboard_work(app, access=DashboardAccess(token), runtime=Runtime())
-    client = TestClient(app)
+    install_dashboard_work(app, access=DashboardAccess(FIXTURE_TOKEN), runtime=Runtime())
+    client = TestClient(app, client=("127.0.0.1", 51000))
     path = "/internal/v1/dashboard/work"
     assert client.get(path).status_code == 401
-    auth = {"Authorization": f"Bearer {token}"}
+    auth = owner_work_headers("GET", path)
     assert client.get(path + "?principal_id=ander", headers=auth).status_code == 422
     response = client.get(path, headers=auth)
     assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
