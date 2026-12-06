@@ -8,7 +8,7 @@ idle guard) at **0 LLM token burn**:
    `hermes-working-memory.json` while preserving strict per-person boundaries.
 3. Reconciles `learned-skills-index.json` against `learned-skills/*.md` and deduplicates
    exact duplicate items in `knowledge-bank.json`.
-4. Compacts `stage-recent-turns.json` and prunes finished `task-ledger.json` entries
+4. Prunes finished `task-ledger.json` entries without reading legacy transcripts
    older than 48 hours to prevent state/memory rot.
 5. Appends an audited daily health entry to `fase5b-acceptance-status.json`
    (`EvaFase5BAcceptance/v1`) tracking consecutive problem-free days toward the
@@ -169,22 +169,12 @@ class SleepTimeConsolidator:
             return now_utc
 
     def _seconds_since_last_turn(self, now_utc: datetime) -> int:
-        turns_doc = _read_json(self.mp_dir / "stage-recent-turns.json")
-        if not isinstance(turns_doc, dict):
-            return 999_999
-        rows = turns_doc.get("turns")
-        if not isinstance(rows, list) or not rows:
-            return 999_999
-        last = rows[-1]
-        if not isinstance(last, dict):
-            return 999_999
-        occ = str(last.get("occurred_at") or "").strip()
-        if not occ:
-            return 999_999
         try:
-            dt = datetime.fromisoformat(occ.replace("Z", "+00:00"))
+            path = self.mp_dir / "stage-last-active.txt"
+            value = path.read_text(encoding="utf-8").strip()
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
             return max(0, int((now_utc - _utc_now(dt)).total_seconds()))
-        except Exception:
+        except (OSError, ValueError):
             return 999_999
 
     def _state_fingerprint(self) -> str:
@@ -194,7 +184,7 @@ class SleepTimeConsolidator:
             "hermes-working-memory.json",
             "learned-skills-index.json",
             "knowledge-bank.json",
-            "stage-recent-turns.json",
+            "stage-last-active.txt",
             "task-ledger.json",
         ):
             p = self.mp_dir / name
@@ -266,7 +256,7 @@ class SleepTimeConsolidator:
             pruned_working_mem = self._consolidate_hermes_working_memory()
             pruned_skills = self._consolidate_learned_skills()
             pruned_kb = self._consolidate_knowledge_bank()
-            pruned_turns_tasks = self._consolidate_turns_and_tasks(ts)
+            pruned_turns_tasks = self._consolidate_tasks(ts)
 
             total_pruned = (
                 pruned_person_facts
@@ -422,17 +412,8 @@ class SleepTimeConsolidator:
             _atomic_write_json_0600(path, doc)
         return removed
 
-    def _consolidate_turns_and_tasks(self, now_utc: datetime) -> int:
+    def _consolidate_tasks(self, now_utc: datetime) -> int:
         removed = 0
-        turns_path = self.mp_dir / "stage-recent-turns.json"
-        turns_doc = _read_json(turns_path)
-        if isinstance(turns_doc, dict) and isinstance(turns_doc.get("turns"), list):
-            rows = [r for r in turns_doc["turns"] if isinstance(r, dict)]
-            if len(rows) > 40:
-                removed += len(rows) - 40
-                turns_doc["turns"] = rows[-40:]
-                _atomic_write_json_0600(turns_path, turns_doc)
-
         ledger_path = self.mp_dir / "task-ledger.json"
         ledger_doc = _read_json(ledger_path)
         if isinstance(ledger_doc, dict) and isinstance(ledger_doc.get("tasks"), list):

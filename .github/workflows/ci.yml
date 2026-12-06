@@ -179,6 +179,7 @@ jobs:
             development/tests/operations/test_appliance_data_paths.py \
             development/tests/operations/test_compose_appliance.py \
             development/tests/api/test_appliance_pocket_private.py \
+            development/tests/api/test_voice_memory_retention.py \
             development/tests/bootstrap/test_embedded_pocket_owner.py \
             development/tests/bootstrap/test_pocket_device_approval.py \
             development/tests/operations/test_appliance_pocket_approval_ipc.py \
