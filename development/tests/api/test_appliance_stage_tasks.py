@@ -23,7 +23,7 @@ def test_stage_and_wall_use_local_tasks_without_worker_backend(tmp_path: Path, m
                            arguments={"path": "PrivateFixtureArgs"},
                            result={"ok": True, "detail": "PrivateFixtureStep"}, elapsed_ms=1200)
     hub.finish_task_entry(visible, outcome="PrivateFixtureResult")
-    active = service._begin_foreground_work()
+    active = service._foreground_work.begin()
     hidden = ("work_123456789abc", "tsk_bg_synthetic")
     for item in hidden:
         hub.start_task_entry(prompt="Privé achtergrondtest", channel="synthetic", task_id=item)
@@ -54,7 +54,7 @@ def test_stage_and_wall_use_local_tasks_without_worker_backend(tmp_path: Path, m
     live = client.post("/internal/v1/appliance/living/proactive/poll", json={"since_ms": 1})
     assert live.status_code == 200 and live.json()["active_work"]["running"]
     assert "PrivateFixture" not in live.text
-    service._finish_foreground_work(active)
+    service._foreground_work.finish(active)
 
     answer = service._fastpath._try_fast_system_and_status_turn(
         "laat alle opdrachten zien", "laat alle opdrachten zien", owner_name="Fixture",

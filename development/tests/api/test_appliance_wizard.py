@@ -3251,7 +3251,7 @@ def test_update_and_restart_keep_overlapping_turns_private_and_active(
 
     svc = _service(tmp_path)
     svc.dry_run_apply = False
-    monkeypatch.setattr(svc, "_await_foreground_drain", lambda _timeout: None)
+    monkeypatch.setattr(svc._foreground_work, "wait", lambda _timeout: None)
     monkeypatch.setattr(svc, "_should_log_as_task", lambda _prompt: False)
     monkeypatch.setattr(svc, "_detect_module_or_hey_eva_intent", lambda _prompt: "fixture")
     entered_voice, release_voice, entered_stream, release_stream = (Event() for _ in range(4))
@@ -3302,9 +3302,9 @@ def test_update_and_restart_keep_overlapping_turns_private_and_active(
 
     import time
     deadline = time.monotonic() + 2
-    while svc._foreground_work_age() is not None and time.monotonic() < deadline:
+    while svc._foreground_work.age() is not None and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert svc._foreground_work_age() is None
+    assert svc._foreground_work.age() is None
     assert svc.poll_proactive_stage_messages()["active_work"]["running"] is False
 
 

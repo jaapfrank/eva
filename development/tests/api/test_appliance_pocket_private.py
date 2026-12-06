@@ -266,7 +266,7 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
             reply = service._execute_codex_voice_delegation(transcript)
         finally:
             _CURRENT_CODEX_VOICE_CALL.reset(token)
-        assert service._foreground_work_age() is None
+        assert service._foreground_work.age() is None
         assert len(received) == len(seen) == 1
         assert received[0].startswith("voice:pocket:")
         if revoke_before_dispatch:

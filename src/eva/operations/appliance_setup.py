@@ -85,6 +85,7 @@ from eva.operations.appliance_mcp_gateway import (
     detect_local_unifi_console,
     ensure_gateway_runtime_files,
 )
+from eva.operations.appliance_foreground_work import ApplianceForegroundWork
 from eva.operations.appliance_pocket_voice import PocketVoiceHandoff
 from eva.data_paths import configured_data_dir, wizard_codex_auth_file
 from eva.operations.appliance_realtime_voice import (
@@ -480,8 +481,7 @@ class ApplianceSetupService:
         self._ha_cam_cache: tuple[float, dict[str, Any]] | None = None
         self._auto_mind_lock = threading.Lock()
         self._auto_cycle_running = False
-        self._foreground_work_lock = threading.Lock()
-        self._foreground_work: dict[object, float] = {}
+        self._foreground_work = ApplianceForegroundWork()
         self._server_boot_id: str = secrets.token_hex(6)
         self._web_push_mgr: Any = None
         self._stage_broadcast_events: list[dict[str, Any]] = []
@@ -6302,29 +6302,8 @@ class ApplianceSetupService:
             "checked_at": _utc_now_iso(),
         }
 
-    def _begin_foreground_work(self) -> object:
-        handle = object()
-        with self._foreground_work_lock:
-            self._foreground_work[handle] = time.monotonic()
-        return handle
-
-    def _finish_foreground_work(self, handle: object) -> None:
-        with self._foreground_work_lock:
-            self._foreground_work.pop(handle, None)
-
-    def _foreground_work_age(self, *, recent_only: bool = False) -> float | None:
-        with self._foreground_work_lock:
-            now = time.monotonic()
-            ages = [max(0.0, now - started) for started in self._foreground_work.values()]
-        return max((age for age in ages if not recent_only or age < 45.0), default=None)
-
-    def _await_foreground_drain(self, timeout_s: float) -> None:
-        deadline = time.monotonic() + timeout_s
-        while self._foreground_work_age(recent_only=True) is not None and time.monotonic() < deadline:
-            time.sleep(0.25)
-
     def _active_work_summary_for_update(self) -> str | None:
-        if self._foreground_work_age(recent_only=True) is not None:
+        if self._foreground_work.age(recent_only=True) is not None:
             return "een actieve gespreksbeurt"
         try:
             tl_path = self._model_providers_dir() / "task-ledger.json"
@@ -6362,7 +6341,7 @@ class ApplianceSetupService:
                 "detail": "Simulatie: Eva is bijgewerkt naar de nieuwste versie.",
             }
         if not force:
-            self._await_foreground_drain(6.0)
+            self._foreground_work.wait(6.0)
             active_summary = self._active_work_summary_for_update()
             if active_summary is not None:
                 return {
@@ -6462,7 +6441,7 @@ class ApplianceSetupService:
     def restart_appliance_services(self, *, force: bool = False) -> dict[str, Any]:
         """Gracefully restart Eva's runtime services (Gateway, Core, Worker, Telegram, Wizard) from UI."""
         if not force:
-            self._await_foreground_drain(4.0)
+            self._foreground_work.wait(4.0)
             active_summary = self._active_work_summary_for_update()
             if active_summary is not None:
                 return {
@@ -8532,11 +8511,11 @@ class ApplianceSetupService:
                 with self.private_pocket_handoff.issue(call, private_text) as ticket:
                     if ticket is not None:
                         # Return over the same authenticated voice call, never the shared broadcast ring.
-                        handle = self._begin_foreground_work()
+                        handle = self._foreground_work.begin()
                         try:
                             return self._send_pocket_voice_to_core(ticket, private_text)
                         finally:
-                            self._finish_foreground_work(handle)
+                            self._foreground_work.finish(handle)
             except (OSError, RuntimeError, ValueError):
                 return "Ik kan niet bevestigen wat er met je privéopdracht is gebeurd."
         speaker_match = self._recent_live_speaker_match(max_age_s=28.0)
@@ -8548,7 +8527,7 @@ class ApplianceSetupService:
         async_lock = threading.Lock()
 
         def _worker() -> None:
-            handle = self._begin_foreground_work()
+            handle = self._foreground_work.begin()
             try:
                 res = self.handle_living_turn(
                     {
@@ -8565,7 +8544,7 @@ class ApplianceSetupService:
                     "coalesced_duplicate": False,
                 }
             finally:
-                self._finish_foreground_work(handle)
+                self._foreground_work.finish(handle)
 
             reply_txt = (str(res.get("reply_text") or "").strip() or no_reply)
             with async_lock:
@@ -9381,7 +9360,7 @@ class ApplianceSetupService:
         )
 
         def _worker() -> None:
-            handle = self._begin_foreground_work()
+            handle = self._foreground_work.begin()
             try:
                 low = raw_text.lower()
                 is_special = (
@@ -9591,7 +9570,7 @@ class ApplianceSetupService:
                     )
                 q.put({"type": "error", "detail": str(exc)})
             finally:
-                self._finish_foreground_work(handle)
+                self._foreground_work.finish(handle)
                 q.put(None)
 
         threading.Thread(target=_worker, daemon=True, name="eva-living-turn-stream").start()
@@ -9666,7 +9645,7 @@ class ApplianceSetupService:
 
     def poll_proactive_stage_messages(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Read the server-originated live ring without accepting client publications."""
-        active_age = self._foreground_work_age()
+        active_age = self._foreground_work.age()
         latest_step_now = ""
         try:
             led_now = self._integration_hub().get_task_ledger(stage_only=True)

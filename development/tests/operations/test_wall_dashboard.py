@@ -371,7 +371,7 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     assert "eva2-local-core.service" in body_ok["restarted_services"]
 
     # Active foreground work defers restart unless force=True
-    active = service._begin_foreground_work()
+    active = service._foreground_work.begin()
     try:
         res_def = client.post("/internal/v1/appliance/services/restart", json={})
         assert res_def.status_code == 200
@@ -383,7 +383,7 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
         assert res_force.status_code == 200
         assert res_force.json().get("deferred_active_work") is not True
     finally:
-        service._finish_foreground_work(active)
+        service._foreground_work.finish(active)
 
     # UI guards: wall reload button, service restart controls, direct ChatGPT Live WebRTC & dual-engine wake
     assert 'id="btn-wall-reload"' in WALL_DASHBOARD_HTML
