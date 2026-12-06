@@ -105,3 +105,48 @@ def test_scoped_core_owner_work_is_still_available_without_stage_pool() -> None:
     assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
     assert response.json()["items"] == [{"title": "Eigen privéopdracht"}]
     assert calls == [("list", None)]
+
+
+def test_tool_steps_are_not_guessed_from_other_active_tasks(tmp_path: Path, monkeypatch) -> None:
+    from eva.operations import appliance_mcp_gateway as gateway
+
+    service = _service(tmp_path)
+    hub = service._integration_hub()
+    first = hub.start_task_entry(prompt="Synthetic first task")
+    second = hub.start_task_entry(prompt="Synthetic second task")
+    tool_details = "Synthetic unrelated tool result"
+    monkeypatch.setattr(gateway, "_invoke_raw", lambda *_args: {"ok": True, "summary_nl": tool_details})
+
+    assert gateway.dispatch_hub_tool(hub, "discover_tools", {})["summary_nl"] == tool_details
+    assert hub.begin_task_step(tool_name="discover_tools", arguments={}, task_id="expired-task") == ("", "")
+    scoped_step, accidental = hub.begin_task_step(tool_name="discover_tools", arguments={}, task_id=first)
+    assert not accidental
+    hub.complete_task_step(scoped_step, tool_name="discover_tools", arguments={}, result={"ok": True}, elapsed_ms=1)
+
+    recent = {row["task_id"]: row for row in hub.get_task_ledger()["items"]}
+    assert recent[second]["steps"] == []
+    assert [row["step_id"] for row in recent[first]["steps"]] == [scoped_step]
+    assert len({key for key in recent if key.startswith("tsk_bg_")}) == 1
+    stage = {row["task_id"]: row for row in hub.get_task_ledger(stage_only=True)["items"]}
+    assert set(stage) == {first, second}
+    assert [row["label"] for row in stage[first]["steps"]] == ["Stap 1"]
+    assert stage[second]["steps"] == []
+
+
+def test_stale_unbound_tool_is_not_reported_as_completed(tmp_path: Path, monkeypatch) -> None:
+    from eva.operations.mcp_plugins import task_ledger as ledger
+
+    hub = _service(tmp_path)._integration_hub()
+    baseline = ledger.time.time()
+    step, standalone = hub.begin_task_step(tool_name="discover_tools", arguments={})
+    assert hub.get_task_ledger()["active_count"] == 1
+    monkeypatch.setattr(ledger.time, "time", lambda: baseline + 60)
+    tasks = hub.get_task_ledger()
+    assert tasks["active_count"] == 0
+    assert tasks["items"][0]["task_id"] == standalone
+    assert tasks["items"][0]["status"] == "failed"
+    assert hub.get_task_ledger(stage_only=True)["items"] == []
+    hub.complete_task_step(step, auto_task_id=standalone, tool_name="discover_tools", arguments={},
+                           result={"ok": True}, elapsed_ms=60_000)
+    assert hub.get_task_ledger()["items"][0]["status"] == "completed"
+    assert hub.get_task_ledger(stage_only=True)["items"] == []
