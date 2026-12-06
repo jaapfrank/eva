@@ -90,6 +90,21 @@ werkstappen uit de achtergrondwerker. Open op de Eva-pc zelf
 `http://localhost:44711/` en kies **Opdrachten** voor je privé-achtergrondwerk.
 **Wis klaar** op het scherm wist alleen afgeronde zichtbare schermopdrachten.
 
+### Geïsoleerde runtimegegevens
+
+Zonder extra instelling blijven de bestaande Linux- en WSL-mappen
+`/var/lib/eva2-local` en `/var/lib/eva2-appliance` ongewijzigd.
+Voor een **nieuwe geïsoleerde Python-runtime** kan `EVA_DATA_DIR` naar een
+absolute map wijzen. De Wizard gebruikt daar standaard de submap `wizard/`
+en modelinstellingen staan onder `work/model-providers/`. Een bestaande
+`--runtime-root`, `--workspace` of expliciete providerinstelling heeft voor
+het betreffende proces voorrang. Geef eventuele afwijkende mappen in alle
+betrokken processen expliciet en consistent door.
+
+Deze instelling is geen verhuizing en stuurt de bestaande hostinstaller niet
+om. Gegevens en geheimen worden niet overgenomen uit een andere installatie.
+Een Docker Compose-installatie wordt afzonderlijk geconfigureerd en getest.
+
 ### Voorcontrole bij een update
 
 Eva werkt een Git-werkmap alleen bij vanaf een schone `main` en alleen als de

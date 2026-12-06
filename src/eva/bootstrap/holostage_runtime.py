@@ -6,6 +6,8 @@ from datetime import UTC, datetime
 import os
 import re
 from pathlib import Path
+
+from eva.data_paths import core_model_provider_dir
 from typing import Any, Callable
 
 from eva.adapters.connectors.holostage_speech import HoloStageSpeechBridge
@@ -125,9 +127,7 @@ class HoloStageConversationActions:
             runtime, "_optional_model_providers", None
         )
         settings = getattr(ctrl, "settings", None)
-        directory = getattr(settings, "directory", None) or Path(
-            os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "/var/lib/eva/work/model-providers")
-        )
+        directory = getattr(settings, "directory", None) or core_model_provider_dir()
         mgr = HoloStageManager(directory)
         try:
             setattr(runtime, "_holostage_manager", mgr)

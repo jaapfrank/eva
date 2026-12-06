@@ -16,6 +16,8 @@ import json
 import math
 import os
 from pathlib import Path
+
+from eva.data_paths import configured_data_dir, core_model_provider_dir
 from typing import Any, Literal
 
 from eva.contracts.living_cortex import (
@@ -547,6 +549,8 @@ def _default_cortex_state_path() -> Path | None:
     env_path = os.environ.get("EVA_LIVING_CORTEX_STATE_FILE")
     if env_path:
         return Path(env_path)
+    if configured_data_dir() is not None:
+        return core_model_provider_dir() / "living-cortex-state.json"
     candidates = [
         Path("/var/lib/eva/work/model-providers/living-cortex-state.json"),
         Path("/var/lib/eva/work/living-cortex-state.json"),

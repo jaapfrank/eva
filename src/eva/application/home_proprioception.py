@@ -25,6 +25,8 @@ import json
 import math
 import os
 from pathlib import Path
+
+from eva.data_paths import core_model_provider_dir
 import re
 import secrets
 import select
@@ -286,10 +288,7 @@ class PreLlmCredentialVault:
     """AES-256-GCM encrypted device secret vault (`0o600`). Secrets NEVER enter LLM context or API responses."""
 
     def __init__(self, directory: Path | str | None = None) -> None:
-        base = Path(
-            directory
-            or os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "/var/lib/eva/work/model-providers")
-        )
+        base = Path(directory) if directory else core_model_provider_dir()
         self.directory = base
         self.key_file = base / ".credential-vault.key"
         self.vault_file = base / "credential-vault.enc.json"
@@ -1127,10 +1126,7 @@ class HomeProprioceptionManager:
     _instance: HomeProprioceptionManager | None = None
 
     def __init__(self, directory: Path | str | None = None) -> None:
-        base = Path(
-            directory
-            or os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "/var/lib/eva/work/model-providers")
-        )
+        base = Path(directory) if directory else core_model_provider_dir()
         self.directory = base
         self.state_file = base / "home-proprioception-state.json"
         self.lock_file = base / ".home-proprioception.lock"

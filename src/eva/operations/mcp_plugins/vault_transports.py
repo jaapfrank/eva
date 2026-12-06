@@ -13,6 +13,7 @@ import tempfile
 from typing import Any
 from urllib.parse import urlsplit
 
+from eva.data_paths import appliance_state_candidates
 from websockets.sync.client import connect as ws_connect
 
 
@@ -27,10 +28,7 @@ class VaultTransportsMixin:
     def _exec_home_assistant_direct(self, operation: str, params: dict[str, Any]) -> dict[str, Any]:
         tok_file = self.runtime_root / "secrets" / "home-assistant-token"
         ha_url = os.environ.get("EVA_HOME_ASSISTANT_URL", "").strip()
-        for st_cand in (
-            Path("/var/lib/eva2-appliance/appliance-state.json"),
-            self.runtime_root.parent / "eva2-appliance" / "appliance-state.json",
-        ):
+        for st_cand in appliance_state_candidates(self.runtime_root, include_legacy_workspace=False):
             if st_cand.is_file():
                 try:
                     st_doc = json.loads(st_cand.read_text(encoding="utf-8"))

@@ -22,6 +22,8 @@ import json
 import math
 import os
 from pathlib import Path
+
+from eva.data_paths import configured_data_dir
 import re
 import secrets
 import threading
@@ -98,6 +100,8 @@ def _default_state_file() -> Path:
     configured = os.environ.get("EVA_HOUSEHOLD_OBSERVATION_FILE", "").strip()
     if configured:
         return Path(configured)
+    if (isolated := configured_data_dir()) is not None:
+        return isolated / "work" / "household-observation" / "ledger-v1.json"
     for candidate in (
         Path("/var/lib/eva/work/household-observation/ledger-v1.json"),
         Path("/tmp/eva-household-observation/ledger-v1.json"),

@@ -11,6 +11,7 @@ import re
 import threading
 from typing import Any, Callable
 
+from eva.data_paths import runtime_data_dir
 from eva.adapters.connectors.camera_snapshot_buffer import (
     CameraSnapshotRingBuffer,
     capture_live_configured_camera,
@@ -160,7 +161,7 @@ class CameraPhotoConversationActions:
             from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
 
             mp_dir = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
-            rt_root = Path(mp_dir).parents[1] if mp_dir and len(Path(mp_dir).parents) >= 2 else Path("/var/lib/eva2-local")
+            rt_root = Path(mp_dir).parents[1] if mp_dir and len(Path(mp_dir).parents) >= 2 else runtime_data_dir()
             if rt_root.is_dir():
                 hub = UniversalIntegrationHub(rt_root)
                 for svc in hub.list_services():
@@ -202,7 +203,7 @@ class CameraPhotoConversationActions:
             eid = str(matched["camera_entity_id"])
             _, sid, cam_uuid = eid.split(":", 2)
             mp_dir = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
-            rt_root = Path(mp_dir).parents[1] if mp_dir and len(Path(mp_dir).parents) >= 2 else Path("/var/lib/eva2-local")
+            rt_root = Path(mp_dir).parents[1] if mp_dir and len(Path(mp_dir).parents) >= 2 else runtime_data_dir()
             hub = UniversalIntegrationHub(rt_root)
             cfg = hub._load_service_cfg(sid)
             if not cfg:
@@ -261,7 +262,7 @@ class CameraPhotoConversationActions:
 
         # Resolve shared model-providers directory for cross-channel stage turns & Gezins-Kennisbank
         mp_dir_raw = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
-        mp_dir = Path(mp_dir_raw) if mp_dir_raw else Path("/var/lib/eva2-local/work/model-providers")
+        mp_dir = Path(mp_dir_raw) if mp_dir_raw else (runtime_data_dir() / "work" / "model-providers")
         if not mp_dir.is_dir():
             try:
                 buf_parent = Path(self._buffer_factory()._storage_dir).parent
@@ -481,7 +482,7 @@ class CameraPhotoConversationActions:
                 ]
                 if eng_files:
                     lines.append(
-                        "Aanwezige bestanden in je engineering-workspace (`/var/lib/eva2-local/work/model-providers/engineering-workspace`): "
+                        "Aanwezige bestanden in je engineering-workspace: "
                         + ", ".join(eng_files)
                     )
 

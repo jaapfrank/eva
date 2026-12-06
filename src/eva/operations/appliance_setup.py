@@ -86,6 +86,7 @@ from eva.operations.appliance_mcp_gateway import (
     ensure_gateway_runtime_files,
 )
 from eva.operations.appliance_pocket_voice import PocketVoiceHandoff
+from eva.data_paths import configured_data_dir, wizard_codex_auth_file
 from eva.operations.appliance_realtime_voice import (
     current_codex_voice_call,
     REALTIME_MODEL_CATALOG,
@@ -440,7 +441,7 @@ class ApplianceSetupService:
         self.workspace = _ensure_private_dir(Path(workspace))
         self.runtime_root = _ensure_private_dir(Path(runtime_root))
         self.repo_root = Path(repo_root)
-        self.codex_auth_file = codex_auth_file or (Path.home() / ".codex" / "auth.json")
+        self.codex_auth_file = codex_auth_file or wizard_codex_auth_file(self.runtime_root)
         self.core_base_url = core_base_url.rstrip("/")
         self.dashboard_proxy_url = dashboard_proxy_url.rstrip("/")
         self.hindsight_url = hindsight_url.rstrip("/")
@@ -509,7 +510,6 @@ class ApplianceSetupService:
                 daemon=True,
                 name="eva-autonomous-mind",
             ).start()
-
     def _ensure_runtime_contracts_synced(self) -> bool:
         """Keep `mcp-gateway-catalog.json` and `household-research-policy.json` locked to current code & policies."""
         changed = False
@@ -542,7 +542,7 @@ class ApplianceSetupService:
     def _boot_self_heal_services(self, contracts_repaired: bool) -> None:
         """Auto-heal `eva2-local-core` and `eva2-local-worker` on startup if sealed contracts drifted, commit updated, or services are down."""
         time.sleep(1.5)
-        if self.dry_run_apply or os.name == "nt" or not (self.runtime_root / "runtime.env").is_file():
+        if self.dry_run_apply or configured_data_dir() is not None or os.name == "nt" or not (self.runtime_root / "runtime.env").is_file():
             return
         try:
             try:

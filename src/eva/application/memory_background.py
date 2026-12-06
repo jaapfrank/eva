@@ -14,6 +14,7 @@ from threading import Event, Lock, RLock, Thread, current_thread
 import time
 from typing import Callable, Protocol
 
+from eva.data_paths import LEGACY_RUNTIME_ROOT, configured_data_dir, model_provider_dir
 from eva.application.memory import (
     ConversationMemoryDocument,
     MemoryRetentionReceipt,
@@ -592,12 +593,13 @@ class SemanticMemoryColdPathWorker:
                     return
                 continue  # A completed previous stop may have left its sentinel queued.
             if job.document.retention_mode == "dream":
-                mp_dir_env = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
-                sub_state_exists = (
-                    (bool(mp_dir_env) and (Path(mp_dir_env) / "subscription-llm-state.json").exists())
-                    or Path("/var/lib/eva2-local/work/model-providers/subscription-llm-state.json").exists()
-                    or Path("/var/lib/eva/work/model-providers/subscription-llm-state.json").exists()
-                    or Path("/var/lib/eva/work/subscription-llm-state.json").exists()
+                sub_state = "subscription-llm-state.json"
+                sub_state_exists = (model_provider_dir() / sub_state).exists() or (
+                    configured_data_dir() is None and any(path.exists() for path in (
+                        LEGACY_RUNTIME_ROOT / "work" / "model-providers" / sub_state,
+                        Path("/var/lib/eva/work/model-providers") / sub_state,
+                        Path("/var/lib/eva/work") / sub_state,
+                    ))
                 )
                 if (
                     os.environ.get("EVA_NATIVE_WORK_INPUTS_ROOT") == "/var/lib/eva/work/native-task-inputs"

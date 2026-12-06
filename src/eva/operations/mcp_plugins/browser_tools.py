@@ -18,6 +18,7 @@ import sys
 from typing import Any, Mapping
 from urllib.parse import urljoin, urlsplit
 
+from eva.data_paths import appliance_state_candidates
 from eva.operations.mcp_plugins.common import atomic_write_private_blob, read_private_json, utc_now_iso, write_private_json
 
 _PLAYWRIGHT_RUNNER = r"""
@@ -187,9 +188,7 @@ class BrowserToolsMixin:
         if not token:
             return False, "", ""
         ha_url = os.environ.get("EVA_HOME_ASSISTANT_URL", "").strip()
-        cands = [self.runtime_root.parent / "eva2-appliance" / "appliance-state.json", self.runtime_root.parent / "workspace" / "appliance-state.json"]
-        if self.runtime_root == Path("/var/lib/eva2-local"):
-            cands.insert(0, Path("/var/lib/eva2-appliance/appliance-state.json"))
+        cands = appliance_state_candidates(self.runtime_root)
         for st_c in cands:
             if st_c.is_file():
                 try:

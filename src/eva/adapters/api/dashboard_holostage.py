@@ -29,6 +29,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 
+from eva.data_paths import core_model_provider_dir
 from eva.adapters.api.dashboard_access import DashboardAccess
 from eva.adapters.api.dashboard_conversation import grounded_reply_wire, record_conversation_failure
 from eva.adapters.api.dashboard_voice import DashboardVoice
@@ -84,9 +85,7 @@ def _resolve_holostage_manager(runtime: Any) -> HoloStageManager:
         return existing
     ctrl = getattr(runtime, "_model_provider_control", None) or getattr(runtime, "_optional_model_providers", None)
     settings = getattr(ctrl, "settings", None)
-    directory = getattr(settings, "directory", None) or Path(
-        os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "/var/lib/eva/work/model-providers")
-    )
+    directory = getattr(settings, "directory", None) or core_model_provider_dir()
     mgr = HoloStageManager(directory)
     try:
         setattr(runtime, "_holostage_manager", mgr)
@@ -3301,9 +3300,9 @@ def install_dashboard_holostage(
             )
         stt_daemon = getattr(runtime, "_holostage_local_stt", None)
         if stt_daemon is None:
+            from eva.data_paths import runtime_data_dir
             from eva.operations.appliance_fastpath import LocalDutchWakeWordDaemon
-
-            rt_dir = Path(os.environ.get("EVA_RUNTIME_ROOT", "/var/lib/eva2-local"))
+            rt_dir = runtime_data_dir(legacy_override=os.environ.get("EVA_RUNTIME_ROOT"))
             stt_daemon = LocalDutchWakeWordDaemon(rt_dir, auto_warm=False)
             try:
                 setattr(runtime, "_holostage_local_stt", stt_daemon)
