@@ -129,8 +129,12 @@ class PublicLookupActions:
         selector = getattr(self.delegated_actions, "available_action_names", None)
         names = (selector(turn) if callable(selector) else
             self.delegated_actions.action_names if self.delegated_actions.available_for(turn) else ())
+        is_household_wall = (
+            getattr(getattr(turn, "audience", None), "kind", None) == "household"
+            and not str(getattr(turn, "conversation_id", "")).startswith("household:guest:")
+        )
         if (require_initiative_context(turn) is not None
-                or "start_background_research" not in names):
+                or ("start_background_research" not in names and not is_household_wall)):
             raise ConversationConflict("public lookup authority is unavailable")
 
     def available_for(self, turn):
