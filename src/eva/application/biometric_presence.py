@@ -677,8 +677,8 @@ class LocalSpeakerBiometrics:
         scored.sort(key=lambda r: r[0], reverse=True)
         best_cos, best_id, best_name = scored[0]
         margin = 1.0 if len(scored) == 1 else (best_cos - scored[1][0])
-        min_cos = 0.70 if space == "dsp64" else 0.56
-        min_margin = 0.055 if len(scored) > 1 else 0.0
+        min_cos = 0.82 if space == "dsp64" else 0.56
+        min_margin = 0.085 if len(scored) > 1 else 0.0
         if best_cos < min_cos or margin < min_margin:
             return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
         return {
