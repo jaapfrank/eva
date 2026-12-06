@@ -158,6 +158,25 @@ De Wizard blijft lokaal bereikbaar zodra Core of PostgreSQL uitstaat.
 eigen bereikbare Hindsight-service betekent `/readyz` nog niet gebruiksklaar.
 De Linux/WSL-updater markeert een versie pas als geverifieerd als Core en de
 koppelpagina HTTP 200 geven en de draaiende bronversies kloppen.
+
+### Beperkte native update met gecontroleerde terugval
+
+Nadat de gewone updater deze optie heeft geïnstalleerd, kan een beheerder op
+een gezonde standaard Linux-/WSL-installatie in `/opt/eva2` met `sudo /usr/local/bin/update-eva --guarded-assets-only` een geteste release
+uitproberen als alleen bestaande dashboardbestanden `index.html`, `eva-voice.js`
+of `vad-worklet.js` verschillen. De modus weigert alle andere wijzigingen,
+gewijzigde lokale werkbestanden en afwijkende Core- of Wizard-services.
+
+Plan een kort onderhoudsmoment en gebruik intussen geen andere Git- of
+installatiecommando's. Core gaat eerst; bij een mislukte start gaat het systeem
+terug naar de vorige exacte commit zonder Wizard onnodig te herstarten.
+Exitcode `0` betekent dat de kandidaat draait of al actief was; `1` dat de
+kandidaat is afgewezen en de vorige versie opnieuw is gecontroleerd; `2` dat
+de overgang is geweigerd of herstel niet kon worden bevestigd. Deze modus
+installeert geen afhankelijkheden en schrijft geen installatie- of databasestaat.
+Het afbreken van het script of een harde stop is niet afgedekt. Algemene
+native updates blijven apart.
+
 Kies desgewenst expliciet `EVA_COMPOSE_HINDSIGHT_URL` met een voor Core
 bereikbare service. Configuratie en modellease worden niet uit je WSL-installatie
 of hostprofiel gehaald. De containers voeren geen hostinstallatie, host-update

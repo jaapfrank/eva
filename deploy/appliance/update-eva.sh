@@ -6,6 +6,7 @@ SKIP_WIZARD_RESTART=0
 CHECK_SOURCE_ONLY=0
 CHECK_READINESS_ONLY=0
 CHECK_RELEASE_ONLY=0
+GUARDED_ASSETS_ONLY=0
 CUSTOM_REPO=""
 for arg in "$@"; do
   case "$arg" in
@@ -13,11 +14,19 @@ for arg in "$@"; do
     --check-source-only) CHECK_SOURCE_ONLY=1 ;;
     --check-readiness-only) CHECK_READINESS_ONLY=1 ;;
     --check-release-only) CHECK_RELEASE_ONLY=1 ;;
+    --guarded-assets-only) GUARDED_ASSETS_ONLY=1 ;;
     -*) printf 'Onbekende updateroptie: %s\n' "$arg" >&2; exit 2 ;;
     *) if [ -n "$CUSTOM_REPO" ]; then echo "Geef hoogstens één Eva-map op." >&2; exit 2; fi
        CUSTOM_REPO="$arg" ;;
   esac
 done
+
+if [ "$GUARDED_ASSETS_ONLY" -eq 1 ] &&
+   { [ "$CHECK_RELEASE_ONLY" -eq 1 ] || [ "$CHECK_READINESS_ONLY" -eq 1 ] ||
+     [ "$CHECK_SOURCE_ONLY" -eq 1 ] || [ "$SKIP_WIZARD_RESTART" -eq 1 ] || [ -n "$CUSTOM_REPO" ]; }; then
+  echo "Gebruik --guarded-assets-only zonder andere opties of werkmap." >&2
+  exit 2
+fi
 
 REPO_URL="${EVA_REPO_URL:-https://github.com/jaapfrank/eva.git}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,6 +45,9 @@ eva_git() {
 
 update_abort() {
   printf 'Eva niet bijgewerkt: %s\n' "$1" >&2
+  if [ "${GUARDED_ASSETS_ONLY:-0}" -eq 1 ]; then
+    exit 2
+  fi
   exit 1
 }
 
@@ -224,7 +236,8 @@ acquire_appliance_update_lock() {
 # EVA_UPDATE_LOCK_END
 
 [ "$(id -u)" -eq 0 ] || update_abort "start de installatie-updater als beheerder; voorcontroles kunnen zonder sudo."
-install -d -m 0700 -o root -g root /run/eva2-updater
+install -d -m 0700 -o root -g root /run/eva2-updater ||
+  update_abort "de veilige updater-map is niet bereikbaar."
 acquire_appliance_update_lock /run/eva2-updater/install.lock ||
   update_abort "een andere update loopt al of de updatevergrendeling is niet bereikbaar."
 
@@ -251,6 +264,110 @@ elif [ -n "$CUSTOM_REPO" ] && [ -d "$CUSTOM_REPO" ]; then
   EVA_REPO_DIR="$CUSTOM_REPO"
 else
   EVA_REPO_DIR="$DEFAULT_REPO"
+fi
+
+# EVA_NATIVE_ASSET_TRANSACTION_BEGIN
+approved_asset_changes() {
+  local before="$1" candidate="$2" changes status path
+  changes="$(eva_git diff --name-status --no-renames "$before" "$candidate" --)" || return 1
+  [ -n "$changes" ] || return 1
+  while IFS=$'\t' read -r status path; do
+    [ "$status" = M ] || return 1
+    case "$path" in
+      src/eva/adapters/api/dashboard_static/index.html|\
+      src/eva/adapters/api/dashboard_static/eva-voice.js|\
+      src/eva/adapters/api/dashboard_static/vad-worklet.js) ;;
+      *) return 1 ;;
+    esac
+    # Fixed paths, regular text file both before and after. No additions,
+    # removals, symlinks, executable replacements, or runtime contract changes.
+    [[ "$(eva_git ls-tree "$before" -- "$path")" == "100644 blob "* ]] &&
+      [[ "$(eva_git ls-tree "$candidate" -- "$path")" == "100644 blob "* ]] || return 1
+  done <<< "$changes"
+}
+
+await_appliance_version() {
+  local expected="$1" retain_wizard="${2:-}" attempt
+  for ((attempt=0; attempt<20; attempt++)); do
+    if local_entrypoints_ready && source_commit_matches 44710 "$expected" &&
+      source_commit_matches 8765 "${retain_wizard:-$expected}"; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+native_repository_matches() (
+  check_source
+  [ "$BEFORE_SHA" = "$1" ]
+)
+
+restore_native_assets() {
+  local before="$1" candidate="$2" core_touched="$3" wizard_touched="$4"
+  native_repository_matches "$candidate" || return 1
+  # Two-tree checkout refuses worktree conflicts. Separately compare and
+  # swap the main ref so a concurrent commit is never overwritten.
+  eva_git read-tree -m -u "$candidate" "$before" || return 1
+  eva_git update-ref -m "Eva guarded assets rollback" refs/heads/main "$before" "$candidate" || return 1
+  native_repository_matches "$before" || return 1
+  if [ "$core_touched" -eq 1 ]; then
+    systemctl restart eva2-local-core.service || return 1
+  fi
+  if [ "$wizard_touched" -eq 1 ]; then
+    systemctl restart eva2-appliance-wizard.service || return 1
+  fi
+  await_appliance_version "$before"
+}
+
+apply_native_assets_transaction() {
+  local before="$1" candidate="$2" wizard_touched=0
+  if [ "$before" = "$candidate" ]; then
+    await_appliance_version "$before" || return 2
+    echo "Eva-assets draaien al op deze geverifieerde versie."
+    return 0
+  fi
+  approved_asset_changes "$before" "$candidate" ||
+    { echo "Geweigerd: deze release bevat meer dan bestaande dashboardbestanden." >&2; return 2; }
+  await_appliance_version "$before" ||
+    { echo "Geweigerd: de exacte vorige Core en Wizard zijn niet gereed." >&2; return 2; }
+  native_repository_matches "$before" || return 2
+  if ! eva_git merge --ff-only --no-overwrite-ignore --quiet "$candidate"; then
+    if restore_native_assets "$before" "$candidate" 0 0; then
+      echo "Overgang niet bevestigd; vorige Eva-versie draait ongewijzigd." >&2
+      return 1
+    fi
+    return 2
+  fi
+  if systemctl restart eva2-local-core.service && await_appliance_version "$candidate" "$before"; then
+    wizard_touched=1
+    if systemctl restart eva2-appliance-wizard.service && await_appliance_version "$candidate"; then
+      printf 'Eva dashboardassets op %.12s geverifieerd.\n' "$candidate"
+      return 0
+    fi
+  fi
+  if restore_native_assets "$before" "$candidate" 1 "$wizard_touched"; then
+    printf 'Kandidaat afgewezen; exacte vorige Eva-versie %.12s draait weer.\n' "$before" >&2
+    return 1
+  fi
+  echo "Kandidaat afgewezen; herstel van de vorige versie kon niet worden bevestigd." >&2
+  return 2
+}
+# EVA_NATIVE_ASSET_TRANSACTION_END
+
+if [ "$GUARDED_ASSETS_ONLY" -eq 1 ]; then
+  [ "$SVC_REPO" = /opt/eva2 ] && [ "$(cd "$SVC_REPO" && pwd -P)" = /opt/eva2 ] ||
+    update_abort "de assetmodus vereist een standaard native Git-installatie onder /opt/eva2."
+  for unit in eva2-local-core.service eva2-appliance-wizard.service; do
+    unit_dir="$(systemctl show --property=WorkingDirectory --value "$unit")" &&
+      unit_dropins="$(systemctl show --property=DropInPaths --value "$unit")" &&
+      [ "$unit_dir" = /opt/eva2 ] && [ -z "$unit_dropins" ] ||
+      update_abort "de assetmodus ondersteunt alleen standaard Core- en Wizard-services."
+  done
+  plan_source_update
+  verify_official_release "$AFTER_SHA" || update_abort "de kandidaat heeft geen bevestigde groene GitHub-test."
+  apply_native_assets_transaction "$BEFORE_SHA" "$AFTER_SHA"
+  exit $?
 fi
 
 echo "==> Eva bijwerken in $EVA_REPO_DIR..."

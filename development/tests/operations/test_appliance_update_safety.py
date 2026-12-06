@@ -414,3 +414,161 @@ verify_and_record_appliance_runtime "$1" "$2" "$3" "$4"
     assert synced.read_text() == (candidate if expect_sync else previous) + "\n"
     assert verified.read_text() == (candidate if expect_full else previous) + "\n"
     assert old_marker.read_text() == "c" * 40 + "\n"
+
+
+@pytest.mark.parametrize(("fault", "expected", "ordered_services"), [
+    ("none", 0, ["core", "wizard"]),
+    ("core", 1, ["core", "core"]),
+    ("core-restart", 1, ["core", "core"]),
+    ("wizard", 1, ["core", "wizard", "core", "wizard"]),
+    ("dirty", 2, ["core"]),
+    ("concurrent-ref", 2, ["core"]),
+    ("baseline", 2, []),
+    ("baseline-sha", 2, []),
+    ("other-files", 2, []),
+    ("executable", 2, []),
+    ("already-active", 0, []),
+])
+def test_native_asset_update_and_recovery_with_real_git_and_http(
+    tmp_path: Path, fault: str, expected: int, ordered_services: list[str]
+) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    git(checkout, "init", "-b", "main")
+    git(checkout, "config", "user.name", "Eva fixture")
+    git(checkout, "config", "user.email", "fixture@example.invalid")
+    asset = checkout / "src/eva/adapters/api/dashboard_static/index.html"
+    asset.parent.mkdir(parents=True)
+    asset.write_text("before\n")
+    git(checkout, "add", ".")
+    git(checkout, "commit", "-m", "baseline")
+    baseline = git(checkout, "rev-parse", "HEAD")
+    git(checkout, "switch", "-c", "candidate")
+    asset.write_text("candidate\n")
+    if fault == "executable":
+        asset.chmod(0o755)
+    if fault == "other-files":
+        (checkout / "additional-dependency").write_text("new dependency\n")
+    git(checkout, "add", ".")
+    git(checkout, "commit", "-m", "candidate")
+    candidate = git(checkout, "rev-parse", "HEAD")
+    git(checkout, "switch", "main")
+
+    # Stub only the service manager. Its restarts read the actual Git worktree
+    # and expose the reported loaded commit through disposable HTTP servers.
+    for service in ("core", "wizard"):
+        (tmp_path / service).write_text(baseline)
+    service_log = tmp_path / "restarts"
+    service_log.touch()
+    independent_state = tmp_path / "pairing-and-db-fixture"
+    independent_state.write_bytes(b"untouched")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            service, path = self.path.lstrip("/").split("/", 1)
+            if service not in ("core", "wizard"):
+                self.send_error(404)
+                return
+            observed = (tmp_path / service).read_text()
+            faulty = observed == candidate and (fault == service or (fault in ("dirty", "concurrent-ref") and service == "core"))
+            status = 200
+            if (path == "readyz" and (fault == "baseline" or faulty)) or (path == "pair" and faulty):
+                status = 503
+            self.send_response(status)
+            self.end_headers()
+            if path == "internal/v1/runtime/source-commit":
+                self.wfile.write((candidate if fault == "baseline-sha" else observed).encode())
+
+        def log_message(self, _format: str, *args: object) -> None:
+            pass
+
+    actual_curl = shutil.which("curl")
+    assert actual_curl
+    shell = (
+        updater_function("RUNTIME_READINESS") + updater_function("NATIVE_ASSET_TRANSACTION") + r"""
+eva_git() {
+  local other
+  if [ "$FIXTURE_FAULT" = concurrent-ref ] && [ "$1" = update-ref ]; then
+    other="$(git -C "$EVA_REPO_DIR" commit-tree "$(git -C "$EVA_REPO_DIR" rev-parse HEAD^{tree})" \
+      -p "$FIXTURE_CANDIDATE" -m operator-change)"
+    git -C "$EVA_REPO_DIR" update-ref refs/heads/main "$other" "$FIXTURE_CANDIDATE"
+  fi
+  git -C "$EVA_REPO_DIR" "$@"
+}
+check_source() {
+  test "$(eva_git symbolic-ref --short HEAD)" = main || exit 3
+  test -z "$(eva_git status --porcelain --untracked-files=normal)" || exit 3
+  BEFORE_SHA="$(eva_git rev-parse HEAD)"
+}
+sleep() { :; }
+curl() {
+  local args=("$@") url="${*: -1}" prefix
+  case "$url" in
+    *:44710/*) prefix=core ;;
+    *:8765/*) prefix=wizard ;;
+    *) return 2 ;;
+  esac
+  args[$(($# - 1))]="http://127.0.0.1:$FIXTURE_PORT/$prefix/${url#http://127.0.0.1:*/}"
+  "$ACTUAL_CURL" "${args[@]}"
+}
+systemctl() {
+  local service
+  case "$2" in
+    eva2-local-core.service) service=core ;;
+    eva2-appliance-wizard.service) service=wizard ;;
+    *) return 2 ;;
+  esac
+  eva_git rev-parse HEAD | tr -d '\n' > "$FIXTURE/$service"
+  echo "$service" >> "$FIXTURE/restarts"
+  if [ "$FIXTURE_FAULT" = core-restart ] && [ "$service" = core ] && [ "$(cat "$FIXTURE/core")" = "$FIXTURE_CANDIDATE" ]; then
+    return 3
+  fi
+  if [ "$FIXTURE_FAULT" = dirty ]; then
+    printf 'external local change\n' >> "$EVA_REPO_DIR/src/eva/adapters/api/dashboard_static/index.html"
+  fi
+}
+apply_native_assets_transaction "$1" "$2"
+"""
+    )
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = subprocess.run(
+                ["bash", "-ec", shell, "fixture", baseline, baseline if fault == "already-active" else candidate],
+                env={**os.environ, "EVA_REPO_DIR": str(checkout), "FIXTURE": str(tmp_path),
+                     "FIXTURE_FAULT": fault, "FIXTURE_CANDIDATE": candidate,
+                     "FIXTURE_PORT": str(server.server_port), "ACTUAL_CURL": actual_curl},
+                capture_output=True, text=True, timeout=20,
+            )
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+    assert result.returncode == expected, (fault, result.stdout, result.stderr)
+    assert service_log.read_text().splitlines() == ordered_services
+    assert independent_state.read_bytes() == b"untouched"
+    if fault == "concurrent-ref":
+        assert git(checkout, "log", "-1", "--format=%s") == "operator-change"
+        assert git(checkout, "rev-parse", "HEAD^") == candidate
+        assert git(checkout, "status", "--porcelain")
+        return
+    assert git(checkout, "rev-parse", "HEAD") == (candidate if fault in ("none", "dirty") else baseline)
+    if fault == "dirty":
+        assert "external local change" in asset.read_text() and git(checkout, "status", "--porcelain")
+    else:
+        observed = candidate if fault == "none" else baseline
+        assert asset.read_text() == ("candidate\n" if fault == "none" else "before\n")
+        assert (tmp_path / "core").read_text() == (tmp_path / "wizard").read_text() == observed
+        assert git(checkout, "status", "--porcelain") == ""
+
+
+def test_native_asset_option_cannot_combine_with_checks_or_wizard_deferral() -> None:
+    for extras in (["--check-readiness-only"], ["--skip-wizard-restart"], ["/tmp/example"]):
+        result = subprocess.run(
+            ["bash", str(UPDATER), "--guarded-assets-only", *extras],
+            capture_output=True, text=True, timeout=5,
+        )
+        assert result.returncode == 2 and "zonder andere opties" in result.stderr
