@@ -247,3 +247,53 @@ def test_proactive_meter_counts_prepared_expressions_and_accepts_real_zero(tmp_p
     assert not gate["ok"]
     assert gate["metrics"]["will_1h_tokens"] == 20
     assert gate["metrics"]["will_1h_usage_incomplete"] == 1
+
+
+def test_wake_interval_uses_counter_delta_not_process_lifetime() -> None:
+    from tools import measure_wake_resources as wake
+
+    def fake_stat() -> str:
+        fields = ["S"] + ["0"] * 21
+        fields[11:13] = ["17", "9"]
+        fields[19], fields[21] = "256", "410"
+        return "123 (decoder name) with spaces) " + " ".join(fields)
+
+    assert wake.parse_proc_stat(fake_stat()) == wake.ProcessSample(26, 256, 410)
+    instant = [0.0]
+
+    def sleep(seconds: float) -> None:
+        instant[0] += seconds
+
+    def sample(pid: int) -> wake.ProcessSample:
+        cpu = 10000 + round(instant[0] * (3 if pid == 4 else 6))
+        return wake.ProcessSample(cpu, 99, 9000 if instant[0] == 0.5 else 8000)
+
+    with mock.patch.object(wake.os, "sysconf", side_effect=lambda name: {"SC_CLK_TCK": 100, "SC_PAGE_SIZE": 4096}[name]):
+        result = wake.measure_interval({"decoder": (4,), "caller": (5,), "browser": ()}, seconds=2,
+                                       interval=0.5, sample=sample, now=lambda: instant[0], sleep=sleep)
+    assert result["sample_count"] == 5
+    assert result["processes"]["decoder"]["cpu_pct_single_core"] == 3
+    assert result["processes"]["caller"]["cpu_pct_single_core"] == 6
+    assert result["processes"]["decoder"]["peak_sampled_rss_mib"] == 35.2
+    assert result["processes"]["browser"] is None
+    assert result["decoder_target_met"] is True
+
+
+def test_wake_interval_does_not_pass_for_restarted_or_missing_decoder() -> None:
+    import pytest
+    from tools import measure_wake_resources as wake
+
+    instant = [0.0]
+
+    def sleep(seconds: float) -> None:
+        instant[0] += seconds
+
+    def restarted(pid: int) -> wake.ProcessSample:
+        return wake.ProcessSample(500, pid + (1 if instant[0] else 0), 4000)
+
+    with pytest.raises(ValueError, match="restarted"):
+        wake.measure_interval({"decoder": (4,)}, seconds=1, sample=restarted, now=lambda: instant[0], sleep=sleep)
+    with pytest.raises(ValueError, match="Supply the decoder"):
+        wake.measure_interval({"decoder": (), "caller": (5,)}, seconds=1)
+    with pytest.raises(ValueError, match="distinct"):
+        wake.measure_interval({"decoder": (5,), "caller": (5,)}, seconds=1)
