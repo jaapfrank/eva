@@ -161,3 +161,12 @@ bereikbare service. Configuratie en modellease worden niet uit je WSL-installati
 of hostprofiel gehaald. De containers voeren geen hostinstallatie, host-update
 of hostherstart uit. Deze lokale basis activeert geen Pocket-spraakacties of
 Telegram en is geen vervanging van de bestaande 1-klik hostinstaller.
+
+Bij Docker-installaties leest alleen de schema-service de beheerdersverbinding.
+Core draait met de bestaande begrensde databaserol en krijgt het
+beheerderswachtwoord niet mee. Bij een update van de eerdere Compose-basis
+wordt alleen een aantoonbaar bijpassende oude verbinding vervangen, nadat de
+nieuwe login is gecontroleerd. Stop bij deze overgang eerst Core met
+`docker compose stop core` en start opnieuw met `docker compose up -d --build`.
+De database, koppelingen en installatie-ID blijven staan. Herstel bij een mismatch de volumes van dezelfde installatie;
+verwijder geen volumes om de controle te omzeilen.
