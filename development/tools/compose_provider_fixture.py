@@ -21,9 +21,9 @@ class ProviderFixture(BaseHTTPRequestHandler):
     def log_message(self, *_args: Any) -> None:
         pass
 
-    def send_json(self, data: dict[str, Any]) -> None:
+    def send_json(self, data: dict[str, Any], status: int = 200) -> None:
         body = json.dumps(data).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -32,6 +32,8 @@ class ProviderFixture(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/health":
             self.send_json({"status": "healthy"})
+        elif re.fullmatch(r"/v1/default/banks/[^/]+/mental-models/[^/?]+\?detail=full", self.path):
+            self.send_json({"detail": "No synthetic style mirror"}, status=404)
         else:
             self.send_error(404)
 
