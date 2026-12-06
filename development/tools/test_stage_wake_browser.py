@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import runpy
+from threading import Thread
 
 # Playwright is installed only by the dedicated Chromium fixture job.
 from playwright.sync_api import sync_playwright  # pyright: ignore[reportMissingImports]
@@ -13,7 +15,6 @@ from playwright.sync_api import sync_playwright  # pyright: ignore[reportMissing
 ROOT = Path(__file__).resolve().parents[2]
 API = ROOT / "src/eva/adapters/api"
 ASSETS = API / "dashboard_static"
-URL = "http://127.0.0.1:8765"
 STAGE = runpy.run_path(str(API / "immersive_stage_html.py"))["IMMERSIVE_STAGE_HTML"]
 START = STAGE.index("    function releaseStageWakeGraph(")
 END = STAGE.index("    async function toggleWakeSentinel(", START)
@@ -29,7 +30,13 @@ async (source) => {
   const receiver = new AudioContext({sampleRate:44100});
   await receiver.resume();
   const originalWorklet = window.AudioWorkletNode;
-  let realWorklets = 0;
+  let realWorklets = 0, workletError = null;
+  const addModule = receiver.audioWorklet.addModule.bind(receiver.audioWorklet);
+  receiver.audioWorklet.addModule = async url => {
+    try { return await addModule(url); } catch (error) {
+      workletError = error.name + ': ' + error.message; throw error;
+    }
+  };
   window.AudioWorkletNode = class extends originalWorklet {
     constructor(...args) { super(...args); realWorklets++; }
   };
@@ -58,7 +65,7 @@ async (source) => {
   if (!globalThis.createEvaWakeSentinel) throw Error('Shared capture script unavailable.');
   const arm = eval(source + '\narmWakeSentinelCapture');
   await arm();
-  if (realWorklets !== 1) throw Error('The rendered stage did not open the actual AudioWorklet.');
+  if (realWorklets !== 1) throw Error('Expected the actual AudioWorklet; ' + (workletError || 'module not constructed'));
   const tone = producer.createOscillator(), gain = producer.createGain();
   tone.frequency.value = 440;
   gain.gain.value = 0;
@@ -77,29 +84,46 @@ async (source) => {
 """
 
 
+class FixtureServer(BaseHTTPRequestHandler):
+    def log_message(self, *_args: str) -> None:
+        pass
+
+    def do_GET(self) -> None:  # noqa: N802
+        paths = {
+            "/internal/v1/appliance/static/eva-voice.js": "eva-voice.js",
+            "/internal/v1/appliance/static/vad-worklet.js": "vad-worklet.js",
+        }
+        if self.path == "/":
+            data = HTML.encode()
+            kind = "text/html; charset=utf-8"
+        elif self.path in paths:
+            data = (ASSETS / paths[self.path]).read_bytes()
+            kind = "application/javascript"
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
 def main() -> None:
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(
-            executable_path=os.environ.get("EVA_FIXTURE_CHROMIUM"),
-            args=["--autoplay-policy=no-user-gesture-required"],
-        )
-        with browser:
-            page = browser.new_page()
-
-            def local(route):
-                url = route.request.url
-                if url == URL + "/":
-                    route.fulfill(status=200, content_type="text/html", body=HTML)
-                elif url == URL + "/internal/v1/appliance/static/eva-voice.js":
-                    route.fulfill(status=200, content_type="application/javascript", path=ASSETS / "eva-voice.js")
-                elif url == URL + "/internal/v1/appliance/static/vad-worklet.js":
-                    route.fulfill(status=200, content_type="application/javascript", path=ASSETS / "vad-worklet.js")
-                else:
-                    route.abort()
-
-            page.route("**/*", local)
-            page.goto(URL)
-            receipt = page.evaluate(SETUP, STAGE[START:END])
+    # Browser AudioWorklet module fetch is not always intercepted by page.route.
+    with ThreadingHTTPServer(("127.0.0.1", 0), FixtureServer) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with sync_playwright() as pw:
+                with pw.chromium.launch(
+                    executable_path=os.environ.get("EVA_FIXTURE_CHROMIUM"),
+                    args=["--autoplay-policy=no-user-gesture-required"],
+                ) as browser:
+                    page = browser.new_page()
+                    page.goto(f"http://127.0.0.1:{server.server_port}/")
+                    receipt = page.evaluate(SETUP, STAGE[START:END])
+        finally:
+            server.shutdown()
     print("Isolated stage capture:", json.dumps(receipt), flush=True)
     assert receipt["prompt"] == "testzin blijft intact" and receipt["ended"]
     assert len(receipt["calls"]) == 1
