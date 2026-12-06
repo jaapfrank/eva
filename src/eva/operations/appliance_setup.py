@@ -584,7 +584,7 @@ class ApplianceSetupService:
                         )
                         if actual.returncode == 0 and actual.stdout.strip():
                             stamp_file.write_text(actual.stdout.strip() + "\n", encoding="utf-8")
-                        return
+                    return
 
             env_txt = (self.runtime_root / "runtime.env").read_text(encoding="utf-8", errors="ignore")
             worker_enabled = "EVA_DELEGATED_WORK_ENABLED=true" in env_txt

@@ -2944,6 +2944,7 @@ def test_live_runtime_findings_20261130_end_to_end(tmp_path: Path, monkeypatch) 
     monkeypatch.setattr("eva.operations.appliance_setup.subprocess.run", _selective_subproc_run)
     monkeypatch.setattr("eva.operations.appliance_setup.subprocess.Popen", _selective_popen)
     monkeypatch.setattr("eva.operations.appliance_setup.time.sleep", lambda _s: None)
+    monkeypatch.setattr("eva.operations.appliance_update_git.require_green_release", lambda _sha: 123)
     upd_out = svc_live.apply_appliance_update()
     assert upd_out["ok"] is True
     if os.name != "nt":
