@@ -1,15 +1,13 @@
-"""Verbatim Household Knowledge Bank, Conversation History Search & Spatial UI Cards (< 230 LOC)."""
+"""Verbatim Household Knowledge Bank, Follow-up Goals & Spatial UI Cards (< 230 LOC)."""
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 import http.client
 import json
 import os
 from pathlib import Path
 import re
 import threading
-import time
 from typing import Any, Mapping
 from urllib.parse import quote, urlsplit
 
@@ -111,11 +109,13 @@ class HouseholdToolsMixin:
                 return {"ok": False, "message_nl": f"Geen kennisbank-item gevonden voor '{titel or body_or_q}'."}
             self._hindsight_kb_request("DELETE", f"{bank_path}/documents/kb_{quote(removed_id)}", timeout=2.0)
             return {"ok": True, "status": "deleted", "item_id": removed_id}
-        if action in {"zoeken", "zoek_gespreksgeschiedenis"}:
+        if action in {"zoeken", "zoek_vervolgdoelen", "zoek_gespreksgeschiedenis"}:
             query = (body_or_q or titel).strip()
-            if action == "zoek_gespreksgeschiedenis":
-                conv = self._search_conversation_history(query, limit=12)
-                return {"ok": True, "zoekvraag": query, "aantal_gevonden": len(conv), "gesprekshistorie_en_vervolgdoelen": conv, "open_vervolgdoelen": self.list_connection_goals()[:8]}
+            if action != "zoeken":
+                goals = self._search_connection_goals(query, limit=12)
+                return {"ok": True, "zoekvraag": query, "aantal_gevonden": len(goals),
+                        "vervolgdoelen": goals, "open_vervolgdoelen": self.list_connection_goals()[:8],
+                        "message_nl": "Alleen koppeldoelen, geen gespreksgeschiedenis."}
             items = read_private_json(self.knowledge_bank_file, {"items": {}}).get("items") or {}
             if not query:
                 return {"ok": True, "resultaten": self.list_knowledge_bank_items()[:8]}
@@ -130,8 +130,8 @@ class HouseholdToolsMixin:
                         scored.append((sc, rec))
             scored.sort(key=lambda p: -p[0])
             res = [{"item_id": str(r.get("item_id") or ""), "titel": str(r.get("title") or ""), "categorie": str(r.get("category") or "overig"), "exacte_inhoud": str(r.get("content") or ""), "updated_at": str(r.get("updated_at") or "")} for _, r in scored[:6]]
-            conv = self._search_conversation_history(query, limit=6)
-            return {"ok": True, "zoekvraag": query, "aantal_gevonden": len(res) + len(conv), "resultaten": res, "hindsight_knowledge_hits": [], "gesprekshistorie_en_vervolgdoelen": conv}
+            goals = self._search_connection_goals(query, limit=6)
+            return {"ok": True, "zoekvraag": query, "aantal_gevonden": len(res) + len(goals), "resultaten": res, "hindsight_knowledge_hits": [], "vervolgdoelen": goals}
         return {"ok": False, "message_nl": f"Onbekende kennisbank-actie: {action}"}
 
     def _is_guest_mode_active(self) -> bool:
@@ -143,7 +143,9 @@ class HouseholdToolsMixin:
                     pass
         return False
 
-    def _search_conversation_history(self, query: str, *, limit: int = 10) -> list[dict[str, Any]]:
+    def _search_connection_goals(self, query: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        # Tool placement or guest mode is not proof of a journal audience.
+        # Only Core's admitted turn has the scope to read conversation history.
         if self._is_guest_mode_active():
             return []
         q_clean = re.sub(r"\s+", " ", str(query or "")).strip()
@@ -156,40 +158,6 @@ class HouseholdToolsMixin:
             if sc > 0:
                 ts = str(g.get("updated_at") or g.get("requested_at") or "")
                 hits.append((sc + 25, ts, {"bron": "koppeling_vervolgdoel", "tijdstip": ts, "dienst": f"{g.get('title')} ({g.get('service_id')})", "afgesproken_doel": str(g.get("goal_nl") or "")[:420]}))
-        for st_t in [t for t in (read_private_json(self.mp_dir / "stage-recent-turns.json", {"turns": []}).get("turns") or []) if isinstance(t, dict)][-16:]:
-            hay = f"{st_t.get('user_text','')} {st_t.get('eva_reply','')}".lower()
-            sc = 15 if not q_clean else ((80 if q_low in hay else 0) + sum(25 for t in q_toks if t in hay))
-            if sc > 0:
-                ts = str(st_t.get("occurred_at") or "")
-                hits.append((sc, ts, {"bron": str(st_t.get("channel") or "Podium"), "tijdstip": ts, "gebruiker": str(st_t.get("user_text") or "")[:450], "eva": str(st_t.get("eva_reply") or "")[:450]}))
-        dsn_file = self.runtime_root / "secrets" / "database-dsn"
-        if dsn_file.is_file():
-            try:
-                import sqlalchemy as sa
-                from eva.adapters.postgres.connection import sqlalchemy_postgres_dsn
-                dsn = dsn_file.read_text(encoding="utf-8").strip()
-                eng = getattr(self, "_hist_db_engine", None)
-                if eng is None or getattr(self, "_hist_db_dsn", "") != dsn:
-                    eng = sa.create_engine(sqlalchemy_postgres_dsn(dsn), pool_pre_ping=True, connect_args={"connect_timeout": 2})
-                    self._hist_db_engine, self._hist_db_dsn = eng, dsn
-                cutoff = datetime.fromtimestamp(time.time() - 30 * 86400, tz=UTC)
-                with eng.connect() as conn:
-                    rows = conn.execute(sa.text("SELECT event_type, payload, occurred_at FROM eva_core.operational_events WHERE occurred_at >= :c AND event_type IN ('INGRESS_COMMITTED','REPLY_COMMITTED') ORDER BY sequence DESC LIMIT 260"), {"c": cutoff}).mappings().all()
-                by_msg: dict[str, dict[str, Any]] = {}
-                for row in reversed(rows):
-                    d = ((row.get("payload") or {}).get("data")) if isinstance(row.get("payload"), Mapping) else {}
-                    if not isinstance(d, Mapping) or "content_erasure" in d or not d.get("message_id") or not d.get("text"):
-                        continue
-                    key = f"{d.get('conversation_id','')}|{d['message_id']}"
-                    rec = by_msg.setdefault(key, {"t": row["occurred_at"].astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if hasattr(row.get("occurred_at"), "astimezone") else "", "u": "", "e": ""})
-                    rec["u" if row.get("event_type") == "INGRESS_COMMITTED" else "e"] = str(d["text"])[:500]
-                for rec in by_msg.values():
-                    hay = f"{rec['u']} {rec['e']}".lower()
-                    sc = 20 if not q_clean else ((90 if q_low in hay else 0) + sum(28 for t in q_toks if t in hay))
-                    if sc > 0:
-                        hits.append((sc, rec["t"], {"bron": "postgresql_gesprekslog", "tijdstip": rec["t"], "gebruiker": rec["u"], "eva": rec["e"]}))
-            except Exception:
-                pass
         hits.sort(key=lambda x: (-x[0], x[1]))
         return [h[2] for h in hits[:limit]]
 

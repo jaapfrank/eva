@@ -76,10 +76,10 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "beheer_gezins_kennisbank",
         "operation_kind": "invoke",
-        "description": "Bewaar of doorzoek letterlijke gezinsfeiten, codes, recepten en gesprekshistorie.",
+        "description": "Bewaar of doorzoek letterlijke gezinsfeiten, codes en recepten, of zoek afgesproken koppeldoelen.",
         "completion_guidance": "Geef gevonden codes/feiten exact terug.",
         "input_schema": _obj({
-            "action": _str(32, enum=["opslaan", "zoeken", "zoek_gespreksgeschiedenis", "overzicht", "verwijder"]),
+            "action": _str(32, enum=["opslaan", "zoeken", "zoek_vervolgdoelen", "overzicht", "verwijder"]),
             "titel": _str(120),
             "inhoud_of_zoekterm": _str(16000),
             "categorie": _str(32, enum=["handleiding", "code_of_serienummer", "recept", "garantie", "huisinfo", "overig"]),

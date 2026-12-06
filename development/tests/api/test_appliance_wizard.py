@@ -1530,7 +1530,7 @@ def test_unified_holostage_dutch_voice_and_appliance_updater(tmp_path: Path) -> 
 
 def test_phase1_phase2_universal_tools_memory_and_privacy_shield(tmp_path: Path) -> None:
     """Verify 5 universal tools stay visible on contact_model Turn 1, HA voice devices get HA allowlist,
-    Live Voice + Gezins-Kennisbank feed Living Core active_context, and vision respects guest mode."""
+    Scoped Core context does not inherit Stage transcripts; knowledge and the privacy shield still work."""
     from datetime import UTC, datetime
     import hashlib
     import os
@@ -1578,7 +1578,7 @@ def test_phase1_phase2_universal_tools_memory_and_privacy_shield(tmp_path: Path)
     expected_dev_sha = hashlib.sha256(f"household-device:{dev_hex}".encode("utf-8")).hexdigest()
     assert expected_dev_sha in env_txt
 
-    # 3. Live Voice memory-sync + Gezins-Kennisbank flow straight into Living Core active_context!
+    # 3. Memory sync still accepts transcript fragments for verified retention, not broad replay.
     sync_r = client.post(
         "/internal/v1/appliance/living/memory-sync",
         json={
@@ -1589,6 +1589,12 @@ def test_phase1_phase2_universal_tools_memory_and_privacy_shield(tmp_path: Path)
     )
     assert sync_r.status_code == 200
     assert sync_r.json()["stored"] is True
+    assert svc._fast_realtime_stage_snapshot(svc._load_state())["recent_turns"] == []
+    history = svc._integration_hub().handle_knowledge_bank_tool(
+        {"action": "zoek_gespreksgeschiedenis", "query": "sfeerlamp"}
+    )
+    assert history["aantal_gevonden"] == 0
+    assert "Alleen koppeldoelen" in history["message_nl"]
 
     kb_r = client.post(
         "/internal/v1/appliance/living/knowledge-bank",
@@ -1617,7 +1623,7 @@ def test_phase1_phase2_universal_tools_memory_and_privacy_shield(tmp_path: Path)
             occurred_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         )
         ctx = "\n".join(str(x) for x in actions.active_context(owner_turn))
-        assert "Live Spraak" in ctx and "sfeerlamp" in ctx
+        assert "sfeerlamp" not in ctx
         assert "F7 480x240mm" in ctx
     finally:
         if old_mp is None:
@@ -2937,7 +2943,7 @@ def test_geheugen_stem_en_runtime_20261201_end_to_end(tmp_path: Path, monkeypatc
     svc = _service(tmp_path / "dec01")
     client = _paired_client(svc)
 
-    # 1 & 2. Deferred connection goal (`connection-goals.json`) + `zoek_gespreksgeschiedenis`
+    # 1 & 2. Deferred connection goal (`connection-goals.json`) + `zoek_vervolgdoelen`
     hub = svc._integration_hub()
     hub.record_connection_request(
         {
@@ -2997,7 +3003,7 @@ def test_geheugen_stem_en_runtime_20261201_end_to_end(tmp_path: Path, monkeypatc
 
     hist_out = hub.handle_knowledge_bank_tool(
         {
-            "action": "zoek_gespreksgeschiedenis",
+            "action": "zoek_vervolgdoelen",
             "titel": "",
             "inhoud_of_zoekterm": "Samba",
             "categorie": "overig",
@@ -3019,6 +3025,7 @@ def test_geheugen_stem_en_runtime_20261201_end_to_end(tmp_path: Path, monkeypatc
         json={
             "text": "Wie praat er nu tegen jou?",
             "channel": "🎙️ Live Spraak",
+            "_voice_recent_context": "SYNTHETIC_UNBOUND_CONTEXT",
             "speaker_match": {
                 "status": "household_voice_candidate",
                 "member_id": "owner-jaap",
@@ -3030,6 +3037,7 @@ def test_geheugen_stem_en_runtime_20261201_end_to_end(tmp_path: Path, monkeypatc
     )
     assert turn_resp.status_code == 200
     assert captured_core_prompts
+    assert "SYNTHETIC_UNBOUND_CONTEXT" not in captured_core_prompts[-1]
     assert "Stemherkenning deze spreekbeurt: de huidige spreker is Jaap (99% stemmatch)" in captured_core_prompts[-1]
 
     # 6. AIDE² auto-closes stale `engineering:*.py` scratch script incidents & supports `sluit_incident`

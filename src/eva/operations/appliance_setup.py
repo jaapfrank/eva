@@ -7854,12 +7854,6 @@ class ApplianceSetupService:
                 )
             else:
                 core_prompt = raw_text
-            voice_ctx = str(payload.get("_voice_recent_context") or "").strip()
-            if aud_mode == "owner" and voice_ctx:
-                ctx_prefix = "\n\n[Ter verwijzing — waar we het net over hadden: "
-                room = 960 - len(core_prompt) - len(ctx_prefix) - 1
-                if room > 40:
-                    core_prompt = f"{core_prompt}{ctx_prefix}{voice_ctx[-room:]}]"
             if aud_mode == "owner":
                 reply_text, core_error_detail = self._try_core_conversation_turn(core_prompt)
             else:
@@ -8408,37 +8402,11 @@ class ApplianceSetupService:
                 "capabilities": hub.list_capabilities(),
                 "knowledge_bank": hub.list_knowledge_bank_items(),
             },
-            "recent_turns": (
-                [] if state.get("guest_mode_active") else self._recent_voice_turns(max_rows=6, max_age_s=2700.0)
-            ),
+            # No conversation is bound to this shared view. Recent text is read
+            # by Core under the admitted turn, not from the Stage scratch file.
+            "recent_turns": [],
             "recent_work": [] if state.get("guest_mode_active") else self._recent_voice_work(max_items=2),
         }
-
-    def _recent_voice_turns(self, *, max_rows: int, max_age_s: float) -> list[dict[str, str]]:
-        """Return the last recent conversation turns (local JSON only) so new voice sessions keep continuity."""
-        try:
-            doc = _read_json_if_present(self._model_providers_dir() / "stage-recent-turns.json") or {}
-            raw_rows = doc.get("turns")
-            rows: list[Any] = raw_rows if isinstance(raw_rows, list) else []
-            now_dt = datetime.now(UTC)
-            out: list[dict[str, str]] = []
-            for row in rows[-(max_rows * 3):]:
-                if not isinstance(row, dict):
-                    continue
-                occ = str(row.get("occurred_at") or "").strip()
-                try:
-                    age_s = (now_dt - datetime.fromisoformat(occ.replace("Z", "+00:00"))).total_seconds()
-                except ValueError:
-                    continue
-                if age_s > max_age_s:
-                    continue
-                user_txt = re.sub(r"\s+", " ", str(row.get("user_text") or "")).strip()
-                eva_txt = re.sub(r"\s+", " ", str(row.get("eva_reply") or "")).strip()
-                if user_txt or eva_txt:
-                    out.append({"user": user_txt[:200], "eva": eva_txt[:240]})
-            return out[-max_rows:]
-        except Exception:
-            return []
 
     def _recent_voice_work(self, *, max_items: int) -> list[dict[str, Any]]:
         """Return the most recent substantive tasks from the live task ledger (worker tasks first)."""
@@ -8594,16 +8562,6 @@ class ApplianceSetupService:
                 return "Ik kan niet bevestigen wat er met je privéopdracht is gebeurd."
         speaker_match = self._recent_live_speaker_match(max_age_s=28.0)
         origin_client_id = self._get_active_voice_client()
-        ctx_rows = self._recent_voice_turns(max_rows=4, max_age_s=1200.0)
-        ctx_owner = str((self._load_state().get("profile") or {}).get("owner_name") or "Eigenaar")
-        recent_ctx = " | ".join(
-            f"{ctx_owner}: {r['user'][:110]} / Eva: {r['eva'][:110]}" for r in ctx_rows
-        )[-520:]
-        print(
-            f"Eva voice delegation ctx_turns={len(ctx_rows)} "
-            f"speaker_status={(speaker_match or {}).get('status', 'none')}",
-            flush=True,
-        )
         no_reply = "Ik heb nog geen resultaat voor die opdracht."
         done_ev = threading.Event()
         result_box: list[dict[str, Any]] = []
@@ -8619,7 +8577,6 @@ class ApplianceSetupService:
                         "channel": "🎙️ Live Gesprek",
                         "speaker_match": speaker_match,
                         "_voice_fast_only": True,
-                        "_voice_recent_context": recent_ctx,
                     }
                 )
             except Exception:
