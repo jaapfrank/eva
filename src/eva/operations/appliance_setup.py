@@ -2974,32 +2974,22 @@ class ApplianceSetupService:
                 self._run(["sudo", "-n", "systemctl", "stop", retired_unit])
                 self._run(["sudo", "-n", "systemctl", "disable", retired_unit])
 
-            self._run(
-                [
-                    "sudo",
-                    "-n",
-                    "systemctl",
-                    "enable",
-                    "eva2-local-core.service",
-                    "eva2-local-owner.service",
-                ]
-            )
-            restart_res = self._run(
-                [
-                    "sudo",
-                    "-n",
-                    "systemctl",
-                    "restart",
-                    "eva2-local-core.service",
-                    "eva2-local-owner.service",
-                ]
-            )
+            # The installer authorizes commands per exact unit, not an arbitrary unit list.
+            core_units = ("eva2-local-core.service", "eva2-local-owner.service")
+            enable_results = [self._run(["sudo", "-n", "systemctl", "enable", unit]) for unit in core_units]
+            if any(result.returncode != 0 for result in enable_results):
+                steps.append({
+                    "step": "core_enable",
+                    "status": "manual",
+                    "detail": "Automatisch starten niet ingesteld; laat een beheerder Eva Core en dashboard inschakelen",
+                })
+            restart_results = [self._run(["sudo", "-n", "systemctl", "restart", unit]) for unit in core_units]
             if env_vals.get("EVA_DELEGATED_WORK_ENABLED") == "true":
                 self._run(["sudo", "-n", "systemctl", "enable", "eva2-local-worker.service"])
                 self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-worker.service"])
             else:
                 self._run(["sudo", "-n", "systemctl", "stop", "eva2-local-worker.service"])
-            restart_requested = restart_res.returncode == 0
+            restart_requested = all(result.returncode == 0 for result in restart_results)
             if restart_requested:
                 steps.append(
                     {
@@ -3013,7 +3003,7 @@ class ApplianceSetupService:
                     {
                         "step": "core_restart",
                         "status": "manual",
-                        "detail": "Instellingen opgeslagen; herstart eva2-local-core.service als root om wijzigingen actief te laden",
+                        "detail": "Instellingen opgeslagen; laat een beheerder Eva Core en dashboard herstarten",
                     }
                 )
 
@@ -3036,9 +3026,9 @@ class ApplianceSetupService:
                 steps.append(
                     {
                         "step": "telegram_ingress",
-                        "status": "ok" if restart_res.returncode == 0 else "manual",
+                        "status": "ok" if restart_requested else "manual",
                         "detail": "Telegram ontvangst actief in Eva Living Core"
-                        if restart_res.returncode == 0
+                        if restart_requested
                         else "Telegram instellingen klaar; herstart eva2-local-core.service",
                     }
                 )
