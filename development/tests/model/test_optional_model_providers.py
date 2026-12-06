@@ -185,3 +185,30 @@ def test_remote_http_is_rejected_and_missing_usage_is_not_zero_success(tmp_path)
     assert control.status()['connections'][0]['check_usage'] is None
     with pytest.raises(ValueError,match='HTTPS'):
         control.settings.configure(kind='openai_compatible',label='Unsafe',model='test',endpoint='http://models.example.test/v1',api_key='synthetic-test-key-not-real')
+
+
+
+def test_core_health_uses_selected_private_text_credentials_without_subscription(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime
+
+    def unexpected_request(_request):
+        pytest.fail("Core health made a provider request.")
+
+    baseline, control, identifier = configured(tmp_path, "openai_compatible", unexpected_request)
+    runtime = object.__new__(PostgresHindsightMemoryRuntime)
+    runtime.database_available = lambda: True
+    monkeypatch.setattr(runtime, "_memory", SimpleNamespace(health=lambda: None), raising=False)
+    monkeypatch.setattr(runtime, "_conversation_model", baseline, raising=False)
+    monkeypatch.setattr(runtime, "_model_provider_control", control, raising=False)
+
+    assert not runtime.health().ready
+    control.settings.record_check(identifier, ready=True, usage={"source": "fixture"})
+    control.settings.select(identifier)
+    assert runtime.health().ready
+    assert runtime.health().model_provider == "ready"
+    control.settings._secrets(identifier).remove(slot_id="model_provider", invalidate=lambda *_: None)
+    assert not runtime.health().ready
+    assert runtime.health().model_provider == "credentials_unavailable"
+    control.settings.disable(identifier)
+    assert not runtime.health().ready
