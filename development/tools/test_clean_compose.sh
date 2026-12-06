@@ -146,6 +146,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import psycopg
+from eva.adapters.postgres.operational_timeline import external_timeline_scope
 
 base = "http://127.0.0.1:44710"
 root = Path("/var/lib/eva")
@@ -169,10 +170,11 @@ except HTTPError as error:
     detail = re.sub(r"[A-Za-z0-9_=-]{24,}", "<id-redacted>", detail)
     raise AssertionError(f"Isolated provider turn returned HTTP {error.code}: {detail[:450]}") from None
 assert response["text"] == "Dit antwoord komt uit de geïsoleerde modelproef."
+scope = external_timeline_scope(instance["tenant_id"], instance["installation_id"], "fixture scope missing")
 with psycopg.connect((secret / "database-dsn").read_text().strip()) as connection:
     connection.execute("SET LOCAL ROLE eva_runtime")
     connection.execute("SELECT set_config('eva.tenant_id', %s, true), set_config('eva.installation_id', %s, true)",
-                       (instance["tenant_id"], instance["installation_id"]))
+                       (str(scope.tenant_id), str(scope.installation_id)))
     rows = connection.execute(
         "SELECT event_type, payload->'data'->>'text' "
         "FROM eva_core.operational_events "
