@@ -100,3 +100,11 @@ of `update-eva-wsl.ps1 -CheckReleaseSha <sha>`. Deze controle vereist geen
 GitHub-account of token. Ook een al uitgecheckte werkmap wordt vóór activering
 door de updater gecontroleerd; bij offline GitHub blijft de actieve versie
 ongemoeid. De lokale herstelpagina blijft afzonderlijk bereikbaar.
+
+De beheerde updater serialiseert updates en beheert de runtimeconfiguratie en
+Core-herstart. De Wizard verandert die niet nog eens zelf en installeert bij
+opstarten geen nieuwe bronversie. Na een geslaagde volledige herstart en twee
+bereikbare ingangen noteert de updater de laatst lokaal bevestigde commit. Bij
+een uitgestelde Wizard-herstart wordt alleen synchronisatie gemarkeerd. Deze
+gegevens zijn geen back-up van configuratie of database en herstellen niets
+automatisch.

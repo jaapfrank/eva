@@ -9,15 +9,19 @@ import subprocess
 
 from eva.operations.appliance_release_evidence import ReleaseEvidenceError, require_green_release
 
-SAFE_HELPER_MARK = b"EVA_SAFE_FAST_FORWARD_V2"
+SAFE_HELPER_MARK = b"EVA_SAFE_FAST_FORWARD_V3"
 
 
 class ApplianceSourceUpdateError(RuntimeError):
     """The checkout or installed update helper failed a safety check."""
 
 
-def update_checkout(repo: Path, helper: Path) -> tuple[str, str]:
+def update_checkout(repo: Path, helper: Path, *, require_managed: bool = False) -> tuple[str, str]:
     """Advance a clean main branch only. Never fall back after a helper fails."""
+    if require_managed and (os.name == "nt" or not helper.is_file()):
+        raise ApplianceSourceUpdateError(
+            "De beheerde Eva-updater ontbreekt. Gebruik de installatie-updater; de Wizard wijzigt niets."
+        )
     git_bin = shutil.which("git") or "git"
 
     def git(*args: str, timeout: float = 6.0) -> str:
@@ -65,6 +69,8 @@ def update_checkout(repo: Path, helper: Path) -> tuple[str, str]:
             )
             if result.returncode:
                 raise ApplianceSourceUpdateError("De geïnstalleerde updater meldde een fout; geen alternatieve update uitgevoerd.")
+        elif require_managed:
+            raise ApplianceSourceUpdateError("De beheerde Eva-updater is niet meer beschikbaar.")
         else:
             git("merge", "--ff-only", "--no-overwrite-ignore", "--quiet", candidate, timeout=15.0)
         after = git("rev-parse", "--verify", "HEAD")

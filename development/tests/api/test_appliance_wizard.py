@@ -2898,61 +2898,34 @@ def test_live_runtime_findings_20261130_end_to_end(tmp_path: Path, monkeypatch) 
     assert patched["installed"] is True
     assert "return 'nieuw'" in target_mod.read_text(encoding="utf-8")
 
-    # Finding #2: `apply_appliance_update()` non-`dry_run` path invokes `sys.executable` cleanly (no NameError: sys)
-    # and restarts telegram + active lease services!
-    origin_bare = tmp_path / "fake_origin.git"
-    subprocess.run(["git", "init", "--bare", str(origin_bare)], check=True, capture_output=True)
-    git_repo = tmp_path / "fake_git_repo"
-    (git_repo / "src").mkdir(parents=True)
-    subprocess.run(["git", "init", "-b", "main"], cwd=str(git_repo), check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "test@eva.local"], cwd=str(git_repo), check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "Eva Test"], cwd=str(git_repo), check=True, capture_output=True)
-    (git_repo / "README.md").write_text("v1\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=str(git_repo), check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=str(git_repo), check=True, capture_output=True)
-    subprocess.run(["git", "remote", "add", "origin", str(origin_bare)], cwd=str(git_repo), check=True, capture_output=True)
-    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(git_repo), check=True, capture_output=True)
-
+    # Finding #2: updating through Wizard delegates runtime changes to the
+    # managed updater and only schedules its own restart after the response.
     svc_live = _service(tmp_path / "live_upd")
-    svc_live.repo_root = git_repo
     svc_live.dry_run_apply = False
-    (svc_live.runtime_root / "private").mkdir(parents=True, exist_ok=True)
+    marker = svc_live.runtime_root / "runtime.env"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("owner configuration\n", encoding="utf-8")
+    calls: list[str] = []
 
-    restarted_cmds: list[list[str]] = []
-    real_subproc_run = subprocess.run
-    real_subproc_popen = subprocess.Popen
+    def fixture_update(_repo: Path, _helper: Path, *, require_managed: bool) -> tuple[str, str]:
+        assert require_managed
+        calls.append("managed")
+        return "1234567", "7654321"
 
-    def _fake_run(cmd: list[str], **_kwargs):
-        restarted_cmds.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+    def fixture_wizard_restart() -> bool:
+        calls.append("wizard")
+        return True
 
-    def _selective_subproc_run(cmd, *a, **kw):
-        if isinstance(cmd, list) and len(cmd) >= 3 and cmd[0] == "sudo" and "update-eva" in str(cmd[2]):
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="skip helper in unit test")
-        return real_subproc_run(cmd, *a, **kw)
+    def unexpected_restart(**_options: object) -> tuple[list[str], bool]:
+        pytest.fail("Wizard must not restart Core or Worker after the managed updater did so.")
 
-    class _DummyPopen:
-        pid = 99999
-
-    def _selective_popen(cmd, *a, **kw):
-        if isinstance(cmd, list) and any("eva2-appliance-wizard.service" in str(x) for x in cmd):
-            return _DummyPopen()
-        return real_subproc_popen(cmd, *a, **kw)
-
-    monkeypatch.setattr(svc_live, "_run", _fake_run)
-    monkeypatch.setattr(svc_live, "_ensure_runtime_contracts_synced", lambda: None)
-    monkeypatch.setattr("eva.operations.appliance_setup.subprocess.run", _selective_subproc_run)
-    monkeypatch.setattr("eva.operations.appliance_setup.subprocess.Popen", _selective_popen)
-    monkeypatch.setattr("eva.operations.appliance_setup.time.sleep", lambda _s: None)
-    monkeypatch.setattr("eva.operations.appliance_update_git.require_green_release", lambda _sha: 123)
+    monkeypatch.setattr("eva.operations.appliance_update_git.update_checkout", fixture_update)
+    monkeypatch.setattr(svc_live, "_restart_eva_systemd_services", unexpected_restart)
+    monkeypatch.setattr(svc_live, "_schedule_wizard_self_restart", fixture_wizard_restart)
     upd_out = svc_live.apply_appliance_update()
-    assert upd_out["ok"] is True
-    if os.name != "nt":
-        assert (svc_live.runtime_root / "private" / "mcp-gateway-catalog.json").is_file()
-        flat_restarts = [" ".join(c) for c in restarted_cmds]
-        assert any("restart eva2-local-core.service" in s for s in flat_restarts)
-        assert any("restart eva2-local-model-lease.service" in s for s in flat_restarts)
-        assert not any("eva2-local-telegram.service" in s or "eva2-local-gateway.service" in s for s in flat_restarts)
+    assert upd_out["ok"] and upd_out["updated"] and upd_out["restarting"]
+    assert calls == ["managed", "wizard"]
+    assert marker.read_text(encoding="utf-8") == "owner configuration\n"
 
 
 def test_geheugen_stem_en_runtime_20261201_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
