@@ -56,7 +56,7 @@ NOW = "2026-08-31T12:00:00Z"
 def _phase_transport_adapter(
     tmp_path, monkeypatch, parts, *, fail=False, reuse_message_id=False,
     before_response=None, timeout_seconds=60.0, namespaced_search=False, namespace=None,
-    called_tool_name=None, call_arguments=None, tool_schema=None, reasoning_first=False,
+    called_tool_name=None, call_arguments=None, tool_schema=None, reasoning_first=False, wire_namespaces=False,
 ):
     """Exercise the installed SDK and Pydantic parser; no external network."""
     requests = []
@@ -181,6 +181,11 @@ def _phase_transport_adapter(
 
     class LocalProvider(OpenAICodexProvider):
         def __init__(self, settings, *, credential_loader):
+            if namespaced_search or wire_namespaces:
+                # The compatibility deployment sends flat schemas. These tests
+                # explicitly exercise the optional namespaced provider transport.
+                from dataclasses import replace
+                settings = replace(settings, namespace_functions=True)
             super().__init__(settings, credential_loader=lambda: ("test", "test"),
                              network_transport=httpx2.MockTransport(respond))
 
@@ -1663,7 +1668,7 @@ def test_namespaced_discovery_returns_original_deferred_action(tmp_path, monkeyp
 
 def test_namespaced_receipt_replay_preserves_original_call_and_result(tmp_path, monkeypatch):
     model, _, requests, _ = _phase_transport_adapter(
-        tmp_path, monkeypatch, [("final_answer", ("Afgerond.",))],
+        tmp_path, monkeypatch, [("final_answer", ("Afgerond.",))], wire_namespaces=True,
     )
     result = _generate(model, completed_action=RECEIPT, available_actions=(TOOL.name,))
     assert result.text == "Afgerond."
