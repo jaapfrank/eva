@@ -26,6 +26,18 @@ function Get-WslConfigHash {
 }
 
 function Test-FreshEvaInstallation {
+    # The hosted Windows Server image is not the Windows 11 mirrored-networking target.
+    # Keep the test guest on NAT and prove package DNS before running the production installer.
+    $cfgPath = Join-Path $env:USERPROFILE '.wslconfig'
+    if (Test-Path -LiteralPath $cfgPath) { throw 'Unexpected existing configuration on fresh CI runner.' }
+    [System.IO.File]::WriteAllText($cfgPath, "[wsl2]`nvmIdleTimeout=-1`nnetworkingMode=nat`ndnsTunneling=true`nautoProxy=false`n")
+    Invoke-VerifiedWsl @('--shutdown')
+    foreach ($mirror in @('archive.ubuntu.com', 'security.ubuntu.com')) {
+        Resolve-DnsName -Name $mirror -DnsOnly -QuickTimeout -ErrorAction Stop | Out-Null
+        Invoke-Ubuntu @('/usr/bin/timeout', '12', '/usr/bin/getent', 'ahostsv4', $mirror) | Out-Null
+    }
+    Write-Output 'Ubuntu package mirror DNS works from the disposable NAT WSL guest.'
+
     $expected = (& git.exe rev-parse --verify HEAD | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $expected -cnotmatch '^[a-f0-9]{40}$') {
         throw 'Missing exact CI Git checkout.'
