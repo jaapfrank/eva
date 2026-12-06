@@ -13,7 +13,8 @@ SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print 
 # Build both disposable APKs with the same per-run debug signing material.
 git -C "$GITHUB_WORKSPACE" worktree add --detach "$BASE" 27b30c4593c32691f6e64a3b369f0aedbefcdb0e
 (cd "$BASE/deploy/unifi-display-apk" && gradle --no-daemon assembleDebug)
-(cd "$MODULE" && gradle --no-daemon assembleDebug assembleDebugAndroidTest)
+# Enable AndroidX only for the test APK; the distributable still has no runtime libraries.
+(cd "$MODULE" && gradle --no-daemon -Pandroid.useAndroidX=true assembleDebug assembleDebugAndroidTest)
 legacy="$BASE/deploy/unifi-display-apk/app/build/outputs/apk/debug/app-debug.apk"
 candidate="$MODULE/app/build/outputs/apk/debug/app-debug.apk"
 testapk="$MODULE/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
