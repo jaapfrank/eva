@@ -56,7 +56,7 @@ NOW = "2026-08-31T12:00:00Z"
 def _phase_transport_adapter(
     tmp_path, monkeypatch, parts, *, fail=False, reuse_message_id=False,
     before_response=None, timeout_seconds=60.0, namespaced_search=False, namespace=None,
-    called_tool_name=None, call_arguments=None, tool_schema=None,
+    called_tool_name=None, call_arguments=None, tool_schema=None, reasoning_first=False, wire_namespaces=False,
 ):
     """Exercise the installed SDK and Pydantic parser; no external network."""
     requests = []
@@ -151,11 +151,41 @@ def _phase_transport_adapter(
         if before_response is not None:
             before_response()
         requests.append(json.loads(request.content))
+        if reasoning_first and len(requests) == 1:
+            reasoning = {"type": "reasoning", "id": "rs_fixture", "summary": []}
+            first = dict(response, id="resp_reasoning", output=[reasoning])
+            wire = [
+                {"type": "response.created", "response": dict(first, status="in_progress", output=[])},
+                {"type": "response.output_item.added", "output_index": 0, "item": reasoning},
+                {"type": "response.output_item.done", "output_index": 0, "item": reasoning},
+                {"type": "response.completed", "response": first},
+            ]
+            class ReasoningStream(httpx2.AsyncByteStream):
+                def __init__(self):
+                    self.iterator = self.events()
+
+                def __aiter__(self):
+                    return self.iterator
+
+                async def events(self):
+                    for event in wire:
+                        yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+                    yield b"data: [DONE]\n\n"
+
+            return httpx2.Response(
+                200, headers={"content-type": "text/event-stream"},
+                stream=ReasoningStream(), request=request,
+            )
         return httpx2.Response(200, headers={"content-type": "text/event-stream"},
                               stream=WireStream(), request=request)
 
     class LocalProvider(OpenAICodexProvider):
         def __init__(self, settings, *, credential_loader):
+            if namespaced_search or wire_namespaces:
+                # The compatibility deployment sends flat schemas. These tests
+                # explicitly exercise the optional namespaced provider transport.
+                from dataclasses import replace
+                settings = replace(settings, namespace_functions=True)
             super().__init__(settings, credential_loader=lambda: ("test", "test"),
                              network_transport=httpx2.MockTransport(respond))
 
@@ -164,6 +194,45 @@ def _phase_transport_adapter(
     model = _adapter_type()(auth_file=tmp_path / "unused.json", model="gpt-6-astra", timeout_seconds=timeout_seconds,
                             conversation_tools=(TOOL,))
     return model, delivered, requests, completed_seen
+
+
+def test_wire_retries_reasoning_only_after_receipt_in_fresh_attested_scope(tmp_path, monkeypatch):
+    from eva.application.conversation import observe_model_requests
+
+    model, _, requests, _ = _phase_transport_adapter(
+        tmp_path, monkeypatch, [("final_answer", ("De testactie is voltooid.",))],
+        reasoning_first=True,
+    )
+    starts: list[str] = []
+    finished: list[tuple[str, str, ConversationModelUsage]] = []
+
+    class Journal:
+        def begin_model_request(self, turn: ConversationTurn) -> str:
+            key = str(len(starts))
+            starts.append(key)
+            return key
+
+        def complete_model_request(
+            self, turn: ConversationTurn, request_id: str, usage: ConversationModelUsage,
+            *, outcome: str = "succeeded", local_stream_closed: bool | None = None,
+        ) -> None:
+            finished.append((request_id, outcome, usage))
+
+        def model_usage(self, turn: ConversationTurn) -> ConversationModelUsage:
+            return ConversationModelUsage.aggregate(tuple(row[2] for row in finished))
+
+    with observe_model_requests(_turn(), Journal()):
+        result = _generate(model, completed_action=RECEIPT)
+    assert result.text == "De testactie is voltooid."
+    assert result.action_call is None
+    assert len(requests) == len(starts) == 2
+    assert [row[:2] for row in finished] == [("0", "failed"), ("1", "succeeded")]
+    assert finished[0][2].input_tokens == finished[1][2].input_tokens == 17
+    assert result.usage.input_tokens == 34
+    assert result.usage.model_attempts == 2
+    assert requests[0]["prompt_cache_key"] == requests[1]["prompt_cache_key"]
+    for request in requests:
+        assert [item["call_id"] for item in request["input"] if item["type"] == "function_call_output"] == [CALL.call_id]
 
 
 @pytest.mark.parametrize("repeat", range(2))
@@ -1150,6 +1219,50 @@ def test_completed_tool_can_choose_next_tool_and_preserve_all_receipts(tmp_path)
 
 
 
+@pytest.mark.parametrize("trial", range(10))
+def test_multistep_receipts_survive_a_reasoning_only_model_response(tmp_path, trial):
+    from pydantic_ai.models.function import DeltaThinkingPart, DeltaToolCall
+
+    second = ConversationActionCall(
+        f"fixture-change-{trial}", TOOL.name, {"direction": "cooler", "space": "zolder"},
+    )
+    actions = (CALL, second)
+    seen = []
+
+    async def turn_script(messages, _info):
+        seen.append(tuple(messages))
+        index = len(seen) - 1
+        if index < len(actions):
+            selected = actions[index]
+            yield {0: DeltaToolCall(selected.name, json.dumps(selected.arguments), tool_call_id=selected.call_id)}
+            return
+        if index == 2:
+            yield {0: DeltaThinkingPart(content="No visible answer yet.")}
+            return
+        assert index == 3, "unexpected retry after useful output"
+        yield "De twee stappen zijn afgerond."
+
+    class FlatFunctionModel(FunctionModel):
+        supports_deferred_loading = False
+
+    model = _adapter_type()(
+        auth_file=tmp_path / "unused-providerless-lease.json",
+        model_backend=FlatFunctionModel(stream_function=turn_script),
+        conversation_tools=(TOOL,),
+    )
+    first = _generate(model, available_actions=(TOOL.name,))
+    assert first.action_call == CALL
+    follow_up = _generate(model, completed_action=RECEIPT, available_actions=(TOOL.name,))
+    assert follow_up.action_call == second
+    second_receipt = ConversationActionReceipt(second, {"accepted": True})
+    final = _generate(model, completed_action=second_receipt, prior_actions=(RECEIPT,))
+    assert final.text == "De twee stappen zijn afgerond."
+    assert final.action_call is None
+    assert len(seen) == 4
+    for request in seen[2:]:
+        assert [p.tool_call_id for p in tool_returns(request)] == [CALL.call_id, second.call_id]
+
+
 def test_prior_tool_results_are_included_in_input_budget_before_provider_call(tmp_path):
     scripted = ScriptedPydanticConversation((ScriptedPhase.text("Mag niet starten."),))
     previous = ConversationActionReceipt(CALL, {"large_result": "word " * 20_000})
@@ -1331,12 +1444,28 @@ def test_contact_catalog_preserves_direct_tools_without_authorized_discovery(tmp
     assert TOOL.name in scripted.phase_catalogs[0]
 
 
-@pytest.mark.parametrize("continuation", [False, True])
-def test_contact_catalog_default_and_continuation_keep_original_catalog(tmp_path, continuation):
+def test_contact_catalog_is_compact_on_both_phases_until_authorized_discovery(tmp_path):
+    scripted = ScriptedPydanticConversation(tuple(ScriptedPhase.text("Klaar.") for _ in range(3)))
+    model = _compact_adapter(tmp_path, scripted)
+    actions = (TOOL.name, *CONNECTOR_ACTION_NAMES)
+    _generate(model, available_actions=actions)
+    _generate(model, available_actions=actions, completed_action=RECEIPT)
+    # Personal memory is offered only on the first phase. Connector schemas do not expand.
+    assert "search_personal_memory" in scripted.phase_catalogs[0]
+    assert set(scripted.phase_catalogs[0]) - {"search_personal_memory"} == set(
+        scripted.phase_catalogs[1]
+    ) == set(CONNECTOR_ACTION_NAMES)
+    discovery = ConversationActionReceipt(
+        ConversationActionCall("discover-1", "discover_connector_tools", {}), {}
+    )
+    _generate(model, available_actions=actions, completed_action=discovery)
+    assert TOOL.name in scripted.phase_catalogs[2]
+
+
+def test_contact_catalog_without_compaction_keeps_direct_tool(tmp_path):
     scripted = ScriptedPydanticConversation((ScriptedPhase.text("Klaar."),))
-    _generate(_compact_adapter(tmp_path, scripted, enabled=continuation),
-              available_actions=(TOOL.name, *CONNECTOR_ACTION_NAMES),
-              completed_action=RECEIPT if continuation else None)
+    _generate(_compact_adapter(tmp_path, scripted, enabled=False),
+              available_actions=(TOOL.name, *CONNECTOR_ACTION_NAMES))
     assert TOOL.name in scripted.phase_catalogs[0]
 
 
@@ -1546,7 +1675,7 @@ def test_namespaced_discovery_returns_original_deferred_action(tmp_path, monkeyp
 
 def test_namespaced_receipt_replay_preserves_original_call_and_result(tmp_path, monkeypatch):
     model, _, requests, _ = _phase_transport_adapter(
-        tmp_path, monkeypatch, [("final_answer", ("Afgerond.",))],
+        tmp_path, monkeypatch, [("final_answer", ("Afgerond.",))], wire_namespaces=True,
     )
     result = _generate(model, completed_action=RECEIPT, available_actions=(TOOL.name,))
     assert result.text == "Afgerond."

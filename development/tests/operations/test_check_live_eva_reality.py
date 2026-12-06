@@ -168,3 +168,47 @@ def test_check_proactive_and_tokens_handles_hosts_with_and_without_telegram(
         assert ok_with_tg["ok"] is True
 
 
+
+
+def _brain_fixture(tmp_path: Path) -> tuple[Path, Path]:
+    repo = tmp_path / "source"
+    runtime = tmp_path / "runtime"
+    character = runtime / "work" / "model-providers" / "eva-character-live.json"
+    character.parent.mkdir(parents=True)
+    character.write_text("{}", encoding="utf-8")
+    return repo, runtime
+
+
+def test_brain_gate_never_reports_zero_from_unavailable_or_unreadable_journal(tmp_path: Path) -> None:
+    repo, runtime = _brain_fixture(tmp_path)
+    for result in [
+        (1, "", "Permission denied; private diagnostic"),
+        (0, "", ""),
+        (0, json.dumps({"MESSAGE": "ready"}), "insufficient permissions"),
+        (0, "not a journal entry", ""),
+    ]:
+        with mock.patch.object(mod, "_run", return_value=result):
+            gate = mod.check_brain_and_persona(repo, runtime)
+        assert not gate["ok"]
+        assert gate["metrics"]["core_failure_events_15m"] is None
+        assert "private diagnostic" not in repr(gate)
+
+
+def test_brain_gate_counts_structured_core_failures_and_not_mentions(tmp_path: Path) -> None:
+    repo, runtime = _brain_fixture(tmp_path)
+    harmless = json.dumps({"MESSAGE": "user text contains UnexpectedModelBehavior"})
+    failures = [
+        json.dumps({"MESSAGE": 'WARNING:eva.adapters.model:conversation_model_failure {"exception_chain":["ToolRetryError"]}'}),
+        json.dumps({"MESSAGE": 'ERROR:eva.adapters.api:{"event":"conversation_stream_failure"}'}),
+        json.dumps({"MESSAGE": 'ERROR:eva.adapters.api:{"event":"conversation_http_failure"}'}),
+    ]
+    with mock.patch.object(mod, "_run", return_value=(0, "\n".join([harmless, *failures]), "")) as journal:
+        gate = mod.check_brain_and_persona(repo, runtime)
+    assert "--output=json" in journal.call_args.args[0]
+    assert not gate["ok"]
+    assert gate["metrics"]["core_failure_events_15m"] == 3
+    assert "ToolRetryError" not in repr(gate)
+    with mock.patch.object(mod, "_run", return_value=(0, harmless, "")):
+        healthy_gate = mod.check_brain_and_persona(repo, runtime)
+    assert healthy_gate["ok"]
+    assert healthy_gate["metrics"]["core_failure_events_15m"] == 0
