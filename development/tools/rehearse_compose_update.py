@@ -24,7 +24,7 @@ MOUNTS = {
 }
 NETWORKS = {"application", "database"}
 SAFE_SERVICE_KEYS = {
-    "build", "command", "depends_on", "environment", "healthcheck", "image",
+    "build", "command", "depends_on", "entrypoint", "environment", "healthcheck", "image",
     "init", "network_mode", "networks", "ports", "restart", "security_opt",
     "user", "volumes",
 }
@@ -44,25 +44,30 @@ def command(*args: str, capture: bool = False, timeout: int = 100) -> str:
 
 def stage_config(config: dict, project: str, image: str) -> dict:
     volumes = set().union(*MOUNTS.values())
-    if (set(config) != {"name", "services", "networks", "volumes"}
+    if (set(config) - {"x-eva-image"} != {"name", "services", "networks", "volumes"}
             or config["name"] != project or set(config["services"]) != {*APP, "postgres"}
             or set(config["volumes"]) != volumes or set(config["networks"]) != NETWORKS):
         raise RehearsalError("Unexpected Compose resources; refusing to run the rehearsal.")
     config = deepcopy(config)
+    config.pop("x-eva-image", None)
     for name, volume in config["volumes"].items():
         if volume != {"name": f"{project}_{name}"}:
             raise RehearsalError("The rehearsal requires project-owned local volumes.")
     for name, network in config["networks"].items():
-        if (set(network) - {"name", "internal"} or network["name"] != f"{project}_{name}"):
+        if (set(network) - {"name", "internal", "ipam"} or network.get("ipam") not in (None, {})
+                or network["name"] != f"{project}_{name}"):
             raise RehearsalError("The rehearsal requires project-owned networks.")
         network["internal"] = True
     for name, service in config["services"].items():
-        if set(service) - SAFE_SERVICE_KEYS or service.get("network_mode") not in (None, "none"):
+        if (set(service) - SAFE_SERVICE_KEYS or service.get("entrypoint") is not None
+                or service.get("network_mode") not in (None, "none")):
             raise RehearsalError(f"Unexpected privileges or networking in {name}.")
         mounts = service.get("volumes", [])
         if (len(mounts) != len(MOUNTS[name])
                 or {mount.get("source") for mount in mounts} != MOUNTS[name]
-                or any(mount.get("type") != "volume" for mount in mounts)):
+                or any(mount.get("type") != "volume" or mount.get("volume") not in (None, {})
+                       or set(mount) - {"type", "source", "target", "read_only", "volume"}
+                       for mount in mounts)):
             raise RehearsalError(f"Unexpected storage in {name}.")
         service.pop("ports", None)
         service.pop("build", None)
