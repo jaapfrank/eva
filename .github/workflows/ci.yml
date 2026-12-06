@@ -379,9 +379,20 @@ jobs:
           COMPOSE_PROJECT_NAME: eva-compose-ci-${{ github.run_id }}-${{ github.run_attempt }}
         run: bash development/tools/test_clean_compose.sh
 
+  windows-update-preflight:
+    name: Windows PowerShell 5.1 Update Preflight
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Check Windows entry points and read-only Git update paths
+        shell: powershell
+        run: .\development\tools\test_windows_update.ps1
+
   publish-rust-edge:
     name: Publish Prebuilt Rust Edge Binaries
-    needs: [lean4-and-rust]
+    needs: [quality-and-privacy, unit-and-api-tests, clean-compose, lean4-and-rust, windows-update-preflight]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
