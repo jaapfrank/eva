@@ -23,7 +23,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Generator, Iterator, Mapping
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -9342,7 +9342,7 @@ class ApplianceSetupService:
 
     def stream_living_turn_ndjson(
         self, payload: Mapping[str, Any], *, base_origin: str | None = None
-    ) -> Iterator[bytes]:
+    ) -> Generator[bytes, None, None]:
         """Stream NDJSON turn with automatic Dutch 'tussenzinnetje' after 1.1s if Core is busy with tools/recall."""
         from eva.application.holostage import SentenceBoundaryChunker
         from queue import Empty, SimpleQueue
