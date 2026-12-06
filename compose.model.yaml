@@ -1,0 +1,13 @@
+# Opt-in existing Codex access lease; not a new account or provider endpoint.
+services:
+  core:
+    group_add: ["65532"]
+    environment:
+      EVA_CONVERSATION_AUTH_FILE: /run/eva/model-lease/auth.json
+    volumes:
+      - type: bind
+        source: "${EVA_COMPOSE_MODEL_LEASE_DIR:?Set the dedicated Eva model lease directory}"
+        target: /run/eva/model-lease
+        read_only: true
+        bind:
+          create_host_path: false
