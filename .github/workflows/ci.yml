@@ -57,6 +57,14 @@ jobs:
           uvx ruff check --select E9,F63,F7,F82 src
           echo "::endgroup::"
 
+      - name: Code growth and new-module reachability
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
+        run: |
+          PYTHONPATH=src uv run --no-project --python 3.12 python -m unittest discover \
+            -s development/tests/operations -p test_check_codebase_hygiene.py
+          uv run --no-project --python 3.12 python src/tools/check_codebase_hygiene.py --base "$BASE_SHA"
+
       - name: Pocket speaker, wall voice and wake-audio regressions
         run: node --test development/tests/api/test_pocket_speaker_diagnostic.cjs development/tests/api/test_wall_voice_opening.cjs development/tests/api/test_wake_audio_clock.cjs
 
