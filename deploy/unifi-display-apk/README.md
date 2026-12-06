@@ -32,7 +32,7 @@ Op een `UC-Display21` gelden drie beperkingen in UniFi Connect en Android WebVie
 ## APK verkrijgen & installeren in 3 stappen
 
 ### Stap 1 · Download de APK via GitHub Actions (of bouw lokaal)
-- **Aanbevolen (geen lokale buildtools nodig):** open op GitHub het tabblad **Actions → `Build UniFi Display APK`** → open de laatste groene run → download het artifact **`eva-unifi-connect-display-apk`**.
+- **GitHub-testbuild:** onder **Actions → `Build UniFi Display APK`** staat `eva-unifi-connect-display-apk-test` voor een lege testopstelling. GitHub ondertekent deze met een tijdelijke debug-sleutel. Gebruik dit artifact niet als update van een gekoppeld scherm.
 - **Lokaal bouwen (optioneel):** dubbelklik in de hoofdmap op `Bouw-Eva-UniFi-Display-APK.cmd` of draai `./build-apk.sh` in WSL2/Linux met Docker.
 
 ### Stap 2 · Upload in UniFi Connect
@@ -42,3 +42,11 @@ Open **UniFi Connect** op je UniFi Console → kies je **`UC-Display21`** → **
 1. De app start op de `UC-Display21` en zoekt Eva automatisch op je netwerk.
 2. Tik op jouw Eva-server (of kies **Handmatig adres / URL**).
 3. Voer de koppelcode of 1-jaar Hoofdscherm-URL (`🖥️ Hoofdscherm` in Eva) éénmalig in — de sessie blijft 365 dagen bewaard.
+
+### Bestaande koppeling behouden bij een APK-update
+
+1. Bewaar de APK die werkelijk bij de bestaande installatie hoort. Bouw de kandidaat met dezelfde bewaarde ondertekeningssleutel. Een nieuw debugcertificaat is niet geschikt, ook niet als de pakketnaam en de versie kloppen.
+2. Vergelijk beide bestanden met `bash verify-apk-upgrade.sh oude.apk nieuwe.apk` (Android build-tools 34.0.0). De controle valideert de twee handtekeningen voor Android 9, de pakketnaam en een oplopende versie, zonder een apparaat aan te raken.
+3. Pas na een geslaagde vergelijking: gebruik de normale UniFi-update zonder eerst de app te verwijderen. De Android 9-emulatortest gebruikt dezelfde tijdelijke ondertekening voor beide versies en controleert de behouden bestemming, HTTPS-aanmelding en microfoontoestemming.
+
+Bij verschillende certificaten: **niet verwijderen** om de update te forceren. Gebruik zo mogelijk de oorspronkelijke sleutel voor een nieuwe kandidaat. Als die niet meer bestaat, is een afzonderlijk migratiemoment met opnieuw koppelen nodig. Bewaar eerst de vorige APK en controleer de herstelroute. De publieke GitHub-versie 2 en de vroege GitHub-kandidaat voor versie 3 zijn onder verschillende sleutels uitgegeven.

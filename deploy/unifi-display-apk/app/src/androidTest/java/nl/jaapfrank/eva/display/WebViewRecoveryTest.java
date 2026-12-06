@@ -7,7 +7,9 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Debug;
 import android.os.SystemClock;
-import android.webkit.CookieManager;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
 import android.webkit.WebView;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
@@ -57,12 +59,36 @@ public class WebViewRecoveryTest {
             assertNull("automatic retries must stop after the burst", activeView(activity));
             SystemClock.sleep(200L);
         }
-        AtomicReference<String> cookie = new AtomicReference<>();
-        instrumentation.runOnMainSync(() -> cookie.set(CookieManager.getInstance().getCookie(ORIGIN)));
-        assertNotNull(cookie.get());
-        assertTrue(cookie.get().contains("eva_fixture=paired"));
+        // Verify the live HTTPS cookie by loading the no-cache paired page again,
+        // not via CookieManager while there is deliberately no WebView left.
+        clickNativeButton(activity, "Kies Eva-server");
+        clickNativeButton(activity, "Terug naar Eva");
+        assertNotSame(third, waitForPairedView(activity, third));
         assertTrue(Debug.getPss() > 0L);
         android.util.Log.i("EvaFixture", "appPssKib before=" + initialAppPss + " after=" + Debug.getPss());
+    }
+
+    private void clickNativeButton(MainActivity activity, String label) {
+        instrumentation.runOnMainSync(() -> {
+            Button button = findButton(activity.getWindow().getDecorView(), label);
+            assertNotNull("missing native control: " + label, button);
+            assertTrue(button.performClick());
+        });
+    }
+
+    private static Button findButton(View view, String label) {
+        if (!view.isShown()) return null;
+        if (view instanceof Button && label.contentEquals(((Button) view).getText())) {
+            return (Button) view;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                Button result = findButton(group.getChildAt(i), label);
+                if (result != null) return result;
+            }
+        }
+        return null;
     }
 
     private void crashFixtureRenderer(WebView view) {

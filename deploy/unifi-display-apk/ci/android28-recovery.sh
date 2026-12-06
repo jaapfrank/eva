@@ -5,7 +5,6 @@ MODULE="$GITHUB_WORKSPACE/deploy/unifi-display-apk"
 BASE="${RUNNER_TEMP}/eva-unifi-legacy"
 FIXTURE="$(mktemp -d)"
 PKG=nl.jaapfrank.eva.display
-APK_SIGNER="$ANDROID_HOME/build-tools/34.0.0/apksigner"
 AAPT="$ANDROID_HOME/build-tools/34.0.0/aapt2"
 SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit)
 "$SDKMANAGER" "platforms;android-33" "build-tools;34.0.0"
@@ -26,17 +25,24 @@ echo "Baseline: $(meta "$legacy")"
 echo "Candidate: $(meta "$candidate")"
 [[ "$(meta "$legacy")" == *"name='$PKG' versionCode='2'"* ]]
 [[ "$(meta "$candidate")" == *"name='$PKG' versionCode='3'"* ]]
-signer() {
-    "$APK_SIGNER" verify --print-certs "$1" | awk -F ': ' '/Signer #1 certificate SHA-256 digest:/ {print $2}'
-}
-legacy_signer="$(signer "$legacy")"
-[[ -n "$legacy_signer" && "$legacy_signer" == "$(signer "$candidate")" ]]
+bash "$MODULE/verify-apk-upgrade.sh" "$legacy" "$candidate"
+# Validate the negative path with a second disposable key; neither APK is deployed outside this runner.
+keytool -genkeypair -keystore "$FIXTURE/other.p12" -storepass fixture-only -keypass fixture-only \
+    -alias fixture -keyalg RSA -keysize 2048 -validity 1 -dname "CN=Emulator Test" >/dev/null 2>&1
+"$ANDROID_HOME/build-tools/34.0.0/apksigner" sign --ks "$FIXTURE/other.p12" \
+    --ks-pass pass:fixture-only --key-pass pass:fixture-only --out "$FIXTURE/wrong-signer.apk" "$candidate"
+if bash "$MODULE/verify-apk-upgrade.sh" "$legacy" "$FIXTURE/wrong-signer.apk" >"$FIXTURE/preflight.log" 2>&1; then
+    echo "Expected a different signer to be rejected." >&2
+    exit 1
+fi
+grep -Fq 'Signing certificates differ.' "$FIXTURE/preflight.log"
+echo "Verified: mismatched signer rejected without touching the emulator."
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=10.0.2.2' \
     -addext 'subjectAltName=IP:10.0.2.2' -keyout "$FIXTURE/key.pem" -out "$FIXTURE/cert.pem" 2>/dev/null
 python3 "$MODULE/ci/https_kiosk_fixture.py" "$FIXTURE" &
 fixture_pid=$!
-trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
+trap 'adb logcat -d -s EvaDisplay:W EvaFixture:I "*:S" || true; kill "$fixture_pid" 2>/dev/null || true' EXIT
 
 adb install -g "$legacy"
 adb shell run-as "$PKG" mkdir -p shared_prefs
@@ -58,4 +64,3 @@ adb install -r "$candidate"
 adb install -t "$testapk"
 adb shell am instrument -w "$PKG.test/androidx.test.runner.AndroidJUnitRunner" | tee "$FIXTURE/test-result"
 grep -Eq 'OK \(1 test\)' "$FIXTURE/test-result"
-adb logcat -d -s EvaDisplay:W EvaFixture:I '*:S'

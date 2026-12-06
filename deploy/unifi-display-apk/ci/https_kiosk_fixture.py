@@ -23,6 +23,7 @@ class Fixture(BaseHTTPRequestHandler):
         if not paired and not (root / "existing-session-only").exists():
             self.send_header("Set-Cookie", "eva_fixture=paired; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=3600")
         self.send_header("Content-Type", "text/html")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         if paired:
             self.wfile.write(b"<title>Eva fixture paired</title>")

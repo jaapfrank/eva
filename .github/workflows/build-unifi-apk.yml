@@ -107,10 +107,10 @@ jobs:
           sha256sum dist/eva-unifi-connect-display.apk
           echo "UniFi Connect permission audit passed."
 
-      - name: Upload installable UniFi Connect APK artifact
+      - name: Upload test-only UniFi Connect APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: eva-unifi-connect-display-apk
+          name: eva-unifi-connect-display-apk-test
           path: deploy/unifi-display-apk/dist/eva-unifi-connect-display.apk
           retention-days: 90
           if-no-files-found: error
