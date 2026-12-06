@@ -348,3 +348,32 @@ test('local owner accepts IPv6 loopback ::1 when bound to ::1', {timeout:4000}, 
     await Promise.all([new Promise(r=>proxy.close(r)),new Promise(r=>upstream.close(r))]);
   }
 });
+
+test('private task list stays reachable through the local owner cockpit', {timeout: 4000}, async () => {
+  const calls = [];
+  const upstream = http.createServer((req, res) => {
+    calls.push([req.url, req.headers.authorization]);
+    res.writeHead(200, {'content-type': 'application/json', 'cache-control': 'no-store'});
+    res.end(JSON.stringify({items: [{title: 'Eigen privéopdracht'}]}));
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const proxy = createLocalOwner({token: 'synthetic-owner-auth', port: 0, upstreamPort: upstream.address().port});
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  const url = `http://127.0.0.1:${proxy.address().port}/internal/v1/dashboard/work`;
+  try {
+    const blocked = await fetch(url, {headers: {'sec-fetch-site': 'cross-site'}});
+    assert.equal(blocked.status, 403);
+    await blocked.text();
+    const allowed = await fetch(url, {headers: {'sec-fetch-site': 'same-origin'}});
+    assert.equal(allowed.status, 200);
+    assert.deepEqual(await allowed.json(), {items: [{title: 'Eigen privéopdracht'}]});
+    assert.deepEqual(calls, [['/internal/v1/dashboard/work', 'Bearer synthetic-owner-auth']]);
+  } finally {
+    proxy.closeAllConnections();
+    upstream.closeAllConnections();
+    proxy.close();
+    upstream.close();
+  }
+});
