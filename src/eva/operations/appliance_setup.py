@@ -8507,7 +8507,7 @@ class ApplianceSetupService:
                 )
 
         threading.Thread(target=_worker, daemon=True, name="eva-voice-core-turn").start()
-        fast_window_s = float(os.environ.get("EVA_VOICE_FAST_ACK_SECONDS", "2.6"))
+        fast_window_s = float(os.environ.get("EVA_VOICE_FAST_ACK_SECONDS", "4.5"))
         if done_ev.wait(timeout=max(0.4, fast_window_s)):
             res_done = result_box[0] if result_box else {}
             return (str(res_done.get("reply_text") or "").strip() or no_reply)

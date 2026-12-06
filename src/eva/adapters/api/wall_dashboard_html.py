@@ -2021,10 +2021,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   function stopWallLiveCall(statusText) {
-    if (wallLiveIdleTimer) {
-      clearInterval(wallLiveIdleTimer);
-      wallLiveIdleTimer = null;
-    }
+    if (wallLiveIdleTimer) { clearInterval(wallLiveIdleTimer); wallLiveIdleTimer = null; }
     const sess = wallLiveSession;
     wallLiveSession = null;
     evaSpeaking = false;
@@ -2032,6 +2029,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (sess) {
       if (sess.connectTimer) clearTimeout(sess.connectTimer);
       if (sess.delegationPoller) clearTimeout(sess.delegationPoller);
+      if (sess.postWakeCap) { try { sess.postWakeCap.abort(); } catch (_e) {} sess.postWakeCap = null; }
       try { if (sess.dc) sess.dc.close(); } catch (_e) {}
       try { if (sess.pc) sess.pc.close(); } catch (_e) {}
       try { if (sess.stream) sess.stream.getTracks().forEach((t) => t.stop()); } catch (_e) {}
@@ -2064,23 +2062,15 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
   async function startWallLiveCall({ wokenByVoice = false, initialPrompt = '' } = {}) {
     if (wallLiveOpening) return;
-    if (wallLiveSession) {
-      stopWallLiveCall();
-      return;
-    }
+    if (wallLiveSession) { stopWallLiveCall(); return; }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      showEvaReply('Microfoon is alleen beschikbaar via HTTPS (:8766) of de UniFi Display APK.');
-      return;
+      showEvaReply('Microfoon is alleen beschikbaar via HTTPS (:8766) of de UniFi Display APK.'); return;
     }
     if (typeof RTCPeerConnection !== 'function') {
-      showEvaReply('WebRTC wordt niet ondersteund op deze browser.');
-      return;
+      showEvaReply('WebRTC wordt niet ondersteund op deze browser.'); return;
     }
     touchActivity();
-    if (currentSpeechAudio) {
-      try { currentSpeechAudio.pause(); } catch (_e) {}
-      currentSpeechAudio = null;
-    }
+    if (currentSpeechAudio) { try { currentSpeechAudio.pause(); } catch (_e) {} currentSpeechAudio = null; }
     stopWakeWordSentinel();
 
     $('eva-orb-btn').classList.add('active');
@@ -2132,7 +2122,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       initialPrompt: String(initialPrompt || '').trim(),
       userBuf: String(initialPrompt || '').trim(),
       evaBuf: '',
-      connectTimer: null
+      connectTimer: null,
+      postWakeCap: (wokenByVoice && !String(initialPrompt || '').trim() && window.createEvaPostWakeCapture) ? window.createEvaPostWakeCapture(stream) : null
     };
     wallLiveSession = sess;
     touchWallLiveActivity();
@@ -2177,8 +2168,13 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       sess.connected = true;
       touchWallLiveActivity();
       if (!sess.initialPrompt) {
-        if (wokenByVoice) playWakeChime('ready');
-        $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt na 5s stilte)';
+        const flushed = Boolean(sess.postWakeCap && window.flushEvaPostWakeCapture && window.flushEvaPostWakeCapture(sess.postWakeCap, (txt) => {
+          if (wallLiveSession !== sess || sess.inFlightAssistantTurn) return;
+          sess.initialPrompt = txt; sess.userBuf = txt; sess.initialSent = false; sendInitialPromptOnce();
+        }));
+        sess.postWakeCap = null;
+        if (wokenByVoice && !flushed) playWakeChime('ready');
+        $('eva-voice-status').textContent = flushed ? '🎙️ Verwerkt wat je net zei…' : '🟢 ChatGPT Live luistert — praat maar! (stopt na 5s stilte)';
         return;
       }
       sess.inFlightAssistantTurn = true;

@@ -622,12 +622,28 @@ class LocalDutchWakeWordDaemon:
         latency_ms = round((time.monotonic() - t0) * 1000)
         if "detected" in res:
             detected = bool(res.get("detected"))
+            remainder = str(res.get("remainder_nl") or "").strip()
+            if detected and not remainder:
+                kw_end_ms = int(res.get("keyword_end_ms") or 0)
+                dur_ms = int(res.get("audio_duration_ms") or (len(raw_pcm) * 1000 // 32000))
+                if dur_ms - kw_end_ms >= 420:
+                    start_ms = max(0, kw_end_ms - 120)
+                    start_byte = (start_ms * 32) & ~1
+                    tail_pcm = raw_pcm[start_byte:]
+                    has_tail, _ = self._silero_vad_trim_pcm16(tail_pcm)
+                    if has_tail and len(tail_pcm) >= 6400:
+                        stt = self.transcribe_pcm16_b64(base64.b64encode(tail_pcm).decode("ascii"))
+                        cand = str(stt.get("transcript") or "").strip()
+                        cand = re.sub(r"^(?:h[eé]y?|hoi|hallo|ok[eé])?\s*(?:eva|efa)\b[\s,!.:?-]*", "", cand, flags=re.IGNORECASE).strip()
+                        if len(cand) >= 3:
+                            remainder = cand
+                            latency_ms = round((time.monotonic() - t0) * 1000)
             return {
                 "ok": bool(res.get("ok", True)),
                 "detected": detected,
                 "engine": str(res.get("engine") or getattr(self, "_engine_name", "rust-sherpa-kws-3.3m")),
                 "wake_phrase": str(res.get("wake_phrase") or "") if detected else "",
-                "remainder_nl": str(res.get("remainder_nl") or ""),
+                "remainder_nl": remainder,
                 "sleep_requested": bool(res.get("sleep_requested")),
                 "latency_ms": latency_ms,
             }
