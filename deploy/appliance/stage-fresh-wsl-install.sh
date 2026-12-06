@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Stage a new copy beside the target; never overwrite existing Eva files.
+set -euo pipefail
+
+src="$(realpath -e -- "${1:?Eva source directory required}")"
+target="${2:?Eva installation directory required}"
+parent="$(dirname -- "$target")"
+if [[ ! -d "$parent" || -e "$target" || -L "$target" ]]; then
+  printf '%s\n' "Eva staat al op dit pad of het bovenliggende pad ontbreekt. Gebruik de updater of lokaal herstel; geen bestanden gewijzigd." >&2
+  exit 1
+fi
+if [[ ! -f "$src/deploy/appliance/firstboot-install-eva.sh" ]]; then
+  printf '%s\n' "Eva-installatiebron ontbreekt; geen bestanden gewijzigd." >&2
+  exit 1
+fi
+if ! command -v git >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update && apt-get install -y git
+fi
+staged="$(mktemp -d -- "$parent/.eva-fresh.XXXXXXXX")"
+trap 'rm -rf -- "$staged"' EXIT
+
+if [[ -e "$src/.git" ]]; then
+  # The source checkout is read-only. Check out its exact committed tree, not
+  # local work, not a mutable remote ref, and never run a checkout hook.
+  origin="$(git -c safe.directory="$src" -C "$src" remote get-url origin 2>/dev/null || true)"
+  git -c safe.directory="$src" -c core.hooksPath=/dev/null clone --no-hardlinks --branch main \
+    --config core.autocrlf=false -- "$src" "$staged"
+  git -C "$staged" remote set-url origin "${origin:-https://github.com/jaapfrank/eva.git}"
+else
+  # Exported USB/ZIP trees remain directly installable without an extra fetch.
+  tar -C "$src" --exclude='.git' --exclude='deploy/appliance/eva-usb-output' \
+    --exclude='__pycache__' --exclude='.pytest_cache' --exclude='*.egg-info' -cf - . |
+    tar -C "$staged" -xf -
+  find "$staged" -type f -name '*.sh' -exec sed -i 's/\r$//' {} +
+fi
+for entry in firstboot-install-eva.sh update-eva.sh; do
+  [[ -f "$staged/deploy/appliance/$entry" && ! -L "$staged/deploy/appliance/$entry" ]]
+done
+# Refuse a concurrent installation that appeared during staging as well.
+mv -nT -- "$staged" "$target"
+if [[ -e "$staged" ]]; then
+  printf '%s\n' "Er is intussen een installatie verschenen; geen bestanden overschreven." >&2
+  exit 1
+fi
+printf '%s\n' "Eva-bron klaargezet zonder bestaande bestanden te overschrijven."

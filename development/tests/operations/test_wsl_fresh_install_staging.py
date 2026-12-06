@@ -1,0 +1,85 @@
+"""Prove the shell entry point never deletes an existing WSL installation."""
+from pathlib import Path
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[3]
+STAGER = ROOT / "deploy/appliance/stage-fresh-wsl-install.sh"
+
+
+def git(repo, *args):
+    return subprocess.check_output(
+        ["git", "-C", str(repo), "-c", "user.name=Eva fixture",
+         "-c", "user.email=fixture@example.invalid", *args],
+        text=True,
+    ).strip()
+
+
+def archive(root, source_name="source with ' space"):
+    source = root / source_name
+    scripts = source / "deploy/appliance"
+    scripts.mkdir(parents=True)
+    (scripts / "firstboot-install-eva.sh").write_bytes(b"#!/bin/bash\r\n")
+    (scripts / "update-eva.sh").write_bytes(b"#!/bin/bash\r\n")
+    (source / "sentinel.txt").write_text(source_name)
+    return source
+
+
+def stage(source, target):
+    return subprocess.run(["bash", str(STAGER), str(source), str(target)],
+                          capture_output=True, timeout=15, check=False)
+
+
+def test_git_stages_main_without_rewriting_source_or_copying_work_in_progress(tmp_path):
+    source = archive(tmp_path)
+    git(source, "init", "-q", "-b", "main")
+    git(source, "add", ".")
+    git(source, "commit", "-qm", "fresh fixture")
+    main = git(source, "rev-parse", "HEAD")
+    git(source, "checkout", "-qb", "local-edits")
+    (source / "sentinel.txt").write_text("committed on local branch")
+    git(source, "commit", "-qam", "local work")
+    before = git(source, "rev-parse", "HEAD")
+    (source / "sentinel.txt").write_text("uncommitted local work")
+    (source / "private.env").write_text("fixture only")
+    target = tmp_path / "install with spaces"
+    result = stage(source, target)
+    assert result.returncode == 0, result.stderr
+    assert git(target, "rev-parse", "HEAD") == main
+    assert git(target, "status", "--porcelain") == ""
+    assert git(source, "rev-parse", "HEAD") == before
+    assert (source / "sentinel.txt").read_text() == "uncommitted local work"
+    assert (source / "private.env").is_file() and not (target / "private.env").exists()
+
+
+def test_refuses_existing_or_symlink_target_and_cleans_failed_staging(tmp_path):
+    source = archive(tmp_path)
+    target = tmp_path / "existing"
+    target.mkdir()
+    original = target / ".uncommitted"
+    original.write_text("owner work")
+    redirect = tmp_path / "linked"
+    redirect.symlink_to(target, target_is_directory=True)
+    assert stage(source, target).returncode != 0
+    assert stage(source, redirect).returncode != 0
+    assert original.read_text() == "owner work"
+    assert sorted(target.iterdir()) == [original]
+    (source / "deploy/appliance/update-eva.sh").unlink()
+    never_created = tmp_path / "missing"
+    assert stage(source, never_created).returncode != 0
+    assert not never_created.exists()
+    assert not list(tmp_path.glob(".eva-fresh.*"))
+
+
+def test_parallel_archive_attempts_commit_exactly_one_complete_install(tmp_path):
+    sources = [archive(tmp_path, "one"), archive(tmp_path, "two")]
+    target = tmp_path / "target"
+    procs = [subprocess.Popen(["bash", str(STAGER), str(p), str(target)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE) for p in sources]
+    for proc in procs:
+        proc.communicate(timeout=15)
+    assert sorted(p.returncode for p in procs) == [0, 1]
+    winner = next(src.name for src, proc in zip(sources, procs) if proc.returncode == 0)
+    assert (target / "sentinel.txt").read_text() == winner
+    assert (target / "deploy/appliance/firstboot-install-eva.sh").read_bytes() == b"#!/bin/bash\n"
+    assert (target / "deploy/appliance/update-eva.sh").read_bytes() == b"#!/bin/bash\n"
+    assert not list(tmp_path.glob(".eva-fresh.*"))
