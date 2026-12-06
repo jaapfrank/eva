@@ -149,10 +149,27 @@ if __name__ == "__main__":
 EVA_RELEASE_EVIDENCE_PY
 }
 
+# EVA_RUNTIME_READINESS_BEGIN
 local_entrypoints_ready() {
-  curl -fsS --max-time 1 http://127.0.0.1:44710/healthz >/dev/null 2>&1 &&
-    curl -fsS --max-time 1 http://127.0.0.1:8765/pair >/dev/null 2>&1
+  curl -q -fsS --noproxy '*' --max-time 1 http://127.0.0.1:44710/healthz >/dev/null 2>&1 &&
+    curl -q -fsS --noproxy '*' --max-time 1 http://127.0.0.1:8765/pair >/dev/null 2>&1
 }
+
+source_commit_matches() {
+  local port="$1" expected="$2" observed
+  [[ "$expected" =~ ^[0-9a-f]{40}$ ]] || return 1
+  observed="$(curl -q -fsS --noproxy '*' --max-time 1 --write-out '\n%{http_code}' \
+    "http://127.0.0.1:$port/internal/v1/runtime/source-commit" 2>/dev/null)" || return 1
+  [ "$observed" = "$expected"$'\n200' ]
+}
+
+updated_entrypoints_ready() {
+  local expected="$1" wizard_deferred="$2"
+  local_entrypoints_ready &&
+    source_commit_matches 44710 "$expected" &&
+    { [ "$wizard_deferred" -eq 1 ] || source_commit_matches 8765 "$expected"; }
+}
+# EVA_RUNTIME_READINESS_END
 
 if [ "$CHECK_RELEASE_ONLY" -eq 1 ]; then
   [ "$CHECK_SOURCE_ONLY" -eq 0 ] && [ "$CHECK_READINESS_ONLY" -eq 0 ] && [ -n "$CUSTOM_REPO" ] ||
@@ -675,26 +692,13 @@ except Exception:
   fi
 fi
 
-# Do not call a checkout/API restart healthy until both local entrypoints answer.
-healthy=0
-for _wait_r in $(seq 1 20); do
-  if local_entrypoints_ready; then
-    healthy=1
-    break
-  fi
-  sleep 1
-done
-if [ "$healthy" -ne 1 ]; then
-  printf 'Eva versie %.12s staat op schijf, maar Core en Wizard zijn niet allebei bereikbaar. Vorige versie: %.12s. Geen automatische terugval uitgevoerd.\n' "$AFTER_SHA" "$BEFORE_SHA" >&2
-  exit 1
-fi
 # EVA_READY_STAMP_BEGIN
 write_appliance_ready_stamp() {
   local directory="$1" sha="$2" artifact="$3"
   [ -d "$directory" ] || return 0
   [ "${#sha}" -eq 40 ] && [[ "$sha" != *[!0-9a-f]* ]] || return 1
   case "$artifact" in
-    last-synced-commit.txt|last-known-healthy-commit.txt) ;;
+    last-synced-commit.txt|last-runtime-verified-commit.txt) ;;
     *) return 1 ;;
   esac
   local -a writer=(bash -c '
@@ -716,17 +720,36 @@ write_appliance_ready_stamp() {
 }
 # EVA_READY_STAMP_END
 
-mp_dir=/var/lib/eva2-local/work/model-providers
-write_appliance_ready_stamp "$mp_dir" "$AFTER_SHA" last-synced-commit.txt ||
-  { echo "Eva reageert, maar de gesynchroniseerde versie kon niet worden opgeslagen." >&2; exit 1; }
-# A reachable old Wizard is not proof of a new Wizard after --skip-wizard-restart.
-if [ "$SKIP_WIZARD_RESTART" -eq 0 ]; then
-  write_appliance_ready_stamp "$mp_dir" "$AFTER_SHA" last-known-healthy-commit.txt ||
-    { echo "Eva reageert, maar de laatst gezonde versie kon niet worden opgeslagen." >&2; exit 1; }
-  printf 'Eva op versie %.12s (was %.12s): Core en de koppelpagina reageren.\n' "$AFTER_SHA" "$BEFORE_SHA"
-else
-  printf 'Eva-bron %.12s gesynchroniseerd: Core en de bestaande koppelpagina reageren; nieuwe Wizard nog niet geverifieerd.\n' "$AFTER_SHA"
-fi
+# EVA_RUNTIME_GATE_BEGIN
+verify_and_record_appliance_runtime() {
+  local directory="$1" expected="$2" previous="$3" wizard_deferred="$4"
+  local healthy=0 wait_attempt
+  for wait_attempt in $(seq 1 20); do
+    if updated_entrypoints_ready "$expected" "$wizard_deferred"; then
+      healthy=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$healthy" -ne 1 ]; then
+    printf 'Eva versie %.12s staat op schijf, maar de vereiste draaiende versie kon niet worden bevestigd. Vorige bronversie: %.12s. Geen automatische terugval uitgevoerd.\n' "$expected" "$previous" >&2
+    return 1
+  fi
+  write_appliance_ready_stamp "$directory" "$expected" last-synced-commit.txt ||
+    { echo "Eva reageert, maar de gesynchroniseerde versie kon niet worden opgeslagen." >&2; return 1; }
+  if [ "$wizard_deferred" -eq 0 ]; then
+    # The older last-known-healthy marker was reachability-only, not version evidence.
+    write_appliance_ready_stamp "$directory" "$expected" last-runtime-verified-commit.txt ||
+      { echo "Eva reageert, maar de laatst gezonde versie kon niet worden opgeslagen." >&2; return 1; }
+    printf 'Eva op versie %.12s (was %.12s): Core en Wizard draaien deze versie.\n' "$expected" "$previous"
+  else
+    printf 'Eva-bron %.12s gesynchroniseerd: Core draait deze versie en de bestaande koppelpagina reageert; nieuwe Wizard nog niet geverifieerd.\n' "$expected"
+  fi
+}
+# EVA_RUNTIME_GATE_END
+
+verify_and_record_appliance_runtime /var/lib/eva2-local/work/model-providers \
+  "$AFTER_SHA" "$BEFORE_SHA" "$SKIP_WIZARD_RESTART" || exit 1
 
 # Extra diagnostics are informative, not a substitute for the readiness gate.
 if [ -n "${EVA_PY:-}" ] && [ -f "$EVA_REPO_DIR/src/tools/check_live_eva_reality.py" ]; then
