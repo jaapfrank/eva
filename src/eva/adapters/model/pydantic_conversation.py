@@ -2226,7 +2226,9 @@ class PydanticConversationModel:
                         calls={call.call_id: receipt_views[-1]}
                     )
                     user_prompt = None
-            agent = Agent(model_backend, instructions=instructions, retries=1)
+            # One request per provider scope and usage attestation. Recoverable
+            # no-output is retried by execute(), using a new journaled scope.
+            agent = Agent(model_backend, instructions=instructions, retries=0)
             try:
                 result = await agent.run(
                     user_prompt,
@@ -2240,7 +2242,7 @@ class PydanticConversationModel:
                         else None
                     ),
                     usage_limits=UsageLimits(
-                        request_limit=2,
+                        request_limit=1,
                         tool_calls_limit=1 if active_tools else None,
                         input_tokens_limit=(
                             self._resource_budget.max_input_tokens

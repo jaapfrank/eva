@@ -182,6 +182,13 @@ jobs:
             development/tests/test_local_face_identity.py \
             development/tests/test_background_model_journal.py
 
+      - name: Core multi-step, bounded retry and catalog regressions
+        env:
+          PYTHONPATH: src:.
+        run: |
+          .venv-ci/bin/pytest -q development/tests/model/test_pydantic_conversation_model.py \
+            -k 'wire_retries_reasoning_only or multistep_receipts_survive or contact_catalog_is_compact or contact_catalog_without'
+
       - name: Diff-aware Pyright typecheck (changed Python lines)
         if: github.event_name == 'pull_request'
         env:

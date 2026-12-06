@@ -356,6 +356,41 @@ def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str,
     }
 
 
+def _recent_core_failure_events() -> int | None:
+    """Count readable Core failure records; no journal evidence is not a clean run."""
+    rc, output, error = _run(
+        ["journalctl", "-u", "eva2-local-core.service", "--since", "15 minutes ago",
+         "--no-pager", "--output=json"]
+    )
+    if rc != 0 or error or not output:
+        return None
+
+    failures = 0
+    for line in output.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            return None
+        message = entry.get("MESSAGE") if isinstance(entry, dict) else None
+        if not isinstance(message, str):
+            return None
+        text = re.sub(r"^(?:WARNING|ERROR|CRITICAL):eva[\w.]*:", "", message)
+        if re.match(r"^conversation_model_failure \{", text) or re.match(
+            r"^(?:pydantic_ai\.exceptions\.)?UnexpectedModelBehavior:", text
+        ):
+            failures += 1
+        elif text.startswith("{"):
+            try:
+                event = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get("event") in (
+                "conversation_http_failure", "conversation_stream_failure"
+            ):
+                failures += 1
+    return failures
+
+
 def check_brain_and_persona(repo_root: Path, runtime_root: Path) -> dict[str, Any]:
     issues: list[str] = []
     char_p = runtime_root / "work" / "model-providers" / "eva-character-live.json"
@@ -366,27 +401,18 @@ def check_brain_and_persona(repo_root: Path, runtime_root: Path) -> dict[str, An
     if cam_p.is_file() and "IJZEREN DOORTASTENDHEIDS-WET" in cam_p.read_text(encoding="utf-8", errors="replace"):
         issues.append("IJZEREN DOORTASTENDHEIDS-WET (1.252 tok) drukt persoonlijkheid weg (#73)")
 
-    pc_p = repo_root / "src" / "eva" / "adapters" / "model" / "pydantic_conversation.py"
-    if pc_p.is_file() and "Agent(model_backend, instructions=instructions, retries=0)" in pc_p.read_text(encoding="utf-8", errors="replace"):
-        issues.append("pydantic_conversation.py heeft nog retries=0 (UnexpectedModelBehavior #73)")
-
-    rc, j_out, _ = _run(
-        ["journalctl", "-u", "eva2-local-core.service", "--since", "15 minutes ago", "--no-pager"]
-    )
-    core_crashes = 0
-    if rc == 0:
-        for ln in j_out.splitlines():
-            if "UnexpectedModelBehavior" in ln or "conversation_stream_failure" in ln:
-                core_crashes += 1
-    if core_crashes > 0:
-        issues.append(f"eva2-local-core had {core_crashes} model-crash(es) in laatste 15m (#73)")
+    failures = _recent_core_failure_events()
+    if failures is None:
+        issues.append("Core-journal van laatste 15m ontbreekt of is niet leesbaar; status onbekend (#73)")
+    elif failures:
+        issues.append(f"eva2-local-core logde {failures} gespreksfout(en) in laatste 15m (#73)")
 
     return {
         "ok": not issues,
         "label": "Brein & Persoonlijkheid",
-        "summary": "Karakter actief & 0 recente Core-crashes" if not issues else "; ".join(issues[:2]),
+        "summary": "Karakter actief & 0 gespreksfouten in leesbaar Core-journal" if not issues else "; ".join(issues[:2]),
         "issues": issues,
-        "metrics": {"character_live": char_p.is_file(), "core_crashes_15m": core_crashes},
+        "metrics": {"character_live": char_p.is_file(), "core_failure_events_15m": failures},
     }
 
 
