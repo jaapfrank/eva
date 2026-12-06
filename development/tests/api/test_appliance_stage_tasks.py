@@ -1,6 +1,7 @@
-"""The paired Stage and wall never pull private delegated-worker task details."""
+"""Shared task views expose status without unbound conversation or tool content."""
 
 from pathlib import Path
+import time
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -14,8 +15,15 @@ def test_stage_and_wall_use_local_tasks_without_worker_backend(tmp_path: Path, m
     service = _service(tmp_path)
     client = _paired_client(service)
     hub = service._integration_hub()
-    visible = hub.start_task_entry(prompt="Zichtbare schermopdracht", channel="Live Gesprek")
-    hub.finish_task_entry(visible, outcome="Zichtbaar resultaat")
+    visible = hub.start_task_entry(prompt="PrivateFixtureQuestion", channel="PrivateFixtureChannel")
+    step_id, _ = hub.begin_task_step(
+        tool_name="home_assistant_request", arguments={"path": "PrivateFixtureArgs"}, task_id=visible,
+    )
+    hub.complete_task_step(step_id, tool_name="home_assistant_request",
+                           arguments={"path": "PrivateFixtureArgs"},
+                           result={"ok": True, "detail": "PrivateFixtureStep"}, elapsed_ms=1200)
+    hub.finish_task_entry(visible, outcome="PrivateFixtureResult")
+    service._active_foreground_work = (time.monotonic() - 3, "PrivateFixtureForeground")
     hidden = ("work_123456789abc", "tsk_bg_synthetic")
     for item in hidden:
         hub.start_task_entry(prompt="Privé achtergrondtest", channel="synthetic", task_id=item)
@@ -38,12 +46,22 @@ def test_stage_and_wall_use_local_tasks_without_worker_backend(tmp_path: Path, m
         assert [x["task_id"] for x in tasks["items"]] == [visible]
         assert tasks["active_count"] == 0
         assert "Onzichtbare testuitkomst" not in response.text
+        assert "PrivateFixture" not in response.text
+        assert tasks["items"][0]["prompt"] == "Opdracht"
+        assert tasks["items"][0]["status"] == "completed"
+        assert tasks["items"][0]["steps"] == [{"label": "Stap 1", "state": "done", "ok": True}]
+
+    live = client.post("/internal/v1/appliance/living/proactive/poll", json={"since_ms": 1})
+    assert live.status_code == 200 and live.json()["active_work"]["running"]
+    assert "PrivateFixture" not in live.text
 
     answer = service._fastpath._try_fast_system_and_status_turn(
         "laat alle opdrachten zien", "laat alle opdrachten zien", owner_name="Fixture",
     )
     assert answer is not None
-    assert "Zichtbare schermopdracht" in answer["reply_text"]
+    assert "1 afgerond" in answer["reply_text"]
+    assert answer["open_spatial_tab"] == "opdrachten"
+    assert "PrivateFixture" not in answer["reply_text"]
     assert "Privé achtergrondtest" not in answer["reply_text"]
     assert hub.task_ledger_file.read_bytes() == before
 
@@ -52,6 +70,19 @@ def test_stage_and_wall_use_local_tasks_without_worker_backend(tmp_path: Path, m
     assert clear.json()["remaining"] == 0
     assert clear.json()["stage"]["tasks"]["items"] == []
     assert {row["task_id"] for row in hub.get_task_ledger()["items"]} == set(hidden)
+
+
+
+def test_status_query_excludes_its_own_turn_without_projecting_the_original_text(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    hub = service._integration_hub()
+    text = "Laat alle opdrachten zien"
+    hub.start_task_entry(prompt=text, channel="synthetic", task_id="synthetic fixture")
+    assert hub.get_task_ledger(stage_only=True, exclude_prompt=text)["items"] == []
+    projected = hub.get_task_ledger(stage_only=True)["items"][0]
+    assert projected["task_id"].startswith("stage_") and "synthetic" not in projected["task_id"]
+    assert projected["status"] == "running"
+    assert hub.get_task_ledger()["items"][0]["prompt"] == text
 
 
 def test_scoped_core_owner_work_is_still_available_without_stage_pool() -> None:

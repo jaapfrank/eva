@@ -8376,7 +8376,7 @@ class ApplianceSetupService:
         }
 
     def _recent_voice_work(self, *, max_items: int) -> list[dict[str, Any]]:
-        """Return the most recent substantive tasks from the live task ledger (worker tasks first)."""
+        """Return recent status-only tasks for a shared voice view."""
         try:
             items = self._integration_hub().get_task_ledger(stage_only=True).get("items") or []
             picked: list[dict[str, Any]] = []
@@ -8392,11 +8392,9 @@ class ApplianceSetupService:
                         "prompt": str(it.get("prompt") or "")[:180],
                         "outcome": str(it.get("outcome") or "")[:300],
                         "steps": n_steps,
-                        "worker": str(it.get("channel") or "") == "🛠️ Zelfstandig werk",
                     }
                 )
-            picked.sort(key=lambda w: 0 if w["worker"] else 1)
-            return [{k: v for k, v in w.items() if k != "worker"} for w in picked[:max_items]]
+            return picked[:max_items]
         except Exception:
             return []
 
@@ -9669,7 +9667,7 @@ class ApplianceSetupService:
             {
                 "running": True,
                 "elapsed_s": max(1, int(round(time.monotonic() - float(active_fg[0])))),
-                "label": str(active_fg[1]),
+                "label": "Eva voert een opdracht uit",
                 "latest_step": latest_step_now,
             }
             if isinstance(active_fg, tuple) and len(active_fg) == 2

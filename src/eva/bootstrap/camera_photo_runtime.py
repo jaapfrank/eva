@@ -458,17 +458,6 @@ class CameraPhotoConversationActions:
                         + ", ".join(eng_files)
                     )
 
-            tl_file = mp_dir / "task-ledger.json"
-            tl_raw = _read_json_mtime_cached(tl_file)
-            if isinstance(tl_raw, dict):
-                tl_rows = [
-                    f"'{str(t.get('prompt') or '')[:70]}' -> {t.get('status')}"
-                    for t in (tl_raw.get("tasks") or [])
-                    if isinstance(t, dict) and t.get("prompt") and t.get("status") != "running"
-                ][:4]
-                if tl_rows:
-                    lines.append("Jouw meest recente afgeronde opdrachten: " + " ; ".join(tl_rows))
-
             cg_file = mp_dir / "connection-goals.json"
             cg_raw = _read_json_mtime_cached(cg_file)
             if isinstance(cg_raw, dict):
