@@ -204,7 +204,7 @@ def check_resources_idle_budget(max_total_rss_mb: int) -> dict[str, Any]:
             continue
         eva_rss_kb += rss_kb
         proc_count += 1
-        if "faster_whisper" in cmd or "vosk-model-small" in cmd:
+        if "faster_whisper" in cmd or "vosk-model-small" in cmd or "wake-worker" in cmd:
             wake_cpu += cpu
             wake_rss_mb += rss_kb / 1024.0
 

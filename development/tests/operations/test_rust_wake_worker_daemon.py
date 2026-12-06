@@ -1,0 +1,97 @@
+"""Unit tests for native Rust/ONNX wake-word daemon integration (#77)."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import struct
+from pathlib import Path
+from unittest import mock
+
+from eva.operations.appliance_fastpath import LocalDutchWakeWordDaemon
+from tools import check_live_eva_reality
+
+
+class _FakeRustWorkerProc:
+    def __init__(self, responses: list[dict[str, object]]) -> None:
+        self._responses = list(responses)
+        self.stdin = io.StringIO()
+        self.stdout = self
+        self.pid = 424242
+
+    def poll(self) -> None:
+        return None
+
+    def readline(self) -> str:
+        if not self._responses:
+            return ""
+        return json.dumps(self._responses.pop(0)) + "\n"
+
+    def terminate(self) -> None:
+        pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+
+def test_stdlib_peak_gate_rejects_silence_and_passes_speech() -> None:
+    silent_pcm = b"\x00\x00" * 3200
+    has_speech, out = LocalDutchWakeWordDaemon._silero_vad_trim_pcm16(silent_pcm)
+    assert has_speech is False
+    assert out == b""
+
+    quiet_pcm = struct.pack("<3200h", *([200, -200] * 1600))
+    has_speech, out = LocalDutchWakeWordDaemon._silero_vad_trim_pcm16(quiet_pcm)
+    assert has_speech is False
+    assert out == b""
+
+    loud_pcm = struct.pack("<3200h", *([4000, -4000] * 1600))
+    has_speech, out = LocalDutchWakeWordDaemon._silero_vad_trim_pcm16(loud_pcm)
+    assert has_speech is True
+    assert out == loud_pcm
+
+
+def test_check_pcm16_b64_handles_rust_wake_worker_protocol(tmp_path: Path) -> None:
+    daemon = LocalDutchWakeWordDaemon(tmp_path, auto_warm=False)
+    fake_proc = _FakeRustWorkerProc(
+        [
+            {
+                "ok": True,
+                "detected": True,
+                "engine": "rust-sherpa-kws-3.3m",
+                "vad": True,
+                "wake_phrase": "hey eva",
+                "keyword_id": "hey_eva",
+                "sleep_requested": False,
+                "latency_ms": 22,
+            }
+        ]
+    )
+    daemon._proc = fake_proc  # type: ignore[assignment]
+    daemon._proc_is_rust = True
+    daemon._engine_name = "rust-sherpa-kws-3.3m"
+
+    loud_pcm = struct.pack("<3200h", *([4500, -4500] * 1600))
+    b64 = base64.b64encode(loud_pcm).decode("ascii")
+    res = daemon.check_pcm16_b64(b64)
+    assert res["ok"] is True
+    assert res["detected"] is True
+    assert res["engine"] == "rust-sherpa-kws-3.3m"
+    assert res["wake_phrase"] == "hey eva"
+    assert res["sleep_requested"] is False
+
+
+def test_reality_check_counts_rust_wake_worker_resources() -> None:
+    ps_output = (
+        "  PID %CPU   RSS ARGS\n"
+        "  101  1.5 51200 /usr/local/bin/eva-edge-rs wake-worker --model-dir /var/lib/eva2-local/wakeword/sherpa/kws\n"
+        "  102  0.2  2300 /usr/local/bin/eva-edge-rs owner-proxy\n"
+    )
+    with (
+        mock.patch.object(check_live_eva_reality, "_run", side_effect=[(0, ps_output, ""), (0, "", "")]),
+    ):
+        res = check_live_eva_reality.check_resources_idle_budget(max_total_rss_mb=2600)
+    assert res["ok"] is True
+    assert res["metrics"]["wake_rss_mb"] == 50.0
+    assert res["metrics"]["wake_cpu_pct"] == 1.5

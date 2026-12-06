@@ -354,7 +354,7 @@ jobs:
 
       - name: Build & test Rust workspace (`eva-edge-rs` + `eva-native-rs`)
         run: |
-          NATIVE_SRC_SHA=$(for f in native/Cargo.toml native/Cargo.lock native/eva-edge-rs/Cargo.toml native/eva-edge-rs/src/main.rs native/eva-native-rs/Cargo.toml native/eva-native-rs/src/lib.rs; do printf '%s:' "$f"; tr -d '\r' < "$f" | sha256sum | awk '{print $1}'; done | sha256sum | awk '{print $1}')
+          NATIVE_SRC_SHA=$(for f in native/Cargo.toml native/Cargo.lock native/eva-edge-rs/Cargo.toml native/eva-edge-rs/src/main.rs native/eva-edge-rs/src/wake_worker.rs native/eva-native-rs/Cargo.toml native/eva-native-rs/src/lib.rs; do printf '%s:' "$f"; tr -d '\r' < "$f" | sha256sum | awk '{print $1}'; done | sha256sum | awk '{print $1}')
           cd native
           cargo test --workspace --locked
           cargo build --release --workspace --locked
