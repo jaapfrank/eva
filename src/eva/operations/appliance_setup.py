@@ -7101,10 +7101,7 @@ class ApplianceSetupService:
 
         turn_task_id = ""
         if not _stream_task_id and self._should_log_as_task(raw_text):
-            turn_task_id = self._integration_hub().start_task_entry(
-                prompt=raw_text,
-                channel=turn_channel,
-            )
+            turn_task_id = self._integration_hub().start_task_entry(prompt=raw_text)
 
         # 0. Pre-LLM AES-256-GCM Vault interception (/kluis <id> <geheim> NEVER touches LLM or logs!)
         if raw_text and re.match(r"^/(?:kluis|wachtwoord)(?:\s|$)", raw_text.strip(), flags=re.IGNORECASE):
@@ -9305,12 +9302,11 @@ class ApplianceSetupService:
 
         raw_text = str(payload.get("text") or payload.get("message") or "").strip()
         self._record_active_voice_client(payload.get("client_id"))
-        stream_channel = str(payload.get("channel") or "💬 Gesprek")
         state = self._load_state()
         owner_nm = str(state["profile"].get("owner_name") or "Jaap")
         q: SimpleQueue[dict[str, Any] | None] = SimpleQueue()
         stream_task_id = (
-            self._integration_hub().start_task_entry(prompt=raw_text, channel=stream_channel)
+            self._integration_hub().start_task_entry(prompt=raw_text)
             if self._should_log_as_task(raw_text) and not bool(payload.get("preset_id"))
             else ""
         )
