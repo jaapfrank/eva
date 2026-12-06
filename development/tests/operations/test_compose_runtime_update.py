@@ -99,3 +99,50 @@ def test_restores_a_previous_ready_status_not_just_process_liveness(stub, monkey
     monkeypatch.setattr(stack, "ready", lambda: stack.active == _BASE)
     assert module.update("test", _BASE, _NEW, 60) == 1
     assert stack.log == [("tag", _BASE, _NEW), ("core", _NEW), ("tag", _NEW, _BASE), ("core", _BASE)]
+
+
+def test_tag_write_with_missing_reply_recovers_without_restarting(stub, monkeypatch):
+    module, stack = stub
+    switch = stack.switch_tag
+    baseline_state = dict(stack.state)
+
+    def switch_with_lost_receipt(before, after):
+        switch(before, after)
+        if after == _NEW:
+            raise subprocess.TimeoutExpired(["fixture"], 1)
+
+    monkeypatch.setattr(stack, "switch_tag", switch_with_lost_receipt)
+    assert module.update("test", _BASE, _NEW, 60) == 1
+    assert stack.log == [("tag", _BASE, _NEW), ("tag", _NEW, _BASE)]
+    assert stack.active == _BASE and stack.state == baseline_state
+
+
+def test_unexpected_tag_owner_is_not_overwritten(stub, monkeypatch):
+    module, stack = stub
+    outside = "sha256:" + "c" * 64
+    switch = stack.switch_tag
+
+    def switch_then_external_write(before, after):
+        switch(before, after)
+        stack.active = outside
+        raise subprocess.TimeoutExpired(["fixture"], 1)
+
+    monkeypatch.setattr(stack, "switch_tag", switch_then_external_write)
+    with pytest.raises(module.UpdateBlocked, match="different image"):
+        module.update("test", _BASE, _NEW, 60)
+    assert stack.active == outside
+    assert stack.log == [("tag", _BASE, _NEW)]
+
+
+def test_controlled_interrupt_recovers_touched_runtime(stub, monkeypatch):
+    module, stack = stub
+    restart = stack.restart
+
+    def interrupt_candidate(service, wait):
+        restart(service, wait)
+        if stack.active == _NEW:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(stack, "restart", interrupt_candidate)
+    assert module.update("test", _BASE, _NEW, 60) == 1
+    assert stack.log == [("tag", _BASE, _NEW), ("core", _NEW), ("tag", _NEW, _BASE), ("core", _BASE)]

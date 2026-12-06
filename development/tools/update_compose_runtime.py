@@ -144,23 +144,35 @@ def update(project: str, baseline: str, candidate: str, wait: int) -> int:
                 raise UpdateBlocked("Core lost readiness after the update.")
 
         verify_untouched()
-        stack.switch_tag(baseline, candidate)
         try:
+            # Mutating the tag can succeed even if Docker's reply or the
+            # follow-up inspect fails. Recovery must cover this first write.
+            stack.switch_tag(baseline, candidate)
             for service in _APPS:
                 verify_untouched()
+                if image_id(stack.tag) != candidate:
+                    raise UpdateBlocked("The project image tag changed outside this update.")
                 touched.append(service)
                 stack.restart(service, wait)
                 verify_app(service, candidate)
             for service in _APPS:
                 verify_app(service, candidate)
             verify_untouched()
-        except (UpdateBlocked, subprocess.SubprocessError, OSError):
+            if image_id(stack.tag) != candidate:
+                raise UpdateBlocked("The candidate image tag no longer matches.")
+        except (UpdateBlocked, RehearsalError, subprocess.SubprocessError, OSError, KeyboardInterrupt):
             verify_untouched()
-            stack.switch_tag(candidate, baseline)
+            observed = image_id(stack.tag)
+            if observed == candidate:
+                stack.switch_tag(candidate, baseline)
+            elif observed != baseline:
+                raise UpdateBlocked("The project tag points to a different image; refusing to overwrite it.")
             for service in touched:
                 stack.restart(service, wait)
                 verify_app(service, baseline)
             verify_untouched()
+            if image_id(stack.tag) != baseline:
+                raise UpdateBlocked("The exact previous tag could not be confirmed.")
             print("Candidate rejected; exact baseline recovered on the existing project.")
             return 1
         print("Exact candidate healthy on the existing project.")
