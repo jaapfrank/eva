@@ -21,7 +21,7 @@ END = STAGE.index("    async function toggleWakeSentinel(", START)
 HTML = '<script src="/internal/v1/appliance/static/eva-voice.js"></script>'
 
 SETUP = r"""
-async (source) => {
+async ({source, stressed}) => {
   const window = globalThis;
   const navigator = globalThis.navigator;
   const producer = new AudioContext({sampleRate:44100});
@@ -45,6 +45,8 @@ async (source) => {
   });
   const calls = [];
   let receive;
+  let busyMs = 0, busyAudioStart = null, busyAudioEnd = null, markerAt = null;
+  let checkedAt = null, responseAt = null, openedAt = null;
   const completed = new Promise(resolve => { receive = resolve; });
   let wakeSentinelEnabled = true, liveCallSession = null, wakeSentinelActiveObj = null;
   let wakeTriggerLock = false, wakeRoomHearing = false, ttsSpeaking = false, waveUntil = 0;
@@ -52,14 +54,46 @@ async (source) => {
   const syncWakeSentinelUi = () => {};
   const playWakeChime = () => {};
   const evaClientId = 'isolated-stage';
-  const toggleRealtimeLiveCall = async ({initialUserPrompt}) => receive(initialUserPrompt);
+  const toggleRealtimeLiveCall = async ({initialUserPrompt}) => {
+    openedAt = performance.now();
+    receive(initialUserPrompt);
+  };
+  // The actual bounded LAN route reaches this synthetic endpoint BEFORE the
+  // detector's wake response. Do not treat this as local-only capture.
   const fetch = async (path, opts) => {
+    checkedAt = performance.now();
     if (!path.endsWith('/wake-check')) throw Error('Unexpected fixture request.');
     const data = JSON.parse(opts.body);
     const binary = atob(data.audio_pcm_b64);
     const pcm = new Int16Array(Uint8Array.from(binary, c => c.charCodeAt(0)).buffer);
     const loudSamples = pcm.reduce((count, sample) => count + (Math.abs(sample) > 400 ? 1 : 0), 0);
-    calls.push({rate: data.src_sample_rate, samples: pcm.length, loudSamples});
+    let markerFrames = 0, bodyFrames = 0, firstMarker = -1, firstBody = -1;
+    const power = (offset, frequency) => {
+      let real = 0, imag = 0;
+      for (let i = 0; i < 320; i++) {
+        const angle = 2 * Math.PI * i * frequency / 16000;
+        real += pcm[offset + i] * Math.cos(angle);
+        imag += pcm[offset + i] * Math.sin(angle);
+      }
+      return Math.hypot(real, imag) / 160;
+    };
+    if (stressed) {
+      for (let at = 0; at + 320 <= pcm.length; at += 320) {
+        const lead = power(at, 500), marker = power(at, 1000), body = power(at, 1500);
+        if (marker > 1000 && marker > lead * 2 && marker > body * 2) {
+          if (firstMarker < 0) firstMarker = at;
+          markerFrames++;
+        }
+        if (body > 1000 && body > lead * 2 && body > marker * 2) {
+          if (firstBody < 0) firstBody = at;
+          bodyFrames++;
+        }
+      }
+    }
+    calls.push({rate: data.src_sample_rate, samples: pcm.length, loudSamples,
+                markerFrames, bodyFrames, firstMarker, firstBody});
+    if (stressed) await new Promise(resolve => setTimeout(resolve, 350));
+    responseAt = performance.now();
     return new Response(JSON.stringify({detected: true, remainder_nl: 'testzin blijft intact'}));
   };
   if (!globalThis.createEvaWakeSentinel) throw Error('Shared capture script unavailable.');
@@ -67,19 +101,33 @@ async (source) => {
   await arm();
   if (realWorklets !== 1) throw Error('Expected the actual AudioWorklet; ' + (workletError || 'module not constructed'));
   const tone = producer.createOscillator(), gain = producer.createGain();
-  tone.frequency.value = 440;
+  tone.frequency.value = stressed ? 500 : 440;
   gain.gain.value = 0;
   tone.connect(gain); gain.connect(capture); tone.start();
   const begin = producer.currentTime + 0.45;
   gain.gain.setValueAtTime(0.20, begin);
-  gain.gain.setValueAtTime(0, begin + 0.45);
+  gain.gain.setValueAtTime(0, begin + (stressed ? 0.64 : 0.45));
+  if (stressed) {
+    // No gap between wake-like lead, command-start marker and the command body.
+    markerAt = begin + 0.24;
+    tone.frequency.setValueAtTime(1000, markerAt);
+    tone.frequency.setValueAtTime(1500, begin + 0.34);
+    setTimeout(() => {
+      busyAudioStart = producer.currentTime;
+      const t = performance.now();
+      while (performance.now() - t < 250) { /* busy kiosk event loop */ }
+      busyMs = performance.now() - t;
+      busyAudioEnd = producer.currentTime;
+    }, Math.max(0, (begin + 0.18 - producer.currentTime) * 1000));
+  }
   const prompt = await Promise.race([
     completed, new Promise((_, reject) => setTimeout(() => reject(Error('No wake receipt.')), 5000))
   ]);
   const ended = capture.stream.getAudioTracks()[0].readyState === 'ended';
   await producer.close();
   await receiver.close();
-  return {calls, realWorklets, prompt, ended};
+  return {calls, realWorklets, prompt, ended, busyMs, busyAudioStart, busyAudioEnd,
+          markerAt, checkedAt, responseAt, openedAt};
 }
 """
 
@@ -119,17 +167,32 @@ def main() -> None:
                     executable_path=os.environ.get("EVA_FIXTURE_CHROMIUM"),
                     args=["--autoplay-policy=no-user-gesture-required"],
                 ) as browser:
-                    page = browser.new_page()
-                    page.goto(f"http://127.0.0.1:{server.server_port}/")
-                    receipt = page.evaluate(SETUP, STAGE[START:END])
+                    for stressed in (False, True):
+                        page = browser.new_page()
+                        page.goto(f"http://127.0.0.1:{server.server_port}/")
+                        receipt = page.evaluate(SETUP, {"source": STAGE[START:END], "stressed": stressed})
+                        validate(receipt, stressed)
+                        page.close()
         finally:
             server.shutdown()
-    print("Isolated stage capture:", json.dumps(receipt), flush=True)
+
+def validate(receipt: dict, stressed: bool) -> None:
+    print("Stressed" if stressed else "Isolated", "stage capture:", json.dumps(receipt), flush=True)
     assert receipt["prompt"] == "testzin blijft intact" and receipt["ended"]
     assert len(receipt["calls"]) == 1
     call = receipt["calls"][0]
-    assert call["rate"] == 16000 and 16000 <= call["samples"] <= 20500
-    assert 5500 <= call["loudSamples"] <= 8000
+    assert call["rate"] == 16000
+    assert receipt["checkedAt"] <= receipt["responseAt"] <= receipt["openedAt"]
+    if stressed:
+        assert receipt["busyMs"] >= 245
+        assert receipt["busyAudioStart"] < receipt["markerAt"] < receipt["busyAudioEnd"]
+        assert receipt["responseAt"] - receipt["checkedAt"] >= 340
+        assert call["firstMarker"] > 0 and call["firstBody"] > call["firstMarker"]
+        assert 4 <= call["markerFrames"] <= 6
+        assert 13 <= call["bodyFrames"] <= 16
+    else:
+        assert 16000 <= call["samples"] <= 20500
+        assert 5500 <= call["loudSamples"] <= 8000
 
 
 if __name__ == "__main__":
