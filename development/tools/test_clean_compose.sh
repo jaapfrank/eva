@@ -47,6 +47,36 @@ PYROLE
 check_restricted_database
 echo "Core is authenticated without the Compose schema administrator credential."
 
+# Check the host install path in a distinct empty database in this isolated
+# CI cluster. It cannot change the active Compose installation's owner.
+docker compose run --rm --no-deps --entrypoint python schema - <<'PYHOST'
+from pathlib import Path
+from uuid import uuid4
+
+import psycopg
+
+from eva.operations.appliance_database_install import ensure_host_owner, install_host_database
+
+admin = Path("/run/eva-schema-admin/database-dsn").read_text().strip()
+assert admin.endswith("@postgres:5432/eva2")
+other = admin.removesuffix("/eva2") + "/eva_host_installer_ci"
+with psycopg.connect(admin, autocommit=True) as db:
+    db.execute("CREATE DATABASE eva_host_installer_ci")
+    try:
+        ids = {key: str(uuid4()) for key in ("tenant_id", "installation_id", "principal_id", "binding_id")}
+        ini = Path("/opt/eva/deploy/alembic.ini")
+        install_host_database(other, alembic_ini=ini)
+        first = "synthetic-host-owner-dashboard-token"
+        assert ensure_host_owner(other, ids=ids, access_token=first, owner_label="Host test owner") is True
+        install_host_database(other, alembic_ini=ini)
+        assert ensure_host_owner(other, ids=ids, access_token=first, owner_label="Host test owner") is False
+        with psycopg.connect(other) as inspected:
+            assert inspected.execute("SELECT COUNT(*) FROM eva_core.principal_bindings").fetchone() == (1,)
+    finally:
+        db.execute("DROP DATABASE eva_host_installer_ci")
+print("Checked host schema bootstrap and preserved its initialized owner on a second pass.")
+PYHOST
+
 # Liveness is not a claim that the (deliberately unconfigured) provider works.
 docker compose exec -T core python - <<'PY'
 from urllib.error import HTTPError

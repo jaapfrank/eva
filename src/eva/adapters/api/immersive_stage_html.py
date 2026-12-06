@@ -2881,22 +2881,22 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
     }
 
-    function runBackgroundApply(statusText = '⚙️ Eva start op de achtergrond haar AI-kern & geheugen op (~20 sec) — je kunt gewoon alvast doorgaan!') {
+    async function runBackgroundApply(statusText = '⚙️ Eva start op de achtergrond haar AI-kern & geheugen op (~20 sec) — je kunt gewoon alvast doorgaan!') {
       if (bgApplyRunning) return;
       bgApplyRunning = true;
       setBackgroundStatusBanner(statusText, { pillText: '⏳ Eva start kern op…' });
-      fetch('/internal/v1/appliance/apply', { method: 'POST' })
-        .then(() => refreshStage())
-        .then(() => {
-          setBackgroundStatusBanner('✅ Eva’s AI-kern en geheugen draaien nu volledig actief!', { isDone: true, pillText: '✅ Eva-kern actief' });
-          setTimeout(() => { if (!bgApplyRunning) setBackgroundStatusBanner(''); }, 4500);
-        })
-        .catch(() => {
-          setBackgroundStatusBanner('');
-        })
-        .finally(() => {
-          bgApplyRunning = false;
-        });
+      try {
+        const res = await fetch('/internal/v1/appliance/apply', { method: 'POST' });
+        const result = await res.json().catch(() => null);
+        if (!res.ok || result?.ok !== true) throw new Error(result?.detail || 'Eva kon niet worden ingesteld.');
+        const updated = await refreshStage();
+        const ready = result.restart_requested && (updated?.runtime ?? result.runtime)?.core_ready === true;
+        setBackgroundStatusBanner(ready ? '✅ Eva is klaar.' : 'Instellingen opgeslagen, maar Eva is nog niet klaar.',
+          { isDone: ready, pillText: ready ? '✅ Eva-kern actief' : 'Eva nog niet klaar' });
+        if (ready) setTimeout(() => { if (!bgApplyRunning) setBackgroundStatusBanner(''); }, 4500);
+      } catch (error) {
+        setBackgroundStatusBanner(error.message || 'Eva kon niet worden ingesteld.', { pillText: 'Instellen mislukt' });
+      } finally { bgApplyRunning = false; }
     }
 
     async function drainSpeechQueue() {
