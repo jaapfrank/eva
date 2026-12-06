@@ -90,3 +90,13 @@ De equivalent op Windows is `update-eva-wsl.ps1 -CheckSourceOnly`.
 Zonder opties controleert de Linux-updater na een update of Core en de lokale
 koppelpagina allebei reageren. Een fout betekent niet dat Eva automatisch is
 teruggezet.
+
+
+Voor een nieuwe versie vereist de updater ook een groene officiële GitHub-test
+voor precies die Git-SHA: een push naar `main` van de Eva CI-workflow. Een test
+die ontbreekt, nog loopt of fout ging, laat de werkmap en services ongemoeid.
+Gebruik zo nodig `bash deploy/appliance/update-eva.sh --check-release-only <sha>`
+of `update-eva-wsl.ps1 -CheckReleaseSha <sha>`. Deze controle vereist geen
+GitHub-account of token. Ook een al uitgecheckte werkmap wordt vóór activering
+door de updater gecontroleerd; bij offline GitHub blijft de actieve versie
+ongemoeid. De lokale herstelpagina blijft afzonderlijk bereikbaar.

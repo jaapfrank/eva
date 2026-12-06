@@ -5,12 +5,14 @@ set -euo pipefail
 SKIP_WIZARD_RESTART=0
 CHECK_SOURCE_ONLY=0
 CHECK_READINESS_ONLY=0
+CHECK_RELEASE_ONLY=0
 CUSTOM_REPO=""
 for arg in "$@"; do
   case "$arg" in
     --skip-wizard-restart) SKIP_WIZARD_RESTART=1 ;;
     --check-source-only) CHECK_SOURCE_ONLY=1 ;;
     --check-readiness-only) CHECK_READINESS_ONLY=1 ;;
+    --check-release-only) CHECK_RELEASE_ONLY=1 ;;
     -*) printf 'Onbekende updateroptie: %s\n' "$arg" >&2; exit 2 ;;
     *) if [ -n "$CUSTOM_REPO" ]; then echo "Geef hoogstens één Eva-map op." >&2; exit 2; fi
        CUSTOM_REPO="$arg" ;;
@@ -21,7 +23,7 @@ REPO_URL="${EVA_REPO_URL:-https://github.com/jaapfrank/eva.git}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO="$(cd "$SCRIPT_DIR/../.." 2>/dev/null && pwd || echo /opt/eva2)"
 
-# EVA_SAFE_FAST_FORWARD_V1: this updater never forcibly replaces a checkout.
+# EVA_SAFE_FAST_FORWARD_V2: this updater never forcibly replaces a checkout.
 eva_git() {
   local -a command=(git -c "safe.directory=$EVA_REPO_DIR" -c core.hooksPath=/dev/null
     -c core.fsmonitor=false -C "$EVA_REPO_DIR")
@@ -57,10 +59,107 @@ plan_source_update() {
     update_abort "lokale en externe geschiedenis wijken af; lokale commits blijven behouden."
 }
 
+# Embedded so a staged or installed updater can verify *before* running candidate code.
+verify_official_release() {
+  python3 -I - "$1" <<'EVA_RELEASE_EVIDENCE_PY'
+"""Public GitHub CI evidence for an exact, official Eva update commit."""
+
+from __future__ import annotations
+
+from http.client import HTTPException
+import json
+import re
+import sys
+from urllib.request import Request, urlopen
+
+REPOSITORY_ID = 1324970870
+WORKFLOW_ID = 437066570
+API = "https://api.github.com/repos/jaapfrank/eva/actions/workflows/437066570/runs"
+HEADERS = {
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "Eva-appliance-updater",
+}
+MAX_BYTES = 1_048_576
+
+
+class ReleaseEvidenceError(RuntimeError):
+    """The candidate has no trustworthy, successful release check."""
+
+
+def _query(sha: str) -> str:
+    if re.fullmatch(r"[a-f0-9]{40}", sha) is None:
+        raise ReleaseEvidenceError("De kandidaatversie is geen geldige volledige Git-SHA.")
+    return f"{API}?branch=main&event=push&head_sha={sha}&per_page=10"
+
+
+def _repo_id(value: object) -> int | None:
+    candidate = value.get("id") if isinstance(value, dict) else None
+    return candidate if type(candidate) is int else None
+
+
+def verified_run(payload: object, sha: str) -> int:
+    """Find the newest matching push run and require that it was successful."""
+    runs = payload.get("workflow_runs") if isinstance(payload, dict) else None
+    if not isinstance(runs, list) or not runs or len(runs) > 10:
+        raise ReleaseEvidenceError("Geen controleerbare GitHub-test voor deze Eva-versie.")
+    matched = [
+        item for item in runs if isinstance(item, dict)
+        and type(item.get("workflow_id")) is int and item["workflow_id"] == WORKFLOW_ID
+        and _repo_id(item.get("repository")) == REPOSITORY_ID
+        and _repo_id(item.get("head_repository")) == REPOSITORY_ID
+        and item.get("head_sha") == sha and item.get("head_branch") == "main"
+        and item.get("event") == "push"
+    ]
+    if not matched or any(
+        type(run.get(key)) is not int or run[key] <= 0
+        for run in matched for key in ("run_number", "run_attempt", "id")
+    ):
+        raise ReleaseEvidenceError("Geen controleerbare GitHub-test voor deze Eva-versie.")
+    run = max(matched, key=lambda row: (row["run_number"], row["run_attempt"], row["id"]))
+    if run.get("status") != "completed" or run.get("conclusion") != "success":
+        raise ReleaseEvidenceError("De GitHub-test voor deze Eva-versie is nog niet groen.")
+    return run["id"]
+
+
+def require_green_release(sha: str) -> int:
+    url = _query(sha)
+    try:
+        with urlopen(Request(url, headers=HEADERS), timeout=8) as response:
+            if response.status != 200 or response.geturl() != url:
+                raise ReleaseEvidenceError("Het adres van de GitHub-testcontrole is gewijzigd.")
+            raw = response.read(MAX_BYTES + 1)
+        if len(raw) > MAX_BYTES:
+            raise ReleaseEvidenceError("De GitHub-testcontrole kan niet veilig worden gelezen.")
+        payload = json.loads(raw)
+    except (OSError, ValueError, HTTPException) as error:
+        raise ReleaseEvidenceError("De GitHub-testcontrole is niet bereikbaar of onleesbaar.") from error
+    return verified_run(payload, sha)
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) != 2:
+            raise ReleaseEvidenceError("Geef precies één volledige Git-SHA op.")
+        run_id = require_green_release(sys.argv[1])
+    except ReleaseEvidenceError as error:
+        print(error, file=sys.stderr)
+        raise SystemExit(1) from None
+    print(f"Officiële GitHub-test {run_id} is groen.")
+EVA_RELEASE_EVIDENCE_PY
+}
+
 local_entrypoints_ready() {
   curl -fsS --max-time 1 http://127.0.0.1:44710/healthz >/dev/null 2>&1 &&
     curl -fsS --max-time 1 http://127.0.0.1:8765/pair >/dev/null 2>&1
 }
+
+if [ "$CHECK_RELEASE_ONLY" -eq 1 ]; then
+  [ "$CHECK_SOURCE_ONLY" -eq 0 ] && [ "$CHECK_READINESS_ONLY" -eq 0 ] && [ -n "$CUSTOM_REPO" ] ||
+    { echo "Gebruik --check-release-only met één volledige Git-SHA." >&2; exit 2; }
+  verify_official_release "$CUSTOM_REPO"
+  exit $?
+fi
 
 if [ "$CHECK_READINESS_ONLY" -eq 1 ]; then
   [ "$CHECK_SOURCE_ONLY" -eq 0 ] && [ -z "$CUSTOM_REPO" ] ||
@@ -114,9 +213,12 @@ case "$EVA_REPO_DIR" in
   /mnt/*)
     check_source
     AFTER_SHA="$BEFORE_SHA"
+    # The Windows working tree may already have advanced outside this process.
+    verify_official_release "$AFTER_SHA" || update_abort "de Windows-bron heeft geen bevestigde groene GitHub-test."
     ;;
   *)
     plan_source_update
+    verify_official_release "$AFTER_SHA" || update_abort "de kandidaat heeft geen bevestigde groene GitHub-test."
     planned_before="$BEFORE_SHA"
     check_source
     [ "$BEFORE_SHA" = "$planned_before" ] || update_abort "de lokale versie veranderde tijdens de voorcontrole."

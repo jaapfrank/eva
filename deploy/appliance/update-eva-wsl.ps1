@@ -1,11 +1,58 @@
 param(
     [string]$DistroName = "",
     [switch]$NoBrowser,
-    [switch]$CheckSourceOnly
+    [switch]$CheckSourceOnly,
+    [string]$CheckReleaseSha
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+
+function Test-EvaPositiveInteger {
+    param($Value)
+    return ($Value -is [int] -or $Value -is [long]) -and $Value -gt 0
+}
+
+function Confirm-EvaRelease {
+    param([string]$Sha)
+    if ($Sha -cnotmatch '^[a-f0-9]{40}$') {
+        throw "De kandidaatversie is geen geldige volledige Git-SHA."
+    }
+    $uri = "https://api.github.com/repos/jaapfrank/eva/actions/workflows/437066570/runs?branch=main&event=push&head_sha=$Sha&per_page=10"
+    try {
+        $evidence = Invoke-RestMethod -Uri $uri -Method Get -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 8 -Headers @{
+            "Accept" = "application/vnd.github+json"
+            "X-GitHub-Api-Version" = "2022-11-28"
+            "User-Agent" = "Eva-appliance-updater"
+        }
+    } catch { throw "De GitHub-testcontrole is niet bereikbaar of onleesbaar." }
+    $runs = @($evidence.workflow_runs)
+    if ($runs.Count -eq 0 -or $runs.Count -gt 10) {
+        throw "Geen controleerbare GitHub-test voor deze Eva-versie."
+    }
+    $matching = @($runs | Where-Object {
+        (Test-EvaPositiveInteger $_.workflow_id) -and $_.workflow_id -eq 437066570 -and
+        (Test-EvaPositiveInteger $_.repository.id) -and $_.repository.id -eq 1324970870 -and
+        (Test-EvaPositiveInteger $_.head_repository.id) -and $_.head_repository.id -eq 1324970870 -and
+        $_.head_sha -ceq $Sha -and $_.head_branch -ceq "main" -and $_.event -ceq "push"
+    })
+    if ($matching.Count -eq 0 -or @($matching | Where-Object {
+        -not (Test-EvaPositiveInteger $_.run_number) -or
+        -not (Test-EvaPositiveInteger $_.run_attempt) -or
+        -not (Test-EvaPositiveInteger $_.id)
+    }).Count -gt 0) { throw "Geen controleerbare GitHub-test voor deze Eva-versie." }
+    $run = $matching | Sort-Object -Property run_number, run_attempt, id -Descending | Select-Object -First 1
+    if ($run.status -cne "completed" -or $run.conclusion -cne "success") {
+        throw "De GitHub-test voor deze Eva-versie is nog niet groen."
+    }
+    Write-Host "Officiële GitHub-test $($run.id) is groen."
+}
+
+if ($PSBoundParameters.ContainsKey("CheckReleaseSha")) {
+    if ($CheckSourceOnly) { throw "Gebruik één voorcontrole tegelijk." }
+    Confirm-EvaRelease $CheckReleaseSha
+    return
+}
 
 Write-Host ""
 Write-Host "================================================================" -ForegroundColor Cyan
@@ -63,6 +110,7 @@ if ($gitCmd -and (Test-Path (Join-Path $RepoRoot ".git"))) {
             Write-Host "Git-voorcontrole geslaagd. Geen werkbestanden of WSL-services gewijzigd."
             return
         }
+        Confirm-EvaRelease $candidate
         & git -c core.hooksPath=/dev/null -c core.fsmonitor=false merge --ff-only --no-overwrite-ignore --quiet $candidate
         if ($LASTEXITCODE -ne 0) { throw "Windows-werkmap kon niet zonder overschrijven worden bijgewerkt." }
         $winSha = (& git log -1 --oneline).Trim()
@@ -101,7 +149,7 @@ else
   echo "Geen Eva-updatescript gevonden." >&2
   exit 1
 fi
-if ! grep -Fq 'EVA_SAFE_FAST_FORWARD_V1' "$source_script"; then
+if ! grep -Fq 'EVA_SAFE_FAST_FORWARD_V2' "$source_script"; then
   echo "De bronupdater mist de veilige Git-voorcontrole; er is niets geïnstalleerd." >&2
   exit 1
 fi

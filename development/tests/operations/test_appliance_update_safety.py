@@ -18,6 +18,12 @@ def git(repo: Path, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
 
 
+@pytest.fixture(autouse=True)
+def staged_release_proof(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Synthetic Git commits are intentionally not in the real Eva repository.
+    monkeypatch.setattr("eva.operations.appliance_update_git.require_green_release", lambda _sha: 123)
+
+
 @pytest.fixture
 def update_repo(tmp_path: Path) -> tuple[Path, Path, str, str]:
     remote = tmp_path / "origin"
@@ -91,7 +97,7 @@ def test_aborted_helper_cannot_trigger_alternative_update(
 ) -> None:
     repo, _, first, _ = update_repo
     helper = tmp_path / "installed"
-    helper.write_text("# EVA_SAFE_FAST_FORWARD_V1\n")
+    helper.write_text("# EVA_SAFE_FAST_FORWARD_V2\n")
     real = subprocess.run
     attempts: list[str] = []
 
@@ -112,7 +118,7 @@ def test_legacy_helper_does_not_run(update_repo: tuple[Path, Path, str, str], tm
     repo, _, first, _ = update_repo
     helper = tmp_path / "legacy"
     helper.write_text("# old script, not safe to invoke\n")
-    with pytest.raises(ApplianceSourceUpdateError, match="nog geen veilige Git-voorcontrole"):
+    with pytest.raises(ApplianceSourceUpdateError, match="nog geen controle op geteste GitHub-versies"):
         update_checkout(repo, helper)
     assert git(repo, "rev-parse", "HEAD") == first
 
@@ -177,3 +183,78 @@ def test_fast_forward_does_not_run_repository_hooks(
     update_checkout(repo, repo / "missing-helper")
     assert git(repo, "rev-parse", "HEAD") == latest
     assert not (repo / "hook-ran").exists()
+
+
+def test_pending_release_preserves_checkout_and_private_file(
+    update_repo: tuple[Path, Path, str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from eva.operations.appliance_release_evidence import ReleaseEvidenceError
+
+    repo, _, first, latest = update_repo
+    (repo / "runtime.env").write_text("local ignored fixture\n")
+    attempts: list[str] = []
+
+    def pending(sha: str) -> int:
+        attempts.append(sha)
+        raise ReleaseEvidenceError("De GitHub-test is nog niet groen.")
+
+    monkeypatch.setattr("eva.operations.appliance_update_git.require_green_release", pending)
+    with pytest.raises(ApplianceSourceUpdateError, match="nog niet groen"):
+        update_checkout(repo, repo / "missing-helper")
+    assert attempts == [latest]
+    assert git(repo, "rev-parse", "HEAD") == first
+    assert (repo / "runtime.env").read_text() == "local ignored fixture\n"
+
+
+def test_unverified_reactivation_leaves_same_version_intact(
+    update_repo: tuple[Path, Path, str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from eva.operations.appliance_release_evidence import ReleaseEvidenceError
+
+    repo, _, _, latest = update_repo
+    git(repo, "fetch", "origin", "main")
+    git(repo, "merge", "--ff-only", "origin/main")
+
+    def unavailable(sha: str) -> int:
+        assert sha == latest
+        raise ReleaseEvidenceError("GitHub-testcontrole niet bereikbaar.")
+
+    monkeypatch.setattr("eva.operations.appliance_update_git.require_green_release", unavailable)
+    with pytest.raises(ApplianceSourceUpdateError, match="niet bereikbaar"):
+        update_checkout(repo, repo / "missing-helper")
+    assert git(repo, "rev-parse", "HEAD") == latest
+
+
+def test_windows_pending_test_does_not_enter_wsl_or_change_head(
+    update_repo: tuple[Path, Path, str, str], tmp_path: Path,
+) -> None:
+    pwsh = shutil.which("pwsh")
+    if pwsh is None:
+        pytest.skip("PowerShell Core is not installed")
+    repo, _, first, latest = update_repo
+    copied = repo / "deploy/appliance/update-eva-wsl.ps1"
+    copied.parent.mkdir(parents=True)
+    (repo / ".git/info/exclude").write_text("deploy/appliance/update-eva-wsl.ps1\n")
+    shutil.copyfile(WINDOWS_UPDATER, copied)
+    script = tmp_path / "pending.ps1"
+    script.write_text('''
+param([string]$Updater, [string]$Sha)
+function global:Invoke-RestMethod {
+  param($Uri, $Method, [switch]$UseBasicParsing, $MaximumRedirection, $TimeoutSec, $Headers)
+  if ($Uri -notlike "*head_sha=$Sha*") { throw "unexpected test endpoint" }
+  @{workflow_runs = @(@{
+    id=1001; run_number=10; run_attempt=1; workflow_id=437066570;
+    head_sha=$Sha; head_branch="main"; event="push";
+    repository=@{id=1324970870}; head_repository=@{id=1324970870};
+    status="in_progress"; conclusion=$null
+  })}
+}
+& $Updater
+''')
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(script), str(copied), latest],
+        text=True, capture_output=True, check=False,
+    )
+    assert result.returncode != 0 and "nog niet groen" in result.stderr
+    assert git(repo, "rev-parse", "HEAD") == first
+    assert "WSL2 wakker" not in result.stdout

@@ -7,7 +7,9 @@ from pathlib import Path
 import shutil
 import subprocess
 
-SAFE_HELPER_MARK = b"EVA_SAFE_FAST_FORWARD_V1"
+from eva.operations.appliance_release_evidence import ReleaseEvidenceError, require_green_release
+
+SAFE_HELPER_MARK = b"EVA_SAFE_FAST_FORWARD_V2"
 
 
 class ApplianceSourceUpdateError(RuntimeError):
@@ -46,12 +48,16 @@ def update_checkout(repo: Path, helper: Path) -> tuple[str, str]:
             git("merge-base", "--is-ancestor", before, candidate)
         except ApplianceSourceUpdateError as error:
             raise ApplianceSourceUpdateError("De lokale en externe geschiedenis wijken af; lokale commits blijven behouden.") from error
+        try:
+            require_green_release(candidate)
+        except ReleaseEvidenceError as error:
+            raise ApplianceSourceUpdateError(str(error)) from error
         if clean_main() != before:
             raise ApplianceSourceUpdateError("De lokale versie veranderde tijdens de voorcontrole.")
         if os.name != "nt" and helper.is_file():
             if SAFE_HELPER_MARK not in helper.read_bytes():
                 raise ApplianceSourceUpdateError(
-                    "De geïnstalleerde updater heeft nog geen veilige Git-voorcontrole; werk de updater bij voor installatie."
+                    "De geïnstalleerde updater heeft nog geen controle op geteste GitHub-versies; werk de updater eerst bij."
                 )
             result = subprocess.run(
                 ["sudo", "-n", str(helper), "--skip-wizard-restart"],
