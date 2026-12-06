@@ -8,7 +8,8 @@
 #>
 param(
     [string]$DistroName = "",
-    [switch]$SkipFirewall
+    [switch]$SkipFirewall,
+    [switch]$NoBrowser
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,31 +25,6 @@ function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $pr = New-Object Security.Principal.WindowsPrincipal($id)
     return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-}
-
-# 1. Stel .wslconfig in (vmIdleTimeout=-1 tegen insluimeren + mirrored networking op Windows 11)
-$osBuild = [Environment]::OSVersion.Version.Build
-$wslConfigPath = Join-Path $env:USERPROFILE ".wslconfig"
-$wslConfigChanged = $false
-if (-not (Test-Path $wslConfigPath)) {
-    if ($osBuild -ge 22621) {
-        $cfgBody = "[wsl2]`r`nvmIdleTimeout=-1`r`nnetworkingMode=mirrored`r`ndnsTunneling=true`r`nautoProxy=true`r`n"
-    } else {
-        $cfgBody = "[wsl2]`r`nvmIdleTimeout=-1`r`n"
-    }
-    [System.IO.File]::WriteAllText($wslConfigPath, $cfgBody, [System.Text.UTF8Encoding]::new($false))
-    $wslConfigChanged = $true
-    Write-Host "[✓] .wslconfig ingericht (vmIdleTimeout=-1 zodat Eva op de achtergrond wakker blijft)." -ForegroundColor Green
-} else {
-    $rawCfg = Get-Content $wslConfigPath -Raw
-    if ($rawCfg -notmatch "vmIdleTimeout") {
-        Add-Content -Path $wslConfigPath -Value "`r`nvmIdleTimeout=-1"
-        $wslConfigChanged = $true
-    }
-    if ($osBuild -ge 22621 -and $rawCfg -notmatch "networkingMode") {
-        Add-Content -Path $wslConfigPath -Value "`r`nnetworkingMode=mirrored"
-        $wslConfigChanged = $true
-    }
 }
 
 # 2. Controleer of WSL2 + Ubuntu al aanwezig zijn
@@ -94,6 +70,37 @@ if (-not $DistroName) {
 }
 Write-Host "[1/5] WSL2 Linux-omgeving gevonden: $DistroName" -ForegroundColor Green
 
+# An existing installation belongs to the updater; do not reconfigure it here.
+& $wslExe -d $DistroName -u root -- sh -c 'test ! -e /opt/eva2 && test ! -L /opt/eva2'
+if ($LASTEXITCODE -ne 0) {
+    throw "Eva staat al in /opt/eva2 of WSL2 is niet bereikbaar. Gebruik de Eva-updater of lokaal herstel."
+}
+
+# 1. Stel .wslconfig in (vmIdleTimeout=-1 tegen insluimeren + mirrored networking op Windows 11)
+$osBuild = [Environment]::OSVersion.Version.Build
+$wslConfigPath = Join-Path $env:USERPROFILE ".wslconfig"
+$wslConfigChanged = $false
+if (-not (Test-Path $wslConfigPath)) {
+    if ($osBuild -ge 22621) {
+        $cfgBody = "[wsl2]`r`nvmIdleTimeout=-1`r`nnetworkingMode=mirrored`r`ndnsTunneling=true`r`nautoProxy=true`r`n"
+    } else {
+        $cfgBody = "[wsl2]`r`nvmIdleTimeout=-1`r`n"
+    }
+    [System.IO.File]::WriteAllText($wslConfigPath, $cfgBody, [System.Text.UTF8Encoding]::new($false))
+    $wslConfigChanged = $true
+    Write-Host "[✓] .wslconfig ingericht (vmIdleTimeout=-1 zodat Eva op de achtergrond wakker blijft)." -ForegroundColor Green
+} else {
+    $rawCfg = Get-Content $wslConfigPath -Raw
+    if ($rawCfg -notmatch "vmIdleTimeout") {
+        Add-Content -Path $wslConfigPath -Value "`r`nvmIdleTimeout=-1"
+        $wslConfigChanged = $true
+    }
+    if ($osBuild -ge 22621 -and $rawCfg -notmatch "networkingMode") {
+        Add-Content -Path $wslConfigPath -Value "`r`nnetworkingMode=mirrored"
+        $wslConfigChanged = $true
+    }
+}
+
 # 3. Optioneel: open Windows Firewall poorten 8765 en 8766 voor Privé/Thuisnetwerk
 if (-not $SkipFirewall -and (Test-IsAdmin)) {
     $ruleName = "Eva 3D Onboarding & Pocket (Thuisnetwerk)"
@@ -122,77 +129,12 @@ if (-not $hasKeepalive) {
     Start-Process -WindowStyle Hidden -FilePath $wslExe -ArgumentList @("-d", $DistroName, "-u", "root", "--", "sleep", "infinity") | Out-Null
 }
 
-# 4b. Zorg dat de Windows Eva-map zelf op de nieuwste origin/main staat (als er geen lokale dev-wijzigingen zijn)
-$winGit = Get-Command git -ErrorAction SilentlyContinue
-if ($winGit -and (Test-Path (Join-Path $RepoRoot ".git"))) {
-    Push-Location $RepoRoot
-    try {
-        & git fetch origin main 2>$null
-        if ($LASTEXITCODE -eq 0) {
-            $dirtyWin = & git status --porcelain --untracked-files=no
-            if (-not $dirtyWin) {
-                & git merge --ff-only origin/main 2>$null
-                if ($LASTEXITCODE -ne 0) {
-                    & git checkout -f -B main origin/main 2>$null
-                }
-            }
-        }
-    } finally {
-        Pop-Location
-    }
-}
-
-# 5. Synchroniseer Eva-map naar /opt/eva2 (ext4), strip altijd CRLF (\r) en draai firstboot-install-eva.sh
+# 5. Stage a fresh Linux copy without touching the Windows checkout or an existing installation.
 Write-Host "[3/5] Eva-broncode klaarzetten in snelle Linux-opslag (/opt/eva2)..." -ForegroundColor Cyan
-$wslRepoPath = (& $wslExe -d $DistroName -u root -- wslpath -a ($RepoRoot -replace "\\", "/")).Trim()
-
-$syncScript = @'
-set -euo pipefail
-if ! command -v git >/dev/null 2>&1; then
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update && apt-get install -y git
-fi
-rm -rf /opt/eva2
-mkdir -p /opt/eva2
-if [ -d "__WSL_REPO__/.git" ]; then
-  # Kloon als echte Linux-git-repo met core.autocrlf=false zodat /opt/eva2/.git blijft bestaan
-  # voor de 1-klik Update-knop én sudo update-eva, zonder Windows CRLF-hashfouten!
-  ORIGIN_URL="$(git -c safe.directory='*' -C "__WSL_REPO__" remote get-url origin 2>/dev/null || echo 'https://github.com/jaapfrank/eva.git')"
-  git -c safe.directory='*' clone --no-hardlinks --config core.autocrlf=false "__WSL_REPO__" /opt/eva2
-  git -c safe.directory='*' -C /opt/eva2 remote set-url origin "$ORIGIN_URL"
-  git -c safe.directory='*' -C /opt/eva2 config core.autocrlf false
-  git -c safe.directory='*' -C /opt/eva2 checkout -B main HEAD
-  # Als GitHub bereikbaar is en origin/main nieuwer is dan deze lokale kopie, trek direct origin/main binnen!
-  if git -c safe.directory='*' -C /opt/eva2 fetch origin main --quiet 2>/dev/null; then
-    if git -c safe.directory='*' -C /opt/eva2 merge-base --is-ancestor HEAD origin/main 2>/dev/null; then
-      git -c safe.directory='*' -C /opt/eva2 checkout -f -B main origin/main --quiet
-    fi
-  fi
-  echo "      Geinstalleerde Eva-versie in /opt/eva2: $(git -c safe.directory='*' -C /opt/eva2 log -1 --oneline)"
-else
-  git clone --branch main --config core.autocrlf=false https://github.com/jaapfrank/eva.git /opt/eva2 || \
-  tar -C "__WSL_REPO__" \
-    --exclude='.git' \
-    --exclude='deploy/appliance/eva-usb-output' \
-    --exclude='__pycache__' \
-    --exclude='.pytest_cache' \
-    --exclude='*.egg-info' \
-    -cf - . | tar -C /opt/eva2 -xf -
-fi
-find /opt/eva2 -type f \( \
-  -name '*.sh' -o -name '*.bash' -o -name '*.py' -o -name '*.mjs' -o -name '*.js' -o -name '*.cjs' \
-  -o -name '*.html' -o -name '*.css' -o -name '*.mako' -o -name '*.sql' -o -name '*.txt' -o -name '*.md' \
-  -o -name '*.json' -o -name '*.jsonl' -o -name '*.toml' -o -name '*.lock' -o -name '*.in' -o -name '*.ini' \
-  -o -name '*.yml' -o -name '*.yaml' -o -name '*.tmpl' -o -name '*.service' -o -name 'Dockerfile*' \
-  -o -path '*/tokenizer_data/*' \
-\) -exec sed -i 's/\r$//' {} +
-chmod +x /opt/eva2/deploy/appliance/firstboot-install-eva.sh
-if [ -f /opt/eva2/deploy/appliance/update-eva.sh ]; then
-  install -m 0755 /opt/eva2/deploy/appliance/update-eva.sh /usr/local/bin/update-eva
-fi
-'@.Replace("__WSL_REPO__", $wslRepoPath).Replace("`r`n", "`n")
-$syncB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($syncScript))
-& $wslExe -d $DistroName -u root -- bash -lc "echo $syncB64 | base64 -d | tr -d '\r' | bash"
+$wslRepoPath = (& $wslExe -d $DistroName -u root -- wslpath -a ($RepoRoot -replace "\", "/")).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $wslRepoPath) { throw "Windows-bronmap is niet bereikbaar vanuit WSL2." }
+$stager = "$wslRepoPath/deploy/appliance/stage-fresh-wsl-install.sh"
+& $wslExe -d $DistroName -u root -- bash $stager $wslRepoPath /opt/eva2
 if ($LASTEXITCODE -ne 0) {
     throw "Synchroniseren van Eva-broncode naar /opt/eva2 is mislukt (code $LASTEXITCODE)."
 }
@@ -244,4 +186,4 @@ Write-Host "  Eva draait actief en is geverifieerd!" -ForegroundColor Green
 Write-Host "  De 3D Kennismakings-Wizard wordt nu geopend op:" -ForegroundColor Green
 Write-Host "  $openUrl" -ForegroundColor White
 Write-Host "================================================================" -ForegroundColor Green
-Start-Process $openUrl
+if (-not $NoBrowser) { Start-Process $openUrl }
