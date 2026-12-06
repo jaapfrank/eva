@@ -9653,7 +9653,7 @@ class ApplianceSetupService:
         return bool(self._wall_dashboard_store().load().get("wall_as_default_kiosk", False))
 
     def wall_dashboard_snapshot(self) -> dict[str, Any]:
-        from eva.operations.wall_dashboard import build_wall_dashboard_snapshot
+        from eva.operations.wall_dashboard import build_wall_dashboard_snapshot, merge_owner_core_work_into_live_tasks
 
         state = self._load_state()
         ha_url = str(state["modules"]["smart_home"].get("url") or "").strip().rstrip("/")
@@ -9689,7 +9689,7 @@ class ApplianceSetupService:
             "voices": list(rt_spec["voices"]),
         }
         hub = self._integration_hub()
-        snap["live_tasks"] = hub.get_task_ledger(stage_only=True)
+        snap["live_tasks"] = merge_owner_core_work_into_live_tasks(hub.get_task_ledger(stage_only=True), guest_mode=bool(state.get("guest_mode_active", False)))
         snap["automations"] = hub.list_scheduled_automations()
         return snap
 
