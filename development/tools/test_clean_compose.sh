@@ -141,7 +141,9 @@ PYMISSING
 mv -- "$EVA_COMPOSE_MODEL_LEASE_DIR/pending.json" "$lease"
 docker compose exec -T core python - <<'PYPROVIDER'
 import json
+import re
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import psycopg
 
@@ -158,8 +160,14 @@ request = Request(
     headers={"Content-Type": "application/json", "Authorization": "Bearer " + token},
     data=json.dumps({"text": question}).encode(),
 )
-with urlopen(request, timeout=30) as reply:
-    response = json.load(reply)
+try:
+    with urlopen(request, timeout=30) as reply:
+        response = json.load(reply)
+except HTTPError as error:
+    detail = error.read(2048).decode("utf-8", errors="replace")
+    detail = re.sub(r"(?:postgresql|http)[^\s\"]+", "<address-redacted>", detail)
+    detail = re.sub(r"[A-Za-z0-9_=-]{24,}", "<id-redacted>", detail)
+    raise AssertionError(f"Isolated provider turn returned HTTP {error.code}: {detail[:450]}") from None
 assert response["text"] == "Dit antwoord komt uit de geïsoleerde modelproef."
 with psycopg.connect((secret / "database-dsn").read_text().strip()) as connection:
     connection.execute("SET LOCAL ROLE eva_runtime")
