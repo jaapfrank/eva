@@ -763,6 +763,8 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     guest_on = bool(hh.get("guest_mode_active", False))
 
     lang_profile = _snapshot_language(stage_snapshot)
+    from datetime import UTC, datetime
+
     try:
         from zoneinfo import ZoneInfo
 
