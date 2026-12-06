@@ -7,22 +7,27 @@ class EvaVadWorkletProcessor extends AudioWorkletProcessor {
     this._buf = new Int16Array(this._frameSamples);
     this._bufIdx = 0;
     this._sumSq = 0;
-    this._ratio = Math.max(1, sampleRate / this._targetRate);
-    this._acc = 0;
-    this._accCount = 0;
+    this._windowLeft = sampleRate;
+    this._weighted = 0;
   }
 
   process(inputs) {
     const input = inputs && inputs[0] && inputs[0][0];
     if (!input || !input.length) return true;
-    const ratio = this._ratio;
+    // Each input sample spans 16,000 units; each output window spans sampleRate.
+    // Carry fractional windows across render blocks instead of rounding 44.1k/16k up to 3.
     for (let i = 0; i < input.length; i++) {
-      this._acc += input[i];
-      this._accCount += 1;
-      if (this._accCount >= ratio) {
-        const s = Math.max(-1, Math.min(1, this._acc / this._accCount));
-        this._acc = 0;
-        this._accCount = 0;
+      const value = input[i];
+      let remaining = this._targetRate;
+      while (remaining > 0) {
+        const weight = Math.min(remaining, this._windowLeft);
+        this._weighted += value * weight;
+        this._windowLeft -= weight;
+        remaining -= weight;
+        if (this._windowLeft > 0) continue;
+        const s = Math.max(-1, Math.min(1, this._weighted / sampleRate));
+        this._weighted = 0;
+        this._windowLeft = sampleRate;
         this._buf[this._bufIdx++] = s < 0 ? s * 32768 : s * 32767;
         this._sumSq += s * s;
         if (this._bufIdx >= this._frameSamples) {
