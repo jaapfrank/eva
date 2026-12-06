@@ -1,5 +1,6 @@
 """Prove the shell entry point never deletes an existing WSL installation."""
 import os
+import shutil
 from pathlib import Path
 import subprocess
 
@@ -117,3 +118,73 @@ def test_package_outage_does_not_publish_install_and_same_path_can_retry(tmp_pat
     receipt.unlink()
     assert subprocess.run(args, env=env, capture_output=True, timeout=15, check=False).returncode == 1
     assert not receipt.exists()
+
+
+def test_resume_runs_again_only_for_the_exact_interrupted_git_install(tmp_path):
+    source = archive(tmp_path)
+    (source / "deploy/appliance/firstboot-install-eva.sh").write_text(
+        '#!/bin/sh\nprintf "firstboot\\n" >> "$FIXTURE_FIRSTBOOT_LOG"\n'
+        'exit "$FIXTURE_FIRSTBOOT_RESULT"\n'
+    )
+    shutil.copyfile(STAGER, source / "deploy/appliance/stage-fresh-wsl-install.sh")
+    git(source, "init", "-q", "-b", "main")
+    git(source, "add", ".")
+    git(source, "commit", "-qm", "resume fixture")
+    expected = git(source, "rev-parse", "HEAD")
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    for name, script in {
+        "apt-get": "#!/bin/sh\nexit 0\n",
+        "systemctl": '#!/bin/sh\nprintf "%s\\n" "$FIXTURE_WIZARD_STATE"\n',
+        "curl": '#!/bin/sh\nprintf "%s\\n" "$FIXTURE_SOURCE_SHA"\n',
+    }.items():
+        file = commands / name
+        file.write_text(script)
+        file.chmod(0o755)
+    target = tmp_path / "install"
+    marker = tmp_path / ".install-firstboot" / "pending"
+    log = tmp_path / "firstboot.log"
+    env = {
+        **os.environ,
+        "PATH": f"{commands}:{os.environ['PATH']}",
+        "FIXTURE_FIRSTBOOT_LOG": str(log),
+        "FIXTURE_SOURCE_SHA": expected,
+        "FIXTURE_WIZARD_STATE": "inactive",
+    }
+    entry = ROOT / "deploy/appliance/run-wsl-firstboot.sh"
+
+    def run(mode, *, boot_result="0", **options):
+        return subprocess.run(
+            ["bash", str(entry), str(source), str(target), mode],
+            env={**env, "FIXTURE_FIRSTBOOT_RESULT": boot_result, **options},
+            capture_output=True, timeout=15, check=False,
+        )
+
+    assert run("--fresh", boot_result="42").returncode == 42
+    assert target.is_dir() and marker.is_file()
+    assert marker.stat().st_mode & 0o777 == 0o600
+    assert git(target, "rev-parse", "HEAD") == expected
+    assert run("--fresh").returncode != 0
+    assert run("--check-resume").returncode == 0
+    assert run("--resume", FIXTURE_WIZARD_STATE="active").returncode != 0
+    modified = target / "sentinel.txt"
+    modified.write_text("owner edits")
+    assert run("--resume").returncode != 0
+    assert modified.read_text() == "owner edits"
+    git(target, "checkout", "--", "sentinel.txt")
+    modified.chmod(0o666)
+    assert run("--resume").returncode != 0
+    modified.chmod(0o644)
+    backup = tmp_path / "old-tree"
+    target.rename(backup)
+    shutil.copytree(backup, target)
+    assert run("--resume").returncode != 0
+    target.rename(tmp_path / "unrelated-tree")
+    backup.rename(target)
+    assert log.read_text().splitlines() == ["firstboot"]
+
+    completed = run("--resume")
+    assert completed.returncode == 0, completed.stderr
+    assert git(target, "rev-parse", "HEAD") == expected and not marker.exists()
+    assert run("--resume").returncode != 0
+    assert log.read_text().splitlines() == ["firstboot", "firstboot"]

@@ -1,0 +1,34 @@
+name: Isolated WSL2 early resume
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/wsl-resume-test.yml'
+      - 'development/tools/test_wsl_resume_runtime.ps1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eva-wsl-resume-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  resume:
+    name: Windows installer retry on the same WSL2 guest
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Provision disposable Ubuntu 24.04 with package DNS
+        timeout-minutes: 5
+        shell: pwsh
+        run: .\development\tools\test_wsl_resume_runtime.ps1 -Provision
+      - name: Fail after staging then resume the same checkout
+        timeout-minutes: 6
+        shell: pwsh
+        run: .\development\tools\test_wsl_resume_runtime.ps1

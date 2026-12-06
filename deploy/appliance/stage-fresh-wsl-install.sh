@@ -13,7 +13,7 @@ if [[ ! -f "$src/deploy/appliance/firstboot-install-eva.sh" ]]; then
   printf '%s\n' "Eva-installatiebron ontbreekt; geen bestanden gewijzigd." >&2
   exit 1
 fi
-if [[ "${3:-}" == "--check-apt" && $# -eq 3 ]]; then
+if [[ "${3:-}" == "--check-apt" && ( $# -eq 3 || $# -eq 4 ) ]]; then
   # Treat unreachable Ubuntu package sources as a hard failure while the
   # final path is still absent. A later retry can follow the same route.
   if ! apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=1 \
@@ -49,9 +49,24 @@ fi
 for entry in firstboot-install-eva.sh update-eva.sh; do
   [[ -f "$staged/deploy/appliance/$entry" && ! -L "$staged/deploy/appliance/$entry" ]]
 done
+# The wrapper supplies a receipt under its private locked state directory.
+# Record the Git tree and the inode before moving the directory; an interruption
+# immediately after publication must not lose the identity of this checkout.
+pending="${4:-}"
+if [[ -n "$pending" && -d "$staged/.git" ]]; then
+  [[ "$pending" == "$parent/.$(basename -- "$target")-firstboot/pending" &&
+     -d "${pending%/*}" && ! -L "${pending%/*}" &&
+     "$(stat -c '%u:%a' -- "${pending%/*}")" == "$EUID:700" ]]
+  head="$(git -C "$staged" rev-parse --verify HEAD)"
+  [[ "$head" =~ ^[a-f0-9]{40}$ ]]
+  draft="$(mktemp -- "${pending}.XXXXXXXX")"
+  printf '%s %s\n' "$(stat -c '%d:%i' -- "$staged")" "$head" > "$draft"
+  mv -fT -- "$draft" "$pending"
+fi
 # Refuse a concurrent installation that appeared during staging as well.
 mv -nT -- "$staged" "$target"
 if [[ -e "$staged" ]]; then
+  [[ -z "$pending" ]] || rm -f -- "$pending"
   printf '%s\n' "Er is intussen een installatie verschenen; geen bestanden overschreven." >&2
   exit 1
 fi

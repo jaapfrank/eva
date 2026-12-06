@@ -9,7 +9,8 @@
 param(
     [string]$DistroName = "",
     [switch]$SkipFirewall,
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [switch]$Resume
 )
 
 $ErrorActionPreference = "Stop"
@@ -70,10 +71,19 @@ if (-not $DistroName) {
 }
 Write-Host "[1/5] WSL2 Linux-omgeving gevonden: $DistroName" -ForegroundColor Green
 
-# An existing installation belongs to the updater; do not reconfigure it here.
-& $wslExe -d $DistroName -u root -- sh -c 'test ! -e /opt/eva2 && test ! -L /opt/eva2'
-if ($LASTEXITCODE -ne 0) {
-    throw "Eva staat al in /opt/eva2 of WSL2 is niet bereikbaar. Gebruik de Eva-updater of lokaal herstel."
+# Every ordinary install refuses an existing path. An explicit resume may
+# continue only the exact pending Git tree, as verified inside the same distro.
+$wslRepoPath = ((& $wslExe -d $DistroName -u root -- wslpath -a ($RepoRoot.Replace('\', '/'))) | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $wslRepoPath) { throw "Windows-bronmap is niet bereikbaar vanuit WSL2." }
+$firstboot = "$wslRepoPath/deploy/appliance/run-wsl-firstboot.sh"
+if ($Resume) {
+    & $wslExe -d $DistroName -u root -- bash $firstboot $wslRepoPath /opt/eva2 --check-resume
+    if ($LASTEXITCODE -ne 0) { throw "Geen verifieerbare onderbroken Eva-installatie om te hervatten." }
+} else {
+    & $wslExe -d $DistroName -u root -- sh -c 'test ! -e /opt/eva2 && test ! -L /opt/eva2'
+    if ($LASTEXITCODE -ne 0) {
+        throw "Eva staat al in /opt/eva2 of WSL2 is niet bereikbaar. Gebruik de Eva-updater of lokaal herstel."
+    }
 }
 
 # 1. Stel .wslconfig in (vmIdleTimeout=-1 tegen insluimeren + mirrored networking op Windows 11)
@@ -129,24 +139,15 @@ if (-not $hasKeepalive) {
     Start-Process -WindowStyle Hidden -FilePath $wslExe -ArgumentList @("-d", $DistroName, "-u", "root", "--", "sleep", "infinity") | Out-Null
 }
 
-# 5. Stage a fresh Linux copy without touching the Windows checkout or an existing installation.
-Write-Host "[3/5] Eva-broncode klaarzetten in snelle Linux-opslag (/opt/eva2)..." -ForegroundColor Cyan
-$wslRepoPath = ((& $wslExe -d $DistroName -u root -- wslpath -a ($RepoRoot.Replace('\', '/'))) | Out-String).Trim()
-if ($LASTEXITCODE -ne 0 -or -not $wslRepoPath) { throw "Windows-bronmap is niet bereikbaar vanuit WSL2." }
-$stager = "$wslRepoPath/deploy/appliance/stage-fresh-wsl-install.sh"
-& $wslExe -d $DistroName -u root -- bash $stager $wslRepoPath /opt/eva2 --check-apt
-if ($LASTEXITCODE -ne 0) {
-    throw "Synchroniseren van Eva-broncode naar /opt/eva2 is mislukt (code $LASTEXITCODE)."
-}
-
-Write-Host "[4/5] Eva services, Docker, Python 3.12, Kluis & 3D Stage installeren (eerste keer ~3-6 min)..." -ForegroundColor Cyan
-Write-Host "      Tip: je kunt ondertussen al meekijken op http://127.0.0.1:8765 !" -ForegroundColor DarkCyan
-& $wslExe -d $DistroName -u root -- bash -lc "sed -i 's/\r$//' /opt/eva2/deploy/appliance/firstboot-install-eva.sh && EVA_REPO_DIR=/opt/eva2 bash /opt/eva2/deploy/appliance/firstboot-install-eva.sh"
+# 5. Keep staging and firstboot in the same locked Linux process.
+$mode = if ($Resume) { "--resume" } else { "--fresh" }
+Write-Host "[3/5] Eva-broncode in Linux controleren en klaarzetten..." -ForegroundColor Cyan
+Write-Host "[4/5] Eva installeren of de gecontroleerde eerste installatie hervatten..." -ForegroundColor Cyan
+& $wslExe -d $DistroName -u root -- bash $firstboot $wslRepoPath /opt/eva2 $mode
 if ($LASTEXITCODE -ne 0) {
     Write-Host ""
-    Write-Host "[!] De installatie in WSL2 meldde een fout (code $LASTEXITCODE). Laatste service-logs:" -ForegroundColor Red
-    & $wslExe -d $DistroName -u root -- bash -lc "journalctl -u eva2-appliance-wizard.service -n 80 --no-pager || true"
-    throw "firstboot-install-eva.sh is niet volledig afgerond."
+    Write-Host "[!] De installatie in WSL2 meldde een fout (code $LASTEXITCODE)." -ForegroundColor Red
+    throw "firstboot-install-eva.sh is niet volledig afgerond. Gebruik -Resume alleen voor deze onderbroken Git-installatie."
 }
 
 # 6. Verifieer dat poort 8765 écht vanuit Windows bereikbaar is (via 127.0.0.1 of WSL IP fallback)!
