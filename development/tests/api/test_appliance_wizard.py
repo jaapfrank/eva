@@ -3457,3 +3457,42 @@ def test_paired_wizard_never_proxies_private_work(tmp_path: Path, monkeypatch: p
     assert client.get("/internal/v1/dashboard/conversation").status_code == 200
     assert calls == ["/internal/v1/dashboard/conversation"]
     assert "/internal/v1/dashboard/work/return/" not in client.get("/").text
+
+
+@pytest.mark.parametrize("failure_stage", ("database", "owner"))
+def test_apply_returns_unavailable_without_restarting_when_db_proof_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_stage: str,
+) -> None:
+    from subprocess import CompletedProcess
+    from eva.operations import appliance_database_install as installer
+
+    svc = _service(tmp_path)
+    svc.dry_run_apply = False
+    ts_before = svc._load_state().get("last_applied_at")
+    seen: list[str] = []
+    raw_error = "fixture-native-database-diagnostic-not-for-wizard"
+
+    def schema(*_args, **_kwargs) -> None:
+        seen.append("database")
+        if failure_stage == "database":
+            raise RuntimeError(raw_error)
+
+    def owner(*_args, **_kwargs) -> bool:
+        seen.append("owner")
+        raise installer.ApplianceDatabaseInstallError("De Eva-eigenaar kon niet worden gecontroleerd. Eva Core is niet herstart.")
+
+    def run(command, **_kwargs):
+        assert "systemctl" not in command
+        return CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(svc, "_run", run)
+    monkeypatch.setattr(installer, "_wait_for_postgres", lambda _dsn: None)
+    monkeypatch.setattr(installer, "install_schema", schema)
+    monkeypatch.setattr(installer, "ensure_host_owner", owner)
+    client = _paired_client(svc)
+    response = client.post("/internal/v1/appliance/apply", json={})
+    assert response.status_code == 503
+    assert "Eva Core is niet herstart" in response.json()["detail"]
+    assert raw_error not in response.text
+    assert seen == (["database"] if failure_stage == "database" else ["database", "owner"])
+    assert svc._load_state().get("last_applied_at") == ts_before

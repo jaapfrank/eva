@@ -27,9 +27,6 @@ from typing import Any, Callable, Generator, Iterator, Mapping
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-import alembic.command
-import alembic.config
-import sqlalchemy as sa
 
 from eva.adapters.connectors.installer_agentmail_probe import (
     AgentMailInstallerReadOnlyProbe,
@@ -43,7 +40,6 @@ from eva.adapters.connectors.telegram import (
     probe_telegram_bot_username,
 )
 from eva.adapters.objects.identity_verifier import load_current_identity_pack
-from eva.adapters.postgres.connection import sqlalchemy_postgres_dsn
 from eva.application.appliance_setup import (
     CHARACTER_PRESETS,
     DASHBOARD_DOCUMENT_PATHS,
@@ -99,7 +95,6 @@ from eva.operations.appliance_realtime_voice import (
     run_gemini_live_bridge,
     synthesize_neural_dutch_mp3,
 )
-from eva.operations.initialize_dashboard_authority import initialize_dashboard_authority
 from eva.operations.installer_identity_lifecycle import InstallerIdentityLifecycle
 from eva.operations.installer_identity_storage import (
     atomic_write_private,
@@ -2625,27 +2620,6 @@ class ApplianceSetupService:
             parts.append("Huisafspraken: " + " ".join(rules.splitlines()))
         return " ".join(parts)
 
-    @staticmethod
-    def _wait_for_postgres(dsn: str, *, timeout_seconds: float = 30.0) -> None:
-        deadline = time.monotonic() + timeout_seconds
-        last_exc: Exception | None = None
-        sa_dsn = sqlalchemy_postgres_dsn(dsn)
-        while True:
-            engine = sa.create_engine(sa_dsn)
-            try:
-                with engine.connect() as conn:
-                    conn.execute(sa.text("SELECT 1"))
-                return
-            except Exception as exc:
-                last_exc = exc
-            finally:
-                engine.dispose()
-            if time.monotonic() >= deadline:
-                raise ApplianceSetupError(
-                    f"PostgreSQL reageert nog niet op tijd: {last_exc}", status_code=503
-                )
-            time.sleep(1.0)
-
     def apply_installation(self) -> dict[str, Any]:
         state = self._load_state()
         character = self._load_character()
@@ -2959,6 +2933,7 @@ class ApplianceSetupService:
             {"step": "config", "status": "ok", "detail": "Profiel, karakter, limieten en runtime.env geschreven"}
         ]
 
+        restart_requested = False
         if self.dry_run_apply:
             runtime_snap = None
             steps.append(
@@ -2978,45 +2953,22 @@ class ApplianceSetupService:
                         else f"Docker Compose gaf code {up_res.returncode}",
                     }
                 )
-            try:
-                self._wait_for_postgres(dsn, timeout_seconds=30.0)
-                cfg = alembic.config.Config(str(self.repo_root / "deploy" / "alembic.ini"))
-                cfg.set_main_option("sqlalchemy.url", sqlalchemy_postgres_dsn(dsn))
-                alembic.command.upgrade(cfg, "head")
-                steps.append({"step": "database", "status": "ok", "detail": "Database schema actueel (head)"})
-            except Exception as exc:
-                steps.append({"step": "database", "status": "warning", "detail": f"Migratie kon niet lopen: {exc}"})
+            from eva.operations.appliance_database_install import (
+                ApplianceDatabaseInstallError, ensure_host_owner, install_host_database,
+            )
 
             try:
-                engine = sa.create_engine(sqlalchemy_postgres_dsn(dsn))
-                try:
-                    with engine.connect() as conn:
-                        existing = conn.execute(
-                            sa.text(
-                                "SELECT 1 FROM eva_core.principal_bindings "
-                                "WHERE tenant_id = CAST(:t AS uuid) "
-                                "AND principal_binding_id = CAST(:b AS uuid)"
-                            ),
-                            {"t": ids["tenant_id"], "b": ids["binding_id"]},
-                        ).first()
-                finally:
-                    engine.dispose()
-                if existing is not None:
-                    steps.append({"step": "authority", "status": "ok", "detail": "Bestaande eigenaar-autoriteit behouden"})
-                else:
-                    initialize_dashboard_authority(
-                        dsn,
-                        tenant_id=ids["tenant_id"],
-                        installation_id=ids["installation_id"],
-                        principal_id=ids["principal_id"],
-                        binding_id=ids["binding_id"],
-                        release_sha256=hashlib.sha256(b"eva2-appliance-local").hexdigest(),
-                        access_token=dashboard_token,
-                        owner_label=state["profile"]["owner_name"],
-                    )
-                    steps.append({"step": "authority", "status": "ok", "detail": "Eigenaar-autoriteit geïnitialiseerd"})
-            except Exception as exc:
-                steps.append({"step": "authority", "status": "warning", "detail": f"Eigenaar-autoriteit controle: {exc}"})
+                install_host_database(dsn, alembic_ini=self.repo_root / "deploy" / "alembic.ini")
+                created = ensure_host_owner(
+                    dsn, ids=ids, access_token=dashboard_token, owner_label=state["profile"]["owner_name"],
+                )
+            except ApplianceDatabaseInstallError as error:
+                raise ApplianceSetupError(str(error), status_code=503) from None
+            steps.append({"step": "database", "status": "ok", "detail": "Database schema gecontroleerd"})
+            steps.append({
+                "step": "authority", "status": "ok",
+                "detail": "Eigenaar-autoriteit geïnitialiseerd" if created else "Bestaande eigenaar-autoriteit behouden",
+            })
 
             for retired_unit in ("eva2-local-gateway.service", "eva2-local-telegram.service"):
                 self._run(["sudo", "-n", "systemctl", "stop", retired_unit])
@@ -3047,7 +2999,8 @@ class ApplianceSetupService:
                 self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-worker.service"])
             else:
                 self._run(["sudo", "-n", "systemctl", "stop", "eva2-local-worker.service"])
-            if restart_res.returncode == 0:
+            restart_requested = restart_res.returncode == 0
+            if restart_requested:
                 steps.append(
                     {
                         "step": "core_restart",
@@ -3064,6 +3017,7 @@ class ApplianceSetupService:
                     }
                 )
 
+            self._rt_health_cache = None
             poll_deadline = time.monotonic() + 12.0
             runtime_snap = self._runtime_health()
             while (
@@ -3095,6 +3049,7 @@ class ApplianceSetupService:
         return {
             "ok": True,
             "applied_at": state["last_applied_at"],
+            "restart_requested": restart_requested,
             "steps": steps,
             "runtime": runtime_snap if runtime_snap is not None else self._runtime_health(),
         }

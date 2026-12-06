@@ -66,7 +66,7 @@ jobs:
           uv run --no-project --python 3.12 python src/tools/check_codebase_hygiene.py --base "$BASE_SHA"
 
       - name: Pocket speaker, wall voice and wake-audio regressions
-        run: node --test development/tests/api/test_pocket_speaker_diagnostic.cjs development/tests/api/test_wall_voice_opening.cjs development/tests/api/test_wake_audio_clock.cjs development/tests/api/test_local_owner_streaming.mjs
+        run: node --test development/tests/api/test_pocket_speaker_diagnostic.cjs development/tests/api/test_wall_voice_opening.cjs development/tests/api/test_wake_audio_clock.cjs development/tests/api/test_local_owner_streaming.mjs development/tests/api/test_stage_setup_readiness.cjs
 
       - name: Secret and credential leak guard
         env:
@@ -181,6 +181,7 @@ jobs:
             development/tests/api/test_runtime_source.py \
             development/tests/operations/test_appliance_data_paths.py \
             development/tests/operations/test_compose_appliance.py \
+            development/tests/operations/test_install_schema.py \
             development/tests/api/test_appliance_pocket_private.py \
             development/tests/api/test_voice_memory_retention.py \
             development/tests/bootstrap/test_embedded_pocket_owner.py \

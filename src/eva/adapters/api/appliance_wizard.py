@@ -1080,7 +1080,9 @@ _APP_HTML = """<!doctype html>
         li.textContent = `[${s.status}] ${s.step}: ${s.detail}`;
         $('apply-steps').append(li);
       });
-      showMsg($('msg-apply'), 'Klaar! Klik op "Naar 6. Contact & Telefoon" om Eva direct te testen of je telefoon te koppelen.');
+      showMsg($('msg-apply'), res.restart_requested && res.runtime?.core_ready
+        ? 'Eva is klaar. Ga naar 6. Contact & Telefoon om haar te testen.'
+        : 'Instellingen opgeslagen, maar Eva is nog niet klaar. Controleer de status hieronder.');
       await reloadStatus(false);
     } catch (e) {
       showMsg($('msg-apply'), e.message, true);

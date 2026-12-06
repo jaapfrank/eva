@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import importlib
 import json
 from pathlib import Path
 
 import pytest
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from alembic.util import CommandError
 from eva.operations.install_schema import (
     _HEAD_REVISION,
@@ -20,13 +20,14 @@ from eva.operations.install_schema import (
 )
 
 
-ROLE_SQL = importlib.import_module(
-    "migrations.versions.4b_0000_core_namespace"
-).ROLE_SQL
+SCRIPTS = ScriptDirectory.from_config(Config(str(Path(__file__).resolve().parents[3] / "deploy/alembic.ini")))
+INITIAL = SCRIPTS.get_revision("4b_0000_core_namespace")
+assert INITIAL is not None
+ROLE_SQL = INITIAL.module.ROLE_SQL
 
 
-def test_delegated_work_migration_is_the_explicit_schema_head() -> None:
-    assert _HEAD_REVISION == "4e_0011_timeline_type_time"
+def test_installer_requires_the_single_current_alembic_head() -> None:
+    assert SCRIPTS.get_heads() == [_HEAD_REVISION]
     assert _HEAD_REVISION in _KNOWN_FORWARD_REVISIONS
 
 
