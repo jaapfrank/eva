@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
@@ -140,6 +141,14 @@ export function createLocalOwner({ token, port = 44711, upstreamPort = 44710, vo
     delete headers.cookie;
     delete headers['proxy-authorization'];
     delete headers['forwarded'];
+    delete headers['x-eva-local-work-proof'];
+    if (req.method === 'POST' && !urlObj.search) {
+      const match = /^\/internal\/v1\/dashboard\/work\/return\/(poll|ack|history)$/.exec(urlObj.pathname);
+      if (match) {
+        headers['x-eva-local-work-proof'] = createHmac('sha256', token)
+          .update(`eva-local-work-return-v1\n${match[1]}`).digest('hex');
+      }
+    }
     for (const key of Object.keys(headers)) if (key.startsWith('x-forwarded-')) delete headers[key];
     if (headers.origin || (typeof voiceSub === 'string' && req.method === 'POST')) {
       headers.origin = `http://localhost:${targetPort}`;
@@ -170,6 +179,7 @@ export function createLocalOwner({ token, port = 44711, upstreamPort = 44710, vo
     const upstream = http.request(reqOpts, response => {
       const headers = { ...response.headers, 'cache-control': 'no-store' };
       delete headers['www-authenticate'];
+      delete headers['x-eva-local-work-proof'];
       delete headers['set-cookie'];
       if (typeof headers.location === 'string') {
         for (const upPrefix of [`http://localhost:${reqOpts.port}/`, `http://127.0.0.1:${reqOpts.port}/`]) {

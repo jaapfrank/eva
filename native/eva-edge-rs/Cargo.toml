@@ -7,6 +7,7 @@ description = "Always-on low-RAM Rust edge daemon for Eva2: owner-proxy, lease-p
 [dependencies]
 eva-native-rs = { path = "../eva-native-rs" }
 base64 = "0.22"
+hmac = "0.12.1"
 serde_json = "1.0"
 sha2 = "0.10"
 

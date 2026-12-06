@@ -377,3 +377,36 @@ test('private task list stays reachable through the local owner cockpit', {timeo
     upstream.close();
   }
 });
+
+test('only the host owner connector supplies work-return proof to Core', {timeout: 4000}, async () => {
+  const token = 'test_owner_secret_token_with_36_chars_ok';
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    seen.push([req.url, req.headers['x-eva-local-work-proof']]);
+    // Even an accidental upstream header is never exposed to the browser.
+    res.writeHead(200, {'x-eva-local-work-proof':'upstream-fixture'}).end('{}');
+  });
+  upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
+  const proxy = createLocalOwner({token, port:0, upstreamPort:upstream.address().port});
+  proxy.listen(0, '127.0.0.1'); await once(proxy, 'listening');
+  const call = (path) => new Promise((resolve, reject) => {
+    const req = http.request({hostname:'127.0.0.1', port:proxy.address().port, path, method:'POST',
+      headers:{host:'localhost:0','x-eva-local-work-proof':'caller-value'}}, res => {
+        res.resume();
+        res.on('end',()=>resolve([res.statusCode, res.headers['x-eva-local-work-proof']]));
+      });
+    req.on('error', reject);
+    req.end();
+  });
+  try {
+    assert.deepEqual(await call('/internal/v1/dashboard/work/return/poll'), [200, undefined]);
+    assert.deepEqual(await call('/internal/v1/dashboard/conversation/respond'), [200, undefined]);
+    assert.deepEqual(seen, [
+      ['/internal/v1/dashboard/work/return/poll', '268f51bdf456d2f1580bb85c84aeaf4b6a1f5437e870ac2a5632ff284cee6d9b'],
+      ['/internal/v1/dashboard/conversation/respond', undefined],
+    ]);
+  } finally {
+    proxy.closeAllConnections(); upstream.closeAllConnections();
+    await Promise.all([new Promise(r => proxy.close(r)), new Promise(r => upstream.close(r))]);
+  }
+});

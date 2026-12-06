@@ -3,6 +3,14 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
 
+
+DASHBOARD_WORK_RETURN_PREFIX = "/internal/v1/dashboard/work/return"
+
+
+def is_private_work_return_path(path: str) -> bool:
+    return path == DASHBOARD_WORK_RETURN_PREFIX or path.startswith(DASHBOARD_WORK_RETURN_PREFIX + "/")
+
+
 def install_dashboard_work(app, *, access, runtime):
     def invoke(operation, work_id=None, search=None, revision=None):
         call = getattr(runtime, "dashboard_delegated_work", None)
@@ -18,9 +26,9 @@ def install_dashboard_work(app, *, access, runtime):
         status = 404 if result.get("status") == "not_found" else 200
         return JSONResponse(result, status_code=status, headers={"Cache-Control": "no-store"})
 
-    @app.post("/internal/v1/dashboard/work/return/{operation}")
+    @app.post(DASHBOARD_WORK_RETURN_PREFIX + "/{operation}")
     def work_return(request: Request, operation: str, payload: dict):
-        access.require(request)
+        access.require_local_work_return(request, operation=operation)
         import re
         if (request.query_params or operation not in {"poll", "ack", "history"}
                 or (operation in {"poll", "history"} and payload != {})

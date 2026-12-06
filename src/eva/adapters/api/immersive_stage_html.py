@@ -8369,7 +8369,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       return d;
     }
 
-    // Proactive Background Work Return Poller + Multi-Tab / Phone Sync!
+    // Live server notifications for the shared Stage.
     const pageBootMs = Date.now() - 4000;
     const seenWorkOps = new Set();
     let workReturnPolling = false;
@@ -8420,75 +8420,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if (workReturnPolling || stage?.household?.guest_mode_active) return;
       workReturnPolling = true;
       try {
-        // Only claim destructive work-return inbox items from a visible screen so a hidden PC tab never steals phone callbacks!
-        if (!document.hidden) {
-          for (let step = 0; step < 3; step++) {
-            const res = await fetch('/internal/v1/dashboard/work/return/poll', {
-              method: 'POST',
-              credentials: 'same-origin',
-              cache: 'no-store',
-              headers: { 'Content-Type': 'application/json' },
-              body: '{}'
-            });
-            if (!res.ok) break;
-            const data = await res.json();
-            if (data?.contract !== 'EvaPrivateWorkReturn/v1' || data.status !== 'claimed' || !data.result) break;
-            const r = data.result;
-            if (!r.work_id || !r.operation_id || !r.output) break;
-            if (crypto?.subtle) {
-              const hashBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(r.output));
-              const hex = Array.from(new Uint8Array(hashBuf), b => b.toString(16).padStart(2, '0')).join('');
-              if (hex !== r.output_sha256) break;
-            }
-            const ackRes = await fetch('/internal/v1/dashboard/work/return/ack', {
-              method: 'POST',
-              credentials: 'same-origin',
-              cache: 'no-store',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ work_id: r.work_id, operation_id: r.operation_id })
-            });
-            if (!ackRes.ok) break;
-            if (seenWorkOps.has(r.operation_id)) continue;
-            seenWorkOps.add(r.operation_id);
-            seenWorkOps.add('wrk_' + r.operation_id);
-
-            await refreshStage();
-            let readable = r.output;
-            try {
-              const parsed = JSON.parse(r.output);
-              if (typeof parsed?.summary === 'string') readable = parsed.summary;
-            } catch (_e) {}
-            const cleanSummary = String(readable || '').trim().slice(0, 320);
-            const isFailure = ['failed', 'needs_help', 'ambiguous'].includes(r.outcome);
-            const cardTitle = isFailure
-              ? (r.title ? `⚠️ Niet afgerond: ${r.title.slice(0, 56)}` : '⚠️ Achtergrondopdracht niet afgerond')
-              : (r.title ? `🛠️ Klaar: ${r.title.slice(0, 60)}` : '🛠️ Achtergrondopdracht klaar!');
-            pushHeardCard({
-              title: cardTitle,
-              summary: cleanSummary,
-              undoable: false
-            });
-            const isActiveOnThisTab = Boolean(liveCallSession) || (Date.now() - lastLocalUserInteractionAt < 90000);
-            const shouldSpeakWorkReturnHere = (
-              liveCallSession?.dc?.readyState === 'open'
-              || (lastKnownActiveVoiceClient ? lastKnownActiveVoiceClient === evaClientId : (isKioskMode || isActiveOnThisTab))
-            );
-            if (!stage?.household?.guest_mode_active) {
-              waveUntil = performance.now() + 2400;
-              const announceTxt = isFailure
-                ? `Even een melding van de achtergrond: ${cleanSummary.slice(0, 220)}`
-                : `Ik ben klaar op de achtergrond! ${cleanSummary.slice(0, 220)}`;
-              $('eva-subtitle').textContent = `${isFailure ? '⚠️' : '✨'} ${cleanSummary}`;
-              appendTranscriptTurn(r.title ? `[Achtergrond: ${r.title.slice(0, 80)}]` : '[Achtergrondtaak]', cleanSummary, '⚙️ Worker');
-              if (shouldSpeakWorkReturnHere && liveCallSession?.wire?.dc?.readyState === 'open') {
-                sendExactSpeechOverLiveSession(liveCallSession.wire, announceTxt);
-              } else if (shouldSpeakWorkReturnHere && !ttsSpeaking) {
-                enqueueSpeechClause(announceTxt, { reset: false, updateSubtitle: false });
-              }
-            }
-          }
-        }
-
         // Read live server notifications without re-publishing owner work results.
         const pollPayloads = [{ since_ms: pageBootMs, client_id: evaClientId }];
         for (const reqBody of pollPayloads) {
