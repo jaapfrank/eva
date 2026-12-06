@@ -6260,29 +6260,10 @@ class ApplianceSetupService:
     def _active_work_summary_for_update(self) -> str | None:
         if self._foreground_work.age(recent_only=True) is not None:
             return "een actieve gespreksbeurt"
-        try:
-            tl_path = self._model_providers_dir() / "task-ledger.json"
-            if not tl_path.is_file() or tl_path.is_symlink():
-                return None
-            raw = json.loads(tl_path.read_text(encoding="utf-8"))
-            now_epoch = time.time()
-            for item in (raw.get("tasks") or []) if isinstance(raw, dict) else []:
-                if not isinstance(item, dict) or item.get("status") != "running":
-                    continue
-                started = str(item.get("updated_at") or item.get("started_at") or "").strip()
-                age_s = 0.0
-                if started:
-                    try:
-                        age_s = max(0.0, now_epoch - datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp())
-                    except Exception:
-                        age_s = 0.0
-                elif isinstance(item.get("updated_epoch_ms"), (int, float)):
-                    age_s = max(0.0, now_epoch - float(item["updated_epoch_ms"]) / 1000.0)
-                if age_s < 180.0:
-                    return "een lopende opdracht"
-        except Exception:
-            pass
-        return None
+        from eva.operations.appliance_maintenance_status import core_maintenance_active, legacy_maintenance_active
+        active = (core_maintenance_active(self.core_base_url, self._secrets_dir() / "dashboard-token")
+                  or legacy_maintenance_active(self._model_providers_dir() / "task-ledger.json"))
+        return "een lopende opdracht" if active else None
 
     def apply_appliance_update(self, *, force: bool = False) -> dict[str, Any]:
         """Pull fast-forward updates from `origin/main`, gracefully drain active work, and restart services cleanly."""

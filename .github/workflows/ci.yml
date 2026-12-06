@@ -177,6 +177,7 @@ jobs:
             development/tests/api/test_dashboard_work.py \
             development/tests/api/test_dashboard_work_context.py \
             development/tests/bootstrap/test_dashboard_work_bootstrap.py \
+            development/tests/bootstrap/test_idle_capacity.py \
             development/tests/application/test_delegated_digital_runner.py \
             development/tests/api/test_appliance_stage_tasks.py \
             development/tests/api/test_runtime_source.py \
@@ -185,6 +186,7 @@ jobs:
             development/tests/operations/test_compose_runtime_update.py \
             development/tests/operations/test_install_schema.py \
             development/tests/api/test_appliance_pocket_private.py \
+            development/tests/api/test_appliance_maintenance_status.py \
             development/tests/api/test_voice_memory_retention.py \
             development/tests/bootstrap/test_embedded_pocket_owner.py \
             development/tests/bootstrap/test_pocket_device_approval.py \

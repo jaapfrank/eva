@@ -2216,6 +2216,13 @@ def create_runtime_app() -> FastAPI:
         browser_session=browser_session_from_environment(),
         component_observer=configured_component_observer(),
     )
+    if delegated_work_store is not None and settings.dashboard_access_token is not None:
+        from eva.adapters.api.appliance_maintenance_status import install_appliance_maintenance_status
+        from eva.adapters.api.dashboard_access import DashboardAccess
+        install_appliance_maintenance_status(
+            app, access=DashboardAccess(settings.dashboard_access_token),
+            is_active=delegated_work_store.has_pending_or_running_work,
+        )
     from eva.bootstrap.appliance_mcp_gateway_cli import install_runtime_pocket_voice
     install_runtime_pocket_voice(app, engine=engine, runtime=runtime, settings=settings)
     if household_voice is not None and settings.household_voice_session_enabled:

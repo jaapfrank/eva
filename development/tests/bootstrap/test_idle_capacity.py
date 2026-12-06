@@ -89,3 +89,11 @@ def test_scoped_active_work_read_keeps_stopping_call_busy_until_terminal(monkeyp
         connection.execute(table.update().where(table.c.tenant_id == "tenant",
             table.c.state == "call_started").values(state="stopped"))
     assert store.has_pending_or_running_work() is False
+    with engine.begin() as connection:
+        connection.execute(table.insert(), dict(tenant_id="tenant", installation_id="another-installation",
+            state="admitted", stop_requested_at=None))
+    assert store.has_pending_or_running_work() is False
+    with engine.begin() as connection:
+        connection.execute(table.insert(), dict(tenant_id="tenant", installation_id="installation",
+            state="admitted", stop_requested_at=None))
+    assert store.has_pending_or_running_work() is True
