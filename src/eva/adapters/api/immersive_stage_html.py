@@ -3140,10 +3140,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       // Engine 1: Instant browser SpeechRecognition when available (desktop Chrome/Edge; skip GMS-free Android WebView!)
       const isAndroidWebView = /EvaUnifiDisplay|; wv\\)/i.test(navigator.userAgent || '');
-      const SR = isAndroidWebView ? null : (window.SpeechRecognition || window.webkitSpeechRecognition);
-      if (SR) {
+      const sr = isAndroidWebView ? null : window.createEvaLocalSpeechRecognition?.();
+      if (sr) {
         try {
-          const sr = new SR();
           sr.lang = 'nl-NL';
           sr.continuous = true;
           sr.interimResults = true;
@@ -3868,15 +3867,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       };
 
       const isAndroidWebView = /EvaUnifiDisplay|; wv\\)/i.test(navigator.userAgent || '');
-      const SR = isAndroidWebView ? null : (window.SpeechRecognition || window.webkitSpeechRecognition);
-      if (!SR) {
+      const sr = isAndroidWebView ? null : window.createEvaLocalSpeechRecognition?.();
+      if (!sr) {
         startLocalVoskVoiceLoop();
       } else {
         const whyH = sess.fallbackReason ? ` · ${sess.fallbackReason}` : '';
         syncLiveCallUi(`🟢 Doorlopend gesprek actief (Hybride Spraak${whyH}) — praat gewoon tegen Eva!`);
         waveUntil = performance.now() + 2200;
 
-        const sr = new SR();
         sr.lang = 'nl-NL';
         sr.continuous = true;
         sr.interimResults = true;

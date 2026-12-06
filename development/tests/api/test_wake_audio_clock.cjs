@@ -173,3 +173,31 @@ test('stage disable while AudioWorklet initializes disconnects late graph withou
   assert.equal(f.nodes.proc.port.onmessage, null);
   assert.deepEqual(f.calls, []);
 });
+
+test('browser recognition requires genuine local support before it can ever be started', () => {
+  function fromBrowser(SpeechRecognition) {
+    const window = {SpeechRecognition};
+    vm.runInNewContext(sentinel, {window});
+    return window.createEvaLocalSpeechRecognition();
+  }
+  let started = 0;
+  class LegacyRecognition { start() { started++; } }
+  assert.equal(fromBrowser(LegacyRecognition), null);
+  assert.equal(fromBrowser(class extends LegacyRecognition {
+    get processLocally() { return false; }
+    set processLocally(_requested) {}
+  }), null);
+  const local = fromBrowser(class extends LegacyRecognition { processLocally = false; });
+  assert.equal(local.processLocally, true);
+  assert.equal(started, 0);
+  local.start();
+  assert.equal(started, 1);
+});
+
+test('both stage and wall route automatic browser recognition through the local-only guard', () => {
+  const wall = fs.readFileSync(path.resolve(__dirname,
+    '../../../src/eva/adapters/api/wall_dashboard_html.py'), 'utf8');
+  assert.match(wall, /startWallWebSpeechEngine\(\)[\s\S]*?createEvaLocalSpeechRecognition\?\.\(/);
+  assert.equal(stage.split('window.createEvaLocalSpeechRecognition?.()').length - 1, 2);
+  assert.doesNotMatch(wall + stage, /new SR\(/);
+});

@@ -1,5 +1,17 @@
 // Shared browser wake-word AudioWorklet + adaptive noise-floor + 2.5s pre-roll ring buffer (#72).
 (function () {
+  // Browser SpeechRecognition can otherwise use a remote service, even before a wake.
+  window.createEvaLocalSpeechRecognition = function () {
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (typeof Recognition !== 'function') return null;
+    try {
+      const recognition = new Recognition();
+      if (!('processLocally' in recognition)) return null;
+      recognition.processLocally = true;
+      return recognition.processLocally === true ? recognition : null;
+    } catch (_e) { return null; }
+  };
+
   function pcm16ChunksToBase64(chunks, totalSamples) {
     const merged = new Int16Array(totalSamples);
     let offset = 0;
