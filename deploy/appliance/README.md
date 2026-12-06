@@ -20,6 +20,7 @@ Deze map bevat de complete out-of-the-box installatie-, kluis- en 3D-contactomge
    - Op Windows 11 activeert het script automatisch `networkingMode=mirrored` zodat Lola's welkomst-QR en Eva Pocket direct vanaf je telefoon op jullie thuis-wifi werken.
    - De eerste installatie gebruikt de gecommitte lokale Git-branch `main` (of de inhoud van de uitgepakte export). De Windows-bronmap blijft onaangeroerd. Staat Eva al in `/opt/eva2`, gebruik dan de gewone updater of lokaal herstel: de nieuwe installatie overschrijft die map niet. Zijn de Ubuntu-pakketbronnen niet bereikbaar, dan maakt de installer de Eva-map nog niet aan en kun je opnieuw beginnen zodra het netwerk werkt.
    - Zodra de installatie klaar is, springt je browser vanzelf open in de **3D Kennismakings-Wizard** (`http://127.0.0.1:8765/pair` → `/`)!
+   - Is de eerste installatie vanuit Git onderbroken nadat de Eva-map is klaargezet? Na herstel kun je `deploy/appliance/install-eva-wsl.ps1 -Resume` gebruiken. Dat werkt alleen voor dezelfde ongewijzigde, nog niet actieve installatie die de installer zelf heeft vastgelegd, zolang de bestanden nog niet zijn overgedragen aan de Eva-gebruiker. Bij een al draaiende Wizard gebruik je de normale start- of herstelroute.
 3. Dagelijks openen na installatie: dubbelklik op **[`Start-Eva-Installer.cmd`](../../Start-Eva-Installer.cmd)**.
 
 ### Optie 2 — Nieuwe laptop of mini-pc draait rechtstreeks Ubuntu 24.04 LTS
