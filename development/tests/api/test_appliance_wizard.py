@@ -2487,6 +2487,7 @@ def test_task_ledger_live_steps_outcomes_and_goodbye_hangup(tmp_path: Path) -> N
         arguments={"scan_lan": True},
         result={"ok": True, "summary_nl": "2 ESPHome apparaten op LAN gecontroleerd"},
         elapsed_ms=210,
+        task_id=tid,
     )
 
     st_running = client.get("/internal/v1/appliance/living/state").json()

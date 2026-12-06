@@ -507,7 +507,7 @@ class _WorkerTaskLedgerBridge:
             self._hub.update_task_activity(self._task_id, text_nl)
 
     def begin_step(self, tool_name: str, arguments: Any) -> str:
-        # `use_connector_tool` already logs its concrete inner MCP tool via FastMCP on this running task
+        # Core records connector outcomes; gateway-only telemetry has no trusted task binding.
         if self._hub is None or not self._task_id or tool_name == "use_connector_tool":
             return ""
         try:

@@ -146,8 +146,8 @@ class TaskLedgerMixin:
             last_upd_ms = int(rec.get("updated_epoch_ms") or started_ms)
             is_bg = str(rec.get("task_id") or "").startswith("tsk_bg_")
             if rec.get("status") == "running" and ((now_ms - started_ms) > 3_600_000 or (now_ms - last_upd_ms) > (45_000 if is_bg else 900_000)):
-                rec["status"] = "completed" if is_bg else "failed"
-                rec["outcome"] = rec.get("outcome") or ("Achtergrondstap afgerond." if is_bg else "Maximale looptijd (60m) overschreden.")
+                rec["status"] = "failed"
+                rec["outcome"] = "Geen bevestiging van de toolstap." if is_bg else "Maximale looptijd of wachttijd overschreden."
                 rec["duration_s"] = round((now_ms - started_ms) / 1000.0, 1)
                 rec["completed_at"] = utc_now_iso()
                 rec["current_activity"] = ""
@@ -192,7 +192,7 @@ class TaskLedgerMixin:
     ) -> tuple[str, str]:
         lbl, detail = self._format_tool_step_nl(tool_name, arguments, {})
         now_iso, now_ms = utc_now_iso(), int(time.time() * 1000)
-        step_id = f"stp_{now_ms}_{secrets.token_hex(2)}"
+        step_id = f"stp_{now_ms}_{secrets.token_hex(8)}"
         auto_tid = ""
         step_obj = {"step_id": step_id, "at": now_iso, "tool": tool_name, "label": lbl, "state": "running", "ok": True, "elapsed_ms": 0, "detail": detail or "bezig…"}
         with self._lock:
@@ -202,10 +202,11 @@ class TaskLedgerMixin:
                 if task_id
                 else None
             )
+            # A local timestamp or an unrelated running row is not a task binding.
+            if task_id and target is None:
+                return "", ""
             if target is None:
-                target = next((t for t in tasks if t.get("status") == "running" and not str(t.get("task_id", "")).startswith("tsk_bg_")), None)
-            if target is None:
-                auto_tid = f"tsk_bg_{now_ms}_{secrets.token_hex(2)}"
+                auto_tid = f"tsk_bg_{now_ms}_{secrets.token_hex(8)}"
                 target = {
                     "task_id": auto_tid, "prompt": lbl, "channel": "⚙️ Achtergrond-actie", "status": "running",
                     "current_activity": f"Nu bezig: {lbl}", "started_at": now_iso, "started_epoch_ms": now_ms,
@@ -236,9 +237,10 @@ class TaskLedgerMixin:
                     break
             self._save_task_ledger_unlocked(tasks)
 
-    def append_task_step(self, *, tool_name: str, arguments: Mapping[str, Any], result: Mapping[str, Any], elapsed_ms: int) -> None:
-        sid, auto_tid = self.begin_task_step(tool_name=tool_name, arguments=arguments)
-        self.complete_task_step(sid, auto_task_id=auto_tid, tool_name=tool_name, arguments=arguments, result=result, elapsed_ms=elapsed_ms)
+    def append_task_step(self, *, tool_name: str, arguments: Mapping[str, Any], result: Mapping[str, Any], elapsed_ms: int, task_id: str = "") -> None:
+        sid, auto_tid = self.begin_task_step(tool_name=tool_name, arguments=arguments, task_id=task_id)
+        if sid:
+            self.complete_task_step(sid, auto_task_id=auto_tid, tool_name=tool_name, arguments=arguments, result=result, elapsed_ms=elapsed_ms)
 
     def finish_task_entry(self, task_id: str, *, status: str = "completed", outcome: str = "", fastpath_kind: str = "") -> None:
         if not task_id:
