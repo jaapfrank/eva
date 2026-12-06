@@ -131,7 +131,7 @@ if (-not $hasKeepalive) {
 
 # 5. Stage a fresh Linux copy without touching the Windows checkout or an existing installation.
 Write-Host "[3/5] Eva-broncode klaarzetten in snelle Linux-opslag (/opt/eva2)..." -ForegroundColor Cyan
-$wslRepoPath = (& $wslExe -d $DistroName -u root -- wslpath -a ($RepoRoot -replace "\", "/")).Trim()
+$wslRepoPath = ((& $wslExe -d $DistroName -u root -- wslpath -a ($RepoRoot.Replace('\', '/'))) | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or -not $wslRepoPath) { throw "Windows-bronmap is niet bereikbaar vanuit WSL2." }
 $stager = "$wslRepoPath/deploy/appliance/stage-fresh-wsl-install.sh"
 & $wslExe -d $DistroName -u root -- bash $stager $wslRepoPath /opt/eva2

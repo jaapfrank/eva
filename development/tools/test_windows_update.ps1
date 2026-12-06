@@ -15,6 +15,30 @@ foreach ($name in @('install-eva-wsl.ps1', 'start-eva-wsl.ps1', 'update-eva-wsl.
     if ($errors) { throw "Windows PowerShell cannot parse ${name}: $errors" }
 }
 
+# Run the production installer assignment with a fixture command. This tests
+# actual Windows path handling without installing or starting WSL.
+$installerPath = Join-Path $root 'deploy\appliance\install-eva-wsl.ps1'
+$installerAst = [System.Management.Automation.Language.Parser]::ParseFile($installerPath, [ref]$tokens, [ref]$errors)
+$pathAssignment = $installerAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+    $node.Left.VariablePath.UserPath -ceq 'wslRepoPath'
+}, $true)
+if (-not $pathAssignment) { throw 'Installer no longer resolves its WSL source directory.' }
+$RepoRoot = 'D:\Eva test\O''Brien'
+$DistroName = 'Eva fixture'
+$wslExe = 'Invoke-EvaWslPathFixture'
+function Invoke-EvaWslPathFixture {
+    if ($args[-1] -cne "D:/Eva test/O'Brien" -or $args[-2] -cne '-a' -or $args[-3] -cne 'wslpath') {
+        throw 'Installer did not pass the source path as one literal argument.'
+    }
+    " /mnt/d/Eva test/O'Brien "
+}
+. ([scriptblock]::Create($pathAssignment.Extent.Text))
+if ($wslRepoPath -cne "/mnt/d/Eva test/O'Brien") { throw 'Unexpected installer WSL source path.' }
+Write-Output 'Verified production WSL path conversion with spaces and apostrophes.'
+
 function Invoke-TestGit {
     param([string]$Repo, [string[]]$GitArgs)
     & git.exe -C $Repo @GitArgs
