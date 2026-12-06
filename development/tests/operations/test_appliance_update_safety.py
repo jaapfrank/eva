@@ -97,7 +97,7 @@ def test_aborted_helper_cannot_trigger_alternative_update(
 ) -> None:
     repo, _, first, _ = update_repo
     helper = tmp_path / "installed"
-    helper.write_text("# EVA_SAFE_FAST_FORWARD_V2\n")
+    helper.write_text("# EVA_SAFE_FAST_FORWARD_V3\n")
     real = subprocess.run
     attempts: list[str] = []
 
@@ -258,3 +258,78 @@ function global:Invoke-RestMethod {
     assert result.returncode != 0 and "nog niet groen" in result.stderr
     assert git(repo, "rev-parse", "HEAD") == first
     assert "WSL2 wakker" not in result.stdout
+
+
+def test_wizard_without_managed_updater_does_not_apply_checkout(
+    update_repo: tuple[Path, Path, str, str],
+) -> None:
+    repo, _, first, _ = update_repo
+    with pytest.raises(ApplianceSourceUpdateError, match="beheerde Eva-updater ontbreekt"):
+        update_checkout(repo, repo / "missing", require_managed=True)
+    assert git(repo, "rev-parse", "HEAD") == first
+
+
+def updater_function(marker: str) -> str:
+    source = UPDATER.read_text()
+    return source.split(f"# EVA_{marker}_BEGIN\n", 1)[1].split(f"# EVA_{marker}_END\n", 1)[0]
+
+
+def test_appliance_lock_serializes_independent_update_attempts(tmp_path: Path) -> None:
+    definition = updater_function("UPDATE_LOCK")
+    lock = tmp_path / "install.lock"
+    first = subprocess.Popen(
+        ["bash", "-ec", definition + 'acquire_appliance_update_lock "$1"; echo held; read -r release',
+         "test", str(lock)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert first.stdout is not None and first.stdout.readline().strip() == "held"
+        candidate = ["bash", "-ec", definition + 'acquire_appliance_update_lock "$1"', "test", str(lock)]
+        assert subprocess.run(candidate, check=False).returncode != 0
+    finally:
+        first.communicate("release\n", timeout=5)
+    assert first.returncode == 0
+    assert subprocess.run(candidate, check=False).returncode == 0
+
+
+def test_ready_stamp_preserves_previous_known_healthy_and_does_not_follow_links(tmp_path: Path) -> None:
+    definition = updater_function("READY_STAMP")
+    healthy = tmp_path / "last-known-healthy-commit.txt"
+    synced = tmp_path / "last-synced-commit.txt"
+    healthy.write_text("a" * 40 + "\n")
+    other = tmp_path / "other-file"
+    other.write_text("keep this")
+    synced.symlink_to(other)
+    sha = "b" * 40
+
+    def write(artifact: str, candidate: str) -> int:
+        return subprocess.run(
+            ["bash", "-ec", definition + 'write_appliance_ready_stamp "$1" "$2" "$3"',
+             "test", str(tmp_path), candidate, artifact],
+            check=False,
+        ).returncode
+
+    assert write(synced.name, sha) == 0
+    assert not synced.is_symlink() and synced.read_text() == sha + "\n"
+    assert healthy.read_text() == "a" * 40 + "\n"
+    assert other.read_text() == "keep this"
+    assert write(healthy.name, "not-a-commit") != 0
+    assert write("../outside", sha) != 0
+    assert write(healthy.name, sha) == 0 and healthy.read_text() == sha + "\n"
+
+
+def test_required_restart_failure_cannot_mark_update_healthy(tmp_path: Path) -> None:
+    definition = updater_function("REQUIRED_RESTART")
+    systemctl = tmp_path / "systemctl"
+    systemctl.write_text("""#!/bin/bash
+[ "$1" = restart ] && [ "$2" = eva2-local-core.service ] && [ "$RESTART_FIXTURE" = 1 ]
+""")
+    systemctl.chmod(0o755)
+    cmd = ["bash", "-ec", definition + 'required_restart eva2-local-core.service; echo ready']
+    for result in (0, 1):
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, check=False,
+            env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "RESTART_FIXTURE": str(result)},
+        )
+        assert (proc.returncode == 0) == bool(result)
+        assert ("ready" in proc.stdout) == bool(result)

@@ -149,7 +149,7 @@ else
   echo "Geen Eva-updatescript gevonden." >&2
   exit 1
 fi
-if ! grep -Fq 'EVA_SAFE_FAST_FORWARD_V2' "$source_script"; then
+if ! grep -Fq 'EVA_SAFE_FAST_FORWARD_V3' "$source_script"; then
   echo "De bronupdater mist de veilige Git-voorcontrole; er is niets geïnstalleerd." >&2
   exit 1
 fi

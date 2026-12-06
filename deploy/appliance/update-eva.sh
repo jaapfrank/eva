@@ -23,7 +23,7 @@ REPO_URL="${EVA_REPO_URL:-https://github.com/jaapfrank/eva.git}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO="$(cd "$SCRIPT_DIR/../.." 2>/dev/null && pwd || echo /opt/eva2)"
 
-# EVA_SAFE_FAST_FORWARD_V2: this updater never forcibly replaces a checkout.
+# EVA_SAFE_FAST_FORWARD_V3: this updater never forcibly replaces a checkout.
 eva_git() {
   local -a command=(git -c "safe.directory=$EVA_REPO_DIR" -c core.hooksPath=/dev/null
     -c core.fsmonitor=false -C "$EVA_REPO_DIR")
@@ -179,6 +179,29 @@ if [ "$CHECK_SOURCE_ONLY" -eq 1 ]; then
   printf 'Git-voorcontrole geslaagd: %s -> %s. Geen werkbestanden of services gewijzigd.\n' "$BEFORE_SHA" "$AFTER_SHA"
   exit 0
 fi
+
+# EVA_REQUIRED_RESTART_BEGIN
+required_restart() {
+  local unit="$1"
+  if ! systemctl restart "$unit"; then
+    printf 'Herstart van %s niet bevestigd. Geen gezonde update gemarkeerd.\n' "$unit" >&2
+    exit 1
+  fi
+}
+# EVA_REQUIRED_RESTART_END
+
+# EVA_UPDATE_LOCK_BEGIN
+acquire_appliance_update_lock() {
+  local lock_path="$1"
+  exec 9>>"$lock_path" || return 1
+  flock -n 9
+}
+# EVA_UPDATE_LOCK_END
+
+[ "$(id -u)" -eq 0 ] || update_abort "start de installatie-updater als beheerder; voorcontroles kunnen zonder sudo."
+install -d -m 0700 -o root -g root /run/eva2-updater
+acquire_appliance_update_lock /run/eva2-updater/install.lock ||
+  update_abort "een andere update loopt al of de updatevergrendeling is niet bereikbaar."
 
 # Detecteer uit de draaiende systemd-service uit welke map Eva écht draait (/opt/eva2 vs /mnt/c/...)
 SVC_REPO=""
@@ -528,7 +551,7 @@ EOFL
       chown "$EVA_USER:$EVA_GROUP" /var/lib/eva2-local/runtime.env 2>/dev/null || true
       chmod 0600 /var/lib/eva2-local/runtime.env 2>/dev/null || true
     fi
-    sudo -u "$EVA_USER" AFTER_SHA_ENV="$AFTER_SHA" PYTHONPATH="$EVA_REPO_DIR/src" "$EVA_PY" -c '
+    sudo -u "$EVA_USER" PYTHONPATH="$EVA_REPO_DIR/src" "$EVA_PY" -c '
 from pathlib import Path
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.operations.appliance_mcp_gateway import build_appliance_gateway_catalog
@@ -598,9 +621,6 @@ try:
     hub.aide2.diagnose_and_self_heal(auto_repair=False)
 except Exception:
     pass
-mp_dir = rt / "work" / "model-providers"
-if mp_dir.is_dir() and os.environ.get("AFTER_SHA_ENV"):
-    (mp_dir / "last-synced-commit.txt").write_text(os.environ["AFTER_SHA_ENV"].strip() + "\n", encoding="utf-8")
 ' 2>/dev/null || true
   fi
 
@@ -633,9 +653,7 @@ if mp_dir.is_dir() and os.environ.get("AFTER_SHA_ENV"):
   if [ -f /etc/systemd/system/eva2-local-hindsight-lease.service ]; then
     systemctl restart eva2-local-hindsight-lease.service 2>/dev/null || true
   fi
-  if systemctl is-enabled --quiet eva2-local-core.service 2>/dev/null || systemctl is-active --quiet eva2-local-core.service 2>/dev/null || [ -f /etc/systemd/system/eva2-local-core.service ]; then
-    systemctl restart eva2-local-core.service 2>/dev/null || true
-  fi
+  required_restart eva2-local-core.service
   if systemctl is-enabled --quiet eva2-local-worker.service 2>/dev/null || systemctl is-active --quiet eva2-local-worker.service 2>/dev/null || [ -f /etc/systemd/system/eva2-local-worker.service ]; then
     # Wacht tot 20s als een zelfstandige achtergrondtaak (`call_started`) actief loopt, zodat die niet halverwege afgebroken wordt
     if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'eva2-local-postgres'; then
@@ -653,7 +671,7 @@ if mp_dir.is_dir() and os.environ.get("AFTER_SHA_ENV"):
     systemctl restart eva2-local-owner.service 2>/dev/null || true
   fi
   if [ "$SKIP_WIZARD_RESTART" -eq 0 ]; then
-    systemctl restart eva2-appliance-wizard.service 2>/dev/null || true
+    required_restart eva2-appliance-wizard.service
   fi
 fi
 
@@ -670,7 +688,45 @@ if [ "$healthy" -ne 1 ]; then
   printf 'Eva versie %.12s staat op schijf, maar Core en Wizard zijn niet allebei bereikbaar. Vorige versie: %.12s. Geen automatische terugval uitgevoerd.\n' "$AFTER_SHA" "$BEFORE_SHA" >&2
   exit 1
 fi
-printf 'Eva op versie %.12s (was %.12s): Core en de koppelpagina reageren.\n' "$AFTER_SHA" "$BEFORE_SHA"
+# EVA_READY_STAMP_BEGIN
+write_appliance_ready_stamp() {
+  local directory="$1" sha="$2" artifact="$3"
+  [ -d "$directory" ] || return 0
+  [ "${#sha}" -eq 40 ] && [[ "$sha" != *[!0-9a-f]* ]] || return 1
+  case "$artifact" in
+    last-synced-commit.txt|last-known-healthy-commit.txt) ;;
+    *) return 1 ;;
+  esac
+  local -a writer=(bash -c '
+    set -e
+    directory="$1"
+    sha="$2"
+    artifact="$3"
+    tmp="$(mktemp "$directory/.last-ready.XXXXXXXX")"
+    cleanup() { rm -f -- "$tmp"; }
+    trap cleanup EXIT
+    printf "%s\n" "$sha" > "$tmp"
+    mv -fT -- "$tmp" "$directory/$artifact"
+  ' eva-ready "$directory" "$sha" "$artifact")
+  if [ "$(id -u)" -eq 0 ] && [ "${EVA_USER:-root}" != root ]; then
+    runuser -u "$EVA_USER" -- "${writer[@]}"
+  else
+    "${writer[@]}"
+  fi
+}
+# EVA_READY_STAMP_END
+
+mp_dir=/var/lib/eva2-local/work/model-providers
+write_appliance_ready_stamp "$mp_dir" "$AFTER_SHA" last-synced-commit.txt ||
+  { echo "Eva reageert, maar de gesynchroniseerde versie kon niet worden opgeslagen." >&2; exit 1; }
+# A reachable old Wizard is not proof of a new Wizard after --skip-wizard-restart.
+if [ "$SKIP_WIZARD_RESTART" -eq 0 ]; then
+  write_appliance_ready_stamp "$mp_dir" "$AFTER_SHA" last-known-healthy-commit.txt ||
+    { echo "Eva reageert, maar de laatst gezonde versie kon niet worden opgeslagen." >&2; exit 1; }
+  printf 'Eva op versie %.12s (was %.12s): Core en de koppelpagina reageren.\n' "$AFTER_SHA" "$BEFORE_SHA"
+else
+  printf 'Eva-bron %.12s gesynchroniseerd: Core en de bestaande koppelpagina reageren; nieuwe Wizard nog niet geverifieerd.\n' "$AFTER_SHA"
+fi
 
 # Extra diagnostics are informative, not a substitute for the readiness gate.
 if [ -n "${EVA_PY:-}" ] && [ -f "$EVA_REPO_DIR/src/tools/check_live_eva_reality.py" ]; then

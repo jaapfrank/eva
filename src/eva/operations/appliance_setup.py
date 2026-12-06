@@ -549,43 +549,8 @@ class ApplianceSetupService:
                 self._sync_household_head_settings()
             except Exception:
                 pass
-            # Post-update self-sync: if the repo SHA changed (e.g. after clicking the UI Update button on an older laptop),
-            # run `/usr/local/bin/update-eva --skip-wizard-restart` (no extra args -> matches every existing sudoers!)
-            # so `/usr/local/bin/update-eva`, sudoers, `.pth`, `runtime.env`, `mcp-gateway-catalog.json`, Core, Gateway, and Worker all sync!
-            repo_dir = self._effective_git_repo_dir()
-            git_bin = shutil.which("git") or "git"
-            cur_sha = ""
-            if (repo_dir / ".git").exists():
-                sha_res = subprocess.run(  # noqa: S603
-                    [git_bin, "-c", f"safe.directory={repo_dir}", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=3.0,
-                )
-                cur_sha = (sha_res.stdout or "").strip()
-            mp_dir = self.runtime_root / "work" / "model-providers"
-            stamp_file = mp_dir / "last-synced-commit.txt"
-            last_sha = stamp_file.read_text(encoding="utf-8").strip() if stamp_file.is_file() else ""
-            if cur_sha and cur_sha != last_sha and mp_dir.is_dir():
-                from eva.operations.appliance_update_git import SAFE_HELPER_MARK
-
-                helper_bin = Path("/usr/local/bin/update-eva")
-                if helper_bin.is_file() and SAFE_HELPER_MARK in helper_bin.read_bytes():
-                    synced = subprocess.run(  # noqa: S603
-                        ["sudo", "-n", str(helper_bin), "--skip-wizard-restart"],
-                        capture_output=True, text=True, check=False, timeout=120.0,
-                    )
-                    if synced.returncode == 0:
-                        actual = subprocess.run(
-                            [git_bin, "-c", f"safe.directory={repo_dir}", "-C", str(repo_dir),
-                             "rev-parse", "--short", "HEAD"],
-                            capture_output=True, text=True, check=False, timeout=3.0,
-                        )
-                        if actual.returncode == 0 and actual.stdout.strip():
-                            stamp_file.write_text(actual.stdout.strip() + "\n", encoding="utf-8")
-                    return
-
+            # Boot may heal services already installed. Only an explicit updater
+            # may admit or activate a different source version.
             env_txt = (self.runtime_root / "runtime.env").read_text(encoding="utf-8", errors="ignore")
             worker_enabled = "EVA_DELEGATED_WORK_ENABLED=true" in env_txt
             if not contracts_repaired:
@@ -6424,105 +6389,31 @@ class ApplianceSetupService:
                 }
         from eva.operations.appliance_update_git import ApplianceSourceUpdateError, update_checkout
 
-        repo_dir = self._effective_git_repo_dir()
         try:
-            prev_sha, new_sha = update_checkout(repo_dir, Path("/usr/local/bin/update-eva"))
+            prev_sha, new_sha = update_checkout(
+                self._effective_git_repo_dir(), Path("/usr/local/bin/update-eva"), require_managed=True,
+            )
         except ApplianceSourceUpdateError as exc:
             raise ApplianceSetupError(str(exc), status_code=409) from exc
 
-        # Always synchronize `.pth`, clear stale `.pyc`, update `runtime.env`, regenerate `mcp-gateway-catalog.json`,
-        # and restart Gateway + Core + Worker + Owner BEFORE scheduling Wizard restart!
-        if os.name != "nt":
-            try:
-                import sysconfig
-
-                site_pkgs = Path(sysconfig.get_paths()["purelib"])
-                if site_pkgs.is_dir() and (repo_dir / "src" / "eva").is_dir():
-                    shutil.rmtree(site_pkgs / "eva", ignore_errors=True)
-                    for dist_p in site_pkgs.glob("eva2_living_core-*.dist-info"):
-                        shutil.rmtree(dist_p, ignore_errors=True)
-                    (site_pkgs / "eva2_local.pth").write_text(f"{repo_dir / 'src'}\n{repo_dir}\n", encoding="utf-8")
-                if not str(repo_dir).startswith("/mnt/"):
-                    for pyc_dir in (repo_dir / "src").rglob("__pycache__"):
-                        shutil.rmtree(pyc_dir, ignore_errors=True)
-            except Exception:
-                pass
-
-            try:
-                env_p = self.runtime_root / "runtime.env"
-                if env_p.is_file():
-                    os.chmod(env_p, 0o600)
-                    kv: dict[str, str] = {}
-                    for ln in env_p.read_text(encoding="utf-8").splitlines():
-                        if "=" in ln and not ln.lstrip().startswith("#"):
-                            k, v = ln.split("=", 1)
-                            kv[k.strip()] = v.strip()
-                    if kv:
-                        mdl = kv.get("EVA_CONVERSATION_MODEL", "gpt-6.2-astra")
-                        if mdl == "gpt-6.2-astra":
-                            kv["EVA_CONVERSATION_CONTACT_MODEL"] = "gpt-6.2-sol"
-                            kv["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "low"
-                            if kv.get("EVA_CONVERSATION_REASONING_EFFORT") not in ("medium", "high"):
-                                kv["EVA_CONVERSATION_REASONING_EFFORT"] = "medium"
-                        elif mdl == "gpt-6-astra":
-                            kv["EVA_CONVERSATION_CONTACT_MODEL"] = "gpt-6-sol"
-                            kv["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "none"
-                            if kv.get("EVA_CONVERSATION_REASONING_EFFORT") not in ("medium", "high"):
-                                kv["EVA_CONVERSATION_REASONING_EFFORT"] = "medium"
-                        if "EVA_DELEGATED_WORK_POLL_SECONDS" in kv:
-                            kv["EVA_DELEGATED_WORK_POLL_SECONDS"] = "0.35"
-                        atomic_write_private(env_p, ("\n".join(f"{k}={kv[k]}" for k in sorted(kv)) + "\n").encode("utf-8"))
-            except Exception:
-                pass
-
-            sync_env = dict(os.environ)
-            sync_env["PYTHONPATH"] = str(repo_dir / "src")
-            subprocess.run(  # noqa: S603
-                [
-                    sys.executable,
-                    "-c",
-                    (
-                        "from pathlib import Path; "
-                        "from eva.contracts.canonical_json import canonical_json_bytes; "
-                        "from eva.operations.appliance_mcp_gateway import build_appliance_gateway_catalog; "
-                        "from eva.operations.installer_identity_storage import atomic_write_private; "
-                        f"priv = Path({str(self.runtime_root / 'private')!r}); "
-                        "priv.is_dir() and atomic_write_private(priv / 'mcp-gateway-catalog.json', canonical_json_bytes(build_appliance_gateway_catalog()))"
-                    ),
-                ],
-                env=sync_env,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=10.0,
-            )
-            self._ensure_runtime_contracts_synced()
-            restarted_units, restarting = self._restart_eva_systemd_services(include_wizard=False)
-        else:
-            restarted_units, restarting = [], False
-
-        try:
-            mp_dir = self.runtime_root / "work" / "model-providers"
-            if mp_dir.is_dir() and new_sha:
-                (mp_dir / "last-synced-commit.txt").write_text(new_sha + "\n", encoding="utf-8")
-        except Exception:
-            pass
-        if os.name != "nt":
-            restarting = self._schedule_wizard_self_restart()
+        # The managed updater owns the Core/Worker restart, sealed catalog and
+        # configuration. Only the Wizard's delayed self-restart is left here.
+        restarting = self._schedule_wizard_self_restart()
 
         updated = prev_sha != new_sha
         detail = (
-            f"Eva-broncode bijgewerkt van {prev_sha} naar {new_sha}. De services worden herstart; gereedheid is nog niet bevestigd."
+            f"Eva bijgewerkt van {prev_sha} naar {new_sha}."
             if updated
-            else f"Eva stond al op versie {new_sha}; de services worden herstart."
+            else f"Eva staat op versie {new_sha}."
         )
+        detail += " De Wizard wordt herstart." if restarting else " Herstart van de Wizard kon niet worden ingepland."
         return {
             "ok": True,
             "previous_commit": prev_sha,
             "new_commit": new_sha,
             "updated": updated,
             "restarting": restarting,
-            "restarted_services": restarted_units,
+            "restarted_services": [],
             "detail": detail,
         }
 
