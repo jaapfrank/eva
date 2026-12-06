@@ -13,6 +13,18 @@ if [[ ! -f "$src/deploy/appliance/firstboot-install-eva.sh" ]]; then
   printf '%s\n' "Eva-installatiebron ontbreekt; geen bestanden gewijzigd." >&2
   exit 1
 fi
+if [[ "${3:-}" == "--check-apt" && $# -eq 3 ]]; then
+  # Treat unreachable Ubuntu package sources as a hard failure while the
+  # final path is still absent. A later retry can follow the same route.
+  if ! apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=1 \
+    -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update; then
+    printf '%s\n' "Ubuntu-pakketbronnen niet bereikbaar; de Eva-installatiemap is niet aangemaakt. Probeer opnieuw zodra het netwerk werkt." >&2
+    exit 1
+  fi
+elif [[ $# -ne 2 ]]; then
+  printf '%s\n' "Onbekende optie voor Eva-installatie." >&2
+  exit 2
+fi
 if ! command -v git >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update && apt-get install -y git
