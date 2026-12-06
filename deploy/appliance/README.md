@@ -200,3 +200,23 @@ nieuwe login is gecontroleerd. Stop bij deze overgang eerst Core met
 `docker compose stop core` en start opnieuw met `docker compose up -d --build`.
 De database, koppelingen en installatie-ID blijven staan. Herstel bij een mismatch de volumes van dezelfde installatie;
 verwijder geen volumes om de controle te omzeilen.
+
+## CPU en RAM van de lokale wekker meten
+
+De snelle live-check toont een procesgemiddelde sinds de start. Gebruik voor
+[#72](https://github.com/jaapfrank/eva/issues/72) een apart meetvenster nadat de
+wekker en de browser zijn opgewarmd. Kies de PID van de lokale wake-decoder en
+desgewenst ook die van de aanroepende Eva-service en de browser. Meet stilte en
+Nederlandse achtergrondspraak afzonderlijk.
+
+```bash
+python src/tools/measure_wake_resources.py --phase quiet --seconds 30 \
+  --decoder-pid "$DECODER_PID" --caller-pid "$CALLER_PID"
+```
+
+Voeg zo nodig `--browser-pid "$BROWSER_PID"` toe of kies
+`--phase background`. Het script start geen opname of services. CPU is het
+percentage van één logische CPU tijdens het venster; RAM is de hoogste
+bemonsterde RSS. De 5%- en 60-MiB-grens betreft alleen de opgegeven
+decoderprocessen. Een ontbrekend of herstart proces geeft geen groene uitslag.
+Deze meting zegt niets over herkenningsfouten of de hoorbare reactietijd.
