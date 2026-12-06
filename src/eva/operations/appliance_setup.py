@@ -6995,7 +6995,7 @@ class ApplianceSetupService:
         return False
 
     def handle_living_turn(
-        self, payload: Mapping[str, Any], *, base_origin: str | None = None
+        self, payload: Mapping[str, Any], *, base_origin: str | None = None, _stream_task_id: str = "",
     ) -> dict[str, Any]:
         """Process a natural spoken or typed living turn with in-flight & live-voice deduplication."""
         raw_text = str(payload.get("text") or payload.get("message") or "").strip()
@@ -7015,7 +7015,7 @@ class ApplianceSetupService:
             and not raw_text.lstrip().startswith("/")
         )
         if not can_dedup:
-            return self._handle_living_turn_inner(payload, base_origin=base_origin)
+            return self._handle_living_turn_inner(payload, base_origin=base_origin, _stream_task_id=_stream_task_id)
 
         dedup_lock = getattr(self, "_turn_dedup_lock", None)
         if dedup_lock is None:
@@ -7066,7 +7066,7 @@ class ApplianceSetupService:
                 return out_shared
 
         try:
-            res_live = self._handle_living_turn_inner(payload, base_origin=base_origin)
+            res_live = self._handle_living_turn_inner(payload, base_origin=base_origin, _stream_task_id=_stream_task_id)
             if my_entry is not None:
                 my_entry["result"] = res_live
             if res_live.get("ok"):
@@ -7083,7 +7083,7 @@ class ApplianceSetupService:
                         inflight_list.remove(my_entry)
 
     def _handle_living_turn_inner(
-        self, payload: Mapping[str, Any], *, base_origin: str | None = None
+        self, payload: Mapping[str, Any], *, base_origin: str | None = None, _stream_task_id: str = "",
     ) -> dict[str, Any]:
         """Process a natural spoken or typed living turn, apply immediate reversible preferences, and reply."""
         raw_text = str(payload.get("text") or payload.get("message") or "").strip()
@@ -7092,7 +7092,6 @@ class ApplianceSetupService:
         audio_pcm_b64 = str(payload.get("audio_pcm_b64") or "").strip()
         complete_awakening = bool(payload.get("complete_awakening", False))
         explicit_enroll = bool(payload.get("enroll_voice", False))
-        skip_task_ledger = bool(payload.get("_skip_task_ledger", False))
         turn_channel = str(payload.get("channel") or "💬 Gesprek")
 
         if len(raw_text) > 2400:
@@ -7101,11 +7100,8 @@ class ApplianceSetupService:
             raise ApplianceSetupError("zeg of typ iets tegen Eva, of kies een karakterbol")
 
         turn_task_id = ""
-        if not skip_task_ledger and self._should_log_as_task(raw_text):
-            turn_task_id = self._integration_hub().start_task_entry(
-                prompt=raw_text,
-                channel=turn_channel,
-            )
+        if not _stream_task_id and self._should_log_as_task(raw_text):
+            turn_task_id = self._integration_hub().start_task_entry(prompt=raw_text)
 
         # 0. Pre-LLM AES-256-GCM Vault interception (/kluis <id> <geheim> NEVER touches LLM or logs!)
         if raw_text and re.match(r"^/(?:kluis|wachtwoord)(?:\s|$)", raw_text.strip(), flags=re.IGNORECASE):
@@ -7197,6 +7193,7 @@ class ApplianceSetupService:
                 fast_early = self._fastpath.try_fast_conversational_turn(
                     raw_text,
                     owner_name=owner_nm_fast,
+                    current_task_id=turn_task_id or _stream_task_id,
                     guest_mode=fast_guest or unknown_passed,
                     allow_home_assistant=not model_selects_home_action,
                 )
@@ -7725,6 +7722,7 @@ class ApplianceSetupService:
             fast_hit = self._fastpath.try_fast_conversational_turn(
                 raw_text,
                 owner_name=speaker_nm,
+                current_task_id=turn_task_id or _stream_task_id,
                 guest_mode=bool(snap_now["household"].get("guest_mode_active", False)),
                 allow_home_assistant=not model_selects_home_action,
             )
@@ -9304,12 +9302,11 @@ class ApplianceSetupService:
 
         raw_text = str(payload.get("text") or payload.get("message") or "").strip()
         self._record_active_voice_client(payload.get("client_id"))
-        stream_channel = str(payload.get("channel") or "💬 Gesprek")
         state = self._load_state()
         owner_nm = str(state["profile"].get("owner_name") or "Jaap")
         q: SimpleQueue[dict[str, Any] | None] = SimpleQueue()
         stream_task_id = (
-            self._integration_hub().start_task_entry(prompt=raw_text, channel=stream_channel)
+            self._integration_hub().start_task_entry(prompt=raw_text)
             if self._should_log_as_task(raw_text) and not bool(payload.get("preset_id"))
             else ""
         )
@@ -9326,7 +9323,7 @@ class ApplianceSetupService:
                     or self._detect_module_or_hey_eva_intent(raw_text) is not None
                 )
                 if is_special or self.dry_run_apply:
-                    out = self.handle_living_turn({**payload, "_skip_task_ledger": bool(stream_task_id)}, base_origin=base_origin)
+                    out = self.handle_living_turn(payload, base_origin=base_origin, _stream_task_id=stream_task_id)
                     if stream_task_id:
                         self._integration_hub().finish_task_entry(
                             stream_task_id,
@@ -9341,6 +9338,7 @@ class ApplianceSetupService:
                 fast_hit = self._fastpath.try_fast_conversational_turn(
                     raw_text,
                     owner_name=owner_nm,
+                    current_task_id=stream_task_id,
                     guest_mode=bool(self._read_household_view().get("guest_mode_active", False)),
                 )
                 if fast_hit is not None and fast_hit.get("reply_text"):
@@ -9428,7 +9426,7 @@ class ApplianceSetupService:
                     owner_authenticated=True,
                 )
                 if status_code != 200 or isinstance(stream_or_bytes, bytes):
-                    out = self.handle_living_turn({**payload, "_skip_task_ledger": bool(stream_task_id)}, base_origin=base_origin)
+                    out = self.handle_living_turn(payload, base_origin=base_origin, _stream_task_id=stream_task_id)
                     if stream_task_id:
                         self._integration_hub().finish_task_entry(
                             stream_task_id,

@@ -81,3 +81,32 @@ def test_reality_check_does_not_double_count_postgres_backends(monkeypatch: Any)
     # 1024 MB hindsight + 200 MB docker postgres = 1224 MB (NOT +600 MB from 3 idle postgres backends!)
     assert res["metrics"]["total_rss_mb"] == 1224.0
     assert res["metrics"]["process_count"] == 1
+
+
+def test_sleep_rewrites_old_task_content_without_removing_recent_status(tmp_path) -> None:
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from eva.operations.sleep_time_consolidation import SleepTimeConsolidator
+
+    coordinator = SleepTimeConsolidator(tmp_path, time_zone="UTC")
+    now = datetime(2026, 12, 6, 4, 0, tzinfo=UTC)
+    ledger = coordinator.mp_dir / "task-ledger.json"
+
+    def timestamp(date: datetime) -> int:
+        return int(date.timestamp() * 1000)
+
+    ledger.write_text(json.dumps({"tasks": [
+        {"task_id": "recent", "status": "completed", "outcome": "PrivateFixture",
+         "started_epoch_ms": timestamp(now - timedelta(hours=2)),
+         "updated_epoch_ms": timestamp(now - timedelta(hours=1))},
+        {"task_id": "old", "status": "failed", "prompt": "OlderPrivateFixture",
+         "started_epoch_ms": timestamp(now - timedelta(days=3)),
+         "updated_epoch_ms": timestamp(now - timedelta(days=3))},
+    ]}))
+    assert coordinator._consolidate_tasks(now) == 1
+    persisted = ledger.read_text()
+    row, = json.loads(persisted)["tasks"]
+    assert row["task_id"] == "recent" and row["status"] == "completed"
+    assert row["duration_s"] == 3600
+    assert "PrivateFixture" not in persisted and "outcome" not in row

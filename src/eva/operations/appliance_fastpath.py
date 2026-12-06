@@ -974,6 +974,7 @@ class ApplianceFastPathEngine:
         owner_name: str = "Jaap",
         guest_mode: bool = False,
         allow_home_assistant: bool = True,
+        current_task_id: str = "",
     ) -> dict[str, Any] | None:
         """Attempt sub-second verified execution for unambiguous HA or saved-skill turns.
 
@@ -1054,7 +1055,7 @@ class ApplianceFastPathEngine:
 
         # C. Instant local checks (<85ms): hardware/services, skills/kluis/netwerk, and active opdrachten!
         if not guest_mode:
-            sys_hit = self._try_fast_system_and_status_turn(text, low, owner_name=owner_name)
+            sys_hit = self._try_fast_system_and_status_turn(text, low, owner_name=owner_name, current_task_id=current_task_id)
             if sys_hit is not None:
                 return sys_hit
 
@@ -1067,7 +1068,7 @@ class ApplianceFastPathEngine:
         return None
 
     def _try_fast_system_and_status_turn(
-        self, text: str, low: str, *, owner_name: str
+        self, text: str, low: str, *, owner_name: str, current_task_id: str = "",
     ) -> dict[str, Any] | None:
         """Execute pure status/check queries locally in <90ms instead of a 15-30s cloud round-trip."""
         t0 = time.monotonic()
@@ -1081,7 +1082,7 @@ class ApplianceFastPathEngine:
             )
             and not re.search(r"\b(?:wis|verwijder|maak\s+leeg)\b", low)
         ):
-            items = hub.get_task_ledger(stage_only=True, exclude_prompt=text).get("items") or []
+            items = hub.get_task_ledger(stage_only=True, exclude_task_id=current_task_id).get("items") or []
             running = [t for t in items if t.get("status") == "running"]
             done = [t for t in items if t.get("status") != "running"]
             wants_all = bool(re.search(r"\b(?:alle|overzicht|laat|toon|gedaan|uitgevoerd)\b", low))
@@ -1113,7 +1114,7 @@ class ApplianceFastPathEngine:
             low,
         ):
             target_tab = "atelier" if ("atelier" in low or "creatie" in low) else "opdrachten"
-            items_cnt = len(hub.get_task_ledger(stage_only=True, exclude_prompt=text).get("items") or [])
+            items_cnt = len(hub.get_task_ledger(stage_only=True, exclude_task_id=current_task_id).get("items") or [])
             cr_cnt = len(hub.list_creations(include_hidden=False))
             if target_tab == "atelier":
                 reply = f"Ik heb het Atelier met je {cr_cnt} creatie(s) direct rechts op je scherm geopend!"

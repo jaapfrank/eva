@@ -1991,7 +1991,8 @@ def test_codex_v3_voice_bridge_protocol_and_local_stt(tmp_path: Path) -> None:
     auto_hub.finish_task_entry(tid, status="completed", outcome="Koppeling gebouwd.")
     led = auto_hub.get_task_ledger()
     hit_t = next(t for t in led["items"] if t["task_id"] == "work_test123")
-    assert hit_t["steps"] and "Webonderzoek" in hit_t["steps"][0]["label"]
+    assert hit_t["steps"] and hit_t["steps"][0]["state"] == "done"
+    assert "Somtoday" not in auto_hub.task_ledger_file.read_text()
 
     lang_res = client.post(
         "/internal/v1/appliance/language",
@@ -2497,8 +2498,9 @@ def test_task_ledger_live_steps_outcomes_and_goodbye_hangup(tmp_path: Path) -> N
     assert top_task["prompt"] == "Opdracht"
     assert top_task["steps"] == [{"label": "Stap 1", "state": "done", "ok": True}]
     raw_task = hub.get_task_ledger()["items"][0]
-    assert "Voice PE" in raw_task["prompt"]
-    assert "Netwerk" in raw_task["steps"][0]["label"]
+    assert "prompt" not in raw_task
+    assert raw_task["steps"][0]["state"] == "done"
+    assert "Voice PE" not in hub.task_ledger_file.read_text()
 
     hub.finish_task_entry(
         tid,
@@ -2509,7 +2511,7 @@ def test_task_ledger_live_steps_outcomes_and_goodbye_hangup(tmp_path: Path) -> N
     assert st_done["tasks"]["active_count"] == 0
     assert st_done["tasks"]["items"][0]["status"] == "completed"
     assert st_done["tasks"]["items"][0]["outcome"] == ""
-    assert "ESPHome" in hub.get_task_ledger()["items"][0]["outcome"]
+    assert "ESPHome" not in hub.task_ledger_file.read_text()
 
     # Privacy shield hides task history in Guest Mode
     gm = client.post("/internal/v1/appliance/living/guest-mode", json={"enabled": True}).json()
@@ -2747,7 +2749,9 @@ def test_live_task_steps_aide2_source_search_session_close_and_long_continuation
         time.sleep(0.1)
     cur_items = {x["task_id"]: x for x in hub.get_task_ledger()["items"]}
     assert cur_items[bg_tid]["status"] == "completed"
-    assert "/creaties/lange-firmware-build?download=1" in cur_items[bg_tid]["outcome"]
+    artifact = hub.get_creation_artifact("lange-firmware-build")
+    assert artifact is not None and artifact[0] == b"OK" * 8
+    assert "lange-firmware-build" not in hub.task_ledger_file.read_text()
 
 
 def test_live_runtime_findings_20261130_end_to_end(tmp_path: Path, monkeypatch) -> None:
@@ -2834,10 +2838,10 @@ def test_live_runtime_findings_20261130_end_to_end(tmp_path: Path, monkeypatch) 
     call_counter = {"n": 0}
     orig_inner = svc._handle_living_turn_inner
 
-    def _slow_inner(payload, *, base_origin=None):
+    def _slow_inner(payload, **kwargs):
         call_counter["n"] += 1
         time.sleep(0.18)
-        return orig_inner(payload, base_origin=base_origin)
+        return orig_inner(payload, **kwargs)
 
     monkeypatch.setattr(svc, "_handle_living_turn_inner", _slow_inner)
     results_parallel: list[dict] = []
