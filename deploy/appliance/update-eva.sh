@@ -804,6 +804,8 @@ if env_p.is_file():
             and bool(tg_bind_f and Path(tg_bind_f).is_file())
         )
         kv["EVA_DELEGATED_RESULT_DELIVERY_ENABLED"] = "true" if has_tg_route else "false"
+        if has_tg_route and kv.get("EVA_TELEGRAM_CONTACTS_ENABLED", "").strip().lower() != "false":
+            kv["EVA_TELEGRAM_CONTACTS_ENABLED"] = "true"
         os.chmod(env_p, 0o600)
         atomic_write_private(env_p, ("\n".join(f"{k}={kv[k]}" for k in sorted(kv)) + "\n").encode("utf-8"))
 try:
