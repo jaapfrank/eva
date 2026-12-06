@@ -32,7 +32,7 @@ from eva.application.conversation import ConversationTurn
 from eva.application.pocket_browser import PocketBrowserRejected
 from eva.application.telegram_ingress import PocketDecision, is_pocket_confirmation
 from eva.contracts.base import JsonValue
-from eva.operations.appliance_pocket_pairing import CurrentOwnerPocketPairings
+from eva.operations.appliance_pocket_pairing import CurrentOwnerPocketPairings, OwnerPocketRecord
 
 
 _CHALLENGE_TTL = timedelta(minutes=5)
@@ -373,8 +373,8 @@ class BrowserPocketApproval:
         self._records = records
         self._approval = approval
 
-    def _pairing(self, cookie: str | None) -> PocketPairing:
-        record = self._records.for_browser(cookie)
+    @staticmethod
+    def _pairing(record: OwnerPocketRecord | None) -> PocketPairing:
         if record is None:
             raise PocketBrowserRejected("re_pair", 403)
         try:
@@ -397,13 +397,15 @@ class BrowserPocketApproval:
     def current_voice_device(self, cookie: str) -> UUID | None:
         """Server-only check; this never serializes a grant into the browser."""
         try:
-            pairing = self._pairing(cookie)
+            pairing = self._pairing(self._records.for_browser(cookie))
             return self._approval.require_current(pairing).device_id
         except (SQLAlchemyError, PocketBrowserRejected, PocketDeviceApprovalError):
             return None
 
     def status(self, cookie: str | None) -> dict[str, JsonValue]:
-        pairing = self._pairing(cookie)
+        return self._status(self._pairing(self._records.for_browser(cookie)))
+
+    def _status(self, pairing: PocketPairing) -> dict[str, JsonValue]:
         try:
             owner = self._check(pairing)
             current = self._approval._read(pairing.device_id)
@@ -426,7 +428,9 @@ class BrowserPocketApproval:
             raise PocketBrowserRejected("unavailable", 503) from error
 
     def begin(self, cookie: str | None) -> dict[str, JsonValue]:
-        pairing = self._pairing(cookie)
+        return self._begin(self._pairing(self._records.for_browser(cookie)))
+
+    def _begin(self, pairing: PocketPairing) -> dict[str, JsonValue]:
         try:
             owner = self._check(pairing)
             challenge = self._approval.begin(pairing)
@@ -439,3 +443,17 @@ class BrowserPocketApproval:
         except SQLAlchemyError as error:
             raise PocketBrowserRejected("unavailable", 503) from error
         return {"state": "pending", "code": challenge.code, "expires_at": challenge.expires_at.isoformat()}
+
+    def dispatch_from_wizard(self, operation: str, device: UUID) -> dict[str, JsonValue]:
+        """Accept only Core's private host socket and reload the exact live pairing."""
+        pairing = self._pairing(self._records.for_device(device))
+        if operation == "status":
+            return self._status(pairing)
+        if operation == "begin":
+            return self._begin(pairing)
+        if operation == "voice":
+            try:
+                return {"approved": self._approval.require_current(pairing).device_id == device}
+            except (SQLAlchemyError, PocketDeviceApprovalError):
+                return {"approved": False}
+        raise PocketBrowserRejected("unavailable", 503)

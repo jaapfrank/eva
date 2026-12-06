@@ -97,6 +97,8 @@ def test_actual_embedded_lifespan_wires_only_opted_in_pocket(authority, tmp_path
     monkeypatch.setattr(gateway, "build_embedded_gateway_server_from_env", lambda: None)
     monkeypatch.setenv("EVA_EMBEDDED_TELEGRAM_ENABLED", "true")
     monkeypatch.delenv("EVA_PRIVATE_POCKET_WIZARD_WORKSPACE", raising=False)
+    tmp_path.chmod(0o700)
+    approval_socket = tmp_path / "pocket-approval.sock"
     if configured:
         monkeypatch.setenv("EVA_PRIVATE_POCKET_WIZARD_WORKSPACE", str(tmp_path))
     path = tmp_path / "synthetic-config"
@@ -117,8 +119,12 @@ def test_actual_embedded_lifespan_wires_only_opted_in_pocket(authority, tmp_path
         async with lifespan():
             await asyncio.sleep(0)
             assert len(seen) == 1
+            assert approval_socket.is_socket() == configured
+            if configured:
+                assert approval_socket.stat().st_mode & 0o777 == 0o600
 
     asyncio.run(exercise())
+    assert not approval_socket.exists()
     approval = seen[0]["pocket_approval"]
     if configured:
         assert approval._owner_binding() == resolver.current_private_telegram_owner()
@@ -127,29 +133,21 @@ def test_actual_embedded_lifespan_wires_only_opted_in_pocket(authority, tmp_path
     else:
         assert approval is None
 
-def test_managed_wizard_loads_the_same_explicit_workspace_without_network(tmp_path, monkeypatch, authority):
+def test_managed_wizard_loads_the_same_explicit_workspace_without_database(tmp_path, monkeypatch):
     from eva.bootstrap import appliance_wizard_cli as cli
 
-    engine, resolver, _, _, _, turn = authority
     workspace = tmp_path / "existing-nondefault-workspace"
     runtime = tmp_path / "runtime"
-    workspace.mkdir()
+    workspace.mkdir(mode=0o700)
     runtime.mkdir()
-    secret = runtime / "synthetic-secret"
-    secret.write_text("postgresql://localhost/synthetic")
-    secret.chmod(0o600)
-    monkeypatch.setattr(cli, "configured_private_owner_resolver", lambda *_a, **_kw: resolver)
-    monkeypatch.setattr(cli.sa, "create_engine", lambda *_a, **_kw: engine)
+
+    def db_forbidden(*_args, **_kwargs):
+        pytest.fail("Wizard must not create a Pocket database engine")
+
+    monkeypatch.setattr(sa, "create_engine", db_forbidden)
 
     def write_env(**changes):
-        config = {**{k: str(secret) for k in (
-            "EVA_TELEGRAM_BOT_TOKEN_FILE", "EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE",
-            "EVA_TELEGRAM_PAIRING_SECRET_FILE", "EVA_DATABASE_DSN_FILE",
-        )},
-            "EVA_RUNTIME_TENANT_ID": turn().tenant_id,
-            "EVA_RUNTIME_INSTALLATION_ID": turn().installation_id,
-            **changes,
-        }
+        config = {"EVA_DATABASE_DSN_FILE": str(runtime / "missing-secret"), **changes}
         (runtime / "runtime.env").write_text("".join(f"{key}={value}\n" for key, value in config.items()))
 
     monkeypatch.delenv("EVA_PRIVATE_POCKET_WIZARD_WORKSPACE", raising=False)

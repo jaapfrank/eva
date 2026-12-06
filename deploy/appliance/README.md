@@ -63,6 +63,12 @@ geraden standaardpad voor een bestaande installatie. Laat voor de beperkte Pocke
 `EVA_TELEGRAM_CONTACTS_ENABLED` ongezet; een expliciete `false` blijft gerespecteerd.
 Er is geen reden de algemene Telegram-contactmodus in te schakelen.
 
+Core behandelt de privébevestiging via zijn bestaande databaseverbinding.
+De Wizard gebruikt daarvoor een lokale Unix-socket in die privé-map; laat de
+map lees- en schrijfbaar alleen voor dezelfde systeemgebruiker die beide
+Eva-services draait. Als Core stopt of later opstart, blijven koppelen en
+lokaal herstel bereikbaar. Privébevestigen kan pas als Core weer draait.
+
 Pas na de gebruikelijke, geplande herstart van Core en Wizard: open Eva Pocket
 via HTTPS, ga in Regie naar **Privé op deze telefoon**, vraag de eenmalige code aan
 en plak de opdracht alleen in je eigen privéchat met Eva in Telegram. Controleer

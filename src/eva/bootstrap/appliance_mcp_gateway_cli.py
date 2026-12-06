@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 import sqlalchemy as sa
 
 from eva.bootstrap.pocket_device_approval import (
+    BrowserPocketApproval,
     PocketDeviceApproval,
     current_appliance_pocket_pairing_loader,
 )
@@ -26,6 +27,7 @@ from eva.operations.appliance_mcp_gateway import (
     UniversalIntegrationHub,
     build_appliance_gateway_catalog,
 )
+from eva.operations.appliance_pocket_approval_ipc import PocketApprovalServer
 from eva.operations.appliance_pocket_pairing import CurrentOwnerPocketPairings
 from eva.operations.installer_identity_storage import atomic_write_private
 from eva.providers.private_owner_authority import configured_private_owner_resolver
@@ -194,6 +196,7 @@ def build_core_embedded_lifespan(
         )
         tg_stop = Event()
         tg_task = None
+        pocket_server = None
         tg_toggle = os.environ.get("EVA_EMBEDDED_TELEGRAM_ENABLED", "true").strip().lower()
         pairing_secret_file = os.environ.get("EVA_TELEGRAM_PAIRING_SECRET_FILE", "").strip()
         if (
@@ -215,6 +218,15 @@ def build_core_embedded_lifespan(
                 engine, tenant_id=settings.background_tenant_id,
                 installation_id=settings.background_installation_id,
             )
+            if (pocket_approval is not None
+                    and os.environ.get("EVA_TELEGRAM_CONTACTS_ENABLED", "").strip().lower() != "false"):
+                workspace = Path(os.environ["EVA_PRIVATE_POCKET_WIZARD_WORKSPACE"].strip())
+                browser = BrowserPocketApproval(CurrentOwnerPocketPairings(workspace), pocket_approval)
+                try:
+                    pocket_server = PocketApprovalServer(workspace, browser.dispatch_from_wizard)
+                except OSError:
+                    # Optional and fail-closed. Keep Core and normal Telegram available.
+                    pass
             tg_task = asyncio.create_task(
                 run_embedded_telegram_ingress(
                     engine=engine,
@@ -233,6 +245,8 @@ def build_core_embedded_lifespan(
         try:
             yield
         finally:
+            if pocket_server is not None:
+                await asyncio.to_thread(pocket_server.close)
             tg_stop.set()
             if tg_task is not None:
                 tg_task.cancel()
