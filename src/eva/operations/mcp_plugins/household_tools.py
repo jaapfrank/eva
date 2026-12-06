@@ -13,6 +13,7 @@ import time
 from typing import Any, Mapping
 from urllib.parse import quote, urlsplit
 
+from eva.data_paths import appliance_state_candidates
 from eva.operations.hermes_working_memory import HermesWorkingMemoryStore
 from eva.operations.mcp_plugins.common import read_private_json, slugify_id, utc_now_iso, write_private_json
 
@@ -134,7 +135,7 @@ class HouseholdToolsMixin:
         return {"ok": False, "message_nl": f"Onbekende kennisbank-actie: {action}"}
 
     def _is_guest_mode_active(self) -> bool:
-        for st_p in (Path("/var/lib/eva2-appliance/appliance-state.json") if self.runtime_root == Path("/var/lib/eva2-local") else self.runtime_root / "_none", self.runtime_root.parent / "eva2-appliance" / "appliance-state.json", self.runtime_root.parent / "workspace" / "appliance-state.json"):
+        for st_p in appliance_state_candidates(self.runtime_root):
             if st_p.is_file():
                 try:
                     return bool(json.loads(st_p.read_text(encoding="utf-8")).get("guest_mode_active", False))

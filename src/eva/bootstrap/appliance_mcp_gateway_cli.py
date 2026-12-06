@@ -22,6 +22,7 @@ from eva.bootstrap.pocket_device_approval import (
 )
 from eva.bootstrap.telegram_ingress import run_embedded_telegram_ingress
 from eva.contracts.canonical_json import canonical_json_bytes
+from eva.data_paths import runtime_data_dir
 from eva.operations.appliance_mcp_gateway import (
     ApplianceMcpGatewayServer,
     UniversalIntegrationHub,
@@ -271,8 +272,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="eva-appliance-mcp-gateway")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=44712)
-    parser.add_argument("--runtime-root", type=Path, default=Path("/var/lib/eva2-local"))
+    parser.add_argument("--runtime-root", type=Path)
     args = parser.parse_args(argv)
+    try:
+        args.runtime_root = args.runtime_root or runtime_data_dir()
+    except (ValueError, OSError, RuntimeError) as error:
+        parser.error(str(error))
 
     server = build_embedded_gateway_server(args.runtime_root, host=args.host, port=args.port)
     if server is None:

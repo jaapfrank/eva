@@ -11,6 +11,7 @@ import json
 import time
 from typing import Any
 
+from eva.data_paths import runtime_data_dir
 from eva.adapters.connectors.delegated_completion import (
     completed_tool_evidence, recoverable_completion_context,
 )
@@ -479,7 +480,7 @@ class _WorkerTaskLedgerBridge:
                 rt_root = Path(mp_env).parent.parent
             else:
                 rt_env = os.environ.get("EVA_RUNTIME_ROOT", "").strip()
-                rt_root = Path(rt_env) if rt_env else Path("/var/lib/eva2-local")
+                rt_root = runtime_data_dir(legacy_override=rt_env)
             mp_dir = rt_root / "work" / "model-providers"
             if not mp_dir.is_dir() or not os.access(mp_dir, os.W_OK):
                 return

@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Any, Mapping
 
+from eva.data_paths import wizard_workspace
 from eva.application.home_proprioception import is_safe_lan_ipv4
 from eva.operations.mcp_plugins.common import (
     atomic_write_private_blob,
@@ -207,6 +208,7 @@ class EngineeringRunnerMixin:
                 "/var/lib/eva2-local/secrets",
                 "/var/lib/eva2-local/private",
                 "/var/lib/eva2-appliance",
+                str(wizard_workspace(self.runtime_root).resolve()),
                 "/.codex",
                 "/.ssh",
             ]

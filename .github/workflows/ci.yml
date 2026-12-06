@@ -176,6 +176,7 @@ jobs:
             development/tests/api/test_appliance_wizard.py \
             development/tests/api/test_appliance_stage_tasks.py \
             development/tests/api/test_runtime_source.py \
+            development/tests/operations/test_appliance_data_paths.py \
             development/tests/api/test_appliance_pocket_private.py \
             development/tests/bootstrap/test_embedded_pocket_owner.py \
             development/tests/bootstrap/test_pocket_device_approval.py \

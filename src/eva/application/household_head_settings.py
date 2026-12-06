@@ -10,6 +10,8 @@ import hmac
 import json
 import os
 from pathlib import Path
+
+from eva.data_paths import core_model_provider_dir
 import re
 import secrets
 from typing import Any, Iterator, Literal
@@ -75,10 +77,7 @@ class HouseholdHeadSettings:
         *,
         owner_telegram_id: int = DEFAULT_OWNER_TELEGRAM_ID,
     ) -> None:
-        base = Path(
-            directory
-            or os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "/var/lib/eva/work/model-providers")
-        )
+        base = Path(directory) if directory else core_model_provider_dir()
         self.directory = base
         self.state_file = base / "household-head-state.json"
         self.lock_file = base / ".household-head-state.lock"

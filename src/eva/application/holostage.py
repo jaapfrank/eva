@@ -30,6 +30,7 @@ import threading
 from typing import Any, Iterator, Literal
 from urllib.parse import urlsplit
 
+from eva.data_paths import core_model_provider_dir
 from eva.application.biometric_presence import BiometricPresenceFusion
 from eva.application.home_proprioception import HomeProprioceptionManager, is_safe_lan_ipv4
 from eva.application.household_head_settings import HouseholdHeadSettings
@@ -184,10 +185,7 @@ class HoloStageManager:
         household_settings: HouseholdHeadSettings | None = None,
         proprioception: HomeProprioceptionManager | None = None,
     ) -> None:
-        base = Path(
-            directory
-            or os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "/var/lib/eva/work/model-providers")
-        )
+        base = Path(directory) if directory else core_model_provider_dir()
         self.directory = base
         self.state_file = base / "holostage-state.json"
         self.lock_file = base / ".holostage-state.lock"

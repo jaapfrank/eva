@@ -37,6 +37,8 @@ from urllib.parse import quote
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
+from eva.data_paths import model_provider_dir
+
 
 CODEX_V3_SUPPORTED_VOICES: frozenset[str] = frozenset(
     {"juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol", "cove"}
@@ -141,8 +143,7 @@ def _clean_dutch_voice_fact(raw: str, *, max_chars: int = 160) -> str:
 
 def _load_owner_person_card_voice_lines() -> list[str]:
     """Load the compact 0600 owner person & project card + open connection goals in <0.2ms for Live Voice."""
-    mp_dir_raw = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
-    mp_dir = Path(mp_dir_raw) if mp_dir_raw else Path("/var/lib/eva2-local/work/model-providers")
+    mp_dir = model_provider_dir()
     out: list[str] = []
     pc_raw = _read_voice_json_mtime_cached(mp_dir / "owner-person-card.json")
     if isinstance(pc_raw, dict):
@@ -371,8 +372,7 @@ def pick_dutch_filler_phrase(user_text: str, owner_name: str = "Jaap") -> str:
 
 
 def _load_live_character_voice_fallback() -> dict[str, Any]:
-    mp_dir_raw = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
-    mp_dir = Path(mp_dir_raw) if mp_dir_raw else Path("/var/lib/eva2-local/work/model-providers")
+    mp_dir = model_provider_dir()
     raw = _read_voice_json_mtime_cached(mp_dir / "eva-character-live.json")
     return raw if isinstance(raw, dict) else {}
 

@@ -25,6 +25,7 @@ except ImportError:  # pragma: no cover - Windows local test fallback
 
 from eva.adapters.connectors.camera_observer import HomeAssistantCameraDiscovery
 from eva.adapters.connectors.home_assistant_camera import CameraSnapshot, HomeAssistantCameraSource
+from eva.data_paths import LEGACY_RUNTIME_ROOT, configured_data_dir, model_provider_dir
 
 
 def _read_secret_file(path_value: str) -> str:
@@ -60,8 +61,11 @@ class CameraSnapshotRingBuffer:
             raw_dir = os.environ["EVA_CAMERA_SNAPSHOT_DIR"].strip()
         elif os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip():
             raw_dir = Path(os.environ["EVA_MODEL_PROVIDER_DIRECTORY"].strip()) / "camera-snapshots"
-        elif os.access("/var/lib/eva2-local/work", os.W_OK) or os.path.isdir("/var/lib/eva2-local/work/model-providers"):
-            raw_dir = "/var/lib/eva2-local/work/model-providers/camera-snapshots"
+        elif configured_data_dir() is not None or (
+            os.access(LEGACY_RUNTIME_ROOT / "work", os.W_OK)
+            or (LEGACY_RUNTIME_ROOT / "work" / "model-providers").is_dir()
+        ):
+            raw_dir = model_provider_dir() / "camera-snapshots"
         elif os.access("/var/lib/eva/work", os.W_OK) or os.path.isdir("/var/lib/eva/work/camera-snapshots"):
             raw_dir = "/var/lib/eva/work/camera-snapshots"
         else:

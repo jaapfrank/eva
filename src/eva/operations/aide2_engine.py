@@ -31,6 +31,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 
+from eva.data_paths import appliance_state_candidates
 from eva.operations.model_credentials import _jwt_expiry_epoch, maybe_refresh_codex_authority
 from eva.operations.unified_sandbox import (
     AtomicOverlayInstaller,
@@ -430,10 +431,7 @@ class Aide2SelfEvolutionEngine:
 
         # D. Home Assistant LAN & Token Probe
         ha_info: dict[str, Any] = {"configured": False, "reachable": False, "token_status": "unconfigured"}
-        app_state_candidates = (
-            Path("/var/lib/eva2-appliance/appliance-state.json"),
-            self.runtime_root.parent / "eva2-appliance" / "appliance-state.json",
-        )
+        app_state_candidates = appliance_state_candidates(self.runtime_root, include_legacy_workspace=False)
         ha_url = os.environ.get("EVA_HOME_ASSISTANT_URL", "").strip()
         for st_p in app_state_candidates:
             if st_p.is_file():

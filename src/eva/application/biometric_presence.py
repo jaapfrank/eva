@@ -30,6 +30,7 @@ import struct
 import threading
 from typing import Any, Iterator, Literal
 
+from eva.data_paths import runtime_data_dir
 from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.contracts.holostage import BiometricFrameFaceInput, VisitorClassification, VisitorReviewEntry
 
@@ -229,7 +230,7 @@ def extract_ecapa192_onnx_if_available(pcm_bytes: bytes) -> tuple[float, ...] | 
         return None
     model_path_raw = os.environ.get("EVA_SPEAKER_ONNX_MODEL", "").strip()
     if not model_path_raw:
-        default_cand = Path("/var/lib/eva2-local/models/ecapa_tdnn_192.onnx")
+        default_cand = (runtime_data_dir() / "models" / "ecapa_tdnn_192.onnx")
         if default_cand.is_file():
             model_path_raw = str(default_cand)
     if not model_path_raw or not Path(model_path_raw).is_file():

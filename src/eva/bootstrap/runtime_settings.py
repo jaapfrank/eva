@@ -3,6 +3,8 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+
+from eva.data_paths import configured_data_dir
 from uuid import UUID, uuid4
 
 from eva.providers.runtime import ExternalProviderSettings, load_external_provider_settings
@@ -201,9 +203,9 @@ class RuntimeSettings:
         )
         identity_pack_file = _environment_optional("EVA_IDENTITY_PACK_FILE")
         identity_pack_trust_file = _environment_optional("EVA_IDENTITY_PACK_TRUST_FILE")
-        conversation_auth_file = _environment_value(
-            "EVA_CONVERSATION_AUTH_FILE", "/run/eva/codex/auth.json"
-        )
+        isolated = configured_data_dir()
+        default_auth = str(isolated / "model-lease" / "auth.json") if isolated else "/run/eva/codex/auth.json"
+        conversation_auth_file = _environment_value("EVA_CONVERSATION_AUTH_FILE", default_auth)
         conversation_model = _environment_value(
             "EVA_CONVERSATION_MODEL", "gpt-6-astra"
         )

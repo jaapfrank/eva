@@ -19,6 +19,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
+from eva.data_paths import runtime_data_dir
 from eva.adapters.api.appliance_recovery import recovery_html, requests_html_document
 from eva.adapters.api.runtime_source import install_runtime_source_route
 from eva.adapters.api.immersive_stage_html import (
@@ -1968,7 +1969,7 @@ def create_appliance_wizard_app(
     def get_appliance_reality_check(request: Request) -> JSONResponse:
         _require_session(request)
         rt_root = getattr(service, "runtime_root", None)
-        p = (Path(rt_root) if rt_root is not None else Path("/var/lib/eva2-local")) / "work" / "model-providers" / "live-reality-check.json"
+        p = (Path(rt_root) if rt_root is not None else runtime_data_dir()) / "work" / "model-providers" / "live-reality-check.json"
         if p.is_file() and not p.is_symlink():
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
@@ -2358,7 +2359,7 @@ def create_appliance_wizard_app(
         _require_session(request)
         from eva.operations.sleep_time_consolidation import SleepTimeConsolidator
 
-        rt_root = Path(getattr(service, "runtime_root", "/var/lib/eva2-local"))
+        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
         return _call(SleepTimeConsolidator(rt_root).status)
 
     @app.post("/internal/v1/appliance/living/sleep-consolidation/run")
@@ -2367,7 +2368,7 @@ def create_appliance_wizard_app(
         _require_same_origin(request)
         from eva.operations.sleep_time_consolidation import SleepTimeConsolidator
 
-        rt_root = Path(getattr(service, "runtime_root", "/var/lib/eva2-local"))
+        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
         return await _acall(SleepTimeConsolidator(rt_root).run_consolidation, manual=True)
 
     @app.post("/internal/v1/appliance/living/turn-stream")

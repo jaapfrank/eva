@@ -26,6 +26,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
+from eva.data_paths import configured_data_dir, core_model_provider_dir
 from eva.adapters.api.installer_request_json import read_small_json_request
 from eva.application.holostage import HoloStageManager
 from eva.application.home_proprioception import HomeProprioceptionManager
@@ -47,7 +48,9 @@ from eva.contracts.living_cortex import (
     SubscriptionProviderInfo,
     SubscriptionSelectionRequest,
 )
+from eva.operations.installer_identity_storage import atomic_write_private
 from eva.operations.model_provider_settings import MODEL_PROVIDER_PRESETS, ModelProviderSettings
+from eva.data_paths import subscription_state_file as _subscription_state_file
 
 _CORTEX_STATIC_DIR = Path(__file__).resolve().parent / "cortex_static"
 _CORTEX_STATIC_ASSETS: dict[str, str] = {
@@ -86,47 +89,6 @@ _DEFAULT_WORKBOARD_SUMMARY: dict[str, Any] = {
 }
 
 
-def _subscription_state_file() -> Path:
-    env_candidates: list[Path] = []
-    for env_key in ("EVA_SUBSCRIPTION_LLM_STATE_FILE", "EVA_SUBSCRIPTION_STATE_FILE"):
-        raw = os.environ.get(env_key, "").strip()
-        if raw:
-            env_candidates.append(Path(raw))
-    mp_env = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
-    if mp_env:
-        env_candidates.append(Path(mp_env) / "subscription-llm-state.json")
-    for path in env_candidates:
-        try:
-            if path.is_file():
-                return path
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if os.access(path.parent, os.W_OK):
-                return path
-        except OSError:
-            continue
-
-    candidates: list[Path] = [
-        Path("/var/lib/eva2-local/work/model-providers/subscription-llm-state.json"),
-        Path("/var/lib/eva/work/model-providers/subscription-llm-state.json"),
-        Path("/var/lib/eva/work/subscription-llm-state.json"),
-        Path("/tmp/eva-subscription-llm-state.json"),
-    ]
-    for path in candidates:
-        try:
-            if path.is_file():
-                return path
-        except OSError:
-            continue
-    for path in candidates:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if os.access(path.parent, os.W_OK):
-                return path
-        except OSError:
-            continue
-    return Path("/tmp/eva-subscription-llm-state.json")
-
-
 def _load_subscription_state() -> dict[str, Any]:
     path = _subscription_state_file()
     if path.is_file():
@@ -154,12 +116,18 @@ def _save_subscription_state(selected_provider: SubscriptionProviderId, auto_fal
         "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     path = _subscription_state_file()
+    isolated = configured_data_dir() is not None
+    content = json.dumps(state, indent=2)
     try:
-        path.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    except OSError:
-        Path("/tmp/eva-subscription-llm-state.json").write_text(
-            json.dumps(state, indent=2), encoding="utf-8"
-        )
+        if isolated:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            atomic_write_private(path, content.encode("utf-8"))
+        else:
+            path.write_text(content, encoding="utf-8")
+    except OSError as error:
+        if isolated:
+            raise HTTPException(503, "Provider preference cannot be saved in this installation") from error
+        Path("/tmp/eva-subscription-llm-state.json").write_text(content, encoding="utf-8")
     return state
 
 
@@ -222,7 +190,7 @@ def _resolve_model_provider_settings(runtime: Any) -> tuple[Any | None, ModelPro
     control = attach_optional_models(runtime)
     if control is not None:
         return control, control.settings
-    directory = Path(os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "/var/lib/eva/work/model-providers"))
+    directory = core_model_provider_dir()
     return None, ModelProviderSettings(directory)
 
 

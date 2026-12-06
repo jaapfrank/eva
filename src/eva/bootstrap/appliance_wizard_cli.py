@@ -11,6 +11,7 @@ import threading
 import uvicorn
 
 from eva.adapters.api.appliance_wizard import create_appliance_wizard_app
+from eva.data_paths import runtime_data_dir, wizard_workspace
 from eva.operations.appliance_pocket_approval_ipc import PocketApprovalClient
 from eva.operations.appliance_pocket_voice import PocketVoiceHandoff
 from eva.operations.appliance_setup import ApplianceSetupService, _parse_env_file
@@ -43,8 +44,8 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=int(os.environ.get("EVA_WYOMING_STT_PORT", str(DEFAULT_WYOMING_STT_PORT))),
     )
-    parser.add_argument("--workspace", type=Path, default=Path("/var/lib/eva2-appliance"))
-    parser.add_argument("--runtime-root", type=Path, default=Path("/var/lib/eva2-local"))
+    parser.add_argument("--workspace", type=Path)
+    parser.add_argument("--runtime-root", type=Path)
     parser.add_argument(
         "--repo-root",
         type=Path,
@@ -56,6 +57,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hindsight-url", default=None)
     parser.add_argument("--print-pairing-link", action="store_true")
     args = parser.parse_args(argv)
+    try:
+        args.runtime_root = args.runtime_root or runtime_data_dir()
+        args.workspace = args.workspace or wizard_workspace(args.runtime_root)
+    except (ValueError, OSError, RuntimeError) as error:
+        parser.error(str(error))
 
     if not 1024 <= args.port <= 65535:
         parser.error("poort moet tussen 1024 en 65535 liggen")

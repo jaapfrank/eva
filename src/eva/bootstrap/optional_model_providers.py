@@ -2,6 +2,8 @@
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
+
+from eva.data_paths import core_model_provider_dir
 from time import monotonic
 import asyncio
 import importlib.util
@@ -667,7 +669,7 @@ def attach_optional_models(runtime):
         return None
     control = OptionalModelProviders(
         baseline,
-        os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "/var/lib/eva/work/model-providers"),
+        core_model_provider_dir(),
     )
     conversation._model = OptionalConversationModel(baseline, control)
     if getattr(conversation, "_contact_model", None) is not None:
