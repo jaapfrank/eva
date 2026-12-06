@@ -280,7 +280,6 @@ def ensure_gateway_runtime_files(
         }
     atomic_write_private(init_mandate_file, canonical_json_bytes(init_payload))
 
-    proactive_inbox_file = ensure_private_dir(runtime_root / "work" / "model-providers") / "proactive-inbox.json"
     principal_sha = hashlib.sha256(owner_principal_id.encode("utf-8")).hexdigest()
     return {
         "EVA_MCP_GATEWAY_URL": gateway_url,
@@ -291,7 +290,6 @@ def ensure_gateway_runtime_files(
         "EVA_MCP_GATEWAY_PRINCIPAL_SHA256_ALLOWLIST": principal_sha,
         "EVA_MCP_AUTONOMY_MANDATE_FILE": str(mandate_file),
         "EVA_INITIATIVE_MANDATE_FILE": str(init_mandate_file),
-        "EVA_STAGE_PROACTIVE_INBOX_FILE": str(proactive_inbox_file),
         "EVA_MCP_REGISTRATION_VISIBILITY": "private",
         "EVA_MCP_REGISTRATION_EXCLUSIVE_OWNER_GATEWAY": "true",
         "EVA_PROCEDURE_REFERENCES_ENABLED": "true",
