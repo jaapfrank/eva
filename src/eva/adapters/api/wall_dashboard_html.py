@@ -1880,6 +1880,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       const objUrl = URL.createObjectURL(blob);
       const audio = new Audio(objUrl);
       currentSpeechAudio = audio;
+      if (window.applyEvaSpeechVolume) window.applyEvaSpeechVolume(audio, 'tts');
       await new Promise((resolve) => {
         const done = () => {
           try { URL.revokeObjectURL(objUrl); } catch (_e) {}
@@ -1909,10 +1910,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   async function speakShortReply(text) {
     const clean = sanitizeSpeechClause(text);
     if (!clean) return;
-    if (currentSpeechAudio) {
-      try { currentSpeechAudio.pause(); } catch (_e) {}
-      currentSpeechAudio = null;
-    }
+    if (currentSpeechAudio) { try { currentSpeechAudio.pause(); } catch (_e) {} currentSpeechAudio = null; }
     evaSpeaking = true;
     try {
       const blob = await fetchSpeechBlob(clean);
@@ -1929,10 +1927,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     evaBusy = true;
     $('eva-orb-btn').classList.add('active');
     $('eva-voice-status').textContent = 'Eva luistert & werkt bij…';
-    if (currentSpeechAudio) {
-      try { currentSpeechAudio.pause(); } catch (_e) {}
-      currentSpeechAudio = null;
-    }
+    if (currentSpeechAudio) { try { currentSpeechAudio.pause(); } catch (_e) {} currentSpeechAudio = null; }
     let spokenClauses = 0;
     let playbackChain = Promise.resolve();
     const enqueueClauseSpeech = (clauseText) => {
@@ -2136,8 +2131,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (wallLiveSession !== sess) return;
       const audioEl = $('wall-rt-audio');
       if (audioEl && ev.streams && ev.streams[0]) {
-        audioEl.srcObject = ev.streams[0];
-        audioEl.muted = false;
+        audioEl.srcObject = ev.streams[0]; audioEl.muted = false;
+        if (window.applyEvaSpeechVolume) window.applyEvaSpeechVolume(audioEl, 'webrtc');
         audioEl.play().catch(() => {
           $('eva-voice-status').textContent = '🔇 Tik eenmaal op het scherm voor Eva-geluid';
           const unlock = () => {

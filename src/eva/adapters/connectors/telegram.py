@@ -9,6 +9,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import socket
 from typing import Any, Callable, Coroutine, TypeVar
 from urllib import error, request as urllib_request
 from urllib.parse import urlsplit
@@ -66,6 +67,14 @@ class _EvaAiogramSession(AiohttpSession):
             api=TelegramAPIServer.from_base(api_base_url.rstrip("/")),
             timeout=timeout_seconds,
         )
+        # WSL2 NAT drops idle keep-alive / IPv6 sockets after ~5 min; pin IPv4 + short keepalive (#184).
+        self._connector_init.update(
+            {
+                "family": socket.AF_INET,
+                "keepalive_timeout": 15.0,
+                "enable_cleanup_closed": True,
+            }
+        )
 
     async def call_raw(
         self,
@@ -118,14 +127,24 @@ class _EvaAiogramSession(AiohttpSession):
                 "timeout": req_timeout,
             }
 
-        try:
-            async with session.post(url, **post_kwargs) as resp:
-                status = resp.status
-                raw = await resp.content.read(maximum_response_bytes + 1)
-        except TimeoutError as exc:
-            raise RuntimeError(f"Telegram {method_name} failed") from exc
-        except ClientError as exc:
-            raise RuntimeError(f"Telegram {method_name} failed") from exc
+        attempts = 2 if method_name == "getUpdates" and document is None else 1
+        status = 0
+        raw = b""
+        for attempt in range(attempts):
+            try:
+                async with session.post(url, **post_kwargs) as resp:
+                    status = resp.status
+                    raw = await resp.content.read(maximum_response_bytes + 1)
+                break
+            except (TimeoutError, ClientError, ConnectionResetError, OSError) as exc:
+                if attempt + 1 < attempts:
+                    try:
+                        await self.close()
+                    except Exception:
+                        pass
+                    session = await self.create_session()
+                    continue
+                raise RuntimeError(f"Telegram {method_name} failed") from exc
 
         if len(raw) > maximum_response_bytes:
             raise RuntimeError(f"Telegram {method_name} receipt is too large")
