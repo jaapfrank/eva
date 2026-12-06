@@ -90,7 +90,8 @@ def prepare_layout(core: Path, wizard: Path, pg: Path, admin: Path, release: str
     if re.fullmatch(r"[a-f0-9]{64}", release) is None:
         raise ValueError("Missing Compose build digest")
     for path in (core, wizard, core / "private", core / "private/restore-authority",
-                 core / "secrets", core / "work", wizard / "secrets", admin):
+                 core / "secrets", core / "work", core / "work/model-providers",
+                 wizard / "secrets", admin):
         _private_directory(path)
     _private_directory(pg.parent, owner=_POSTGRES_UID)
 
