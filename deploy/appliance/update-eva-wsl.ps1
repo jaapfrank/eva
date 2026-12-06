@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$DistroName = "",
     [switch]$NoBrowser,
     [switch]$CheckSourceOnly,

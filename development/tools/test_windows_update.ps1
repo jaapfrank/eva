@@ -6,6 +6,11 @@ foreach ($name in @('install-eva-wsl.ps1', 'start-eva-wsl.ps1', 'update-eva-wsl.
     $tokens = $null
     $errors = $null
     $path = Join-Path $root "deploy\appliance\$name"
+    # Windows PowerShell 5.1 otherwise interprets UTF-8 scripts as the active ANSI code page.
+    $bytes = [System.IO.File]::ReadAllBytes($path)
+    if ($bytes.Length -lt 3 -or $bytes[0] -ne 239 -or $bytes[1] -ne 187 -or $bytes[2] -ne 191) {
+        throw "${name} must start with a UTF-8 BOM for Windows PowerShell."
+    }
     $null = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
     if ($errors) { throw "Windows PowerShell cannot parse ${name}: $errors" }
 }
