@@ -1610,6 +1610,9 @@ def test_phase1_phase2_universal_tools_memory_and_privacy_shield(tmp_path: Path)
     assert kb_r.status_code == 200
 
     mp_dir = tmp_path / "runtime" / "work" / "model-providers"
+    hub = svc._integration_hub()
+    local_task = hub.start_task_entry(prompt="PrivateFixtureCompletedCameraPrompt")
+    hub.finish_task_entry(local_task, outcome="PrivateFixtureCompletedCameraResult")
     shared_buf = CameraSnapshotRingBuffer(mp_dir / "camera-snapshots")
     rt_stub = SimpleNamespace(_dashboard_owner_principal_id="owner-jaap", _delegated_work_owner_service=None)
     actions = CameraPhotoConversationActions(lambda: rt_stub, buffer_factory=lambda: shared_buf)
@@ -1626,7 +1629,7 @@ def test_phase1_phase2_universal_tools_memory_and_privacy_shield(tmp_path: Path)
             occurred_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         )
         ctx = "\n".join(str(x) for x in actions.active_context(owner_turn))
-        assert "sfeerlamp" not in ctx
+        assert "sfeerlamp" not in ctx and "PrivateFixtureCompletedCamera" not in ctx
         assert "F7 480x240mm" in ctx
     finally:
         if old_mp is None:

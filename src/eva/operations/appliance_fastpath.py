@@ -1081,8 +1081,7 @@ class ApplianceFastPathEngine:
             )
             and not re.search(r"\b(?:wis|verwijder|maak\s+leeg)\b", low)
         ):
-            led = hub.get_task_ledger(stage_only=True)
-            items = [t for t in (led.get("items") or []) if t.get("prompt") != text]
+            items = hub.get_task_ledger(stage_only=True, exclude_prompt=text).get("items") or []
             running = [t for t in items if t.get("status") == "running"]
             done = [t for t in items if t.get("status") != "running"]
             wants_all = bool(re.search(r"\b(?:alle|overzicht|laat|toon|gedaan|uitgevoerd)\b", low))
@@ -1090,17 +1089,13 @@ class ApplianceFastPathEngine:
                 cur = running[0]
                 steps = cur.get("steps") or []
                 step_bit = f" (laatste stap: {steps[-1].get('label')})" if steps else ""
-                reply = f"Ik ben nu bezig met: '{cur.get('prompt')}' ({cur.get('elapsed_s', 1)}s){step_bit}. Ik heb de opdrachtenkaart rechts geopend."
+                reply = f"Ik voer een opdracht uit ({cur.get('elapsed_s', 1)}s){step_bit}. Ik heb de opdrachtenkaart geopend."
             elif items:
-                parts_t: list[str] = []
-                if running:
-                    parts_t.append(f"{len(running)} bezig ('{str(running[0].get('prompt'))[:55]}')")
-                if done:
-                    recent_titles = [
-                        f"'{str(d.get('prompt'))[:48]}' ({'klaar' if d.get('status') == 'completed' else 'mislukt'})"
-                        for d in done[:3]
-                    ]
-                    parts_t.append(f"{len(done)} afgerond, waaronder {', '.join(recent_titles)}")
+                failed = sum(t.get("status") == "failed" for t in done)
+                ready = sum(t.get("status") == "completed" for t in done)
+                parts_t = [f"{n} {label}" for n, label in
+                           ((len(running), "bezig"), (ready, "afgerond"), (failed, "niet gelukt"),
+                            (len(done) - ready - failed, "onbekende status")) if n]
                 reply = f"Op dit scherm staan {len(items)} opdrachten: " + "; ".join(parts_t) + "."
             else:
                 reply = f"Er staan op dit moment nog geen opdrachten in het overzicht, {owner_name} — ik heb de kaart rechts voor je geopend!"
@@ -1118,8 +1113,7 @@ class ApplianceFastPathEngine:
             low,
         ):
             target_tab = "atelier" if ("atelier" in low or "creatie" in low) else "opdrachten"
-            led = hub.get_task_ledger(stage_only=True)
-            items_cnt = len([t for t in (led.get("items") or []) if t.get("prompt") != text])
+            items_cnt = len(hub.get_task_ledger(stage_only=True, exclude_prompt=text).get("items") or [])
             cr_cnt = len(hub.list_creations(include_hidden=False))
             if target_tab == "atelier":
                 reply = f"Ik heb het Atelier met je {cr_cnt} creatie(s) direct rechts op je scherm geopend!"

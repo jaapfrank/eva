@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 import re
 import secrets
@@ -22,6 +24,37 @@ def _visible_on_stage(item: Mapping[str, Any]) -> bool:
     # Delegated runner work_* and unbound worker/tool fragments are retained
     # for diagnostics, but do not carry a trusted Stage audience.
     return not str(item.get("task_id") or "").startswith(("work_", "tsk_bg_"))
+
+
+
+def _stage_status(item: Mapping[str, Any], elapsed_s: float, now_ms: int) -> dict[str, Any]:
+    """Build the public status view without copying any stored text."""
+    task_id = str(item["task_id"])
+    if not re.fullmatch(r"tsk_[0-9]{10,14}_[0-9a-f]{6}", task_id):
+        task_id = "stage_" + sha256(task_id.encode("utf-8")).hexdigest()[:20]
+    started = max(0, min(now_ms, int(item.get("started_epoch_ms") or now_ms)))
+    updated = max(0, min(now_ms, int(item.get("updated_epoch_ms") or started)))
+    status = item.get("status")
+    if status not in ("running", "completed", "failed"):
+        status = "unknown"
+    steps = []
+    raw_steps = item.get("steps")
+    if isinstance(raw_steps, list):
+        for row in raw_steps[:16]:
+            if isinstance(row, dict):
+                state = row.get("state")
+                if state not in ("running", "done", "failed"):
+                    state = "unknown"
+                steps.append({"label": f"Stap {len(steps) + 1}", "state": state,
+                              "ok": state == "done"})
+    return {
+        "task_id": task_id, "status": status, "prompt": "Opdracht", "channel": "Eva",
+        "started_at": datetime.fromtimestamp(started / 1000, UTC).isoformat(),
+        "started_epoch_ms": started, "updated_epoch_ms": updated, "elapsed_s": elapsed_s,
+        "duration_s": elapsed_s if status != "running" else None, "steps": steps,
+        "current_activity": "Eva voert stappen uit…" if status == "running" else "",
+        "outcome": "",
+    }
 
 
 class TaskLedgerMixin:
@@ -232,14 +265,15 @@ class TaskLedgerMixin:
         remaining = sum(1 for row in retained if not stage_only or _visible_on_stage(row))
         return {"ok": True, "remaining": remaining}
 
-    def get_task_ledger(self, *, stage_only: bool = False) -> dict[str, Any]:
+    def get_task_ledger(self, *, stage_only: bool = False, exclude_prompt: str = "") -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
         with self._lock:
             tasks = self._load_task_ledger_unlocked()
         enriched: list[dict[str, Any]] = []
         active_cnt = 0
+        excluded = re.sub(r"\s+", " ", exclude_prompt).strip()[:280]
         for rec in tasks:
-            if stage_only and not _visible_on_stage(rec):
+            if stage_only and (not _visible_on_stage(rec) or (excluded and rec.get("prompt") == excluded)):
                 continue
             item = dict(rec)
             if item.get("status") == "running":
@@ -247,5 +281,10 @@ class TaskLedgerMixin:
                 item["elapsed_s"] = max(1, int(round((now_ms - int(item.get("started_epoch_ms") or now_ms)) / 1000.0)))
             else:
                 item["elapsed_s"] = item.get("duration_s") or 0
-            enriched.append(item)
+            if stage_only:
+                value = item["elapsed_s"]
+                elapsed = min(3_600, max(0, value)) if type(value) in (int, float) else 0
+                enriched.append(_stage_status(item, elapsed, now_ms))
+            else:
+                enriched.append(item)
         return {"active_count": active_cnt, "items": enriched[:18]}
