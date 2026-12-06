@@ -91,3 +91,85 @@ test('steady low-level noise does not request wake decoding', async () => {
   streamAudio(proc, synth(rate, 15, 0.009));
   assert.deepEqual(events, []);
 });
+
+const { execFileSync } = require('node:child_process');
+const stage = execFileSync('python3', ['-c',
+  "import runpy,sys; print(runpy.run_path(sys.argv[1])['IMMERSIVE_STAGE_HTML'])",
+  path.resolve(__dirname, '../../../src/eva/adapters/api/immersive_stage_html.py')], {encoding: 'utf8'});
+const stageWakeStart = stage.indexOf('    function releaseStageWakeGraph(') >= 0 ? stage.indexOf('    function releaseStageWakeGraph(') : stage.indexOf('    async function pauseWakeSentinelCapture()');
+const stageWakeEnd = stage.indexOf('    async function toggleWakeSentinel(', stageWakeStart);
+assert.ok(stageWakeStart >= 0 && stageWakeEnd > stageWakeStart);
+
+function stageWakeFixture({holdMic, holdGraph, wakeResult = { detected: true, remainder_nl: 'hallo' }} = {}) {
+  const calls = [], prompts = [];
+  let mic = 0, trackStops = 0, disconnects = 0, sharedOpens = 0, hooks = null;
+  const stream = {getTracks: () => [{stop: () => { trackStops++; }}]};
+  const node = () => ({disconnect: () => { disconnects++; }});
+  const nodes = {src: node(), filter: node(), proc: {...node(), port: {onmessage() {}}}, zeroGain: node()};
+  const sandbox = vm.createContext({
+    wakeSentinelEnabled: true, liveCallSession: null, wakeSentinelActiveObj: null,
+    wakeTriggerLock: false, wakeRoomHearing: false, ttsSpeaking: false, waveUntil: 0,
+    navigator: {userAgent: 'EvaUnifiDisplay', mediaDevices: {
+      getUserMedia: async () => { mic++; if (holdMic) await holdMic; return stream; }
+    }},
+    window: {createEvaWakeSentinel: async opts => { sharedOpens++; hooks = opts; if (holdGraph) await holdGraph; return nodes; }},
+    ensureAudioCtx: () => ({state: 'running'}),
+    syncWakeSentinelUi() {}, playWakeChime() {}, performance: {now: () => 1},
+    toggleRealtimeLiveCall: async ({initialUserPrompt}) => { prompts.push(initialUserPrompt); },
+    setTimeout: fn => { queueMicrotask(fn); return 1; }, clearTimeout() {},
+    $: () => ({}), localStorage: {setItem() {}}, evaClientId: 'fixture',
+    fetch: async (url, opts) => {
+      calls.push({url, data: JSON.parse(opts.body)});
+      return {ok: true, json: async () => wakeResult};
+    }
+  });
+  vm.runInContext(stage.slice(stageWakeStart, stageWakeEnd), sandbox);
+  return {sandbox, nodes, calls, prompts, get mic() { return mic; }, get trackStops() { return trackStops; },
+    get sharedOpens() { return sharedOpens; }, get disconnects() { return disconnects; }, get hooks() { return hooks; }};
+}
+
+test('stage wake shares the wall capture, sends its actual PCM rate and preserves wake remainder', async () => {
+  const f = stageWakeFixture();
+  await f.sandbox.armWakeSentinelCapture();
+  assert.equal(f.sharedOpens, 1);
+  assert.equal(f.hooks.isPaused(), false);
+  f.hooks.onSpeechState('speech');
+  assert.equal(f.sandbox.wakeRoomHearing, true);
+  await f.hooks.onUtterance('synthetic-pcm', 16000);
+  assert.deepEqual(f.calls, [{url: '/internal/v1/appliance/living/wake-check',
+    data: {audio_pcm_b64: 'synthetic-pcm', client_id: 'fixture', src_sample_rate: 16000}}]);
+  assert.deepEqual(f.prompts, ['hallo']);
+  assert.equal(f.trackStops, 1);
+  assert.equal(f.disconnects, 4);
+  assert.equal(f.nodes.proc.port.onmessage, null);
+});
+
+test('stage disable during mic acquisition releases late tracks and ignores duplicate arm', async () => {
+  let release;
+  const f = stageWakeFixture({holdMic: new Promise(r => { release = r; })});
+  const a = f.sandbox.armWakeSentinelCapture();
+  const b = f.sandbox.armWakeSentinelCapture();
+  f.sandbox.wakeSentinelEnabled = false;
+  await f.sandbox.pauseWakeSentinelCapture();
+  release();
+  await Promise.all([a, b]);
+  assert.equal(f.mic, 1);
+  assert.equal(f.trackStops, 1);
+  assert.equal(f.sharedOpens, 0);
+});
+
+test('stage disable while AudioWorklet initializes disconnects late graph without wake calls', async () => {
+  let release;
+  const f = stageWakeFixture({holdGraph: new Promise(r => { release = r; })});
+  const armed = f.sandbox.armWakeSentinelCapture();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.sharedOpens, 1);
+  f.sandbox.wakeSentinelEnabled = false;
+  await f.sandbox.pauseWakeSentinelCapture();
+  release();
+  await armed;
+  assert.equal(f.trackStops, 1);
+  assert.equal(f.disconnects, 4);
+  assert.equal(f.nodes.proc.port.onmessage, null);
+  assert.deepEqual(f.calls, []);
+});
