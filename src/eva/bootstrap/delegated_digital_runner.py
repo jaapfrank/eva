@@ -8,7 +8,6 @@ from contextlib import suppress, nullcontext
 from datetime import UTC, datetime, timedelta
 import hashlib
 import json
-import time
 from typing import Any
 
 from eva.data_paths import runtime_data_dir
@@ -463,9 +462,9 @@ def _recorded_action_slots(engine, spec, source, *, connection=None):
 
 
 class _WorkerTaskLedgerBridge:
-    """Fail-safe live progress streamer from `eva2-local-worker` into `task-ledger.json` for `/wand` and 3D Stage."""
+    """Record a status-only heartbeat for local maintenance; content stays in Core."""
 
-    def __init__(self, spec) -> None:
+    def __init__(self, work_id: str) -> None:
         self._hub: Any = None
         self._task_id: str = ""
         try:
@@ -487,10 +486,9 @@ class _WorkerTaskLedgerBridge:
             from eva.operations.mcp_plugins import UniversalIntegrationHub
 
             hub = UniversalIntegrationHub(rt_root)
-            short_id = hashlib.sha256(str(getattr(spec, "work_id", "")).encode("utf-8")).hexdigest()[:12]
-            prompt_txt = str(getattr(spec, "task", "") or getattr(spec, "title", "") or "Zelfstandige opdracht").strip()
+            short_id = hashlib.sha256(work_id.encode("utf-8")).hexdigest()[:12]
             self._task_id = hub.start_task_entry(
-                prompt=prompt_txt[:260],
+                prompt="Zelfstandige opdracht",
                 channel="🛠️ Zelfstandig werk",
                 task_id=f"work_{short_id}",
             )
@@ -500,78 +498,28 @@ class _WorkerTaskLedgerBridge:
             self._hub = None
             self._task_id = ""
 
-    def activity(self, text_nl: str) -> None:
+    def heartbeat(self) -> None:
         if self._hub is None or not self._task_id:
             return
         with suppress(Exception):
-            self._hub.update_task_activity(self._task_id, text_nl)
+            self._hub.update_task_activity(self._task_id, "Eva werkt aan een zelfstandige opdracht.")
 
-    def begin_step(self, tool_name: str, arguments: Any) -> str:
-        # Core records connector outcomes; gateway-only telemetry has no trusted task binding.
-        if self._hub is None or not self._task_id or tool_name == "use_connector_tool":
-            return ""
-        try:
-            args_map = arguments if isinstance(arguments, dict) else {}
-            step_id, _ = self._hub.begin_task_step(
-                tool_name=tool_name,
-                arguments=args_map,
-                task_id=self._task_id,
-            )
-            return step_id
-        except Exception:
-            return ""
-
-    def complete_step(self, step_id: str, tool_name: str, arguments: Any, receipt: Any, elapsed_ms: int) -> None:
-        if self._hub is None or not step_id:
-            return
-        with suppress(Exception):
-            args_map = arguments if isinstance(arguments, dict) else {}
-            out = getattr(receipt, "output", None)
-            ok = getattr(receipt, "status", "verified") not in {"failed", "rejected", "error"}
-            res_map: dict[str, Any] = {"ok": ok}
-            if isinstance(out, dict):
-                for k in ("summary_nl", "message_nl", "summary", "error", "detail"):
-                    if isinstance(out.get(k), str) and out[k].strip():
-                        res_map["summary_nl"] = out[k].strip()[:140]
-                        break
-            self._hub.complete_task_step(
-                step_id,
-                tool_name=tool_name,
-                arguments=args_map,
-                result=res_map,
-                elapsed_ms=elapsed_ms,
-            )
-
-    def finish(self, outcome: Any) -> None:
+    def finish(self, *, succeeded: bool) -> None:
         if self._hub is None or not self._task_id:
             return
         with suppress(Exception):
-            st = str(getattr(outcome, "status", "failed") or "failed")
-            ok = st == "succeeded"
-            result_obj = getattr(outcome, "result", None)
-            out_txt = ""
-            if result_obj is not None and isinstance(getattr(result_obj, "output", None), str):
-                out_txt = result_obj.output.strip()
-            elif isinstance(getattr(outcome, "failure_report", None), str) and outcome.failure_report.strip():
-                out_txt = outcome.failure_report.strip()
-            elif not ok:
-                out_txt = f"Opdracht gestopt ({st})."
-            self._hub.finish_task_entry(
-                self._task_id,
-                status="completed" if ok else "failed",
-                outcome=out_txt[:400],
-            )
+            self._hub.finish_task_entry(self._task_id, status="completed" if succeeded else "failed")
 
 
 class BackgroundConnectorActions:
     """Route existing connector tools, without exposing recursive delegation."""
-    def __init__(self, tools, allowed_names, authorize, maximum_calls, *, recorded_action_slots=None, step_observer=None):
+    def __init__(self, tools, allowed_names, authorize, maximum_calls, *, recorded_action_slots=None, activity_observer=None):
         self._tools = tuple(tools)
         self._allowed = frozenset(allowed_names)
         self._authorize = authorize
         self._maximum_calls = maximum_calls
         self.recorded_action_slots = recorded_action_slots
-        self._step_observer = step_observer
+        self._activity_observer = activity_observer
         self._recovered_slots = None
         self.recovered_call_ids = set()
         self.calls = 0
@@ -699,22 +647,11 @@ class BackgroundConnectorActions:
         if self.calls >= self._maximum_calls:
             raise _DigitalBudgetExceeded("background connector call budget exhausted")
         self.calls += 1
-        step_id = ""
-        t_step = time.monotonic()
-        if self._step_observer is not None:
-            step_id = self._step_observer.begin_step(call.name, getattr(call, "arguments", {}))
-        try:
-            receipt = self._receipt(self._by_name[call.name].execute(turn, call, step_index=step_index))
-        finally:
-            pass
-        if self._step_observer is not None and step_id:
-            self._step_observer.complete_step(
-                step_id,
-                call.name,
-                getattr(call, "arguments", {}),
-                receipt,
-                max(1, round((time.monotonic() - t_step) * 1000)),
-            )
+        if self._activity_observer is not None:
+            self._activity_observer()
+        receipt = self._receipt(self._by_name[call.name].execute(turn, call, step_index=step_index))
+        if self._activity_observer is not None:
+            self._activity_observer()
         self.receipts.append(receipt)
         self._authorize(turn)
         return receipt
@@ -747,7 +684,7 @@ class DelegatedDigitalRunner:
         signal = CancellationSignal()
         usage = DelegatedWorkUsage.unmeasured()
         outcome = None
-        ledger = _WorkerTaskLedgerBridge(spec)
+        ledger = _WorkerTaskLedgerBridge(spec.work_id)
         journal = source = actions = reply = programming = native_guard = native_context = None
         latest_usage = ConversationModelUsage.unmeasured()
         deadline = parse_utc_timestamp(spec.deadline)
@@ -778,7 +715,7 @@ class DelegatedDigitalRunner:
             authorize(turn)
             latest_usage = actual
             if getattr(actual, "model_attempts", None):
-                ledger.activity(f"🧠 Fase {actual.model_attempts}: Eva werkt door aan de opdracht…")
+                ledger.heartbeat()
             for value, maximum in ((actual.model_attempts, spec.grant.maximum_model_runs),
                     (actual.input_tokens, spec.grant.maximum_input_tokens),
                     (actual.output_tokens, spec.grant.maximum_output_tokens)):
@@ -902,7 +839,7 @@ class DelegatedDigitalRunner:
                 authorize, spec.grant.maximum_tool_calls,
                 recorded_action_slots=(lambda: _recorded_action_slots(self.store._engine, spec, source))
                     if self.store._engine is not None else None,
-                step_observer=ledger)
+                activity_observer=ledger.heartbeat)
             from eva.adapters.postgres.work_corrections import work_corrections
             corrections = tuple(work_corrections(self.store._engine, spec))
             stage_memory = self.memory
@@ -1163,7 +1100,7 @@ class DelegatedDigitalRunner:
                     with suppress(asyncio.CancelledError):
                         await watcher
                 finally:
-                    ledger.finish(outcome)
+                    ledger.finish(succeeded=outcome is not None and outcome.status == "succeeded")
                     if native_context is not None:
                         native_context.__exit__(None, None, None)
         return outcome

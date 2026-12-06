@@ -177,6 +177,7 @@ jobs:
             development/tests/api/test_dashboard_work.py \
             development/tests/api/test_dashboard_work_context.py \
             development/tests/bootstrap/test_dashboard_work_bootstrap.py \
+            development/tests/application/test_delegated_digital_runner.py \
             development/tests/api/test_appliance_stage_tasks.py \
             development/tests/api/test_runtime_source.py \
             development/tests/operations/test_appliance_data_paths.py \
