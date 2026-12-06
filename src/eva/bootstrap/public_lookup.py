@@ -127,8 +127,9 @@ class PublicLookupActions:
 
     def _authorize(self, turn):
         selector = getattr(self.delegated_actions, "available_action_names", None)
-        names = (selector(turn) if callable(selector) else
+        raw_names = (selector(turn) if callable(selector) else
             self.delegated_actions.action_names if self.delegated_actions.available_for(turn) else ())
+        names = tuple(raw_names) if isinstance(raw_names, (tuple, list, set, frozenset)) else ()
         is_household_wall = (
             getattr(getattr(turn, "audience", None), "kind", None) == "household"
             and not str(getattr(turn, "conversation_id", "")).startswith("household:guest:")
