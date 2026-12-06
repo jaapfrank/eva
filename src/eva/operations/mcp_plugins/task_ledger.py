@@ -23,7 +23,10 @@ _STEP_LABELS = {
 def _visible_on_stage(item: Mapping[str, Any]) -> bool:
     # Delegated runner work_* and unbound worker/tool fragments are retained
     # for diagnostics, but do not carry a trusted Stage audience.
-    return not str(item.get("task_id") or "").startswith(("work_", "tsk_bg_"))
+    return (
+        not str(item.get("task_id") or "").startswith(("work_", "tsk_bg_"))
+        and item.get("status") in ("running", "completed", "failed")
+    )
 
 
 
