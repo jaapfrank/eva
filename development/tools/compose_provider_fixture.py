@@ -42,6 +42,16 @@ class ProviderFixture(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
+    def do_PATCH(self) -> None:  # noqa: N802
+        if not re.fullmatch(r"/v1/default/banks/[^/]+/config", self.path):
+            self.send_error(404)
+            return
+        data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        if data.get("updates", {}).get("recall_budget_function") != "fixed":
+            self.send_error(400)
+            return
+        self.send_json({})
+
     def do_POST(self) -> None:  # noqa: N802
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         if re.fullmatch(r"/v1/default/banks/[^/]+/memories/recall", self.path):
