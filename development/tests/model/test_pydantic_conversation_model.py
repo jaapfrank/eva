@@ -203,16 +203,23 @@ def test_wire_retries_reasoning_only_after_receipt_in_fresh_attested_scope(tmp_p
         tmp_path, monkeypatch, [("final_answer", ("De testactie is voltooid.",))],
         reasoning_first=True,
     )
-    starts, finished = [], []
+    starts: list[str] = []
+    finished: list[tuple[str, str, ConversationModelUsage]] = []
 
     class Journal:
-        def begin_model_request(self, _turn):
+        def begin_model_request(self, turn: ConversationTurn) -> str:
             key = str(len(starts))
             starts.append(key)
             return key
 
-        def complete_model_request(self, _turn, request_id, usage, *, outcome="succeeded", local_stream_closed=None):
+        def complete_model_request(
+            self, turn: ConversationTurn, request_id: str, usage: ConversationModelUsage,
+            *, outcome: str = "succeeded", local_stream_closed: bool | None = None,
+        ) -> None:
             finished.append((request_id, outcome, usage))
+
+        def model_usage(self, turn: ConversationTurn) -> ConversationModelUsage:
+            return ConversationModelUsage.aggregate(tuple(row[2] for row in finished))
 
     with observe_model_requests(_turn(), Journal()):
         result = _generate(model, completed_action=RECEIPT)

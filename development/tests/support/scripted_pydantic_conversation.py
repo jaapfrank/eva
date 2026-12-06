@@ -128,6 +128,7 @@ class ScriptedPydanticConversation:
         if not phases:
             raise ValueError("at least one scripted phase is required")
         self._phases = deque(phases)
+        self.phase_catalogs: list[tuple[str, ...]] = []
         self._never = asyncio.Event()
         self.captures: list[CapturedPydanticRequest] = []
         self.cancelled_requests = 0
