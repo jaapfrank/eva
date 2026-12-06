@@ -2581,10 +2581,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     // CRITICAL: Skip SpeechRecognition on GMS-free Android WebView (UC-Display21) where stub onstart fires
     // without ever delivering results — offline Vosk /wake-check MUST remain active!
     const isAndroidWebView = /EvaUnifiDisplay|; wv\\)/i.test(navigator.userAgent || '');
-    const SR = isAndroidWebView ? null : (window.SpeechRecognition || window.webkitSpeechRecognition);
-    if (!SR || wakeSr) return;
+    const sr = isAndroidWebView ? null : window.createEvaLocalSpeechRecognition?.();
+    if (!sr || wakeSr) return;
     try {
-      const sr = new SR();
       sr.lang = (snapshot && snapshot.language) || 'nl-NL';
       sr.continuous = true;
       sr.interimResults = true;
