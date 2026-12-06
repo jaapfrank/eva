@@ -60,6 +60,32 @@ sudo bash deploy/appliance/firstboot-install-eva.sh
 
 ---
 
+## De bestaande modelprovider aan Docker koppelen
+
+Zonder provider blijft het installatiescherm beschikbaar, maar meldt Core terecht
+dat het nog niet gereed is. Stel voor Hindsight `EVA_COMPOSE_HINDSIGHT_URL` in
+op het adres dat vanuit de container bereikbaar is (`127.0.0.1` is de container
+zelf). Gebruik voor Core de bestaande, door Eva gepubliceerde Codex-modellease.
+
+De hieronder gekozen **aparte map** bevat alleen de actuele
+`EvaModelAccessLease/v1`-projectie `auth.json`. Koppel niet de hele
+`.codex`-map of een loginbestand met een refresh token. De map moet de
+Core-leesgroep (GID 65532) toegang geven; het leasebestand moet binnen
+de container UID 1000, GID 65532 en rechten `0640` hebben. De bestaande
+lease-uitgever blijft verantwoordelijk voor geldigheid en rotatie.
+
+```bash
+export EVA_COMPOSE_HINDSIGHT_URL='http://<bereikbare-hindsight-host>:8888'
+export EVA_COMPOSE_MODEL_LEASE_DIR='/absoluut/pad/naar/eva-model-lease'
+docker compose -f compose.yaml -f compose.model.yaml up -d
+```
+
+Alleen Core krijgt een leesbare koppeling naar deze map; de Wizard krijgt het
+modeltoken niet. Een mapkoppeling laat Core de vernieuwde lease na een atomaire
+vervanging zien. De optie koopt geen abonnement of API-credits. Controleer
+gereedheid én probeer een echt gesprek: gereedheid controleert de database,
+Hindsight en de geldigheid van de lease, niet of het model een antwoord levert.
+
 ## Een Docker-update oefenen vóór installatie
 
 Op een Docker-host met Compose v2 en twee vertrouwde, lokaal beschikbare Eva-images:

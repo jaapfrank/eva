@@ -96,6 +96,97 @@ until docker compose exec -T core python -c 'import urllib.request; urllib.reque
 done
 check_restricted_database
 
+
+# Opt in to the same file-only contract operators use, with a synthetic
+# loopback provider. Only the CI override replaces the model endpoint.
+export EVA_COMPOSE_MODEL_LEASE_DIR="$work/model-lease"
+install -d -m 0750 "$EVA_COMPOSE_MODEL_LEASE_DIR"
+sudo chgrp 65532 "$EVA_COMPOSE_MODEL_LEASE_DIR"
+lease="$EVA_COMPOSE_MODEL_LEASE_DIR/auth.json"
+printf '%s\n' '{"contract":"EvaModelAccessLease/v1","access_token":"fixture-compose-model-access","account_id":"fixture-compose-account","source_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}' > "$lease"
+chmod 0640 "$lease"
+sudo chown 1000:65532 "$lease"
+provider_compose() {
+  docker compose -f compose.yaml -f compose.model.yaml \
+    -f development/tools/compose_provider_fixture.yaml "$@"
+}
+provider_compose config --format json | python3 -c '
+import json, sys
+services = json.load(sys.stdin)["services"]
+def sees_lease(service):
+    return any(mount.get("target") == "/run/eva/model-lease" for mount in service.get("volumes", []))
+assert {name for name, service in services.items() if sees_lease(service)} == {"core"}
+assert [m["read_only"] for m in services["core"]["volumes"] if m["target"] == "/run/eva/model-lease"] == [True]
+assert set(services["core"]["networks"]) == {"database"}
+'
+provider_compose up -d --no-deps --force-recreate core
+deadline=$((SECONDS + 60))
+until docker compose exec -T core python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:44710/readyz",timeout=3).read()' 2>/dev/null; do
+  (( SECONDS < deadline )) || exit 1
+  sleep 2
+done
+# Directory binding must also see an atomic lease replacement, never only
+# the first mounted inode.
+mv -- "$lease" "$EVA_COMPOSE_MODEL_LEASE_DIR/pending.json"
+docker compose exec -T core python - <<'PYMISSING'
+from urllib.error import HTTPError
+from urllib.request import urlopen
+try:
+    urlopen("http://127.0.0.1:44710/readyz", timeout=5)
+except HTTPError as error:
+    assert error.code == 503
+else:
+    raise AssertionError("Healthy memory alone is not model readiness")
+PYMISSING
+mv -- "$EVA_COMPOSE_MODEL_LEASE_DIR/pending.json" "$lease"
+docker compose exec -T core python - <<'PYPROVIDER'
+import json
+import re
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+import psycopg
+from eva.adapters.postgres.operational_timeline import external_timeline_scope
+
+base = "http://127.0.0.1:44710"
+root = Path("/var/lib/eva")
+private = root / "private"
+secret = root / "secrets"
+instance = json.loads((private / "compose-instance.json").read_text())
+token = (secret / "dashboard-token").read_text().strip()
+question = "Kun je de geïsoleerde modelproef bevestigen?"
+assert urlopen(base + "/readyz", timeout=5).status == 200
+request = Request(
+    base + "/internal/v1/dashboard/conversation/respond",
+    headers={"Content-Type": "application/json", "Authorization": "Bearer " + token},
+    data=json.dumps({"text": question}).encode(),
+)
+try:
+    with urlopen(request, timeout=30) as reply:
+        response = json.load(reply)
+except HTTPError as error:
+    detail = error.read(2048).decode("utf-8", errors="replace")
+    detail = re.sub(r"(?:postgresql|http)[^\s\"]+", "<address-redacted>", detail)
+    detail = re.sub(r"[A-Za-z0-9_=-]{24,}", "<id-redacted>", detail)
+    raise AssertionError(f"Isolated provider turn returned HTTP {error.code}: {detail[:450]}") from None
+assert response["text"] == "Dit antwoord komt uit de geïsoleerde modelproef."
+scope = external_timeline_scope(instance["tenant_id"], instance["installation_id"], "fixture scope missing")
+with psycopg.connect((secret / "database-dsn").read_text().strip()) as connection:
+    connection.execute("SET LOCAL ROLE eva_runtime")
+    connection.execute("SELECT set_config('eva.tenant_id', %s, true), set_config('eva.installation_id', %s, true)",
+                       (str(scope.tenant_id), str(scope.installation_id)))
+    rows = connection.execute(
+        "SELECT event_type, payload->'data'->>'text' "
+        "FROM eva_core.operational_events "
+        "WHERE payload->'data'->>'message_id'=%s AND event_type IN ('INGRESS_COMMITTED','REPLY_COMMITTED') "
+        "ORDER BY sequence", (response["message_id"],),
+    ).fetchall()
+assert rows == [("INGRESS_COMMITTED", question), ("REPLY_COMMITTED", response["text"])]
+print("Configured synthetic provider replied through Core; ingress and reply recorded in PostgreSQL.")
+PYPROVIDER
+docker compose exec -T wizard python -c 'from pathlib import Path; assert not Path("/run/eva/model-lease").exists()'
+docker compose up -d --no-deps --force-recreate core
+
 docker compose stop core postgres
 curl --fail --silent --show-error --max-time 5 "$base/pair" -o /dev/null
 [[ "$(curl --silent --show-error --max-time 5 --output /dev/null \

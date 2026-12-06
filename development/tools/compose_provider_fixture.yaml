@@ -1,0 +1,10 @@
+# Test only: a synthetic provider inside the Core container's loopback namespace.
+services:
+  core:
+    networks: !override [database]
+    entrypoint: ["python", "/run/eva/provider-fixture.py"]
+    environment:
+      EVA_COMPOSE_PROVIDER_FIXTURE: isolated-ci
+      EVA_HINDSIGHT_URL: http://127.0.0.1:18089
+    volumes:
+      - ./development/tools/compose_provider_fixture.py:/run/eva/provider-fixture.py:ro
