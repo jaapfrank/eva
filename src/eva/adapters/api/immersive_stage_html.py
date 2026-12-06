@@ -8420,7 +8420,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if (workReturnPolling || stage?.household?.guest_mode_active) return;
       workReturnPolling = true;
       try {
-        const pendingBroadcasts = [];
         // Only claim destructive work-return inbox items from a visible screen so a hidden PC tab never steals phone callbacks!
         if (!document.hidden) {
           for (let step = 0; step < 3; step++) {
@@ -8469,20 +8468,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               summary: cleanSummary,
               undoable: false
             });
-            const targetAudioClient = lastKnownActiveVoiceClient || evaClientId;
             const isActiveOnThisTab = Boolean(liveCallSession) || (Date.now() - lastLocalUserInteractionAt < 90000);
             const shouldSpeakWorkReturnHere = (
               liveCallSession?.dc?.readyState === 'open'
               || (lastKnownActiveVoiceClient ? lastKnownActiveVoiceClient === evaClientId : (isKioskMode || isActiveOnThisTab))
             );
-            pendingBroadcasts.push({
-              id: 'wrk_' + r.operation_id,
-              kind: 'work_return',
-              title: cardTitle,
-              text: cleanSummary,
-              outcome: r.outcome || 'completed',
-              target_client_id: targetAudioClient
-            });
             if (!stage?.household?.guest_mode_active) {
               waveUntil = performance.now() + 2400;
               const announceTxt = isFailure
@@ -8499,10 +8489,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           }
         }
 
-        // Sync Eva's multi-tab broadcast ring (proactive inbox + voice delegation UI actions + background work returns!)
-        const pollPayloads = pendingBroadcasts.length
-          ? pendingBroadcasts.map(ev => ({ since_ms: pageBootMs, client_id: evaClientId, broadcast_event: ev }))
-          : [{ since_ms: pageBootMs, client_id: evaClientId }];
+        // Read live server notifications without re-publishing owner work results.
+        const pollPayloads = [{ since_ms: pageBootMs, client_id: evaClientId }];
         for (const reqBody of pollPayloads) {
           const pRes = await fetch('/internal/v1/appliance/living/proactive/poll', {
             method: 'POST',

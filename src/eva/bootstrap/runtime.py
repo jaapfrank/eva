@@ -1298,65 +1298,13 @@ class PostgresHindsightMemoryRuntime:
         )
 
 
-class _LocalStageProactiveDelivery:
-    """Durable local owner-stage inbox when external Telegram bot delivery is not yet configured."""
-
-    def __init__(self, inbox_path: Path) -> None:
-        self._path = inbox_path
-
-    def _append(self, text: str, *, urgency: int = 2) -> str:
-        if not isinstance(text, str) or not text.strip() or len(text) > 4096:
-            raise ValueError("stage proactive text is invalid")
-        msg_id = f"stage:{uuid4()}"
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        existing: list[dict[str, object]] = []
-        if self._path.is_file() and not self._path.is_symlink():
-            try:
-                parsed = json.loads(self._path.read_text(encoding="utf-8"))
-                if isinstance(parsed, list):
-                    existing = [row for row in parsed if isinstance(row, dict)]
-            except (OSError, ValueError):
-                existing = []
-        existing.append(
-            {
-                "id": msg_id,
-                "text": text.strip(),
-                "urgency": int(urgency),
-                "created_at": datetime.now(tz=UTC).replace(microsecond=0).isoformat(),
-            }
-        )
-        tmp = self._path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(existing[-50:], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        tmp.replace(self._path)
-        return msg_id
-
-    def deliver(self, claim: ProactiveExpressionClaim) -> str:
-        return self._append(claim.text, urgency=claim.urgency)
-
-    def deliver_text(
-        self,
-        text: str,
-        *,
-        expected_chat_id: str,
-        reply_to_message_id: int | None = None,
-    ) -> str:
-        _ = (expected_chat_id, reply_to_message_id)
-        return self._append(text, urgency=2)
-
-
 def _build_proactive_delivery(
     settings: RuntimeSettings, engine: sa.Engine
-) -> TelegramProactiveDelivery | _LocalStageProactiveDelivery | None:
+) -> TelegramProactiveDelivery | None:
     if settings.telegram_bot_token is None:
         if settings.telegram_proactive_chat_id is not None:
             raise RuntimeError("Eva proactive Telegram configuration is incomplete")
-        stage_inbox = os.environ.get("EVA_STAGE_PROACTIVE_INBOX_FILE", "").strip()
-        if stage_inbox and settings.dashboard_principal_binding_id is not None:
-            return _LocalStageProactiveDelivery(Path(stage_inbox))
+        # Keep the Core outbox pending without a verified private transport.
         return None
     if (settings.telegram_principal_bindings_file is None
             or settings.dashboard_tenant_id is None or settings.dashboard_installation_id is None

@@ -9655,41 +9655,7 @@ class ApplianceSetupService:
             self._active_foreground_work = None
 
     def poll_proactive_stage_messages(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """Drain proactive inbox into shared multi-device broadcast ring so open PC tabs never steal phone callbacks."""
-        inbox = self.runtime_root / "work" / "model-providers" / "proactive-inbox.json"
-        fresh_rows: list[dict[str, Any]] = []
-        with self._lock:
-            if inbox.is_file() and not inbox.is_symlink():
-                try:
-                    parsed = json.loads(inbox.read_text(encoding="utf-8"))
-                    fresh_rows = (
-                        [r for r in parsed if isinstance(r, dict) and str(r.get("text") or "").strip()]
-                        if isinstance(parsed, list)
-                        else []
-                    )
-                except (OSError, ValueError):
-                    fresh_rows = []
-                if fresh_rows:
-                    try:
-                        _write_text_private(inbox, "[]\n")
-                    except OSError:
-                        pass
-
-        for r in fresh_rows[:10]:
-            self._append_stage_broadcast_event(
-                {
-                    "id": str(r.get("id") or f"pro_{int(time.time() * 1000)}_{secrets.token_hex(3)}"),
-                    "kind": "proactive",
-                    "title": str(r.get("title") or "💡 Eva denkt met je mee"),
-                    "text": str(r.get("text") or "").strip(),
-                }
-            )
-
-        if isinstance(payload, Mapping) and isinstance(payload.get("broadcast_event"), Mapping):
-            be = payload["broadcast_event"]
-            if str(be.get("text") or "").strip():
-                self._append_stage_broadcast_event(be)
-
+        """Read the server-originated live ring without accepting client publications."""
         active_fg = getattr(self, "_active_foreground_work", None)
         latest_step_now = ""
         try:
@@ -9728,7 +9694,7 @@ class ApplianceSetupService:
             }
         return {
             "ok": True,
-            "messages": fresh_rows[:10],
+            "messages": [],
             "active_work": active_work_info,
             "active_voice_client_id": active_voice_cid,
         }
@@ -10072,45 +10038,19 @@ class ApplianceSetupService:
             )
         return {"sent": True, "chat_id": owner_uid, "source": source}
 
-    def _queue_proactive_stage_message(self, text: str, *, source: str = "autonomous_mind") -> None:
+    def _deliver_legacy_proactive_private(self, text: str, *, source: str) -> None:
+        """Keep the legacy direct owner route without shared-screen or push fan-out."""
         clean = (text or "").strip()
         if not clean:
             return
-        inbox = self.runtime_root / "work" / "model-providers" / "proactive-inbox.json"
-        with self._lock:
-            rows: list[dict[str, Any]] = []
-            if inbox.is_file() and not inbox.is_symlink():
-                try:
-                    parsed = json.loads(inbox.read_text(encoding="utf-8"))
-                    if isinstance(parsed, list):
-                        rows = [r for r in parsed if isinstance(r, dict) and str(r.get("text") or "").strip()]
-                except (OSError, ValueError):
-                    rows = []
-            rows.append(
-                {
-                    "id": "auto_" + secrets.token_hex(4),
-                    "text": clean[:650],
-                    "source": source,
-                    "created_at": _utc_now_iso(),
-                }
-            )
-            _write_text_private(inbox, json.dumps(rows[-10:], ensure_ascii=False) + "\n")
         import logging as _logging
 
         try:
-            tg_res = self.deliver_proactive_telegram_to_owner(clean, source=source)
-            if isinstance(tg_res, dict) and not tg_res.get("sent"):
-                _logging.getLogger(__name__).info(
-                    "Proactive Telegram skipped (%s): %s", source, tg_res.get("reason")
-                )
+            result = self.deliver_proactive_telegram_to_owner(clean, source=source)
+            if not result.get("sent"):
+                _logging.getLogger(__name__).info("Proactive owner delivery skipped: %s", result.get("reason"))
         except Exception as exc:
-            _logging.getLogger(__name__).warning(
-                "Proactive Telegram delivery error (%s): %s", source, exc
-            )
-        try:
-            self.deliver_proactive_web_push(clean, source=source)
-        except Exception:
-            pass
+            _logging.getLogger(__name__).warning("Proactive owner delivery failed: %s", type(exc).__name__)
 
     def _web_push_manager(self) -> Any:
         if self._web_push_mgr is None:
@@ -10310,7 +10250,7 @@ class ApplianceSetupService:
                 latest_creation_slug=newest_slug,
             )
             if reply_text:
-                self._queue_proactive_stage_message(reply_text, source="autonomous_mind")
+                self._deliver_legacy_proactive_private(reply_text, source="autonomous_mind")
                 self.record_stage_activity()
             return {
                 "ok": True,

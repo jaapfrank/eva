@@ -2240,32 +2240,23 @@ def test_hey_eva_maken_on_ha_401_and_multitab_proactive_broadcast(tmp_path: Path
         assert tdata["stage"]["modules"]["ha_voice"]["enabled"] is True
         assert tdata["stage"]["modules"]["ha_voice"]["policy_active"] is True
 
-        # 2. Multi-tab `since_ms` broadcast ring delivers background callbacks to BOTH PC & phone tabs
+        # 2. Only a server event reaches both tabs; old broadcasts are not imported.
         boot_ms = int(time.time() * 1000) - 1000
-        tab_pc = client.post(
-            "/internal/v1/appliance/living/proactive/poll",
-            json={
-                "since_ms": boot_ms,
-                "broadcast_event": {
-                    "id": "wrk_op_phone_sync_1",
-                    "kind": "work_return",
-                    "title": "🛠️ Klaar: Weerbericht",
-                    "text": "De taak is netjes uitgevoerd en teruggekoppeld!",
-                },
-            },
+        inbox = svc._model_providers_dir() / "proactive-inbox.json"
+        old = '[{"id": "test-inbox", "text": "synthetic-legacy-inbox"}]'
+        inbox.write_text(old, encoding="utf-8")
+        svc._append_stage_broadcast_event(
+            {"id": "test-family-board", "kind": "work_return",
+             "text": "Het gezinsbord is bijgewerkt.", "open_spatial_tab": "gezin"}
         )
-        assert tab_pc.status_code == 200
-        pc_ids = [m["id"] for m in tab_pc.json()["messages"]]
-        assert "wrk_op_phone_sync_1" in pc_ids
-
-        tab_phone = client.post(
-            "/internal/v1/appliance/living/proactive/poll",
-            json={"since_ms": boot_ms},
-        )
-        assert tab_phone.status_code == 200
-        phone_msgs = [m for m in tab_phone.json()["messages"] if m["id"] == "wrk_op_phone_sync_1"]
-        assert len(phone_msgs) == 1
-        assert "teruggekoppeld" in phone_msgs[0]["text"]
+        for body in (
+            {"since_ms": boot_ms, "broadcast_event": {"id": "test-client", "text": "synthetic-content"}},
+            {"since_ms": boot_ms},
+        ):
+            response = client.post("/internal/v1/appliance/living/proactive/poll", json=body)
+            assert response.status_code == 200
+            assert [message["id"] for message in response.json()["messages"]] == ["test-family-board"]
+        assert inbox.read_text(encoding="utf-8") == old
 
         # 3. Direct Dutch grocery turn persists immediately onto `family_board.groceries` (<20ms)
         grc_res = client.post(
