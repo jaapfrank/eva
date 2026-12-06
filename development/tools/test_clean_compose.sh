@@ -80,15 +80,11 @@ done
 # Exercise the exact old administrator-file layout at the volume boundary,
 # after stopping the application and without changing any persisted instance IDs.
 docker compose stop core
-docker compose run --rm --no-deps --entrypoint python prepare - <<'PYLEGACY'
-import os
+docker compose run --rm --no-deps --entrypoint python schema - <<'PYLEGACY'
 from pathlib import Path
 from eva.operations.installer_identity_storage import atomic_write_private
 legacy = Path("/run/eva-schema-admin/database-dsn").read_bytes()
-path = Path("/var/lib/eva/secrets/database-dsn")
-owner = path.stat()
-atomic_write_private(path, legacy)
-os.chown(path, owner.st_uid, owner.st_gid)
+atomic_write_private(Path("/var/lib/eva/secrets/database-dsn"), legacy)
 PYLEGACY
 docker compose run --rm --no-deps prepare
 docker compose run --rm --no-deps schema
