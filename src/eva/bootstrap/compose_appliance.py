@@ -18,6 +18,9 @@ import uvicorn
 
 from eva.adapters.api.appliance_wizard import create_appliance_wizard_app
 from eva.application.appliance_setup import build_budget_for_tier
+from eva.bootstrap.compose_database_role import (
+    RUNTIME_LOGIN, provision_compose_database_role, runtime_password, verify_compose_database_role,
+)
 from eva.operations.appliance_setup import ApplianceSetupError, ApplianceSetupService
 from eva.operations.initialize_dashboard_authority import initialize_dashboard_authority
 from eva.operations.install_schema import install_schema
@@ -27,6 +30,7 @@ _REPO = Path("/opt/eva")
 _CORE_DATA = Path("/var/lib/eva")
 _WIZARD_DATA = Path("/var/lib/eva-wizard")
 _DB_PASSWORD = Path("/run/eva-postgres/password")
+_SCHEMA_ADMIN = Path("/run/eva-schema-admin")
 _APP_UID = 10001
 _POSTGRES_UID = 999
 
@@ -81,12 +85,12 @@ def _instance(path: Path) -> Instance:
     return instance
 
 
-def prepare_layout(core: Path, wizard: Path, pg: Path, release: str) -> None:
+def prepare_layout(core: Path, wizard: Path, pg: Path, admin: Path, release: str) -> None:
     """Create no external authority and never silently rotate an existing token."""
     if re.fullmatch(r"[a-f0-9]{64}", release) is None:
         raise ValueError("Missing Compose build digest")
     for path in (core, wizard, core / "private", core / "private/restore-authority",
-                 core / "secrets", core / "work", wizard / "secrets"):
+                 core / "secrets", core / "work", wizard / "secrets", admin):
         _private_directory(path)
     _private_directory(pg.parent, owner=_POSTGRES_UID)
 
@@ -109,8 +113,21 @@ def prepare_layout(core: Path, wizard: Path, pg: Path, release: str) -> None:
     if re.fullmatch(rb"[a-f0-9]{64}\n", pw) is None:
         raise ValueError("Invalid Compose database secret")
     _write_once(pg, pw, owner=_POSTGRES_UID)
-    dsn = b"postgresql://postgres:" + pw.rstrip() + b"@postgres:5432/eva2\n"
-    _write_once(dsn_path, dsn)
+    admin_dsn = b"postgresql://postgres:" + pw.rstrip() + b"@postgres:5432/eva2\n"
+    current_dsn = _private_file(dsn_path)
+    prepared_dsn = _private_file(admin / "runtime-dsn")
+    if current_dsn is not None:
+        if hmac.compare_digest(current_dsn, admin_dsn):
+            if receipt is None:
+                raise ValueError("Cannot verify the old Compose installation; restore its matching volumes")
+        elif prepared_dsn is None or not hmac.compare_digest(current_dsn, prepared_dsn):
+            raise ValueError("Restore the matching Compose schema-admin volume before starting")
+    if prepared_dsn is None:
+        prepared_dsn = (f"postgresql://{RUNTIME_LOGIN}:{secrets.token_hex(32)}@postgres:5432/eva2\n"
+                        .encode("ascii"))
+    runtime_password(prepared_dsn)
+    _write_once(admin / "database-dsn", admin_dsn)
+    _write_once(admin / "runtime-dsn", prepared_dsn)
 
     token = _private_file(token_path)
     if token is None:
@@ -184,7 +201,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("prepare", "schema", "core", "wizard"))
     command = parser.parse_args(argv).command
     if command == "prepare":
-        prepare_layout(_CORE_DATA, _WIZARD_DATA, _DB_PASSWORD, (_REPO / "eva-release.sha256").read_text().strip())
+        prepare_layout(_CORE_DATA, _WIZARD_DATA, _DB_PASSWORD, _SCHEMA_ADMIN,
+                       (_REPO / "eva-release.sha256").read_text().strip())
         return 0
     if command == "wizard":
         service = ComposeWizard(
@@ -195,16 +213,31 @@ def main(argv: list[str] | None = None) -> int:
         uvicorn.run(create_appliance_wizard_app(service), host="0.0.0.0", port=8765, log_level="warning")
         return 0
     instance = _instance(_CORE_DATA / "private/compose-instance.json")
+    dsn_path = _CORE_DATA / "secrets/database-dsn"
     if command == "schema":
-        dsn = _private_file(_CORE_DATA / "secrets/database-dsn")
+        admin = _private_file(_SCHEMA_ADMIN / "database-dsn")
+        dsn = _private_file(_SCHEMA_ADMIN / "runtime-dsn")
         token = _private_file(_CORE_DATA / "secrets/dashboard-token")
-        if dsn is None or token is None:
-            raise ValueError("Missing prepared Core credentials")
-        install_schema(dsn.decode("ascii").strip(), alembic_ini=_REPO / "deploy/alembic.ini")
+        if admin is None or dsn is None or token is None:
+            raise ValueError("Missing prepared Compose credentials")
+        current = _private_file(dsn_path)
+        if current is not None and current not in {admin, dsn}:
+            raise ValueError("Compose Core database credential differs; restore the matching volumes")
+        admin_dsn = admin.decode("ascii").strip()
+        install_schema(admin_dsn, alembic_ini=_REPO / "deploy/alembic.ini")
         initialize_dashboard_authority(
-            dsn.decode("ascii").strip(), **asdict(instance), access_token=token.decode("ascii").strip(),
+            admin_dsn, **asdict(instance), access_token=token.decode("ascii").strip(),
         )
+        provision_compose_database_role(admin_dsn, dsn, installation_id=instance.installation_id)
+        # Only publish the new credential after checking the role and login.
+        # This also atomically replaces the known legacy administrator DSN.
+        if current != dsn:
+            atomic_write_private(dsn_path, dsn)
         return 0
+    dsn = _private_file(dsn_path)
+    if dsn is None:
+        raise ValueError("Compose Core is waiting for its restricted database login")
+    verify_compose_database_role(dsn, installation_id=instance.installation_id)
     os.environ.update(_core_environment(_CORE_DATA, instance))
     from eva.bootstrap.runtime import create_runtime_app
 

@@ -16,6 +16,7 @@ services:
       - core-data:/var/lib/eva
       - wizard-data:/var/lib/eva-wizard
       - db-password:/run/eva-postgres
+      - schema-admin:/run/eva-schema-admin
     restart: "no"
 
   postgres:
@@ -48,6 +49,7 @@ services:
     networks: [database]
     volumes:
       - core-data:/var/lib/eva
+      - schema-admin:/run/eva-schema-admin:ro
     restart: "no"
 
   core:
@@ -103,4 +105,5 @@ volumes:
   core-data:
   wizard-data:
   db-password:
+  schema-admin:
   postgres-data:
