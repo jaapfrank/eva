@@ -45,8 +45,8 @@ unset code
 [[ "$(curl --silent --show-error --max-time 5 --output /dev/null --write-out '%{http_code}' \
   --header 'Content-Type: application/json' --data-binary @"$work/pair.json" \
   --cookie-jar "$work/cookies" "$base/internal/v1/appliance/pair")" == 204 ]]
-curl --fail --silent --show-error --max-time 5 --cookie "$work/cookies" \
-  "$base/internal/v1/dashboard/conversation" -o /dev/null
+[[ "$(curl --silent --show-error --max-time 5 --cookie "$work/cookies" \
+  --output /dev/null --write-out '%{http_code}' "$base/internal/v1/dashboard/conversation")" == 200 ]]
 
 docker compose restart wizard
 deadline=$((SECONDS + 60))
@@ -54,14 +54,17 @@ until curl --fail --silent --max-time 2 --cookie "$work/cookies" "$base/beheer" 
   (( SECONDS < deadline )) || exit 1
   sleep 1
 done
-curl --fail --silent --show-error --max-time 5 --cookie "$work/cookies" \
-  "$base/internal/v1/dashboard/conversation" -o /dev/null
+[[ "$(curl --silent --show-error --max-time 5 --cookie "$work/cookies" \
+  --output /dev/null --write-out '%{http_code}' "$base/internal/v1/dashboard/conversation")" == 200 ]]
 # The provisioner validates and preserves existing scope; check explicit re-run.
 docker compose run --rm --no-deps prepare
 
 docker compose stop core postgres
 curl --fail --silent --show-error --max-time 5 "$base/pair" -o /dev/null
-curl --fail --silent --show-error --max-time 5 "$base/herstel" -o "$work/recovery"
+[[ "$(curl --silent --show-error --max-time 5 --output /dev/null \
+  --write-out '%{http_code}' "$base/herstel")" == 302 ]]
+[[ "$(curl --silent --show-error --max-time 5 --cookie "$work/cookies" \
+  --output "$work/recovery" --write-out '%{http_code}' "$base/herstel")" == 200 ]]
 grep -q 'Lokaal herstel' "$work/recovery"
 [[ "$(curl --silent --show-error --max-time 10 --cookie "$work/cookies" --header 'Accept: text/html' \
   --output "$work/offline" --write-out '%{http_code}' "$base/internal/v1/dashboard/conversation")" == 503 ]]

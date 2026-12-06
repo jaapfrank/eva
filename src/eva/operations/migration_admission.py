@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy.engine import Connection
 
@@ -125,11 +125,18 @@ def _validate_source_revision(row: dict[str, object]) -> None:
 
 
 def _validate_counts(row: dict[str, object]) -> dict[str, int]:
-    if set(row) != set(_COUNT_KEYS) or any(
-        type(row[key]) is not int or row[key] < 0 for key in _COUNT_KEYS
-    ):
+    if set(row) != set(_COUNT_KEYS):
         raise InitialCatalogAdmissionError("eva4d_initial_admission_unprovable")
-    return {key: int(row[key]) for key in _COUNT_KEYS}
+    counts: dict[str, int] = {}
+    for key in _COUNT_KEYS:
+        value = row[key]
+        if type(value) is not int:
+            raise InitialCatalogAdmissionError("eva4d_initial_admission_unprovable")
+        count = cast(int, value)  # Exact int, not a coerced bool or string.
+        if count < 0:
+            raise InitialCatalogAdmissionError("eva4d_initial_admission_unprovable")
+        counts[key] = count
+    return counts
 
 
 def validate_ddl_owner_row(row: dict[str, object]) -> None:

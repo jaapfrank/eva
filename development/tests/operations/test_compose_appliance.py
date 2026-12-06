@@ -9,6 +9,7 @@ import yaml
 
 from eva.adapters.api.appliance_wizard import create_appliance_wizard_app
 from eva.bootstrap import compose_appliance as compose
+from eva.operations import migration_admission
 
 
 def test_preparation_preserves_scoped_secrets_and_rejects_lost_identity(tmp_path: Path, monkeypatch):
@@ -74,3 +75,15 @@ def test_installation_can_load_the_sealed_migration_chain():
     migration = ScriptDirectory.from_config(Config(str(repo / "deploy/alembic.ini")))
     assert migration.get_current_head() == "4e_0012_conversation_source_lock"
     assert "4d_0003_core_continuity" in {revision.revision for revision in migration.walk_revisions()}
+
+
+@pytest.mark.parametrize("invalid", [True, -1, "0"])
+def test_empty_catalog_probe_keeps_exact_integer_boundary(invalid):
+    counts: dict[str, object] = {
+        "tenants_row_count": 0, "installations_row_count": 0,
+        "episodes_row_count": 0, "episode_events_row_count": 0,
+    }
+    assert sum(migration_admission._validate_counts(counts).values()) == 0
+    counts["tenants_row_count"] = invalid
+    with pytest.raises(migration_admission.InitialCatalogAdmissionError):
+        migration_admission._validate_counts(counts)
