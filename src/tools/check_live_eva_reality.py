@@ -319,37 +319,46 @@ def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str,
     if fw_p.is_file() and "_is_routine_binary_sensor" not in fw_p.read_text(encoding="utf-8", errors="replace"):
         issues.append("free_will.py mist 0-token binary_sensor motion-prefilter (#67)")
 
-    will_1h_count = -1
-    will_1h_tokens = -1
+    will_1h_count: int | None = None
+    will_1h_tokens: int | None = None
+    will_1h_usage_incomplete: int | None = None
     sql = (
-        "SELECT count(*), COALESCE(sum(COALESCE((payload->'data'->'usage'->>'input_tokens')::bigint, 0)), 0) "
+        "SELECT count(*) AS decisions, "
+        "COALESCE(sum(COALESCE((payload->'data'->'usage'->>'input_tokens')::bigint, 0)), 0) AS known_tokens, "
+        "count(*) FILTER (WHERE COALESCE(jsonb_typeof(payload->'data'->'usage'), 'null') <> 'null' "
+        "AND ((payload->'data'->'usage'->>'measurement') IS DISTINCT FROM 'measured' "
+        "OR payload->'data'->'usage'->>'input_tokens' IS NULL)) AS incomplete "
         "FROM eva_core.operational_events "
-        "WHERE event_type = 'WILL_DECIDED' AND occurred_at > now() - interval '1 hour';"
+        "WHERE event_type IN ('WILL_DECIDED', 'PROACTIVE_EXPRESSION_PREPARED') "
+        "AND occurred_at > now() - interval '1 hour';"
     )
-    rc, out, _ = _run(["docker", "exec", "eva2-local-postgres", "psql", "-U", "postgres", "-d", "eva2", "-tAc", sql])
-    if rc == 0 and "|" in out:
-        c_s, t_s = out.strip().split("|", 1)
-        try:
-            will_1h_count = int(c_s)
-            will_1h_tokens = int(t_s)
-        except ValueError:
-            pass
-    if will_1h_tokens > 30_000:
-        issues.append(f"WILL_DECIDED verbrandt {will_1h_tokens:,} tokens/uur ({will_1h_count} calls) (#67)")
+    rc, out, error = _run(["docker", "exec", "eva2-local-postgres", "psql", "-U", "postgres", "-d", "eva2", "-tAc", sql])
+    sample = re.fullmatch(r"([0-9]+)\|([0-9]+)\|([0-9]+)", out.strip()) if rc == 0 and not error else None
+    if sample is None:
+        issues.append("Tokenmeting proactieve beslissingen niet beschikbaar (#67)")
+    else:
+        will_1h_count, will_1h_tokens, will_1h_usage_incomplete = (
+            int(sample[1]), int(sample[2]), int(sample[3])
+        )
+        if will_1h_usage_incomplete:
+            issues.append(f"{will_1h_usage_incomplete} proactieve gebruiksmeting(en) onvolledig (#67)")
+        if will_1h_tokens > 30_000:
+            issues.append(f"Proactieve beslissingen verbruiken {will_1h_tokens:,} inputtokens/uur (#67)")
 
-    tg_summary = "Telegram-delivery aan" if has_telegram_route else "geen Telegram op host (veilig uit)"
+    tg_summary = "Telegram-route geconfigureerd" if has_telegram_route else "geen Telegram-route op host (veilig uit)"
     return {
         "ok": not issues,
         "label": "Huis & Telegram",
         "summary": (
-            f"WILL 1u: {will_1h_count} calls / {will_1h_tokens:,} tok, {tg_summary}"
-            if will_1h_count >= 0 and not issues
+            f"Proactief 1u: {will_1h_count} beslissingen / {will_1h_tokens:,} inputtokens, {tg_summary}"
+            if will_1h_tokens is not None and not issues
             else (tg_summary if not issues else "; ".join(issues[:2]))
         ),
         "issues": issues,
         "metrics": {
             "will_1h_count": will_1h_count,
             "will_1h_tokens": will_1h_tokens,
+            "will_1h_usage_incomplete": will_1h_usage_incomplete,
             "has_telegram_route": has_telegram_route,
             "telegram_private_contact_enabled": tg_contact_enabled,
         },

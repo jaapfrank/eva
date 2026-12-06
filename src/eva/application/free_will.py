@@ -1090,15 +1090,12 @@ def passive_sensory_state_key(event: SensoryEvent) -> tuple[str, str] | None:
     return entity_id, hashlib.sha256(encoded).hexdigest()
 
 
-_ROUTINE_BINARY_SENSOR_TOKENS = (
-    "motion",
-    "occupancy",
-    "presence",
-    "connectivity",
-    "update",
-    "battery",
-    "moving",
-)
+_ROUTINE_BINARY_SENSOR_CLASSES = frozenset({
+    "motion", "occupancy", "presence", "connectivity", "update", "battery", "moving",
+})
+_LEGACY_NL_ROUTINE_BINARY_SENSOR_TOKENS = frozenset({
+    "beweging", "bewegingsmelder", "bezetting", "aanwezigheid",
+})
 
 
 def _is_routine_binary_sensor(entity_id: str, payload: Mapping[str, Any]) -> bool:
@@ -1109,7 +1106,14 @@ def _is_routine_binary_sensor(entity_id: str, payload: Mapping[str, Any]) -> boo
     low = entity_id.lower()
     if any(urg in low for urg in ("smoke", "rook", "gas", "co_", "water", "leak", "lek", "alarm", "doorbell", "bel")):
         return False
-    return any(tok in low for tok in _ROUTINE_BINARY_SENSOR_TOKENS)
+    # Prefer Home Assistant's canonical classification (independent of locale).
+    # If metadata names a different class, never silence it based on its alias.
+    device_class = payload.get("device_class")
+    if isinstance(device_class, str) and device_class.strip():
+        return device_class.strip().lower() in _ROUTINE_BINARY_SENSOR_CLASSES
+    return any(token in low for token in _ROUTINE_BINARY_SENSOR_CLASSES) or bool(
+        _LEGACY_NL_ROUTINE_BINARY_SENSOR_TOKENS.intersection(low.split(".", 1)[1].split("_"))
+    )
 
 
 def _bounded_routine_decision(event: SensoryEvent) -> FreeWillDecision | None:
