@@ -9,7 +9,13 @@ export EVA_COMPOSE_HINDSIGHT_URL=http://127.0.0.1:8888
 base=http://127.0.0.1:${EVA_COMPOSE_HTTP_PORT}
 work="$(mktemp -d)"
 trap 'docker compose down --volumes --remove-orphans; rm -rf -- "$work"' EXIT
-trap 'docker compose ps --all' ERR
+report_failure() {
+  docker compose ps --all || true
+  # Only these synthetic CI containers, with even their local secrets filtered.
+  docker compose logs --no-color --tail=45 schema core wizard postgres 2>&1 |
+    sed -E 's#(postgresql[+a-z]*://[^: ]+):[^@ ]+@#\1:<redacted>@#g; s#[A-Za-z0-9_-]{48,}#<fixture-redacted>#g' || true
+}
+trap report_failure ERR
 
 docker compose config --quiet
 docker compose up -d --build

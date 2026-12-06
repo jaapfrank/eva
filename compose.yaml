@@ -1,5 +1,5 @@
 x-eva-image: &eva-image
-  image: eva-compose:local
+  image: "eva-compose:${COMPOSE_PROJECT_NAME:-eva}"
   build:
     context: .
   init: true

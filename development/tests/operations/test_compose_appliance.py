@@ -1,6 +1,8 @@
 from pathlib import Path
 import os
 
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 import pytest
 import yaml
@@ -65,3 +67,10 @@ def test_container_boundary_and_dependencies():
     assert not any("docker.sock" in mount or "systemd" in mount or mount.startswith("/") for mount in mounts)
     assert set(services["wizard"]["networks"]).isdisjoint(services["postgres"]["networks"])
     assert services["wizard"]["volumes"] == ["wizard-data:/var/lib/eva-wizard"]
+
+
+def test_installation_can_load_the_sealed_migration_chain():
+    repo = Path(__file__).resolve().parents[3]
+    migration = ScriptDirectory.from_config(Config(str(repo / "deploy/alembic.ini")))
+    assert migration.get_current_head() == "4e_0012_conversation_source_lock"
+    assert "4d_0003_core_continuity" in {revision.revision for revision in migration.walk_revisions()}
