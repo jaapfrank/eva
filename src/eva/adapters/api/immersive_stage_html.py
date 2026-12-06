@@ -15,6 +15,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
   <link rel="apple-touch-icon" href="/internal/v1/appliance/pocket-icon.svg" />
   <link rel="manifest" href="/internal/v1/appliance/pocket-manifest.json" />
   <title>Eva — Levende Huisgenoot</title>
+  <script src="/internal/v1/appliance/static/eva-voice.js"></script>
   <script type="importmap">
     {
       "imports": {
@@ -3047,6 +3048,15 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
     }
 
+    function releaseStageWakeGraph(graph) {
+      if (!graph) return;
+      if (graph.proc?.port) graph.proc.port.onmessage = null;
+      else if (graph.proc) graph.proc.onaudioprocess = null;
+      for (const node of [graph.proc, graph.filter, graph.src, graph.zeroGain]) {
+        try { node?.disconnect(); } catch (_e) {}
+      }
+    }
+
     async function pauseWakeSentinelCapture() {
       wakeRoomHearing = false;
       const obj = wakeSentinelActiveObj;
@@ -3066,9 +3076,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           obj.sr.abort?.();
         }
       } catch (_e) {}
-      try { obj.proc?.disconnect(); } catch (_e) {}
-      try { obj.filter?.disconnect(); } catch (_e) {}
-      try { obj.src?.disconnect(); } catch (_e) {}
+      releaseStageWakeGraph(obj.graph);
       const hadTracks = (obj.stream?.getTracks() || []).length > 0;
       for (const t of (obj.stream?.getTracks() || [])) {
         try { t.stop(); } catch (_e) {}
@@ -3083,6 +3091,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         syncWakeSentinelUi();
         return;
       }
+      const stateObj = { stream: null, stopped: false, webSpeechHealthy: false };
+      wakeSentinelActiveObj = stateObj;
       let stream;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
@@ -3090,6 +3100,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           video: false
         });
       } catch (_e) {
+        if (wakeSentinelActiveObj !== stateObj) return;
+        wakeSentinelActiveObj = null;
         wakeSentinelEnabled = false;
         try { localStorage.setItem('eva_wake_sentinel_enabled', '0'); } catch (_err) {}
         syncWakeSentinelUi();
@@ -3097,10 +3109,19 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         return;
       }
 
-      const ctx = ensureAudioCtx();
-      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
-      const stateObj = { stream, stopped: false, webSpeechHealthy: false };
-      wakeSentinelActiveObj = stateObj;
+      if (stateObj.stopped || wakeSentinelActiveObj !== stateObj) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
+      stateObj.stream = stream;
+      let ctx;
+      try {
+        ctx = ensureAudioCtx();
+        if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      } catch (_e) {
+        await pauseWakeSentinelCapture();
+        return;
+      }
       syncWakeSentinelUi();
 
       const triggerWake = async (remainderText = '') => {
@@ -3180,114 +3201,35 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         }
       }
 
-      // Engine 2: Zero-Network WebAudio Clean Capture + Offline Vosk NL Verifier (server handles linear peak normalization)
+      // Use the same PCM clock and pause cutoff as the wall display.
+      let checkingServer = false;
+      const isPaused = () => stateObj.stopped || !wakeSentinelEnabled || Boolean(liveCallSession)
+        || ttsSpeaking || stateObj.webSpeechHealthy;
       try {
-        const src = ctx.createMediaStreamSource(stream);
-        const filter = ctx.createBiquadFilter();
-        filter.type = 'highpass';
-        filter.frequency.value = 100;
-        const proc = ctx.createScriptProcessor(4096, 1, 1);
-        stateObj.src = src;
-        stateObj.filter = filter;
-        stateObj.proc = proc;
-
-        const inRate = ctx.sampleRate || 48000;
-        let preRoll = [];
-        let speechChunks = [];
-        let speechSamples = 0;
-        let inSpeech = false;
-        let silenceFrames = 0;
-        let noiseFloor = 0.008;
-        let checkingServer = false;
-
-        proc.onaudioprocess = ev => {
-          if (stateObj.stopped || liveCallSession) return;
-          if (ttsSpeaking) {
-            inSpeech = false;
-            speechChunks = [];
-            speechSamples = 0;
-            wakeRoomHearing = false;
-            return;
-          }
-          const inp = ev.inputBuffer.getChannelData(0);
-          let sumSq = 0;
-          for (let i = 0; i < inp.length; i += 2) sumSq += inp[i] * inp[i];
-          const rms = Math.sqrt(sumSq / (inp.length / 2));
-
-          if (!inSpeech) {
-            noiseFloor = noiseFloor * 0.96 + Math.min(rms, 0.08) * 0.04;
-          }
-          const threshold = Math.max(0.012, noiseFloor * 2.5);
-          wakeRoomHearing = rms > threshold;
-
-          // Downsample to 16 kHz mono Int16 with anti-aliasing boxcar averaging
-          const ratio = inRate / 16000;
-          const outLen = Math.floor(inp.length / ratio);
-          const int16 = new Int16Array(outLen);
-          for (let i = 0; i < outLen; i++) {
-            const start = Math.floor(i * ratio);
-            const end = Math.min(inp.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
-            let acc = 0;
-            for (let j = start; j < end; j++) acc += inp[j];
-            const s = Math.max(-1, Math.min(1, acc / (end - start)));
-            int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-          }
-
-          // If native WebSpeech is already actively handling Desktop Chrome, skip redundant Vosk RPCs
-          if (stateObj.webSpeechHealthy) return;
-
-          if (rms > threshold) {
-            if (!inSpeech) {
-              inSpeech = true;
-              speechChunks = [...preRoll];
-              speechSamples = speechChunks.reduce((acc, c) => acc + c.length, 0);
-            }
-            silenceFrames = 0;
-            speechChunks.push(int16);
-            speechSamples += outLen;
-          } else if (inSpeech) {
-            speechChunks.push(int16);
-            speechSamples += outLen;
-            silenceFrames += 1;
-          } else {
-            preRoll.push(int16);
-            if (preRoll.length > 4) preRoll.shift();
-          }
-
-          // End of one-breath wake+command utterance (~510ms pause or up to 5.0s) -> verify locally against offline Vosk NL!
-          if (inSpeech && (silenceFrames >= 6 || speechSamples >= 80000)) {
-            const captured = speechChunks;
-            const totalSmp = speechSamples;
-            inSpeech = false;
-            speechChunks = [];
-            speechSamples = 0;
-            silenceFrames = 0;
-            if (!checkingServer && totalSmp >= 5600) {
-              checkingServer = true;
-              const b64 = floatTo16BitPcmB64(captured, totalSmp);
-              fetch('/internal/v1/appliance/living/wake-check', {
+        const graph = await window.createEvaWakeSentinel({
+          ctx, stream, isPaused,
+          onSpeechState: kind => { wakeRoomHearing = kind === 'speech' && !isPaused(); },
+          onUtterance: async (b64, sampleRate) => {
+            if (isPaused() || checkingServer) return;
+            checkingServer = true;
+            try {
+              const res = await fetch('/internal/v1/appliance/living/wake-check', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ audio_pcm_b64: b64, client_id: evaClientId })
-              }).then(r => r.json()).then(d => {
-                if (d?.detected) {
-                  triggerWake(d.remainder_nl || '');
-                }
-              }).catch(() => {}).finally(() => {
-                checkingServer = false;
+                body: JSON.stringify({ audio_pcm_b64: b64, client_id: evaClientId, src_sample_rate: sampleRate })
               });
-            }
+              const outcome = await res.json();
+              if (res.ok && outcome?.detected && !isPaused()) await triggerWake(outcome.remainder_nl || '');
+            } catch (_err) {
+              // No wake action on a rejected or unreachable verifier.
+            } finally { checkingServer = false; }
           }
-        };
-
-        const silentGain = ctx.createGain();
-        silentGain.gain.value = 0;
-        stateObj.silentGain = silentGain;
-        src.connect(filter);
-        filter.connect(proc);
-        proc.connect(silentGain);
-        silentGain.connect(ctx.destination);
-      } catch (_e) {}
+        });
+        if (stateObj.stopped || wakeSentinelActiveObj !== stateObj) releaseStageWakeGraph(graph);
+        else stateObj.graph = graph;
+      } catch (_e) {
+        if (wakeSentinelActiveObj === stateObj && !stateObj.sr) await pauseWakeSentinelCapture();
+      }
     }
 
     async function toggleWakeSentinel(forceState = null) {

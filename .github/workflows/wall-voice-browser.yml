@@ -6,6 +6,10 @@ on:
     paths:
       - '.github/workflows/wall-voice-browser.yml'
       - 'development/tools/test_wall_voice_browser.py'
+      - 'development/tools/test_stage_wake_browser.py'
+      - 'src/eva/adapters/api/immersive_stage_html.py'
+      - 'src/eva/adapters/api/dashboard_static/eva-voice.js'
+      - 'src/eva/adapters/api/dashboard_static/vad-worklet.js'
       - 'development/tests/api/test_wall_voice_opening.cjs'
       - 'src/eva/adapters/api/wall_dashboard_html.py'
   workflow_dispatch:
@@ -35,3 +39,4 @@ jobs:
           test -x "$EVA_FIXTURE_CHROMIUM"
           "$EVA_FIXTURE_CHROMIUM" --version
           uv run --no-project --python 3.12 --with playwright==1.62.0 python development/tools/test_wall_voice_browser.py
+          uv run --no-project --python 3.12 --with playwright==1.62.0 python development/tools/test_stage_wake_browser.py
