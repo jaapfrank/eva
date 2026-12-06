@@ -516,6 +516,7 @@ def create_app(
     native_voice: NativeVoiceService | None = None,
     browser_session: BrowserSession | None = None,
     component_observer=None,
+    database_available: Callable[[], bool] | None = None,
 ) -> FastAPI:
     start_background = getattr(runtime, "start_background_work", None)
     stop_background = getattr(runtime, "stop_background_work", None)
@@ -710,11 +711,18 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    def require_conversation_storage() -> None:
+        # Keep setup/recovery available when PostgreSQL alone is offline.
+        # Missing model credentials or optional memory must not hide these pages.
+        if database_available is not None and not database_available():
+            raise HTTPException(503, "Core conversation storage unavailable", headers={"Cache-Control": "no-store"})
+
     @app.get("/internal/v1/dashboard", response_class=HTMLResponse)
     def dashboard(request: Request) -> Response:
         """Serve the packaged React-admin owner dashboard."""
 
         dashboard_access.require(request)
+        require_conversation_storage()
         asset = DASHBOARD_ASSETS[DASHBOARD_ENTRY]
         return Response(
             content=asset.content,
@@ -749,6 +757,7 @@ def create_app(
         """Serve the owner-only page for the bound private conversation."""
 
         dashboard_access.require(request)
+        require_conversation_storage()
         return HTMLResponse(
             DASHBOARD_CONVERSATION_HTML,
             headers={

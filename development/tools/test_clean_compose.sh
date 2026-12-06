@@ -217,6 +217,37 @@ PYPROVIDER
 docker compose exec -T wizard python -c 'from pathlib import Path; assert not Path("/run/eva/model-lease").exists()'
 docker compose up -d --no-deps --force-recreate core
 
+# Stop only PostgreSQL while the same Core container/process remains live.
+# A browser should see the local recovery document, not a broken cockpit.
+deadline=$((SECONDS + 60))
+until curl --fail --silent --max-time 5 --cookie "$work/cookies" \
+  "$base/internal/v1/dashboard/conversation" -o /dev/null; do
+  (( SECONDS < deadline )) || exit 1
+  sleep 2
+done
+core_id="$(docker compose ps -q core)"
+core_start="$(docker inspect --format '{{.State.StartedAt}}' "$core_id")"
+docker compose stop postgres
+docker compose exec -T core python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:44710/healthz",timeout=3).read()'
+[[ "$(curl --silent --show-error --max-time 10 --cookie "$work/cookies" --header 'Accept: text/html' \
+  --output "$work/database-offline-html" --write-out '%{http_code}' "$base/internal/v1/dashboard/conversation")" == 503 ]]
+grep -q 'Eva is tijdelijk niet bereikbaar' "$work/database-offline-html"
+[[ "$(curl --silent --show-error --max-time 10 --cookie "$work/cookies" --header 'Accept: application/json' \
+  --output "$work/database-offline-json" --write-out '%{http_code}' "$base/internal/v1/dashboard/conversation")" == 503 ]]
+grep -q 'Core conversation storage unavailable' "$work/database-offline-json"
+curl --fail --silent --show-error --max-time 5 "$base/pair" -o /dev/null
+curl --fail --silent --show-error --max-time 5 --cookie "$work/cookies" "$base/herstel" -o /dev/null
+docker compose start postgres
+deadline=$((SECONDS + 60))
+until curl --fail --silent --max-time 5 --cookie "$work/cookies" \
+  "$base/internal/v1/dashboard/conversation" -o /dev/null; do
+  (( SECONDS < deadline )) || exit 1
+  sleep 2
+done
+[[ "$(docker compose ps -q core)" == "$core_id" ]]
+[[ "$(docker inspect --format '{{.State.StartedAt}}' "$core_id")" == "$core_start" ]]
+echo "PostgreSQL-only outage: live Core showed recovery, restored the existing paired session without a Core restart."
+
 docker compose stop core postgres
 curl --fail --silent --show-error --max-time 5 "$base/pair" -o /dev/null
 [[ "$(curl --silent --show-error --max-time 5 --output /dev/null \
