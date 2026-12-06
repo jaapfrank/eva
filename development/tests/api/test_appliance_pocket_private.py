@@ -225,6 +225,7 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
     seen = []
 
     def respond_to_core(ticket, text):
+        assert service._active_work_summary_for_update() == "een actieve gespreksbeurt"
         seen.append((ticket, text))
         result = client.post("/internal/v1/pocket-voice/turn", json={"text": text},
                              headers={"Authorization": "Bearer " + ticket})
@@ -265,6 +266,7 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
             reply = service._execute_codex_voice_delegation(transcript)
         finally:
             _CURRENT_CODEX_VOICE_CALL.reset(token)
+        assert service._foreground_work_age() is None
         assert len(received) == len(seen) == 1
         assert received[0].startswith("voice:pocket:")
         if revoke_before_dispatch:

@@ -480,7 +480,8 @@ class ApplianceSetupService:
         self._ha_cam_cache: tuple[float, dict[str, Any]] | None = None
         self._auto_mind_lock = threading.Lock()
         self._auto_cycle_running = False
-        self._active_foreground_work: tuple[float, str] | None = None
+        self._foreground_work_lock = threading.Lock()
+        self._foreground_work: dict[object, float] = {}
         self._server_boot_id: str = secrets.token_hex(6)
         self._web_push_mgr: Any = None
         self._stage_broadcast_events: list[dict[str, Any]] = []
@@ -6301,10 +6302,30 @@ class ApplianceSetupService:
             "checked_at": _utc_now_iso(),
         }
 
+    def _begin_foreground_work(self) -> object:
+        handle = object()
+        with self._foreground_work_lock:
+            self._foreground_work[handle] = time.monotonic()
+        return handle
+
+    def _finish_foreground_work(self, handle: object) -> None:
+        with self._foreground_work_lock:
+            self._foreground_work.pop(handle, None)
+
+    def _foreground_work_age(self, *, recent_only: bool = False) -> float | None:
+        with self._foreground_work_lock:
+            now = time.monotonic()
+            ages = [max(0.0, now - started) for started in self._foreground_work.values()]
+        return max((age for age in ages if not recent_only or age < 45.0), default=None)
+
+    def _await_foreground_drain(self, timeout_s: float) -> None:
+        deadline = time.monotonic() + timeout_s
+        while self._foreground_work_age(recent_only=True) is not None and time.monotonic() < deadline:
+            time.sleep(0.25)
+
     def _active_work_summary_for_update(self) -> str | None:
-        fg = getattr(self, "_active_foreground_work", None)
-        if fg is not None and (time.monotonic() - fg[0]) < 45.0:
-            return f"actieve spraak-/gespreksbeurt: '{fg[1][:70]}'"
+        if self._foreground_work_age(recent_only=True) is not None:
+            return "een actieve gespreksbeurt"
         try:
             tl_path = self._model_providers_dir() / "task-ledger.json"
             if not tl_path.is_file() or tl_path.is_symlink():
@@ -6324,8 +6345,7 @@ class ApplianceSetupService:
                 elif isinstance(item.get("updated_epoch_ms"), (int, float)):
                     age_s = max(0.0, now_epoch - float(item["updated_epoch_ms"]) / 1000.0)
                 if age_s < 180.0:
-                    prompt = str(item.get("prompt") or "lopende opdracht").strip()[:70]
-                    return f"lopende opdracht: '{prompt}'"
+                    return "een lopende opdracht"
         except Exception:
             pass
         return None
@@ -6342,12 +6362,7 @@ class ApplianceSetupService:
                 "detail": "Simulatie: Eva is bijgewerkt naar de nieuwste versie.",
             }
         if not force:
-            drain_deadline = time.monotonic() + 6.0
-            while time.monotonic() < drain_deadline:
-                fg = getattr(self, "_active_foreground_work", None)
-                if fg is None or (time.monotonic() - fg[0]) >= 45.0:
-                    break
-                time.sleep(0.25)
+            self._await_foreground_drain(6.0)
             active_summary = self._active_work_summary_for_update()
             if active_summary is not None:
                 return {
@@ -6447,12 +6462,7 @@ class ApplianceSetupService:
     def restart_appliance_services(self, *, force: bool = False) -> dict[str, Any]:
         """Gracefully restart Eva's runtime services (Gateway, Core, Worker, Telegram, Wizard) from UI."""
         if not force:
-            drain_deadline = time.monotonic() + 4.0
-            while time.monotonic() < drain_deadline:
-                fg = getattr(self, "_active_foreground_work", None)
-                if fg is None or (time.monotonic() - fg[0]) >= 45.0:
-                    break
-                time.sleep(0.25)
+            self._await_foreground_drain(4.0)
             active_summary = self._active_work_summary_for_update()
             if active_summary is not None:
                 return {
@@ -8522,7 +8532,11 @@ class ApplianceSetupService:
                 with self.private_pocket_handoff.issue(call, private_text) as ticket:
                     if ticket is not None:
                         # Return over the same authenticated voice call, never the shared broadcast ring.
-                        return self._send_pocket_voice_to_core(ticket, private_text)
+                        handle = self._begin_foreground_work()
+                        try:
+                            return self._send_pocket_voice_to_core(ticket, private_text)
+                        finally:
+                            self._finish_foreground_work(handle)
             except (OSError, RuntimeError, ValueError):
                 return "Ik kan niet bevestigen wat er met je privéopdracht is gebeurd."
         speaker_match = self._recent_live_speaker_match(max_age_s=28.0)
@@ -8534,7 +8548,7 @@ class ApplianceSetupService:
         async_lock = threading.Lock()
 
         def _worker() -> None:
-            self._active_foreground_work = (time.monotonic(), clean[:140])
+            handle = self._begin_foreground_work()
             try:
                 res = self.handle_living_turn(
                     {
@@ -8551,7 +8565,7 @@ class ApplianceSetupService:
                     "coalesced_duplicate": False,
                 }
             finally:
-                self._active_foreground_work = None
+                self._finish_foreground_work(handle)
 
             reply_txt = (str(res.get("reply_text") or "").strip() or no_reply)
             with async_lock:
@@ -9367,6 +9381,7 @@ class ApplianceSetupService:
         )
 
         def _worker() -> None:
+            handle = self._begin_foreground_work()
             try:
                 low = raw_text.lower()
                 is_special = (
@@ -9576,6 +9591,7 @@ class ApplianceSetupService:
                     )
                 q.put({"type": "error", "detail": str(exc)})
             finally:
+                self._finish_foreground_work(handle)
                 q.put(None)
 
         threading.Thread(target=_worker, daemon=True, name="eva-living-turn-stream").start()
@@ -9603,58 +9619,54 @@ class ApplianceSetupService:
         filler_delay_s = 999.0 if is_social_ack else (1.25 if is_action_query else 3.40)
         t0 = time.monotonic()
         last_progress_emit = t0
-        self._active_foreground_work = (t0, raw_text[:140])
-        try:
-            while True:
-                try:
-                    item = q.get(timeout=0.35)
-                except Empty:
-                    elapsed_now = time.monotonic() - t0
-                    if not filler_sent and not first_speech_seen and raw_text and elapsed_now >= filler_delay_s:
-                        filler_sent = True
-                        last_progress_emit = time.monotonic()
-                        filler_txt = pick_dutch_filler_phrase(raw_text, owner_nm)
-                        yield (json.dumps({"type": "filler", "text": filler_txt}, ensure_ascii=False) + "\n").encode("utf-8")
-                    elif not first_speech_seen and raw_text and (time.monotonic() - last_progress_emit) >= 6.0:
-                        last_progress_emit = time.monotonic()
-                        secs = int(round(elapsed_now))
-                        latest_step_lbl = ""
-                        try:
-                            led = self._integration_hub().get_task_ledger(stage_only=True)
-                            act_item = next((x for x in (led.get("items") or []) if x.get("status") == "running"), None)
-                            if act_item and act_item.get("steps"):
-                                latest_step_lbl = str(act_item["steps"][-1].get("label") or "")
-                        except Exception:
-                            pass
-                        prog_txt = (
-                            f"🛠️ Eva ({secs}s) · {latest_step_lbl}"
-                            if latest_step_lbl
-                            else f"🛠️ Eva is je opdracht nu aan het uitvoeren ({secs}s)…"
+        while True:
+            try:
+                item = q.get(timeout=0.35)
+            except Empty:
+                elapsed_now = time.monotonic() - t0
+                if not filler_sent and not first_speech_seen and raw_text and elapsed_now >= filler_delay_s:
+                    filler_sent = True
+                    last_progress_emit = time.monotonic()
+                    filler_txt = pick_dutch_filler_phrase(raw_text, owner_nm)
+                    yield (json.dumps({"type": "filler", "text": filler_txt}, ensure_ascii=False) + "\n").encode("utf-8")
+                elif not first_speech_seen and raw_text and (time.monotonic() - last_progress_emit) >= 6.0:
+                    last_progress_emit = time.monotonic()
+                    secs = int(round(elapsed_now))
+                    latest_step_lbl = ""
+                    try:
+                        led = self._integration_hub().get_task_ledger(stage_only=True)
+                        act_item = next((x for x in (led.get("items") or []) if x.get("status") == "running"), None)
+                        if act_item and act_item.get("steps"):
+                            latest_step_lbl = str(act_item["steps"][-1].get("label") or "")
+                    except Exception:
+                        pass
+                    prog_txt = (
+                        f"🛠️ Eva ({secs}s) · {latest_step_lbl}"
+                        if latest_step_lbl
+                        else f"🛠️ Eva is je opdracht nu aan het uitvoeren ({secs}s)…"
+                    )
+                    yield (
+                        json.dumps(
+                            {
+                                "type": "progress",
+                                "elapsed_s": secs,
+                                "latest_step": latest_step_lbl,
+                                "text": prog_txt,
+                            },
+                            ensure_ascii=False,
                         )
-                        yield (
-                            json.dumps(
-                                {
-                                    "type": "progress",
-                                    "elapsed_s": secs,
-                                    "latest_step": latest_step_lbl,
-                                    "text": prog_txt,
-                                },
-                                ensure_ascii=False,
-                            )
-                            + "\n"
-                        ).encode("utf-8")
-                    continue
-                if item is None:
-                    return
-                if item.get("type") in {"speech_clause", "delta", "final"}:
-                    first_speech_seen = True
-                yield (json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
-        finally:
-            self._active_foreground_work = None
+                        + "\n"
+                    ).encode("utf-8")
+                continue
+            if item is None:
+                return
+            if item.get("type") in {"speech_clause", "delta", "final"}:
+                first_speech_seen = True
+            yield (json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
 
     def poll_proactive_stage_messages(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Read the server-originated live ring without accepting client publications."""
-        active_fg = getattr(self, "_active_foreground_work", None)
+        active_age = self._foreground_work_age()
         latest_step_now = ""
         try:
             led_now = self._integration_hub().get_task_ledger(stage_only=True)
@@ -9666,11 +9678,11 @@ class ApplianceSetupService:
         active_work_info = (
             {
                 "running": True,
-                "elapsed_s": max(1, int(round(time.monotonic() - float(active_fg[0])))),
+                "elapsed_s": max(1, int(round(active_age))),
                 "label": "Eva voert een opdracht uit",
                 "latest_step": latest_step_now,
             }
-            if isinstance(active_fg, tuple) and len(active_fg) == 2
+            if active_age is not None
             else {"running": False, "elapsed_s": 0, "label": "", "latest_step": ""}
         )
         active_voice_cid = self._get_active_voice_client()
