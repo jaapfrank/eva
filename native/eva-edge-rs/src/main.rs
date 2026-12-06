@@ -13,6 +13,7 @@ use eva_native_rs::{
     decide_owner_edge, normalize_pcm_to_16k_mono_s16le, Decision, OwnerEdgeRequest, SecFetchSite,
 };
 use serde_json::{json, Value};
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
@@ -27,6 +28,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VOICE_PREFIX: &str = "/internal/v1/dashboard/holostage/voice";
+const OWNER_WORK_PROOF_HEADER: &str = "x-eva-local-work-proof";
 const WYOMING_VERSION: &str = "1.5.3";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 static PROXY_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -530,6 +532,20 @@ pub fn handle_owner_connection(mut client: TcpStream, cfg: &OwnerProxyConfig) ->
     let mut out_head = format!("{method} {target_path} HTTP/1.1\r\n");
     out_head.push_str(&format!("Host: localhost:{target_port}\r\n"));
     out_head.push_str(&format!("Authorization: Bearer {}\r\n", cfg.token));
+    if method == "POST" && search.is_empty() {
+        if let Some(operation @ ("poll" | "ack" | "history")) =
+            pathname.strip_prefix("/internal/v1/dashboard/work/return/")
+        {
+            let mut mac = Hmac::<Sha256>::new_from_slice(cfg.token.as_bytes())
+                .map_err(|_| "invalid local work credential".to_string())?;
+            mac.update(b"eva-local-work-return-v1\n");
+            mac.update(operation.as_bytes());
+            out_head.push_str(&format!(
+                "{OWNER_WORK_PROOF_HEADER}: {:x}\r\n",
+                mac.finalize().into_bytes()
+            ));
+        }
+    }
     let mut had_origin = false;
     let mut content_length: usize = 0;
     let mut is_chunked_req = false;
@@ -541,6 +557,7 @@ pub fn handle_owner_connection(mut client: TcpStream, cfg: &OwnerProxyConfig) ->
             || kl == "cookie"
             || kl == "proxy-authorization"
             || kl == "forwarded"
+            || kl == OWNER_WORK_PROOF_HEADER
             || kl == "connection"
             || kl.starts_with("x-forwarded-")
         {
@@ -615,6 +632,7 @@ pub fn handle_owner_connection(mut client: TcpStream, cfg: &OwnerProxyConfig) ->
         if kl == "www-authenticate"
             || kl == "set-cookie"
             || kl == "cache-control"
+            || kl == OWNER_WORK_PROOF_HEADER
             || kl == "connection"
         {
             continue;
@@ -689,6 +707,7 @@ fn proxy_websocket_upgrade(
             || kl == "cookie"
             || kl == "proxy-authorization"
             || kl == "forwarded"
+            || kl == OWNER_WORK_PROOF_HEADER
             || kl.starts_with("x-forwarded-")
         {
             continue;
@@ -1406,7 +1425,13 @@ mod tests {
                         .map(|(_, v)| v.clone())
                         .unwrap_or_default();
                     let cookie_present = hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie"));
-                    let body = format!("{req_l}|auth={auth}|cookie={cookie_present}");
+                    let proof = single_header(&hdrs, OWNER_WORK_PROOF_HEADER).unwrap();
+                    let proof_state = match proof {
+                        None => "none",
+                        Some("268f51bdf456d2f1580bb85c84aeaf4b6a1f5437e870ac2a5632ff284cee6d9b") => "valid",
+                        Some(_) => "unexpected",
+                    };
+                    let body = format!("{req_l}|auth={auth}|cookie={cookie_present}|proof={proof_state}");
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: bad=1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -1461,6 +1486,19 @@ mod tests {
         assert!(!r2.to_ascii_lowercase().contains("set-cookie"));
         assert!(r2.contains(&format!("auth=Bearer {token}")));
         assert!(r2.contains("cookie=false"));
+        assert!(r2.contains("proof=none"));
+
+        let mut private = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        write!(
+            private,
+            "POST /internal/v1/dashboard/work/return/poll HTTP/1.1\r\nHost: 127.0.0.1:{proxy_port}\r\nX-Eva-Local-Work-Proof: caller-value\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        )
+        .unwrap();
+        let mut private_result = String::new();
+        private.read_to_string(&mut private_result).unwrap();
+        assert!(private_result.starts_with("HTTP/1.1 200"));
+        assert!(private_result.contains("proof=valid"));
+
 
         // 3. Cross-origin request is rejected with 403
         let mut c3 = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();

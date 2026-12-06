@@ -1,3 +1,5 @@
+import hmac
+
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from eva.adapters.api.dashboard_access import DashboardAccess
@@ -48,6 +50,15 @@ def test_access_denial_and_failure_expose_no_detail():
     assert response.status_code == 503 and "private diagnostic" not in response.text
 
 
+RETURN_ROOT = "/internal/v1/dashboard/work/return/"
+FIXTURE_TOKEN = "x" * 40
+
+
+def _local_headers(operation: str) -> dict[str, str]:
+    proof = hmac.new(FIXTURE_TOKEN.encode(), f"eva-local-work-return-v1\n{operation}".encode(), "sha256")
+    return {"Authorization": f"Bearer {FIXTURE_TOKEN}", "X-Eva-Local-Work-Proof": proof.hexdigest()}
+
+
 def test_private_return_controls_reject_scope_and_preserve_claim_identity():
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -58,14 +69,22 @@ def test_private_return_controls_reject_scope_and_preserve_claim_identity():
         def dashboard_delegated_work(self, operation, **identity):
             calls.append((operation, identity))
             return {'contract': 'EvaPrivateWorkReturn/v1', 'status': 'acknowledged'}
-    app = FastAPI(); install_dashboard_work(app, access=DashboardAccess('x'*40), runtime=Runtime())
-    client = TestClient(app); path='/internal/v1/dashboard/work/return/'
-    headers={'Authorization':'Bearer '+'x'*40}
-    assert client.post(path+'poll', json={}).status_code == 401
-    assert client.post(path+'poll', headers=headers, json={'owner':'other'}).status_code == 422
-    identity={'work_id':'work:1', 'operation_id':'a'*64}
-    assert client.post(path+'ack', headers=headers, json=identity).status_code == 200
-    assert calls == [('return_ack', identity)]
+    app = FastAPI()
+    install_dashboard_work(app, access=DashboardAccess(FIXTURE_TOKEN), runtime=Runtime())
+    client = TestClient(app, client=("127.0.0.1", 51000))
+    identity = {"work_id": "work:1", "operation_id": "a" * 64}
+    assert client.post(RETURN_ROOT + "poll", json={}).status_code == 401
+    assert client.post(RETURN_ROOT + "poll", headers={"Authorization": f"Bearer {FIXTURE_TOKEN}"},
+                       json={}).status_code == 403
+    assert client.post(RETURN_ROOT + "ack", headers=_local_headers("poll"), json=identity).status_code == 403
+    unrelated = TestClient(app, client=("192.168.10.2", 51000))
+    assert unrelated.post(RETURN_ROOT + "poll", headers=_local_headers("poll"), json={}).status_code == 403
+    assert client.post(RETURN_ROOT + "poll", headers=_local_headers("poll"),
+                       json={"owner": "other"}).status_code == 422
+    assert not calls
+    assert client.post(RETURN_ROOT + "poll", headers=_local_headers("poll"), json={}).status_code == 200
+    assert client.post(RETURN_ROOT + "ack", headers=_local_headers("ack"), json=identity).status_code == 200
+    assert calls == [("return_poll", {}), ("return_ack", identity)]
 
 
 def test_history_is_read_only_server_bound_and_not_cacheable():
@@ -75,13 +94,14 @@ def test_history_is_read_only_server_bound_and_not_cacheable():
             calls.append((operation, payload))
             return {"contract": "EvaPrivateWorkReturn/v1", "status": "history", "results": []}
     app = FastAPI()
-    install_dashboard_work(app, access=DashboardAccess(), runtime=Runtime())
-    client = TestClient(app)
+    install_dashboard_work(app, access=DashboardAccess(FIXTURE_TOKEN), runtime=Runtime())
+    client = TestClient(app, client=("127.0.0.1", 51000))
     path = "/internal/v1/dashboard/work/return/"
-    response = client.post(path + "history", json={})
+    response = client.post(path + "history", headers=_local_headers("history"), json={})
     assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
     assert calls == [("return_history", {})]
     for url, payload in [(path + "history", {"owner": "other"}),
                          (path + "history?owner=other", {}), (path + "replay", {})]:
-        assert client.post(url, json=payload).status_code == 422
+        op = url.partition("?")[0].rsplit("/", 1)[-1]
+        assert client.post(url, headers=_local_headers(op), json=payload).status_code == 422
     assert len(calls) == 1

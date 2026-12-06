@@ -21,6 +21,7 @@ from fastapi.responses import (
 
 from eva.data_paths import runtime_data_dir
 from eva.adapters.api.appliance_recovery import recovery_html, requests_html_document
+from eva.adapters.api.dashboard_work import is_private_work_return_path
 from eva.adapters.api.runtime_source import install_runtime_source_route
 from eva.adapters.api.immersive_stage_html import (
     IMMERSIVE_STAGE_HTML,
@@ -2466,6 +2467,8 @@ def create_appliance_wizard_app(
         _require_lan(request)
         is_owner = service.is_paired_session(request.cookies.get(_SESSION_COOKIE))
         path = request.url.path
+        if is_private_work_return_path(path):
+            raise HTTPException(403, "Privé-taakresultaten vereisen het lokale eigenaarsdashboard")
         can_show_recovery = (
             is_owner and request.method == "GET" and path in DASHBOARD_DOCUMENT_PATHS
             and requests_html_document(
@@ -2531,11 +2534,6 @@ def create_appliance_wizard_app(
             err_status = getattr(exc, "status_code", None)
             if can_show_recovery and err_status in {502, 503, 504}:
                 return _offline_document()
-            if path == "/internal/v1/dashboard/work/return/poll" and err_status in {502, 503}:
-                return JSONResponse(
-                    {"contract": "EvaPrivateWorkReturn/v1", "status": "empty"},
-                    headers={"Cache-Control": "no-store"},
-                )
             if isinstance(err_status, int) and 400 <= err_status < 600:
                 raise HTTPException(status_code=err_status, detail=str(exc)) from exc
             raise

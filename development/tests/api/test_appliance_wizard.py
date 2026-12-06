@@ -3357,3 +3357,24 @@ def test_dashboard_document_timeout_does_not_cut_long_turns(
     turn = client.post("/internal/v1/dashboard/conversation/respond", json={"text": "fixture"})
     assert turn.status_code == 502
     assert timeouts == [5.0, 1800.0]
+
+
+
+def test_paired_wizard_never_proxies_private_work_returns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    service = _service(tmp_path)
+    client = _paired_client(service)
+    calls = []
+
+    def external(**kwargs):
+        calls.append(kwargs["path"])
+        return 200, {"Content-Type": "application/json"}, b'{"ok":true}'
+
+    monkeypatch.setattr(service, "open_dashboard_stream", external)
+    for operation in ("poll", "ack", "history"):
+        response = client.post("/internal/v1/dashboard/work/return/" + operation, json={})
+        assert response.status_code == 403
+        assert "lokale eigenaarsdashboard" in response.text
+    assert not calls
+    assert client.get("/internal/v1/dashboard/conversation").status_code == 200
+    assert calls == ["/internal/v1/dashboard/conversation"]
+    assert "/internal/v1/dashboard/work/return/" not in client.get("/").text
