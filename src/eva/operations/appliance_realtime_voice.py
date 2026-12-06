@@ -599,11 +599,10 @@ _REFERENCE_RULE_NL = (
 
 
 def _build_recent_context_lines(stage_snapshot: Mapping[str, Any]) -> list[str]:
-    """Render bounded recent turns + recent work so a fresh voice session understands references."""
+    """Render recent work, never conversation text from a shared Stage snapshot."""
     hh = stage_snapshot.get("household") or {}
     if bool(hh.get("guest_mode_active", False)):
         return []
-    owner_name = str(hh.get("owner_name") or "Jaap")
     body: list[str] = []
     for w in stage_snapshot.get("recent_work") or []:
         if not isinstance(w, Mapping):
@@ -615,13 +614,6 @@ def _build_recent_context_lines(stage_snapshot: Mapping[str, Any]) -> list[str]:
                 f"- Lopend/recent werk ({w.get('status') or 'onbekend'}, {int(w.get('steps') or 0)} stappen): "
                 f"{prompt} → {outcome}"
             )
-    for t in stage_snapshot.get("recent_turns") or []:
-        if not isinstance(t, Mapping):
-            continue
-        user_txt = str(t.get("user") or "").strip()
-        eva_txt = str(t.get("eva") or "").strip()
-        if user_txt or eva_txt:
-            body.append(f"- {owner_name}: {user_txt} / Eva: {eva_txt}")
     if not body:
         return []
     header = "RECENTE CONTEXT (waar jullie het net over hadden — gebruik dit om verwijzingen te begrijpen):"

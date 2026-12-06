@@ -260,7 +260,7 @@ class CameraPhotoConversationActions:
         except Exception:
             pass
 
-        # Resolve shared model-providers directory for cross-channel stage turns & Gezins-Kennisbank
+        # Resolve the shared model-providers directory for the knowledge bank and camera buffer.
         mp_dir_raw = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
         mp_dir = Path(mp_dir_raw) if mp_dir_raw else (runtime_data_dir() / "work" / "model-providers")
         if not mp_dir.is_dir():
@@ -294,36 +294,8 @@ class CameraPhotoConversationActions:
         except Exception:
             pass
 
-        # 2. Recent Live Voice / FastPath exchanges so Dashboard, Stage & Telegram share seamless continuity
-        try:
-            turns_file = mp_dir / "stage-recent-turns.json"
-            raw_turns = _read_json_mtime_cached(turns_file)
-            if isinstance(raw_turns, dict):
-                rows_t = raw_turns.get("turns")
-                if isinstance(rows_t, list):
-                    for item in rows_t[-4:]:
-                        if not isinstance(item, dict):
-                            continue
-                        occ_raw = str(item.get("occurred_at") or "").strip()
-                        age_s = 0
-                        if occ_raw:
-                            try:
-                                occ_dt = datetime.fromisoformat(occ_raw.replace("Z", "+00:00"))
-                                age_s = max(0, int((now - occ_dt).total_seconds()))
-                            except Exception:
-                                age_s = 0
-                        if age_s > 2700:
-                            continue
-                        ch_lbl = str(item.get("channel") or "Live Spraak")[:32]
-                        u_txt = str(item.get("user_text") or "").strip()[:700]
-                        e_txt = str(item.get("eva_reply") or "").strip()[:500]
-                        if u_txt or e_txt:
-                            ts_lbl = occ_raw[11:16] + " UTC" if len(occ_raw) >= 16 else "recent"
-                            lines.append(
-                                f"Recent {ch_lbl}-gesprek (om {ts_lbl}) — Eigenaar: '{u_txt}' | Eva: '{e_txt}'"
-                            )
-        except Exception:
-            pass
+        # Conversation history belongs to Core's scoped journal, not the
+        # unbound appliance Stage scratch file.
 
         # 3. Direct verbatim recall from Gezins-Kennisbank (`knowledge-bank.json`)
         try:

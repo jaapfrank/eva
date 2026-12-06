@@ -8408,37 +8408,11 @@ class ApplianceSetupService:
                 "capabilities": hub.list_capabilities(),
                 "knowledge_bank": hub.list_knowledge_bank_items(),
             },
-            "recent_turns": (
-                [] if state.get("guest_mode_active") else self._recent_voice_turns(max_rows=6, max_age_s=2700.0)
-            ),
+            # No conversation is bound to this shared view. Recent text is read
+            # by Core under the admitted turn, not from the Stage scratch file.
+            "recent_turns": [],
             "recent_work": [] if state.get("guest_mode_active") else self._recent_voice_work(max_items=2),
         }
-
-    def _recent_voice_turns(self, *, max_rows: int, max_age_s: float) -> list[dict[str, str]]:
-        """Return the last recent conversation turns (local JSON only) so new voice sessions keep continuity."""
-        try:
-            doc = _read_json_if_present(self._model_providers_dir() / "stage-recent-turns.json") or {}
-            raw_rows = doc.get("turns")
-            rows: list[Any] = raw_rows if isinstance(raw_rows, list) else []
-            now_dt = datetime.now(UTC)
-            out: list[dict[str, str]] = []
-            for row in rows[-(max_rows * 3):]:
-                if not isinstance(row, dict):
-                    continue
-                occ = str(row.get("occurred_at") or "").strip()
-                try:
-                    age_s = (now_dt - datetime.fromisoformat(occ.replace("Z", "+00:00"))).total_seconds()
-                except ValueError:
-                    continue
-                if age_s > max_age_s:
-                    continue
-                user_txt = re.sub(r"\s+", " ", str(row.get("user_text") or "")).strip()
-                eva_txt = re.sub(r"\s+", " ", str(row.get("eva_reply") or "")).strip()
-                if user_txt or eva_txt:
-                    out.append({"user": user_txt[:200], "eva": eva_txt[:240]})
-            return out[-max_rows:]
-        except Exception:
-            return []
 
     def _recent_voice_work(self, *, max_items: int) -> list[dict[str, Any]]:
         """Return the most recent substantive tasks from the live task ledger (worker tasks first)."""

@@ -1,4 +1,4 @@
-"""Recent conversation context keeps fresh live-voice sessions aware of what was just discussed."""
+"""A fresh live-voice session gets bounded work context, not unbound transcripts."""
 
 from __future__ import annotations
 
@@ -57,7 +57,20 @@ def test_recent_context_block_is_bounded() -> None:
     from eva.operations.appliance_realtime_voice import _build_recent_context_lines
 
     snap = _snapshot(guest=False, with_context=False)
-    snap["recent_turns"] = [{"user": "x" * 200, "eva": "y" * 240} for _ in range(40)]
+    snap["recent_work"] = [{"prompt": "x" * 200, "outcome": "y" * 240} for _ in range(40)]
     lines = _build_recent_context_lines(snap)
     assert lines and lines[0].startswith("RECENTE CONTEXT")
     assert sum(len(line) + 1 for line in lines) <= 1800 + 1
+
+
+def test_shared_snapshot_conversation_text_is_never_used_for_new_voice_sessions() -> None:
+    from eva.operations.appliance_realtime_voice import (
+        build_codex_v3_eva_instructions,
+        build_realtime_eva_instructions,
+    )
+
+    snap = _snapshot(guest=False, with_context=True)
+    for build in (build_codex_v3_eva_instructions, build_realtime_eva_instructions):
+        instructions = build(snap)
+        assert "Schoolportaal naar agenda koppelen" in instructions
+        assert "Ik mis nog toegang tot het portaal." not in instructions
