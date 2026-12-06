@@ -1,0 +1,106 @@
+x-eva-image: &eva-image
+  image: eva-compose:local
+  build:
+    context: .
+  init: true
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  prepare:
+    <<: *eva-image
+    user: "0:0"
+    command: ["prepare"]
+    network_mode: none
+    volumes:
+      - core-data:/var/lib/eva
+      - wizard-data:/var/lib/eva-wizard
+      - db-password:/run/eva-postgres
+    restart: "no"
+
+  postgres:
+    image: docker.io/library/postgres@sha256:472efd9a66f2b2f1a5aeb18b28de74332e6ef88c2b93a1a5d812fb6db67a5f60
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_DB: eva2
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/eva-postgres/password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    networks: [database]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - db-password:/run/eva-postgres:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d eva2"]
+      interval: 3s
+      timeout: 3s
+      retries: 25
+    restart: unless-stopped
+
+  schema:
+    <<: *eva-image
+    command: ["schema"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [database]
+    volumes:
+      - core-data:/var/lib/eva
+    restart: "no"
+
+  core:
+    <<: *eva-image
+    command: ["core"]
+    depends_on:
+      schema:
+        condition: service_completed_successfully
+    environment:
+      EVA_DATA_DIR: /var/lib/eva
+      EVA_HINDSIGHT_URL: "${EVA_COMPOSE_HINDSIGHT_URL:-http://127.0.0.1:8888}"
+      EVA_EMBEDDED_TELEGRAM_ENABLED: "false"
+      EVA_EMBEDDED_GATEWAY_ENABLED: "false"
+      EVA_BACKGROUND_WORK_ENABLED: "false"
+    networks: [application, database]
+    volumes:
+      - core-data:/var/lib/eva
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:44710/healthz', timeout=2).read()"]
+      interval: 4s
+      timeout: 3s
+      retries: 25
+    restart: unless-stopped
+
+  wizard:
+    <<: *eva-image
+    command: ["wizard"]
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    environment:
+      EVA_DATA_DIR: /var/lib/eva-wizard
+      HOME: /var/lib/eva-wizard
+      EVA_HINDSIGHT_URL: "${EVA_COMPOSE_HINDSIGHT_URL:-http://127.0.0.1:8888}"
+    networks: [application]
+    volumes:
+      - wizard-data:/var/lib/eva-wizard
+    ports:
+      - "127.0.0.1:${EVA_COMPOSE_HTTP_PORT:-8765}:8765"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/pair', timeout=2).read()"]
+      interval: 4s
+      timeout: 3s
+      retries: 25
+    restart: unless-stopped
+
+networks:
+  application:
+  database:
+    internal: true
+
+volumes:
+  core-data:
+  wizard-data:
+  db-password:
+  postgres-data:

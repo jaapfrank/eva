@@ -136,3 +136,28 @@ bereikbare ingangen noteert de updater de laatst lokaal bevestigde commit. Bij
 een uitgestelde Wizard-herstart wordt alleen synchronisatie gemarkeerd. Deze
 gegevens zijn geen back-up van configuratie of database en herstellen niets
 automatisch.
+
+## Docker Compose naast Windows/WSL en Linux (#100)
+
+Op een eigen Docker-host met Compose v2 start je vanuit de repository:
+
+```sh
+docker compose up -d --build
+docker compose ps
+docker compose exec -T wizard python -c 'from pathlib import Path; print(Path("/var/lib/eva-wizard/wizard/pairing-link.private.txt").read_text())'
+```
+
+Open op de Docker-host `http://localhost:8765/pair`. De koppelcode is privé.
+PostgreSQL en Core worden niet op het thuisnetwerk gepubliceerd. De eerste start
+maakt unieke installatiegegevens in Docker-volumes; gebruik bij herstart
+`docker compose restart`, en verwijder de volumes niet voor een update.
+`EVA_COMPOSE_HTTP_PORT` kan een conflicterende lokale poort vervangen.
+
+De Wizard blijft lokaal bereikbaar zodra Core of PostgreSQL uitstaat.
+`/healthz` op Core zegt alleen dat de kern draait. Zonder modeltoegang en een
+eigen bereikbare Hindsight-service betekent `/readyz` nog niet gebruiksklaar.
+Kies desgewenst expliciet `EVA_COMPOSE_HINDSIGHT_URL` met een voor Core
+bereikbare service. Configuratie en modellease worden niet uit je WSL-installatie
+of hostprofiel gehaald. De containers voeren geen hostinstallatie, host-update
+of hostherstart uit. Deze lokale basis activeert geen Pocket-spraakacties of
+Telegram en is geen vervanging van de bestaande 1-klik hostinstaller.

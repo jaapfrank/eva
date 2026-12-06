@@ -24,6 +24,7 @@ MAX_NEW_MODULE_LINES = 500
 ENTRYPOINTS = (
     "eva.bootstrap.runtime",
     "eva.bootstrap.appliance_wizard_cli",
+    "eva.bootstrap.compose_appliance",
     "eva.bootstrap.delegated_work_service",
     "eva.bootstrap.telegram_ingress",
     "eva.bootstrap.appliance_mcp_gateway_cli",
