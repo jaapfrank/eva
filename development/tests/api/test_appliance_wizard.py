@@ -3317,3 +3317,87 @@ def test_live_voice_does_not_claim_success_when_no_reply_was_returned(tmp_path, 
     svc = _service(tmp_path)
     monkeypatch.setattr(svc, "handle_living_turn", lambda _: {"ok": False})
     assert svc._execute_codex_voice_delegation("Voer mijn opdracht uit") == "Ik heb nog geen resultaat voor die opdracht."
+
+
+def test_local_recovery_survives_unavailable_core_without_weakening_pairing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    # Reserve but do not listen: a real connection attempt is refused, with no
+    # Core, database connection, provider, or home device in this fixture.
+    with socket.socket() as offline:
+        offline.bind(("127.0.0.1", 0))
+        service = _service(tmp_path)
+        service.core_base_url = f"http://127.0.0.1:{offline.getsockname()[1]}"
+        token = "eva-offline-recovery-fixture-dashboard-token"
+        token_path = tmp_path / "runtime" / "secrets" / "dashboard-token"
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        token_path.write_text(token, encoding="utf-8")
+        token_path.chmod(0o600)
+        client = _paired_client(service)
+
+        assert client.get("/herstel").status_code == 200
+        assert client.get("/pair").status_code == 200
+        assert client.get("/beheer").status_code == 200
+        assert client.get("/internal/v1/appliance/ping").status_code == 200
+        offline_doc = client.get("/internal/v1/dashboard/conversation", headers={"accept": "text/html"})
+        assert offline_doc.status_code == 503
+        assert offline_doc.headers["Cache-Control"] == "no-store"
+        assert offline_doc.headers["Retry-After"] == "5"
+        assert "Eva is tijdelijk niet bereikbaar" in offline_doc.text
+        assert 'href="/beheer"' in offline_doc.text
+        assert token not in offline_doc.text and service.core_base_url not in offline_doc.text
+        api = client.get("/internal/v1/dashboard/conversation", headers={"accept": "application/json"})
+        assert api.status_code == 502 and "detail" in api.json()
+        assert client.post("/internal/v1/dashboard/conversation/respond", json={"text": "fixture"}).status_code == 502
+
+        app = create_appliance_wizard_app(service)
+        guest = TestClient(app, headers={"host": "127.0.0.1:8765"}, client=("127.0.0.1", 51002))
+        assert guest.get("/herstel", follow_redirects=False).headers["Location"] == "/pair"
+        assert guest.get("/internal/v1/dashboard/conversation", follow_redirects=False).status_code == 302
+        public = TestClient(app, client=("8.8.8.8", 51003))
+        assert public.get("/herstel").status_code == 403
+
+        # A reachable Core can also signal dependency trouble. Keep APIs and
+        # fetches untouched while serving a local page to browser navigation.
+        monkeypatch.setattr(service, "open_dashboard_stream", lambda **kwargs: (
+            503, {"Content-Type": "application/json"}, b'{"detail":"fixture storage unavailable"}'
+        ))
+        path = "/internal/v1/dashboard/conversation"
+        doc = client.get(path, headers={"accept": "text/html", "sec-fetch-dest": "document"})
+        assert doc.status_code == 503 and 'href="/beheer"' in doc.text
+        fetch = client.get(path, headers={"accept": "text/html", "sec-fetch-dest": "empty"})
+        assert fetch.json() == {"detail": "fixture storage unavailable"}
+        disabled_html = client.get(path, headers={"accept": "text/html;q=0, application/json"})
+        assert disabled_html.json() == {"detail": "fixture storage unavailable"}
+
+
+def test_dashboard_document_timeout_does_not_cut_long_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.client
+
+    service = _service(tmp_path)
+    token_path = tmp_path / "runtime" / "secrets" / "dashboard-token"
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    token_path.write_text("eva-offline-timeout-fixture-dashboard-token", encoding="utf-8")
+    timeouts: list[float] = []
+
+    class TimeoutConnection:
+        def __init__(self, _host: str, *, port: int, timeout: float) -> None:
+            timeouts.append(timeout)
+
+        def request(self, *args: object, **kwargs: object) -> None:
+            raise TimeoutError("local fixture")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPConnection", TimeoutConnection)
+    client = _paired_client(service)
+    opening = client.get("/internal/v1/dashboard/conversation", headers={"accept": "text/html"})
+    assert opening.status_code == 503
+    turn = client.post("/internal/v1/dashboard/conversation/respond", json={"text": "fixture"})
+    assert turn.status_code == 502
+    assert timeouts == [5.0, 1800.0]

@@ -15,6 +15,9 @@ from eva.contracts.runtime_budget import RuntimeResourceBudget
 
 HardwareTier = Literal["compact", "standard", "performance"]
 ProactivityLevel = Literal["quiet", "balanced", "proactive"]
+DASHBOARD_DOCUMENT_PATHS = frozenset({
+    "/internal/v1/dashboard", "/internal/v1/dashboard/", "/internal/v1/dashboard/conversation",
+})
 
 
 @dataclass(frozen=True, slots=True)

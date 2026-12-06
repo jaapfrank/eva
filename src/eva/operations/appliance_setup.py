@@ -46,6 +46,7 @@ from eva.adapters.objects.identity_verifier import load_current_identity_pack
 from eva.adapters.postgres.connection import sqlalchemy_postgres_dsn
 from eva.application.appliance_setup import (
     CHARACTER_PRESETS,
+    DASHBOARD_DOCUMENT_PATHS,
     HARDWARE_TIERS,
     MODULE_CATALOG,
     HardwareTier,
@@ -3592,12 +3593,9 @@ class ApplianceSetupService:
                     break
 
         target_path = f"{path}?{query}" if query else path
-        conn_cls = (
-            http.client.HTTPSConnection
-            if parsed.scheme == "https"
-            else http.client.HTTPConnection
-        )
-        conn = conn_cls(up_host, port=up_port, timeout=1800.0)
+        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        opening_page = path in DASHBOARD_DOCUMENT_PATHS and method.upper() in {"GET", "HEAD"}
+        conn = conn_cls(up_host, port=up_port, timeout=5.0 if opening_page else 1800.0)
         try:
             conn.request(
                 method.upper(),
