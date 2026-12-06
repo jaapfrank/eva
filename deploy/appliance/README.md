@@ -167,6 +167,11 @@ uitproberen als alleen bestaande dashboardbestanden `index.html`, `eva-voice.js`
 of `vad-worklet.js` verschillen. De modus weigert alle andere wijzigingen,
 gewijzigde lokale werkbestanden en afwijkende Core- of Wizard-services.
 
+Bij bijwerken vanuit de native Wizard controleert Eva eerst of Core nog een opdracht uitvoert of in de wachtrij heeft staan.
+Een lopend gesprek of een recente oudere Stage-opdracht telt ook mee. De Wizard krijgt alleen een statusbit, geen taakgegevens
+en geen databasetoegang. Als Core niet kan antwoorden, blijft de bestaande herstelroute beschikbaar. Deze controle verandert
+de expliciete keuze voor geforceerd bijwerken of het handmatig starten van de updater niet.
+
 Plan een kort onderhoudsmoment en gebruik intussen geen andere Git- of
 installatiecommando's. Core gaat eerst; bij een mislukte start gaat het systeem
 terug naar de vorige exacte commit zonder Wizard onnodig te herstarten.
