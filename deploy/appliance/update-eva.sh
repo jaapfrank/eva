@@ -150,9 +150,17 @@ EVA_RELEASE_EVIDENCE_PY
 }
 
 # EVA_RUNTIME_READINESS_BEGIN
+local_endpoint_returns_ok() {
+  local url="$1" code
+  code="$(curl -q -fsS --noproxy '*' --max-time 2 --output /dev/null --write-out '%{http_code}' "$url" 2>/dev/null)" ||
+    return 1
+  [ "$code" = 200 ]
+}
+
 local_entrypoints_ready() {
-  curl -q -fsS --noproxy '*' --max-time 1 http://127.0.0.1:44710/healthz >/dev/null 2>&1 &&
-    curl -q -fsS --noproxy '*' --max-time 1 http://127.0.0.1:8765/pair >/dev/null 2>&1
+  # /healthz only proves the server is alive. Never mark an unavailable Core as verified.
+  local_endpoint_returns_ok http://127.0.0.1:44710/readyz &&
+    local_endpoint_returns_ok http://127.0.0.1:8765/pair
 }
 
 source_commit_matches() {
@@ -182,10 +190,10 @@ if [ "$CHECK_READINESS_ONLY" -eq 1 ]; then
   [ "$CHECK_SOURCE_ONLY" -eq 0 ] && [ -z "$CUSTOM_REPO" ] ||
     { echo "Gebruik --check-readiness-only zonder andere voorcontrole of map." >&2; exit 2; }
   if local_entrypoints_ready; then
-    echo "Eva Core en de lokale koppelpagina reageren."
+    echo "Eva Core is gebruiksklaar en de lokale koppelpagina reageert."
     exit 0
   fi
-  echo "Eva Core en Wizard zijn niet allebei bereikbaar." >&2
+  echo "Eva Core is niet gebruiksklaar of de lokale koppelpagina is niet beschikbaar." >&2
   exit 1
 fi
 

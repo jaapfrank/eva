@@ -156,6 +156,8 @@ maakt unieke installatiegegevens in Docker-volumes; gebruik bij herstart
 De Wizard blijft lokaal bereikbaar zodra Core of PostgreSQL uitstaat.
 `/healthz` op Core zegt alleen dat de kern draait. Zonder modeltoegang en een
 eigen bereikbare Hindsight-service betekent `/readyz` nog niet gebruiksklaar.
+De Linux/WSL-updater markeert een versie pas als geverifieerd als Core en de
+koppelpagina HTTP 200 geven en de draaiende bronversies kloppen.
 Kies desgewenst expliciet `EVA_COMPOSE_HINDSIGHT_URL` met een voor Core
 bereikbare service. Configuratie en modellease worden niet uit je WSL-installatie
 of hostprofiel gehaald. De containers voeren geen hostinstallatie, host-update

@@ -123,23 +123,51 @@ def test_legacy_helper_does_not_run(update_repo: tuple[Path, Path, str, str], tm
     assert git(repo, "rev-parse", "HEAD") == first
 
 
-def test_readiness_requires_both_entrypoints(tmp_path: Path) -> None:
-    curl = tmp_path / "curl"
-    curl.write_text("""#!/bin/bash
-case "${*: -1}" in
-  */healthz) test "$CORE_FIXTURE" = 1 ;;
-  */pair) test "$WIZARD_FIXTURE" = 1 ;;
-  *) exit 2 ;;
-esac
+def test_readiness_requires_usable_core_and_exact_wizard_success(tmp_path: Path) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    actual_curl = shutil.which("curl")
+    assert actual_curl
+    fixture = {"/healthz": 200, "/readyz": 503, "/pair": 200}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            code = fixture.get(self.path, 404)
+            self.send_response(code)
+            if code == 302:
+                self.send_header("Location", "/healthz")
+            self.end_headers()
+
+        def log_message(self, _format: str, *args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # Use real curl and HTTP results; only remap the fixed ports to a
+            # disposable loopback fixture so an installed runtime is never touched.
+            curl = tmp_path / "curl"
+            curl.write_text("""#!/bin/bash
+args=("$@")
+args[$(($# - 1))]="http://127.0.0.1:$FIXTURE_PORT/${args[-1]##*/}"
+exec "$ACTUAL_CURL" "${args[@]}"
 """)
-    curl.chmod(0o755)
-    for core, wizard, expected in [(0, 0, 1), (1, 0, 1), (0, 1, 1), (1, 1, 0)]:
-        result = subprocess.run(
-            ["bash", str(UPDATER), "--check-readiness-only"], capture_output=True, check=False,
-            env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}",
-                 "CORE_FIXTURE": str(core), "WIZARD_FIXTURE": str(wizard)},
-        )
-        assert result.returncode == expected
+            curl.chmod(0o755)
+            for core, wizard, expected in [(503, 200, 1), (200, 503, 1), (302, 200, 1),
+                                            (200, 302, 1), (200, 204, 1), (200, 200, 0)]:
+                fixture.update({"/readyz": core, "/pair": wizard})
+                result = subprocess.run(
+                    ["bash", str(UPDATER), "--check-readiness-only"],
+                    capture_output=True, check=False,
+                    env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                         "ACTUAL_CURL": actual_curl, "FIXTURE_PORT": str(server.server_port)},
+                )
+                assert result.returncode == expected, (core, wizard, result.stderr)
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
 
 
 def test_powershell_preview_preserves_clean_and_dirty_checkouts(
@@ -339,6 +367,8 @@ def test_required_restart_failure_cannot_mark_update_healthy(tmp_path: Path) -> 
     ("candidate", "candidate", 0, True, True),
     ("candidate", "previous", 0, False, False),
     ("previous", "candidate", 0, False, False),
+    ("not-ready", "candidate", 0, False, False),
+    ("not-ready", "candidate", 1, False, False),
     ("missing", "candidate", 0, False, False),
     ("candidate", "bad-sha", 0, False, False),
     ("candidate", "redirect", 0, False, False),
@@ -352,7 +382,7 @@ def test_stamp_requires_exact_versions(
 ) -> None:
     definition = "".join(updater_function(block) for block in ("RUNTIME_READINESS", "READY_STAMP", "RUNTIME_GATE"))
     previous, candidate = "a" * 40, "b" * 40
-    values = {"candidate": candidate, "previous": previous, "bad-sha": "b" * 39}
+    values = {"candidate": candidate, "not-ready": candidate, "previous": previous, "bad-sha": "b" * 39}
     old_marker = tmp_path / "last-known-healthy-commit.txt"
     old_marker.write_text("c" * 40 + "\n")
     synced = tmp_path / "last-synced-commit.txt"
@@ -363,8 +393,8 @@ def test_stamp_requires_exact_versions(
 sleep() { :; }
 curl() {
   case "${*: -1}" in
-    */healthz) return 0 ;;
-    */pair) [ "$WIZARD_FIXTURE" != offline ] ;;
+    */readyz) [ "$CORE_READY_FIXTURE" = 1 ] && printf 200 ;;
+    */pair) [ "$WIZARD_FIXTURE" != offline ] && printf 200 ;;
     *:44710/internal/v1/runtime/source-commit)
       [ "$CORE_FIXTURE" != missing ] && printf '%s\\n200' "$CORE_FIXTURE" ;;
     *:8765/internal/v1/runtime/source-commit)
@@ -378,6 +408,7 @@ verify_and_record_appliance_runtime "$1" "$2" "$3" "$4"
     result = subprocess.run(cmd, capture_output=True, text=True, check=False, env={
         **os.environ, "EVA_USER": "root", "CANDIDATE_FIXTURE": candidate,
         "CORE_FIXTURE": values.get(core, core), "WIZARD_FIXTURE": values.get(wizard, wizard),
+        "CORE_READY_FIXTURE": "0" if core == "not-ready" else "1",
     })
     assert (result.returncode == 0) == expect_sync, result.stderr
     assert synced.read_text() == (candidate if expect_sync else previous) + "\n"
