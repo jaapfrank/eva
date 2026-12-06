@@ -42,6 +42,7 @@ from eva.operations.hermes_working_memory import (
     MAX_PERSON_CARD_ITEMS,
     normalize_person_key,
 )
+from eva.operations.task_ledger_lock import task_ledger_mutation
 
 SLEEP_BUDGET_CONFIG = BudgetConfig(
     max_tokens=1500,
@@ -415,19 +416,22 @@ class SleepTimeConsolidator:
     def _consolidate_tasks(self, now_utc: datetime) -> int:
         removed = 0
         ledger_path = self.mp_dir / "task-ledger.json"
-        ledger_doc = _read_json(ledger_path)
-        if isinstance(ledger_doc, dict) and isinstance(ledger_doc.get("tasks"), list):
-            cutoff_ms = int((now_utc.timestamp() - 48 * 3600) * 1000)
-            orig_tasks = [t for t in ledger_doc["tasks"] if isinstance(t, dict)]
-            kept_tasks = [
-                t
-                for t in orig_tasks
-                if t.get("status") == "running" or int(t.get("updated_epoch_ms") or 0) >= cutoff_ms
-            ][:36]
-            if len(kept_tasks) < len(orig_tasks):
-                removed += len(orig_tasks) - len(kept_tasks)
-                ledger_doc["tasks"] = kept_tasks
-                _atomic_write_json_0600(ledger_path, ledger_doc)
+        if not ledger_path.is_file() or ledger_path.is_symlink():
+            return 0
+        with task_ledger_mutation(ledger_path):
+            ledger_doc = _read_json(ledger_path)
+            if isinstance(ledger_doc, dict) and isinstance(ledger_doc.get("tasks"), list):
+                cutoff_ms = int((now_utc.timestamp() - 48 * 3600) * 1000)
+                orig_tasks = [t for t in ledger_doc["tasks"] if isinstance(t, dict)]
+                kept_tasks = [
+                    t
+                    for t in orig_tasks
+                    if t.get("status") == "running" or int(t.get("updated_epoch_ms") or 0) >= cutoff_ms
+                ][:36]
+                if len(kept_tasks) < len(orig_tasks):
+                    removed += len(orig_tasks) - len(kept_tasks)
+                    ledger_doc["tasks"] = kept_tasks
+                    _atomic_write_json_0600(ledger_path, ledger_doc)
         return removed
 
     def _compute_fase5b_snapshot(

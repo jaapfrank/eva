@@ -150,3 +150,63 @@ def test_stale_unbound_tool_is_not_reported_as_completed(tmp_path: Path, monkeyp
                            result={"ok": True}, elapsed_ms=60_000)
     assert hub.get_task_ledger()["items"][0]["status"] == "completed"
     assert hub.get_task_ledger(stage_only=True)["items"] == []
+
+
+def test_task_ledger_does_not_lose_concurrent_host_and_worker_writes(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+    import time
+
+    service = _service(tmp_path)
+    hub = service._integration_hub()
+    runner = """
+from pathlib import Path
+import sys
+import time
+from eva.operations.mcp_plugins import UniversalIntegrationHub
+
+folder = Path(sys.argv[1])
+name = sys.argv[2]
+hub = UniversalIntegrationHub(folder / "runtime")
+load = hub._load_task_ledger_unlocked
+
+def delayed():
+    rows = load()
+    (folder / f"{name}.read").touch()
+    deadline = time.monotonic() + 10
+    while not (folder / "release").is_file() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return rows
+
+hub._load_task_ledger_unlocked = delayed
+(folder / f"{name}.started").touch()
+hub.start_task_entry(prompt=f"Synthetic {name}", task_id=name)
+"""
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[3] / "src")
+
+    def ready(name: str) -> None:
+        deadline = time.monotonic() + 5
+        while not (tmp_path / name).is_file() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert (tmp_path / name).is_file(), name
+
+    with subprocess.Popen([sys.executable, "-c", runner, str(tmp_path), "host"], env=env) as host:
+        try:
+            ready("host.read")
+            with subprocess.Popen([sys.executable, "-c", runner, str(tmp_path), "worker"], env=env) as worker:
+                try:
+                    ready("worker.started")
+                    deadline = time.monotonic() + 0.2
+                    while time.monotonic() < deadline and not (tmp_path / "worker.read").is_file():
+                        time.sleep(0.01)
+                    assert not (tmp_path / "worker.read").is_file()
+                finally:
+                    (tmp_path / "release").touch()
+                assert worker.wait(timeout=10) == 0
+            assert host.wait(timeout=10) == 0
+        finally:
+            (tmp_path / "release").touch()
+    assert {row["task_id"] for row in hub.get_task_ledger()["items"]} == {"host", "worker"}

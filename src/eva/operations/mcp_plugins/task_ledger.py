@@ -13,6 +13,7 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from eva.operations.mcp_plugins.common import read_private_json, utc_now_iso, write_private_json
+from eva.operations.task_ledger_lock import task_ledger_mutation
 
 _STEP_LABELS = {
     "discover_tools": "🔎 Vaardigheden & tools opzoeken",
@@ -163,7 +164,7 @@ class TaskLedgerMixin:
             return ""
         tid = task_id or f"tsk_{int(time.time() * 1000)}_{secrets.token_hex(3)}"
         now_iso, now_ms = utc_now_iso(), int(time.time() * 1000)
-        with self._lock:
+        with self._lock, task_ledger_mutation(self.task_ledger_file):
             tasks = [t for t in self._load_task_ledger_unlocked() if t.get("task_id") != tid]
             tasks.insert(0, {
                 "task_id": tid, "prompt": clean_p, "channel": str(channel or "Gesprek")[:40],
@@ -178,7 +179,7 @@ class TaskLedgerMixin:
         if not task_id:
             return
         now_iso, now_ms = utc_now_iso(), int(time.time() * 1000)
-        with self._lock:
+        with self._lock, task_ledger_mutation(self.task_ledger_file):
             tasks = self._load_task_ledger_unlocked()
             for rec in tasks:
                 if rec.get("task_id") == task_id and rec.get("status") == "running":
@@ -195,7 +196,7 @@ class TaskLedgerMixin:
         step_id = f"stp_{now_ms}_{secrets.token_hex(8)}"
         auto_tid = ""
         step_obj = {"step_id": step_id, "at": now_iso, "tool": tool_name, "label": lbl, "state": "running", "ok": True, "elapsed_ms": 0, "detail": detail or "bezig…"}
-        with self._lock:
+        with self._lock, task_ledger_mutation(self.task_ledger_file):
             tasks = self._load_task_ledger_unlocked()
             target = (
                 next((t for t in tasks if t.get("task_id") == task_id and t.get("status") == "running"), None)
@@ -221,7 +222,7 @@ class TaskLedgerMixin:
     def complete_task_step(self, step_id: str, *, auto_task_id: str = "", tool_name: str, arguments: Mapping[str, Any], result: Mapping[str, Any], elapsed_ms: int) -> None:
         lbl, detail = self._format_tool_step_nl(tool_name, arguments, result)
         ok, now_iso, now_ms = bool(result.get("ok", True)), utc_now_iso(), int(time.time() * 1000)
-        with self._lock:
+        with self._lock, task_ledger_mutation(self.task_ledger_file):
             tasks = self._load_task_ledger_unlocked()
             for rec in tasks:
                 steps = list(rec.get("steps") or [])
@@ -247,7 +248,7 @@ class TaskLedgerMixin:
             return
         now_iso, now_ms = utc_now_iso(), int(time.time() * 1000)
         clean_out = re.sub(r"\s+", " ", str(outcome or "")).strip()[:420]
-        with self._lock:
+        with self._lock, task_ledger_mutation(self.task_ledger_file):
             tasks = self._load_task_ledger_unlocked()
             for rec in tasks:
                 if rec.get("task_id") == task_id:
@@ -260,7 +261,7 @@ class TaskLedgerMixin:
             self._save_task_ledger_unlocked(tasks)
 
     def clear_finished_tasks(self, *, stage_only: bool = False) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, task_ledger_mutation(self.task_ledger_file):
             rows = self._load_task_ledger_unlocked()
             retained = [
                 row for row in rows
