@@ -29,6 +29,7 @@ def test_stage_and_wall_use_local_tasks_without_worker_backend(tmp_path: Path, m
         hub.start_task_entry(prompt="Privé achtergrondtest", channel="synthetic", task_id=item)
         hub.finish_task_entry(item, outcome="Onzichtbare testuitkomst")
     before = hub.task_ledger_file.read_bytes()
+    assert b"PrivateFixture" not in before and "Privé achtergrondtest".encode() not in before
     old_polls: list[int] = []
 
     def legacy_worker_poll():
@@ -78,12 +79,42 @@ def test_status_query_excludes_its_own_turn_without_projecting_the_original_text
     service = _service(tmp_path)
     hub = service._integration_hub()
     text = "Laat alle opdrachten zien"
-    hub.start_task_entry(prompt=text, channel="synthetic", task_id="synthetic fixture")
-    assert hub.get_task_ledger(stage_only=True, exclude_prompt=text)["items"] == []
-    projected = hub.get_task_ledger(stage_only=True)["items"][0]
+    first = hub.start_task_entry(prompt=text, channel="synthetic", task_id="synthetic fixture")
+    second = hub.start_task_entry(prompt=text, channel="synthetic")
+    items = hub.get_task_ledger(stage_only=True, exclude_task_id=first)["items"]
+    assert [row["task_id"] for row in items] == [second]
+    projected = next(row for row in hub.get_task_ledger(stage_only=True)["items"] if row["task_id"] != second)
     assert projected["task_id"].startswith("stage_") and "synthetic" not in projected["task_id"]
     assert projected["status"] == "running"
-    assert hub.get_task_ledger()["items"][0]["prompt"] == text
+    assert text.encode() not in hub.task_ledger_file.read_bytes()
+    out = service._fastpath._try_fast_system_and_status_turn(text, text.lower(), owner_name="Fixture",
+                                                             current_task_id=first)
+    assert out and "1 opdrachten" in out["reply_text"]
+
+
+def test_status_write_prunes_private_fields_from_old_records(tmp_path: Path) -> None:
+    import json
+    import time
+
+    hub = _service(tmp_path)._integration_hub()
+    hub.task_ledger_file.parent.mkdir(parents=True, exist_ok=True)
+    now = int(time.time() * 1000)
+    hub.task_ledger_file.write_text(json.dumps({"tasks": [{
+        "task_id": "legacy", "status": "running", "started_epoch_ms": now,
+        "prompt": "LegacyPrivatePrompt", "channel": "LegacyPrivateChannel",
+        "outcome": "LegacyPrivateOutcome", "current_activity": "LegacyPrivateActivity",
+        "steps": [{"state": "running", "step_id": f"stp_{now}_abcdef",
+                   "tool": "LegacyPrivateTool", "detail": "LegacyPrivateDetail"}],
+    }]}))
+    hub.complete_task_step(f"stp_{now}_abcdef", tool_name="NewPrivateTool",
+                           arguments={"msg": "NewPrivateArgs"},
+                           result={"ok": False, "error": "NewPrivateResult"}, elapsed_ms=18)
+    raw = hub.task_ledger_file.read_text()
+    assert "LegacyPrivate" not in raw and "NewPrivate" not in raw
+    row, = json.loads(raw)["tasks"]
+    assert row["task_id"] == "legacy" and row["status"] == "running"
+    assert row["steps"] == [{"step_id": f"stp_{now}_abcdef", "state": "failed"}]
+
 
 
 def test_scoped_core_owner_work_is_still_available_without_stage_pool() -> None:
@@ -210,3 +241,24 @@ hub.start_task_entry(prompt=f"Synthetic {name}", task_id=name)
         finally:
             (tmp_path / "release").touch()
     assert {row["task_id"] for row in hub.get_task_ledger()["items"]} == {"host", "worker"}
+
+
+def test_status_turn_and_stream_exclude_only_their_own_task(tmp_path: Path) -> None:
+    import json
+
+    text = "Laat alle opdrachten zien"
+    for endpoint in ("turn", "turn-stream"):
+        service = _service(tmp_path / endpoint)
+        client = _paired_client(service)
+        hub = service._integration_hub()
+        previous = hub.start_task_entry(prompt=text)
+        hub.finish_task_entry(previous)
+        response = client.post(f"/internal/v1/appliance/living/{endpoint}", json={"text": text})
+        assert response.status_code == 200
+        if endpoint == "turn":
+            result = response.json()
+        else:
+            result = next(row for line in response.iter_lines()
+                          if (row := json.loads(line)).get("type") == "final")
+        assert "1 opdrachten: 1 afgerond" in result["reply_text"]
+        assert text.encode() not in hub.task_ledger_file.read_bytes()

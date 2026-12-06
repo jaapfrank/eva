@@ -43,6 +43,7 @@ from eva.operations.hermes_working_memory import (
     normalize_person_key,
 )
 from eva.operations.task_ledger_lock import task_ledger_mutation
+from eva.operations.task_ledger_status import task_status_record
 
 SLEEP_BUDGET_CONFIG = BudgetConfig(
     max_tokens=1500,
@@ -421,17 +422,21 @@ class SleepTimeConsolidator:
         with task_ledger_mutation(ledger_path):
             ledger_doc = _read_json(ledger_path)
             if isinstance(ledger_doc, dict) and isinstance(ledger_doc.get("tasks"), list):
-                cutoff_ms = int((now_utc.timestamp() - 48 * 3600) * 1000)
-                orig_tasks = [t for t in ledger_doc["tasks"] if isinstance(t, dict)]
+                now_ms = int(now_utc.timestamp() * 1000)
+                cutoff_ms = now_ms - 48 * 3600 * 1000
+                originals = ledger_doc["tasks"]
+                tasks = [
+                    task_status_record(t, now_ms) for t in originals
+                    if isinstance(t, dict) and isinstance(t.get("task_id"), str) and t["task_id"]
+                ]
                 kept_tasks = [
-                    t
-                    for t in orig_tasks
-                    if t.get("status") == "running" or int(t.get("updated_epoch_ms") or 0) >= cutoff_ms
+                    t for t in tasks if t["status"] == "running" or t["updated_epoch_ms"] >= cutoff_ms
                 ][:36]
-                if len(kept_tasks) < len(orig_tasks):
-                    removed += len(orig_tasks) - len(kept_tasks)
-                    ledger_doc["tasks"] = kept_tasks
-                    _atomic_write_json_0600(ledger_path, ledger_doc)
+                removed += len(originals) - len(kept_tasks)
+                if kept_tasks != originals:
+                    _atomic_write_json_0600(ledger_path, {
+                        "contract": "EvaTaskLedger/v1", "updated_at": _iso(now_utc), "tasks": kept_tasks,
+                    })
         return removed
 
     def _compute_fase5b_snapshot(

@@ -2444,6 +2444,6 @@ def test_worker_keeps_private_content_out_of_the_legacy_status_file(tmp_path, mo
     raw = hub.task_ledger_file.read_text(encoding="utf-8")
     row, = json.loads(raw)["tasks"]
     assert row["status"] == "completed"
-    assert row["steps"] == [] and row["outcome"] == ""
+    assert row["steps"] == [] and "outcome" not in row
     for private_text in (spec.task, "discover_connector_tools", "use_connector_tool", "comparison was stored", "read back"):
         assert private_text not in raw
