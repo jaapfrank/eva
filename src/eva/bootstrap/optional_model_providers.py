@@ -12,6 +12,7 @@ import threading
 
 from eva.operations.model_provider_settings import MODEL_PROVIDER_PRESETS, ModelProviderSettings
 from eva.adapters.model.contracts import (
+    ConversationCredentialStatus,
     ConversationModelDeadlineExceeded,
     ConversationModelError,
     ConversationModelInputBudgetExceeded,
@@ -569,6 +570,23 @@ class OptionalModelProviders:
                 self._cooldowns.pop(identifier, None)
                 return 0.0
             return round(rem, 2)
+
+    def selected_private_text_credentials(self) -> ConversationCredentialStatus | None:
+        """Check the selected route's saved credentials without a provider request."""
+        from eva.operations.installer_secret_store import InstallerSecretStoreError
+
+        try:
+            identifier = self.settings.read()["selected_id"]
+            if identifier is None:
+                return None
+            if not isinstance(identifier, str):
+                return ConversationCredentialStatus(False, "invalid")
+            row, _ = self.settings.connection(identifier, selected=True)
+            if row["check_state"] != "ready":
+                return ConversationCredentialStatus(False, "invalid")
+        except (InstallerSecretStoreError, KeyError, OSError, RuntimeError, ValueError):
+            return ConversationCredentialStatus(False, "unavailable")
+        return ConversationCredentialStatus(True, "ready")
 
     def status(self):
         state = self.settings.read()

@@ -353,16 +353,18 @@ class PostgresHindsightMemoryRuntime:
             self._memory.health()
         except SemanticMemoryProviderError as error:
             return RuntimeHealth(False, "ready", "unavailable", str(error), "unknown")
-        if self._conversation_model is not None:
+        control = getattr(self, "_model_provider_control", None)
+        model_status = None if control is None else control.selected_private_text_credentials()
+        if model_status is None and self._conversation_model is not None:
             model_status = self._conversation_model.credential_status()
-            if not model_status.ready:
-                return RuntimeHealth(
-                    False,
-                    "ready",
-                    "ready",
-                    f"conversation model credentials are {model_status.state}",
-                    f"credentials_{model_status.state}",
-                )
+        if model_status is not None and not model_status.ready:
+            return RuntimeHealth(
+                False,
+                "ready",
+                "ready",
+                f"conversation model credentials are {model_status.state}",
+                f"credentials_{model_status.state}",
+            )
         return RuntimeHealth(True, "ready", "ready", None, "ready")
 
     def dashboard_people_memory(self) -> PeopleMemoryOverview:
