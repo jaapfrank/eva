@@ -862,8 +862,14 @@ class PostgresOwnerMemorySources:
                             source.update(raw_state="compacted", compacted_at=learning_proof.compacted_at,
                                 content_sha256=learning_proof.ingress_text_sha256)
                         if is_human_understanding_reference(doc.evidence_ref):
-                            digest = (learning_proof.ingress_text_sha256 if learning_proof else
-                                      hashlib.sha256(original.get("text").encode("utf-8")).hexdigest())
+                            raw_orig_text = original.get("text")
+                            digest = (
+                                learning_proof.ingress_text_sha256
+                                if learning_proof
+                                else hashlib.sha256(
+                                    (raw_orig_text if isinstance(raw_orig_text, str) else "").encode("utf-8")
+                                ).hexdigest()
+                            )
                             context = self._learning_context(conn, selected_query,
                                 principal_id=doc.principal_id, source_ref=doc.source_ref,
                                 evidence_ref=doc.evidence_ref, now=now,
