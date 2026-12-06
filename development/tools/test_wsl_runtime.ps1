@@ -1,5 +1,5 @@
 # Experimental capability check, not an Eva setup or a release requirement.
-param([switch]$ProvisionOnly, [switch]$NetworkOnly, [switch]$InstallOnly, [switch]$VerifyOnly)
+param([switch]$ProvisionOnly, [switch]$NetworkOnly, [switch]$InstallOnly, [switch]$VerifyOnly, [switch]$ActivateCore)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -96,7 +96,78 @@ function Confirm-FreshEva {
     }
     if (-not $after) { throw 'Wizard restart did not recover the already paired Windows session.' }
     Write-Output 'The paired Windows session survived a real WSL Wizard service restart.'
+    if ($ActivateCore) { Confirm-ConfiguredCore -Prefix $prefix -Expected $expected -Session $Paired }
 }
+function Confirm-ConfiguredCore {
+    param([string]$Prefix, [string]$Expected, [Microsoft.PowerShell.Commands.WebRequestSession]$Session)
+
+    $fixture = '/opt/eva2/development/tools/wsl_core_fixture.py'
+    Invoke-Ubuntu @('/usr/bin/systemd-run', '--quiet', '--unit=eva-ci-wsl-provider',
+        '--property=RuntimeMaxSec=720', '--setenv=EVA_WSL_CORE_FIXTURE=isolated-github-ci',
+        '/usr/bin/python3', $fixture, 'serve')
+    $fixtureBase = 'http://127.0.0.1:18089'
+    Invoke-Ubuntu @('/usr/bin/curl', '--fail', '--silent', '--retry', '4', '--retry-connrefused',
+        '--max-time', '3', "$fixtureBase/health") | Out-Null
+    $override = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(
+        "[Service]`nEnvironment=EVA_HINDSIGHT_URL=$fixtureBase`n"))
+    $drop = '/etc/systemd/system/eva2-appliance-wizard.service.d'
+    Invoke-Ubuntu @('/bin/sh', '-c', "mkdir -p $drop && echo $override | base64 -d > $drop/95-isolated-ci.conf")
+    Invoke-Ubuntu @('/usr/bin/systemctl', 'daemon-reload')
+    Invoke-Ubuntu @('/usr/bin/systemctl', 'restart', 'eva2-appliance-wizard.service')
+    $wizardReady = $false
+    for ($i = 0; $i -lt 12 -and -not $wizardReady; $i++) {
+        try {
+            $ping = Invoke-RestMethod -Uri "$Prefix/internal/v1/appliance/ping" -NoProxy -TimeoutSec 3
+            $wizardReady = ($ping.eva_appliance -eq $true)
+        } catch { Start-Sleep -Seconds 1 }
+    }
+    if (-not $wizardReady) { throw 'Wizard did not restart with the isolated Hindsight endpoint.' }
+
+    $request = @{NoProxy=$true;WebSession=$Session;Method='Post';ContentType='application/json'
+        Headers=@{Origin=$Prefix;Accept='application/json'}}
+    $model = ConvertTo-Json -Compress @{kind='openai_compatible';label='Isolated WSL model'
+        model='eva-wsl-fixture';endpoint="$fixtureBase/v1"}
+    $selection = Invoke-RestMethod @request -Uri "$Prefix/internal/v1/appliance/model/api" -TimeoutSec 20 -Body $model
+    if ($selection.ok -ne $true -or -not $selection.connection_id) {
+        throw 'Normal Wizard model probe and selection did not succeed.'
+    }
+    Write-Output 'Wizard selected the loopback API model using its ordinary live probe.'
+    $apply = Invoke-RestMethod @request -Uri "$Prefix/internal/v1/appliance/apply" -TimeoutSec 420 -Body '{}'
+    if ($apply.ok -ne $true -or $apply.restart_requested -ne $true) {
+        throw 'Ordinary Wizard apply did not start native Core.'
+    }
+    foreach ($phase in @('containers', 'database', 'authority', 'core_restart')) {
+        if (-not ($apply.steps | Where-Object { $_.step -ceq $phase -and $_.status -ceq 'ok' })) {
+            throw "Ordinary Wizard apply did not complete the step: $phase."
+        }
+    }
+    Write-Output 'Wizard applied the native PostgreSQL schema, owner binding and real Core service.'
+    Invoke-Ubuntu @('/usr/bin/curl', '--fail', '--silent', '--retry', '15', '--retry-connrefused',
+        '--retry-delay', '2', '--max-time', '5', 'http://127.0.0.1:44710/readyz') | Out-Null
+    Invoke-Ubuntu @('/usr/bin/systemctl', 'is-active', '--quiet', 'eva2-local-core.service')
+    $coreSha = (Invoke-Ubuntu @('/usr/bin/curl', '--fail', '--silent', '--max-time', '5',
+        'http://127.0.0.1:44710/internal/v1/runtime/source-commit') | Out-String).Trim()
+    if ($coreSha -cne $Expected) { throw 'Native Core did not start from the exact tested Git commit.' }
+
+    $question = 'Kun je de lokale WSL-modelproef bevestigen?'
+    $reply = Invoke-RestMethod @request -Uri "$Prefix/internal/v1/dashboard/conversation/respond" -TimeoutSec 45 `
+        -Body (ConvertTo-Json -Compress @{text=$question})
+    if ($reply.text -cne 'Dit antwoord komt uit de lokale WSL-modelproef.' -or
+        $reply.message_id -cnotmatch '^[A-Za-z0-9._:-]{1,160}$') {
+        throw 'Windows did not receive the exact native Core model reply and receipt.'
+    }
+    Write-Output 'Windows received the synthetic reply via the paired Wizard and native Core.'
+    $user = (Invoke-Ubuntu @('/usr/bin/systemctl', 'show', '-p', 'User', '--value',
+        'eva2-local-core.service') | Out-String).Trim()
+    if ($user -cnotmatch '^[a-z_][a-z0-9_-]*$') { throw 'Native service user not found.' }
+    $passwd = (Invoke-Ubuntu @('/usr/bin/getent', 'passwd', $user) | Out-String).Trim().Split(':')
+    if ($passwd.Count -ne 7 -or $passwd[5] -cnotmatch '^/home/[a-z_][a-z0-9_-]*$') {
+        throw 'Native service virtual environment not found.'
+    }
+    Invoke-Ubuntu @('/usr/bin/env', 'EVA_WSL_CORE_FIXTURE=isolated-github-ci', "$($passwd[5])/.venvs/eva/bin/python",
+        $fixture, 'receipt', $reply.message_id)
+}
+
 
 if ($ProvisionOnly) {
     if (-not $env:GITHUB_ENV -or -not $env:GITHUB_RUN_ID) {

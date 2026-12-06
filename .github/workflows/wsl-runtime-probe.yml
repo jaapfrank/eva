@@ -6,6 +6,8 @@ on:
     paths:
       - '.github/workflows/wsl-runtime-probe.yml'
       - 'development/tools/test_wsl_runtime.ps1'
+      - 'development/tools/wsl_core_fixture.py'
+      - 'development/tools/compose_provider_fixture.py'
       - 'deploy/appliance/install-eva-wsl.ps1'
       - 'deploy/appliance/stage-fresh-wsl-install.sh'
       - 'deploy/appliance/run-wsl-firstboot.sh'
@@ -38,9 +40,9 @@ jobs:
         run: .\development\tools\test_wsl_runtime.ps1
 
   fresh-eva:
-    name: Fresh Eva install and pairing on WSL2
+    name: Fresh Eva install, pairing and native Core on WSL2
     runs-on: windows-2025
-    timeout-minutes: 26
+    timeout-minutes: 35
     steps:
       - name: Checkout without persistent credentials
         uses: actions/checkout@v4
@@ -58,7 +60,7 @@ jobs:
         timeout-minutes: 14
         shell: pwsh
         run: .\development\tools\test_wsl_runtime.ps1 -InstallOnly
-      - name: Confirm Windows can reach the installed Wizard and retain pairing after restart
-        timeout-minutes: 3
+      - name: Verify paired Wizard, native Core and PostgreSQL on WSL2
+        timeout-minutes: 12
         shell: pwsh
-        run: .\development\tools\test_wsl_runtime.ps1 -VerifyOnly
+        run: .\development\tools\test_wsl_runtime.ps1 -VerifyOnly -ActivateCore
