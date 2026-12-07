@@ -3639,10 +3639,11 @@ def test_live_bridge_deadline_does_not_promise_or_repeat_work(tmp_path, monkeypa
     calls = []
     release = Event()
 
-    def delayed(payload):
-        calls.append(payload["text"])
+    def delayed(text, *, audience_mode):
+        assert audience_mode == "guest"
+        calls.append(text)
         assert release.wait(timeout=3)
-        return {"reply_text": "Deze uitkomst kwam te laat."}
+        return "Deze uitkomst kwam te laat.", None
 
     def start_worker(*args, **kwargs):
         worker = Thread(*args, **kwargs)
@@ -3652,7 +3653,7 @@ def test_live_bridge_deadline_does_not_promise_or_repeat_work(tmp_path, monkeypa
     monkeypatch.setattr(setup, "threading", type("Threads", (), {
         "Thread": staticmethod(start_worker), "Lock": setup.threading.Lock, "Event": Event,
     }))
-    monkeypatch.setattr(svc, "handle_living_turn", delayed)
+    monkeypatch.setattr(svc, "_try_core_conversation_turn", delayed)
     token = _CURRENT_CODEX_VOICE_CALL.set(CodexVoiceCall("live-answer", lambda: None))
     try:
         assert svc._execute_codex_voice_delegation("Wat staat er nu in de planning?") == (
@@ -3669,7 +3670,8 @@ def test_live_bridge_deadline_does_not_promise_or_repeat_work(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize(("speaker_status", "shield", "audience"), (
-    ("", False, "owner"),
+    ("", False, "guest"),
+    ("household_voice_candidate", False, "guest"),
     ("unknown_voice", False, "guest"),
     ("", True, "guest"),
 ))
@@ -3685,7 +3687,9 @@ def test_spoken_turn_does_not_build_a_screen_before_calling_core(
         "core_alive": True, "core_ready": True, "dashboard_ready": True, "model_ready": True,
     })
     if speaker_status:
-        monkeypatch.setattr(svc, "_recent_live_speaker_match", lambda **_: {"status": speaker_status})
+        monkeypatch.setattr(svc, "_recent_live_speaker_match", lambda **_: {
+            "status": speaker_status, "member_id": "owner-jaap", "display_name": "Fixture-eigenaar",
+        })
     trace = []
     orig_health = svc._runtime_health
     orig_poll = svc.poll_telegram_magic_link
@@ -3714,7 +3718,10 @@ def test_spoken_turn_does_not_build_a_screen_before_calling_core(
     token = _CURRENT_CODEX_VOICE_CALL.set(CodexVoiceCall("local-fixture", lambda: None))
     utterance = "Doe de lampen in de keuken uit"
     try:
-        assert svc._execute_codex_voice_delegation(utterance) == "Core heeft een antwoord."
+        assert svc._execute_codex_voice_delegation(
+            utterance + "\n[Eerder in dit lopende spraakgesprek: private fixture from earlier speaker]"
+        ) == "Core heeft een antwoord."
     finally:
         _CURRENT_CODEX_VOICE_CALL.reset(token)
-    assert trace == ["ready", ("core", utterance, audience)]
+    assert trace == [("core", utterance, audience)]
+    assert not svc._stage_broadcast_events
