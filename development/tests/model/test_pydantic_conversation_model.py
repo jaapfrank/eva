@@ -1990,3 +1990,50 @@ def test_completed_commentary_cannot_admit_unknown_or_multiple_actions(tmp_path,
     with stream_conversation_text(deltas.append), pytest.raises(ConversationModelError):
         _generate(model, available_actions=(TOOL.name,))
     assert deltas == [] and len(requests) == 1
+
+
+@pytest.mark.parametrize("after_tool", (False, True))
+def test_wire_places_reusable_instructions_before_turn_context(tmp_path, monkeypatch, after_tool):
+    from dataclasses import replace
+    from itertools import takewhile
+
+    from eva.adapters.model.pydantic_conversation import _input_tokenizer
+    from eva.application.conversation import RecentConversationMessage
+
+    monkeypatch.setenv("EVA_CONVERSATION_TIMEZONE", "Europe/Amsterdam")
+    monkeypatch.delenv("EVA_MODEL_PROVIDER_DIRECTORY", raising=False)
+    model, _, requests, _ = _phase_transport_adapter(
+        tmp_path, monkeypatch, [("final_answer", ("Test.",))],
+    )
+    stamps = ("2026-10-25T00:55:00Z", "2026-10-25T01:05:00Z")
+    for idx, stamp in enumerate(stamps):
+        model.generate(
+            replace(_turn(f"message:prefix-{idx}"), occurred_at=stamp, text=f"Vraag {idx}"),
+            _identity(),
+            replace(_memory(), style_mirror=f"Stijlvariant {idx}"),
+            (RecentConversationMessage("user", f"Recente context {idx}", NOW),),
+            self_context=(f"Actuele taakcontext {idx}",),
+            available_actions=(TOOL.name,),
+            completed_action=RECEIPT if after_tool else None,
+        )
+    first, second = requests
+    assert first["tools"] == second["tools"]
+    assert first["prompt_cache_key"] == second["prompt_cache_key"]
+    local_times = ("2026-10-25T02:55:00+02:00", "2026-10-25T02:05:00+01:00")
+    for idx, (request, stamp, local) in enumerate(zip(requests, stamps, local_times, strict=True)):
+        instructions = request["instructions"]
+        assert f"Tijdstip van dit actuele bericht (UTC): {stamp}" in instructions
+        assert f"Europe/Amsterdam: {local}" in instructions
+        assert f"Stijlvariant {idx}" in instructions
+        assert f"Recente context {idx}" in instructions
+        assert f"Actuele taakcontext {idx}" in instructions
+        assert f"Vraag {idx}" in json.dumps(request["input"])
+        outputs = [item["call_id"] for item in request["input"] if item["type"] == "function_call_output"]
+        assert outputs == ([CALL.call_id] if after_tool else [])
+
+    tokenize = _input_tokenizer().encode_ordinary
+    shared = sum(1 for _ in takewhile(lambda pair: pair[0] == pair[1], zip(
+        tokenize(first["instructions"]), tokenize(second["instructions"]),
+    )))
+    # This fixture measures the raw instructions only, not the provider's cache.
+    assert shared >= 1024, shared

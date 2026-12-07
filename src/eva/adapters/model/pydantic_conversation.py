@@ -2775,13 +2775,13 @@ class PydanticConversationModel:
                     "merely because the person greets you; wait for an actual continuation request."
                 )
             if completed_action is not None and available_actions:
-                instructions += (
+                instructions = (
                     "\nGebruik de toolresultaten als bewijs. Als de opdracht nog niet "
                     "af is, kies de volgende aangeboden tool met argumenten die op "
                     "die resultaten steunen. Herhaal geen voltooide actie. Geef pas "
                     "een eindantwoord als het gevraagde klaar is of een concrete "
-                    "belemmering verdere uitvoering verhindert."
-                )
+                    "belemmering verdere uitvoering verhindert.\n"
+                ) + instructions
             if checkpoint_due:
                 instructions += (
                     "\nJe hebt meerdere lokale bronselecties gelezen sinds je laatste "
@@ -4994,8 +4994,6 @@ class PydanticConversationModel:
             "aanbod toe, tenzij daarom wordt gevraagd. Claim een handeling alleen met "
             "werkelijk bewijs.\n\n"
             f"{self._identity_instructions(identity)}"
-            f"{_live_eva_profile_instructions(memory)}"
-            f"{_live_hermes_working_memory_instructions(memory)}"
             f"Antwoord in maximaal {identity.maximum_reply_words} woorden. "
             "Een lagere, toepasselijke expliciete woordlimiet van deze persoon gaat "
             "voor deze algemene bovengrens. Houd ook expliciete opmaakverboden aan; "
@@ -5005,15 +5003,17 @@ class PydanticConversationModel:
             "Gebruik voor een herziening record_human_understanding met exact de nieuwste "
             "source_ref/evidence_ref als previous_source_ref/previous_evidence_ref en echte huidige "
             "tegeninformatie. Open werk en beloften staan afzonderlijk in de actuele eigen toestand."
-            f"{voice_preamble_guidance}\n\n"
+            f"{voice_preamble_guidance}{spoken_contract}"
+            f"{dynamic_action_guidance if completed_action is None else ''}\n\n"
+            f"{_live_eva_profile_instructions(memory)}"
+            f"{_live_hermes_working_memory_instructions(memory)}"
             f"{style_mirror_section}"
             f"Relevante herinneringen:\n{memories}\n\n"
             f"Jouw duurzame eigen toestand:\n{durable_self}\n\n"
             "Actuele brongebonden persoonscontext (alleen deze selectie; geen volledig profiel):\n"
             + json.dumps(person_context, ensure_ascii=False, separators=(",", ":")) + "\n\n"
             f"Recente gesprekstijdlijn:\n{recent}"
-            f"{dynamic_action_guidance}"
-            f"{spoken_contract}"
+            f"{dynamic_action_guidance if completed_action is not None else ''}"
         )
 
 
