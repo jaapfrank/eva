@@ -8405,25 +8405,25 @@ class ApplianceSetupService:
                             self._foreground_work.finish(handle)
             except (OSError, RuntimeError, ValueError):
                 return "Ik kan niet bevestigen wat er met je privéopdracht is gebeurd."
-        speaker_match = self._recent_live_speaker_match(max_age_s=28.0)
-        origin_client_id = self._get_active_voice_client()
-        no_reply = "Ik heb nog geen resultaat voor die opdracht."
-        done_ev = threading.Event()
+        # Outside an independently verified Pocket session, a live call is shared.
+        origin_client_id = self._get_active_voice_client() if call is None else None
+        no_reply, done_ev = "Ik heb nog geen resultaat voor die opdracht.", threading.Event()
         result_box: list[dict[str, Any]] = []
-        late = False
-        async_lock = threading.Lock()
+        late, async_lock = False, threading.Lock()
 
         def _worker() -> None:
             handle = self._foreground_work.begin()
             try:
-                res = self.handle_living_turn(
-                    {
-                        "text": clean[:1800],
-                        "channel": "🎙️ Live Gesprek",
-                        "speaker_match": speaker_match,
-                        "_voice_fast_only": True,
-                    }
-                )
+                if call is not None:
+                    # No old speaker's context or owner-only Wizard actions on a shared call.
+                    fresh = clean.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0].strip()
+                    reply, error = self._try_core_conversation_turn(fresh, audience_mode="guest")
+                    res = {"reply_text": reply, "ok": not error}
+                else:
+                    res = self.handle_living_turn({
+                        "text": clean[:1800], "channel": "🎙️ Live Gesprek", "_voice_fast_only": True,
+                        "speaker_match": self._recent_live_speaker_match(max_age_s=28.0),
+                    })
             except Exception:
                 res = {
                     "reply_text": "Sorry, er ging op de achtergrond even iets mis bij het uitvoeren.",
@@ -8438,7 +8438,7 @@ class ApplianceSetupService:
                 result_box.append(res)
                 is_async_followup = late
                 done_ev.set()
-            if not (res.get("coalesced_duplicate") or (call is not None and is_async_followup)):
+            if call is None and not res.get("coalesced_duplicate"):
                 self.record_stage_activity()
                 self._append_stage_broadcast_event(
                     {
