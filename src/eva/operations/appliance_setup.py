@@ -1433,10 +1433,9 @@ class ApplianceSetupService:
         self._sync_household_head_settings()
         self._refresh_core_identity_async()
         return {
-            "ok": True,
-            "language": lang_profile.code,
-            "short_code": lang_profile.short_code,
-            "label": lang_profile.label,
+            "ok": True, "language": lang_profile.code, "short_code": lang_profile.short_code, "label": lang_profile.label,
+            "native_name": lang_profile.native_name, "tts_voice": lang_profile.tts_voice,
+            "primer_assistant": lang_profile.primer_assistant_tpl.format(owner=state["profile"].get("owner_name") or "daar"),
             "supported_languages": list(SUPPORTED_LANGUAGES_PUBLIC),
         }
 
@@ -4616,11 +4615,11 @@ class ApplianceSetupService:
                 else self._integration_hub().get_family_board()
             ),
             "integrations": {
-                "services": self._integration_hub().list_services(),
-                "capabilities": self._integration_hub().list_capabilities(),
-                "knowledge_bank": self._integration_hub().list_knowledge_bank_items(),
-                "pending_request": self._integration_hub().get_pending_connection(),
-                "unifi_detected": self._probe_local_unifi_cached(),
+                "services": [] if is_guest_stage else self._integration_hub().list_services(),
+                "capabilities": [] if is_guest_stage else self._integration_hub().list_capabilities(),
+                "knowledge_bank": [] if is_guest_stage else self._integration_hub().list_knowledge_bank_items(),
+                "pending_request": None if is_guest_stage else self._integration_hub().get_pending_connection(),
+                "unifi_detected": {} if is_guest_stage else self._probe_local_unifi_cached(),
             },
             "realtime_voice": self._realtime_voice_status(state, codex_status),
             "main_display": self._main_display_status(state, base_origin=base_origin),
@@ -4646,51 +4645,23 @@ class ApplianceSetupService:
                 ),
                 "example_responses": list(character.get("example_responses") or []),
                 "presets": [
-                    {
-                        "preset_id": p.preset_id,
-                        "label": p.label,
-                        "tagline": p.tagline,
-                        "proactivity": p.proactivity,
-                        **sphere_themes.get(
-                            p.preset_id,
-                            {"color": "#38bdf8", "accent": "#10b981", "orb": p.label},
-                        ),
-                    }
+                    {"preset_id": p.preset_id, "label": p.label, "tagline": p.tagline, "proactivity": p.proactivity, **sphere_themes.get(p.preset_id, {"color": "#38bdf8", "accent": "#10b981", "orb": p.label})}
                     for p in CHARACTER_PRESETS
                 ],
             },
             "household": {
-                "owner_name": state["profile"].get("owner_name", "Jaap"),
-                "installation_name": state["profile"].get("installation_name", "Eva thuis"),
-                "language": resolve_language_profile(str(state["profile"].get("language") or "nl-NL")).code,
-                "supported_languages": list(SUPPORTED_LANGUAGES_PUBLIC),
-                "family_members": list(state["profile"].get("family_members") or []),
-                "members": members_out,
-                "custom_rules": user_rules,
-                "all_rules": all_rules,
-                "guest_mode_active": bool(state.get("guest_mode_active", False) or shield_active),
-                "privacy_shield_active": shield_active,
-                "privacy_shield_reason": shield_reason,
+                "owner_name": state["profile"].get("owner_name", "Jaap"), "installation_name": state["profile"].get("installation_name", "Eva thuis"),
+                "language": resolve_language_profile(str(state["profile"].get("language") or "nl-NL")).code, "supported_languages": list(SUPPORTED_LANGUAGES_PUBLIC),
+                "family_members": list(state["profile"].get("family_members") or []), "members": members_out, "custom_rules": user_rules, "all_rules": all_rules,
+                "guest_mode_active": bool(state.get("guest_mode_active", False) or shield_active), "privacy_shield_active": shield_active, "privacy_shield_reason": shield_reason,
             },
-            "discovered_devices": devices[:24],
-            "member_welcomes": welcome_summaries[:16],
-            "device_grants": self._device_grants_list(),
+            "discovered_devices": devices[:24], "member_welcomes": welcome_summaries[:16], "device_grants": self._device_grants_list(),
             "model": {
-                **state["model"],
-                "codex": codex_status,
+                **state["model"], "codex": codex_status, "configured_api_connections": connections,
                 "api_presets": [
-                    {
-                        "preset_id": p["preset_id"],
-                        "kind": p["kind"],
-                        "label": p["label"],
-                        "default_model": p["default_model"],
-                        "default_endpoint": p["default_endpoint"],
-                        "requires_api_key": p["requires_api_key"],
-                        "hint_nl": p["hint_nl"],
-                    }
+                    {"preset_id": p["preset_id"], "kind": p["kind"], "label": p["label"], "default_model": p["default_model"], "default_endpoint": p["default_endpoint"], "requires_api_key": p["requires_api_key"], "hint_nl": p["hint_nl"]}
                     for p in MODEL_PROVIDER_PRESETS
                 ],
-                "configured_api_connections": connections,
             },
         }
 
@@ -6824,68 +6795,89 @@ class ApplianceSetupService:
                 "Eva's spraakkern is nog even bezig met herstarten", status_code=503
             ) from exc
 
+    def _auto_resume_goal_nl(self, service_id: str, goal_nl: str) -> str:
+        if not goal_nl or self.dry_run_apply:
+            return ""
+        reply, _err = self._try_core_conversation_turn(
+            f"[Systeembevestiging: dienst '{service_id}' is zojuist veilig gekoppeld in de Kluis.] Rond nu het wachtende doel af: {goal_nl}"
+        )
+        return str(reply or "").strip()
+
+    def import_password_vault(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        from eva.operations.ha_headless_pairing import is_headless_ha_blocked
+        from eva.operations.vault_password_importer import execute_vault_import
+
+        if bool(self._load_state().get("guest_mode_active", False)) or is_headless_ha_blocked(self.runtime_root):
+            raise ApplianceSetupError("Kluis-import is vergrendeld tijdens gast-/visitemodus.", status_code=403)
+        try:
+            res = execute_vault_import(
+                self._integration_hub(),
+                raw_content=str(payload.get("content") or ""),
+                filename=str(payload.get("filename") or ""),
+                mode=str(payload.get("mode") or "preview"),
+                selected_ids=list(payload.get("selected_ids") or []) if isinstance(payload.get("selected_ids"), list) else (),
+                filter_query=str(payload.get("filter_query") or ""),
+                import_all=bool(payload.get("import_all", False)),
+            )
+        except PermissionError as exc:
+            raise ApplianceSetupError(str(exc), status_code=403) from exc
+        except ValueError as exc:
+            raise ApplianceSetupError(str(exc), status_code=400) from exc
+        if res.get("mode") == "import":
+            self._sync_household_head_settings()
+        return res
+
     def connect_universal_service(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Store credentials in AES-256-GCM PreLlmCredentialVault, live-probe, and update Eva's awareness."""
-        hub = self._integration_hub()
-        service_kind = str(payload.get("service_kind") or "rest_api")
-        base_url = str(payload.get("base_url") or "")
-        auth_mode = str(payload.get("auth_mode") or "api_key")
-        username = str(payload.get("username") or "")
-        secret = str(payload.get("secret") or "")
-        verify_tls = bool(payload.get("verify_tls", False))
+        """Store credentials in AES-256-GCM PreLlmCredentialVault or advance a headless HA Config Flow."""
+        from eva.operations.ha_headless_pairing import HeadlessHaPairingService, is_headless_ha_blocked
+
+        if bool(self._load_state().get("guest_mode_active", False)) or is_headless_ha_blocked(self.runtime_root):
+            raise ApplianceSetupError("Koppelen is vergrendeld tijdens gast-/visitemodus.", status_code=403)
+        hub, service_kind = self._integration_hub(), str(payload.get("service_kind") or "rest_api")
+        if service_kind == "ha_config_flow":
+            raw_fi = payload.get("flow_input")
+            try:
+                res_ha = HeadlessHaPairingService(self.runtime_root, hub=hub).start_or_advance_pairing(
+                    flow_id=str(payload.get("ha_flow_id") or ""),
+                    user_input=dict(raw_fi) if isinstance(raw_fi, Mapping) else {},
+                )
+            except (PermissionError, ValueError) as exc:
+                raise ApplianceSetupError(str(exc), status_code=400) from exc
+            st_ha = str(res_ha.get("status") or "")
+            if st_ha in {"paired", "already_configured"}:
+                sid_ha = str(payload.get("service_id") or f"ha_flow_{res_ha.get('handler') or 'device'}")
+                rg = str(res_ha.get("resumed_goal_nl") or "")
+                rr = self._auto_resume_goal_nl(sid_ha, rg) if (rg and payload.get("auto_resume_turn")) else ""
+                return {"ok": True, "status": st_ha, "service_id": sid_ha, "detail": str(res_ha.get("summary_nl") or ""), "resumed_goal_nl": rg, "resumed_reply": rr, "stage": self.living_stage_snapshot()}
+            if st_ha in {"awaiting_physical_button", "awaiting_screen_input"}:
+                return {"ok": True, "status": st_ha, "service_id": str(payload.get("service_id") or "ha_flow"), "detail": str(res_ha.get("summary_nl") or ""), "pending_request": res_ha.get("pending_request"), "stage": self.living_stage_snapshot()}
+            raise ApplianceSetupError(str(res_ha.get("summary_nl") or "Koppelen mislukt"))
+
+        base_url, auth_mode = str(payload.get("base_url") or ""), str(payload.get("auth_mode") or "api_key")
+        username, secret, verify_tls = str(payload.get("username") or ""), str(payload.get("secret") or ""), bool(payload.get("verify_tls", False))
         run_probe = not (self.dry_run_apply or bool(payload.get("skip_probe", False)))
         try:
             res = hub.save_and_verify_service(
-                service_id=str(payload.get("service_id") or ""),
-                title=str(payload.get("title") or ""),
-                service_kind=service_kind,
-                base_url=base_url,
-                auth_mode=auth_mode,
-                username=username,
-                secret=secret,
-                smtp_url=str(payload.get("smtp_url") or ""),
-                header_name=str(payload.get("header_name") or ""),
-                verify_tls=verify_tls,
-                run_probe=run_probe,
+                service_id=str(payload.get("service_id") or ""), title=str(payload.get("title") or ""), service_kind=service_kind,
+                base_url=base_url, auth_mode=auth_mode, username=username, secret=secret,
+                smtp_url=str(payload.get("smtp_url") or ""), header_name=str(payload.get("header_name") or ""), verify_tls=verify_tls, run_probe=run_probe,
             )
         except (ValueError, PermissionError, RuntimeError) as exc:
             raise ApplianceSetupError(str(exc)) from exc
-
         detail = str(res["summary_nl"])
-        if bool(payload.get("also_connect_unifi_pair", False)) and service_kind in {
-            "unifi_network",
-            "unifi_protect",
-        }:
-            sibling_kind = "unifi_protect" if service_kind == "unifi_network" else "unifi_network"
-            sibling_title = (
-                "UniFi Protect Camera's & Deurbel"
-                if sibling_kind == "unifi_protect"
-                else "UniFi Netwerk & Wi-Fi"
-            )
+        if bool(payload.get("also_connect_unifi_pair", False)) and service_kind in {"unifi_network", "unifi_protect"}:
+            sib_k = "unifi_protect" if service_kind == "unifi_network" else "unifi_network"
+            sib_t = "UniFi Protect Camera's & Deurbel" if sib_k == "unifi_protect" else "UniFi Netwerk & Wi-Fi"
             try:
-                sib_res = hub.save_and_verify_service(
-                    service_id=sibling_kind,
-                    title=sibling_title,
-                    service_kind=sibling_kind,
-                    base_url=base_url,
-                    auth_mode=auth_mode,
-                    username=username,
-                    secret=secret,
-                    verify_tls=verify_tls,
-                    run_probe=run_probe,
-                )
+                sib_res = hub.save_and_verify_service(service_id=sib_k, title=sib_t, service_kind=sib_k, base_url=base_url, auth_mode=auth_mode, username=username, secret=secret, verify_tls=verify_tls, run_probe=run_probe)
                 detail = f"{detail} Ook direct geactiveerd: {sib_res['summary_nl']}"
             except Exception:
                 pass
-
+        resumed_goal = hub.consume_completed_connection_goal(res["service_id"])
         hub.clear_pending_connection()
         self._sync_household_head_settings()
-        return {
-            "ok": True,
-            "service_id": res["service_id"],
-            "detail": detail,
-            "stage": self.living_stage_snapshot(),
-        }
+        resumed_reply = self._auto_resume_goal_nl(res["service_id"], resumed_goal) if (resumed_goal and payload.get("auto_resume_turn")) else ""
+        return {"ok": True, "status": "connected", "service_id": res["service_id"], "detail": detail, "resumed_goal_nl": resumed_goal, "resumed_reply": resumed_reply, "stage": self.living_stage_snapshot()}
 
     def remove_universal_service(self, service_id: str) -> dict[str, Any]:
         res = self._integration_hub().remove_service(service_id)
@@ -7680,20 +7672,19 @@ class ApplianceSetupService:
 
         fast_kind_used = ""
         if raw_text and not pure_local_preference and conjure_panel is None and not unknown_voice:
+            prev_fp_req = (self._integration_hub().get_pending_connection() or {}).get("requested_at")
             fast_hit = self._fastpath.try_fast_conversational_turn(
-                raw_text,
-                owner_name=speaker_nm,
-                current_task_id=turn_task_id or _stream_task_id,
-                guest_mode=bool(snap_now["household"].get("guest_mode_active", False)),
-                allow_home_assistant=not model_selects_home_action,
+                raw_text, owner_name=speaker_nm, current_task_id=turn_task_id or _stream_task_id,
+                guest_mode=bool(snap_now["household"].get("guest_mode_active", False)), allow_home_assistant=not model_selects_home_action,
             )
             if fast_hit is not None and fast_hit.get("reply_text"):
-                reply_text = str(fast_hit["reply_text"])
-                fast_kind_used = str(fast_hit.get("fastpath_kind") or "snelpad")
-                open_spatial_tab = fast_hit.get("open_spatial_tab")
-                navigate_url = fast_hit.get("navigate_url")
+                reply_text, fast_kind_used = str(fast_hit["reply_text"]), str(fast_hit.get("fastpath_kind") or "snelpad")
+                open_spatial_tab, navigate_url = fast_hit.get("open_spatial_tab"), fast_hit.get("navigate_url")
                 if isinstance(fast_hit.get("applied_changes"), list):
                     applied_changes.extend(fast_hit["applied_changes"])
+                pend_fp_after = self._integration_hub().get_pending_connection()
+                if pend_fp_after and pend_fp_after.get("requested_at") != prev_fp_req:
+                    conjure_panel, conjure_preset = "integrations", str(pend_fp_after.get("service_kind") or "auto")
                 if not bool(snap_now["household"].get("guest_mode_active", False)):
                     self.record_stage_activity()
                 snap_now = self.living_stage_snapshot(base_origin=base_origin)
@@ -9279,56 +9270,42 @@ class ApplianceSetupService:
                     q.put({"type": "final", **out})
                     return
 
-                fast_hit = self._fastpath.try_fast_conversational_turn(
-                    raw_text,
-                    owner_name=owner_nm,
-                    current_task_id=stream_task_id,
+                raw_sp_stream = payload.get("speaker_match")
+                sp_stream = dict(raw_sp_stream) if isinstance(raw_sp_stream, Mapping) else self._recent_live_speaker_match(max_age_s=28.0)
+                unknown_voice_s = isinstance(sp_stream, Mapping) and sp_stream.get("status") == "unknown_voice"
+                speaker_nm_s = (
+                    str(sp_stream["display_name"])
+                    if isinstance(sp_stream, Mapping) and sp_stream.get("status") == "household_voice_candidate" and sp_stream.get("display_name")
+                    else owner_nm
+                )
+                pend_before = self._integration_hub().get_pending_connection()
+                prev_req_at = (pend_before or {}).get("requested_at")
+
+                fast_hit = None if unknown_voice_s else self._fastpath.try_fast_conversational_turn(
+                    raw_text, owner_name=speaker_nm_s, current_task_id=stream_task_id,
                     guest_mode=bool(self._read_household_view().get("guest_mode_active", False)),
                 )
                 if fast_hit is not None and fast_hit.get("reply_text"):
                     reply_fast = str(fast_hit["reply_text"])
                     if stream_task_id:
-                        self._integration_hub().finish_task_entry(
-                            stream_task_id,
-                            status="completed",
-                            outcome=reply_fast,
-                            fastpath_kind=str(fast_hit.get("fastpath_kind") or "snelpad"),
-                        )
+                        self._integration_hub().finish_task_entry(stream_task_id, status="completed", outcome=reply_fast, fastpath_kind=str(fast_hit.get("fastpath_kind") or "snelpad"))
+                    pend_fp = self._integration_hub().get_pending_connection()
+                    fp_panel = "integrations" if (pend_fp and pend_fp.get("requested_at") != prev_req_at) else None
+                    fp_preset = str(pend_fp.get("service_kind") or "auto") if fp_panel and pend_fp else None
                     self.record_stage_activity()
                     q.put({"type": "delta", "text": reply_fast})
                     q.put({"type": "speech_clause", "text": reply_fast})
-                    q.put(
-                        {
-                            "type": "final",
-                            "ok": True,
-                            "reply_text": reply_fast,
-                            "fastpath_kind": fast_hit.get("fastpath_kind"),
-                            "latency_ms": fast_hit.get("latency_ms"),
-                            "applied_changes": list(fast_hit.get("applied_changes") or []),
-                            "conjure_panel": None,
-                            "conjure_preset": None,
-                            "open_spatial_tab": fast_hit.get("open_spatial_tab"),
-                            "navigate_url": fast_hit.get("navigate_url"),
-                            "close_live_session": bool(fast_hit.get("close_live_session")),
-                            "stage": self.living_stage_snapshot(base_origin=base_origin),
-                        }
-                    )
+                    q.put({
+                        "type": "final", "ok": True, "reply_text": reply_fast, "fastpath_kind": fast_hit.get("fastpath_kind"),
+                        "latency_ms": fast_hit.get("latency_ms"), "applied_changes": list(fast_hit.get("applied_changes") or []),
+                        "conjure_panel": fp_panel, "conjure_preset": fp_preset, "open_spatial_tab": fast_hit.get("open_spatial_tab"),
+                        "navigate_url": fast_hit.get("navigate_url"), "close_live_session": bool(fast_hit.get("close_live_session")),
+                        "stage": self.living_stage_snapshot(base_origin=base_origin),
+                    })
                     return
 
-                pend_before = self._integration_hub().get_pending_connection()
-                prev_req_at = (pend_before or {}).get("requested_at")
                 if stream_task_id:
-                    self._integration_hub().update_task_activity(
-                        stream_task_id,
-                        "🧠 Eva denkt na en voert direct de benodigde actie uit…",
-                    )
-
-                raw_sp_stream = payload.get("speaker_match")
-                sp_stream = (
-                    dict(raw_sp_stream)
-                    if isinstance(raw_sp_stream, Mapping)
-                    else self._recent_live_speaker_match(max_age_s=28.0)
-                )
+                    self._integration_hub().update_task_activity(stream_task_id, "🧠 Eva denkt na en voert direct de benodigde actie uit…")
                 guest_shield_stream = bool(self._load_state().get("guest_mode_active", False))
                 aud_mode_s, aud_mid_s = self._resolve_living_turn_audience(
                     sp_stream if isinstance(sp_stream, Mapping) else None,
@@ -9642,7 +9619,9 @@ class ApplianceSetupService:
         from eva.operations.doorbell_tts_ring import read_wall_proactive_alerts
 
         hub = self._integration_hub()
-        guest_on = bool(state.get("guest_mode_active", False))
+        from eva.operations.ha_headless_pairing import is_headless_ha_blocked
+
+        guest_on = bool(state.get("guest_mode_active", False)) or is_headless_ha_blocked(self.runtime_root)
         if not guest_on and os.name != "nt":
             try:
                 from eva.application.holostage import HoloStageManager
@@ -9651,11 +9630,12 @@ class ApplianceSetupService:
             except Exception:
                 pass
         if guest_on:
-            snap["events"], snap["family_board"], snap["automations"] = [], {}, []
+            snap["events"], snap["family_board"], snap["automations"], snap["pending_connection"] = [], {}, [], None
             if isinstance(snap.get("home_assistant"), dict):
                 snap["home_assistant"]["presence"], snap["home_assistant"]["calendars"] = [], []
         else:
             snap["automations"] = hub.list_scheduled_automations()
+            snap["pending_connection"] = hub.get_pending_connection()
         snap["live_tasks"] = merge_owner_core_work_into_live_tasks(hub.get_task_ledger(stage_only=True), guest_mode=guest_on)
         snap["proactive_alerts"] = [] if guest_on else read_wall_proactive_alerts(self._model_providers_dir(), since_ms=int(time.time() * 1000) - 90_000)
         return snap

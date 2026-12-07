@@ -289,7 +289,17 @@ def _atomic_write_json_0600(path: Path, payload: Mapping[str, Any]) -> None:
 
 
 def _is_guest_mode(runtime_root: Path) -> bool:
-    for cand in (runtime_root / "wizard" / "appliance-wizard-state.json", runtime_root / "appliance-wizard-state.json"):
+    from eva.data_paths import appliance_state_candidates
+
+    candidates = (
+        *appliance_state_candidates(runtime_root, include_legacy_workspace=False),
+        runtime_root / "wizard" / "appliance-state.json",
+        runtime_root / "private" / "appliance-state.json",
+        runtime_root / "appliance-state.json",
+        runtime_root / "wizard" / "appliance-wizard-state.json",
+        runtime_root / "appliance-wizard-state.json",
+    )
+    for cand in candidates:
         if cand.is_file():
             try:
                 d = json.loads(cand.read_text(encoding="utf-8"))

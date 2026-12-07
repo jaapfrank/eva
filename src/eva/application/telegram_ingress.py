@@ -28,6 +28,7 @@ _POCKET_CONFIRM_REDACTED = "[Pocket-bevestiging]"
 _INVITE_START = re.compile(r"^(?:/start(?:@[A-Za-z0-9_]+)?\s+)?inv_[A-Za-z0-9_-]{16,80}$")
 _INVITE_START_REDACTED = "/start [uitnodiging-ingewisseld]"
 _INVITE_TOKEN_INLINE = re.compile(r"inv_[A-Za-z0-9_-]{16,80}")
+_VAULT_FILL_TOKEN_INLINE = re.compile(r"vlt_[A-Za-z0-9_-]{16,80}")
 _KLUIS_SECRET = re.compile(r"^/(?:kluis|wachtwoord)(?:@[A-Za-z0-9_]+)?(?:\s+|$)", re.I)
 _KLUIS_SECRET_REDACTED = "/kluis [geheim]"
 PocketDecision = Literal["approved", "denied", "invalid"]
@@ -278,6 +279,8 @@ class TelegramIngressWorker:
         draft_clock: Callable[[], float] = monotonic,
         pocket_confirmation: Callable[[TelegramInboundMessage, str], PocketDecision] | None = None,
         person_directory: Any | None = None,
+        pending_vault_marker_reader: Callable[[], str] | None = None,
+        pending_vault_link_provider: Callable[[str, str], str | None] | None = None,
     ) -> None:
         if delegated_work_commands is not None and (
             tenant_id is None or installation_id is None
@@ -298,6 +301,8 @@ class TelegramIngressWorker:
         self._draft_clock = draft_clock
         self._pocket_confirmation = pocket_confirmation
         self._person_directory = person_directory
+        self._pending_vault_marker_reader = pending_vault_marker_reader
+        self._pending_vault_link_provider = pending_vault_link_provider
         self._next_draft_at = 0.0
         self._active_lock = Lock()
         self._active_reply: tuple[TelegramInboundMessage, str, MemoryAudience] | None = None
@@ -391,6 +396,13 @@ class TelegramIngressWorker:
                 message = replace(message, text=_INVITE_START_REDACTED)
             elif is_secret_slash:
                 message = replace(message, text=_KLUIS_SECRET_REDACTED)
+            elif message.text is not None:
+                scrubbed_in = _VAULT_FILL_TOKEN_INLINE.sub(
+                    "vlt_[REDACTED]",
+                    _INVITE_TOKEN_INLINE.sub("inv_[REDACTED]", message.text),
+                )
+                if scrubbed_in != message.text:
+                    message = replace(message, text=scrubbed_in)
 
             principal_id, identity_conflict = self._resolve_principal(message)
             if confirmation is not None and (
@@ -513,6 +525,16 @@ class TelegramIngressWorker:
                             audience=audience,
                         )
                     )
+                    v_before = (
+                        self._pending_vault_marker_reader()
+                        if (
+                            reply is None
+                            and audience.kind == "private_person"
+                            and self._pending_vault_marker_reader is not None
+                        )
+                        else ""
+                    )
+                    had_reply_before_core = reply is not None
                     reply = (
                         reply
                         if reply is not None
@@ -524,7 +546,23 @@ class TelegramIngressWorker:
                     self._store.fail_processing(job, error, now=self._now())
                     return "processing_failed"
                 outgoing_text = reply.text
-                stored_text = _INVITE_TOKEN_INLINE.sub("inv_[REDACTED]", reply.text)
+                if (
+                    not had_reply_before_core
+                    and audience.kind == "private_person"
+                    and self._pending_vault_link_provider is not None
+                ):
+                    try:
+                        v_link = self._pending_vault_link_provider(principal_id, v_before)
+                        if v_link:
+                            suffix = f"\n\n🔐 Vul de gegevens veilig in via deze eenmalige thuislink (10 min geldig):\n{v_link}"
+                            if len(outgoing_text) + len(suffix) <= TELEGRAM_MAXIMUM_TEXT_CHARACTERS:
+                                outgoing_text = outgoing_text + suffix
+                    except Exception:
+                        pass
+                stored_text = _VAULT_FILL_TOKEN_INLINE.sub(
+                    "vlt_[REDACTED]",
+                    _INVITE_TOKEN_INLINE.sub("inv_[REDACTED]", reply.text),
+                )
                 stored_reply = (
                     reply
                     if stored_text == reply.text

@@ -311,6 +311,61 @@ def _pocket_confirmation_handler(
     return handle
 
 
+def _detect_lan_appliance_origin() -> str:
+    explicit = os.environ.get("EVA_APPLIANCE_PUBLIC_ORIGIN", "").strip().rstrip("/")
+    if explicit.startswith(("http://", "https://")):
+        return explicit
+    import socket
+
+    host = "127.0.0.1"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 80))
+            cand = s.getsockname()[0]
+            if cand and not cand.startswith("127."):
+                host = cand
+    except OSError:
+        pass
+    https_port = os.environ.get("EVA_WIZARD_HTTPS_PORT", "8766").strip() or "8766"
+    return f"https://{host}:{https_port}"
+
+
+def _pending_vault_callbacks() -> tuple[Callable[[], str], Callable[[str, str], str | None]]:
+    from eva.data_paths import appliance_state_candidates, runtime_data_dir
+    from eva.operations.mcp_plugins.common import read_private_json
+    from eva.operations.vault_fill_link import mint_pending_vault_fill_link
+
+    def _read_marker() -> str:
+        rt = runtime_data_dir()
+        doc = read_private_json(rt / "work" / "model-providers" / "pending-connection.json", {})
+        return f"{doc.get('service_id','')}:{doc.get('requested_at','')}" if isinstance(doc, dict) else ""
+
+    def _mint_if_owner(principal_id: str, before_marker: str) -> str | None:
+        rt = runtime_data_dir()
+        owner_pid = (
+            os.environ.get("EVA_DELEGATED_WORK_OWNER_PRINCIPAL_ID", "").strip()
+            or os.environ.get("EVA_RUNTIME_PRINCIPAL_ID", "").strip()
+        )
+        if not owner_pid:
+            for st_p in appliance_state_candidates(rt, include_legacy_workspace=False):
+                if st_p.is_file():
+                    try:
+                        import json
+
+                        owner_pid = str((json.loads(st_p.read_text(encoding="utf-8")).get("ids") or {}).get("principal_id") or "").strip()
+                        break
+                    except Exception:
+                        pass
+        if not owner_pid or principal_id != owner_pid:
+            return None
+        after_marker = _read_marker()
+        if not after_marker or after_marker == ":" or after_marker == before_marker:
+            return None
+        return mint_pending_vault_fill_link(rt, base_origin=_detect_lan_appliance_origin())
+
+    return _read_marker, _mint_if_owner
+
+
 def _compose_worker(
     *,
     engine: sa.Engine,
@@ -365,6 +420,8 @@ def _compose_worker(
             )
         ),
         person_directory=person_directory,
+        pending_vault_marker_reader=_pending_vault_callbacks()[0],
+        pending_vault_link_provider=_pending_vault_callbacks()[1],
     )
 
 
