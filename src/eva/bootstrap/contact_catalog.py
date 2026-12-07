@@ -36,11 +36,11 @@ def discoverable_contact_actions(provider_settings):
     autonomy = providers.get("mcp_autonomy")
     if gateway is None or getattr(autonomy, "configured_catalog", None) != gateway:
         return ()
-    deferred = [
-        spec.descriptor.name
-        for spec in gateway.specs
-        if spec.descriptor.name not in _ALWAYS_VISIBLE_APPLIANCE_TOOLS
-    ]
+    names = tuple(spec.descriptor.name for spec in gateway.specs)
+    visible = _ALWAYS_VISIBLE_APPLIANCE_TOOLS
+    if "read_personal_source" not in names:
+        visible = visible | {"build_and_run_capability"}
+    deferred = [name for name in names if name not in visible]
     if "home_assistant" in providers or "procedure_references" in providers:
         deferred.extend(_DEFERRED_SECONDARY_HA_AND_PROC_TOOLS)
     return tuple(deferred)
