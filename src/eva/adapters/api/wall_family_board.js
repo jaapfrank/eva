@@ -1,6 +1,3 @@
-"""Inline widget script for the paired Eva wall dashboard."""
-
-WALL_FAMILY_BOARD_JS = r"""
   function renderGroceriesWidget(card, wItem, icon) {
     const items = snapshot.family_board?.groceries || [];
     card.innerHTML = `<div class="widget-head"><div class="widget-title">${icon} ${escapeHtml(wItem.title)} (${items.filter((x) => !x.done).length})</div></div>`;
@@ -59,5 +56,3 @@ WALL_FAMILY_BOARD_JS = r"""
       return true;
     } catch (_err) { showEvaReply('Wijziging niet bevestigd. Controleer de verbinding.'); return false; }
   }
-
-"""

@@ -45,6 +45,7 @@ jobs:
       - name: Inline JavaScript syntax check (node --check)
         run: |
           uv run --no-project --python 3.12 python development/tools/check_inline_js.py
+          node --check src/eva/adapters/api/wall_family_board.js
 
       - name: Critical Ruff check (syntax & undefined names)
         env:

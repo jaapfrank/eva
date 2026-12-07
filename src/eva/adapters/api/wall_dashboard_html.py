@@ -8,7 +8,7 @@ live sync with Eva's `beheer_wandscherm` & `beheer_gezinsbord`, and direct touch
 
 from __future__ import annotations
 
-from eva.adapters.api.wall_family_board_js import WALL_FAMILY_BOARD_JS
+from pathlib import Path
 
 WALL_DASHBOARD_HTML = """<!doctype html>
 <html lang="nl">
@@ -2929,4 +2929,4 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 </script>
 </body>
 </html>
-""".replace("/* EVA_WALL_FAMILY_BOARD */", WALL_FAMILY_BOARD_JS)
+""".replace("/* EVA_WALL_FAMILY_BOARD */", Path(__file__).with_name("wall_family_board.js").read_text(encoding="utf-8"))
