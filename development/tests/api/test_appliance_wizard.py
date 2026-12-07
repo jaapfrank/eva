@@ -3605,6 +3605,9 @@ def test_live_bridge_keeps_delayed_source_answer_in_same_turn(tmp_path, monkeypa
     lease = bridge.new_worker()
     lease.activate("live-answer", is_worker_alive=lambda: True, lifetime_seconds=10)
     address = urlsplit(bridge.ensure_started())
+    server = bridge._server
+    assert server is not None
+    assert address.hostname is not None
     conn = http.client.HTTPConnection(address.hostname, address.port, timeout=5)
     try:
         conn.request("POST", "/v1/responses", json.dumps({
@@ -3620,8 +3623,8 @@ def test_live_bridge_keeps_delayed_source_answer_in_same_turn(tmp_path, monkeypa
     finally:
         conn.close()
         lease.revoke()
-        bridge._server.shutdown()
-        bridge._server.server_close()
+        server.shutdown()
+        server.server_close()
 
 
 def test_live_bridge_deadline_does_not_promise_or_repeat_work(tmp_path, monkeypatch):
