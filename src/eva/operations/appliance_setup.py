@@ -126,6 +126,7 @@ HINDSIGHT_IMAGES_BY_ARCH = {
 _MAX_PAIRING_ATTEMPTS = 5
 _PAIRING_WINDOW_SECONDS = 60.0
 _SESSION_TTL_SECONDS = 12 * 3600
+_LIVE_CORE_REPLY_SECONDS = 15.0
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _URL_RE = re.compile(r"https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+")
 _DEVICE_CODE_RE = re.compile(r"\b[A-Z0-9]{4,5}-[A-Z0-9]{4,5}\b")
@@ -7052,8 +7053,9 @@ class ApplianceSetupService:
         if not raw_text and not clicked_preset and not complete_awakening:
             raise ApplianceSetupError("zeg of typ iets tegen Eva, of kies een karakterbol")
 
+        model_selects_home_action = bool(payload.get("_voice_fast_only", False))
         turn_task_id = ""
-        if not _stream_task_id and self._should_log_as_task(raw_text):
+        if not model_selects_home_action and not _stream_task_id and self._should_log_as_task(raw_text):
             turn_task_id = self._integration_hub().start_task_entry(prompt=raw_text)
 
         # 0. Pre-LLM AES-256-GCM Vault interception (/kluis <id> <geheim> NEVER touches LLM or logs!)
@@ -7121,9 +7123,7 @@ class ApplianceSetupService:
         state = self._load_state()
         char = self._load_character()
 
-        # Instant FastPath short-circuit BEFORE 2-3x slow living_stage_snapshot() probes (#66)
         fast_guest = bool(state.get("guest_mode_active", False))
-        model_selects_home_action = bool(payload.get("_voice_fast_only", False))
         if (
             raw_text
             and len(raw_text.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0]) <= 280
@@ -7173,7 +7173,7 @@ class ApplianceSetupService:
                         "voice_enrolled": False,
                         "speaker_match": passed_spk,
                     }
-                    if not bool(payload.get("_voice_fast_only", False)):
+                    if not model_selects_home_action:
                         out_early["stage"] = self.living_stage_snapshot(base_origin=base_origin)
                     return out_early
 
@@ -7792,7 +7792,7 @@ class ApplianceSetupService:
             "navigate_url": locals().get("navigate_url"),
             "voice_enrolled": voice_res is not None,
             "speaker_match": speaker_match,
-            "stage": self.living_stage_snapshot(base_origin=base_origin),
+            **({} if model_selects_home_action else {"stage": self.living_stage_snapshot(base_origin=base_origin)}),
         }
 
     # ------------------------------------------------------------------
@@ -8388,7 +8388,7 @@ class ApplianceSetupService:
             conn.close()
 
     def _execute_codex_voice_delegation(self, text: str) -> str:
-        """Bridge Codex v3 WebRTC voice delegation into FastPath + Living Core with `<2.6s` async spoken ack."""
+        """Return the Core answer on the same live call; a wait does not admit a task."""
         clean = str(text or "").strip()
         if not clean:
             return "Sorry, ik verstond je net niet helemaal. Kun je dat nog eens zeggen?"
@@ -8411,7 +8411,7 @@ class ApplianceSetupService:
         no_reply = "Ik heb nog geen resultaat voor die opdracht."
         done_ev = threading.Event()
         result_box: list[dict[str, Any]] = []
-        handed_off_async = False
+        late = False
         async_lock = threading.Lock()
 
         def _worker() -> None:
@@ -8437,10 +8437,9 @@ class ApplianceSetupService:
             reply_txt = (str(res.get("reply_text") or "").strip() or no_reply)
             with async_lock:
                 result_box.append(res)
-                is_async_followup = handed_off_async
+                is_async_followup = late
                 done_ev.set()
-
-            if not res.get("coalesced_duplicate"):
+            if not (res.get("coalesced_duplicate") or (call is not None and is_async_followup)):
                 self.record_stage_activity()
                 self._append_stage_broadcast_event(
                     {
@@ -8461,16 +8460,14 @@ class ApplianceSetupService:
                 )
 
         threading.Thread(target=_worker, daemon=True, name="eva-voice-core-turn").start()
-        fast_window_s = float(os.environ.get("EVA_VOICE_FAST_ACK_SECONDS", "4.5"))
-        if done_ev.wait(timeout=max(0.4, fast_window_s)):
-            res_done = result_box[0] if result_box else {}
-            return (str(res_done.get("reply_text") or "").strip() or no_reply)
-
+        budget = _LIVE_CORE_REPLY_SECONDS if call is not None else max(0.4, float(os.environ.get("EVA_VOICE_FAST_ACK_SECONDS", "4.5")))
+        done_ev.wait(timeout=budget)
         with async_lock:
             if result_box:
                 return (str(result_box[0].get("reply_text") or "").strip() or no_reply)
-            handed_off_async = True
-
+            late = True
+        if call is not None:
+            return "Ik kreeg niet op tijd antwoord. Ik kan niet bevestigen wat er is gelukt."
         return "Ik pak het meteen voor je op en laat het je zo horen zodra het klaar is!"
 
     def check_wake_audio(self, payload: Mapping[str, Any]) -> dict[str, Any]:

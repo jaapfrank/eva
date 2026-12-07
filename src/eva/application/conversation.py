@@ -1316,7 +1316,9 @@ class LivingConversation:
                 "answer as history instead. If fresh verification fails, say which information "
                 "you cannot verify now; never report an earlier value as the current one. Use the "
                 "most specific available authorized connector, and never send private state "
-                "queries to a public lookup.")
+                "queries to a public lookup. A short read from an authorized source, including "
+                "calendar, inbox or household state, is not background work. Answer from the "
+                "result, ask for a missing detail or name the access problem in this turn.")
         provider_instructions = getattr(self._actions, "conversation_instructions", None)
         if callable(provider_instructions):
             self_context = (*self_context, *provider_instructions(turn, available_names))

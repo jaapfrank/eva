@@ -2036,11 +2036,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               wire.turnHadDelegation = true;
               wire.lastDelegationAtMs = Date.now();
               evaThinkingNow = true;
-              setBackgroundStatusBanner('⏳ Eva voert je opdracht uit…');
+              setBackgroundStatusBanner('⏳ Eva zoekt het uit…');
               refreshStage().catch(() => {});
               if (sess) {
                 touchConversationActivity();
-                $('eva-subtitle').textContent = '⏳ Eva voert je opdracht uit in huis, geheugen & tools…';
+                $('eva-subtitle').textContent = '⏳ Eva zoekt het uit…';
               }
               if (wire.delegationWatchdog) clearTimeout(wire.delegationWatchdog);
               const delegationStartedAt = Date.now();
