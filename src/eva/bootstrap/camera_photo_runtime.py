@@ -72,15 +72,16 @@ SEND_CAMERA_PHOTO = ConversationToolDescriptor(
         "de camera?', 'Kijk eens bij de voordeur/tuin/oprit/keuken'). "
         "ALWAYS call operation='inspect_all_cameras' when the owner asks to check OTHER cameras ('Kun je de andere "
         "camera\\'s bekijken?', 'En de overige camera\\'s?') or ALL cameras ('Geef een overzicht van alle camera\\'s'). "
-        "Use operation='send_photo' when the owner asks to send/attach a photo, and operation='list_snapshots' to list "
-        "available cameras and recent camera observations."
+        "Use operation='send_photo' when the owner asks to send/attach a photo, operation='enroll_face' when the owner "
+        "asks to remember/register someone's face via a camera (e.g. 'Onthoud mijn gezicht via de voordeurcamera'), "
+        "and operation='list_snapshots' to list available cameras and recent camera observations."
     ),
     input_schema={
         "type": "object",
         "properties": {
             "operation": {
                 "type": "string",
-                "enum": ["send_photo", "list_snapshots", "inspect_camera", "inspect_all_cameras"],
+                "enum": ["send_photo", "list_snapshots", "inspect_camera", "inspect_all_cameras", "enroll_face"],
             },
             "source_mode": {
                 "type": ["string", "null"],
@@ -90,6 +91,8 @@ SEND_CAMERA_PHOTO = ConversationToolDescriptor(
             "area_or_hint": {"type": ["string", "null"], "maxLength": 120},
             "snapshot_id_or_sha256": {"type": ["string", "null"], "maxLength": 80},
             "prompt": {"type": ["string", "null"], "maxLength": 280},
+            "person_name": {"type": ["string", "null"], "maxLength": 64},
+            "person_role": {"type": ["string", "null"], "maxLength": 32},
         },
         "required": ["operation"],
         "additionalProperties": False,
@@ -550,11 +553,13 @@ class CameraPhotoConversationActions:
             "area_or_hint",
             "snapshot_id_or_sha256",
             "prompt",
+            "person_name",
+            "person_role",
         }
         if "operation" not in args or not set(args).issubset(allowed_keys):
             raise ConversationActionInputRejected(("operation",))
         op = args.get("operation")
-        if op not in ("send_photo", "list_snapshots", "inspect_camera", "inspect_all_cameras"):
+        if op not in ("send_photo", "list_snapshots", "inspect_camera", "inspect_all_cameras", "enroll_face"):
             raise ConversationActionInputRejected(("operation",))
 
         buf = self._buffer_factory()
@@ -568,6 +573,42 @@ class CameraPhotoConversationActions:
         mode = str(args.get("source_mode") or "auto").strip()
         if mode not in ("auto", "recent_event", "live"):
             raise ConversationActionInputRejected(("source_mode",))
+
+        if op == "enroll_face":
+            if is_hh_member:
+                raise ConversationConflict("Alleen het gezinshoofd mag gezichtsprofielen registreren")
+            person_nm = str(args.get("person_name") or "").strip()
+            if not person_nm:
+                raise ConversationActionInputRejected(("person_name",))
+            all_cams = self._discover_all_cameras()
+            if not all_cams:
+                return ConversationActionReceipt(
+                    call,
+                    {"status": "unavailable", "reason": "Geen gekoppelde camera's gevonden voor gezichtsregistratie."},
+                )
+            try:
+                from eva.operations.local_face_enrollment import LocalFaceEnrollmentStore
+
+                snap_f, area_lbl = self._capture_any_camera(all_cams, camera_entity_id=cam_id, area_or_hint=hint or "voordeur")
+                role_arg = str(args.get("person_role") or "bekende").strip()
+                enrolled = LocalFaceEnrollmentStore().enroll_photo(
+                    person_or_member_id=person_nm,
+                    image_bytes=snap_f.data,
+                    default_role=role_arg,
+                )
+                return ConversationActionReceipt(
+                    call,
+                    {
+                        "status": "verified",
+                        "camera_label": area_lbl,
+                        "enrolled": enrolled,
+                    },
+                )
+            except Exception as exc_f:
+                return ConversationActionReceipt(
+                    call,
+                    {"status": "unavailable", "reason": f"Gezicht kon niet worden geregistreerd ({exc_f})."},
+                )
 
         if op == "list_snapshots":
             return ConversationActionReceipt(
@@ -655,19 +696,32 @@ class CameraPhotoConversationActions:
                         source_kind="live_owner_inspect",
                         now=now,
                     )
+                    recognized_people: list[str] = []
+                    try:
+                        from eva.operations.local_face_enrollment import LocalFaceEnrollmentStore
+
+                        f_res = LocalFaceEnrollmentStore().analyze_image_bytes(snap_single.data)
+                        recognized_people = [
+                            str(f["person_label"])
+                            for f in (f_res.get("faces") or [])
+                            if f.get("status") == "known_candidate" and f.get("person_label")
+                        ]
+                    except Exception:
+                        recognized_people = []
+                    obs_entry: dict[str, Any] = {
+                        "camera_entity_id": snap_single.entity_id,
+                        "camera_label": area_lbl,
+                        "summary_nl": vis_rec.summary_nl,
+                        "captured_at": meta_s["captured_at"],
+                    }
+                    if recognized_people:
+                        obs_entry["recognized_people"] = recognized_people
                     return ConversationActionReceipt(
                         call,
                         {
                             "status": "verified",
                             "inspected_count": 1,
-                            "observations": [
-                                {
-                                    "camera_entity_id": snap_single.entity_id,
-                                    "camera_label": area_lbl,
-                                    "summary_nl": vis_rec.summary_nl,
-                                    "captured_at": meta_s["captured_at"],
-                                }
-                            ],
+                            "observations": [obs_entry],
                             "available_cameras": all_cams,
                         },
                     )

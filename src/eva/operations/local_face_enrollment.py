@@ -1,0 +1,280 @@
+"""0600 SQLite `faces.db` enrollment & recognition store against `PersonDirectory` (#191)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+import os
+from pathlib import Path
+import re
+import sqlite3
+import struct
+import threading
+from typing import Any
+
+from eva.adapters.connectors.local_face_identity import (
+    EnrolledFaceProfile,
+    match_face,
+    read_enrolled_profiles,
+)
+from eva.application.household_head_settings import HouseholdHeadSettings
+from eva.data_paths import model_provider_dir
+from eva.operations.local_arcface_onnx import (
+    LocalArcFaceEngine,
+    PINNED_MODEL_HASHES,
+    get_shared_arcface_engine,
+    resolve_pinned_buffalo_models,
+)
+
+
+class LocalFaceEnrollmentStore:
+    """Manages `0o600` `faces.db` enrollment & local camera face matching against `PersonDirectory`."""
+
+    def __init__(
+        self,
+        directory: Path | str | None = None,
+        *,
+        household_settings: HouseholdHeadSettings | None = None,
+        model_root: Path | str | None = None,
+    ) -> None:
+        self.directory = Path(directory) if directory is not None else model_provider_dir()
+        self.db_path = self.directory / "faces.db"
+        self.household_settings = household_settings or HouseholdHeadSettings(self.directory)
+        self.model_root = model_root
+        self._write_lock = threading.Lock()
+
+    def _chmod_db_files(self) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{self.db_path}{suffix}")
+            if p.is_file():
+                try:
+                    os.chmod(p, 0o600)
+                except OSError:
+                    pass
+
+    def _ensure_schema(self) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(self.db_path), flags, 0o600)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        with sqlite3.connect(self.db_path, timeout=5.0) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS faces ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "person TEXT NOT NULL, "
+                "vec BLOB NOT NULL, "
+                "quality REAL, "
+                "backend TEXT NOT NULL DEFAULT 'arcface', "
+                "active INTEGER NOT NULL DEFAULT 1, "
+                "member_id TEXT, "
+                "created_at TEXT)"
+            )
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(faces)").fetchall()}
+            if "member_id" not in cols:
+                conn.execute("ALTER TABLE faces ADD COLUMN member_id TEXT")
+            if "created_at" not in cols:
+                conn.execute("ALTER TABLE faces ADD COLUMN created_at TEXT")
+            conn.commit()
+        self._chmod_db_files()
+
+    def resolve_or_create_person(self, person_or_member_id: str, *, default_role: str = "bekende") -> dict[str, Any]:
+        if (default_role or "").strip().lower() == "gast":
+            raise PermissionError("Tijdelijke gasten worden niet biometrisch opgeslagen")
+        clean = re.sub(r"\s+", " ", (person_or_member_id or "").strip())[:64]
+        if not clean:
+            raise ValueError("Geef een naam of persoons-ID op voor gezichtsherkenning")
+        st = self.household_settings.status()
+        norm = clean.casefold()
+        for m in st.get("members") or []:
+            if not isinstance(m, dict) or m.get("status") != "active":
+                continue
+            if norm in {str(m.get("member_id") or "").casefold(), str(m.get("display_name") or "").casefold()}:
+                if m.get("role") == "gast":
+                    raise PermissionError("Tijdelijke gasten worden niet biometrisch opgeslagen")
+                return m
+        role_norm = default_role if default_role in {"gezin", "familie_extern", "bekende"} else "bekende"
+        updated = self.household_settings.update_member_or_invite(
+            action="upsert_member",
+            target="",
+            role=role_norm,  # type: ignore[arg-type]
+            display_name=clean,
+            notes="Gezicht lokaal geregistreerd",
+        )
+        for m in updated.get("members") or []:
+            if isinstance(m, dict) and str(m.get("display_name") or "").casefold() == norm:
+                return m
+        raise RuntimeError("Persoon kon niet in PersonDirectory worden opgeslagen")
+
+    def enroll_embedding(
+        self,
+        *,
+        person_or_member_id: str,
+        embedding: list[float] | tuple[float, ...],
+        quality: float = 0.85,
+        default_role: str = "bekende",
+    ) -> dict[str, Any]:
+        member = self.resolve_or_create_person(person_or_member_id, default_role=default_role)
+        profile = EnrolledFaceProfile(str(member["display_name"]), tuple(embedding), float(quality))
+        blob = struct.pack("<512f", *profile.vector)
+        now_iso = datetime.now(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with self._write_lock:
+            self._ensure_schema()
+            with sqlite3.connect(self.db_path, timeout=5.0) as conn:
+                conn.execute(
+                    "INSERT INTO faces (person, vec, quality, backend, active, member_id, created_at) "
+                    "VALUES (?, ?, ?, 'arcface', 1, ?, ?)",
+                    (str(member["display_name"]), blob, round(float(quality), 4), str(member["member_id"]), now_iso),
+                )
+                rows = conn.execute(
+                    "SELECT id FROM faces WHERE backend='arcface' AND coalesce(active,1)!=0 "
+                    "AND (member_id=? OR lower(person)=lower(?)) ORDER BY id DESC",
+                    (str(member["member_id"]), str(member["display_name"])),
+                ).fetchall()
+                if len(rows) > 12:
+                    conn.executemany("DELETE FROM faces WHERE id=?", [(int(r[0]),) for r in rows[12:]])
+                total_active = min(12, len(rows))
+                conn.commit()
+            self._chmod_db_files()
+        return {
+            "ok": True,
+            "member_id": str(member["member_id"]),
+            "display_name": str(member["display_name"]),
+            "role": str(member["role"]),
+            "samples": total_active,
+            "quality": round(float(quality), 3),
+            "cloud_storage": False,
+        }
+
+    def enroll_photo(
+        self,
+        *,
+        person_or_member_id: str,
+        image_bytes: bytes,
+        default_role: str = "bekende",
+    ) -> dict[str, Any]:
+        engine = get_shared_arcface_engine(self.model_root)
+        if engine is None:
+            raise RuntimeError("Lokale gezichtsmodellen (buffalo_l ONNX) zijn nog niet beschikbaar op deze installatie")
+        faces = engine.extract_faces(image_bytes, det_thresh=0.52, max_faces=4)
+        valid = [f for f in faces if int(f["oppervlak"]) >= 1100 and float(f["det_score"]) >= 0.55]
+        if not valid:
+            raise ValueError("Geen scherp gezicht herkend op deze foto — kijk recht in de camera met voldoende licht")
+        if len(valid) > 1 and int(valid[1]["oppervlak"]) > int(valid[0]["oppervlak"]) * 0.45:
+            raise ValueError("Meerdere gezichten zichtbaar op de foto — gebruik een foto met één persoon in beeld")
+        chosen = valid[0]
+        qual = round(
+            min(1.0, 0.45 * float(chosen["det_score"]) + 0.30 * float(chosen["sharpness"]) + 0.25 * float(chosen["frontal_pose"])),
+            4,
+        )
+        return self.enroll_embedding(
+            person_or_member_id=person_or_member_id,
+            embedding=chosen["embedding"],
+            quality=qual,
+            default_role=default_role,
+        )
+
+    def delete_person_faces(self, person_or_member_id: str) -> int:
+        clean = (person_or_member_id or "").strip()
+        if not clean or not self.db_path.is_file():
+            return 0
+        with self._write_lock:
+            with sqlite3.connect(self.db_path, timeout=5.0) as conn:
+                cur = conn.execute(
+                    "DELETE FROM faces WHERE lower(coalesce(member_id,''))=lower(?) OR lower(person)=lower(?)",
+                    (clean, clean),
+                )
+                conn.commit()
+                removed = int(cur.rowcount or 0)
+            self._chmod_db_files()
+            return removed
+
+    def status_summary(self) -> dict[str, Any]:
+        counts: dict[str, int] = {}
+        if self.db_path.is_file():
+            try:
+                profiles, _ = read_enrolled_profiles(self.db_path)
+                for p in profiles:
+                    key = p.person_label.casefold()
+                    counts[key] = counts.get(key, 0) + 1
+            except Exception:
+                counts = {}
+        st = self.household_settings.status()
+        people_out = [
+            {
+                "member_id": str(m.get("member_id") or ""),
+                "display_name": str(m.get("display_name") or ""),
+                "role": str(m.get("role") or ""),
+                "enrolled": counts.get(str(m.get("display_name") or "").casefold(), 0) > 0,
+                "sample_count": counts.get(str(m.get("display_name") or "").casefold(), 0),
+            }
+            for m in (st.get("members") or [])
+            if isinstance(m, dict) and m.get("status") == "active" and m.get("role") != "gast"
+        ]
+        deps_ok = True
+        try:
+            import numpy as _np_chk  # type: ignore[import-not-found]
+            import onnxruntime as _ort_chk  # type: ignore[import-not-found]
+            from PIL import Image as _pil_chk  # type: ignore[import-not-found]
+
+            _ = (_np_chk, _ort_chk, _pil_chk)
+        except Exception:
+            deps_ok = False
+        return {
+            "contract": "EvaLocalFaceBiometricsSummary/v1",
+            "models_ready": deps_ok and (resolve_pinned_buffalo_models(self.model_root) is not None),
+            "cloud_storage": False,
+            "total_profiles": sum(counts.values()),
+            "people": people_out,
+        }
+
+    def match_detections(self, detections: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        profiles: tuple[EnrolledFaceProfile, ...] = ()
+        if self.db_path.is_file():
+            try:
+                profiles, _ = read_enrolled_profiles(self.db_path)
+            except Exception:
+                profiles = ()
+        members = [
+            m for m in (self.household_settings.status().get("members") or [])
+            if isinstance(m, dict) and m.get("status") == "active"
+        ]
+        results: list[dict[str, Any]] = []
+        for det in detections[:8]:
+            m = match_face(det["embedding"], profiles, area=int(det.get("oppervlak") or 0)) if profiles else {"status": "unknown"}
+            item: dict[str, Any] = {
+                "bbox": list(det["bbox"]),
+                "det_score": float(det.get("det_score") or 0.8),
+                "sharpness": float(det.get("sharpness") or 0.75),
+                "frontal_pose": float(det.get("frontal_pose") or 0.75),
+                "status": m["status"],
+            }
+            if m["status"] == "known_candidate":
+                lbl = str(m["person_label"])
+                item.update(person_label=lbl, similarity_ppm=int(m["similarity_ppm"]), margin_ppm=int(m["margin_ppm"]))
+                matched_m = next(
+                    (r for r in members if lbl.casefold() in {str(r.get("display_name") or "").casefold(), str(r.get("member_id") or "").casefold()}),
+                    None,
+                )
+                item["role"] = str(matched_m.get("role") or "bekende") if matched_m else "bekende"
+                item["member_id"] = str(matched_m.get("member_id") or "") if matched_m else ""
+            results.append(item)
+        return results
+
+    def analyze_image_bytes(self, image_bytes: bytes) -> dict[str, Any]:
+        engine = get_shared_arcface_engine(self.model_root)
+        if engine is None:
+            return {"models_ready": False, "faces": []}
+        return {"models_ready": True, "faces": self.match_detections(engine.extract_faces(image_bytes))}
+
+
+__all__ = [
+    "LocalArcFaceEngine",
+    "LocalFaceEnrollmentStore",
+    "PINNED_MODEL_HASHES",
+    "get_shared_arcface_engine",
+    "resolve_pinned_buffalo_models",
+]

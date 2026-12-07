@@ -168,16 +168,20 @@ for raw_line in sys.stdin:
                 continue
             n_b = len(pcm) - (len(pcm) % 2)
             audio_f32 = np_mod.frombuffer(pcm[:n_b], dtype=np_mod.int16).astype(np_mod.float32) / 32768.0
+            is_full_transcribe = req.get("mode") == "transcribe"
             req_lang = str(req.get("language") or "nl").strip().lower()[:4] or "nl"
-            req_prompt = str(req.get("initial_prompt") or "Nederlands gesprek met Eva, niet even.").strip()
+            req_prompt = str(
+                req.get("initial_prompt")
+                or ("Nederlands gesprek met Eva." if is_full_transcribe else "Nederlands gesprek met Eva, niet even.")
+            ).strip()
             segs, _ = whisper_model.transcribe(
                 audio_f32,
                 language=req_lang,
-                beam_size=1,
+                beam_size=2 if is_full_transcribe else 1,
                 best_of=1,
                 temperature=0.0,
                 without_timestamps=True,
-                max_new_tokens=32,
+                max_new_tokens=160 if is_full_transcribe else 32,
                 vad_filter=False,
                 condition_on_previous_text=False,
                 initial_prompt=req_prompt,
@@ -1923,7 +1927,46 @@ class ApplianceFastPathEngine:
         return ""
 
 
+def ha_list_all_states(base_url: str, token: str, *, timeout: float = 4.0) -> list[dict[str, Any]]:
+    """Read current Home Assistant entity states via shared pooled LAN HTTP client."""
+    st, _, raw = ha_http_request(base_url, token, "GET", "/api/states", timeout=timeout)
+    if st != 200 or not raw:
+        return []
+    try:
+        parsed = json.loads(raw.decode("utf-8", errors="replace"))
+        return [r for r in parsed if isinstance(r, dict)] if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def ha_invoke_service(
+    base_url: str,
+    token: str,
+    domain: str,
+    service: str,
+    payload: Mapping[str, Any],
+    *,
+    timeout: float = 6.0,
+) -> bool:
+    """Invoke a Home Assistant domain service via shared pooled LAN HTTP client."""
+    clean_dom = re.sub(r"[^a-z0-9_]+", "", (domain or "").lower())
+    clean_svc = re.sub(r"[^a-z0-9_]+", "", (service or "").lower())
+    if not clean_dom or not clean_svc or clean_dom in _FORBIDDEN_HA_DOMAINS:
+        return False
+    st, _, _ = ha_http_request(
+        base_url,
+        token,
+        "POST",
+        f"/api/services/{clean_dom}/{clean_svc}",
+        body=payload,
+        timeout=timeout,
+    )
+    return 200 <= st < 300
+
+
 __all__ = [
     "ApplianceFastPathEngine",
     "LocalDutchWakeWordDaemon",
+    "ha_invoke_service",
+    "ha_list_all_states",
 ]

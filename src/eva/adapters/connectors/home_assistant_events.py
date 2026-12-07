@@ -202,10 +202,15 @@ class HomeAssistantEventStream:
         entity_id = data.get("entity_id") if isinstance(data, dict) else None
         if not isinstance(entity_id, str) or "." not in entity_id:
             return None
-        if entity_id.split(".", 1)[0] not in self._domains:
+        domain = entity_id.split(".", 1)[0]
+        if domain not in self._domains:
             return None
-        if not isinstance(new_state, dict) or not isinstance(old_state, dict):
+        if not isinstance(new_state, dict):
             return None
+        if not isinstance(old_state, dict):
+            if domain != "event":
+                return None
+            old_state = {"state": ""}
         new_value = str(new_state.get("state", ""))
         old_value = str(old_state.get("state", ""))
         if not new_value or new_value == old_value:

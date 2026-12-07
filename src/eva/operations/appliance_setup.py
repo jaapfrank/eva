@@ -8114,35 +8114,20 @@ class ApplianceSetupService:
     # ------------------------------------------------------------------
 
     def _find_realtime_api_key(self, kind: str) -> str | None:
+        raw_rt = self._load_state().get("realtime_voice")
+        if not isinstance(raw_rt, Mapping) or raw_rt.get("allow_paid_audio_api") is not True:
+            return None
         hub = self._integration_hub()
-        vault_meta = hub.vault.list_metadata()
-        slot_candidates = ("openai_realtime",) if kind == "openai" else ("gemini_live",)
-        for slot in slot_candidates:
-            if slot in vault_meta:
-                try:
-                    _, secret = hub.vault.use_secret_for_approved_device(
-                        device_id=slot, is_device_approved=True, callback=lambda u, s: (u, s),
-                    )
-                    if secret.strip():
-                        return secret.strip()
-                except Exception:
-                    pass
-        try:
-            mp = ModelProviderSettings(self._model_providers_dir())
-            data = mp.read()
-            sel_cid = data.get("selected_id")
-            row = (data.get("connections") or {}).get(sel_cid) if sel_cid else None
-            if isinstance(row, dict) and row.get("enabled"):
-                if kind == "openai" and row.get("kind") == "openai_compatible" and "api.openai.com" in str(row.get("endpoint") or ""):
-                    _, key = mp.connection(sel_cid)
-                    if key and key != "eva-local-keyless-endpoint":
-                        return key.strip()
-                if kind == "gemini" and row.get("kind") == "gemini":
-                    _, key = mp.connection(sel_cid)
-                    if key:
-                        return key.strip()
-        except Exception:
-            pass
+        slot = "openai_realtime" if kind == "openai" else "gemini_live"
+        if slot in hub.vault.list_metadata():
+            try:
+                _, secret = hub.vault.use_secret_for_approved_device(
+                    device_id=slot, is_device_approved=True, callback=lambda u, s: (u, s),
+                )
+                if secret.strip():
+                    return secret.strip()
+            except Exception:
+                pass
         return None
 
     def _realtime_voice_status(
@@ -8201,7 +8186,10 @@ class ApplianceSetupService:
             )
 
         state = self._load_state()
-        state["realtime_voice"] = {"model": model, "voice": voice}
+        raw_prev = state.get("realtime_voice")
+        prev_allow = bool(raw_prev.get("allow_paid_audio_api", False)) if isinstance(raw_prev, Mapping) else False
+        allow_paid = bool(payload.get("allow_paid_audio_api")) if "allow_paid_audio_api" in payload else (True if api_key else prev_allow)
+        state["realtime_voice"] = {"model": model, "voice": voice, "allow_paid_audio_api": allow_paid}
         self._save_state(state)
         return {
             "ok": True,
@@ -9590,26 +9578,18 @@ class ApplianceSetupService:
         active_voice_cid = self._get_active_voice_client()
         since_ms = int(payload.get("since_ms") or 0) if isinstance(payload, Mapping) else 0
         if since_ms > 0:
-            now_ms = int(time.time() * 1000)
-            cutoff_ms = now_ms - 600_000
+            from eva.operations.doorbell_tts_ring import read_wall_proactive_alerts
+
+            cutoff_ms = max(since_ms, int(time.time() * 1000) - 600_000)
             with self._lock:
-                recent = [
-                    dict(x)
-                    for x in self._stage_broadcast_events
-                    if int(x.get("created_ms") or 0) >= max(since_ms, cutoff_ms)
-                ]
-            return {
-                "ok": True,
-                "messages": recent[-16:],
-                "active_work": active_work_info,
-                "active_voice_client_id": active_voice_cid,
-            }
-        return {
-            "ok": True,
-            "messages": [],
-            "active_work": active_work_info,
-            "active_voice_client_id": active_voice_cid,
-        }
+                recent = [dict(x) for x in self._stage_broadcast_events if int(x.get("created_ms") or 0) >= cutoff_ms]
+            seen_ids = {str(x.get("id")) for x in recent}
+            for ext in read_wall_proactive_alerts(self._model_providers_dir(), since_ms=cutoff_ms):
+                if str(ext.get("id")) not in seen_ids:
+                    recent.append(ext)
+            recent.sort(key=lambda r: int(r.get("created_ms") or 0))
+            return {"ok": True, "messages": recent[-16:], "active_work": active_work_info, "active_voice_client_id": active_voice_cid}
+        return {"ok": True, "messages": [], "active_work": active_work_info, "active_voice_client_id": active_voice_cid}
 
     def toggle_stage_spatial_card_item(
         self, card_id: str, payload: Mapping[str, Any], *, base_origin: str | None = None
@@ -9677,8 +9657,12 @@ class ApplianceSetupService:
             "voice": str(rt_cfg.get("voice") or rt_spec["default_voice"]),
             "voices": list(rt_spec["voices"]),
         }
+        from eva.operations.doorbell_tts_ring import read_wall_proactive_alerts
+
         hub = self._integration_hub()
-        snap["live_tasks"] = merge_owner_core_work_into_live_tasks(hub.get_task_ledger(stage_only=True), guest_mode=bool(state.get("guest_mode_active", False)))
+        guest_on = bool(state.get("guest_mode_active", False))
+        snap["live_tasks"] = merge_owner_core_work_into_live_tasks(hub.get_task_ledger(stage_only=True), guest_mode=guest_on)
+        snap["proactive_alerts"] = [] if guest_on else read_wall_proactive_alerts(self._model_providers_dir(), since_ms=int(time.time() * 1000) - 90_000)
         snap["automations"] = hub.list_scheduled_automations()
         return snap
 
