@@ -219,6 +219,7 @@ jobs:
             development/tests/operations/test_appliance_release_evidence.py \
             development/tests/operations/test_aiogram_and_core_consolidation.py \
             development/tests/operations/test_fastmcp_gateway.py \
+            development/tests/operations/test_vault_imap_read.py \
             development/tests/operations/test_github_issue_bridge.py \
             development/tests/operations/test_proactive_telegram_and_vision.py \
             development/tests/operations/test_wall_dashboard.py \

@@ -1,15 +1,14 @@
 """Choose duplicate or specialized schemas that Eva can discover on demand (#76)."""
 
-# Expose 7 sharp core MCP tools + `discover_tools` (< 650 schema tokens total)
-# directly on Turn 1. Specialized tools remain 1-hop discoverable via `discover_tools`.
+# Keep common contact actions on Turn 1. Specialized tools stay 1-hop discoverable.
 _ALWAYS_VISIBLE_APPLIANCE_TOOLS = frozenset(
     {
         "discover_tools",
+        "read_personal_source",
         "use_vault_service",
         "beheer_gezinsbord",
         "beheer_wandscherm",
         "maak_en_publiceer_creatie",
-        "build_and_run_capability",
         "beheer_gezins_kennisbank",
     }
 )

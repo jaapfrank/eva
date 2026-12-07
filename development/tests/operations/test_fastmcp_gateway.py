@@ -19,6 +19,7 @@ from eva.operations.appliance_mcp_gateway import (
     ApplianceMcpGatewayServer,
     UniversalIntegrationHub,
     build_appliance_gateway_catalog,
+    dispatch_hub_tool,
 )
 from eva.providers.mcp_gateway import parse_mcp_gateway_catalog
 from eva.providers.smart_home_fast_actions import SMART_HOME_LIVE
@@ -57,7 +58,59 @@ def test_tool_schema_token_budget_under_1800_tokens() -> None:
     assert turn1_tokens < 1800, f"Turn-1 eva2-local-core schema budget exceeded 1,800 tokens: {turn1_tokens}"
 
 
-def test_official_mcp_streamable_http_client_list_and_call(tmp_path: Path) -> None:
+def _source(hub, sid, kind, url=None):
+    hub.save_and_verify_service(service_id=sid, title=sid, service_kind=kind,
+        base_url=url or f"imaps://{sid}.example.test", username="fake",
+        secret="fixture-credential", auth_mode="imap_password", run_probe=False)
+
+
+def test_personal_source_is_direct_and_never_touches_other_sources(tmp_path, monkeypatch):
+    hub = UniversalIntegrationHub(tmp_path / "rt")
+    _source(hub, "private_mail", "email")
+    _source(hub, "work_calendar", "calendar", "https://calendar.example.test/caldav")
+    calls = []
+
+    def fixture_mail(sid, cfg, op, params):
+        calls.append((sid, op, params))
+        return {"ok": True, "recent_messages": [{"subject": "Inbox fixture"}]}
+
+    def fixture_agenda(sid, cfg, op, params):
+        calls.append((sid, op, params))
+        return {"ok": True, "events": [{"summary": "First"}, {"summary": "Later"}]}
+
+    monkeypatch.setattr(hub, "_exec_email", fixture_mail)
+    monkeypatch.setattr(hub, "_exec_calendar", fixture_agenda)
+    def read(kind, sid="", **extra):
+        return dispatch_hub_tool(hub, "read_personal_source", {
+            "kind": kind, "service_id": sid, "limit": 1, **extra,
+        })
+    mail = read("email")
+    assert mail["service_id"] == "private_mail"
+    assert mail["recent_messages"] == [{"subject": "Inbox fixture"}]
+    assert calls == [("private_mail", "inbox_summary", {"limit": 1})]
+    assert not hub.task_ledger_file.exists()
+
+    assert read("calendar")["events"] == [{"summary": "First"}]
+    assert calls[-1] == ("work_calendar", "upcoming", {"days": 14})
+    _source(hub, "other_mail", "email")
+    calls.clear()
+    assert read("email") == {"ok": False, "status": "choose_source", "choices": [
+        {"service_id": "other_mail", "title": "other_mail"},
+        {"service_id": "private_mail", "title": "private_mail"},
+    ]}
+    assert read("email", "work_calendar")["status"] == "source_not_configured"
+    assert read("email", "personal_mail", operation="send_email")["status"] == "invalid_source_request"
+    assert not calls
+    assert read("email", "private_mail")["ok"]
+    assert calls == [("private_mail", "inbox_summary", {"limit": 1})]
+
+    def failing_connector(*_):
+        raise OSError("private connection details")
+    monkeypatch.setattr(hub, "_exec_email", failing_connector)
+    assert read("email", "private_mail") == {"ok": False, "status": "source_unavailable"}
+
+
+def test_official_mcp_streamable_http_client_list_and_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     hub = UniversalIntegrationHub(tmp_path / "rt")
     token = "gw_fastmcp_test_secret_token_32chars_min"
     reg_token = "reg_fastmcp_test_secret_token_32chars_min"
@@ -77,7 +130,7 @@ def test_official_mcp_streamable_http_client_list_and_call(tmp_path: Path) -> No
             time.sleep(0.02)
 
         async def _check_unauth() -> int:
-            async with httpx2.AsyncClient() as hc:
+            async with httpx2.AsyncClient(trust_env=False) as hc:
                 r = await hc.post(f"http://127.0.0.1:{port}/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
                 return r.status_code
 
@@ -93,7 +146,15 @@ def test_official_mcp_streamable_http_client_list_and_call(tmp_path: Path) -> No
         assert "discover_tools" in names
         assert "use_vault_service" in names
         assert "beheer_dagelijkse_automatiseringen" in names
-        assert len(names) == 18
+        assert len(names) == 19
+
+        assert "read_personal_source" in names
+        _source(hub, "private_mail", "email")
+        monkeypatch.setattr(hub, "_exec_email", lambda sid, cfg, op, params: {
+            "ok": (sid, op, params) == ("private_mail", "inbox_summary", {"limit": 1}), "recent_messages": [],
+        })
+        result = asyncio.run(adapter.call_tool_mcp("read_personal_source", {"kind": "email", "service_id": "", "limit": 1}))
+        assert result["ok"] and result["service_id"] == "private_mail" and result["recent_messages"] == []
 
         disc = asyncio.run(adapter.call_tool_mcp("discover_tools", {"query": "wandscherm"}))
         assert disc["ok"] is True

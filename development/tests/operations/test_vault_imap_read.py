@@ -114,3 +114,17 @@ def test_mail_search_passes_bounded_quoted_subject_and_failure_does_not_list_inb
     imap.failure = True
     with pytest.raises(ValueError, match="Zoeken in de mailbox"):
         _read(vault, "search", {"query": "Topic"})
+
+
+def test_summary_fetches_only_the_number_of_latest_headers_requested(monkeypatch: pytest.MonkeyPatch) -> None:
+    vault, imap = _mailbox(monkeypatch, b"")
+    original = imap.uid
+    def uid_with_history(operation: str, *args: object):
+        if (operation, *args) == ("search", "ALL"):
+            return ("OK", [b"40 50 60 71"])
+        return original(operation, *args)
+
+    monkeypatch.setattr(imap, "uid", uid_with_history)
+    recent = _read(vault, "inbox_summary", {"limit": 1})["recent_messages"]
+    assert isinstance(recent, list) and [row["uid"] for row in recent] == ["71"]
+    assert [call[1] for call in imap.calls if call[0] == "fetch"] == ["71"]
