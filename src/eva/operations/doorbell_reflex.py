@@ -105,9 +105,8 @@ class DoorbellReflexController:
         persons: list[dict[str, Any]] = []
         package_recent = False
         for r in rows:
-            eid = str(r.get("entity_id") or "")
+            eid, st_val = str(r.get("entity_id") or ""), str(r.get("state") or "")
             low = eid.lower()
-            st_val = str(r.get("state") or "")
             if low.startswith("person."):
                 persons.append(r)
             elif low.startswith("media_player.") and any(k in low for k in ("doorbell", "deurbel", "voordeur")) and "speaker" in low:
@@ -125,15 +124,9 @@ class DoorbellReflexController:
             elif ("package" in low or "pakket" in low) and any(k in low for k in ("doorbell", "deurbel")) and st_val == "on":
                 package_recent = True
         someone_home = any(str(p.get("state") or "").lower() == "home" for p in persons) if persons else True
-        return {
-            "speaker_entity_id": speaker_id,
-            "lcd_text_entity_id": lcd_text_id,
-            "main_camera_id": main_cam_id,
-            "package_camera_id": pkg_cam_id,
-            "tts_engine_id": tts_engine or "tts.piper",
-            "someone_home": someone_home,
-            "package_recent": package_recent,
-        }
+        return {"speaker_entity_id": speaker_id, "lcd_text_entity_id": lcd_text_id, "main_camera_id": main_cam_id,
+                "package_camera_id": pkg_cam_id, "tts_engine_id": tts_engine or "tts.piper",
+                "someone_home": someone_home, "package_recent": package_recent}
 
     def speak_on_doorbell(self, speaker_entity_id: str, text: str, *, tts_engine_id: str = "tts.piper") -> bool:
         clean = (text or "").strip()
@@ -250,14 +243,18 @@ class DoorbellReflexController:
         someone_home = bool(topo["someone_home"])
 
         snap_bytes = b""
+        cam_label = "Voordeur"
         try:
             cam_target = topo["main_camera_id"] or None
             snap, cam_label = self._capture_snapshot(camera_entity_id=cam_target, area_or_hint="voordeur" if not cam_target else None)
             snap_bytes = bytes(getattr(snap, "data", b"") or b"")
-            if snap_bytes:
-                CameraSnapshotRingBuffer().record_snapshot(snap, area_id="voordeur", camera_label=cam_label, source_kind="doorbell_reflex")
         except Exception:
             snap_bytes = b""
+        if snap_bytes:
+            try:
+                CameraSnapshotRingBuffer(self.mp_dir / "camera-snapshots").record_snapshot(snap, area_id="voordeur", camera_label=cam_label, source_kind="doorbell_reflex")  # type: ignore[possibly-unbound]
+            except Exception:
+                pass
 
         recognized_face: dict[str, Any] | None = None
         if snap_bytes:
