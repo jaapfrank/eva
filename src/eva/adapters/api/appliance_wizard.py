@@ -1882,6 +1882,72 @@ def create_appliance_wizard_app(
             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
         )
 
+    def _service_mp_dir() -> Any:
+        fn: Any = getattr(service, "_model_providers_dir", None)
+        return fn() if callable(fn) else None
+
+    @app.get("/internal/v1/appliance/doorbell-tts/{clip_token}")
+    async def get_doorbell_tts_clip(request: Request, clip_token: str) -> Response:
+        _require_lan(request)
+        from eva.operations.doorbell_reflex import read_doorbell_tts_clip
+
+        hit = await asyncio.to_thread(read_doorbell_tts_clip, clip_token, mp_dir=_service_mp_dir())
+        if hit is None:
+            raise HTTPException(status_code=404, detail="clip verlopen of onbekend")
+        audio_bytes, media_type = hit
+        return Response(
+            content=audio_bytes,
+            media_type=media_type,
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.get("/internal/v1/appliance/people/face-status")
+    async def get_people_face_status(request: Request) -> JSONResponse:
+        _require_session(request)
+        from eva.operations.local_face_enrollment import LocalFaceEnrollmentStore
+
+        summary = await asyncio.to_thread(
+            lambda: LocalFaceEnrollmentStore(_service_mp_dir()).status_summary()
+        )
+        return JSONResponse(summary, headers={"Cache-Control": "no-store"})
+
+    @app.post("/internal/v1/appliance/people/face-enroll")
+    async def post_people_face_enroll(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        import base64 as _b64
+        from eva.operations.local_face_enrollment import LocalFaceEnrollmentStore
+
+        body = await _read_json(request, max_bytes=8_388_608)
+        person = str(body.get("person") or body.get("member_id") or "").strip()
+        role = str(body.get("role") or "bekende").strip()
+        raw_b64 = str(body.get("image_b64") or "").strip()
+        if "," in raw_b64 and raw_b64.startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        try:
+            img_bytes = _b64.b64decode(raw_b64, validate=False) if raw_b64 else b""
+            res = await asyncio.to_thread(
+                lambda: LocalFaceEnrollmentStore(_service_mp_dir()).enroll_photo(
+                    person_or_member_id=person, image_bytes=img_bytes, default_role=role
+                )
+            )
+            return JSONResponse(res, headers={"Cache-Control": "no-store"})
+        except (ValueError, PermissionError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/internal/v1/appliance/people/face-delete")
+    async def post_people_face_delete(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        from eva.operations.local_face_enrollment import LocalFaceEnrollmentStore
+
+        body = await _read_json(request)
+        person = str(body.get("person") or body.get("member_id") or "").strip()
+        removed = await asyncio.to_thread(
+            lambda: LocalFaceEnrollmentStore(_service_mp_dir()).delete_person_faces(person)
+        )
+        return JSONResponse({"ok": True, "removed": removed}, headers={"Cache-Control": "no-store"})
+
     @app.post("/internal/v1/appliance/living/voice-enroll")
     async def post_living_voice_enroll(request: Request) -> JSONResponse:
         _require_session(request)

@@ -198,6 +198,13 @@ def build_core_embedded_lifespan(
         tg_stop = Event()
         tg_task = None
         pocket_server = None
+        doorbell_thread = None
+        try:
+            from eva.operations.doorbell_reflex import start_doorbell_reflex_daemon_from_env
+
+            doorbell_thread = start_doorbell_reflex_daemon_from_env(tg_stop)
+        except Exception:
+            doorbell_thread = None
         tg_toggle = os.environ.get("EVA_EMBEDDED_TELEGRAM_ENABLED", "true").strip().lower()
         pairing_secret_file = os.environ.get("EVA_TELEGRAM_PAIRING_SECRET_FILE", "").strip()
         if (
@@ -249,6 +256,8 @@ def build_core_embedded_lifespan(
             if pocket_server is not None:
                 await asyncio.to_thread(pocket_server.close)
             tg_stop.set()
+            if doorbell_thread is not None and doorbell_thread.is_alive():
+                await asyncio.to_thread(doorbell_thread.join, 2.5)
             if tg_task is not None:
                 tg_task.cancel()
                 try:

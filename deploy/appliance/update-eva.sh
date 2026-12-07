@@ -429,13 +429,13 @@ EOF
         chown "$EVA_USER:$EVA_GROUP" "$SITE_PKGS/eva2_local.pth" 2>/dev/null || true
       fi
     fi
-    if ! "$EVA_PY" -c "import mcp.server.mcpserver, aiogram" >/dev/null 2>&1; then
-      echo "==> [Runtime SDKs] Officiële mcp==2.3.0 & aiogram==3.34.0 Python SDKs installeren in $EVA_PY..."
+    if ! "$EVA_PY" -c "import mcp.server.mcpserver, aiogram, PIL, numpy, onnxruntime" >/dev/null 2>&1; then
+      echo "==> [Runtime SDKs] Officiële mcp==2.3.0, aiogram==3.34.0, pillow, numpy & onnxruntime Python SDKs installeren in $EVA_PY..."
       UV_BIN="$(command -v uv 2>/dev/null || echo "/home/$EVA_USER/.local/bin/uv")"
       if [ -x "$UV_BIN" ]; then
-        "$UV_BIN" pip install --python "$EVA_PY" "mcp==2.3.0" "aiogram==3.34.0"
+        "$UV_BIN" pip install --python "$EVA_PY" "mcp==2.3.0" "aiogram==3.34.0" "pillow>=10.0" "numpy>=1.26" "onnxruntime>=1.18"
       else
-        "$EVA_PY" -m pip install -q "mcp==2.3.0" "aiogram==3.34.0"
+        "$EVA_PY" -m pip install -q "mcp==2.3.0" "aiogram==3.34.0" "pillow>=10.0" "numpy>=1.26" "onnxruntime>=1.18"
       fi
     fi
   fi
@@ -661,6 +661,64 @@ with tempfile.TemporaryDirectory(prefix="eva-sherpa-") as tmp:
 EVA_SHERPA_FETCH_PY
       if [ -d "$SHERPA_DIR" ] && [ "${EVA_USER:-root}" != "root" ]; then
         chown -R "$EVA_USER:$EVA_GROUP" "/var/lib/eva2-local/wakeword" 2>/dev/null || true
+      fi
+    fi
+
+    # Zorg dat neurale stembiometrie (`CAM++` ONNX) en gepinde lokale gezichtsherkenning (`buffalo_l` ONNX) klaarstaan (#191)
+    BUFFALO_DIR="/var/lib/eva2-local/models/buffalo_l"
+    SPEAKER_ONNX="$SHERPA_DIR/speaker/speaker_embedding.onnx"
+    if [ "$(uname -m)" = "x86_64" ] && [ -d "/var/lib/eva2-local" ] && { [ ! -f "$SPEAKER_ONNX" ] || [ ! -f "$BUFFALO_DIR/det_10g.onnx" ] || [ ! -f "$BUFFALO_DIR/w600k_r50.onnx" ]; }; then
+      echo "==> [Biometrie ONNX] Lokale neurale stem- (CAM++) & gezichtsmodellen (SCRFD+ArcFace) verifiëren/installeren..."
+      python3 - "$SPEAKER_ONNX" "$BUFFALO_DIR" <<'EVA_BIOMETRIC_FETCH_PY' || echo "==> [Biometrie ONNX] Waarschuwing: optionele modeldownload overgeslagen."
+import hashlib, os, shutil, sys, tempfile, urllib.request, zipfile
+from pathlib import Path
+
+spk_target = Path(sys.argv[1])
+buf_dir = Path(sys.argv[2])
+SPK_SHA256 = "7acd352a0372de23ce49379b02864833b7f3f501b4ea25248fc977389f08e5fc"
+PINNED = {
+    "det_10g.onnx": "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91",
+    "w600k_r50.onnx": "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43",
+}
+
+def fetch(url: str, dst: Path) -> None:
+    req = urllib.request.Request(url, headers={"User-Agent": "Eva-appliance-updater"})
+    with urllib.request.urlopen(req, timeout=120) as r, open(dst, "wb") as f:
+        shutil.copyfileobj(r, f)
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for ch in iter(lambda: f.read(1048576), b""):
+            h.update(ch)
+    return h.hexdigest()
+
+with tempfile.TemporaryDirectory(prefix="eva-bio-") as tmp:
+    tp = Path(tmp)
+    if not spk_target.is_file() or sha256_file(spk_target) != SPK_SHA256:
+        spk_target.parent.mkdir(parents=True, exist_ok=True)
+        dl_s = tp / "speaker.onnx"
+        fetch("https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_CAM++.onnx", dl_s)
+        if sha256_file(dl_s) != SPK_SHA256:
+            raise ValueError("SHA-256 mismatch for wespeaker_en_voxceleb_CAM++.onnx")
+        shutil.move(str(dl_s), str(spk_target))
+    if not all((buf_dir / k).is_file() and sha256_file(buf_dir / k) == v for k, v in PINNED.items()):
+        buf_dir.mkdir(parents=True, exist_ok=True)
+        z_path = tp / "buffalo_l.zip"
+        fetch("https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip", z_path)
+        with zipfile.ZipFile(z_path, "r") as zf:
+            for member in zf.infolist():
+                base = os.path.basename(member.filename)
+                if base in PINNED:
+                    cand = tp / base
+                    with zf.open(member) as src, open(cand, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    if sha256_file(cand) != PINNED[base]:
+                        raise ValueError(f"SHA-256 mismatch for {base}")
+                    shutil.move(str(cand), str(buf_dir / base))
+EVA_BIOMETRIC_FETCH_PY
+      if [ "${EVA_USER:-root}" != "root" ]; then
+        chown -R "$EVA_USER:$EVA_GROUP" "/var/lib/eva2-local/wakeword" "/var/lib/eva2-local/models" 2>/dev/null || true
       fi
     fi
   fi

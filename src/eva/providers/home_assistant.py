@@ -206,7 +206,7 @@ class HomeAssistantProviderFactory:
                 "EVA_HOME_ASSISTANT_EFFECT_PRINCIPAL_SHA256_ALLOWLIST is invalid"
             )
         event_domains = _items(
-            "EVA_HOME_ASSISTANT_EVENT_DOMAINS", "binary_sensor,light,person"
+            "EVA_HOME_ASSISTANT_EVENT_DOMAINS", "binary_sensor,event,light,person"
         )
         if not event_domains:
             raise RuntimeError("Eva external tool event domain set is empty")

@@ -94,7 +94,7 @@ REALTIME_MODEL_CATALOG: tuple[dict[str, Any], ...] = (
 VALID_REALTIME_MODELS = {m["model_id"]: m for m in REALTIME_MODEL_CATALOG}
 
 _NEURAL_TTS_CACHE_LOCK = threading.Lock()
-_NEURAL_TTS_CACHE: OrderedDict[str, bytes] = OrderedDict()
+_NEURAL_TTS_CACHE: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
 _MAX_TTS_CACHE_ITEMS = 72
 
 _PERSON_CARD_VOICE_CACHE_LOCK = threading.Lock()
@@ -299,9 +299,10 @@ def synthesize_neural_dutch_mp3(
         cached = _NEURAL_TTS_CACHE.get(cache_key)
         if cached is not None:
             _NEURAL_TTS_CACHE.move_to_end(cache_key)
-            return cached, "audio/mpeg"
+            return cached
 
     audio_bytes = b""
+    mime_type = "audio/mpeg"
     try:
         import edge_tts
 
@@ -325,16 +326,29 @@ def synthesize_neural_dutch_mp3(
             except Exception:
                 continue
     except Exception:
-        return None
+        audio_bytes = b""
+
+    # Offline LAN fallback via local Home Assistant TTS (`tts.piper` with uniform WAV loudness normalization)
+    if len(audio_bytes) < 256:
+        try:
+            from eva.operations.sherpa_speaker_bridge import synthesize_ha_local_tts_fallback
+
+            local_res = synthesize_ha_local_tts_fallback(full_key, language=lang_profile.code)
+            if local_res is not None and len(local_res[0]) >= 256:
+                audio_bytes, mime_type = local_res
+        except Exception:
+            pass
+
     if len(audio_bytes) < 256:
         return None
 
+    result = (audio_bytes, mime_type)
     with _NEURAL_TTS_CACHE_LOCK:
         if len(audio_bytes) <= 512_000:
-            _NEURAL_TTS_CACHE[cache_key] = audio_bytes
+            _NEURAL_TTS_CACHE[cache_key] = result
             while len(_NEURAL_TTS_CACHE) > _MAX_TTS_CACHE_ITEMS:
                 _NEURAL_TTS_CACHE.popitem(last=False)
-    return audio_bytes, "audio/mpeg"
+    return result
 
 
 def pick_dutch_filler_phrase(user_text: str, owner_name: str = "Jaap") -> str:

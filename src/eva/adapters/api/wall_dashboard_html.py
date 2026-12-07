@@ -941,8 +941,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   let cmdOpenedAtMs = 0;
   let cmdDeadlineMs = 0;
   let replyHideTimer = null;
-  let initialServerBootId = null;
-  let autoReloadScheduled = false;
+  let initialServerBootId = null, autoReloadScheduled = false, proactivePrimed = false;
+  const seenProactiveIds = new Set();
   const WALL_WAKE_RE = /\\b(?:h[eéè]y?|hoi|hallo|ok[eé]?)\\s+eva\\b[\\s,!.:?-]*(.*)$/i;
   const wallClientId = (() => {
     try {
@@ -1153,20 +1153,20 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (!res.ok) return;
       const data = await res.json();
       if (data.server_boot_id) {
-        if (!initialServerBootId) {
-          initialServerBootId = data.server_boot_id;
-        } else if (
-          data.server_boot_id !== initialServerBootId &&
-          !autoReloadScheduled &&
-          !evaBusy &&
-          !wallLiveSession &&
-          captureMode !== 'command' &&
-          !$('drawer-backdrop').classList.contains('open')
-        ) {
-          autoReloadScheduled = true;
-          showEvaReply('Eva is bijgewerkt — wandscherm ververst automatisch…');
-          setTimeout(reloadWallScreen, 2000);
+        if (!initialServerBootId) initialServerBootId = data.server_boot_id;
+        else if (data.server_boot_id !== initialServerBootId && !autoReloadScheduled && !evaBusy && !wallLiveSession && captureMode !== 'command' && !$('drawer-backdrop').classList.contains('open')) {
+          autoReloadScheduled = true; showEvaReply('Eva is bijgewerkt — wandscherm ververst automatisch…'); setTimeout(reloadWallScreen, 2000);
         }
+      }
+      const pAlerts = Array.isArray(data.proactive_alerts) ? data.proactive_alerts : [];
+      if (!proactivePrimed) {
+        proactivePrimed = true;
+        pAlerts.forEach((a) => { if (a && a.id && (Date.now() - Number(a.created_ms || 0)) > 12000) seenProactiveIds.add(a.id); });
+      }
+      for (const a of pAlerts) {
+        if (!a || !a.id || seenProactiveIds.has(a.id) || !a.text) continue;
+        seenProactiveIds.add(a.id); showEvaReply(a.text);
+        if (!evaBusy && !evaSpeaking && !wallLiveSession) speakShortReply(a.text).catch(() => {});
       }
       snapshot = data;
       renderAll();

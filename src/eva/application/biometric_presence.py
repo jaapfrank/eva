@@ -57,6 +57,8 @@ NUM_MEL_BINS = 24
 NUM_MFCC = 16  # c1..c16 (c0 loudness excluded for volume invariance)
 NATIVE_VOICEPRINT_DIM = 64
 ECAPA_VOICEPRINT_DIM = 192
+SHERPA_VOICEPRINT_DIMS: frozenset[int] = frozenset({192, 256, 512})
+MAX_F0_SEMITONE_DIFF = 5.2  # Hard gender/pitch guard (~35% F0 ratio; blocks male<->female cross-matches)
 
 _SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{1,79}$")
 
@@ -330,18 +332,36 @@ def extract_pcm16_voiceprint(pcm_bytes: bytes) -> tuple[tuple[float, ...], dict[
         high_band = sum(centered_mel[16:]) / 8.0
         spectral_tilts.append(low_band - high_band)
 
-        # Normalized autocorrelation in human F0 range (75 Hz .. 360 Hz -> lag 44 .. 213 at 16 kHz)
-        norm0 = sum(float(s) * float(s) for s in seg[:256])
+        # Normalized autocorrelation in human F0 range (72 Hz .. 360 Hz -> lag 44 .. 222 at 16 kHz)
+        # with parabolic sub-sample peak interpolation for accurate gender/pitch separation.
+        corr_win = 256
+        norm0 = sum(float(s) * float(s) for s in seg[:corr_win])
         if norm0 > 1.0:
+            corrs: list[float] = [0.0] * 225
             best_corr = 0.0
             best_lag = 100
-            for lag in range(44, 214, 2):
-                corr = sum(float(seg[i]) * float(seg[i + lag]) for i in range(256)) / norm0
+            for lag in range(44, 223):
+                norm_lag = sum(float(seg[i + lag]) * float(seg[i + lag]) for i in range(corr_win))
+                denom = math.sqrt(norm0 * max(norm_lag, 1.0))
+                corr = sum(float(seg[i]) * float(seg[i + lag]) for i in range(corr_win)) / denom
+                corrs[lag] = corr
                 if corr > best_corr:
                     best_corr = corr
                     best_lag = lag
-            if best_corr >= 0.28:
-                pitch_lags.append(PCM_SAMPLE_RATE / float(best_lag))
+            # Sub-harmonic octave check: if 2*best_lag has nearly equal correlation, true F0 is the lower pitch
+            double_lag = best_lag * 2
+            if double_lag <= 222 and corrs[double_lag] >= best_corr * 0.88:
+                best_lag = double_lag
+                best_corr = corrs[double_lag]
+            if best_corr >= 0.32:
+                interp_lag = float(best_lag)
+                if 45 <= best_lag <= 221:
+                    c_l, c_0, c_r = corrs[best_lag - 1], corrs[best_lag], corrs[best_lag + 1]
+                    denom_p = c_l - 2.0 * c_0 + c_r
+                    if abs(denom_p) > 1e-6:
+                        delta_p = max(-0.5, min(0.5, 0.5 * (c_l - c_r) / denom_p))
+                        interp_lag = best_lag + delta_p
+                pitch_lags.append(PCM_SAMPLE_RATE / interp_lag)
 
     voiced_count = len(mfcc_frames)
     if voiced_count < 8:
@@ -403,7 +423,9 @@ def extract_pcm16_voiceprint(pcm_bytes: bytes) -> tuple[tuple[float, ...], dict[
     vec = _normalize_vector(raw_64, NATIVE_VOICEPRINT_DIM)
     meta = {
         "voiced_frames": voiced_count,
-        "f0_median_hz": round(f0_med, 1),
+        "pitched_frames": len(pitch_lags),
+        "f0_median_hz": round(f0_med, 1) if pitch_lags else None,
+        "voicing_ratio": round(voicing_ratio, 3),
         "rms_mean": round(sum(rms_values) / len(rms_values), 1),
     }
     return vec, meta
@@ -515,6 +537,22 @@ class LocalSpeakerBiometrics:
             meta=meta,
             now=ts,
         )
+        try:
+            from eva.operations.sherpa_speaker_bridge import extract_sherpa_speaker_embedding
+
+            sherpa_hit = extract_sherpa_speaker_embedding(pcm_bytes, biometric_dir=self.directory)
+        except Exception:
+            sherpa_hit = None
+        if sherpa_hit is not None:
+            s_vec, s_space = sherpa_hit
+            res = self._upsert_vector(
+                member_id=member_id,
+                display_name=disp,
+                space=s_space,
+                vector=s_vec,
+                meta={**meta, "source": s_space},
+                now=ts,
+            )
         ecapa_vec = extract_ecapa192_onnx_if_available(pcm_bytes)
         if ecapa_vec is not None:
             res = self._upsert_vector(
@@ -535,9 +573,13 @@ class LocalSpeakerBiometrics:
         if member_id not in allowed:
             raise PermissionError("Steminscriptie is uitsluitend toegestaan voor actieve gezinsleden")
         dim = len(embedding) if isinstance(embedding, (list, tuple)) else 0
-        if dim not in (NATIVE_VOICEPRINT_DIM, ECAPA_VOICEPRINT_DIM):
-            raise ValueError("Stem-embedding moet 64-D (DSP) of 192-D (ECAPA-TDNN) zijn")
-        space = "ecapa192" if dim == ECAPA_VOICEPRINT_DIM else "dsp64"
+        if dim not in (NATIVE_VOICEPRINT_DIM, ECAPA_VOICEPRINT_DIM, *SHERPA_VOICEPRINT_DIMS):
+            raise ValueError("Stem-embedding moet 64-D (DSP) of 192/256/512-D (Neuraal) zijn")
+        space = (
+            "dsp64"
+            if dim == NATIVE_VOICEPRINT_DIM
+            else ("ecapa192" if dim == ECAPA_VOICEPRINT_DIM else f"sherpa{dim}")
+        )
         vec = _normalize_vector(embedding, dim)
         return self._upsert_vector(
             member_id=member_id,
@@ -592,12 +634,28 @@ class LocalSpeakerBiometrics:
                     break
             if not replaced_close:
                 prev_exemplars.append(rounded_new)
-            spaces[space] = {
+            new_f0 = meta.get("f0_median_hz")
+            old_f0 = existing.get("f0_median_hz") if isinstance(existing, dict) else None
+            resolved_f0: float | None = None
+            if isinstance(new_f0, (int, float)) and 65.0 <= float(new_f0) <= 380.0:
+                if isinstance(old_f0, (int, float)) and 65.0 <= float(old_f0) <= 380.0:
+                    resolved_f0 = round(0.65 * float(old_f0) + 0.35 * float(new_f0), 1)
+                else:
+                    resolved_f0 = round(float(new_f0), 1)
+            elif isinstance(old_f0, (int, float)) and 65.0 <= float(old_f0) <= 380.0:
+                resolved_f0 = round(float(old_f0), 1)
+
+            space_doc: dict[str, Any] = {
                 "vector": [round(v, 6) for v in new_vec],
                 "exemplars": prev_exemplars[-10:],
                 "samples": count,
                 "updated_at": _iso(now),
             }
+            if resolved_f0 is not None:
+                space_doc["f0_median_hz"] = resolved_f0
+            spaces[space] = space_doc
+            if resolved_f0 is not None:
+                entry["f0_median_hz"] = resolved_f0
             entry.update(
                 {
                     "member_id": member_id,
@@ -632,14 +690,38 @@ class LocalSpeakerBiometrics:
     def match_pcm(self, pcm_bytes: bytes, *, now: datetime | None = None) -> dict[str, Any]:
         ts = _utc_now(now)
         vec, meta = extract_pcm16_voiceprint(pcm_bytes)
+        obs_f0 = (
+            float(meta["f0_median_hz"])
+            if isinstance(meta.get("f0_median_hz"), (int, float))
+            and int(meta.get("pitched_frames") or 0) >= 3
+            else None
+        )
+        try:
+            from eva.operations.sherpa_speaker_bridge import extract_sherpa_speaker_embedding
+
+            sherpa_hit = extract_sherpa_speaker_embedding(pcm_bytes, biometric_dir=self.directory)
+        except Exception:
+            sherpa_hit = None
+        if sherpa_hit is not None:
+            s_vec, s_space = sherpa_hit
+            s_res = self._match_vector(s_vec, space=s_space, now=ts, observed_f0_hz=obs_f0, require_f0=True)
+            if s_res.get("status") != "unconfigured":
+                s_res["voiced_frames"] = meta["voiced_frames"]
+                if obs_f0 is not None:
+                    s_res["f0_median_hz"] = round(obs_f0, 1)
+                return s_res
         ecapa_vec = extract_ecapa192_onnx_if_available(pcm_bytes)
         if ecapa_vec is not None:
-            ecapa_res = self._match_vector(ecapa_vec, space="ecapa192", now=ts)
+            ecapa_res = self._match_vector(ecapa_vec, space="ecapa192", now=ts, observed_f0_hz=obs_f0, require_f0=True)
             if ecapa_res.get("status") != "unconfigured":
                 ecapa_res["voiced_frames"] = meta["voiced_frames"]
+                if obs_f0 is not None:
+                    ecapa_res["f0_median_hz"] = round(obs_f0, 1)
                 return ecapa_res
-        res = self._match_vector(vec, space="dsp64", now=ts)
+        res = self._match_vector(vec, space="dsp64", now=ts, observed_f0_hz=obs_f0, require_f0=True)
         res["voiced_frames"] = meta["voiced_frames"]
+        if obs_f0 is not None:
+            res["f0_median_hz"] = round(obs_f0, 1)
         return res
 
     def match_embedding(
@@ -647,13 +729,25 @@ class LocalSpeakerBiometrics:
     ) -> dict[str, Any]:
         ts = _utc_now(now)
         dim = len(embedding) if isinstance(embedding, (list, tuple)) else 0
-        if dim not in (NATIVE_VOICEPRINT_DIM, ECAPA_VOICEPRINT_DIM):
-            raise ValueError("Stem-embedding moet 64-D of 192-D zijn")
-        space = "ecapa192" if dim == ECAPA_VOICEPRINT_DIM else "dsp64"
+        if dim not in (NATIVE_VOICEPRINT_DIM, ECAPA_VOICEPRINT_DIM, *SHERPA_VOICEPRINT_DIMS):
+            raise ValueError("Stem-embedding moet 64-D of 192/256/512-D zijn")
+        space = (
+            "dsp64"
+            if dim == NATIVE_VOICEPRINT_DIM
+            else ("ecapa192" if dim == ECAPA_VOICEPRINT_DIM else f"sherpa{dim}")
+        )
         vec = _normalize_vector(embedding, dim)
         return self._match_vector(vec, space=space, now=ts)
 
-    def _match_vector(self, vec: tuple[float, ...], *, space: str, now: datetime) -> dict[str, Any]:
+    def _match_vector(
+        self,
+        vec: tuple[float, ...],
+        *,
+        space: str,
+        now: datetime,
+        observed_f0_hz: float | None = None,
+        require_f0: bool = False,
+    ) -> dict[str, Any]:
         dim = len(vec)
         allowed = self._active_household_map(now)
         if not self.state_file.is_file():
@@ -661,14 +755,34 @@ class LocalSpeakerBiometrics:
         with self._locked():
             state = self._read_unlocked()
         profiles = state.get("profiles") or {}
-        scored: list[tuple[float, str, str]] = []
+        eligible_entries: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
         for mid, entry in profiles.items():
             if mid not in allowed or not isinstance(entry, dict):
                 continue
             sp = (entry.get("spaces") or {}).get(space)
             if not isinstance(sp, dict) or not isinstance(sp.get("vector"), list) or len(sp["vector"]) != dim:
                 continue
+            eligible_entries.append((mid, entry, sp))
+        configured_count = len(eligible_entries)
+        if configured_count == 0:
+            return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
+
+        scored: list[tuple[float, str, str]] = []
+        for mid, entry, sp in eligible_entries:
             ref = _normalize_vector(sp["vector"], dim)
+            ref_f0 = sp.get("f0_median_hz") or entry.get("f0_median_hz")
+            has_ref_f0 = isinstance(ref_f0, (int, float)) and 65.0 <= float(ref_f0) <= 380.0
+            has_obs_f0 = isinstance(observed_f0_hz, (int, float)) and 65.0 <= float(observed_f0_hz) <= 380.0
+            if require_f0 and not has_obs_f0 and (space == "dsp64" or (configured_count == 1 and has_ref_f0)):
+                continue
+            if has_obs_f0 and has_ref_f0:
+                assert observed_f0_hz is not None and ref_f0 is not None
+                semitone_diff = 12.0 * abs(math.log2(float(observed_f0_hz) / float(ref_f0)))
+                if semitone_diff > MAX_F0_SEMITONE_DIFF:
+                    continue
+            elif space == "dsp64" and dim == NATIVE_VOICEPRINT_DIM:
+                if (vec[49] * ref[49] < 0.0 and abs(vec[49] - ref[49]) > 0.035) or abs(vec[49] - ref[49]) > 0.065:
+                    continue
             cosine = max(-1.0, min(1.0, sum(a * b for a, b in zip(vec, ref))))
             for ex in sp.get("exemplars") or []:
                 if isinstance(ex, list) and len(ex) == dim:
@@ -678,7 +792,7 @@ class LocalSpeakerBiometrics:
                         cosine = ex_cos
             scored.append((cosine, mid, str(allowed[mid]["display_name"])))
         if not scored:
-            return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
+            return {"status": "unknown_voice", "reason": "f0_pitch_mismatch", "evidence_kind": VOICE_EVIDENCE_KIND}
         scored.sort(key=lambda r: r[0], reverse=True)
         best_cos, best_id, best_name = scored[0]
         margin = 1.0 if len(scored) == 1 else (best_cos - scored[1][0])
