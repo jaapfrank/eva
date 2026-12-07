@@ -9583,7 +9583,7 @@ class ApplianceSetupService:
         return bool(self._wall_dashboard_store().load().get("wall_as_default_kiosk", False))
 
     def wall_dashboard_snapshot(self, *, board_slug: str | None = None) -> dict[str, Any]:
-        from eva.operations.wall_dashboard import build_wall_dashboard_snapshot, merge_owner_core_work_into_live_tasks
+        from eva.operations.wall_dashboard import build_wall_dashboard_snapshot
         from eva.operations.wall_dashboard_boards import WallBoardsRegistry
 
         reg = WallBoardsRegistry(self._model_providers_dir())
@@ -9617,7 +9617,6 @@ class ApplianceSetupService:
 
         hub = self._integration_hub()
         from eva.operations.ha_headless_pairing import is_headless_ha_blocked
-
         guest_on = bool(state.get("guest_mode_active", False)) or is_headless_ha_blocked(self.runtime_root)
         if not guest_on and os.name != "nt":
             try:
@@ -9633,7 +9632,8 @@ class ApplianceSetupService:
         else:
             snap["automations"] = hub.list_scheduled_automations()
             snap["pending_connection"] = hub.get_pending_connection()
-        snap["live_tasks"] = merge_owner_core_work_into_live_tasks(hub.get_task_ledger(stage_only=True), guest_mode=guest_on)
+        # A paired wall is not the authenticated owner cockpit, even with privacy shield off.
+        snap["live_tasks"] = hub.get_task_ledger(stage_only=True)
         snap["proactive_alerts"] = [] if guest_on else read_wall_proactive_alerts(self._model_providers_dir(), since_ms=int(time.time() * 1000) - 90_000)
         return snap
 
