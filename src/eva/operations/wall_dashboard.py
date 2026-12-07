@@ -678,7 +678,7 @@ def build_wall_dashboard_snapshot(
     ha_requester: Callable[[str, str, float], tuple[int, bytes]] | None = None,
     installation_name: str = "Eva thuis",
     now_local: datetime | None = None,
-    family_calendar_entity: str = "",
+    family_calendar_entity: str | None = None,
 ) -> dict[str, Any]:
     """Aggregate config, family board, and live Home Assistant calendar/weather/home widgets."""
     cfg = store.load()
@@ -805,7 +805,7 @@ def build_wall_dashboard_snapshot(
                     if not ha_controls:
                         ha_controls = fallback_controls[:8]
 
-                    shared = configured_family_calendar_entity(family_calendar_entity)
+                    shared = configured_family_calendar_entity(family_calendar_entity or "")
                     # Explicit member sources remain; a configured family source replaces auto-discovery.
                     cal_entities_to_fetch = list(dict.fromkeys(([shared] if shared else []) + list(member_by_cal)))
                     if not shared:
