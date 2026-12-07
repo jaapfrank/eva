@@ -3567,3 +3567,99 @@ def test_guest_mode_fails_closed_for_inaccessible_isolated_primary(
 
     monkeypatch.setattr(Path, "stat", stat_some_paths)
     assert _is_guest_mode(tmp_path) is True
+
+
+@pytest.mark.parametrize(("question", "expected"), (
+    ("Wat staat er als eerst op de gezinsagenda?", "De volgende afspraak is om tien uur."),
+    ("Lees het nieuwste bericht in de inbox.", "De bezorger komt morgen."),
+    ("Heb ik straks een paraplu nodig?", "Er is regen voorspeld."),
+))
+def test_live_bridge_keeps_delayed_source_answer_in_same_turn(tmp_path, monkeypatch, question, expected):
+    import http.client
+    import time
+    from urllib.parse import urlsplit
+
+    from eva.operations.appliance_realtime_voice import _LoopbackEvaVoiceBridge
+
+    svc = _service(tmp_path)
+    monkeypatch.setenv("EVA_VOICE_FAST_ACK_SECONDS", "0.4")
+    monkeypatch.setattr(svc, "_runtime_health", lambda: {
+        "core_alive": True, "core_ready": True, "dashboard_ready": True, "model_ready": True,
+    })
+    requests = []
+    real_snapshot = svc.living_stage_snapshot
+
+    def snapshot(**kwargs):
+        assert not requests, "The live reply must not wait for a dashboard refresh"
+        return real_snapshot(**kwargs)
+
+    monkeypatch.setattr(svc, "living_stage_snapshot", snapshot)
+
+    def fixture_source(prompt, **_):
+        requests.append(prompt)
+        time.sleep(0.65)
+        return expected, None
+
+    monkeypatch.setattr(svc, "_try_core_conversation_turn", fixture_source)
+    bridge = _LoopbackEvaVoiceBridge(svc._execute_codex_voice_delegation)
+    lease = bridge.new_worker()
+    lease.activate("live-answer", is_worker_alive=lambda: True, lifetime_seconds=10)
+    address = urlsplit(bridge.ensure_started())
+    conn = http.client.HTTPConnection(address.hostname, address.port, timeout=5)
+    try:
+        conn.request("POST", "/v1/responses", json.dumps({
+            "input": [{"role": "user", "content": question}],
+        }), {"X-Eva-Voice-Bridge": lease.secret})
+        response = conn.getresponse()
+        assert response.status == 200
+        events = [json.loads(line[6:]) for line in response.read().decode().splitlines() if line.startswith("data: ")]
+        assert [e["delta"] for e in events if e["type"] == "response.output_text.delta"] == [expected]
+        assert requests == [question]
+        assert not svc._tasks_stage_summary()["items"]
+        assert not any(e["live_followup"] for e in svc._stage_broadcast_events)
+    finally:
+        conn.close()
+        lease.revoke()
+        bridge._server.shutdown()
+        bridge._server.server_close()
+
+
+def test_live_bridge_deadline_does_not_promise_or_repeat_work(tmp_path, monkeypatch):
+    from threading import Event, Thread
+
+    import eva.operations.appliance_setup as setup
+    from eva.operations.appliance_realtime_voice import CodexVoiceCall, _CURRENT_CODEX_VOICE_CALL
+
+    svc = _service(tmp_path)
+    monkeypatch.setattr(setup, "_LIVE_CORE_REPLY_SECONDS", 0.1)
+    threads = []
+    calls = []
+    release = Event()
+
+    def delayed(payload):
+        calls.append(payload["text"])
+        assert release.wait(timeout=3)
+        return {"reply_text": "Deze uitkomst kwam te laat."}
+
+    def start_worker(*args, **kwargs):
+        worker = Thread(*args, **kwargs)
+        threads.append(worker)
+        return worker
+
+    monkeypatch.setattr(setup, "threading", type("Threads", (), {
+        "Thread": staticmethod(start_worker), "Lock": setup.threading.Lock, "Event": Event,
+    }))
+    monkeypatch.setattr(svc, "handle_living_turn", delayed)
+    token = _CURRENT_CODEX_VOICE_CALL.set(CodexVoiceCall("live-answer", lambda: None))
+    try:
+        assert svc._execute_codex_voice_delegation("Wat staat er nu in de planning?") == (
+            "Ik kreeg niet op tijd antwoord. Ik kan niet bevestigen wat er is gelukt."
+        )
+    finally:
+        _CURRENT_CODEX_VOICE_CALL.reset(token)
+        release.set()
+        for worker in threads:
+            worker.join(timeout=3)
+            assert not worker.is_alive()
+    assert calls == ["Wat staat er nu in de planning?"]
+    assert not svc._stage_broadcast_events
