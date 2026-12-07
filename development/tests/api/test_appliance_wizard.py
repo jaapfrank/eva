@@ -3666,3 +3666,55 @@ def test_live_bridge_deadline_does_not_promise_or_repeat_work(tmp_path, monkeypa
             assert not worker.is_alive()
     assert calls == ["Wat staat er nu in de planning?"]
     assert not svc._stage_broadcast_events
+
+
+@pytest.mark.parametrize(("speaker_status", "shield", "audience"), (
+    ("", False, "owner"),
+    ("unknown_voice", False, "guest"),
+    ("", True, "guest"),
+))
+def test_spoken_turn_does_not_build_a_screen_before_calling_core(
+    tmp_path, monkeypatch, speaker_status, shield, audience,
+):
+    from eva.operations.appliance_realtime_voice import CodexVoiceCall, _CURRENT_CODEX_VOICE_CALL
+
+    svc = _service(tmp_path)
+    if shield:
+        svc.set_guest_mode(enabled=True)
+    monkeypatch.setattr(svc, "_runtime_health", lambda: {
+        "core_alive": True, "core_ready": True, "dashboard_ready": True, "model_ready": True,
+    })
+    if speaker_status:
+        monkeypatch.setattr(svc, "_recent_live_speaker_match", lambda **_: {"status": speaker_status})
+    trace = []
+    orig_health = svc._runtime_health
+    orig_poll = svc.poll_telegram_magic_link
+    orig_lan = svc._preferred_lan_origin
+
+    def track_health():
+        trace.append("ready")
+        return orig_health()
+
+    def track_telegram(*args, **kwargs):
+        trace.append("telegram")
+        return orig_poll(*args, **kwargs)
+
+    def track_lan(*args, **kwargs):
+        trace.append("screen")
+        return orig_lan(*args, **kwargs)
+
+    def core_reply(text, *, audience_mode="owner", **kwargs):
+        trace.append(("core", text, audience_mode))
+        return "Core heeft een antwoord.", None
+
+    monkeypatch.setattr(svc, "_try_core_conversation_turn", core_reply)
+    monkeypatch.setattr(svc, "_runtime_health", track_health)
+    monkeypatch.setattr(svc, "poll_telegram_magic_link", track_telegram)
+    monkeypatch.setattr(svc, "_preferred_lan_origin", track_lan)
+    token = _CURRENT_CODEX_VOICE_CALL.set(CodexVoiceCall("local-fixture", lambda: None))
+    utterance = "Doe de lampen in de keuken uit"
+    try:
+        assert svc._execute_codex_voice_delegation(utterance) == "Core heeft een antwoord."
+    finally:
+        _CURRENT_CODEX_VOICE_CALL.reset(token)
+    assert trace == ["ready", ("core", utterance, audience)]
