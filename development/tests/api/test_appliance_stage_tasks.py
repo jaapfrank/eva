@@ -262,3 +262,43 @@ def test_status_turn_and_stream_exclude_only_their_own_task(tmp_path: Path) -> N
                           if (row := json.loads(line)).get("type") == "final")
         assert "1 opdrachten: 1 afgerond" in result["reply_text"]
         assert text.encode() not in hub.task_ledger_file.read_bytes()
+
+
+def test_paired_wall_snapshot_never_reads_owner_only_work(tmp_path: Path, monkeypatch) -> None:
+    import io
+    import json
+    from urllib import request
+
+    service = _service(tmp_path)
+    client = _paired_client(service)
+    hub = service._integration_hub()
+    visible = hub.start_task_entry(prompt="Verified fixture shared progress")
+    before = request.urlopen
+    private_reads = []
+
+    class PrivateOwnerResponse(io.BytesIO):
+        status = 200
+
+    def fake_owner_feed(req, *args, **kwargs):
+        if getattr(req, "full_url", None) == "http://127.0.0.1:44711/internal/v1/dashboard/work":
+            private_reads.append(req.full_url)
+            return PrivateOwnerResponse(json.dumps({
+                "contract": "EvaDelegatedWorkOwnerResult/v1",
+                "jobs": [{
+                    "work_id": "work:synthetic:owner",
+                    "state": "call_started",
+                    "title": "SyntheticOwnerOnlyTitle",
+                }],
+            }).encode())
+        return before(req, *args, **kwargs)
+
+    monkeypatch.setattr(request, "urlopen", fake_owner_feed)
+    for guest in (False, True):
+        if guest:
+            service.set_guest_mode(enabled=True)
+        response = client.get("/internal/v1/appliance/wall-dashboard/snapshot")
+        assert response.status_code == 200
+        assert "SyntheticOwnerOnlyTitle" not in response.text
+        rows = response.json()["live_tasks"]["items"]
+        assert [(row["task_id"], row["prompt"]) for row in rows] == [(visible, "Opdracht")]
+    assert private_reads == []
