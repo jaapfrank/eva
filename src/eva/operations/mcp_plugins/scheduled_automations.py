@@ -16,6 +16,7 @@ _TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
 
 class ScheduledAutomationsMixin:
+    runtime_root: Path
     automations_file: Path
     _lock: threading.Lock
     handle_capability_tool: Any
@@ -57,18 +58,31 @@ class ScheduledAutomationsMixin:
         params_json = str(item.get("params_json") or "{}").strip() or "{}"
         tid = self.start_task_entry(prompt=f"⏰ {titel}", channel="⏰ Dagelijkse automatisering")
         try:
-            if soort == "commando":
+            from eva.operations.personal_briefing_daemon import (
+                PersonalBriefingService,
+                deliver_scheduled_automation_outcome,
+            )
+
+            if soort in {"weer", "eerste_afspraak_route", "dagoverzicht", "weekoverzicht"}:
+                res = PersonalBriefingService(self.runtime_root, hub=self).build_and_deliver_briefing(
+                    kind=soort,
+                    target_person=doel,
+                    deliver_telegram=True,
+                )
+            elif soort == "commando":
                 res = self.handle_engineering_tool(
                     {"actie": "draai_systeem_commando", "code_of_commando": doel, "titel": titel}
                 )
             else:
                 try:
-                    json.loads(params_json)
+                    p_obj = json.loads(params_json)
                 except ValueError:
+                    p_obj = {}
                     params_json = "{}"
                 res = self.handle_capability_tool(
                     {"action": "run", "capability_id": doel, "params_json": params_json}
                 )
+                _ = p_obj
             ok = bool(isinstance(res, dict) and res.get("ok", False))
             stdout_tail = ""
             if isinstance(res, dict) and isinstance(res.get("stdout"), str) and res["stdout"].strip():
@@ -81,6 +95,15 @@ class ScheduledAutomationsMixin:
                     else "Uitgevoerd"
                 )
             ).strip()[:220]
+            if ok and soort not in {"weer", "eerste_afspraak_route", "dagoverzicht", "weekoverzicht"}:
+                deliver_scheduled_automation_outcome(
+                    self.runtime_root,
+                    titel=titel,
+                    summary_nl=summary,
+                    deliver_telegram=bool(item.get("deliver_telegram", True)),
+                    is_interval=int(item.get("interval_minuten") or 0) > 0,
+                    explicit_daily=bool(item.get("dagelijks_om")),
+                )
             self.finish_task_entry(tid, status="completed" if ok else "failed", outcome=summary)
             return {"ok": ok, "summary_nl": summary, "result": res}
         except Exception as exc:
@@ -93,6 +116,11 @@ class ScheduledAutomationsMixin:
         if actie == "overzicht":
             items = self.list_scheduled_automations()
             return {"ok": True, "aantal": len(items), "automations": items, "summary_nl": f"{len(items)} geplande automatisering(en)."}
+
+        if actie in {"stuur_persoonlijke_briefing", "stel_briefing_voorkeur_in"}:
+            from eva.operations.personal_briefing_daemon import handle_personal_briefing_mcp_action
+
+            return handle_personal_briefing_mcp_action(self.runtime_root, self, args)
 
         aid = slugify_id(str(args.get("automation_id") or args.get("titel") or args.get("doel") or "automatisering"), fallback="auto")[:48]
         if actie in {"verwijder", "pauzeer", "hervat"}:
@@ -134,10 +162,10 @@ class ScheduledAutomationsMixin:
         if actie == "plan":
             titel = re.sub(r"\s+", " ", str(args.get("titel") or aid)).strip()[:120]
             soort = str(args.get("soort") or "capability").strip().lower()
-            if soort not in {"capability", "commando"}:
+            if soort not in {"capability", "commando", "weer", "eerste_afspraak_route", "dagoverzicht", "weekoverzicht"}:
                 soort = "capability"
             doel = str(args.get("doel") or "").strip()[:1000]
-            if not doel:
+            if not doel and soort in {"capability", "commando"}:
                 return {"ok": False, "message_nl": "Geef een `doel` (skill-id of commando) op."}
             dagelijks_om = self._parse_daily_times(str(args.get("dagelijks_om") or ""))
             interval_raw = int(args.get("interval_minuten") or 0)
@@ -219,4 +247,12 @@ class ScheduledAutomationsMixin:
                         break
                 self._save_automations_unlocked(items)
             ran.append({"automation_id": aid, "ok": bool(res.get("ok")), "summary_nl": res.get("summary_nl", "")})
+
+        try:
+            from eva.operations.personal_briefing_daemon import PersonalBriefingService
+
+            for b_item in PersonalBriefingService(self.runtime_root, hub=self).run_due_checks(tz_name=tz_name):
+                ran.append({"automation_id": f"briefing:{b_item.get('member_id')}", "ok": True, "summary_nl": str(b_item.get("kind") or "briefing")})
+        except Exception:
+            pass
         return ran

@@ -2189,7 +2189,73 @@ def create_appliance_wizard_app(
     @app.get("/internal/v1/appliance/wall-dashboard/snapshot")
     async def get_wall_dashboard_snapshot(request: Request) -> JSONResponse:
         _require_session(request)
-        return await _acall(service.wall_dashboard_snapshot)
+        bord = request.query_params.get("bord")
+        return await _acall(service.wall_dashboard_snapshot, **({"board_slug": bord} if bord else {}))
+
+    @app.get("/internal/v1/appliance/wall-dashboard/live-data")
+    async def get_wall_dashboard_live_data(request: Request) -> JSONResponse:
+        _require_lan(request)
+        from eva.operations.wall_dashboard_boards import verify_live_data_token
+
+        origin = request.headers.get("origin")
+        host_hdr = request.headers.get("host")
+        same_orig = f"{request.url.scheme}://{host_hdr}" if host_hdr else ""
+        if origin is not None and origin not in {"null", same_orig}:
+            raise HTTPException(status_code=403, detail="externe herkomst geweigerd")
+        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
+        mp_dir = rt_root / "work" / "model-providers"
+        tok_ok = verify_live_data_token(mp_dir, request.query_params.get("token"))
+        if not tok_ok and not service.is_paired_session(request.cookies.get(_SESSION_COOKIE)):
+            raise HTTPException(status_code=401, detail="koppeling of live-token vereist")
+        bord = request.query_params.get("bord")
+        snap = await asyncio.to_thread(service.wall_dashboard_snapshot, **({"board_slug": bord} if bord else {}))
+        safe_feed = {
+            "contract": "EvaWallLiveFeed/v1",
+            "active_board": snap.get("active_board"),
+            "today": snap.get("today"),
+            "server_time": snap.get("server_time"),
+            "weather": snap.get("weather"),
+            "home_assistant": snap.get("home_assistant"),
+            "events": (snap.get("events") or [])[:16],
+            "boards": snap.get("boards", []),
+        }
+        hdrs = dict(_SECURITY_HEADERS)
+        if tok_ok and origin == "null":
+            hdrs["Access-Control-Allow-Origin"] = "null"
+            hdrs["Vary"] = "Origin"
+        return JSONResponse(safe_feed, headers=hdrs)
+
+    @app.get("/internal/v1/appliance/wall-dashboard/media-art")
+    async def get_wall_dashboard_media_art(request: Request) -> Response:
+        _require_session(request)
+        from eva.operations.wall_dashboard_boards import fetch_ha_media_artwork
+
+        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
+        art = await asyncio.to_thread(fetch_ha_media_artwork, rt_root, request.query_params.get("entity_id") or "")
+        if art is None:
+            raise HTTPException(status_code=404, detail="geen albumhoes beschikbaar")
+        art_hdrs = {
+            **_SECURITY_HEADERS,
+            "Cache-Control": "private, max-age=30",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        return Response(content=art[0], media_type=art[1], headers=art_hdrs)
+
+    @app.post("/internal/v1/appliance/wall-dashboard/media-control")
+    async def post_wall_dashboard_media_control(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        from eva.operations.wall_dashboard_boards import control_ha_media_player
+
+        body = await _read_json(request)
+        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
+        try:
+            await asyncio.to_thread(control_ha_media_player, rt_root, entity_id=str(body.get("entity_id") or ""), action=str(body.get("action") or "play_pause"))
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        bord = str(body.get("board") or "").strip()
+        snap = await asyncio.to_thread(service.wall_dashboard_snapshot, **({"board_slug": bord} if bord else {}))
+        return JSONResponse({"ok": True, "snapshot": snap}, headers=_SECURITY_HEADERS)
 
     @app.post("/internal/v1/appliance/wall-dashboard/config")
     async def post_wall_dashboard_config(request: Request) -> JSONResponse:
@@ -2350,16 +2416,19 @@ def create_appliance_wizard_app(
     @app.get("/creaties/{slug}")
     async def get_living_creation_artifact(request: Request, slug: str) -> Response:
         _require_session(request)
+        want_dl = request.query_params.get("download") == "1"
+        serve_fn = getattr(service, "serve_creation_artifact")
         try:
-            raw_bytes, media_type, filename = await asyncio.to_thread(
-                service.serve_creation_artifact, slug
-            )
+            try:
+                raw_bytes, media_type, filename = await asyncio.to_thread(
+                    serve_fn, slug, inject_live_token=not want_dl
+                )
+            except TypeError:
+                raw_bytes, media_type, filename = await asyncio.to_thread(serve_fn, slug)
         except Exception as exc:
             st_code = getattr(exc, "status_code", 404)
             raise HTTPException(status_code=int(st_code), detail=str(exc)) from exc
-        force_dl = request.query_params.get("download") == "1" or media_type.startswith(
-            ("text/csv", "text/x-python")
-        )
+        force_dl = want_dl or media_type.startswith(("text/csv", "text/x-python"))
         hdrs: dict[str, str] = {
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
@@ -2370,8 +2439,8 @@ def create_appliance_wizard_app(
         elif media_type.startswith("text/html"):
             hdrs["Content-Security-Policy"] = (
                 "sandbox allow-scripts allow-forms allow-downloads; "
-                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-                "img-src data: blob:; font-src data:; frame-ancestors 'self';"
+                "default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                "img-src 'self' data: blob:; font-src data:; frame-ancestors 'self';"
             )
         return Response(content=raw_bytes, media_type=media_type, headers=hdrs)
 

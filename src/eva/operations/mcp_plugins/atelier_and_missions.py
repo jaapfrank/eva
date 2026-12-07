@@ -270,7 +270,7 @@ class AtelierMissionsMixin:
         entry = {"slug": slug, "titel": titel, "soort": soort, "samenvatting": re.sub(r"\s+", " ", str(args.get("samenvatting") or "")).strip()[:300], "filename": fname, "media_type": mtype, "url": f"/creaties/{slug}", "size_bytes": len(inhoud.encode("utf-8")), "updated_at": utc_now_iso(), "hidden_on_stage": False}
         with self._lock:
             write_private_json(self.creations_index_file, {"creations": [entry, *[c for c in self.list_creations(include_hidden=True) if c.get("slug") != slug]][:16]})
-        return {"ok": True, "slug": slug, "titel": titel, "soort": soort, "live_url": f"/creaties/{slug}", "zichtbaar_in_atelier": True}
+        return {"ok": True, "slug": slug, "titel": titel, "soort": soort, "live_url": f"/creaties/{slug}", "navigate_url": f"/creaties/{slug}" if soort == "dashboard" else "", "zichtbaar_in_atelier": True}
 
     def dismiss_creation(self, slug: str) -> dict[str, Any]:
         clean = re.sub(r"[^a-z0-9-]+", "-", (slug or "").strip().lower()).strip("-")

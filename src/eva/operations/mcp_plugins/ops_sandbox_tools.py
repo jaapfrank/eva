@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import threading
+import time
 from typing import Any, Mapping
 
 from eva.adapters.connectors.mcp_registration import canonical_mcp_endpoint
@@ -81,7 +82,21 @@ class OpsSandboxMixin:
         if actie == "evolueer_vaardigheid":
             cid = slugify_id(target, fallback="aide2_skill")
             if not code_or_json.strip():
-                return {"ok": False, "message_nl": "Geef kandidaat Python-code op in `nieuwe_code_of_json`."}
+                return {"ok": False, "message_nl": "Geef kandidaat Python-code (of max 3 kandidaten als JSON-lijst) op in `nieuwe_code_of_json`."}
+            candidates: list[tuple[str, str]] = []
+            if code_or_json.lstrip().startswith("["):
+                try:
+                    arr = json.loads(code_or_json)
+                    if isinstance(arr, list):
+                        for idx_c, item_c in enumerate(arr[:3]):
+                            if isinstance(item_c, dict) and item_c.get("python_code"):
+                                candidates.append((str(item_c.get("hypothesis") or hypothesis or f"variant_{idx_c + 1}"), str(item_c["python_code"])))
+                            elif isinstance(item_c, str) and item_c.strip():
+                                candidates.append((hypothesis or f"variant_{idx_c + 1}", item_c))
+                except ValueError:
+                    pass
+            if not candidates:
+                candidates = [(hypothesis or cid, code_or_json)]
             try:
                 rc_in = json.loads(tests_raw) if tests_raw else [{}]
                 cases = rc_in if isinstance(rc_in, list) and rc_in else ([rc_in] if isinstance(rc_in, dict) else [{}])
@@ -89,23 +104,47 @@ class OpsSandboxMixin:
                 cases = [{}]
             prev = read_private_json(self.capabilities_dir / f"{cid}.json", {})
             sid = str(prev.get("service_id") or "")
-            passed, outs, errs = 0, [], []
-            for tc in cases[:6]:
-                try:
-                    outs.append(self._run_isolated_capability(capability_id=cid, service_id=sid, source_code=code_or_json, params=tc if isinstance(tc, dict) else {}))
-                    passed += 1
-                except Exception as exc:
-                    errs.append(str(exc))
-            all_ok = passed == len(cases[:6]) and not errs
-            code_sha = hashlib.sha256(code_or_json.encode("utf-8")).hexdigest()
-            score = round(passed / max(1, len(cases[:6])), 4)
-            tree = self.aide2.record_aide2_node(tree_id=f"cap_{cid}", goal=hypothesis or cid, target_kind="capability", stage="improve" if prev else "draft", hypothesis=hypothesis or cid, passed=all_ok, score=score, candidate_sha256=code_sha, error_trace="; ".join(errs)[:240])
-            if all_ok and apply_live:
+
+            def _eval_code(src: str) -> tuple[bool, float, int, list[Any], list[str]]:
+                t0 = time.monotonic()
+                ok_n, outs_l, errs_l = 0, [], []
+                for tc in cases[:6]:
+                    try:
+                        tc_d = dict(tc) if isinstance(tc, dict) else {}
+                        exp_k = tc_d.pop("_expect_keys", None)
+                        ov = self._run_isolated_capability(capability_id=cid, service_id=sid, source_code=src, params=tc_d)
+                        if isinstance(exp_k, list) and not all(k in ov for k in exp_k):
+                            raise ValueError(f"Verwachte sleutels ontbreken: {exp_k}")
+                        outs_l.append(ov)
+                        ok_n += 1
+                    except Exception as exc:
+                        errs_l.append(str(exc))
+                el_ms = max(1.0, (time.monotonic() - t0) * 1000.0)
+                all_p = ok_n == len(cases[:6]) and not errs_l
+                s_bon = round(min(0.049, 5.0 / max(50.0, el_ms)), 4) if all_p else 0.0
+                sc = round(min(1.0, (ok_n / max(1, len(cases[:6]))) * 0.95 + s_bon), 4)
+                return all_p, sc, ok_n, outs_l, errs_l
+
+            prev_score = _eval_code(str(prev["python_code"]))[1] if (prev.get("verified") and prev.get("python_code")) else -1.0
+            best_cand: dict[str, Any] | None = None
+            attempts_out: list[dict[str, Any]] = []
+            for idx_a, (cand_hyp, cand_code) in enumerate(candidates[:3]):
+                all_ok, score, passed, outs, errs = _eval_code(cand_code)
+                code_sha = hashlib.sha256(cand_code.encode("utf-8")).hexdigest()
+                stage_lbl = "draft" if idx_a == 0 and not prev else ("debug" if errs else "improve")
+                tree = self.aide2.record_aide2_node(tree_id=f"cap_{cid}", goal=cand_hyp or cid, target_kind="capability", stage=stage_lbl, hypothesis=cand_hyp or cid, passed=all_ok, score=score, candidate_sha256=code_sha, error_trace="; ".join(errs)[:240])
+                rec_attempt = {"attempt": idx_a + 1, "ok": all_ok, "score": score, "passed_cases": passed, "total_cases": len(cases[:6]), "sample_outputs": outs[:3], "errors": errs, "code": cand_code, "code_sha": code_sha, "hypothesis": cand_hyp, "aide2_tree": tree}
+                attempts_out.append({k: v for k, v in rec_attempt.items() if k != "code"})
+                if best_cand is None or (all_ok and (not best_cand["ok"] or score > best_cand["score"])):
+                    best_cand = rec_attempt
+            assert best_cand is not None
+            promoted = bool(best_cand["ok"] and apply_live and best_cand["score"] > prev_score)
+            if promoted:
                 now_iso = utc_now_iso()
-                write_private_json(self.capabilities_dir / f"{cid}.json", {"contract": "EvaCustomCapability/v1", "capability_id": cid, "title": str(prev.get("title") or cid)[:100], "description": (hypothesis or str(prev.get("description") or ""))[:500], "service_id": sid, "python_code": code_or_json, "code_sha256": code_sha, "aide2_score": score, "verified": True, "last_run_at": now_iso, "updated_at": now_iso})
+                write_private_json(self.capabilities_dir / f"{cid}.json", {"contract": "EvaCustomCapability/v1", "capability_id": cid, "title": str(prev.get("title") or cid)[:100], "description": (best_cand["hypothesis"] or str(prev.get("description") or ""))[:500], "service_id": sid, "python_code": best_cand["code"], "code_sha256": best_cand["code_sha"], "aide2_score": best_cand["score"], "verified": True, "last_run_at": now_iso, "updated_at": now_iso})
                 self._sync_unified_skills_index()
-                self.aide2.mark_incident_resolved(f"capability:{cid}", f"AIDE² promotie (score={score})")
-            return {"ok": all_ok, "capability_id": cid, "score": score, "passed_cases": passed, "total_cases": len(cases[:6]), "installed": all_ok and apply_live, "sample_outputs": outs[:3], "errors": errs, "aide2_tree": tree}
+                self.aide2.mark_incident_resolved(f"capability:{cid}", f"AIDE² promotie (score={best_cand['score']})")
+            return {"ok": bool(best_cand["ok"]), "capability_id": cid, "score": best_cand["score"], "previous_score": prev_score if prev_score >= 0 else None, "passed_cases": best_cand["passed_cases"], "total_cases": best_cand["total_cases"], "installed": promoted, "promoted": promoted, "attempts": attempts_out, "sample_outputs": best_cand["sample_outputs"], "errors": best_cand["errors"], "aide2_tree": best_cand["aide2_tree"]}
         if actie == "zelf_update_broncode":
             cand_files: dict[str, str] = {}
             if code_or_json.strip().startswith("{"):

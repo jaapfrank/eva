@@ -15,6 +15,8 @@ from eva.data_paths import runtime_data_dir, wizard_workspace
 from eva.operations.appliance_pocket_approval_ipc import PocketApprovalClient
 from eva.operations.appliance_pocket_voice import PocketVoiceHandoff
 from eva.operations.appliance_setup import ApplianceSetupService, _parse_env_file
+from eva.operations.personal_briefing_daemon import PersonalBriefingService as _PersonalBriefingService  # noqa: F401
+from eva.operations.wall_dashboard_boards import WallBoardsRegistry as _WallBoardsRegistry  # noqa: F401
 from eva.operations.wyoming_voice_pe import DEFAULT_WYOMING_STT_PORT, WyomingVoicePeServer
 
 
