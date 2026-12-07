@@ -1490,7 +1490,7 @@ class ApplianceFastPathEngine:
                 ).strip(" .!?\"'")
                 if 1 < len(cleaned) <= 80:
                     lbl = cleaned[0].upper() + cleaned[1:]
-                    hub.handle_family_board_tool(
+                    result = hub.handle_family_board_tool(
                         {
                             "actie": "boodschap_toevoegen",
                             "tekst": lbl,
@@ -1498,6 +1498,8 @@ class ApplianceFastPathEngine:
                             "detail": "",
                         }
                     )
+                    if not result.get("ok"):
+                        return {"reply_text": result.get("message_nl") or "Boodschap niet opgeslagen.", "stage_refresh": bool(added)}
                     added.append(lbl)
             if added:
                 joined = ", ".join(added)
@@ -1527,7 +1529,7 @@ class ApplianceFastPathEngine:
         if m_rem and "?" not in text:
             target_lbl = m_rem.group(1).strip(" .!?\"'")
             if 1 < len(target_lbl) <= 80:
-                hub.handle_family_board_tool(
+                result = hub.handle_family_board_tool(
                     {
                         "actie": "boodschap_afvinken",
                         "tekst": target_lbl,
@@ -1535,6 +1537,8 @@ class ApplianceFastPathEngine:
                         "detail": "",
                     }
                 )
+                if not result.get("ok"):
+                    return {"reply_text": result.get("message_nl") or "Boodschap niet afgevinkt.", "stage_refresh": False}
                 return {
                     "reply_text": f"Afgevinkt! Ik heb {target_lbl} doorgestreept op het boodschappenlijstje.",
                     "fastpath_kind": "family_board_grocery_check",
@@ -1566,6 +1570,8 @@ class ApplianceFastPathEngine:
             ]
             if open_items:
                 reply_nl = f"Ik heb jullie boodschappenlijstje op het scherm geopend! Er staat nu op: {', '.join(open_items)}."
+            elif board.get("grocery_error"):
+                reply_nl = str(board["grocery_error"])
             else:
                 reply_nl = "Ik heb het boodschappenlijstje op het scherm geopend — hij is op dit moment helemaal leeg!"
             return {

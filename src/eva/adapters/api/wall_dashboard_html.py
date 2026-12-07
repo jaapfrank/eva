@@ -8,6 +8,8 @@ live sync with Eva's `beheer_wandscherm` & `beheer_gezinsbord`, and direct touch
 
 from __future__ import annotations
 
+from pathlib import Path
+
 WALL_DASHBOARD_HTML = """<!doctype html>
 <html lang="nl">
 <head>
@@ -1394,42 +1396,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       const val = (inp.value || '').trim();
       if (!val) return;
       inp.value = '';
-      await mutateFamilyBoard({ action: 'set_note', text: val, for_whom: 'Gezin' });
+      await mutateFamilyBoard({ kind: 'note', text: val, for_whom: 'Gezin' });
     };
     card.appendChild(form);
   }
 
-  function renderGroceriesWidget(card, wItem, icon) {
-    const items = snapshot.family_board?.groceries || [];
-    card.innerHTML = `<div class="widget-head"><div class="widget-title">${icon} ${escapeHtml(wItem.title)} (${items.filter((x) => !x.done).length})</div></div>`;
-    const list = document.createElement('div');
-    list.className = 'check-list';
-    if (!items.length) {
-      list.innerHTML = '<div class="cal-empty">Boodschappenlijst is leeg.</div>';
-    } else {
-      items.slice(0, 12).forEach((item) => {
-        const row = document.createElement('div');
-        row.className = 'check-row' + (item.done ? ' done' : '');
-        row.innerHTML = `<span class="check-box">${item.done ? '✓' : ''}</span><span class="check-label">${escapeHtml(item.label)}</span><span class="check-meta">${escapeHtml(item.detail || '')}</span>`;
-        row.onclick = () => mutateFamilyBoard({ action: 'toggle_grocery', id: item.id, label: item.label });
-        list.appendChild(row);
-      });
-    }
-    card.appendChild(list);
-
-    const form = document.createElement('form');
-    form.className = 'inline-form';
-    form.innerHTML = `<input class="input" placeholder="Boodschap toevoegen…" /><button class="btn btn-primary btn-sm" type="submit">+</button>`;
-    form.onsubmit = async (e) => {
-      e.preventDefault();
-      const inp = form.querySelector('input');
-      const val = (inp.value || '').trim();
-      if (!val) return;
-      inp.value = '';
-      await mutateFamilyBoard({ action: 'add_grocery', label: val, for_whom: 'Gezin' });
-    };
-    card.appendChild(form);
-  }
+  /* EVA_WALL_FAMILY_BOARD */
 
   function renderTasksWidget(card, wItem, icon) {
     const items = snapshot.family_board?.focus_items || [];
@@ -1443,7 +1415,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         const row = document.createElement('div');
         row.className = 'check-row' + (item.done ? ' done' : '');
         row.innerHTML = `<span class="check-box">${item.done ? '✓' : ''}</span><span class="check-label">${escapeHtml(item.label)}</span><span class="check-meta">${escapeHtml(item.for_whom || '')}</span>`;
-        row.onclick = () => mutateFamilyBoard({ action: 'toggle_focus', id: item.id, label: item.label });
+        row.onclick = () => mutateFamilyBoard({ op: 'toggle_focus', id: item.id });
         list.appendChild(row);
       });
     }
@@ -1458,7 +1430,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       const val = (inp.value || '').trim();
       if (!val) return;
       inp.value = '';
-      await mutateFamilyBoard({ action: 'add_focus', label: val, for_whom: 'Gezin' });
+      await mutateFamilyBoard({ kind: 'focus', text: val, for_whom: 'Gezin' });
     };
     card.appendChild(form);
   }
@@ -1618,11 +1590,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     const board = activeBoardQuery || (snapshot && snapshot.active_board) || 'gezin';
     const res = await fetch('/internal/v1/appliance/wall-dashboard/config', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ board }, patch)) });
     if (res.ok) { const d = await res.json(); if (d.snapshot) { snapshot = d.snapshot; renderAll(); } }
-  }
-
-  async function mutateFamilyBoard(payload) {
-    const res = await fetch('/internal/v1/appliance/living/family-board', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-    if (res.ok) await fetchSnapshot(true);
   }
 
   async function mutateEvent(payload) {
@@ -2962,4 +2929,4 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 </script>
 </body>
 </html>
-"""
+""".replace("/* EVA_WALL_FAMILY_BOARD */", Path(__file__).with_name("wall_family_board.js").read_text(encoding="utf-8"))

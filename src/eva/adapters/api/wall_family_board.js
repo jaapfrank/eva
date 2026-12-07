@@ -1,0 +1,58 @@
+  function renderGroceriesWidget(card, wItem, icon) {
+    const items = snapshot.family_board?.groceries || [];
+    card.innerHTML = `<div class="widget-head"><div class="widget-title">${icon} ${escapeHtml(wItem.title)} (${items.filter((x) => !x.done).length})</div></div>`;
+    const list = document.createElement('div');
+    list.className = 'check-list';
+    const board = snapshot.family_board || {};
+    const editable = Boolean(board.contract) && board.grocery_writable !== false;
+    if (board.grocery_source === 'home_assistant') {
+      const source = document.createElement('div');
+      source.className = 'check-meta';
+      source.textContent = board.grocery_error || (editable ? 'Home Assistant' : 'Home Assistant · alleen lezen');
+      card.appendChild(source);
+    }
+    if (!items.length && !board.grocery_error) list.innerHTML = '<div class="cal-empty">Boodschappenlijst is leeg.</div>';
+    items.forEach((item) => {
+      const row = document.createElement('div');
+      row.className = 'check-row' + (item.done ? ' done' : '');
+      row.innerHTML = `<label class="check-label"><input type="checkbox" aria-label="Afvinken: ${escapeHtml(item.label)}"> ${escapeHtml(item.label)}</label><span class="check-meta">${escapeHtml(item.detail || '')}</span><button type="button" class="btn btn-sm" aria-label="Verwijder: ${escapeHtml(item.label)}">Verwijder</button>`;
+      const check = row.querySelector('input'), remove = row.querySelector('button');
+      check.checked = Boolean(item.done);
+      check.disabled = remove.disabled = !editable;
+      check.onchange = async () => {
+        check.disabled = remove.disabled = true;
+        await mutateFamilyBoard({ op: 'toggle_grocery', id: item.id, done: check.checked });
+        check.checked = Boolean(item.done); check.disabled = remove.disabled = false;
+      };
+      remove.onclick = async () => {
+        check.disabled = remove.disabled = true;
+        await mutateFamilyBoard({ op: 'remove_grocery', id: item.id });
+        check.disabled = remove.disabled = false;
+      };
+      list.appendChild(row);
+    });
+    card.appendChild(list);
+    if (!editable) return;
+    const form = document.createElement('form');
+    form.className = 'inline-form';
+    form.innerHTML = `<input class="input" placeholder="Boodschap toevoegen…" /><button class="btn btn-primary btn-sm" type="submit">+</button>`;
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const inp = form.querySelector('input'), val = inp.value.trim(), submit = form.querySelector('button');
+      if (!val || submit.disabled) return;
+      submit.disabled = true;
+      if (await mutateFamilyBoard({ kind: 'grocery', text: val, for_whom: 'Gezin' })) inp.value = '';
+      submit.disabled = false;
+    };
+    card.appendChild(form);
+  }
+
+  async function mutateFamilyBoard(payload) {
+    try {
+      const res = await fetch('/internal/v1/appliance/living/family-board', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      const data = await res.json();
+      if (!res.ok || !data.ok) { showEvaReply(data.message_nl || data.detail || 'Wijziging niet opgeslagen.'); return false; }
+      await fetchSnapshot(true);
+      return true;
+    } catch (_err) { showEvaReply('Wijziging niet bevestigd. Controleer de verbinding.'); return false; }
+  }
