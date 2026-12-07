@@ -23,7 +23,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Generator, Iterator, Mapping
+from typing import Any, Callable, Generator, Iterator, Literal, Mapping
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -4478,12 +4478,42 @@ class ApplianceSetupService:
         _write_json_private(vp_file, vp)
         return {"member_id": member_id, "samples": 1}
 
-    def living_stage_snapshot(self, *, base_origin: str | None = None) -> dict[str, Any]:
-        primary_origin, all_origins = self._preferred_lan_origin(base_origin)
+    def living_stage_snapshot(self, *, base_origin: str | None = None, _turn_context: Literal["", "speaker", "reply"] = "") -> dict[str, Any]:
         state = self._load_state()
         character = self._load_character()
-        codex_status = self._codex_auth_status()
         mp_dir = self._model_providers_dir()
+        hh_view = self._read_household_view()
+        shield_active = bool(state.get("guest_mode_active", False))
+        shield_reason = "handmatig_gastmodus" if shield_active else ""
+        enrolled_ids: set[str] = set()
+        devices: list[dict[str, Any]] = []
+        if os.name != "nt":
+            from eva.application.holostage import HoloStageManager
+
+            mgr = HoloStageManager(mp_dir)
+            sh_bool, sh_why = mgr.biometrics.is_privacy_shield_active()
+            shield_active = bool(sh_bool or state.get("guest_mode_active", False))
+            shield_reason = str(sh_why or shield_reason)
+            if _turn_context != "reply":
+                enrolled_ids = {str(p["member_id"]) for p in (mgr.biometrics.speaker.status_summary().get("members") or [])
+                                if isinstance(p, dict) and p.get("enrolled") and p.get("member_id")}
+            if not _turn_context:
+                devices = [dict(d) for d in (mgr.proprioception.status().get("devices") or []) if isinstance(d, dict)]
+        elif _turn_context != "reply":
+            vp = _read_json_if_present(mp_dir / "biometric-voiceprints.json") or {}
+            enrolled_ids = set((vp.get("profiles") or {}).keys())
+
+        household = {
+            "owner_name": state["profile"].get("owner_name", "Jaap"), "family_members": list(state["profile"].get("family_members") or []),
+            "guest_mode_active": shield_active, "privacy_shield_active": shield_active, "privacy_shield_reason": shield_reason,
+            "members": [{"member_id": str(m.get("member_id") or ""), "display_name": str(m.get("display_name") or ""),
+                         "role": str(m.get("role") or "gezin"), "notes": str(m.get("notes") or ""),
+                         "voice_enrolled": str(m.get("member_id") or "") in enrolled_ids}
+                        for m in (hh_view.get("members") or []) if isinstance(m, dict) and m.get("status") == "active"] if _turn_context != "reply" else [],
+        }
+        if _turn_context == "speaker":
+            return {"household": household}
+        codex_status = self._codex_auth_status()
         provider_data = ModelProviderSettings(mp_dir).read()
         connections = [
             {
@@ -4503,46 +4533,15 @@ class ApplianceSetupService:
             or any(c.get("check_state") == "ready" for c in connections)
         )
         runtime_health = self._runtime_health()
-        hh_view = self._read_household_view()
+        if _turn_context == "reply":
+            return {"household": household, "eva": {"display_name": character.get("display_name", "Eva")},
+                    "ai_ready": ai_ready, "core_ready": bool(runtime_health.get("core_ready", False))}
+
+        primary_origin, all_origins = self._preferred_lan_origin(base_origin)
         all_rules = [
             str(r) for r in (hh_view.get("eva_profile", {}).get("household_rules") or [])
         ]
         user_rules = [r for r in all_rules if not self._is_core_safety_rule(r)]
-
-        shield_active = bool(state.get("guest_mode_active", False))
-        shield_reason = "handmatig_gastmodus" if shield_active else ""
-        enrolled_ids: set[str] = set()
-        devices: list[dict[str, Any]] = []
-        if os.name != "nt":
-            from eva.application.holostage import HoloStageManager
-
-            mgr = HoloStageManager(mp_dir)
-            sh_bool, sh_why = mgr.biometrics.is_privacy_shield_active()
-            shield_active = bool(sh_bool or state.get("guest_mode_active", False))
-            shield_reason = str(sh_why or shield_reason)
-            sp_sum = mgr.biometrics.speaker.status_summary()
-            for p in sp_sum.get("members") or []:
-                if isinstance(p, dict) and p.get("enrolled") and p.get("member_id"):
-                    enrolled_ids.add(str(p["member_id"]))
-            prop = mgr.proprioception.status()
-            devices = [dict(d) for d in (prop.get("devices") or []) if isinstance(d, dict)]
-        else:
-            vp = _read_json_if_present(mp_dir / "biometric-voiceprints.json") or {}
-            enrolled_ids = set((vp.get("profiles") or {}).keys())
-
-        members_out: list[dict[str, Any]] = []
-        for m in hh_view.get("members") or []:
-            if isinstance(m, dict) and m.get("status") == "active":
-                mid = str(m.get("member_id") or "")
-                members_out.append(
-                    {
-                        "member_id": mid,
-                        "display_name": str(m.get("display_name") or ""),
-                        "role": str(m.get("role") or "gezin"),
-                        "notes": str(m.get("notes") or ""),
-                        "voice_enrolled": mid in enrolled_ids,
-                    }
-                )
 
         sphere_themes = {
             "warm_huisgenoot": {"color": "#38bdf8", "accent": "#10b981", "orb": "Warm & Gezellig"},
@@ -4651,10 +4650,9 @@ class ApplianceSetupService:
                 ],
             },
             "household": {
-                "owner_name": state["profile"].get("owner_name", "Jaap"), "installation_name": state["profile"].get("installation_name", "Eva thuis"),
+                **household, "installation_name": state["profile"].get("installation_name", "Eva thuis"),
                 "language": resolve_language_profile(str(state["profile"].get("language") or "nl-NL")).code, "supported_languages": list(SUPPORTED_LANGUAGES_PUBLIC),
-                "family_members": list(state["profile"].get("family_members") or []), "members": members_out, "custom_rules": user_rules, "all_rules": all_rules,
-                "guest_mode_active": bool(state.get("guest_mode_active", False) or shield_active), "privacy_shield_active": shield_active, "privacy_shield_reason": shield_reason,
+                "custom_rules": user_rules, "all_rules": all_rules,
             },
             "discovered_devices": devices[:24], "member_welcomes": welcome_summaries[:16], "device_grants": self._device_grants_list(),
             "model": {
@@ -7177,7 +7175,7 @@ class ApplianceSetupService:
                         out_early["stage"] = self.living_stage_snapshot(base_origin=base_origin)
                     return out_early
 
-        pre_snap = self.living_stage_snapshot(base_origin=base_origin)
+        pre_snap = self.living_stage_snapshot(base_origin=base_origin, _turn_context="speaker" if model_selects_home_action else "")
         owner_member = next(
             (
                 m
@@ -7615,7 +7613,8 @@ class ApplianceSetupService:
             state["awakening_completed"] = True
         self._save_state(state)
 
-        snap_now = self.living_stage_snapshot(base_origin=base_origin)
+        reply_view: Literal["", "reply"] = "reply" if model_selects_home_action else ""
+        snap_now = self.living_stage_snapshot(base_origin=base_origin, _turn_context=reply_view)
         if (
             snap_now["ai_ready"]
             and not snap_now["core_ready"]
@@ -7624,7 +7623,7 @@ class ApplianceSetupService:
             if not (self.runtime_root / "runtime.env").is_file():
                 try:
                     self.apply_installation()
-                    snap_now = self.living_stage_snapshot(base_origin=base_origin)
+                    snap_now = self.living_stage_snapshot(base_origin=base_origin, _turn_context=reply_view)
                 except Exception:
                     pass
             elif os.name != "nt":
@@ -7638,7 +7637,7 @@ class ApplianceSetupService:
                         if self._runtime_health().get("core_ready"):
                             break
                         time.sleep(0.4)
-                    snap_now = self.living_stage_snapshot(base_origin=base_origin)
+                    snap_now = self.living_stage_snapshot(base_origin=base_origin, _turn_context=reply_view)
                 except Exception:
                     pass
 
@@ -7687,7 +7686,7 @@ class ApplianceSetupService:
                     conjure_panel, conjure_preset = "integrations", str(pend_fp_after.get("service_kind") or "auto")
                 if not bool(snap_now["household"].get("guest_mode_active", False)):
                     self.record_stage_activity()
-                snap_now = self.living_stage_snapshot(base_origin=base_origin)
+                snap_now = self.living_stage_snapshot(base_origin=base_origin, _turn_context=reply_view)
 
         core_error_detail: str | None = None
         if not reply_text and raw_text and snap_now["core_ready"] and not pure_local_preference:
