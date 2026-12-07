@@ -200,29 +200,20 @@ class OptionalConversationModel:
 
     def _run_configured_connection(self, identifier: str, turn, *args, selected: bool = False, **kwargs):
         from eva.adapters.model.optional_backends import OptionalBackend
-        from eva.operations.local_cpu_brain_profile import (
-            LOCAL_BASIC_MAX_OUTPUT_TOKENS,
-            apply_local_basic_cpu_turn_profile,
-            is_local_basic_cpu_connection,
-        )
 
         check_cancellation()
         row, _ = self.control.settings.connection(identifier, selected=selected)
-        is_local_basic = is_local_basic_cpu_connection(row)
-        if is_local_basic:
-            kwargs = apply_local_basic_cpu_turn_profile(kwargs)
-        base_max = (
-            self.baseline._resource_budget.max_output_tokens
-            if self.baseline._resource_budget
-            else 2048
-        )
         configured_model = copy(self.baseline)
         configured_model._model = row["model"]
         configured_model._model_backend = OptionalBackend(
             self.control.settings,
             identifier,
             selected=selected,
-            max_tokens=min(base_max, LOCAL_BASIC_MAX_OUTPUT_TOKENS) if is_local_basic else base_max,
+            max_tokens=(
+                configured_model._resource_budget.max_output_tokens
+                if configured_model._resource_budget
+                else 2048
+            ),
             transport=self.control.transport,
         )
         result = configured_model.generate(turn, *args, **kwargs)
