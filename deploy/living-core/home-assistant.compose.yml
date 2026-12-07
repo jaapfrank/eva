@@ -4,6 +4,7 @@ services:
       EVA_HOME_ASSISTANT_EVENT_DOMAINS: ${EVA_HOME_ASSISTANT_EVENT_DOMAINS:-binary_sensor,light,person}
       EVA_HOME_ASSISTANT_TOKEN_FILE: /run/secrets/home_assistant_token
       EVA_HOME_ASSISTANT_URL: ${EVA_HOME_ASSISTANT_URL:?set the internal Home Assistant URL}
+      EVA_HOME_ASSISTANT_FAMILY_CALENDAR_ENTITY: ${EVA_HOME_ASSISTANT_FAMILY_CALENDAR_ENTITY:-}
       EVA_RUNTIME_INSTALLATION_ID: ${EVA_RUNTIME_INSTALLATION_ID:?set the installation identity}
       EVA_RUNTIME_PRINCIPAL_ID: ${EVA_RUNTIME_PRINCIPAL_ID:?set the household principal identity}
       EVA_RUNTIME_TENANT_ID: ${EVA_RUNTIME_TENANT_ID:?set the tenant identity}

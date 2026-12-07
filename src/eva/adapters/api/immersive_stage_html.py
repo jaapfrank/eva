@@ -5359,10 +5359,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               ↗ Open mijn Home Assistant Beveiliging (/profile/security)
             </a>
           </div>
-          <div class="field">
-            <label>Home Assistant adres</label>
-            <input id="ha-url-in" type="text" value="${escapeHtml(defaultUrl)}" placeholder="http://homeassistant.local:8123" />
-          </div>
+          <div class="field"><label for="ha-url-in">Home Assistant adres</label>
+            <input id="ha-url-in" type="text" value="${escapeHtml(defaultUrl)}" placeholder="http://homeassistant.local:8123" /></div>
+          ${('family_calendar_entity' in sh) && ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) ? `<div class="field"><label for="ha-family-calendar">Gedeelde gezinsagenda voor bord en spraak (optioneel)</label>
+            <input id="ha-family-calendar" type="text" value="${escapeHtml(sh.family_calendar_entity || '')}" placeholder="calendar.gezin" /><small>Vul het entiteit-ID van de gedeelde agenda in, niet dat van een privéagenda.</small></div>` : ''}
           <div class="field">
             <label>Long-Lived Access Token ${sh.secret_present ? '(opgeslagen — leeg laten om huidig token te houden)' : ''}</label>
             <input id="ha-tok-in" type="password" autocomplete="off" placeholder="Plak hier het gekopieerde Home Assistant token…" />
@@ -6010,7 +6010,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             body: JSON.stringify({
               url: $('ha-url-in').value.trim(),
               token: $('ha-tok-in').value.trim(),
-              allow_effects: $('ha-eff-in').checked
+              allow_effects: $('ha-eff-in').checked, ...($('ha-family-calendar')?.value !== $('ha-family-calendar')?.defaultValue ? { family_calendar_entity: $('ha-family-calendar').value.trim() } : {})
             })
           });
           const d = await r.json();

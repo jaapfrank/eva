@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from eva.adapters.connectors.home_assistant_family_calendar import configured_family_calendar_entity
 from eva.operations.installer_identity_storage import atomic_write_private
 
 WALL_DASHBOARD_CONTRACT = "EvaWallDashboardConfig/v1"
@@ -677,6 +678,7 @@ def build_wall_dashboard_snapshot(
     ha_requester: Callable[[str, str, float], tuple[int, bytes]] | None = None,
     installation_name: str = "Eva thuis",
     now_local: datetime | None = None,
+    family_calendar_entity: str = "",
 ) -> dict[str, Any]:
     """Aggregate config, family board, and live Home Assistant calendar/weather/home widgets."""
     cfg = store.load()
@@ -803,16 +805,16 @@ def build_wall_dashboard_snapshot(
                     if not ha_controls:
                         ha_controls = fallback_controls[:8]
 
-                    # Fetch upcoming events from up to 4 Home Assistant calendars
-                    cal_entities_to_fetch: list[str] = []
-                    for m_ent in member_by_cal:
-                        if m_ent not in cal_entities_to_fetch:
-                            cal_entities_to_fetch.append(m_ent)
-                    for cal in ha_calendars:
-                        if len(cal_entities_to_fetch) >= 4:
-                            break
-                        if cal["entity_id"] not in cal_entities_to_fetch:
-                            cal_entities_to_fetch.append(cal["entity_id"])
+                    shared = configured_family_calendar_entity(family_calendar_entity)
+                    # Explicit member sources remain; a configured family source replaces auto-discovery.
+                    cal_entities_to_fetch = list(dict.fromkeys(([shared] if shared else []) + list(member_by_cal)))
+                    if not shared:
+                        for cal in ha_calendars:
+                            if len(cal_entities_to_fetch) >= 4:
+                                break
+                            entity = configured_family_calendar_entity(cal["entity_id"])
+                            if entity and entity not in cal_entities_to_fetch:
+                                cal_entities_to_fetch.append(entity)
 
                     qs = urllib.parse.urlencode({"start": window_start, "end": window_end})
                     palette = ("#38BDF8", "#F472B6", "#34D399", "#FBBF24", "#A78BFA")

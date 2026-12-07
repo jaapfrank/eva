@@ -2055,7 +2055,14 @@ def create_appliance_wizard_app(
     async def post_living_smart_home_connect(request: Request) -> JSONResponse:
         _require_session(request)
         _require_same_origin(request)
-        return await _acall(service.connect_smart_home, await _read_json(request))
+        payload = await _read_json(request)
+        if "family_calendar_entity" in payload and (
+            request.url.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or request.client is None or request.client.host not in {"127.0.0.1", "::1"}
+            or not request.headers.get("origin")
+        ):
+            raise HTTPException(status_code=403, detail="Kies de gezinsagenda via Eva op deze pc (localhost).")
+        return await _acall(service.connect_smart_home, payload)
 
     @app.post("/internal/v1/appliance/living/modules/{module_id}/toggle")
     async def post_living_module_toggle(request: Request, module_id: str) -> JSONResponse:
