@@ -15,7 +15,10 @@ from eva.data_paths import runtime_data_dir, wizard_workspace
 from eva.operations.appliance_pocket_approval_ipc import PocketApprovalClient
 from eva.operations.appliance_pocket_voice import PocketVoiceHandoff
 from eva.operations.appliance_setup import ApplianceSetupService, _parse_env_file
+from eva.operations.ha_headless_pairing import HeadlessHaPairingService as _HeadlessHaPairingService  # noqa: F401
 from eva.operations.personal_briefing_daemon import PersonalBriefingService as _PersonalBriefingService  # noqa: F401
+from eva.operations.vault_fill_link import mint_pending_vault_fill_link as _mint_pending_vault_fill_link  # noqa: F401
+from eva.operations.vault_password_importer import execute_vault_import as _execute_vault_import  # noqa: F401
 from eva.operations.wall_dashboard_boards import WallBoardsRegistry as _WallBoardsRegistry  # noqa: F401
 from eva.operations.wyoming_voice_pe import DEFAULT_WYOMING_STT_PORT, WyomingVoicePeServer
 

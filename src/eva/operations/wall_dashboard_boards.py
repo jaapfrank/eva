@@ -35,7 +35,17 @@ def resolve_runtime_ha_credentials(runtime_root: Path) -> tuple[str, str]:
             elif s.startswith("EVA_HOME_ASSISTANT_TOKEN_FILE=") and not tok_file:
                 tok_file = s.split("=", 1)[1].strip().strip('"').strip("'")
     if not url:
-        for st_cand in (rt / "wizard" / "appliance-wizard-state.json", rt / "appliance-wizard-state.json"):
+        from eva.data_paths import appliance_state_candidates
+
+        st_cands = (
+            *appliance_state_candidates(rt, include_legacy_workspace=False),
+            rt / "wizard" / "appliance-state.json",
+            rt / "private" / "appliance-state.json",
+            rt / "appliance-state.json",
+            rt / "wizard" / "appliance-wizard-state.json",
+            rt / "appliance-wizard-state.json",
+        )
+        for st_cand in st_cands:
             if st_cand.is_file():
                 try:
                     d = json.loads(st_cand.read_text(encoding="utf-8"))

@@ -357,7 +357,23 @@ _APP_HTML = """<!doctype html>
 
   <!-- TAB 1: Jij & Hardware -->
   <section class="panel active" data-panel="0">
-    <h2>1. Wie woont hier &amp; wat voor pc is dit?</h2>
+    <div class="module-card enabled" style="margin-bottom:1.1rem">
+      <div class="module-head">
+        <div>
+          <strong>🌍 Welkom! Kies direct jullie taal / Choose your language</strong>
+          <div class="muted">UI, spraakherkenning en Eva's vaste stem schakelen direct mee.</div>
+        </div>
+        <span id="welcome-lang-badge" class="pill ok">nl-NL</span>
+      </div>
+      <div id="welcome-lang-pills" class="chip-row" style="margin-top:.65rem">
+        <button class="chip lang-quick-pill" type="button" data-lang="nl-NL">🇳🇱 Nederlands</button>
+        <button class="chip lang-quick-pill" type="button" data-lang="en-US">🇺🇸 English</button>
+        <button class="chip lang-quick-pill" type="button" data-lang="de-DE">🇩🇪 Deutsch</button>
+        <button class="chip lang-quick-pill" type="button" data-lang="fr-FR">🇫🇷 Français</button>
+        <button class="chip lang-quick-pill" type="button" data-lang="es-ES">🇪🇸 Español</button>
+      </div>
+    </div>
+    <h2 id="step1-heading">1. Wie woont hier &amp; wat voor pc is dit?</h2>
     <p class="lead">Eva stemt hiermee haar aanspreking en geheugengebruik automatisch af op jouw hardware.</p>
     <div class="grid2">
       <div>
@@ -508,6 +524,16 @@ _APP_HTML = """<!doctype html>
       </div>
     </div>
     <div id="modules-container"></div>
+    <div class="module-card enabled" style="margin-top:1rem">
+      <strong>🔐 Wachtwoordkluis Importeren (Bitwarden / Vaultwarden / 1Password / LastPass)</strong>
+      <p class="muted" style="margin:.35rem 0 .7rem">Verwerkt je <code>.json</code> of <code>.csv</code> export 100% lokaal buiten het AI-model om en versleutelt gekozen thuisdiensten met AES-256 in Eva's Kluis.</p>
+      <div class="btn-row" style="margin-top:.4rem">
+        <label class="secondary" style="padding:.62rem .95rem;border-radius:10px;border:1px solid #4d7599;cursor:pointer">Kies kluis-export (.json / .csv)<input id="vault-imp-file" type="file" accept=".json,.csv,.1pux,application/json,text/csv" hidden></label>
+        <button id="vault-imp-all-btn" class="primary" type="button" hidden>Importeer geselecteerde items in Kluis</button>
+        <span id="msg-vault-imp" class="status-msg"></span>
+      </div>
+      <ul id="vault-imp-list" class="grant-list"></ul>
+    </div>
     <div class="btn-row">
       <button id="to-apply" class="primary" type="button">Naar Overzicht &amp; Installeren →</button>
     </div>
@@ -698,6 +724,11 @@ _APP_HTML = """<!doctype html>
       langSel.appendChild(opt);
     }
     langSel.value = curLang;
+    document.documentElement.lang = curLang.split('-')[0] || 'nl';
+    if ($('welcome-lang-badge')) $('welcome-lang-badge').textContent = curLang;
+    document.querySelectorAll('.lang-quick-pill').forEach(b => {
+      b.style.borderColor = (b.dataset.lang === curLang) ? 'var(--accent)' : '';
+    });
     $('profile-tz').value = snap.profile.time_zone || 'Europe/Amsterdam';
     const hw = snap.hardware;
     $('hw-detected').textContent = `${hw.hostname} · ${hw.architecture} · ${hw.cpu_count} cores · ${hw.ram_gib} GB RAM · ${hw.disk_free_gib} GB vrije schijf (aanbevolen: ${hw.recommended_tier})`;
@@ -945,6 +976,58 @@ _APP_HTML = """<!doctype html>
       renderModules(state);
       renderSummary();
     }
+  }
+
+  async function applyQuickLanguage(chosen) {
+    try {
+      const res = await api('/internal/v1/appliance/language', 'POST', {language: chosen});
+      $('profile-lang').value = res.language || chosen;
+      document.documentElement.lang = (res.short_code || chosen.split('-')[0] || 'nl');
+      if ($('welcome-lang-badge')) $('welcome-lang-badge').textContent = `${res.language} · ${res.tts_voice || ''}`;
+      document.querySelectorAll('.lang-quick-pill').forEach(b => {
+        b.style.borderColor = (b.dataset.lang === (res.language || chosen)) ? 'var(--accent)' : '';
+      });
+      showMsg($('msg-profile'), `✓ ${res.label || chosen} (${res.primer_assistant || ''})`);
+    } catch (e) { showMsg($('msg-profile'), e.message, true); }
+  }
+  document.querySelectorAll('.lang-quick-pill').forEach(b => b.addEventListener('click', () => applyQuickLanguage(b.dataset.lang)));
+  $('profile-lang').addEventListener('change', () => applyQuickLanguage($('profile-lang').value));
+
+  let lastVaultImportRaw = '';
+  let lastVaultImportName = '';
+  if ($('vault-imp-file')) {
+    $('vault-imp-file').onchange = async (ev) => {
+      const f = ev.target.files && ev.target.files[0];
+      if (!f) return;
+      if (f.size > 2 * 1024 * 1024) { showMsg($('msg-vault-imp'), 'Bestand te groot (max 2 MB)', true); return; }
+      lastVaultImportRaw = await f.text();
+      lastVaultImportName = f.name || '';
+      try {
+        const res = await api('/internal/v1/appliance/living/vault-import', 'POST', {content: lastVaultImportRaw, filename: lastVaultImportName, mode: 'preview'});
+        showMsg($('msg-vault-imp'), res.summary_nl || `${res.count} items gevonden.`);
+        const ul = $('vault-imp-list'); ul.replaceChildren();
+        (res.candidates || []).forEach(c => {
+          const li = document.createElement('li');
+          const lbl = document.createElement('label'); lbl.style.display = 'flex'; lbl.style.gap = '.55rem'; lbl.style.alignItems = 'center'; lbl.style.cursor = 'pointer';
+          const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = Boolean(c.recommended_default); cb.dataset.candId = c.candidate_id;
+          const sp = document.createElement('span');
+          sp.textContent = `${c.title} (${c.service_kind})` + (c.base_url ? ` · ${c.base_url}` : '') + (c.username_masked ? ` · ${c.username_masked}` : '');
+          lbl.append(cb, sp); li.append(lbl); ul.append(li);
+        });
+        $('vault-imp-all-btn').hidden = !(res.candidates && res.candidates.length);
+      } catch (e) { showMsg($('msg-vault-imp'), e.message, true); }
+    };
+  }
+  if ($('vault-imp-all-btn')) {
+    $('vault-imp-all-btn').onclick = async () => {
+      const ids = Array.from(document.querySelectorAll('#vault-imp-list input[type=checkbox]:checked')).map(el => el.dataset.candId);
+      if (!ids.length) { showMsg($('msg-vault-imp'), 'Vink minimaal één item aan.', true); return; }
+      try {
+        const res = await api('/internal/v1/appliance/living/vault-import', 'POST', {content: lastVaultImportRaw, filename: lastVaultImportName, mode: 'import', selected_ids: ids});
+        lastVaultImportRaw = ''; $('vault-imp-file').value = ''; $('vault-imp-list').replaceChildren(); $('vault-imp-all-btn').hidden = true;
+        showMsg($('msg-vault-imp'), res.summary_nl || `${res.imported_count} items versleuteld geïmporteerd!`);
+      } catch (e) { showMsg($('msg-vault-imp'), e.message, true); }
+    };
   }
 
   $('save-profile').onclick = async () => {
@@ -2130,6 +2213,120 @@ def create_appliance_wizard_app(
         _require_session(request)
         _require_same_origin(request)
         return await _acall(service.connect_universal_service, await _read_json(request))
+
+    @app.post("/internal/v1/appliance/living/vault-import")
+    async def post_living_vault_import(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        body = await _read_json(request, max_bytes=2 * 1024 * 1024 + 65_536)
+        return await _acall(getattr(service, "import_password_vault"), body)
+
+    def _check_service_guest_unlocked() -> None:
+        load_st = getattr(service, "_load_state", None)
+        st = load_st() if callable(load_st) else None
+        if isinstance(st, Mapping) and bool(st.get("guest_mode_active", False)):
+            raise HTTPException(status_code=403, detail="vergrendeld tijdens gast-/visitemodus")
+
+    @app.get("/internal/v1/appliance/living/ha-flows")
+    async def get_living_ha_flows(request: Request) -> JSONResponse:
+        _require_session(request)
+        _check_service_guest_unlocked()
+        from eva.operations.ha_headless_pairing import HeadlessHaPairingService
+
+        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
+        return await _acall(HeadlessHaPairingService(rt_root).discover_flows)
+
+    @app.post("/internal/v1/appliance/living/ha-flows/pair")
+    async def post_living_ha_flows_pair(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        _check_service_guest_unlocked()
+        from eva.operations.ha_headless_pairing import HeadlessHaPairingService
+
+        body = await _read_json(request)
+        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
+        raw_ui = body.get("user_input")
+        try:
+            res = await asyncio.to_thread(
+                HeadlessHaPairingService(rt_root).start_or_advance_pairing,
+                str(body.get("target") or body.get("handler") or ""),
+                flow_id=str(body.get("flow_id") or ""),
+                user_input=dict(raw_ui) if isinstance(raw_ui, Mapping) else None,
+                goal_nl=str(body.get("goal_nl") or ""),
+            )
+        except (PermissionError, ValueError) as exc:
+            raise HTTPException(status_code=403 if isinstance(exc, PermissionError) else 400, detail=str(exc)) from exc
+        return JSONResponse(res, headers=_SECURITY_HEADERS)
+
+    @app.get("/kluis-invullen/{token}", response_class=HTMLResponse)
+    def get_vault_fill_page(request: Request, token: str) -> HTMLResponse:  # noqa: ARG001
+        _require_lan(request)
+        from eva.operations.vault_fill_link import VAULT_FILL_PAGE_HTML
+
+        return HTMLResponse(
+            VAULT_FILL_PAGE_HTML,
+            headers={**_SECURITY_HEADERS, "Referrer-Policy": "no-referrer"},
+        )
+
+    @app.get("/internal/v1/appliance/vault-fill/{token}")
+    def get_vault_fill_pending(request: Request, token: str) -> JSONResponse:
+        _require_lan(request)
+        _check_service_guest_unlocked()
+        from eva.operations.vault_fill_link import verify_pending_vault_fill_token
+
+        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
+        try:
+            pub = verify_pending_vault_fill_token(rt_root, token)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        return JSONResponse({"ok": True, "pending": pub}, headers=_SECURITY_HEADERS)
+
+    @app.post("/internal/v1/appliance/vault-fill/{token}")
+    async def post_vault_fill_submit(request: Request, token: str) -> JSONResponse:
+        _require_lan(request)
+        _require_same_origin(request)
+        _check_service_guest_unlocked()
+        from eva.operations.vault_fill_link import verify_pending_vault_fill_token
+
+        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
+        try:
+            pending = verify_pending_vault_fill_token(rt_root, token)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        body = await _read_json(request)
+        p_kind = str(pending.get("service_kind") or "rest_api")
+        if p_kind == "ha_config_flow":
+            raw_fi = body.get("flow_input")
+            pinned: dict[str, Any] = {
+                "service_id": str(pending["service_id"]),
+                "title": str(pending.get("title") or pending["service_id"]),
+                "service_kind": "ha_config_flow",
+                "auth_mode": "ha_flow",
+                "ha_flow_id": str(pending.get("ha_flow_id") or ""),
+                "flow_input": dict(raw_fi) if isinstance(raw_fi, Mapping) else {},
+                "auto_resume_turn": True,
+            }
+        else:
+            raw_url = str(body.get("base_url") or pending.get("default_url") or "").strip()
+            low_u = raw_url.lower()
+            if p_kind not in {"smb", "samba"} and (low_u.startswith(("smb://", "cifs://")) or raw_url.startswith("\\\\")):
+                raise HTTPException(status_code=400, detail="protocol komt niet overeen met het koppelverzoek")
+            if p_kind not in {"ssh", "sftp"} and low_u.startswith(("ssh://", "sftp://")):
+                raise HTTPException(status_code=400, detail="protocol komt niet overeen met het koppelverzoek")
+            pinned = {
+                "service_id": str(pending["service_id"]),
+                "title": str(pending.get("title") or pending["service_id"]),
+                "service_kind": p_kind,
+                "auth_mode": str(pending.get("auth_mode") or "api_key"),
+                "base_url": raw_url,
+                "username": str(body.get("username") or ""),
+                "secret": str(body.get("secret") or ""),
+                "smtp_url": str(body.get("smtp_url") or ""),
+                "also_connect_unifi_pair": False,
+                "skip_probe": False,
+                "auto_resume_turn": True,
+            }
+        return await _acall(service.connect_universal_service, pinned)
 
     @app.post("/internal/v1/appliance/living/integrations/{service_id}/remove")
     async def post_living_integrations_remove(request: Request, service_id: str) -> JSONResponse:

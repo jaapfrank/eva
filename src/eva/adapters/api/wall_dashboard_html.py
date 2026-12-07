@@ -777,48 +777,21 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       <input type="text" class="input" id="cfg-title" placeholder="Titel van het wandscherm" />
       <div class="pill-row" id="cfg-themes"></div>
       <div class="pill-row" id="cfg-layouts"></div>
-      <div class="pill-row">
-        <label style="font-size:0.84rem;display:flex;align-items:center;gap:8px;cursor:pointer;">
-          <input type="checkbox" id="cfg-default-kiosk" />
-          Open Wandscherm standaard op <code>/?kiosk=1</code> (UC-Display21)
-        </label>
-      </div>
-      <div class="pill-row" style="justify-content:space-between;">
-        <span style="font-size:0.84rem;color:var(--muted);">Ruststand na inactiviteit</span>
-        <select class="input" id="cfg-screensaver" style="max-width:150px;">
-          <option value="0">Uit</option>
-          <option value="5">5 minuten</option>
-          <option value="15">15 minuten</option>
-          <option value="30">30 minuten</option>
-          <option value="60">60 minuten</option>
-        </select>
-      </div>
+      <div class="pill-row"><label style="font-size:0.84rem;display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" id="cfg-default-kiosk" /> Open Wandscherm standaard op <code>/?kiosk=1</code> (UC-Display21)</label></div>
+      <div class="pill-row" style="justify-content:space-between;"><span style="font-size:0.84rem;color:var(--muted);">Ruststand na inactiviteit</span><select class="input" id="cfg-screensaver" style="max-width:150px;"><option value="0">Uit</option><option value="5">5 minuten</option><option value="15">15 minuten</option><option value="30">30 minuten</option><option value="60">60 minuten</option></select></div>
     </div>
-
-    <div class="drawer-section">
-      <h3>Widgets (aan/uit, kolom &amp; volgorde)</h3>
-      <div id="cfg-widgets"></div>
-    </div>
-
+    <div class="drawer-section"><h3>Widgets (aan/uit, kolom &amp; volgorde)</h3><div id="cfg-widgets"></div></div>
     <div class="drawer-section">
       <h3>Gezinsleden &amp; Agendakleuren</h3>
       <div id="cfg-members"></div>
-      <div class="inline-form">
-        <input type="text" class="input" id="new-member-name" placeholder="Naam (bijv. Gezin)" />
-        <input type="color" id="new-member-color" value="#38BDF8" style="width:44px;height:40px;border:none;border-radius:10px;background:transparent;cursor:pointer;" />
-        <button type="button" class="btn btn-primary btn-sm" id="add-member-btn">+</button>
-      </div>
+      <div class="inline-form"><input type="text" class="input" id="new-member-name" placeholder="Naam (bijv. Gezin)" /><input type="color" id="new-member-color" value="#38BDF8" style="width:44px;height:40px;border:none;border-radius:10px;background:transparent;cursor:pointer;" /><button type="button" class="btn btn-primary btn-sm" id="add-member-btn">+</button></div>
     </div>
-
-    <div class="drawer-section" id="native-apk-section" style="display:none;">
-      <h3>UniFi Connect Display APK</h3>
-      <div id="native-apk-meta" style="font-size:0.82rem;color:var(--muted);"></div>
-      <button type="button" class="btn" id="native-open-setup">🖥️ Eva-server &amp; Netwerk kiezen</button>
-    </div>
+    <div class="drawer-section" id="native-apk-section" style="display:none;"><h3>UniFi Connect Display APK</h3><div id="native-apk-meta" style="font-size:0.82rem;color:var(--muted);"></div><button type="button" class="btn" id="native-open-setup">🖥️ Eva-server &amp; Netwerk kiezen</button></div>
 
     <div class="drawer-section" id="wall-voice-section">
-      <h3>🎙️ Eva-stem kiezen &amp; testen</h3>
+      <h3>🎙️ Eva-stem &amp; Taal</h3>
       <div class="inline-form">
+        <select class="input" id="wall-lang-sel" style="max-width:140px;"><option value="nl-NL">🇳🇱 NL</option><option value="en-US">🇺🇸 EN</option><option value="de-DE">🇩🇪 DE</option><option value="fr-FR">🇫🇷 FR</option><option value="es-ES">🇪🇸 ES</option></select>
         <select class="input" id="wall-voice-sel" style="flex:1;"></select>
         <button type="button" class="btn btn-sm" id="wall-voice-test-btn">🔊 Test stem</button>
         <button type="button" class="btn btn-sm" id="wall-voice-save-btn">💾 Bewaar</button>
@@ -841,29 +814,22 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   </aside>
 </div>
 
-<!-- Quick Add Event Modal -->
-<div class="modal-backdrop" id="event-modal">
-  <div class="modal-card">
-    <div class="widget-head">
-      <div class="widget-title">📅 Nieuwe afspraak</div>
-      <button type="button" class="btn btn-sm" id="event-modal-close">✕</button>
-    </div>
-    <input type="text" class="input" id="evt-title" placeholder="Titel (bijv. Zwemles, Eten met vrienden)" />
-    <div class="inline-form">
-      <input type="date" class="input" id="evt-date" />
-      <select class="input" id="evt-member"></select>
-    </div>
-    <div class="inline-form">
-      <input type="time" class="input" id="evt-start" placeholder="Start" />
-      <input type="time" class="input" id="evt-end" placeholder="Einde" />
-    </div>
-    <input type="text" class="input" id="evt-note" placeholder="Optionele notitie of locatie" />
-    <div class="inline-form" style="justify-content:flex-end;">
-      <button type="button" class="btn" id="event-modal-cancel">Annuleren</button>
-      <button type="button" class="btn btn-primary" id="event-modal-save">Toevoegen</button>
-    </div>
-  </div>
-</div>
+<!-- Quick Add Event & Active-Screen Encrypted Kluis Modals -->
+<div class="modal-backdrop" id="event-modal"><div class="modal-card">
+  <div class="widget-head"><div class="widget-title">📅 Nieuwe afspraak</div><button type="button" class="btn btn-sm" id="event-modal-close">✕</button></div>
+  <input type="text" class="input" id="evt-title" placeholder="Titel (bijv. Zwemles, Eten met vrienden)" />
+  <div class="inline-form"><input type="date" class="input" id="evt-date" /><select class="input" id="evt-member"></select></div>
+  <div class="inline-form"><input type="time" class="input" id="evt-start" placeholder="Start" /><input type="time" class="input" id="evt-end" placeholder="Einde" /></div>
+  <input type="text" class="input" id="evt-note" placeholder="Optionele notitie of locatie" />
+  <div class="inline-form" style="justify-content:flex-end;"><button type="button" class="btn" id="event-modal-cancel">Annuleren</button><button type="button" class="btn btn-primary" id="event-modal-save">Toevoegen</button></div>
+</div></div>
+<div class="modal-backdrop" id="vault-modal"><div class="modal-card">
+  <div class="widget-head"><div class="widget-title" id="vlt-modal-title">🔐 Veilig Koppelen in Kluis</div><button type="button" class="btn btn-sm" id="vault-modal-close">✕</button></div>
+  <p id="vlt-modal-instr" style="margin:0 0 10px;font-size:0.86rem;color:var(--muted);line-height:1.45;"></p>
+  <div id="vlt-modal-fields"></div>
+  <div id="vlt-modal-msg" style="font-size:0.84rem;min-height:1.1rem;margin:6px 0;"></div>
+  <div class="inline-form" style="justify-content:flex-end;"><button type="button" class="btn" id="vault-modal-cancel">Later</button><button type="button" class="btn btn-primary" id="vault-modal-save">🔐 Versleutel &amp; Koppel</button></div>
+</div></div>
 
 <!-- Ambient Screensaver -->
 <div class="screensaver" id="screensaver">
@@ -883,41 +849,15 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 (() => {
   'use strict';
 
-  const THEMES = [
-    { id: 'midnight-glass', label: 'Middernacht Glas' },
-    { id: 'skylight-light', label: 'Skylight Licht' },
-    { id: 'warm-linen', label: 'Warm Linnen' },
-    { id: 'forest-burrow', label: 'Burrow Bos' }
-  ];
-  const LAYOUTS = [
-    { id: 'agenda-focus', label: 'Skylight Agenda' },
-    { id: 'burrow-grid', label: 'Burrow 3-Koloms' },
-    { id: 'compact-portrait', label: 'Portret (Verticaal)' }
-  ];
+  const THEMES = [{ id: 'midnight-glass', label: 'Middernacht Glas' }, { id: 'skylight-light', label: 'Skylight Licht' }, { id: 'warm-linen', label: 'Warm Linnen' }, { id: 'forest-burrow', label: 'Burrow Bos' }];
+  const LAYOUTS = [{ id: 'agenda-focus', label: 'Skylight Agenda' }, { id: 'burrow-grid', label: 'Burrow 3-Koloms' }, { id: 'compact-portrait', label: 'Portret (Verticaal)' }];
   const WIDGET_ICONS = { calendar: '📅', music: '🎵', weather_clock: '🌤️', notes: '📌', groceries: '🛒', tasks: '✅', timers: '⏱️', home_status: '🏠' };
   const activeBoardQuery = new URLSearchParams(window.location.search).get('bord') || '';
-
-  let snapshot = null;
-  let draftConfig = null;
-  let selectedMemberFilter = 'all';
-  let localTimers = [];
-  let lastActivityMs = Date.now();
-  let wakeEnabled = true;
+  let snapshot = null, draftConfig = null, selectedMemberFilter = 'all', localTimers = [], lastActivityMs = Date.now(), wakeEnabled = true;
   const isEmbeddedWall = new URLSearchParams(window.location.search).get('embedded') === '1';
-  let wakeCtx = null;
-  let wakeStream = null;
-  let wakeNodes = null;
-  let wakeSr = null;
-  let wallWebSpeechHealthy = false;
-  let wakeStarting = false;
-  let wakeChecking = false;
-  let wakeTriggerLock = false;
-  let evaBusy = false;
-  let evaSpeaking = false;
-  let currentSpeechAudio = null;
-  let wallLiveSession = null;
-  let wallLiveOpening = false;
-  let wallLiveLastActivityMs = 0;
+  let wakeCtx = null, wakeStream = null, wakeNodes = null, wakeSr = null, wallWebSpeechHealthy = false, wakeStarting = false, wakeChecking = false, wakeTriggerLock = false;
+  let evaBusy = false, evaSpeaking = false, currentSpeechAudio = null, wallLiveSession = null, wallLiveOpening = false, wallLiveLastActivityMs = 0;
+  let dismissedPendingVaultAt = '', activePendingVaultKey = '';
   let wallLiveIdleTimer = null;
   const WALL_LIVE_IDLE_MS = 5000;
   const WALL_LIVE_INITIAL_LISTEN_MS = 10000;
@@ -1168,9 +1108,39 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
+  function renderPendingVaultModal() {
+    const pend = snapshot && snapshot.pending_connection;
+    const modal = $('vault-modal');
+    if (!pend || !pend.service_id) { activePendingVaultKey = ''; modal.classList.remove('open'); return; }
+    const fNames = (pend.flow_fields || []).map((f) => f.name).join(',');
+    const pKey = `${pend.service_id}:${pend.requested_at || ''}:${pend.ha_flow_id || ''}:${pend.button_only ? '1' : '0'}:${fNames}:${pend.instructions_nl || ''}`;
+    if (dismissedPendingVaultAt === pKey) return;
+    if (activePendingVaultKey === pKey && modal.classList.contains('open')) return;
+    activePendingVaultKey = pKey;
+    $('vlt-modal-title').textContent = `🔐 ${pend.title || pend.service_id}`;
+    $('vlt-modal-instr').textContent = pend.instructions_nl || 'Vul de gegevens veilig versleuteld in (buiten het taalmodel om).';
+    $('vlt-modal-msg').textContent = '';
+    const box = $('vlt-modal-fields');
+    if (pend.service_kind === 'ha_config_flow') {
+      $('vault-modal-save').textContent = pend.button_only ? (pend.button_label_nl || '🔘 Bevestig & Koppel nu') : '🔐 Koppel nu';
+      box.innerHTML = pend.button_only ? '' : (pend.flow_fields || []).map((f) => f.input_type === 'boolean'
+        ? `<label style="display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:0.86rem;"><input type="checkbox" data-wall-flow="${escapeHtml(f.name)}" ${f.default ? 'checked' : ''} /> ${escapeHtml(f.label_nl)}</label>`
+        : ((f.input_type === 'select' && Array.isArray(f.options) && f.options.length)
+            ? `<select class="input" data-wall-flow="${escapeHtml(f.name)}" style="margin-bottom:8px;">${f.options.map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`).join('')}</select>`
+            : `<input class="input" type="${f.input_type === 'password' ? 'password' : (f.input_type === 'number' ? 'number' : 'text')}" data-wall-flow="${escapeHtml(f.name)}" value="${escapeHtml(f.default ?? '')}" placeholder="${escapeHtml(f.label_nl)}" autocomplete="off" style="margin-bottom:8px;" />`)).join('');
+    } else {
+      $('vault-modal-save').textContent = '🔐 Versleutel & Koppel';
+      box.innerHTML = `<input class="input" id="wall-vlt-url" type="text" value="${escapeHtml(pend.default_url || '')}" placeholder="Adres / URL (https://...)" style="margin-bottom:8px;" /><input class="input" id="wall-vlt-user" type="text" placeholder="Gebruikersnaam / e-mail (optioneel)" autocomplete="off" style="margin-bottom:8px;" /><input class="input" id="wall-vlt-sec" type="password" placeholder="Wachtwoord / API-sleutel / code" autocomplete="new-password" />`;
+    }
+    modal.classList.add('open');
+  }
+
   function renderAll() {
     if (!snapshot) return;
     const cfg = snapshot.config || {};
+    document.documentElement.lang = String(snapshot.language || 'nl-NL').split('-')[0] || 'nl';
+    if ($('wall-lang-sel') && snapshot.language) $('wall-lang-sel').value = snapshot.language;
+    renderPendingVaultModal();
     document.body.setAttribute('data-theme', cfg.theme || 'midnight-glass');
     $('board-title').textContent = cfg.title || 'Gezinsbord';
     const mps = snapshot.home_assistant?.media_players || [];
@@ -2916,6 +2886,40 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   $('wall-voice-save-btn').onclick = () => saveWallVoiceSelection();
+  if ($('wall-lang-sel')) {
+    $('wall-lang-sel').onchange = async () => {
+      const chosen = $('wall-lang-sel').value || 'nl-NL';
+      const r = await fetch('/internal/v1/appliance/language', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ language: chosen }) });
+      if (r.ok) { document.documentElement.lang = chosen.split('-')[0]; if (snapshot) snapshot.language = chosen; if ($('wall-voice-msg')) $('wall-voice-msg').textContent = `✓ Taal actief: ${chosen}`; }
+    };
+  }
+  const dismissWallVault = () => { if (activePendingVaultKey) dismissedPendingVaultAt = activePendingVaultKey; $('vault-modal').classList.remove('open'); };
+  $('vault-modal-close').onclick = dismissWallVault;
+  $('vault-modal-cancel').onclick = dismissWallVault;
+  $('vault-modal-save').onclick = async () => {
+    const pend = snapshot && snapshot.pending_connection; if (!pend) return;
+    const btn = $('vault-modal-save'), msg = $('vlt-modal-msg'); btn.disabled = true; msg.textContent = '⏳ Versleutelen in Kluis…';
+    const body = { service_id: pend.service_id, title: pend.title, service_kind: pend.service_kind, auth_mode: pend.auth_mode || 'api_key' };
+    if (pend.service_kind === 'ha_config_flow') {
+      const fi = {}; document.querySelectorAll('[data-wall-flow]').forEach((el) => { fi[el.getAttribute('data-wall-flow')] = el.type === 'checkbox' ? el.checked : el.value; });
+      body.ha_flow_id = pend.ha_flow_id; body.flow_input = fi;
+    } else {
+      body.base_url = ($('wall-vlt-url') && $('wall-vlt-url').value || '').trim();
+      body.username = ($('wall-vlt-user') && $('wall-vlt-user').value || '').trim();
+      body.secret = ($('wall-vlt-sec') && $('wall-vlt-sec').value || '');
+    }
+    try {
+      const r = await fetch('/internal/v1/appliance/living/integrations/connect', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const d = await r.json().catch(() => ({}));
+      if ($('wall-vlt-sec')) $('wall-vlt-sec').value = '';
+      if (!r.ok || d.status === 'awaiting_physical_button' || d.status === 'awaiting_screen_input') {
+        msg.textContent = d.detail || 'Nog één stap nodig — druk op de knop en probeer opnieuw.'; await fetchSnapshot(true); return;
+      }
+      activePendingVaultKey = ''; $('vault-modal').classList.remove('open'); showEvaReply(d.detail || 'Veilig gekoppeld in Kluis!');
+      await fetchSnapshot(true);
+      if (d.resumed_goal_nl) sendEvaTextTurn(`[Systeembevestiging: '${pend.title || pend.service_id}' is zojuist gekoppeld in de Kluis.] Rond nu direct het wachtende doel af: ${d.resumed_goal_nl}`);
+    } finally { btn.disabled = false; }
+  };
   $('wall-voice-test-btn').onclick = async () => {
     const btn = $('wall-voice-test-btn');
     if (btn) { btn.disabled = true; btn.textContent = '⏳ Verbinden…'; }
@@ -2939,41 +2943,19 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     draftConfig.title = ($('cfg-title').value || 'Gezinsbord').trim();
     draftConfig.wall_as_default_kiosk = $('cfg-default-kiosk').checked;
     draftConfig.screensaver_after_minutes = parseInt($('cfg-screensaver').value || '0', 10);
-    await savePartialConfig(draftConfig);
-    $('drawer-backdrop').classList.remove('open');
+    await savePartialConfig(draftConfig); $('drawer-backdrop').classList.remove('open');
   };
-
-  $('native-open-setup').onclick = () => {
-    if (window.EvaDisplayNative && typeof window.EvaDisplayNative.openSetup === 'function') {
-      window.EvaDisplayNative.openSetup();
-    }
-  };
-
+  $('native-open-setup').onclick = () => { if (window.EvaDisplayNative && typeof window.EvaDisplayNative.openSetup === 'function') window.EvaDisplayNative.openSetup(); };
   $('event-modal-close').onclick = () => $('event-modal').classList.remove('open');
   $('event-modal-cancel').onclick = () => $('event-modal').classList.remove('open');
   $('event-modal-save').onclick = async () => {
-    const title = ($('evt-title').value || '').trim();
-    const date = $('evt-date').value || '';
+    const title = ($('evt-title').value || '').trim(), date = $('evt-date').value || '';
     if (!title || !date) return;
-    await mutateEvent({
-      action: 'add',
-      title,
-      date,
-      start_time: $('evt-start').value || '',
-      end_time: $('evt-end').value || '',
-      member_id: $('evt-member').value || 'gezin',
-      note: ($('evt-note').value || '').trim()
-    });
+    await mutateEvent({ action: 'add', title, date, start_time: $('evt-start').value || '', end_time: $('evt-end').value || '', member_id: $('evt-member').value || 'gezin', note: ($('evt-note').value || '').trim() });
     $('event-modal').classList.remove('open');
   };
-
-  /* Boot */
-  updateClock();
-  setInterval(updateClock, 1000);
-  fetchSnapshot(false).then(() => {
-    wakeEnabled = !isEmbeddedWall && snapshot?.config?.wake_word_enabled !== false;
-    if (wakeEnabled) startWakeWordSentinel();
-  });
+  updateClock(); setInterval(updateClock, 1000);
+  fetchSnapshot(false).then(() => { wakeEnabled = !isEmbeddedWall && snapshot?.config?.wake_word_enabled !== false; if (wakeEnabled) startWakeWordSentinel(); });
   setInterval(() => fetchSnapshot(true), 8000);
 })();
 </script>

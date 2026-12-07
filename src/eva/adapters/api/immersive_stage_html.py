@@ -3123,7 +3123,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const sr = isAndroidWebView ? null : window.createEvaLocalSpeechRecognition?.();
       if (sr) {
         try {
-          sr.lang = 'nl-NL';
+          sr.lang = stage?.household?.language || 'nl-NL';
           sr.continuous = true;
           sr.interimResults = true;
           sr.maxAlternatives = 1;
@@ -3855,7 +3855,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         syncLiveCallUi(`🟢 Doorlopend gesprek actief (Hybride Spraak${whyH}) — praat gewoon tegen Eva!`);
         waveUntil = performance.now() + 2200;
 
-        sr.lang = 'nl-NL';
+        sr.lang = stage?.household?.language || 'nl-NL';
         sr.continuous = true;
         sr.interimResults = true;
         sr.maxAlternatives = 1;
@@ -5001,6 +5001,15 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       stage = nextStage;
       const eva = stage.eva || {};
       const hh = stage.household || {};
+      document.documentElement.lang = String(hh.language || 'nl-NL').split('-')[0] || 'nl';
+      const pendAuto = stage.integrations?.pending_request;
+      if (pendAuto && pendAuto.service_id && activeDrawer !== 'wizard') {
+        const autoKey = `${pendAuto.service_id}:${pendAuto.requested_at || ''}:${pendAuto.ha_flow_id || ''}:${pendAuto.instructions_nl || ''}`;
+        if (window.__evaLastAutoPendKey !== autoKey) {
+          window.__evaLastAutoPendKey = autoKey;
+          setTimeout(() => { if (activeDrawer !== 'integrations' && activeDrawer !== 'wizard') openDrawer('integrations', null, pendAuto.service_kind || 'auto'); }, 40);
+        }
+      }
       const sh = stage.channels?.smart_home || {};
       const org = stage.organism || {};
 
@@ -5581,15 +5590,20 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         </button>
       `).join('');
 
-      const showPendingBanner = !!(pending && (!pendEffKind || pendEffKind === activeKey));
+      const isHaFlowPending = !!(pending && pending.service_kind === 'ha_config_flow');
+      const showPendingBanner = !!(pending && (isHaFlowPending || !pendEffKind || pendEffKind === activeKey));
+      const haFlowFieldsHtml = isHaFlowPending && !pending.button_only
+        ? (pending.flow_fields || []).map(f => f.input_type === 'boolean'
+            ? `<label class="check-row"><input type="checkbox" data-stage-flow="${escapeHtml(f.name)}" ${f.default ? 'checked' : ''} /><span>${escapeHtml(f.label_nl)}</span></label>`
+            : ((f.input_type === 'select' && Array.isArray(f.options) && f.options.length)
+                ? `<div class="field"><label>${escapeHtml(f.label_nl)}</label><select data-stage-flow="${escapeHtml(f.name)}">${f.options.map(o => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`).join('')}</select></div>`
+                : `<div class="field"><label>${escapeHtml(f.label_nl)}</label><input type="${f.input_type === 'password' ? 'password' : (f.input_type === 'number' ? 'number' : 'text')}" data-stage-flow="${escapeHtml(f.name)}" value="${escapeHtml(f.default ?? '')}" autocomplete="off" /></div>`)).join('')
+        : '';
       const pendingBanner = showPendingBanner ? `
         <div class="card-sec" style="border-color:rgba(56,189,248,0.68); background:rgba(8,47,73,0.62);">
-          <div style="font-size:0.82rem; font-weight:700; color:#7dd3fc; margin-bottom:4px;">
-            ✨ Eva staat klaar om te koppelen: ${escapeHtml(pending.title || pending.service_id)}
-          </div>
-          <div style="font-size:0.79rem; color:#e0f2fe; line-height:1.42;">
-            ${escapeHtml(pending.instructions_nl || 'Vul hieronder je gegevens veilig in Eva’s AES-256 Kluis in (buiten de chat om).')}
-          </div>
+          <div style="font-size:0.82rem; font-weight:700; color:#7dd3fc; margin-bottom:4px;">✨ Eva staat klaar om te koppelen: ${escapeHtml(pending.title || pending.service_id)}</div>
+          <div style="font-size:0.79rem; color:#e0f2fe; line-height:1.42;">${escapeHtml(pending.instructions_nl || 'Vul hieronder je gegevens veilig in Eva’s AES-256 Kluis in (buiten de chat om).')}</div>
+          ${isHaFlowPending ? `${haFlowFieldsHtml}<button type="button" class="btn-primary" id="btn-ha-flow-submit" style="margin-top:8px;">${escapeHtml(pending.button_label_nl || '🔐 Koppel nu')}</button><div id="ha-flow-msg" style="margin-top:6px;font-size:0.79rem;"></div>` : ''}
         </div>
       ` : '';
 
@@ -5624,22 +5638,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               ${escapeHtml(shint)}
             </div>
             <div class="uv-two-col" style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-              <div class="field">
-                <label>Naam</label>
-                <input id="uv-title" type="text" value="${escapeHtml(stitle)}" />
-              </div>
-              <div class="field">
-                <label>Kluis-ID</label>
-                <input id="uv-id" type="text" value="${escapeHtml(sid)}" />
-              </div>
+              <div class="field"><label>Naam</label><input id="uv-title" type="text" value="${escapeHtml(stitle)}" /></div>
+              <div class="field"><label>Kluis-ID</label><input id="uv-id" type="text" value="${escapeHtml(sid)}" /></div>
             </div>
             <input id="uv-kind" type="hidden" value="${escapeHtml(usePending ? (pendEffKind || pending.service_kind) : p.service_kind)}" />
-            <div class="field">
-              <label>Serveradres / URL</label>
-              <input id="uv-url" type="text" value="${escapeHtml(surl)}" placeholder="https://..." />
-            </div>
-            <div class="field">
-              <label>Authenticatie</label>
+            <div class="field"><label>Serveradres / URL</label><input id="uv-url" type="text" value="${escapeHtml(surl)}" placeholder="https://..." /></div>
+            <div class="field"><label>Authenticatie</label>
               <select id="uv-auth">
                 <option value="api_key" ${sauth === 'api_key' ? 'selected' : ''}>API-Key (bijv. UniFi X-API-KEY)</option>
                 <option value="basic_auth" ${sauth === 'basic_auth' ? 'selected' : ''}>Gebruikersnaam + Wachtwoord (Lokaal UniFi / CalDAV)</option>
@@ -5648,29 +5652,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 <option value="ics_url" ${sauth === 'ics_url' ? 'selected' : ''}>Alleen-lezen geheime ICS-link (zonder wachtwoord)</option>
               </select>
             </div>
-            <div class="field" id="uv-user-wrap">
-              <label>Gebruikersnaam / E-mailadres (alleen indien nodig)</label>
-              <input id="uv-user" type="text" autocomplete="off" placeholder="bijv. lokaal account of naam@voorbeeld.nl" />
+            <div class="field" id="uv-user-wrap"><label>Gebruikersnaam / E-mailadres (alleen indien nodig)</label><input id="uv-user" type="text" autocomplete="off" placeholder="bijv. lokaal account of naam@voorbeeld.nl" /></div>
+            <div class="field" id="uv-sec-wrap"><label>API-sleutel / Wachtwoord (blijft versleuteld buiten LLM)</label><input id="uv-secret" type="password" autocomplete="new-password" placeholder="Plak veilig in Eva’s Kluis…" /></div>
+            ${activeKey.startsWith('unifi_') ? `<label class="check-row"><input id="uv-unifi-both" type="checkbox" checked /><span>Koppel met deze UniFi OS-sleutel direct zowel <strong>UniFi Netwerk</strong> als <strong>UniFi Protect</strong></span></label>` : ''}
+            ${activeKey === 'email' ? `<div class="field"><label>Optioneel: SMTP-server (bijv. smtps://smtp.gmail.com:465)</label><input id="uv-smtp" type="text" placeholder="Automatisch afgeleid uit IMAP indien leeg" /></div>` : ''}
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+              <button type="button" class="btn-primary" id="btn-uv-connect" style="flex:1;">🔐 Test, Versleutel &amp; Activeer direct</button>
+              <label class="btn-ghost" style="cursor:pointer;display:inline-flex;align-items:center;padding:8px 12px;">📥 Kluis-import (.json/.csv)<input id="stage-vault-imp" type="file" accept=".json,.csv,.1pux" hidden /></label>
             </div>
-            <div class="field" id="uv-sec-wrap">
-              <label>API-sleutel / Wachtwoord (blijft versleuteld buiten LLM)</label>
-              <input id="uv-secret" type="password" autocomplete="new-password" placeholder="Plak veilig in Eva’s Kluis…" />
-            </div>
-            ${activeKey.startsWith('unifi_') ? `
-              <label class="check-row">
-                <input id="uv-unifi-both" type="checkbox" checked />
-                <span>Koppel met deze UniFi OS-sleutel direct zowel <strong>UniFi Netwerk</strong> als <strong>UniFi Protect</strong></span>
-              </label>
-            ` : ''}
-            ${activeKey === 'email' ? `
-              <div class="field">
-                <label>Optioneel: SMTP-server (voor uitgaande mail, bijv. smtps://smtp.gmail.com:465)</label>
-                <input id="uv-smtp" type="text" placeholder="Automatisch afgeleid uit IMAP indien leeg" />
-              </div>
-            ` : ''}
-            <button type="button" class="btn-primary" id="btn-uv-connect" style="margin-top:4px;">
-              🔐 Test, Versleutel &amp; Activeer direct
-            </button>
             <div id="uv-status-msg" style="margin-top:8px; font-size:0.82rem; line-height:1.42;"></div>
           </div>
         `;
@@ -5693,59 +5682,11 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       ` : '';
 
       const caps = integ.capabilities || [];
-      const capsHtml = `
-        <div class="card-sec">
-          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-            <strong style="font-size:0.86rem;">🛠️ Door Eva zelfgebouwde vaardigheden (${caps.length})</strong>
-            <span class="badge-info">Autonome Sandbox</span>
-          </div>
-          <div style="font-size:0.77rem; color:var(--muted); line-height:1.42; margin-bottom:${caps.length ? '8px' : '0'};">
-            Vraag je Eva iets dat ze nog niet standaard kan? Dan zoekt ze zelf de documentatie op en programmeert, test en bewaart ze hier een nieuwe Python-vaardigheid.
-          </div>
-          ${caps.map(c => `
-            <div class="list-item" style="align-items:flex-start;">
-              <div>
-                <div style="font-weight:700;">⚡ ${escapeHtml(c.title)} <span style="font-size:0.71rem; color:#7dd3fc;">(${escapeHtml(c.capability_id)})</span></div>
-                <div style="font-size:0.75rem; color:var(--muted);">${escapeHtml(c.description || 'Geverifieerd in geïsoleerde sandbox')}</div>
-              </div>
-              <button type="button" class="btn-ghost" data-del-cap="${escapeHtml(c.capability_id)}" style="padding:5px 9px; font-size:0.75rem;">✕</button>
-            </div>
-          `).join('')}
-        </div>
-      `;
+      const capsHtml = `<div class="card-sec"><div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;"><strong style="font-size:0.86rem;">🛠️ Door Eva zelfgebouwde vaardigheden (${caps.length})</strong><span class="badge-info">Autonome Sandbox</span></div><div style="font-size:0.77rem; color:var(--muted); line-height:1.42; margin-bottom:${caps.length ? '8px' : '0'};">Vraag je Eva iets dat ze nog niet standaard kan? Dan zoekt ze zelf de documentatie op en programmeert, test en bewaart ze hier een nieuwe Python-vaardigheid.</div>${caps.map(c => `<div class="list-item" style="align-items:flex-start;"><div><div style="font-weight:700;">⚡ ${escapeHtml(c.title)} <span style="font-size:0.71rem; color:#7dd3fc;">(${escapeHtml(c.capability_id)})</span></div><div style="font-size:0.75rem; color:var(--muted);">${escapeHtml(c.description || 'Geverifieerd in geïsoleerde sandbox')}</div></div><button type="button" class="btn-ghost" data-del-cap="${escapeHtml(c.capability_id)}" style="padding:5px 9px; font-size:0.75rem;">✕</button></div>`).join('')}</div>`;
 
       const kbItems = integ.knowledge_bank || [];
-      const kbHtml = `
-        <div class="card-sec">
-          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-            <strong style="font-size:0.86rem;">📚 Gezins-Kennisbank (${kbItems.length})</strong>
-            <span class="badge-info">Hindsight 1.3 · Letterlijk</span>
-          </div>
-          <div style="font-size:0.77rem; color:var(--muted); line-height:1.42; margin-bottom:8px;">
-            Bewaar serienummers, apparaat-handleidingen, filtermaten, garanties of familierecepten 100% woord-voor-woord (zonder herschrijving). Je kunt dit ook gewoon tegen Eva zeggen!
-          </div>
-          ${kbItems.map(k => `
-            <div class="list-item" style="align-items:flex-start;">
-              <div>
-                <div style="font-weight:700;">📄 ${escapeHtml(k.title)} <span style="font-size:0.7rem; color:#6ee7b7;">(${escapeHtml(k.category || 'huisinfo')})</span></div>
-                <div style="font-size:0.75rem; color:var(--muted); white-space:pre-wrap;">${escapeHtml(k.preview || '')}</div>
-              </div>
-              <button type="button" class="btn-ghost" data-del-kb="${escapeHtml(k.item_id)}" style="padding:5px 9px; font-size:0.75rem;">✕</button>
-            </div>
-          `).join('')}
-          <details style="margin-top:${kbItems.length ? '8px' : '2px'};">
-            <summary style="font-size:0.79rem; color:#7dd3fc; cursor:pointer;">+ Nieuw naslagitem toevoegen…</summary>
-            <div style="margin-top:8px;">
-              <div style="display:grid; grid-template-columns:1fr auto; gap:6px; margin-bottom:6px;">
-                <input id="kb-title-in" type="text" placeholder="Titel (bijv. Warmtepomp filtermaat)" style="padding:7px 10px; border-radius:9px; background:rgba(2,6,23,0.78); border:1px solid var(--border); color:#fff; font-size:0.81rem;" />
-                <select id="kb-cat-in" style="padding:7px 9px; border-radius:9px; background:rgba(2,6,23,0.78); border:1px solid var(--border); color:#fff; font-size:0.8rem;">
-                  <option value="handleiding">Handleiding</option>
-                  <option value="code_of_serienummer">Code / Serienr.</option>
-                  <option value="recept">Recept</option>
-                  <option value="garantie">Garantie</option>
-                  <option value="huisinfo" selected>Huisinfo</option>
-                </select>
-              </div>
+      const kbHtml = `<div class="card-sec"><div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;"><strong style="font-size:0.86rem;">📚 Gezins-Kennisbank (${kbItems.length})</strong><span class="badge-info">Hindsight 1.3 · Letterlijk</span></div><div style="font-size:0.77rem; color:var(--muted); line-height:1.42; margin-bottom:8px;">Bewaar serienummers, apparaat-handleidingen, filtermaten, garanties of familierecepten 100% woord-voor-woord (zonder herschrijving). Je kunt dit ook gewoon tegen Eva zeggen!</div>${kbItems.map(k => `<div class="list-item" style="align-items:flex-start;"><div><div style="font-weight:700;">📄 ${escapeHtml(k.title)} <span style="font-size:0.7rem; color:#6ee7b7;">(${escapeHtml(k.category || 'huisinfo')})</span></div><div style="font-size:0.75rem; color:var(--muted); white-space:pre-wrap;">${escapeHtml(k.preview || '')}</div></div><button type="button" class="btn-ghost" data-del-kb="${escapeHtml(k.item_id)}" style="padding:5px 9px; font-size:0.75rem;">✕</button></div>`).join('')}
+          <details style="margin-top:${kbItems.length ? '8px' : '2px'};"><summary style="font-size:0.79rem; color:#7dd3fc; cursor:pointer;">+ Nieuw naslagitem toevoegen…</summary><div style="margin-top:8px;"><div style="display:grid; grid-template-columns:1fr auto; gap:6px; margin-bottom:6px;"><input id="kb-title-in" type="text" placeholder="Titel (bijv. Warmtepomp filtermaat)" style="padding:7px 10px; border-radius:9px; background:rgba(2,6,23,0.78); border:1px solid var(--border); color:#fff; font-size:0.81rem;" /><select id="kb-cat-in" style="padding:7px 9px; border-radius:9px; background:rgba(2,6,23,0.78); border:1px solid var(--border); color:#fff; font-size:0.8rem;"><option value="handleiding">Handleiding</option><option value="code_of_serienummer">Code / Serienr.</option><option value="recept">Recept</option><option value="garantie">Garantie</option><option value="huisinfo" selected>Huisinfo</option></select></div>
               <textarea id="kb-body-in" rows="2" placeholder="Plak of typ exacte gegevens, stappen of codes…" style="width:100%; box-sizing:border-box; padding:8px 10px; border-radius:9px; background:rgba(2,6,23,0.78); border:1px solid var(--border); color:#fff; font-size:0.81rem; margin-bottom:6px;"></textarea>
               <button type="button" class="btn-ghost" id="btn-kb-save" style="width:100%;">💾 Bewaar in Gezins-Kennisbank</button>
               <div id="kb-msg" style="font-size:0.77rem; margin-top:4px;"></div>
@@ -5926,17 +5867,63 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             if ($('uv-secret')) $('uv-secret').value = '';
             if (d.stage) applyStageState(d.stage, { preserveDrawerInputs: true });
             rerenderFn();
-            pushHeardCard({
-              title: '🔐 Gekoppeld in Kluis!',
-              summary: d.detail,
-              undoable: false
-            });
-            await speakDutch(`Gelukt! ${d.detail} Je kunt me nu direct vragen om ermee te werken.`);
-          } finally {
-            if ($('btn-uv-connect')) {
-              $('btn-uv-connect').disabled = false;
-              $('btn-uv-connect').textContent = '🔐 Test, Versleutel & Activeer direct';
+            pushHeardCard({ title: '🔐 Gekoppeld in Kluis!', summary: d.detail, undoable: false });
+            if (d.resumed_goal_nl) {
+              await sendLivingTurn({ text: `[Systeembevestiging: dienst '${d.service_id}' is zojuist veilig gekoppeld in de Kluis.] Rond nu direct het wachtende doel af: ${d.resumed_goal_nl}` });
+            } else {
+              await speakDutch(`Gelukt! ${d.detail} Je kunt me nu direct vragen om ermee te werken.`);
             }
+          } finally {
+            if ($('btn-uv-connect')) { $('btn-uv-connect').disabled = false; $('btn-uv-connect').textContent = '🔐 Test, Versleutel & Activeer direct'; }
+          }
+        };
+      }
+      if ($('btn-ha-flow-submit')) {
+        $('btn-ha-flow-submit').onclick = async () => {
+          const pend = stage.integrations?.pending_request || {};
+          const fi = {}; body.querySelectorAll('[data-stage-flow]').forEach(el => { fi[el.getAttribute('data-stage-flow')] = el.type === 'checkbox' ? el.checked : el.value; });
+          const r = await fetch('/internal/v1/appliance/living/integrations/connect', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ service_id: pend.service_id, title: pend.title, service_kind: 'ha_config_flow', ha_flow_id: pend.ha_flow_id, flow_input: fi })
+          });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok || d.status === 'awaiting_physical_button' || d.status === 'awaiting_screen_input') {
+            if ($('ha-flow-msg')) { $('ha-flow-msg').style.color = '#fb7185'; $('ha-flow-msg').textContent = d.detail || 'Nog één stap nodig.'; }
+            if (d.stage) applyStageState(d.stage, { preserveDrawerInputs: false });
+            rerenderFn(); return;
+          }
+          if (d.stage) applyStageState(d.stage, { preserveDrawerInputs: false });
+          rerenderFn();
+          pushHeardCard({ title: '🏠 Apparaat Gekoppeld!', summary: d.detail, undoable: false });
+          if (d.resumed_goal_nl) await sendLivingTurn({ text: `[Systeembevestiging: '${pend.title}' is gekoppeld.] Rond nu direct het wachtende doel af: ${d.resumed_goal_nl}` });
+          else await speakDutch(d.detail || 'Gelukt, direct gekoppeld!');
+        };
+      }
+      if ($('stage-vault-imp')) {
+        $('stage-vault-imp').onchange = async (ev) => {
+          const f = ev.target.files && ev.target.files[0]; if (!f) return;
+          const msg = $('uv-status-msg'), rawTxt = await f.text(), fn = f.name || '';
+          const r = await fetch('/internal/v1/appliance/living/vault-import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: rawTxt, filename: fn, mode: 'preview' }) });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok || !msg) { if (msg) { msg.style.color = '#fb7185'; msg.textContent = d.detail || 'Preview mislukt.'; } return; }
+          msg.replaceChildren(); msg.style.color = '#e0f2fe';
+          const hd = document.createElement('div'); hd.textContent = d.summary_nl || `${d.count} items gevonden:`; msg.appendChild(hd);
+          (d.candidates || []).slice(0, 60).forEach(c => {
+            const lb = document.createElement('label'); lb.style.display = 'flex'; lb.style.gap = '6px'; lb.style.margin = '4px 0';
+            const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = Boolean(c.recommended_default); cb.dataset.stCand = c.candidate_id;
+            const sp = document.createElement('span'); sp.textContent = `${c.title} (${c.service_kind})` + (c.username_masked ? ` · ${c.username_masked}` : '');
+            lb.append(cb, sp); msg.appendChild(lb);
+          });
+          if ((d.candidates || []).length) {
+            const cf = document.createElement('button'); cf.type = 'button'; cf.className = 'btn-primary'; cf.style.marginTop = '6px'; cf.textContent = '✓ Importeer gekozen items in Kluis';
+            cf.onclick = async () => {
+              const ids = Array.from(msg.querySelectorAll('input[data-st-cand]:checked')).map(el => el.dataset.stCand);
+              if (!ids.length) return;
+              const ri = await fetch('/internal/v1/appliance/living/vault-import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: rawTxt, filename: fn, mode: 'import', selected_ids: ids }) });
+              const di = await ri.json().catch(() => ({}));
+              msg.replaceChildren(); msg.style.color = ri.ok ? '#6ee7b7' : '#fb7185'; msg.textContent = di.summary_nl || di.detail || '';
+            };
+            msg.appendChild(cf);
           }
         };
       }
@@ -6057,6 +6044,15 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const body = $('drawer-body');
       const eva = stage.eva || {};
       const hh = stage.household || {};
+      document.documentElement.lang = String(hh.language || 'nl-NL').split('-')[0] || 'nl';
+      const pendAuto = stage.integrations?.pending_request;
+      if (pendAuto && pendAuto.service_id && activeDrawer !== 'wizard') {
+        const autoKey = `${pendAuto.service_id}:${pendAuto.requested_at || ''}:${pendAuto.ha_flow_id || ''}:${pendAuto.instructions_nl || ''}`;
+        if (window.__evaLastAutoPendKey !== autoKey) {
+          window.__evaLastAutoPendKey = autoKey;
+          setTimeout(() => { if (activeDrawer !== 'integrations' && activeDrawer !== 'wizard') openDrawer('integrations', null, pendAuto.service_kind || 'auto'); }, 40);
+        }
+      }
       const hw = stage.hardware || {};
       const sh = stage.channels?.smart_home || {};
       const tg = stage.channels?.telegram || {};
@@ -6082,28 +6078,18 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const apiConns = stage.model?.configured_api_connections || [];
         const readyApi = apiConns.find(c => c.check_state === 'ready');
         const curLang = (hh.language || 'nl-NL');
-        const langOpts = (hh.supported_languages && hh.supported_languages.length)
-          ? hh.supported_languages
-          : [
-              { code: 'nl-NL', label: 'Nederlands (Nederland)' },
-              { code: 'en-US', label: 'English (United States)' },
-              { code: 'en-GB', label: 'English (United Kingdom)' },
-              { code: 'de-DE', label: 'Deutsch (Deutschland)' },
-              { code: 'fr-FR', label: 'Français (France)' },
-              { code: 'es-ES', label: 'Español (España)' }
-            ];
+        const langOpts = (hh.supported_languages && hh.supported_languages.length) ? hh.supported_languages : [
+          { code: 'nl-NL', label: 'Nederlands (Nederland)' }, { code: 'en-US', label: 'English (United States)' },
+          { code: 'en-GB', label: 'English (United Kingdom)' }, { code: 'de-DE', label: 'Deutsch (Deutschland)' },
+          { code: 'fr-FR', label: 'Français (France)' }, { code: 'es-ES', label: 'Español (España)' }
+        ];
         contentHtml = `
           <div class="card-sec" style="margin-bottom:10px;">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
-              <strong>🌍 Language / Taal</strong>
-              <span id="wiz-lang-status" style="font-size:0.78rem; color:#7dd3fc;">${escapeHtml(curLang)}</span>
+              <strong>🌍 Language / Taal</strong><span id="wiz-lang-status" style="font-size:0.78rem; color:#7dd3fc;">${escapeHtml(curLang)}</span>
             </div>
-            <p style="margin:6px 0 8px; font-size:0.8rem; color:var(--muted); line-height:1.4;">
-              Choose the language Eva speaks and listens in (speech, wake word &amp; assistant) / Kies de taal waarin Eva spreekt en luistert.
-            </p>
-            <select id="wiz-lang-step1" style="width:100%;">
-              ${langOpts.map(l => `<option value="${escapeHtml(l.code)}" ${l.code === curLang ? 'selected' : ''}>${escapeHtml(l.label)}</option>`).join('')}
-            </select>
+            <p style="margin:6px 0 8px; font-size:0.8rem; color:var(--muted); line-height:1.4;">Choose the language Eva speaks and listens in / Kies de taal waarin Eva spreekt en luistert.</p>
+            <select id="wiz-lang-step1" style="width:100%;">${langOpts.map(l => `<option value="${escapeHtml(l.code)}" ${l.code === curLang ? 'selected' : ''}>${escapeHtml(l.label)}</option>`).join('')}</select>
           </div>
           <div class="card-sec">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
@@ -6170,16 +6156,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             </div>
             <div class="field">
               <label>🌍 Taal / Language</label>
-              <select id="wiz-lang">
-                ${((hh.supported_languages && hh.supported_languages.length) ? hh.supported_languages : [
-                  { code: 'nl-NL', label: 'Nederlands (Nederland)' },
-                  { code: 'en-US', label: 'English (United States)' },
-                  { code: 'en-GB', label: 'English (United Kingdom)' },
-                  { code: 'de-DE', label: 'Deutsch (Deutschland)' },
-                  { code: 'fr-FR', label: 'Français (France)' },
-                  { code: 'es-ES', label: 'Español (España)' }
-                ]).map(l => `<option value="${escapeHtml(l.code)}" ${l.code === (hh.language || 'nl-NL') ? 'selected' : ''}>${escapeHtml(l.label)}</option>`).join('')}
-              </select>
+              <select id="wiz-lang">${((hh.supported_languages && hh.supported_languages.length) ? hh.supported_languages : [{ code: 'nl-NL', label: 'Nederlands (Nederland)' }, { code: 'en-US', label: 'English (United States)' }, { code: 'en-GB', label: 'English (United Kingdom)' }, { code: 'de-DE', label: 'Deutsch (Deutschland)' }, { code: 'fr-FR', label: 'Français (France)' }, { code: 'es-ES', label: 'Español (España)' }]).map(l => `<option value="${escapeHtml(l.code)}" ${l.code === (hh.language || 'nl-NL') ? 'selected' : ''}>${escapeHtml(l.label)}</option>`).join('')}</select>
             </div>
             <div class="field">
               <label>Gedetecteerde machine (${escapeHtml(detHw.cpu_count || '?')} CPU-cores · ${escapeHtml(detHw.ram_gib || '?')} GB RAM)</label>
@@ -6348,9 +6325,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 body: JSON.stringify({ language: chosen })
               });
               if (lr.ok) {
+                const ld = await lr.json().catch(() => ({}));
                 if (!stage.household) stage.household = {};
-                stage.household.language = chosen;
-                if ($('wiz-lang-status')) $('wiz-lang-status').textContent = `✓ ${chosen}`;
+                stage.household.language = ld.language || chosen;
+                document.documentElement.lang = (ld.short_code || chosen.split('-')[0] || 'nl');
+                if ($('wiz-lang-status')) $('wiz-lang-status').textContent = `✓ ${ld.language || chosen}`;
+                if (ld.primer_assistant) speakDutch(ld.primer_assistant);
               }
             } catch (_e) {
               if ($('wiz-lang-status')) $('wiz-lang-status').textContent = chosen;
@@ -6821,6 +6801,15 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const body = $('drawer-body');
       const eva = stage.eva || {};
       const hh = stage.household || {};
+      document.documentElement.lang = String(hh.language || 'nl-NL').split('-')[0] || 'nl';
+      const pendAuto = stage.integrations?.pending_request;
+      if (pendAuto && pendAuto.service_id && activeDrawer !== 'wizard') {
+        const autoKey = `${pendAuto.service_id}:${pendAuto.requested_at || ''}:${pendAuto.ha_flow_id || ''}:${pendAuto.instructions_nl || ''}`;
+        if (window.__evaLastAutoPendKey !== autoKey) {
+          window.__evaLastAutoPendKey = autoKey;
+          setTimeout(() => { if (activeDrawer !== 'integrations' && activeDrawer !== 'wizard') openDrawer('integrations', null, pendAuto.service_kind || 'auto'); }, 40);
+        }
+      }
       const savedAxes = eva.personality_axes || {};
       if (!draftCharAxes) {
         draftCharAxes = {

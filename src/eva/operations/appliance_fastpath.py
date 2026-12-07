@@ -1233,6 +1233,12 @@ class ApplianceFastPathEngine:
             if fb_hit is not None:
                 return fb_hit
 
+        # B2. Zero-UI Headless Home Assistant Discovery & 1-Voice Pairing (#195 — gezinshoofd only)
+        if not guest_mode and allow_home_assistant:
+            ha_pair_hit = self._try_fast_headless_ha_pairing_turn(low, owner_name=owner_name)
+            if ha_pair_hit is not None:
+                return ha_pair_hit
+
         # C. Instant local checks (<85ms): hardware/services, skills/kluis/netwerk, and active opdrachten!
         if not guest_mode:
             sys_hit = self._try_fast_system_and_status_turn(text, low, owner_name=owner_name, current_task_id=current_task_id)
@@ -1246,6 +1252,69 @@ class ApplianceFastPathEngine:
                 return ha_hit
 
         return None
+
+    def _try_fast_headless_ha_pairing_turn(
+        self, low: str, *, owner_name: str
+    ) -> dict[str, Any] | None:
+        """Drive Zero-UI Home Assistant Config Flow discovery & pairing locally (<150ms, gezinshoofd only)."""
+        is_btn = bool(
+            re.search(r"\b(?:op\s+de\s+(?:ronde\s+)?(?:hue[- ]?)?knop\s+gedrukt|knop\s+(?:is\s+)?ingedrukt)\b", low)
+        )
+        m_pair = re.search(
+            r"\b(?:koppel|verbind|installeer)\s+(?:mijn\s+|de\s+|het\s+|onze\s+)?("
+            r"philips\s+hue|hue(?:\s+bridge|\s+lamp\w*)?|p1[- ]?meter|slimme\s+meter|dsmr|homewizard(?:\s+p1)?|"
+            r"sonos(?:\s+speaker\w*)?|chromecast|google\s+cast|nest\s+hub|shelly|esphome|reolink|tradfri|ikea\s+lamp\w*|matter"
+            r")\b",
+            low,
+        )
+        is_disc = bool(
+            re.search(
+                r"\b(?:welke\s+nieuwe\s+(?:slimme\s+)?apparaten\s+zie\s+je|zoek\s+nieuwe\s+(?:slimme\s+)?apparaten|"
+                r"ontdek\s+nieuwe\s+apparaten|scan\s+(?:naar\s+)?nieuwe\s+slimme\s+apparaten)\b",
+                low,
+            )
+        )
+        if not (is_btn or m_pair or is_disc):
+            return None
+        from eva.application.household_head_settings import HouseholdHeadSettings
+        from eva.operations.ha_headless_pairing import HeadlessHaPairingService
+
+        hh_mems = [
+            m
+            for m in HouseholdHeadSettings(self.runtime_root / "work" / "model-providers").status().get("members", [])
+            if isinstance(m, dict) and m.get("status") == "active"
+        ]
+        c_mem = next(
+            (m for m in hh_mems if str(m.get("display_name") or "").strip().casefold() == owner_name.strip().casefold()),
+            None,
+        )
+        if c_mem is None or str(c_mem.get("role") or "") != "gezinshoofd":
+            return None
+        t0 = time.monotonic()
+        svc = HeadlessHaPairingService(self.runtime_root, hub=self._hub())
+        try:
+            if is_disc:
+                res = svc.discover_flows()
+                flows = list(res.get("flows") or [])
+                reply = str(flows[0]["spoken_offer_nl"]) if len(flows) == 1 else str(res.get("summary_nl") or "")
+                return {
+                    "reply_text": reply,
+                    "fastpath_kind": "ha_headless_discover",
+                    "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
+                }
+            target_q = "knop" if is_btn else str(m_pair.group(1) if m_pair else "")
+            res_p = svc.start_or_advance_pairing(target_q)
+            return {
+                "reply_text": str(res_p.get("summary_nl") or "Koppelstap uitgevoerd."),
+                "fastpath_kind": f"ha_headless_pair_{res_p.get('status') or 'step'}",
+                "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
+            }
+        except (PermissionError, ValueError) as exc:
+            return {
+                "reply_text": str(exc),
+                "fastpath_kind": "ha_headless_pair_blocked",
+                "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
+            }
 
     def _try_fast_system_and_status_turn(
         self, text: str, low: str, *, owner_name: str, current_task_id: str = "",

@@ -30,9 +30,12 @@ from eva.operations.appliance_mcp_gateway import (
 )
 from eva.operations.appliance_pocket_approval_ipc import PocketApprovalServer
 from eva.operations.appliance_pocket_pairing import CurrentOwnerPocketPairings
+from eva.operations.ha_headless_pairing import HeadlessHaPairingService as _HeadlessHaPairingService  # noqa: F401
 from eva.operations.installer_identity_storage import atomic_write_private
 from eva.operations.personal_briefing_daemon import PersonalBriefingService as _PersonalBriefingService  # noqa: F401
 from eva.operations.personal_calendar_routes import TravelRouteProvider as _TravelRouteProvider  # noqa: F401
+from eva.operations.vault_fill_link import mint_pending_vault_fill_link as _mint_pending_vault_fill_link  # noqa: F401
+from eva.operations.vault_password_importer import execute_vault_import as _execute_vault_import  # noqa: F401
 from eva.operations.wall_dashboard_boards import WallBoardsRegistry as _WallBoardsRegistry  # noqa: F401
 from eva.providers.private_owner_authority import configured_private_owner_resolver
 

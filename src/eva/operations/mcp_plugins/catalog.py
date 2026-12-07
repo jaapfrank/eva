@@ -246,7 +246,7 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
 )
 
 TOOL_GUIDES_NL: dict[str, str] = {
-    "use_vault_service": "home_assistant: request(method,path,body) of ws_rpc(messages); unifi_network: summary/clients/devices/request; unifi_protect: summary/cameras/events; calendar: today/upcoming/create_event; email: inbox_summary/search/read_message/send_email; smb: list/read_file/write_file/mkdir/delete_file; ssh: exec/read_file/write_file.",
+    "use_vault_service": "home_assistant: ha_discover(), ha_pair(target/flow_id/user_input), request(method,path,body) of ws_rpc(messages); unifi_network: summary/clients/devices/request; unifi_protect: summary/cameras/events; calendar: today/upcoming/create_event; email: inbox_summary/search/read_message/send_email; smb: list/read_file/write_file/mkdir/delete_file; ssh: exec/read_file/write_file.",
     "voer_systeem_en_engineering_uit": "Draai Python3 (`draai_python_engineering`), bash (`draai_systeem_commando`, >11.5s loopt op achtergrond tot 60m door) of publiceer artefacten naar `/creaties/<slug>?download=1`.",
     "aide2_zelfontwikkeling_en_herstel": "status_en_diagnose, lees_eigen_broncode (pad of zoek:term), evolueer_vaardigheid, zelf_update_broncode ({pad,zoek,vervang}), rollback_laatste_update.",
     "bestuur_echte_browser": "Playwright Chromium met automatische HA-token injectie op gekoppelde HA-origin en SSRF/CAPTCHA-bescherming.",

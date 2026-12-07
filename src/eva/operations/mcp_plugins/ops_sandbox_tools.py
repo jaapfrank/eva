@@ -196,8 +196,15 @@ class OpsSandboxMixin:
                 lan_devs = [{"device_id": d.get("device_id"), "kind": d.get("kind"), "display_name": d.get("display_name"), "ip": d.get("ip"), "port": d.get("port")} for d in (hp.status().get("devices") or [])[:24] if isinstance(d, dict)]
             except Exception:
                 pass
+        ha_flows: list[dict[str, Any]] = []
+        try:
+            from eva.operations.ha_headless_pairing import HeadlessHaPairingService
+
+            ha_flows = list(HeadlessHaPairingService(self.runtime_root, hub=self).discover_flows().get("flows") or [])[:16]
+        except Exception:
+            pass
         mods = self._call_loopback_module_action("status", {})
-        return {"ok": True, "appliance_modules": mods.get("modules", []) if isinstance(mods, dict) else [], "ha_hey_eva_status": mods.get("ha_voice", {}) if isinstance(mods, dict) else {}, "configured_vault_services": self.list_services(), "custom_capabilities": self.list_capabilities(), "knowledge_bank_items": [{"item_id": r["item_id"], "title": r["title"], "category": r["category"]} for r in self.list_knowledge_bank_items()[:24]], "discovered_lan_devices": lan_devs, "home_assistant_detected": {"token_configured": (self.runtime_root / "secrets" / "home-assistant-token").is_file()}, "unifi_console_detected": detect_local_unifi_console()}
+        return {"ok": True, "appliance_modules": mods.get("modules", []) if isinstance(mods, dict) else [], "ha_hey_eva_status": mods.get("ha_voice", {}) if isinstance(mods, dict) else {}, "configured_vault_services": self.list_services(), "custom_capabilities": self.list_capabilities(), "knowledge_bank_items": [{"item_id": r["item_id"], "title": r["title"], "category": r["category"]} for r in self.list_knowledge_bank_items()[:24]], "discovered_lan_devices": lan_devs, "ha_discovered_devices": ha_flows, "home_assistant_detected": {"token_configured": (self.runtime_root / "secrets" / "home-assistant-token").is_file()}, "unifi_console_detected": detect_local_unifi_console()}
 
     def list_registered_gateways(self) -> list[dict[str, Any]]:
         rows = read_private_json(self.gateways_file, {"gateways": []}).get("gateways")
