@@ -118,6 +118,8 @@ class HomeAssistantProviderFactory:
         "adapters/connectors/home_assistant_admin.py",
         "adapters/connectors/home_assistant_automations.py",
         "providers/smart_home_fast_actions.py",
+        "application/household_head_settings.py",
+        "data_paths.py",
     )
 
     @staticmethod
@@ -300,14 +302,37 @@ class HomeAssistantProviderFactory:
         def authorize_ordinary_home_control(turn):
             if turn.audience.kind != "private_person":
                 authorize_household(turn)
+                return
+            if turn.audience.principal_id != turn.principal_id:
+                raise ConversationConflict("home control audience differs")
+            pid_sha = hashlib.sha256(turn.principal_id.encode()).hexdigest()
+            if effect_principals and pid_sha in effect_principals:
+                return
+            conv_id = str(getattr(turn, "conversation_id", ""))
+            if conv_id.startswith("household:guest:"):
+                raise ConversationConflict("home control is unavailable for guests")
+            try:
+                from eva.application.household_head_settings import HouseholdHeadSettings
+
+                hh = HouseholdHeadSettings()
+                if hh.state_file.is_file():
+                    ctx = hh.build_turn_context(principal_id=turn.principal_id, conversation_id=conv_id)
+                    if not ctx.get("allowed") or ctx.get("speaker_role") not in ("gezinshoofd", "gezin"):
+                        raise ConversationConflict("home control requires resident household role")
+            except ConversationConflict:
+                raise
+            except Exception as exc:
+                raise ConversationConflict("home control role verification failed") from exc
 
         external_tools: list[ConversationExternalToolPort] = [
             PostgresExternalConversationTools(
                 engine,
                 provider.conversation_read_planner(),
                 provider,
+                authorize_turn=authorize_ordinary_home_control,
                 authorize_shared_turn=authorize_ordinary_home_control,
                 configuration_sha256=home_assistant_read_configuration_sha256(settings.endpoint_url),
+                allow_historical_receipt=False,
             )
         ]
         external_tools.append(PostgresExternalConversationTools(
@@ -323,7 +348,9 @@ class HomeAssistantProviderFactory:
                         principal_sha256_allowlist=effect_principals,
                     ),
                     provider,
+                    authorize_turn=authorize_ordinary_home_control,
                     authorize_shared_turn=authorize_ordinary_home_control,
+                    allow_historical_receipt=False,
                 )
             )
         if automation is not None:
@@ -332,6 +359,9 @@ class HomeAssistantProviderFactory:
                     engine,
                     HomeAssistantConversationAutomationPlanner(provider),
                     automation,
+                    authorize_turn=authorize_ordinary_home_control,
+                    authorize_shared_turn=authorize_ordinary_home_control,
+                    allow_historical_receipt=False,
                 )
             )
         if settings.api_enabled:

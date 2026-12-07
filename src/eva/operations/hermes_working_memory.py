@@ -222,6 +222,15 @@ def resolve_principal_person_key(principal_id: str, mp_dir: Path) -> str | None:
         owner_pid2 = str(hh.get("owner_principal_id") or "").strip()
         if owner_pid2 and pid == owner_pid2:
             return "owner"
+        for m in hh.get("members") or []:
+            if not isinstance(m, dict):
+                continue
+            if pid in {str(m.get("principal_id") or ""), str(m.get("member_id") or "")}:
+                if m.get("role") == "gezinshoofd":
+                    return "owner"
+                if m.get("role") in ("gast", "bekende"):
+                    return None
+                break
 
     return normalize_person_key(pid)
 

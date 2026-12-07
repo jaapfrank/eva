@@ -435,6 +435,10 @@ class PostgresHindsightMemoryRuntime:
 
     def _owner_memory_sources(self):
         """Reload trusted bindings for every owner memory read or command."""
+        return self.private_person_memory_sources(None)
+
+    def private_person_memory_sources(self, principal_id: str | None = None):
+        """Return strictly isolated PostgreSQL memory sources for the owner or a verified bound person."""
         from eva.adapters.postgres.people_memory_overview import PostgresOwnerMemorySources
 
         if (self._runtime_tenant_id is None or self._runtime_installation_id is None
@@ -444,11 +448,42 @@ class PostgresHindsightMemoryRuntime:
             raise RuntimeError("owner memory sources unavailable")
         bindings = (self._telegram_principal_bindings if self._telegram_principal_bindings_loader is None
                     else self._telegram_principal_bindings_loader())
+        target_owner = self._dashboard_owner_principal_id
+        target_binding = self._dashboard_principal_binding_id
+        owner_alias = (
+            None
+            if bindings is None
+            else bindings.private_bridge_principal(
+                principal_id=str(target_owner),
+                principal_binding_id=target_binding,
+            )
+        )
+        if principal_id and principal_id not in {str(target_owner), owner_alias}:
+            matched_b = (
+                None
+                if bindings is None
+                else next(
+                    (
+                        b
+                        for b in bindings._by_user.values()
+                        if (b.principal_id == principal_id or f"telegram:{b.telegram_user_id}" == principal_id)
+                        and b.principal_binding_id is not None
+                    ),
+                    None,
+                )
+            )
+            if matched_b is None:
+                raise LookupError("private memory principal is not bound")
+            try:
+                target_owner = UUID(matched_b.principal_id)
+                target_binding = UUID(matched_b.principal_binding_id)
+            except ValueError as exc:
+                raise LookupError("private memory principal binding is invalid") from exc
         return PostgresOwnerMemorySources(
             self._engine, tenant_id=self._runtime_tenant_id,
             installation_id=self._runtime_installation_id,
-            owner=self._dashboard_owner_principal_id,
-            binding=self._dashboard_principal_binding_id,
+            owner=target_owner,
+            binding=target_binding,
             authority_scope=self._dashboard_authority_scope,
             telegram_bindings=bindings,
         )
@@ -671,7 +706,22 @@ class PostgresHindsightMemoryRuntime:
                 stamp,
             )
         if audience_mode == "household_member":
-            safe_member = re.sub(r"[^a-z0-9._-]+", "-", (member_id or "member").strip().lower()).strip("._-")[:64] or "member"
+            raw_mid = (member_id or "").strip()
+            try:
+                parsed_uuid = str(UUID(raw_mid)) if raw_mid else ""
+            except ValueError:
+                parsed_uuid = ""
+            if parsed_uuid and parsed_uuid == raw_mid.lower():
+                return ConversationTurn.private(
+                    self._runtime_tenant_id,
+                    self._runtime_installation_id,
+                    parsed_uuid,
+                    f"voice:room:{parsed_uuid}",
+                    f"room:{uuid4()}",
+                    text.strip(),
+                    stamp,
+                )
+            safe_member = re.sub(r"[^a-z0-9._-]+", "-", (raw_mid or "member").lower()).strip("._-")[:64] or "member"
             return ConversationTurn.private(
                 self._runtime_tenant_id,
                 self._runtime_installation_id,
@@ -1524,7 +1574,7 @@ def create_runtime_app() -> FastAPI:
     if dashboard_owner_principal_id is not None:
         from eva.providers.human_understanding_actions import HumanUnderstandingActions
         human_understanding_actions = HumanUnderstandingActions(
-            engine, source_reader=lambda: runtime._owner_memory_sources(),
+            engine, source_reader=lambda principal_id=None: runtime.private_person_memory_sources(principal_id),
             submit=lambda document: runtime._cold_path.submit(document))
     learning_tools = (() if human_understanding_actions is None
                       else human_understanding_actions.conversation_tools())

@@ -2,8 +2,8 @@
 
  Core guarantees:
 1. Candidate presence only (`biometric_candidate_not_authentication`): never mints authority or bypasses owner gates.
-2. Household boundary strictly honors active `gezinshoofd` / `gezin` members from `HouseholdHeadSettings`
-   (Jaap & Lola); legacy bystander labels (neighbors, extended family, guests) are classified as
+2. Household boundary strictly honors active `gezinshoofd` / `gezin` members from `HouseholdHeadSettings`;
+   non-resident labels (neighbors, extended family, guests) are classified as
    `non_household_acquaintance` and immediately activate the Bystander Privacy Shield.
 3. Zero "Wie is dit?" spam: fleeting or blurry unknown faces are ignored; only sharp, frontal, lingering
    visitors (>= 3 sharp frames and >= 4.0s dwell) appear quietly on the bounded Visitor Review card,
@@ -18,7 +18,10 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows host preflight
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import json
 import math
@@ -442,7 +445,7 @@ def _bbox_iou_and_shift(a: tuple[int, int, int, int], b: tuple[int, int, int, in
 
 
 class LocalSpeakerBiometrics:
-    """Atomic `0o600` local speaker voiceprint store strictly for active household members (Jaap & Lola)."""
+    """Atomic `0o600` local speaker voiceprint store strictly for active household members."""
 
     def __init__(self, directory: Path | str, household_settings: HouseholdHeadSettings) -> None:
         self.directory = Path(directory)
@@ -461,11 +464,13 @@ class LocalSpeakerBiometrics:
         self._ensure_dir()
         fd = os.open(str(self.lock_file), os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
                 os.close(fd)
 
@@ -758,18 +763,20 @@ class BiometricPresenceFusion:
         self._ensure_dir()
         fd = os.open(str(self.visitor_lock_file), os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
                 os.close(fd)
 
     def _resolve_person_label(
         self, raw_label: str | None, *, now: datetime
     ) -> tuple[Literal["household", "non_household_acquaintance", "unknown"], str | None, str | None]:
-        """Map an enrolled face label strictly against active household members (Jaap & Lola)."""
+        """Map an enrolled face label strictly against active household members in PersonDirectory."""
         if not raw_label or not raw_label.strip():
             return "unknown", None, None
         cleaned = raw_label.strip()
@@ -781,13 +788,12 @@ class BiometricPresenceFusion:
             m_name = str(m.get("display_name") or "").strip()
             m_id = str(m.get("member_id") or "").strip()
             m_role = str(m.get("role") or "")
-            # Match exact member_id or first/full name of Jaap / Lola
             first_token = m_name.split()[0].casefold() if m_name else ""
             if norm in {m_id.casefold(), m_name.casefold()} or (first_token and norm.split()[0] == first_token):
                 if m_role in ("gezinshoofd", "gezin"):
                     return "household", m_id, m_name
                 return "non_household_acquaintance", None, m_name
-        # Legacy Eva1 acquaintances (e.g. Mark, Jessy, Marjan, Sanne, Frank, Sylvia) are NEVER household!
+        # Non-resident acquaintances or remote family are never treated as household residents.
         return "non_household_acquaintance", None, cleaned[:48]
 
     def _evict_stale_tracklets_unlocked(self, now: datetime) -> None:

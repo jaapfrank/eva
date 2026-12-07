@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows host preflight
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import hmac
 import json
@@ -15,19 +18,69 @@ from eva.data_paths import core_model_provider_dir
 import re
 import secrets
 from typing import Any, Iterator, Literal
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-RoleKind = Literal["gezinshoofd", "gezin", "gast"]
-InviteRoleKind = Literal["gezin", "gast"]
+RoleKind = Literal["gezinshoofd", "gezin", "familie_extern", "bekende", "gast"]
+InviteRoleKind = Literal["gezin", "familie_extern", "bekende", "gast"]
 
-DEFAULT_OWNER_TELEGRAM_ID = 6034485735
-DEFAULT_LOLA_TELEGRAM_ID = 7803668978
+DEFAULT_OWNER_TELEGRAM_ID = 1000000001
+DEFAULT_LOLA_TELEGRAM_ID = 1000000002
 INVITE_TOKEN_PATTERN = re.compile(r"^inv_[A-Za-z0-9_-]{42,46}$")
 BOT_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_]{3,64}$")
+
+_ASSIGNABLE_ROLES: tuple[InviteRoleKind, ...] = (
+    "gezin",
+    "familie_extern",
+    "bekende",
+    "gast",
+)
+_ROLE_ALIASES: dict[str, InviteRoleKind] = {
+    "gezin": "gezin",
+    "household": "gezin",
+    "huisgenoot": "gezin",
+    "kerngezin": "gezin",
+    "familie_extern": "familie_extern",
+    "familie": "familie_extern",
+    "ouder": "familie_extern",
+    "moeder": "familie_extern",
+    "vader": "familie_extern",
+    "extern": "familie_extern",
+    "remote_family": "familie_extern",
+    "bekende": "bekende",
+    "vriend": "bekende",
+    "buur": "bekende",
+    "contact": "bekende",
+    "known_contact": "bekende",
+    "gast": "gast",
+    "guest": "gast",
+    "bezoeker": "gast",
+}
+
+
+def normalize_person_role(raw: str) -> InviteRoleKind:
+    key = (raw or "").strip().lower()
+    if key not in _ROLE_ALIASES:
+        raise ValueError(
+            "Rol moet 'gezin', 'familie_extern', 'bekende' of 'gast' zijn"
+        )
+    return _ROLE_ALIASES[key]
+
+
+def _canonical_uuid_or_derive(value: Any, *, namespace_tag: str, seed: str) -> str:
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = UUID(value.strip())
+            if str(parsed) == value.strip().lower():
+                return str(parsed)
+        except ValueError:
+            pass
+    return str(uuid5(NAMESPACE_URL, f"eva2:{namespace_tag}:{seed}"))
+
 
 DEFAULT_EVA_PROFILE: dict[str, Any] = {
     "display_name": "Eva",
     "persona_summary": (
-        "Warme, nuchtere, gevatte en proactieve digitale huisgenoot van Jaap en Lola — "
+        "Warme, nuchtere, gevatte en proactieve digitale huisgenoot van het gezin — "
         "denkt zelf mee en pakt direct door zonder ambtelijke of stijve helpdesk-toon."
     ),
     "tone_guidelines": (
@@ -35,8 +88,8 @@ DEFAULT_EVA_PROFILE: dict[str, Any] = {
         "met af en toe subtiele droge humor."
     ),
     "household_rules": [
-        "Het kerngezin bestaat uitsluitend uit Jaap (gezinshoofd) en zijn dochter Lola.",
-        "Andere personen (buren, familie, bezoekers of uitgenodigde gasten) horen niet bij het kerngezin; deel nooit privégegevens, agenda's of gesprekken van Jaap of Lola met gasten.",
+        "Het kerngezin bestaat uitsluitend uit het gezinshoofd en de gekoppelde gezinsleden die in huis wonen.",
+        "Andere personen (familie elders, buren, bekenden of gasten) horen niet bij het woonhuis; deel nooit privégegevens, agenda's of gesprekken van gezinsleden met derden.",
         "Val het gezin niet lastig met losse 'wie is dit?'-vragen bij vage of voorbijlopende camerabeelden.",
     ],
 }
@@ -75,13 +128,79 @@ class HouseholdHeadSettings:
         self,
         directory: Path | str | None = None,
         *,
-        owner_telegram_id: int = DEFAULT_OWNER_TELEGRAM_ID,
+        owner_telegram_id: int | None = None,
     ) -> None:
         base = Path(directory) if directory else core_model_provider_dir()
         self.directory = base
         self.state_file = base / "household-head-state.json"
         self.lock_file = base / ".household-head-state.lock"
-        self.owner_telegram_id = int(owner_telegram_id)
+        self._explicit_owner_telegram_id = (
+            int(owner_telegram_id) if owner_telegram_id is not None else None
+        )
+
+    @property
+    def owner_telegram_id(self) -> int:
+        if self._explicit_owner_telegram_id is not None:
+            return self._explicit_owner_telegram_id
+        if self.state_file.is_file():
+            try:
+                raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+                for m in raw.get("members") or []:
+                    if isinstance(m, dict) and m.get("role") == "gezinshoofd":
+                        tg_id = m.get("telegram_user_id")
+                        if isinstance(tg_id, int) and not isinstance(tg_id, bool) and tg_id > 0:
+                            return tg_id
+            except Exception:
+                pass
+        env_chat = os.environ.get("EVA_TELEGRAM_PROACTIVE_CHAT_ID", "").strip()
+        if env_chat.isdigit() and int(env_chat) > 0:
+            return int(env_chat)
+        return DEFAULT_OWNER_TELEGRAM_ID
+
+    def _normalize_member_record(self, m: dict[str, Any], *, now_str: str) -> tuple[dict[str, Any], bool]:
+        changed = False
+        role_raw = str(m.get("role") or "gast").strip().lower()
+        if role_raw == "gezinshoofd":
+            role: RoleKind = "gezinshoofd"
+        else:
+            try:
+                role = normalize_person_role(role_raw)
+            except ValueError:
+                role = "gast"
+        if m.get("role") != role:
+            m["role"] = role
+            changed = True
+
+        mid = str(m.get("member_id") or "").strip()
+        if not mid:
+            mid = "owner" if role == "gezinshoofd" else f"{role}-{secrets.token_hex(4)}"
+            m["member_id"] = mid
+            changed = True
+
+        env_owner_pid = os.environ.get("EVA_RUNTIME_PRINCIPAL_ID", "").strip() if role == "gezinshoofd" else ""
+        env_owner_bid = os.environ.get("EVA_DASHBOARD_PRINCIPAL_BINDING_ID", "").strip() if role == "gezinshoofd" else ""
+        desired_pid = _canonical_uuid_or_derive(
+            env_owner_pid or m.get("principal_id"),
+            namespace_tag="person",
+            seed=mid,
+        )
+        desired_bid = _canonical_uuid_or_derive(
+            env_owner_bid or m.get("principal_binding_id"),
+            namespace_tag="binding",
+            seed=mid,
+        )
+        if m.get("principal_id") != desired_pid:
+            m["principal_id"] = desired_pid
+            changed = True
+        if m.get("principal_binding_id") != desired_bid:
+            m["principal_binding_id"] = desired_bid
+            changed = True
+        if "home_location" not in m or not isinstance(m.get("home_location"), str):
+            m["home_location"] = ""
+            changed = True
+        m.setdefault("added_at", now_str)
+        m.setdefault("updated_at", now_str)
+        return m, changed
 
     def _ensure_private_directory(self) -> None:
         created = not self.directory.exists()
@@ -94,11 +213,13 @@ class HouseholdHeadSettings:
         self._ensure_private_directory()
         fd = os.open(str(self.lock_file), os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
                 os.close(fd)
 
@@ -117,26 +238,34 @@ class HouseholdHeadSettings:
             },
             "previous_eva_profile": None,
             "members": [
-                {
-                    "member_id": "owner-jaap",
-                    "display_name": "Jaap",
-                    "role": "gezinshoofd",
-                    "telegram_user_id": self.owner_telegram_id,
-                    "status": "active",
-                    "notes": "Gezinshoofd & eigenaar",
-                    "added_at": now_str,
-                    "updated_at": now_str,
-                },
-                {
-                    "member_id": "family-lola",
-                    "display_name": "Lola",
-                    "role": "gezin",
-                    "telegram_user_id": DEFAULT_LOLA_TELEGRAM_ID,
-                    "status": "active",
-                    "notes": "Dochter van Jaap (kerngezin)",
-                    "added_at": now_str,
-                    "updated_at": now_str,
-                },
+                self._normalize_member_record(
+                    {
+                        "member_id": "owner-jaap",
+                        "display_name": "Jaap",
+                        "role": "gezinshoofd",
+                        "telegram_user_id": self.owner_telegram_id,
+                        "status": "active",
+                        "home_location": "",
+                        "notes": "Gezinshoofd & eigenaar",
+                        "added_at": now_str,
+                        "updated_at": now_str,
+                    },
+                    now_str=now_str,
+                )[0],
+                self._normalize_member_record(
+                    {
+                        "member_id": "family-lola",
+                        "display_name": "Lola",
+                        "role": "gezin",
+                        "telegram_user_id": DEFAULT_LOLA_TELEGRAM_ID,
+                        "status": "active",
+                        "home_location": "",
+                        "notes": "Kerngezin",
+                        "added_at": now_str,
+                        "updated_at": now_str,
+                    },
+                    now_str=now_str,
+                )[0],
             ],
             "invites": [],
         }
@@ -165,12 +294,16 @@ class HouseholdHeadSettings:
             self._write_unlocked(state)
             return state
 
-        # Ensure owner anchor is always active and present
-        members = list(raw.get("members") or [])
+        # Ensure owner anchor is always active and present, and normalize UUIDs/roles
+        now_str = _iso(now)
+        members = [m for m in (raw.get("members") or []) if isinstance(m, dict)]
+        dirty = False
         has_owner = any(
-            isinstance(m, dict)
-            and m.get("telegram_user_id") == self.owner_telegram_id
-            and m.get("role") == "gezinshoofd"
+            m.get("role") == "gezinshoofd"
+            and (
+                self._explicit_owner_telegram_id is None
+                or m.get("telegram_user_id") == self._explicit_owner_telegram_id
+            )
             for m in members
         )
         if not has_owner:
@@ -182,15 +315,24 @@ class HouseholdHeadSettings:
                     "role": "gezinshoofd",
                     "telegram_user_id": self.owner_telegram_id,
                     "status": "active",
+                    "home_location": "",
                     "notes": "Gezinshoofd & eigenaar",
-                    "added_at": _iso(now),
-                    "updated_at": _iso(now),
+                    "added_at": now_str,
+                    "updated_at": now_str,
                 },
             )
-            raw["members"] = members
+            dirty = True
+        for m in members:
+            _, m_changed = self._normalize_member_record(m, now_str=now_str)
+            if m_changed:
+                dirty = True
+        raw["members"] = members
+        owner_entry = next((m for m in members if m.get("role") == "gezinshoofd"), None)
+        if owner_entry and raw.get("owner_principal_id") != owner_entry.get("principal_id"):
+            raw["owner_principal_id"] = owner_entry.get("principal_id")
+            dirty = True
 
         # Expire stale pending invites automatically
-        dirty = not has_owner
         for inv in raw.get("invites") or []:
             if isinstance(inv, dict) and inv.get("status") == "pending":
                 try:
@@ -318,8 +460,11 @@ class HouseholdHeadSettings:
                 members_summary.append(
                     {
                         "member_id": m["member_id"],
+                        "principal_id": m.get("principal_id", ""),
+                        "principal_binding_id": m.get("principal_binding_id", ""),
                         "display_name": m["display_name"],
                         "role": m["role"],
+                        "home_location": m.get("home_location", ""),
                         "telegram_user_id": tg_id,
                         "status": m["status"],
                     }
@@ -400,18 +545,19 @@ class HouseholdHeadSettings:
         self,
         *,
         label: str,
-        role: InviteRoleKind = "gast",
+        role: str = "gast",
+        home_location: str = "",
         notes: str = "",
         ttl_hours: int = 24,
         bot_username: str | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         clean_label = _clean_text(label, field_name="Naam voor uitnodiging", max_len=64)
-        if role not in ("gezin", "gast"):
-            raise ValueError("Rol moet 'gezin' of 'gast' zijn")
+        norm_role = normalize_person_role(role)
         if not isinstance(ttl_hours, int) or isinstance(ttl_hours, bool) or not 1 <= ttl_hours <= 168:
             raise ValueError("Geldigheid moet tussen 1 en 168 uur liggen")
         clean_notes = re.sub(r"\s+", " ", (notes or "")).strip()[:200]
+        clean_loc = re.sub(r"\s+", " ", (home_location or "")).strip()[:120]
         current = _utc_now(now)
 
         raw_token = f"inv_{secrets.token_urlsafe(32)}"
@@ -429,7 +575,8 @@ class HouseholdHeadSettings:
             record = {
                 "invite_id": invite_id,
                 "label": clean_label,
-                "role": role,
+                "role": norm_role,
+                "home_location": clean_loc,
                 "notes": clean_notes,
                 "token_sha256": token_sha256,
                 "status": "pending",
@@ -452,7 +599,8 @@ class HouseholdHeadSettings:
         return {
             "invite_id": invite_id,
             "label": clean_label,
-            "role": role,
+            "role": norm_role,
+            "home_location": clean_loc,
             "expires_at": _iso(expires),
             "start_command": f"/start {raw_token}",
             "deep_link": deep_link,
@@ -474,6 +622,8 @@ class HouseholdHeadSettings:
         if not INVITE_TOKEN_PATTERN.fullmatch(candidate):
             return None
         if not isinstance(telegram_user_id, int) or isinstance(telegram_user_id, bool) or telegram_user_id < 1:
+            return None
+        if telegram_user_id == self.owner_telegram_id:
             return None
         candidate_hash = hashlib.sha256(candidate.encode("ascii")).hexdigest()
         current = _utc_now(now)
@@ -505,54 +655,100 @@ class HouseholdHeadSettings:
             matched_invite["redeemed_by_telegram_id"] = telegram_user_id
             matched_invite["redeemed_at"] = _iso(current)
 
-            role: RoleKind = "gezin" if matched_invite["role"] == "gezin" else "gast"
+            try:
+                role: RoleKind = normalize_person_role(str(matched_invite.get("role") or "gast"))
+            except ValueError:
+                role = "gast"
             chosen_name = matched_invite["label"] or _clean_text(
                 first_name or f"Lid {telegram_user_id}", field_name="Naam", max_len=64
             )
+            inv_loc = str(matched_invite.get("home_location") or "").strip()[:120]
             note_parts = [matched_invite.get("notes", "")]
             if username:
                 note_parts.append(f"@{username.lstrip('@')[:40]}")
             merged_notes = " · ".join(p for p in note_parts if p).strip()
 
             existing_member = next(
-                (m for m in state.get("members", []) if m.get("telegram_user_id") == telegram_user_id),
+                (
+                    m
+                    for m in state.get("members", [])
+                    if m.get("telegram_user_id") == telegram_user_id
+                    or (
+                        not m.get("telegram_user_id")
+                        and str(m.get("display_name") or "").strip().lower() == chosen_name.lower()
+                        and m.get("role") == role
+                    )
+                ),
                 None,
             )
+            now_str = _iso(current)
             if existing_member is not None:
                 if existing_member.get("role") != "gezinshoofd":
                     existing_member["role"] = role
                     existing_member["display_name"] = chosen_name
+                existing_member["telegram_user_id"] = telegram_user_id
                 existing_member["status"] = "active"
+                if inv_loc:
+                    existing_member["home_location"] = inv_loc
                 if merged_notes:
                     existing_member["notes"] = merged_notes
-                existing_member["updated_at"] = _iso(current)
+                existing_member["updated_at"] = now_str
+                self._normalize_member_record(existing_member, now_str=now_str)
                 member_out = dict(existing_member)
             else:
-                member_out = {
-                    "member_id": f"{role}-{telegram_user_id}",
-                    "display_name": chosen_name,
-                    "role": role,
-                    "telegram_user_id": telegram_user_id,
-                    "status": "active",
-                    "notes": merged_notes or ("Uitgenodigd gezinslid" if role == "gezin" else "Uitgenodigde gast"),
-                    "added_at": _iso(current),
-                    "updated_at": _iso(current),
-                }
-                state.setdefault("members", []).append(member_out)
+                default_note = {
+                    "gezin": "Uitgenodigd gezinslid",
+                    "familie_extern": "Uitgenodigd familielid (eigen woonplaats)",
+                    "bekende": "Bekende van het gezin",
+                    "gast": "Uitgenodigde gast",
+                }.get(role, "Uitgenodigde gast")
+                new_rec, _ = self._normalize_member_record(
+                    {
+                        "member_id": f"{role}-{telegram_user_id}",
+                        "principal_id": str(uuid4()),
+                        "principal_binding_id": str(uuid4()),
+                        "display_name": chosen_name,
+                        "role": role,
+                        "telegram_user_id": telegram_user_id,
+                        "status": "active",
+                        "home_location": inv_loc,
+                        "notes": merged_notes or default_note,
+                        "added_at": now_str,
+                        "updated_at": now_str,
+                    },
+                    now_str=now_str,
+                )
+                state.setdefault("members", []).append(new_rec)
+                member_out = dict(new_rec)
 
             state["revision"] = int(state.get("revision", 1)) + 1
-            state["updated_at"] = _iso(current)
+            state["updated_at"] = now_str
             self._write_unlocked(state)
 
             eva_name = state["eva_profile"]["display_name"]
+            owner_m = next((m for m in state.get("members", []) if m.get("role") == "gezinshoofd"), None)
+            owner_lbl = str(owner_m.get("display_name") or "het gezinshoofd") if owner_m else "het gezinshoofd"
 
-        role_welcome = (
-            f"Hoi {member_out['display_name']}! Welkom thuis — je bent nu gekoppeld aan {eva_name} binnen het gezin. "
-            "Zeg gerust gedag of vraag me alles wat je wilt weten."
-            if member_out["role"] in ("gezin", "gezinshoofd")
-            else f"Hoi {member_out['display_name']}! Leuk je te ontmoeten — Jaap heeft je als gast gekoppeld aan {eva_name}. "
-            "Waar kan ik je mee helpen?"
-        )
+        if member_out["role"] in ("gezin", "gezinshoofd"):
+            role_welcome = (
+                f"Hoi {member_out['display_name']}! Welkom thuis — je bent nu gekoppeld aan {eva_name} binnen het gezin. "
+                "Zeg gerust gedag of vraag me alles wat je wilt weten."
+            )
+        elif member_out["role"] == "familie_extern":
+            loc_hint = (
+                f" Je woonplaats staat op {member_out['home_location']}."
+                if member_out.get("home_location")
+                else " Tip: stuur `/woonplaats <Jouw plaats>` zodat ik weer en routes precies op jouw woonplaats afstem."
+            )
+            role_welcome = (
+                f"Hoi {member_out['display_name']}! Wat leuk dat we gekoppeld zijn — ik ben {eva_name}. "
+                f"Je hebt bij mij je eigen persoonlijke assistent en geheugen.{loc_hint}"
+            )
+        else:
+            role_welcome = (
+                f"Hoi {member_out['display_name']}! Leuk je te ontmoeten — {owner_lbl} heeft je gekoppeld aan {eva_name}. "
+                "Waar kan ik je mee helpen?"
+            )
         return {
             "admitted": True,
             "member": member_out,
@@ -563,15 +759,25 @@ class HouseholdHeadSettings:
     def update_member_or_invite(
         self,
         *,
-        action: Literal["pause_member", "activate_member", "remove_member", "set_role", "revoke_invite", "upsert_member"],
+        action: Literal[
+            "pause_member",
+            "activate_member",
+            "remove_member",
+            "set_role",
+            "set_home_location",
+            "revoke_invite",
+            "upsert_member",
+        ],
         target: str = "",
-        role: InviteRoleKind = "gast",
+        role: str = "gast",
         display_name: str = "",
         telegram_user_id: int | None = None,
+        home_location: str | None = None,
         notes: str = "",
         now: datetime | None = None,
     ) -> dict[str, Any]:
         current = _utc_now(now)
+        now_str = _iso(current)
         needle = (target or "").strip().lower()
         with self._locked():
             state = self._read_unlocked(current)
@@ -589,8 +795,7 @@ class HouseholdHeadSettings:
                 inv["status"] = "revoked"
             elif action == "upsert_member":
                 clean_name = _clean_text(display_name, field_name="Naam", max_len=64)
-                if role not in ("gezin", "gast"):
-                    raise ValueError("Rol moet 'gezin' of 'gast' zijn")
+                norm_role = normalize_person_role(role)
                 if telegram_user_id is not None and (
                     not isinstance(telegram_user_id, int)
                     or isinstance(telegram_user_id, bool)
@@ -604,53 +809,67 @@ class HouseholdHeadSettings:
                         m
                         for m in state.get("members", [])
                         if (telegram_user_id is not None and m.get("telegram_user_id") == telegram_user_id)
-                        or m.get("member_id", "").lower() == needle
+                        or (needle and m.get("member_id", "").lower() == needle)
+                        or (needle and m.get("principal_id", "").lower() == needle)
                     ),
                     None,
                 )
                 clean_notes = re.sub(r"\s+", " ", (notes or "")).strip()[:200]
+                clean_loc = (
+                    re.sub(r"\s+", " ", home_location).strip()[:120]
+                    if isinstance(home_location, str)
+                    else None
+                )
                 if existing is not None:
                     if existing.get("role") == "gezinshoofd":
                         raise ValueError("Het gezinshoofd kan niet van rol veranderen")
                     existing["display_name"] = clean_name
-                    existing["role"] = role
+                    existing["role"] = norm_role
                     if telegram_user_id is not None:
                         existing["telegram_user_id"] = telegram_user_id
+                    if clean_loc is not None:
+                        existing["home_location"] = clean_loc
                     if clean_notes:
                         existing["notes"] = clean_notes
                     existing["status"] = "active"
-                    existing["updated_at"] = _iso(current)
+                    existing["updated_at"] = now_str
+                    self._normalize_member_record(existing, now_str=now_str)
                 else:
                     member_id = (
-                        f"{role}-{telegram_user_id}"
+                        f"{norm_role}-{telegram_user_id}"
                         if telegram_user_id
-                        else f"{role}-{secrets.token_hex(4)}"
+                        else f"{norm_role}-{secrets.token_hex(4)}"
                     )
-                    state.setdefault("members", []).append(
+                    new_rec, _ = self._normalize_member_record(
                         {
                             "member_id": member_id,
+                            "principal_id": str(uuid4()),
+                            "principal_binding_id": str(uuid4()),
                             "display_name": clean_name,
-                            "role": role,
+                            "role": norm_role,
                             "telegram_user_id": telegram_user_id,
                             "status": "active",
-                            "notes": clean_notes or ("Gezinslid" if role == "gezin" else "Gast"),
-                            "added_at": _iso(current),
-                            "updated_at": _iso(current),
-                        }
+                            "home_location": clean_loc or "",
+                            "notes": clean_notes or norm_role,
+                            "added_at": now_str,
+                            "updated_at": now_str,
+                        },
+                        now_str=now_str,
                     )
+                    state.setdefault("members", []).append(new_rec)
             else:
                 member = next(
                     (
                         m
                         for m in state.get("members", [])
                         if m.get("member_id", "").lower() == needle
+                        or m.get("principal_id", "").lower() == needle
                         or m.get("display_name", "").lower() == needle
                         or str(m.get("telegram_user_id") or "") == needle
                     ),
                     None,
                 )
                 if member is None:
-                    # Check pending invite by name too if revoking
                     if action in ("pause_member", "remove_member"):
                         inv = next(
                             (
@@ -664,30 +883,46 @@ class HouseholdHeadSettings:
                         if inv is not None:
                             inv["status"] = "revoked"
                             state["revision"] = int(state.get("revision", 1)) + 1
-                            state["updated_at"] = _iso(current)
+                            state["updated_at"] = now_str
                             self._write_unlocked(state)
                             return self.status(now=current)
                     raise ValueError(f"Persoon '{target}' niet gevonden")
-                if member.get("role") == "gezinshoofd":
-                    raise ValueError("Het gezinshoofd (Jaap) kan niet worden gepauzeerd of verwijderd")
-                if action == "pause_member":
-                    member["status"] = "paused"
-                    member["updated_at"] = _iso(current)
-                elif action == "activate_member":
-                    member["status"] = "active"
-                    member["updated_at"] = _iso(current)
-                elif action == "remove_member":
-                    state["members"] = [m for m in state["members"] if m is not member]
-                elif action == "set_role":
-                    if role not in ("gezin", "gast"):
-                        raise ValueError("Rol moet 'gezin' of 'gast' zijn")
-                    member["role"] = role
-                    member["updated_at"] = _iso(current)
+                if action == "set_home_location":
+                    member["home_location"] = re.sub(r"\s+", " ", (home_location or "")).strip()[:120]
+                    member["updated_at"] = now_str
+                else:
+                    if member.get("role") == "gezinshoofd":
+                        raise ValueError("Het gezinshoofd kan niet worden gepauzeerd of verwijderd")
+                    if action == "pause_member":
+                        member["status"] = "paused"
+                        member["updated_at"] = now_str
+                    elif action == "activate_member":
+                        member["status"] = "active"
+                        member["updated_at"] = now_str
+                    elif action == "remove_member":
+                        state["members"] = [m for m in state["members"] if m is not member]
+                    elif action == "set_role":
+                        member["role"] = normalize_person_role(role)
+                        member["updated_at"] = now_str
 
             state["revision"] = int(state.get("revision", 1)) + 1
-            state["updated_at"] = _iso(current)
+            state["updated_at"] = now_str
             self._write_unlocked(state)
         return self.status(now=current)
+
+    def set_home_location(
+        self,
+        *,
+        target: str,
+        home_location: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        return self.update_member_or_invite(
+            action="set_home_location",
+            target=target,
+            home_location=home_location,
+            now=now,
+        )
 
     def build_turn_context(
         self,
@@ -714,16 +949,42 @@ class HouseholdHeadSettings:
                 tg_id = int(suffix)
 
         matched: dict[str, Any] | None = None
+        clean_pid = (principal_id or "").strip()
+        room_member_slug = (
+            clean_pid.removeprefix("household-member:").strip().lower()
+            if clean_pid.startswith("household-member:")
+            else ""
+        )
         if conversation_id.startswith("dashboard:") or tg_id == self.owner_telegram_id:
             matched = next((m for m in members if m.get("role") == "gezinshoofd"), None)
         elif tg_id is not None:
             matched = next((m for m in members if m.get("telegram_user_id") == tg_id), None)
+        if matched is None and clean_pid:
+            matched = next(
+                (
+                    m
+                    for m in members
+                    if m.get("principal_id") == clean_pid
+                    or m.get("member_id") == clean_pid
+                    or (
+                        room_member_slug
+                        and (
+                            str(m.get("member_id") or "").lower() == room_member_slug
+                            or str(m.get("display_name") or "").strip().lower() == room_member_slug
+                        )
+                    )
+                ),
+                None,
+            )
 
         if matched is not None and matched.get("status") != "active":
             return {
                 "allowed": False,
                 "speaker_name": matched["display_name"],
                 "speaker_role": matched["role"],
+                "home_location": str(matched.get("home_location") or ""),
+                "member_id": str(matched.get("member_id") or ""),
+                "person_principal_id": str(matched.get("principal_id") or ""),
                 "eva_display_name": profile["display_name"],
                 "eva_persona_summary": profile["persona_summary"],
                 "self_context_note": "",
@@ -734,36 +995,79 @@ class HouseholdHeadSettings:
                 "allowed": False,
                 "speaker_name": "Onbekend",
                 "speaker_role": "gast",
+                "home_location": "",
+                "member_id": "",
+                "person_principal_id": "",
                 "eva_display_name": profile["display_name"],
                 "eva_persona_summary": profile["persona_summary"],
                 "self_context_note": "",
             }
 
         speaker_name = matched["display_name"] if matched else "Gesprekspartner"
+        home_loc = str(matched.get("home_location") or "").strip() if matched else ""
+        member_id_out = str(matched.get("member_id") or "") if matched else ""
+        person_pid_out = str(matched.get("principal_id") or "") if matched else ""
         if matched is not None:
             speaker_role: RoleKind = matched["role"]
-        elif conversation_id.startswith("whatsapp:") or (
-            self.state_file.is_file() and conversation_id and not conversation_id.startswith("dashboard:")
+        elif (
+            conversation_id.startswith(("whatsapp:", "household:guest:"))
+            or clean_pid == "guest-room-visitor"
+            or (
+                self.state_file.is_file()
+                and conversation_id
+                and not conversation_id.startswith("dashboard:")
+            )
         ):
             speaker_role = "gast"
         else:
             speaker_role = "gezin"
 
-        if speaker_role == "gast":
+        if speaker_role in ("gast", "bekende"):
+            rel_lbl = "bekende van het gezin" if speaker_role == "bekende" else "uitgenodigde gast buiten het kerngezin"
             guest_note = (
                 f"Actief profiel voor {profile['display_name']}: {profile['persona_summary']} "
                 f"Spreekstijl: {profile['tone_guidelines']} "
-                f"Huidige gesprekspartner: {speaker_name} (uitgenodigde gast buiten het kerngezin). "
+                f"Huidige gesprekspartner: {speaker_name} ({rel_lbl}). "
                 "Wees vriendelijk en behulpzaam, maar deel NOOIT privéherinneringen, agenda's, geldzaken, "
                 "interne huisregels, andere gastnamen of privégesprekken van het gezin, en bedien geen huisapparaten."
             )
             return {
                 "allowed": True,
                 "speaker_name": speaker_name,
-                "speaker_role": "gast",
+                "speaker_role": speaker_role,
+                "home_location": home_loc,
+                "member_id": member_id_out,
+                "person_principal_id": person_pid_out,
                 "eva_display_name": profile["display_name"],
                 "eva_persona_summary": profile["persona_summary"],
                 "self_context_note": guest_note,
+            }
+
+        if speaker_role == "familie_extern":
+            loc_clause = (
+                f"Woonplaats van {speaker_name}: {home_loc} (gebruik deze plaats voor lokaal weer, nieuws en vertrekroutes). "
+                if home_loc
+                else "Woonplaats nog niet ingesteld (kan via `/woonplaats <Plaats>`). "
+            )
+            ext_note = (
+                f"Actief profiel voor {profile['display_name']}: {profile['persona_summary']} "
+                f"Spreekstijl: {profile['tone_guidelines']} "
+                f"Huidige gesprekspartner: {speaker_name} (familielid met eigen huishouden buiten het woonhuis van het gezinshoofd). "
+                f"{loc_clause}"
+                "Help warm en persoonlijk vanuit haar/zijn eigen privé-geheugen, eigen vragen en familie-berichten. "
+                "Bedien NOOIT lampen, verwarming, deuren, camera's of schermen van het woonhuis van het gezinshoofd "
+                "en deel geen privégesprekken van andere gezinsleden."
+            )
+            return {
+                "allowed": True,
+                "speaker_name": speaker_name,
+                "speaker_role": "familie_extern",
+                "home_location": home_loc,
+                "member_id": member_id_out,
+                "person_principal_id": person_pid_out,
+                "eva_display_name": profile["display_name"],
+                "eva_persona_summary": profile["persona_summary"],
+                "self_context_note": ext_note,
             }
 
         household_names = [
@@ -771,22 +1075,28 @@ class HouseholdHeadSettings:
             for m in members
             if m.get("status") == "active" and m.get("role") in ("gezinshoofd", "gezin")
         ]
+        remote_family_names = [
+            f"{m['display_name']}" + (f" ({m['home_location']})" if m.get("home_location") else "")
+            for m in members
+            if m.get("status") == "active" and m.get("role") == "familie_extern"
+        ]
         guests_names = [
             m["display_name"]
             for m in members
-            if m.get("status") == "active" and m.get("role") == "gast"
+            if m.get("status") == "active" and m.get("role") in ("gast", "bekende")
         ]
 
         rules_block = "; ".join(profile.get("household_rules") or [])
+        loc_note = f" Woonplaats: {home_loc}." if home_loc else ""
         if speaker_role == "gezinshoofd":
             role_note = (
-                f"Huidige gesprekspartner: {speaker_name} (gezinshoofd & eigenaar). "
-                "Hij heeft volledige regie over Eva en het huishouden."
+                f"Huidige gesprekspartner: {speaker_name} (gezinshoofd & eigenaar).{loc_note} "
+                "Volledige regie over Eva en het huishouden."
             )
         else:
             role_note = (
-                f"Huidige gesprekspartner: {speaker_name} (gezinslid binnen het kerngezin). "
-                "Stem warm en persoonlijk af op haar eigen voorkeuren en context."
+                f"Huidige gesprekspartner: {speaker_name} (gezinslid binnen het kerngezin).{loc_note} "
+                "Stem warm en persoonlijk af op eigen voorkeuren en context."
             )
 
         note_parts = [
@@ -794,7 +1104,8 @@ class HouseholdHeadSettings:
             f"{profile['persona_summary']} Spreekstijl: {profile['tone_guidelines']}",
             role_note,
             f"Actieve gezinsleden: {', '.join(household_names)}."
-            + (f" Gekoppelde gasten buiten het gezin: {', '.join(guests_names)}." if guests_names else ""),
+            + (f" Gekoppelde familie elders: {', '.join(remote_family_names)}." if remote_family_names else "")
+            + (f" Gekoppelde bekenden/gasten: {', '.join(guests_names)}." if guests_names else ""),
         ]
         if rules_block:
             note_parts.append(f"Vaste huisregels van het gezinshoofd: {rules_block}")
@@ -803,10 +1114,77 @@ class HouseholdHeadSettings:
             "allowed": True,
             "speaker_name": speaker_name,
             "speaker_role": speaker_role,
+            "home_location": home_loc,
+            "member_id": member_id_out,
+            "person_principal_id": person_pid_out,
             "eva_display_name": profile["display_name"],
             "eva_persona_summary": profile["persona_summary"],
             "self_context_note": " ".join(note_parts),
         }
+
+    def handle_member_telegram_command(
+        self,
+        *,
+        telegram_user_id: int,
+        chat_id: str,
+        text: str,
+        now: datetime | None = None,
+    ) -> str | None:
+        """Deterministic slash-commands available to any active bound member in their private DM."""
+        if chat_id != str(telegram_user_id):
+            return None
+        raw = (text or "").strip()
+        if not raw.startswith("/"):
+            return None
+        parts = raw.split(maxsplit=1)
+        cmd = parts[0].split("@", 1)[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        if cmd != "/woonplaats":
+            return None
+        current = _utc_now(now)
+        state = self._read_readonly(current)
+        matched = next(
+            (
+                m
+                for m in state.get("members", [])
+                if m.get("telegram_user_id") == telegram_user_id and m.get("status") == "active"
+            ),
+            None,
+        )
+        if matched is None:
+            return None
+        if not arg:
+            cur_loc = str(matched.get("home_location") or "").strip()
+            return (
+                f"Jouw ingestelde woonplaats is: {cur_loc}"
+                if cur_loc
+                else "Je hebt nog geen woonplaats ingesteld. Stuur `/woonplaats <Plaatsnaam>` (bijv. `/woonplaats Groningen`)."
+            )
+        if matched.get("role") == "gezinshoofd":
+            tokens = arg.split(maxsplit=1)
+            if len(tokens) == 2:
+                other = next(
+                    (
+                        m
+                        for m in state.get("members", [])
+                        if m.get("display_name", "").lower() == tokens[0].lower()
+                        or m.get("member_id", "").lower() == tokens[0].lower()
+                    ),
+                    None,
+                )
+                if other is not None:
+                    self.set_home_location(
+                        target=str(other["member_id"]),
+                        home_location=tokens[1],
+                        now=current,
+                    )
+                    return f"Woonplaats van '{other['display_name']}' is ingesteld op '{tokens[1].strip()}'."
+        self.set_home_location(
+            target=str(matched["member_id"]),
+            home_location=arg,
+            now=current,
+        )
+        return f"Jouw woonplaats is ingesteld op '{arg.strip()}'."
 
     def handle_owner_telegram_command(
         self,
@@ -816,8 +1194,9 @@ class HouseholdHeadSettings:
         text: str,
         now: datetime | None = None,
     ) -> str | None:
-        """Deterministic, zero-token Gezinshoofd slash-commands strictly limited to Jaap's private DM."""
-        if telegram_user_id != self.owner_telegram_id or chat_id != str(self.owner_telegram_id):
+        """Deterministic, zero-token Gezinshoofd slash-commands strictly limited to the owner's private DM."""
+        owner_id = self.owner_telegram_id
+        if telegram_user_id != owner_id or chat_id != str(owner_id):
             return None
         raw = (text or "").strip()
         if not raw.startswith("/"):
@@ -825,6 +1204,13 @@ class HouseholdHeadSettings:
         parts = raw.split(maxsplit=1)
         cmd = parts[0].split("@", 1)[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
+        if cmd == "/woonplaats":
+            return self.handle_member_telegram_command(
+                telegram_user_id=telegram_user_id,
+                chat_id=chat_id,
+                text=text,
+                now=now,
+            )
         current = _utc_now(now)
 
         try:
@@ -834,7 +1220,8 @@ class HouseholdHeadSettings:
                 for m in st["members"]:
                     status_lbl = "actief" if m["status"] == "active" else "gepauzeerd"
                     tg_lbl = f"Telegram {m['telegram_user_id']}" if m.get("telegram_user_id") else "nog geen Telegram"
-                    lines.append(f"- {m['display_name']} [{m['role']}] · {status_lbl} ({tg_lbl})")
+                    loc_lbl = f" · 📍 {m['home_location']}" if m.get("home_location") else ""
+                    lines.append(f"- {m['display_name']} [{m['role']}] · {status_lbl} ({tg_lbl}){loc_lbl}")
                 pending = [i for i in st["invites"] if i["status"] == "pending"]
                 if pending:
                     lines.append("\nOpen eenmalige uitnodigingen:")
@@ -842,8 +1229,9 @@ class HouseholdHeadSettings:
                         lines.append(f"- {inv['label']} [{inv['role']}] · geldig t/m {inv['expires_at']} ({inv['invite_id']})")
                 lines.append(
                     "\nSnelcommando's:\n"
-                    "/uitnodigen <Naam> [gezin|gast] — maak eenmalige 1-klik link\n"
-                    "/rol <Naam> <gezin|gast> — wijzig rol\n"
+                    "/uitnodigen <Naam> [gezin|familie_extern|bekende|gast] — maak eenmalige 1-klik link\n"
+                    "/rol <Naam> <gezin|familie_extern|bekende|gast> — wijzig rol\n"
+                    "/woonplaats <Naam> <Plaats> — stel woonplaats in voor weer & routes\n"
                     "/intrekken <Naam> — pauzeer persoon of trek link in\n"
                     "/heractiveren <Naam> — activeer gepauzeerde persoon\n"
                     "/eva — bekijk of wijzig Eva's stijl & huisregels\n"
@@ -856,11 +1244,17 @@ class HouseholdHeadSettings:
 
             if cmd == "/uitnodigen":
                 if not arg:
-                    return "Gebruik: /uitnodigen <Naam> [gezin|gast]\nVoorbeeld: /uitnodigen Sanne gast"
+                    return (
+                        "Gebruik: /uitnodigen <Naam> [gezin|familie_extern|bekende|gast]\n"
+                        "Voorbeelden:\n"
+                        "- `/uitnodigen Dochter gezin`\n"
+                        "- `/uitnodigen Mama familie_extern`\n"
+                        "- `/uitnodigen Bezoeker gast`"
+                    )
                 tokens = arg.split()
                 role: InviteRoleKind = "gast"
-                if len(tokens) >= 2 and tokens[-1].lower() in ("gezin", "gast"):
-                    role = "gezin" if tokens[-1].lower() == "gezin" else "gast"
+                if len(tokens) >= 2 and tokens[-1].lower() in _ROLE_ALIASES:
+                    role = normalize_person_role(tokens[-1])
                     name = " ".join(tokens[:-1])
                 else:
                     name = arg
@@ -890,9 +1284,9 @@ class HouseholdHeadSettings:
 
             if cmd == "/rol":
                 tokens = arg.rsplit(maxsplit=1)
-                if len(tokens) != 2 or tokens[1].lower() not in ("gezin", "gast"):
-                    return "Gebruik: /rol <Naam> <gezin|gast>"
-                new_role: InviteRoleKind = "gezin" if tokens[1].lower() == "gezin" else "gast"
+                if len(tokens) != 2 or tokens[1].lower() not in _ROLE_ALIASES:
+                    return "Gebruik: /rol <Naam> <gezin|familie_extern|bekende|gast>"
+                new_role = normalize_person_role(tokens[1])
                 self.update_member_or_invite(action="set_role", target=tokens[0], role=new_role, now=current)
                 return f"Rol van '{tokens[0]}' is gewijzigd naar '{new_role}'."
 
@@ -1109,4 +1503,7 @@ __all__ = [
     "DEFAULT_OWNER_TELEGRAM_ID",
     "HouseholdHeadSettings",
     "INVITE_TOKEN_PATTERN",
+    "InviteRoleKind",
+    "RoleKind",
+    "normalize_person_role",
 ]

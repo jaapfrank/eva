@@ -125,6 +125,43 @@ class PublicLookupActions:
     def __init__(self, engine, model, delegated_actions):
         self.engine, self.model, self.delegated_actions = engine, model, delegated_actions
 
+    def _is_bound_member_turn(self, turn) -> bool:
+        import os
+        from pathlib import Path
+
+        if getattr(getattr(turn, "audience", None), "kind", None) != "private_person":
+            return False
+        conv_id = str(getattr(turn, "conversation_id", ""))
+        pid = str(getattr(turn, "principal_id", ""))
+        if not pid or conv_id.startswith(("telegram:-", "household:guest:")):
+            return False
+        bindings_file = os.environ.get("EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE", "").strip()
+        if not bindings_file or not Path(bindings_file).is_file():
+            return False
+        try:
+            from eva.adapters.credentials.telegram_bindings import load_principal_bindings
+            from eva.application.household_head_settings import HouseholdHeadSettings
+
+            bindings = load_principal_bindings(bindings_file)
+            matched_b = next(
+                (b for b in bindings._by_user.values() if b.principal_id == pid),
+                None,
+            )
+            if matched_b is None:
+                return False
+            if conv_id.startswith("telegram:") and conv_id != f"telegram:{matched_b.telegram_user_id}":
+                return False
+            hh = HouseholdHeadSettings()
+            if not hh.state_file.is_file():
+                return False
+            ctx = hh.build_turn_context(principal_id=pid, conversation_id=conv_id)
+            return bool(
+                ctx.get("allowed")
+                and ctx.get("speaker_role") in ("gezinshoofd", "gezin", "familie_extern")
+            )
+        except Exception:
+            return False
+
     def _authorize(self, turn):
         selector = getattr(self.delegated_actions, "available_action_names", None)
         raw_names = (selector(turn) if callable(selector) else
@@ -135,7 +172,9 @@ class PublicLookupActions:
             and not str(getattr(turn, "conversation_id", "")).startswith("household:guest:")
         )
         if (require_initiative_context(turn) is not None
-                or ("start_background_research" not in names and not is_household_wall)):
+                or ("start_background_research" not in names
+                    and not is_household_wall
+                    and not self._is_bound_member_turn(turn))):
             raise ConversationConflict("public lookup authority is unavailable")
 
     def available_for(self, turn):

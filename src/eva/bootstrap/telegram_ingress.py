@@ -48,6 +48,7 @@ from eva.application.telegram_ingress import (
 )
 from eva.application.telegram_pairing import TelegramPairingResponder
 from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands
+from eva.bootstrap.person_directory_bridge import PersonDirectoryTelegramBridge
 from eva.bootstrap.pocket_device_approval import PocketDeviceApproval
 
 
@@ -320,6 +321,7 @@ def _compose_worker(
     tenant_id: str,
     installation_id: str,
     pocket_approval: PocketDeviceApproval | None = None,
+    person_directory: PersonDirectoryTelegramBridge | None = None,
 ) -> TelegramIngressWorker:
     pairing_store = PostgresTelegramPairingStore(
         engine,
@@ -362,6 +364,7 @@ def _compose_worker(
                 pocket_approval, tenant_id=tenant_id, installation_id=installation_id,
             )
         ),
+        person_directory=person_directory,
     )
 
 
@@ -395,7 +398,17 @@ async def run_embedded_telegram_ingress(
         photo_sender=provider,
     )
     bindings_path = Path(bindings_file)
-    loaded_mtime: int | None = None
+    person_directory = PersonDirectoryTelegramBridge(
+        engine=engine,
+        provider=provider,
+        bindings_file=bindings_path,
+    )
+    try:
+        await asyncio.to_thread(person_directory.bootstrap)
+    except Exception:
+        pass
+    loaded_mtime: tuple[int, int] | None = None
+    loaded_hh_mtime: int = person_directory.hh_state_mtime_ns()
     worker: TelegramIngressWorker | None = None
 
     while not stop_event.is_set():
@@ -403,8 +416,16 @@ async def run_embedded_telegram_ingress(
             await asyncio.sleep(1.0)
             continue
         try:
-            cur_mtime = bindings_path.stat().st_mtime_ns
-            if worker is None or cur_mtime != loaded_mtime:
+            cur_hh_mtime = person_directory.hh_state_mtime_ns()
+            if cur_hh_mtime != loaded_hh_mtime:
+                await asyncio.to_thread(person_directory.sync_all)
+                loaded_hh_mtime = cur_hh_mtime
+            if not bindings_path.is_file():
+                await asyncio.sleep(1.0)
+                continue
+            cur_b_mtime = bindings_path.stat().st_mtime_ns
+            cur_pair = (cur_b_mtime, cur_hh_mtime)
+            if worker is None or cur_pair != loaded_mtime:
                 bindings = load_principal_bindings(bindings_file)
                 worker = _compose_worker(
                     engine=engine,
@@ -415,8 +436,9 @@ async def run_embedded_telegram_ingress(
                     tenant_id=tenant_id,
                     installation_id=installation_id,
                     pocket_approval=pocket_approval,
+                    person_directory=person_directory,
                 )
-                loaded_mtime = cur_mtime
+                loaded_mtime = cur_pair
             await asyncio.to_thread(worker.run_once_interruptible, stop_event)
         except asyncio.CancelledError:
             stop_event.set()
@@ -443,9 +465,7 @@ def main() -> int:
     ).encode("utf-8")
     tenant_id = _required_environment("EVA_RUNTIME_TENANT_ID")
     installation_id = _required_environment("EVA_RUNTIME_INSTALLATION_ID")
-    bindings = load_principal_bindings(
-        _required_environment("EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE")
-    )
+    bindings_file_env = _required_environment("EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE")
     engine = sa.create_engine(
         sqlalchemy_postgres_dsn(database_dsn),
         pool_pre_ping=True,
@@ -466,6 +486,16 @@ def main() -> int:
         tenant_id=tenant_id,
         installation_id=installation_id,
     )
+    person_directory = PersonDirectoryTelegramBridge(
+        engine=engine,
+        provider=provider,
+        bindings_file=bindings_file_env,
+    )
+    try:
+        person_directory.bootstrap()
+    except Exception:
+        pass
+    bindings = load_principal_bindings(bindings_file_env)
     worker = _compose_worker(
         engine=engine,
         provider=provider,
@@ -474,7 +504,11 @@ def main() -> int:
         pairing_secret=pairing_secret,
         tenant_id=tenant_id,
         installation_id=installation_id,
+        person_directory=person_directory,
     )
+    bindings_path_main = Path(bindings_file_env)
+    loaded_hh_main = person_directory.hh_state_mtime_ns()
+    loaded_b_main = bindings_path_main.stat().st_mtime_ns if bindings_path_main.is_file() else 0
     stop = Event()
 
     def request_stop(_signum: int, _frame: object) -> None:
@@ -485,6 +519,24 @@ def main() -> int:
     try:
         while not stop.is_set():
             try:
+                cur_hh_m = person_directory.hh_state_mtime_ns()
+                if cur_hh_m != loaded_hh_main:
+                    person_directory.sync_all()
+                    loaded_hh_main = cur_hh_m
+                cur_b_m = bindings_path_main.stat().st_mtime_ns if bindings_path_main.is_file() else 0
+                if cur_b_m and cur_b_m != loaded_b_main:
+                    bindings = load_principal_bindings(bindings_file_env)
+                    worker = _compose_worker(
+                        engine=engine,
+                        provider=provider,
+                        core=core,
+                        bindings=bindings,
+                        pairing_secret=pairing_secret,
+                        tenant_id=tenant_id,
+                        installation_id=installation_id,
+                        person_directory=person_directory,
+                    )
+                    loaded_b_main = cur_b_m
                 worker.run_once_interruptible(stop)
             except Exception as error:
                 _log_redacted_retry(error)

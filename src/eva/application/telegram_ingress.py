@@ -6,10 +6,11 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+import hashlib
 import re
 import logging
 from time import monotonic
-from typing import Callable, Literal, Protocol
+from typing import Any, Callable, Literal, Protocol
 from uuid import UUID
 
 from eva.application.conversation import ConversationTurn, GroundedReply
@@ -24,6 +25,11 @@ from eva.application.memory_audience import MemoryAudience
 _PRINCIPAL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$")
 _POCKET_CONFIRM = re.compile(r"/?(?i:pocket)\s+(?i:ja|nee)(?=\s|$)")
 _POCKET_CONFIRM_REDACTED = "[Pocket-bevestiging]"
+_INVITE_START = re.compile(r"^(?:/start(?:@[A-Za-z0-9_]+)?\s+)?inv_[A-Za-z0-9_-]{16,80}$")
+_INVITE_START_REDACTED = "/start [uitnodiging-ingewisseld]"
+_INVITE_TOKEN_INLINE = re.compile(r"inv_[A-Za-z0-9_-]{16,80}")
+_KLUIS_SECRET = re.compile(r"^/(?:kluis|wachtwoord)(?:@[A-Za-z0-9_]+)?(?:\s+|$)", re.I)
+_KLUIS_SECRET_REDACTED = "/kluis [geheim]"
 PocketDecision = Literal["approved", "denied", "invalid"]
 
 
@@ -271,6 +277,7 @@ class TelegramIngressWorker:
         streaming_core: TelegramStreamingCorePort | None = None,
         draft_clock: Callable[[], float] = monotonic,
         pocket_confirmation: Callable[[TelegramInboundMessage, str], PocketDecision] | None = None,
+        person_directory: Any | None = None,
     ) -> None:
         if delegated_work_commands is not None and (
             tenant_id is None or installation_id is None
@@ -290,6 +297,7 @@ class TelegramIngressWorker:
         self._streaming_core = streaming_core
         self._draft_clock = draft_clock
         self._pocket_confirmation = pocket_confirmation
+        self._person_directory = person_directory
         self._next_draft_at = 0.0
         self._active_lock = Lock()
         self._active_reply: tuple[TelegramInboundMessage, str, MemoryAudience] | None = None
@@ -356,10 +364,34 @@ class TelegramIngressWorker:
             if message.text is None:
                 self._store.reject(message, reason="unsupported_non_text_message")
                 continue
+            raw_message = message
             confirmation = message if is_pocket_confirmation(message.text) else None
+            is_invite_text = (
+                confirmation is None
+                and _INVITE_START.fullmatch(message.text.strip()) is not None
+            )
+            is_secret_slash = (
+                confirmation is None
+                and not is_invite_text
+                and _KLUIS_SECRET.match(message.text.strip()) is not None
+            )
+            invite_attempt = (
+                raw_message
+                if (
+                    is_invite_text
+                    and self._person_directory is not None
+                    and message.chat_id == str(message.sender_id)
+                )
+                else None
+            )
             if confirmation is not None:
                 # Store and deliver only the redacted update; never send raw codes to Core.
                 message = replace(message, text=_POCKET_CONFIRM_REDACTED)
+            elif is_invite_text:
+                message = replace(message, text=_INVITE_START_REDACTED)
+            elif is_secret_slash:
+                message = replace(message, text=_KLUIS_SECRET_REDACTED)
+
             principal_id, identity_conflict = self._resolve_principal(message)
             if confirmation is not None and (
                 message.chat_id != str(message.sender_id)
@@ -370,7 +402,27 @@ class TelegramIngressWorker:
             if identity_conflict:
                 self._store.reject(message, reason="sender_or_chat_not_authorized")
                 continue
-            if principal_id is None:
+            if invite_attempt is not None and self._person_directory is not None:
+                redeemed = self._person_directory.try_redeem_invite(
+                    invite_attempt, now=self._now()
+                )
+                if redeemed is not None:
+                    new_pid, welcome_text, updated_bindings = redeemed
+                    if updated_bindings is not None:
+                        self._bindings = updated_bindings
+                    principal_id = new_pid
+                    audience = MemoryAudience.private_person(principal_id=principal_id)
+                    reply = self._local_reply(message, welcome_text)
+                elif principal_id is None:
+                    self._store.reject(message, reason="sender_or_chat_not_authorized")
+                    continue
+                else:
+                    audience = MemoryAudience.private_person(principal_id=principal_id)
+                    reply = self._local_reply(
+                        message,
+                        "Deze uitnodigingslink is ongeldig, verlopen of al gebruikt.",
+                    )
+            elif principal_id is None:
                 if self._pairing is None or message.text.strip() != "/link":
                     self._store.reject(message, reason="sender_or_chat_not_authorized")
                     continue
@@ -401,9 +453,24 @@ class TelegramIngressWorker:
                         ),
                     )
                 )
+                if (
+                    reply is None
+                    and self._person_directory is not None
+                    and raw_message.text is not None
+                    and raw_message.text.strip().startswith("/")
+                ):
+                    cmd_out = self._person_directory.handle_command(
+                        raw_message, now=self._now()
+                    )
+                    if cmd_out is not None:
+                        cmd_text, updated_bindings = cmd_out
+                        if updated_bindings is not None:
+                            self._bindings = updated_bindings
+                        reply = self._local_reply(message, cmd_text)
             job = self._store.admit(message, principal_id=principal_id)
             if job is None:
                 continue
+            outgoing_text: str | None = None
             if job.reply is None:
                 try:
                     if confirmation is not None:
@@ -456,13 +523,30 @@ class TelegramIngressWorker:
                 except Exception as error:
                     self._store.fail_processing(job, error, now=self._now())
                     return "processing_failed"
-                job = self._store.prepare_reply(job, reply, now=self._now())
+                outgoing_text = reply.text
+                stored_text = _INVITE_TOKEN_INLINE.sub("inv_[REDACTED]", reply.text)
+                stored_reply = (
+                    reply
+                    if stored_text == reply.text
+                    else TelegramCoreReply(
+                        reply.conversation_id,
+                        reply.message_id,
+                        stored_text,
+                        hashlib.sha256(stored_text.encode("utf-8")).hexdigest(),
+                    )
+                )
+                job = self._store.prepare_reply(job, stored_reply, now=self._now())
             claimed = self._store.claim_delivery(job, now=self._now())
             if claimed is None:
                 continue
+            deliver_text = (
+                outgoing_text
+                if outgoing_text is not None
+                else (claimed.reply.text if claimed.reply is not None else "")
+            )
             try:
                 provider_message_id = self._provider.send_reply(
-                    message, claimed.reply.text if claimed.reply is not None else ""
+                    message, deliver_text
                 )
             except Exception as error:
                 self._store.mark_delivery_ambiguous(claimed, error, now=self._now())

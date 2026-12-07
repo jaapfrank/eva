@@ -193,7 +193,25 @@ class SmartHomeFastActions:
         if aud_kind not in {"private_person", "household"} or ":-" in str(getattr(turn, "conversation_id", "")) or not principal_id or getattr(turn.audience, "principal_id", None) != principal_id:
             return False
         in_allowlist = self._principal_in_allowlist(turn)
-        return bool(self._ha.effects_enabled and in_allowlist) if write_effect else (aud_kind == "private_person" or in_allowlist)
+        if write_effect:
+            return bool(self._ha.effects_enabled and in_allowlist)
+        if in_allowlist:
+            return True
+        if aud_kind != "private_person":
+            return False
+        conv_id = str(getattr(turn, "conversation_id", ""))
+        if conv_id.startswith("household:guest:"):
+            return False
+        try:
+            from eva.application.household_head_settings import HouseholdHeadSettings
+
+            hh = HouseholdHeadSettings()
+            if hh.state_file.is_file():
+                ctx = hh.build_turn_context(principal_id=principal_id, conversation_id=conv_id)
+                return bool(ctx.get("allowed") and ctx.get("speaker_role") in ("gezinshoofd", "gezin"))
+        except Exception:
+            return False
+        return True
 
     def available_for(self, turn: Any) -> bool:
         return self._is_authorized(turn, write_effect=False)

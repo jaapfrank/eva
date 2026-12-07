@@ -2603,7 +2603,7 @@ class ApplianceSetupService:
             if item.preset_id == character.get("preset_id"):
                 preset = item
                 break
-        owner = state["profile"].get("owner_name", "Jaap")
+        owner = state["profile"].get("owner_name", "het gezinshoofd")
         family = state["profile"].get("family_members") or []
         parts = [preset.description_template]
         if family:
@@ -2747,10 +2747,11 @@ class ApplianceSetupService:
                 hashlib.sha256(str(ids["principal_id"]).encode("utf-8")).hexdigest()
             ]
             for tg_c in self._load_telegram_contacts(ids):
-                if tg_c.get("principal_id"):
-                    principal_hashes.append(
-                        hashlib.sha256(str(tg_c["principal_id"]).encode("utf-8")).hexdigest()
-                    )
+                if tg_c.get("principal_id") and tg_c.get("role") in ("owner", "household", "gezinshoofd", "gezin"):
+                    principal_hashes.append(hashlib.sha256(str(tg_c["principal_id"]).encode("utf-8")).hexdigest())
+            for hh_m in (self._read_household_view().get("members") or []):
+                if isinstance(hh_m, Mapping) and hh_m.get("status") == "active" and hh_m.get("role") in ("gezinshoofd", "gezin") and hh_m.get("principal_id"):
+                    principal_hashes.append(hashlib.sha256(str(hh_m["principal_id"]).encode("utf-8")).hexdigest())
             # Authorize linked Home Assistant "Hey Eva" Voice PE satellites (`household-device:<device_id>`)
             hv_devices_map: dict[str, str] = {}
             if isinstance(mods.get("voice", {}).get("devices"), Mapping):
@@ -4104,22 +4105,12 @@ class ApplianceSetupService:
                     "member_id": "owner-jaap",
                     "display_name": owner_name,
                     "role": "gezinshoofd",
-                    "telegram_user_id": 6034485735,
+                    "telegram_user_id": None,
                     "status": "active",
                     "notes": "Gezinshoofd & eigenaar",
                     "added_at": now_iso,
                     "updated_at": now_iso,
-                },
-                {
-                    "member_id": "family-lola",
-                    "display_name": "Lola",
-                    "role": "gezin",
-                    "telegram_user_id": 7803668978,
-                    "status": "active",
-                    "notes": "Kerngezin",
-                    "added_at": now_iso,
-                    "updated_at": now_iso,
-                },
+                }
             ],
             "invites": [],
         }
@@ -4721,10 +4712,18 @@ class ApplianceSetupService:
         speaker_match: Mapping[str, Any] | None,
         *,
         guest_mode_active: bool,
+        shared_wall: bool = False,
     ) -> tuple[str, str | None]:
         """Resolve `('guest' | 'household_member' | 'owner', member_id)` for Stage / `/wand` turns."""
         if guest_mode_active:
             return "guest", None
+        if speaker_match is None and shared_wall:
+            vp_path = self._model_providers_dir() / "biometric-voiceprints.json"
+            try:
+                if vp_path.is_file() and (json.loads(vp_path.read_text(encoding="utf-8")).get("profiles") or {}):
+                    return "guest", None
+            except (OSError, ValueError):
+                return "guest", None
         if isinstance(speaker_match, Mapping):
             st = str(speaker_match.get("status") or "").strip()
             if st == "unknown_voice":
@@ -4747,10 +4746,10 @@ class ApplianceSetupService:
                 )
                 if matched_m is not None:
                     role = str(matched_m.get("role") or "").strip().lower()
-                    if role in {"gast", "guest", "visitor"}:
+                    if role in {"gast", "guest", "visitor", "bekende", "familie_extern"}:
                         return "guest", None
                     if role != "gezinshoofd":
-                        eff_mid = str(matched_m.get("member_id") or sp_mid or sp_nm or "member")
+                        eff_mid = str(matched_m.get("principal_id") or matched_m.get("member_id") or sp_mid or sp_nm or "member")
                         return "household_member", eff_mid
                 elif sp_nm:
                     owner_nm = str(self._load_state().get("owner", {}).get("display_name") or "").strip().lower()
@@ -4851,14 +4850,7 @@ class ApplianceSetupService:
         hh_view = self._read_household_view()
         req_member_id = str(payload.get("member_id") or "").strip()
         if not req_member_id:
-            owner_m = next(
-                (
-                    m
-                    for m in (hh_view.get("members") or [])
-                    if isinstance(m, dict) and m.get("role") == "gezinshoofd"
-                ),
-                {"member_id": "owner-jaap"},
-            )
+            owner_m = next((m for m in (hh_view.get("members") or []) if isinstance(m, dict) and m.get("role") == "gezinshoofd"), {"member_id": "owner-jaap"})
             req_member_id = str(owner_m.get("member_id") or "owner-jaap")
         res = self._enroll_member_pcm_if_valid(member_id=req_member_id, audio_pcm_b64=audio_pcm_b64)
         if res is None:
@@ -7727,6 +7719,7 @@ class ApplianceSetupService:
             aud_mode, aud_member_id = self._resolve_living_turn_audience(
                 speaker_match if isinstance(speaker_match, Mapping) else None,
                 guest_mode_active=guest_shield_now,
+                shared_wall=("wand" in turn_channel.lower()),
             )
             if aud_mode == "guest":
                 core_prompt = raw_text
@@ -7835,7 +7828,7 @@ class ApplianceSetupService:
         self, payload: Mapping[str, Any], *, base_origin: str | None = None
     ) -> dict[str, Any]:
         primary_origin, all_origins = self._preferred_lan_origin(base_origin)
-        raw_name = re.sub(r"\s+", " ", str(payload.get("member_name") or "Lola")).strip()[:64]
+        raw_name = re.sub(r"\s+", " ", str(payload.get("member_name") or "Gezinslid")).strip()[:64]
         if not raw_name:
             raise ApplianceSetupError("vul een naam in voor het welkomstkaartje")
         role = str(payload.get("role") or "gezin").strip().lower()
@@ -9365,6 +9358,7 @@ class ApplianceSetupService:
                 aud_mode_s, aud_mid_s = self._resolve_living_turn_audience(
                     sp_stream if isinstance(sp_stream, Mapping) else None,
                     guest_mode_active=guest_shield_stream,
+                    shared_wall=("wand" in str(payload.get("channel") or "").lower()),
                 )
                 stream_core_text = raw_text[:980]
                 if (
@@ -10136,7 +10130,7 @@ class ApplianceSetupService:
 
             now_nl = datetime.now(ZoneInfo("Europe/Amsterdam")).strftime("%Y-%m-%d %H:%M")
             owner_nm = str(state["profile"].get("owner_name") or "Jaap").strip() or "Jaap"
-            fam_list = [str(x).strip() for x in (state["profile"].get("family_members") or ["Lola"]) if str(x).strip()]
+            fam_list = [str(x).strip() for x in (state["profile"].get("family_members") or []) if str(x).strip()]
             hh_names = f"{owner_nm} & {', '.join(fam_list)}" if fam_list else owner_nm
             existing_slugs = ", ".join(c.get("slug", "") for c in hub.list_creations()[:4]) or "nog geen"
             existing_caps = ", ".join(c.get("capability_id", "") for c in hub.list_capabilities()[:4]) or "nog geen"
