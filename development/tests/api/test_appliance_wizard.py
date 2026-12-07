@@ -3502,3 +3502,68 @@ def test_apply_returns_unavailable_without_restarting_when_db_proof_fails(
     assert raw_error not in response.text
     assert seen == (["database"] if failure_stage == "database" else ["database", "owner"])
     assert svc._load_state().get("last_applied_at") == ts_before
+
+
+def test_wall_snapshot_survives_inaccessible_historical_guest_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("EVA_DATA_DIR", raising=False)
+    service = _service(tmp_path)
+    canonical = tmp_path / "eva2-appliance" / "appliance-state.json"
+    canonical.parent.mkdir()
+    canonical.write_text('{"guest_mode_active": false}', encoding="utf-8")
+    denied = service.runtime_root / "wizard" / "appliance-state.json"
+    original_stat, original_read = Path.stat, Path.read_text
+
+    def stat_some_paths(path: Path, *args, **kwargs):
+        if path == denied:
+            raise PermissionError("fixture cannot traverse the unused wizard directory")
+        return original_stat(path, *args, **kwargs)
+
+    def read_some_paths(path: Path, *args, **kwargs):
+        if path == denied:
+            raise PermissionError("fixture cannot traverse the unused wizard directory")
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat_some_paths)
+    monkeypatch.setattr(Path, "read_text", read_some_paths)
+    with _paired_client(service) as client:
+        response = client.get("/internal/v1/appliance/wall-dashboard/snapshot")
+        assert response.status_code == 200
+        assert response.json()["config"]["widgets"]
+        assert response.json()["family_board"]
+        canonical.write_text('{"guest_mode_active": true}', encoding="utf-8")
+        guest = client.get("/internal/v1/appliance/wall-dashboard/snapshot")
+        assert guest.status_code == 200
+        assert guest.json()["family_board"] == {}
+        # Actual legacy guest flags are still honored.
+        canonical.write_text('{"guest_mode_active": false}', encoding="utf-8")
+        legacy = service.runtime_root / "appliance-state.json"
+        legacy.write_text('{"living": {"guest_mode": true}}', encoding="utf-8")
+        assert client.get("/internal/v1/appliance/wall-dashboard/snapshot").json()["family_board"] == {}
+        legacy.unlink()
+        canonical.unlink()
+        # With no authoritative state, an unreadable candidate fails closed.
+        unknown = client.get("/internal/v1/appliance/wall-dashboard/snapshot")
+        assert unknown.status_code == 200
+        assert unknown.json()["family_board"] == {}
+        canonical.write_text("{", encoding="utf-8")
+        assert client.get("/internal/v1/appliance/wall-dashboard/snapshot").json()["family_board"] == {}
+
+
+def test_guest_mode_fails_closed_for_inaccessible_isolated_primary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from eva.operations.personal_calendar_routes import _is_guest_mode
+
+    monkeypatch.setenv("EVA_DATA_DIR", str(tmp_path))
+    primary = tmp_path / "wizard" / "appliance-state.json"
+    original_stat = Path.stat
+
+    def stat_some_paths(path: Path, *args, **kwargs):
+        if path == primary:
+            raise PermissionError("fixture cannot access current appliance state")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat_some_paths)
+    assert _is_guest_mode(tmp_path) is True
