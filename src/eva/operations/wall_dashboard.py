@@ -44,6 +44,7 @@ ALLOWED_CALENDAR_VIEWS: tuple[str, ...] = (
 )
 ALLOWED_WIDGET_TYPES: tuple[str, ...] = (
     "calendar",
+    "music",
     "groceries",
     "tasks",
     "notes",
@@ -101,6 +102,14 @@ def default_wall_dashboard_config() -> dict[str, Any]:
                 "id": "weather_clock",
                 "type": "weather_clock",
                 "title": "Vandaag & Weer",
+                "enabled": True,
+                "column": "right",
+                "size": "normal",
+            },
+            {
+                "id": "music",
+                "type": "music",
+                "title": "Nu speelt",
                 "enabled": True,
                 "column": "right",
                 "size": "normal",
@@ -414,11 +423,36 @@ class WallDashboardStore:
 
     def handle_mcp_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
         """Handle Eva's `beheer_wandscherm` MCP tool calls so Eva can customize the wall display."""
+        from eva.operations.wall_dashboard_boards import WallBoardsRegistry
+
+        mp_base = self.config_path.parent.parent if self.config_path.parent.name == "wall-boards" else self.config_path.parent
+        registry = WallBoardsRegistry(mp_base)
         action = str(args.get("actie") or "overzicht").strip().lower()
+        if self.config_path.name == "wall-dashboard-config.json" and action in {"overzicht", "stel_stijl_in", "beheer_widget", "huis_knop_vastpinnen"}:
+            act_slug, _ = registry.list_boards()
+            if act_slug != "gezin":
+                _, act_store = registry.store_for_slug(act_slug)
+                if act_store.config_path != self.config_path:
+                    return act_store.handle_mcp_tool(args)
+
+        def _opt_bool(val: Any) -> bool | None:
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, str):
+                s = val.strip().lower()
+                if s in {"ja", "true", "1", "aan", "yes"}:
+                    return True
+                if s in {"nee", "false", "0", "uit", "no"}:
+                    return False
+            return None
+
         if action == "overzicht":
             cfg = self.load()
+            active_slug, boards = registry.list_boards()
             return {
                 "ok": True,
+                "actief_bord": active_slug,
+                "beschikbare_borden": boards,
                 "wandscherm": cfg,
                 "beschikbare_themas": list(ALLOWED_THEMES),
                 "beschikbare_indelingen": list(ALLOWED_LAYOUTS),
@@ -433,6 +467,7 @@ class WallDashboardStore:
         }
         _WIDGET_ALIASES = {
             "agenda": "calendar", "klok_en_weer": "weather_clock", "weer": "weather_clock",
+            "muziek": "music", "nu_speelt": "music", "sonos": "music", "media": "music",
             "boodschappen": "groceries", "taken": "tasks", "notitie": "notes", "notities": "notes",
             "huis_knoppen": "home_status", "huis": "home_status", "wekkers": "timers",
         }
@@ -442,6 +477,32 @@ class WallDashboardStore:
             "portret": "compact-portrait", "compact": "compact-portrait",
         }
         _VIEW_ALIASES = {"dag": "day", "lijst": "agenda"}
+
+        if action in {"maak_nieuw_bord", "wissel_bord", "verwijder_bord"}:
+            bord_ref = str(args.get("naam") or args.get("titel") or "").strip()
+            if action == "wissel_bord":
+                return registry.select_board(bord_ref or "gezin")
+            if action == "verwijder_bord":
+                return registry.delete_board(bord_ref)
+            raw_th = str(args.get("thema") or "").strip().lower()
+            raw_ly = str(args.get("indeling") or "").strip().lower()
+            th = _THEME_ALIASES.get(raw_th, raw_th)
+            ly = _LAYOUT_ALIASES.get(raw_ly, raw_ly)
+            raw_ws = [
+                _WIDGET_ALIASES.get(x.strip().lower(), x.strip().lower())
+                for x in re.split(r"[,;\s]+", str(args.get("widget") or ""))
+                if x.strip()
+            ]
+            valid_ws = [w for w in raw_ws if w in ALLOWED_WIDGET_TYPES] or None
+            pins = [e.strip().lower() for e in re.split(r"[,;\s]+", str(args.get("entity_id") or "")) if _ENTITY_ID_RE.match(e.strip().lower())] or None
+            return registry.create_or_update_board(
+                slug_or_title=bord_ref or str(args.get("titel") or "nieuw-dashboard"),
+                title=str(args.get("titel") or bord_ref or "Nieuw Dashboard"),
+                theme=th if th in ALLOWED_THEMES else "",
+                layout=ly if ly in ALLOWED_LAYOUTS else "",
+                enabled_widgets=valid_ws,
+                pinned_entities=pins,
+            )
 
         if action == "stel_stijl_in":
             patch: dict[str, Any] = {}
@@ -494,8 +555,9 @@ class WallDashboardStore:
                 if target_idx < 0:
                     return {"ok": False, "fout": f"Widget '{wtype}' niet gevonden."}
                 w = dict(widgets[target_idx])
-                if isinstance(args.get("zichtbaar"), bool):
-                    w["enabled"] = bool(args["zichtbaar"])
+                zb = _opt_bool(args.get("zichtbaar"))
+                if zb is not None:
+                    w["enabled"] = zb
                 kolom = str(args.get("kolom") or "").strip().lower()
                 if kolom in ALLOWED_COLUMNS:
                     w["column"] = kolom
@@ -520,7 +582,7 @@ class WallDashboardStore:
                 return {"ok": False, "fout": "Geef een naam op voor het gezinslid."}
             kleur = str(args.get("kleur") or "#38BDF8").strip()
             cal_ent = str(args.get("agenda_entity") or "").strip().lower()
-            verwijder = bool(args.get("verwijder", False))
+            verwijder = bool(_opt_bool(args.get("verwijder")) or False)
             mid = _slugify(naam, fallback="lid")
             with self._lock:
                 cfg = self._load_unlocked()
@@ -576,7 +638,7 @@ class WallDashboardStore:
             entity_id = str(args.get("entity_id") or "").strip().lower()
             if not _ENTITY_ID_RE.match(entity_id):
                 return {"ok": False, "fout": "Geef een geldige Home Assistant entity_id op (bijv. light.woonkamer)."}
-            verwijder = bool(args.get("verwijder", False))
+            verwijder = bool(_opt_bool(args.get("verwijder")) or False)
             with self._lock:
                 cfg = self._load_unlocked()
                 pinned = list(cfg.get("ha_pinned_entities") or [])
@@ -710,6 +772,10 @@ def build_wall_dashboard_snapshot(
                                 }
                             )
                         elif eid.startswith("media_player.") and state_val in {"playing", "paused"} and attrs.get("media_title"):
+                            from eva.operations.wall_dashboard_boards import validated_ha_media_picture_path
+
+                            raw_pic = str(attrs.get("entity_picture") or "")
+                            has_art = validated_ha_media_picture_path(raw_pic, "http://127.0.0.1:8123") is not None
                             ha_media_players.append(
                                 {
                                     "entity_id": eid,
@@ -718,6 +784,7 @@ def build_wall_dashboard_snapshot(
                                     "title": str(attrs.get("media_title") or "")[:96],
                                     "artist": str(attrs.get("media_artist") or "")[:80],
                                     "album": str(attrs.get("media_album_name") or "")[:80],
+                                    "art_url": f"/internal/v1/appliance/wall-dashboard/media-art?entity_id={eid}" if has_art else "",
                                 }
                             )
                         elif eid.startswith(("light.", "switch.", "scene.")) and state_val != "unavailable":

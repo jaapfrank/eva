@@ -86,7 +86,7 @@ def create_fastmcp_server(hub: UniversalIntegrationHub) -> MCPServer:
     for spec in BUILTIN_TOOL_DEFINITIONS:
         name = spec["name"]
         params = [
-            inspect.Parameter(k, inspect.Parameter.KEYWORD_ONLY, annotation=py_types.get(v.get("type", "string"), Any))
+            inspect.Parameter(k, inspect.Parameter.KEYWORD_ONLY, default=(False if v.get("type") == "boolean" else (0 if v.get("type") == "integer" else "")), annotation=py_types.get(v.get("type", "string"), Any))
             for k, v in spec["input_schema"]["properties"].items()
         ]
         fn = _make_tool_fn(hub, name)

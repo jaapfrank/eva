@@ -501,6 +501,42 @@ class Aide2SelfEvolutionEngine:
         norm = cls._normalize_eva_rel_path(rel_path)
         return any(norm == p.rstrip("/") or norm.startswith(p) for p in _PROTECTED_SOURCE_PREFIXES)
 
+    @classmethod
+    def is_worker_sealed_source_path(cls, rel_path: str) -> bool:
+        """Protect all `eva2-core` <-> `eva2-local-worker` SHA-256 sealed modules (digital, research, household, providers)."""
+        norm = cls._normalize_eva_rel_path(rel_path)
+        try:
+            from eva.bootstrap.delegated_digital_composition import _EXECUTION_SOURCES
+            from eva.bootstrap.delegated_work_provider import _source_hashes
+            from eva.providers.bundled import bundled_provider_factories
+
+            sealed: set[str] = set(_EXECUTION_SOURCES) | set(_source_hashes().keys()) | {
+                "bootstrap/delegated_research.py",
+                "bootstrap/delegated_work_owner_service.py",
+                "adapters/postgres/delegated_work_actions.py",
+                "application/research.py",
+                "adapters/model/research_tools.py",
+                "adapters/model/pydantic_conversation.py",
+                "adapters/model/research_transport.py",
+                "adapters/postgres/external_conversation_tools.py",
+                "adapters/postgres/conversation_actions.py",
+                "adapters/postgres/conversation_journal.py",
+                "application/cancellation.py",
+                "application/orchestration.py",
+                "bootstrap/household_research_policy.py",
+                "bootstrap/household_work.py",
+                "bootstrap/household_voice.py",
+                "application/memory_audience.py",
+                "adapters/postgres/household_work_sessions.py",
+                "bootstrap/household_work_composition.py",
+                "adapters/postgres/scoped_delegated_work_actions.py",
+            }
+            for fac in bundled_provider_factories():
+                sealed.update(str(x) for x in getattr(fac, "execution_sources", ()))
+            return norm in sealed
+        except Exception:
+            return True
+
     def read_own_source(
         self,
         relative_path: str,
@@ -703,6 +739,16 @@ class Aide2SelfEvolutionEngine:
                     "message_nl": (
                         f"Veiligheidsgrens: `{norm}` valt onder Eva's beschermde autoriteits-/geheimengrens "
                         "en mag niet door zelf-updates worden overschreven."
+                    ),
+                }
+            if apply_live and self.is_worker_sealed_source_path(norm):
+                return {
+                    "ok": False,
+                    "status": "worker_seal_protected",
+                    "message_nl": (
+                        f"Release-seal bescherming: `{norm}` is onderdeel van de gedeelde SHA-256 koppeling met "
+                        "`eva2-local-worker`. Gebruik `evolueer_vaardigheid` (`build_and_run_capability`), "
+                        "`maak_en_publiceer_creatie` of een losse `operations/`-plugin zodat de worker actief blijft."
                     ),
                 }
             try:

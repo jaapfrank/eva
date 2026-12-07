@@ -4571,6 +4571,9 @@ class ApplianceSetupService:
         hw_info = _detect_host_hardware()
         tg_poll = self.poll_telegram_magic_link()
 
+        from eva.operations.wall_dashboard_boards import get_stage_now_playing_cached
+
+        is_guest_stage = bool(state.get("guest_mode_active", False) or shield_active)
         return {
             "contract": "EvaLivingStage/v1",
             "primary_origin": primary_origin,
@@ -4581,18 +4584,12 @@ class ApplianceSetupService:
             "ai_ready": ai_ready,
             "core_ready": bool(runtime_health.get("core_ready", False)),
             "applied": bool(state.get("last_applied_at")),
+            "now_playing": get_stage_now_playing_cached(self.runtime_root, guest_mode=is_guest_stage),
             "hardware": {
                 "tier": state["hardware"].get("tier", hw_info["recommended_tier"]),
                 "monthly_spend_cents": int(state["hardware"].get("monthly_spend_cents", 0)),
                 "detected": hw_info,
-                "tiers": [
-                    {
-                        "tier_id": t.tier,
-                        "label": t.label,
-                        "summary": t.summary,
-                    }
-                    for t in HARDWARE_TIERS.values()
-                ],
+                "tiers": [{"tier_id": t.tier, "label": t.label, "summary": t.summary} for t in HARDWARE_TIERS.values()],
             },
             "channels": {
                 "telegram": {
@@ -4609,20 +4606,10 @@ class ApplianceSetupService:
                     "lan_detected": self._probe_local_ha_reachable(),
                 },
             },
-            "organism": self._organism_stage_summary(
-                guest_mode=bool(state.get("guest_mode_active", False) or shield_active)
-            ),
-            "autonomy": self._autonomy_stage_summary(
-                guest_mode=bool(state.get("guest_mode_active", False) or shield_active)
-            ),
-            "tasks": self._tasks_stage_summary(
-                guest_mode=bool(state.get("guest_mode_active", False) or shield_active)
-            ),
-            "spatial_cards": (
-                []
-                if bool(state.get("guest_mode_active", False) or shield_active)
-                else self._integration_hub().list_spatial_cards()
-            ),
+            "organism": self._organism_stage_summary(guest_mode=is_guest_stage),
+            "autonomy": self._autonomy_stage_summary(guest_mode=is_guest_stage),
+            "tasks": self._tasks_stage_summary(guest_mode=is_guest_stage),
+            "spatial_cards": [] if is_guest_stage else self._integration_hub().list_spatial_cards(),
             "family_board": (
                 {"contract": "EvaFamilyBoard/v1", "groceries": [], "focus_items": [], "pinned_note": {"text": "", "for_whom": "Gezin", "updated_at": ""}}
                 if bool(state.get("guest_mode_active", False) or shield_active)
@@ -9613,17 +9600,21 @@ class ApplianceSetupService:
         res["stage"] = self.living_stage_snapshot(base_origin=base_origin)
         return res
 
-    def _wall_dashboard_store(self) -> Any:
-        from eva.operations.wall_dashboard import WallDashboardStore
+    def _wall_dashboard_store(self, board_slug: str | None = None) -> Any:
+        from eva.operations.wall_dashboard_boards import WallBoardsRegistry
 
-        return WallDashboardStore(self._model_providers_dir() / "wall-dashboard-config.json")
+        return WallBoardsRegistry(self._model_providers_dir()).store_for_slug(board_slug)[1]
 
     def wall_as_default_kiosk(self) -> bool:
         return bool(self._wall_dashboard_store().load().get("wall_as_default_kiosk", False))
 
-    def wall_dashboard_snapshot(self) -> dict[str, Any]:
+    def wall_dashboard_snapshot(self, *, board_slug: str | None = None) -> dict[str, Any]:
         from eva.operations.wall_dashboard import build_wall_dashboard_snapshot, merge_owner_core_work_into_live_tasks
+        from eva.operations.wall_dashboard_boards import WallBoardsRegistry
 
+        reg = WallBoardsRegistry(self._model_providers_dir())
+        default_active, boards_list = reg.list_boards()
+        eff_slug, store = reg.store_for_slug(board_slug or default_active)
         state = self._load_state()
         ha_url = str(state["modules"]["smart_home"].get("url") or "").strip().rstrip("/")
         tok_path = self._secrets_dir() / "home-assistant-token"
@@ -9632,62 +9623,62 @@ class ApplianceSetupService:
             token = tok_path.read_text(encoding="utf-8").strip()
             if token and self._probe_ha_health_cached() == "ok":
                 def _ha_req(method: str, path: str, timeout: float) -> tuple[int, bytes]:
-                    st_code, _, raw = ha_http_request(
-                        ha_url, token, method, path, timeout=timeout, max_bytes=2 * 1024 * 1024
-                    )
-                    return st_code, raw
+                    st_c, _, raw_b = ha_http_request(ha_url, token, method, path, timeout=timeout, max_bytes=2 * 1024 * 1024)
+                    return st_c, raw_b
 
                 ha_requester = _ha_req
 
         installation_name = str(state["profile"].get("installation_name") or "Eva thuis")
-        snap = build_wall_dashboard_snapshot(
-            store=self._wall_dashboard_store(),
-            family_board=self._integration_hub().get_family_board(),
-            ha_requester=ha_requester,
-            installation_name=installation_name,
-        )
+        snap = build_wall_dashboard_snapshot(store=store, family_board=self._integration_hub().get_family_board(), ha_requester=ha_requester, installation_name=installation_name)
+        snap["active_board"] = eff_slug
+        snap["boards"] = boards_list
         snap["server_boot_id"] = self._server_boot_id
         snap["language"] = resolve_language_profile(str(state["profile"].get("language") or "nl-NL")).code
         raw_rt_cfg = state.get("realtime_voice")
         rt_cfg: Mapping[str, Any] = raw_rt_cfg if isinstance(raw_rt_cfg, Mapping) else {}
         rt_model = str(rt_cfg.get("model") or "gpt-realtime-2.1")
         rt_spec = VALID_REALTIME_MODELS.get(rt_model) or VALID_REALTIME_MODELS["gpt-realtime-2.1"]
-        snap["realtime_voice"] = {
-            "model": rt_model if rt_model in VALID_REALTIME_MODELS else "gpt-realtime-2.1",
-            "voice": str(rt_cfg.get("voice") or rt_spec["default_voice"]),
-            "voices": list(rt_spec["voices"]),
-        }
+        snap["realtime_voice"] = {"model": rt_model if rt_model in VALID_REALTIME_MODELS else "gpt-realtime-2.1", "voice": str(rt_cfg.get("voice") or rt_spec["default_voice"]), "voices": list(rt_spec["voices"])}
         from eva.operations.doorbell_tts_ring import read_wall_proactive_alerts
 
         hub = self._integration_hub()
         guest_on = bool(state.get("guest_mode_active", False))
+        if not guest_on and os.name != "nt":
+            try:
+                from eva.application.holostage import HoloStageManager
+
+                guest_on = bool(HoloStageManager(self._model_providers_dir()).biometrics.is_privacy_shield_active()[0])
+            except Exception:
+                pass
+        if guest_on:
+            snap["events"], snap["family_board"], snap["automations"] = [], {}, []
+            if isinstance(snap.get("home_assistant"), dict):
+                snap["home_assistant"]["presence"], snap["home_assistant"]["calendars"] = [], []
+        else:
+            snap["automations"] = hub.list_scheduled_automations()
         snap["live_tasks"] = merge_owner_core_work_into_live_tasks(hub.get_task_ledger(stage_only=True), guest_mode=guest_on)
         snap["proactive_alerts"] = [] if guest_on else read_wall_proactive_alerts(self._model_providers_dir(), since_ms=int(time.time() * 1000) - 90_000)
-        snap["automations"] = hub.list_scheduled_automations()
         return snap
 
     def update_wall_dashboard_config(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        saved = self._wall_dashboard_store().update_config(payload, updated_by="owner")
-        return {"ok": True, "config": saved, "snapshot": self.wall_dashboard_snapshot()}
+        bslug = str(payload.get("board") or "").strip() or None
+        saved = self._wall_dashboard_store(bslug).update_config(payload, updated_by="owner")
+        return {"ok": True, "config": saved, "snapshot": self.wall_dashboard_snapshot(board_slug=bslug)}
 
     def mutate_wall_dashboard_event(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action") or "add").strip().lower()
-        store = self._wall_dashboard_store()
+        bslug = str(payload.get("board") or "").strip() or None
+        store = self._wall_dashboard_store(bslug)
         try:
-            if action == "remove":
-                res = store.remove_event(
-                    str(payload.get("id") or payload.get("title") or ""),
-                    updated_by="owner",
-                )
-            else:
-                res = store.add_event(payload, updated_by="owner")
+            res = store.remove_event(str(payload.get("id") or payload.get("title") or ""), updated_by="owner") if action == "remove" else store.add_event(payload, updated_by="owner")
         except ValueError as exc:
             raise ApplianceSetupError(str(exc), status_code=400) from exc
-        res["snapshot"] = self.wall_dashboard_snapshot()
+        res["snapshot"] = self.wall_dashboard_snapshot(board_slug=bslug)
         return res
 
     def toggle_wall_ha_entity(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         entity_id = str(payload.get("entity_id") or "").strip().lower()
+        bslug = str(payload.get("board") or "").strip() or None
         if not re.match(r"^(light|switch|scene)\.[a-z0-9_]+$", entity_id):
             raise ApplianceSetupError("Alleen light.*, switch.* of scene.* zijn toegestaan op het wandscherm.", status_code=400)
         state = self._load_state()
@@ -9698,17 +9689,10 @@ class ApplianceSetupService:
         domain = entity_id.split(".", 1)[0]
         service_name = "turn_on" if domain == "scene" else "toggle"
         token = tok_path.read_text(encoding="utf-8").strip()
-        st_code, _, _ = ha_http_request(
-            ha_url,
-            token,
-            "POST",
-            f"/api/services/{domain}/{service_name}",
-            body={"entity_id": entity_id},
-            timeout=3.5,
-        )
+        st_code, _, _ = ha_http_request(ha_url, token, "POST", f"/api/services/{domain}/{service_name}", body={"entity_id": entity_id}, timeout=3.5)
         if st_code not in {200, 201}:
             raise ApplianceSetupError(f"Home Assistant reageerde met status {st_code}.", status_code=502)
-        return {"ok": True, "entity_id": entity_id, "snapshot": self.wall_dashboard_snapshot()}
+        return {"ok": True, "entity_id": entity_id, "snapshot": self.wall_dashboard_snapshot(board_slug=bslug)}
 
     def decide_stage_jarvis_action(
         self, action_id: str, payload: Mapping[str, Any], *, base_origin: str | None = None
@@ -9803,14 +9787,21 @@ class ApplianceSetupService:
             "aide2": hub.aide2.summary(),
         }
 
-    def serve_creation_artifact(self, slug: str) -> tuple[bytes, str, str]:
+    def serve_creation_artifact(self, slug: str, *, inject_live_token: bool = True) -> tuple[bytes, str, str]:
         state = self._load_state()
         if bool(state.get("guest_mode_active", False)):
             raise ApplianceSetupError("Privéschild actief: Atelier-creaties zijn tijdelijk afgeschermd.", status_code=403)
         res = self._integration_hub().get_creation_artifact(slug)
         if res is None:
             raise ApplianceSetupError("Creatie niet gevonden in Eva's Atelier", status_code=404)
-        return res
+        raw_b, mtype, fname = res
+        if inject_live_token and mtype.startswith("text/html") and b"__EVA_LIVE_DATA_URL__" not in raw_b:
+            from eva.operations.wall_dashboard_boards import make_live_data_token
+
+            tok = make_live_data_token(self._model_providers_dir())
+            inj = f'<script>window.__EVA_LIVE_DATA_URL__="/internal/v1/appliance/wall-dashboard/live-data?token={tok}";</script>'.encode("utf-8")
+            raw_b = re.sub(rb"(?i)</head>", lambda m: inj + m.group(0), raw_b, count=1) if re.search(rb"(?i)</head>", raw_b) else (inj + raw_b)
+        return raw_b, mtype, fname
 
     def dismiss_stage_creation(
         self, slug: str, *, base_origin: str | None = None

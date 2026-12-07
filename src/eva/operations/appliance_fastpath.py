@@ -1143,7 +1143,7 @@ class ApplianceFastPathEngine:
             r"\b(?:laat|toon|open|ga\s+naar|schakel(?:\s+over)?\s+naar|zet)\b.{0,32}\b(?:wandscherm|wand\s*dashboard|gezinsdashboard|hoofdscherm\s*dashboard|dashboard|skylight)\b"
             r"|\b(?:wandscherm|gezinsdashboard)\b.{0,20}\b(?:zien|tonen|openen)\b",
             low,
-        ) and not re.search(r"\b(?:kleur|thema|widget|verberg|verwijder|voeg|titel|pas\s+aan|nieuw\w*|maak\w*|bouw\w*|ontwerp\w*)\b", low):
+        ) and not re.search(r"\b(?:kleur|thema|widget|verberg|verwijder|voeg|titel|pas\s+aan|nieuw\w*|maak\w*|bouw\w*|ontwerp\w*|cre[eë]er\w*|genereer\w*)\b", low):
             return {
                 "reply_text": "Ik schakel het scherm nu direct naar het Wandscherm!",
                 "fastpath_kind": "screen_navigate_wall",
@@ -1165,9 +1165,61 @@ class ApplianceFastPathEngine:
 
         # Never hijack creation/modification/connection/research/engineering requests
         if re.search(
-            r"\b(?:schrijf|programmeer|bouw\w*|maak\s+een\s+nieuwe|ontwerp|pas\s+aan|koppel|verbind|waarom|leg\s+uit|herinner|weet\s+je\s+nog|zoek\s+op\s+internet|samenvoeg\w*|voeg\s+samen|firmware|flash|compileer|evolueer|aide2|update\s+jezelf|morgen|maandag|dinsdag|woensdag|donderdag|vrijdag|weekend)\b",
+            r"\b(?:schrijf|programmeer|bouw\w*|maak\s+(?:een\s+)?(?:nieuw\w*|eigen|interactie\w*|live|mooi\w*)?\s*(?:dashboard|bord|scherm|webapp|app|creatie|overzicht|skill|vaardigheid)|maak\s+een\s+nieuwe|ontwerp\w*|cre[eë]er\w*|pas\s+aan|koppel|verbind|waarom|leg\s+uit|herinner|weet\s+je\s+nog|zoek\s+op\s+internet|samenvoeg\w*|voeg\s+samen|firmware|flash|compileer|evolueer|aide2|update\s+jezelf)\b",
             low,
         ):
+            return None
+
+        # 0C. Direct personal briefing / route / weekly overview ("stuur mijn weekoverzicht naar Telegram", "vertrekroute eerste afspraak")
+        if not guest_mode and re.search(
+            r"\b(?:weekoverzicht|ochtendbriefing|dagoverzicht|vertrekroute|vertrekadvies|eerste\s+afspraak.{0,24}\broute\b|route\s+naar\s+(?:mijn\s+)?eerste\s+afspraak|stuur\s+(?:het\s+|mijn\s+)?weer(?:bericht)?\s+naar\s+(?:mijn\s+)?telegram)\b",
+            low,
+        ):
+            from eva.operations.personal_briefing_daemon import PersonalBriefingService
+
+            t0_b = time.monotonic()
+            b_kind = (
+                "weekoverzicht"
+                if "weekoverzicht" in low
+                else (
+                    "eerste_afspraak_route"
+                    if ("route" in low or "vertrek" in low)
+                    else ("weer" if "weer" in low else "dagoverzicht")
+                )
+            )
+            wants_tg = "telegram" in low or "stuur" in low or "app" in low
+            from eva.application.household_head_settings import HouseholdHeadSettings
+
+            hh_mems = [
+                m
+                for m in HouseholdHeadSettings(self.runtime_root / "work" / "model-providers").status().get("members", [])
+                if isinstance(m, dict) and m.get("status") == "active"
+            ]
+            c_mem = next(
+                (m for m in hh_mems if str(m.get("display_name") or "").strip().casefold() == owner_name.strip().casefold()),
+                None,
+            )
+            if c_mem is None or str(c_mem.get("role") or "") not in {"gezinshoofd", "gezin", "familie_extern"}:
+                return None
+            c_mid = str(c_mem["member_id"])
+            c_role = str(c_mem["role"])
+            b_res = PersonalBriefingService(self.runtime_root, hub=self._hub()).build_and_deliver_briefing(
+                kind=b_kind,
+                target_person=c_mid,
+                caller_member_id=c_mid,
+                caller_role=c_role,
+                deliver_telegram=wants_tg,
+            )
+            if b_res.get("ok"):
+                tg_note = " (ook naar je Telegram gestuurd!)" if b_res.get("telegram_delivered") else ""
+                return {
+                    "reply_text": f"{b_res['text_nl']}{tg_note}",
+                    "fastpath_kind": f"personal_briefing_{b_kind}",
+                    "latency_ms": max(1, round((time.monotonic() - t0_b) * 1000)),
+                }
+
+        # Never hijack general future-day questions unless handled above
+        if re.search(r"\b(?:morgen|maandag|dinsdag|woensdag|donderdag|vrijdag|weekend)\b", low):
             return None
 
         # A. Check if the turn invokes an already-saved verified Python skill!

@@ -90,8 +90,10 @@ class VaultProtocolsMixin:
             uid, stamp = f"eva-{uuid4()}@local", datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
             s_iso = re.sub(r"[-:]", "", str(params.get("start_iso") or "")).split(".")[0]
             e_iso = re.sub(r"[-:]", "", str(params.get("end_iso") or s_iso)).split(".")[0] or s_iso
-            summary = str(params.get("summary") or "Afspraak").strip()[:140]
-            ics = f"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:{stamp}\r\nDTSTART:{s_iso}\r\nDTEND:{e_iso}\r\nSUMMARY:{summary}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n".encode("utf-8")
+            summary = re.sub(r"[\r\n]+", " ", str(params.get("summary") or "Afspraak")).strip()[:140]
+            loc = re.sub(r"[\r\n]+", " ", str(params.get("location") or "")).strip()[:160]
+            loc_line = f"LOCATION:{loc}\r\n" if loc else ""
+            ics = f"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:{stamp}\r\nDTSTART:{s_iso}\r\nDTEND:{e_iso}\r\nSUMMARY:{summary}\r\n{loc_line}END:VEVENT\r\nEND:VCALENDAR\r\n".encode("utf-8")
             put_u = base_url.rstrip("/") + f"/{quote(uid)}.ics"
             st, _, _ = self._http_request(put_u, "PUT", put_u, headers={**hdrs, "Content-Type": "text/calendar; charset=utf-8"}, body_bytes=ics, verify_tls=vtls)
             if st not in {200, 201, 204}:
@@ -99,14 +101,10 @@ class VaultProtocolsMixin:
             return {"ok": True, "uid": uid, "summary_nl": f"Afspraak '{summary}' toegevoegd."}
         days = 1 if op == "today" else int(params.get("days") or 14)
         st, _, raw = self._http_request(base_url, "GET", base_url, headers=hdrs, verify_tls=vtls)
-        unfolded = re.sub(r"\r?\n[ \t]", "", raw.decode("utf-8", errors="replace") if st == 200 else "")
-        now_s, cut_s = datetime.now(UTC).strftime("%Y%m%d"), (datetime.now(UTC) + timedelta(days=max(1, min(days, 90)))).strftime("%Y%m%d")
-        events: list[dict[str, str]] = []
-        for blk in re.findall(r"BEGIN:VEVENT.*?END:VEVENT", unfolded, flags=re.DOTALL):
-            m_sum = re.search(r"SUMMARY[^:]*:(.*)", blk)
-            m_dt = re.search(r"DTSTART[^:]*:(.*)", blk)
-            events.append({"summary": m_sum.group(1).strip()[:140] if m_sum else "(Afspraak)", "start": m_dt.group(1).strip()[:32] if m_dt else ""})
-        events = [e for e in events if not e["start"] or now_s <= re.sub(r"[^0-9]", "", e["start"])[:8] <= cut_s][:30]
+        from eva.operations.personal_calendar_routes import parse_ics_events
+
+        ics_txt = raw.decode("utf-8", errors="replace") if st == 200 else ""
+        events = parse_ics_events(ics_txt, now=datetime.now(UTC), days=max(1, min(days, 90)), limit=30)
         return {"ok": st < 400, "events": events, "summary_nl": f"Agenda ({len(events)} afspraken)."}
 
     def _exec_email(self, sid: str, cfg: dict[str, Any], op: str, params: dict[str, Any]) -> dict[str, Any]:

@@ -1139,7 +1139,7 @@ class HouseholdHeadSettings:
         parts = raw.split(maxsplit=1)
         cmd = parts[0].split("@", 1)[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
-        if cmd != "/woonplaats":
+        if cmd not in {"/woonplaats", "/weer", "/route", "/dagoverzicht", "/weekoverzicht"}:
             return None
         current = _utc_now(now)
         state = self._read_readonly(current)
@@ -1153,6 +1153,27 @@ class HouseholdHeadSettings:
         )
         if matched is None:
             return None
+        if cmd in {"/weer", "/route", "/dagoverzicht", "/weekoverzicht"}:
+            if matched.get("role") not in {"gezinshoofd", "gezin", "familie_extern"}:
+                return None
+            from eva.operations.personal_briefing_daemon import PersonalBriefingService
+
+            kind_map = {
+                "/weer": "weer",
+                "/route": "eerste_afspraak_route",
+                "/dagoverzicht": "dagoverzicht",
+                "/weekoverzicht": "weekoverzicht",
+            }
+            rt_root = self.directory.parent.parent if self.directory.name == "model-providers" else self.directory.parent
+            res = PersonalBriefingService(rt_root).build_and_deliver_briefing(
+                kind=kind_map[cmd],
+                target_person=str(matched["member_id"]),
+                caller_member_id=str(matched["member_id"]),
+                caller_role=str(matched["role"]),
+                deliver_telegram=False,
+                now=current,
+            )
+            return str(res.get("text_nl") or "Geen overzicht beschikbaar.")
         if not arg:
             cur_loc = str(matched.get("home_location") or "").strip()
             return (
@@ -1204,7 +1225,7 @@ class HouseholdHeadSettings:
         parts = raw.split(maxsplit=1)
         cmd = parts[0].split("@", 1)[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
-        if cmd == "/woonplaats":
+        if cmd in {"/woonplaats", "/weer", "/route", "/dagoverzicht", "/weekoverzicht"}:
             return self.handle_member_telegram_command(
                 telegram_user_id=telegram_user_id,
                 chat_id=chat_id,

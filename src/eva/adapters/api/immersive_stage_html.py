@@ -1232,16 +1232,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       gazePivot.add(gazeShimmer);
 
       // Outer Refractive Iridescent Fluid-Plasma Membrane
-      const membraneUniforms = {
-        uTime: { value: 0 },
-        uMoodColor: { value: new THREE.Color(0x38bdf8) },
-        uVoiceLow: { value: 0 },
-        uVoiceMid: { value: 0 },
-        uVoiceHigh: { value: 0 },
-        uVoiceEnergy: { value: 0 },
-        uThinking: { value: 0 },
-        uGaze: { value: new THREE.Vector2(0, 0) }
-      };
+      const membraneUniforms = { uTime: { value: 0 }, uMoodColor: { value: new THREE.Color(0x38bdf8) }, uVoiceLow: { value: 0 }, uVoiceMid: { value: 0 }, uVoiceHigh: { value: 0 }, uVoiceEnergy: { value: 0 }, uThinking: { value: 0 }, uGaze: { value: new THREE.Vector2(0, 0) } };
       const membraneMat = new THREE.ShaderMaterial({
         uniforms: membraneUniforms,
         transparent: true,
@@ -1320,52 +1311,22 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const outerMembrane = new THREE.Mesh(new THREE.IcosahedronGeometry(0.41, 32), membraneMat);
       livingEntityGroup.add(outerMembrane);
 
-      // 3 Counter-Rotating Synaptic Orbital Filaments + Node Sparks
-      const synapticRings = [];
-      const ringSpecs = [
-        { r: 0.54, tube: 0.0042, col: 0x38bdf8, rx: 1.08, ry: 0.32, speed: 0.42 },
-        { r: 0.63, tube: 0.0034, col: 0x10b981, rx: -0.74, ry: 0.88, speed: -0.31 },
-        { r: 0.72, tube: 0.0028, col: 0xa855f7, rx: 0.42, ry: -1.12, speed: 0.24 }
-      ];
+      const synapticRings = [], ringSpecs = [{ r: 0.54, tube: 0.0042, col: 0x38bdf8, rx: 1.08, ry: 0.32, speed: 0.42 }, { r: 0.63, tube: 0.0034, col: 0x10b981, rx: -0.74, ry: 0.88, speed: -0.31 }, { r: 0.72, tube: 0.0028, col: 0xa855f7, rx: 0.42, ry: -1.12, speed: 0.24 }];
       for (const sp of ringSpecs) {
-        const rMat = new THREE.MeshBasicMaterial({
-          color: sp.col, transparent: true, opacity: 0.46, blending: THREE.AdditiveBlending, depthWrite: false
-        });
-        const rMesh = new THREE.Mesh(new THREE.TorusGeometry(sp.r, sp.tube, 12, 110), rMat);
-        rMesh.rotation.set(sp.rx, sp.ry, 0);
-        const bead = new THREE.Mesh(
-          new THREE.SphereGeometry(0.015, 12, 12),
-          new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.88, blending: THREE.AdditiveBlending, depthWrite: false })
-        );
-        bead.position.set(sp.r, 0, 0);
-        rMesh.add(bead);
-        livingEntityGroup.add(rMesh);
-        synapticRings.push({ mesh: rMesh, mat: rMat, speed: sp.speed, baseR: sp.r });
+        const rMat = new THREE.MeshBasicMaterial({ color: sp.col, transparent: true, opacity: 0.46, blending: THREE.AdditiveBlending, depthWrite: false });
+        const rMesh = new THREE.Mesh(new THREE.TorusGeometry(sp.r, sp.tube, 12, 110), rMat); rMesh.rotation.set(sp.rx, sp.ry, 0);
+        const bead = new THREE.Mesh(new THREE.SphereGeometry(0.015, 12, 12), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.88, blending: THREE.AdditiveBlending, depthWrite: false }));
+        bead.position.set(sp.r, 0, 0); rMesh.add(bead); livingEntityGroup.add(rMesh); synapticRings.push({ mesh: rMesh, mat: rMat, speed: sp.speed, baseR: sp.r });
       }
-
-      let avatarRoot = null, baseFloorY = 0.04;
+      let avatarRoot = null, baseFloorY = 0.04, mouthParts = null, pointerX = 0, pointerY = 0;
       const bones = {}, restQuats = {}, jawMeshes = [];
-      let mouthParts = null, pointerX = 0, pointerY = 0;
-
       const syncAvatarVisibility = () => {
-        const isClassic = avatarMode === 'classic';
-        livingEntityGroup.visible = !isClassic;
-        if (avatarRoot) avatarRoot.visible = isClassic;
-        if ($('avatar-mode-label')) {
-          $('avatar-mode-label').textContent = isClassic ? 'Vorm: Avatar' : 'Vorm: Entiteit';
-        }
+        const isClassic = avatarMode === 'classic'; livingEntityGroup.visible = !isClassic; if (avatarRoot) avatarRoot.visible = isClassic;
+        if ($('avatar-mode-label')) $('avatar-mode-label').textContent = isClassic ? 'Vorm: Avatar' : 'Vorm: Entiteit';
       };
-      setEvaAvatarMode = nextMode => {
-        avatarMode = nextMode === 'classic' ? 'classic' : 'entity';
-        try { localStorage.setItem('eva_avatar_mode', avatarMode); } catch (_e) {}
-        syncAvatarVisibility();
-      };
+      setEvaAvatarMode = nextMode => { avatarMode = nextMode === 'classic' ? 'classic' : 'entity'; try { localStorage.setItem('eva_avatar_mode', avatarMode); } catch (_e) {} syncAvatarVisibility(); };
       syncAvatarVisibility();
-
-      window.addEventListener('pointermove', e => {
-        pointerX = ((e.clientX / Math.max(1, window.innerWidth)) - 0.5) * 2;
-        pointerY = ((e.clientY / Math.max(1, window.innerHeight)) - 0.5) * 2;
-      });
+      window.addEventListener('pointermove', e => { pointerX = ((e.clientX / Math.max(1, window.innerWidth)) - 0.5) * 2; pointerY = ((e.clientY / Math.max(1, window.innerHeight)) - 0.5) * 2; });
 
       new GLTFLoader().load('/internal/v1/appliance/stage-assets/eva.glb', gltf => {
         avatarRoot = gltf.scene;
@@ -1376,19 +1337,20 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           }
           if (node.isSkinnedMesh && node.geometry?.attributes?.position) {
             const pos = node.geometry.attributes.position;
-            const jawArr = new Float32Array(pos.array.length);
-            jawArr.set(pos.array);
+            const jawArr = new Float32Array(pos.array.length), lidArr = new Float32Array(pos.array.length);
+            jawArr.set(pos.array); lidArr.set(pos.array);
             for (let i = 0; i < pos.count; i++) {
               const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
               if (z > 0.08 && y >= 1.20 && y <= 1.315) {
-                const wx = Math.max(0, 1 - Math.abs(x) / 0.14);
-                const wy = Math.sin(Math.PI * Math.max(0, Math.min(1, (y - 1.20) / 0.115)));
-                const w = wx * wy;
-                jawArr[i * 3 + 1] = y - 0.017 * w;
-                jawArr[i * 3 + 2] = z - 0.005 * w;
+                const w = Math.max(0, 1 - Math.abs(x) / 0.14) * Math.sin(Math.PI * Math.max(0, Math.min(1, (y - 1.20) / 0.115)));
+                jawArr[i * 3 + 1] = y - 0.017 * w; jawArr[i * 3 + 2] = z - 0.005 * w;
+              }
+              if (z > 0.075 && y >= 1.335 && y <= 1.405 && Math.abs(x) >= 0.012 && Math.abs(x) <= 0.068) {
+                const wl = Math.sin(Math.PI * Math.max(0, Math.min(1, (y - 1.335) / 0.07)));
+                lidArr[i * 3 + 1] = y - 0.012 * wl; lidArr[i * 3 + 2] = z + 0.002 * wl;
               }
             }
-            node.geometry.morphAttributes.position = [new THREE.BufferAttribute(jawArr, 3)];
+            node.geometry.morphAttributes.position = [new THREE.BufferAttribute(jawArr, 3), new THREE.BufferAttribute(lidArr, 3)];
             node.updateMorphTargets();
             jawMeshes.push(node);
           }
@@ -1428,16 +1390,19 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         b.quaternion.slerp(targetQuat, alpha);
       }
 
-      let mouthOpen = 0, mouthWidth = 1.0, voiceEnergy = 0, smoothThinking = 0;
+      let mouthOpen = 0, mouthWidth = 1.0, voiceEnergy = 0, smoothThinking = 0, blinkStart = -5, blinkDur = 0.18, nextBlinkAt = 1.8, queuedDblBlink = false, lastGazeYaw = 0;
       const clock = new THREE.Clock();
       function animate() {
         requestAnimationFrame(animate);
         const dt = Math.min(clock.getDelta(), 0.1), t = clock.elapsedTime;
         const smoothPose = Math.min(1, dt * 6.5);
         const activeThinking = !!(evaThinkingNow || stage?.autonomy?.running);
+        const musicPlaying = !!(stage?.now_playing?.playing) && !(stage?.privacy_shield?.active);
+        const grooveBeat = musicPlaying ? Math.sin(t * 6.1) : 0, groovePulse = musicPlaying ? Math.abs(grooveBeat) : 0;
         smoothThinking += ((activeThinking ? 1.0 : 0.0) - smoothThinking) * Math.min(1, dt * 4.5);
 
-        moodColor.setHex(evaMoodHex);
+        const dynMoodHex = stage?.privacy_shield?.active ? 0xfbbf24 : (activeThinking ? 0xa855f7 : ((ttsSpeaking || voiceEnergy > 0.05) ? 0x10b981 : (musicPlaying ? (Math.sin(t * 1.9) > 0 ? 0xf472b6 : 0x22d3ee) : evaMoodHex)));
+        moodColor.setHex(dynMoodHex);
         rimLight.color.lerp(moodColor, Math.min(1, dt * 4));
         haloMat.color.lerp(moodColor, Math.min(1, dt * 4));
 
@@ -1486,8 +1451,18 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             mouthParts.cavity.scale.set(0.90 * mouthWidth, Math.max(0.08, mouthOpen * 0.96), 1.0);
           }
         }
+        if (t >= nextBlinkAt) {
+          blinkStart = t; blinkDur = 0.17 + Math.random() * 0.04;
+          if (queuedDblBlink) { queuedDblBlink = false; nextBlinkAt = t + 2.7 + Math.random() * 2.8; }
+          else if (Math.random() < 0.18) { queuedDblBlink = true; nextBlinkAt = t + 0.24; }
+          else { nextBlinkAt = t + 2.6 + Math.random() * 3.0; }
+        }
+        const bEl = t - blinkStart, blinkVal = (bEl >= 0 && bEl < blinkDur) ? (bEl / blinkDur < 0.36 ? Math.pow(bEl / (blinkDur * 0.36), 2) : Math.pow(1 - (bEl / blinkDur - 0.36) / 0.64, 2)) : 0;
         for (const m of jawMeshes) {
-          if (m.morphTargetInfluences?.length) m.morphTargetInfluences[0] = mouthOpen * 0.88;
+          if (m.morphTargetInfluences?.length) {
+            m.morphTargetInfluences[0] = mouthOpen * 0.88;
+            if (m.morphTargetInfluences.length > 1) m.morphTargetInfluences[1] = Math.min(1, Math.max(blinkVal, activeThinking ? 0.10 : 0));
+          }
         }
 
         // Shift camera right so 3D Eva stands gracefully on the left half when Drawer or Spatial Stage is open
@@ -1506,38 +1481,38 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
         // Animate Volumetric GLSL Living Entity
         if (livingEntityGroup.visible) {
-          const hoverY = 1.24 + Math.sin(t * 1.35) * 0.032 + Math.cos(t * 0.72) * 0.014;
+          const hoverY = 1.24 + Math.sin(t * 1.35) * 0.032 + Math.cos(t * 0.72) * 0.014 + groovePulse * 0.028;
           livingEntityGroup.position.y = hoverY;
-          livingEntityGroup.position.x = Math.sin(t * 0.55) * 0.018;
+          livingEntityGroup.position.x = Math.sin(t * 0.55) * 0.018 + grooveBeat * 0.022;
           membraneUniforms.uTime.value = t;
           membraneUniforms.uMoodColor.value.lerp(moodColor, Math.min(1, dt * 4.5));
-          membraneUniforms.uVoiceLow.value += (lowFormant - membraneUniforms.uVoiceLow.value) * Math.min(1, dt * 20);
-          membraneUniforms.uVoiceMid.value += (midFormant - membraneUniforms.uVoiceMid.value) * Math.min(1, dt * 20);
+          membraneUniforms.uVoiceLow.value += ((lowFormant + groovePulse * 0.36) - membraneUniforms.uVoiceLow.value) * Math.min(1, dt * 20);
+          membraneUniforms.uVoiceMid.value += ((midFormant + groovePulse * 0.24) - membraneUniforms.uVoiceMid.value) * Math.min(1, dt * 20);
           membraneUniforms.uVoiceHigh.value += (highFormant - membraneUniforms.uVoiceHigh.value) * Math.min(1, dt * 20);
-          membraneUniforms.uVoiceEnergy.value = voiceEnergy;
+          membraneUniforms.uVoiceEnergy.value = Math.min(1, voiceEnergy + groovePulse * 0.32);
           membraneUniforms.uThinking.value = smoothThinking;
           membraneUniforms.uGaze.value.set(pointerX, -pointerY);
 
           nucleusUniforms.uTime.value = t;
           nucleusUniforms.uMoodColor.value.lerp(moodColor, Math.min(1, dt * 4.5));
-          nucleusUniforms.uEnergy.value = Math.min(1.0, voiceEnergy * 1.15 + smoothThinking * 0.55 + driveEnergy * 0.22);
-          const coreScale = 1.0 + voiceEnergy * 0.28 + Math.sin(t * 2.8) * 0.04 + smoothThinking * 0.10;
+          nucleusUniforms.uEnergy.value = Math.min(1.0, voiceEnergy * 1.15 + smoothThinking * 0.55 + driveEnergy * 0.22 + groovePulse * 0.35);
+          const coreScale = 1.0 + voiceEnergy * 0.28 + Math.sin(t * 2.8) * 0.04 + smoothThinking * 0.10 + groovePulse * 0.14;
           coreNucleus.scale.setScalar(coreScale);
-          outerMembrane.rotation.y = t * 0.14 + pointerX * 0.16 + (rightPanelActive ? 0.12 : 0);
+          outerMembrane.rotation.y = t * 0.14 + pointerX * 0.16 + (rightPanelActive ? 0.12 : 0) + grooveBeat * 0.08;
           outerMembrane.rotation.x = Math.sin(t * 0.48) * 0.08 + pointerY * 0.10;
 
           beamUniforms.uColor.value.lerp(moodColor, Math.min(1, dt * 4.0));
-          beamUniforms.uPulse.value = Math.min(1.0, voiceEnergy + smoothThinking * 0.65);
+          beamUniforms.uPulse.value = Math.min(1.0, voiceEnergy + smoothThinking * 0.65 + groovePulse * 0.4);
 
           const gazeTargetYaw = pointerX * 0.26 + (rightPanelActive ? 0.14 : 0) + Math.sin(t * 0.68) * 0.03;
           const gazeTargetPitch = pointerY * 0.18 + (speaking ? -mouthOpen * 0.08 : 0) + Math.cos(t * 0.52) * 0.02;
           gazePivot.rotation.y += (gazeTargetYaw - gazePivot.rotation.y) * Math.min(1, dt * 6.5);
           gazePivot.rotation.x += (gazeTargetPitch - gazePivot.rotation.x) * Math.min(1, dt * 6.5);
           gazeUniforms.uColor.value.lerp(moodColor, Math.min(1, dt * 4.5));
-          gazeUniforms.uIntensity.value = 0.62 + voiceEnergy * 0.55 + smoothThinking * 0.28;
-          gazeShimmer.scale.setScalar(1.0 + voiceEnergy * 0.42 + smoothThinking * 0.16);
+          gazeUniforms.uIntensity.value = (0.62 + voiceEnergy * 0.55 + smoothThinking * 0.28) * (1 - blinkVal * 0.72);
+          gazeShimmer.scale.set(1.0 + voiceEnergy * 0.42 + smoothThinking * 0.16, Math.max(0.14, (1.0 + voiceEnergy * 0.42) * (1 - blinkVal * 0.85)), 1.0);
 
-          const spinBoost = 1.0 + voiceEnergy * 1.6 + smoothThinking * 2.1;
+          const spinBoost = 1.0 + voiceEnergy * 1.6 + smoothThinking * 2.1 + groovePulse * 1.2;
           for (let ri = 0; ri < synapticRings.length; ri++) {
             const sr = synapticRings[ri];
             sr.mesh.rotation.z += dt * sr.speed * spinBoost;
@@ -1561,29 +1536,34 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         moteMat.opacity = 0.42 + voiceEnergy * 0.42 + smoothThinking * 0.24;
 
         if (avatarRoot && avatarRoot.visible) {
-          const breathRate = 1.35 + driveEnergy * 0.45;
-          const breath = Math.sin(t * breathRate) * 0.5 + 0.5;
-          const sway = Math.sin(t * 0.45) * 0.65 + Math.sin(t * 0.29 + 1.1) * 0.35;
+          const breath = Math.sin(t * (1.35 + driveEnergy * 0.45)) * 0.5 + 0.5;
+          const sway = Math.sin(t * 0.45) * 0.65 + Math.sin(t * 0.29 + 1.1) * 0.35 + grooveBeat * 0.85;
           const saccadeX = Math.sin(t * 0.73) * 0.02 + Math.sin(t * 2.3) * 0.008;
-          const attentiveTilt = (!speaking && (wakeRoomHearing || activeThinking)) ? 0.052 : 0;
-          avatarRoot.position.x = sway * 0.012;
-          avatarRoot.position.y = baseFloorY + breath * 0.0028;
-          avatarRoot.rotation.y = sway * 0.03 + pointerX * 0.09 + (rightPanelActive ? 0.09 : 0);
-
-          poseBone('Spine02', 0, sway * 0.015, -sway * 0.02, smoothPose);
-          poseBone('Spine01', -breath * 0.022, sway * 0.016, 0, smoothPose);
-          poseBone('Spine', -breath * 0.026 - (speaking ? 0.02 : 0), speaking ? Math.sin(t * 1.4) * 0.025 : 0, 0, smoothPose);
-
-          const speakNod = speaking ? (-mouthOpen * 0.048 + Math.sin(t * 4.8) * 0.02) : 0;
+          const attentiveTilt = (!speaking && (wakeRoomHearing || activeThinking)) ? 0.052 : (musicPlaying ? grooveBeat * 0.065 : 0);
+          avatarRoot.position.x = sway * 0.015;
+          avatarRoot.position.y = baseFloorY + breath * 0.0028 + groovePulse * 0.016;
+          avatarRoot.rotation.y = sway * 0.038 + pointerX * 0.09 + (rightPanelActive ? 0.09 : 0);
+          poseBone('Spine02', -groovePulse * 0.03, sway * 0.022, -sway * 0.028, smoothPose);
+          poseBone('Spine01', -breath * 0.022 - groovePulse * 0.02, sway * 0.02, grooveBeat * 0.025, smoothPose);
+          poseBone('Spine', -breath * 0.026 - (speaking ? 0.02 : 0), speaking ? Math.sin(t * 1.4) * 0.025 : grooveBeat * 0.03, 0, smoothPose);
+          const speakNod = speaking ? (-mouthOpen * 0.048 + Math.sin(t * 4.8) * 0.02) : (-groovePulse * 0.055);
           const gazeYaw = pointerX * 0.14 + saccadeX + Math.sin(t * 0.52) * 0.03;
+          if (Math.abs(gazeYaw - lastGazeYaw) > 0.06 && (t - blinkStart) > 0.55) { blinkStart = t; nextBlinkAt = t + 2.8; }
+          lastGazeYaw = gazeYaw;
           poseBone('neck', -0.045, gazeYaw * 0.35, attentiveTilt * 0.4, smoothPose);
           poseBone('Head', -0.165 + pointerY * 0.06 + speakNod + breath * 0.012, gazeYaw * 0.75, Math.sin(t * 0.37) * 0.02 + attentiveTilt, smoothPose);
-
-          if (performance.now() < waveUntil) {
-            poseBone('RightArm', -0.55, 0.2, -0.85 + Math.sin(t * 9.0) * 0.18, smoothPose);
-          } else {
-            poseBone('RightArm', 0, 0, 0, smoothPose);
-          }
+          const gEnv = (speaking ? (0.38 + 0.62 * Math.min(1, voiceEnergy * 1.4)) : 0) + (musicPlaying ? 0.55 : 0);
+          const gL = Math.max(0, Math.sin(t * (musicPlaying ? 6.1 : 2.15)) * 0.65 + Math.sin(t * 1.15 + 0.5) * 0.35) * gEnv;
+          const gR = Math.max(0, Math.sin(t * (musicPlaying ? 6.1 : 1.85) + 1.9) * 0.65 + Math.sin(t * 1.05 + 2.4) * 0.35) * gEnv;
+          const waving = performance.now() < waveUntil ? 1 : 0, wOsc = Math.sin(t * 8.2) * waving;
+          poseBone('LeftShoulder', 0, 0, -breath * 0.016 - groovePulse * 0.03, smoothPose);
+          poseBone('RightShoulder', 0, 0, breath * 0.016 + waving * 0.08 + groovePulse * 0.03, smoothPose);
+          poseBone('LeftArm', -0.03 - gL * 0.16, gL * 0.08, 0.11 - breath * 0.014 - gL * 0.04, smoothPose);
+          poseBone('RightArm', -0.03 - gR * 0.16 - waving * 0.58, -gR * 0.08, -0.11 + breath * 0.014 + gR * 0.04 - waving * 0.25, smoothPose);
+          poseBone('LeftForeArm', -0.07 - breath * 0.015 - gL * 0.42, gL * 0.14, 0.02, smoothPose);
+          poseBone('RightForeArm', -0.07 - breath * 0.015 - gR * 0.44 - waving * 1.05, -gR * 0.14 + wOsc * 0.26, -0.02 + wOsc * 0.20, smoothPose);
+          poseBone('LeftHand', -gL * 0.12, gL * 0.18, gL * 0.15, smoothPose);
+          poseBone('RightHand', -gR * 0.12, -gR * 0.18 + wOsc * 0.30, -gR * 0.15 + wOsc * 0.24, smoothPose);
         }
         renderer.render(scene, camera);
       }

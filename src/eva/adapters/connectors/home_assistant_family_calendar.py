@@ -56,18 +56,20 @@ def read_family_calendar(
     days: int = 14,
     limit: int = 1,
     local_day: date | None = None,
+    include_location: bool = False,
 ) -> dict[str, Any]:
     '''Fetch upcoming events or an explicit local-day window from one authorized source.
 
     Includes only European-style dates/times as represented by the supplied
-    local zone and no descriptions, locations, identifiers or other calendars.
+    local zone and no descriptions, identifiers or other calendars.
     HTTP errors are never reported as an empty calendar.
     '''
     if not isinstance(entity_id, str) or not _HOME_ASSISTANT_CALENDAR_ENTITY.fullmatch(entity_id):
         return _failure("family_calendar_not_configured")
     zone = now.tzinfo
+    max_limit = 60 if include_location else 5
     if (zone is None or now.utcoffset() is None or type(days) is not int or not 1 <= days <= 31
-            or type(limit) is not int or not 1 <= limit <= 5):
+            or type(limit) is not int or not 1 <= limit <= max_limit):
         raise ValueError("Calendar query requires local time, 1..31 days and 1..5 results")
     if local_day is None:
         lower, cutoff = now, now + timedelta(days=days)
@@ -102,10 +104,17 @@ def read_family_calendar(
                 continue
             summary = row.get("summary")
             title = " ".join(summary.split())[:120] if isinstance(summary, str) else ""
-            results.append((start, {"summary": title or "(Afspraak zonder titel)",
-                                    "start_iso": start.date().isoformat() if all_day else start.isoformat(),
-                                    "end_iso": end.date().isoformat() if all_day else end.isoformat(),
-                                    "all_day": all_day}))
+            loc_raw = row.get("location")
+            loc_clean = " ".join(loc_raw.split())[:160] if isinstance(loc_raw, str) else ""
+            ev_out: dict[str, Any] = {
+                "summary": title or "(Afspraak zonder titel)",
+                "start_iso": start.date().isoformat() if all_day else start.isoformat(),
+                "end_iso": end.date().isoformat() if all_day else end.isoformat(),
+                "all_day": all_day,
+            }
+            if include_location:
+                ev_out["location"] = loc_clean
+            results.append((start, ev_out))
     except ValueError:
         return _failure("family_calendar_invalid_response")
     results.sort(key=lambda result: result[0])
@@ -113,3 +122,22 @@ def read_family_calendar(
     if local_day is not None:
         output.update(local_date=local_day.isoformat(), truncated=len(results) > limit)
     return output
+
+
+def read_calendar_events_with_location(
+    request: Callable[[str, str, float], tuple[int, bytes]],
+    *,
+    entity_id: str | None,
+    now: datetime,
+    days: int = 14,
+    limit: int = 30,
+) -> dict[str, Any]:
+    '''Read upcoming calendar events including sanitized `location` for route/briefing scheduling.'''
+    return read_family_calendar(
+        request,
+        entity_id=entity_id,
+        now=now,
+        days=max(1, min(31, int(days))),
+        limit=max(1, min(60, int(limit))),
+        include_location=True,
+    )

@@ -692,25 +692,21 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     box-shadow: var(--shadow);
   }
 
-  /* Calm Ambient Screensaver */
-  .screensaver {
-    position: fixed;
-    inset: 0;
-    background: radial-gradient(circle at 30% 25%, #0f172a, #020617 75%);
-    color: #f8fafc;
-    display: none;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 14px;
-    z-index: 60;
-    cursor: pointer;
-  }
+  /* Calm Ambient Screensaver & Live Music Equalizer */
+  .screensaver { position: fixed; inset: 0; background: radial-gradient(circle at 30% 25%, #0f172a, #020617 75%); color: #f8fafc; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 14px; z-index: 60; cursor: pointer; }
   .screensaver.open { display: flex; }
   .ss-clock { font-size: clamp(4.5rem, 11vw, 8.5rem); font-weight: 800; letter-spacing: -0.04em; font-variant-numeric: tabular-nums; }
   .ss-date { font-size: 1.6rem; color: #94a3b8; text-transform: capitalize; }
   .ss-meta { font-size: 1.15rem; color: #38bdf8; }
   .ss-hint { margin-top: 24px; font-size: 0.9rem; color: #64748b; }
+  .music-row { display: flex; align-items: center; gap: 12px; padding: 10px; border-radius: 14px; background: var(--chip-bg); border: 1px solid var(--card-border); }
+  .music-art { width: 54px; height: 54px; border-radius: 12px; object-fit: cover; flex-shrink: 0; background: rgba(56,189,248,0.16); display: flex; align-items: center; justify-content: center; font-size: 1.5rem; }
+  .eq-bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 14px; margin-right: 6px; }
+  .eq-bars i { width: 3px; background: var(--accent); border-radius: 2px; animation: eqb 0.75s ease-in-out infinite alternate; }
+  .eq-bars i:nth-child(2) { animation-delay: 0.18s; } .eq-bars i:nth-child(3) { animation-delay: 0.34s; } .eq-bars i:nth-child(4) { animation-delay: 0.5s; }
+  @keyframes eqb { 0% { height: 3px; } 100% { height: 14px; } }
+  .eva-orb-btn.grooving { box-shadow: 0 0 22px rgba(244,114,182,0.65), 0 0 12px rgba(56,189,248,0.5); animation: orbGroove 1.05s ease-in-out infinite alternate; }
+  @keyframes orbGroove { 0% { transform: scale(1); } 100% { transform: scale(1.07); } }
 </style>
 </head>
 <body data-theme="midnight-glass">
@@ -898,15 +894,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     { id: 'burrow-grid', label: 'Burrow 3-Koloms' },
     { id: 'compact-portrait', label: 'Portret (Verticaal)' }
   ];
-  const WIDGET_ICONS = {
-    calendar: '📅',
-    weather_clock: '🌤️',
-    notes: '📌',
-    groceries: '🛒',
-    tasks: '✅',
-    timers: '⏱️',
-    home_status: '🏠'
-  };
+  const WIDGET_ICONS = { calendar: '📅', music: '🎵', weather_clock: '🌤️', notes: '📌', groceries: '🛒', tasks: '✅', timers: '⏱️', home_status: '🏠' };
+  const activeBoardQuery = new URLSearchParams(window.location.search).get('bord') || '';
 
   let snapshot = null;
   let draftConfig = null;
@@ -1145,7 +1134,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
   async function fetchSnapshot(silent = false) {
     try {
-      const res = await fetch('/internal/v1/appliance/wall-dashboard/snapshot', { credentials: 'same-origin' });
+      const snapQs = activeBoardQuery ? `?bord=${encodeURIComponent(activeBoardQuery)}` : '';
+      const res = await fetch('/internal/v1/appliance/wall-dashboard/snapshot' + snapQs, { credentials: 'same-origin' });
       if (res.status === 401) {
         location.replace('/pair?kiosk=1');
         return;
@@ -1183,17 +1173,22 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     const cfg = snapshot.config || {};
     document.body.setAttribute('data-theme', cfg.theme || 'midnight-glass');
     $('board-title').textContent = cfg.title || 'Gezinsbord';
+    const mps = snapshot.home_assistant?.media_players || [];
+    const anyPlaying = mps.some((p) => p.state === 'playing');
+    $('eva-orb-btn').classList.toggle('grooving', anyPlaying && !evaBusy && !wallLiveSession);
+    let bTabs = $('board-tabs');
+    if ((snapshot.boards || []).length > 1) {
+      if (!bTabs) { bTabs = document.createElement('div'); bTabs.id = 'board-tabs'; bTabs.className = 'pill-row'; $('board-title').parentElement.appendChild(bTabs); }
+      bTabs.innerHTML = snapshot.boards.map((b) => `<a class="chip${b.slug === snapshot.active_board ? ' active' : ''}" href="/wand?bord=${encodeURIComponent(b.slug)}" style="text-decoration:none;">${escapeHtml(b.title)}</a>`).join('');
+    } else if (bTabs) { bTabs.innerHTML = ''; }
     const main = $('board-main');
     main.setAttribute('data-layout', cfg.layout || 'agenda-focus');
-
-    // Update screensaver weather/next event hint
     const w = snapshot.weather || {};
     const tempTxt = w.available && w.temperature != null ? `${w.temperature}${w.temperature_unit || '°C'} · ${w.condition || ''}` : '';
     const nextEv = (snapshot.events || []).find((e) => e.date >= (snapshot.today || ''));
     const nextTxt = nextEv ? `Volgende: ${nextEv.start_time ? nextEv.start_time + ' ' : ''}${nextEv.title}` : '';
     $('ss-meta').textContent = [tempTxt, nextTxt].filter(Boolean).join('   ·   ');
-
-    const widgets = (cfg.widgets || []).filter((wItem) => wItem.enabled);
+    const widgets = (cfg.widgets || []).filter((wItem) => wItem.enabled && (wItem.type !== 'music' || mps.length > 0 || snapshot.active_board === 'muziek'));
     const layout = cfg.layout || 'agenda-focus';
     main.innerHTML = '';
 
@@ -1240,21 +1235,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     card.dataset.widgetType = wItem.type;
     const icon = WIDGET_ICONS[wItem.type] || '✨';
 
-    if (wItem.type === 'calendar') {
-      renderCalendarWidget(card, wItem, icon);
-    } else if (wItem.type === 'weather_clock') {
-      renderWeatherWidget(card, wItem, icon);
-    } else if (wItem.type === 'notes') {
-      renderNotesWidget(card, wItem, icon);
-    } else if (wItem.type === 'groceries') {
-      renderGroceriesWidget(card, wItem, icon);
-    } else if (wItem.type === 'tasks') {
-      renderTasksWidget(card, wItem, icon);
-    } else if (wItem.type === 'timers') {
-      renderTimersWidget(card, wItem, icon);
-    } else if (wItem.type === 'home_status') {
-      renderHomeStatusWidget(card, wItem, icon);
-    }
+    if (wItem.type === 'calendar') renderCalendarWidget(card, wItem, icon);
+    else if (wItem.type === 'music') renderMusicWidget(card, wItem, icon);
+    else if (wItem.type === 'weather_clock') renderWeatherWidget(card, wItem, icon);
+    else if (wItem.type === 'notes') renderNotesWidget(card, wItem, icon);
+    else if (wItem.type === 'groceries') renderGroceriesWidget(card, wItem, icon);
+    else if (wItem.type === 'tasks') renderTasksWidget(card, wItem, icon);
+    else if (wItem.type === 'timers') renderTimersWidget(card, wItem, icon);
+    else if (wItem.type === 'home_status') renderHomeStatusWidget(card, wItem, icon);
     return card;
   }
 
@@ -1625,7 +1613,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ entity_id: c.entity_id })
+            body: JSON.stringify({ entity_id: c.entity_id, board: activeBoardQuery || (snapshot && snapshot.active_board) || 'gezin' })
           });
           if (res.ok) {
             const d = await res.json();
@@ -1640,42 +1628,37 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     card.appendChild(grid);
   }
 
-  async function savePartialConfig(patch) {
-    const res = await fetch('/internal/v1/appliance/wall-dashboard/config', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch)
+  function renderMusicWidget(card, wItem, icon) {
+    const mps = snapshot.home_assistant?.media_players || [];
+    card.innerHTML = `<div class="widget-head"><div class="widget-title">${icon} ${escapeHtml(wItem.title || 'Nu speelt')}</div></div>`;
+    if (!mps.length) { card.innerHTML += '<div class="cal-empty">Er speelt op dit moment geen muziek in huis.</div>'; return; }
+    mps.slice(0, 2).forEach((mp) => {
+      const playing = mp.state === 'playing';
+      const row = document.createElement('div'); row.className = 'music-row';
+      const art = mp.art_url ? `<img class="music-art" src="${escapeHtml(mp.art_url)}" alt="" loading="lazy" />` : `<div class="music-art">🎵</div>`;
+      const eq = playing ? `<span class="eq-bars"><i></i><i></i><i></i><i></i></span>` : '';
+      const sub = [mp.artist, mp.album, mp.label].filter(Boolean).join(' · ');
+      row.innerHTML = `${art}<div style="flex:1;min-width:0;"><div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${eq}${escapeHtml(mp.title)}</div><div class="check-meta" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(sub)}</div></div><div class="pill-row"><button type="button" class="btn btn-sm" data-act="previous">⏮</button><button type="button" class="btn btn-primary btn-sm" data-act="play_pause">${playing ? '⏸' : '▶'}</button><button type="button" class="btn btn-sm" data-act="next">⏭</button></div>`;
+      row.querySelectorAll('button[data-act]').forEach((b) => { b.onclick = async () => { b.disabled = true; try { const r = await fetch('/internal/v1/appliance/wall-dashboard/media-control', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ entity_id: mp.entity_id, action: b.dataset.act, board: activeBoardQuery || snapshot?.active_board || 'gezin' }) }); if (r.ok) { const d = await r.json(); if (d.snapshot) { snapshot = d.snapshot; renderAll(); } } } finally { b.disabled = false; } }; });
+      card.appendChild(row);
     });
-    if (res.ok) {
-      const d = await res.json();
-      if (d.snapshot) { snapshot = d.snapshot; renderAll(); }
-    }
+  }
+
+  async function savePartialConfig(patch) {
+    const board = activeBoardQuery || (snapshot && snapshot.active_board) || 'gezin';
+    const res = await fetch('/internal/v1/appliance/wall-dashboard/config', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ board }, patch)) });
+    if (res.ok) { const d = await res.json(); if (d.snapshot) { snapshot = d.snapshot; renderAll(); } }
   }
 
   async function mutateFamilyBoard(payload) {
-    const res = await fetch('/internal/v1/appliance/living/family-board', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    if (res.ok) {
-      await fetchSnapshot(true);
-    }
+    const res = await fetch('/internal/v1/appliance/living/family-board', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    if (res.ok) await fetchSnapshot(true);
   }
 
   async function mutateEvent(payload) {
-    const res = await fetch('/internal/v1/appliance/wall-dashboard/events', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    if (res.ok) {
-      const d = await res.json();
-      if (d.snapshot) { snapshot = d.snapshot; renderAll(); }
-    }
+    const board = activeBoardQuery || (snapshot && snapshot.active_board) || 'gezin';
+    const res = await fetch('/internal/v1/appliance/wall-dashboard/events', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ board }, payload)) });
+    if (res.ok) { const d = await res.json(); if (d.snapshot) { snapshot = d.snapshot; renderAll(); } }
   }
 
   /* Customizer Drawer */
