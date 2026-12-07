@@ -2050,8 +2050,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     pc.ontrack = (ev) => {
       if (wallLiveSession !== sess) return;
       const audioEl = $('wall-rt-audio');
-      if (audioEl && ev.streams && ev.streams[0]) {
-        audioEl.srcObject = ev.streams[0]; audioEl.muted = false;
+      if (audioEl && ev.track.kind === 'audio') {
+        audioEl.srcObject = ev.streams[0] || new MediaStream([ev.track]); audioEl.muted = false;
         if (window.applyEvaSpeechVolume) window.applyEvaSpeechVolume(audioEl, 'webrtc');
         audioEl.play().catch(() => {
           $('eva-voice-status').textContent = '🔇 Tik eenmaal op het scherm voor Eva-geluid';
