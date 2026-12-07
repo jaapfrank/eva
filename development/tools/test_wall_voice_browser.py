@@ -33,7 +33,8 @@ window.fetch=async (input,params)=>{
     const {offer_sdp}=JSON.parse(params.body), pc=new Original({iceServers:[]}), ctx=new AudioContext(), out=ctx.createMediaStreamDestination();
     const tone=ctx.createOscillator(), gain=ctx.createGain();
     gain.gain.value=0; tone.connect(gain); gain.connect(out); tone.start(); await ctx.resume();
-    pc.addTrack(out.stream.getAudioTracks()[0],out.stream);
+    const track=out.stream.getAudioTracks()[0];
+    if(window.fake.streamless) pc.addTrack(track); else pc.addTrack(track,out.stream);
     pc.ondatachannel = ({channel})=>{
       channel.onopen=()=>setTimeout(()=>{if(channel.readyState==='open') channel.send(JSON.stringify({type:'session.started'}));}, window.fake.delay||0);
       channel.onmessage=({data})=>{
@@ -97,8 +98,9 @@ with sync_playwright() as pw:
           const cold=monitorReply(); wallFixture.start({wokenByVoice:true,initialPrompt:'hallo koud'});
           const coldMs=await cold;
           wallFixture.stop('test only'); await new Promise(r=>setTimeout(r,200));
+          fake.streamless=true;
           const warm=monitorReply(); wallFixture.start({wokenByVoice:true,initialPrompt:'hallo warm'});
-          return {coldMs,warmMs:await warm,prompts:[...fake.prompts]};
+          return {coldMs,streamlessMs:await warm,prompts:[...fake.prompts]};
         }""")
         assert basic['prompts']==['hallo koud','hallo warm'],basic
         page.goto('http://127.0.0.1:8765/wand')

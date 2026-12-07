@@ -17,9 +17,14 @@ async function fixture({ codex = true, status = 200, result = {}, launch = true,
   const dc = { readyState: 'connecting', send: raw => sent.push(JSON.parse(raw)) };
   const button = { classList: { add() {} } };
   const statusEl = {};
+  const audio = { playCount: 0, async play() { this.playCount++; } };
+  let peer;
   const sandbox = vm.createContext({
-    $: key => key === 'eva-orb-btn' ? button : statusEl,
+    $: key => key === 'eva-orb-btn' ? button : key === 'wall-rt-audio' ? audio : statusEl,
+    MediaStream: class { constructor(tracks) { this.tracks = tracks; } },
+    window: {},
     RTCPeerConnection: class {
+      constructor() { peer = this; }
       createDataChannel() { return dc; }
       async createOffer() { return { sdp: 'fixture' }; }
       async setLocalDescription() {}
@@ -50,7 +55,7 @@ async function fixture({ codex = true, status = 200, result = {}, launch = true,
   vm.runInContext(source.slice(start, end), sandbox);
   const launchCall = (initialPrompt = 'hallo') => sandbox.startWallLiveCall({ wokenByVoice: true, initialPrompt });
   if (launch) await launchCall();
-  return { start: launchCall, get microphoneRequests() { return microphoneRequests; }, get offers() { return offers; }, dc, sent, actions, stopped, chimes, timers,
+  return { start: launchCall, get microphoneRequests() { return microphoneRequests; }, get offers() { return offers; }, dc, sent, actions, stopped, chimes, timers, audio, ontrack: event => peer.ontrack(event),
     message: data => dc.onmessage({ data: JSON.stringify(data) }),
     open: () => { dc.readyState = 'open'; dc.onopen(); },
     elapse: ms => { for (const [id, t] of [...timers]) if (t.ms <= ms) { timers.delete(id); t.callback(); } },
@@ -149,4 +154,20 @@ test('a microphone rejection releases the opening guard for the next wake', asyn
   f.open();
   await f.message({ type: 'session.started' });
   assert.equal(f.sent.find(m => m.channel === 'speakable').content[0].text, 'nieuw');
+});
+
+test('wall plays a streamless incoming WebRTC audio track', async () => {
+  const f = await fixture();
+  const track = { kind: 'audio' };
+  f.ontrack({ streams: [], track });
+  assert.equal(f.audio.srcObject?.tracks[0], track);
+  assert.equal(f.audio.playCount, 1);
+});
+
+test('wall preserves the provider stream when supplied', async () => {
+  const f = await fixture();
+  const stream = {};
+  f.ontrack({ streams: [stream], track: { kind: 'audio' } });
+  assert.equal(f.audio.srcObject, stream);
+  assert.equal(f.audio.playCount, 1);
 });
