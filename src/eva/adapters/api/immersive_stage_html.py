@@ -3123,7 +3123,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const sr = isAndroidWebView ? null : window.createEvaLocalSpeechRecognition?.();
       if (sr) {
         try {
-          sr.lang = stage?.household?.language || 'nl-NL';
+          sr.lang = (typeof stage !== 'undefined' && stage?.household?.language) || 'nl-NL';
           sr.continuous = true;
           sr.interimResults = true;
           sr.maxAlternatives = 1;

@@ -2954,6 +2954,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     await mutateEvent({ action: 'add', title, date, start_time: $('evt-start').value || '', end_time: $('evt-end').value || '', member_id: $('evt-member').value || 'gezin', note: ($('evt-note').value || '').trim() });
     $('event-modal').classList.remove('open');
   };
+  /* Boot */
   updateClock(); setInterval(updateClock, 1000);
   fetchSnapshot(false).then(() => { wakeEnabled = !isEmbeddedWall && snapshot?.config?.wake_word_enabled !== false; if (wakeEnabled) startWakeWordSentinel(); });
   setInterval(() => fetchSnapshot(true), 8000);
