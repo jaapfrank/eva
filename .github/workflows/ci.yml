@@ -202,6 +202,7 @@ jobs:
             development/tests/operations/test_appliance_pocket_approval_ipc.py \
             development/tests/api/test_live_voice_followup_queue.py \
             development/tests/application/test_fase4_holostage_biometrics_and_cast.py \
+            development/tests/application/test_person_directory_multi_person.py \
             development/tests/application/test_fast_smart_home_and_stage_show.py \
             development/tests/application/test_free_will.py \
             development/tests/bootstrap/test_initiative_quiet_delivery.py \

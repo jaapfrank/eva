@@ -72,7 +72,11 @@ class HumanUnderstandingActions:
                 or turn.observation_binding is not None or turn.conversation_id.startswith("initiative-task:")):
             raise ConversationConflict("learning requires a real private user source")
         now = self.clock()
-        reader, query = self.source_reader(), self._query(turn, now)
+        try:
+            reader = self.source_reader(turn.principal_id)
+        except TypeError:
+            reader = self.source_reader()
+        query = self._query(turn, now)
         reader.require_learning_query(query, now=now)
         scope = external_timeline_scope(turn.tenant_id, turn.installation_id, "learning scope required")
         timeline = PostgresOperationalTimeline(self.engine, scope)

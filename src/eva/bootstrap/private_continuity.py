@@ -2,6 +2,7 @@
 from eva.adapters.postgres.telegram_delivery_authority import TelegramDeliveryAuthority
 from datetime import UTC, datetime, timedelta
 import logging
+from typing import Any
 from eva.application.conversation import ConversationTurn, RecentConversationMessage
 
 _LOG = logging.getLogger(__name__)
@@ -18,7 +19,13 @@ def with_private_continuity(runtime, turn, recent):
         cutoff = max(cutoff, max(datetime.strptime(item.occurred_at, "%Y-%m-%dT%H:%M:%SZ")
                                 .replace(tzinfo=UTC) for item in recent))
     try:
-        found = runtime._owner_memory_sources().recent_other_channel(turn, now=now, after=cutoff)
+        person_sources = getattr(runtime, "private_person_memory_sources", None)
+        reader: Any = (
+            person_sources(turn.principal_id)
+            if callable(person_sources)
+            else runtime._owner_memory_sources()
+        )
+        found = reader.recent_other_channel(turn, now=now, after=cutoff)
     except Exception:
         _LOG.debug("Private channel continuity unavailable")
         return recent
@@ -72,7 +79,13 @@ def search_private_history(runtime, turn, query_text):
     if turn.audience.kind != "private_person" or turn.project_id is not None:
         return ()
     try:
-        found = runtime._owner_memory_sources().search_private_history(
+        person_sources = getattr(runtime, "private_person_memory_sources", None)
+        reader: Any = (
+            person_sources(turn.principal_id)
+            if callable(person_sources)
+            else runtime._owner_memory_sources()
+        )
+        found = reader.search_private_history(
             turn, query_text, now=datetime.now(UTC).replace(microsecond=0), limit=3,
         )
         return tuple(RecentConversationMessage(

@@ -118,6 +118,24 @@ class CameraPhotoConversationActions:
         self._runtime_loader = runtime_loader
         self._buffer_factory = buffer_factory
 
+    @staticmethod
+    def _is_verified_household_member(turn: Any) -> bool:
+        conv_id = str(getattr(turn, "conversation_id", ""))
+        pid = str(getattr(turn, "principal_id", ""))
+        is_legacy_room_member = conv_id.startswith("household:member:") and pid.startswith("household-member:")
+        if not is_legacy_room_member and (not pid or not conv_id.startswith(("telegram:", "voice:room:"))):
+            return False
+        try:
+            from eva.application.household_head_settings import HouseholdHeadSettings
+
+            hh = HouseholdHeadSettings()
+            if not hh.state_file.is_file():
+                return is_legacy_room_member
+            ctx = hh.build_turn_context(principal_id=pid, conversation_id=conv_id)
+            return bool(ctx.get("allowed") and ctx.get("speaker_role") == "gezin")
+        except Exception:
+            return False
+
     def available_for(self, turn: Any) -> bool:
         runtime = self._runtime_loader()
         if runtime is None or getattr(turn, "project_id", None) is not None:
@@ -127,7 +145,7 @@ class CameraPhotoConversationActions:
         conv_id = str(getattr(turn, "conversation_id", ""))
         if conv_id.startswith("household:guest:") or ":-" in conv_id:
             return False
-        if conv_id.startswith("household:member:") and str(getattr(turn, "principal_id", "")).startswith("household-member:"):
+        if self._is_verified_household_member(turn):
             return True
         service = getattr(runtime, "_delegated_work_owner_service", None)
         if service is not None:
@@ -273,28 +291,36 @@ class CameraPhotoConversationActions:
             except Exception:
                 pass
 
-        # 1b. Always-ready compact Owner Person & Project Card (`owner-person-card.json`, <0.2ms mtime-cached)
-        try:
-            pc_file = mp_dir / "owner-person-card.json"
-            pc_raw = _read_json_mtime_cached(pc_file)
-            if isinstance(pc_raw, dict):
-                pc_facts_raw = pc_raw.get("facts")
-                if isinstance(pc_facts_raw, list):
-                    pc_facts = [
-                        str(f).strip()[:220]
-                        for f in pc_facts_raw[:14]
-                        if isinstance(f, str) and str(f).strip()
-                    ]
-                    if pc_facts:
-                        lines.append(
-                            "Parate persoons- & projectkaart van de eigenaar (geverifieerd langetermijngeheugen uit eerdere gesprekken — zeg nooit dat je buiten dit gesprek niets van de eigenaar weet): "
-                            + " | ".join(pc_facts)
-                        )
-                pc_style = pc_raw.get("style_mirror")
-                if isinstance(pc_style, str) and pc_style.strip():
-                    lines.append("Bekende communicatievoorkeuren van de eigenaar: " + pc_style.strip()[:420])
-        except Exception:
-            pass
+        service = getattr(runtime, "_delegated_work_owner_service", None)
+        owner_id = getattr(runtime, "_dashboard_owner_principal_id", None)
+        is_owner_turn = bool(
+            (service is not None and service.available_for(turn))
+            or (owner_id and getattr(turn, "principal_id", None) == str(owner_id))
+        )
+
+        # 1b. Always-ready compact Owner Person & Project Card (`owner-person-card.json`, strictly owner-only)
+        if is_owner_turn:
+            try:
+                pc_file = mp_dir / "owner-person-card.json"
+                pc_raw = _read_json_mtime_cached(pc_file)
+                if isinstance(pc_raw, dict):
+                    pc_facts_raw = pc_raw.get("facts")
+                    if isinstance(pc_facts_raw, list):
+                        pc_facts = [
+                            str(f).strip()[:220]
+                            for f in pc_facts_raw[:14]
+                            if isinstance(f, str) and str(f).strip()
+                        ]
+                        if pc_facts:
+                            lines.append(
+                                "Parate persoons- & projectkaart van de eigenaar (geverifieerd langetermijngeheugen uit eerdere gesprekken — zeg nooit dat je buiten dit gesprek niets van de eigenaar weet): "
+                                + " | ".join(pc_facts)
+                            )
+                    pc_style = pc_raw.get("style_mirror")
+                    if isinstance(pc_style, str) and pc_style.strip():
+                        lines.append("Bekende communicatievoorkeuren van de eigenaar: " + pc_style.strip()[:420])
+            except Exception:
+                pass
 
         # Conversation history belongs to Core's scoped journal, not the
         # unbound appliance Stage scratch file.
@@ -395,7 +421,7 @@ class CameraPhotoConversationActions:
         except Exception:
             pass
 
-        # 5. Live Gezinsbord (Boodschappen & Focuspunten voor Jaap & Lola) + Generative Spatial UI awareness
+        # 5. Live Gezinsbord (Boodschappen & Focuspunten voor het gezin) + Generative Spatial UI awareness
         try:
             fb_file = mp_dir / "family-board.json"
             fb_raw = _read_json_mtime_cached(fb_file)
@@ -436,44 +462,45 @@ class CameraPhotoConversationActions:
                 if cr_list:
                     lines.append("Jouw gepubliceerde creaties in het Atelier (`maak_en_publiceer_creatie`): " + " ; ".join(cr_list))
 
-            ms_file = mp_dir / "autonomous-missions.json"
-            ms_raw = _read_json_mtime_cached(ms_file)
-            if isinstance(ms_raw, dict):
-                act_m = [
-                    f"{m.get('titel')} ({m.get('status')}): {str(m.get('volgende_stap_of_inzicht') or '')[:120]}"
-                    for m in (ms_raw.get("missions") or [])[:5]
-                    if isinstance(m, dict) and m.get("status") == "actief"
-                ]
-                if act_m:
-                    lines.append("Jouw lopende autonome missies (`beheer_autonome_missies`): " + " | ".join(act_m))
+            if is_owner_turn:
+                ms_file = mp_dir / "autonomous-missions.json"
+                ms_raw = _read_json_mtime_cached(ms_file)
+                if isinstance(ms_raw, dict):
+                    act_m = [
+                        f"{m.get('titel')} ({m.get('status')}): {str(m.get('volgende_stap_of_inzicht') or '')[:120]}"
+                        for m in (ms_raw.get("missions") or [])[:5]
+                        if isinstance(m, dict) and m.get("status") == "actief"
+                    ]
+                    if act_m:
+                        lines.append("Jouw lopende autonome missies (`beheer_autonome_missies`): " + " | ".join(act_m))
 
-            eng_dir = mp_dir / "engineering-workspace"
-            if eng_dir.is_dir():
-                eng_files = [
-                    f"{p.name} ({p.stat().st_size}B)"
-                    for p in sorted(eng_dir.iterdir(), key=lambda x: -x.stat().st_mtime)[:10]
-                    if p.is_file() and not p.is_symlink()
-                ]
-                if eng_files:
-                    lines.append(
-                        "Aanwezige bestanden in je engineering-workspace: "
-                        + ", ".join(eng_files)
-                    )
+                eng_dir = mp_dir / "engineering-workspace"
+                if eng_dir.is_dir():
+                    eng_files = [
+                        f"{p.name} ({p.stat().st_size}B)"
+                        for p in sorted(eng_dir.iterdir(), key=lambda x: -x.stat().st_mtime)[:10]
+                        if p.is_file() and not p.is_symlink()
+                    ]
+                    if eng_files:
+                        lines.append(
+                            "Aanwezige bestanden in je engineering-workspace: "
+                            + ", ".join(eng_files)
+                        )
 
-            cg_file = mp_dir / "connection-goals.json"
-            cg_raw = _read_json_mtime_cached(cg_file)
-            if isinstance(cg_raw, dict):
-                cg_goals = cg_raw.get("goals")
-                if isinstance(cg_goals, dict):
-                    cg_lines = []
-                    for gv in list(cg_goals.values())[:4]:
-                        if isinstance(gv, dict) and gv.get("goal_nl"):
-                            st_lbl = str(gv.get("status") or "open")
-                            cg_lines.append(
-                                f"{gv.get('title') or gv.get('service_id')} ({gv.get('service_id')}, status={st_lbl}): {str(gv.get('goal_nl'))[:220]}"
-                            )
-                    if cg_lines:
-                        lines.append("Afgesproken koppel- & vervolgdoelen: " + " | ".join(cg_lines))
+                cg_file = mp_dir / "connection-goals.json"
+                cg_raw = _read_json_mtime_cached(cg_file)
+                if isinstance(cg_raw, dict):
+                    cg_goals = cg_raw.get("goals")
+                    if isinstance(cg_goals, dict):
+                        cg_lines = []
+                        for gv in list(cg_goals.values())[:4]:
+                            if isinstance(gv, dict) and gv.get("goal_nl"):
+                                st_lbl = str(gv.get("status") or "open")
+                                cg_lines.append(
+                                    f"{gv.get('title') or gv.get('service_id')} ({gv.get('service_id')}, status={st_lbl}): {str(gv.get('goal_nl'))[:220]}"
+                                )
+                        if cg_lines:
+                            lines.append("Afgesproken koppel- & vervolgdoelen: " + " | ".join(cg_lines))
         except Exception:
             pass
 
@@ -510,8 +537,7 @@ class CameraPhotoConversationActions:
             raise ConversationConflict("Camera photo access requires private owner authority")
 
         runtime = self._runtime_loader()
-        conv_id_exec = str(getattr(turn, "conversation_id", ""))
-        is_hh_member = conv_id_exec.startswith("household:member:") and str(getattr(turn, "principal_id", "")).startswith("household-member:")
+        is_hh_member = self._is_verified_household_member(turn)
         service = getattr(runtime, "_delegated_work_owner_service", None)
         if service is not None and not is_hh_member:
             service.validate_authority(turn)

@@ -55,11 +55,42 @@ def build_private_conversation_resources(settings, engine, *, group_consent,
         # semantic cache hit. A previous read grants no lasting source access.
         bindings = (None if settings.telegram_principal_bindings_file is None
                     else load_principal_bindings(settings.telegram_principal_bindings_file))
+        target_owner = UUID(settings.background_principal_id)
+        target_binding = UUID(settings.dashboard_principal_binding_id)
+        owner_alias = (
+            None
+            if bindings is None
+            else bindings.private_bridge_principal(
+                principal_id=str(target_owner),
+                principal_binding_id=target_binding,
+            )
+        )
+        if query.principal_id not in {str(target_owner), owner_alias}:
+            matched_b = (
+                None
+                if bindings is None
+                else next(
+                    (
+                        b
+                        for b in bindings._by_user.values()
+                        if (b.principal_id == query.principal_id or f"telegram:{b.telegram_user_id}" == query.principal_id)
+                        and b.principal_binding_id is not None
+                    ),
+                    None,
+                )
+            )
+            if matched_b is None:
+                return ()
+            try:
+                target_owner = UUID(matched_b.principal_id)
+                target_binding = UUID(matched_b.principal_binding_id)
+            except ValueError:
+                return ()
         reader = PostgresOwnerMemorySources(
             engine, tenant_id=settings.background_tenant_id,
             installation_id=settings.background_installation_id,
-            owner=UUID(settings.background_principal_id),
-            binding=UUID(settings.dashboard_principal_binding_id),
+            owner=target_owner,
+            binding=target_binding,
             authority_scope=TimelineScope(UUID(settings.dashboard_tenant_id),
                                           UUID(settings.dashboard_installation_id)),
             telegram_bindings=bindings,

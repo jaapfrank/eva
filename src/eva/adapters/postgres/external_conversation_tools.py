@@ -66,6 +66,7 @@ class PostgresExternalConversationTools:
         authorize_shared_turn: Callable[[ConversationTurn], None] | None = None,
         configuration_sha256: str | None = None,
         preparation_call_resolver: Callable[[ConversationTurn, ConversationActionCall, int], ConversationActionCall] | None = None,
+        allow_historical_receipt: bool = True,
     ) -> None:
         action_names = planner.action_names
         if (
@@ -80,6 +81,7 @@ class PostgresExternalConversationTools:
         self._provider = provider
         self._authorize_turn = authorize_turn
         self._authorize_shared_turn = authorize_shared_turn
+        self._allow_historical_receipt = allow_historical_receipt
         if configuration_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", configuration_sha256):
             raise ValueError("provider configuration fingerprint is invalid")
         self._configuration_sha256 = configuration_sha256
@@ -90,7 +92,8 @@ class PostgresExternalConversationTools:
         return type(self)(self._engine, self._planner, self._provider,
             authorize_turn=self._authorize_turn, authorize_shared_turn=self._authorize_shared_turn,
             configuration_sha256=self._configuration_sha256,
-            preparation_call_resolver=resolver)
+            preparation_call_resolver=resolver,
+            allow_historical_receipt=self._allow_historical_receipt)
 
     def _prepare(self, turn, call, step_index):
         prepared_call = (call if self._preparation_call_resolver is None else
@@ -188,7 +191,10 @@ class PostgresExternalConversationTools:
 
     def historical_receipt(self, current, source, thread_id, admission):
         """Read an already terminal receipt under this provider's current grant."""
-        if (self._authorize_turn is None
+        if (not self._allow_historical_receipt
+                or self._authorize_turn is None
+                or current is None
+                or source is None
                 or any(getattr(current, key) != getattr(source, key) for key in (
                     "tenant_id", "installation_id", "principal_id", "conversation_id",
                     "project_id", "audience"))

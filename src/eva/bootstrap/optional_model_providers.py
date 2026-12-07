@@ -285,11 +285,28 @@ class OptionalConversationModel:
             except Exception:
                 proprioception_note = ""
 
-        if ctx["speaker_role"] == "gast":
+        if ctx["speaker_role"] in ("gast", "bekende"):
             avail = kwargs.get("available_actions")
             if avail is not None:
-                safe_guest_actions = tuple(a for a in avail if a == "memory_search")
+                safe_guest_actions = tuple(
+                    a for a in avail if a in ("memory_search", "search_personal_memory")
+                )
                 kwargs = {**kwargs, "available_actions": safe_guest_actions}
+        elif ctx["speaker_role"] == "familie_extern":
+            avail = kwargs.get("available_actions")
+            if avail is not None:
+                allowed_remote_family = {
+                    "memory_search",
+                    "search_personal_memory",
+                    "search_public_info",
+                    "list_telegram_contacts",
+                    "send_telegram_message",
+                    "record_human_understanding",
+                }
+                kwargs = {
+                    **kwargs,
+                    "available_actions": tuple(a for a in avail if a in allowed_remote_family),
+                }
 
         if not args:
             return args, kwargs
@@ -338,13 +355,18 @@ class OptionalConversationModel:
         from eva.application.voice_context import current_voice_context
 
         if (
-            current_voice_context() is not None
-            or turn.audience.kind != "private_person"
-            or not turn.conversation_id.startswith(("dashboard:", "telegram:", "whatsapp:"))
+            turn.audience.kind != "private_person"
+            or not turn.conversation_id.startswith(
+                ("dashboard:", "telegram:", "whatsapp:", "voice:", "household:")
+            )
         ):
             return self.baseline.generate(turn, *args, **kwargs)
 
         args, kwargs = self._prepare_household_and_pulse(turn, args, kwargs)
+        if current_voice_context() is not None or not turn.conversation_id.startswith(
+            ("dashboard:", "telegram:", "whatsapp:")
+        ):
+            return self.baseline.generate(turn, *args, **kwargs)
         state = self.control.settings.read()
         identifier = state["selected_id"]
         sub_candidate = self.control.settings.directory / "subscription-llm-state.json"

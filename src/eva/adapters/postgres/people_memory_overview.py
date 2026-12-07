@@ -610,9 +610,16 @@ class PostgresOwnerMemorySources:
                 if history_query is not None:
                     # A canonical private owner may use dashboard/voice; its
                     # Telegram alias must remain bound to the exact private chat.
-                    history_channels = sa.and_(data["principal_id"].astext == str(self._owner),
-                        sa.or_(data["conversation_id"].astext == f"dashboard:{self._binding}",
-                               data["conversation_id"].astext.startswith("voice:")))
+                    hist_convs = [
+                        data["conversation_id"].astext == f"dashboard:{self._binding}",
+                        data["conversation_id"].astext.startswith("voice:"),
+                    ]
+                    if alias is not None:
+                        hist_convs.append(data["conversation_id"].astext == alias)
+                    history_channels = sa.and_(
+                        data["principal_id"].astext == str(self._owner),
+                        sa.or_(*hist_convs),
+                    )
                     if alias is not None:
                         history_channels = sa.or_(history_channels, sa.and_(
                             data["principal_id"].astext == alias,
