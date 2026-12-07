@@ -732,6 +732,7 @@ def test_wizard_voice_verification_and_smart_home_conjuring_and_env(tmp_path: Pa
             "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_long_lived_test_token",
             "allow_effects": True,
             "skip_probe": True,
+            "family_calendar_entity": "calendar.eva_family",
         },
     )
     assert conn_res.status_code == 200
@@ -742,6 +743,23 @@ def test_wizard_voice_verification_and_smart_home_conjuring_and_env(tmp_path: Pa
     assert "EVA_HOME_ASSISTANT_EFFECTS_ENABLED=true" in env_text
     assert "EVA_HOME_ASSISTANT_EFFECT_ALLOWLIST=" in env_text
     assert "EVA_HOME_ASSISTANT_EFFECT_PRINCIPAL_SHA256_ALLOWLIST=" in env_text
+
+    assert "EVA_HOME_ASSISTANT_FAMILY_CALENDAR_ENTITY=calendar.eva_family" in env_text
+    assert client.get("/internal/v1/appliance/living/state").json()["channels"]["smart_home"]["family_calendar_entity"] == "calendar.eva_family"
+    path = "/internal/v1/appliance/living/smart-home/connect"
+    remote = TestClient(create_appliance_wizard_app(service), cookies=dict(client.cookies),
+                        headers={"host": "127.0.0.1:8765", "origin": "http://127.0.0.1:8765"},
+                        client=("192.168.53.55", 51000))
+    assert remote.post(path, json={"family_calendar_entity": "calendar.other"}).status_code == 403
+
+    def select(**selection):
+        return client.post(path, json={"url": "http://10.0.20.74:8123", "skip_probe": True, **selection})
+    assert select(family_calendar_entity="todo.shopping_list").status_code == 400
+    assert select(family_calendar_entity=None).status_code == 400
+    assert select().status_code == 200
+    assert "EVA_HOME_ASSISTANT_FAMILY_CALENDAR_ENTITY=calendar.eva_family" in (tmp_path / "runtime" / "runtime.env").read_text()
+    assert select(family_calendar_entity="").status_code == 200
+    assert "EVA_HOME_ASSISTANT_FAMILY_CALENDAR_ENTITY=" not in (tmp_path / "runtime" / "runtime.env").read_text()
 
     # Step 6: Completing wizard sets wizard_completed=True
     fin = client.post("/internal/v1/appliance/living/wizard-state", json={"completed": True})

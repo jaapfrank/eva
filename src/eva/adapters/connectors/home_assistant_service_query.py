@@ -12,8 +12,23 @@ import re
 import time
 from urllib.parse import urlsplit
 
+from eva.adapters.connectors.home_assistant_rooms import ha_http_request
 from eva.application.cancellation import check_cancellation
 from eva.application.conversation import ConversationConflict
+
+
+def ha_entity_is_readable(base_url: str, token: str, entity_id: str) -> bool:
+    """Check that the exact nominated Home Assistant entity exists, without fetching events."""
+    if not re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", entity_id):
+        return False
+    try:
+        status, _, value = ha_http_request(
+            base_url, token, "GET", f"/api/states/{entity_id}", timeout=2.0, max_bytes=16 * 1024,
+        )
+        state = json.loads(value)
+    except (OSError, ValueError):
+        return False
+    return status == 200 and isinstance(state, dict) and state.get("entity_id") == entity_id
 
 
 class InvalidTargetQuery(ConversationConflict):

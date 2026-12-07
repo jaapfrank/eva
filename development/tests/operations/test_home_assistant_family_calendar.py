@@ -100,3 +100,59 @@ def test_local_day_includes_all_day_and_overlapping_events():
     output = read_family_calendar(source, entity_id="calendar.shared", now=now, local_day=day, limit=5)
     assert [event["summary"] for event in output["events"]] == ["All day", "In progress"]
     assert output["truncated"] is False
+
+
+def test_selected_source_is_the_same_on_the_board_and_in_household_voice(tmp_path, monkeypatch):
+    from eva.operations.appliance_family_calendar_setup import update_family_calendar_env, validate_family_calendar_selection
+    from eva.operations.wall_dashboard import WallDashboardStore, build_wall_dashboard_snapshot
+
+    calls = []
+    a_calendar = b'[{"summary":"Muziekles","start":{"dateTime":"2026-12-05T16:00:00+01:00"},"end":{"dateTime":"2026-12-05T17:00:00+01:00"}}]'
+    board_rows = b'[{"entity_id":"calendar.private","state":"off"},{"entity_id":"calendar.fixture","state":"off"}]'
+
+    def source(method, path, timeout):
+        calls.append((method, path.split("?", 1)[0]))
+        if path == "/api/states":
+            return 200, board_rows
+        if path == "/api/states/calendar.fixture":
+            return 200, b'{"entity_id":"calendar.fixture","state":"off"}'
+        if path.startswith("/api/calendars/calendar.fixture?"):
+            return 200, a_calendar
+        pytest.fail(f"Not the selected family source: {method} {path}")
+
+    def setup_http(_url, _token, method, path, *, timeout, max_bytes):
+        status, data = source(method, path, timeout)
+        return status, {}, data
+
+    monkeypatch.setattr("eva.adapters.connectors.home_assistant_service_query.ha_http_request", setup_http)
+    chosen = validate_family_calendar_selection(
+        {"family_calendar_entity": "calendar.fixture"}, "http://homeassistant.local:8123", "fixture-credential",
+    )
+    env = {}
+    update_family_calendar_env(env, {"family_calendar_entity": chosen})
+    monkeypatch.setenv(FAMILY_CALENDAR_ENV, env[FAMILY_CALENDAR_ENV])
+    now = datetime.fromisoformat("2026-12-05T11:00:00+01:00")
+    board = build_wall_dashboard_snapshot(
+        store=WallDashboardStore(tmp_path / "wall.json"), family_board={},
+        ha_requester=source, now_local=now, family_calendar_entity=chosen,
+    )
+    voice = read_family_calendar(source, entity_id=configured_family_calendar_entity(), now=now)
+    assert [entry["title"] for entry in board["events"]] == ["Muziekles"]
+    assert [entry["summary"] for entry in voice["events"]] == ["Muziekles"]
+    assert calls == [
+        ("GET", "/api/states/calendar.fixture"), ("GET", "/api/states"),
+        ("GET", "/api/calendars/calendar.fixture"), ("GET", "/api/calendars/calendar.fixture"),
+    ]
+
+
+def test_family_calendar_selection_rejects_missing_or_mismatched_entity(monkeypatch):
+    from eva.operations.appliance_family_calendar_setup import validate_family_calendar_selection
+
+    for status, body in [(404, b"{}"), (200, b'{"entity_id":"calendar.someone_else"}')]:
+        monkeypatch.setattr("eva.adapters.connectors.home_assistant_service_query.ha_http_request",
+                            lambda *args, **kwargs: (status, {}, body))
+        with pytest.raises(ValueError, match="niet leesbaar"):
+            validate_family_calendar_selection(
+                {"family_calendar_entity": "calendar.fixture"},
+                "http://homeassistant.local:8123", "fixture-credential",
+            )

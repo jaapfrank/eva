@@ -70,10 +70,12 @@ from eva.operations.identity_pack_lifecycle import (
     IdentityPackLifecycleError,
     bootstrap_identity_authority,
 )
+from eva.operations.appliance_family_calendar_setup import home_assistant_connection_inputs, update_family_calendar_env
 from eva.operations.appliance_fastpath import (
     ApplianceFastPathEngine,
     LocalDutchWakeWordDaemon,
 )
+from eva.adapters.connectors.home_assistant_family_calendar import FAMILY_CALENDAR_ENV, configured_family_calendar_entity
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request
 from eva.operations.appliance_mcp_gateway import (
     UniversalIntegrationHub,
@@ -886,6 +888,7 @@ class ApplianceSetupService:
                     "enabled": bool(env_vals.get("EVA_HOME_ASSISTANT_URL")),
                     "url": env_vals.get("EVA_HOME_ASSISTANT_URL", "http://homeassistant.local:8123"),
                     "allow_effects": env_vals.get("EVA_HOME_ASSISTANT_EFFECTS_ENABLED", "false") == "true",
+                    "family_calendar_entity": configured_family_calendar_entity(env_vals.get(FAMILY_CALENDAR_ENV, "")) or "",
                     "verified": False,
                 },
                 "voice": {
@@ -2051,6 +2054,8 @@ class ApplianceSetupService:
                     HomeAssistantInstallerReadOnlyProbe(base_url=url)
                 except ValueError as exc:
                     raise ApplianceSetupError(f"ongeldige Home Assistant-URL: {exc}") from exc
+                if mod.get("url") != url:
+                    mod["family_calendar_entity"] = ""
                 mod["url"] = url
             mod["allow_effects"] = bool(payload.get("allow_effects", mod.get("allow_effects", False)))
             token = str(payload.get("token", "")).strip()
@@ -2740,6 +2745,7 @@ class ApplianceSetupService:
         sh_mod = mods["smart_home"]
         sh_tok_file = secrets_dir / "home-assistant-token"
         if sh_mod.get("enabled") and sh_tok_file.is_file():
+            update_family_calendar_env(env_vals, sh_mod)
             env_vals["EVA_HOME_ASSISTANT_URL"] = sh_mod["url"]
             env_vals["EVA_HOME_ASSISTANT_TOKEN_FILE"] = str(sh_tok_file)
             env_vals["EVA_HOME_ASSISTANT_API_ENABLED"] = "true"
@@ -2785,7 +2791,7 @@ class ApplianceSetupService:
         else:
             disabled_providers.append("home_assistant")
             for k in (
-                "EVA_HOME_ASSISTANT_URL",
+                FAMILY_CALENDAR_ENV, "EVA_HOME_ASSISTANT_URL",
                 "EVA_HOME_ASSISTANT_TOKEN_FILE",
                 "EVA_HOME_ASSISTANT_API_ENABLED",
                 "EVA_HOME_ASSISTANT_EFFECTS_ENABLED",
@@ -4603,6 +4609,7 @@ class ApplianceSetupService:
                     "secret_present": (self._secrets_dir() / "home-assistant-token").is_file(),
                     "health_status": self._probe_ha_health_cached(),
                     "lan_detected": self._probe_local_ha_reachable(),
+                    "family_calendar_entity": state["modules"]["smart_home"].get("family_calendar_entity", ""),
                 },
             },
             "organism": self._organism_stage_summary(guest_mode=is_guest_stage),
@@ -4880,28 +4887,20 @@ class ApplianceSetupService:
         }
 
     def connect_smart_home(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Validate Home Assistant token, discover entities, write runtime.env, and live-restart Living Core."""
-        url = str(payload.get("url") or "http://homeassistant.local:8123").strip().rstrip("/")
-        token = str(payload.get("token") or "").strip()
-        allow_effects = bool(payload.get("allow_effects", True))
-        skip_probe = bool(payload.get("skip_probe", False))
+        """Save the Home Assistant connection, including an explicit shared calendar choice."""
+        try:
+            url, token, eff_token, allow_effects, skip_probe, calendar = home_assistant_connection_inputs(
+                payload, self._secrets_dir() / "home-assistant-token", dry_run=self.dry_run_apply)
+        except ValueError as exc:
+            raise ApplianceSetupError(str(exc)) from exc
 
-        self.save_module(
-            "smart_home",
-            {
-                "enabled": True,
-                "url": url,
-                "token": token,
-                "allow_effects": allow_effects,
-            },
-        )
-        tok_path = self._secrets_dir() / "home-assistant-token"
-        if not tok_path.is_file():
-            raise ApplianceSetupError("plak eerst je Home Assistant Long-Lived Access Token")
-        eff_token = tok_path.read_text(encoding="utf-8").strip()
-
+        self.save_module("smart_home", {"enabled": True, "url": url, "token": token, "allow_effects": allow_effects})
         if not skip_probe:
             self.test_module("smart_home", {})
+        if calendar is not None:
+            state = self._load_state()
+            state["modules"]["smart_home"]["family_calendar_entity"] = calendar
+            self._save_state(state)
         self._ha_health_cache = None
 
         disc = (
@@ -9602,7 +9601,7 @@ class ApplianceSetupService:
                 ha_requester = _ha_req
 
         installation_name = str(state["profile"].get("installation_name") or "Eva thuis")
-        snap = build_wall_dashboard_snapshot(store=store, family_board=self._integration_hub().get_family_board(), ha_requester=ha_requester, installation_name=installation_name)
+        snap = build_wall_dashboard_snapshot(store=store, family_board=self._integration_hub().get_family_board(), ha_requester=ha_requester, installation_name=installation_name, family_calendar_entity=state["modules"]["smart_home"].get("family_calendar_entity") or "")
         snap["active_board"] = eff_slug
         snap["boards"] = boards_list
         snap["server_boot_id"] = self._server_boot_id

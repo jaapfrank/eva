@@ -26,7 +26,7 @@ _TIMEOUT_SECONDS = 2.0
 def configured_family_calendar_entity(explicit_entity: str | None = None) -> str | None:
     '''Return only an explicitly selected calendar from operator configuration.'''
     raw = os.environ.get(FAMILY_CALENDAR_ENV, "") if explicit_entity is None else explicit_entity
-    entity_id = raw.strip()
+    entity_id = raw.strip() if isinstance(raw, str) else ""
     if not _HOME_ASSISTANT_CALENDAR_ENTITY.fullmatch(entity_id):
         return None
     return entity_id
