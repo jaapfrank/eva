@@ -1,6 +1,7 @@
 """Upstream PydanticAI providers with explicit credentials and no SDK retries."""
 import asyncio
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 from pydantic_ai.models.wrapper import WrapperModel
 
 from eva.adapters.model.contracts import ConversationModelError
@@ -161,7 +162,8 @@ class OptionalBackend(WrapperModel):
         if row['model']!=self.row['model'] or row['endpoint']!=self.row['endpoint']:
             raise RuntimeError('model connection changed')
         values=dict(model_settings or {})
-        if self.row['kind']=='anthropic':
+        ep_host=(urlsplit(str(row.get('endpoint') or '')).hostname or '').lower()
+        if self.row['kind']!='openai_compatible' or ep_host!='api.openai.com':
             values={key:value for key,value in values.items() if not key.startswith('openai_')}
         values['max_tokens']=self.max_tokens
         return values

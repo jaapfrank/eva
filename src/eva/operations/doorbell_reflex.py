@@ -19,9 +19,11 @@ from eva.adapters.connectors.camera_snapshot_buffer import (
 from eva.adapters.model.holostage_vision import HoloStageVisionBridge
 from eva.application.biometric_presence import BiometricPresenceFusion
 from eva.application.household_head_settings import HouseholdHeadSettings
+from eva.contracts.embodiment import ActuatorIntent
 from eva.data_paths import model_provider_dir
 from eva.operations.appliance_fastpath import ha_invoke_service, ha_list_all_states
 from eva.operations.appliance_realtime_voice import synthesize_neural_dutch_mp3
+from eva.operations.embodiment_bus import EmbodimentBus, sanitize_embodiment_id
 from eva.operations.doorbell_tts_ring import (
     append_wall_proactive_alert as _append_wall_proactive_alert,
     detect_lan_ipv4 as _detect_lan_ipv4,
@@ -132,32 +134,52 @@ class DoorbellReflexController:
         clean = (text or "").strip()
         if not speaker_entity_id or not clean:
             return False
-        lan_ip = _detect_lan_ipv4()
-        if lan_ip:
-            try:
-                synth = self._tts_synth(clean)
-                if synth is not None and len(synth[0]) >= 256:
-                    audio_bytes, mime = synth
-                    ext = ".wav" if "wav" in mime else ".mp3"
-                    tok = stage_doorbell_tts_clip(audio_bytes, mime, mp_dir=self.mp_dir)
-                    media_url = f"http://{lan_ip}:{self.wizard_port}/internal/v1/appliance/doorbell-tts/{tok}{ext}"
-                    if ha_invoke_service(
-                        self.ha_url,
-                        self.ha_token,
-                        "media_player",
-                        "play_media",
-                        {"entity_id": speaker_entity_id, "media_content_id": media_url, "media_content_type": mime, "announce": True},
-                    ):
-                        return True
-            except Exception:
-                pass
-        return ha_invoke_service(
-            self.ha_url,
-            self.ha_token,
-            "tts",
-            "speak",
-            {"entity_id": tts_engine_id, "media_player_entity_id": speaker_entity_id, "message": clean, "language": "nl"},
+
+        def _play_doorbell_tts(_intent: dict[str, Any]) -> dict[str, Any]:
+            lan_ip = _detect_lan_ipv4()
+            if lan_ip:
+                try:
+                    synth = self._tts_synth(clean)
+                    if synth is not None and len(synth[0]) >= 256:
+                        audio_bytes, mime = synth
+                        ext = ".wav" if "wav" in mime else ".mp3"
+                        tok = stage_doorbell_tts_clip(audio_bytes, mime, mp_dir=self.mp_dir)
+                        media_url = f"http://{lan_ip}:{self.wizard_port}/internal/v1/appliance/doorbell-tts/{tok}{ext}"
+                        if ha_invoke_service(
+                            self.ha_url,
+                            self.ha_token,
+                            "media_player",
+                            "play_media",
+                            {"entity_id": speaker_entity_id, "media_content_id": media_url, "media_content_type": mime, "announce": True},
+                        ):
+                            return {"ok": True, "mode": "lan_neural"}
+                except Exception:
+                    pass
+            ok_ha = ha_invoke_service(
+                self.ha_url,
+                self.ha_token,
+                "tts",
+                "speak",
+                {"entity_id": tts_engine_id, "media_player_entity_id": speaker_entity_id, "message": clean, "language": "nl"},
+            )
+            return {"ok": bool(ok_ha), "mode": "ha_tts"}
+
+        from datetime import UTC, datetime
+        from uuid import uuid4
+
+        res = self._embodiment_bus(household_handler=_play_doorbell_tts).dispatch_intent(
+            ActuatorIntent(
+                intent_id=f"act_db_{uuid4().hex[:16]}",
+                created_at=datetime.now(UTC).replace(microsecond=0).isoformat(),
+                target_id=sanitize_embodiment_id(speaker_entity_id, fallback="doorbell_speaker"),
+                actuator_kind="doorbell_chime_tts",
+                action="speak_tts",
+                parameters={"text": clean[:400], "tts_engine_id": str(tts_engine_id or "tts.piper")[:80]},
+                safety_class="ambient",
+                requires_embodiment_driver=False,
+            )
         )
+        return bool(res.get("ok"))
 
     def _detect_courier_or_parcel(self, image_bytes: bytes, *, package_recent: bool = False) -> tuple[bool, str]:
         if package_recent:
@@ -189,6 +211,18 @@ class DoorbellReflexController:
             text=text,
             image_bytes=image_bytes,
         )
+
+    def _embodiment_bus(
+        self,
+        *,
+        household_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> EmbodimentBus:
+        rt = (
+            self.mp_dir.parent.parent
+            if self.mp_dir.name == "model-providers" and self.mp_dir.parent.name == "work"
+            else self.mp_dir
+        )
+        return EmbodimentBus(rt, household_handler=household_handler)
 
     def _dispatch_parallel(
         self,
@@ -257,17 +291,29 @@ class DoorbellReflexController:
                 pass
 
         recognized_face: dict[str, Any] | None = None
+        observed_faces: list[dict[str, Any]] = []
         if snap_bytes:
             try:
                 faces = self.face_store.analyze_image_bytes(snap_bytes).get("faces") or []
-                known = sorted([f for f in faces if f.get("status") == "known_candidate"], key=lambda x: int(x.get("similarity_ppm") or 0), reverse=True)
+                observed_faces = [f for f in faces if isinstance(f, dict)]
+                known = sorted([f for f in observed_faces if f.get("status") == "known_candidate"], key=lambda x: int(x.get("similarity_ppm") or 0), reverse=True)
                 if known:
                     recognized_face = known[0]
-                if faces:
-                    bio_faces: list[Any] = [{str(k): v for k, v in f.items() if k not in {"role", "member_id"}} for f in faces if isinstance(f, dict)]
+                if observed_faces:
+                    bio_faces: list[Any] = [{str(k): v for k, v in f.items() if k not in {"role", "member_id"}} for f in observed_faces]
                     self.biometrics.observe_camera_frame(source_id=topo["main_camera_id"] or "camera.voordeur", room_id="gang", faces=bio_faces)
             except Exception:
                 pass
+        try:
+            self._embodiment_bus().ingest_camera_frame(
+                source_id=(topo["main_camera_id"] or "camera.voordeur")[:128],
+                source_kind="doorbell_camera",
+                room_id="voordeur",
+                faces=observed_faces,
+                parcel_detected=bool(trigger_kind == "package" or topo["package_recent"]),
+            )
+        except Exception:
+            pass
 
         if recognized_face is not None and recognized_face.get("role") in {"gezinshoofd", "gezin"}:
             name = str(recognized_face.get("person_label") or "thuis")

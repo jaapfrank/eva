@@ -206,6 +206,7 @@ jobs:
             development/tests/application/test_unified_voice_biometrics_doorbell_191.py \
             development/tests/application/test_proactive_routes_music_aide2_192_193.py \
             development/tests/application/test_headless_ha_vault_import_lang_195.py \
+            development/tests/application/test_hybrid_local_brain_and_embodiment_196.py \
             development/tests/application/test_fast_smart_home_and_stage_show.py \
             development/tests/application/test_free_will.py \
             development/tests/bootstrap/test_initiative_quiet_delivery.py \

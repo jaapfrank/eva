@@ -1893,11 +1893,36 @@ def create_appliance_wizard_app(
         _require_session(request)
         return _call(service.living_stage_snapshot, base_origin=_request_origin(request))
 
+    def _record_living_sensory_turn(body: dict[str, Any]) -> None:
+        msg = str(body.get("text") or body.get("message") or "").strip()
+        if not msg:
+            return
+        try:
+            from eva.contracts.embodiment import SensorySourceKind
+            from eva.operations.embodiment_bus import EmbodimentBus, is_pre_llm_secret_command
+
+            if is_pre_llm_secret_command(msg):
+                return
+            rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
+            surf = str(body.get("surface") or body.get("source") or body.get("channel") or "").strip().lower()
+            src_kind: SensorySourceKind = "mobile_pocket" if "pocket" in surf else "wall_screen"
+            sp_match = body.get("speaker_match") if isinstance(body.get("speaker_match"), dict) else None
+            EmbodimentBus(rt_root).ingest_voice_utterance(
+                source_id=f"living_{src_kind}",
+                source_kind=src_kind,
+                transcript=msg[:2400],
+                room_id=str(body.get("room_id") or "woonkamer")[:64],
+                speaker_match=sp_match,
+            )
+        except Exception:
+            pass
+
     @app.post("/internal/v1/appliance/living/turn")
     async def post_living_turn(request: Request) -> JSONResponse:
         _require_session(request)
         _require_same_origin(request)
         body = await _read_json(request, max_bytes=524_288)
+        await asyncio.to_thread(_record_living_sensory_turn, body)
         return await _acall(service.handle_living_turn, body, base_origin=_request_origin(request))
 
     @app.post("/internal/v1/appliance/living/undo/{change_id}")
@@ -2235,6 +2260,39 @@ def create_appliance_wizard_app(
 
         rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
         return await _acall(HeadlessHaPairingService(rt_root).discover_flows)
+
+    @app.get("/internal/v1/appliance/living/hybrid-embodiment")
+    async def get_living_hybrid_embodiment(request: Request) -> JSONResponse:
+        _require_session(request)
+        _check_service_guest_unlocked()
+        from eva.operations.ha_headless_pairing import is_headless_ha_blocked
+        from eva.operations.local_cpu_brain_profile import build_hybrid_nervous_system_status
+
+        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
+        if await asyncio.to_thread(is_headless_ha_blocked, rt_root):
+            raise HTTPException(status_code=403, detail="Geblokkeerd tijdens gast-/visitemodus.")
+        want_probe = request.query_params.get("probe") == "1"
+        return await _acall(build_hybrid_nervous_system_status, rt_root, probe_local_llm=want_probe)
+
+    @app.post("/internal/v1/appliance/living/embodiment/estop")
+    async def post_living_embodiment_estop(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        from eva.operations.embodiment_bus import EmbodimentBus
+
+        body = await _read_json(request)
+        raw_engage = body.get("engage", True)
+        if not isinstance(raw_engage, bool):
+            raise HTTPException(status_code=400, detail="engage moet een boolean zijn.")
+        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
+        bus = EmbodimentBus(rt_root)
+        if raw_engage:
+            return await _acall(bus.engage_emergency_stop, str(body.get("reason") or "owner_estop"))
+        _check_service_guest_unlocked()
+        try:
+            return await _acall(bus.clear_emergency_stop)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @app.post("/internal/v1/appliance/living/ha-flows/pair")
     async def post_living_ha_flows_pair(request: Request) -> JSONResponse:
@@ -2711,6 +2769,7 @@ def create_appliance_wizard_app(
         _require_session(request)
         _require_same_origin(request)
         body = await _read_json(request, max_bytes=524_288)
+        await asyncio.to_thread(_record_living_sensory_turn, body)
         stream = service.stream_living_turn_ndjson(body, base_origin=_request_origin(request))
         return StreamingResponse(
             stream,
