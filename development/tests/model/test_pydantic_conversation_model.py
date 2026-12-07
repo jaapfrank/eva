@@ -2037,3 +2037,35 @@ def test_wire_places_reusable_instructions_before_turn_context(tmp_path, monkeyp
     )))
     # This fixture measures the raw instructions only, not the provider's cache.
     assert shared >= 1024, shared
+
+
+def test_wire_reuses_instruction_prefix_after_tool_without_dropping_the_receipt(tmp_path, monkeypatch):
+    from itertools import takewhile
+
+    from eva.adapters.model.pydantic_conversation import _input_tokenizer
+
+    monkeypatch.delenv("EVA_MODEL_PROVIDER_DIRECTORY", raising=False)
+    model, _, requests, _ = _phase_transport_adapter(
+        tmp_path, monkeypatch, [("final_answer", ("Test.",))],
+    )
+    turn = _turn("message:continue-from-source")
+    for receipt in (None, RECEIPT):
+        model.generate(turn, _identity(), _memory(), (), available_actions=(TOOL.name,),
+                       completed_action=receipt)
+    first, after = requests
+    tokenize = _input_tokenizer().encode_ordinary
+    shared = sum(1 for _ in takewhile(lambda pair: pair[0] == pair[1], zip(
+        tokenize(first["instructions"]), tokenize(after["instructions"]),
+    )))
+    assert shared >= 1024, shared
+    assert first["prompt_cache_key"] == after["prompt_cache_key"]
+    visible_tool_names = lambda request: {
+        tool["name"] for tool in request["tools"] if tool["type"] == "function"
+    }
+    assert visible_tool_names(first) == {TOOL.name, "search_personal_memory"}
+    assert visible_tool_names(after) == {TOOL.name}
+    inputs = [item for item in after["input"] if item.get("call_id") == CALL.call_id]
+    assert [item["type"] for item in inputs] == ["function_call", "function_call_output"]
+    assert inputs[0]["name"] == CALL.name
+    assert json.loads(inputs[1]["output"]) == RECEIPT.output
+    assert "Herhaal geen voltooide actie." in after["instructions"]
