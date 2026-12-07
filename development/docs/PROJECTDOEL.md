@@ -39,10 +39,9 @@ Eva wordt afgerond als een **kant-en-klaar "zet neer en het werkt"-product** voo
    - Lokale ONNX stem- en gezichtsherkenning (`ArcFace`) op camera's: herkent gezinsleden en bekende visite/buren bij naam, doet zichtbaar mee op muziek (`media_player.*`), en handelt pakketbezorgers zelfstandig af via de voordeurspeaker (*thuis* vs. *afwezig → schuur → "dankjewel!"* + foto op Telegram).
 3. **Onzichtbare techniek ("Headless Home Assistant" & Kluis-import, [#195](https://github.com/jaapfrank/eva/issues/195)):**
    - Home Assistant wordt niet gesloopt of herschreven, maar draait **volledig onzichtbaar onder de motorkap** als driver-laag voor 3.000+ apparaten. Gebruikers kiezen bij eerste start hun taal en koppelen apparaten via spraak/chat (*"Ik zie een Philips Hue bridge / P1-meter, druk even op de knop dan regel ik het"*), met bij ontbrekende inlog één versleuteld invulvak op het actieve scherm of import vanuit Bitwarden/Vaultwarden/1Password/LastPass naar `/kluis`.
-4. **Geen zware hardware-dwang & klaar voor een toekomstig robotlichaam ([#196](https://github.com/jaapfrank/eva/issues/196)):**
-   - **90% lokaal op een gewone processor (€0, geen dure GPU nodig):** wake-word, STT, 1 vaste stem, stembiometrie, camera-gezichtsherkenning en huisreflexen draaien lokaal.
-   - **10% verwisselbare denk-/bouwstekker:** zonder lock-in te gebruiken met lokaal `Ollama` (gratis offline basis) of een gekozen taalmodel voor diepe humor en `AIDE²`-zelfbouw, zonder stilzwijgende betaalde API-kosten.
-   - Strikte scheiding **Zintuigen-in → Één Eva-brein → Actuatoren-uit**, zodat ditzelfde brein ná afronding van Stap 1–5 zonder herbouw een fysiek robot-onderstel kan aansturen.
+4. **Eerst betrouwbaar met online modellen:**
+   - Maak de bestaande ChatGPT- en andere online modelroutes betrouwbaar voor chat, spraak en gekoppelde diensten. Houd de modelkeuze expliciet en voorkom stilzwijgende betaalde API-routes.
+   - Bestaande lokale audio- en privacyfuncties blijven behouden. Een aparte CPU-basismodus en een robotinterface vallen buiten de huidige scope.
 5. **Verbod op koersafwijking ("oja dat kan ook!"):**
    - Geen nieuwe talen, databases of frameworks meer introduceren voor bestaande onderdelen: **Hindsight blijft** het geheugen, **Home Assistant blijft** de onzichtbare driver-laag, **Rust blijft** beperkt tot altijd-aan audio/edge (`eva-edge-rs`), en monolieten mogen 0 regels groeien. De enige uitvoeringsvolgorde ligt vast in anker-issue [#194](https://github.com/jaapfrank/eva/issues/194) en [Project #1](https://github.com/users/jaapfrank/projects/1/views/1).
 

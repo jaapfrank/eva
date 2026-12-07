@@ -125,20 +125,20 @@ MODEL_PROVIDER_PRESETS: tuple[dict[str, object], ...] = (
     {
         'preset_id': 'ollama_local',
         'kind': 'openai_compatible',
-        'label': 'Ollama (100% Lokaal op CPU · €0, geen API-sleutel nodig)',
-        'default_model': 'qwen2.5:7b',
+        'label': 'Ollama (Optioneel Lokaal · Geen API-sleutel nodig)',
+        'default_model': 'qwen2.5:14b',
         'default_endpoint': 'http://host.docker.internal:11434/v1',
         'requires_api_key': False,
-        'hint_nl': 'Draait lokaal in Basismodus op gewone CPU (8–16 GB RAM, geen GPU of sleutel nodig; gebruik op host http://127.0.0.1:11434/v1).',
+        'hint_nl': 'Optioneel lokaal draaien zonder API-sleutel wanneer Ollama op je systeem draait.',
     },
     {
         'preset_id': 'lmstudio_local',
         'kind': 'openai_compatible',
-        'label': 'llama.cpp / LM Studio (100% Lokaal op CPU · €0, geen API-sleutel nodig)',
-        'default_model': 'qwen2.5-7b-instruct-q4_k_m',
+        'label': 'LM Studio / llama.cpp (Optioneel Lokaal · Geen API-sleutel nodig)',
+        'default_model': 'local-model',
         'default_endpoint': 'http://host.docker.internal:1234/v1',
         'requires_api_key': False,
-        'hint_nl': 'Lokale OpenAI-compatibele CPU-server zonder GPU (llama.cpp op 127.0.0.1:8081/v1 of LM Studio op poort 1234).',
+        'hint_nl': 'Optioneel lokale OpenAI-server (LM Studio op poort 1234 of llama.cpp op poort 8080).',
     },
 )
 
