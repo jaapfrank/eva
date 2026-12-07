@@ -100,12 +100,10 @@ class VaultProtocolsMixin:
                 raise ValueError(f"CalDAV HTTP {st}")
             return {"ok": True, "uid": uid, "summary_nl": f"Afspraak '{summary}' toegevoegd."}
         days = 1 if op == "today" else int(params.get("days") or 14)
-        st, _, raw = self._http_request(base_url, "GET", base_url, headers=hdrs, verify_tls=vtls)
-        from eva.operations.personal_calendar_routes import parse_ics_events
+        from eva.operations.mcp_plugins.vault_calendar_read import read_vault_calendar
 
-        ics_txt = raw.decode("utf-8", errors="replace") if st == 200 else ""
-        events = parse_ics_events(ics_txt, now=datetime.now(UTC), days=max(1, min(days, 90)), limit=30)
-        return {"ok": st < 400, "events": events, "summary_nl": f"Agenda ({len(events)} afspraken)."}
+        return read_vault_calendar(self._http_request, url=base_url, ics_feed=auth_mode == "ics_url",
+                                   headers=hdrs, verify_tls=vtls, now=datetime.now(UTC), days=max(1, min(days, 90)))
 
     def _exec_email(self, sid: str, cfg: dict[str, Any], op: str, params: dict[str, Any]) -> dict[str, Any]:
         if op not in {"inbox_summary", "search", "read_message", "send_email"}:
