@@ -5,13 +5,12 @@
 _ALWAYS_VISIBLE_APPLIANCE_TOOLS = frozenset(
     {
         "discover_tools",
-        "discover_network_and_vault",
-        "request_owner_connection",
         "use_vault_service",
+        "beheer_gezinsbord",
+        "beheer_wandscherm",
+        "maak_en_publiceer_creatie",
         "build_and_run_capability",
         "beheer_gezins_kennisbank",
-        "voer_systeem_en_engineering_uit",
-        "aide2_zelfontwikkeling_en_herstel",
     }
 )
 

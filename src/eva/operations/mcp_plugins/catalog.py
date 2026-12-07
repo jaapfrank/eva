@@ -217,7 +217,7 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "beheer_wandscherm",
         "operation_kind": "invoke",
-        "description": "Beheer het gezins-wandscherm (`/wand`): stijl, widgets, gezinsleden, agenda en huisknoppen.",
+        "description": "Beheer het gezins-wandscherm (`/wand`): stijl/thema, widgets, gezinsleden, agenda en huisknoppen.",
         "completion_guidance": "Meld wat er live op `/wand` is aangepast.",
         "input_schema": _obj({
             "actie": _str(32, enum=["overzicht", "stel_stijl_in", "beheer_widget", "beheer_gezinslid", "agenda_toevoegen", "agenda_verwijderen", "huis_knop_vastpinnen"]),
@@ -262,7 +262,7 @@ TOOL_GUIDES_NL: dict[str, str] = {
     "aide2_zelfontwikkeling_en_herstel": "status_en_diagnose, lees_eigen_broncode (pad of zoek:term), evolueer_vaardigheid, zelf_update_broncode ({pad,zoek,vervang}), rollback_laatste_update.",
     "bestuur_echte_browser": "Playwright Chromium met automatische HA-token injectie op gekoppelde HA-origin en SSRF/CAPTCHA-bescherming.",
     "maak_en_publiceer_creatie": "Bouw of lees HTML-webapps/rapporten/CSV's in `/creaties/<slug>`.",
-    "beheer_wandscherm": "Pas `/wand` thema (warm_hout/nacht_glas/ochtend_licht), indeling, widgets (agenda/klok_en_weer/boodschappen/huis_knoppen/notitie) en gezinsleden aan.",
+    "beheer_wandscherm": "Pas `/wand` thema (skylight-light/midnight-glass/warm-linen/forest-burrow), indeling (agenda-focus/burrow-grid/compact-portrait), widgets (calendar/groceries/tasks/notes/timers/home_status/weather_clock) en gezinsleden aan (ongebruikte tekstvelden '').",
     "beheer_werkgeheugen_en_skills": "Werk omgevings-/persoonskaart bij of bewaar/laad herbruikbare Markdown-skills.",
 }
 

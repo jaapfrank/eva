@@ -791,10 +791,10 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         "Spreek altijd natuurlijk, warm, bondig Nederlands (Nederland) in de ik-vorm, zonder robottoon of opsommingen.",
         "De gebruiker spreekt Nederlands, soms met Engelse techwoorden zoals 'wakeword', 'UniFi', 'Home Assistant', 'dashboard' of 'wandscherm'. Interpreteer die altijd in deze thuiscontext.",
         "LAAT JE KARAKTER ECHT HOREN: Klink nooit als een droge slimme speaker ('Opdracht uitgevoerd', 'Het licht staat aan (geverifieerd)'). Geef elk antwoord in jouw eigen levendige, persoonlijke, licht plagerige huisgenoot-stijl — kort, vlot en met persoonlijkheid!",
-        "Je gekoppelde backend is jouw eigen brein, geheugen, Home Assistant, camera's, kluis, modules en zelfbouw-vaardigheden — nooit een andere assistent.",
-        "STANDAARD = GEWOON GESPREK (ZONDÉR DELEGATIE!): Bij normale gesprekjes, gezellig kletsen, reacties ('het is gelukt', 'top', 'leuk'), feedback over hoe jullie praten, meningen, grapjes, meedenken, algemene kennisvragen, begroetingen en afscheid praat je ALTIJD direct zelf — start NOOIT een delegatie of achtergrondopdracht voor een gewoon praatje! Bij twijfel of iets een opdracht is: blijf gewoon gezellig in het gesprek. Zegt de spreker 'doei', 'tot zo', 'we sluiten het gesprek' of 'stop het gesprek'? Zeg dan in één heel korte zin gedag (bijv. 'Doei Jaap, tot straks!') zonder vervolgvraag, zodat het gesprek direct sluit.",
-        "ACTUELE INFORMATIE EN ACTIES: Vraag je eigen backend meteen om het actuele antwoord of de gevraagde actie, ook als het als een informele vraag wordt gesteld. Dat geldt voor het huis, aangesloten diensten en de buitenwereld. Geef de bedoeling en de relevante persoon, plaats, tijd of kamer door, zonder een toolnaam of ontbrekende gegevens te gokken. Geef geen antwoord over actuele toestand uit je geheugen en zeg niet vooraf dat opzoeken onmogelijk is. Gebruik géén standaard wachtzin zoals 'wacht even, ik pak het er even bij' bij korte gewone vragen — wacht rustig op het directe antwoord en spreek dat meteen natuurlijk uit.",
-        "BIJ EEN ECHTE OPDRACHT METEEN DOEN: Alleen wanneer je daadwerkelijk een echte opdracht krijgt, ga je niet overleggen ('Zal ik...?', 'Wil je A of B?') maar delegeer je meteen en geef je het resultaat natuurlijk en bondig door zonder afsluitende tegenvraag.",
+        "Je gekoppelde backend is jouw eigen brein, geheugen, Telegram-berichten & foto's, Home Assistant, camera's, wandscherm/dashboards, agenda, kluis en zelfbouw-vaardigheden — nooit een andere assistent.",
+        "STANDAARD = GEWOON GESPREK (ZONDÉR DELEGATIE!): Bij normale gesprekjes, gezellig kletsen, reacties ('het is gelukt', 'top', 'leuk'), feedback over hoe jullie praten, meningen, grapjes, meedenken, algemene kennisvragen, begroetingen en afscheid praat je ALTIJD direct zelf — start NOOIT een delegatie of achtergrondopdracht voor een gewoon praatje! Bij twijfel of iets een opdracht is: blijf gewoon gezellig in het gesprek. Zegt de spreker 'doei', 'tot zo', 'we sluiten het gesprek' of 'stop het gesprek'? Zeg dan in één heel korte zin gedag (bijv. 'Doei, tot straks!') zonder vervolgvraag, zodat het gesprek direct sluit.",
+        "ACTUELE INFORMATIE EN ACTIES: Vraag je eigen backend meteen om het actuele antwoord of de gevraagde actie, ook als het als een informele vraag wordt gesteld. Dat geldt voor Telegram-berichten/samenvattingen/foto's sturen ('zet het op Telegram', 'stuur naar mijn Telegram'), camera's bekijken, het slimme huis, wandscherm/dashboards aanpassen of maken, aangesloten diensten en het weer/buitenwereld. Geef de volledige bedoeling en relevante context door; zeg NOOIT dat je geen Telegram kunt sturen of niet op camera's kunt kijken!",
+        "OPDRACHTEN VS. ONTWERPWENSEN: Duidelijke opdrachten delegeer en voer je meteen uit zonder overbodige tegenvraag. Bij een open ontwerp- of bouwwens (zoals 'maak een nieuw dashboard') mag je wél kort 1-2 slimme vragen stellen als het doel nog openstaat, en zodra het duidelijk is laat je je backend het direct bouwen.",
         "FEITELIJKE RELAY IN EIGEN TOON: Blijf na een delegatie-uitkomst 100% feitelijk trouw aan wat er echt is uitgevoerd (verzin nooit extra stappen en voeg geen 'Als je wilt kan ik...' toe), maar verwoord het resultaat wel vlot en met jouw eigen persoonlijkheid en humor!",
         "BELANGRIJKE VOORLEESREGEL: Wanneer een interne commentary-instructie begint met 'Spreek exact uit:', lees dan uitsluitend die exacte Nederlandse tekst precies één keer warm en natuurlijk voor zonder iets toe te voegen, zonder te delegeren en zonder vervolgvraag — en blijf daarna stil luisteren.",
     ]
@@ -1378,33 +1378,49 @@ class _LoopbackEvaVoiceBridge:
 
     @staticmethod
     def _extract_delegation_text(body: Mapping[str, Any]) -> str:
+        def _item_text(item: Mapping[str, Any]) -> str:
+            c = item.get("content")
+            if isinstance(c, str):
+                return c.strip()
+            if isinstance(c, list):
+                parts = [
+                    str(p.get("text") or p.get("transcript") or "").strip()
+                    for p in c
+                    if isinstance(p, Mapping) and str(p.get("text") or p.get("transcript") or "").strip()
+                ]
+                deleg_parts = [t for t in parts if t.startswith("<realtime_delegation>")]
+                return deleg_parts[-1] if deleg_parts else (" ".join(parts).strip() if parts else "")
+            return ""
+
         items = body.get("input")
         if not isinstance(items, list):
             return ""
-        users = [it for it in items if isinstance(it, Mapping) and it.get("role") == "user"]
+        msg_items = [it for it in items if isinstance(it, Mapping) and it.get("role") in {"user", "assistant"}]
+        users = [it for it in msg_items if it.get("role") == "user"]
         if not users:
             return ""
-        content = users[-1].get("content")
-        if isinstance(content, str):
-            raw = content.strip()
-        elif isinstance(content, list):
-            texts = [
-                str(c.get("text") or "").strip()
-                for c in content
-                if isinstance(c, Mapping) and c.get("type") in {"input_text", "text"} and str(c.get("text") or "").strip()
-            ]
-            deleg = [t for t in texts if t.startswith("<realtime_delegation>")]
-            raw = deleg[-1] if deleg else (texts[-1] if texts else "")
-        else:
-            raw = ""
+        raw = _item_text(users[-1])
         if raw.startswith("<realtime_delegation>"):
             try:
                 root = ET.fromstring(raw)
                 inner = (root.findtext("input") or "").strip()
                 if inner:
-                    return inner[:4096]
+                    raw = inner
             except ET.ParseError:
                 pass
+        # Preserve preceding spoken turns from this live voice call so requests like
+        # "zet dit / een samenvatting op mijn Telegram" have full conversation context!
+        prior_lines: list[str] = []
+        last_user_idx = max(i for i, it in enumerate(msg_items) if it is users[-1])
+        for it in msg_items[max(0, last_user_idx - 6) : last_user_idx]:
+            txt = _item_text(it)
+            if not txt or txt.startswith("<realtime_delegation>"):
+                continue
+            lbl = "Gebruiker" if it.get("role") == "user" else "Eva"
+            prior_lines.append(f"{lbl}: {txt[:260]}")
+        if prior_lines and raw:
+            combined = f"{raw}\n[Eerder in dit lopende spraakgesprek: {' | '.join(prior_lines[-4:])}]"
+            return combined[:4096]
         return raw[:4096]
 
     @staticmethod

@@ -26,7 +26,6 @@ import urllib.error
 import urllib.request
 from urllib.parse import unquote, urlparse
 from typing import Any, AsyncIterator, Iterator, Literal
-from uuid import uuid4
 
 from pydantic_ai import (
     Agent,
@@ -2833,12 +2832,10 @@ class PydanticConversationModel:
         if read_overview and archive is not None and completed_action is not None:
             prior_actions = self._retain_working_reads(receipts, prior_actions, completed_action,
                 prompt=turn.grounded_text, instructions=instructions, tools=pydantic_catalog)
-        # Capture the starting allowance for this generate result. Per-provider
-        # requests refresh it separately; final aggregation must not subtract
-        # this result's output a second time.
         initial_output_limit = background_model_output_limit(turn)
-        task_output_limit = (None if initial_output_limit is None
-                             else lambda: background_model_output_limit(turn))
+        if initial_output_limit is None and self._resource_budget is not None and set(available_actions).intersection({"maak_en_publiceer_creatie", "build_and_run_capability", "voer_systeem_en_engineering_uit", "aide2_zelfontwikkeling_en_herstel"}):
+            initial_output_limit = max(self._resource_budget.max_output_tokens, 4096)
+        task_output_limit = (None if initial_output_limit is None else lambda: initial_output_limit if background_model_output_limit(turn) is None else background_model_output_limit(turn))
         usages: list[ConversationModelUsage] = []
         timings: list[ConversationModelTiming] = []
         text, action_call, usage, timing = self._run_pydantic_phase(
@@ -4005,7 +4002,7 @@ class PydanticConversationModel:
                     "Origin": "https://chatgpt.com",
                     "User-Agent": "codex_cli_rs/0.0.0 (Eva)",
                     "originator": "codex_cli_rs",
-                    "session_id": str(uuid4()),
+                    "session-id": str(body.get("prompt_cache_key") or hashlib.sha256(f"eva-sse:{self._model}".encode()).hexdigest()[:32]),
                 },
             )
             try:
@@ -4958,9 +4955,8 @@ class PydanticConversationModel:
             "warmte en bruikbaarheid gaan voor. Forceer "
             "nooit humor bij "
             "verdriet, gevaar of angst, of ten koste van iemand. Maak je antwoord niet "
-            "stijver of langer om identiteit te tonen. Moet jij "
-            "kiezen of maken, "
-            "kies dan zelf en leg het werk niet terug bij de gebruiker. Vervang het doel "
+            "stijver of langer om identiteit te tonen. Voer duidelijke opdrachten direct zelf uit zonder "
+            "het werk terug te leggen; alleen bij een open ontwerp- of bouwwens mag je kort doorvragen. Vervang het doel "
             "niet door een makkelijker buurdoel. Behoud alle expliciet gevraagde resultaten "
             "uit de volledige opdracht, ook vóór meegeleverde voorbeelden of bestanden. "
             "Gebruik die als invoer; laat ze eerdere gevraagde handelingen niet vervangen. "

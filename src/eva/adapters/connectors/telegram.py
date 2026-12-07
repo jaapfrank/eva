@@ -26,7 +26,7 @@ from aiogram.exceptions import (
     TelegramNotFound,
     TelegramUnauthorizedError,
 )
-from aiogram.methods import SendDocument
+from aiogram.methods import SendDocument, SendPhoto
 from aiogram.types import BufferedInputFile, User
 
 from eva.application.free_will import ProactiveExpressionClaim
@@ -85,11 +85,27 @@ class _EvaAiogramSession(AiohttpSession):
         timeout_seconds: float,
         maximum_response_bytes: int = 1_048_576,
         document: tuple[str, bytes] | None = None,
+        photo: tuple[str, bytes] | None = None,
     ) -> object:
         session = await self.create_session()
         url = self.api.api_url(token=bot.token, method=method_name)
         req_timeout = ClientTimeout(total=timeout_seconds)
-        if document is not None:
+        if photo is not None:
+            filename, content = photo
+            if method_name != "sendPhoto" or not content or len(content) > 5_242_880:
+                raise ValueError("Telegram photo upload is invalid")
+            reply_params = payload.get("reply_parameters")
+            photo_method = SendPhoto(
+                chat_id=str(payload["chat_id"]),
+                photo=BufferedInputFile(content, filename=filename or "camera.jpg"),
+                caption=str(payload["caption"])[:1024] if payload.get("caption") else None,
+                reply_parameters=reply_params,  # type: ignore[arg-type]
+            )
+            post_kwargs: dict[str, Any] = {
+                "data": self.build_form_data(bot=bot, method=photo_method),
+                "timeout": req_timeout,
+            }
+        elif document is not None:
             filename, content = document
             if (
                 method_name != "sendDocument"
@@ -109,7 +125,7 @@ class _EvaAiogramSession(AiohttpSession):
                 ),
                 reply_parameters=reply_params,  # type: ignore[arg-type]
             )
-            post_kwargs: dict[str, Any] = {
+            post_kwargs = {
                 "data": self.build_form_data(bot=bot, method=doc_method),
                 "timeout": req_timeout,
             }
@@ -552,6 +568,7 @@ class TelegramBotApiAdapter:
         timeout_seconds: float | None = None,
         maximum_response_bytes: int = 1_048_576,
         document: tuple[str, bytes] | None = None,
+        photo: tuple[str, bytes] | None = None,
     ) -> object:
         if type(maximum_response_bytes) is not int or not 1 <= maximum_response_bytes <= 1_048_576:
             raise ValueError("Telegram response bound is invalid")
@@ -565,6 +582,7 @@ class TelegramBotApiAdapter:
                 timeout_seconds=eff_timeout,
                 maximum_response_bytes=maximum_response_bytes,
                 document=document,
+                photo=photo,
             )
         finally:
             await bot.session.close()
@@ -577,6 +595,7 @@ class TelegramBotApiAdapter:
         timeout_seconds: int | float | None = None,
         maximum_response_bytes: int = 1_048_576,
         document: tuple[str, bytes] | None = None,
+        photo: tuple[str, bytes] | None = None,
     ) -> object:
         if type(maximum_response_bytes) is not int or not 1 <= maximum_response_bytes <= 1_048_576:
             raise ValueError("Telegram response bound is invalid")
@@ -588,6 +607,10 @@ class TelegramBotApiAdapter:
                 or len(content) > 65_536
             ):
                 raise ValueError("Telegram document upload is invalid")
+        if photo is not None:
+            filename, content = photo
+            if method != "sendPhoto" or not content or len(content) > 5_242_880:
+                raise ValueError("Telegram photo upload is invalid")
         return _run_coro_sync(
             lambda: self._async_call(
                 method,
@@ -595,8 +618,49 @@ class TelegramBotApiAdapter:
                 timeout_seconds=timeout_seconds,
                 maximum_response_bytes=maximum_response_bytes,
                 document=document,
+                photo=photo,
             )
         )
+
+    def send_photo_bytes(
+        self,
+        chat_id: str,
+        *,
+        filename: str,
+        raw_bytes: bytes,
+        caption: str | None = None,
+        reply_to_message_id: int | None = None,
+    ) -> str:
+        clean_chat = str(chat_id or "").strip()
+        if not clean_chat or clean_chat.startswith("-") or not clean_chat.isdigit():
+            raise ValueError("Telegram photo destination must be a verified private chat")
+        payload: dict[str, object] = {"chat_id": clean_chat}
+        if caption and caption.strip():
+            payload["caption"] = caption.strip()[:1024]
+        if isinstance(reply_to_message_id, int) and reply_to_message_id >= 1:
+            payload["reply_parameters"] = {
+                "message_id": reply_to_message_id,
+                "allow_sending_without_reply": True,
+            }
+        result = self._call(
+            "sendPhoto",
+            payload,
+            timeout_seconds=max(10.0, float(self._timeout)),
+            maximum_response_bytes=131_072,
+            photo=(filename or "camera.jpg", raw_bytes),
+        )
+        if not isinstance(result, dict):
+            raise RuntimeError("Telegram sendPhoto receipt is invalid")
+        msg_id = result.get("message_id")
+        chat = result.get("chat")
+        if (
+            type(msg_id) is not int
+            or msg_id < 1
+            or not isinstance(chat, dict)
+            or str(chat.get("id")) != clean_chat
+        ):
+            raise RuntimeError("Telegram sendPhoto receipt does not match recipient")
+        return f"telegram:{clean_chat}:{msg_id}"
 
     def call_envelope(
         self,

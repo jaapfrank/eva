@@ -27,6 +27,27 @@ Alle extra integraties zijn **100% modulair en optioneel**:
 
 ---
 
+## Noordster, Productvisie & Harde Koersvergrendeling ([#194](https://github.com/jaapfrank/eva/issues/194))
+
+Eva wordt afgerond als een **kant-en-klaar "zet neer en het werkt"-product** voor gewone huishoudens én als één levende, grappige, eerlijke huisgenoot zonder losse deelbreinen:
+
+1. **Één Eva — één brein, één doorlopend gesprek per persoon, één vaste stem overal ([#73](https://github.com/jaapfrank/eva/issues/73), [#77](https://github.com/jaapfrank/eva/issues/77)):**
+   - Geen zes tussenbreinen, geen twee verschillende stemmen en geen kanaalmuren: elke actie (*"zet dit / deze camerafoto op mijn Telegram"*, *"kijk op de camera"*, *"maak of pas het dashboard aan"*, huisbediening) werkt identiek vanaf spraak, `/wand`, 3D Stage, Eva Pocket én Telegram.
+   - Bij eenduidige opdrachten voert Eva direct uit zonder gezeur; bij open bouwwensen (*"maak een nieuw dashboard"*) stelt ze eerst 1–2 slimme vragen en bouwt het daarna echt af (`AIDE²`, [#193](https://github.com/jaapfrank/eva/issues/193)).
+2. **Hele gezin, familie op afstand & bekende visite ([#190](https://github.com/jaapfrank/eva/issues/190), [#191](https://github.com/jaapfrank/eva/issues/191), [#192](https://github.com/jaapfrank/eva/issues/192)):**
+   - Één `PersonDirectory` (UUID per persoon) met 1-klik Telegram-uitnodigingen voor gezinsleden in huis én familie elders (zoals een ouder in een andere woonplaats: eigen woonadres, eigen weer, eigen agenda en automatische vertrekroutes naar afspraken, **0% toegang** tot het huis van de eigenaar).
+   - Lokale ONNX stem- en gezichtsherkenning (`ArcFace`) op camera's: herkent gezinsleden en bekende visite/buren bij naam, doet zichtbaar mee op muziek (`media_player.*`), en handelt pakketbezorgers zelfstandig af via de voordeurspeaker (*thuis* vs. *afwezig → schuur → "dankjewel!"* + foto op Telegram).
+3. **Onzichtbare techniek ("Headless Home Assistant" & Kluis-import, [#195](https://github.com/jaapfrank/eva/issues/195)):**
+   - Home Assistant wordt niet gesloopt of herschreven, maar draait **volledig onzichtbaar onder de motorkap** als driver-laag voor 3.000+ apparaten. Gebruikers kiezen bij eerste start hun taal en koppelen apparaten via spraak/chat (*"Ik zie een Philips Hue bridge / P1-meter, druk even op de knop dan regel ik het"*), met bij ontbrekende inlog één versleuteld invulvak op het actieve scherm of import vanuit Bitwarden/Vaultwarden/1Password/LastPass naar `/kluis`.
+4. **Geen zware hardware-dwang & klaar voor een toekomstig robotlichaam ([#196](https://github.com/jaapfrank/eva/issues/196)):**
+   - **90% lokaal op een gewone processor (€0, geen dure GPU nodig):** wake-word, STT, 1 vaste stem, stembiometrie, camera-gezichtsherkenning en huisreflexen draaien lokaal.
+   - **10% verwisselbare denk-/bouwstekker:** zonder lock-in te gebruiken met lokaal `Ollama` (gratis offline basis) of een gekozen taalmodel voor diepe humor en `AIDE²`-zelfbouw, zonder stilzwijgende betaalde API-kosten.
+   - Strikte scheiding **Zintuigen-in → Één Eva-brein → Actuatoren-uit**, zodat ditzelfde brein ná afronding van Stap 1–5 zonder herbouw een fysiek robot-onderstel kan aansturen.
+5. **Verbod op koersafwijking ("oja dat kan ook!"):**
+   - Geen nieuwe talen, databases of frameworks meer introduceren voor bestaande onderdelen: **Hindsight blijft** het geheugen, **Home Assistant blijft** de onzichtbare driver-laag, **Rust blijft** beperkt tot altijd-aan audio/edge (`eva-edge-rs`), en monolieten mogen 0 regels groeien. De enige uitvoeringsvolgorde ligt vast in anker-issue [#194](https://github.com/jaapfrank/eva/issues/194) en [Project #1](https://github.com/users/jaapfrank/projects/1/views/1).
+
+---
+
 ## Kwaliteits- & Veiligheidsmaatstaf
 
 Een functie telt pas als afgerond wanneer deze op een daadwerkelijk draaiende installatie gezond door `check_live_eva_reality.py` én de geautomatiseerde testsuites komt, met behoud van persoonsgrenzen, stopbediening, intrekking van rechten, idempotente externe uitvoering en schone back-up/herstel-ondersteuning. Actuele ontwikkelstappen worden centraal bijgehouden in [GitHub Issues](https://github.com/jaapfrank/eva/issues); de technische grenzen staan in [ARCHITECTUUR.md](ARCHITECTUUR.md).

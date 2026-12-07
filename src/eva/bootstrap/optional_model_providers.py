@@ -262,23 +262,14 @@ class OptionalConversationModel:
                 "Deze koppeling is momenteel gepauzeerd door het gezinshoofd."
             )
 
-        ode_note = ""
         if ctx["speaker_role"] in ("gezinshoofd", "gezin"):
             try:
                 from eva.application.living_entity_pulse import LivingEntityPulseEngine
 
-                pulse_engine = LivingEntityPulseEngine.get()
-                snap = pulse_engine.record_turn(
+                LivingEntityPulseEngine.get().record_turn(
                     principal_id=turn.principal_id,
                     user_text=turn.text,
                     display_name=ctx["speaker_name"],
-                )
-                ode = snap.liquid_ode
-                ode_note = (
-                    f"Continue Liquid-tijdskern (dx/dt): alertheid={ode.state.get('arousal', 0.5):.2f}, "
-                    f"sociale afstemming={ode.state.get('social_attunement', 0.6):.2f}, "
-                    f"huisrust={ode.state.get('home_proprioception', 0.85):.2f} "
-                    f"(τ_eff={ode.mean_tau_seconds}s)."
                 )
             except Exception:
                 pass
@@ -315,7 +306,7 @@ class OptionalConversationModel:
             except Exception:
                 pass
 
-        extra_notes = [n for n in (ctx["self_context_note"], ode_note, proprioception_note) if n]
+        extra_notes = [n for n in (ctx["self_context_note"], proprioception_note) if n]
         if extra_notes:
             existing_sc = tuple(kwargs.get("self_context") or ())
             kwargs = {**kwargs, "self_context": (*existing_sc, *extra_notes)}
@@ -448,7 +439,7 @@ class OptionalConversationModel:
         except Exception:
             return self.baseline.generate(turn, *args, **kwargs)
         selected_provider = sub_state.get("selected_provider", "openai_codex")
-        auto_fallback = bool(sub_state.get("auto_fallback", True))
+        auto_fallback = bool(sub_state.get("auto_fallback", False))
         settings_state = state if state is not None else self.control.settings.read()
 
         preferred_kind = (

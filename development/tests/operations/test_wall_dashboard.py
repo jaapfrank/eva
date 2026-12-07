@@ -460,3 +460,153 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
         "Nou, het wakeword lijkt niet te werken.",
     ):
         assert ApplianceFastPathEngine._parse_natural_light_command(non_cmd.lower()) is None
+
+
+def test_slice1_unified_eva_dashboard_aliases_voice_context_and_cross_channel_photo(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from datetime import UTC
+    from types import SimpleNamespace
+    from eva.application.conversation import ConversationActionCall, ConversationTurn
+    from eva.bootstrap.camera_photo_runtime import CameraPhotoConversationActions
+    from eva.adapters.connectors.camera_snapshot_buffer import CameraSnapshotRingBuffer
+    from eva.adapters.connectors.home_assistant_camera import CameraSnapshot
+    from eva.operations.appliance_realtime_voice import _LoopbackEvaVoiceBridge
+    from eva.operations.mcp_plugins.catalog import TOOL_GUIDES_NL
+
+    # 1. `beheer_wandscherm` guide matches real themes/widgets & accepts Dutch/English aliases
+    assert "warm-linen" in TOOL_GUIDES_NL["beheer_wandscherm"]
+    assert "groceries" in TOOL_GUIDES_NL["beheer_wandscherm"]
+
+    store = WallDashboardStore(tmp_path / "wall")
+    res_style = store.handle_mcp_tool({"actie": "stel_stijl_in", "thema": "warm_hout", "indeling": "twee_kolommen"})
+    assert res_style["ok"] is True
+    assert res_style["wandscherm"]["theme"] == "warm-linen"
+    assert res_style["wandscherm"]["layout"] == "burrow-grid"
+
+    res_widget = store.handle_mcp_tool({"actie": "beheer_widget", "widget": "boodschappen", "zichtbaar": True})
+    assert res_widget["ok"] is True
+
+    # 2. `build_wall_dashboard_snapshot` captures active HA `media_player.*` tracks with 0 extra HTTP calls
+    def _ha_with_music(method: str, path: str, timeout_s: float) -> tuple[int, bytes]:
+        if path == "/api/states":
+            return 200, json.dumps(
+                [
+                    {
+                        "entity_id": "media_player.woonkamer_sonos",
+                        "state": "playing",
+                        "attributes": {
+                            "friendly_name": "Woonkamer Sonos",
+                            "media_title": "Bohemian Rhapsody",
+                            "media_artist": "Queen",
+                            "media_album_name": "A Night at the Opera",
+                        },
+                    }
+                ]
+            ).encode("utf-8")
+        return 404, b""
+
+    snap = build_wall_dashboard_snapshot(
+        store=store,
+        family_board={},
+        ha_requester=_ha_with_music,
+        installation_name="Eva Test",
+        now_local=datetime(2026, 12, 7, 9, 0, 0),
+    )
+    mps = snap["home_assistant"]["media_players"]
+    assert len(mps) == 1
+    assert mps[0]["artist"] == "Queen" and mps[0]["title"] == "Bohemian Rhapsody"
+
+    # 3. Voice delegation preserves preceding live spoken turns for "zet dit op mijn Telegram"
+    delegated_text = _LoopbackEvaVoiceBridge._extract_delegation_text(
+        {
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "Wat is het weer vandaag?"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Het is 9 graden met af en toe zon."}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "<realtime_delegation><input>Zet dat weerbericht even op mijn Telegram</input></realtime_delegation>",
+                        }
+                    ],
+                },
+            ]
+        }
+    )
+    assert "Zet dat weerbericht even op mijn Telegram" in delegated_text
+    assert "Het is 9 graden met af en toe zon." in delegated_text
+
+    # 4. `/wand` or Stage turn (`dashboard:...`) delivers camera photo straight to verified Telegram!
+    tok_file = tmp_path / "tg.tok"
+    tok_file.write_text("123456:ABCDEF_valid_looking_bot_token_1234567890", encoding="utf-8")
+    tok_file.chmod(0o600)
+    bind_file = tmp_path / "bindings.json"
+    bind_file.write_text(
+        json.dumps(
+            {
+                "contract": "EvaTelegramPrincipalBindings/v2",
+                "bindings": [
+                    {
+                        "telegram_user_id": 555001,
+                        "principal_id": "11111111-1111-4111-8111-111111111111",
+                        "principal_binding_id": "22222222-2222-4222-8222-222222222222",
+                        "allowed_chat_ids": ["555001"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bind_file.chmod(0o600)
+    monkeypatch.setenv("EVA_TELEGRAM_BOT_TOKEN_FILE", str(tok_file))
+    monkeypatch.setenv("EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE", str(bind_file))
+
+    sent_photos: list[tuple[str, str, int]] = []
+
+    def _fake_send_photo(self, chat_id: str, *, filename: str, raw_bytes: bytes, caption=None, reply_to_message_id=None) -> str:
+        sent_photos.append((chat_id, filename, len(raw_bytes)))
+        return f"telegram:{chat_id}:88"
+
+    monkeypatch.setattr("eva.adapters.connectors.telegram.TelegramBotApiAdapter.send_photo_bytes", _fake_send_photo)
+
+    buf = CameraSnapshotRingBuffer(directory=tmp_path / "cam_buf")
+    buf.record_snapshot(
+        CameraSnapshot(
+            entity_id="camera.voordeur",
+            content_type="image/jpeg",
+            data=b"\xff\xd8\xff\xe0testjpeg",
+            retrieved_at=datetime(2026, 12, 7, 9, 0, 0, tzinfo=UTC),
+        ),
+        area_id="voordeur",
+        camera_label="Voordeur",
+        scene_description="Er staat een pakketje bij de deur.",
+    )
+    rt = SimpleNamespace(
+        _dashboard_owner_principal_id="11111111-1111-4111-8111-111111111111",
+        _delegated_work_owner_service=None,
+    )
+    cam_actions = CameraPhotoConversationActions(lambda: rt, buffer_factory=lambda: buf)
+    wand_turn = ConversationTurn.private(
+        tenant_id="tenant:test",
+        installation_id="install:test",
+        principal_id="11111111-1111-4111-8111-111111111111",
+        conversation_id="dashboard:22222222-2222-4222-8222-222222222222",
+        message_id="dashboard:999",
+        text="Stuur de foto van de voordeur naar mijn Telegram",
+        occurred_at="2026-12-07T09:00:00Z",
+    )
+    receipt = cam_actions.execute(
+        wand_turn,
+        ConversationActionCall(
+            "cam-wand",
+            "send_camera_photo",
+            {"operation": "send_photo", "source_mode": "recent_event", "area_or_hint": "voordeur"},
+        ),
+    )
+    assert receipt.output["status"] == "telegram_photo_queued"
+    assert receipt.output["telegram_photo_receipt"] == "telegram:555001:88"
+    snap_out = receipt.output["snapshot"]
+    assert isinstance(snap_out, dict)
+    assert sent_photos == [("555001", f"{snap_out['snapshot_id']}.jpg", 12)]

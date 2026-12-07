@@ -3955,8 +3955,8 @@ class ApplianceSetupService:
             "Zet modules zo nodig zelf aan via `use_vault_service(service_id='eva_modules')`."
         )[:270]
         act_first_rule = (
-            "Niet overleggen maar direct doen: Stel GEEN tegenvragen vooraf ('Zal ik...?', 'Wil je A of B?', 'Hoe wil je het?'). "
-            "Zoek ontbrekende IP's/poorten/bestanden zelf op met je tools, kies zelf de slimste aanpak, voer direct uit en sluit af zonder tegenvraag!"
+            "Handel zelfstandig: voer duidelijke opdrachten direct uit zonder overbodige tegenvraag. "
+            "Alleen bij een open ontwerp- of bouwwens (zoals een nieuw dashboard) mag je eerst 1-2 korte vragen stellen als het doel nog openstaat."
         )[:270]
         return [act_first_rule, env_rule, ha_rule, vault_rule, mod_rule, self_build_rule, aide2_rule]
 
@@ -6959,7 +6959,8 @@ class ApplianceSetupService:
 
     @staticmethod
     def _normalize_utterance_for_dedup(text: str) -> str:
-        return re.sub(r"[^a-z0-9à-öø-ÿ]+", " ", (text or "").lower()).strip()
+        head = (text or "").split("\n[Eerder in dit lopende spraakgesprek:", 1)[0]
+        return re.sub(r"[^a-z0-9à-öø-ÿ]+", " ", head.lower()).strip()
 
     @classmethod
     def _utterances_overlap(cls, a: str, b: str) -> bool:
@@ -7154,7 +7155,7 @@ class ApplianceSetupService:
         model_selects_home_action = bool(payload.get("_voice_fast_only", False))
         if (
             raw_text
-            and len(raw_text) <= 280
+            and len(raw_text.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0]) <= 280
             and not audio_pcm_b64
             and not explicit_enroll
             and not clicked_preset
@@ -8122,18 +8123,12 @@ class ApplianceSetupService:
     def _find_realtime_api_key(self, kind: str) -> str | None:
         hub = self._integration_hub()
         vault_meta = hub.vault.list_metadata()
-        slot_candidates = (
-            ("openai_realtime", "openai_api")
-            if kind == "openai"
-            else ("gemini_live", "gemini_cloud", "gemini")
-        )
+        slot_candidates = ("openai_realtime",) if kind == "openai" else ("gemini_live",)
         for slot in slot_candidates:
             if slot in vault_meta:
                 try:
                     _, secret = hub.vault.use_secret_for_approved_device(
-                        device_id=slot,
-                        is_device_approved=True,
-                        callback=lambda u, s: (u, s),
+                        device_id=slot, is_device_approved=True, callback=lambda u, s: (u, s),
                     )
                     if secret.strip():
                         return secret.strip()
@@ -8142,15 +8137,15 @@ class ApplianceSetupService:
         try:
             mp = ModelProviderSettings(self._model_providers_dir())
             data = mp.read()
-            for cid, row in (data.get("connections") or {}).items():
-                if not isinstance(row, dict) or not row.get("enabled"):
-                    continue
+            sel_cid = data.get("selected_id")
+            row = (data.get("connections") or {}).get(sel_cid) if sel_cid else None
+            if isinstance(row, dict) and row.get("enabled"):
                 if kind == "openai" and row.get("kind") == "openai_compatible" and "api.openai.com" in str(row.get("endpoint") or ""):
-                    _, key = mp.connection(cid)
+                    _, key = mp.connection(sel_cid)
                     if key and key != "eva-local-keyless-endpoint":
                         return key.strip()
                 if kind == "gemini" and row.get("kind") == "gemini":
-                    _, key = mp.connection(cid)
+                    _, key = mp.connection(sel_cid)
                     if key:
                         return key.strip()
         except Exception:
