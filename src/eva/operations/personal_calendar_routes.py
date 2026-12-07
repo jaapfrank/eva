@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import threading
 import time as time_mod
 from typing import Any
@@ -291,23 +292,40 @@ def _atomic_write_json_0600(path: Path, payload: Mapping[str, Any]) -> None:
 def _is_guest_mode(runtime_root: Path) -> bool:
     from eva.data_paths import appliance_state_candidates
 
-    candidates = (
-        *appliance_state_candidates(runtime_root, include_legacy_workspace=False),
+    primary = appliance_state_candidates(runtime_root, include_legacy_workspace=False)[0]
+    candidates = dict.fromkeys((
+        primary,
         runtime_root / "wizard" / "appliance-state.json",
         runtime_root / "private" / "appliance-state.json",
         runtime_root / "appliance-state.json",
         runtime_root / "wizard" / "appliance-wizard-state.json",
         runtime_root / "appliance-wizard-state.json",
-    )
+    ))
+    primary_readable = False
+    legacy_uncertain = False
     for cand in candidates:
-        if cand.is_file():
-            try:
-                d = json.loads(cand.read_text(encoding="utf-8"))
-                if bool(d.get("guest_mode_active")) or bool((d.get("living") or {}).get("guest_mode")):
-                    return True
-            except Exception:
-                pass
-    return False
+        try:
+            if not stat.S_ISREG(cand.stat().st_mode):
+                raise ValueError("appliance state is not a regular file")
+            doc = json.loads(cand.read_text(encoding="utf-8"))
+            if not isinstance(doc, Mapping):
+                raise ValueError("invalid appliance state")
+            living = doc.get("living")
+            if living is not None and not isinstance(living, Mapping):
+                raise ValueError("invalid living state")
+            if doc.get("guest_mode_active") or (living and living.get("guest_mode")):
+                return True
+            if cand == primary:
+                primary_readable = True
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            if cand == primary:
+                return True
+            legacy_uncertain = True
+    # Keep honoring readable legacy guest flags; an inaccessible historical
+    # path cannot override a successfully read primary installation state.
+    return legacy_uncertain and not primary_readable
 
 
 __all__ = ["DEFAULT_TZ_NAME", "TravelRouteProvider", "_atomic_write_json_0600", "_default_public_https_json", "_is_guest_mode", "_parse_iso_in_zone", "_safe_zone", "_slot_due_within_window", "_to_zone", "parse_ics_events"]
