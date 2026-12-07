@@ -148,6 +148,12 @@ def _safe_summary(row: dict[str, Any]) -> dict[str, Any]:
             out["volume_pct"] = int(round(float(attrs["volume_level"]) * 100))
         if attrs.get("media_title"):
             out["media_title"] = str(attrs["media_title"])[:80]
+        if attrs.get("media_artist"):
+            out["media_artist"] = str(attrs["media_artist"])[:80]
+        if attrs.get("media_album_name"):
+            out["media_album_name"] = str(attrs["media_album_name"])[:80]
+        if attrs.get("app_name"):
+            out["app_name"] = str(attrs["app_name"])[:48]
     elif domain == "automation" and attrs.get("last_triggered"):
         out["last_triggered"] = str(attrs["last_triggered"])[:32]
     for k in list(out):

@@ -1105,7 +1105,7 @@ class ApplianceFastPathEngine:
         Returns `None` whenever the turn involves open-ended reasoning, memory recall,
         creating new skills, or multi-part questions so Living Core handles those deeply.
         """
-        text = (raw_text or "").strip()
+        text = (raw_text or "").split("\n[Eerder in dit lopende spraakgesprek:", 1)[0].strip()
         if not text or len(text) > 280:
             return None
         low = text.lower()
@@ -1139,7 +1139,7 @@ class ApplianceFastPathEngine:
             r"\b(?:laat|toon|open|ga\s+naar|schakel(?:\s+over)?\s+naar|zet)\b.{0,32}\b(?:wandscherm|wand\s*dashboard|gezinsdashboard|hoofdscherm\s*dashboard|dashboard|skylight)\b"
             r"|\b(?:wandscherm|gezinsdashboard)\b.{0,20}\b(?:zien|tonen|openen)\b",
             low,
-        ) and not re.search(r"\b(?:kleur|thema|widget|verberg|verwijder|voeg|titel|pas\s+aan)\b", low):
+        ) and not re.search(r"\b(?:kleur|thema|widget|verberg|verwijder|voeg|titel|pas\s+aan|nieuw\w*|maak\w*|bouw\w*|ontwerp\w*)\b", low):
             return {
                 "reply_text": "Ik schakel het scherm nu direct naar het Wandscherm!",
                 "fastpath_kind": "screen_navigate_wall",

@@ -67,10 +67,12 @@ class InProcessLivingCoreTurnAdapter:
         *,
         tenant_id: str,
         installation_id: str,
+        photo_sender: Any | None = None,
     ) -> None:
         self._runtime = runtime
         self._tenant_id = tenant_id
         self._installation_id = installation_id
+        self._photo_sender = photo_sender
 
     def _build_turn(
         self,
@@ -98,7 +100,30 @@ class InProcessLivingCoreTurnAdapter:
             audience=audience,
         )
 
-    def _finish_reply(self, turn: ConversationTurn, reply: Any, *, run_after: bool) -> TelegramCoreReply:
+    def _finish_reply(
+        self,
+        turn: ConversationTurn,
+        reply: Any,
+        *,
+        run_after: bool,
+        message: TelegramInboundMessage | None = None,
+    ) -> TelegramCoreReply:
+        if self._photo_sender is not None and message is not None and not message.chat_id.startswith("-"):
+            try:
+                import base64
+                from eva.application.outbound_media_claims import claim_telegram_outbound_photo
+
+                claimed = claim_telegram_outbound_photo(turn.message_id)
+                if claimed is not None and claimed.get("image_base64"):
+                    raw_img = base64.b64decode(str(claimed["image_base64"]))
+                    self._photo_sender.send_photo_bytes(
+                        message.chat_id,
+                        filename=str(claimed.get("filename") or "camera.jpg"),
+                        raw_bytes=raw_img,
+                        reply_to_message_id=message.message_id,
+                    )
+            except Exception:
+                pass
         if run_after:
             Thread(
                 target=self._runtime.after_response,
@@ -134,7 +159,7 @@ class InProcessLivingCoreTurnAdapter:
                 if d_reply is not None:
                     return self._finish_reply(turn, d_reply, run_after=False)
         reply = self._runtime.respond(turn, ())
-        return self._finish_reply(turn, reply, run_after=True)
+        return self._finish_reply(turn, reply, run_after=True, message=message)
 
     def respond_stream(
         self,
@@ -178,7 +203,7 @@ class InProcessLivingCoreTurnAdapter:
 
         with stream_conversation_text(_emit):
             reply = self._runtime.respond(turn, ())
-        final_reply = self._finish_reply(turn, reply, run_after=True)
+        final_reply = self._finish_reply(turn, reply, run_after=True, message=message)
         if raw_visible and final_reply.text.startswith(visible):
             tail = final_reply.text[len(visible) :]
             if tail:
@@ -367,6 +392,7 @@ async def run_embedded_telegram_ingress(
         runtime,
         tenant_id=tenant_id,
         installation_id=installation_id,
+        photo_sender=provider,
     )
     bindings_path = Path(bindings_file)
     loaded_mtime: int | None = None

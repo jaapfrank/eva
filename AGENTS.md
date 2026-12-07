@@ -1,6 +1,6 @@
 # Eva2 — actuele werkafspraken
 
-Bijgewerkt op 5 november 2026. Dit bestand bevat de geldende uitvoering; gedateerde
+Bijgewerkt op 7 december 2026 (aanvulling op 5 november 2026). Dit bestand bevat de geldende uitvoering; gedateerde
 voortgang en oude opdrachten staan in het [exacte archief](development/archive/history/20261015-authority-consolidation/snapshot.json).
 
 ## Eén doel en één werkregistratie
@@ -41,6 +41,12 @@ zijn daarmee niet automatisch af. De actuele telling staat alleen in het werkbor
 Eva1 blijft gestopt en wordt niet verder ontwikkeld. De tijdelijk behouden
 foto-providerbibliotheek is een expliciete technische afhankelijkheid, geen tweede
 Eva-agent. Werk die afhankelijkheid gericht weg wanneer haar vervanging is bewezen.
+
+De directe eigenaaropdracht van 7 december 2026 ([Noordster #194](https://github.com/jaapfrank/eva/issues/194) en [Project #1](https://github.com/users/jaapfrank/projects/1/views/1)) vergrendelt de eindkoers zodat geen sessie of agent nog kan zwalken of onnodige herbouw start:
+- **Één Eva overal:** één centraal Eva-brein, één doorlopend gesprek per persoon over scherm en Telegram heen, één vaste stem en één kanaal-onafhankelijk uitvoerpad (camera, Telegram, huis, dashboards). Geen losse tussenbreinen of kanaalmuren.
+- **Verbod op "oja dat kan ook!"-herbouw:** stel geen nieuwe programmeertalen, geheugen-engines of frameworks meer voor. **Hindsight blijft** het geheugen; **Home Assistant blijft** onzichtbaar onder de motorkap de driver-laag ("zet neer en het werkt" via spraak/scherm, zie #195); **Rust blijft** beperkt tot altijd-aan edge/audio (`eva-edge-rs`); gebruik bewezen open-source i.p.v. eigen duizenden-regels code en laat monolieten 0 regels groeien (`check_codebase_hygiene.py`).
+- **Betaalbare hardware & €0 kosten-slot:** houd zintuigen, spraak en reflexen lokaal op gewone CPU zonder zware GPU; houd het denk-/programmeerbrein achter één verwisselbare modelstekker zonder stilzwijgende betaalde API-routes.
+- **Vaste volgorde zonder zijpaden:** (1) #73/#77/#184 één snel gecachet brein, kosten-slot & 1 stem → (2) #190 `PersonDirectory` voor gezin, familie elders & bekende visite → (3) #191 lokale ONNX stem-/gezichtsherkenning & voordeur/bezorger-reflex → (4) #192/#193 proactieve routes/weekoverzicht, muziekbeleving & werkende `AIDE²`/dashboards → (5) #195 onzichtbare HA auto-koppeling, scherm-invulvak, kluis-import & taalkeuze → daarna pas #196 fysiek robot-onderstel.
 
 ## Eén gebruikersuitkomst afmaken
 

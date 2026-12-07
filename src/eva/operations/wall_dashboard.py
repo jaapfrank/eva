@@ -425,12 +425,30 @@ class WallDashboardStore:
                 "beschikbare_widgets": list(ALLOWED_WIDGET_TYPES),
             }
 
+        _THEME_ALIASES = {
+            "warm_hout": "warm-linen", "warm_linnen": "warm-linen",
+            "nacht_glas": "midnight-glass", "donker": "midnight-glass",
+            "ochtend_licht": "skylight-light", "licht": "skylight-light",
+            "bos_groen": "forest-burrow", "groen": "forest-burrow",
+        }
+        _WIDGET_ALIASES = {
+            "agenda": "calendar", "klok_en_weer": "weather_clock", "weer": "weather_clock",
+            "boodschappen": "groceries", "taken": "tasks", "notitie": "notes", "notities": "notes",
+            "huis_knoppen": "home_status", "huis": "home_status", "wekkers": "timers",
+        }
+        _LAYOUT_ALIASES = {
+            "twee_kolommen": "burrow-grid", "two-column": "burrow-grid", "grid": "burrow-grid",
+            "agenda_focus": "agenda-focus", "calendar-focus": "agenda-focus",
+            "portret": "compact-portrait", "compact": "compact-portrait",
+        }
+        _VIEW_ALIASES = {"dag": "day", "lijst": "agenda"}
+
         if action == "stel_stijl_in":
             patch: dict[str, Any] = {}
             titel = str(args.get("titel") or "").strip()
             if titel:
                 patch["title"] = titel
-            thema = str(args.get("thema") or "").strip().lower()
+            thema = _THEME_ALIASES.get(str(args.get("thema") or "").strip().lower(), str(args.get("thema") or "").strip().lower())
             if thema:
                 if thema not in ALLOWED_THEMES:
                     return {
@@ -438,7 +456,7 @@ class WallDashboardStore:
                         "fout": f"Onbekend thema '{thema}'. Kies uit: {', '.join(ALLOWED_THEMES)}.",
                     }
                 patch["theme"] = thema
-            indeling = str(args.get("indeling") or "").strip().lower()
+            indeling = _LAYOUT_ALIASES.get(str(args.get("indeling") or "").strip().lower(), str(args.get("indeling") or "").strip().lower())
             if indeling:
                 if indeling not in ALLOWED_LAYOUTS:
                     return {
@@ -446,7 +464,7 @@ class WallDashboardStore:
                         "fout": f"Onbekende indeling '{indeling}'. Kies uit: {', '.join(ALLOWED_LAYOUTS)}.",
                     }
                 patch["layout"] = indeling
-            weergave = str(args.get("agenda_weergave") or "").strip().lower()
+            weergave = _VIEW_ALIASES.get(str(args.get("agenda_weergave") or "").strip().lower(), str(args.get("agenda_weergave") or "").strip().lower())
             if weergave:
                 if weergave not in ALLOWED_CALENDAR_VIEWS:
                     return {
@@ -462,7 +480,8 @@ class WallDashboardStore:
             return {"ok": True, "actie": action, "wandscherm": saved}
 
         if action == "beheer_widget":
-            wtype = str(args.get("widget") or "").strip().lower()
+            raw_w = str(args.get("widget") or "").strip().lower()
+            wtype = _WIDGET_ALIASES.get(raw_w, raw_w)
             if wtype not in ALLOWED_WIDGET_TYPES:
                 return {
                     "ok": False,
@@ -644,6 +663,7 @@ def build_wall_dashboard_snapshot(
     ha_calendars: list[dict[str, str]] = []
     ha_controls: list[dict[str, Any]] = []
     ha_timers: list[dict[str, Any]] = []
+    ha_media_players: list[dict[str, Any]] = []
     ha_presence: list[dict[str, str]] = []
     ha_connected = False
 
@@ -687,6 +707,17 @@ def build_wall_dashboard_snapshot(
                                     "state": state_val,
                                     "remaining": str(attrs.get("remaining") or ""),
                                     "finishes_at": str(attrs.get("finishes_at") or ""),
+                                }
+                            )
+                        elif eid.startswith("media_player.") and state_val in {"playing", "paused"} and attrs.get("media_title"):
+                            ha_media_players.append(
+                                {
+                                    "entity_id": eid,
+                                    "label": fname,
+                                    "state": state_val,
+                                    "title": str(attrs.get("media_title") or "")[:96],
+                                    "artist": str(attrs.get("media_artist") or "")[:80],
+                                    "album": str(attrs.get("media_album_name") or "")[:80],
                                 }
                             )
                         elif eid.startswith(("light.", "switch.", "scene.")) and state_val != "unavailable":
@@ -782,6 +813,7 @@ def build_wall_dashboard_snapshot(
             "calendars": ha_calendars,
             "controls": ha_controls,
             "timers": ha_timers,
+            "media_players": ha_media_players,
             "presence": ha_presence,
         },
     }

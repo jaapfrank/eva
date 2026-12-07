@@ -125,8 +125,10 @@ class CameraPhotoConversationActions:
         if getattr(turn.audience, "kind", None) != "private_person":
             return False
         conv_id = str(getattr(turn, "conversation_id", ""))
-        if conv_id.startswith("household:") or ":-" in conv_id:
+        if conv_id.startswith("household:guest:") or ":-" in conv_id:
             return False
+        if conv_id.startswith("household:member:") and str(getattr(turn, "principal_id", "")).startswith("household-member:"):
+            return True
         service = getattr(runtime, "_delegated_work_owner_service", None)
         if service is not None:
             return bool(service.available_for(turn))
@@ -508,8 +510,10 @@ class CameraPhotoConversationActions:
             raise ConversationConflict("Camera photo access requires private owner authority")
 
         runtime = self._runtime_loader()
+        conv_id_exec = str(getattr(turn, "conversation_id", ""))
+        is_hh_member = conv_id_exec.startswith("household:member:") and str(getattr(turn, "principal_id", "")).startswith("household-member:")
         service = getattr(runtime, "_delegated_work_owner_service", None)
-        if service is not None:
+        if service is not None and not is_hh_member:
             service.validate_authority(turn)
 
         args = call.arguments if isinstance(call.arguments, dict) else {}
@@ -775,13 +779,64 @@ class CameraPhotoConversationActions:
             if vision_summary_nl:
                 receipt_data["vision_summary_nl"] = vision_summary_nl
             return ConversationActionReceipt(call, receipt_data)
+
+        # Non-Telegram channel (/wand, 3D Stage, Eva Pocket): deliver photo straight to caller's verified Telegram!
+        owner_pid = str(getattr(runtime, "_dashboard_owner_principal_id", "") or "")
+        tg_receipt = _deliver_photo_to_verified_telegram(
+            turn, meta=meta_out, raw_bytes=raw_bytes, caption=vision_summary_nl, owner_principal_id=owner_pid
+        )
         receipt_out: dict[str, Any] = {
-            "status": "verified",
+            "status": "telegram_photo_queued" if tg_receipt else "verified",
             "snapshot": meta_out,
         }
+        if tg_receipt:
+            receipt_out["telegram_photo_receipt"] = tg_receipt
         if vision_summary_nl:
             receipt_out["vision_summary_nl"] = vision_summary_nl
         return ConversationActionReceipt(call, receipt_out)
+
+
+def _deliver_photo_to_verified_telegram(
+    turn: Any, *, meta: dict[str, Any], raw_bytes: bytes, caption: str, owner_principal_id: str = ""
+) -> str | None:
+    token_file = os.environ.get("EVA_TELEGRAM_BOT_TOKEN_FILE", "").strip()
+    if not token_file:
+        return None
+    try:
+        from eva.adapters.connectors.telegram import TelegramBotApiAdapter
+        from eva.adapters.credentials.runtime_files import read_runtime_secret_file
+        from eva.adapters.credentials.telegram_bindings import load_principal_bindings
+
+        token = read_runtime_secret_file(token_file, setting_name="EVA_TELEGRAM_BOT_TOKEN_FILE")
+        chat_id = ""
+        bindings_file = os.environ.get("EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE", "").strip()
+        caller_pid = str(getattr(turn, "principal_id", "") or "").strip()
+        is_owner_caller = bool(owner_principal_id and caller_pid == owner_principal_id)
+        member_slug = caller_pid.removeprefix("household-member:").removeprefix("family-").strip().lower() if caller_pid.startswith("household-member:") else ""
+        if bindings_file and Path(bindings_file).is_file():
+            bindings = load_principal_bindings(bindings_file)
+            for entry in bindings._by_user.values():
+                cand = str(entry.telegram_user_id)
+                if cand not in entry.allowed_chat_ids:
+                    continue
+                if entry.principal_id == caller_pid:
+                    chat_id = cand
+                    break
+                if member_slug and entry.principal_id.lower().startswith(f"household:{member_slug}:"):
+                    chat_id = cand
+                    break
+        if not chat_id and is_owner_caller:
+            chat_id = os.environ.get("EVA_TELEGRAM_PROACTIVE_CHAT_ID", "").strip()
+        if not chat_id or not chat_id.isdigit():
+            return None
+        ext = {"image/png": "png", "image/webp": "webp"}.get(str(meta.get("content_type") or ""), "jpg")
+        fname = f"{meta.get('snapshot_id') or 'camera'}.{ext}"
+        cap = f"📷 {meta.get('camera_label') or meta.get('camera_entity_id') or 'Camera'}: {caption}".strip()[:1000] if caption else None
+        return TelegramBotApiAdapter(bot_token=token, timeout_seconds=10).send_photo_bytes(
+            chat_id, filename=fname, raw_bytes=raw_bytes, caption=cap
+        )
+    except Exception:
+        return None
 
 
 __all__ = [

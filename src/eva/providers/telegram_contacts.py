@@ -113,10 +113,17 @@ class TelegramContacts:
     def _validate(self, turn, name, arguments):
         if name == LIST and arguments == {}:
             return
+        norm_quote = (
+            " ".join(arguments.get("request_quote", "").split()).casefold()
+            if isinstance(arguments, dict) and isinstance(arguments.get("request_quote"), str)
+            else ""
+        )
+        current_text = turn.text.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0]
+        norm_turn = " ".join(current_text.split()).casefold()
         if (name != SEND or set(arguments) != {"contact_ref", "text", "request_quote"}
                 or any(not isinstance(arguments[key], str) or not arguments[key].strip() for key in arguments)
                 or len(arguments["text"]) > 4096
-                or arguments["request_quote"] not in turn.text):
+                or not norm_quote or norm_quote not in norm_turn):
             raise ConversationActionInputRejected(("contact_ref", "text", "request_quote"),
                 prompt="Gebruik het exacte toegelaten contact en een citaat uit de echte huidige opdracht om te sturen.")
         if arguments["contact_ref"] not in self._contacts():
@@ -154,13 +161,26 @@ class TelegramContacts:
             contacts = self._contacts()
             api = TelegramBotApiAdapter(bot_token=self.credential(), timeout_seconds=2)
             rows = []
+            last_err: Exception | None = None
+            owner_id = str(getattr(self.authority, "owner_id", "") or "")
             for ref, identity in contacts.items():
-                profile = api._call("getChat", {"chat_id": identity["chat_id"]}, maximum_response_bytes=8192)
+                try:
+                    profile = api._call("getChat", {"chat_id": identity["chat_id"]}, maximum_response_bytes=8192)
+                except (OSError, TimeoutError, RuntimeError) as exc:
+                    if len(contacts) == 1:
+                        raise
+                    last_err = exc
+                    continue
                 if (not isinstance(profile, dict) or type(profile.get("id")) is not int
                         or str(profile["id"]) != identity["chat_id"] or profile.get("type") != "private"):
                     raise ConversationConflict("Telegram contact profile belongs to another recipient")
-                rows.append({"contact_ref": ref, **{key: profile.get(key) for key in
-                    ("first_name", "last_name", "username")}, "identity_source": "trusted_private_binding"})
+                row = {"contact_ref": ref, **{key: profile.get(key) for key in
+                    ("first_name", "last_name", "username")}, "identity_source": "trusted_private_binding"}
+                if owner_id and identity["principal_id"] == owner_id:
+                    row["is_caller"] = True
+                rows.append(row)
+            if contacts and not rows and last_err is not None:
+                raise last_err
             self.authorize_turn(turn)
             if contacts != self._contacts():
                 raise ConversationConflict("Telegram contacts changed during discovery")

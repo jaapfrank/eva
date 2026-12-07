@@ -1541,13 +1541,14 @@ def test_phase1_phase2_universal_tools_memory_and_privacy_shield(tmp_path: Path)
     from eva.bootstrap.camera_photo_runtime import CameraPhotoConversationActions
     from eva.bootstrap.contact_catalog import discoverable_contact_actions
 
-    # 1. Contact catalog keeps all 5 universal appliance tools directly visible on Turn 1
+    # 1. Contact catalog keeps housemate/creation tools directly visible on Turn 1 and defers admin/file tools
     gw = SimpleNamespace(
         specs=(
             SimpleNamespace(descriptor=SimpleNamespace(name="build_and_run_capability")),
             SimpleNamespace(descriptor=SimpleNamespace(name="use_vault_service")),
-            SimpleNamespace(descriptor=SimpleNamespace(name="discover_network_and_vault")),
-            SimpleNamespace(descriptor=SimpleNamespace(name="request_owner_connection")),
+            SimpleNamespace(descriptor=SimpleNamespace(name="beheer_gezinsbord")),
+            SimpleNamespace(descriptor=SimpleNamespace(name="beheer_wandscherm")),
+            SimpleNamespace(descriptor=SimpleNamespace(name="maak_en_publiceer_creatie")),
             SimpleNamespace(descriptor=SimpleNamespace(name="beheer_gezins_kennisbank")),
             SimpleNamespace(descriptor=SimpleNamespace(name="read_file")),
         )
@@ -2624,8 +2625,8 @@ def test_worker_digital_tools_and_deferred_contact_speedup(tmp_path: Path) -> No
         tool_names = {t.name for t in contrib.conversation_tools}
         assert "voer_systeem_en_engineering_uit" in tool_names
         assert "aide2_zelfontwikkeling_en_herstel" in tool_names
-        assert "voer_systeem_en_engineering_uit" in _ALWAYS_VISIBLE_APPLIANCE_TOOLS
-        assert "aide2_zelfontwikkeling_en_herstel" in _ALWAYS_VISIBLE_APPLIANCE_TOOLS
+        assert "beheer_wandscherm" in _ALWAYS_VISIBLE_APPLIANCE_TOOLS
+        assert "maak_en_publiceer_creatie" in _ALWAYS_VISIBLE_APPLIANCE_TOOLS
         turn = ConversationTurn.private("t", "i", "owner", "c", "m", "Test", "2026-11-30T12:00:00Z")
         rec = ConversationActionReceipt(
             ConversationActionCall("c1", "voer_systeem_en_engineering_uit", {}),

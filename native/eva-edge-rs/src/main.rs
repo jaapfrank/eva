@@ -852,11 +852,10 @@ fn cmd_lease_publisher(args: &[String]) -> Result<(), String> {
             .map(|t| now_inst.duration_since(t) >= Duration::from_secs(300))
             .unwrap_or(true)
         {
-            if maybe_refresh_codex_authority(&src_path, 86_400.0) {
-                last_refresh_attempt = Some(now_inst);
-            } else {
-                last_refresh_attempt = Some(now_inst);
-            }
+            // OpenAI invalidates Codex OAuth access tokens server-side around day ~8
+            // before their 10-day JWT `exp`; refresh proactively within 4 days (345,600s).
+            let _ = maybe_refresh_codex_authority(&src_path, 345_600.0);
+            last_refresh_attempt = Some(now_inst);
         }
 
         let mut lease_valid = false;

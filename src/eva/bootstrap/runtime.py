@@ -1554,9 +1554,12 @@ def create_runtime_app() -> FastAPI:
         include_digital=settings.delegated_digital_enabled))
     if public_lookup is not None:
         delegated_tools = public_lookup_guidance(delegated_tools)
+    from eva.bootstrap.contact_catalog import discoverable_contact_actions
+    discoverable_names = discoverable_contact_actions(settings.external_provider)
     model = PydanticConversationModel(
         auth_file=Path(settings.conversation_auth_file),
         model=settings.conversation_model,
+        discoverable_action_names=discoverable_names,
         reasoning_effort=settings.conversation_reasoning_effort,  # type: ignore[arg-type]
         resource_budget=settings.runtime_resource_budget,
         conversation_tools=(
@@ -1662,13 +1665,11 @@ def create_runtime_app() -> FastAPI:
             + (activity_actions, holostage_actions, camera_photo_actions)
         ),
     )
-    from eva.bootstrap.contact_catalog import discoverable_contact_actions
-
     contact_model = (None if settings.conversation_contact_model is None else
         PydanticConversationModel(
             auth_file=Path(settings.conversation_auth_file),
             model=settings.conversation_contact_model,
-            discoverable_action_names=discoverable_contact_actions(settings.external_provider),
+            discoverable_action_names=discoverable_names,
             reasoning_effort=settings.conversation_contact_reasoning_effort,
             resource_budget=settings.runtime_resource_budget,
             conversation_tools=(
