@@ -21,7 +21,82 @@ class FamilyAndMemoryMixin:
     _lock: threading.Lock
     _sync_unified_skills_index: Any
 
+    def _home_groceries(self) -> tuple[Any, dict[str, Any] | None]:
+        from eva.operations.ha_family_groceries import configured_ha_groceries
+        from eva.operations.ha_headless_pairing import is_headless_ha_blocked
+
+        source = configured_ha_groceries(self.runtime_root)
+        if source is None:
+            return None, None
+        if is_headless_ha_blocked(self.runtime_root):
+            return source, {"groceries": [], "grocery_source": "home_assistant", "grocery_writable": False,
+                            "grocery_error": "Boodschappen zijn privé."}
+        return source, source.read()
+
     def get_family_board(self) -> dict[str, Any]:
+        local = self._get_local_family_board()
+        _, shared = self._home_groceries()
+        return {**local, **(shared or {})}
+
+    def _remove_legacy_grocery(self, ids: set[str]) -> None:
+        from eva.application.holostage import HoloStageManager
+
+        for item in (read_private_json(self.mp_dir / "holostage-state.json", {}).get("shopping_list") or []):
+            if isinstance(item, dict) and item.get("item_id") and self._legacy_grocery_id(item) in ids:
+                HoloStageManager(self.mp_dir).toggle_or_remove_shopping_item(target=item["item_id"], action="remove")
+
+    @staticmethod
+    def _legacy_grocery_id(item: Mapping[str, Any]) -> str:
+        return "grc_" + re.sub(r"[^a-z0-9]+", "", str(item.get("item_id") or item.get("label") or "").lower())[:10]
+
+    @staticmethod
+    def _mutate_home_groceries(source: Any, board: dict[str, Any], op: str, target: str,
+                               *, done: Any = None, label: str = "") -> dict[str, Any]:
+        if not board.get("grocery_writable"):
+            return {"ok": False, "message_nl": board.get("grocery_error") or "De lijst in Home Assistant is alleen-lezen."}
+        items = board["groceries"]
+        target_id = ""
+        if op == "add":
+            if not label:
+                return {"ok": False, "message_nl": "Vul een boodschap in."}
+            ok = source.write("add_item", item=label)
+        elif op == "clear":
+            ok = source.write("remove_completed_items")
+        else:
+            matches = [item for item in items if item["id"] == target or (
+                op == "check_by_name" and item["label"].casefold() == target.casefold()
+            )]
+            if len(matches) != 1:
+                return {"ok": False, "message_nl": "Boodschap niet gevonden of niet uniek op de lijst."}
+            item = matches[0]
+            target_id = item["id"]
+            uid = target_id.removeprefix("ha:")
+            if op == "remove":
+                ok = source.write("remove_item", item=uid)
+            else:
+                value = True if op == "check_by_name" else (done if isinstance(done, bool) else not item["done"])
+                ok = item["done"] == value or source.write("update_item", item=uid,
+                                                           status="completed" if value else "needs_action")
+        if not ok:
+            return {"ok": False, "message_nl": "Home Assistant kon de wijziging niet opslaan."}
+        verified = source.read()
+        if verified is None or verified.get("grocery_error"):
+            return {"ok": False, "message_nl": "Wijziging in Home Assistant niet bevestigd. Controleer de lijst."}
+        after = verified["groceries"]
+        if op == "add":
+            previous_ids = {row["id"] for row in items}
+            confirmed = any(row["label"] == label and row["id"] not in previous_ids for row in after)
+        elif op == "clear":
+            confirmed = not any(row["done"] for row in after)
+        elif op == "remove":
+            confirmed = not any(row["id"] == target_id for row in after)
+        else:
+            confirmed = any(row["id"] == target_id and row["done"] == value for row in after)
+        if not confirmed:
+            return {"ok": False, "message_nl": "Wijziging in Home Assistant niet bevestigd. Controleer de lijst."}
+        return {"ok": True, "shared": verified}
+
+    def _get_local_family_board(self) -> dict[str, Any]:
         raw = read_private_json(self.family_board_file, {"contract": "EvaFamilyBoard/v1", "groceries": [], "focus_items": [], "pinned_note": {"text": "Eva bewaakt jullie weekritme.", "for_whom": "Gezin", "updated_at": ""}})
         groceries = [dict(x) for x in (raw.get("groceries") or []) if isinstance(x, dict) and x.get("label")][:36]
         seen = {str(g.get("label") or "").strip().casefold() for g in groceries}
@@ -29,7 +104,7 @@ class FamilyAndMemoryMixin:
             if isinstance(hs_item, dict) and str(hs_item.get("label") or "").strip() and str(hs_item["label"]).strip().casefold() not in seen:
                 lbl = str(hs_item["label"]).strip()
                 seen.add(lbl.casefold())
-                groceries.append({"id": "grc_" + re.sub(r"[^a-z0-9]+", "", str(hs_item.get("item_id") or lbl).lower())[:10], "label": lbl, "detail": str(hs_item.get("quantity") or ""), "for_whom": str(hs_item.get("added_by") or "Gezin")[:40], "done": bool(hs_item.get("checked", False)), "updated_at": str(hs_item.get("updated_at") or "")})
+                groceries.append({"id": self._legacy_grocery_id(hs_item), "label": lbl, "detail": str(hs_item.get("quantity") or ""), "for_whom": str(hs_item.get("added_by") or "Gezin")[:40], "done": bool(hs_item.get("checked", False)), "updated_at": str(hs_item.get("updated_at") or "")})
         raw_pin = raw.get("pinned_note")
         pinned: dict[str, Any] = dict(raw_pin) if isinstance(raw_pin, dict) else {}
         return {"contract": "EvaFamilyBoard/v1", "groceries": groceries[:36], "focus_items": [dict(x) for x in (raw.get("focus_items") or []) if isinstance(x, dict) and x.get("label")][:24], "pinned_note": {"text": str(pinned.get("text") or ""), "for_whom": str(pinned.get("for_whom") or "Gezin"), "updated_at": str(pinned.get("updated_at") or "")}}
@@ -41,8 +116,14 @@ class FamilyAndMemoryMixin:
         detail, now_iso = re.sub(r"\s+", " ", str(args.get("detail") or "")).strip()[:140], utc_now_iso()
         if actie == "overzicht":
             return {"ok": True, "gezinsbord": self.get_family_board()}
+        if actie in {"boodschap_toevoegen", "boodschap_afvinken"}:
+            source, shared = self._home_groceries()
+            if shared is not None:
+                op = "add" if actie == "boodschap_toevoegen" else "check_by_name"
+                result = self._mutate_home_groceries(source, shared, op, tekst, label=tekst)
+                return {"ok": True, "actie": actie, "gezinsbord": {**self._get_local_family_board(), **result["shared"]}} if result["ok"] else result
         with self._lock:
-            board = self.get_family_board()
+            board = self._get_local_family_board()
             groceries, focus, pinned = list(board["groceries"]), list(board["focus_items"]), dict(board["pinned_note"])
             norm = tekst.casefold()
             if actie == "boodschap_toevoegen" and tekst:
@@ -71,15 +152,30 @@ class FamilyAndMemoryMixin:
 
     def mutate_family_board_ui(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         op, item_id = str(payload.get("op") or "").strip().lower(), str(payload.get("id") or "").strip()
+        shared = None
+        if op in {"toggle_grocery", "remove_grocery", "clear_done"}:
+            source, shared = self._home_groceries()
+            actions = {"toggle_grocery": "toggle", "remove_grocery": "remove", "clear_done": "clear"}
+            if shared is not None:
+                result = self._mutate_home_groceries(source, shared, actions[op], item_id, done=payload.get("done"))
+                if op != "clear_done" or not result["ok"]:
+                    return {"ok": True, "gezinsbord": {**self._get_local_family_board(), **result["shared"]}} if result["ok"] else result
+                shared = result["shared"]
+            elif item_id.startswith("ha:"):
+                return {"ok": False, "message_nl": "De lijst is gewijzigd. Open de boodschappenlijst opnieuw."}
         if op in {"toggle_grocery", "remove_grocery", "toggle_focus", "remove_focus", "clear_done"}:
             with self._lock:
-                b = self.get_family_board()
+                b = self._get_local_family_board()
                 gr, fc = list(b["groceries"]), list(b["focus_items"])
+                if op in {"toggle_grocery", "remove_grocery"} and not any(g.get("id") == item_id for g in gr):
+                    return {"ok": False, "message_nl": "Boodschap niet gevonden op de lijst."}
                 if op == "toggle_grocery":
                     for g in gr:
                         if g.get("id") == item_id:
-                            g["done"] = not bool(g.get("done", False))
+                            done = payload.get("done")
+                            g["done"] = done if isinstance(done, bool) else not bool(g.get("done", False))
                 elif op == "remove_grocery":
+                    self._remove_legacy_grocery({item_id})
                     gr = [g for g in gr if g.get("id") != item_id]
                 elif op == "toggle_focus":
                     for f in fc:
@@ -88,10 +184,13 @@ class FamilyAndMemoryMixin:
                 elif op == "remove_focus":
                     fc = [f for f in fc if f.get("id") != item_id]
                 elif op == "clear_done":
-                    gr, fc = [g for g in gr if not g.get("done")], [f for f in fc if not f.get("done")]
+                    if shared is None:
+                        self._remove_legacy_grocery({g["id"] for g in gr if g.get("done") and g.get("id")})
+                        gr = [g for g in gr if not g.get("done")]
+                    fc = [f for f in fc if not f.get("done")]
                 saved = {"contract": "EvaFamilyBoard/v1", "groceries": gr[:36], "focus_items": fc[:24], "pinned_note": b["pinned_note"]}
                 write_private_json(self.family_board_file, saved)
-            return {"ok": True, "gezinsbord": saved}
+            return {"ok": True, "gezinsbord": {**saved, **(shared or {})}}
         kind = str(payload.get("kind") or "grocery").strip().lower()
         return self.handle_family_board_tool({"actie": "gezinsnotitie" if kind == "note" else ("focus_toevoegen" if kind == "focus" else "boodschap_toevoegen"), "tekst": str(payload.get("text") or ""), "voor_wie": str(payload.get("for_whom") or "Gezin"), "detail": str(payload.get("detail") or "")})
 

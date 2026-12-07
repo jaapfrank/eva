@@ -1,0 +1,129 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from eva.adapters.connectors import home_assistant_rooms as ha_transport
+from eva.operations.mcp_plugins import UniversalIntegrationHub
+
+
+@pytest.fixture
+def shared_list(tmp_path, monkeypatch):
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_URL", "http://ha.invalid:8123")
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_EFFECTS_ENABLED", "true")
+    monkeypatch.delenv("EVA_HOME_ASSISTANT_GROCERY_ENTITY", raising=False)
+    monkeypatch.delenv("EVA_HOME_ASSISTANT_TOKEN_FILE", raising=False)
+    monkeypatch.setattr("eva.operations.ha_headless_pairing.is_headless_ha_blocked", lambda _: False)
+    (tmp_path / "secrets").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "secrets" / "home-assistant-token").write_text("fixture", encoding="utf-8")
+    rows = [
+        {"uid": "a", "summary": "Melk", "status": "needs_action"},
+        {"uid": "b", "summary": "Melk", "status": "completed"},
+    ]
+    calls = []
+
+    def request(url, token, method, path, *, body, timeout):
+        assert (url, token, method) == ("http://ha.invalid:8123", "fixture", "POST")
+        op = path.split("/")[-1]
+        assert body["entity_id"] == "todo.shopping_list"
+        calls.append((op, body))
+        if op == "get_items?return_response":
+            assert body["status"] == ["needs_action", "completed"]
+            data = {"service_response": {"todo.shopping_list": {"items": rows}}}
+            return 200, {}, json.dumps(data).encode()
+        if op == "update_item":
+            next(row for row in rows if row["uid"] == body["item"])["status"] = body["status"]
+        if op == "remove_item":
+            rows[:] = [row for row in rows if row["uid"] != body["item"]]
+        if op == "add_item":
+            rows.append({"uid": "c", "summary": body["item"], "status": "needs_action"})
+        return 200, {}, b"[]"
+
+    monkeypatch.setattr(ha_transport, "ha_http_request", request)
+    return UniversalIntegrationHub(tmp_path), rows, calls
+
+
+def test_home_assistant_is_the_source_for_screen_and_family_tool(shared_list):
+    hub, rows, calls = shared_list
+    hub.family_board_file.write_text('{"groceries":[{"id":"local","label":"Oud"}]}', encoding="utf-8")
+    raw_local = hub.family_board_file.read_bytes()
+    assert [g["id"] for g in hub.get_family_board()["groceries"]] == ["ha:a", "ha:b"]
+    assert hub.mutate_family_board_ui({"op": "toggle_grocery", "id": "ha:a", "done": True})["ok"]
+    assert rows[0]["status"] == "completed"
+    assert hub.mutate_family_board_ui({"op": "toggle_grocery", "id": "ha:a", "done": False})["ok"]
+    assert rows[0]["status"] == "needs_action"
+    assert hub.mutate_family_board_ui({"op": "remove_grocery", "id": "ha:b"})["ok"]
+    assert [row["uid"] for row in rows] == ["a"]
+    assert hub.handle_family_board_tool({"actie": "boodschap_toevoegen", "tekst": "Brood"})["ok"]
+    assert rows[1]["summary"] == "Brood"
+    assert hub.handle_family_board_tool({"actie": "boodschap_afvinken", "tekst": "Brood"})["ok"]
+    assert rows[1]["status"] == "completed"
+    assert not hub.mutate_family_board_ui({"op": "remove_grocery", "id": "local"})["ok"]
+    rows.append({"uid": "outside", "summary": "Yoghurt", "status": "needs_action"})
+    assert hub.get_family_board()["groceries"][-1]["label"] == "Yoghurt"
+    assert hub.family_board_file.read_bytes() == raw_local
+
+
+def test_ha_outage_never_mutates_an_eva_shadow_list(shared_list, monkeypatch):
+    hub, _, _ = shared_list
+    monkeypatch.setattr(ha_transport, "ha_http_request", lambda *_a, **_kw: (0, {}, b""))
+    assert hub.get_family_board()["grocery_error"]
+    assert not hub.mutate_family_board_ui({"kind": "grocery", "text": "Boter"})["ok"]
+    assert not hub.family_board_file.exists()
+
+
+def test_ha_readonly_and_guest_guards_block_writes(shared_list, monkeypatch):
+    hub, _, calls = shared_list
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_EFFECTS_ENABLED", "false")
+    assert not hub.mutate_family_board_ui({"op": "remove_grocery", "id": "ha:b"})["ok"]
+    assert calls and all(op == "get_items?return_response" for op, _ in calls)
+    calls.clear()
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_EFFECTS_ENABLED", "true")
+    monkeypatch.setattr("eva.operations.ha_headless_pairing.is_headless_ha_blocked", lambda _: True)
+    assert hub.get_family_board()["groceries"] == []
+    assert not hub.mutate_family_board_ui({"kind": "grocery", "text": "Brood"})["ok"]
+    assert calls == []
+
+
+def test_local_legacy_grocery_does_not_reappear_after_removal(tmp_path: Path, monkeypatch):
+    from eva.application.holostage import HoloStageManager
+
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_GROCERY_ENTITY", "local")
+    hub = UniversalIntegrationHub(tmp_path)
+    HoloStageManager(hub.mp_dir).add_shopping_item(label="Oude boodschap")
+    item = hub.get_family_board()["groceries"][0]
+    assert hub.mutate_family_board_ui({"op": "toggle_grocery", "id": item["id"], "done": True})["ok"]
+    assert hub.get_family_board()["groceries"][0]["done"]
+    assert hub.mutate_family_board_ui({"op": "remove_grocery", "id": item["id"]})["ok"]
+    assert hub.get_family_board()["groceries"] == []
+
+
+def test_only_verified_absence_falls_back_to_local(shared_list, monkeypatch):
+    hub, _, _ = shared_list
+
+    def missing(_url, _token, method, path, **_kw):
+        assert "todo" in path
+        return (404 if method == "GET" else 400), {}, b""
+
+    monkeypatch.setattr(ha_transport, "ha_http_request", missing)
+    assert hub.mutate_family_board_ui({"kind": "grocery", "text": "Boter"})["ok"]
+    assert hub.get_family_board()["groceries"][0]["label"] == "Boter"
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_GROCERY_ENTITY", "todo.gezin")
+    assert hub.get_family_board()["grocery_error"]
+    assert not hub.mutate_family_board_ui({"kind": "grocery", "text": "Brood"})["ok"]
+
+
+def test_success_response_without_state_change_is_not_confirmed(shared_list, monkeypatch):
+    hub, _, _ = shared_list
+    original = ha_transport.ha_http_request
+
+    def ignored(url, token, method, path, **kwargs):
+        if path.endswith("/remove_item"):
+            return 200, {}, b"[]"
+        return original(url, token, method, path, **kwargs)
+
+    monkeypatch.setattr(ha_transport, "ha_http_request", ignored)
+    assert not hub.mutate_family_board_ui({"op": "remove_grocery", "id": "ha:b"})["ok"]
+    assert len(hub.get_family_board()["groceries"]) == 2

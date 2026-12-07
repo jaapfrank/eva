@@ -171,3 +171,22 @@ def resolve_service_query(tool, arguments, body, deadline):
         discovery["service_schema_observation"] = {key: value for key, value in schema_observation.items()
                                                   if key != "definition"}
     return resolved, discovery
+
+
+def ha_todo_request(url, token, entity, action, fields=None):
+    """Call one fixed to-do action through the pooled HA transport."""
+    from eva.adapters.connectors.home_assistant_rooms import ha_http_request
+
+    if not url or not token or re.fullmatch(r"todo\.[a-z0-9_]{1,96}", entity) is None:
+        return 0, b""
+    if action == "state":
+        method, path, body = "GET", f"/api/states/{entity}", None
+    elif action in {"get_items", "add_item", "update_item", "remove_item", "remove_completed_items"}:
+        method, path = "POST", f"/api/services/todo/{action}"
+        if action == "get_items":
+            path += "?return_response"
+        body = {**(fields or {}), "entity_id": entity}
+    else:
+        raise ValueError("Unsupported to-do operation")
+    status, _, raw = ha_http_request(url, token, method, path, body=body, timeout=1.8)
+    return status, raw

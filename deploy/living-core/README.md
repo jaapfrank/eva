@@ -106,3 +106,14 @@ check active conversations/model and work claims immediately before replacement,
 and verify that core and worker have the same execution source pins. The existing
 Home Assistant delivery/voice adapters remain owned by their current executor; this
 setting does not replace the speaker firmware or build another voice service.
+
+### Boodschappenlijst op het gezinsbord
+
+Met een toegepaste Home Assistant-koppeling gebruikt Eva de standaardlijst
+`todo.shopping_list`. Heeft jullie boodschappenlijst een andere entiteits-ID?
+Zet dan `EVA_HOME_ASSISTANT_GROCERY_ENTITY=todo.jullie_lijst` in Eva's runtime-instellingen.
+Als de standaardlijst aantoonbaar niet bestaat blijft Eva's lokale lijst actief.
+Kies expliciet `local` om de lokale lijst te gebruiken. Bij verbindingverlies valt
+Eva niet stilzwijgend op een andere lijst terug. Zet 'lezen en bedienen' aan voor
+toevoegen, afvinken en verwijderen. Bij omschakelen blijft de oude Eva-lijst
+bewaard; de inhoud wordt niet automatisch gekopieerd of samengevoegd.
