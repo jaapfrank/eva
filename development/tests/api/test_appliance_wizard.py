@@ -870,6 +870,7 @@ def test_persistent_sessions_loopback_auto_pair_universal_vault_and_self_buildin
         )
         verified_hashes = asyncio.run(adapter.verify_catalog())
         assert set(verified_hashes) == {
+            "read_personal_source",
             "discover_tools",
             "discover_network_and_vault",
             "request_owner_connection",
