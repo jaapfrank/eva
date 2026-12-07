@@ -96,9 +96,9 @@ _CONVERSATION_TOOLS = (
     ConversationToolDescriptor(
         name="list_email_messages",
         description=(
-            "Lees een begrensde lijst met de nieuwste berichten uit de gekoppelde "
-            "e-mailtool. Gebruik dit alleen wanneer de gebruiker om echte actuele "
-            "e-mail vraagt; verzin geen afzender, onderwerp of inhoud."
+            "Lees berichten uit Eva’s eigen AgentMail-postvak, niet uit de persoonlijke "
+            "mailbox van de gebruiker. Gebruik voor diens privémail read_personal_source "
+            "als dat beschikbaar is. Verzin geen afzender, onderwerp of inhoud."
         ),
         input_schema={
             "additionalProperties": False,
@@ -121,7 +121,7 @@ _CONVERSATION_TOOLS = (
     ConversationToolDescriptor(
         name="read_email_message",
         description=(
-            "Lees één concreet e-mailbericht uit de gekoppelde e-mailtool nadat het "
+            "Lees één bericht uit Eva’s eigen AgentMail-postvak nadat het "
             "bericht-ID door de lijsttool is teruggegeven. Deze tool verstuurt niets."
         ),
         input_schema={

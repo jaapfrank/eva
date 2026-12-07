@@ -13,16 +13,18 @@ from urllib.parse import parse_qs
 
 from mcp.server.mcpserver import MCPServer
 import uvicorn
-
 from eva.adapters.connectors.mcp_gateway import register_inprocess_gateway_dispatcher, unregister_inprocess_gateway_dispatcher
 from eva.operations.mcp_plugins import UniversalIntegrationHub
 from eva.operations.mcp_plugins.atelier_and_missions import validate_capability_python_ast
 from eva.operations.mcp_plugins.catalog import BUILTIN_TOOL_DEFINITIONS, build_appliance_gateway_catalog, gateway_tool_rows
 from eva.operations.mcp_plugins.common import canonical_safe_value, detect_local_unifi_console, ensure_gateway_runtime_files
+from eva.operations.mcp_plugins.personal_source_read import read_personal_source
 
 
 def dispatch_hub_tool(hub: UniversalIntegrationHub, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """Execute one gateway tool with live `EvaTaskLedger/v1` pre/post step tracking and 60 KB output bounding."""
+    """Execute a gateway read directly, or record a normal task-ledger step."""
+    if tool_name == "read_personal_source":
+        return canonical_safe_value(read_personal_source(hub, arguments))
     step_id, auto_tid = "", ""
     try:
         step_id, auto_tid = hub.begin_task_step(tool_name=tool_name, arguments=arguments)
@@ -80,7 +82,6 @@ def _invoke_raw(hub: UniversalIntegrationHub, tool_name: str, args: dict[str, An
 
 
 def create_fastmcp_server(hub: UniversalIntegrationHub) -> MCPServer:
-    """Build an official `mcp` `MCPServer` (`FastMCP` v2) registering typed handlers for all gateway tools."""
     mcp = MCPServer("eva-appliance-gateway")
     py_types = {"string": str, "boolean": bool, "integer": int}
     for spec in BUILTIN_TOOL_DEFINITIONS:
@@ -241,6 +242,5 @@ class ApplianceMcpGatewayServer:
         self._uvicorn.should_exit = True
         if not getattr(self._uvicorn, "started", False):
             self._close_sock()
-
 
 __all__ = ["ApplianceMcpGatewayServer", "BUILTIN_TOOL_DEFINITIONS", "UniversalIntegrationHub", "build_appliance_gateway_catalog", "create_fastmcp_server", "detect_local_unifi_console", "dispatch_hub_tool", "ensure_gateway_runtime_files", "gateway_tool_rows", "validate_capability_python_ast"]

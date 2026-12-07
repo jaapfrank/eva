@@ -109,6 +109,9 @@ class VaultProtocolsMixin:
         if op not in {"inbox_summary", "search", "read_message", "send_email"}:
             raise ValueError("Onbekende e-mailactie; gebruik inbox_summary, search, read_message of send_email.")
         criteria = _imap_search_terms(params.get("query")) if op == "search" else ()
+        limit = params.get("limit", _IMAP_MAX_MATCHES) if op in {"inbox_summary", "search"} else _IMAP_MAX_MATCHES
+        if type(limit) is not int or not 1 <= limit <= _IMAP_MAX_MATCHES:
+            raise ValueError(f"Vraag 1 tot en met {_IMAP_MAX_MATCHES} berichten op.")
         uid, expected_validity = "", ""
         if op == "read_message":
             if set(params) != {"uid", "uidvalidity"}:
@@ -160,7 +163,7 @@ class VaultProtocolsMixin:
                     else _imap_search(cl, "ALL"))
             msgs: list[dict[str, Any]] = []
             unread = set(unseen)
-            for msg_uid in reversed(uids[-_IMAP_MAX_MATCHES:]):
+            for msg_uid in reversed(uids[-limit:]):
                 status, rows = cl.uid("fetch", msg_uid, "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
                 if status != "OK":
                     raise ValueError("De berichtkoppen konden niet worden opgehaald.")
@@ -172,7 +175,7 @@ class VaultProtocolsMixin:
             result = {"ok": True, "unread_count": len(unseen), "recent_messages": msgs,
                       "summary_nl": f"E-mail ({len(unseen)} ongelezen)."}
             if op == "search":
-                result["matches_truncated"] = len(uids) > _IMAP_MAX_MATCHES
+                result["matches_truncated"] = len(uids) > limit
             return result
 
     def _exec_rest_api(self, sid: str, cfg: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
