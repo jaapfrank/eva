@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, time, timedelta, tzinfo
+from heapq import nsmallest
 import json
 import os
 import re
@@ -91,7 +92,7 @@ def read_family_calendar(
         rows = json.loads(raw)
         if not isinstance(rows, list) or len(rows) > _MAX_RESULTS_FOR_SORTING:
             raise ValueError("Invalid calendar response")
-        results: list[tuple[datetime, dict[str, Any]]] = []
+        candidates: list[tuple[datetime, datetime, bool, dict[str, Any]]] = []
         for row in rows:
             if not isinstance(row, dict):
                 raise ValueError("Invalid calendar event")
@@ -102,25 +103,26 @@ def read_family_calendar(
             in_window = lower <= start < cutoff if local_day is None else start < cutoff and end > lower
             if not in_window:
                 continue
-            summary = row.get("summary")
-            title = " ".join(summary.split())[:120] if isinstance(summary, str) else ""
-            loc_raw = row.get("location")
-            loc_clean = " ".join(loc_raw.split())[:160] if isinstance(loc_raw, str) else ""
-            ev_out: dict[str, Any] = {
-                "summary": title or "(Afspraak zonder titel)",
-                "start_iso": start.date().isoformat() if all_day else start.isoformat(),
-                "end_iso": end.date().isoformat() if all_day else end.isoformat(),
-                "all_day": all_day,
-            }
-            if include_location:
-                ev_out["location"] = loc_clean
-            results.append((start, ev_out))
+            candidates.append((start, end, all_day, row))
     except ValueError:
         return _failure("family_calendar_invalid_response")
-    results.sort(key=lambda result: result[0])
-    output: dict[str, Any] = {"ok": True, "events": [row for _, row in results[:limit]]}
+    events: list[dict[str, Any]] = []
+    for start, end, all_day, row in nsmallest(limit, candidates, key=lambda candidate: candidate[0]):
+        summary = row.get("summary")
+        title = " ".join(summary.split())[:120] if isinstance(summary, str) else ""
+        event: dict[str, Any] = {
+            "summary": title or "(Afspraak zonder titel)",
+            "start_iso": start.date().isoformat() if all_day else start.isoformat(),
+            "end_iso": end.date().isoformat() if all_day else end.isoformat(),
+            "all_day": all_day,
+        }
+        if include_location:
+            location = row.get("location")
+            event["location"] = " ".join(location.split())[:160] if isinstance(location, str) else ""
+        events.append(event)
+    output: dict[str, Any] = {"ok": True, "events": events}
     if local_day is not None:
-        output.update(local_date=local_day.isoformat(), truncated=len(results) > limit)
+        output.update(local_date=local_day.isoformat(), truncated=len(candidates) > limit)
     return output
 
 

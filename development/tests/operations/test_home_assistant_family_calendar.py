@@ -156,3 +156,67 @@ def test_family_calendar_selection_rejects_missing_or_mismatched_entity(monkeypa
                 {"family_calendar_entity": "calendar.fixture"},
                 "http://homeassistant.local:8123", "fixture-credential",
             )
+
+
+def test_family_calendar_selects_early_rows_but_validates_entire_loopback_response():
+    from datetime import timedelta
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from eva.adapters.connectors.home_assistant_rooms import ha_http_request
+
+    rows = [
+        {"summary": f"Afspraak {i}", "location": "Testplek\n boven",
+         "start": {"dateTime": (NOW + timedelta(minutes=i)).isoformat()},
+         "end": {"dateTime": (NOW + timedelta(minutes=i + 10)).isoformat()}}
+        for i in [*range(249, 1, -1), 1, 1]
+    ]
+    rows[-1]["summary"] = "Zelfde tijd, later in bron"
+    calls = []
+
+    class LocalHomeAssistant(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):  # noqa: N802
+            calls.append(urlsplit(self.path).path)
+            assert self.headers["Authorization"] == "Bearer fixture"
+            body = json.dumps(rows).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), LocalHomeAssistant) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+
+        def request(method, path, timeout):
+            status, _, body = ha_http_request(
+                f"http://127.0.0.1:{server.server_port}", "fixture", method, path, timeout=timeout,
+            )
+            return status, body
+
+        def read(*, include_location: bool = False):
+            return read_family_calendar(
+                request, entity_id="calendar.shared", now=NOW, local_day=NOW.date(),
+                limit=5, include_location=include_location,
+            )
+
+        try:
+            view = read()
+            assert view["ok"] and view["truncated"]
+            assert [r["summary"] for r in view["events"]] == [
+                "Afspraak 1", "Zelfde tijd, later in bron", "Afspraak 2", "Afspraak 3", "Afspraak 4",
+            ]
+            assert all("location" not in r for r in view["events"])
+            briefing = read(include_location=True)
+            assert briefing["events"] == [{**r, "location": "Testplek boven"} for r in view["events"]]
+            rows[-1] = {**rows[0], "end": {"dateTime": "invalid"}}
+            assert read() == {
+                "ok": False, "reason": "family_calendar_invalid_response", "events": [],
+            }
+            assert calls == ["/api/calendars/calendar.shared"] * 3
+        finally:
+            server.shutdown()
+            worker.join()
