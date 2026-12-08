@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import re
@@ -1414,6 +1415,12 @@ _APP_HTML = """<!doctype html>
 </html>"""
 
 
+def _asset_not_modified(request: Request, etag: str) -> bool:
+    return any(value.strip() == "*" or etag in {
+        tag.strip().removeprefix("W/") for tag in value.split(",")
+    } for value in request.headers.getlist("if-none-match"))
+
+
 def create_appliance_wizard_app(
     service: ApplianceSetupPort, *, pocket_approval: PocketBrowserPort | None = None,
 ) -> FastAPI:
@@ -1653,10 +1660,7 @@ def create_appliance_wizard_app(
         headers = {"Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff"}
         response = FileResponse(asset_path, media_type=media_type, headers=headers, stat_result=asset_stat)
         etag = response.headers["etag"]
-        validators = request.headers.getlist("if-none-match")
-        if any(value.strip() == "*" or etag in {
-            tag.strip().removeprefix("W/") for tag in value.split(",")
-        } for value in validators):
+        if _asset_not_modified(request, etag):
             return Response(status_code=304, headers={**headers, "ETag": etag})
         return response
 
@@ -2134,11 +2138,12 @@ def create_appliance_wizard_app(
         asset_path = _DASHBOARD_STATIC_DIR / asset_name
         if not asset_path.is_file():
             raise HTTPException(status_code=404, detail="asset ontbreekt")
-        return Response(
-            content=asset_path.read_bytes(),
-            media_type="application/javascript; charset=utf-8",
-            headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
-        )
+        content = asset_path.read_bytes()
+        etag = f'"{hashlib.sha256(content).hexdigest()}"'
+        headers = {"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", "ETag": etag}
+        if _asset_not_modified(request, etag):
+            return Response(status_code=304, headers=headers)
+        return Response(content, media_type="application/javascript; charset=utf-8", headers=headers)
 
     @app.get("/internal/v1/appliance/reality-check")
     def get_appliance_reality_check(request: Request) -> JSONResponse:

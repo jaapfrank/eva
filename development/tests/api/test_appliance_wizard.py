@@ -4297,3 +4297,41 @@ def test_wall_turn_skips_stage_snapshot_and_keeps_confirmed_reply(tmp_path, monk
         finally:
             server.shutdown()
             worker.join(5)
+
+
+def test_wizard_voice_assets_revalidate_without_reusing_changed_bytes(tmp_path, monkeypatch) -> None:
+    from eva.adapters.api import appliance_wizard
+
+    app = create_appliance_wizard_app(_service(tmp_path))
+    lan = TestClient(app, client=("127.0.0.1", 51000))
+    outside_lan = TestClient(app, client=("8.8.8.8", 51000))
+    for name in ("eva-voice.js", "vad-worklet.js"):
+        url = f"/internal/v1/appliance/static/{name}"
+        first = lan.get(url)
+        assert first.status_code == 200 and first.content
+        assert first.headers["content-type"] == "application/javascript; charset=utf-8"
+        assert first.headers["cache-control"] == "no-cache"
+        etag = first.headers["etag"]
+        for validator in (etag, f'W/"other", W/{etag}', "*"):
+            unchanged = lan.get(url, headers={"If-None-Match": validator})
+            assert unchanged.status_code == 304 and unchanged.content == b""
+            for header in ("etag", "cache-control", "x-content-type-options"):
+                assert unchanged.headers[header] == first.headers[header]
+        wrong = lan.get(url, headers={"If-None-Match": '"different"'})
+        assert wrong.status_code == 200 and wrong.content == first.content
+        assert outside_lan.get(url, headers={"If-None-Match": etag}).status_code == 403
+    assert lan.get("/internal/v1/appliance/static/other.js", headers={"If-None-Match": "*"}).status_code == 404
+
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    monkeypatch.setattr(appliance_wizard, "_DASHBOARD_STATIC_DIR", assets)
+    asset = assets / "eva-voice.js"
+    url = "/internal/v1/appliance/static/eva-voice.js"
+    asset.write_bytes(b"const version = 1;")
+    previous = lan.get(url)
+    asset.write_bytes(b"const version = 2;")
+    changed = lan.get(url, headers={"If-None-Match": previous.headers["etag"]})
+    assert changed.status_code == 200 and changed.content == b"const version = 2;"
+    assert changed.headers["etag"] != previous.headers["etag"]
+    asset.unlink()
+    assert lan.get(url, headers={"If-None-Match": "*"}).status_code == 404
