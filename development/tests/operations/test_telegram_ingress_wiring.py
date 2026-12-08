@@ -131,3 +131,130 @@ def test_main_wires_one_pairing_store_as_responder_and_dynamic_resolver(
         "reply_drafts": provider,
         "streaming_core": core,
     }
+
+
+def test_embedded_worker_does_not_wait_for_a_long_stop_poll_after_delivery(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+    import hashlib
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    from types import SimpleNamespace
+    from threading import Event, Thread
+
+    import sqlalchemy as sa
+
+    from eva.adapters.connectors.telegram import TelegramBotApiAdapter
+    from eva.application.telegram_ingress import TelegramIngressJob, TelegramCoreReply
+
+    initial_update = {"update_id": 7001, "message": {
+        "chat": {"id": 101}, "from": {"id": 101}, "date": 1787558400,
+        "message_id": 501, "text": "Lees de proefstatus",
+    }}
+    poll_calls, sent, receipts = [], [], []
+    control_entered, release_tail, delivered = Event(), Event(), Event()
+
+    class Provider(BaseHTTPRequestHandler):
+        def log_message(self, _format, *_args):
+            pass
+
+        def do_POST(self):  # noqa: N802
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = self.path.rsplit("/", 1)[-1]
+            if method == "getUpdates":
+                poll_calls.append((data["offset"], data["timeout"]))
+                if len(poll_calls) == 1:
+                    # An ordinary lost response: close this fixture socket before the headers.
+                    self.close_connection = True
+                    return
+                if len(poll_calls) == 2:
+                    result = [initial_update]
+                else:
+                    control_entered.set()
+                    if data["offset"] == 7001:
+                        release_tail.wait(min(4, data["timeout"]))
+                    result = []
+            elif method == "sendMessageDraft":
+                result = True
+            elif method == "sendMessage":
+                sent.append(data)
+                result = {
+                    "message_id": 9001, "chat": {"id": 101, "type": "private"},
+                    "text": data["text"], "reply_to_message": {"message_id": 501},
+                }
+            else:
+                raise AssertionError(f"Unexpected test provider request: {method}")
+            body = json.dumps({"ok": True, "result": result}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class Store:
+        def next_offset(self):
+            return 7002 if delivered.is_set() else 7001
+
+        def admit(self, message, *, principal_id):
+            return TelegramIngressJob(message, principal_id, "admitted", 1)
+
+        def prepare_reply(self, job, reply, *, now):
+            return replace(job, reply=reply)
+
+        def claim_delivery(self, job, *, now):
+            return job
+
+        def acknowledge_delivery(self, job, receipt, *, now):
+            receipts.append((job.message.update_id, receipt))
+            delivered.set()
+
+        def fail_processing(self, _job, error, *, now):
+            raise error
+
+        def mark_delivery_ambiguous(self, _job, error, *, now):
+            raise error
+
+    class Core:
+        def respond_stream(self, message, *, principal_id, audience, on_delta):
+            assert principal_id == "owner" and audience.kind == "private_person"
+            assert control_entered.wait(3), "control check must start while the answer is pending"
+            return TelegramCoreReply("telegram:101", "501", "Klaar", hashlib.sha256(b"Klaar").hexdigest())
+
+    monkeypatch.setattr(telegram_ingress, "_pending_vault_callbacks", lambda: (lambda: "", lambda *_: None))
+    monkeypatch.setattr(telegram_ingress, "_delegated_commands", lambda *_a, **_k: None)
+    monkeypatch.setattr(telegram_ingress, "PostgresTelegramPairingStore", lambda *_a, **_k:
+                        SimpleNamespace(resolve=lambda **_: None))
+    monkeypatch.setattr(telegram_ingress, "PostgresTelegramIngressStore", lambda *_a, **_k: Store())
+    monkeypatch.setattr(telegram_ingress, "PostgresTelegramGroupConsentStore", lambda *_a, **_k: object())
+    with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        engine = sa.create_engine("sqlite://")
+        try:
+            api = TelegramBotApiAdapter(
+                bot_token="123456:fixture", timeout_seconds=10,
+                api_base_url=f"http://127.0.0.1:{server.server_port}",
+            )
+            worker = telegram_ingress._compose_worker(
+                engine=engine, provider=api, core=Core(),
+                bindings=TelegramPrincipalBindings((TelegramPrincipalBinding(101, "owner", ("101",)),)),
+                pairing_secret=b"x" * 32, tenant_id="test", installation_id="test",
+            )
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                turn = executor.submit(worker.run_once_interruptible, Event())
+                try:
+                    assert delivered.wait(3)
+                    assert turn.result(timeout=2.0) == "processed"
+                    assert poll_calls[:3] == [(7001, 10), (7001, 10), (7001, 1)]
+                finally:
+                    release_tail.set()
+            assert len(sent) == 1 and sent[0]["text"] == "Klaar"
+            assert receipts == [(7001, "telegram:101:9001")]
+            assert worker.run_once() == "idle"
+            assert poll_calls[-1] == (7002, 10)
+            assert len(sent) == 1
+        finally:
+            release_tail.set()
+            server.shutdown()
+            thread.join(5)
+            engine.dispose()
