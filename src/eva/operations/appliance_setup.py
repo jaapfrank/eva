@@ -77,7 +77,7 @@ from eva.operations.appliance_fastpath import (
     LocalDutchWakeWordDaemon,
 )
 from eva.adapters.connectors.home_assistant_family_calendar import FAMILY_CALENDAR_ENV, configured_family_calendar_entity
-from eva.adapters.connectors.home_assistant_rooms import ha_http_request
+from eva.adapters.connectors.home_assistant_rooms import ha_http_request, ha_ws_url
 from eva.operations.appliance_mcp_gateway import (
     UniversalIntegrationHub,
     build_appliance_gateway_catalog,
@@ -5366,7 +5366,7 @@ class ApplianceSetupService:
         }
         if not conv_entity_id:
             return out
-        import struct
+        from websockets.sync.client import connect as ws_connect
 
         # Discover best available STT, TTS & Wake-Word entities from Home Assistant states
         states_rows = [r for r in (states_list or []) if isinstance(r, dict) and isinstance(r.get("entity_id"), str)]
@@ -5412,225 +5412,135 @@ class ApplianceSetupService:
                         break
             return ent, ww_id
 
-        parsed = urlsplit(ha_url.rstrip("/"))
-        host = parsed.hostname or "127.0.0.1"
-        is_tls = parsed.scheme == "https"
-        port = parsed.port or (443 if is_tls else 8123)
-        ws_path = f"{parsed.path.rstrip('/')}/api/websocket"
-
-        raw_sock: socket.socket | ssl.SSLSocket | None = None
         try:
-            tcp = socket.create_connection((host, port), timeout=2.5)
-            if is_tls:
-                ssl_ctx = ssl.create_default_context()
-                ssl_ctx.check_hostname = False
-                ssl_ctx.verify_mode = ssl.CERT_NONE
-                raw_sock = ssl_ctx.wrap_socket(tcp, server_hostname=host)
-            else:
-                raw_sock = tcp
-            raw_sock.settimeout(2.5)
+            ws_url = ha_ws_url(ha_url)
+            with ws_connect(ws_url, open_timeout=2.5, close_timeout=2.0, max_size=2 * 1024 * 1024) as ws:
+                def _ws_recv_json() -> dict[str, Any]:
+                    raw_msg = ws.recv(timeout=2.5)
+                    text = raw_msg.decode("utf-8", errors="replace") if isinstance(raw_msg, (bytes, bytearray)) else str(raw_msg)
+                    obj = json.loads(text)
+                    return obj if isinstance(obj, dict) else {}
 
-            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
-            handshake = (
-                f"GET {ws_path} HTTP/1.1\r\n"
-                f"Host: {host}:{port}\r\n"
-                "Upgrade: websocket\r\n"
-                "Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Key: {ws_key}\r\n"
-                "Sec-WebSocket-Version: 13\r\n\r\n"
-            ).encode("ascii")
-            raw_sock.sendall(handshake)
+                def _ws_send_json(obj: dict[str, Any]) -> None:
+                    ws.send(json.dumps(obj))
 
-            hdr_buf = bytearray()
-            while b"\r\n\r\n" not in hdr_buf:
-                chunk = raw_sock.recv(4096)
-                if not chunk:
+                _ = _ws_recv_json()
+                _ws_send_json({"type": "auth", "access_token": ha_token})
+                if _ws_recv_json().get("type") != "auth_ok":
                     return out
-                hdr_buf.extend(chunk)
-                if len(hdr_buf) > 16384:
-                    return out
-            hdr_part, leftover = bytes(hdr_buf).split(b"\r\n\r\n", 1)
-            if b" 101 " not in hdr_part.splitlines()[0]:
-                return out
-            rx_buf = bytearray(leftover)
 
-            def _read_exact(n: int) -> bytes:
-                while len(rx_buf) < n:
-                    more = raw_sock.recv(8192)
-                    if not more:
-                        raise EOFError("ws closed")
-                    rx_buf.extend(more)
-                out_b = bytes(rx_buf[:n])
-                del rx_buf[:n]
-                return out_b
-
-            def _ws_recv_json() -> dict[str, Any]:
-                while True:
-                    b0, b1 = _read_exact(2)
-                    opcode = b0 & 0x0F
-                    masked = bool(b1 & 0x80)
-                    length = b1 & 0x7F
-                    if length == 126:
-                        length = struct.unpack("!H", _read_exact(2))[0]
-                    elif length == 127:
-                        length = struct.unpack("!Q", _read_exact(8))[0]
-                    if length > 2 * 1024 * 1024:
-                        raise ValueError("ws frame too large")
-                    mask_key = _read_exact(4) if masked else b""
-                    payload = bytearray(_read_exact(length))
-                    if masked:
-                        for idx in range(length):
-                            payload[idx] ^= mask_key[idx & 3]
-                    if opcode == 0x8:
-                        raise EOFError("ws close frame")
-                    if opcode == 0x9:
-                        mask_p = os.urandom(4)
-                        masked_p = bytes(payload[i] ^ mask_p[i & 3] for i in range(len(payload)))
-                        raw_sock.sendall(bytes([0x8A, 0x80 | len(payload)]) + mask_p + masked_p)
+                _ws_send_json({"id": 1, "type": "assist_pipeline/pipeline/list"})
+                pl_msg = _ws_recv_json()
+                res = pl_msg.get("result") if isinstance(pl_msg, dict) else None
+                pipelines = (res.get("pipelines") if isinstance(res, dict) else None) or []
+                pref_id = res.get("preferred_pipeline") if isinstance(res, dict) else None
+                updated_any = False
+                target_pl_id = ""
+                target_pl_name = "Eva2"
+                msg_id = 2
+                old_set = set(old_entry_ids)
+                for p in pipelines:
+                    if not isinstance(p, dict) or not p.get("id"):
                         continue
-                    if opcode == 0x1:
-                        obj = json.loads(payload.decode("utf-8", errors="replace"))
-                        return obj if isinstance(obj, dict) else {}
+                    pname = str(p.get("name") or "")
+                    cur_eng = str(p.get("conversation_engine") or "")
+                    if (
+                        "eva" in pname.lower()
+                        or cur_eng.startswith("conversation.eva")
+                        or cur_eng in old_set
+                    ):
+                        stt_e = _pick_stt(p.get("stt_engine"))
+                        tts_e = _pick_tts(p.get("tts_engine"))
+                        ww_e, ww_id = _pick_ww(p.get("wake_word_entity"), p.get("wake_word_id"))
+                        upd_cmd: dict[str, Any] = {
+                            "id": msg_id,
+                            "type": "assist_pipeline/pipeline/update",
+                            "pipeline_id": p["id"],
+                            "name": pname or "Eva2",
+                            "language": lang_short,
+                            "conversation_engine": conv_entity_id,
+                            "conversation_language": lang_short,
+                            "stt_engine": stt_e,
+                            "stt_language": (p.get("stt_language") or lang_short) if stt_e else None,
+                            "tts_engine": tts_e,
+                            "tts_language": (p.get("tts_language") or lang_short) if tts_e else None,
+                            "tts_voice": p.get("tts_voice"),
+                            "wake_word_entity": ww_e,
+                            "wake_word_id": ww_id,
+                            "prefer_local_intents": False,
+                        }
+                        _ws_send_json(upd_cmd)
+                        if _ws_recv_json().get("success"):
+                            updated_any = True
+                            target_pl_id = str(p["id"])
+                            target_pl_name = pname or "Eva2"
+                            out["stt_engine"] = stt_e
+                            out["tts_engine"] = tts_e
+                            out["wake_word_entity"] = ww_e
+                        msg_id += 1
 
-            def _ws_send_json(obj: dict[str, Any]) -> None:
-                data = json.dumps(obj).encode("utf-8")
-                mask_k = os.urandom(4)
-                n = len(data)
-                hdr = bytearray([0x81])
-                if n < 126:
-                    hdr.append(0x80 | n)
-                elif n < 65536:
-                    hdr.append(0x80 | 126)
-                    hdr.extend(struct.pack("!H", n))
-                else:
-                    hdr.append(0x80 | 127)
-                    hdr.extend(struct.pack("!Q", n))
-                masked_data = bytes(data[i] ^ mask_k[i & 3] for i in range(n))
-                raw_sock.sendall(bytes(hdr) + mask_k + masked_data)
-
-            _ = _ws_recv_json()
-            _ws_send_json({"type": "auth", "access_token": ha_token})
-            if _ws_recv_json().get("type") != "auth_ok":
-                return out
-
-            _ws_send_json({"id": 1, "type": "assist_pipeline/pipeline/list"})
-            pl_msg = _ws_recv_json()
-            res = pl_msg.get("result") if isinstance(pl_msg, dict) else None
-            pipelines = (res.get("pipelines") if isinstance(res, dict) else None) or []
-            pref_id = res.get("preferred_pipeline") if isinstance(res, dict) else None
-            updated_any = False
-            target_pl_id = ""
-            target_pl_name = "Eva2"
-            msg_id = 2
-            old_set = set(old_entry_ids)
-            for p in pipelines:
-                if not isinstance(p, dict) or not p.get("id"):
-                    continue
-                pname = str(p.get("name") or "")
-                cur_eng = str(p.get("conversation_engine") or "")
-                if (
-                    "eva" in pname.lower()
-                    or cur_eng.startswith("conversation.eva")
-                    or cur_eng in old_set
-                ):
-                    stt_e = _pick_stt(p.get("stt_engine"))
-                    tts_e = _pick_tts(p.get("tts_engine"))
-                    ww_e, ww_id = _pick_ww(p.get("wake_word_entity"), p.get("wake_word_id"))
-                    upd_cmd: dict[str, Any] = {
+                if not updated_any:
+                    tmpl = (
+                        next(
+                            (p for p in pipelines if isinstance(p, dict) and p.get("id") == pref_id),
+                            pipelines[0] if (pipelines and isinstance(pipelines[0], dict)) else {},
+                        )
+                        if pipelines
+                        else {}
+                    )
+                    stt_e = _pick_stt(tmpl.get("stt_engine") if isinstance(tmpl, dict) else None)
+                    tts_e = _pick_tts(tmpl.get("tts_engine") if isinstance(tmpl, dict) else None)
+                    ww_e, ww_id = _pick_ww(
+                        tmpl.get("wake_word_entity") if isinstance(tmpl, dict) else None,
+                        tmpl.get("wake_word_id") if isinstance(tmpl, dict) else None,
+                    )
+                    create_cmd: dict[str, Any] = {
                         "id": msg_id,
-                        "type": "assist_pipeline/pipeline/update",
-                        "pipeline_id": p["id"],
-                        "name": pname or "Eva2",
+                        "type": "assist_pipeline/pipeline/create",
+                        "name": "Eva2",
                         "language": lang_short,
                         "conversation_engine": conv_entity_id,
                         "conversation_language": lang_short,
                         "stt_engine": stt_e,
-                        "stt_language": (p.get("stt_language") or lang_short) if stt_e else None,
+                        "stt_language": (tmpl.get("stt_language") if isinstance(tmpl, dict) and tmpl.get("stt_language") else lang_short) if stt_e else None,
                         "tts_engine": tts_e,
-                        "tts_language": (p.get("tts_language") or lang_short) if tts_e else None,
-                        "tts_voice": p.get("tts_voice"),
+                        "tts_language": (tmpl.get("tts_language") if isinstance(tmpl, dict) and tmpl.get("tts_language") else lang_short) if tts_e else None,
+                        "tts_voice": tmpl.get("tts_voice") if isinstance(tmpl, dict) else None,
                         "wake_word_entity": ww_e,
                         "wake_word_id": ww_id,
                         "prefer_local_intents": False,
                     }
-                    _ws_send_json(upd_cmd)
-                    if _ws_recv_json().get("success"):
+                    _ws_send_json(create_cmd)
+                    cr_resp = _ws_recv_json()
+                    if cr_resp.get("success"):
                         updated_any = True
-                        target_pl_id = str(p["id"])
-                        target_pl_name = pname or "Eva2"
+                        cr_res = cr_resp.get("result") if isinstance(cr_resp.get("result"), dict) else {}
+                        target_pl_id = str(cr_res.get("id") or "")
                         out["stt_engine"] = stt_e
                         out["tts_engine"] = tts_e
                         out["wake_word_entity"] = ww_e
                     msg_id += 1
 
-            if not updated_any:
-                tmpl = (
-                    next(
-                        (p for p in pipelines if isinstance(p, dict) and p.get("id") == pref_id),
-                        pipelines[0] if (pipelines and isinstance(pipelines[0], dict)) else {},
+                if updated_any and target_pl_id:
+                    _ws_send_json(
+                        {
+                            "id": msg_id,
+                            "type": "assist_pipeline/pipeline/set_preferred",
+                            "pipeline_id": target_pl_id,
+                        }
                     )
-                    if pipelines
-                    else {}
-                )
-                stt_e = _pick_stt(tmpl.get("stt_engine") if isinstance(tmpl, dict) else None)
-                tts_e = _pick_tts(tmpl.get("tts_engine") if isinstance(tmpl, dict) else None)
-                ww_e, ww_id = _pick_ww(
-                    tmpl.get("wake_word_entity") if isinstance(tmpl, dict) else None,
-                    tmpl.get("wake_word_id") if isinstance(tmpl, dict) else None,
-                )
-                create_cmd: dict[str, Any] = {
-                    "id": msg_id,
-                    "type": "assist_pipeline/pipeline/create",
-                    "name": "Eva2",
-                    "language": lang_short,
-                    "conversation_engine": conv_entity_id,
-                    "conversation_language": lang_short,
-                    "stt_engine": stt_e,
-                    "stt_language": (tmpl.get("stt_language") if isinstance(tmpl, dict) and tmpl.get("stt_language") else lang_short) if stt_e else None,
-                    "tts_engine": tts_e,
-                    "tts_language": (tmpl.get("tts_language") if isinstance(tmpl, dict) and tmpl.get("tts_language") else lang_short) if tts_e else None,
-                    "tts_voice": tmpl.get("tts_voice") if isinstance(tmpl, dict) else None,
-                    "wake_word_entity": ww_e,
-                    "wake_word_id": ww_id,
-                    "prefer_local_intents": False,
-                }
-                _ws_send_json(create_cmd)
-                cr_resp = _ws_recv_json()
-                if cr_resp.get("success"):
-                    updated_any = True
-                    cr_res = cr_resp.get("result") if isinstance(cr_resp.get("result"), dict) else {}
-                    target_pl_id = str(cr_res.get("id") or "")
-                    out["stt_engine"] = stt_e
-                    out["tts_engine"] = tts_e
-                    out["wake_word_entity"] = ww_e
-                msg_id += 1
+                    try:
+                        if _ws_recv_json().get("success"):
+                            out["preferred_set"] = True
+                    except Exception:
+                        pass
 
-            if updated_any and target_pl_id:
-                _ws_send_json(
-                    {
-                        "id": msg_id,
-                        "type": "assist_pipeline/pipeline/set_preferred",
-                        "pipeline_id": target_pl_id,
-                    }
-                )
-                try:
-                    if _ws_recv_json().get("success"):
-                        out["preferred_set"] = True
-                except Exception:
-                    pass
-
-            out["synced"] = updated_any
-            out["pipeline_id"] = target_pl_id
-            out["pipeline_name"] = target_pl_name
-            return out
+                out["synced"] = updated_any
+                out["pipeline_id"] = target_pl_id
+                out["pipeline_name"] = target_pl_name
+                return out
         except Exception:
             return out
-        finally:
-            if raw_sock is not None:
-                try:
-                    raw_sock.close()
-                except Exception:
-                    pass
 
     def _auto_configure_ha_eva2_voice(
         self,

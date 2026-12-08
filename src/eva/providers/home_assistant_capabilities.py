@@ -6,11 +6,11 @@ import hashlib
 import json
 from threading import RLock
 import time
-from urllib import request
 from websockets.exceptions import WebSocketException
 
 from eva.adapters.connectors.home_assistant_admin import HomeAssistantAdminAdapter
-from eva.adapters.connectors.home_assistant_mcp import HomeAssistantAssistClient, HomeAssistantMcpError, _NoRedirect, _effect_schema_digest, _EFFECT_SCHEMA_SHA256, _locked, _remaining
+from eva.adapters.connectors.home_assistant_mcp import HomeAssistantAssistClient, HomeAssistantMcpError, _effect_schema_digest, _EFFECT_SCHEMA_SHA256, _locked, _remaining
+from eva.adapters.connectors.home_assistant_rooms import ha_http_request
 
 
 def _digest(value):
@@ -49,13 +49,16 @@ class HomeAssistantCapabilityProfile:
                 self._client.invalidate()
 
     def _read_config(self, timeout):
-        opener = request.build_opener(request.ProxyHandler({}), _NoRedirect())
-        req = request.Request(self._settings.endpoint_url.rstrip("/") + "/api/config",
-            headers={"Authorization": "Bearer " + self._settings.credential})
-        with opener.open(req, timeout=timeout) as response:
-            raw = response.read(2_097_153)
-            if response.status != 200 or len(raw) > 2_097_152:
-                raise RuntimeError("HA capability configuration boundary failed")
+        status, _, raw = ha_http_request(
+            self._settings.endpoint_url,
+            self._settings.credential,
+            "GET",
+            "/api/config",
+            timeout=timeout,
+            max_bytes=2_097_153,
+        )
+        if status != 200 or len(raw) > 2_097_152:
+            raise RuntimeError("HA capability configuration boundary failed")
         value = json.loads(raw)
         if not isinstance(value, dict) or not isinstance(value.get("version"), str):
             raise RuntimeError("HA capability configuration is invalid")

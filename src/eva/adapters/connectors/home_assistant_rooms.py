@@ -163,13 +163,26 @@ def rank_ha_entities(
     return [row for _, row in scored]
 
 
+def ha_ws_url(base_url: str) -> str:
+    """Convert a Home Assistant HTTP/HTTPS base URL into its canonical `/api/websocket` URL."""
+    parsed = urlsplit((base_url or "").strip().rstrip("/"))
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("Ongeldige Home Assistant URL")
+    ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+    host = parsed.hostname
+    host_fmt = f"[{host}]" if ":" in host else host
+    port = parsed.port or (443 if parsed.scheme == "https" else 8123)
+    base_path = parsed.path.rstrip("/")
+    return f"{ws_scheme}://{host_fmt}:{port}{base_path}/api/websocket"
+
+
 def ha_http_request(
     base_url: str,
     token: str,
     method: str,
     path: str,
     *,
-    body: Mapping[str, Any] | bytes | None = None,
+    body: Any = None,
     timeout: float = 5.0,
     max_bytes: int = 2 * 1024 * 1024,
     extra_headers: Mapping[str, str] | None = None,
@@ -192,12 +205,14 @@ def ha_http_request(
     if isinstance(body, (bytes, bytearray)):
         raw_body = bytes(body)
     elif body is not None:
-        raw_body = json.dumps(dict(body), ensure_ascii=False).encode("utf-8")
+        payload_obj = dict(body) if isinstance(body, Mapping) else body
+        raw_body = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
     if extra_headers:
         headers.update({str(k): str(v) for k, v in extra_headers.items()})
 
-    origin = f"{scheme}://{host}:{port}"
+    host_fmt = f"[{host}]" if ":" in host else host
+    origin = f"{scheme}://{host_fmt}:{port}"
     client = _get_pooled_httpx_client(origin)
     if client is not None:
         try:
@@ -241,6 +256,7 @@ __all__ = [
     "ROOM_SYNONYMS",
     "detect_room_in_text",
     "ha_http_request",
+    "ha_ws_url",
     "normalize_room_tokens",
     "rank_ha_entities",
     "score_entity_match",

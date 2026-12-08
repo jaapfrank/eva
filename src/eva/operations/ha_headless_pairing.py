@@ -8,14 +8,13 @@ voice/chat and Eva's active-screen encrypted modal — without ever opening Home
 
 from __future__ import annotations
 
-import http.client
 import json
 from pathlib import Path
 import re
-import ssl
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
+from eva.adapters.connectors.home_assistant_rooms import ha_http_request
 from eva.application.holostage import HoloStageManager
 from eva.domain.lean_policy_gate import (
     SmartHomeRequest,
@@ -209,27 +208,23 @@ class HeadlessHaPairingService:
         parsed = urlsplit(ha_url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise ValueError("Ongeldige Home Assistant URL")
-        kw: dict[str, Any] = {"timeout": 8.0}
-        if parsed.scheme == "https":
-            ctx = ssl.create_default_context()
-            ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
-            kw["context"] = ctx
-        conn = (http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection)(parsed.hostname, port=parsed.port, **kw)
+        status, _, raw_bytes = ha_http_request(
+            ha_url,
+            token,
+            method.upper(),
+            path,
+            body=payload,
+            timeout=8.0,
+            max_bytes=1_048_576,
+        )
+        if status == 0:
+            return 0, {"error": "ha_unreachable"}
+        raw = raw_bytes.decode("utf-8", errors="replace")
         try:
-            body_b = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-            headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "Connection": "close", **({"Content-Type": "application/json"} if body_b is not None else {})}
-            conn.request(method.upper(), path, body=body_b, headers=headers)
-            resp = conn.getresponse()
-            raw = resp.read(1_048_576).decode("utf-8", errors="replace")
-            try:
-                data = json.loads(raw) if raw else {}
-            except ValueError:
-                data = {"raw": raw[:400]}
-            return resp.status, data
-        except Exception as exc:
-            return 0, {"error": str(exc)[:200]}
-        finally:
-            conn.close()
+            data = json.loads(raw) if raw else {}
+        except ValueError:
+            data = {"raw": raw[:400]}
+        return status, data
 
     def discover_flows(self) -> dict[str, Any]:
         if is_headless_ha_blocked(self.runtime_root):
