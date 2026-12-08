@@ -241,41 +241,23 @@ def split_spoken_dutch_chunks(text: str, *, max_chunk_chars: int = 440) -> list[
     chunks: list[str] = []
     current = ""
     for sent in sentences:
-        if not current:
-            if len(sent) <= bound:
-                current = sent
-            else:
-                rem = sent
-                while len(rem) > bound:
-                    cut = rem.rfind(", ", 0, bound)
-                    if cut < bound // 3:
-                        cut = rem.rfind(" ", 0, bound)
-                    if cut <= 0:
-                        cut = bound
-                    else:
-                        cut += 1 if rem[cut] == "," else 0
-                    chunks.append(rem[:cut].strip())
-                    rem = rem[cut:].strip()
-                current = rem
-        elif len(current) + 1 + len(sent) <= bound:
-            current = f"{current} {sent}"
-        else:
+        if current:
+            if len(current) + 1 + len(sent) <= bound:
+                current = f"{current} {sent}"
+                continue
             chunks.append(current)
-            if len(sent) <= bound:
-                current = sent
+        rem = sent
+        while len(rem) > bound:
+            cut = rem.rfind(", ", 0, bound)
+            if cut < bound // 3:
+                cut = rem.rfind(" ", 0, bound)
+            if cut <= 0:
+                cut = bound
             else:
-                rem = sent
-                while len(rem) > bound:
-                    cut = rem.rfind(", ", 0, bound)
-                    if cut < bound // 3:
-                        cut = rem.rfind(" ", 0, bound)
-                    if cut <= 0:
-                        cut = bound
-                    else:
-                        cut += 1 if rem[cut] == "," else 0
-                    chunks.append(rem[:cut].strip())
-                    rem = rem[cut:].strip()
-                current = rem
+                cut += 1 if rem[cut] == "," else 0
+            chunks.append(rem[:cut].strip())
+            rem = rem[cut:].strip()
+        current = rem
     if current:
         chunks.append(current)
     return chunks
