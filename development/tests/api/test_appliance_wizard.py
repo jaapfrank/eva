@@ -3790,3 +3790,76 @@ def test_paired_text_turn_does_not_resubmit_an_unconfirmed_core_request(
         finally:
             server.shutdown()
             thread.join(5)
+
+
+@pytest.mark.parametrize("final_marker", ("confirmed", "partial_only", "error"))
+def test_live_bridge_returns_only_the_confirmed_reply_through_real_core_http(
+    tmp_path, final_marker,
+):
+    import http.client
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Event, Thread
+    from urllib.parse import urlsplit
+
+    from eva.operations.appliance_realtime_voice import _LoopbackEvaVoiceBridge
+
+    pending_close = Event()
+    tail_finished = Event()
+    calls = []
+    question = "Wat is het weer vanmiddag?"
+    confirmed = "Vanaf drie uur wordt regen verwacht."
+
+    class Core(BaseHTTPRequestHandler):
+        def do_POST(self):
+            calls.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+            events = [{"contract": "EvaTextDelta/v1", "text": "VOORLOPIG: het blijft droog."}]
+            if final_marker == "confirmed":
+                events.append({"contract": "EvaInternalGroundedReply/v1", "text": confirmed})
+            if final_marker == "error":
+                events.append({"contract": "EvaTextStreamError/v1", "code": "model_unavailable"})
+            for item in events:
+                self.wfile.write(json.dumps(item).encode() + b"\n")
+                self.wfile.flush()
+            if final_marker == "confirmed":
+                pending_close.wait(2.5)
+            tail_finished.set()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Core) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        svc = _service(tmp_path)
+        svc.core_base_url = f"http://127.0.0.1:{server.server_port}"
+        (svc._secrets_dir() / "dashboard-token").write_text("test-dashboard-token-0123456789-42")
+        bridge = _LoopbackEvaVoiceBridge(svc._execute_codex_voice_delegation)
+        lease = bridge.new_worker()
+        lease.activate("confirmed-reply", is_worker_alive=lambda: True, lifetime_seconds=10)
+        address = urlsplit(bridge.ensure_started())
+        voice_server = bridge._server
+        assert voice_server is not None and address.hostname is not None
+        conn = http.client.HTTPConnection(address.hostname, address.port, timeout=5)
+        try:
+            conn.request("POST", "/v1/responses", json.dumps({
+                "input": [{"role": "user", "content": question}],
+            }), {"X-Eva-Voice-Bridge": lease.secret})
+            response = conn.getresponse()
+            assert response.status == 200
+            events = [json.loads(line[6:]) for line in response.read().decode().splitlines() if line.startswith("data: ")]
+            replies = [e["delta"] for e in events if e["type"] == "response.output_text.delta"]
+            assert replies == ([confirmed] if final_marker == "confirmed"
+                               else ["Ik heb geen bevestigd antwoord ontvangen."])
+            if final_marker == "confirmed":
+                assert not tail_finished.is_set(), "Confirmed answer must not wait for HTTP EOF"
+            assert calls == [("/internal/v1/dashboard/conversation/room-respond",
+                             {"text": question, "audience_mode": "guest"})]
+            assert svc._tasks_stage_summary()["items"] == []
+        finally:
+            pending_close.set()
+            conn.close()
+            lease.revoke()
+            voice_server.shutdown()
+            voice_server.server_close()
+            server.shutdown()
+            thread.join(5)

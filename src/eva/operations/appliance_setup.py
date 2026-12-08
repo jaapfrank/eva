@@ -4754,30 +4754,29 @@ class ApplianceSetupService:
                 body=json.dumps(req_body, ensure_ascii=False).encode("utf-8"),
                 owner_authenticated=True,
             )
-            raw = stream_or_bytes if isinstance(stream_or_bytes, bytes) else b"".join(stream_or_bytes)
-            if status_code != 200:
-                return None, f"HTTP {status_code}"
-            deltas: list[str] = []
-            final_obj: dict[str, Any] | None = None
-            for line in raw.decode("utf-8", errors="replace").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if ev.get("contract") == "EvaTextDelta/v1" and isinstance(ev.get("text"), str):
-                    deltas.append(ev["text"])
-                elif ev.get("contract") == "EvaInternalGroundedReply/v1":
-                    final_obj = ev
-                elif ev.get("contract") == "EvaTextStreamError/v1":
-                    return None, str(ev.get("code") or "model_unavailable")
-            reply = (
-                str(final_obj.get("text"))
-                if final_obj and isinstance(final_obj.get("text"), str)
-                else "".join(deltas)
-            ).strip()
-            return (reply or None), None
+            lines = stream_or_bytes.splitlines() if isinstance(stream_or_bytes, bytes) else stream_or_bytes
+            try:
+                if status_code != 200:
+                    return None, f"HTTP {status_code}"
+                for line in lines:
+                    try:
+                        ev = json.loads(line.decode("utf-8", errors="replace"))
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    if ev.get("contract") == "EvaTextStreamError/v1":
+                        return None, str(ev.get("code") or "model_unavailable")
+                    if ev.get("contract") == "EvaInternalGroundedReply/v1":
+                        reply = ev.get("text")
+                        if isinstance(reply, str) and reply.strip():
+                            return reply.strip(), None
+                        break
+                return None, "no_confirmed_reply"
+            finally:
+                close = getattr(lines, "close", None)
+                if callable(close):
+                    close()
         except Exception as exc:
             return None, str(exc)
 
@@ -8417,7 +8416,7 @@ class ApplianceSetupService:
                     # No old speaker's context or owner-only Wizard actions on a shared call.
                     fresh = clean.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0].strip()
                     reply, error = self._try_core_conversation_turn(fresh, audience_mode="guest")
-                    res = {"reply_text": reply, "ok": not error}
+                    res = {"reply_text": reply or "Ik heb geen bevestigd antwoord ontvangen.", "ok": not error and bool(reply)}
                 else:
                     res = self.handle_living_turn({
                         "text": clean[:1800], "channel": "🎙️ Live Gesprek", "_voice_fast_only": True,
