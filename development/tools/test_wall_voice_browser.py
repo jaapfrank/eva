@@ -1,23 +1,29 @@
 """Run an isolated Chromium rehearsal of the wall opening with synthetic local WebRTC.
 
-No household routes, model credentials, network peers or physical input are used.
+Replays a checked-in synthetic utterance across real peer connections. No
+household routes, model credentials, external peers or physical input are used.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+import base64
+import hashlib
 import json
 import runpy
 import os
 # Playwright is installed only by the dedicated Chromium fixture job.
 from playwright.sync_api import sync_playwright  # pyright: ignore[reportMissingImports]
 repo=Path(__file__).resolve().parents[2]
+clip = repo / 'development/evidence/product/subscription-voice-20261013/synthetic-eva.wav'
+clip_bytes = clip.read_bytes()
+assert hashlib.sha256(clip_bytes).hexdigest() == '11a58e13bf7c712c9c1950c8b808a28a20934a7f58561834bf501617a01ff057'
 p=repo/'src/eva/adapters/api/wall_dashboard_html.py'
 payload=runpy.run_path(str(p))['WALL_DASHBOARD_HTML']
 assert payload.count('  /* Boot */') == 1
 payload=payload.replace('  /* Boot */','  window.wallFixture = {wake: handleWallWakeTrigger, start: startWallLiveCall, stop: stopWallLiveCall};\n  /* Boot */')
 injection=r"""
-window.fake = {mics:0,offers:0,prompts:[],tracks:[],abortedOffers:0};
+window.fake = {mics:0,offers:0,prompts:[],tracks:[],abortedOffers:0,replies:[]};
 const Original = window.RTCPeerConnection;
 window.RTCPeerConnection = class extends Original { constructor() {super({iceServers:[]});} };
 const originalFetch=window.fetch.bind(window);
@@ -42,8 +48,9 @@ window.fetch=async (input,params)=>{
       });
     }
     const {offer_sdp}=JSON.parse(params.body), pc=new Original({iceServers:[]}), ctx=new AudioContext(), out=ctx.createMediaStreamDestination();
-    const tone=ctx.createOscillator(), gain=ctx.createGain();
-    gain.gain.value=0; tone.connect(gain); gain.connect(out); tone.start(); await ctx.resume();
+    const bytes=Uint8Array.from(atob(window.fixtureSpeech), byte=>byte.charCodeAt(0));
+    const reply=await ctx.decodeAudioData(bytes.buffer);
+    await ctx.resume();
     const track=out.stream.getAudioTracks()[0];
     if(window.fake.streamless) pc.addTrack(track); else pc.addTrack(track,out.stream);
     pc.ondatachannel = ({channel})=>{
@@ -53,8 +60,14 @@ window.fetch=async (input,params)=>{
         if(msg.channel==='speakable'){
           window.fake.prompts.push(msg.content[0].text);
           channel.send(JSON.stringify({type:'turn.created', turn:{role:'assistant'}}));
-          gain.gain.setValueAtTime(0.35,ctx.currentTime);
-          gain.gain.setValueAtTime(0,ctx.currentTime+.5);
+          setTimeout(()=>{
+            if(channel.readyState!=='open' || window.fake.suppressClip) return;
+            const source=ctx.createBufferSource();
+            source.buffer=reply;
+            source.connect(out);
+            window.fake.replies.push(performance.now());
+            source.start();
+          }, 120);
         }
       };
     };
@@ -67,14 +80,19 @@ window.fetch=async (input,params)=>{
   }
   return originalFetch(input,params);
 };
-window.monitorReply = () => {
-  const started=performance.now(), until=started+9000;
-  let ctx, analyser, source, samples;
+window.monitorReply = (maxWaitMs=9000) => {
+  const started=performance.now(), until=started+maxWaitMs;
+  const expectedReply=window.fake.replies.length;
+  let ctx, analyser, source, samples, first=null, windows=0;
   return new Promise((ok,fail)=>{
     const step=()=>{
-      if(performance.now()>until){fail(new Error('No audio energy in wall playback stream'));return;}
+      if(performance.now()>until){
+        ctx?.close();
+        fail(new Error('No sustained synthetic speech in wall playback stream'));
+        return;
+      }
       const el=document.getElementById('wall-rt-audio');
-      if(!analyser && el.srcObject && !el.paused){
+      if(!analyser && el.srcObject && !el.paused && !el.muted && el.volume>0){
         ctx=new AudioContext(); source=ctx.createMediaStreamSource(el.srcObject);
         analyser=ctx.createAnalyser(); analyser.fftSize=1024; source.connect(analyser);
         samples=new Float32Array(analyser.fftSize);
@@ -82,7 +100,21 @@ window.monitorReply = () => {
       if(analyser){
         analyser.getFloatTimeDomainData(samples);
         const rms=Math.sqrt(samples.reduce((v,s)=>v+s*s,0)/samples.length);
-        if(rms>0.015){const ms=performance.now()-started;ctx.close();ok(Math.round(ms));return;}
+        if(rms>0.012){
+          const now=performance.now();
+          const sent=window.fake.replies[expectedReply];
+          if(sent===undefined || now<sent || el.paused || el.muted || el.volume<=0){
+            ctx.close();
+            fail(new Error('Unexpected audio before expected reply or outside playable state'));
+            return;
+          }
+          first??=now;
+          if(++windows===4){
+            ctx.close();
+            ok({firstAudioMs:Math.round(first-started),fromReplayMs:Math.round(first-sent)});
+            return;
+          }
+        }
       }
       setTimeout(step,12);
     }; step();
@@ -101,7 +133,8 @@ with sync_playwright() as pw:
                 route.fulfill(status=200,content_type='application/json',body=json.dumps({'config':{'wake_word_enabled':False},'language':'nl-NL'}))
         def open_wall():
             page=b.new_page()
-            page.add_init_script(injection)
+            encoded = json.dumps(base64.b64encode(clip_bytes).decode('ascii'))
+            page.add_init_script(f'window.fixtureSpeech = {encoded};\n' + injection)
             page.route('**/*',local)
             page.goto('http://127.0.0.1:8765/wand')
             page.wait_for_function('window.wallFixture')
@@ -140,13 +173,22 @@ with sync_playwright() as pw:
         basic=page.evaluate("""async () => {
           fake.delay=100;
           const cold=monitorReply(); wallFixture.start({wokenByVoice:true,initialPrompt:'hallo koud'});
-          const coldMs=await cold;
+          const coldSpeech=await cold;
           wallFixture.stop('test only'); await new Promise(r=>setTimeout(r,200));
           fake.streamless=true;
           const warm=monitorReply(); wallFixture.start({wokenByVoice:true,initialPrompt:'hallo warm'});
-          return {coldMs,streamlessMs:await warm,prompts:[...fake.prompts]};
+          return {coldSpeech,streamlessSpeech:await warm,prompts:[...fake.prompts],replies:fake.replies.length};
         }""")
-        assert basic['prompts']==['hallo koud','hallo warm'],basic
+        assert basic['prompts']==['hallo koud','hallo warm'] and basic['replies']==2,basic
+        page.goto('http://127.0.0.1:8765/wand')
+        page.wait_for_function('window.wallFixture')
+        page.evaluate("() => {fake.suppressClip=true; wallFixture.start({initialPrompt:'stiltecontrole'});}")
+        page.wait_for_function("() => fake.prompts.length===1 && !document.getElementById('wall-rt-audio').paused")
+        silent=page.evaluate("""async () => {
+          try { await monitorReply(600); return false; }
+          catch (err) { return String(err).includes('No sustained synthetic speech') && fake.replies.length===0; }
+        }""")
+        assert silent, 'A connected but silent track must not pass the audio check'
         page.goto('http://127.0.0.1:8765/wand')
         page.wait_for_function('window.wallFixture')
         race=page.evaluate("""async () => {
@@ -158,8 +200,8 @@ with sync_playwright() as pw:
           const recorded=fake.mics;
           const listen=monitorReply();
           release();
-          let ms=null; try { ms=await listen } catch(e) { }
-          return {mic:recorded, offers:fake.offers, prompts:[...fake.prompts], audioAfterMicReleasedMs:ms};
+          const speech=await listen;
+          return {mic:recorded, offers:fake.offers, prompts:[...fake.prompts], speechAfterMicReleased:speech, replies:fake.replies.length};
         }""")
-        print(json.dumps({'signalingTimeout':stalled,'lateResponseRetry':late,'basic':basic,'duplicate':race},ensure_ascii=False),flush=True)
-        assert race['mic']==1 and race['offers']==1 and race['prompts']==['eerste hallo'] and race['audioAfterMicReleasedMs'] is not None, race
+        print(json.dumps({'signalingTimeout':stalled,'lateResponseRetry':late,'basic':basic,'silentTrackRejected':silent,'duplicate':race},ensure_ascii=False),flush=True)
+        assert race['mic']==1 and race['offers']==1 and race['prompts']==['eerste hallo'] and race['replies']==1, race
