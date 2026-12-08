@@ -1097,8 +1097,15 @@ class BiometricPresenceFusion:
         match = self.speaker.match_pcm(pcm_bytes, now=ts)
         with self._mem_lock:
             if match.get("status") == "unknown_voice":
-                self._shield_until = ts + timedelta(seconds=SHIELD_HOLD_SECONDS)
-                self._shield_reason = "unknown_voice_present"
+                voice_until = ts + timedelta(seconds=SHIELD_HOLD_SECONDS)
+                visual_active = (
+                    self._shield_until is not None
+                    and ts < self._shield_until
+                    and self._shield_reason not in ("", "unknown_voice_present")
+                )
+                self._shield_until = max(self._shield_until, voice_until) if self._shield_until is not None else voice_until
+                if not visual_active:
+                    self._shield_reason = "unknown_voice_present"
             elif match.get("status") == "household_voice_candidate":
                 self._last_household_candidate = {
                     "member_id": match["member_id"],

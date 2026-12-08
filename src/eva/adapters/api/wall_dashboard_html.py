@@ -2037,9 +2037,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
               sess.lastSpeakerKey = spKey;
               dc.send(JSON.stringify({ type: 'session.context.append', channel: 'commentary', content: [{ type: 'input_text', text: `[Lokale stemherkenning op deze uitspraak: de huidige spreker is ${safeNm} (${sp.similarity_pct || 0}% match). Spreek ${safeNm} persoonlijk aan.]` }] }));
             }
-          } else if (sp.status === 'unknown_voice' && sess.lastSpeakerKey !== spKey) {
-            sess.lastSpeakerKey = spKey; if (spPill) { spPill.hidden = false; spPill.textContent = '🛡️ Onbekende stem'; }
-            if (sess.protocol === 'codex_v3' && dc.readyState === 'open') dc.send(JSON.stringify({ type: 'session.context.append', channel: 'commentary', content: [{ type: 'input_text', text: '[Lokale stemherkenning: huidige spreker is niet herkend als gezinslid — behandel deze uitspraak als gast zonder privégegevens.]' }] }));
+          } else if (sp.status === 'unknown_voice') {
+            if (spPill) { spPill.hidden = false; spPill.textContent = '🛡️ Onbekende stem'; }
+            if (sess.lastSpeakerKey !== spKey && sess.protocol === 'codex_v3' && dc.readyState === 'open') { sess.lastSpeakerKey = spKey; dc.send(JSON.stringify({ type: 'session.context.append', channel: 'commentary', content: [{ type: 'input_text', text: '[Lokale stemherkenning: huidige spreker is niet herkend als gezinslid — behandel deze uitspraak als gast zonder privégegevens.]' }] })); }
           }
         }
       });

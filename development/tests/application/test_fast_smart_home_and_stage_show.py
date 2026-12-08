@@ -1058,7 +1058,13 @@ def test_read_calendars_merges_owner_calendars_and_blocks_shared_room(monkeypatc
         conversation_id="household:h1:conversation:1",
         principal_id="owner-jaap",
         occurred_at="2026-12-08T21:00:00Z",
-        audience=SimpleNamespace(kind="household"),
+        audience=SimpleNamespace(kind="household", principal_id="owner-jaap"),
+    )
+    tg_group = SimpleNamespace(
+        conversation_id="tg:group:1",
+        principal_id="owner-jaap",
+        occurred_at="2026-12-08T21:00:00Z",
+        audience=SimpleNamespace(kind="telegram_group", principal_id="owner-jaap"),
     )
     guest = replace(_private_turn("Wat staat er morgen op de agenda?", principal_id="guest-visitor"), occurred_at="2026-12-08T21:00:00Z")
 
@@ -1086,8 +1092,12 @@ def test_read_calendars_merges_owner_calendars_and_blocks_shared_room(monkeypatc
     monkeypatch.setenv("EVA_CONVERSATION_TIMEZONE", "Europe/Amsterdam")
 
     call = ConversationActionCall("cals", SMART_HOME_LIVE.name, {"operation": "read_calendars", "calendar_date": "2026-12-09"})
+    assert fast.available_for(shared_room) is True
     with pytest.raises(ConversationConflict):
         fast.execute(shared_room, call)
+    assert fast.available_for(tg_group) is False
+    with pytest.raises(ConversationConflict):
+        fast.execute(tg_group, call)
     with pytest.raises(ConversationConflict):
         fast.execute(guest, call)
 
@@ -1095,12 +1105,17 @@ def test_read_calendars_merges_owner_calendars_and_blocks_shared_room(monkeypatc
     assert receipt.output["status"] == "verified"
     assert receipt.output["ok"] is True
     assert receipt.output["calendars_checked"] == ["Gezin", "Eigenaar"]
-    assert [ev["summary"] for ev in receipt.output["events"]] == ["Tandarts", "Gezinsdiner"]
-    assert [ev["calendar"] for ev in receipt.output["events"]] == ["Eigenaar", "Gezin"]
+    events = receipt.output["events"]
+    assert isinstance(events, list)
+    assert [ev["summary"] for ev in events if isinstance(ev, dict)] == ["Tandarts", "Gezinsdiner"]
+    assert [ev["calendar"] for ev in events if isinstance(ev, dict)] == ["Eigenaar", "Gezin"]
+    assert "calendar." not in json.dumps(receipt.output)
 
     filtered = fast.execute(
         owner,
         ConversationActionCall("cals-t", SMART_HOME_LIVE.name, {"operation": "read_calendars", "calendar_date": "2026-12-09", "target": "eigenaar"}),
     )
     assert filtered.output["calendars_checked"] == ["Eigenaar"]
-    assert [ev["summary"] for ev in filtered.output["events"]] == ["Tandarts"]
+    f_events = filtered.output["events"]
+    assert isinstance(f_events, list)
+    assert [ev["summary"] for ev in f_events if isinstance(ev, dict)] == ["Tandarts"]
