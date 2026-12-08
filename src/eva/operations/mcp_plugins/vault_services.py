@@ -100,16 +100,6 @@ class VaultServicesMixin:
             for sid, cfg in sorted(services.items()) if isinstance(cfg, dict)
         ]
 
-    def has_linked_services(self, *required: str, include_ids: bool = False) -> bool:
-        """Check the existing connection options against one fresh listing."""
-        available = set()
-        for service in self.list_services():
-            if service.get("has_credential"):
-                available.add(service["service_kind"])
-                if include_ids:
-                    available.add(service["service_id"])
-        return all(name in available for name in required)
-
     def get_pending_connection(self) -> dict[str, Any] | None:
         data = read_private_json(self.pending_file, {})
         if not data or not data.get("service_id"):
