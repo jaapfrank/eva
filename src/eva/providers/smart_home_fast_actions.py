@@ -449,7 +449,7 @@ class SmartHomeFastActions:
                     matched.append((score, row))
             known = [(score, row) for score, row in matched
                      if row.get("state") and row["state"] not in ("unknown", "unavailable")]
-            selected = [(score, _safe_summary(row)) for score, row in known
+            selected = [(score, row) for score, row in known
                         if state_filter is None or row["state"] == state_filter]
             selected.sort(key=lambda item: (-item[0], item[1]["entity_id"]))
             return ConversationActionReceipt(call, {
@@ -457,7 +457,7 @@ class SmartHomeFastActions:
                 "operation": op, "target": raw_needle or "huis", "domain": domain,
                 "state_filter": state_filter, "matched_count": len(matched),
                 "unknown_count": len(matched) - len(known), "matching_state_count": len(selected),
-                "entities": [summary for _, summary in selected[:20]],
+                "entities": [_safe_summary(row) for _, row in selected[:20]],
             })
 
         if op == "control_lights":
