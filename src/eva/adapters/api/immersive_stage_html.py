@@ -1,7 +1,6 @@
 """Fullscreen 3D Immersive Awakening Stage (`GET /`) with 6-Step Guided Wizard & Member Welcome (`GET /welkom/{token}`)."""
 
 from __future__ import annotations
-from eva.adapters.api.stage_refresh_js import STAGE_REFRESH_JS
 
 IMMERSIVE_STAGE_HTML = """<!doctype html>
 <html lang="nl">
@@ -5184,10 +5183,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         ensureUnifiedVoiceWire().catch(() => {});
       }
       $('eva-subtitle').textContent = `${stage?.eva?.display_name || 'Eva'} denkt met je mee…`;
-      const liveTurnKick = setTimeout(() => { pollStage().catch(() => {}); }, 220);
-      const liveTurnPoll = setInterval(() => {
-        pollStage().catch(() => {});
-      }, 1000);
+      setTimeout(() => { pollStage().catch(() => {}); }, 220);
+      const liveTurnPoll = setInterval(() => { pollStage().catch(() => {}); }, 1000);
       try {
         const recentSp = liveCallSession?.currentSpeakerMatch || (window._lastEvaSpeakerMatch && (Date.now() - window._lastEvaSpeakerMatch.at < 28000) ? window._lastEvaSpeakerMatch.match : null);
         const turnPayload = (recentSp && !payload.speaker_match && liveCallSession)
@@ -5294,7 +5291,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           if (done) break;
         }
       } finally {
-        clearTimeout(liveTurnKick);
         clearInterval(liveTurnPoll);
         evaThinkingNow = false;
         $('btn-send').disabled = false;
@@ -8271,7 +8267,17 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       c.onclick = () => openDrawer(c.dataset.panel);
     });
 
-    /* __EVA_STAGE_REFRESH_JS__ */
+    let passiveStageRefresh = null;
+    const pollStage = () => passiveStageRefresh || (passiveStageRefresh = refreshStage().finally(() => { passiveStageRefresh = null; }));
+    async function refreshStage() {
+      const res = await fetch('/internal/v1/appliance/living/state');
+      if (res.status === 401) { location.href = '/pair'; return null; }
+      if (!res.ok) return null;
+      const d = await res.json();
+      applyStageState(d, { preserveDrawerInputs: !!activeDrawer });
+      return d;
+    }
+
     // Live server notifications for the shared Stage.
     const pageBootMs = Date.now() - 4000;
     const seenWorkOps = new Set();
@@ -8473,7 +8479,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
   </script>
 </body>
 </html>
-""".replace("/* __EVA_STAGE_REFRESH_JS__ */", STAGE_REFRESH_JS, 1)
+"""
 
 
 MEMBER_WELCOME_HTML = """<!doctype html>
