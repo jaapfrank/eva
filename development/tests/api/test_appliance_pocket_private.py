@@ -152,17 +152,21 @@ def test_cannot_initiate_from_non_pocket_missing_origin_http_or_without_authorit
     assert phone.post(PATH, json={}).json() == {"state": "unavailable"}
     assert timeline.rows == {}
 
-@pytest.mark.parametrize("revoke_before_dispatch", [False, True])
-def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path, monkeypatch, revoke_before_dispatch):
+@pytest.mark.parametrize("outcome", ["accepted", "revoked", "unconfirmed"])
+def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path, monkeypatch, outcome):
     import asyncio
     from hashlib import sha256
-    from fastapi import FastAPI
+    from fastapi import FastAPI, Request
+    from fastapi.responses import JSONResponse
     from eva.adapters.api.pocket_voice import install_pocket_voice
+    from eva.adapters.connectors.telegram import TelegramBotApiAdapter, TelegramProactiveDelivery
     from eva.application.conversation import GroundedReply
+    from eva.application.telegram_ingress import TelegramPrincipalBinding, TelegramPrincipalBindings
     from eva.operations.appliance_pocket_voice import PocketVoiceHandoff, confirm_pocket_voice_witness
     from eva.operations.appliance_realtime_voice import CodexVoiceCall, _CURRENT_CODEX_VOICE_CALL
-    from eva.providers.telegram_contacts import TelegramContactAuthority
-    from tests.providers.test_telegram_contacts import fixture as telegram_fixture, send_command
+    from eva.providers import telegram_contacts
+    from tests.api.test_appliance_maintenance_status import _serve
+    from tests.providers.test_telegram_contacts import command
 
     service, admin, paired, _, confirm, _, _, _, (approval, backend) = appliance
     phone = paired()
@@ -177,11 +181,37 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
         current_pairing=approval.current_pairing_device if isinstance(approval, PocketApprovalClient) else None,
     )
     monkeypatch.setattr(service, "private_pocket_handoff", bridge)
-    accepted, original, _, delivery, _ = telegram_fixture(monkeypatch)
-    transcript = original.text
+    transcript = "Stuur mij via Telegram: de proef is klaar."
+    outgoing = "De proef is klaar."
+    delivery = []
+    profiles = []
+    provider = FastAPI(docs_url=None)
+
+    @provider.post("/bot123456:fixture/getChat")
+    async def get_chat(request: Request):
+        payload = await request.json()
+        profiles.append(payload)
+        # Both bindings deliberately use the same label. The owner is selected
+        # by the trusted is_caller field, not by a Telegram display name.
+        return {"ok": True, "result": {
+            "id": int(payload["chat_id"]), "type": "private", "first_name": "Fixture",
+        }}
+
+    @provider.post("/bot123456:fixture/sendMessage")
+    async def send_message(request: Request):
+        payload = await request.json()
+        delivery.append(payload)
+        if outcome == "unconfirmed":
+            # The sink accepted the body, but the client never receives proof
+            # that it was delivered. A blind retry would add another row.
+            return JSONResponse({"ok": False}, status_code=503)
+        return JSONResponse({"ok": True, "result": {
+            "message_id": 77, "chat": {"id": 100, "type": "private"}, "text": payload["text"],
+        }})
     received = []
     observed = []
     retained = []
+    owner_binding_id, other_binding_id = uuid4(), uuid4()
 
     class Runtime:
         def admit_voice_turn(self, turn):
@@ -189,14 +219,32 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
 
         def respond(self, turn):
             received.append(turn.conversation_id)
-            monkeypatch.setattr(accepted, "load_source", lambda _source: turn)
-            monkeypatch.setattr(accepted, "ensure_running", lambda _source: None)
-            monkeypatch.setattr(accepted, "authority", TelegramContactAuthority(
-                lambda _: "owner", tenant_id=str(uuid4()), installation_id=str(uuid4()),
-                owner_id="owner", pocket_only=True,
-            ))
-            request = send_command(accepted, turn)
-            if revoke_before_dispatch:
+            accepted = telegram_contacts.TelegramContacts(
+                authority=telegram_contacts.TelegramContactAuthority(
+                    lambda source: "owner" if source == turn else None,
+                    tenant_id=str(uuid4()), installation_id=str(uuid4()), owner_id="owner", pocket_only=True,
+                ),
+                load_source=lambda _source: turn,
+                bindings=lambda: TelegramPrincipalBindings((
+                    TelegramPrincipalBinding(100, "owner", ("100",), str(owner_binding_id)),
+                    TelegramPrincipalBinding(123, "other", ("123",), str(other_binding_id)),
+                )),
+                credential=lambda: "123456:fixture", configuration_sha256="a" * 64,
+                ensure_running=lambda _source: None,
+            )
+            contacts = command(accepted, turn, telegram_contacts.LIST, {})
+            listed = asyncio.run(accepted.execute(contacts))
+            assert asyncio.run(accepted.observe(contacts, listed)).disposition == "verified"
+            listed_result = listed.details.get("result")
+            assert isinstance(listed_result, dict)
+            rows = listed_result.get("contacts")
+            assert isinstance(rows, list) and len(rows) == 2
+            own = [entry for entry in rows if isinstance(entry, dict) and entry.get("is_caller") is True]
+            assert len(own) == 1 and isinstance(own[0]["contact_ref"], str)
+            request = command(accepted, turn, telegram_contacts.SEND, {
+                "contact_ref": own[0]["contact_ref"], "text": outgoing, "request_quote": transcript,
+            })
+            if outcome == "revoked":
                 assert admin.post(CONTACT + "/device/" + grant_id + "/revoke", json={}).status_code == 200
             dispatch = asyncio.run(accepted.execute(request))
             proof = asyncio.run(accepted.observe(request, dispatch))
@@ -222,18 +270,6 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
     install_pocket_voice(core, runtime=Runtime(), tenant_id="test-tenant", installation_id="test-install",
                         principal_id="owner", claim=claim, check=check)
     client = TestClient(core, client=("127.0.0.1", 51000))
-    seen = []
-
-    def respond_to_core(ticket, text):
-        assert service._active_work_summary_for_update() == "een actieve gespreksbeurt"
-        seen.append((ticket, text))
-        result = client.post("/internal/v1/pocket-voice/turn", json={"text": text},
-                             headers={"Authorization": "Bearer " + ticket})
-        if result.status_code != 200:
-            raise RuntimeError("unconfirmed")
-        return result.json()["text"]
-
-    monkeypatch.setattr(service, "_send_pocket_voice_to_core", respond_to_core)
     monkeypatch.setattr(service, "_find_realtime_api_key", lambda _provider: None)
     monkeypatch.setattr(service, "_fast_realtime_stage_snapshot", lambda _state: {})
 
@@ -261,22 +297,31 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
             replay = client.post("/internal/v1/pocket-voice/turn", json={"text": transcript},
                 headers={"Authorization": "Bearer " + ticket})
             assert replay.status_code == 403
-        token = _CURRENT_CODEX_VOICE_CALL.set(active_call)
-        try:
-            reply = service._execute_codex_voice_delegation(transcript)
-        finally:
-            _CURRENT_CODEX_VOICE_CALL.reset(token)
+        with _serve(provider) as api_base_url, _serve(core) as core_base_url:
+            monkeypatch.setattr(service, "core_base_url", core_base_url)
+            monkeypatch.setattr(telegram_contacts, "TelegramBotApiAdapter",
+                lambda **kwargs: TelegramBotApiAdapter(api_base_url=api_base_url, **kwargs))
+            monkeypatch.setattr(telegram_contacts, "TelegramProactiveDelivery",
+                lambda **kwargs: TelegramProactiveDelivery(api_base_url=api_base_url, **kwargs))
+            token = _CURRENT_CODEX_VOICE_CALL.set(active_call)
+            try:
+                reply = service._execute_codex_voice_delegation(transcript)
+            finally:
+                _CURRENT_CODEX_VOICE_CALL.reset(token)
         assert service._foreground_work.age() is None
-        assert len(received) == len(seen) == 1
-        assert received[0].startswith("voice:pocket:")
-        if revoke_before_dispatch:
+        assert len(received) == 1 and received[0].startswith("voice:pocket:")
+        assert profiles == [{"chat_id": "100"}, {"chat_id": "123"}]
+        if outcome == "revoked":
             assert "niet bevestigen" in reply
             assert not delivery and not observed and not retained
         else:
-            assert reply == "Telegram heeft het bericht aangenomen."
-            assert delivery == [("sendMessage", {"chat_id": "123", "disable_notification": True,
-                                                "text": "Wat wil je eten?"})]
-            assert observed == ["telegram:123:77"]
-            assert len(retained) == 1 and retained[0].startswith("voice:pocket:")
+            assert delivery == [{"chat_id": "100", "disable_notification": True, "text": outgoing}]
+            if outcome == "unconfirmed":
+                assert "niet bevestigen" in reply
+                assert not observed and not retained
+            else:
+                assert reply == "Telegram heeft het bericht aangenomen."
+                assert observed == ["telegram:100:77"]
+                assert len(retained) == 1 and retained[0].startswith("voice:pocket:")
     finally:
         bridge.close()
