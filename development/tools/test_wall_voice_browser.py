@@ -18,10 +18,14 @@ repo=Path(__file__).resolve().parents[2]
 clip = repo / 'development/evidence/product/subscription-voice-20261013/synthetic-eva.wav'
 clip_bytes = clip.read_bytes()
 assert hashlib.sha256(clip_bytes).hexdigest() == '11a58e13bf7c712c9c1950c8b808a28a20934a7f58561834bf501617a01ff057'
+def instrument_wall(raw_html):
+    assert raw_html.count('  /* Boot */') == 1
+    return raw_html.replace('  /* Boot */',
+        '  window.wallFixture = {wake: handleWallWakeTrigger, start: startWallLiveCall, stop: stopWallLiveCall};\n  /* Boot */')
+
+
 p=repo/'src/eva/adapters/api/wall_dashboard_html.py'
-payload=runpy.run_path(str(p))['WALL_DASHBOARD_HTML']
-assert payload.count('  /* Boot */') == 1
-payload=payload.replace('  /* Boot */','  window.wallFixture = {wake: handleWallWakeTrigger, start: startWallLiveCall, stop: stopWallLiveCall};\n  /* Boot */')
+payload=instrument_wall(runpy.run_path(str(p))['WALL_DASHBOARD_HTML'])
 injection=r"""
 window.fake = {mics:0,offers:0,prompts:[],tracks:[],abortedOffers:0,replies:[]};
 const Original = window.RTCPeerConnection;
@@ -55,15 +59,24 @@ window.fetch=async (input,params)=>{
     if(window.fake.streamless) pc.addTrack(track); else pc.addTrack(track,out.stream);
     pc.ondatachannel = ({channel})=>{
       channel.onopen=()=>setTimeout(()=>{if(channel.readyState==='open') channel.send(JSON.stringify({type:'session.started'}));}, window.fake.delay||0);
-      channel.onmessage=({data})=>{
+      channel.onmessage=async ({data})=>{
         const msg=JSON.parse(data);
         if(msg.channel==='speakable'){
           window.fake.prompts.push(msg.content[0].text);
           channel.send(JSON.stringify({type:'turn.created', turn:{role:'assistant'}}));
+          let speech=reply;
+          if(window.fixtureSources){
+            const r=await originalFetch('/__fixture_voice', {
+              method:'POST', headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({question:msg.content[0].text}),
+            });
+            if(!r.ok) return;
+            speech=await ctx.decodeAudioData(await r.arrayBuffer());
+          }
           setTimeout(()=>{
             if(channel.readyState!=='open' || window.fake.suppressClip) return;
             const source=ctx.createBufferSource();
-            source.buffer=reply;
+            source.buffer=speech;
             source.connect(out);
             window.fake.replies.push(performance.now());
             source.start();
@@ -121,87 +134,88 @@ window.monitorReply = (maxWaitMs=9000) => {
   });
 };
 """
-with sync_playwright() as pw:
-    with pw.chromium.launch(executable_path=os.environ.get('EVA_FIXTURE_CHROMIUM'), args=['--no-sandbox','--disable-dev-shm-usage','--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--autoplay-policy=no-user-gesture-required']) as b:
-        def local(route):
-            path=route.request.url.split('127.0.0.1:8765',1)[-1]
-            if path=='/wand':
-                route.fulfill(status=200,content_type='text/html',body=payload)
-            elif path.endswith('.js'):
-                route.fulfill(status=200,content_type='application/javascript',body='')
-            else:
-                route.fulfill(status=200,content_type='application/json',body=json.dumps({'config':{'wake_word_enabled':False},'language':'nl-NL'}))
-        def open_wall():
-            page=b.new_page()
-            encoded = json.dumps(base64.b64encode(clip_bytes).decode('ascii'))
-            page.add_init_script(f'window.fixtureSpeech = {encoded};\n' + injection)
-            page.route('**/*',local)
+if __name__ == '__main__':
+    with sync_playwright() as pw:
+        with pw.chromium.launch(executable_path=os.environ.get('EVA_FIXTURE_CHROMIUM'), args=['--no-sandbox','--disable-dev-shm-usage','--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--autoplay-policy=no-user-gesture-required']) as b:
+            def local(route):
+                path=route.request.url.split('127.0.0.1:8765',1)[-1]
+                if path=='/wand':
+                    route.fulfill(status=200,content_type='text/html',body=payload)
+                elif path.endswith('.js'):
+                    route.fulfill(status=200,content_type='application/javascript',body='')
+                else:
+                    route.fulfill(status=200,content_type='application/json',body=json.dumps({'config':{'wake_word_enabled':False},'language':'nl-NL'}))
+            def open_wall():
+                page=b.new_page()
+                encoded = json.dumps(base64.b64encode(clip_bytes).decode('ascii'))
+                page.add_init_script(f'window.fixtureSpeech = {encoded};\n' + injection)
+                page.route('**/*',local)
+                page.goto('http://127.0.0.1:8765/wand')
+                page.wait_for_function('window.wallFixture')
+                return page
+            page=open_wall()
+            page.clock.install()
+            page.evaluate("() => {fake.stallSignaling=true; wallFixture.start({wokenByVoice:true,initialPrompt:'eerste aanvraag'});}")
+            page.wait_for_function("() => fake.offers===1 && fake.tracks.length===1")
+            page.clock.fast_forward(11000)
+            stalled=page.evaluate('''() => ({
+              aborted:fake.abortedOffers, track:fake.tracks[0].readyState,
+              status:document.getElementById('eva-voice-status').textContent
+            })''')
+            assert stalled['aborted']==1 and stalled['track']=='ended' and 'duurde te lang' in stalled['status'],stalled
+            page.close()
+            page=open_wall()
+            page.evaluate("() => {fake.stallSignaling=true; fake.lateFailure=true; wallFixture.start({initialPrompt:'oude aanvraag'});}")
+            page.wait_for_function("() => fake.offers===1 && fake.tracks.length===1")
+            page.evaluate('''() => {
+              const releaseOld=fake.releaseSignal;
+              wallFixture.stop('test only'); wallFixture.start({wokenByVoice:true,initialPrompt:'verse poging'});
+              releaseOld();
+            }''')
+            page.wait_for_function("() => fake.offers===2 && fake.tracks.length===2")
+            late=page.evaluate('''() => ({
+              oldTrack:fake.tracks[0].readyState, newTrack:fake.tracks[1].readyState, requests:fake.offers,
+              status:document.getElementById('eva-voice-status').textContent
+            })''')
+            assert late['oldTrack']=='ended' and late['newTrack']=='live' and 'Verbinden' in late['status'], late
+            page.evaluate("wallFixture.stop('test only')")
+            if os.environ.get('EVA_FIXTURE_SIGNALING_ONLY') == '1':
+                print(json.dumps({'signalingTimeout':stalled,'lateResponseRetry':late},ensure_ascii=False),flush=True)
+                raise SystemExit(0)
             page.goto('http://127.0.0.1:8765/wand')
             page.wait_for_function('window.wallFixture')
-            return page
-        page=open_wall()
-        page.clock.install()
-        page.evaluate("() => {fake.stallSignaling=true; wallFixture.start({wokenByVoice:true,initialPrompt:'eerste aanvraag'});}")
-        page.wait_for_function("() => fake.offers===1 && fake.tracks.length===1")
-        page.clock.fast_forward(11000)
-        stalled=page.evaluate('''() => ({
-          aborted:fake.abortedOffers, track:fake.tracks[0].readyState,
-          status:document.getElementById('eva-voice-status').textContent
-        })''')
-        assert stalled['aborted']==1 and stalled['track']=='ended' and 'duurde te lang' in stalled['status'],stalled
-        page.close()
-        page=open_wall()
-        page.evaluate("() => {fake.stallSignaling=true; fake.lateFailure=true; wallFixture.start({initialPrompt:'oude aanvraag'});}")
-        page.wait_for_function("() => fake.offers===1 && fake.tracks.length===1")
-        page.evaluate('''() => {
-          const releaseOld=fake.releaseSignal;
-          wallFixture.stop('test only'); wallFixture.start({wokenByVoice:true,initialPrompt:'verse poging'});
-          releaseOld();
-        }''')
-        page.wait_for_function("() => fake.offers===2 && fake.tracks.length===2")
-        late=page.evaluate('''() => ({
-          oldTrack:fake.tracks[0].readyState, newTrack:fake.tracks[1].readyState, requests:fake.offers,
-          status:document.getElementById('eva-voice-status').textContent
-        })''')
-        assert late['oldTrack']=='ended' and late['newTrack']=='live' and 'Verbinden' in late['status'], late
-        page.evaluate("wallFixture.stop('test only')")
-        if os.environ.get('EVA_FIXTURE_SIGNALING_ONLY') == '1':
-            print(json.dumps({'signalingTimeout':stalled,'lateResponseRetry':late},ensure_ascii=False),flush=True)
-            raise SystemExit(0)
-        page.goto('http://127.0.0.1:8765/wand')
-        page.wait_for_function('window.wallFixture')
-        basic=page.evaluate("""async () => {
-          fake.delay=100;
-          const cold=monitorReply(); wallFixture.start({wokenByVoice:true,initialPrompt:'hallo koud'});
-          const coldSpeech=await cold;
-          wallFixture.stop('test only'); await new Promise(r=>setTimeout(r,200));
-          fake.streamless=true;
-          const warm=monitorReply(); wallFixture.start({wokenByVoice:true,initialPrompt:'hallo warm'});
-          return {coldSpeech,streamlessSpeech:await warm,prompts:[...fake.prompts],replies:fake.replies.length};
-        }""")
-        assert basic['prompts']==['hallo koud','hallo warm'] and basic['replies']==2,basic
-        page.goto('http://127.0.0.1:8765/wand')
-        page.wait_for_function('window.wallFixture')
-        page.evaluate("() => {fake.suppressClip=true; wallFixture.start({initialPrompt:'stiltecontrole'});}")
-        page.wait_for_function("() => fake.prompts.length===1 && !document.getElementById('wall-rt-audio').paused")
-        silent=page.evaluate("""async () => {
-          try { await monitorReply(600); return false; }
-          catch (err) { return String(err).includes('No sustained synthetic speech') && fake.replies.length===0; }
-        }""")
-        assert silent, 'A connected but silent track must not pass the audio check'
-        page.goto('http://127.0.0.1:8765/wand')
-        page.wait_for_function('window.wallFixture')
-        race=page.evaluate("""async () => {
-          fake.delay=120;
-          let release; fake.hold=new Promise(r=>{release=r});
-          wallFixture.wake('eerste hallo');
-          await new Promise(r=>setTimeout(r,1550));
-          wallFixture.wake('dubbele hallo');
-          const recorded=fake.mics;
-          const listen=monitorReply();
-          release();
-          const speech=await listen;
-          return {mic:recorded, offers:fake.offers, prompts:[...fake.prompts], speechAfterMicReleased:speech, replies:fake.replies.length};
-        }""")
-        print(json.dumps({'signalingTimeout':stalled,'lateResponseRetry':late,'basic':basic,'silentTrackRejected':silent,'duplicate':race},ensure_ascii=False),flush=True)
-        assert race['mic']==1 and race['offers']==1 and race['prompts']==['eerste hallo'] and race['replies']==1, race
+            basic=page.evaluate("""async () => {
+              fake.delay=100;
+              const cold=monitorReply(); wallFixture.start({wokenByVoice:true,initialPrompt:'hallo koud'});
+              const coldSpeech=await cold;
+              wallFixture.stop('test only'); await new Promise(r=>setTimeout(r,200));
+              fake.streamless=true;
+              const warm=monitorReply(); wallFixture.start({wokenByVoice:true,initialPrompt:'hallo warm'});
+              return {coldSpeech,streamlessSpeech:await warm,prompts:[...fake.prompts],replies:fake.replies.length};
+            }""")
+            assert basic['prompts']==['hallo koud','hallo warm'] and basic['replies']==2,basic
+            page.goto('http://127.0.0.1:8765/wand')
+            page.wait_for_function('window.wallFixture')
+            page.evaluate("() => {fake.suppressClip=true; wallFixture.start({initialPrompt:'stiltecontrole'});}")
+            page.wait_for_function("() => fake.prompts.length===1 && !document.getElementById('wall-rt-audio').paused")
+            silent=page.evaluate("""async () => {
+              try { await monitorReply(600); return false; }
+              catch (err) { return String(err).includes('No sustained synthetic speech') && fake.replies.length===0; }
+            }""")
+            assert silent, 'A connected but silent track must not pass the audio check'
+            page.goto('http://127.0.0.1:8765/wand')
+            page.wait_for_function('window.wallFixture')
+            race=page.evaluate("""async () => {
+              fake.delay=120;
+              let release; fake.hold=new Promise(r=>{release=r});
+              wallFixture.wake('eerste hallo');
+              await new Promise(r=>setTimeout(r,1550));
+              wallFixture.wake('dubbele hallo');
+              const recorded=fake.mics;
+              const listen=monitorReply();
+              release();
+              const speech=await listen;
+              return {mic:recorded, offers:fake.offers, prompts:[...fake.prompts], speechAfterMicReleased:speech, replies:fake.replies.length};
+            }""")
+            print(json.dumps({'signalingTimeout':stalled,'lateResponseRetry':late,'basic':basic,'silentTrackRejected':silent,'duplicate':race},ensure_ascii=False),flush=True)
+            assert race['mic']==1 and race['offers']==1 and race['prompts']==['eerste hallo'] and race['replies']==1, race
