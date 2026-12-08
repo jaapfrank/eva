@@ -80,7 +80,7 @@ def subscription_state_file() -> Path:
         try:
             if path.is_file():
                 return path
-            path.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             if os.access(path.parent, os.W_OK):
                 return path
         except OSError:
@@ -90,7 +90,6 @@ def subscription_state_file() -> Path:
         LEGACY_RUNTIME_ROOT / "work" / "model-providers" / _SUBSCRIPTION_STATE,
         Path("/var/lib/eva/work/model-providers") / _SUBSCRIPTION_STATE,
         Path("/var/lib/eva/work") / _SUBSCRIPTION_STATE,
-        Path("/tmp/eva-subscription-llm-state.json"),
     ]
     for path in candidates:
         try:
@@ -100,9 +99,9 @@ def subscription_state_file() -> Path:
             continue
     for path in candidates:
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             if os.access(path.parent, os.W_OK):
                 return path
         except OSError:
             continue
-    return candidates[-1]
+    return candidates[0]

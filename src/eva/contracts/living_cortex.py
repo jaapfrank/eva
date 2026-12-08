@@ -48,7 +48,7 @@ class SubscriptionSelectionRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     provider_id: SubscriptionProviderId
-    auto_fallback: bool = True
+    auto_fallback: bool = False
 
 
 class CortexStimulusRequest(BaseModel):

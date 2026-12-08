@@ -20,6 +20,7 @@ DEFAULT_HTML_MODULES: tuple[str, ...] = (
     "src/eva/adapters/api/dashboard_holostage.py",
     "src/eva/adapters/api/appliance_wizard.py",
     "src/eva/adapters/api/dashboard_cortex.py",
+    "src/eva/adapters/api/cortex_static/cortex.html",
     "src/eva/adapters/api/dashboard_conversation.py",
     "src/eva/adapters/api/dashboard_packages.py",
     "src/eva/adapters/api/installer_wizard.py",
@@ -94,7 +95,12 @@ def check_inline_js_files(repo_root: Path, relative_paths: tuple[str, ...] = DEF
         py_path = repo_root / rel
         if not py_path.is_file():
             continue
-        for str_lineno, html_blob in _extract_html_string_literals(py_path):
+        html_blobs = (
+            [(1, py_path.read_text(encoding="utf-8"))]
+            if py_path.suffix.lower() in {".html", ".htm"}
+            else _extract_html_string_literals(py_path)
+        )
+        for str_lineno, html_blob in html_blobs:
             parser = _ScriptExtractor()
             parser.feed(html_blob)
             parser.close()
