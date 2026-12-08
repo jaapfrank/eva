@@ -32,52 +32,51 @@ const AGC_MIN_GAIN: f32 = 1.15;
 /// BPE pieces can never abort spotter creation.
 pub const DEFAULT_KEYWORDS: &[&str] = &[
     // Direct Hey / Hé + Eva / Ava / Efa / Afa (clean + Dutch phonetic)
-    "▁HE Y ▁E V A :2.4 #0.10 @hey_eva",
-    "▁HE ▁E V A :2.4 #0.10 @he_eva",
-    "▁HE Y ▁A V A :2.4 #0.10 @hey_ava",
-    "▁HE ▁A V A :2.4 #0.10 @he_ava",
-    "▁HA Y ▁E V A :2.4 #0.10 @hay_eva",
-    "▁HA Y ▁A V A :2.4 #0.10 @hay_ava",
+    "▁HE Y ▁E V A :1.9 #0.18 @hey_eva",
+    "▁HE ▁E V A :1.9 #0.18 @he_eva",
+    "▁HE Y ▁A V A :1.9 #0.18 @hey_ava",
+    "▁HE ▁A V A :1.9 #0.18 @he_ava",
+    "▁HA Y ▁E V A :1.9 #0.18 @hay_eva",
+    "▁HA Y ▁A V A :1.9 #0.18 @hay_ava",
     "▁E Y ▁E V A :2.2 #0.12 @ey_eva",
     "▁E Y ▁A V A :2.2 #0.12 @ey_ava",
-    "▁HE Y ▁E F A :2.4 #0.10 @hey_efa",
-    "▁HE ▁E F A :2.4 #0.10 @he_efa",
-    "▁HE Y ▁A F A :2.4 #0.10 @hey_afa",
-    "▁HE ▁A F A :2.3 #0.12 @he_afa",
-    "▁HA Y ▁E F A :2.3 #0.12 @hay_efa",
-    "▁HA Y ▁A F A :2.3 #0.12 @hay_afa",
+    "▁HE Y ▁E F A :1.9 #0.18 @hey_efa",
+    "▁HE ▁E F A :1.9 #0.18 @he_efa",
+    "▁HE Y ▁A F A :1.9 #0.18 @hey_afa",
+    "▁HE ▁A F A :2.2 #0.12 @he_afa",
+    "▁HA Y ▁E F A :2.2 #0.12 @hay_efa",
+    "▁HA Y ▁A F A :2.2 #0.12 @hay_afa",
     // Fluent Dutch vowel elision ('Hey-va' / 'Hé-va' / 'Hey-fa' / 'Hey-ee-fa')
-    "▁HE Y V A :2.3 #0.12 @hey_eva_merged",
-    "▁HE Y F A :2.3 #0.12 @hey_efa_merged",
+    "▁HE Y V A :2.2 #0.12 @hey_eva_merged",
+    "▁HE Y F A :2.2 #0.12 @hey_efa_merged",
     "▁HA Y V A :2.2 #0.14 @hay_eva_merged",
     "▁HE Y ▁E VER :2.0 #0.14 @hey_ever",
-    "▁HE Y ▁E VE :2.2 #0.12 @hey_eve",
-    "▁HE Y ▁E E F A :2.4 #0.10 @hey_eefa",
-    "▁HE Y ▁A Y V A :2.4 #0.10 @hey_ayva",
+    "▁HE Y ▁E E F A :2.2 #0.12 @hey_eefa",
+    "▁HE Y ▁A Y V A :2.2 #0.12 @hey_ayva",
     // Hoi / Hoy Eva
-    "▁HO I ▁E V A :2.4 #0.10 @hoi_eva",
-    "▁HO I ▁A V A :2.4 #0.10 @hoi_ava",
-    "▁HO Y ▁E V A :2.4 #0.10 @hoy_eva",
-    "▁HO Y ▁A V A :2.4 #0.10 @hoy_ava",
-    "▁HO Y V A :2.3 #0.12 @hoy_eva_merged",
-    "▁HO Y VER :2.2 #0.12 @hoy_ever",
-    "▁HO I V A :2.3 #0.12 @hoi_eva_merged",
-    "▁HO Y ▁E F A :2.3 #0.12 @hoy_efa",
+    "▁HO I ▁E V A :2.2 #0.12 @hoi_eva",
+    "▁HO I ▁A V A :2.2 #0.12 @hoi_ava",
+    "▁HO Y ▁E V A :2.2 #0.12 @hoy_eva",
+    "▁HO Y ▁A V A :2.2 #0.12 @hoy_ava",
+    "▁HO Y V A :2.2 #0.12 @hoy_eva_merged",
+    "▁HO Y VER :2.0 #0.14 @hoy_ever",
+    "▁HO I V A :2.2 #0.12 @hoi_eva_merged",
+    "▁HO Y ▁E F A :2.2 #0.12 @hoy_efa",
     // Hallo / Hello Eva (matches actual GigaSpeech LL + O BPE tokens)
-    "▁HA LL O ▁E V A :2.4 #0.10 @hallo_eva",
-    "▁HA LL O ▁A V A :2.4 #0.10 @hallo_ava",
-    "▁HA LL O ▁E F A :2.4 #0.10 @hallo_efa",
-    "▁HE LL O ▁E V A :2.4 #0.10 @hello_eva",
-    "▁HE LL O ▁A V A :2.4 #0.10 @hello_ava",
-    "▁HE LL O ▁E F A :2.4 #0.10 @hello_efa",
+    "▁HA LL O ▁E V A :1.5 #0.28 @hallo_eva",
+    "▁HA LL O ▁A V A :1.5 #0.28 @hallo_ava",
+    "▁HA LL O ▁E F A :1.5 #0.28 @hallo_efa",
+    "▁HE LL O ▁E V A :1.5 #0.28 @hello_eva",
+    "▁HE LL O ▁A V A :1.5 #0.28 @hello_ava",
+    "▁HE LL O ▁E F A :1.5 #0.28 @hello_efa",
     // Hi Eva
-    "▁HI ▁E V A :2.4 #0.10 @hi_eva",
-    "▁HI ▁A V A :2.4 #0.10 @hi_ava",
-    "▁HI ▁E F A :2.4 #0.10 @hi_efa",
+    "▁HI ▁E V A :2.2 #0.12 @hi_eva",
+    "▁HI ▁A V A :2.2 #0.12 @hi_ava",
+    "▁HI ▁E F A :2.2 #0.12 @hi_efa",
     // Okay / Oké Eva (matches actual single ▁OKAY BPE token)
-    "▁OKAY ▁E V A :2.4 #0.10 @okay_eva",
-    "▁OKAY ▁A V A :2.4 #0.10 @okay_ava",
-    "▁OKAY ▁E F A :2.4 #0.10 @okay_efa",
+    "▁OKAY ▁E V A :2.2 #0.12 @okay_eva",
+    "▁OKAY ▁A V A :2.2 #0.12 @okay_ava",
+    "▁OKAY ▁E F A :2.2 #0.12 @okay_efa",
     "▁OKAY ▁E VER :2.0 #0.14 @okay_ever",
     "▁O K ▁E V A :2.2 #0.12 @ok_eva",
     "▁O KE ▁E V A :2.2 #0.12 @oke_eva",
@@ -166,7 +165,6 @@ pub fn map_keyword_hit(keyword_id: &str) -> (bool, bool, &'static str) {
         | "hey_efa_merged"
         | "hay_eva_merged"
         | "hey_ever"
-        | "hey_eve"
         | "hey_eefa"
         | "hey_ayva" => "hey eva",
         "he_eva" | "he_ava" | "he_efa" | "he_afa" => "hé eva",
@@ -187,9 +185,7 @@ pub fn map_keyword_hit(keyword_id: &str) -> (bool, bool, &'static str) {
         | "okay_efa"
         | "okay_ever"
         | "ok_eva"
-        | "ok_ava"
-        | "oke_eva"
-        | "oke_ava" => "oké eva",
+        | "oke_eva" => "oké eva",
         _ => "hey eva",
     };
     (true, false, phrase)
