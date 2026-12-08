@@ -231,6 +231,7 @@ jobs:
             development/tests/operations/test_wall_dashboard.py \
             development/tests/operations/test_wall_media_art_budget.py \
             development/tests/operations/test_family_groceries.py \
+            development/tests/operations/test_knowledge_bank_read_budget.py \
             development/tests/operations/test_wyoming_voice_pe.py \
             development/tests/operations/test_voice_teardown_budget.py \
             development/tests/operations/test_codex_voice_bridge_scope.py \

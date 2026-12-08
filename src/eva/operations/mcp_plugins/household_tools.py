@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from heapq import nlargest
 import http.client
 import json
 import os
@@ -59,16 +60,18 @@ class HouseholdToolsMixin:
         except Exception:
             pass
 
-    def list_knowledge_bank_items(self) -> list[dict[str, Any]]:
+    def list_knowledge_bank_items(self, *, limit: int = 64) -> list[dict[str, Any]]:
         items = read_private_json(self.knowledge_bank_file, {"items": {}}).get("items") or {}
-        rows = [dict(v, item_id=k) for k, v in items.items() if isinstance(v, dict)]
-        rows.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
+        rows = nlargest(
+            limit, ((item_id, row) for item_id, row in items.items() if isinstance(row, dict)),
+            key=lambda entry: str(entry[1].get("updated_at") or ""),
+        )
         return [
             {
-                "item_id": str(r.get("item_id") or ""), "title": str(r.get("title") or ""), "category": str(r.get("category") or "overig"),
+                "item_id": str(item_id or ""), "title": str(r.get("title") or ""), "category": str(r.get("category") or "overig"),
                 "preview": str(r.get("content") or "")[:180], "hindsight_synced": bool(r.get("hindsight_synced", False)), "updated_at": str(r.get("updated_at") or ""),
             }
-            for r in rows[:64]
+            for item_id, r in rows
         ]
 
     def handle_knowledge_bank_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -116,9 +119,9 @@ class HouseholdToolsMixin:
                 return {"ok": True, "zoekvraag": query, "aantal_gevonden": len(goals),
                         "vervolgdoelen": goals, "open_vervolgdoelen": self.list_connection_goals()[:8],
                         "message_nl": "Alleen koppeldoelen, geen gespreksgeschiedenis."}
-            items = read_private_json(self.knowledge_bank_file, {"items": {}}).get("items") or {}
             if not query:
-                return {"ok": True, "resultaten": self.list_knowledge_bank_items()[:8]}
+                return {"ok": True, "resultaten": self.list_knowledge_bank_items(limit=8)}
+            items = read_private_json(self.knowledge_bank_file, {"items": {}}).get("items") or {}
             q_low = query.lower()
             q_toks = [w for w in re.split(r"\W+", q_low) if len(w) >= 2 and w not in {"de", "het", "een", "van", "voor", "wat", "waar", "hoe"}]
             scored = []
