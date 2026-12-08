@@ -397,7 +397,7 @@ class PersonalBriefingService:
         if not members:
             return []
 
-        ha_states, ha_weather, zone_home = self._ha_states_and_weather()
+        departure_context: tuple[list[dict[str, Any]], dict[str, Any] | None, str] | None = None
         guest_mode = _is_guest_mode(self.runtime_root)
         delivered: list[dict[str, Any]] = []
 
@@ -405,9 +405,14 @@ class PersonalBriefingService:
             try:
                 mid, name, role, tg_id = str(m.get("member_id") or ""), str(m.get("display_name") or "Gezinslid"), str(m.get("role") or "gezin"), m.get("telegram_user_id")
                 prefs = self.get_member_preferences(mid)
-                home_loc = self.resolve_member_home_location(m, members, zone_home_fallback=zone_home)
+                home_loc = ""
+                if prefs["pre_departure_enabled"]:
+                    if departure_context is None:
+                        departure_context = self._ha_states_and_weather()
+                    home_loc = self.resolve_member_home_location(m, members, zone_home_fallback=departure_context[2])
 
-                if prefs["pre_departure_enabled"] and home_loc:
+                if home_loc and departure_context is not None:
+                    ha_states, ha_weather, _ = departure_context
                     for ev in self.collect_member_events(m, now_local=now_local, days=1, ha_states=ha_states, include_shared_unassigned=(role == "gezinshoofd")):
                         if ev["all_day"] or not ev.get("location") or "T" not in ev["start_iso"]:
                             continue
