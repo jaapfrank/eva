@@ -226,20 +226,21 @@ class HomeAssistantAdminAdapter:
         fields: list[str] | None = None, limit: int = 50,
     ) -> dict[str, Any]:
         self._validate_query(section, query)
+        inventory, digest = await self._inventory_for_snapshot(snapshot_sha256)
         return self._household_page(
-            await self._inventory_for_snapshot(snapshot_sha256), section=section, area_id=area_id,
-            offset=offset, snapshot_sha256=snapshot_sha256, domain=domain, query=query, fields=fields, limit=limit,
+            inventory, section=section, area_id=area_id, offset=offset, snapshot_sha256=snapshot_sha256,
+            domain=domain, query=query, fields=fields, limit=limit, verified_digest=digest,
         )
 
-    async def _inventory_for_snapshot(self, digest: str) -> dict[str, Any]:
-        # A cursor describes one observation, not a promise that a live house
-        # will stop changing. Empty cursors always obtain a fresh observation.
+    async def _inventory_for_snapshot(self, digest: str) -> tuple[dict[str, Any], str]:
+        # Retained inventories are private and read-only; pages detach only their output.
+        # An empty cursor still obtains a fresh observation of the live house.
         if digest:
             with self._household_snapshot_lock:
                 retained = self._household_snapshots.get(digest)
                 if retained is not None:
                     self._household_snapshots.move_to_end(digest)
-                    return deepcopy(retained)
+                    return retained, digest
         inventory = await self.household_inventory()
         actual = self._snapshot_digest(inventory)
         if digest and digest != actual:
@@ -251,7 +252,7 @@ class HomeAssistantAdminAdapter:
             # Bound host memory; a lost cursor is a recoverable read error.
             while len(self._household_snapshots) > 8:
                 self._household_snapshots.popitem(last=False)
-        return inventory
+        return inventory, actual
 
     @staticmethod
     def _snapshot_digest(inventory: dict[str, Any]) -> str:
@@ -263,7 +264,7 @@ class HomeAssistantAdminAdapter:
     def _household_page(
         inventory: dict[str, Any], *, section: str, area_id: str = "",
         offset: int = 0, snapshot_sha256: str = "", domain: str = "", query: str = "",
-        fields: list[str] | None = None, limit: int = 50,
+        fields: list[str] | None = None, limit: int = 50, verified_digest: str | None = None,
     ) -> dict[str, Any]:
         HomeAssistantAdminAdapter._validate_page_shape(section, fields, limit)
         HomeAssistantAdminAdapter._validate_query(section, query)
@@ -279,7 +280,7 @@ class HomeAssistantAdminAdapter:
             raise ValueError("Home Assistant overview cannot have a page or area filter")
         # The provider snapshot can exceed contract array limits. Only the
         # selected bounded page crosses the conversation boundary.
-        digest = HomeAssistantAdminAdapter._snapshot_digest(inventory)
+        digest = verified_digest if verified_digest is not None else HomeAssistantAdminAdapter._snapshot_digest(inventory)
         if snapshot_sha256 and snapshot_sha256 != digest:
             raise HomeAssistantInventorySnapshotUnavailable("Home Assistant inventory changed; restart pagination from the overview")
         if area_id and not any(row["area_id"] == area_id for row in inventory["areas"]):
@@ -324,7 +325,7 @@ class HomeAssistantAdminAdapter:
             if limit != 50:
                 result["page_size"] = limit
             result.update(items=page, total=len(rows), has_more=offset + len(page) < len(rows), next_offset=offset + len(page) if offset + len(page) < len(rows) else None)
-        return result
+        return deepcopy(result)
 
     async def automation_details(self, automation_id: str) -> dict[str, Any]:
         return (await self.automation_details_many([automation_id]))["automations"][0]
@@ -332,8 +333,9 @@ class HomeAssistantAdminAdapter:
     async def automation_details_many(self, automation_ids: list[str], *, area_id: str = "", snapshot_sha256: str = "", full: bool = False) -> dict[str, Any]:
         if not 1 <= len(automation_ids) <= 8 or any(not isinstance(value, str) or not value for value in automation_ids) or len(set(automation_ids)) != len(automation_ids):
             raise ValueError("Home Assistant automation selection is invalid")
-        inventory = await self._inventory_for_snapshot(snapshot_sha256)
-        self._household_page(inventory, section="automations", area_id=area_id, snapshot_sha256=snapshot_sha256)
+        inventory, digest = await self._inventory_for_snapshot(snapshot_sha256)
+        self._household_page(inventory, section="automations", area_id=area_id,
+                             snapshot_sha256=snapshot_sha256, verified_digest=digest)
         admitted = {row["automation_id"] for row in inventory["automations"] if not area_id or row["area_id"] == area_id}
         if not set(automation_ids).issubset(admitted):
             raise ValueError("Home Assistant automation is not in the current inventory")

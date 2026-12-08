@@ -211,6 +211,7 @@ jobs:
             development/tests/application/test_free_will.py \
             development/tests/bootstrap/test_initiative_quiet_delivery.py \
             development/tests/operations/test_home_assistant_family_calendar.py \
+            development/tests/connectors/test_home_assistant_page_cost.py \
             development/tests/application/test_holostage_vision_copilot.py \
             development/tests/domain \
             development/tests/operations/test_check_live_eva_reality.py \
