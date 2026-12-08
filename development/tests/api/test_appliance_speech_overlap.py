@@ -1,0 +1,128 @@
+"""Probe duplicate neural synthesis through the paired Wizard route."""
+
+from concurrent.futures import ThreadPoolExecutor
+import sys
+from threading import Event, Lock
+from types import SimpleNamespace
+
+import pytest
+
+from eva.operations import appliance_realtime_voice as voice
+from tests.api.test_appliance_wizard import _paired_client, _service
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_overlapping_identical_speech_shares_one_render(tmp_path, monkeypatch, timeout):
+    first_render = Event()
+    both_identical_arrived = Event()
+    release = Event()
+    duplicate_render = Event()
+    lock = Lock()
+    calls: list[str] = []
+    identical = f"Dit is dezelfde testzin voor twee schermen voor proef {timeout}."
+    if timeout:
+        monkeypatch.setattr(voice, "_NEURAL_TTS_JOIN_TIMEOUT_S", 0.05)
+    independent = f"Een andere testzin voor proef {timeout} wacht niet mee."
+    identical_arrivals = 0
+
+    class LocalSpeech:
+        def __init__(self, text: str, *, voice: str, rate: str):
+            self.text = text
+
+        async def stream(self):
+            with lock:
+                calls.append(self.text)
+                first = self.text == identical and calls.count(identical) == 1
+                if self.text == identical:
+                    (first_render if first else duplicate_render).set()
+            if first:
+                assert release.wait(5)
+            yield {"type": "audio", "data": self.text.encode().ljust(300, b" ")}
+
+    service = _service(tmp_path)
+    synthesize = service.synthesize_living_speech
+
+    def counted_synthesis(text: str):
+        nonlocal identical_arrivals
+        if text == identical:
+            with lock:
+                identical_arrivals += 1
+                if identical_arrivals == 2:
+                    both_identical_arrived.set()
+        return synthesize(text)
+
+    monkeypatch.setattr(service, "synthesize_living_speech", counted_synthesis)
+    monkeypatch.setitem(sys.modules, "edge_tts", SimpleNamespace(Communicate=LocalSpeech))
+    route = "/internal/v1/appliance/living/speech"
+    with _paired_client(service) as client, ThreadPoolExecutor(max_workers=3) as executor:
+        def request(text: str):
+            return client.post(route, json={"text": text})
+
+        first = executor.submit(request, identical)
+        try:
+            assert first_render.wait(3)
+            second = executor.submit(request, identical)
+            assert both_identical_arrived.wait(3)
+            other = executor.submit(request, independent)
+            assert other.result(timeout=3).status_code == 200
+            assert duplicate_render.wait(0.25) is timeout
+            if timeout:
+                assert second.result(timeout=3).status_code == 200 and not first.done()
+        finally:
+            release.set()
+        one, two = first.result(timeout=3), second.result(timeout=3)
+        assert one.status_code == two.status_code == 200
+        assert one.content == two.content == identical.encode().ljust(300, b" ")
+        assert request(identical).content == one.content
+    print("Provider calls for identical/independent:", calls.count(identical), calls.count(independent))
+    assert calls.count(independent) == 1
+    assert calls.count(identical) == (2 if timeout else 1)
+
+
+
+def test_failed_shared_render_does_not_poison_future_speech(tmp_path, monkeypatch):
+    first_render = Event()
+    both_arrived = Event()
+    release = Event()
+    lock = Lock()
+    text = "Deze testspraak moet na een tijdelijke storing weer lukken."
+    arrivals = render_calls = 0
+    audio = b"a" * 300
+    service = _service(tmp_path)
+    synthesize = service.synthesize_living_speech
+
+    def counted_synthesis(value: str):
+        nonlocal arrivals
+        with lock:
+            arrivals += 1
+            if arrivals == 2:
+                both_arrived.set()
+        return synthesize(value)
+
+    def fake_render(*_args):
+        nonlocal render_calls
+        with lock:
+            render_calls += 1
+            first = render_calls == 1
+        if first:
+            first_render.set()
+            assert release.wait(5)
+            return None
+        return audio, "audio/mpeg"
+
+    monkeypatch.setattr(service, "synthesize_living_speech", counted_synthesis)
+    monkeypatch.setattr(voice, "_render_neural_dutch_audio", fake_render)
+    route = "/internal/v1/appliance/living/speech"
+    with _paired_client(service) as client, ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(client.post, route, json={"text": text})
+        try:
+            assert first_render.wait(3)
+            second = executor.submit(client.post, route, json={"text": text})
+            assert both_arrived.wait(3)
+        finally:
+            release.set()
+        assert first.result(timeout=3).status_code == 204
+        result = second.result(timeout=3)
+        assert result.status_code == 200 and result.content == audio
+        assert client.post(route, json={"text": text}).content == audio
+    assert render_calls == 2
