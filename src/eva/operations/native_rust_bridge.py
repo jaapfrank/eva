@@ -1,4 +1,4 @@
-"""Optional zero-GIL `ctypes` bridge to `libeva_native_rs` (`native/eva-native-rs`, #14).
+"""Optional zero-GIL `ctypes` bridge to `libeva_native_rs` (`native/eva-native-rs`, #14, #281).
 
 Automatically loads the compiled Rust shared library when present (e.g.
 `/usr/local/lib/eva2/libeva_native_rs.so` on WSL/Linux or `EVA_NATIVE_RS_LIB`) and
@@ -17,6 +17,7 @@ from typing import Sequence
 _LOAD_LOCK = threading.Lock()
 _LOADED_ATTEMPTED = False
 _NATIVE_LIB: ctypes.CDLL | None = None
+_POLICY_ABI_READY = False
 
 
 def _candidate_library_paths() -> list[Path]:
@@ -36,48 +37,246 @@ def _candidate_library_paths() -> list[Path]:
     return cands
 
 
+def _bind_policy_symbols(lib: ctypes.CDLL) -> bool:
+    required = (
+        "eva_policy_decide_access",
+        "eva_policy_decide_background_budget",
+        "eva_policy_classify_ha_domain",
+        "eva_policy_decide_smart_home",
+        "eva_policy_decide_cloud_failover",
+    )
+    if any(getattr(lib, sym, None) is None for sym in required):
+        return False
+
+    lib.eva_policy_decide_access.argtypes = [
+        ctypes.c_uint8,
+        ctypes.c_uint64,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_uint64,
+    ]
+    lib.eva_policy_decide_access.restype = ctypes.c_int32
+
+    lib.eva_policy_decide_background_budget.argtypes = [
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint8,
+    ]
+    lib.eva_policy_decide_background_budget.restype = ctypes.c_int32
+
+    lib.eva_policy_classify_ha_domain.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.eva_policy_classify_ha_domain.restype = ctypes.c_int32
+
+    lib.eva_policy_decide_smart_home.argtypes = [
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+    ]
+    lib.eva_policy_decide_smart_home.restype = ctypes.c_int32
+
+    lib.eva_policy_decide_cloud_failover.argtypes = [
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+    ]
+    lib.eva_policy_decide_cloud_failover.restype = ctypes.c_int32
+    return True
+
+
 def get_native_rust_lib() -> ctypes.CDLL | None:
-    global _LOADED_ATTEMPTED, _NATIVE_LIB
+    global _LOADED_ATTEMPTED, _NATIVE_LIB, _POLICY_ABI_READY
     if _LOADED_ATTEMPTED:
         return _NATIVE_LIB
     with _LOAD_LOCK:
         if _LOADED_ATTEMPTED:
             return _NATIVE_LIB
-        _LOADED_ATTEMPTED = True
-        for path in _candidate_library_paths():
-            if not path.is_file():
-                continue
-            try:
-                lib = ctypes.CDLL(str(path))
-                lib.eva_pcm_normalize_16k_mono.argtypes = [
-                    ctypes.c_char_p,
-                    ctypes.c_size_t,
-                    ctypes.c_uint32,
-                    ctypes.c_uint32,
-                    ctypes.c_uint32,
-                    ctypes.c_char_p,
-                    ctypes.c_size_t,
-                ]
-                lib.eva_pcm_normalize_16k_mono.restype = ctypes.c_ssize_t
+        try:
+            for path in _candidate_library_paths():
+                if not path.is_file():
+                    continue
+                try:
+                    lib = ctypes.CDLL(str(path))
+                    lib.eva_pcm_normalize_16k_mono.argtypes = [
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                        ctypes.c_uint32,
+                        ctypes.c_uint32,
+                        ctypes.c_uint32,
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                    ]
+                    lib.eva_pcm_normalize_16k_mono.restype = ctypes.c_ssize_t
 
-                lib.eva_cosine_similarity_f64.argtypes = [
-                    ctypes.POINTER(ctypes.c_double),
-                    ctypes.POINTER(ctypes.c_double),
-                    ctypes.c_size_t,
-                ]
-                lib.eva_cosine_similarity_f64.restype = ctypes.c_double
+                    lib.eva_cosine_similarity_f64.argtypes = [
+                        ctypes.POINTER(ctypes.c_double),
+                        ctypes.POINTER(ctypes.c_double),
+                        ctypes.c_size_t,
+                    ]
+                    lib.eva_cosine_similarity_f64.restype = ctypes.c_double
 
-                lib.eva_fft_power_512.argtypes = [
-                    ctypes.POINTER(ctypes.c_double),
-                    ctypes.POINTER(ctypes.c_double),
-                ]
-                lib.eva_fft_power_512.restype = ctypes.c_int32
+                    lib.eva_fft_power_512.argtypes = [
+                        ctypes.POINTER(ctypes.c_double),
+                        ctypes.POINTER(ctypes.c_double),
+                    ]
+                    lib.eva_fft_power_512.restype = ctypes.c_int32
 
-                _NATIVE_LIB = lib
-                return _NATIVE_LIB
-            except OSError:
-                continue
+                    _POLICY_ABI_READY = _bind_policy_symbols(lib)
+                    _NATIVE_LIB = lib
+                    return _NATIVE_LIB
+                except OSError:
+                    continue
+            return None
+        finally:
+            _LOADED_ATTEMPTED = True
+
+
+def has_native_policy_abi() -> bool:
+    return get_native_rust_lib() is not None and _POLICY_ABI_READY
+
+
+def native_policy_decide_access(
+    *,
+    role_code: int,
+    person_id: int,
+    guest_shield: bool,
+    mandate_valid: bool,
+    res_code: int,
+    target_person_id: int,
+) -> int | None:
+    lib = get_native_rust_lib()
+    if lib is None or not _POLICY_ABI_READY:
         return None
+    if role_code < 0 or role_code > 255 or res_code < 0 or res_code > 255:
+        return -1
+    if person_id < 0 or target_person_id < 0:
+        return -1
+    if person_id > 0xFFFF_FFFF_FFFF_FFFF or target_person_id > 0xFFFF_FFFF_FFFF_FFFF:
+        return None
+    return int(
+        lib.eva_policy_decide_access(
+            role_code,
+            person_id,
+            1 if guest_shield else 0,
+            1 if mandate_valid else 0,
+            res_code,
+            target_person_id,
+        )
+    )
+
+
+def native_policy_decide_background_budget(
+    *,
+    max_tokens: int,
+    max_steps: int,
+    min_cooldown_sec: int,
+    tokens_spent: int,
+    steps_taken: int,
+    requested_tokens: int,
+    elapsed_cooldown_sec: int,
+    duplicate_payload: bool,
+) -> int | None:
+    lib = get_native_rust_lib()
+    if lib is None or not _POLICY_ABI_READY:
+        return None
+    vals = (
+        max_tokens,
+        max_steps,
+        min_cooldown_sec,
+        tokens_spent,
+        steps_taken,
+        requested_tokens,
+        elapsed_cooldown_sec,
+    )
+    if any(v < 0 for v in vals):
+        return -1
+    if any(v > 0xFFFF_FFFF_FFFF_FFFF for v in vals):
+        return None
+    return int(
+        lib.eva_policy_decide_background_budget(
+            max_tokens,
+            max_steps,
+            min_cooldown_sec,
+            tokens_spent,
+            steps_taken,
+            requested_tokens,
+            elapsed_cooldown_sec,
+            1 if duplicate_payload else 0,
+        )
+    )
+
+
+def native_policy_classify_ha_domain(raw_domain: str) -> int | None:
+    lib = get_native_rust_lib()
+    if lib is None or not _POLICY_ABI_READY:
+        return None
+    if not isinstance(raw_domain, str) or "\x00" in raw_domain:
+        return 2
+    try:
+        encoded = raw_domain.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return 2
+    if not encoded or len(encoded) > 256:
+        return 2
+    return int(lib.eva_policy_classify_ha_domain(encoded, len(encoded)))
+
+
+def native_policy_decide_smart_home(
+    *,
+    role_code: int,
+    guest_shield: bool,
+    guest_mode: bool,
+    domain_class_code: int,
+    is_mutation: bool,
+) -> int | None:
+    lib = get_native_rust_lib()
+    if lib is None or not _POLICY_ABI_READY:
+        return None
+    if role_code < 0 or role_code > 255 or domain_class_code < 0 or domain_class_code > 255:
+        return -1
+    return int(
+        lib.eva_policy_decide_smart_home(
+            role_code,
+            1 if guest_shield else 0,
+            1 if guest_mode else 0,
+            domain_class_code,
+            1 if is_mutation else 0,
+        )
+    )
+
+
+def native_policy_decide_cloud_failover(
+    *,
+    auto_fallback_enabled: bool,
+    primary_on_cooldown: bool,
+    is_target_paid_api: bool,
+    target_ready: bool,
+    explicit_owner_override: bool,
+) -> int | None:
+    lib = get_native_rust_lib()
+    if lib is None or not _POLICY_ABI_READY:
+        return None
+    return int(
+        lib.eva_policy_decide_cloud_failover(
+            1 if auto_fallback_enabled else 0,
+            1 if primary_on_cooldown else 0,
+            1 if is_target_paid_api else 0,
+            1 if target_ready else 0,
+            1 if explicit_owner_override else 0,
+        )
+    )
 
 
 def native_pcm_normalize_16k_mono(

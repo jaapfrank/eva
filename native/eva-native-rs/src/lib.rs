@@ -1,4 +1,4 @@
-//! `eva-native-rs` — GIL-free native Rust audio DSP, speaker similarity & Lean 4 policy kernel (#14).
+//! `eva-native-rs` — GIL-free native Rust audio DSP, speaker similarity & Lean 4 policy kernel (#14, #281).
 
 use std::f64::consts::PI;
 use std::panic;
@@ -12,23 +12,63 @@ use std::slice;
 pub enum PrincipalRole {
     Owner,
     Family,
+    ExternalFamily,
+    KnownContact,
     Guest,
+}
+
+impl PrincipalRole {
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Owner),
+            1 => Some(Self::Family),
+            2 => Some(Self::ExternalFamily),
+            3 => Some(Self::KnownContact),
+            4 => Some(Self::Guest),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceKind {
     PublicStage,
     HouseholdData,
+    SmartHomeControl,
     PersonMemory(u64),
     VaultSecret,
     SystemExec,
     SudoAction,
 }
 
+impl ResourceKind {
+    pub fn from_code(code: u8, target_person_id: u64) -> Option<Self> {
+        match code {
+            0 => Some(Self::PublicStage),
+            1 => Some(Self::HouseholdData),
+            2 => Some(Self::SmartHomeControl),
+            3 => Some(Self::PersonMemory(target_person_id)),
+            4 => Some(Self::VaultSecret),
+            5 => Some(Self::SystemExec),
+            6 => Some(Self::SudoAction),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Allow,
     Deny,
+}
+
+impl Decision {
+    pub fn to_c_i32(self) -> i32 {
+        match self {
+            Self::Allow => 1,
+            Self::Deny => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,13 +82,15 @@ pub struct AccessContext {
 pub fn decide_access(ctx: AccessContext, res: ResourceKind) -> Decision {
     match res {
         ResourceKind::PublicStage => Decision::Allow,
-        ResourceKind::HouseholdData => {
+        ResourceKind::HouseholdData | ResourceKind::SmartHomeControl => {
             if ctx.guest_shield {
                 Decision::Deny
             } else {
                 match ctx.role {
                     PrincipalRole::Owner | PrincipalRole::Family => Decision::Allow,
-                    PrincipalRole::Guest => Decision::Deny,
+                    PrincipalRole::ExternalFamily
+                    | PrincipalRole::KnownContact
+                    | PrincipalRole::Guest => Decision::Deny,
                 }
             }
         }
@@ -57,8 +99,10 @@ pub fn decide_access(ctx: AccessContext, res: ResourceKind) -> Decision {
                 Decision::Deny
             } else {
                 match ctx.role {
-                    PrincipalRole::Guest => Decision::Deny,
-                    PrincipalRole::Owner | PrincipalRole::Family => {
+                    PrincipalRole::KnownContact | PrincipalRole::Guest => Decision::Deny,
+                    PrincipalRole::Owner
+                    | PrincipalRole::Family
+                    | PrincipalRole::ExternalFamily => {
                         if ctx.person_id == target_id {
                             Decision::Allow
                         } else {
@@ -190,6 +234,131 @@ pub fn decide_owner_edge(req: OwnerEdgeRequest) -> Decision {
         Decision::Allow
     } else {
         Decision::Deny
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HaDomainClass {
+    SafeHome,
+    SecurityCritical,
+    PrivilegedExec,
+}
+
+impl HaDomainClass {
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::SafeHome),
+            1 => Some(Self::SecurityCritical),
+            2 => Some(Self::PrivilegedExec),
+            _ => None,
+        }
+    }
+
+    pub fn to_code(self) -> i32 {
+        match self {
+            Self::SafeHome => 0,
+            Self::SecurityCritical => 1,
+            Self::PrivilegedExec => 2,
+        }
+    }
+}
+
+/// Classify a Home Assistant domain, handler, or `domain.object_id` entity.
+/// Fail-closed: empty, >256-byte, multi-dot, path-traversal, or malformed identifiers are `PrivilegedExec`.
+pub fn classify_ha_domain(raw: &str) -> HaDomainClass {
+    if raw.is_empty() || raw.len() > 256 {
+        return HaDomainClass::PrivilegedExec;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return HaDomainClass::PrivilegedExec;
+    }
+    let is_ident = |part: &str| -> bool {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    let domain = match trimmed.split_once('.') {
+        None => {
+            if !is_ident(trimmed) {
+                return HaDomainClass::PrivilegedExec;
+            }
+            trimmed
+        }
+        Some((dom, obj)) => {
+            if !is_ident(dom) || !is_ident(obj) {
+                return HaDomainClass::PrivilegedExec;
+            }
+            dom
+        }
+    };
+    match domain.to_ascii_lowercase().as_str() {
+        "lock" | "alarm_control_panel" => HaDomainClass::SecurityCritical,
+        "backup"
+        | "command_line"
+        | "folder_watcher"
+        | "hassio"
+        | "homeassistant_hardware"
+        | "python_script"
+        | "script"
+        | "shell_command"
+        | "ssh" => HaDomainClass::PrivilegedExec,
+        _ => HaDomainClass::SafeHome,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmartHomeRequest {
+    pub role: PrincipalRole,
+    pub guest_shield: bool,
+    pub guest_mode: bool,
+    pub domain_class: HaDomainClass,
+    pub is_mutation: bool,
+}
+
+pub fn decide_smart_home_action(req: SmartHomeRequest) -> Decision {
+    if req.domain_class != HaDomainClass::SafeHome {
+        return Decision::Deny;
+    }
+    if req.guest_shield || req.guest_mode {
+        return Decision::Deny;
+    }
+    match req.role {
+        PrincipalRole::Owner | PrincipalRole::Family => Decision::Allow,
+        PrincipalRole::ExternalFamily | PrincipalRole::KnownContact | PrincipalRole::Guest => {
+            Decision::Deny
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloudFailoverRequest {
+    pub auto_fallback_enabled: bool,
+    pub primary_on_cooldown: bool,
+    pub is_target_paid_api: bool,
+    pub target_ready: bool,
+    pub explicit_owner_override: bool,
+}
+
+pub fn decide_cloud_failover(req: CloudFailoverRequest) -> Decision {
+    if !req.target_ready {
+        return Decision::Deny;
+    }
+    if req.explicit_owner_override {
+        return Decision::Allow;
+    }
+    if !req.primary_on_cooldown {
+        return Decision::Deny;
+    }
+    if req.is_target_paid_api {
+        if req.auto_fallback_enabled {
+            Decision::Allow
+        } else {
+            Decision::Deny
+        }
+    } else {
+        Decision::Allow
     }
 }
 
@@ -417,6 +586,135 @@ pub extern "C" fn eva_fft_power_512(in_ptr: *const f64, out_ptr: *mut f64) -> i3
     res.unwrap_or(-1)
 }
 
+#[no_mangle]
+pub extern "C" fn eva_policy_decide_access(
+    role_code: u8,
+    person_id: u64,
+    guest_shield: u8,
+    mandate_valid: u8,
+    res_code: u8,
+    target_person_id: u64,
+) -> i32 {
+    let res = panic::catch_unwind(|| {
+        let Some(role) = PrincipalRole::from_code(role_code) else {
+            return -1i32;
+        };
+        let Some(resource) = ResourceKind::from_code(res_code, target_person_id) else {
+            return -1i32;
+        };
+        decide_access(
+            AccessContext {
+                role,
+                person_id,
+                guest_shield: guest_shield != 0,
+                mandate_valid: mandate_valid != 0,
+            },
+            resource,
+        )
+        .to_c_i32()
+    });
+    res.unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn eva_policy_decide_background_budget(
+    max_tokens: u64,
+    max_steps: u64,
+    min_cooldown_sec: u64,
+    tokens_spent: u64,
+    steps_taken: u64,
+    requested_tokens: u64,
+    elapsed_cooldown_sec: u64,
+    duplicate_payload: u8,
+) -> i32 {
+    let res = panic::catch_unwind(|| {
+        decide_background_budget(
+            BudgetConfig {
+                max_tokens,
+                max_steps,
+                min_cooldown_sec,
+            },
+            BudgetState {
+                tokens_spent,
+                steps_taken,
+            },
+            BudgetRequest {
+                requested_tokens,
+                elapsed_cooldown_sec,
+                duplicate_payload: duplicate_payload != 0,
+            },
+        )
+        .to_c_i32()
+    });
+    res.unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn eva_policy_classify_ha_domain(
+    domain_ptr: *const u8,
+    domain_len: usize,
+) -> i32 {
+    let res = panic::catch_unwind(|| {
+        if domain_ptr.is_null() || domain_len == 0 || domain_len > 256 {
+            return HaDomainClass::PrivilegedExec.to_code();
+        }
+        let raw = unsafe { slice::from_raw_parts(domain_ptr, domain_len) };
+        match std::str::from_utf8(raw) {
+            Ok(s) => classify_ha_domain(s).to_code(),
+            Err(_) => HaDomainClass::PrivilegedExec.to_code(),
+        }
+    });
+    res.unwrap_or(HaDomainClass::PrivilegedExec.to_code())
+}
+
+#[no_mangle]
+pub extern "C" fn eva_policy_decide_smart_home(
+    role_code: u8,
+    guest_shield: u8,
+    guest_mode: u8,
+    domain_class_code: u8,
+    is_mutation: u8,
+) -> i32 {
+    let res = panic::catch_unwind(|| {
+        let Some(role) = PrincipalRole::from_code(role_code) else {
+            return -1i32;
+        };
+        let Some(domain_class) = HaDomainClass::from_code(domain_class_code) else {
+            return -1i32;
+        };
+        decide_smart_home_action(SmartHomeRequest {
+            role,
+            guest_shield: guest_shield != 0,
+            guest_mode: guest_mode != 0,
+            domain_class,
+            is_mutation: is_mutation != 0,
+        })
+        .to_c_i32()
+    });
+    res.unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn eva_policy_decide_cloud_failover(
+    auto_fallback_enabled: u8,
+    primary_on_cooldown: u8,
+    is_target_paid_api: u8,
+    target_ready: u8,
+    explicit_owner_override: u8,
+) -> i32 {
+    let res = panic::catch_unwind(|| {
+        decide_cloud_failover(CloudFailoverRequest {
+            auto_fallback_enabled: auto_fallback_enabled != 0,
+            primary_on_cooldown: primary_on_cooldown != 0,
+            is_target_paid_api: is_target_paid_api != 0,
+            target_ready: target_ready != 0,
+            explicit_owner_override: explicit_owner_override != 0,
+        })
+        .to_c_i32()
+    });
+    res.unwrap_or(-1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,11 +770,35 @@ mod tests {
     }
 
     #[derive(Deserialize)]
+    struct SmartHomeVec {
+        name: String,
+        role: String,
+        guest_shield: bool,
+        guest_mode: bool,
+        domain_class: String,
+        is_mutation: bool,
+        expected: String,
+    }
+
+    #[derive(Deserialize)]
+    struct CloudFailoverVec {
+        name: String,
+        auto_fallback_enabled: bool,
+        primary_on_cooldown: bool,
+        is_target_paid_api: bool,
+        target_ready: bool,
+        explicit_owner_override: bool,
+        expected: String,
+    }
+
+    #[derive(Deserialize)]
     struct GoldenFile {
         contract: String,
         access_vectors: Vec<AccessVec>,
         budget_vectors: Vec<BudgetVec>,
         edge_vectors: Vec<EdgeVec>,
+        smart_home_vectors: Vec<SmartHomeVec>,
+        cloud_failover_vectors: Vec<CloudFailoverVec>,
     }
 
     fn dec_str(d: Decision) -> &'static str {
@@ -486,25 +808,43 @@ mod tests {
         }
     }
 
+    fn parse_role(s: &str) -> (PrincipalRole, u8) {
+        match s {
+            "owner" => (PrincipalRole::Owner, 0),
+            "family" => (PrincipalRole::Family, 1),
+            "external_family" => (PrincipalRole::ExternalFamily, 2),
+            "known_contact" => (PrincipalRole::KnownContact, 3),
+            "guest" => (PrincipalRole::Guest, 4),
+            other => panic!("unexpected role in golden vectors: {other}"),
+        }
+    }
+
+    fn parse_domain_class(s: &str) -> (HaDomainClass, u8) {
+        match s {
+            "safe_home" => (HaDomainClass::SafeHome, 0),
+            "security_critical" => (HaDomainClass::SecurityCritical, 1),
+            "privileged_exec" => (HaDomainClass::PrivilegedExec, 2),
+            other => panic!("unexpected domain_class in golden vectors: {other}"),
+        }
+    }
+
     #[test]
     fn matches_lean4_golden_vectors() {
         let raw = include_str!("../../eva-policy-lean/golden_vectors.json");
         let parsed: GoldenFile = serde_json::from_str(raw).expect("valid golden_vectors.json");
-        assert_eq!(parsed.contract, "EvaLeanPolicyVectors/v1");
+        assert_eq!(parsed.contract, "EvaLeanPolicyVectors/v2");
 
         for v in parsed.access_vectors {
-            let role = match v.role.as_str() {
-                "owner" => PrincipalRole::Owner,
-                "family" => PrincipalRole::Family,
-                _ => PrincipalRole::Guest,
-            };
-            let res = match v.resource.kind.as_str() {
-                "public_stage" => ResourceKind::PublicStage,
-                "household_data" => ResourceKind::HouseholdData,
-                "person_memory" => ResourceKind::PersonMemory(v.resource.target_person_id),
-                "vault_secret" => ResourceKind::VaultSecret,
-                "system_exec" => ResourceKind::SystemExec,
-                _ => ResourceKind::SudoAction,
+            let (role, role_code) = parse_role(&v.role);
+            let (res, res_code) = match v.resource.kind.as_str() {
+                "public_stage" => (ResourceKind::PublicStage, 0u8),
+                "household_data" => (ResourceKind::HouseholdData, 1u8),
+                "smart_home_control" => (ResourceKind::SmartHomeControl, 2u8),
+                "person_memory" => (ResourceKind::PersonMemory(v.resource.target_person_id), 3u8),
+                "vault_secret" => (ResourceKind::VaultSecret, 4u8),
+                "system_exec" => (ResourceKind::SystemExec, 5u8),
+                "sudo_action" => (ResourceKind::SudoAction, 6u8),
+                other => panic!("unexpected resource kind: {other}"),
             };
             let got = decide_access(
                 AccessContext {
@@ -516,6 +856,15 @@ mod tests {
                 res,
             );
             assert_eq!(dec_str(got), v.expected, "access vector failed: {}", v.name);
+            let c_got = eva_policy_decide_access(
+                role_code,
+                v.person_id,
+                u8::from(v.guest_shield),
+                u8::from(v.mandate_valid),
+                res_code,
+                v.resource.target_person_id,
+            );
+            assert_eq!(c_got, got.to_c_i32(), "C-ABI access mismatch: {}", v.name);
         }
 
         for v in parsed.budget_vectors {
@@ -536,6 +885,17 @@ mod tests {
                 },
             );
             assert_eq!(dec_str(got), v.expected, "budget vector failed: {}", v.name);
+            let c_got = eva_policy_decide_background_budget(
+                v.max_tokens,
+                v.max_steps,
+                v.min_cooldown_sec,
+                v.tokens_spent,
+                v.steps_taken,
+                v.requested_tokens,
+                v.elapsed_cooldown_sec,
+                u8::from(v.duplicate_payload),
+            );
+            assert_eq!(c_got, got.to_c_i32(), "C-ABI budget mismatch: {}", v.name);
         }
 
         for v in parsed.edge_vectors {
@@ -555,6 +915,76 @@ mod tests {
             });
             assert_eq!(dec_str(got), v.expected, "edge vector failed: {}", v.name);
         }
+
+        for v in parsed.smart_home_vectors {
+            let (role, role_code) = parse_role(&v.role);
+            let (domain_class, domain_code) = parse_domain_class(&v.domain_class);
+            let got = decide_smart_home_action(SmartHomeRequest {
+                role,
+                guest_shield: v.guest_shield,
+                guest_mode: v.guest_mode,
+                domain_class,
+                is_mutation: v.is_mutation,
+            });
+            assert_eq!(dec_str(got), v.expected, "smart_home vector failed: {}", v.name);
+            let c_got = eva_policy_decide_smart_home(
+                role_code,
+                u8::from(v.guest_shield),
+                u8::from(v.guest_mode),
+                domain_code,
+                u8::from(v.is_mutation),
+            );
+            assert_eq!(c_got, got.to_c_i32(), "C-ABI smart_home mismatch: {}", v.name);
+        }
+
+        for v in parsed.cloud_failover_vectors {
+            let got = decide_cloud_failover(CloudFailoverRequest {
+                auto_fallback_enabled: v.auto_fallback_enabled,
+                primary_on_cooldown: v.primary_on_cooldown,
+                is_target_paid_api: v.is_target_paid_api,
+                target_ready: v.target_ready,
+                explicit_owner_override: v.explicit_owner_override,
+            });
+            assert_eq!(dec_str(got), v.expected, "cloud_failover vector failed: {}", v.name);
+            let c_got = eva_policy_decide_cloud_failover(
+                u8::from(v.auto_fallback_enabled),
+                u8::from(v.primary_on_cooldown),
+                u8::from(v.is_target_paid_api),
+                u8::from(v.target_ready),
+                u8::from(v.explicit_owner_override),
+            );
+            assert_eq!(c_got, got.to_c_i32(), "C-ABI cloud_failover mismatch: {}", v.name);
+        }
+    }
+
+    #[test]
+    fn ha_domain_classification_and_c_abi_fail_closed() {
+        assert_eq!(classify_ha_domain("light.woonkamer"), HaDomainClass::SafeHome);
+        assert_eq!(classify_ha_domain("hue"), HaDomainClass::SafeHome);
+        assert_eq!(classify_ha_domain("lock.voordeur"), HaDomainClass::SecurityCritical);
+        assert_eq!(classify_ha_domain("alarm_control_panel"), HaDomainClass::SecurityCritical);
+        assert_eq!(classify_ha_domain("shell_command"), HaDomainClass::PrivilegedExec);
+        assert_eq!(classify_ha_domain("script.nacht"), HaDomainClass::PrivilegedExec);
+        assert_eq!(classify_ha_domain("hassio"), HaDomainClass::PrivilegedExec);
+        assert_eq!(classify_ha_domain(""), HaDomainClass::PrivilegedExec);
+        assert_eq!(classify_ha_domain("../lock"), HaDomainClass::PrivilegedExec);
+        assert_eq!(classify_ha_domain("light."), HaDomainClass::PrivilegedExec);
+        assert_eq!(classify_ha_domain("light.../lock"), HaDomainClass::PrivilegedExec);
+        assert_eq!(classify_ha_domain("light.foo/../../lock"), HaDomainClass::PrivilegedExec);
+        assert_eq!(classify_ha_domain("light .foo"), HaDomainClass::PrivilegedExec);
+        let overlong = format!("light.{}", "a".repeat(300));
+        assert_eq!(classify_ha_domain(&overlong), HaDomainClass::PrivilegedExec);
+
+        // C-ABI invalid codes fail closed (-1) and null pointers classify as PrivilegedExec (2)
+        assert_eq!(eva_policy_decide_access(99, 1, 0, 1, 0, 0), -1);
+        assert_eq!(eva_policy_decide_access(0, 1, 0, 1, 99, 0), -1);
+        assert_eq!(eva_policy_decide_smart_home(99, 0, 0, 0, 1), -1);
+        assert_eq!(eva_policy_decide_smart_home(0, 0, 0, 99, 1), -1);
+        assert_eq!(eva_policy_classify_ha_domain(std::ptr::null(), 0), 2);
+        let d = b"lock.front_door";
+        assert_eq!(eva_policy_classify_ha_domain(d.as_ptr(), d.len()), 1);
+        let s = b"light.kitchen";
+        assert_eq!(eva_policy_classify_ha_domain(s.as_ptr(), s.len()), 0);
     }
 
     #[test]

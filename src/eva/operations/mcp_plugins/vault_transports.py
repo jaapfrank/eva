@@ -6,15 +6,100 @@ import base64
 import json
 import os
 from pathlib import Path
+import posixpath
+import re
 import shlex
 import shutil
 import subprocess
 import tempfile
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from eva.data_paths import appliance_state_candidates
+from eva.domain.lean_policy_gate import is_forbidden_ha_domain
 from websockets.sync.client import connect as ws_connect
+
+_WS_FORBIDDEN_TYPE_TOKENS = (
+    "lock",
+    "alarm_control_panel",
+    "shell_command",
+    "python_script",
+    "command_line",
+    "folder_watcher",
+    "homeassistant_hardware",
+    "hassio",
+    "supervisor",
+    "backup",
+    "script",
+    "ssh",
+)
+
+
+def _normalize_ha_rest_path(raw_path: str) -> str | None:
+    """Strictly normalize an HA REST path; return None on traversal, control chars, or path-encoding bypass."""
+    if not isinstance(raw_path, str):
+        return None
+    if any(bad in raw_path for bad in ("\r", "\n", "\x00", "\\")):
+        return None
+    path_part, has_q, query_part = raw_path.strip().partition("?")
+    if any(bad in path_part for bad in ("..", "%")):
+        return None
+    decoded = unquote(path_part)
+    if any(bad in decoded for bad in ("..", "\\", "\r", "\n", "\x00")):
+        return None
+    cleaned = re.sub(r"/+", "/", decoded)
+    if not cleaned.startswith("/"):
+        cleaned = "/" + cleaned
+    if not cleaned.startswith("/api"):
+        cleaned = "/api/" + cleaned.lstrip("/")
+    norm = posixpath.normpath(cleaned)
+    if cleaned.endswith("/") and not norm.endswith("/"):
+        norm += "/"
+    if not (norm == "/api" or norm.startswith("/api/")):
+        return None
+    return f"{norm}?{query_part}" if has_q else norm
+
+
+def _contains_forbidden_ha_payload(value: Any, *, depth: int = 0) -> bool:
+    """Recursively inspect HA REST body or WS message payloads for forbidden domains/entities/services."""
+    if depth > 8:
+        return True
+    if isinstance(value, dict):
+        for k, v in value.items():
+            key = str(k or "").strip().lower()
+            if key in {"entity_id", "entity_ids"}:
+                items = v if isinstance(v, (list, tuple)) else [v]
+                for item in items:
+                    if not isinstance(item, str) or is_forbidden_ha_domain(item):
+                        return True
+            elif key in {"domain", "service"} and isinstance(v, str):
+                if key == "domain" and is_forbidden_ha_domain(v):
+                    return True
+                if key == "service" and "." in v and is_forbidden_ha_domain(v):
+                    return True
+            if _contains_forbidden_ha_payload(v, depth=depth + 1):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(_contains_forbidden_ha_payload(item, depth=depth + 1) for item in value[:64])
+    return False
+
+
+def _is_forbidden_ha_ws_message(msg_in: dict[str, Any]) -> bool:
+    ws_type = str(msg_in.get("type") or "").strip().lower()
+    if not ws_type:
+        return True
+    ws_namespace = ws_type.split("/", 1)[0]
+    if is_forbidden_ha_domain(ws_namespace) or any(bad in ws_type for bad in _WS_FORBIDDEN_TYPE_TOKENS):
+        return True
+    ws_domain_raw = msg_in.get("domain")
+    if ws_type == "call_service":
+        if not isinstance(ws_domain_raw, str) or not ws_domain_raw.strip() or is_forbidden_ha_domain(ws_domain_raw):
+            return True
+    elif ws_domain_raw is not None:
+        if not isinstance(ws_domain_raw, str) or is_forbidden_ha_domain(ws_domain_raw):
+            return True
+    return _contains_forbidden_ha_payload(msg_in)
 
 
 class VaultTransportsMixin:
@@ -63,7 +148,7 @@ class VaultTransportsMixin:
                     for idx, msg_in in enumerate(messages[:16], start=1):
                         if not isinstance(msg_in, dict) or not msg_in.get("type"):
                             continue
-                        if any(bad in str(msg_in["type"]).lower() for bad in ("lock", "alarm_control_panel", "shell_command")):
+                        if _is_forbidden_ha_ws_message(msg_in):
                             results.append({"id": idx, "success": False, "error": "blocked_domain"})
                             continue
                         ws.send(json.dumps({**msg_in, "id": idx}))
@@ -78,12 +163,19 @@ class VaultTransportsMixin:
         method = str(params.get("method") or "GET").upper()
         if method not in {"GET", "POST", "PUT", "DELETE"}:
             return {"ok": False, "message_nl": "Alleen GET/POST/PUT/DELETE toegestaan op Home Assistant REST API"}
-        path = str(params.get("path") or ("/api/states" if op == "summary" else "/api/"))
-        if not path.startswith("/api"):
-            path = "/api/" + path.lstrip("/")
-        if method != "GET" and any(f"/api/services/{bad}/" in path.lower() for bad in ("lock", "alarm_control_panel", "shell_command")):
-            return {"ok": False, "message_nl": "Veiligheidsgrens: sloten, alarm en shell_command zijn geblokkeerd."}
+        raw_path = str(params.get("path") or ("/api/states" if op == "summary" else "/api/"))
+        path = _normalize_ha_rest_path(raw_path)
+        if path is None:
+            return {"ok": False, "message_nl": "Veiligheidsgrens: ongeldig Home Assistant API-pad geblokkeerd."}
         body = params.get("body")
+        if method != "GET":
+            low_path = path.lower()
+            if low_path.startswith("/api/services/"):
+                svc_domain = low_path.removeprefix("/api/services/").split("/", 1)[0]
+                if is_forbidden_ha_domain(svc_domain):
+                    return {"ok": False, "message_nl": "Veiligheidsgrens: sloten, alarm, scripts en shell_command zijn geblokkeerd."}
+            if body is not None and _contains_forbidden_ha_payload(body):
+                return {"ok": False, "message_nl": "Veiligheidsgrens: sloten, alarm, scripts en shell_command zijn geblokkeerd."}
         body_bytes = json.dumps(body).encode("utf-8") if body is not None else None
         hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/json", **({"Content-Type": "application/json"} if body_bytes is not None else {})}
         st, _, raw = self._http_request(ha_url, method, path, headers=hdrs, body_bytes=body_bytes, verify_tls=False)

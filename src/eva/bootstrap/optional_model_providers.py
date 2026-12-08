@@ -4,6 +4,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from eva.data_paths import core_model_provider_dir
+from eva.domain.lean_policy_gate import CloudFailoverRequest, decide_cloud_failover
 from time import monotonic
 import asyncio
 import importlib.util
@@ -384,8 +385,18 @@ class OptionalConversationModel:
             except Exception:
                 auto_fallback = False
 
-        # Skip actively cooling-down primary during 429/503 window when a healthy failover target exists
-        if auto_fallback and self.control.cooldown_remaining(identifier) > 0.0:
+        # Skip actively cooling-down primary during 429/503 window when Lean 4 €0 cost-lock allows failover
+        if (
+            decide_cloud_failover(
+                CloudFailoverRequest(
+                    auto_fallback_enabled=auto_fallback,
+                    primary_on_cooldown=self.control.cooldown_remaining(identifier) > 0.0,
+                    is_target_paid_api=True,
+                    target_ready=True,
+                )
+            )
+            == "allow"
+        ):
             for backup_id in self._ready_cloud_failover_ids(state, exclude_id=identifier):
                 if self.control.cooldown_remaining(backup_id) > 0.0:
                     continue
@@ -421,7 +432,17 @@ class OptionalConversationModel:
         except _FailoverEligibleAttemptError as wrapped_primary:
             error = wrapped_primary.original
             self._note_provider_failure(identifier, error)
-            if not auto_fallback:
+            if (
+                decide_cloud_failover(
+                    CloudFailoverRequest(
+                        auto_fallback_enabled=auto_fallback,
+                        primary_on_cooldown=True,
+                        is_target_paid_api=True,
+                        target_ready=True,
+                    )
+                )
+                != "allow"
+            ):
                 if isinstance(error, ConversationModelError):
                     raise error
                 raise ConversationModelError("optional model request failed") from None
@@ -489,13 +510,33 @@ class OptionalConversationModel:
                     exc = wrapped_exc.original
                     self._note_provider_failure(conn_id, exc)
                     last_error = exc
-                    if not auto_fallback:
+                    if (
+                        decide_cloud_failover(
+                            CloudFailoverRequest(
+                                auto_fallback_enabled=auto_fallback,
+                                primary_on_cooldown=True,
+                                is_target_paid_api=True,
+                                target_ready=True,
+                            )
+                        )
+                        != "allow"
+                    ):
                         if isinstance(exc, ConversationModelError):
                             raise exc
                         raise ConversationModelError("preferred cloud provider failed") from None
                     continue
 
-        if not (auto_fallback and self.control.cooldown_remaining(_BASELINE_COOLDOWN_KEY) > 0.0 and self._ready_cloud_failover_ids(settings_state)):
+        if (
+            decide_cloud_failover(
+                CloudFailoverRequest(
+                    auto_fallback_enabled=auto_fallback,
+                    primary_on_cooldown=self.control.cooldown_remaining(_BASELINE_COOLDOWN_KEY) > 0.0,
+                    is_target_paid_api=True,
+                    target_ready=bool(self._ready_cloud_failover_ids(settings_state)),
+                )
+            )
+            != "allow"
+        ):
             try:
                 res = self._invoke_with_failover_fence(
                     lambda kw: self.baseline.generate(turn, *args, **kw),
@@ -509,7 +550,17 @@ class OptionalConversationModel:
                 exc = wrapped_exc.original
                 self._note_provider_failure(_BASELINE_COOLDOWN_KEY, exc)
                 last_error = exc
-                if not auto_fallback:
+                if (
+                    decide_cloud_failover(
+                        CloudFailoverRequest(
+                            auto_fallback_enabled=auto_fallback,
+                            primary_on_cooldown=True,
+                            is_target_paid_api=True,
+                            target_ready=True,
+                        )
+                    )
+                    != "allow"
+                ):
                     if isinstance(exc, ConversationModelError):
                         raise exc
                     raise ConversationModelError("primary conversation model failed") from None
