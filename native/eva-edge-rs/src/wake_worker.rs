@@ -20,6 +20,7 @@ use std::time::Instant;
 
 const MIN_PCM_BYTES: usize = 3_200;
 const MAX_PCM_BYTES: usize = 256_000;
+const LEAD_SILENCE_SAMPLES: usize = 1_600;
 const ENERGY_PEAK_THRESHOLD: f32 = 320.0;
 const AGC_TARGET_PEAK: f32 = 21_000.0;
 const AGC_TRIGGER_PEAK: f32 = 18_000.0;
@@ -30,32 +31,56 @@ const AGC_MIN_GAIN: f32 = 1.15;
 /// Each line is validated against `tokens.txt` before passing to sherpa-onnx so missing
 /// BPE pieces can never abort spotter creation.
 pub const DEFAULT_KEYWORDS: &[&str] = &[
-    "▁HE Y ▁E V A :2.2 #0.12 @hey_eva",
-    "▁HE ▁E V A :2.2 #0.12 @he_eva",
-    "▁HE Y ▁A V A :2.2 #0.12 @hey_ava",
-    "▁HE ▁A V A :2.2 #0.12 @he_ava",
-    "▁HA Y ▁E V A :2.2 #0.12 @hay_eva",
-    "▁HA Y ▁A V A :2.2 #0.12 @hay_ava",
+    // Direct Hey / Hé + Eva / Ava / Efa / Afa (clean + Dutch phonetic)
+    "▁HE Y ▁E V A :2.4 #0.10 @hey_eva",
+    "▁HE ▁E V A :2.4 #0.10 @he_eva",
+    "▁HE Y ▁A V A :2.4 #0.10 @hey_ava",
+    "▁HE ▁A V A :2.4 #0.10 @he_ava",
+    "▁HA Y ▁E V A :2.4 #0.10 @hay_eva",
+    "▁HA Y ▁A V A :2.4 #0.10 @hay_ava",
     "▁E Y ▁E V A :2.2 #0.12 @ey_eva",
     "▁E Y ▁A V A :2.2 #0.12 @ey_ava",
-    "▁HE Y ▁E F A :2.2 #0.12 @hey_efa",
-    "▁HE ▁E F A :2.2 #0.12 @he_efa",
-    "▁HO I ▁E V A :2.2 #0.12 @hoi_eva",
-    "▁HO I ▁A V A :2.2 #0.12 @hoi_ava",
-    "▁HO Y ▁E V A :2.2 #0.12 @hoy_eva",
-    "▁HO Y ▁A V A :2.2 #0.12 @hoy_ava",
-    "▁HA L LO ▁E V A :2.2 #0.12 @hallo_eva",
-    "▁HA L LO ▁A V A :2.2 #0.12 @hallo_ava",
-    "▁HE L LO ▁E V A :2.2 #0.12 @hello_eva",
-    "▁HE L LO ▁A V A :2.2 #0.12 @hello_ava",
-    "▁HI ▁E V A :2.2 #0.12 @hi_eva",
-    "▁HI ▁A V A :2.2 #0.12 @hi_ava",
-    "▁O K A Y ▁E V A :2.2 #0.12 @okay_eva",
-    "▁O K A Y ▁A V A :2.2 #0.12 @okay_ava",
+    "▁HE Y ▁E F A :2.4 #0.10 @hey_efa",
+    "▁HE ▁E F A :2.4 #0.10 @he_efa",
+    "▁HE Y ▁A F A :2.4 #0.10 @hey_afa",
+    "▁HE ▁A F A :2.3 #0.12 @he_afa",
+    "▁HA Y ▁E F A :2.3 #0.12 @hay_efa",
+    "▁HA Y ▁A F A :2.3 #0.12 @hay_afa",
+    // Fluent Dutch vowel elision ('Hey-va' / 'Hé-va' / 'Hey-fa' / 'Hey-ee-fa')
+    "▁HE Y V A :2.3 #0.12 @hey_eva_merged",
+    "▁HE Y F A :2.3 #0.12 @hey_efa_merged",
+    "▁HA Y V A :2.2 #0.14 @hay_eva_merged",
+    "▁HE Y ▁E VER :2.0 #0.14 @hey_ever",
+    "▁HE Y ▁E VE :2.2 #0.12 @hey_eve",
+    "▁HE Y ▁E E F A :2.4 #0.10 @hey_eefa",
+    "▁HE Y ▁A Y V A :2.4 #0.10 @hey_ayva",
+    // Hoi / Hoy Eva
+    "▁HO I ▁E V A :2.4 #0.10 @hoi_eva",
+    "▁HO I ▁A V A :2.4 #0.10 @hoi_ava",
+    "▁HO Y ▁E V A :2.4 #0.10 @hoy_eva",
+    "▁HO Y ▁A V A :2.4 #0.10 @hoy_ava",
+    "▁HO Y V A :2.3 #0.12 @hoy_eva_merged",
+    "▁HO Y VER :2.2 #0.12 @hoy_ever",
+    "▁HO I V A :2.3 #0.12 @hoi_eva_merged",
+    "▁HO Y ▁E F A :2.3 #0.12 @hoy_efa",
+    // Hallo / Hello Eva (matches actual GigaSpeech LL + O BPE tokens)
+    "▁HA LL O ▁E V A :2.4 #0.10 @hallo_eva",
+    "▁HA LL O ▁A V A :2.4 #0.10 @hallo_ava",
+    "▁HA LL O ▁E F A :2.4 #0.10 @hallo_efa",
+    "▁HE LL O ▁E V A :2.4 #0.10 @hello_eva",
+    "▁HE LL O ▁A V A :2.4 #0.10 @hello_ava",
+    "▁HE LL O ▁E F A :2.4 #0.10 @hello_efa",
+    // Hi Eva
+    "▁HI ▁E V A :2.4 #0.10 @hi_eva",
+    "▁HI ▁A V A :2.4 #0.10 @hi_ava",
+    "▁HI ▁E F A :2.4 #0.10 @hi_efa",
+    // Okay / Oké Eva (matches actual single ▁OKAY BPE token)
+    "▁OKAY ▁E V A :2.4 #0.10 @okay_eva",
+    "▁OKAY ▁A V A :2.4 #0.10 @okay_ava",
+    "▁OKAY ▁E F A :2.4 #0.10 @okay_efa",
+    "▁OKAY ▁E VER :2.0 #0.14 @okay_ever",
     "▁O K ▁E V A :2.2 #0.12 @ok_eva",
-    "▁O K ▁A V A :2.2 #0.12 @ok_ava",
     "▁O KE ▁E V A :2.2 #0.12 @oke_eva",
-    "▁O KE ▁A V A :2.2 #0.12 @oke_ava",
 ];
 
 /// Convert 16 kHz mono signed 16-bit little-endian PCM bytes into normalized `f32` samples
@@ -127,12 +152,44 @@ pub fn map_keyword_hit(keyword_id: &str) -> (bool, bool, &'static str) {
         return (false, true, "slaap eva");
     }
     let phrase = match trimmed {
-        "hey_eva" | "hey_ava" | "hay_eva" | "hay_ava" | "ey_eva" | "ey_ava" | "hey_efa" => "hey eva",
-        "he_eva" | "he_ava" | "he_efa" => "hé eva",
-        "hoi_eva" | "hoi_ava" | "hoy_eva" | "hoy_ava" => "hoi eva",
-        "hallo_eva" | "hallo_ava" | "hello_eva" | "hello_ava" => "hallo eva",
-        "hi_eva" | "hi_ava" => "hi eva",
-        "okay_eva" | "okay_ava" | "ok_eva" | "ok_ava" | "oke_eva" | "oke_ava" => "oké eva",
+        "hey_eva"
+        | "hey_ava"
+        | "hay_eva"
+        | "hay_ava"
+        | "ey_eva"
+        | "ey_ava"
+        | "hey_efa"
+        | "hey_afa"
+        | "hay_efa"
+        | "hay_afa"
+        | "hey_eva_merged"
+        | "hey_efa_merged"
+        | "hay_eva_merged"
+        | "hey_ever"
+        | "hey_eve"
+        | "hey_eefa"
+        | "hey_ayva" => "hey eva",
+        "he_eva" | "he_ava" | "he_efa" | "he_afa" => "hé eva",
+        "hoi_eva"
+        | "hoi_ava"
+        | "hoy_eva"
+        | "hoy_ava"
+        | "hoy_eva_merged"
+        | "hoy_ever"
+        | "hoi_eva_merged"
+        | "hoy_efa" => "hoi eva",
+        "hallo_eva" | "hallo_ava" | "hallo_efa" | "hello_eva" | "hello_ava" | "hello_efa" => {
+            "hallo eva"
+        }
+        "hi_eva" | "hi_ava" | "hi_efa" => "hi eva",
+        "okay_eva"
+        | "okay_ava"
+        | "okay_efa"
+        | "okay_ever"
+        | "ok_eva"
+        | "ok_ava"
+        | "oke_eva"
+        | "oke_ava" => "oké eva",
         _ => "hey eva",
     };
     (true, false, phrase)
@@ -155,7 +212,7 @@ fn parse_args(args: &[String]) -> Result<WorkerArgs, String> {
     let mut threads: i32 = 1;
     let mut keywords_score: f32 = 2.2;
     let mut keywords_threshold: f32 = 0.12;
-    let mut vad_threshold: f32 = 0.38;
+    let mut vad_threshold: f32 = 0.30;
 
     let mut i = 0;
     while i < args.len() {
@@ -509,7 +566,7 @@ mod sherpa_ffi {
                     nemo_ctc: SherpaOnnxOnlineNemoCtcModelConfig { model: ptr::null() },
                     t_one_ctc: SherpaOnnxOnlineToneCtcModelConfig { model: ptr::null() },
                 },
-                max_active_paths: 4,
+                max_active_paths: 8,
                 num_trailing_blanks: 1,
                 keywords_score: args.keywords_score,
                 keywords_threshold: args.keywords_threshold,
@@ -589,6 +646,8 @@ mod sherpa_ffi {
                 if stream.is_null() {
                     return None;
                 }
+                let lead = [0.0f32; LEAD_SILENCE_SAMPLES];
+                (self.api.accept_waveform)(stream, 16_000, lead.as_ptr(), lead.len() as c_int);
                 (self.api.accept_waveform)(
                     stream,
                     16_000,
@@ -599,6 +658,7 @@ mod sherpa_ffi {
                 (self.api.accept_waveform)(stream, 16_000, tail.as_ptr(), tail.len() as c_int);
                 (self.api.input_finished)(stream);
 
+                let lead_sec = LEAD_SILENCE_SAMPLES as f64 / 16_000.0;
                 let mut hit: Option<(String, u64)> = None;
                 while (self.api.is_ready)(self.kws, stream) != 0 {
                     (self.api.decode_stream)(self.kws, stream);
@@ -612,9 +672,9 @@ mod sherpa_ffi {
                                 let ts_ptr = (*res).timestamps;
                                 let end_sec = if count > 0 && !ts_ptr.is_null() {
                                     let last_ts = *ts_ptr.add((count - 1) as usize);
-                                    (last_ts.max(0.0) + 0.18) as f64
+                                    ((last_ts.max(0.0) as f64) - lead_sec + 0.18).max(0.0)
                                 } else {
-                                    ((*res).start_time.max(0.0) + 0.75) as f64
+                                    (((*res).start_time.max(0.0) as f64) - lead_sec + 0.75).max(0.0)
                                 };
                                 hit = Some((kw, (end_sec * 1000.0).round() as u64));
                             }
@@ -809,8 +869,13 @@ mod tests {
     #[test]
     fn keyword_mapping_distinguishes_wake_and_sleep() {
         assert_eq!(map_keyword_hit("hey_eva"), (true, false, "hey eva"));
+        assert_eq!(map_keyword_hit("hey_eva_merged"), (true, false, "hey eva"));
         assert_eq!(map_keyword_hit("he_eva"), (true, false, "hé eva"));
+        assert_eq!(map_keyword_hit("he_afa"), (true, false, "hé eva"));
         assert_eq!(map_keyword_hit("hoi_eva"), (true, false, "hoi eva"));
+        assert_eq!(map_keyword_hit("hoy_eva_merged"), (true, false, "hoi eva"));
+        assert_eq!(map_keyword_hit("hallo_efa"), (true, false, "hallo eva"));
+        assert_eq!(map_keyword_hit("okay_ever"), (true, false, "oké eva"));
         assert_eq!(map_keyword_hit("sleep_eva"), (false, true, "slaap eva"));
         assert_eq!(map_keyword_hit(""), (false, false, ""));
     }
