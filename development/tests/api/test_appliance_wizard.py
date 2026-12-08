@@ -4125,3 +4125,76 @@ def test_stage_services_use_one_fresh_vault_metadata_read(tmp_path, monkeypatch)
     assert guest.status_code == 200 and not guest.json()["integrations"]["services"]
     assert len(per_listing) == completed
     assert per_listing == [1, 1]
+
+
+def test_stage_turn_reads_service_registry_only_for_connection_options(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    confirmed = "Ik heb je gehoord."
+    requests = []
+
+    class Core(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            payload = json.dumps({"contract": "EvaInternalGroundedReply/v1", "text": confirmed}).encode() + b"\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Core) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            svc = _service(tmp_path)
+            svc.core_base_url = f"http://127.0.0.1:{server.server_port}"
+            client = _paired_client(svc)
+            svc.dry_run_apply = False
+            (svc._secrets_dir() / "dashboard-token").write_text("test-dashboard-token-0123456789-42")
+            monkeypatch.setattr(svc, "_runtime_health", lambda: {
+                "core_alive": True, "core_ready": True, "dashboard_ready": True, "model_ready": True,
+            })
+            monkeypatch.setattr(svc._fastpath, "try_fast_conversational_turn", lambda *a, **k: None)
+            hub = svc._integration_hub()
+            hub.services_file.write_text(json.dumps({"services": {
+                "fixture_calendar": {"base_url": "https://calendar-fixture.invalid", "service_kind": "calendar"},
+            }}), encoding="utf-8")
+            hub.vault.store_secret(device_id="fixture_calendar", secret_value="fixture-not-a-secret")
+            reads = []
+            list_original = hub.list_services
+
+            def counted_listing():
+                reads.append(None)
+                return list_original()
+
+            monkeypatch.setattr(hub, "list_services", counted_listing)
+
+            def turn(text):
+                before = len(reads)
+                response = client.post("/internal/v1/appliance/living/turn",
+                                       json={"text": text, "channel": "🎙️ Live Spraak"})
+                assert response.status_code == 200 and "fixture-not-a-secret" not in response.text
+                return response.json(), len(reads) - before
+
+            greeting = "Zeg alleen even hallo."
+            connect = "Ik wil CalDAV koppelen"
+            normal, normal_reads = turn(greeting)
+            assert normal["reply_text"] == confirmed
+            assert not normal["conjure_panel"]
+            linked, linked_reads = turn(connect)
+            assert not linked["conjure_panel"] and hub.get_pending_connection() is None
+
+            assert hub.vault.delete_secret("fixture_calendar")
+            connect_missing = "Wil je CalDAV voor me koppelen?"
+            missing, missing_reads = turn(connect_missing)
+            assert missing["conjure_panel"] == "integrations"
+            assert missing["conjure_preset"] == "calendar"
+            assert (hub.get_pending_connection() or {}).get("service_id") == "gezins_agenda"
+            assert requests == [("/internal/v1/dashboard/conversation/respond", {"text": text})
+                                for text in (greeting, connect, connect_missing)]
+            assert (normal_reads, linked_reads, missing_reads) == (4, 4, 4)
+        finally:
+            server.shutdown()
+            worker.join(5)
