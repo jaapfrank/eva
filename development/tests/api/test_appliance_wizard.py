@@ -3977,3 +3977,64 @@ def test_typed_wall_speaks_only_the_confirmed_core_answer(tmp_path, monkeypatch,
             release_tail.set()
             server.shutdown()
             thread.join(5)
+
+
+@pytest.mark.parametrize("terminal", ("confirmed", "partial_only", "error"))
+def test_owner_contact_needs_confirmation_and_does_not_wait_for_core_tail(tmp_path, terminal):
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Event, Thread
+
+    terminal_sent, release_tail = Event(), Event()
+    calls = []
+    question = "Wat zegt de bron over vanmiddag?"
+    unconfirmed = "Het blijft droog."
+    answer = "De bron verwacht regen."
+
+    class Core(BaseHTTPRequestHandler):
+        def do_POST(self):
+            calls.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+            events = [{"contract": "EvaTextDelta/v1", "text": unconfirmed}]
+            if terminal == "confirmed":
+                events.append({"contract": "EvaInternalGroundedReply/v1", "text": answer,
+                               "provider": "fixture-provider"})
+            elif terminal == "error":
+                events.append({"contract": "EvaTextStreamError/v1", "code": "provider_rate_limited"})
+            for event in events:
+                self.wfile.write(json.dumps(event).encode() + b"\n")
+            self.wfile.flush()
+            terminal_sent.set()
+            if terminal != "partial_only":
+                release_tail.wait(8)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Core) as server, ThreadPoolExecutor() as executor:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            svc = _service(tmp_path)
+            svc.core_base_url = f"http://127.0.0.1:{server.server_port}"
+            client = _paired_client(svc)
+            svc.dry_run_apply = False
+            (svc._secrets_dir() / "dashboard-token").write_text("test-dashboard-token-0123456789-42")
+            pending = executor.submit(client.post, "/internal/v1/appliance/contact/test", json={"text": question})
+            assert terminal_sent.wait(3)
+            response = pending.result(timeout=1.5)
+            assert not release_tail.is_set()
+            assert calls == [("/internal/v1/dashboard/conversation/respond", {"text": question})]
+            if terminal == "confirmed":
+                assert response.status_code == 200
+                assert response.json()["reply_text"] == answer
+                assert response.json()["provider"] == "fixture-provider"
+            else:
+                assert response.status_code == 502
+                assert unconfirmed not in response.text
+                if terminal == "error":
+                    assert "provider_rate_limited" in response.text
+            assert not svc._tasks_stage_summary()["items"]
+        finally:
+            release_tail.set()
+            server.shutdown()
+            worker.join(5)
