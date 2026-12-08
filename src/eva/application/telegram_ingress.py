@@ -10,7 +10,7 @@ import hashlib
 import re
 import logging
 from time import monotonic
-from typing import Any, Callable, Literal, Protocol
+from typing import Any, Callable, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
 from eva.application.conversation import ConversationTurn, GroundedReply
@@ -187,6 +187,11 @@ class TelegramProviderPort(Protocol):
     def send_reply(self, message: TelegramInboundMessage, text: str) -> str: ...
 
 
+@runtime_checkable
+class _TelegramControlPollingPort(Protocol):
+    def poll_control(self, *, offset: int) -> tuple[TelegramInboundMessage, ...]: ...
+
+
 class TelegramReplyDraftPort(Protocol):
     def send_reply_draft(
         self, message: TelegramInboundMessage, text: str
@@ -335,7 +340,13 @@ class TelegramIngressWorker:
         if active is None:
             return
         current, principal_id, audience = active
-        updates = self._provider.poll(offset=self._store.next_offset())
+        offset = self._store.next_offset()
+        provider = self._provider
+        updates = (
+            provider.poll_control(offset=offset)
+            if isinstance(provider, _TelegramControlPollingPort)
+            else provider.poll(offset=offset)
+        )
         for message in sorted(updates, key=lambda item: item.update_id):
             if (message.update_id <= current.update_id
                     or message.sender_id != current.sender_id or message.chat_id != current.chat_id

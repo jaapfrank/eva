@@ -714,6 +714,13 @@ class TelegramBotApiAdapter:
         return _run_coro_sync(_dl)
 
     def poll(self, *, offset: int) -> tuple[TelegramInboundMessage, ...]:
+        return self._poll_updates(offset=offset, wait_seconds=self._timeout)
+
+    def poll_control(self, *, offset: int) -> tuple[TelegramInboundMessage, ...]:
+        """Collect stop controls without keeping a completed turn in a long poll."""
+        return self._poll_updates(offset=offset, wait_seconds=1)
+
+    def _poll_updates(self, *, offset: int, wait_seconds: int) -> tuple[TelegramInboundMessage, ...]:
         if offset < 0:
             raise ValueError("Telegram polling offset is invalid")
         result = self._call(
@@ -722,8 +729,9 @@ class TelegramBotApiAdapter:
                 "allowed_updates": ["message"],
                 "limit": 32,
                 "offset": offset,
-                "timeout": self._timeout,
+                "timeout": wait_seconds,
             },
+            timeout_seconds=wait_seconds + 2,
         )
         return self._parse_updates(result)
 
