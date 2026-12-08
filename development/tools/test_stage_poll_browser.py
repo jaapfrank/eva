@@ -60,16 +60,27 @@ def check_polling(*, wall: bool) -> None:
         app = create_appliance_wizard_app(svc)
         pending = started = peak = 0
         measure = True
+        stale_ready, release_stale = Event(), Event()
 
         @app.middleware("http")
         async def hold_status(request, call_next):
             nonlocal pending, started, peak
-            if request.url.path != status_path or not measure:
+            if request.url.path != status_path:
                 return await call_next(request)
+            if not measure:
+                response = await call_next(request)
+                response.headers["X-Eva-Fixture-Snapshot"] = "fresh"
+                return response
             started += 1
             pending += 1
             peak = max(peak, pending)
             try:
+                if not wall and started == 2:
+                    response = await call_next(request)
+                    response.headers["X-Eva-Fixture-Snapshot"] = "stale"
+                    stale_ready.set()
+                    assert await asyncio.to_thread(release_stale.wait, 8)
+                    return response
                 if started > 1:
                     await asyncio.sleep(3.2 if wall else 1.7)
                 return await call_next(request)
@@ -107,12 +118,21 @@ def check_polling(*, wall: bool) -> None:
                     page.wait_for_timeout(8500 if wall else 4100)
                     measured_count, measured_peak = started, peak
                     assert len(core_requests) == 1
-                    measure = False
+                    if not wall:
+                        assert stale_ready.is_set(), "Stage fixture did not capture an earlier snapshot"
                     hub.finish_task_entry(task, status="completed", outcome="Testtaak klaar")
+                    measure = False
                     started_fresh = monotonic()
                     selector = "#eva-reply-text" if wall else "#eva-subtitle"
-                    with page.expect_response(lambda r: r.url.endswith(status_path),
+                    with page.expect_response(lambda r: r.url.endswith(status_path)
+                                              and r.headers.get("x-eva-fixture-snapshot") == "fresh",
                                               timeout=1200 if wall else 5000) as after:
+                        if not wall:
+                            with page.expect_response(
+                                lambda r: r.headers.get("x-eva-fixture-snapshot") == "stale",
+                            ) as stale:
+                                release_stale.set()
+                            assert stale.value.json()["tasks"]["active_count"] == 1
                         release_reply.set()
                         page.locator(selector).filter(has_text=ANSWER).wait_for(timeout=4000)
                     if wall:
@@ -131,6 +151,7 @@ def check_polling(*, wall: bool) -> None:
                     release_reply.set()
                     browser.close()
         finally:
+            release_stale.set()
             release_reply.set()
             server.should_exit = True
             worker.join(5)
