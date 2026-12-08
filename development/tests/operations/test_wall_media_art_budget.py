@@ -81,3 +81,66 @@ def test_wall_cover_requests_only_required_source_state(tmp_path, monkeypatch):
         finally:
             server.shutdown()
             worker.join(3)
+
+
+def test_stage_media_refresh_is_shared_only_with_same_installation(tmp_path, monkeypatch):
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from threading import Event
+    from eva.operations import wall_dashboard_boards as boards
+
+    started = Event()
+    waiting = Event()
+    leave = Event()
+    first_root = tmp_path / "first"
+    second_root = tmp_path / "second"
+    calls = []
+
+    class ObservedFuture(Future):
+        def result(self, timeout=None):
+            waiting.set()
+            return super().result(timeout=timeout)
+
+    def fake_refresh(root):
+        calls.append(root)
+        if root == first_root:
+            started.set()
+            assert leave.wait(timeout=5)
+        return {"playing": True, "players": [{"title": root.name}]}
+
+    monkeypatch.setattr(boards, "Future", ObservedFuture)
+    monkeypatch.setattr(boards, "_read_stage_now_playing", fake_refresh)
+    get = boards.get_stage_now_playing_cached
+    with ThreadPoolExecutor(3) as pool:
+        first = pool.submit(get, first_root)
+        try:
+            assert started.wait(timeout=3)
+            follower = pool.submit(get, first_root)
+            assert waiting.wait(timeout=3)
+            assert get(first_root, guest_mode=True) == {"playing": False, "players": []}
+            second = pool.submit(get, second_root)
+            assert second.result(timeout=3)["players"] == [{"title": "second"}]
+            assert not follower.done()
+        finally:
+            leave.set()
+        result = first.result(timeout=3)
+        assert result["players"] == [{"title": "first"}]
+        assert follower.result(timeout=3) == result
+        assert calls == [first_root, second_root]
+    assert get(first_root) == result
+    assert len(calls) == 2
+    assert get(first_root, ttl_s=0) == result
+    assert calls == [first_root, second_root, first_root]
+
+
+def test_stage_media_failed_refresh_does_not_block_retry(tmp_path, monkeypatch):
+    import pytest
+    from eva.operations import wall_dashboard_boards as boards
+
+    def broken(_root):
+        raise OSError("fixture unable to read credentials")
+
+    monkeypatch.setattr(boards, "_read_stage_now_playing", broken)
+    with pytest.raises(OSError, match="fixture"):
+        boards.get_stage_now_playing_cached(tmp_path)
+    monkeypatch.setattr(boards, "_read_stage_now_playing", lambda _: {"playing": False, "players": []})
+    assert boards.get_stage_now_playing_cached(tmp_path) == {"playing": False, "players": []}
