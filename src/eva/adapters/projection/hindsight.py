@@ -55,48 +55,47 @@ _RECALL_QUERY_TOKEN_LIMIT = 500
 _RECALL_ENCODING_URL = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
 
 _HS_POOL_LOCK = threading.Lock()
-_HS_POOLS: dict[str, httpx.Client] = {}
+_HS_SHARED_CLIENT: httpx.Client | None = None
 
 
 def _parse_hindsight_origin(base_url: str) -> tuple[str, str] | None:
     """Validate an absolute HTTP(S) Hindsight base URL and return `(origin, base_path)` or None."""
     raw = str(base_url or "").strip().rstrip("/")
-    if not raw or any(bad in raw for bad in ("\r", "\n", "\x00")):
+    if not raw or any(ord(c) < 32 or ord(c) == 127 for c in raw):
         return None
     parsed = urllib.parse.urlsplit(raw)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         return None
-    if parsed.query or parsed.fragment or parsed.username or parsed.password:
+    if parsed.query or parsed.fragment or parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    if ".." in parsed.path or "\\" in parsed.path:
         return None
     try:
         raw_port = parsed.port
     except ValueError:
         return None
+    if raw_port is not None and raw_port <= 0:
+        return None
     host = parsed.hostname
     host_fmt = f"[{host}]" if ":" in host else host
-    port = raw_port or (443 if parsed.scheme == "https" else 80)
+    port = raw_port if raw_port is not None else (443 if parsed.scheme == "https" else 80)
     return f"{parsed.scheme}://{host_fmt}:{port}", parsed.path.rstrip("/")
 
 
-def _get_pooled_hindsight_client(origin: str) -> httpx.Client:
+def _get_pooled_hindsight_client(_origin: str = "") -> httpx.Client:
+    """Return one process-wide keep-alive `httpx.Client` (httpcore pools per-origin safely with zero eviction race)."""
+    global _HS_SHARED_CLIENT
+    client = _HS_SHARED_CLIENT
+    if client is not None:
+        return client
     with _HS_POOL_LOCK:
-        client = _HS_POOLS.get(origin)
-        if client is None:
-            if len(_HS_POOLS) >= 8:
-                oldest_key = next(iter(_HS_POOLS))
-                old_client = _HS_POOLS.pop(oldest_key)
-                try:
-                    old_client.close()
-                except Exception:
-                    pass
-            client = httpx.Client(
-                base_url=origin,
+        if _HS_SHARED_CLIENT is None:
+            _HS_SHARED_CLIENT = httpx.Client(
                 follow_redirects=False,
                 trust_env=False,
-                limits=httpx.Limits(max_connections=12, max_keepalive_connections=6, keepalive_expiry=45.0),
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=45.0),
             )
-            _HS_POOLS[origin] = client
-        return client
+        return _HS_SHARED_CLIENT
 
 
 def hindsight_http_json_request(
@@ -115,15 +114,15 @@ def hindsight_http_json_request(
     if not isinstance(path, str) or not path.startswith("/") or any(bad in path for bad in ("..", "\\", "\r", "\n", "\x00")):
         return 0, {}
     origin, base_path = parsed_origin
-    full_path = f"{base_path}{path}"
-    raw_body: bytes | None = None
+    full_url = f"{origin}{base_path}{path}"
     headers: dict[str, str] = {"Accept": "application/json"}
-    if body is not None:
-        raw_body = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    client = _get_pooled_hindsight_client(origin)
     try:
-        with client.stream(method.upper(), full_path, content=raw_body, headers=headers, timeout=timeout) as resp:
+        raw_body: bytes | None = None
+        if body is not None:
+            raw_body = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        client = _get_pooled_hindsight_client(origin)
+        with client.stream(method.upper(), full_url, content=raw_body, headers=headers, timeout=timeout) as resp:
             status = int(resp.status_code)
             if 300 <= status <= 399:
                 return 0, {}
@@ -1193,12 +1192,12 @@ class HindsightMemoryEngine:
         if parsed_origin is None:
             raise HindsightProjectionProtocolError("Hindsight base URL is invalid")
         origin, base_path = parsed_origin
-        full_path = f"{base_path}{path}"
+        full_url = f"{origin}{base_path}{path}"
         client = _get_pooled_hindsight_client(origin)
         try:
             with client.stream(
                 method,
-                full_path,
+                full_url,
                 content=data,
                 headers={"Content-Type": "application/json", "Accept": "application/json"},
                 timeout=self._config.timeout_seconds,

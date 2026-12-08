@@ -128,8 +128,9 @@ class HouseholdToolsMixin:
                     {"query": query[:240], "budget": "low", "max_tokens": 512}, timeout=1.2,
                 )
                 seen_docs = {f"kb_{r['item_id']}" for r in res if r.get("item_id")}
-                if 200 <= st_hs < 300:
-                    for item in (hs_data.get("results") or [])[:8]:
+                raw_results = hs_data.get("results")
+                if 200 <= st_hs < 300 and isinstance(raw_results, list):
+                    for item in raw_results[:8]:
                         if not isinstance(item, dict):
                             continue
                         doc_id = str(item.get("document_id") or "")
@@ -144,7 +145,16 @@ class HouseholdToolsMixin:
         return {"ok": False, "message_nl": f"Onbekende kennisbank-actie: {action}"}
 
     def _is_guest_mode_active(self) -> bool:
-        return _is_guest_mode(self.runtime_root)
+        if _is_guest_mode(self.runtime_root):
+            return True
+        if os.name == "nt":
+            return False
+        try:
+            from eva.application.holostage import HoloStageManager
+
+            return bool(HoloStageManager(self.mp_dir).biometrics.is_privacy_shield_active()[0])
+        except Exception:
+            return False
 
     def _search_connection_goals(self, query: str, *, limit: int = 10) -> list[dict[str, Any]]:
         # Tool placement or guest mode is not proof of a journal audience.

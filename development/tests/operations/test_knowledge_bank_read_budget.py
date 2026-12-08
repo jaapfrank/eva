@@ -68,17 +68,23 @@ def test_hindsight_pooled_http_and_semantic_kb_recall_74(tmp_path: Path, monkeyp
         hindsight_http_json_request,
     )
 
-    # 1. Fail-closed URL, port, credentials & path validation without network traffic
+    # 1. Fail-closed URL, port, credentials, control-char, NaN & path validation without network traffic
     for bad_url in (
         "",
         "ftp://127.0.0.1:44672",
         "file:///etc/passwd",
         "http://user:pass@127.0.0.1:44672",
+        "http://@127.0.0.1:44672",
+        "http://:@127.0.0.1:44672",
         "http://127.0.0.1:44672?q=1",
+        "http://127.0.0.1:0",
         "http://127.0.0.1:99999",
+        "http://127.0.0.1\t:44672",
+        "http://127.0.0.1:44672/../etc",
     ):
         assert hindsight_http_json_request(bad_url, "GET", "/health") == (0, {})
     assert hindsight_http_json_request("http://127.0.0.1:44672", "GET", "/v1/../secret") == (0, {})
+    assert hindsight_http_json_request("http://127.0.0.1:44672", "POST", "/health", {"x": float("nan")}) == (0, {})
 
     # 2. Live loopback HTTP test server verifying keep-alive pooled client, redirect blocking & KB semantic hits
     seen_paths: list[str] = []
@@ -145,6 +151,27 @@ def test_hindsight_pooled_http_and_semantic_kb_recall_74(tmp_path: Path, monkeyp
         assert len(res["hindsight_knowledge_hits"]) == 1
         assert "R-knop" in res["hindsight_knowledge_hits"][0]["tekst"]
         assert any(p.endswith("/eva-gezins-kennisbank/memories/recall") for p in seen_paths)
+
+        # Biometric privacy_shield_active must also block Hindsight KB recall even when guest_mode_active is false
+        from eva.application.holostage import HoloStageManager
+
+        calls_before_shield = len(seen_paths)
+        hs_mgr = HoloStageManager(hub.mp_dir)
+        hs_mgr.biometrics.set_manual_privacy_shield(True)
+        try:
+            res_shield = hub.handle_knowledge_bank_tool({"action": "zoeken", "query": "verwarming herstarten"})
+            assert res_shield["hindsight_knowledge_hits"] == []
+            assert len(seen_paths) == calls_before_shield
+        finally:
+            hs_mgr.biometrics.set_manual_privacy_shield(False)
+
+        # Malformed non-list "results" from Hindsight must fail soft without raising
+        monkeypatch.setattr(
+            hub, "_hindsight_kb_request",
+            lambda *_a, **_kw: (200, {"results": "not-a-list"}),
+        )
+        res_bad = hub.handle_knowledge_bank_tool({"action": "zoeken", "query": "verwarming herstarten"})
+        assert res_bad["ok"] is True and res_bad["hindsight_knowledge_hits"] == []
 
         # Guest mode must NOT query Hindsight knowledge bank
         calls_before_guest = len(seen_paths)
