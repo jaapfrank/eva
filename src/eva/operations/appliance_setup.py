@@ -1265,10 +1265,10 @@ class ApplianceSetupService:
         hz_status, _ = self._http_get_json(f"{self.core_base_url}/healthz")
         rz_status, rz_body = self._http_get_json(f"{self.core_base_url}/readyz")
         hs_status, hs_body = self._http_get_json(f"{self.hindsight_url}/health")
-        dash_status, _ = self._http_get_json(f"{self.dashboard_proxy_url}/internal/v1/dashboard/status")
         installed = (self.runtime_root / "runtime.env").is_file()
         secrets_dir = self.runtime_root / "secrets"
         token_present = (secrets_dir / "dashboard-token").is_file()
+        dash_ready = (hz_status == 200 and token_present) or self._http_get_json(f"{self.dashboard_proxy_url}/internal/v1/dashboard/status")[0] == 200
         tg_ready = (
             (secrets_dir / "telegram-bot-token").is_file()
             and (secrets_dir / "telegram-principal-bindings.json").is_file()
@@ -1281,7 +1281,7 @@ class ApplianceSetupService:
             "memory_projection": (rz_body or {}).get("memory_projection", "unknown"),
             "model_provider": (rz_body or {}).get("model_provider", "unknown"),
             "hindsight_healthy": hs_status == 200 and (hs_body or {}).get("status") == "healthy",
-            "dashboard_proxy_ready": bool((hz_status == 200 and token_present) or dash_status == 200),
+            "dashboard_proxy_ready": dash_ready,
             "telegram_ready": tg_ready,
             "dashboard_url": "/internal/v1/dashboard",
             "conversation_url": "/internal/v1/dashboard/conversation",
