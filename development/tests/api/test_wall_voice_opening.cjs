@@ -21,6 +21,7 @@ async function fixture({ codex = true, status = 200, result = {}, launch = true,
   let peer;
   const sandbox = vm.createContext({
     $: key => key === 'eva-orb-btn' ? button : key === 'wall-rt-audio' ? audio : statusEl,
+    AbortController,
     MediaStream: class { constructor(tracks) { this.tracks = tracks; } },
     window: {},
     RTCPeerConnection: class {

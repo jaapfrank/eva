@@ -17,7 +17,7 @@ payload=runpy.run_path(str(p))['WALL_DASHBOARD_HTML']
 assert payload.count('  /* Boot */') == 1
 payload=payload.replace('  /* Boot */','  window.wallFixture = {wake: handleWallWakeTrigger, start: startWallLiveCall, stop: stopWallLiveCall};\n  /* Boot */')
 injection=r"""
-window.fake = {mics:0,offers:0,prompts:[],plays:0};
+window.fake = {mics:0,offers:0,prompts:[],tracks:[],abortedOffers:0};
 const Original = window.RTCPeerConnection;
 window.RTCPeerConnection = class extends Original { constructor() {super({iceServers:[]});} };
 const originalFetch=window.fetch.bind(window);
@@ -25,11 +25,22 @@ const mic=navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
 navigator.mediaDevices.getUserMedia=async (...args)=>{
   window.fake.mics++;
   if(window.fake.hold) await window.fake.hold;
-  return mic(...args);
+  const stream=await mic(...args);
+  window.fake.tracks.push(...stream.getAudioTracks());
+  return stream;
 };
 window.fetch=async (input,params)=>{
   if(String(input).endsWith('/webrtc')){
     const n=++window.fake.offers;
+    if(window.fake.stallSignaling) {
+      return new Promise((resolve,reject) => {
+        window.fake.releaseSignal=() => resolve(new Response('{}',{status:502}));
+        params.signal?.addEventListener('abort', () => {
+          window.fake.abortedOffers++;
+          if(!window.fake.lateFailure) reject(new DOMException('Aborted','AbortError'));
+        }, {once:true});
+      });
+    }
     const {offer_sdp}=JSON.parse(params.body), pc=new Original({iceServers:[]}), ctx=new AudioContext(), out=ctx.createMediaStreamDestination();
     const tone=ctx.createOscillator(), gain=ctx.createGain();
     gain.gain.value=0; tone.connect(gain); gain.connect(out); tone.start(); await ctx.resume();
@@ -80,8 +91,6 @@ window.monitorReply = () => {
 """
 with sync_playwright() as pw:
     with pw.chromium.launch(executable_path=os.environ.get('EVA_FIXTURE_CHROMIUM'), args=['--no-sandbox','--disable-dev-shm-usage','--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--autoplay-policy=no-user-gesture-required']) as b:
-        page=b.new_page()
-        page.add_init_script(injection)
         def local(route):
             path=route.request.url.split('127.0.0.1:8765',1)[-1]
             if path=='/wand':
@@ -90,7 +99,42 @@ with sync_playwright() as pw:
                 route.fulfill(status=200,content_type='application/javascript',body='')
             else:
                 route.fulfill(status=200,content_type='application/json',body=json.dumps({'config':{'wake_word_enabled':False},'language':'nl-NL'}))
-        page.route('**/*',local)
+        def open_wall():
+            page=b.new_page()
+            page.add_init_script(injection)
+            page.route('**/*',local)
+            page.goto('http://127.0.0.1:8765/wand')
+            page.wait_for_function('window.wallFixture')
+            return page
+        page=open_wall()
+        page.clock.install()
+        page.evaluate("() => {fake.stallSignaling=true; wallFixture.start({wokenByVoice:true,initialPrompt:'eerste aanvraag'});}")
+        page.wait_for_function("() => fake.offers===1 && fake.tracks.length===1")
+        page.clock.fast_forward(11000)
+        stalled=page.evaluate('''() => ({
+          aborted:fake.abortedOffers, track:fake.tracks[0].readyState,
+          status:document.getElementById('eva-voice-status').textContent
+        })''')
+        assert stalled['aborted']==1 and stalled['track']=='ended' and 'duurde te lang' in stalled['status'],stalled
+        page.close()
+        page=open_wall()
+        page.evaluate("() => {fake.stallSignaling=true; fake.lateFailure=true; wallFixture.start({initialPrompt:'oude aanvraag'});}")
+        page.wait_for_function("() => fake.offers===1 && fake.tracks.length===1")
+        page.evaluate('''() => {
+          const releaseOld=fake.releaseSignal;
+          wallFixture.stop('test only'); wallFixture.start({wokenByVoice:true,initialPrompt:'verse poging'});
+          releaseOld();
+        }''')
+        page.wait_for_function("() => fake.offers===2 && fake.tracks.length===2")
+        late=page.evaluate('''() => ({
+          oldTrack:fake.tracks[0].readyState, newTrack:fake.tracks[1].readyState, requests:fake.offers,
+          status:document.getElementById('eva-voice-status').textContent
+        })''')
+        assert late['oldTrack']=='ended' and late['newTrack']=='live' and 'Verbinden' in late['status'], late
+        page.evaluate("wallFixture.stop('test only')")
+        if os.environ.get('EVA_FIXTURE_SIGNALING_ONLY') == '1':
+            print(json.dumps({'signalingTimeout':stalled,'lateResponseRetry':late},ensure_ascii=False),flush=True)
+            raise SystemExit(0)
         page.goto('http://127.0.0.1:8765/wand')
         page.wait_for_function('window.wallFixture')
         basic=page.evaluate("""async () => {
@@ -117,5 +161,5 @@ with sync_playwright() as pw:
           let ms=null; try { ms=await listen } catch(e) { }
           return {mic:recorded, offers:fake.offers, prompts:[...fake.prompts], audioAfterMicReleasedMs:ms};
         }""")
-        print(json.dumps({'basic':basic,'duplicate':race},ensure_ascii=False),flush=True)
+        print(json.dumps({'signalingTimeout':stalled,'lateResponseRetry':late,'basic':basic,'duplicate':race},ensure_ascii=False),flush=True)
         assert race['mic']==1 and race['offers']==1 and race['prompts']==['eerste hallo'] and race['audioAfterMicReleasedMs'] is not None, race
