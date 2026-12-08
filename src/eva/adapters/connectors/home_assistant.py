@@ -528,6 +528,10 @@ class HomeAssistantConfig:
             raise ValueError("Home Assistant timeout must be within 1..10 seconds")
 
 
+class _HomeAssistantResponseTooLarge(RuntimeError):
+    pass
+
+
 class HomeAssistantToolAdapter:
     def __init__(self, config: HomeAssistantConfig, *, household_inventory=None, capability_profile=None, device_context=None) -> None:
         self._config = config
@@ -758,9 +762,15 @@ class HomeAssistantToolAdapter:
         if observed_at.tzinfo is None or observed_at.utcoffset() is None:
             raise ValueError("Home Assistant history observation time must be aware")
         time_zone, start, end = await self._history_window(period, observed_at)
-        payloads = await asyncio.gather(
-            *(self._history_payload(entity_id, start, end) for entity_id in entity_ids)
-        )
+        try:
+            combined = await self._history_payload(",".join(entity_ids), start, end)
+        except _HomeAssistantResponseTooLarge:
+            # Keep the existing per-request and per-entity limits for large histories.
+            payloads = await asyncio.gather(
+                *(self._history_payload(entity_id, start, end) for entity_id in entity_ids)
+            )
+        else:
+            payloads = _partition_group_history(combined, entity_ids)
         return _select_group_history(
             payloads,
             entity_ids=entity_ids,
@@ -791,12 +801,12 @@ class HomeAssistantToolAdapter:
         return time_zone, today, local_now
 
     async def _history_payload(
-        self, entity_id: str, start: datetime, end: datetime
+        self, entity_filter: str, start: datetime, end: datetime
     ) -> JsonValue:
         query = parse.urlencode(
             {
                 "end_time": end.isoformat(timespec="seconds"),
-                "filter_entity_id": entity_id,
+                "filter_entity_id": entity_filter,
                 "minimal_response": "",
                 "no_attributes": "",
                 "significant_changes_only": "",
@@ -1116,7 +1126,7 @@ class HomeAssistantToolAdapter:
         ) as response:
             raw = response.read(1_048_577)
             if len(raw) > 1_048_576:
-                raise RuntimeError("Home Assistant response is too large")
+                raise _HomeAssistantResponseTooLarge("Home Assistant response is too large")
         decoded = json.loads(raw)
         safe = _json_safe(decoded)
         validate_json_value(safe)
@@ -1534,6 +1544,21 @@ def _history_states(payload: JsonValue, entity_id: str) -> list[tuple[datetime, 
         states.append((timestamp, state))
     states.sort(key=lambda item: item[0])
     return states
+
+
+def _partition_group_history(payload: JsonValue, entity_ids: tuple[str, ...]) -> list[JsonValue]:
+    if not isinstance(payload, list) or len(payload) != len(entity_ids):
+        raise RuntimeError("Home Assistant group history response is incomplete")
+    expected = set(entity_ids)
+    groups: dict[str, JsonValue] = {}
+    for series in payload:
+        first = series[0] if isinstance(series, list) and series else None
+        entity_id = first.get("entity_id") if isinstance(first, dict) else None
+        if not isinstance(entity_id, str) or entity_id not in expected or entity_id in groups:
+            raise RuntimeError("Home Assistant group history item has no unique admitted entity")
+        groups[entity_id] = [series]
+    # Do not rely on the order of outer groups; the normal reader validates every row.
+    return [groups[entity_id] for entity_id in entity_ids]
 
 
 def _select_group_history(
