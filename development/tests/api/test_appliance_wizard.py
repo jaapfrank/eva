@@ -4076,3 +4076,52 @@ def test_room_conversation_preserves_buffered_core_reply(tmp_path):
         finally:
             server.shutdown()
             thread.join(5)
+
+
+def test_stage_services_use_one_fresh_vault_metadata_read(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    client = _paired_client(service)
+    hub = service._integration_hub()
+    endpoint = "https://calendar-fixture.invalid"
+    hub.services_file.write_text(json.dumps({"services": {
+        "configured": {"title": "Agenda test", "base_url": endpoint, "service_kind": "calendar"},
+        "duplicate": {"title": "Dubbele agenda", "base_url": endpoint, "service_kind": "calendar"},
+    }}), encoding="utf-8")
+    hub.vault.store_secret(device_id="configured", username="fixture-user", secret_value="fixture-not-a-secret")
+
+    reads, per_listing = [], []
+    original_read = hub.vault.list_metadata
+    original_listing = hub.list_services
+
+    def count_read():
+        reads.append(None)
+        return original_read()
+
+    def count_listing():
+        before = len(reads)
+        listed = original_listing()
+        per_listing.append(len(reads) - before)
+        return listed
+
+    monkeypatch.setattr(hub.vault, "list_metadata", count_read)
+    monkeypatch.setattr(hub, "list_services", count_listing)
+    path = "/internal/v1/appliance/living/state"
+    first = client.get(path)
+    assert first.status_code == 200 and "fixture-not-a-secret" not in first.text
+    rows = first.json()["integrations"]["services"]
+    assert [(r["service_id"], r["has_credential"], r["has_username"]) for r in rows] == [
+        ("configured", True, True),
+    ]
+
+    assert hub.vault.delete_secret("configured")
+    fresh = client.get(path)
+    assert fresh.status_code == 200
+    assert [(r["service_id"], r["has_credential"], r["has_username"])
+            for r in fresh.json()["integrations"]["services"]] == [("configured", False, False)]
+
+    service.set_guest_mode(enabled=True)
+    completed = len(per_listing)
+    guest = client.get(path)
+    assert guest.status_code == 200 and not guest.json()["integrations"]["services"]
+    assert len(per_listing) == completed
+    assert per_listing == [1, 1]
