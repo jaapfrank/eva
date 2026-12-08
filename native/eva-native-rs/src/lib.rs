@@ -264,18 +264,36 @@ impl HaDomainClass {
 }
 
 /// Classify a Home Assistant domain, handler, or `domain.object_id` entity.
-/// Fail-closed: empty or malformed identifiers are treated as `PrivilegedExec`.
+/// Fail-closed: empty, >256-byte, multi-dot, path-traversal, or malformed identifiers are `PrivilegedExec`.
 pub fn classify_ha_domain(raw: &str) -> HaDomainClass {
-    let trimmed = raw.trim();
-    let head = trimmed.split('.').next().unwrap_or("").trim();
-    if head.is_empty()
-        || !head
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if raw.is_empty() || raw.len() > 256 {
         return HaDomainClass::PrivilegedExec;
     }
-    match head.to_ascii_lowercase().as_str() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return HaDomainClass::PrivilegedExec;
+    }
+    let is_ident = |part: &str| -> bool {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    let domain = match trimmed.split_once('.') {
+        None => {
+            if !is_ident(trimmed) {
+                return HaDomainClass::PrivilegedExec;
+            }
+            trimmed
+        }
+        Some((dom, obj)) => {
+            if !is_ident(dom) || !is_ident(obj) {
+                return HaDomainClass::PrivilegedExec;
+            }
+            dom
+        }
+    };
+    match domain.to_ascii_lowercase().as_str() {
         "lock" | "alarm_control_panel" => HaDomainClass::SecurityCritical,
         "backup"
         | "command_line"
@@ -950,6 +968,12 @@ mod tests {
         assert_eq!(classify_ha_domain("hassio"), HaDomainClass::PrivilegedExec);
         assert_eq!(classify_ha_domain(""), HaDomainClass::PrivilegedExec);
         assert_eq!(classify_ha_domain("../lock"), HaDomainClass::PrivilegedExec);
+        assert_eq!(classify_ha_domain("light."), HaDomainClass::PrivilegedExec);
+        assert_eq!(classify_ha_domain("light.../lock"), HaDomainClass::PrivilegedExec);
+        assert_eq!(classify_ha_domain("light.foo/../../lock"), HaDomainClass::PrivilegedExec);
+        assert_eq!(classify_ha_domain("light .foo"), HaDomainClass::PrivilegedExec);
+        let overlong = format!("light.{}", "a".repeat(300));
+        assert_eq!(classify_ha_domain(&overlong), HaDomainClass::PrivilegedExec);
 
         // C-ABI invalid codes fail closed (-1) and null pointers classify as PrivilegedExec (2)
         assert_eq!(eva_policy_decide_access(99, 1, 0, 1, 0, 0), -1);

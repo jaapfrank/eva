@@ -111,8 +111,15 @@ class ResourceTarget:
 
 
 def decide_access(ctx: AccessContext, res: ResourceTarget) -> Decision:
-    role_code = _ROLE_TO_CODE.get(ctx.role, 255)
-    res_code = _RESOURCE_TO_CODE.get(res.kind, 255)
+    if (
+        ctx.role not in _ROLE_TO_CODE
+        or res.kind not in _RESOURCE_TO_CODE
+        or ctx.person_id < 0
+        or res.target_person_id < 0
+    ):
+        return "deny"
+    role_code = _ROLE_TO_CODE[ctx.role]
+    res_code = _RESOURCE_TO_CODE[res.kind]
     native = native_policy_decide_access(
         role_code=role_code,
         person_id=ctx.person_id,
@@ -165,6 +172,16 @@ class BudgetRequest:
 def decide_background_budget(
     cfg: BudgetConfig, st: BudgetState, req: BudgetRequest
 ) -> Decision:
+    if (
+        cfg.max_tokens < 0
+        or cfg.max_steps < 0
+        or cfg.min_cooldown_sec < 0
+        or st.tokens_spent < 0
+        or st.steps_taken < 0
+        or req.requested_tokens < 0
+        or req.elapsed_cooldown_sec < 0
+    ):
+        return "deny"
     native = native_policy_decide_background_budget(
         max_tokens=cfg.max_tokens,
         max_steps=cfg.max_steps,
@@ -227,13 +244,24 @@ def decide_owner_edge(req: OwnerEdgeRequest) -> Decision:
 
 def classify_ha_domain(raw_domain: str) -> HaDomainClassName:
     """Classify a Home Assistant domain, handler, or `domain.object_id` entity (fail-closed)."""
+    if not isinstance(raw_domain, str) or "\x00" in raw_domain:
+        return "privileged_exec"
+    try:
+        raw_bytes = raw_domain.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return "privileged_exec"
+    if not raw_bytes or len(raw_bytes) > 256:
+        return "privileged_exec"
     native = native_policy_classify_ha_domain(raw_domain)
     if native is not None:
         return _CODE_TO_DOMAIN_CLASS.get(native, "privileged_exec")
-    head = str(raw_domain or "").strip().partition(".")[0].strip()
-    if not head or not all(ch.isascii() and (ch.isalnum() or ch == "_") for ch in head):
+    trimmed = raw_domain.strip()
+    if not trimmed:
         return "privileged_exec"
-    low = head.lower()
+    parts = trimmed.split(".")
+    if len(parts) > 2 or any(not p or not all(ch.isascii() and (ch.isalnum() or ch == "_") for ch in p) for p in parts):
+        return "privileged_exec"
+    low = parts[0].lower()
     if low in _SECURITY_CRITICAL_HA_DOMAINS:
         return "security_critical"
     if low in _PRIVILEGED_EXEC_HA_DOMAINS:

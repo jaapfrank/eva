@@ -103,42 +103,44 @@ def get_native_rust_lib() -> ctypes.CDLL | None:
     with _LOAD_LOCK:
         if _LOADED_ATTEMPTED:
             return _NATIVE_LIB
-        _LOADED_ATTEMPTED = True
-        for path in _candidate_library_paths():
-            if not path.is_file():
-                continue
-            try:
-                lib = ctypes.CDLL(str(path))
-                lib.eva_pcm_normalize_16k_mono.argtypes = [
-                    ctypes.c_char_p,
-                    ctypes.c_size_t,
-                    ctypes.c_uint32,
-                    ctypes.c_uint32,
-                    ctypes.c_uint32,
-                    ctypes.c_char_p,
-                    ctypes.c_size_t,
-                ]
-                lib.eva_pcm_normalize_16k_mono.restype = ctypes.c_ssize_t
+        try:
+            for path in _candidate_library_paths():
+                if not path.is_file():
+                    continue
+                try:
+                    lib = ctypes.CDLL(str(path))
+                    lib.eva_pcm_normalize_16k_mono.argtypes = [
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                        ctypes.c_uint32,
+                        ctypes.c_uint32,
+                        ctypes.c_uint32,
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                    ]
+                    lib.eva_pcm_normalize_16k_mono.restype = ctypes.c_ssize_t
 
-                lib.eva_cosine_similarity_f64.argtypes = [
-                    ctypes.POINTER(ctypes.c_double),
-                    ctypes.POINTER(ctypes.c_double),
-                    ctypes.c_size_t,
-                ]
-                lib.eva_cosine_similarity_f64.restype = ctypes.c_double
+                    lib.eva_cosine_similarity_f64.argtypes = [
+                        ctypes.POINTER(ctypes.c_double),
+                        ctypes.POINTER(ctypes.c_double),
+                        ctypes.c_size_t,
+                    ]
+                    lib.eva_cosine_similarity_f64.restype = ctypes.c_double
 
-                lib.eva_fft_power_512.argtypes = [
-                    ctypes.POINTER(ctypes.c_double),
-                    ctypes.POINTER(ctypes.c_double),
-                ]
-                lib.eva_fft_power_512.restype = ctypes.c_int32
+                    lib.eva_fft_power_512.argtypes = [
+                        ctypes.POINTER(ctypes.c_double),
+                        ctypes.POINTER(ctypes.c_double),
+                    ]
+                    lib.eva_fft_power_512.restype = ctypes.c_int32
 
-                _POLICY_ABI_READY = _bind_policy_symbols(lib)
-                _NATIVE_LIB = lib
-                return _NATIVE_LIB
-            except OSError:
-                continue
-        return None
+                    _POLICY_ABI_READY = _bind_policy_symbols(lib)
+                    _NATIVE_LIB = lib
+                    return _NATIVE_LIB
+                except OSError:
+                    continue
+            return None
+        finally:
+            _LOADED_ATTEMPTED = True
 
 
 def has_native_policy_abi() -> bool:
@@ -161,6 +163,8 @@ def native_policy_decide_access(
         return -1
     if person_id < 0 or target_person_id < 0:
         return -1
+    if person_id > 0xFFFF_FFFF_FFFF_FFFF or target_person_id > 0xFFFF_FFFF_FFFF_FFFF:
+        return None
     return int(
         lib.eva_policy_decide_access(
             role_code,
@@ -196,7 +200,9 @@ def native_policy_decide_background_budget(
         requested_tokens,
         elapsed_cooldown_sec,
     )
-    if any(v < 0 or v > 0xFFFF_FFFF_FFFF_FFFF for v in vals):
+    if any(v < 0 for v in vals):
+        return -1
+    if any(v > 0xFFFF_FFFF_FFFF_FFFF for v in vals):
         return None
     return int(
         lib.eva_policy_decide_background_budget(
@@ -216,7 +222,14 @@ def native_policy_classify_ha_domain(raw_domain: str) -> int | None:
     lib = get_native_rust_lib()
     if lib is None or not _POLICY_ABI_READY:
         return None
-    encoded = str(raw_domain or "").encode("utf-8", errors="ignore")
+    if not isinstance(raw_domain, str) or "\x00" in raw_domain:
+        return 2
+    try:
+        encoded = raw_domain.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return 2
+    if not encoded or len(encoded) > 256:
+        return 2
     return int(lib.eva_policy_classify_ha_domain(encoded, len(encoded)))
 
 

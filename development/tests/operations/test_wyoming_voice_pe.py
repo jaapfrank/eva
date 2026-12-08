@@ -612,7 +612,7 @@ def test_lean4_golden_vectors_and_native_rust_bridge_equivalence() -> None:
         )
         assert got == v["expected"], f"cloud_failover vector mismatch: {v['name']}"
 
-    # Dutch role normalization + HA domain classifier invariants
+    # Dutch role normalization + HA domain classifier invariants (including hardened edge cases)
     assert normalize_principal_role("gezinshoofd") == "owner"
     assert normalize_principal_role("familie_extern") == "external_family"
     assert normalize_principal_role("bekende") == "known_contact"
@@ -622,6 +622,70 @@ def test_lean4_golden_vectors_and_native_rust_bridge_equivalence() -> None:
     assert classify_ha_domain("shell_command") == "privileged_exec"
     assert is_forbidden_ha_domain("alarm_control_panel.thuis") is True
     assert is_forbidden_ha_domain("hue") is False
+    for bad_domain in (
+        "",
+        "../lock",
+        "light.",
+        "light.../lock",
+        "light.foo/../../lock",
+        "light .foo",
+        "light\x00foo",
+        "light\ud800",
+        "light." + ("a" * 300),
+    ):
+        assert classify_ha_domain(bad_domain) == "privileged_exec", f"expected fail-closed for {bad_domain!r}"
+
+    # No u64 wrap-around cross-person bypass, no negative Nat bypass, no unknown role allow
+    assert (
+        decide_access(
+            AccessContext(role="owner", person_id=1, guest_shield=False, mandate_valid=True),
+            ResourceTarget(kind="person_memory", target_person_id=(1 << 64) + 1),
+        )
+        == "deny"
+    )
+    assert (
+        decide_access(
+            AccessContext(role="owner", person_id=-1, guest_shield=False, mandate_valid=True),
+            ResourceTarget(kind="person_memory", target_person_id=-1),
+        )
+        == "deny"
+    )
+    assert (
+        decide_access(
+            AccessContext(role="invalid_role", person_id=1, guest_shield=False, mandate_valid=True),  # type: ignore[arg-type]
+            ResourceTarget(kind="public_stage", target_person_id=0),
+        )
+        == "deny"
+    )
+    assert (
+        decide_background_budget(
+            BudgetConfig(max_tokens=4000, max_steps=6, min_cooldown_sec=1800),
+            BudgetState(tokens_spent=4200, steps_taken=1),
+            BudgetRequest(requested_tokens=-500, elapsed_cooldown_sec=2000, duplicate_payload=False),
+        )
+        == "deny"
+    )
+
+    # Vault HA REST & WebSocket transport bypass defenses
+    from eva.operations.mcp_plugins.vault_transports import (
+        _contains_forbidden_ha_payload,
+        _is_forbidden_ha_ws_message,
+        _normalize_ha_rest_path,
+    )
+
+    assert _normalize_ha_rest_path("/api/states/../services/lock/unlock") is None
+    assert _normalize_ha_rest_path("/api/services/light/../lock/unlock") is None
+    assert _normalize_ha_rest_path("/api/%73ervices/lock/unlock") is None
+    assert _normalize_ha_rest_path("/api//services/lock/unlock") == "/api/services/lock/unlock"
+    assert _normalize_ha_rest_path("/api/history/period?end_time=2026-12-08T12%3A00%3A00Z") == "/api/history/period?end_time=2026-12-08T12%3A00%3A00Z"
+    assert _contains_forbidden_ha_payload({"entity_id": "script.evil"}) is True
+    assert _contains_forbidden_ha_payload({"target": {"entity_id": ["lock.voordeur"]}}) is True
+    assert _contains_forbidden_ha_payload({"entity_id": "light.woonkamer"}) is False
+    assert _is_forbidden_ha_ws_message({"type": "execute_script", "sequence": [{"service": "lock.unlock"}]}) is True
+    assert _is_forbidden_ha_ws_message({"type": "backup/generate"}) is True
+    assert _is_forbidden_ha_ws_message({"type": "call_service"}) is True
+    assert _is_forbidden_ha_ws_message({"type": "call_service", "domain": "homeassistant", "service": "turn_on", "service_data": {"entity_id": "script.evil"}}) is True
+    assert _is_forbidden_ha_ws_message({"type": "call_service", "domain": "light", "service": "turn_on", "target": {"entity_id": "light.woonkamer"}}) is False
 
     if get_native_rust_lib() is not None:
         stereo_48k = struct.pack("<6h", 1000, 1000, 2000, 2000, 3000, 3000)
