@@ -3403,8 +3403,8 @@ class ApplianceSetupService:
                     f"Eva is bereikbaar, maar het AI-model gaf een fout ({code}). Controleer stap 3 (AI-Brein).",
                     status_code=502,
                 )
-            if result.text:
-                return {"ok": True, "prompt": text, "reply_text": result.text,
+            if result.text or result.silent:
+                return {"ok": True, "prompt": text, "reply_text": result.text, **({"response_mode": "silent"} if result.silent else {}),
                         "provider": result.provider, "latency_ms": max(1, round((time.monotonic() - t0) * 1000))}
         except (OSError, http.client.HTTPException):
             pass
@@ -4703,7 +4703,7 @@ class ApplianceSetupService:
             if audience_mode == "owner":
                 res = self.test_live_contact({"text": clean_txt})
                 reply = str(res.get("reply_text") or "").strip()
-                return (reply or None), None
+                return ("" if res.get("response_mode") == "silent" else reply or None), None
             req_body: dict[str, Any] = {
                 "text": clean_txt,
                 "audience_mode": audience_mode,
@@ -4728,7 +4728,7 @@ class ApplianceSetupService:
                 return None, f"HTTP {status_code}"
             if result.failed:
                 return None, str(result.error_code or "model_unavailable")
-            return (result.text, None) if result.text else (None, "no_confirmed_reply")
+            return ("" if result.silent else result.text, None) if result.text or result.silent else (None, "no_confirmed_reply")
         except Exception as exc:
             return None, str(exc)
 
@@ -7004,7 +7004,7 @@ class ApplianceSetupService:
                     owner_name=owner_nm_fast,
                     current_task_id=turn_task_id or _stream_task_id,
                     guest_mode=fast_guest or unknown_passed,
-                    allow_home_assistant=not model_selects_home_action,
+                    allow_home_assistant=False, local_controls_only=True,
                 )
                 if fast_early is not None and fast_early.get("reply_text"):
                     early_reply = str(fast_early["reply_text"])
@@ -7471,31 +7471,13 @@ class ApplianceSetupService:
 
         reply_view: Literal["", "reply"] = "reply" if model_selects_home_action else ""
         snap_now = self.living_stage_snapshot(base_origin=base_origin, _turn_context=reply_view)
-        if (
-            snap_now["ai_ready"]
-            and not snap_now["core_ready"]
-            and not self.dry_run_apply
-        ):
-            if not (self.runtime_root / "runtime.env").is_file():
-                try:
-                    self.apply_installation()
-                    snap_now = self.living_stage_snapshot(base_origin=base_origin, _turn_context=reply_view)
-                except Exception:
-                    pass
-            elif os.name != "nt":
-                # Auto-repair drifted MCP catalog / research policy & recover crashed Living Core on the fly!
-                try:
-                    self._ensure_runtime_contracts_synced()
-                    self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service"])
-                    self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
-                    deadline = time.monotonic() + 8.0
-                    while time.monotonic() < deadline:
-                        if self._runtime_health().get("core_ready"):
-                            break
-                        time.sleep(0.4)
-                    snap_now = self.living_stage_snapshot(base_origin=base_origin, _turn_context=reply_view)
-                except Exception:
-                    pass
+        if (complete_awakening and snap_now["ai_ready"] and not snap_now["core_ready"]
+                and not self.dry_run_apply and not (self.runtime_root / "runtime.env").is_file()):
+            try:
+                self.apply_installation()
+                snap_now = self.living_stage_snapshot(base_origin=base_origin, _turn_context=reply_view)
+            except Exception:
+                pass
 
         # 4. Generate natural Dutch reply via Living Core (with instant response for pure local preference toggles)
         owner_nm = snap_now["household"]["owner_name"]
@@ -7530,7 +7512,7 @@ class ApplianceSetupService:
             prev_fp_req = (self._integration_hub().get_pending_connection() or {}).get("requested_at")
             fast_hit = self._fastpath.try_fast_conversational_turn(
                 raw_text, owner_name=speaker_nm, current_task_id=turn_task_id or _stream_task_id,
-                guest_mode=bool(snap_now["household"].get("guest_mode_active", False)), allow_home_assistant=not model_selects_home_action,
+                guest_mode=bool(snap_now["household"].get("guest_mode_active", False)), allow_home_assistant=False, local_controls_only=True,
             )
             if fast_hit is not None and fast_hit.get("reply_text"):
                 reply_text, fast_kind_used = str(fast_hit["reply_text"]), str(fast_hit.get("fastpath_kind") or "snelpad")
@@ -7586,12 +7568,9 @@ class ApplianceSetupService:
                     conjure_panel = "integrations"
                 conjure_preset = str(pend_after.get("service_kind") or "auto")
 
-        if not reply_text:
+        if reply_text is None:
             if core_error_detail:
-                reply_text = (
-                    f"Mijn diepe kern kon dit verzoek even niet afronden ({core_error_detail[:140]}). "
-                    "Probeer het over een paar seconden gerust nog eens!"
-                )
+                reply_text = "Ik kreeg geen bevestigd resultaat. Controleer de uitkomst voordat je het opnieuw vraagt."
             elif applied_changes:
                 top = applied_changes[-1]
                 if top["kind"] == "guest_mode":
@@ -7622,6 +7601,9 @@ class ApplianceSetupService:
                 reply_text = f"Dit heb ik tot nu toe op ons thuisnetwerk gezien, {owner_nm}."
             elif conjure_panel == "family":
                 reply_text = f"Hier kun je meteen je eigen telefoon of een persoonlijke welkomstkaart voor het gezin koppelen."
+            elif raw_text and not snap_now["core_ready"] and snap_now["ai_ready"]:
+                core_error_detail = "core_unavailable"
+                reply_text = "Eva is tijdelijk niet bereikbaar. Ik kan niet bevestigen dat het verzoek is uitgevoerd."
             else:
                 fam_str = f" en {', '.join(fam_members)}" if fam_members else ""
                 reply_text = (
@@ -7638,8 +7620,8 @@ class ApplianceSetupService:
             )
 
         return {
-            "ok": True,
-            "reply_text": reply_text,
+            "ok": not core_error_detail,
+            "reply_text": reply_text, **({"response_mode": "silent"} if reply_text == "" else {}),
             "applied_changes": applied_changes,
             "conjure_panel": conjure_panel,
             "conjure_preset": conjure_preset,
@@ -8279,7 +8261,8 @@ class ApplianceSetupService:
                         self._try_core_conversation_turn(prompt_v, audience_mode=aud_v, member_id=mid_v)
                         if mid_v else self._try_core_conversation_turn(prompt_v, audience_mode=aud_v)
                     )
-                    res = {"reply_text": reply or "Ik heb geen bevestigd antwoord ontvangen.", "ok": not error and bool(reply)}
+                    res = {"reply_text": reply if reply is not None else "Ik heb geen bevestigd antwoord ontvangen.",
+                           "ok": not error and reply is not None, "response_mode": "silent" if reply == "" else "reply"}
                 else:
                     res = self.handle_living_turn({
                         "text": clean[:1800], "channel": "🎙️ Live Gesprek", "_voice_fast_only": True,
@@ -8299,7 +8282,7 @@ class ApplianceSetupService:
                 result_box.append(res)
                 is_async_followup = late
                 done_ev.set()
-            if call is None and not res.get("coalesced_duplicate"):
+            if call is None and not res.get("coalesced_duplicate") and res.get("response_mode") != "silent":
                 self.record_stage_activity()
                 self._append_stage_broadcast_event(
                     {
@@ -8324,7 +8307,7 @@ class ApplianceSetupService:
         done_ev.wait(timeout=budget)
         with async_lock:
             if result_box:
-                return (str(result_box[0].get("reply_text") or "").strip() or no_reply)
+                return "" if result_box[0].get("response_mode") == "silent" else (str(result_box[0].get("reply_text") or "").strip() or no_reply)
             late = True
         if call is not None:
             return "Ik kreeg niet op tijd antwoord. Ik kan niet bevestigen wat er is gelukt."
@@ -9146,7 +9129,7 @@ class ApplianceSetupService:
 
                 fast_hit = None if unknown_voice_s else self._fastpath.try_fast_conversational_turn(
                     raw_text, owner_name=speaker_nm_s,
-                    guest_mode=bool(self._read_household_view().get("guest_mode_active", False)),
+                    guest_mode=bool(self._read_household_view().get("guest_mode_active", False)), local_controls_only=True,
                 )
                 if fast_hit is not None and fast_hit.get("reply_text"):
                     reply_fast = str(fast_hit["reply_text"])
@@ -9194,30 +9177,29 @@ class ApplianceSetupService:
                     if aud_mid_s:
                         stream_body["member_id"] = aud_mid_s
 
-                status_code, _, stream_or_bytes = self.open_dashboard_stream(
-                    method="POST",
-                    path=stream_path,
-                    query="",
-                    headers={
-                        "Content-Type": "application/json",
-                        "Accept": "application/x-ndjson",
-                        "Origin": self.core_base_url,
-                    },
-                    body=json.dumps(stream_body, ensure_ascii=False).encode("utf-8"),
-                    owner_authenticated=True,
-                )
                 unconfirmed = "Ik heb geen bevestigd antwoord ontvangen. Ik heb het verzoek niet opnieuw verstuurd."
-                reply_text = ""
-                stream_err_code = ""
-                if status_code == 200 and not isinstance(stream_or_bytes, bytes):
-                    try:
+                reply_text, silent, stream_err_code = "", False, ""
+                try:
+                    status_code, _, stream_or_bytes = self.open_dashboard_stream(
+                        method="POST",
+                        path=stream_path,
+                        query="",
+                        headers={
+                            "Content-Type": "application/json",
+                            "Accept": "application/x-ndjson",
+                            "Origin": self.core_base_url,
+                        },
+                        body=json.dumps(stream_body, ensure_ascii=False).encode("utf-8"),
+                        owner_authenticated=True,
+                    )
+                    if status_code == 200 and not isinstance(stream_or_bytes, bytes):
                         result = read_core_reply(status_code, stream_or_bytes)
-                        reply_text = result.text
+                        reply_text, silent = ("" if result.silent else result.text), result.silent
                         stream_err_code = str(result.error_code or "")
-                    except (OSError, http.client.HTTPException):
-                        pass
+                except (ApplianceSetupError, OSError, http.client.HTTPException):
+                    pass
 
-                if not reply_text:
+                if not reply_text and not silent:
                     reply = (
                         "Mijn taalmodel meldde tijdelijk een gebruikslimiet. " + unconfirmed
                         if stream_err_code == "provider_rate_limited" else unconfirmed
@@ -9226,7 +9208,7 @@ class ApplianceSetupService:
                     q.put({"type": "final", "ok": False, "reply_text": reply, "applied_changes": []})
                     return
 
-                q.put({"type": "delta", "text": reply_text})
+                if reply_text: q.put({"type": "delta", "text": reply_text})
                 chunker = SentenceBoundaryChunker(first_clause_min_words=4, steady_min_words=8)
                 for clause in chunker.feed(reply_text) + chunker.flush():
                     if re.search(r"[A-Za-z0-9À-ÿ]", clause):
@@ -9248,7 +9230,7 @@ class ApplianceSetupService:
                     {
                         "type": "final",
                         "ok": True,
-                        "reply_text": reply_text,
+                        "reply_text": reply_text, **({"response_mode": "silent"} if silent else {}),
                         "applied_changes": [],
                         "conjure_panel": conjure_panel,
                         "conjure_preset": conjure_preset,

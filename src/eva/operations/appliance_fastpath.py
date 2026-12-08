@@ -1101,6 +1101,7 @@ class ApplianceFastPathEngine:
         owner_name: str = "Jaap",
         guest_mode: bool = False,
         allow_home_assistant: bool = True,
+        local_controls_only: bool = False,
         current_task_id: str = "",
     ) -> dict[str, Any] | None:
         """Attempt sub-second verified execution for unambiguous HA or saved-skill turns.
@@ -1161,6 +1162,11 @@ class ApplianceFastPathEngine:
                 "stage_refresh": False,
                 "latency_ms": 2,
             }
+
+        # A conversation surface may close or navigate itself. Source selection and
+        # capability execution belong to Core, never to a Wizard keyword shortcut.
+        if local_controls_only:
+            return None
 
         # Never hijack creation/modification/connection/research/engineering requests
         if re.search(

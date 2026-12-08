@@ -2282,15 +2282,13 @@ def test_hey_eva_maken_on_ha_401_and_multitab_proactive_broadcast(tmp_path: Path
             assert [message["id"] for message in response.json()["messages"]] == ["test-family-board"]
         assert inbox.read_text(encoding="utf-8") == old
 
-        # 3. Direct Dutch grocery turn persists immediately onto `family_board.groceries` (<20ms)
+        # 3. Paired, explicit board controls still persist without a model/Core.
         grc_res = client.post(
-            "/internal/v1/appliance/living/turn",
-            json={"text": "Zet verse bananen op het boodschappenlijstje"},
+            "/internal/v1/appliance/living/family-board",
+            json={"kind": "grocery", "text": "Verse bananen"},
         )
         assert grc_res.status_code == 200
-        gdata = grc_res.json()
-        assert "Verse bananen" in gdata["reply_text"]
-        grc_labels = [g["label"] for g in gdata["stage"]["family_board"]["groceries"]]
+        grc_labels = [g["label"] for g in grc_res.json()["stage"]["family_board"]["groceries"]]
         assert "Verse bananen" in grc_labels
     finally:
         ha_srv.shutdown()
@@ -3353,9 +3351,9 @@ def test_live_voice_delegates_the_intent_without_selecting_a_home_tool_by_phrase
     calls: list[str] = []
 
     def spy_fast(text: str, **kwargs: object) -> dict[str, object] | None:
-        assert kwargs["allow_home_assistant"] is False
+        assert kwargs["allow_home_assistant"] is False and kwargs["local_controls_only"] is True
         return original(text, owner_name=str(kwargs["owner_name"]), guest_mode=bool(kwargs["guest_mode"]),
-                        allow_home_assistant=False)
+                        allow_home_assistant=False, local_controls_only=True)
 
     def fake_core(text: str, **_: object) -> tuple[str, None]:
         calls.append(text)
