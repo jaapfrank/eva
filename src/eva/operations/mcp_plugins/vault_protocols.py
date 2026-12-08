@@ -156,15 +156,18 @@ class VaultProtocolsMixin:
                     else _imap_search(cl, "ALL"))
             msgs: list[dict[str, Any]] = []
             unread = set(unseen)
-            for msg_uid in reversed(uids[-limit:]):
-                status, rows = cl.uid("fetch", msg_uid, "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
+            recent_uids = list(reversed(uids[-limit:]))
+            if recent_uids:
+                status, rows = cl.uid("fetch", ",".join(recent_uids), "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
                 if status != "OK":
                     raise ValueError("De berichtkoppen konden niet worden opgehaald.")
-                _, raw = _mail_fetch_literal(rows, msg_uid)
-                message = email.message_from_bytes(raw)
-                msgs.append({"uid": msg_uid, "uidvalidity": validity, "unread": msg_uid in unread,
-                             "from": _mail_header(message.get("From"), 120),
-                             "subject": _mail_header(message.get("Subject"), 160)})
+                # Server response order need not match the requested UID order.
+                for msg_uid in recent_uids:
+                    _, raw = _mail_fetch_literal(rows, msg_uid)
+                    message = email.message_from_bytes(raw)
+                    msgs.append({"uid": msg_uid, "uidvalidity": validity, "unread": msg_uid in unread,
+                                 "from": _mail_header(message.get("From"), 120),
+                                 "subject": _mail_header(message.get("Subject"), 160)})
             result = {"ok": True, "unread_count": len(unseen), "recent_messages": msgs,
                       "summary_nl": f"E-mail ({len(unseen)} ongelezen)."}
             if op == "search":
