@@ -4038,3 +4038,41 @@ def test_owner_contact_needs_confirmation_and_does_not_wait_for_core_tail(tmp_pa
             release_tail.set()
             server.shutdown()
             worker.join(5)
+
+
+def test_room_conversation_preserves_buffered_core_reply(tmp_path):
+    """The room path historically accepts buffered results; the owner path does not."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    confirmed = "De gezinsbron bevestigt dit."
+    calls = []
+
+    class Core(BaseHTTPRequestHandler):
+        def do_POST(self):
+            calls.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            payload = json.dumps({"contract": "EvaInternalGroundedReply/v1", "text": confirmed}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Core) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            svc = _service(tmp_path)
+            svc.core_base_url = f"http://127.0.0.1:{server.server_port}"
+            (svc._secrets_dir() / "dashboard-token").write_text("test-dashboard-token-0123456789-42")
+            question = "Wat weet de gezinsbron?"
+            assert svc._try_core_conversation_turn(question, audience_mode="guest") == (confirmed, None)
+            owner_answer, owner_error = svc._try_core_conversation_turn(question)
+            assert owner_answer is None and "Geen bevestigd antwoord" in str(owner_error)
+            assert calls == [
+                ("/internal/v1/dashboard/conversation/room-respond", {"text": question, "audience_mode": "guest"}),
+                ("/internal/v1/dashboard/conversation/respond", {"text": question}),
+            ]
+        finally:
+            server.shutdown()
+            thread.join(5)

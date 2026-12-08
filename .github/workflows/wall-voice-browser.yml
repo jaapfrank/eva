@@ -10,6 +10,7 @@ on:
       - 'development/tools/test_wizard_contact_browser.py'
       - 'src/eva/adapters/api/appliance_wizard.py'
       - 'src/eva/operations/appliance_setup.py'
+      - 'src/eva/operations/appliance_core_reply.py'
       - 'src/eva/operations/appliance_realtime_voice.py'
       - 'development/evidence/product/subscription-voice-20261013/synthetic-eva.wav'
       - 'development/tools/test_stage_wake_browser.py'

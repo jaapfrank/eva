@@ -70,6 +70,7 @@ from eva.operations.identity_pack_lifecycle import (
     IdentityPackLifecycleError,
     bootstrap_identity_authority,
 )
+from eva.operations.appliance_core_reply import read_core_reply
 from eva.operations.appliance_family_calendar_setup import home_assistant_connection_inputs, update_family_calendar_env
 from eva.operations.appliance_fastpath import (
     ApplianceFastPathEngine,
@@ -3394,41 +3395,25 @@ class ApplianceSetupService:
             body=json.dumps({"text": text}).encode("utf-8"),
             owner_authenticated=True,
         )
-        lines = iter(()) if isinstance(stream_or_bytes, bytes) else stream_or_bytes
         try:
+            result = read_core_reply(status_code, stream_or_bytes, replace_invalid_utf8=False)
             if status_code != 200:
                 raise ApplianceSetupError(
                     f"Eva kon het bericht nog niet beantwoorden (HTTP {status_code}). "
                     "Controleer of stap 3 (AI-Brein) en stap 5 (Opslaan & Activeren) zijn uitgevoerd.",
                     status_code=502,
                 )
-            # A draft is not an answer. Stop when Core confirms or rejects the turn.
-            for line in lines:
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                if event.get("contract") == "EvaTextStreamError/v1":
-                    code = event.get("code") or "model_unavailable"
-                    raise ApplianceSetupError(
-                        f"Eva is bereikbaar, maar het AI-model gaf een fout ({code}). Controleer stap 3 (AI-Brein).",
-                        status_code=502,
-                    )
-                if event.get("contract") == "EvaInternalGroundedReply/v1":
-                    reply = event.get("text")
-                    if isinstance(reply, str) and reply.strip():
-                        return {"ok": True, "prompt": text, "reply_text": reply.strip(),
-                                "provider": event.get("provider", "actief"),
-                                "latency_ms": max(1, round((time.monotonic() - t0) * 1000))}
-                    break
+            if result.failed:
+                code = result.error_code or "model_unavailable"
+                raise ApplianceSetupError(
+                    f"Eva is bereikbaar, maar het AI-model gaf een fout ({code}). Controleer stap 3 (AI-Brein).",
+                    status_code=502,
+                )
+            if result.text:
+                return {"ok": True, "prompt": text, "reply_text": result.text,
+                        "provider": result.provider, "latency_ms": max(1, round((time.monotonic() - t0) * 1000))}
         except (OSError, http.client.HTTPException):
             pass
-        finally:
-            close = getattr(lines, "close", None)
-            if callable(close):
-                close()
         raise ApplianceSetupError(
             "Geen bevestigd antwoord ontvangen van Eva; controleer of het AI-model actief is.",
             status_code=502,
@@ -4743,29 +4728,13 @@ class ApplianceSetupService:
                 body=json.dumps(req_body, ensure_ascii=False).encode("utf-8"),
                 owner_authenticated=True,
             )
-            lines = stream_or_bytes.splitlines() if isinstance(stream_or_bytes, bytes) else stream_or_bytes
-            try:
-                if status_code != 200:
-                    return None, f"HTTP {status_code}"
-                for line in lines:
-                    try:
-                        ev = json.loads(line.decode("utf-8", errors="replace"))
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(ev, dict):
-                        continue
-                    if ev.get("contract") == "EvaTextStreamError/v1":
-                        return None, str(ev.get("code") or "model_unavailable")
-                    if ev.get("contract") == "EvaInternalGroundedReply/v1":
-                        reply = ev.get("text")
-                        if isinstance(reply, str) and reply.strip():
-                            return reply.strip(), None
-                        break
-                return None, "no_confirmed_reply"
-            finally:
-                close = getattr(lines, "close", None)
-                if callable(close):
-                    close()
+            # This room path historically accepts buffered Core responses as well.
+            result = read_core_reply(status_code, stream_or_bytes, allow_buffered=True)
+            if status_code != 200:
+                return None, f"HTTP {status_code}"
+            if result.failed:
+                return None, str(result.error_code or "model_unavailable")
+            return (result.text, None) if result.text else (None, "no_confirmed_reply")
         except Exception as exc:
             return None, str(exc)
 
@@ -9334,27 +9303,11 @@ class ApplianceSetupService:
                 stream_err_code = ""
                 if status_code == 200 and not isinstance(stream_or_bytes, bytes):
                     try:
-                        for raw_line in stream_or_bytes:
-                            try:
-                                ev = json.loads(raw_line.decode("utf-8", errors="replace"))
-                            except ValueError:
-                                continue
-                            if not isinstance(ev, dict):
-                                continue
-                            if ev.get("contract") == "EvaTextStreamError/v1":
-                                stream_err_code = str(ev.get("code") or "")
-                                break
-                            # Draft deltas cannot authorize a spoken or displayed answer.
-                            if ev.get("contract") == "EvaInternalGroundedReply/v1":
-                                final = ev.get("text")
-                                reply_text = final.strip() if isinstance(final, str) else ""
-                                break
+                        result = read_core_reply(status_code, stream_or_bytes)
+                        reply_text = result.text
+                        stream_err_code = str(result.error_code or "")
                     except (OSError, http.client.HTTPException):
                         pass
-                    finally:
-                        close = getattr(stream_or_bytes, "close", None)
-                        if callable(close):
-                            close()
 
                 if not reply_text:
                     reply = (
