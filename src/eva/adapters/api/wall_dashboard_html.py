@@ -1942,7 +1942,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     evaSpeaking = false;
     $('eva-orb-btn').classList.remove('active');
     if (sess) {
-      if (sess.connectTimer) clearTimeout(sess.connectTimer);
+      clearTimeout(sess.connectTimer);
+      sess.connectAbort.abort();
       if (sess.delegationPoller) clearTimeout(sess.delegationPoller);
       if (sess.postWakeCap) { try { sess.postWakeCap.abort(); } catch (_e) {} sess.postWakeCap = null; }
       try { if (sess.dc) sess.dc.close(); } catch (_e) {}
@@ -2037,7 +2038,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       initialPrompt: String(initialPrompt || '').trim(),
       userBuf: String(initialPrompt || '').trim(),
       evaBuf: '',
-      connectTimer: null,
+      connectTimer: null, connectAbort: new AbortController(),
       postWakeCap: (wokenByVoice && !String(initialPrompt || '').trim() && window.createEvaPostWakeCapture) ? window.createEvaPostWakeCapture(stream) : null
     };
     wallLiveSession = sess;
@@ -2389,6 +2390,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       }
     };
 
+    sess.connectTimer = setTimeout(() => {
+      if (wallLiveSession === sess) stopWallLiveCall('ChatGPT Live verbinding duurde te lang — tik op 🎙️ om opnieuw te proberen.');
+    }, 10500);
     try {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
@@ -2421,33 +2425,28 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           pc.addEventListener('icecandidate', onCand);
         });
       }
-      const offerSdp = (pc.localDescription && pc.localDescription.sdp) || offer.sdp;
+      if (wallLiveSession !== sess) return;
       const res = await fetch('/internal/v1/appliance/living/realtime/webrtc', {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: 'same-origin', signal: sess.connectAbort.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          offer_sdp: offerSdp,
+          offer_sdp: pc.localDescription?.sdp || offer.sdp,
           client_id: wallClientId,
           for_live_call: true
         })
       });
       const data = await res.json().catch(() => ({}));
+      if (wallLiveSession !== sess) return;
       if (!res.ok || !data.answer_sdp) {
         stopWallLiveCall('Kon ChatGPT Live niet openen: ' + (data.detail || res.status));
         return;
       }
-      if (wallLiveSession !== sess) return;
       sess.sessionId = data.session_id || null;
       sess.protocol = (data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc') ? 'codex_v3' : 'openai_realtime';
       sess.sessionUpdate = data.session_update || null;
-      sess.connectTimer = setTimeout(() => {
-        if (wallLiveSession === sess && !sess.ready) {
-          stopWallLiveCall('ChatGPT Live verbinding duurde te lang — tik op 🎙️ om opnieuw te proberen.');
-        }
-      }, 10500);
       await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
-
+      if (wallLiveSession !== sess) return;
       wallLiveIdleTimer = setInterval(() => {
         if (wallLiveSession !== sess) return;
         const stillWaitingReply = Boolean(
@@ -2475,7 +2474,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }
       }, 500);
     } catch (err) {
-      stopWallLiveCall('ChatGPT Live fout: ' + ((err && err.message) || 'verbinding mislukt'));
+      if (wallLiveSession === sess) stopWallLiveCall('ChatGPT Live fout: ' + ((err && err.message) || 'verbinding mislukt'));
     }
   }
 
