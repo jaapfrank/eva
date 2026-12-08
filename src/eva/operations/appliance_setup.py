@@ -9498,8 +9498,7 @@ class ApplianceSetupService:
         from eva.operations.wall_dashboard_boards import WallBoardsRegistry
 
         reg = WallBoardsRegistry(self._model_providers_dir())
-        default_active, boards_list = reg.list_boards()
-        eff_slug, store = reg.store_for_slug(board_slug or default_active)
+        eff_slug, store, boards_list, loaded_config = reg.snapshot_context(board_slug)
         state = self._load_state()
         ha_url = str(state["modules"]["smart_home"].get("url") or "").strip().rstrip("/")
         tok_path = self._secrets_dir() / "home-assistant-token"
@@ -9514,7 +9513,7 @@ class ApplianceSetupService:
                 ha_requester = _ha_req
 
         installation_name = str(state["profile"].get("installation_name") or "Eva thuis")
-        snap = build_wall_dashboard_snapshot(store=store, family_board=self._integration_hub().get_family_board(), ha_requester=ha_requester, installation_name=installation_name, family_calendar_entity=state["modules"]["smart_home"].get("family_calendar_entity") or "")
+        snap = build_wall_dashboard_snapshot(store=store, loaded_config=loaded_config, family_board=self._integration_hub().get_family_board(), ha_requester=ha_requester, installation_name=installation_name, family_calendar_entity=state["modules"]["smart_home"].get("family_calendar_entity") or "")
         snap["active_board"] = eff_slug
         snap["boards"] = boards_list
         snap["server_boot_id"] = self._server_boot_id
