@@ -429,12 +429,11 @@ def test_group_history_uses_all_off_and_discards_short_stagger_noise(
         if path == "/api/config":
             return {"time_zone": "Europe/Amsterdam"}
         query = parse.parse_qs(parse.urlsplit(path).query)
-        entity_id = query["filter_entity_id"][0]
+        entity_ids = query["filter_entity_id"][0].split(",")
         return [
-            [
-                {"entity_id": entity_id, "last_changed": changed, "state": state}
-                for changed, state in rows[entity_id]
-            ]
+            [{"entity_id": entity_id, "last_changed": changed, "state": state}
+             for changed, state in rows[entity_id]]
+            for entity_id in reversed(entity_ids)
         ]
 
     monkeypatch.setattr(adapter, "_request_json", request_json)
