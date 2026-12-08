@@ -26,9 +26,15 @@ def test_retained_view_decodes_once_and_preserves_local_paging(kind, monkeypatch
         return json.loads(value)
 
     monkeypatch.setattr(connector_results, "json", SimpleNamespace(loads=loads, dumps=json.dumps))
-    original = connector_results._encoded(
-        source.output["result"] if observation else connector_results.retained_action_body(source)
-    )
+    if observation:
+        result = source.output["result"]
+        assert isinstance(result, dict)
+        expected = result["response_json"]
+        original = connector_results._encoded(result)
+    else:
+        expected = source.call.arguments["content"]
+        original = connector_results._encoded(connector_results.retained_action_body(source))
+    assert isinstance(expected, str)
 
     def render():
         if observation:
@@ -46,7 +52,6 @@ def test_retained_view_decodes_once_and_preserves_local_paging(kind, monkeypatch
             "pointer": "/response_json" if observation else "/call/arguments/content",
             "offset": 0, "limit": 100, "query": None,
         })
-        expected = source.output["result"]["response_json"] if observation else source.call.arguments["content"]
         assert page["text"] == expected[:100]
         return view, page
 
