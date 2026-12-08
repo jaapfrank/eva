@@ -225,3 +225,49 @@ def test_family_board_skips_old_stage_groceries_when_ha_has_the_list(tmp_path, m
         finally:
             server.shutdown()
             worker.join()
+
+
+def test_grocery_settings_reuse_file_snapshot_within_one_request_only(tmp_path: Path, monkeypatch) -> None:
+    from eva.operations.ha_family_groceries import configured_ha_groceries
+
+    keys = ("EVA_HOME_ASSISTANT_URL", "EVA_HOME_ASSISTANT_TOKEN_FILE",
+            "EVA_HOME_ASSISTANT_EFFECTS_ENABLED", "EVA_HOME_ASSISTANT_GROCERY_ENTITY")
+    for key in keys:
+        monkeypatch.delenv(key, raising=False)
+
+    env = tmp_path / "runtime.env"
+    env.write_text("EVA_HOME_ASSISTANT_URL=http://fixture.invalid:8123\n"
+                   "EVA_HOME_ASSISTANT_EFFECTS_ENABLED='true'\n", encoding="utf-8")
+    (tmp_path / "secrets").mkdir()
+    (tmp_path / "secrets" / "home-assistant-token").write_text("fixture", encoding="utf-8")
+
+    original = Path.read_text
+    reads = []
+
+    def counted(path, *args, **kwargs):
+        if path == env:
+            reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counted)
+    first = configured_ha_groceries(tmp_path)
+    assert first is not None
+    assert (first.entity, first.url, first.token, first.writable) == (
+        "todo.shopping_list", "http://fixture.invalid:8123", "fixture", True,
+    )
+    assert len(reads) == 2
+
+    env.write_text("EVA_HOME_ASSISTANT_URL=http://fixture.invalid:8123\n"
+                   "EVA_HOME_ASSISTANT_GROCERY_ENTITY='todo.updated'\n"
+                   "EVA_HOME_ASSISTANT_EFFECTS_ENABLED=false\n", encoding="utf-8")
+    next_request = configured_ha_groceries(tmp_path)
+    assert next_request is not None and next_request.entity == "todo.updated" and not next_request.writable
+
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_GROCERY_ENTITY", "local")
+    reads.clear()
+    assert configured_ha_groceries(tmp_path) is None
+    assert reads == []
+
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_GROCERY_ENTITY", "other.invalid")
+    invalid = configured_ha_groceries(tmp_path)
+    assert invalid is not None and invalid.entity == "" and invalid.url == "" and not invalid.writable
