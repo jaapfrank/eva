@@ -671,6 +671,23 @@ def _parse_ha_calendar_time(value: Any) -> tuple[str, str, bool]:
     return "", "", True
 
 
+def _state_attributes(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    value = row.get("attributes")
+    return value if isinstance(value, Mapping) else {}
+
+
+def _wall_control(
+    eid: str, domain: str, state: str, row: Mapping[str, Any], *, pinned: bool
+) -> dict[str, Any]:
+    return {
+        "entity_id": eid,
+        "label": str(_state_attributes(row).get("friendly_name") or eid),
+        "domain": domain,
+        "state": state,
+        "pinned": pinned,
+    }
+
+
 def build_wall_dashboard_snapshot(
     *,
     store: WallDashboardStore,
@@ -740,17 +757,28 @@ def build_wall_dashboard_snapshot(
                 if isinstance(states, list):
                     ha_connected = True
                     pinned_set = set(cfg.get("ha_pinned_entities") or [])
-                    fallback_controls: list[dict[str, Any]] = []
+                    fallback_lights: list[tuple[str, str, Mapping[str, Any]]] = []
                     for row in states:
                         if not isinstance(row, Mapping):
                             continue
                         eid = str(row.get("entity_id") or "")
+                        domain, dot, _ = eid.partition(".")
+                        if not dot or domain not in {
+                            "weather", "calendar", "person", "timer", "media_player", "light", "switch", "scene",
+                        }:
+                            continue
                         state_val = str(row.get("state") or "")
-                        raw_attrs = row.get("attributes")
-                        attrs: Mapping[str, Any] = raw_attrs if isinstance(raw_attrs, Mapping) else {}
+                        if domain in {"light", "switch", "scene"}:
+                            if state_val != "unavailable":
+                                if eid in pinned_set:
+                                    ha_controls.append(_wall_control(eid, domain, state_val, row, pinned=True))
+                                elif domain == "light" and len(fallback_lights) < 8:
+                                    fallback_lights.append((eid, state_val, row))
+                            continue
+                        attrs = _state_attributes(row)
                         fname = str(attrs.get("friendly_name") or eid)
 
-                        if eid.startswith("weather.") and not weather.get("available") and state_val not in {"unknown", "unavailable"}:
+                        if domain == "weather" and not weather.get("available") and state_val not in {"unknown", "unavailable"}:
                             weather = {
                                 "available": True,
                                 "entity_id": eid,
@@ -760,11 +788,11 @@ def build_wall_dashboard_snapshot(
                                 "temperature_unit": str(attrs.get("temperature_unit") or "°C"),
                                 "humidity": attrs.get("humidity"),
                             }
-                        elif eid.startswith("calendar."):
+                        elif domain == "calendar":
                             ha_calendars.append({"entity_id": eid, "label": fname})
-                        elif eid.startswith("person."):
+                        elif domain == "person":
                             ha_presence.append({"entity_id": eid, "name": fname, "state": state_val})
-                        elif eid.startswith("timer.") and state_val in {"active", "paused"}:
+                        elif domain == "timer" and state_val in {"active", "paused"}:
                             ha_timers.append(
                                 {
                                     "entity_id": eid,
@@ -774,7 +802,7 @@ def build_wall_dashboard_snapshot(
                                     "finishes_at": str(attrs.get("finishes_at") or ""),
                                 }
                             )
-                        elif eid.startswith("media_player.") and state_val in {"playing", "paused"} and attrs.get("media_title"):
+                        elif domain == "media_player" and state_val in {"playing", "paused"} and attrs.get("media_title"):
                             from eva.operations.wall_dashboard_boards import validated_ha_media_picture_path
 
                             raw_pic = str(attrs.get("entity_picture") or "")
@@ -790,21 +818,9 @@ def build_wall_dashboard_snapshot(
                                     "art_url": f"/internal/v1/appliance/wall-dashboard/media-art?entity_id={eid}" if has_art else "",
                                 }
                             )
-                        elif eid.startswith(("light.", "switch.", "scene.")) and state_val != "unavailable":
-                            item = {
-                                "entity_id": eid,
-                                "label": fname,
-                                "domain": eid.split(".", 1)[0],
-                                "state": state_val,
-                                "pinned": eid in pinned_set,
-                            }
-                            if eid in pinned_set:
-                                ha_controls.append(item)
-                            elif len(fallback_controls) < 8 and eid.startswith("light."):
-                                fallback_controls.append(item)
-
                     if not ha_controls:
-                        ha_controls = fallback_controls[:8]
+                        ha_controls = [_wall_control(eid, "light", state, row, pinned=False)
+                                       for eid, state, row in fallback_lights]
 
                     shared = configured_family_calendar_entity(family_calendar_entity or "")
                     # Explicit member sources remain; a configured family source replaces auto-discovery.
