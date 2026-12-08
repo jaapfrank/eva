@@ -158,7 +158,8 @@ def test_family_calendar_selection_rejects_missing_or_mismatched_entity(monkeypa
             )
 
 
-def test_family_calendar_selects_early_rows_but_validates_entire_loopback_response():
+@pytest.mark.parametrize("day_window", [False, True])
+def test_family_calendar_selects_early_rows_but_validates_entire_loopback_response(day_window: bool):
     from datetime import timedelta
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
@@ -199,13 +200,14 @@ def test_family_calendar_selects_early_rows_but_validates_entire_loopback_respon
 
         def read(*, include_location: bool = False):
             return read_family_calendar(
-                request, entity_id="calendar.shared", now=NOW, local_day=NOW.date(),
+                request, entity_id="calendar.shared", now=NOW, local_day=NOW.date() if day_window else None,
                 limit=5, include_location=include_location,
             )
 
         try:
             view = read()
-            assert view["ok"] and view["truncated"]
+            assert view["ok"]
+            assert view.get("truncated") is (True if day_window else None)
             assert [r["summary"] for r in view["events"]] == [
                 "Afspraak 1", "Zelfde tijd, later in bron", "Afspraak 2", "Afspraak 3", "Afspraak 4",
             ]
@@ -216,7 +218,10 @@ def test_family_calendar_selects_early_rows_but_validates_entire_loopback_respon
             assert read() == {
                 "ok": False, "reason": "family_calendar_invalid_response", "events": [],
             }
-            assert calls == ["/api/calendars/calendar.shared"] * 3
+            rows[:] = rows[:5]
+            assert len((exact := read())["events"]) == 5
+            assert exact.get("truncated") is (False if day_window else None)
+            assert calls == ["/api/calendars/calendar.shared"] * 4
         finally:
             server.shutdown()
             worker.join()
