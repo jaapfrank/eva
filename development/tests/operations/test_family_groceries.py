@@ -127,3 +127,101 @@ def test_success_response_without_state_change_is_not_confirmed(shared_list, mon
     monkeypatch.setattr(ha_transport, "ha_http_request", ignored)
     assert not hub.mutate_family_board_ui({"op": "remove_grocery", "id": "ha:b"})["ok"]
     assert len(hub.get_family_board()["groceries"]) == 2
+
+
+def test_family_board_skips_old_stage_groceries_when_ha_has_the_list(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from eva.operations.mcp_plugins import family_and_memory
+
+    route = "/api/services/todo/get_items?return_response"
+    methods = []
+    mode = "home"
+
+    class HomeAssistant(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def respond(self, status, value):
+            data = json.dumps(value).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):  # noqa: N802
+            methods.append((self.command, self.path))
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert request == {"entity_id": "todo.shopping_list", "status": ["needs_action", "completed"]}
+            assert self.headers["Authorization"] == "Bearer fixture"
+            if mode != "home":
+                self.respond(400 if mode == "missing" else 503, {})
+                return
+            self.respond(200, {"service_response": {"todo.shopping_list": {"items": [
+                {"uid": "shared", "summary": "Melk", "status": "needs_action"},
+            ]}}})
+
+        def do_GET(self):  # noqa: N802
+            methods.append((self.command, self.path))
+            self.respond(404, {})
+
+    hub = UniversalIntegrationHub(tmp_path)
+    token_file = tmp_path / "fixture-ha-token"
+    token_file.write_text("fixture", encoding="utf-8")
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_TOKEN_FILE", str(token_file))
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_EFFECTS_ENABLED", "true")
+    monkeypatch.delenv("EVA_HOME_ASSISTANT_GROCERY_ENTITY", raising=False)
+    monkeypatch.setattr("eva.operations.ha_headless_pairing.is_headless_ha_blocked", lambda _: False)
+    legacy_path = hub.mp_dir / "holostage-state.json"
+    legacy_path.write_text(json.dumps({
+        "shopping_list": [{"item_id": "legacy", "label": "Oud"}],
+        "unrelated_stage_fixture": "x" * 400_000,
+    }), encoding="utf-8")
+    hub.family_board_file.write_text(json.dumps({
+        "focus_items": [{"id": "focus", "label": "Huiswerk"}],
+        "pinned_note": {"text": "Denk aan de sleutels", "for_whom": "Gezin", "updated_at": ""},
+    }), encoding="utf-8")
+    old_loads = []
+    actual = family_and_memory.read_private_json
+
+    def track_load(path, *args):
+        if path == legacy_path:
+            old_loads.append(path)
+        return actual(path, *args)
+
+    monkeypatch.setattr(family_and_memory, "read_private_json", track_load)
+    with ThreadingHTTPServer(("127.0.0.1", 0), HomeAssistant) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        monkeypatch.setenv("EVA_HOME_ASSISTANT_URL", f"http://127.0.0.1:{server.server_port}")
+        try:
+            assert hub.get_family_board() == {
+                "contract": "EvaFamilyBoard/v1",
+                "groceries": [{"id": "ha:shared", "label": "Melk", "detail": "", "for_whom": "Gezin", "done": False}],
+                "focus_items": [{"id": "focus", "label": "Huiswerk"}],
+                "pinned_note": {"text": "Denk aan de sleutels", "for_whom": "Gezin", "updated_at": ""},
+                "grocery_source": "home_assistant",
+                "grocery_writable": True,
+            }
+            assert methods == [("POST", route)] and not old_loads
+
+            mode = "outage"
+            unavailable = hub.get_family_board()
+            assert unavailable["grocery_error"] and unavailable["groceries"] == [] and not old_loads
+            assert methods == [("POST", route)] * 2
+
+            monkeypatch.setattr("eva.operations.ha_headless_pairing.is_headless_ha_blocked", lambda _: True)
+            private = hub.get_family_board()
+            assert private["grocery_error"] and private["groceries"] == [] and not old_loads
+            assert methods == [("POST", route)] * 2
+
+            mode = "missing"
+            monkeypatch.setattr("eva.operations.ha_headless_pairing.is_headless_ha_blocked", lambda _: False)
+            assert hub.get_family_board()["groceries"][0]["id"] == "grc_legacy"
+            assert old_loads == [legacy_path]
+            assert methods == [("POST", route)] * 3 + [("GET", "/api/states/todo.shopping_list")]
+        finally:
+            server.shutdown()
+            worker.join()

@@ -34,8 +34,8 @@ class FamilyAndMemoryMixin:
         return source, source.read()
 
     def get_family_board(self) -> dict[str, Any]:
-        local = self._get_local_family_board()
         _, shared = self._home_groceries()
+        local = self._get_local_family_board(include_groceries=shared is None)
         return {**local, **(shared or {})}
 
     def _remove_legacy_grocery(self, ids: set[str]) -> None:
@@ -96,15 +96,17 @@ class FamilyAndMemoryMixin:
             return {"ok": False, "message_nl": "Wijziging in Home Assistant niet bevestigd. Controleer de lijst."}
         return {"ok": True, "shared": verified}
 
-    def _get_local_family_board(self) -> dict[str, Any]:
+    def _get_local_family_board(self, *, include_groceries: bool = True) -> dict[str, Any]:
         raw = read_private_json(self.family_board_file, {"contract": "EvaFamilyBoard/v1", "groceries": [], "focus_items": [], "pinned_note": {"text": "Eva bewaakt jullie weekritme.", "for_whom": "Gezin", "updated_at": ""}})
-        groceries = [dict(x) for x in (raw.get("groceries") or []) if isinstance(x, dict) and x.get("label")][:36]
-        seen = {str(g.get("label") or "").strip().casefold() for g in groceries}
-        for hs_item in (read_private_json(self.mp_dir / "holostage-state.json", {}).get("shopping_list") or []):
-            if isinstance(hs_item, dict) and str(hs_item.get("label") or "").strip() and str(hs_item["label"]).strip().casefold() not in seen:
-                lbl = str(hs_item["label"]).strip()
-                seen.add(lbl.casefold())
-                groceries.append({"id": self._legacy_grocery_id(hs_item), "label": lbl, "detail": str(hs_item.get("quantity") or ""), "for_whom": str(hs_item.get("added_by") or "Gezin")[:40], "done": bool(hs_item.get("checked", False)), "updated_at": str(hs_item.get("updated_at") or "")})
+        groceries: list[dict[str, Any]] = []
+        if include_groceries:
+            groceries = [dict(x) for x in (raw.get("groceries") or []) if isinstance(x, dict) and x.get("label")][:36]
+            seen = {str(g.get("label") or "").strip().casefold() for g in groceries}
+            for hs_item in (read_private_json(self.mp_dir / "holostage-state.json", {}).get("shopping_list") or []):
+                if isinstance(hs_item, dict) and str(hs_item.get("label") or "").strip() and str(hs_item["label"]).strip().casefold() not in seen:
+                    lbl = str(hs_item["label"]).strip()
+                    seen.add(lbl.casefold())
+                    groceries.append({"id": self._legacy_grocery_id(hs_item), "label": lbl, "detail": str(hs_item.get("quantity") or ""), "for_whom": str(hs_item.get("added_by") or "Gezin")[:40], "done": bool(hs_item.get("checked", False)), "updated_at": str(hs_item.get("updated_at") or "")})
         raw_pin = raw.get("pinned_note")
         pinned: dict[str, Any] = dict(raw_pin) if isinstance(raw_pin, dict) else {}
         return {"contract": "EvaFamilyBoard/v1", "groceries": groceries[:36], "focus_items": [dict(x) for x in (raw.get("focus_items") or []) if isinstance(x, dict) and x.get("label")][:24], "pinned_note": {"text": str(pinned.get("text") or ""), "for_whom": str(pinned.get("for_whom") or "Gezin"), "updated_at": str(pinned.get("updated_at") or "")}}
