@@ -1130,7 +1130,9 @@ class LivingConversation:
                 and initiative is None and total_usage().measurement == "unmeasured"):
             checkpoint()
             check_cancellation()
+            reuse_started_at = monotonic()
             reused = reuse(turn)
+            reuse_elapsed_ms = max(0, round((monotonic() - reuse_started_at) * 1000))
             checkpoint()
             check_cancellation()
             if reused is not None:
@@ -1146,7 +1148,8 @@ class LivingConversation:
                 _INITIAL_MEMORY_TIMING_LOG.info("conversation_action_completion %s", json.dumps({
                     "message_id_sha256": hashlib.sha256(turn.message_id.encode()).hexdigest(),
                     "action": reused.call.name, "status": reused.output.get("status", "unknown"),
-                    "interpretation_reused": True, "received_at": datetime.now(UTC).isoformat(),
+                    "interpretation_reused": True, "elapsed_ms": reuse_elapsed_ms,
+                    "received_at": datetime.now(UTC).isoformat(),
                 }, separators=(",", ":")))
                 eligible = getattr(self._actions, "silent_completion_allowed", None)
                 if (reused.output.get("status") == "verified" and callable(eligible)
@@ -1594,6 +1597,7 @@ class LivingConversation:
                 offer_action_commentary(generated)
             if voice is not None:
                 voice.event({"type": "action_started", "name": call.name})
+            action_started_at = monotonic()
             try:
                 if any(item.call.name not in {STOP_VOICE_WORK, SPEAK_AND_CONTINUE, VERIFY_VOICE} for item in receipts):
                     execute_step = getattr(self._actions, "execute_step", None)
@@ -1640,6 +1644,8 @@ class LivingConversation:
             _INITIAL_MEMORY_TIMING_LOG.info("conversation_action_completion %s", json.dumps({
                 "message_id_sha256": hashlib.sha256(turn.message_id.encode()).hexdigest(),
                 "action": call.name, "status": completed.output.get("status", "unknown"),
+                "phase_index": len(timings) - 1,
+                "elapsed_ms": max(0, round((monotonic() - action_started_at) * 1000)),
                 "received_at": datetime.now(UTC).isoformat(),
             }, separators=(",", ":")))
             if voice is not None:

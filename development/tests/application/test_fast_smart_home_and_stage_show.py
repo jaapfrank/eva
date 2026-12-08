@@ -956,3 +956,90 @@ def test_repeated_current_query_reads_live_source_and_history_is_distinct(
     assert conv.respond(replace(question, message_id="outage"), recent).text == "Bron onbereikbaar."
     assert fetched == [first, last, None]
     assert results[-1].output["status"] != "verified"
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_foreground_timing_distinguishes_slow_source_from_model_without_content(monkeypatch, available):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from time import sleep
+
+    from eva.application import conversation as protocol
+    from tests.application.test_contact_model import Model
+    from tests.application.test_conversation import _Memory
+
+    records = []
+    requests = []
+    question = _private_turn("Wat is de temperatuur in de proefruimte?")
+    model_receipts = []
+    secret = "sensitive-fixture-not-for-journal"
+
+    class Source(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):  # noqa: N802
+            requests.append(self.path)
+            assert self.path == "/api/states"
+            sleep(0.18)
+            raw = json.dumps([{
+                "entity_id": "climate.proefruimte", "state": "heat",
+                "attributes": {"current_temperature": 21.5, "access_token": secret},
+            }]).encode()
+            self.send_response(200 if available else 503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    monkeypatch.setattr(protocol._INITIAL_MEMORY_TIMING_LOG, "info",
+        lambda label, body: records.append((label, json.loads(body))))
+    with ThreadingHTTPServer(("127.0.0.1", 0), Source) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            settings = HomeAssistantProviderSettings(
+                endpoint_url=f"http://127.0.0.1:{server.server_port}",
+                credential=secret,
+                effects_enabled=False, effect_allowlist=(),
+                effect_principal_sha256_allowlist=(hashlib.sha256(b"owner-jaap").hexdigest(),),
+                event_domains=("light",), api_enabled=True,
+            )
+
+            class Actions(SmartHomeFastActions):
+                def available_action_names(self, turn: ConversationTurn) -> tuple[str, ...]:
+                    return self.action_names if self.available_for(turn) else ()
+
+                def memory_query_hints(self, turn: ConversationTurn) -> tuple[str, ...]:
+                    return ()
+
+            actions = Actions(settings)
+
+            def model_output(_turn, context):
+                receipt = context["completed_action"]
+                if receipt is None:
+                    return ConversationActionCall("query", SMART_HOME_LIVE.name,
+                        {"operation": "read_climate", "target": "proefruimte"})
+                model_receipts.append(receipt.output["status"])
+                return "Het is 21,5 graden." if receipt.output["status"] == "verified" else "Bron onbereikbaar."
+
+            assistant = LivingConversation(_Memory(), Model(model_output),
+                IdentityProfile("Eva", "Huisgenoot.", ("Eerlijk.",), 80), actions)
+            result = assistant.respond(question)
+        finally:
+            server.shutdown()
+            thread.join(5)
+
+    assert requests == ["/api/states"]
+    assert result.text == ("Het is 21,5 graden." if available else "Bron onbereikbaar.")
+    phases = [body for label, body in records if label.startswith("conversation_model_phase_timing ")]
+    tools = [body for label, body in records if label.startswith("conversation_action_completion ")]
+    assert [phase["phase_index"] for phase in phases] == [0, 1]
+    assert len(tools) == 1 and tools[0]["status"] == model_receipts[0]
+    assert tools[0]["phase_index"] == 0
+    assert tools[0]["elapsed_ms"] >= 170
+    assert all(phase["elapsed_ms"] < tools[0]["elapsed_ms"] for phase in phases)
+    assert {body["message_id_sha256"] for body in [*phases, *tools]} == {
+        hashlib.sha256(question.message_id.encode()).hexdigest()}
+    emitted = json.dumps(records)
+    assert all(value not in emitted for value in (secret, question.text, "climate.proefruimte", "21.5"))
