@@ -184,6 +184,7 @@ jobs:
         run: |
           .venv-ci/bin/pytest -q \
             development/tests/api/test_appliance_wizard.py \
+            development/tests/api/test_appliance_stage_asset_cache.py \
             development/tests/api/test_dashboard_work.py \
             development/tests/api/test_dashboard_work_context.py \
             development/tests/api/test_dashboard_reply_wire_parity.py \
