@@ -132,6 +132,75 @@ async ({source, stressed}) => {
 """
 
 
+def _stage_code(begin: str, end: str) -> str:
+    start = STAGE.index(begin)
+    return STAGE[start:STAGE.index(end, start)]
+
+
+POCKET_DROP_CODE = (
+    _stage_code("    function syncLiveCallUi(", "    window.addEventListener('online'")
+    + _stage_code("    function admitPocketVoiceUi(", "    async function toggleRealtimeLiveCall(")
+    + _stage_code("    function startHybridContinuousVoiceSession(", "    async function startOpenAiOrCodexWebrtcSession(")
+)
+
+POCKET_DROP = r"""
+async ({source, verified, via}) => {
+  document.body.innerHTML = '<button id="btn-mic"></button><button id="btn-live-call"></button>'
+    + '<span id="live-call-label"></span><input id="talk-input" /><span id="eva-subtitle"></span>'
+    + '<span id="hud-speaker-pill" hidden></span><audio id="rt-remote-audio"></audio>';
+  const $ = id => document.getElementById(id);
+  const local = new AudioContext();
+  const stream = local.createMediaStreamDestination().stream;
+  const [track] = stream.getTracks();
+  const sess = {stream, transport:'webrtc', connected:true, sessionId:'fixture-private'};
+  let liveCallSession = sess;
+  let userIntendedLiveCall = true, liveReconnectAttempts = 0, liveReconnectTimer = null, idleSleepWatchdog = null;
+  let ttsSpeaking = false, waveUntil = 0, sharedVoiceWire = null, sharedVoiceWireFailed = false, sharedVoiceWireRetryAfter = 0;
+  let recognitionStarts = 0, posted = [], scheduled = [];
+  const isPocketMode = true, wakeSentinelEnabled = true, stage = {};
+  const syncWakeSentinelUi = () => {}, touchConversationActivity = () => {};
+  const setTimeout = (_callback, delay) => scheduled.push(delay);
+  const fetch = (path) => { posted.push(path); return Promise.resolve(new Response('{}')); };
+  window.createEvaLocalSpeechRecognition = () => ({start() { recognitionStarts++; }});
+  const actions = eval(source + '\n({admitPocketVoiceUi, scheduleLiveCallReconnect, startHybridContinuousVoiceSession})');
+  const admitted = actions.admitPocketVoiceUi(sess, {data:{private_pocket:verified}});
+  if (via === 'reconnect') actions.scheduleLiveCallReconnect();
+  else actions.startHybridContinuousVoiceSession(sess, 'test connection lost');
+  const result = {
+    admitted, open: Boolean(liveCallSession), track: track.readyState,
+    recognitionStarts, posted, scheduled,
+    privatePillHidden: $('hud-speaker-pill').hidden, status: $('eva-subtitle').textContent,
+  };
+  track.stop();
+  await local.close();
+  return result;
+}
+"""
+
+
+def verify_pocket_drop(browser, address: str) -> None:
+    receipts = []
+    for verified, via in ((True, "reconnect"), (True, "hybrid"), (False, "hybrid"), (False, "reconnect")):
+        page = browser.new_page()
+        page.goto(address)
+        receipt = page.evaluate(POCKET_DROP, {"source": POCKET_DROP_CODE, "verified": verified, "via": via})
+        print("Pocket connection drop:", json.dumps({"verified": verified, "via": via, **receipt}), flush=True)
+        receipts.append((verified, via, receipt))
+        page.close()
+    for verified, via, receipt in receipts:
+        if verified:
+            assert receipt["admitted"] and not receipt["open"] and receipt["track"] == "ended", receipt
+            assert receipt["recognitionStarts"] == 0 and not receipt["scheduled"], receipt
+            assert receipt["posted"] == ["/internal/v1/appliance/living/realtime/stop"], receipt
+            assert receipt["privatePillHidden"] and "Privéverbinding" in receipt["status"], receipt
+        elif via == "hybrid":
+            assert not receipt["admitted"] and receipt["open"] and receipt["track"] == "live", receipt
+            assert receipt["recognitionStarts"] == 1 and not receipt["posted"], receipt
+        else:
+            assert not receipt["admitted"] and not receipt["open"] and receipt["track"] == "ended", receipt
+            assert receipt["recognitionStarts"] == 0 and receipt["scheduled"] == [1500], receipt
+
+
 class FixtureServer(BaseHTTPRequestHandler):
     def log_message(self, *_args: str) -> None:
         pass
@@ -167,9 +236,13 @@ def main() -> None:
                     executable_path=os.environ.get("EVA_FIXTURE_CHROMIUM"),
                     args=["--autoplay-policy=no-user-gesture-required"],
                 ) as browser:
+                    address = f"http://127.0.0.1:{server.server_port}/"
+                    verify_pocket_drop(browser, address)
+                    if os.environ.get("EVA_FIXTURE_POCKET_DROP_ONLY") == "1":
+                        return
                     for stressed in (False, True):
                         page = browser.new_page()
-                        page.goto(f"http://127.0.0.1:{server.server_port}/")
+                        page.goto(address)
                         receipt = page.evaluate(SETUP, {"source": STAGE[START:END], "stressed": stressed})
                         validate(receipt, stressed)
                         page.close()
