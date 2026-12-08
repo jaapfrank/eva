@@ -8239,17 +8239,17 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     };
     $('btn-guest-mode').onclick = async () => {
       userUnlockedAudio = true;
-      const next = !(stage?.household?.guest_mode_active);
+      const next = !(stage?.household?.guest_mode_active || stage?.household?.privacy_shield_active || document.body.classList.contains('guest-mode'));
       const r = await fetch('/internal/v1/appliance/living/guest-mode', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: next })
       });
-      const d = await r.json();
+      const d = await r.json().catch(() => ({}));
       if (r.ok && d.stage) {
         applyStageState(d.stage);
+        if (!next && $('hud-speaker-pill')) $('hud-speaker-pill').hidden = true;
         speakDutch(next ? 'Visite-modus en privéschild staan aan!' : 'Welkom terug onder ons, de visite-modus is weer uit.');
-      }
+      } else if ($('hud-pulse-tag')) $('hud-pulse-tag').textContent = `Privéschild fout (${r.status})`;
     };
     $('btn-mic').onclick = () => toggleRealtimeLiveCall();
     $('living-form').onsubmit = async ev => {

@@ -207,3 +207,13 @@ def test_start_async_speaker_probe_records_match(tmp_path: Path) -> None:
     assert svc._latest_live_speaker_match is not None
     assert svc._latest_live_speaker_match[1]["member_id"] == "owner-jaap"
     assert svc.recorded_clients == ["wall_test"]
+
+
+def test_wall_speaker_pill_and_stage_guest_toggle_contract() -> None:
+    from eva.adapters.api.immersive_stage_html import IMMERSIVE_STAGE_HTML
+    from eva.adapters.api.wall_dashboard_html import WALL_DASHBOARD_HTML
+
+    assert 'id="eva-speaker-pill"' in WALL_DASHBOARD_HTML
+    assert "spPill.textContent = `🎙️ ${safeNm} (${sp.similarity_pct || 0}%)`" in WALL_DASHBOARD_HTML
+    assert "privacy_shield_active || document.body.classList.contains('guest-mode')" in IMMERSIVE_STAGE_HTML
+    assert "method: 'POST', credentials: 'same-origin'" in IMMERSIVE_STAGE_HTML

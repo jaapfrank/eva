@@ -270,6 +270,38 @@ def test_local_speaker_biometrics_jaap_and_lola_gain_invariance_and_guest_reject
     assert m_stranger["status"] == "unknown_voice"
     assert fusion.is_privacy_shield_active()[0] is True
 
+    # Verified household voice clears automatic unknown_voice_present false alarm immediately
+    m_jaap_after = fusion.observe_voice_pcm(jaap_quiet)
+    assert m_jaap_after["status"] == "household_voice_candidate"
+    assert fusion.is_privacy_shield_active() == (False, "")
+
+    # Manual owner privacy lock is NOT cleared by a household voice match
+    fusion.set_manual_privacy_shield(True)
+    assert fusion.is_privacy_shield_active() == (True, "manual_owner_lock")
+    fusion.observe_voice_pcm(jaap_quiet)
+    assert fusion.is_privacy_shield_active() == (True, "manual_owner_lock")
+    fusion.set_manual_privacy_shield(False)
+    assert fusion.is_privacy_shield_active() == (False, "")
+
+    # Visual bystander shield is NOT cleared by household voice directly or after unknown_voice
+    t_vis = datetime(2026, 12, 8, 21, 0, 0, tzinfo=UTC)
+    fusion.observe_camera_frame(
+        source_id="cam-living",
+        room_id="woonkamer",
+        faces=[{"bbox": (10, 10, 120, 120), "det_score": 0.9, "sharpness": 0.8, "frontal_pose": 0.9}],
+        now=t_vis,
+    )
+    assert fusion.is_privacy_shield_active(now=t_vis)[0] is True
+    vis_reason = fusion.is_privacy_shield_active(now=t_vis)[1]
+    assert vis_reason != "unknown_voice_present"
+    fusion.observe_voice_pcm(jaap_quiet, now=t_vis)
+    assert fusion.is_privacy_shield_active(now=t_vis) == (True, vis_reason)
+    fusion.observe_voice_pcm(stranger_pcm, now=t_vis)
+    assert fusion.is_privacy_shield_active(now=t_vis) == (True, vis_reason)
+    fusion.observe_voice_pcm(jaap_quiet, now=t_vis)
+    assert fusion.is_privacy_shield_active(now=t_vis) == (True, vis_reason)
+    fusion.set_manual_privacy_shield(False, now=t_vis)
+
     # 192-D ECAPA-TDNN external embedding compatibility
     ecapa_vec = [math.sin(i * 0.17) for i in range(192)]
     fusion.speaker.enroll_embedding(member_id="owner-jaap", embedding=ecapa_vec)
