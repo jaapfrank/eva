@@ -13,19 +13,6 @@ from eva.adapters.connectors.home_assistant_service_query import ha_todo_request
 _DEFAULT_ENTITY = "todo.shopping_list"
 
 
-def _runtime_setting(root: Path, key: str) -> str:
-    if key in os.environ:
-        return os.environ[key].strip()
-    try:
-        for line in (root / "runtime.env").read_text(encoding="utf-8").splitlines():
-            name, sep, value = line.strip().partition("=")
-            if sep and name == key:
-                return value.strip().strip("'\"")
-    except OSError:
-        pass
-    return ""
-
-
 class HomeAssistantGroceries:
     def __init__(self, entity: str, url: str, token: str, *, writable: bool, explicit: bool) -> None:
         self.entity = entity
@@ -68,10 +55,28 @@ class HomeAssistantGroceries:
 
 
 def configured_ha_groceries(root: Path) -> HomeAssistantGroceries | None:
-    entity = _runtime_setting(root, "EVA_HOME_ASSISTANT_GROCERY_ENTITY")
+    lines: list[str] | None = None
+
+    def setting(key: str) -> str:
+        # Keep a snapshot only for this lookup, not across board requests.
+        nonlocal lines
+        if key in os.environ:
+            return os.environ[key].strip()
+        if lines is None:
+            try:
+                lines = (root / "runtime.env").read_text(encoding="utf-8").splitlines()
+            except OSError:
+                lines = []
+        for line in lines:
+            name, sep, value = line.strip().partition("=")
+            if sep and name == key:
+                return value.strip().strip("'\"")
+        return ""
+
+    entity = setting("EVA_HOME_ASSISTANT_GROCERY_ENTITY")
     if entity.casefold() == "local":
         return None
-    if not entity and not _runtime_setting(root, "EVA_HOME_ASSISTANT_URL"):
+    if not entity and not setting("EVA_HOME_ASSISTANT_URL"):
         return None
     from eva.operations.wall_dashboard_boards import resolve_runtime_ha_credentials
 
@@ -81,5 +86,5 @@ def configured_ha_groceries(root: Path) -> HomeAssistantGroceries | None:
         return HomeAssistantGroceries("", "", "", writable=False, explicit=True)
     return HomeAssistantGroceries(
         entity or _DEFAULT_ENTITY, url, token, explicit=bool(entity),
-        writable=_runtime_setting(root, "EVA_HOME_ASSISTANT_EFFECTS_ENABLED").casefold() == "true",
+        writable=setting("EVA_HOME_ASSISTANT_EFFECTS_ENABLED").casefold() == "true",
     )
