@@ -237,11 +237,15 @@ class TravelRouteProvider:
 
         w_key, now_ts = clean_loc.casefold(), time_mod.time()
         with self._LOCK:
-            hit = self._load_cache()["weather"].get(w_key)
+            cache = self._load_cache()
+            hit = cache["weather"].get(w_key)
             if isinstance(hit, dict) and (now_ts - float(hit.get("ts", 0))) < 1200:
                 return dict(hit)
+            geo = _fresh_geocode(cache["geocode"], clean_loc, time_mod.time())
+        del cache
 
-        geo = self.geocode(clean_loc)
+        if geo is None:
+            geo = self.geocode(clean_loc)
         if not geo:
             return {"available": False, "location": clean_loc, "summary_nl": f"Geen weerdata gevonden voor {clean_loc}"}
 

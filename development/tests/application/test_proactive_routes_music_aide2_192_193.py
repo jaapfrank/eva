@@ -530,3 +530,58 @@ def test_new_route_refreshes_expired_geocode_through_existing_provider(tmp_path,
     route = TravelRouteProvider(tmp_path, http_get_json=fixture).estimate_route("Locatie Een", "Locatie Twee")
     assert route is not None and route["destination"] == "Nieuw"
     assert len(calls) == 2
+
+
+def test_forecast_uses_fresh_geocode_in_same_cache_read(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    from eva.operations import personal_calendar_routes as travel
+
+    now = 4_000_000.0
+    monkeypatch.setattr(travel.time_mod, "time", lambda: now)
+    data = {"geocode": {"teststad": {"lat": 52.1, "lon": 6.1, "label": "Teststad", "ts": now}}}
+    cache_file = tmp_path / "travel-route-cache.json"
+    cache_file.write_text(json.dumps(data), encoding="utf-8")
+    calls = []
+
+    def fixture(url):
+        calls.append(url)
+        assert "/v1/forecast?latitude=52.1&longitude=6.1&" in url
+        current = json.loads(cache_file.read_text(encoding="utf-8"))
+        current["routes"] = {"other": {"ts": now, "ok": True}}
+        cache_file.write_text(json.dumps(current), encoding="utf-8")
+        return {"current": {"temperature_2m": 8.3, "weather_code": 61}}
+
+    provider = TravelRouteProvider(tmp_path, http_get_json=fixture)
+    with patch.object(provider, "_load_cache", wraps=provider._load_cache) as reads:
+        weather = provider.fetch_weather_for_location(" Teststad ")
+        assert weather["temperature_c"] == 8.3 and weather["source"] == "open_meteo"
+        assert reads.call_count == 2 and len(calls) == 1
+        assert json.loads(cache_file.read_text(encoding="utf-8"))["routes"]["other"]["ok"]
+        reads.reset_mock()
+        assert provider.fetch_weather_for_location("Teststad") == weather
+        assert reads.call_count == 1 and len(calls) == 1
+        reads.reset_mock()
+        ha = provider.fetch_weather_for_location("Teststad", prefer_ha=True,
+            ha_weather={"available": True, "temperature": 10, "condition": "bewolkt"})
+        assert ha["source"] == "home_assistant"
+        assert reads.call_count == 0 and len(calls) == 1
+
+
+def test_forecast_refreshes_expired_geocode_through_same_provider(tmp_path, monkeypatch):
+    from eva.operations import personal_calendar_routes as travel
+
+    now = 4_000_000.0
+    monkeypatch.setattr(travel.time_mod, "time", lambda: now)
+    old = {"geocode": {"teststad": {"lat": 47.1, "lon": 4.1, "label": "Oud", "ts": now - 30 * 86400}}}
+    (tmp_path / "travel-route-cache.json").write_text(json.dumps(old), encoding="utf-8")
+    calls = []
+
+    def fixture(url):
+        calls.append(url)
+        if "nominatim" in url:
+            return [{"lat": "52.1", "lon": "6.1", "name": "Nieuw"}]
+        assert "/v1/forecast?latitude=52.1&longitude=6.1&" in url
+        return {"current": {"temperature_2m": 8.3, "weather_code": 61}}
+
+    result = TravelRouteProvider(tmp_path, http_get_json=fixture).fetch_weather_for_location("Teststad")
+    assert result["location"] == "Nieuw" and len(calls) == 2
