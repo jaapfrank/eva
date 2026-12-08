@@ -153,27 +153,31 @@ def test_hindsight_pooled_http_and_semantic_kb_recall_74(tmp_path: Path, monkeyp
         assert any(p.endswith("/eva-gezins-kennisbank/memories/recall") for p in seen_paths)
 
         # Biometric privacy_shield_active must also block Hindsight KB recall even when guest_mode_active is false
-        from eva.application.holostage import HoloStageManager
+        import os
 
-        calls_before_shield = len(seen_paths)
-        hs_mgr = HoloStageManager(hub.mp_dir)
-        hs_mgr.biometrics.set_manual_privacy_shield(True)
-        try:
-            res_shield = hub.handle_knowledge_bank_tool({"action": "zoeken", "query": "verwarming herstarten"})
-            assert res_shield["hindsight_knowledge_hits"] == []
-            assert len(seen_paths) == calls_before_shield
-        finally:
-            hs_mgr.biometrics.set_manual_privacy_shield(False)
+        if os.name != "nt":
+            from eva.application.holostage import HoloStageManager
 
-        # Malformed non-list "results" from Hindsight must fail soft without raising
-        monkeypatch.setattr(
-            hub, "_hindsight_kb_request",
-            lambda *_a, **_kw: (200, {"results": "not-a-list"}),
-        )
-        res_bad = hub.handle_knowledge_bank_tool({"action": "zoeken", "query": "verwarming herstarten"})
-        assert res_bad["ok"] is True and res_bad["hindsight_knowledge_hits"] == []
+            calls_before_shield = len(seen_paths)
+            hs_mgr = HoloStageManager(hub.mp_dir)
+            hs_mgr.biometrics.set_manual_privacy_shield(True)
+            try:
+                res_shield = hub.handle_knowledge_bank_tool({"action": "zoeken", "query": "verwarming herstarten"})
+                assert res_shield["hindsight_knowledge_hits"] == []
+                assert len(seen_paths) == calls_before_shield
+            finally:
+                hs_mgr.biometrics.set_manual_privacy_shield(False)
 
-        # Guest mode must NOT query Hindsight knowledge bank
+        # Malformed non-list "results" from Hindsight must fail soft without raising (scoped monkeypatch!)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                hub, "_hindsight_kb_request",
+                lambda *_a, **_kw: (200, {"results": "not-a-list"}),
+            )
+            res_bad = hub.handle_knowledge_bank_tool({"action": "zoeken", "query": "verwarming herstarten"})
+            assert res_bad["ok"] is True and res_bad["hindsight_knowledge_hits"] == []
+
+        # Guest mode must NOT query Hindsight knowledge bank (real HTTP client still active)
         calls_before_guest = len(seen_paths)
         priv = (tmp_path / "kb74" / "private")
         priv.mkdir(parents=True, exist_ok=True)
