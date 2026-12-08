@@ -213,6 +213,7 @@ jobs:
             development/tests/bootstrap/test_initiative_quiet_delivery.py \
             development/tests/operations/test_home_assistant_family_calendar.py \
             development/tests/connectors/test_home_assistant_history_group_budget.py \
+            development/tests/connectors/test_retained_decode_budget.py \
             development/tests/operations/test_briefing_idle_source.py \
             development/tests/operations/test_calendar_read_budget.py \
             development/tests/connectors/test_home_assistant_page_cost.py \

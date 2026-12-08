@@ -222,8 +222,9 @@ class ConnectorResults:
         if raw != _encoded(retained_action_body(receipt)):
             raise ConversationConflict("retained action presentation differs")
         binding = {"owner": self.owner, "operation": thread_id, "retained_source": source}
-        self._store(binding, json.loads(raw))
-        manifest = self._manifest(canonical_sha256(binding), json.loads(raw))
+        output = json.loads(raw)
+        self._store(binding, output)
+        manifest = self._manifest(canonical_sha256(binding), output)
         # Older bodies are reachable without repeating even a preview of content.
         manifest.update(preview="", preview_omitted=True)
         projection = {"contract": "EvaRetainedActionBodyModelView/v1", "source": source, "manifest": manifest}
@@ -244,10 +245,11 @@ class ConnectorResults:
             raise ConversationConflict("retained read presentation differs")
         binding = {"owner": self.owner, "operation": thread_id,
                    "retained_source": source}
-        self._store(binding, json.loads(raw))
+        output = json.loads(raw)
+        self._store(binding, output)
         # Use the same manifest/reader; its key binds the exact retained source.
         identifier = canonical_sha256(binding)
-        manifest = self._manifest(identifier, json.loads(raw))
+        manifest = self._manifest(identifier, output)
         manifest["source_output_truncated"] = receipt.output[observation_key].get("truncated") is True
         manifest["source_response"] = {key: receipt.output[observation_key][key]
             for key in SOURCE_RESPONSE_FIELDS if key in receipt.output[observation_key]}
