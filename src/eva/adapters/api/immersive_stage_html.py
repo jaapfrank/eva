@@ -5083,7 +5083,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const needFastPoll = !!(stage.autonomy?.running || (stage.tasks?.active_count || 0) > 0);
       if (needFastPoll && !autonomyFastTimer) {
         autonomyFastTimer = setInterval(async () => {
-          const st = await refreshStage();
+          const st = await pollStage();
           await pollBackgroundWorkReturns();
           if (!st?.autonomy?.running && !(st?.tasks?.active_count > 0) && !evaThinkingNow && autonomyFastTimer) {
             clearInterval(autonomyFastTimer);
@@ -5183,10 +5183,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         ensureUnifiedVoiceWire().catch(() => {});
       }
       $('eva-subtitle').textContent = `${stage?.eva?.display_name || 'Eva'} denkt met je mee…`;
-      setTimeout(() => { refreshStage().catch(() => {}); }, 220);
-      const liveTurnPoll = setInterval(() => {
-        refreshStage().catch(() => {});
-      }, 1000);
+      setTimeout(() => { pollStage().catch(() => {}); }, 220);
+      const liveTurnPoll = setInterval(() => { pollStage().catch(() => {}); }, 1000);
       try {
         const recentSp = liveCallSession?.currentSpeakerMatch || (window._lastEvaSpeakerMatch && (Date.now() - window._lastEvaSpeakerMatch.at < 28000) ? window._lastEvaSpeakerMatch.match : null);
         const turnPayload = (recentSp && !payload.speaker_match && liveCallSession)
@@ -8269,6 +8267,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       c.onclick = () => openDrawer(c.dataset.panel);
     });
 
+    let passiveStageRefresh = null;
+    const pollStage = () => passiveStageRefresh || (passiveStageRefresh = refreshStage().finally(() => { passiveStageRefresh = null; }));
     async function refreshStage() {
       const res = await fetch('/internal/v1/appliance/living/state');
       if (res.status === 401) { location.href = '/pair'; return null; }

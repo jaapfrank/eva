@@ -14,6 +14,7 @@ on:
       - 'src/eva/operations/appliance_realtime_voice.py'
       - 'development/evidence/product/subscription-voice-20261013/synthetic-eva.wav'
       - 'development/tools/test_stage_wake_browser.py'
+      - 'development/tools/test_stage_poll_browser.py'
       - 'src/eva/adapters/api/immersive_stage_html.py'
       - 'src/eva/adapters/api/dashboard_static/eva-voice.js'
       - 'src/eva/adapters/api/dashboard_static/vad-worklet.js'
@@ -59,3 +60,9 @@ jobs:
           export PYTHONPATH=src:development:.
           uv run --python 3.12 --extra optional-models --with playwright==1.62.0 --with pytest --with httpx \
             python development/tools/test_wizard_contact_browser.py
+      - name: Deduplicate passive snapshots in the running Stage
+        run: |
+          export EVA_FIXTURE_CHROMIUM="$(command -v google-chrome)"
+          export PYTHONPATH=src:development:.
+          uv run --python 3.12 --extra optional-models --with playwright==1.62.0 --with pytest --with httpx \
+            python development/tools/test_stage_poll_browser.py
