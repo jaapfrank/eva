@@ -136,7 +136,7 @@ def test_provider_bundle_registers_tools_without_core_branch(
     assert "control_or_read_smart_home" in {
         name for tools in bundle.external_tools for name in tools.action_names
     }
-    assert len(bundle.external_tools) == 8
+    assert sum("prepare_eva_email" in tools.action_names for tools in bundle.external_tools) == 1
     assert bundle.event_source is not None
 
 

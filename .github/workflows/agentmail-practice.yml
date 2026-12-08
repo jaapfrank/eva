@@ -1,0 +1,86 @@
+name: AgentMail owner workflow
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/agentmail-practice.yml'
+      - 'src/eva/**'
+      - 'native/eva-edge-rs/**'
+      - 'native/eva-native-rs/**'
+      - 'deploy/migrations/**'
+      - 'development/tests/operations/test_agentmail_*.py'
+      - 'pyproject.toml'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/agentmail-practice.yml'
+      - 'src/eva/**'
+      - 'native/eva-edge-rs/**'
+      - 'native/eva-native-rs/**'
+      - 'deploy/migrations/**'
+      - 'development/tests/operations/test_agentmail_*.py'
+      - 'pyproject.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eva-agentmail-practice-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  owner-browser:
+    name: AgentMail browser, Postgres and Rust edge
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: docker.io/library/postgres@sha256:472efd9a66f2b2f1a5aeb18b28de74332e6ef88c2b93a1a5d812fb6db67a5f60
+        env:
+          POSTGRES_PASSWORD: local-fixture
+          POSTGRES_DB: eva2_4b_disposable_agentmail
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d eva2_4b_disposable_agentmail"
+          --health-interval 2s --health-timeout 3s --health-retries 15
+    env:
+      PYTHONPATH: src:development:.
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Build the owner edge
+        run: cargo build --locked --manifest-path native/eva-edge-rs/Cargo.toml
+      - name: Install runtime and browser test dependencies
+        run: |
+          uv venv --python 3.12 .venv-practice
+          .venv-practice/bin/python - <<'PY'
+          import pathlib, tomllib
+          deps = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]
+          packages = deps["dependencies"] + deps["optional-dependencies"]["optional-models"]
+          pathlib.Path("/tmp/agentmail-practice-deps.txt").write_text("\n".join(packages + ["pytest", "httpx", "playwright==1.62.0"]))
+          PY
+          uv pip install --python .venv-practice/bin/python -r /tmp/agentmail-practice-deps.txt
+      - name: Upgrade through the existing release and verify the owner process in Chromium
+        env:
+          EVA_AGENTMAIL_TEST_DSN: "postgresql+psycopg://postgres:local-fixture@127.0.0.1:${{ job.services.postgres.ports[5432] }}/eva2_4b_disposable_agentmail"
+        run: |
+          export EVA_AGENTMAIL_TEST_EDGE="$PWD/native/target/debug/eva-edge-rs"
+          export EVA_TEST_CHROMIUM="$(command -v google-chrome)"
+          test -x "$EVA_AGENTMAIL_TEST_EDGE" && test -x "$EVA_TEST_CHROMIUM"
+          .venv-practice/bin/python - <<'PY'
+          import os
+          from alembic import command
+          from alembic.config import Config
+          config = Config("deploy/alembic.ini")
+          config.set_main_option("sqlalchemy.url", os.environ["EVA_AGENTMAIL_TEST_DSN"])
+          command.upgrade(config, "4e_0012_conversation_source_lock")
+          command.upgrade(config, "head")
+          PY
+          .venv-practice/bin/python -m pytest -q \
+            development/tests/operations/test_agentmail_outbound_transport.py \
+            development/tests/operations/test_agentmail_owner_browser.py

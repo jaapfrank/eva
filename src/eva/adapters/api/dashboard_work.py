@@ -22,6 +22,9 @@ def is_private_work_path(path: str) -> bool:
 
 
 def install_dashboard_work(app, *, access, runtime):
+    from eva.adapters.api.dashboard_agentmail import install_dashboard_agentmail
+    install_dashboard_agentmail(app, access=access, runtime=runtime)
+
     def invoke(operation, work_id=None, search=None, revision=None):
         call = getattr(runtime, "dashboard_delegated_work", None)
         if not callable(call):

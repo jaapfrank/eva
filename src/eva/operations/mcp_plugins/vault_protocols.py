@@ -5,14 +5,12 @@ from __future__ import annotations
 import base64
 from datetime import UTC, datetime, timedelta
 import email
-from email.message import EmailMessage
 import http.client
 import imaplib
 import json
 import os
 from pathlib import Path
 import re
-import smtplib
 from typing import Any
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
@@ -106,8 +104,11 @@ class VaultProtocolsMixin:
                                    headers=hdrs, verify_tls=vtls, now=datetime.now(UTC), days=max(1, min(days, 90)))
 
     def _exec_email(self, sid: str, cfg: dict[str, Any], op: str, params: dict[str, Any]) -> dict[str, Any]:
-        if op not in {"inbox_summary", "search", "read_message", "send_email"}:
-            raise ValueError("Onbekende e-mailactie; gebruik inbox_summary, search, read_message of send_email.")
+        if op == "send_email":
+            return {"ok": False, "status": "approval_required",
+                    "message_nl": "Gebruik prepare_eva_email en bevestig het concept in de Eva-cockpit. Persoonlijke SMTP verzendt hier nooit."}
+        if op not in {"inbox_summary", "search", "read_message"}:
+            raise ValueError("Onbekende e-mailactie; gebruik inbox_summary, search of read_message.")
         criteria = _imap_search_terms(params.get("query")) if op == "search" else ()
         limit = params.get("limit", _IMAP_MAX_MATCHES) if op in {"inbox_summary", "search"} else _IMAP_MAX_MATCHES
         if type(limit) is not int or not 1 <= limit <= _IMAP_MAX_MATCHES:
@@ -121,14 +122,6 @@ class VaultProtocolsMixin:
         user, secret = self._get_credentials(sid)
         p_imap = urlsplit(cfg["base_url"] if "://" in str(cfg["base_url"]) else f"imaps://{cfg['base_url']}")
         host, port = p_imap.hostname or "", p_imap.port or 993
-        if op == "send_email":
-            msg = EmailMessage()
-            msg["From"], msg["To"], msg["Subject"] = user, str(params.get("to") or "").strip(), str(params.get("subject") or "").strip()[:200]
-            msg.set_content(str(params.get("text") or params.get("body") or "")[:8000])
-            with smtplib.SMTP_SSL(host.replace("imap.", "smtp."), 465, timeout=10.0) as srv:
-                srv.login(user, secret)
-                srv.send_message(msg)
-            return {"ok": True, "summary_nl": f"E-mail verzonden naar {msg['To']}."}
         with imaplib.IMAP4_SSL(host, port, timeout=9.0) as cl:
             cl.login(user, secret)
             status, _ = cl.select("INBOX", readonly=True)

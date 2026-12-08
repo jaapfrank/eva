@@ -58,7 +58,7 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "name": "use_vault_service",
         "operation_kind": "invoke",
         "description": "Roep een gekoppelde kluisdienst aan (home_assistant request/ws_rpc, eva_modules, unifi_network/protect, calendar, email, smb, ssh, rest_api).",
-        "completion_guidance": "Rapporteer feitelijk; open bij needs_credentials request_owner_connection. Voor recente privémail of privéafspraken gebruik je eerst read_personal_source.",
+        "completion_guidance": "Rapporteer feitelijk; open bij needs_credentials request_owner_connection. Privé lezen: read_personal_source. Voor Eva-mail: prepare_eva_email; geen persoonlijke SMTP.",
         "input_schema": _obj({
             "service_id": _str(63, min_len=3),
             "operation": _str(64, min_len=2),
@@ -254,7 +254,7 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
 
 TOOL_GUIDES_NL: dict[str, str] = {
     "read_personal_source": "Kies email of calendar, een eerder bevestigde service_id of leeg om alleen een unieke koppeling te kiezen, en 1-8 resultaten. Voor de laatste mail is 1 genoeg.",
-    "use_vault_service": "home_assistant: ha_discover(), ha_pair(target/flow_id/user_input), request(method,path,body) of ws_rpc(messages); unifi_network: summary/clients/devices/request; unifi_protect: summary/cameras/events; calendar: today/upcoming/create_event; email: inbox_summary/search/read_message/send_email; smb: list/read_file/write_file/mkdir/delete_file; ssh: exec/read_file/write_file.",
+    "use_vault_service": "home_assistant: ha_discover(), ha_pair(target/flow_id/user_input), request(method,path,body) of ws_rpc(messages); unifi_network: summary/clients/devices/request; unifi_protect: summary/cameras/events; calendar: today/upcoming/create_event; email: inbox_summary/search/read_message; smb: list/read_file/write_file/mkdir/delete_file; ssh: exec/read_file/write_file.",
     "voer_systeem_en_engineering_uit": "Draai Python3 (`draai_python_engineering`), bash (`draai_systeem_commando`, >11.5s loopt op achtergrond tot 60m door) of publiceer artefacten naar `/creaties/<slug>?download=1`.",
     "aide2_zelfontwikkeling_en_herstel": "status_en_diagnose, lees_eigen_broncode (pad of zoek:term), evolueer_vaardigheid, zelf_update_broncode ({pad,zoek,vervang}), rollback_laatste_update.",
     "bestuur_echte_browser": "Playwright Chromium met automatische HA-token injectie op gekoppelde HA-origin en SSRF/CAPTCHA-bescherming.",
