@@ -895,16 +895,7 @@ def create_app(
                 pass
         background_tasks.add_task(runtime.after_response, turn, reply)
         return JSONResponse(
-            {
-                "contract": "EvaDashboardGroundedReply/v1",
-                "conversation_id": reply.conversation_id,
-                "evidence_memory_ids": list(reply.evidence_memory_ids),
-                "generated_at": reply.generated_at,
-                "message_id": reply.message_id,
-                "provider": reply.provider,
-                "text": reply.text,
-                "text_sha256": reply.text_sha256,
-            },
+            grounded_reply_wire(reply, buffered_dashboard=True),
             headers={"Cache-Control": "no-store"},
         )
 
@@ -972,16 +963,7 @@ def create_app(
                 pass
         background_tasks.add_task(runtime.after_response, turn, reply)
         return JSONResponse(
-            {
-                "contract": "EvaDashboardGroundedReply/v1",
-                "conversation_id": reply.conversation_id,
-                "evidence_memory_ids": list(reply.evidence_memory_ids),
-                "generated_at": reply.generated_at,
-                "message_id": reply.message_id,
-                "provider": reply.provider,
-                "text": reply.text,
-                "text_sha256": reply.text_sha256,
-            },
+            grounded_reply_wire(reply, buffered_dashboard=True),
             headers={"Cache-Control": "no-store"},
         )
 

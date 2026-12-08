@@ -181,12 +181,13 @@ stop.addEventListener('click',async()=>{
 """
 
 
-def grounded_reply_wire(reply: GroundedReply) -> dict[str, Any]:
-    return {"contract": "EvaInternalGroundedReply/v1", "conversation_id": reply.conversation_id,
+def grounded_reply_wire(reply: GroundedReply, *, buffered_dashboard: bool = False) -> dict[str, Any]:
+    contract = "EvaDashboardGroundedReply/v1" if buffered_dashboard else "EvaInternalGroundedReply/v1"
+    return {"contract": contract, "conversation_id": reply.conversation_id,
             "evidence_memory_ids": list(reply.evidence_memory_ids), "generated_at": reply.generated_at,
             "message_id": reply.message_id, "provider": reply.provider,
             "text": reply.text, "text_sha256": reply.text_sha256,
-            **({"response_mode": "silent"} if reply.response_mode == "silent" else {})}
+            **({"response_mode": "silent"} if not buffered_dashboard and reply.response_mode == "silent" else {})}
 
 
 def dashboard_stream_response(runtime: Any, text: str) -> StreamingResponse:
