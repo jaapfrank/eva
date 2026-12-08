@@ -25,13 +25,13 @@ import socket
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Protocol
+
+import httpx
 
 from eva.application.memory import (
     ConversationMemoryDocument,
@@ -53,6 +53,89 @@ from eva.contracts.planning import ConfirmedFact
 
 _RECALL_QUERY_TOKEN_LIMIT = 500
 _RECALL_ENCODING_URL = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+
+_HS_POOL_LOCK = threading.Lock()
+_HS_POOLS: dict[str, httpx.Client] = {}
+
+
+def _parse_hindsight_origin(base_url: str) -> tuple[str, str] | None:
+    """Validate an absolute HTTP(S) Hindsight base URL and return `(origin, base_path)` or None."""
+    raw = str(base_url or "").strip().rstrip("/")
+    if not raw or any(bad in raw for bad in ("\r", "\n", "\x00")):
+        return None
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    if parsed.query or parsed.fragment or parsed.username or parsed.password:
+        return None
+    try:
+        raw_port = parsed.port
+    except ValueError:
+        return None
+    host = parsed.hostname
+    host_fmt = f"[{host}]" if ":" in host else host
+    port = raw_port or (443 if parsed.scheme == "https" else 80)
+    return f"{parsed.scheme}://{host_fmt}:{port}", parsed.path.rstrip("/")
+
+
+def _get_pooled_hindsight_client(origin: str) -> httpx.Client:
+    with _HS_POOL_LOCK:
+        client = _HS_POOLS.get(origin)
+        if client is None:
+            if len(_HS_POOLS) >= 8:
+                oldest_key = next(iter(_HS_POOLS))
+                old_client = _HS_POOLS.pop(oldest_key)
+                try:
+                    old_client.close()
+                except Exception:
+                    pass
+            client = httpx.Client(
+                base_url=origin,
+                follow_redirects=False,
+                trust_env=False,
+                limits=httpx.Limits(max_connections=12, max_keepalive_connections=6, keepalive_expiry=45.0),
+            )
+            _HS_POOLS[origin] = client
+        return client
+
+
+def hindsight_http_json_request(
+    base_url: str,
+    method: str,
+    path: str,
+    body: dict[str, Any] | None = None,
+    *,
+    timeout: float = 2.5,
+    max_bytes: int = 262_144,
+) -> tuple[int, dict[str, Any]]:
+    """Fail-closed pooled JSON HTTP(S) request to Hindsight (`follow_redirects=False`, `trust_env=False`)."""
+    parsed_origin = _parse_hindsight_origin(base_url)
+    if parsed_origin is None:
+        return 0, {}
+    if not isinstance(path, str) or not path.startswith("/") or any(bad in path for bad in ("..", "\\", "\r", "\n", "\x00")):
+        return 0, {}
+    origin, base_path = parsed_origin
+    full_path = f"{base_path}{path}"
+    raw_body: bytes | None = None
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if body is not None:
+        raw_body = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    client = _get_pooled_hindsight_client(origin)
+    try:
+        with client.stream(method.upper(), full_path, content=raw_body, headers=headers, timeout=timeout) as resp:
+            status = int(resp.status_code)
+            if 300 <= status <= 399:
+                return 0, {}
+            buf = bytearray()
+            for chunk in resp.iter_bytes():
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    return 0, {}
+            decoded = json.loads(bytes(buf).decode("utf-8")) if buf else {}
+            return status, decoded if isinstance(decoded, dict) else {}
+    except Exception:
+        return 0, {}
 _RECALL_ENCODING_SHA256 = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
 
 
@@ -207,13 +290,8 @@ class HindsightProjectionConfig:
     exact_binding_minimum_final_score: float = 0.02
 
     def __post_init__(self) -> None:
-        parsed = urllib.parse.urlsplit(self.base_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise ValueError("Hindsight base URL must be absolute HTTP(S)")
-        if parsed.query or parsed.fragment or parsed.username or parsed.password:
-            raise ValueError(
-                "Hindsight base URL may not contain credentials or a query"
-            )
+        if _parse_hindsight_origin(self.base_url) is None:
+            raise ValueError("Hindsight base URL must be absolute HTTP(S) without credentials or query")
         if not self.bank_namespace or len(self.bank_namespace) > 32:
             raise ValueError("Hindsight bank namespace is invalid")
         if not 0 < self.timeout_seconds <= 600:
@@ -1111,49 +1189,48 @@ class HindsightMemoryEngine:
                 separators=(",", ":"),
                 allow_nan=False,
             ).encode("utf-8")
-        request = urllib.request.Request(
-            f"{self._base_url}{path}",
-            data=data,
-            method=method,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
-        )
+        parsed_origin = _parse_hindsight_origin(self._base_url)
+        if parsed_origin is None:
+            raise HindsightProjectionProtocolError("Hindsight base URL is invalid")
+        origin, base_path = parsed_origin
+        full_path = f"{base_path}{path}"
+        client = _get_pooled_hindsight_client(origin)
         try:
-            response = urllib.request.urlopen(
-                request, timeout=self._config.timeout_seconds
-            )
-        except urllib.error.HTTPError as error:
-            if error.code not in allowed_statuses:
-                if error.code == 429 or 500 <= error.code <= 599:
-                    error.close()
-                    raise HindsightProjectionUnavailable(
-                        f"Hindsight {method} {path} is unavailable (HTTP {error.code})"
-                    ) from error
-                try:
-                    detail = error.read(2048).decode("utf-8", errors="replace")
-                except (TimeoutError, socket.timeout, OSError) as read_error:
-                    raise HindsightProjectionUnavailable(
-                        f"Hindsight {method} {path} is unavailable (HTTP {error.code})"
-                    ) from read_error
-                finally:
-                    error.close()
-                raise HindsightProjectionProtocolError(
-                    f"Hindsight {method} {path} returned HTTP {error.code}: {detail}"
-                ) from error
-            response = error
-        except (TimeoutError, socket.timeout, urllib.error.URLError) as error:
+            with client.stream(
+                method,
+                full_path,
+                content=data,
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                timeout=self._config.timeout_seconds,
+            ) as response:
+                status = int(response.status_code)
+                if (status >= 400 or 300 <= status <= 399) and status not in allowed_statuses:
+                    if status == 429 or 500 <= status <= 599:
+                        raise HindsightProjectionUnavailable(
+                            f"Hindsight {method} {path} is unavailable (HTTP {status})"
+                        )
+                    detail_buf = bytearray()
+                    for chunk in response.iter_bytes():
+                        remaining = 2048 - len(detail_buf)
+                        if remaining <= 0:
+                            break
+                        detail_buf.extend(chunk[:remaining])
+                    detail = bytes(detail_buf).decode("utf-8", errors="replace")
+                    raise HindsightProjectionProtocolError(
+                        f"Hindsight {method} {path} returned HTTP {status}: {detail}"
+                    )
+                buf = bytearray()
+                for chunk in response.iter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > _MAX_RESPONSE_BYTES:
+                        raise HindsightProjectionProtocolError("Hindsight response is too large")
+                raw = bytes(buf)
+        except (HindsightProjectionUnavailable, HindsightProjectionProtocolError):
+            raise
+        except (httpx.TimeoutException, httpx.HTTPError, TimeoutError, socket.timeout, OSError) as error:
             raise HindsightProjectionUnavailable(
                 f"Hindsight {method} {path} is unavailable"
             ) from error
-        try:
-            raw = response.read(_MAX_RESPONSE_BYTES + 1)
-        except (TimeoutError, socket.timeout, OSError) as error:
-            raise HindsightProjectionUnavailable(
-                f"Hindsight {method} {path} is unavailable"
-            ) from error
-        finally:
-            response.close()
-        if len(raw) > _MAX_RESPONSE_BYTES:
-            raise HindsightProjectionProtocolError("Hindsight response is too large")
         try:
             decoded = json.loads(raw.decode("utf-8")) if raw else {}
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -1164,7 +1241,7 @@ class HindsightMemoryEngine:
             raise HindsightProjectionProtocolError(
                 "Hindsight response must be a JSON object"
             )
-        return response.status, decoded
+        return status, decoded
 
     def health(self) -> dict[str, Any]:
         _, response = self._request("GET", "/health")
@@ -2877,4 +2954,5 @@ __all__ = [
     "HindsightProjectionReceipt",
     "HindsightProjectionUnavailable",
     "ProjectedRecall",
+    "hindsight_http_json_request",
 ]

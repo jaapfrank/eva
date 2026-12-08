@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 from heapq import nlargest
-import http.client
 import json
 import os
 from pathlib import Path
 import re
 import threading
 from typing import Any, Mapping
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
-from eva.data_paths import appliance_state_candidates
+from eva.adapters.projection.hindsight import hindsight_http_json_request
 from eva.operations.hermes_working_memory import HermesWorkingMemoryStore
 from eva.operations.mcp_plugins.common import read_private_json, slugify_id, utc_now_iso, write_private_json
+from eva.operations.personal_calendar_routes import _is_guest_mode
 
 
 class HouseholdToolsMixin:
@@ -33,19 +33,7 @@ class HouseholdToolsMixin:
     @staticmethod
     def _hindsight_kb_request(method: str, path: str, body: dict[str, Any] | None = None, *, timeout: float = 2.5) -> tuple[int, dict[str, Any]]:
         hs_url = (os.environ.get("EVA_HINDSIGHT_URL", "http://127.0.0.1:44672").strip() or "http://127.0.0.1:44672").rstrip("/")
-        parsed = urlsplit(hs_url)
-        conn = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port or 44672, timeout=timeout)
-        try:
-            raw_b = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-            hdrs = {"Accept": "application/json", **({"Content-Type": "application/json"} if raw_b is not None else {})}
-            conn.request(method.upper(), path, body=raw_b, headers=hdrs)
-            resp = conn.getresponse()
-            data = json.loads(resp.read(262_144).decode("utf-8", errors="replace") or "{}")
-            return resp.status, data if isinstance(data, dict) else {}
-        except Exception:
-            return 0, {}
-        finally:
-            conn.close()
+        return hindsight_http_json_request(hs_url, method, path, body, timeout=timeout, max_bytes=262_144)
 
     def _sync_unified_skills_index(self) -> None:
         try:
@@ -133,18 +121,30 @@ class HouseholdToolsMixin:
                         scored.append((sc, rec))
             scored.sort(key=lambda p: -p[0])
             res = [{"item_id": str(r.get("item_id") or ""), "titel": str(r.get("title") or ""), "categorie": str(r.get("category") or "overig"), "exacte_inhoud": str(r.get("content") or ""), "updated_at": str(r.get("updated_at") or "")} for _, r in scored[:6]]
+            hs_hits: list[dict[str, Any]] = []
+            if not self._is_guest_mode_active():
+                st_hs, hs_data = self._hindsight_kb_request(
+                    "POST", f"{bank_path}/memories/recall",
+                    {"query": query[:240], "budget": "low", "max_tokens": 512}, timeout=1.2,
+                )
+                seen_docs = {f"kb_{r['item_id']}" for r in res if r.get("item_id")}
+                if 200 <= st_hs < 300:
+                    for item in (hs_data.get("results") or [])[:8]:
+                        if not isinstance(item, dict):
+                            continue
+                        doc_id = str(item.get("document_id") or "")
+                        txt = str(item.get("text") or "").strip()
+                        if not txt or (doc_id and doc_id in seen_docs):
+                            continue
+                        hs_hits.append({"document_id": doc_id, "tekst": txt[:600], "bron": "hindsight"})
+                        if len(hs_hits) >= 5:
+                            break
             goals = self._search_connection_goals(query, limit=6)
-            return {"ok": True, "zoekvraag": query, "aantal_gevonden": len(res) + len(goals), "resultaten": res, "hindsight_knowledge_hits": [], "vervolgdoelen": goals}
+            return {"ok": True, "zoekvraag": query, "aantal_gevonden": len(res) + len(hs_hits) + len(goals), "resultaten": res, "hindsight_knowledge_hits": hs_hits, "vervolgdoelen": goals}
         return {"ok": False, "message_nl": f"Onbekende kennisbank-actie: {action}"}
 
     def _is_guest_mode_active(self) -> bool:
-        for st_p in appliance_state_candidates(self.runtime_root):
-            if st_p.is_file():
-                try:
-                    return bool(json.loads(st_p.read_text(encoding="utf-8")).get("guest_mode_active", False))
-                except Exception:
-                    pass
-        return False
+        return _is_guest_mode(self.runtime_root)
 
     def _search_connection_goals(self, query: str, *, limit: int = 10) -> list[dict[str, Any]]:
         # Tool placement or guest mode is not proof of a journal audience.
