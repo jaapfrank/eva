@@ -9343,7 +9343,7 @@ class ApplianceSetupService:
                         "applied_changes": [],
                         "conjure_panel": conjure_panel,
                         "conjure_preset": conjure_preset,
-                        "stage": self.living_stage_snapshot(base_origin=base_origin),
+                        "stage": None if payload.get("channel") == "🖥️ Wandscherm" else self.living_stage_snapshot(base_origin=base_origin),
                     }
                 )
                 if raw_text:
