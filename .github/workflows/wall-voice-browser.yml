@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/wall-voice-browser.yml'
       - 'development/tools/test_wall_voice_browser.py'
+      - 'development/evidence/product/subscription-voice-20261013/synthetic-eva.wav'
       - 'development/tools/test_stage_wake_browser.py'
       - 'src/eva/adapters/api/immersive_stage_html.py'
       - 'src/eva/adapters/api/dashboard_static/eva-voice.js'
@@ -33,7 +34,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - name: Play a synthetic first reply without opening a second microphone
+      - name: Play synthetic speech without opening a second microphone
         run: |
           export EVA_FIXTURE_CHROMIUM="$(command -v google-chrome)"
           test -x "$EVA_FIXTURE_CHROMIUM"
