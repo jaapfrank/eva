@@ -87,6 +87,8 @@ from eva.operations.appliance_mcp_gateway import (
 from eva.operations.appliance_foreground_work import ApplianceForegroundWork
 from eva.operations.appliance_stage_connections import has_linked_services
 from eva.operations.appliance_pocket_voice import PocketVoiceHandoff
+from eva.operations.wall_calendar_privacy import wall_calendar_privacy_active
+from eva.operations.wall_calendar_read import WallCalendarCoverage
 from eva.data_paths import configured_data_dir, wizard_codex_auth_file
 from eva.operations.appliance_realtime_voice import (
     current_codex_voice_call,
@@ -9403,13 +9405,15 @@ class ApplianceSetupService:
     def wall_as_default_kiosk(self) -> bool:
         return bool(self._wall_dashboard_store().load().get("wall_as_default_kiosk", False))
 
-    def wall_dashboard_snapshot(self, *, board_slug: str | None = None) -> dict[str, Any]:
+    def wall_dashboard_snapshot(self, *, board_slug: str | None = None, calendar_coverage: WallCalendarCoverage | None = None) -> dict[str, Any]:
         from eva.operations.wall_dashboard import build_wall_dashboard_snapshot
         from eva.operations.wall_dashboard_boards import WallBoardsRegistry
 
         reg = WallBoardsRegistry(self._model_providers_dir())
         eff_slug, store, boards_list, loaded_config = reg.snapshot_context(board_slug)
         state = self._load_state()
+        if calendar_coverage is not None and wall_calendar_privacy_active(self.runtime_root, self._model_providers_dir(), state, strict=True):
+            return {}
         ha_url = str(state["modules"]["smart_home"].get("url") or "").strip().rstrip("/")
         tok_path = self._secrets_dir() / "home-assistant-token"
         ha_requester = None
@@ -9423,7 +9427,7 @@ class ApplianceSetupService:
                 ha_requester = _ha_req
 
         installation_name = str(state["profile"].get("installation_name") or "Eva thuis")
-        snap = build_wall_dashboard_snapshot(store=store, loaded_config=loaded_config, family_board=self._integration_hub().get_family_board(), ha_requester=ha_requester, installation_name=installation_name, family_calendar_entity=state["modules"]["smart_home"].get("family_calendar_entity") or "")
+        snap = build_wall_dashboard_snapshot(store=store, loaded_config=loaded_config, family_board=self._integration_hub().get_family_board(), ha_requester=ha_requester, installation_name=installation_name, family_calendar_entity=state["modules"]["smart_home"].get("family_calendar_entity") or "", calendar_coverage=calendar_coverage)
         snap["active_board"] = eff_slug
         snap["boards"] = boards_list
         snap["server_boot_id"] = self._server_boot_id
@@ -9436,15 +9440,9 @@ class ApplianceSetupService:
         from eva.operations.doorbell_tts_ring import read_wall_proactive_alerts
 
         hub = self._integration_hub()
-        from eva.operations.ha_headless_pairing import is_headless_ha_blocked
-        guest_on = bool(state.get("guest_mode_active", False)) or is_headless_ha_blocked(self.runtime_root)
-        if not guest_on and os.name != "nt":
-            try:
-                from eva.application.holostage import HoloStageManager
-
-                guest_on = bool(HoloStageManager(self._model_providers_dir()).biometrics.is_privacy_shield_active()[0])
-            except Exception:
-                pass
+        guest_on = wall_calendar_privacy_active(self.runtime_root, self._model_providers_dir(), self._load_state() if calendar_coverage is not None else state, strict=calendar_coverage is not None)
+        if calendar_coverage is not None and guest_on:
+            return {}
         if guest_on:
             snap["events"], snap["family_board"], snap["automations"], snap["pending_connection"] = [], {}, [], None
             if isinstance(snap.get("home_assistant"), dict):

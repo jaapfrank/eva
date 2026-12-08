@@ -68,6 +68,94 @@ def test_same_home_assistant_appointment_as_wall_snapshot(tmp_path: Path) -> Non
     assert calls == ["/api/states", "/api/calendars/calendar.fixture"]
 
 
+def test_scoped_read_reuses_wizard_snapshot_and_obeys_privacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from datetime import timedelta
+    from functools import partial
+
+    from fastapi.testclient import TestClient
+
+    from eva.adapters.api.appliance_wizard import create_appliance_wizard_app
+    from eva.application.holostage import HoloStageManager
+    from eva.operations.appliance_setup import ApplianceSetupService
+
+    monkeypatch.delenv("EVA_DATA_DIR", raising=False)
+    service = ApplianceSetupService(
+        workspace=tmp_path / "wizard", runtime_root=tmp_path / "runtime",
+        repo_root=tmp_path / "repo", codex_auth_file=tmp_path / "auth.json",
+        dry_run_apply=True,
+    )
+    day = datetime.now().date() + timedelta(days=1)
+    rows = json.dumps([
+        {"summary": "Testconsult", "location": "Niet in spraak",
+         "start": {"date": day.isoformat()}, "end": {"date": (day + timedelta(days=1)).isoformat()}}
+    ]).encode()
+    calls: list[str] = []
+    engage_shield_during_io = False
+
+    def shield(active: bool) -> None:
+        HoloStageManager(service._model_providers_dir()).biometrics.set_manual_privacy_shield(active)
+
+    class HomeAssistant(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = urlsplit(self.path).path
+            calls.append(path)
+            body = {"/api/": b"{}", "/api/states": b'[{"entity_id":"calendar.gezin","state":"off"}]',
+                    "/api/calendars/calendar.gezin": rows}[path]
+            if engage_shield_during_io and path == "/api/calendars/calendar.gezin":
+                shield(True)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), HomeAssistant) as ha:
+        worker = Thread(target=ha.serve_forever, daemon=True)
+        worker.start()
+        try:
+            state = service._load_state()
+            state["modules"]["smart_home"].update(enabled=True, url=f"http://127.0.0.1:{ha.server_port}")
+            service._save_state(state)
+            # This file is a disposable fixture, not a live Home Assistant credential.
+            token = service._secrets_dir() / "home-assistant-token"
+            token.parent.mkdir(parents=True, exist_ok=True)
+            token.write_text("test-token", encoding="utf-8")
+            service.dry_run_apply = False
+            with TestClient(create_appliance_wizard_app(service), headers={"host": "127.0.0.1:8765",
+                            "origin": "http://127.0.0.1:8765"}, client=("127.0.0.1", 51000)) as client:
+                assert client.post("/internal/v1/appliance/pair-local", json={}).status_code == 204
+                visual = client.get("/internal/v1/appliance/wall-dashboard/snapshot")
+                assert visual.status_code == 200 and visual.json()["events"][0]["title"] == "Testconsult"
+                board = partial(service.wall_dashboard_snapshot, board_slug="gezin")
+                result = read_wall_calendar_day(
+                    lambda coverage: board(calendar_coverage=coverage), day=day, check_turn=lambda: True,
+                )
+                assert result["events"] == [{"title": "Testconsult", "all_day": True}]
+                assert calls == ["/api/", "/api/states", "/api/calendars/calendar.gezin",
+                                 "/api/states", "/api/calendars/calendar.gezin"]
+
+                calls.clear()
+                shield(True)
+                blocked = read_wall_calendar_day(
+                    lambda coverage: board(calendar_coverage=coverage), day=day, check_turn=lambda: True,
+                )
+                assert not blocked["ok"] and not calls
+
+                shield(False)
+                engage_shield_during_io = True
+                withdrawn = read_wall_calendar_day(
+                    lambda coverage: board(calendar_coverage=coverage), day=day, check_turn=lambda: True,
+                )
+                assert not withdrawn["ok"] and "events" not in withdrawn
+        finally:
+            ha.shutdown()
+            worker.join(timeout=3)
+
+
 def test_gate_denies_before_source_or_after_revocation() -> None:
     calls: list[str] = []
     state = iter((True, False))
