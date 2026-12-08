@@ -2379,30 +2379,29 @@ def test_missing_imported_legacy_source_does_not_invent_native_erasure(hindsight
 def test_transient_http_5xx_and_429_map_to_unavailable_while_4xx_remains_protocol_error(
     monkeypatch, code, expected_unavailable,
 ):
-    import io
-    import urllib.error
-    import urllib.request
+    from contextlib import contextmanager
+    from eva.adapters.projection import hindsight as hs_mod
     from eva.adapters.projection.hindsight import HindsightProjectionUnavailable
 
     closed = []
 
-    class _ErrBody(io.BytesIO):
-        def read(self, *args, **kwargs):
+    class _FakeResp:
+        status_code = code
+
+        def iter_bytes(self):
             if expected_unavailable:
                 raise TimeoutError("upstream stalled on 429/5xx body")
-            return super().read(*args, **kwargs)
+            yield b'{"detail":"private upstream diagnostic detail"}'
 
-        def close(self):
-            closed.append(True)
-            super().close()
+    class _FakeClient:
+        @contextmanager
+        def stream(self, *_args, **_kwargs):
+            try:
+                yield _FakeResp()
+            finally:
+                closed.append(True)
 
-    def raise_http_error(req, timeout=None):
-        body = _ErrBody(b'{"detail":"private upstream diagnostic detail"}')
-        err = urllib.error.HTTPError(req.full_url, code, "err", hdrs=None, fp=body)
-        err.close = body.close  # type: ignore[method-assign]
-        raise err
-
-    monkeypatch.setattr(urllib.request, "urlopen", raise_http_error)
+    monkeypatch.setattr(hs_mod, "_get_pooled_hindsight_client", lambda _origin: _FakeClient())
     engine = HindsightMemoryEngine(HindsightProjectionConfig("http://127.0.0.1:19999"))
     expected_exc = HindsightProjectionUnavailable if expected_unavailable else HindsightProjectionProtocolError
     with pytest.raises(expected_exc) as exc_info:
