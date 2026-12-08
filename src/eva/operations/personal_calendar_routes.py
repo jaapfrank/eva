@@ -82,6 +82,15 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 12742.0 * math.asin(min(1.0, math.sqrt(a)))
 
 
+def _fresh_geocode(bucket: Mapping[str, Any], location: str, now_ts: float) -> dict[str, Any] | None:
+    if len(location) < 2:
+        return None
+    hit = bucket.get(location.casefold())
+    if isinstance(hit, dict) and (now_ts - float(hit.get("ts", 0))) < 30 * 86400:
+        return dict(hit)
+    return None
+
+
 class TravelRouteProvider:
     """Cached €0 geocoding (Nominatim/Open-Meteo), OSRM routing (`auto`/`fiets`/`lopen`), and Open-Meteo weather."""
 
@@ -124,9 +133,9 @@ class TravelRouteProvider:
             return None
         key, now_ts = clean.casefold(), time_mod.time()
         with self._LOCK:
-            hit = self._load_cache()["geocode"].get(key)
-            if isinstance(hit, dict) and (now_ts - float(hit.get("ts", 0))) < 30 * 86400:
-                return dict(hit)
+            hit = _fresh_geocode(self._load_cache()["geocode"], clean, now_ts)
+            if hit is not None:
+                return hit
 
         result: dict[str, Any] | None = None
         q_nom = urllib_parse.urlencode({"q": clean, "format": "jsonv2", "limit": "1", "accept-language": "nl"})
@@ -168,11 +177,19 @@ class TravelRouteProvider:
 
         r_key, now_ts = f"{profile}:{orig_clean.casefold()}->{dest_clean.casefold()}", time_mod.time()
         with self._LOCK:
-            hit = self._load_cache()["routes"].get(r_key)
+            cache = self._load_cache()
+            hit = cache["routes"].get(r_key)
             if isinstance(hit, dict) and (now_ts - float(hit.get("ts", 0))) < 1200:
                 return dict(hit)
+            geo_ts = time_mod.time()
+            g_orig = _fresh_geocode(cache["geocode"], orig_clean, geo_ts)
+            g_dest = _fresh_geocode(cache["geocode"], dest_clean, geo_ts)
+        del cache  # The source call needs at most the two copied geocodes.
 
-        g_orig, g_dest = self.geocode(orig_clean), self.geocode(dest_clean)
+        if g_orig is None:
+            g_orig = self.geocode(orig_clean)
+        if g_dest is None:
+            g_dest = self.geocode(dest_clean)
         if not g_orig or not g_dest:
             return None
 

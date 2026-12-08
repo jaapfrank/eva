@@ -472,3 +472,61 @@ def test_reviewer_security_and_edge_case_regressions_192_193(tmp_path: Path) -> 
     back = reg.select_board("gezin")
     assert back["ok"] is True and back["navigate_url"] == "/wand?bord=gezin"
     assert client.get("/internal/v1/appliance/wall-dashboard/snapshot?bord=gezin").json()["active_board"] == "gezin"
+
+
+def test_new_route_shares_geocode_cache_read_but_merges_fresh_changes(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    from eva.operations import personal_calendar_routes as travel
+
+    now = 4_000_000.0
+    monkeypatch.setattr(travel.time_mod, "time", lambda: now)
+    data = {"geocode": {
+        "locatie een": {"lat": 52.0, "lon": 6.0, "label": "Locatie Een", "ts": now},
+        "locatie twee": {"lat": 52.1, "lon": 6.1, "label": "Locatie Twee", "ts": now},
+    }, "routes": {}, "weather": {}}
+    cache_path = tmp_path / "travel-route-cache.json"
+    cache_path.write_text(json.dumps(data), encoding="utf-8")
+    calls = []
+
+    def fixture(url):
+        calls.append(url)
+        assert "router.project-osrm.org/route/v1/driving/6.0,52.0;6.1,52.1?" in url
+        current = json.loads(cache_path.read_text(encoding="utf-8"))
+        current["weather"]["other"] = {"ts": now, "available": True}
+        cache_path.write_text(json.dumps(current), encoding="utf-8")
+        return {"routes": [{"duration": 900, "distance": 13800}]}
+
+    provider = TravelRouteProvider(tmp_path, http_get_json=fixture)
+    with patch.object(provider, "_load_cache", wraps=provider._load_cache) as reads:
+        route = provider.estimate_route(" locatie   een ", "Locatie Twee")
+        assert route is not None and route["duration_min"] == 15
+        assert reads.call_count == 2 and len(calls) == 1
+        assert json.loads(cache_path.read_text(encoding="utf-8"))["weather"]["other"]["available"]
+        reads.reset_mock()
+        assert provider.estimate_route("locatie een", "locatie twee") == route
+        assert reads.call_count == 1 and len(calls) == 1
+
+
+def test_new_route_refreshes_expired_geocode_through_existing_provider(tmp_path, monkeypatch):
+    from eva.operations import personal_calendar_routes as travel
+
+    now = 4_000_000.0
+    monkeypatch.setattr(travel.time_mod, "time", lambda: now)
+    data = {"geocode": {
+        "locatie een": {"lat": 52.0, "lon": 6.0, "label": "Locatie Een", "ts": now},
+        "locatie twee": {"lat": 40.1, "lon": 2.1, "label": "Oud", "ts": now - 30 * 86400},
+    }}
+    (tmp_path / "travel-route-cache.json").write_text(json.dumps(data), encoding="utf-8")
+    calls = []
+
+    def fixture(url):
+        calls.append(url)
+        if "nominatim" in url:
+            assert "Locatie+Twee" in url
+            return [{"lat": "52.1", "lon": "6.1", "name": "Nieuw"}]
+        assert "router.project-osrm.org/route/v1/driving/6.0,52.0;6.1,52.1?" in url
+        return {"routes": [{"duration": 900, "distance": 13800}]}
+
+    route = TravelRouteProvider(tmp_path, http_get_json=fixture).estimate_route("Locatie Een", "Locatie Twee")
+    assert route is not None and route["destination"] == "Nieuw"
+    assert len(calls) == 2
