@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 import http.client
 from pathlib import Path
 import ssl
@@ -37,7 +38,9 @@ class VaultServicesMixin:
     _exec_smb_service: Any
     _exec_ssh_service: Any
 
-    def _sanitize_services_unlocked(self, services: dict[str, Any], *, preferred_sid: str = "") -> tuple[dict[str, Any], bool]:
+    def _sanitize_services_unlocked(
+        self, services: dict[str, Any], *, preferred_sid: str = "", vault_keys: Collection[str] | None = None,
+    ) -> tuple[dict[str, Any], bool]:
         changed = False
         cleaned: dict[str, dict[str, Any]] = {}
         for sid, cfg in services.items():
@@ -60,13 +63,14 @@ class VaultServicesMixin:
             u_norm = str(item.get("base_url") or "").strip().lower().rstrip("/")
             if u_norm:
                 by_ep.setdefault((str(item.get("service_kind") or ""), u_norm), []).append(sid)
-        try:
-            vkeys = set(self.vault.list_metadata().keys())
-        except Exception:
-            vkeys = set()
+        if vault_keys is None:
+            try:
+                vault_keys = set(self.vault.list_metadata())
+            except Exception:
+                vault_keys = set()
         for sids in by_ep.values():
             if len(sids) > 1:
-                keeper = next((s for s in sids if s == preferred_sid), next((s for s in sids if cleaned[s].get("verified")), next((s for s in sids if s in vkeys), sids[-1])))
+                keeper = next((s for s in sids if s == preferred_sid), next((s for s in sids if cleaned[s].get("verified")), next((s for s in sids if s in vault_keys), sids[-1])))
                 for s in sids:
                     if s != keeper and not cleaned[s].get("verified"):
                         cleaned.pop(s, None)
@@ -76,10 +80,12 @@ class VaultServicesMixin:
     def list_services(self) -> list[dict[str, Any]]:
         with self._lock:
             raw = read_private_json(self.services_file, {"services": {}})
-            services, migrated = self._sanitize_services_unlocked(dict(raw.get("services") or {}))
+            vmeta = self.vault.list_metadata()
+            services, migrated = self._sanitize_services_unlocked(
+                dict(raw.get("services") or {}), vault_keys=vmeta.keys(),
+            )
             if migrated:
                 write_private_json(self.services_file, {"services": services})
-        vmeta = self.vault.list_metadata()
         return [
             {
                 "service_id": sid, "title": str(cfg.get("title") or sid), "service_kind": str(cfg.get("service_kind") or "rest_api"),
