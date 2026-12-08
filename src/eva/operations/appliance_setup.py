@@ -9343,16 +9343,12 @@ class ApplianceSetupService:
                     owner_authenticated=True,
                 )
                 if status_code != 200 or isinstance(stream_or_bytes, bytes):
-                    out = self.handle_living_turn(payload, base_origin=base_origin, _stream_task_id=stream_task_id)
+                    # An unconfirmed reply is not proof that Core never received the request.
+                    reply = "Ik heb geen bevestigd antwoord ontvangen. Ik heb het verzoek niet opnieuw verstuurd."
                     if stream_task_id:
-                        self._integration_hub().finish_task_entry(
-                            stream_task_id,
-                            status="completed",
-                            outcome=str(out.get("reply_text") or ""),
-                        )
-                    if out.get("reply_text"):
-                        q.put({"type": "speech_clause", "text": out["reply_text"]})
-                    q.put({"type": "final", **out})
+                        self._integration_hub().finish_task_entry(stream_task_id, status="failed", outcome=reply)
+                    q.put({"type": "speech_clause", "text": reply})
+                    q.put({"type": "final", "ok": False, "reply_text": reply, "applied_changes": []})
                     return
 
                 chunker = SentenceBoundaryChunker(first_clause_min_words=4, steady_min_words=8)

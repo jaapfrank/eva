@@ -3744,3 +3744,49 @@ def test_spoken_turn_does_not_build_a_screen_before_calling_core(
         _CURRENT_CODEX_VOICE_CALL.reset(token)
     assert trace == [("core", utterance, audience)]
     assert not svc._stage_broadcast_events
+
+
+@pytest.mark.parametrize("unconfirmed_status", (200, 503))
+def test_paired_text_turn_does_not_resubmit_an_unconfirmed_core_request(
+    tmp_path, monkeypatch, unconfirmed_status,
+):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    calls = []
+
+    class Core(BaseHTTPRequestHandler):
+        def do_POST(self):
+            calls.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            payload = b'{"detail":"unconfirmed test result"}'
+            self.send_response(unconfirmed_status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Core) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            svc = _service(tmp_path)
+            svc.core_base_url = f"http://127.0.0.1:{server.server_port}"
+            client = _paired_client(svc)
+            svc.dry_run_apply = False  # Exercise the normal stream without installer daemons.
+            (svc._secrets_dir() / "dashboard-token").write_text("test-dashboard-token-0123456789-42")
+            monkeypatch.setattr(svc, "_runtime_health", lambda: {
+                "core_alive": True, "core_ready": True, "dashboard_ready": True, "model_ready": True,
+            })
+            monkeypatch.setattr(svc._fastpath, "try_fast_conversational_turn", lambda *a, **k: None)
+            prompt = "Neem ik vanmiddag een paraplu mee?"
+            response = client.post("/internal/v1/appliance/living/turn-stream", json={"text": prompt})
+            assert response.status_code == 200
+            events = [json.loads(line) for line in response.text.splitlines()]
+            assert calls == [("/internal/v1/dashboard/conversation/respond", {"text": prompt})]
+            assert [e["type"] for e in events] == ["speech_clause", "final"]
+            assert events[-1]["ok"] is False
+            assert "geen bevestigd antwoord" in events[-1]["reply_text"]
+            assert not events[-1]["applied_changes"]
+        finally:
+            server.shutdown()
+            thread.join(5)
