@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import http.client
+import importlib
 import json
 import logging
 import math
@@ -22,6 +24,7 @@ from functools import lru_cache
 from pathlib import Path
 import re
 import socket
+import ssl
 import tempfile
 import threading
 import time
@@ -30,8 +33,6 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Protocol
-
-import httpx
 
 from eva.application.memory import (
     ConversationMemoryDocument,
@@ -55,7 +56,28 @@ _RECALL_QUERY_TOKEN_LIMIT = 500
 _RECALL_ENCODING_URL = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
 
 _HS_POOL_LOCK = threading.Lock()
-_HS_SHARED_CLIENT: httpx.Client | None = None
+_HS_SHARED_CLIENT: Any | None = None
+_HS_HTTPX_MOD: Any | None = None
+_HS_HTTPX_LOADED = False
+
+
+def _load_httpx_module() -> Any | None:
+    global _HS_HTTPX_MOD, _HS_HTTPX_LOADED
+    if _HS_HTTPX_LOADED:
+        return _HS_HTTPX_MOD
+    with _HS_POOL_LOCK:
+        if _HS_HTTPX_LOADED:
+            return _HS_HTTPX_MOD
+        try:
+            for mod_name in ("httpx", "httpx2"):
+                try:
+                    _HS_HTTPX_MOD = importlib.import_module(mod_name)
+                    return _HS_HTTPX_MOD
+                except Exception:
+                    continue
+            return None
+        finally:
+            _HS_HTTPX_LOADED = True
 
 
 def _parse_hindsight_origin(base_url: str) -> tuple[str, str] | None:
@@ -82,20 +104,49 @@ def _parse_hindsight_origin(base_url: str) -> tuple[str, str] | None:
     return f"{parsed.scheme}://{host_fmt}:{port}", parsed.path.rstrip("/")
 
 
-def _get_pooled_hindsight_client(_origin: str = "") -> httpx.Client:
-    """Return one process-wide keep-alive `httpx.Client` (httpcore pools per-origin safely with zero eviction race)."""
+def _get_pooled_hindsight_client(_origin: str = "") -> Any | None:
+    """Return one process-wide keep-alive `httpx`/`httpx2` Client (per-origin pooling, zero eviction race)."""
     global _HS_SHARED_CLIENT
     client = _HS_SHARED_CLIENT
     if client is not None:
         return client
+    httpx_mod = _load_httpx_module()
+    if httpx_mod is None:
+        return None
     with _HS_POOL_LOCK:
         if _HS_SHARED_CLIENT is None:
-            _HS_SHARED_CLIENT = httpx.Client(
+            _HS_SHARED_CLIENT = httpx_mod.Client(
                 follow_redirects=False,
                 trust_env=False,
-                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=45.0),
+                limits=httpx_mod.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=45.0),
             )
         return _HS_SHARED_CLIENT
+
+
+def _stdlib_hindsight_request(
+    origin: str,
+    full_path: str,
+    method: str,
+    headers: dict[str, str],
+    raw_body: bytes | None,
+    timeout: float,
+    max_bytes: int,
+) -> tuple[int, bytes]:
+    parsed = urllib.parse.urlsplit(origin)
+    is_https = parsed.scheme == "https"
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if is_https else 80)
+    conn = (
+        http.client.HTTPSConnection(host, port=port, timeout=timeout, context=ssl.create_default_context())
+        if is_https
+        else http.client.HTTPConnection(host, port=port, timeout=timeout)
+    )
+    try:
+        conn.request(method.upper(), full_path, body=raw_body, headers=headers)
+        resp = conn.getresponse()
+        return int(resp.status), resp.read(max_bytes + 1)
+    finally:
+        conn.close()
 
 
 def hindsight_http_json_request(
@@ -114,7 +165,8 @@ def hindsight_http_json_request(
     if not isinstance(path, str) or not path.startswith("/") or any(bad in path for bad in ("..", "\\", "\r", "\n", "\x00")):
         return 0, {}
     origin, base_path = parsed_origin
-    full_url = f"{origin}{base_path}{path}"
+    full_path = f"{base_path}{path}"
+    full_url = f"{origin}{full_path}"
     headers: dict[str, str] = {"Accept": "application/json"}
     try:
         raw_body: bytes | None = None
@@ -122,17 +174,23 @@ def hindsight_http_json_request(
             raw_body = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
         client = _get_pooled_hindsight_client(origin)
-        with client.stream(method.upper(), full_url, content=raw_body, headers=headers, timeout=timeout) as resp:
-            status = int(resp.status_code)
-            if 300 <= status <= 399:
-                return 0, {}
-            buf = bytearray()
-            for chunk in resp.iter_bytes():
-                buf.extend(chunk)
-                if len(buf) > max_bytes:
+        if client is not None:
+            with client.stream(method.upper(), full_url, content=raw_body, headers=headers, timeout=timeout) as resp:
+                status = int(resp.status_code)
+                if 300 <= status <= 399:
                     return 0, {}
-            decoded = json.loads(bytes(buf).decode("utf-8")) if buf else {}
-            return status, decoded if isinstance(decoded, dict) else {}
+                buf = bytearray()
+                for chunk in resp.iter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        return 0, {}
+                raw_out = bytes(buf)
+        else:
+            status, raw_out = _stdlib_hindsight_request(origin, full_path, method, headers, raw_body, timeout, max_bytes)
+            if 300 <= status <= 399 or len(raw_out) > max_bytes:
+                return 0, {}
+        decoded = json.loads(raw_out.decode("utf-8")) if raw_out else {}
+        return status, decoded if isinstance(decoded, dict) else {}
     except Exception:
         return 0, {}
 _RECALL_ENCODING_SHA256 = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
@@ -1192,41 +1250,63 @@ class HindsightMemoryEngine:
         if parsed_origin is None:
             raise HindsightProjectionProtocolError("Hindsight base URL is invalid")
         origin, base_path = parsed_origin
-        full_url = f"{origin}{base_path}{path}"
+        full_path = f"{base_path}{path}"
+        full_url = f"{origin}{full_path}"
+        req_headers = {"Content-Type": "application/json", "Accept": "application/json"}
         client = _get_pooled_hindsight_client(origin)
+        httpx_mod = _load_httpx_module()
+        net_errors: tuple[type[BaseException], ...] = (TimeoutError, socket.timeout, OSError, http.client.HTTPException)
+        if httpx_mod is not None:
+            net_errors = (*net_errors, httpx_mod.TimeoutException, httpx_mod.HTTPError)
         try:
-            with client.stream(
-                method,
-                full_url,
-                content=data,
-                headers={"Content-Type": "application/json", "Accept": "application/json"},
-                timeout=self._config.timeout_seconds,
-            ) as response:
-                status = int(response.status_code)
+            if client is not None:
+                with client.stream(
+                    method,
+                    full_url,
+                    content=data,
+                    headers=req_headers,
+                    timeout=self._config.timeout_seconds,
+                ) as response:
+                    status = int(response.status_code)
+                    if (status >= 400 or 300 <= status <= 399) and status not in allowed_statuses:
+                        if status == 429 or 500 <= status <= 599:
+                            raise HindsightProjectionUnavailable(
+                                f"Hindsight {method} {path} is unavailable (HTTP {status})"
+                            )
+                        detail_buf = bytearray()
+                        for chunk in response.iter_bytes():
+                            remaining = 2048 - len(detail_buf)
+                            if remaining <= 0:
+                                break
+                            detail_buf.extend(chunk[:remaining])
+                        detail = bytes(detail_buf).decode("utf-8", errors="replace")
+                        raise HindsightProjectionProtocolError(
+                            f"Hindsight {method} {path} returned HTTP {status}: {detail}"
+                        )
+                    buf = bytearray()
+                    for chunk in response.iter_bytes():
+                        buf.extend(chunk)
+                        if len(buf) > _MAX_RESPONSE_BYTES:
+                            raise HindsightProjectionProtocolError("Hindsight response is too large")
+                    raw = bytes(buf)
+            else:
+                status, raw = _stdlib_hindsight_request(
+                    origin, full_path, method, req_headers, data, self._config.timeout_seconds, _MAX_RESPONSE_BYTES
+                )
                 if (status >= 400 or 300 <= status <= 399) and status not in allowed_statuses:
                     if status == 429 or 500 <= status <= 599:
                         raise HindsightProjectionUnavailable(
                             f"Hindsight {method} {path} is unavailable (HTTP {status})"
                         )
-                    detail_buf = bytearray()
-                    for chunk in response.iter_bytes():
-                        remaining = 2048 - len(detail_buf)
-                        if remaining <= 0:
-                            break
-                        detail_buf.extend(chunk[:remaining])
-                    detail = bytes(detail_buf).decode("utf-8", errors="replace")
+                    detail = raw[:2048].decode("utf-8", errors="replace")
                     raise HindsightProjectionProtocolError(
                         f"Hindsight {method} {path} returned HTTP {status}: {detail}"
                     )
-                buf = bytearray()
-                for chunk in response.iter_bytes():
-                    buf.extend(chunk)
-                    if len(buf) > _MAX_RESPONSE_BYTES:
-                        raise HindsightProjectionProtocolError("Hindsight response is too large")
-                raw = bytes(buf)
+                if len(raw) > _MAX_RESPONSE_BYTES:
+                    raise HindsightProjectionProtocolError("Hindsight response is too large")
         except (HindsightProjectionUnavailable, HindsightProjectionProtocolError):
             raise
-        except (httpx.TimeoutException, httpx.HTTPError, TimeoutError, socket.timeout, OSError) as error:
+        except net_errors as error:
             raise HindsightProjectionUnavailable(
                 f"Hindsight {method} {path} is unavailable"
             ) from error
