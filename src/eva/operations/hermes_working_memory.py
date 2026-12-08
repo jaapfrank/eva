@@ -35,6 +35,7 @@ MAX_SKILL_MARKDOWN_CHARS = 8000
 MAX_SKILLS_COUNT = 64
 
 _SKILL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
+SKILL_ID_RE = _SKILL_ID_RE
 _SECRET_PATTERNS = (
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
     re.compile(r"\b(?:ghp_|gho_|github_pat_)[A-Za-z0-9_]{20,}"),
@@ -84,8 +85,20 @@ _STOPWORDS_NL = frozenset(
 
 _MTIME_CACHE_LOCK = threading.Lock()
 _MTIME_CACHE: dict[str, tuple[int, int, Any]] = {}
+_DROPIN_SKILLS_CACHE: dict[
+    str,
+    tuple[tuple[int, tuple[tuple[str, int, int], ...]], dict[str, dict[str, Any]]],
+] = {}
 _MAX_FRONTMATTER_BYTES = 2048
 _FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+
+
+def _clone_skill_meta(meta: Mapping[str, Any]) -> dict[str, Any]:
+    cloned = dict(meta)
+    trigs = cloned.get("triggers")
+    if isinstance(trigs, list):
+        cloned["triggers"] = list(trigs)
+    return cloned
 
 
 def parse_skill_md_frontmatter(raw_md: str) -> tuple[dict[str, Any], str]:
@@ -99,6 +112,9 @@ def parse_skill_md_frontmatter(raw_md: str) -> tuple[dict[str, Any], str]:
     if len(raw_yaml.encode("utf-8", errors="ignore")) > _MAX_FRONTMATTER_BYTES:
         return {}, body
     try:
+        for tok in yaml.scan(raw_yaml, Loader=yaml.SafeLoader):
+            if isinstance(tok, (yaml.AnchorToken, yaml.AliasToken)):
+                return {}, body
         parsed = yaml.safe_load(raw_yaml)
     except Exception:
         return {}, body
@@ -150,6 +166,29 @@ def _slugify_skill_id(raw: str) -> str:
 
 def _contains_raw_secret(text: str) -> bool:
     return any(pat.search(text) for pat in _SECRET_PATTERNS)
+
+
+def _mapping_contains_raw_secret(value: Any, *, _depth: int = 0) -> bool:
+    if _depth > 6:
+        return False
+    if isinstance(value, str):
+        return _contains_raw_secret(value)
+    if isinstance(value, Mapping):
+        return any(
+            (isinstance(k, str) and _contains_raw_secret(k))
+            or _mapping_contains_raw_secret(v, _depth=_depth + 1)
+            for k, v in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_mapping_contains_raw_secret(item, _depth=_depth + 1) for item in value)
+    return False
+
+
+def _skill_doc_contains_raw_secret(raw_text: str, fm: Mapping[str, Any] | None = None) -> bool:
+    if _contains_raw_secret(raw_text):
+        return True
+    parsed_fm = fm if fm is not None else parse_skill_md_frontmatter(raw_text)[0]
+    return bool(parsed_fm and _mapping_contains_raw_secret(parsed_fm))
 
 
 def _ensure_private_dir(path: Path) -> Path:
@@ -605,14 +644,16 @@ class HermesWorkingMemoryStore:
             dir_st.st_mtime_ns,
             tuple((name, mtime_ns, size) for name, _, mtime_ns, size in subdirs),
         )
-        cache_key = f"dropin_skills:{self.skills_dir}"
+        cache_key = str(self.skills_dir)
         with _MTIME_CACHE_LOCK:
-            cached = _MTIME_CACHE.get(cache_key)
-            if cached is not None and cached[0] == dir_st.st_mtime_ns and cached[1] == hash(sig):
-                return {k: dict(v) for k, v in cached[2].items()}
+            cached = _DROPIN_SKILLS_CACHE.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                return {k: _clone_skill_meta(v) for k, v in cached[1].items()}
 
         discovered: dict[str, dict[str, Any]] = {}
-        for sid, skill_md, mtime_ns, _size in subdirs[:MAX_SKILLS_COUNT]:
+        for sid, skill_md, mtime_ns, _size in subdirs:
+            if len(discovered) >= MAX_SKILLS_COUNT:
+                break
             try:
                 raw_text = skill_md.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
@@ -622,9 +663,13 @@ class HermesWorkingMemoryStore:
             if _contains_raw_secret(raw_text):
                 continue
             fm, body = parse_skill_md_frontmatter(raw_text)
-            raw_title = str(fm.get("title") or fm.get("name") or sid).strip()
+            if _skill_doc_contains_raw_secret(raw_text, fm):
+                continue
+            title_cand = fm.get("title") if isinstance(fm.get("title"), str) else None
+            name_cand = fm.get("name") if isinstance(fm.get("name"), str) else None
+            raw_title = (title_cand or name_cand or sid).strip()
             clean_title = re.sub(r"\s+", " ", raw_title)[:100] or sid
-            raw_desc = str(fm.get("description") or "").strip()
+            raw_desc = fm.get("description").strip() if isinstance(fm.get("description"), str) else ""
             if not raw_desc:
                 first_line = next((ln.lstrip("# ").strip() for ln in body.splitlines() if ln.strip()), clean_title)
                 raw_desc = first_line
@@ -632,7 +677,7 @@ class HermesWorkingMemoryStore:
             raw_trigs = fm.get("triggers")
             trigs: list[str] = []
             if isinstance(raw_trigs, list):
-                trigs = [str(t).strip().lower()[:60] for t in raw_trigs[:10] if str(t).strip()]
+                trigs = [t.strip().lower()[:60] for t in raw_trigs[:10] if isinstance(t, str) and t.strip()]
             elif isinstance(raw_trigs, str):
                 trigs = [t.strip().lower()[:60] for t in re.split(r"[,;\n]+", raw_trigs) if t.strip()][:10]
             if not trigs:
@@ -640,6 +685,12 @@ class HermesWorkingMemoryStore:
                     w for w in re.split(r"\W+", f"{clean_title} {clean_summary}".lower())
                     if len(w) >= 3 and w not in _STOPWORDS_NL
                 ][:5]
+            if (
+                _contains_raw_secret(clean_title)
+                or _contains_raw_secret(clean_summary)
+                or any(_contains_raw_secret(t) for t in trigs)
+            ):
+                continue
             ver_raw = fm.get("version", 1)
             version = int(ver_raw) if isinstance(ver_raw, int) and not isinstance(ver_raw, bool) and ver_raw >= 1 else 1
             updated_iso = datetime.fromtimestamp(mtime_ns / 1_000_000_000, tz=UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -656,21 +707,37 @@ class HermesWorkingMemoryStore:
             }
 
         with _MTIME_CACHE_LOCK:
-            if len(_MTIME_CACHE) >= 256:
-                _MTIME_CACHE.clear()
-            _MTIME_CACHE[cache_key] = (dir_st.st_mtime_ns, hash(sig), {k: dict(v) for k, v in discovered.items()})
+            if len(_DROPIN_SKILLS_CACHE) >= 64:
+                _DROPIN_SKILLS_CACHE.clear()
+            _DROPIN_SKILLS_CACHE[cache_key] = (sig, {k: _clone_skill_meta(v) for k, v in discovered.items()})
         return discovered
 
-    def _load_skills_index(self) -> dict[str, dict[str, Any]]:
+    def _read_persisted_skills_index(self) -> dict[str, dict[str, Any]]:
         raw = read_json_mtime_cached(self.skills_index_file)
         out: dict[str, dict[str, Any]] = {}
         if isinstance(raw, dict):
             skills_raw = raw.get("skills")
             if isinstance(skills_raw, dict):
                 for sid, meta in skills_raw.items():
-                    if isinstance(sid, str) and _SKILL_ID_RE.match(sid) and isinstance(meta, dict):
-                        out[sid] = dict(meta)
-        for sid, meta in self._discover_dropin_skill_dirs().items():
+                    if isinstance(sid, str) and _SKILL_ID_RE.fullmatch(sid) and isinstance(meta, dict):
+                        out[sid] = _clone_skill_meta(meta)
+        return out
+
+    def _load_skills_index(self) -> dict[str, dict[str, Any]]:
+        persisted = self._read_persisted_skills_index()
+        discovered = self._discover_dropin_skill_dirs()
+        out: dict[str, dict[str, Any]] = {}
+        for sid, meta in persisted.items():
+            if meta.get("source") == "dropin_skill_md":
+                live_dropin = discovered.get(sid)
+                if live_dropin is None:
+                    continue
+                refreshed = _clone_skill_meta(live_dropin)
+                refreshed["usage_count"] = int(meta.get("usage_count") or 0)
+                out[sid] = refreshed
+            else:
+                out[sid] = meta
+        for sid, meta in discovered.items():
             if sid not in out and len(out) < MAX_SKILLS_COUNT:
                 out[sid] = meta
         return out
@@ -728,16 +795,20 @@ class HermesWorkingMemoryStore:
                 "ok": False,
                 "message_nl": f"Skill-inhoud is te groot ({len(clean_md)}/{MAX_SKILL_MARKDOWN_CHARS} tekens). Houd het recept compact.",
             }
-        if _contains_raw_secret(clean_md) or _contains_raw_secret(clean_summary):
-            return {
-                "ok": False,
-                "message_nl": "Geweigerd: sla geen ruwe wachtwoorden of API-sleutels op in een skill (verwijs naar het kluis-ID).",
-            }
-
         if isinstance(triggers, str):
             raw_trigs = [t.strip() for t in re.split(r"[,;\n]+", triggers) if t.strip()]
         else:
             raw_trigs = [str(t).strip() for t in triggers if str(t).strip()]
+        if (
+            _skill_doc_contains_raw_secret(clean_md)
+            or _contains_raw_secret(clean_summary)
+            or _contains_raw_secret(clean_title)
+            or any(_contains_raw_secret(t) for t in raw_trigs)
+        ):
+            return {
+                "ok": False,
+                "message_nl": "Geweigerd: sla geen ruwe wachtwoorden of API-sleutels op in een skill (verwijs naar het kluis-ID).",
+            }
         norm_trigs: list[str] = []
         seen_t: set[str] = set()
         for t in raw_trigs[:10]:
@@ -760,10 +831,14 @@ class HermesWorkingMemoryStore:
             usage_count = int(prev.get("usage_count") or 0) if isinstance(prev, dict) else 0
             now_iso = _utc_now_iso()
 
+            if self.skills_dir.is_symlink():
+                return {"ok": False, "message_nl": "Geweigerd: skills-map is een symlink."}
             skill_folder = self.skills_dir / sid
-            if skill_folder.is_symlink():
-                return {"ok": False, "message_nl": f"Geweigerd: skill-map '{sid}' is een symlink."}
+            if skill_folder.is_symlink() or (skill_folder.exists() and not skill_folder.is_dir()):
+                return {"ok": False, "message_nl": f"Geweigerd: skill-map '{sid}' is geen reguliere map."}
             md_path = skill_folder / "SKILL.md"
+            if md_path.is_symlink() or (md_path.exists() and not md_path.is_file()):
+                return {"ok": False, "message_nl": f"Geweigerd: skill-bestand '{sid}/SKILL.md' is een symlink of ongeldig."}
             full_doc = format_skill_md(
                 skill_id=sid,
                 title=clean_title,
@@ -772,6 +847,11 @@ class HermesWorkingMemoryStore:
                 version=version,
                 body_md=clean_md,
             )
+            if _skill_doc_contains_raw_secret(full_doc):
+                return {
+                    "ok": False,
+                    "message_nl": "Geweigerd: sla geen ruwe wachtwoorden of API-sleutels op in een skill (verwijs naar het kluis-ID).",
+                }
             if len(full_doc) > MAX_SKILL_MARKDOWN_CHARS:
                 return {
                     "ok": False,
@@ -792,8 +872,9 @@ class HermesWorkingMemoryStore:
                 "updated_at": now_iso,
                 "format": "agentskills_v1",
             }
-            skills_map[sid] = meta
-            self._save_skills_index_unlocked(skills_map)
+            persisted = self._read_persisted_skills_index()
+            persisted[sid] = meta
+            self._save_skills_index_unlocked(persisted)
 
         verb = "bijgewerkt naar v" + str(version) if version > 1 else "opgeslagen"
         msg = f"Herbruikbare skill '{clean_title}' (`{sid}`) {verb}."
@@ -825,13 +906,14 @@ class HermesWorkingMemoryStore:
             sid = str(meta["skill_id"])
             md_path = self._resolve_skill_md_path(sid)
             content = (read_text_mtime_cached(md_path) or "") if md_path is not None else ""
-            if _contains_raw_secret(content):
+            if _skill_doc_contains_raw_secret(content):
                 return {"ok": False, "message_nl": f"Skill '{sid}' bevat een ruw geheim en wordt niet geladen."}
             if bump_usage:
-                meta = dict(meta)
+                meta = _clone_skill_meta(meta)
                 meta["usage_count"] = int(meta.get("usage_count") or 0) + 1
-                skills_map[sid] = meta
-                self._save_skills_index_unlocked(skills_map)
+                persisted = self._read_persisted_skills_index()
+                persisted[sid] = meta
+                self._save_skills_index_unlocked(persisted)
         return {
             "ok": True,
             "skill": meta,
@@ -848,7 +930,10 @@ class HermesWorkingMemoryStore:
             if target_id not in skills_map:
                 return {"ok": False, "message_nl": f"Skill '{skill_id}' bestaat niet."}
             removed = skills_map.pop(target_id)
-            self._save_skills_index_unlocked(skills_map)
+            persisted = self._read_persisted_skills_index()
+            if target_id in persisted:
+                persisted.pop(target_id)
+                self._save_skills_index_unlocked(persisted)
             legacy_flat = self.skills_dir / f"{target_id}.md"
             if not legacy_flat.is_symlink():
                 legacy_flat.unlink(missing_ok=True)
@@ -955,7 +1040,7 @@ class HermesWorkingMemoryStore:
             if md_path is None:
                 continue
             md = (read_text_mtime_cached(md_path) or "").strip()
-            if not md or _contains_raw_secret(md):
+            if not md or _skill_doc_contains_raw_secret(md):
                 continue
             results.append(
                 {
