@@ -3284,7 +3284,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if (stateText) $('eva-subtitle').textContent = stateText;
     }
 
-    async function stopRealtimeLiveCall(reasonMsg = null, { keepIntent = false } = {}) {
+    async function stopRealtimeLiveCall(reasonMsg = null, { keepIntent = false, resumeWake = true } = {}) {
       if (!keepIntent) {
         userIntendedLiveCall = false;
         liveReconnectAttempts = 0;
@@ -3316,8 +3316,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           } catch (_e) {}
         }
         if (sess.wire && sess.wire === sharedVoiceWire) {
-          // Close the live mic WebRTC wire cleanly so the hardware microphone releases immediately;
-          // the next typed reply pre-warms passive sharedVoiceWire in parallel with Eva's exact same voice.
           closeUnifiedVoiceWire();
         } else {
           try { sess.dc?.close(); } catch (_e) {}
@@ -3347,18 +3345,22 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           try { t.stop(); } catch (_e) {}
         }
       }
-      // Automatically return to zero-cost local "Hé Eva" watch when sentinel mode is enabled!
-      if (!keepIntent && wakeSentinelEnabled) {
+      if (!keepIntent && resumeWake && wakeSentinelEnabled) {
         setTimeout(() => {
           if (!liveCallSession && wakeSentinelEnabled) armWakeSentinelCapture();
         }, 350);
       }
     }
 
+    function stopLostPrivatePocket(sess) {
+      if (liveCallSession !== sess || sess?.privatePocket !== true) return false;
+      stopRealtimeLiveCall('Privéverbinding weggevallen. Tik op de microfoon om opnieuw privé te verbinden.', { resumeWake: false });
+      return true;
+    }
+
     function scheduleLiveCallReconnect() {
-      if (!userIntendedLiveCall) return;
+      if (!userIntendedLiveCall || stopLostPrivatePocket(liveCallSession)) return;
       if (liveReconnectAttempts >= 1 && liveCallSession) {
-        // After 1 WebRTC retry on UDP/NAT-restricted networks, switch seamlessly to Continuous Hybrid HTTPS Voice!
         startHybridContinuousVoiceSession(liveCallSession);
         return;
       }
@@ -3698,7 +3700,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     }
 
     function startHybridContinuousVoiceSession(sess, reason = '') {
-      if (!sess || liveCallSession !== sess) return;
+      if (!sess || liveCallSession !== sess || stopLostPrivatePocket(sess)) return;
       if (sess.connectTimer) { clearTimeout(sess.connectTimer); sess.connectTimer = null; }
       sharedVoiceWireFailed = true;
       sharedVoiceWireRetryAfter = Date.now() + 20000;
@@ -3746,7 +3748,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         }
       };
 
-      // Engine B: 100% Local Offline Dutch Vosk STT over WebAudio VAD (works on Ubuntu Chromium, Firefox, Brave & offline LAN!)
       const startLocalVoskVoiceLoop = () => {
         if (liveCallSession !== sess || sess.voskFallbackActive) return;
         sess.voskFallbackActive = true;
@@ -3900,7 +3901,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           const code = String(ev?.error || '');
           if (code === 'no-speech' || code === 'aborted') return;
           srErrorCount += 1;
-          // Ubuntu Chromium / Brave / offline browsers reject Google SpeechRecognition with network/service-not-allowed!
           if (['network', 'service-not-allowed', 'language-not-supported', 'audio-capture'].includes(code) || srErrorCount >= 2) {
             startLocalVoskVoiceLoop();
           }
