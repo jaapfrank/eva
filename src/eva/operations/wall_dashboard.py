@@ -17,12 +17,13 @@ import secrets
 import threading
 import urllib.parse
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from eva.adapters.connectors.home_assistant_family_calendar import configured_family_calendar_entity
 from eva.operations.installer_identity_storage import atomic_write_private
+from eva.operations.wall_calendar_read import WallCalendarCoverage
 
 WALL_DASHBOARD_CONTRACT = "EvaWallDashboardConfig/v1"
 
@@ -697,11 +698,16 @@ def build_wall_dashboard_snapshot(
     now_local: datetime | None = None,
     family_calendar_entity: str | None = None,
     loaded_config: dict[str, Any] | None = None,
+    calendar_coverage: WallCalendarCoverage | None = None,
 ) -> dict[str, Any]:
     """Aggregate config, family board, and live Home Assistant calendar/weather/home widgets."""
     cfg = store.load() if loaded_config is None else loaded_config
     now_dt = now_local or datetime.now()
     today_str = now_dt.strftime("%Y-%m-%d")
+    if calendar_coverage is not None:
+        calendar_coverage.first = now_dt.date() - timedelta(days=1)
+        calendar_coverage.last = now_dt.date() + timedelta(days=14)
+        calendar_coverage.sources = calendar_coverage.complete_sources = 0
     window_start = (now_dt - timedelta(days=1)).strftime("%Y-%m-%dT00:00:00")
     window_end = (now_dt + timedelta(days=14)).strftime("%Y-%m-%dT23:59:59")
 
@@ -833,6 +839,8 @@ def build_wall_dashboard_snapshot(
                             if entity and entity not in cal_entities_to_fetch:
                                 cal_entities_to_fetch.append(entity)
 
+                    if calendar_coverage is not None:
+                        calendar_coverage.sources = len(cal_entities_to_fetch)
                     qs = urllib.parse.urlencode({"start": window_start, "end": window_end})
                     palette = ("#38BDF8", "#F472B6", "#34D399", "#FBBF24", "#A78BFA")
                     for idx, cal_eid in enumerate(cal_entities_to_fetch):
@@ -855,14 +863,22 @@ def build_wall_dashboard_snapshot(
                                 if linked_member
                                 else palette[idx % len(palette)]
                             )
+                            complete = len(c_items) <= 40
                             for c_ev in c_items[:40]:
                                 if not isinstance(c_ev, Mapping):
+                                    complete = False
                                     continue
                                 ev_date, start_t, all_day = _parse_ha_calendar_time(c_ev.get("start"))
                                 _, end_t, _ = _parse_ha_calendar_time(c_ev.get("end"))
                                 summary = str(c_ev.get("summary") or "").strip()
                                 if not ev_date or not summary:
+                                    complete = False
                                     continue
+                                if complete and calendar_coverage is not None:
+                                    try:
+                                        complete = date.fromisoformat(ev_date).isoformat() == ev_date
+                                    except ValueError:
+                                        complete = False
                                 events.append(
                                     {
                                         "id": f"ha_{_slugify(cal_eid)}_{ev_date}_{_slugify(summary)[:12]}",
@@ -878,6 +894,8 @@ def build_wall_dashboard_snapshot(
                                         "source": "home_assistant",
                                     }
                                 )
+                            if complete and calendar_coverage is not None:
+                                calendar_coverage.complete_sources += 1
                         except Exception:
                             continue
         except Exception:

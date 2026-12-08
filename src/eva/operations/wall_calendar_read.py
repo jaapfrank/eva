@@ -6,6 +6,7 @@ check. This module does not authenticate a speaker or grant a model authority.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import date
 import re
 from typing import Any
@@ -14,8 +15,25 @@ _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 _MAX_EVENTS = 5
 
 
+@dataclass
+class WallCalendarCoverage:
+    """Optional internal evidence, not part of the public wall snapshot."""
+
+    first: date | None = None
+    last: date | None = None
+    sources: int = 0
+    complete_sources: int = 0
+
+    def covers(self, day: date) -> bool:
+        return bool(
+            self.sources and self.sources == self.complete_sources
+            and self.first is not None and self.last is not None
+            and self.first <= day <= self.last
+        )
+
+
 def read_wall_calendar_day(
-    read_projection: Callable[[], Mapping[str, Any]],
+    read_projection: Callable[[WallCalendarCoverage], Mapping[str, Any]],
     *,
     day: date,
     check_turn: Callable[[], bool],
@@ -24,7 +42,8 @@ def read_wall_calendar_day(
     if type(day) is not date or not check_turn():
         return {"ok": False, "reason": "wall_calendar_not_authorized"}
 
-    board = read_projection()
+    coverage = WallCalendarCoverage()
+    board = read_projection(coverage)
     if not check_turn():
         return {"ok": False, "reason": "wall_calendar_not_authorized"}
 
@@ -58,12 +77,13 @@ def read_wall_calendar_day(
         if len(events) > _MAX_EVENTS:
             break
 
-    if not events:
-        # The wall treats a failed calendar request as no rows, so absence
-        # from this projection cannot prove that the Home Assistant day is empty.
+    complete = coverage.covers(day)
+    if not events and not complete:
+        # Missing rows could also be a failed read, a capped feed or an
+        # out-of-window date. Only fresh coverage can confirm an empty day.
         return {"ok": False, "reason": "wall_calendar_no_confirmed_rows"}
 
     return {
         "ok": True, "local_date": local_day, "events": events[:_MAX_EVENTS],
-        "truncated": len(events) > _MAX_EVENTS,
+        "truncated": len(events) > _MAX_EVENTS, "complete": complete,
     }
