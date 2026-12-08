@@ -4198,3 +4198,42 @@ def test_stage_turn_reads_service_registry_only_for_connection_options(tmp_path,
         finally:
             server.shutdown()
             worker.join(5)
+
+
+def test_idle_proactive_poll_does_not_read_task_ledger(tmp_path, monkeypatch):
+    from time import time
+
+    svc = _service(tmp_path)
+    client = _paired_client(svc)
+    hub = svc._integration_hub()
+    task = hub.start_task_entry(prompt="Synthetische bestaande taak")
+    step, _ = hub.begin_task_step(task_id=task, tool_name="fixture", arguments={})
+    assert step
+    reads = []
+    original = hub.get_task_ledger
+
+    def counted_ledger(*, stage_only=False):
+        reads.append(stage_only)
+        return original(stage_only=stage_only)
+
+    monkeypatch.setattr(hub, "get_task_ledger", counted_ledger)
+    since = int(time() * 1000) - 1000
+    svc._append_stage_broadcast_event({"id": "test-notification", "text": "Testmelding staat klaar."})
+
+    def poll():
+        response = client.post("/internal/v1/appliance/living/proactive/poll", json={"since_ms": since})
+        assert response.status_code == 200 and "Synthetische bestaande taak" not in response.text
+        result = response.json()
+        assert [x["id"] for x in result["messages"]] == ["test-notification"]
+        return result["active_work"]
+
+    idle = {"running": False, "elapsed_s": 0, "label": "", "latest_step": ""}
+    assert poll() == poll() == idle
+    ongoing = svc._foreground_work.begin()
+    try:
+        active = poll()
+        assert active["running"] is True and active["latest_step"] == "Stap 1"
+    finally:
+        svc._foreground_work.finish(ongoing)
+    assert poll() == idle
+    assert reads == [True]

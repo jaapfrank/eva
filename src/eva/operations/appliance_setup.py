@@ -9431,7 +9431,7 @@ class ApplianceSetupService:
         active_age = self._foreground_work.age()
         latest_step_now = ""
         try:
-            led_now = self._integration_hub().get_task_ledger(stage_only=True)
+            led_now = self._integration_hub().get_task_ledger(stage_only=True) if active_age is not None else {}
             act_rec = next((x for x in (led_now.get("items") or []) if x.get("status") == "running"), None)
             if act_rec and act_rec.get("steps"):
                 latest_step_now = str(act_rec["steps"][-1].get("label") or "")
