@@ -679,9 +679,10 @@ def build_wall_dashboard_snapshot(
     installation_name: str = "Eva thuis",
     now_local: datetime | None = None,
     family_calendar_entity: str | None = None,
+    loaded_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Aggregate config, family board, and live Home Assistant calendar/weather/home widgets."""
-    cfg = store.load()
+    cfg = store.load() if loaded_config is None else loaded_config
     now_dt = now_local or datetime.now()
     today_str = now_dt.strftime("%Y-%m-%d")
     window_start = (now_dt - timedelta(days=1)).strftime("%Y-%m-%dT00:00:00")

@@ -134,10 +134,10 @@ class WallBoardsRegistry:
         self.boards_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         return s, WallDashboardStore(self.boards_dir / f"{s}.json")
 
-    def list_boards(self) -> tuple[str, list[dict[str, Any]]]:
+    def list_boards(self, *, main_config: Mapping[str, Any] | None = None) -> tuple[str, list[dict[str, Any]]]:
         with self._LOCK:
             idx = self._load_index_unlocked()
-        main_cfg = WallDashboardStore(self.mp_dir / "wall-dashboard-config.json").load()
+        main_cfg = main_config if main_config is not None else self.store_for_slug("gezin")[1].load()
         out = [{"slug": "gezin", "title": str(main_cfg.get("title") or "Gezinsbord"), "theme": str(main_cfg.get("theme") or "midnight-glass")}]
         seen = {"gezin"}
         for b in idx["boards"]:
@@ -148,6 +148,19 @@ class WallBoardsRegistry:
             out.append({"slug": sl, "title": str(b.get("title") or sl.title())[:48], "theme": str(b.get("theme") or "midnight-glass")})
         active = idx["active_slug"] if idx["active_slug"] in seen else "gezin"
         return active, out
+
+    def snapshot_context(
+        self, slug: str | None,
+    ) -> tuple[str, WallDashboardStore, list[dict[str, Any]], dict[str, Any] | None]:
+        """Reuse the default board config for its chooser row and visible snapshot."""
+        _, family_store = self.store_for_slug("gezin")
+        family_cfg = family_store.load()
+        active_slug, boards = self.list_boards(main_config=family_cfg)
+        selected = clean_board_slug(slug or active_slug)
+        if selected == "gezin":
+            return selected, family_store, boards, family_cfg
+        _, store = self.store_for_slug(selected)
+        return selected, store, boards, None
 
     def create_or_update_board(
         self,

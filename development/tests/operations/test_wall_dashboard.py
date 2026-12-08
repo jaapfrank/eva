@@ -610,3 +610,55 @@ def test_slice1_unified_eva_dashboard_aliases_voice_context_and_cross_channel_ph
     snap_out = receipt.output["snapshot"]
     assert isinstance(snap_out, dict)
     assert sent_photos == [("555001", f"{snap_out['snapshot_id']}.jpg", 12)]
+
+
+def test_wall_snapshot_loads_each_board_config_once(tmp_path, monkeypatch):
+    from collections import Counter
+
+    from eva.operations.wall_dashboard_boards import WallBoardsRegistry
+    from tests.api.test_appliance_wizard import _paired_client, _service
+
+    svc = _service(tmp_path)
+    client = _paired_client(svc)
+    registry = WallBoardsRegistry(svc._model_providers_dir())
+    _, main_store = registry.store_for_slug("gezin")
+    main_store.update_config({"title": "Gezinsbord test", "theme": "warm-linen"})
+    registry.create_or_update_board(slug_or_title="testkamer", title="Kamerbord test", theme="forest-burrow")
+    assert registry.select_board("gezin")["ok"]
+
+    loads = []
+    load_original = WallDashboardStore.load
+
+    def counted_load(store):
+        loads.append(store.config_path.name)
+        return load_original(store)
+
+    monkeypatch.setattr(WallDashboardStore, "load", counted_load)
+    path = "/internal/v1/appliance/wall-dashboard/snapshot"
+    expected_reads = []
+
+    def get_snapshot(board=""):
+        loads.clear()
+        resp = client.get(path, params={"bord": board} if board else {})
+        assert resp.status_code == 200
+        expected_reads.append(Counter(loads))
+        return resp.json()
+
+    main = get_snapshot()
+    assert main["active_board"] == "gezin"
+    assert main["config"]["title"] == "Gezinsbord test"
+    assert next(b for b in main["boards"] if b["slug"] == "gezin")["theme"] == "warm-linen"
+    room = get_snapshot("testkamer")
+    assert room["active_board"] == "testkamer"
+    assert room["config"]["title"] == "Kamerbord test"
+    assert next(b for b in room["boards"] if b["slug"] == "gezin")["title"] == "Gezinsbord test"
+
+    main_store.update_config({"title": "Gezinsbord nieuw"})
+    fresh = get_snapshot()
+    assert fresh["config"]["title"] == "Gezinsbord nieuw"
+    assert next(b for b in fresh["boards"] if b["slug"] == "gezin")["title"] == "Gezinsbord nieuw"
+    assert expected_reads == [
+        Counter({"wall-dashboard-config.json": 1}),
+        Counter({"wall-dashboard-config.json": 1, "testkamer.json": 1}),
+        Counter({"wall-dashboard-config.json": 1}),
+    ]
