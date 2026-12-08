@@ -302,3 +302,38 @@ def test_paired_wall_snapshot_never_reads_owner_only_work(tmp_path: Path, monkey
         rows = response.json()["live_tasks"]["items"]
         assert [(row["task_id"], row["prompt"]) for row in rows] == [(visible, "Opdracht")]
     assert private_reads == []
+
+
+def test_stage_and_wall_only_project_displayed_rows_without_losing_active_count(tmp_path: Path) -> None:
+    import time
+    from unittest.mock import patch
+
+    from eva.operations.mcp_plugins import task_ledger as ledger
+
+    service = _service(tmp_path)
+    client = _paired_client(service)
+    hub = service._integration_hub()
+    now = int(time.time() * 1000)
+    ids = [f"tsk_{now}_{i:06x}" for i in range(24)]
+    ids[18] = "tsk_bg_hidden"
+    ledger.write_private_json(hub.task_ledger_file, {"tasks": [
+        {"task_id": task_id, "status": "completed" if i < 18 else "running",
+         "started_epoch_ms": now - i, "updated_epoch_ms": now,
+         "steps": [{"state": "done"}] * 16, "prompt": "not for the shared screen"}
+        for i, task_id in enumerate(ids)
+    ]})
+    before = hub.task_ledger_file.read_bytes()
+
+    for segment, key, expected_running in (
+        ("living/state", "tasks", 0), ("wall-dashboard/snapshot", "live_tasks", 5),
+    ):
+        with patch.object(ledger, "_stage_status", wraps=ledger._stage_status) as project:
+            response = client.get("/internal/v1/appliance/" + segment)
+        assert response.status_code == 200 and project.call_count == 18
+        tasks = response.json()[key]
+        assert tasks["active_count"] == expected_running
+        assert [item["task_id"] for item in tasks["items"]] == ids[:18]
+        assert all(len(item["steps"]) == 16 for item in tasks["items"])
+        assert "not for the shared screen" not in response.text
+    assert hub.get_task_ledger()["active_count"] == 6
+    assert hub.task_ledger_file.read_bytes() == before

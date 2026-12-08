@@ -193,9 +193,13 @@ class TaskLedgerMixin:
         for rec in tasks:
             if stage_only and (not _visible_on_stage(rec) or rec.get("task_id") == exclude_task_id):
                 continue
-            item = dict(rec)
-            if item.get("status") == "running":
+            running = rec.get("status") == "running"
+            if running:
                 active_cnt += 1
+            if len(enriched) >= 18:
+                continue
+            item = dict(rec)
+            if running:
                 item["elapsed_s"] = max(1, int(round((now_ms - int(item.get("started_epoch_ms") or now_ms)) / 1000.0)))
             else:
                 item["elapsed_s"] = item.get("duration_s") or 0
@@ -205,4 +209,4 @@ class TaskLedgerMixin:
                 enriched.append(_stage_status(item, elapsed, now_ms))
             else:
                 enriched.append(item)
-        return {"active_count": active_cnt, "items": enriched[:18]}
+        return {"active_count": active_cnt, "items": enriched}
