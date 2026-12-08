@@ -373,10 +373,14 @@ class SleepTimeConsolidator:
         removed = 0
         kept: dict[str, Any] = {}
         for sid, meta in skills_map.items():
-            if not isinstance(sid, str) or not isinstance(meta, dict):
+            if not isinstance(sid, str) or not isinstance(meta, dict) or "/" in sid or "\\" in sid or ".." in sid:
                 removed += 1
                 continue
-            if not (skills_dir / f"{sid}.md").is_file():
+            skill_md = skills_dir / sid / "SKILL.md"
+            legacy_md = skills_dir / f"{sid}.md"
+            has_skill_md = not (skills_dir / sid).is_symlink() and not skill_md.is_symlink() and skill_md.is_file()
+            has_legacy_md = not legacy_md.is_symlink() and legacy_md.is_file()
+            if not (has_skill_md or has_legacy_md):
                 removed += 1
                 continue
             kept[sid] = meta
