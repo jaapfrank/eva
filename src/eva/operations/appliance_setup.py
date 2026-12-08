@@ -85,6 +85,7 @@ from eva.operations.appliance_mcp_gateway import (
     ensure_gateway_runtime_files,
 )
 from eva.operations.appliance_foreground_work import ApplianceForegroundWork
+from eva.operations.appliance_stage_connections import has_linked_services
 from eva.operations.appliance_pocket_voice import PocketVoiceHandoff
 from eva.data_paths import configured_data_dir, wizard_codex_auth_file
 from eva.operations.appliance_realtime_voice import (
@@ -7439,8 +7440,6 @@ class ApplianceSetupService:
             # Detect Smart Home / Universal Integrations (UniFi, Protect, Calendar, Email, etc.) / Wizard
             low_txt = raw_text.lower()
             hub_turn = self._integration_hub()
-            existing_sids = {s["service_id"] for s in hub_turn.list_services() if s.get("has_credential")}
-            existing_kinds = {s["service_kind"] for s in hub_turn.list_services() if s.get("has_credential")}
             wants_connect = any(
                 w in low_txt
                 for w in (
@@ -7478,7 +7477,7 @@ class ApplianceSetupService:
                     and "protect" in low_txt
                     and any(w in low_txt for w in ("netwerk", "network", "wifi", "wi-fi"))
                 ):
-                    if "unifi_network" not in existing_kinds or "unifi_protect" not in existing_kinds:
+                    if not has_linked_services(hub_turn.list_services(), "unifi_network", "unifi_protect"):
                         u_det = self._probe_local_unifi_cached()
                         hub_turn.record_connection_request(
                             {
@@ -7496,7 +7495,7 @@ class ApplianceSetupService:
                         conjure_panel = "integrations"
                         conjure_preset = "unifi_network"
                 elif wants_connect and ("unifi protect" in low_txt or ("protect" in low_txt and "camera" in low_txt)):
-                    if "unifi_protect" not in existing_kinds and "unifi_protect" not in existing_sids:
+                    if not has_linked_services(hub_turn.list_services(), "unifi_protect", include_ids=True):
                         u_det = self._probe_local_unifi_cached()
                         hub_turn.record_connection_request(
                             {
@@ -7511,7 +7510,7 @@ class ApplianceSetupService:
                         conjure_panel = "integrations"
                         conjure_preset = "unifi_protect"
                 elif wants_connect and "unifi" in low_txt:
-                    if "unifi_network" not in existing_kinds and "unifi_network" not in existing_sids:
+                    if not has_linked_services(hub_turn.list_services(), "unifi_network", include_ids=True):
                         u_det = self._probe_local_unifi_cached()
                         hub_turn.record_connection_request(
                             {
@@ -7528,7 +7527,7 @@ class ApplianceSetupService:
                 elif wants_connect and any(
                     kw in low_txt for kw in ("agenda", "caldav", "kalender", "icloud agenda", "google calendar")
                 ):
-                    if "calendar" not in existing_kinds:
+                    if not has_linked_services(hub_turn.list_services(), "calendar"):
                         hub_turn.record_connection_request(
                             {
                                 "service_id": "gezins_agenda",
@@ -7542,7 +7541,7 @@ class ApplianceSetupService:
                         conjure_panel = "integrations"
                         conjure_preset = "calendar"
                 elif wants_connect and any(kw in low_txt for kw in ("e-mail", "email", "mailbox", "imap", "gmail")):
-                    if "email" not in existing_kinds:
+                    if not has_linked_services(hub_turn.list_services(), "email"):
                         hub_turn.record_connection_request(
                             {
                                 "service_id": "eigen_email",
