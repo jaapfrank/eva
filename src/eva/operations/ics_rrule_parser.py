@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import calendar
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import UTC, date, datetime, time, timedelta
+from heapq import nsmallest
 import re
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -259,38 +260,41 @@ def parse_ics_events(
             }
         )
 
-    events: list[tuple[datetime, dict[str, Any]]] = []
-    for item in parsed_blocks:
-        dt_start, all_day, duration, uid = item["dt_start"], item["all_day"], item["duration"], item["uid"]
-        starts = _expand_rrule_starts(dt_start, item["rrule"], window_start=win_start - duration, window_end=win_end, default_zone=zone) if (item["rrule"] and not item["is_override"]) else [dt_start.astimezone(zone)]
-        for occ_start in starts:
-            occ_end = occ_start + duration
-            if (occ_end <= now_local and not all_day) or occ_start >= win_end or occ_end <= win_start:
-                continue
-            slot_key = occ_start.date().isoformat() if all_day else occ_start.isoformat()
-            if slot_key in item["exdates"] or (not item["is_override"] and (uid, slot_key) in overridden_slots):
-                continue
-            s_iso = occ_start.date().isoformat() if all_day else occ_start.isoformat()
-            e_iso = occ_end.date().isoformat() if all_day else occ_end.isoformat()
-            events.append(
-                (
-                    occ_start,
-                    {
-                        "uid": uid,
-                        "summary": item["summary"],
-                        "location": item["location"],
-                        "start": s_iso,
-                        "start_iso": s_iso,
-                        "end_iso": e_iso,
-                        "date": occ_start.strftime("%Y-%m-%d"),
-                        "start_time": "" if all_day else occ_start.strftime("%H:%M"),
-                        "end_time": "" if all_day else occ_end.strftime("%H:%M"),
-                        "all_day": all_day,
-                    },
-                )
+    def eligible_slots() -> Iterator[tuple[datetime, datetime, str, dict[str, Any]]]:
+        for item in parsed_blocks:
+            dt_start, all_day, duration = item["dt_start"], item["all_day"], item["duration"]
+            starts = (
+                _expand_rrule_starts(dt_start, item["rrule"], window_start=win_start - duration,
+                    window_end=win_end, default_zone=zone)
+                if item["rrule"] and not item["is_override"] else [dt_start.astimezone(zone)]
             )
-    events.sort(key=lambda pair: pair[0])
-    return [row for _, row in events[: max(1, min(120, int(limit)))]]
+            for occ_start in starts:
+                occ_end = occ_start + duration
+                if (occ_end <= now_local and not all_day) or occ_start >= win_end or occ_end <= win_start:
+                    continue
+                slot_key = occ_start.date().isoformat() if all_day else occ_start.isoformat()
+                if slot_key in item["exdates"] or (not item["is_override"] and (item["uid"], slot_key) in overridden_slots):
+                    continue
+                yield occ_start, occ_end, slot_key, item
+
+    # Stable ties preserve feed order; serialize only the bounded result.
+    selected = nsmallest(max(1, min(120, int(limit))), eligible_slots(), key=lambda slot: slot[0])
+    events: list[dict[str, Any]] = []
+    for occ_start, occ_end, s_iso, item in selected:
+        all_day = item["all_day"]
+        events.append({
+            "uid": item["uid"],
+            "summary": item["summary"],
+            "location": item["location"],
+            "start": s_iso,
+            "start_iso": s_iso,
+            "end_iso": occ_end.date().isoformat() if all_day else occ_end.isoformat(),
+            "date": occ_start.strftime("%Y-%m-%d"),
+            "start_time": "" if all_day else occ_start.strftime("%H:%M"),
+            "end_time": "" if all_day else occ_end.strftime("%H:%M"),
+            "all_day": all_day,
+        })
+    return events
 
 
 __all__ = ["DEFAULT_TZ_NAME", "_safe_zone", "parse_ics_events"]
