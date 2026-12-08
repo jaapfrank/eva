@@ -23,7 +23,7 @@ from pathlib import Path
 import re
 import tempfile
 import threading
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 MAX_ENV_CARD_CHARS = 1200
 MAX_ENV_CARD_ITEMS = 12
@@ -529,7 +529,10 @@ class HermesWorkingMemoryStore:
         _atomic_write_private_bytes(self.skills_index_file, encoded)
 
     def list_skills(self) -> list[dict[str, Any]]:
-        skills_map = self._load_skills_index()
+        return self._listed_skills(self._load_skills_index())
+
+    @staticmethod
+    def _listed_skills(skills_map: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         rows = sorted(
             skills_map.values(),
             key=lambda x: str(x.get("updated_at") or ""),
@@ -679,8 +682,8 @@ class HermesWorkingMemoryStore:
         msg = f"Skill '{removed.get('title', target_id)}' verwijderd."
         return {"ok": True, "removed_skill_id": target_id, "summary_nl": msg, "message_nl": msg}
 
-    def compact_catalog_line(self, *, max_skills: int = 14) -> str:
-        skills = self.list_skills()[:max_skills]
+    @staticmethod
+    def _compact_catalog_line(skills: list[dict[str, Any]]) -> str:
         if not skills:
             return ""
         parts = []
@@ -693,12 +696,27 @@ class HermesWorkingMemoryStore:
             + " ; ".join(parts)
         )
 
+    def iter_prompt_skill_lines(self, query_text: str) -> Iterator[str]:
+        """Use one index snapshot for the catalog and this turn's on-demand matches."""
+        skills_map = self._load_skills_index()
+        catalog = self._compact_catalog_line(self._listed_skills(skills_map)[:12])
+        if catalog:
+            yield catalog
+        for match in self.match_skills_for_text(
+            query_text, limit=2, max_chars_per_skill=1500, _skills_map=skills_map,
+        ):
+            yield (
+                f"On-demand geladen eigen Skill '{match['title']}' (`{match['skill_id']}`, v{match['version']} — pas dit eerder bewezen recept direct toe):\n"
+                + str(match["content_md"])
+            )
+
     def match_skills_for_text(
         self,
         query_text: str,
         *,
         limit: int = 2,
         max_chars_per_skill: int = 1600,
+        _skills_map: dict[str, dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """Fast `<0.2ms` mtime-cached trigger matcher; loads `.md` ONLY for genuinely matching skills."""
         q_low = (query_text or "").strip().lower()
@@ -712,7 +730,7 @@ class HermesWorkingMemoryStore:
         if not q_tokens:
             return []
 
-        skills_map = self._load_skills_index()
+        skills_map = self._load_skills_index() if _skills_map is None else _skills_map
         if not skills_map:
             return []
 
