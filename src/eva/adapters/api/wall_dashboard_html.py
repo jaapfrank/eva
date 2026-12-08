@@ -1073,8 +1073,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       await waitForEvaOnlineAndReload(line);
     }
   }
-
-  async function fetchSnapshot(silent = false) {
+  let passiveSnapshotPending = false;
+  async function fetchSnapshot(silent = false, passive = false) {
+    if (passive && passiveSnapshotPending) return;
+    if (passive) passiveSnapshotPending = true;
     try {
       const snapQs = activeBoardQuery ? `?bord=${encodeURIComponent(activeBoardQuery)}` : '';
       const res = await fetch('/internal/v1/appliance/wall-dashboard/snapshot' + snapQs, { credentials: 'same-origin' });
@@ -1104,12 +1106,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       renderAll();
       renderLiveWorkPanel();
     } catch (_err) {
-      if (!silent) {
-        $('eva-voice-status').textContent = 'Verbinding even kwijt — automatisch opnieuw proberen…';
-      }
+      if (!silent) $('eva-voice-status').textContent = 'Verbinding even kwijt — automatisch opnieuw proberen…';
+    } finally {
+      if (passive) passiveSnapshotPending = false;
     }
   }
-
   function renderPendingVaultModal() {
     const pend = snapshot && snapshot.pending_connection;
     const modal = $('vault-modal');
@@ -2733,7 +2734,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
   let dismissedWorkTaskId = '';
   let liveWorkFastPollTimer = null;
-
   function renderLiveWorkPanel() {
     const panel = $('eva-live-work');
     if (!panel || !snapshot || !snapshot.live_tasks) return;
@@ -2792,7 +2792,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
 
     if (running && !liveWorkFastPollTimer) {
-      liveWorkFastPollTimer = setInterval(() => fetchSnapshot(true), 2000);
+      liveWorkFastPollTimer = setInterval(() => fetchSnapshot(true, true), 2000);
     } else if (!running && liveWorkFastPollTimer) {
       clearInterval(liveWorkFastPollTimer);
       liveWorkFastPollTimer = null;
@@ -2922,8 +2922,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   };
   /* Boot */
   updateClock(); setInterval(updateClock, 1000);
-  fetchSnapshot(false).then(() => { wakeEnabled = !isEmbeddedWall && snapshot?.config?.wake_word_enabled !== false; if (wakeEnabled) startWakeWordSentinel(); });
-  setInterval(() => fetchSnapshot(true), 8000);
+  fetchSnapshot(false, true).then(() => { wakeEnabled = !isEmbeddedWall && snapshot?.config?.wake_word_enabled !== false; if (wakeEnabled) startWakeWordSentinel(); });
+  setInterval(() => { if (!liveWorkFastPollTimer) fetchSnapshot(true, true); }, 8000);
 })();
 </script>
 </body>
