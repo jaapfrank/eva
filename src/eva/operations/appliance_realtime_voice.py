@@ -14,6 +14,7 @@ from __future__ import annotations
 import atexit
 import asyncio
 from collections import OrderedDict
+from concurrent.futures import Future
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -95,6 +96,8 @@ VALID_REALTIME_MODELS = {m["model_id"]: m for m in REALTIME_MODEL_CATALOG}
 
 _NEURAL_TTS_CACHE_LOCK = threading.Lock()
 _NEURAL_TTS_CACHE: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
+_NEURAL_TTS_IN_FLIGHT: dict[tuple[str, str], Future[tuple[bytes, str] | None]] = {}
+_NEURAL_TTS_JOIN_TIMEOUT_S = 1.0
 _MAX_TTS_CACHE_ITEMS = 72
 
 _PERSON_CARD_VOICE_CACHE_LOCK = threading.Lock()
@@ -277,12 +280,46 @@ def synthesize_neural_dutch_mp3(
         return None
     full_key = " ".join(chunks_txt)
     cache_key = f"{primary_voice}:{full_key}"
+    flight_key = (cache_key, lang_profile.code)
     with _NEURAL_TTS_CACHE_LOCK:
         cached = _NEURAL_TTS_CACHE.get(cache_key)
         if cached is not None:
             _NEURAL_TTS_CACHE.move_to_end(cache_key)
             return cached
+        flight = _NEURAL_TTS_IN_FLIGHT.get(flight_key)
+        lead = flight is None
+        if flight is None:
+            flight = Future[tuple[bytes, str] | None]()
+            _NEURAL_TTS_IN_FLIGHT[flight_key] = flight
 
+    if not lead:
+        # Reuse a quick match without making a slow or failed request a dependency.
+        try:
+            shared = flight.result(timeout=_NEURAL_TTS_JOIN_TIMEOUT_S)
+        except TimeoutError:
+            shared = None
+        if shared is not None:
+            return shared
+
+    result = None
+    try:
+        result = _render_neural_dutch_audio(chunks_txt, primary_voice, lang_profile)
+        if result is not None and len(result[0]) <= 512_000:
+            with _NEURAL_TTS_CACHE_LOCK:
+                _NEURAL_TTS_CACHE[cache_key] = result
+                while len(_NEURAL_TTS_CACHE) > _MAX_TTS_CACHE_ITEMS:
+                    _NEURAL_TTS_CACHE.popitem(last=False)
+        return result
+    finally:
+        if lead:
+            with _NEURAL_TTS_CACHE_LOCK:
+                flight.set_result(result)
+                _NEURAL_TTS_IN_FLIGHT.pop(flight_key, None)
+
+
+def _render_neural_dutch_audio(
+    chunks_txt: list[str], primary_voice: str, lang_profile: LanguageProfile,
+) -> tuple[bytes, str] | None:
     audio_bytes = b""
     mime_type = "audio/mpeg"
     try:
@@ -315,7 +352,7 @@ def synthesize_neural_dutch_mp3(
         try:
             from eva.operations.sherpa_speaker_bridge import synthesize_ha_local_tts_fallback
 
-            local_res = synthesize_ha_local_tts_fallback(full_key, language=lang_profile.code)
+            local_res = synthesize_ha_local_tts_fallback(" ".join(chunks_txt), language=lang_profile.code)
             if local_res is not None and len(local_res[0]) >= 256:
                 audio_bytes, mime_type = local_res
         except Exception:
@@ -324,13 +361,7 @@ def synthesize_neural_dutch_mp3(
     if len(audio_bytes) < 256:
         return None
 
-    result = (audio_bytes, mime_type)
-    with _NEURAL_TTS_CACHE_LOCK:
-        if len(audio_bytes) <= 512_000:
-            _NEURAL_TTS_CACHE[cache_key] = result
-            while len(_NEURAL_TTS_CACHE) > _MAX_TTS_CACHE_ITEMS:
-                _NEURAL_TTS_CACHE.popitem(last=False)
-    return result
+    return audio_bytes, mime_type
 
 
 def pick_dutch_filler_phrase(user_text: str, owner_name: str = "Jaap") -> str:
