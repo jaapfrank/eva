@@ -3690,7 +3690,8 @@ def test_live_bridge_deadline_does_not_promise_or_repeat_work(tmp_path, monkeypa
 
 @pytest.mark.parametrize(("speaker_status", "shield", "audience"), (
     ("", False, "guest"),
-    ("household_voice_candidate", False, "guest"),
+    ("household_voice_candidate", False, "owner"),
+    ("household_voice_candidate", True, "guest"),
     ("unknown_voice", False, "guest"),
     ("", True, "guest"),
 ))
@@ -3742,7 +3743,12 @@ def test_spoken_turn_does_not_build_a_screen_before_calling_core(
         ) == "Core heeft een antwoord."
     finally:
         _CURRENT_CODEX_VOICE_CALL.reset(token)
-    assert trace == [("core", utterance, audience)]
+    assert len(trace) == 1 and trace[0][0] == "core" and trace[0][2] == audience
+    assert "private fixture from earlier speaker" not in trace[0][1]
+    if audience == "owner":
+        assert "Fixture-eigenaar" in trace[0][1] and trace[0][1].endswith(utterance)
+    else:
+        assert trace[0][1] == utterance
     assert not svc._stage_broadcast_events
 
 

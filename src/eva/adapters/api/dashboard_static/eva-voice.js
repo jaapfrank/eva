@@ -288,7 +288,7 @@
     }
   };
 
-  window.flushEvaPostWakeCapture = function flushEvaPostWakeCapture(cap, onText) {
+  window.flushEvaPostWakeCapture = function flushEvaPostWakeCapture(cap, onText, clientId) {
     if (!cap) return false;
     const rec = cap.finish();
     if (!rec || !rec.pcmB64) return false;
@@ -296,12 +296,132 @@
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ audio_pcm_b64: rec.pcmB64 })
+      body: JSON.stringify({ audio_pcm_b64: rec.pcmB64, client_id: clientId || '' })
     }).then((r) => r.json()).then((d) => {
       const txt = String((d && (d.transcript || d.text)) || '').trim();
       if (txt.length >= 2) onText(txt);
     }).catch(() => {});
     return true;
+  };
+
+  // Continuously verify who is speaking on the shared wall mic during a live call (paused while Eva speaks).
+  window.createEvaLiveSpeakerMonitor = function createEvaLiveSpeakerMonitor(stream, opts) {
+    let ctx = null;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC || !stream) return null;
+      const cfg = opts || {};
+      ctx = new AC();
+      const src = ctx.createMediaStreamSource(stream);
+      const sp = ctx.createScriptProcessor(2048, 1, 1);
+      const zeroGain = ctx.createGain();
+      zeroGain.gain.value = 0;
+      const PCM_RATE = 16000;
+      const sourceRate = ctx.sampleRate || PCM_RATE;
+      let chunks = [];
+      let totalSamples = 0;
+      let activeFrames = 0;
+      let silenceFrames = 0;
+      let stopped = false;
+      let inFlight = false;
+      let activeAbort = null;
+      let lastSentAt = 0;
+      let windowLeft = sourceRate;
+      let weighted = 0;
+      let frame = new Int16Array(320);
+      let count = 0;
+      let sumSq = 0;
+
+      const flush = (force) => {
+        const minSamples = force ? 6800 : 12000;
+        if (stopped || inFlight || totalSamples < minSamples || activeFrames < 8) {
+          if (!force && silenceFrames >= 16) {
+            chunks = []; totalSamples = 0; activeFrames = 0;
+          }
+          return;
+        }
+        if (!force && Date.now() - lastSentAt < 2500) return;
+        const b64 = pcm16ChunksToBase64(chunks, totalSamples);
+        chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0;
+        inFlight = true;
+        lastSentAt = Date.now();
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        activeAbort = ctrl;
+        fetch('/internal/v1/appliance/living/voice-check', {
+          method: 'POST',
+          credentials: 'same-origin',
+          signal: ctrl ? ctrl.signal : undefined,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ audio_pcm_b64: b64, client_id: cfg.clientId || '' })
+        }).then((r) => (r.ok ? r.json() : null)).then((d) => {
+          if (!stopped && d && d.match && typeof cfg.onMatch === 'function') cfg.onMatch(d.match);
+        }).catch(() => {}).finally(() => {
+          if (activeAbort === ctrl) activeAbort = null;
+          inFlight = false;
+        });
+      };
+
+      sp.onaudioprocess = (ev) => {
+        if (stopped) return;
+        if (typeof cfg.isPaused === 'function' && cfg.isPaused()) {
+          chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0;
+          count = 0; sumSq = 0; windowLeft = sourceRate; weighted = 0;
+          return;
+        }
+        for (const value of ev.inputBuffer.getChannelData(0)) {
+          let remaining = PCM_RATE;
+          while (remaining > 0) {
+            const weight = Math.min(remaining, windowLeft);
+            weighted += value * weight;
+            windowLeft -= weight;
+            remaining -= weight;
+            if (windowLeft > 0) continue;
+            const s = Math.max(-1, Math.min(1, weighted / sourceRate));
+            weighted = 0;
+            windowLeft = sourceRate;
+            frame[count++] = s < 0 ? s * 32768 : s * 32767;
+            sumSq += s * s;
+            if (count === 320) {
+              const rms = Math.sqrt(sumSq / 320);
+              if (rms > 0.015) {
+                activeFrames++;
+                silenceFrames = 0;
+                if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
+              } else if (totalSamples > 0) {
+                silenceFrames++;
+                if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
+              }
+              frame = new Int16Array(320);
+              count = 0;
+              sumSq = 0;
+              if (totalSamples >= 12000 && (silenceFrames >= 10 || totalSamples >= 24000)) {
+                flush(false);
+              }
+            }
+          }
+        }
+      };
+
+      src.connect(sp);
+      sp.connect(zeroGain);
+      zeroGain.connect(ctx.destination);
+      return {
+        flush() { flush(true); },
+        stop() {
+          if (stopped) return;
+          stopped = true;
+          if (activeAbort) { try { activeAbort.abort(); } catch (_e) {} activeAbort = null; }
+          try { sp.onaudioprocess = null; } catch (_e) {}
+          try { sp.disconnect(); } catch (_e) {}
+          try { src.disconnect(); } catch (_e) {}
+          try { zeroGain.disconnect(); } catch (_e) {}
+          try { ctx.close(); } catch (_e) {}
+        }
+      };
+    } catch (_e) {
+      if (ctx) { try { ctx.close(); } catch (_c) {} }
+      return null;
+    }
   };
 
   // Match loudness between WebRTC live speech (~-21 LUFS) and mastered TTS MP3s (~-14 LUFS).
