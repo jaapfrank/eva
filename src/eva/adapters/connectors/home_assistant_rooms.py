@@ -168,10 +168,14 @@ def ha_ws_url(base_url: str) -> str:
     parsed = urlsplit((base_url or "").strip().rstrip("/"))
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError("Ongeldige Home Assistant URL")
+    try:
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Ongeldige Home Assistant URL") from exc
     ws_scheme = "wss" if parsed.scheme == "https" else "ws"
     host = parsed.hostname
     host_fmt = f"[{host}]" if ":" in host else host
-    port = parsed.port or (443 if parsed.scheme == "https" else 8123)
+    port = raw_port or (443 if parsed.scheme == "https" else 8123)
     base_path = parsed.path.rstrip("/")
     return f"{ws_scheme}://{host_fmt}:{port}{base_path}/api/websocket"
 
@@ -189,10 +193,16 @@ def ha_http_request(
 ) -> tuple[int, dict[str, str], bytes]:
     """Perform one keep-alive pooled HTTP/HTTPS request against a Home Assistant REST endpoint."""
     parsed = urlsplit((base_url or "").strip().rstrip("/"))
-    scheme = "https" if parsed.scheme == "https" else "http"
-    host = parsed.hostname or "127.0.0.1"
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return 0, {}, b""
+    try:
+        raw_port = parsed.port
+    except ValueError:
+        return 0, {}, b""
+    scheme = parsed.scheme
+    host = parsed.hostname
     is_https = scheme == "https"
-    port = parsed.port or (443 if is_https else 8123)
+    port = raw_port or (443 if is_https else 8123)
     base_path = parsed.path.rstrip("/")
     rel_path = path if path.startswith("/") else f"/{path}"
     full_path = f"{base_path}{rel_path}"

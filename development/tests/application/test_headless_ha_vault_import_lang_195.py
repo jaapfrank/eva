@@ -600,19 +600,23 @@ def test_ha_pooled_transport_and_assist_ws_consolidation_75(tmp_path: Path, monk
     """Verify #75 consolidated HA REST/WS callers use shared pooled ha_http_request & websockets.sync."""
     from contextlib import contextmanager
 
-    from eva.adapters.connectors.home_assistant_rooms import ha_ws_url
+    from eva.adapters.connectors.home_assistant_rooms import ha_http_request, ha_ws_url
     from eva.operations.appliance_setup import ApplianceSetupService
     from eva.operations.ha_headless_pairing import HeadlessHaPairingService
     from eva.operations.mcp_plugins import UniversalIntegrationHub
     from eva.providers.home_assistant import HomeAssistantProviderSettings
     from eva.providers.home_assistant_capabilities import HomeAssistantCapabilityProfile
 
-    # 1. Canonical HA WebSocket URL builder (HTTP, HTTPS, IPv6, invalid scheme rejection)
+    # 1. Canonical HA WebSocket URL builder & fail-closed ha_http_request URL/port validation
     assert ha_ws_url("http://192.168.1.10:8123/") == "ws://192.168.1.10:8123/api/websocket"
     assert ha_ws_url("https://ha.example.test/sub/") == "wss://ha.example.test:443/sub/api/websocket"
     assert ha_ws_url("http://[::1]:8123") == "ws://[::1]:8123/api/websocket"
     with pytest.raises(ValueError):
         ha_ws_url("ftp://bad.local")
+    with pytest.raises(ValueError):
+        ha_ws_url("http://ha.local:99999")
+    for bad_url in ("", "ftp://ha.local:8123", "file:///etc/passwd", "http:///api", "http://ha.local:99999"):
+        assert ha_http_request(bad_url, "secret_tok", "GET", "/api/") == (0, {}, b"")
 
     # 2. _sync_ha_assist_pipeline_ws uses websockets.sync.client.connect (no raw socket / CERT_NONE)
     sent_frames: list[dict[str, Any]] = []
