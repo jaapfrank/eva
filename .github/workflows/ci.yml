@@ -230,6 +230,7 @@ jobs:
             development/tests/operations/test_proactive_telegram_and_vision.py \
             development/tests/operations/test_telegram_ingress_wiring.py \
             development/tests/operations/test_wall_dashboard.py \
+            development/tests/operations/test_wall_media_art_budget.py \
             development/tests/operations/test_family_groceries.py \
             development/tests/operations/test_wyoming_voice_pe.py \
             development/tests/test_local_face_identity.py \
