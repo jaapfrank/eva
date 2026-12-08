@@ -2012,7 +2012,7 @@ class ApplianceSetupService:
                 selected_provider = "openai_codex"
             sub_payload = {
                 "selected_provider": selected_provider,
-                "auto_fallback": bool(existing.get("auto_fallback", True)),
+                "auto_fallback": bool(existing.get("auto_fallback", False)),
                 "appliance_model_mode": mode,
                 "updated_at": _utc_now_iso(),
             }

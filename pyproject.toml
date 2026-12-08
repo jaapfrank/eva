@@ -43,6 +43,7 @@ include = ["eva*", "tools*", "connector_sdk*"]
 "eva.adapters.model" = ["tokenizer_data/*"]
 "eva.adapters.api" = [
   "wall_family_board.js",
+  "cortex_static/cortex.html",
   "dashboard_static/*.html",
   "dashboard_static/*.json",
   "dashboard_static/assets/*.css",

@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Eva — Living Entity Cortex</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/internal/v1/dashboard/cortex/assets/three.module.min.js"
+      }
+    }
+  </script>
+  <style>
+    :root {
+      --bg: #060a14;
+      --card: #0f172a;
+      --border: rgba(148, 163, 184, 0.18);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --warn: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, sans-serif;
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 16px 24px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.85);
+    }
+    header h1 { margin: 0; font-size: 1.15rem; }
+    header p { margin: 2px 0 0; color: var(--muted); font-size: 0.86rem; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+    .tab-btn {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 6px 14px;
+      cursor: pointer;
+      font-size: 0.85rem;
+    }
+    .tab-btn.active { color: var(--bg); background: var(--accent); border-color: var(--accent); font-weight: 600; }
+    main {
+      display: grid;
+      grid-template-columns: minmax(260px, 340px) 1fr;
+      gap: 18px;
+      padding: 20px 24px;
+      max-width: 1400px;
+      margin: 0 auto;
+    }
+    @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    .panel h2 { margin: 0 0 8px; font-size: 0.98rem; }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    .kv { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 0.88rem; }
+    .kv:last-child { border-bottom: 0; }
+    .badge { padding: 2px 9px; border-radius: 999px; font-size: 0.78rem; background: rgba(56, 189, 248, 0.16); color: var(--accent); }
+    .badge.ok { background: rgba(52, 211, 153, 0.16); color: var(--ok); }
+    .badge.warn { background: rgba(251, 191, 36, 0.16); color: var(--warn); }
+    #eva-canvas-wrap { height: 260px; border-radius: 10px; overflow: hidden; background: radial-gradient(circle at 50% 40%, #1e293b, #060a14); }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+    .row-form { display: grid; gap: 8px; margin-top: 10px; }
+    input, select, button.action {
+      background: #090f1d;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 0.86rem;
+    }
+    button.action { background: #1e293b; cursor: pointer; font-weight: 600; }
+    button.action:hover { border-color: var(--accent); }
+    .list-item { padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 0.86rem; }
+    .list-item:last-child { border-bottom: 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Eva — Living Entity Cortex</h1>
+      <p>Van context naar actie. Echte systeem-, geheugen-, model- en thuisnetwerkstatus.</p>
+    </div>
+    <nav class="tabs" aria-label="Cortex onderdelen">
+      <button type="button" class="tab-btn active" data-tab="overview">Overzicht</button>
+      <button type="button" class="tab-btn" data-tab="brain">Brein &amp; Modellen</button>
+      <button type="button" class="tab-btn" data-tab="network">Netwerk &amp; Kluis</button>
+    </nav>
+  </header>
+
+  <main>
+    <aside>
+      <section class="panel">
+        <div id="eva-canvas-wrap"></div>
+        <div class="kv"><span>Kernstatus</span><span id="st-ready" class="badge">Laden…</span></div>
+        <div class="kv"><span>Database</span><span id="st-db" class="muted">—</span></div>
+        <div class="kv"><span>Geheugen (Hindsight)</span><span id="st-mem" class="muted">—</span></div>
+        <div class="kv"><span>Actief modelpad</span><span id="st-model" class="muted">—</span></div>
+      </section>
+    </aside>
+
+    <section>
+      <div id="pane-overview" class="tab-pane active">
+        <div class="panel">
+          <h2>Gezin &amp; Aanwezigheid</h2>
+          <div id="members-list" class="muted">Gezinsstatus ophalen…</div>
+        </div>
+        <div class="panel">
+          <h2>JEPA Causaal Wereldmodel &amp; Titans O(1) Synaptisch Geheugen</h2>
+          <p class="muted">Toont uitsluitend gemeten gebeurtenissen, actieve herinneringsstatus en echte slaapconsolidatie.</p>
+          <div class="kv"><span>Geobserveerde stemming</span><span id="st-mood">—</span></div>
+          <div class="kv"><span>Laatste slaapconsolidatie</span><span id="st-sleep">—</span></div>
+          <div style="margin-top:10px">
+            <button type="button" class="action" id="btn-sleep">Start geheugenconsolidatie</button>
+          </div>
+          <p id="sleep-msg" class="muted"></p>
+        </div>
+      </div>
+
+      <div id="pane-brain" class="tab-pane">
+        <div class="panel">
+          <h2>Multi-Brein Cloud &amp; Optioneel Lokaal LLM Beheer</h2>
+          <p class="muted">Standaard staat automatische cloud-failover uit (€0 kosten-slot). Kies ChatGPT/Codex, Google Gemini, Anthropic Claude of een eigen OpenAI-compatibel endpoint.</p>
+          <div id="providers-list" class="muted">Providers laden…</div>
+          <form id="provider-form" class="row-form">
+            <select id="pf-kind">
+              <option value="gemini">Google Gemini</option>
+              <option value="anthropic">Anthropic Claude</option>
+              <option value="openai_compatible">OpenAI-compatibel endpoint</option>
+            </select>
+            <input id="pf-label" placeholder="Naam (bijv. Google Gemini Cloud)" required />
+            <input id="pf-model" placeholder="Model (bijv. gemini-2.5-pro)" required />
+            <input id="pf-endpoint" placeholder="Endpoint (automatisch ingevuld voor Gemini/Claude)" />
+            <input id="pf-key" type="password" placeholder="API-sleutel (alleen vereist voor cloud-API)" autocomplete="off" />
+            <button type="submit" class="action">Controleer &amp; activeer modelverbinding</button>
+          </form>
+          <div style="margin-top:8px">
+            <button type="button" class="action" id="btn-default-codex">Gebruik standaard Codex OAuth-lease</button>
+          </div>
+          <p id="brain-msg" class="muted"></p>
+        </div>
+      </div>
+
+      <div id="pane-network" class="tab-pane">
+        <div class="panel">
+          <h2>Thuisnetwerk &amp; Pre-LLM Kluis (AES-256-GCM)</h2>
+          <p class="muted">Wachtwoorden en tokens worden direct AES-256-GCM versleuteld opgeslagen zonder ooit naar een taalmodel te gaan.</p>
+          <div style="margin-bottom:10px">
+            <button type="button" class="action" id="btn-scan-lan">Scan thuisnetwerk</button>
+          </div>
+          <div id="devices-list" class="muted">Nog geen netwerkapparaten geladen.</div>
+          <form id="vault-form" class="row-form">
+            <input id="vf-device" placeholder="Dienst- of apparaat-ID (bijv. home_assistant)" required />
+            <input id="vf-user" placeholder="Gebruikersnaam (optioneel)" />
+            <input id="vf-secret" type="password" placeholder="Geheim / token (blijft buiten LLM)" autocomplete="off" required />
+            <button type="submit" class="action">Versleuteld opslaan in kluis</button>
+          </form>
+          <p id="net-msg" class="muted"></p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { GLTFLoader } from '/internal/v1/dashboard/cortex/assets/GLTFLoader.js';
+
+    const byId = (id) => document.getElementById(id);
+
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+        document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
+        btn.classList.add('active');
+        const pane = byId('pane-' + btn.dataset.tab);
+        if (pane) pane.classList.add('active');
+      });
+    });
+
+    function clearAndRenderRows(container, rows, emptyText) {
+      container.textContent = '';
+      if (!rows.length) {
+        container.textContent = emptyText;
+        return;
+      }
+      for (const text of rows) {
+        const div = document.createElement('div');
+        div.className = 'list-item';
+        div.textContent = text;
+        container.appendChild(div);
+      }
+    }
+
+    async function refreshState() {
+      const res = await fetch('/internal/v1/dashboard/cortex/state', { credentials: 'same-origin', cache: 'no-store' });
+      if (!res.ok) return;
+      const st = await res.json();
+      const arch = st.architecture || {};
+      const readyEl = byId('st-ready');
+      readyEl.textContent = arch.runtime_ready ? 'Gereed' : 'Aandacht nodig';
+      readyEl.className = 'badge ' + (arch.runtime_ready ? 'ok' : 'warn');
+      byId('st-db').textContent = String(arch.database || '—');
+      byId('st-mem').textContent = String(arch.memory_projection || '—');
+
+      const cp = st.cloud_providers || {};
+      const activeConn = (cp.connections || []).find((c) => c.selected);
+      byId('st-model').textContent = activeConn ? `${activeConn.label} (${activeConn.model})` : 'Codex OAuth';
+
+      const pulse = st.pulse || {};
+      byId('st-mood').textContent = String(pulse.mood || 'rustig');
+      const sl = pulse.last_sleep_consolidation || {};
+      byId('st-sleep').textContent = sl.consolidated_at ? `${sl.cycles_completed || 0} cycli (${sl.consolidated_at})` : 'Nog niet gedraaid';
+
+      const members = ((st.household_head || {}).members || []).map(
+        (m) => `${m.display_name || m.member_id} · rol: ${m.role || 'gezin'}`
+      );
+      clearAndRenderRows(byId('members-list'), members, 'Geen geregistreerde personen gevonden.');
+
+      const provRows = (cp.connections || []).map(
+        (c) => `${c.selected ? '★ ' : ''}${c.label} (${c.kind} · ${c.model}) — ${c.check_state}`
+      );
+      clearAndRenderRows(byId('providers-list'), provRows, 'Standaard Codex OAuth actief (geen extra modelverbindingen geconfigureerd).');
+
+      const devs = ((st.home_proprioception || {}).devices || []).map(
+        (d) => `${d.display_name || d.device_id} (${d.ip || 'lokaal'}) — ${d.consent_status || 'ontdekt'}`
+      );
+      clearAndRenderRows(byId('devices-list'), devs, 'Geen netwerkapparaten in cache; klik op Scan thuisnetwerk.');
+    }
+
+    async function postJson(url, body) {
+      const res = await fetch(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Verzoek mislukt');
+      return data;
+    }
+
+    const PROVIDER_DEFAULTS = {
+      gemini: {
+        endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai',
+        model: 'gemini-2.5-pro',
+        label: 'Google Gemini Cloud',
+      },
+      anthropic: {
+        endpoint: 'https://api.anthropic.com',
+        model: 'claude-sonnet-4-5',
+        label: 'Anthropic Claude Cloud',
+      },
+      openai_compatible: {
+        endpoint: 'https://api.openai.com/v1',
+        model: 'gpt-4o',
+        label: 'OpenAI-compatibel endpoint',
+      },
+    };
+
+    function syncProviderPresetFields() {
+      const def = PROVIDER_DEFAULTS[byId('pf-kind').value] || PROVIDER_DEFAULTS.openai_compatible;
+      byId('pf-endpoint').value = def.endpoint;
+      byId('pf-endpoint').required = byId('pf-kind').value !== 'gemini';
+      if (!byId('pf-model').value.trim()) byId('pf-model').placeholder = `Model (bijv. ${def.model})`;
+      if (!byId('pf-label').value.trim()) byId('pf-label').placeholder = `Naam (bijv. ${def.label})`;
+    }
+    byId('pf-kind').addEventListener('change', syncProviderPresetFields);
+    syncProviderPresetFields();
+
+    byId('btn-sleep').addEventListener('click', async () => {
+      byId('sleep-msg').textContent = 'Geheugenconsolidatie starten…';
+      try {
+        await postJson('/internal/v1/dashboard/cortex/sleep-consolidate', {});
+        byId('sleep-msg').textContent = 'Geheugenconsolidatie voltooid.';
+        await refreshState();
+      } catch (err) {
+        byId('sleep-msg').textContent = String(err.message || err);
+      }
+    });
+
+    byId('provider-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      byId('brain-msg').textContent = 'Verbinding controleren…';
+      try {
+        const reqKind = byId('pf-kind').value;
+        const reqLabel = byId('pf-label').value.trim();
+        const reqModel = byId('pf-model').value.trim();
+        const data = await postJson('/internal/v1/dashboard/cortex/cloud-provider', {
+          action: 'configure_and_activate',
+          kind: reqKind,
+          label: reqLabel,
+          model: reqModel,
+          endpoint: byId('pf-endpoint').value.trim(),
+          api_key: byId('pf-key').value,
+          connection_id: '',
+        });
+        byId('pf-key').value = '';
+        const conns = ((data && data.cloud_providers && data.cloud_providers.connections) || []);
+        const matched = conns.find((c) => c.kind === reqKind && c.label === reqLabel && c.model === reqModel);
+        if (matched && matched.selected && matched.check_state === 'ready') {
+          byId('brain-msg').textContent = 'Modelverbinding geverifieerd en geactiveerd.';
+        } else if (matched && matched.check_state && matched.check_state !== 'unchecked') {
+          byId('brain-msg').textContent = `Verificatie niet geslaagd (status: ${matched.check_state}).`;
+        } else {
+          byId('brain-msg').textContent = 'Verbinding opgeslagen, maar nog niet live geverifieerd of geactiveerd.';
+        }
+        await refreshState();
+      } catch (err) {
+        byId('brain-msg').textContent = String(err.message || err);
+      }
+    });
+
+    byId('btn-default-codex').addEventListener('click', async () => {
+      try {
+        await postJson('/internal/v1/dashboard/cortex/cloud-provider', { action: 'use_default_codex' });
+        byId('brain-msg').textContent = 'Standaard Codex OAuth geselecteerd.';
+        await refreshState();
+      } catch (err) {
+        byId('brain-msg').textContent = String(err.message || err);
+      }
+    });
+
+    byId('btn-scan-lan').addEventListener('click', async () => {
+      byId('net-msg').textContent = 'Thuisnetwerk scannen…';
+      try {
+        const r = await postJson('/internal/v1/dashboard/cortex/proprioception', { action: 'scan_lan' });
+        byId('net-msg').textContent = String(r.message || 'Netwerkscan gereed.');
+        await refreshState();
+      } catch (err) {
+        byId('net-msg').textContent = String(err.message || err);
+      }
+    });
+
+    byId('vault-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      try {
+        const r = await postJson('/internal/v1/dashboard/cortex/proprioception', {
+          action: 'store_vault_secret',
+          device_id: byId('vf-device').value.trim(),
+          username: byId('vf-user').value.trim(),
+          secret_value: byId('vf-secret').value,
+        });
+        byId('vf-secret').value = '';
+        byId('net-msg').textContent = String(r.message || 'Opgeslagen in kluis.');
+        await refreshState();
+      } catch (err) {
+        byId('net-msg').textContent = String(err.message || err);
+      }
+    });
+
+    function init3DEva() {
+      const wrap = byId('eva-canvas-wrap');
+      if (!wrap || typeof WebGLRenderingContext === 'undefined') return;
+      try {
+        const scene = new THREE.Scene();
+        const cam = new THREE.PerspectiveCamera(38, wrap.clientWidth / wrap.clientHeight, 0.1, 50);
+        cam.position.set(0, 1.15, 2.6);
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(wrap.clientWidth, wrap.clientHeight);
+        wrap.appendChild(renderer.domElement);
+        scene.add(new THREE.AmbientLight(0xffffff, 1.3));
+        const dir = new THREE.DirectionalLight(0x38bdf8, 1.6);
+        dir.position.set(2, 3, 2);
+        scene.add(dir);
+        const loader = new GLTFLoader();
+        loader.load('/internal/v1/dashboard/cortex/assets/eva.glb', (gltf) => {
+          scene.add(gltf.scene);
+          renderer.render(scene, cam);
+        });
+      } catch (_err) {
+        // Headless browsers without WebGL still use all Cortex status & control panels cleanly.
+      }
+    }
+
+    refreshState();
+    init3DEva();
+  </script>
+</body>
+</html>

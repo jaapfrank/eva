@@ -112,10 +112,7 @@ jobs:
               if line.strip()
           ]
 
-          # Known archived synthetic localhost TLS self-test fixtures (expired, non-secret).
-          allowlisted_fixtures = {
-              "deploy/living-core/auxiliary-runtime-20261106/native_runtime_probe.py",
-          }
+          allowlisted_fixtures: set[str] = set()
 
           findings = []
           for rel in files:
