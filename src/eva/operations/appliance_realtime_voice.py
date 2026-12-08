@@ -33,7 +33,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import quote
 from uuid import uuid4
 import xml.etree.ElementTree as ET
@@ -144,6 +144,13 @@ def _clean_dutch_voice_fact(raw: str, *, max_chars: int = 160) -> str:
     return (clipped[:last_space] if last_space >= max_chars // 2 else clipped).rstrip(" ,;:-|")
 
 
+def _clean_voice_memory_lines(values: Iterable[object]) -> list[str]:
+    return [
+        cleaned for value in values
+        if isinstance(value, str) and (cleaned := _clean_dutch_voice_fact(value, max_chars=160))
+    ]
+
+
 def _load_owner_person_card_voice_lines() -> list[str]:
     """Load the compact 0600 owner person & project card + open connection goals in <0.2ms for Live Voice."""
     mp_dir = model_provider_dir()
@@ -190,20 +197,12 @@ def _load_owner_person_card_voice_lines() -> list[str]:
                 out.append("Openstaande koppel- & vervolgklussen: " + " ; ".join(open_goals))
     hwm_raw = _read_voice_json_mtime_cached(mp_dir / "hermes-working-memory.json")
     if isinstance(hwm_raw, dict):
-        env_jobs = [
-            _clean_dutch_voice_fact(x, max_chars=160)
-            for x in (hwm_raw.get("environment_and_active_jobs") or [])[:6]
-            if isinstance(x, str) and _clean_dutch_voice_fact(x, max_chars=160)
-        ]
+        env_jobs = _clean_voice_memory_lines((hwm_raw.get("environment_and_active_jobs") or [])[:6])
         if env_jobs:
             out.append("Actief werkgeheugen — omgeving & lopende klussen: " + " · ".join(env_jobs))
         prefs_map = hwm_raw.get("person_preferences")
         if isinstance(prefs_map, dict):
-            owner_prefs = [
-                _clean_dutch_voice_fact(x, max_chars=160)
-                for x in (prefs_map.get("owner") or [])[:5]
-                if isinstance(x, str) and _clean_dutch_voice_fact(x, max_chars=160)
-            ]
+            owner_prefs = _clean_voice_memory_lines((prefs_map.get("owner") or [])[:5])
             if owner_prefs:
                 out.append("Persoonlijke werkvoorkeuren van de eigenaar: " + " · ".join(owner_prefs))
     return out
