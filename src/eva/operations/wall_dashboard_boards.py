@@ -17,6 +17,7 @@ from typing import Any
 from urllib import parse as urllib_parse
 
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request
+from eva.adapters.connectors.home_assistant_service_query import read_ha_entity_state
 from eva.operations.appliance_fastpath import ha_invoke_service, ha_list_all_states
 from eva.operations.wall_dashboard import WallDashboardStore, default_wall_dashboard_config
 
@@ -262,10 +263,9 @@ def fetch_ha_media_artwork(runtime_root: Path, entity_id: str) -> tuple[bytes, s
     if not ha_url or not token:
         return None
     try:
-        states = ha_list_all_states(ha_url, token, timeout=2.5)
+        row = read_ha_entity_state(ha_url, token, eid, timeout=2.5, max_bytes=2 * 1024 * 1024)
     except Exception:
         return None
-    row = next((r for r in states if isinstance(r, Mapping) and str(r.get("entity_id") or "").lower() == eid), None)
     if row is None:
         return None
     raw_a = row.get("attributes")
