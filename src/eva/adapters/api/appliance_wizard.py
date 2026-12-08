@@ -7,6 +7,7 @@ import html
 import json
 import re
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any, Mapping
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -1643,16 +1644,21 @@ def create_appliance_wizard_app(
         if media_type is None:
             raise HTTPException(status_code=404, detail="stage-bestand niet gevonden")
         asset_path = _CORTEX_STATIC_DIR / asset_name
-        if not asset_path.is_file():
+        try:
+            asset_stat = asset_path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            raise HTTPException(status_code=404, detail="stage-bestand niet beschikbaar") from None
+        if not S_ISREG(asset_stat.st_mode):
             raise HTTPException(status_code=404, detail="stage-bestand niet beschikbaar")
-        return FileResponse(
-            path=asset_path,
-            media_type=media_type,
-            headers={
-                "Cache-Control": "private, max-age=3600",
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+        headers = {"Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff"}
+        response = FileResponse(asset_path, media_type=media_type, headers=headers, stat_result=asset_stat)
+        etag = response.headers["etag"]
+        validators = request.headers.getlist("if-none-match")
+        if any(value.strip() == "*" or etag in {
+            tag.strip().removeprefix("W/") for tag in value.split(",")
+        } for value in validators):
+            return Response(status_code=304, headers={**headers, "ETag": etag})
+        return response
 
     @app.post("/internal/v1/appliance/pair-local")
     async def pair_local_loopback(request: Request) -> Response:
