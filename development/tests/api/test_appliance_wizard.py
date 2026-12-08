@@ -4237,3 +4237,63 @@ def test_idle_proactive_poll_does_not_read_task_ledger(tmp_path, monkeypatch):
         svc._foreground_work.finish(ongoing)
     assert poll() == idle
     assert reads == [True]
+
+
+def test_wall_turn_skips_stage_snapshot_and_keeps_confirmed_reply(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    confirmed = "De testbron verwacht regen."
+    requests = []
+
+    class Core(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            payload = json.dumps({"contract": "EvaInternalGroundedReply/v1", "text": confirmed}).encode() + b"\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Core) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            svc = _service(tmp_path)
+            svc.core_base_url = f"http://127.0.0.1:{server.server_port}"
+            client = _paired_client(svc)
+            svc.dry_run_apply = False
+            (svc._secrets_dir() / "dashboard-token").write_text("test-dashboard-token-0123456789-42")
+            monkeypatch.setattr(svc, "_runtime_health", lambda: {
+                "core_alive": True, "core_ready": True, "dashboard_ready": True, "model_ready": True,
+            })
+            monkeypatch.setattr(svc._fastpath, "try_fast_conversational_turn", lambda *a, **k: None)
+            counts = []
+            stage_original = svc.living_stage_snapshot
+
+            def counted_stage(*args, **kwargs):
+                counts.append(kwargs.get("_turn_context"))
+                return stage_original(*args, **kwargs)
+
+            monkeypatch.setattr(svc, "living_stage_snapshot", counted_stage)
+            question = "Neem ik een paraplu mee?"
+            readings = []
+            for channel in ("🖥️ Wandscherm", "💬 3D Podium"):
+                before = len(counts)
+                response = client.post("/internal/v1/appliance/living/turn-stream", json={
+                    "text": question, "channel": channel,
+                })
+                assert response.status_code == 200
+                events = [json.loads(line) for line in response.text.splitlines()]
+                assert [e["text"] for e in events if e["type"] == "speech_clause"] == [confirmed]
+                assert events[-1]["type"] == "final" and events[-1]["reply_text"] == confirmed
+                assert not events[-1]["applied_changes"]
+                if channel == "💬 3D Podium":
+                    assert events[-1]["stage"]["eva"]["display_name"] == "Eva"
+                readings.append((len(counts) - before, events[-1].get("stage") is not None))
+            assert requests == [("/internal/v1/dashboard/conversation/respond", {"text": question})] * 2
+            assert readings == [(0, False), (1, True)]
+        finally:
+            server.shutdown()
+            worker.join(5)
