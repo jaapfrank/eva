@@ -1,0 +1,239 @@
+"""Owner text -> draft -> Chromium preview -> exact provider request, using test data."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import import_module
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+from threading import Thread
+import time
+from typing import cast
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+import sqlalchemy as sa
+import uvicorn
+
+from eva.adapters.api.app import MemoryRecallRuntime, create_app
+from eva.adapters.api import dashboard_agentmail
+from eva.adapters.connectors.agentmail import AgentMailConfig
+from eva.adapters.postgres.agentmail_drafts import AgentMailOwner, PostgresAgentMailDrafts
+from eva.adapters.postgres.catalog import metadata
+from eva.adapters.postgres.operational_timeline import TimelineScope
+from eva.application.conversation import ConversationActionCall, ConversationConflict, ConversationTurn, GroundedReply
+from eva.providers.agentmail import AgentMailProviderSettings
+from eva.providers.agentmail_drafts import AgentMailDraftConversation, DRAFT_ACTION, OwnerAgentMailReview
+
+
+TOKEN = "fixture-dashboard-token-for-private-loopback"
+PATH = "/internal/v1/dashboard/work/mail_review"
+INBOX = "eva@example.test"
+RECIPIENT = "owner@example.test"
+BODY = "Vergadering om drie uur. <b>Letterlijke tekst</b>"
+SUBJECT = "Geïsoleerde proef"
+
+
+def _seed(engine, owner: AgentMailOwner, binding: UUID) -> None:
+    people = metadata.tables["eva_core.principals"]
+    bindings = metadata.tables["eva_core.principal_bindings"]
+    now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=5)
+    common = dict(tenant_id=UUID(owner.tenant_id), principal_id=UUID(owner.principal_id),
+                  revision=1, retention_policy_id="retention:test",
+                  retention_until=now + timedelta(days=1), created_at=now, updated_at=now)
+    # This fixture uses the real migration and real owner resolver. Only unrelated
+    # foreign-key fixture setup is omitted, under the disposable admin test role.
+    with engine.begin() as conn:
+        for table in (people, bindings):
+            conn.exec_driver_sql(f"ALTER TABLE {table.fullname} DISABLE TRIGGER ALL")
+        try:
+            conn.execute(people.insert().values(
+                **common, principal_type="human", status="active", privacy_class="restricted",
+            ))
+            conn.execute(bindings.insert().values(
+                **common, principal_binding_id=binding, provider_id="eva-dashboard",
+                channel_id="owner-local", external_subject_sha256=b"1" * 32,
+                verification_evidence_id=uuid4(), status="verified", verified_at=now,
+            ))
+        finally:
+            for table in (people, bindings):
+                conn.exec_driver_sql(f"ALTER TABLE {table.fullname} ENABLE TRIGGER ALL")
+
+
+@pytest.fixture
+def live(tmp_path, monkeypatch) -> Iterator[tuple[str, str, list, AgentMailDraftConversation, AgentMailOwner]]:
+    dsn, proxy = os.getenv("EVA_AGENTMAIL_TEST_DSN"), os.getenv("EVA_AGENTMAIL_TEST_EDGE")
+    if not dsn or not proxy:
+        pytest.skip("integrated test requires an isolated migrated Postgres and Rust edge binary")
+    engine = sa.create_engine(dsn)
+    if not engine.url.database or not engine.url.database.startswith("eva2_4b_disposable_"):
+        pytest.fail("explicit disposable database required")
+    owner = AgentMailOwner(*(str(uuid4()) for _ in range(3)))
+    binding = uuid4()
+    _seed(engine, owner, binding)
+    ledger = PostgresAgentMailDrafts(engine, owner)
+    calls = []
+
+    class MailSink(BaseHTTPRequestHandler):
+        def do_POST(self):
+            calls.append((self.path, self.headers["Idempotency-Key"],
+                          json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            data = b'{"message_id":"fixture-message","thread_id":"fixture-thread"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), MailSink) as sink, socket.socket() as core_socket:
+        sink_thread = Thread(target=sink.serve_forever, daemon=True); sink_thread.start()
+        source = AgentMailConfig(INBOX, "synthetic-token", f"http://127.0.0.1:{sink.server_port}/v0")
+        settings = AgentMailProviderSettings(INBOX, "synthetic-token", owner.tenant_id,
+                                             owner.installation_id, owner.principal_id)
+        draft_tool = AgentMailDraftConversation(ledger, source, settings.authorize_turn)
+        # Substitute only AgentMail's external HTTP destination, not owner auth.
+        monkeypatch.setattr(dashboard_agentmail, "load_owner_agentmail_review",
+                            lambda *args, **kwargs: OwnerAgentMailReview(ledger, source))
+
+        class Runtime:
+            _engine = engine
+            _dashboard_owner_principal_id = UUID(owner.principal_id)
+            _dashboard_principal_binding_id = binding
+            _dashboard_authority_scope = TimelineScope(UUID(owner.tenant_id), UUID(owner.installation_id))
+            _runtime_tenant_id = owner.tenant_id
+            _runtime_installation_id = owner.installation_id
+
+            def dashboard_turn(self, text):
+                now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                turn = ConversationTurn.private(owner.tenant_id, owner.installation_id,
+                    owner.principal_id, f"dashboard:{binding}", f"dashboard:{uuid4()}", text, now)
+                # Synthetic model choice, actual draft port and durable database.
+                call = ConversationActionCall("fixture", DRAFT_ACTION,
+                                              {"request_quote": text, "subject": SUBJECT, "text": BODY})
+                result = draft_tool.execute(turn, call)
+                assert result.output["status"] == "draft_ready"
+                return turn, GroundedReply(turn.conversation_id, "fixture-response",
+                    "E-mailconcept klaar, nog niet verstuurd.", (), now, "synthetic-model")
+
+            def after_response(self, turn, reply):
+                pass
+
+        core_socket.bind(("127.0.0.1", 0))
+        port = core_socket.getsockname()[1]
+        app = create_app(cast(MemoryRecallRuntime, Runtime()), dashboard_access_token=TOKEN)
+        core = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="warning"))
+        core_thread = Thread(target=lambda: core.run(sockets=[core_socket]), daemon=True); core_thread.start()
+        token_file = tmp_path / "dashboard-token"
+        token_file.write_text(TOKEN, encoding="utf-8")
+        token_file.chmod(0o600)
+        with socket.socket() as ephemeral:
+            ephemeral.bind(("127.0.0.1", 0))
+            edge_port = ephemeral.getsockname()[1]
+        owner_proxy = subprocess.Popen([proxy, "owner-proxy", "--port", str(edge_port),
+                                       "--upstream-port", str(port), "--token-file", str(token_file)],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                with socket.socket() as attempt:
+                    if core.started and attempt.connect_ex(("127.0.0.1", edge_port)) == 0:
+                        break
+                time.sleep(.02)
+            else:
+                pytest.fail("owner proxy or Core did not start")
+            yield f"http://127.0.0.1:{edge_port}", f"http://127.0.0.1:{port}", calls, draft_tool, owner
+        finally:
+            owner_proxy.terminate(); owner_proxy.wait(timeout=5)
+            core.should_exit = True; core_thread.join(5)
+            sink.shutdown(); sink_thread.join(5)
+            engine.dispose()
+
+
+def test_owner_browser_requires_review_and_submits_once(live):
+    # Only the dedicated browser workflow installs Playwright; absence there is an error.
+    sync_playwright = import_module("playwright.sync_api").sync_playwright
+
+    edge, core, calls, tool, owner = live
+    headers = {"Authorization": f"Bearer {TOKEN}", "Origin": core, "Sec-Fetch-Site": "same-origin"}
+    with httpx.Client(trust_env=False) as http:
+        assert http.post(core + PATH, headers=headers, json={"operation": "latest"}).status_code == 403
+        assert http.post(edge + PATH, headers={"Origin": "https://not-eva.example.test",
+            "Sec-Fetch-Site": "cross-site"}, json={"operation": "latest"}).status_code == 403
+    unknown = ConversationTurn.private(owner.tenant_id, owner.installation_id, owner.principal_id,
+        "voice:unverified", "voice:fixture", "Mail mij", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    assert not tool.available_for(unknown)
+    with pytest.raises(ConversationConflict):
+        tool.execute(unknown, ConversationActionCall("fixture", DRAFT_ACTION,
+            {"request_quote": "Mail mij", "subject": SUBJECT, "text": BODY}))
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.getenv("EVA_TEST_CHROMIUM"),
+                                     args=["--no-sandbox", "--disable-dev-shm-usage"])
+        page = browser.new_page()
+        page.goto(edge + "/internal/v1/dashboard")
+        page.evaluate("location.assign('/internal/v1/dashboard/conversation')")
+        page.get_by_role("heading", name="Praat met Eva").wait_for()
+        page.get_by_label("Jouw bericht").fill("Mail mij het afgesproken tijdstip.")
+        page.get_by_role("button", name="Verstuur", exact=True).click()
+        page.get_by_text("E-mailconcept klaar, nog niet verstuurd.").wait_for()
+        assert calls == []
+        page.get_by_text("Eva’s e-mailconcept").click()
+        page.get_by_text("Van: " + INBOX, exact=True).wait_for()
+        assert page.get_by_text(BODY, exact=True).count() == 1
+        assert page.get_by_text("Letterlijke tekst", exact=True).count() == 0  # not HTML
+        assert page.get_by_text("Onderwerp: " + SUBJECT, exact=True).count() == 1
+        page.get_by_label("Aan (typ je exacte e-mailadres):").fill(RECIPIENT)
+        page.get_by_role("button", name="Adres controleren").click()
+        page.get_by_text("Aan: " + RECIPIENT, exact=True).wait_for()
+        assert calls == []
+        with page.expect_response(lambda response: response.url.endswith(PATH)) as response:
+            page.get_by_role("button", name="Bevestigen en versturen").click()
+        approve = response.value.request.post_data_json
+        assert isinstance(approve, dict)
+        page.get_by_text("AgentMail heeft het bericht geaccepteerd. Bezorging is nog niet bevestigd.").wait_for()
+        repeat = page.evaluate("payload => fetch('" + PATH + "', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)}).then(r => r.json())", approve)
+        assert repeat["state"] == "accepted"
+        assert calls == [(f"/v0/inboxes/{INBOX}/messages/send", approve["draft_id"],
+                          {"to": [RECIPIENT], "subject": SUBJECT, "text": BODY})]
+        browser.close()
+
+
+def test_stale_review_and_double_claim_do_not_authorize_another_message(live):
+    from concurrent.futures import ThreadPoolExecutor
+
+    _, _, captures, tool, owner = live
+    at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    turn = ConversationTurn.private(owner.tenant_id, owner.installation_id,
+        owner.principal_id, "dashboard:owner-fixture", "dashboard:second-fixture", "Mail mij", at)
+    request = ConversationActionCall("fixture", DRAFT_ACTION,
+        {"request_quote": "Mail mij", "subject": SUBJECT, "text": BODY})
+    receipt = tool.execute(turn, request)
+    review_path = receipt.output["review_path"]
+    assert isinstance(review_path, str)
+    draft_id = UUID(review_path.rsplit("#eva-email-review-", 1)[1])
+    service = OwnerAgentMailReview(tool.ledger, tool.config)
+    first = service.select_recipient(draft_id, "old@example.test")
+    selected = service.select_recipient(draft_id, RECIPIENT)
+    assert service.approve(draft_id, UUID(first["review_id"]))["state"] == "draft"
+    assert captures == []
+
+    foreign = PostgresAgentMailDrafts(tool.ledger.engine, AgentMailOwner(
+        owner.tenant_id, owner.installation_id, str(uuid4())))
+    assert foreign.current(draft_id) is None
+    changed = OwnerAgentMailReview(tool.ledger, AgentMailConfig(
+        "changed@example.test", "synthetic-token", tool.config.base_url))
+    assert changed.approve(draft_id, UUID(selected["review_id"]))["state"] == "unavailable"
+    assert captures == []
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: service.approve(draft_id, UUID(selected["review_id"])), range(2)))
+    assert all(state["state"] in {"submitting", "accepted"} for state in results)
+    assert service.status(draft_id)["state"] == "accepted"
+    assert len(captures) == 1
+    assert captures[0][2]["to"] == [RECIPIENT]
+    row = tool.ledger.current(draft_id)
+    assert row is not None and row["body_text"] is None

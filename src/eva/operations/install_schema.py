@@ -58,8 +58,9 @@ _KNOWN_FORWARD_REVISIONS = {
     "4e_0010_memory_compaction",
     "4e_0011_timeline_type_time",
     "4e_0012_conversation_source_lock",
+    "4e_0013_agentmail_drafts",
 }
-_HEAD_REVISION = "4e_0012_conversation_source_lock"
+_HEAD_REVISION = "4e_0013_agentmail_drafts"
 
 
 @dataclass(frozen=True, slots=True)

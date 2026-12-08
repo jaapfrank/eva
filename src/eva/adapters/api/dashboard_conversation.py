@@ -14,6 +14,7 @@ from fastapi.responses import StreamingResponse
 from eva.application.conversation_receipt import RECEIVED_INPUT_TEXT
 from eva.adapters.model.contracts import ConversationModelRateLimited
 
+from eva.adapters.api.dashboard_agentmail_client import AGENTMAIL_REVIEW_CLIENT
 from eva.adapters.api.dashboard_work_return_client import DASHBOARD_WORK_RETURN_CLIENT_JS
 from eva.adapters.api.dashboard_conversation_work_client import DASHBOARD_CONVERSATION_WORK_JS
 
@@ -176,7 +177,7 @@ stop.addEventListener('click',async()=>{
   try {await submitMessage('Stop deze opdracht.',false);}
   finally {stop.disabled=false;}
 });
-</script>""" + "<script>" + DASHBOARD_WORK_RETURN_CLIENT_JS + "</script>" + "<script>" + DASHBOARD_CONVERSATION_WORK_JS + "</script>" + """<script src="/internal/v1/dashboard/conversation/voice-client.js" defer></script></body></html>
+</script>""" + "<script>" + DASHBOARD_WORK_RETURN_CLIENT_JS + "</script>" + "<script>" + DASHBOARD_CONVERSATION_WORK_JS + "</script>" + "<script>" + AGENTMAIL_REVIEW_CLIENT + "</script>" + """<script src="/internal/v1/dashboard/conversation/voice-client.js" defer></script></body></html>
 """
 
 

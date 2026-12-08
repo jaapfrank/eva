@@ -22,9 +22,9 @@ from eva.operations.mcp_plugins.personal_source_read import read_personal_source
 
 
 def dispatch_hub_tool(hub: UniversalIntegrationHub, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """Execute a gateway read directly, or record a normal task-ledger step."""
-    if tool_name == "read_personal_source":
-        return canonical_safe_value(read_personal_source(hub, arguments))
+    if tool_name == "read_personal_source": return canonical_safe_value(read_personal_source(hub, arguments))
+    if tool_name == "use_vault_service" and str(arguments.get("operation", "")).strip().lower() == "send_email":
+        return {"ok": False, "status": "approval_required", "message_nl": "Maak een concept met prepare_eva_email en bevestig het in de eigenaar-cockpit."}
     step_id, auto_tid = "", ""
     try:
         step_id, auto_tid = hub.begin_task_step(tool_name=tool_name, arguments=arguments)

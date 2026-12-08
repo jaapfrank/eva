@@ -15,6 +15,8 @@ from eva.adapters.postgres.external_conversation_tools import (
     PostgresExternalConversationTools,
 )
 from eva.providers.contracts import ProviderContribution
+from eva.adapters.postgres.agentmail_drafts import AgentMailOwner, PostgresAgentMailDrafts
+from eva.providers.agentmail_drafts import AgentMailDraftConversation, DRAFT_DESCRIPTOR, OwnerAgentMailReview
 
 
 def _value(name: str) -> str:
@@ -68,15 +70,12 @@ class AgentMailProviderFactory:
     def build(
         settings: AgentMailProviderSettings, engine: sa.Engine
     ) -> ProviderContribution:
-        adapter = AgentMailReadAdapter(
-            AgentMailConfig(
-                inbox_id=settings.inbox_id,
-                api_key=settings.credential,
-            )
-        )
+        config = AgentMailConfig(inbox_id=settings.inbox_id, api_key=settings.credential)
+        adapter = AgentMailReadAdapter(config)
+        drafts = _drafts(engine, settings)
         return ProviderContribution(
             provider_id=AgentMailProviderFactory.provider_id,
-            conversation_tools=adapter.conversation_tools(),
+            conversation_tools=(*adapter.conversation_tools(), DRAFT_DESCRIPTOR),
             external_tools=(
                 PostgresExternalConversationTools(
                     engine,
@@ -84,8 +83,28 @@ class AgentMailProviderFactory:
                     adapter,
                     authorize_turn=settings.authorize_turn,
                 ),
+                AgentMailDraftConversation(drafts, config, settings.authorize_turn),
             ),
         )
+
+
+def _drafts(engine: sa.Engine, settings: AgentMailProviderSettings) -> PostgresAgentMailDrafts:
+    return PostgresAgentMailDrafts(engine, AgentMailOwner(
+        settings.tenant_id, settings.installation_id, settings.principal_id,
+    ))
+
+
+def load_owner_agentmail_review(engine: sa.Engine, *, tenant_id: str | None,
+                                installation_id: str | None, owner: UUID | None) -> OwnerAgentMailReview | None:
+    if "agentmail" in _value("EVA_EXTERNAL_PROVIDERS_DISABLED").replace(",", " ").split():
+        return None
+    settings = AgentMailProviderFactory.load_settings()
+    if (settings is None or settings.tenant_id != tenant_id
+            or settings.installation_id != installation_id or settings.principal_id != str(owner)):
+        return None
+    return OwnerAgentMailReview(
+        _drafts(engine, settings), AgentMailConfig(inbox_id=settings.inbox_id, api_key=settings.credential),
+    )
 
 
 __all__ = ["AgentMailProviderFactory", "AgentMailProviderSettings"]

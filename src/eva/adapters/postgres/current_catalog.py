@@ -261,3 +261,9 @@ __all__ = [
     "delegated_work_runs",
     "metadata",
 ]
+
+# Post-freeze owner-private outbox data; never part of the sealed portable catalog.
+from eva.adapters.postgres.agentmail_drafts import agentmail_draft_table
+
+
+agentmail_drafts = agentmail_draft_table(metadata)
