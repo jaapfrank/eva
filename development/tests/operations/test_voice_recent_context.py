@@ -74,3 +74,31 @@ def test_shared_snapshot_conversation_text_is_never_used_for_new_voice_sessions(
         instructions = build(snap)
         assert "Schoolportaal naar agenda koppelen" in instructions
         assert "Ik mis nog toegang tot het portaal." not in instructions
+
+
+def test_realtime_prompt_normalizes_each_owner_memory_line_once(tmp_path, monkeypatch) -> None:
+    import json
+    from unittest.mock import patch
+    from eva.operations import appliance_realtime_voice as voice
+
+    jobs = ["  Fictieve klus   | Where: fixture", "  ", 42, "Tweede klus", "Derde klus",
+            "Vierde klus", "Buiten de klussengrens"]
+    prefs = ["  Fictieve voorkeur | When: fixture", "Tweede voorkeur", False, "  ",
+             "Derde voorkeur", "Buiten de voorkeurengrens"]
+    (tmp_path / "hermes-working-memory.json").write_text(json.dumps({
+        "environment_and_active_jobs": jobs, "person_preferences": {"owner": prefs}
+    }), encoding="utf-8")
+    monkeypatch.setattr(voice, "model_provider_dir", lambda: tmp_path)
+    for build in (voice.build_realtime_eva_instructions, voice.build_codex_v3_eva_instructions):
+        with patch.object(voice, "_clean_dutch_voice_fact", wraps=voice._clean_dutch_voice_fact) as clean:
+            prompt = build(_snapshot(guest=False, with_context=False))
+            assert [call.args[0] for call in clean.call_args_list] == [
+                value for value in (*jobs[:6], *prefs[:5]) if isinstance(value, str)
+            ]
+        assert "Fictieve klus · Tweede klus · Derde klus · Vierde klus" in prompt
+        assert "Fictieve voorkeur · Tweede voorkeur · Derde voorkeur" in prompt
+        assert "fixture" not in prompt and "Buiten de " not in prompt
+        with patch.object(voice, "_clean_dutch_voice_fact", wraps=voice._clean_dutch_voice_fact) as clean:
+            guest_prompt = build(_snapshot(guest=True, with_context=False))
+            clean.assert_not_called()
+        assert "Fictieve klus" not in guest_prompt and "Fictieve voorkeur" not in guest_prompt
