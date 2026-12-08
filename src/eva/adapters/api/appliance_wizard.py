@@ -1328,15 +1328,17 @@ _APP_HTML = """<!doctype html>
   };
 
   async function sendLiveTestMessage(promptText) {
+    const btn = $('live-chat-send');
+    if (btn.disabled) return;
     const text = (promptText || $('live-chat-in').value || '').trim();
     if (!text) { $('live-chat-in').focus(); return; }
-    const btn = $('live-chat-send');
     const out = $('live-chat-out');
     btn.disabled = true;
     out.classList.remove('muted');
     out.textContent = 'Eva luistert en schrijft…';
     showMsg($('msg-live-chat'), '');
     const t0 = performance.now();
+    let reader;
     try {
       const response = await fetch('/internal/v1/dashboard/conversation/respond', {
         method: 'POST',
@@ -1344,13 +1346,12 @@ _APP_HTML = """<!doctype html>
         headers: {'Content-Type': 'application/json', 'Accept': 'application/x-ndjson'},
         body: JSON.stringify({text}),
       });
-      if (!response.ok || !response.body) {
-        const fallback = await api('/internal/v1/appliance/contact/test', 'POST', {text});
-        out.textContent = fallback.reply_text;
-        showMsg($('msg-live-chat'), `Antwoord ontvangen in ${fallback.latency_ms} ms (${fallback.provider})`);
-        return;
+      const mediaType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (!response.ok || !response.body || mediaType !== 'application/x-ndjson') {
+        if (response.body) void response.body.cancel().catch(() => {});
+        throw new Error('unconfirmed');
       }
-      const reader = response.body.getReader();
+      reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buf = '', draft = '', firstTokenMs = null;
       while (true) {
@@ -1365,22 +1366,30 @@ _APP_HTML = """<!doctype html>
           if (ev.contract === 'EvaTextDelta/v1' && typeof ev.text === 'string') {
             if (firstTokenMs === null) firstTokenMs = Math.round(performance.now() - t0);
             draft += ev.text;
-            out.textContent = draft + ' ▍';
+            out.textContent = draft + ' ▍ (voorlopig)';
           } else if (ev.contract === 'EvaInternalGroundedReply/v1') {
-            out.textContent = ev.text || draft;
+            if (typeof ev.text !== 'string' || !ev.text.trim()) throw new Error('unconfirmed');
+            out.textContent = ev.text;
             const totalMs = Math.round(performance.now() - t0);
             const ft = firstTokenMs !== null ? `eerste woord na ${firstTokenMs} ms · ` : '';
             showMsg($('msg-live-chat'), `Live contact geslaagd (${ft}totaal ${totalMs} ms · ${ev.provider || 'actief'})`);
+            return;
           } else if (ev.contract === 'EvaTextStreamError/v1') {
-            throw new Error('Model nog niet gereed (' + (ev.code || 'controleer stap 3 & 5') + ')');
+            throw new Error(ev.code === 'provider_rate_limited' ? 'provider_rate_limited' : 'unconfirmed');
           }
         }
-        if (done) break;
+        if (done) throw new Error('unconfirmed');
       }
     } catch (e) {
-      out.textContent = 'Kon nog geen live antwoord ophalen: ' + e.message;
-      showMsg($('msg-live-chat'), 'Controleer stap 3 (AI-Brein) en stap 5 (Activeren).', true);
+      out.textContent = 'Geen bevestigd antwoord ontvangen. Het bericht is niet opnieuw verstuurd.';
+      showMsg($('msg-live-chat'), e.message === 'provider_rate_limited'
+        ? 'Het AI-model meldde tijdelijk een gebruikslimiet.'
+        : 'Controleer of de verbinding en het AI-model beschikbaar zijn.', true);
     } finally {
+      if (reader) {
+        void reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
       btn.disabled = false;
     }
   }
@@ -1391,6 +1400,7 @@ _APP_HTML = """<!doctype html>
   });
   document.querySelectorAll('.quick-prompt').forEach(btn => {
     btn.onclick = () => {
+      if ($('live-chat-send').disabled) return;
       $('live-chat-in').value = btn.dataset.prompt || '';
       sendLiveTestMessage(btn.dataset.prompt);
     };
