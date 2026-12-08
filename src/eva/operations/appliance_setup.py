@@ -3394,56 +3394,45 @@ class ApplianceSetupService:
             body=json.dumps({"text": text}).encode("utf-8"),
             owner_authenticated=True,
         )
-        raw = (
-            stream_or_bytes
-            if isinstance(stream_or_bytes, bytes)
-            else b"".join(stream_or_bytes)
-        )
-        elapsed_ms = max(1, round((time.monotonic() - t0) * 1000))
-        if status_code != 200:
-            raise ApplianceSetupError(
-                f"Eva kon het bericht nog niet beantwoorden (HTTP {status_code}). "
-                "Controleer of stap 3 (AI-Brein) en stap 5 (Opslaan & Activeren) zijn uitgevoerd.",
-                status_code=502,
-            )
-
-        deltas: list[str] = []
-        final_obj: dict[str, Any] | None = None
-        for line in raw.decode("utf-8", errors="replace").splitlines():
-            if not line.strip():
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if event.get("contract") == "EvaTextDelta/v1" and isinstance(event.get("text"), str):
-                deltas.append(event["text"])
-            elif event.get("contract") == "EvaInternalGroundedReply/v1":
-                final_obj = event
-            elif event.get("contract") == "EvaTextStreamError/v1":
-                code = event.get("code") or "model_unavailable"
+        lines = iter(()) if isinstance(stream_or_bytes, bytes) else stream_or_bytes
+        try:
+            if status_code != 200:
                 raise ApplianceSetupError(
-                    f"Eva is bereikbaar, maar het AI-model gaf een fout ({code}). Controleer stap 3 (AI-Brein).",
+                    f"Eva kon het bericht nog niet beantwoorden (HTTP {status_code}). "
+                    "Controleer of stap 3 (AI-Brein) en stap 5 (Opslaan & Activeren) zijn uitgevoerd.",
                     status_code=502,
                 )
-
-        reply_text = (
-            str(final_obj.get("text"))
-            if final_obj and isinstance(final_obj.get("text"), str)
-            else "".join(deltas)
-        ).strip()
-        if not reply_text:
-            raise ApplianceSetupError(
-                "Geen tekstantwoord ontvangen van Eva; controleer of het AI-model actief is.",
-                status_code=502,
-            )
-        return {
-            "ok": True,
-            "prompt": text,
-            "reply_text": reply_text,
-            "provider": (final_obj or {}).get("provider", "actief"),
-            "latency_ms": elapsed_ms,
-        }
+            # A draft is not an answer. Stop when Core confirms or rejects the turn.
+            for line in lines:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("contract") == "EvaTextStreamError/v1":
+                    code = event.get("code") or "model_unavailable"
+                    raise ApplianceSetupError(
+                        f"Eva is bereikbaar, maar het AI-model gaf een fout ({code}). Controleer stap 3 (AI-Brein).",
+                        status_code=502,
+                    )
+                if event.get("contract") == "EvaInternalGroundedReply/v1":
+                    reply = event.get("text")
+                    if isinstance(reply, str) and reply.strip():
+                        return {"ok": True, "prompt": text, "reply_text": reply.strip(),
+                                "provider": event.get("provider", "actief"),
+                                "latency_ms": max(1, round((time.monotonic() - t0) * 1000))}
+                    break
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            close = getattr(lines, "close", None)
+            if callable(close):
+                close()
+        raise ApplianceSetupError(
+            "Geen bevestigd antwoord ontvangen van Eva; controleer of het AI-model actief is.",
+            status_code=502,
+        )
 
     def open_dashboard_stream(
         self,
