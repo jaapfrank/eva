@@ -409,3 +409,36 @@ def test_doorbell_reflex_home_visitor_resident_arrival_and_away_courier_shed_loo
     inbox_file = mp_dir / "proactive-inbox.json"
     assert inbox_file.is_file() and stat.S_IMODE(inbox_file.stat().st_mode) == 0o600
     assert len(read_wall_proactive_alerts(mp_dir, since_ms=int(time.time() * 1000) - 60_000)) >= 3
+
+
+def test_wall_scope_matches_the_same_local_recording_before_transcribing(tmp_path: Path) -> None:
+    import base64
+
+    from eva.operations.wall_calendar_utterance import recognize_wall_calendar_utterance
+
+    fusion = BiometricPresenceFusion(tmp_path, HouseholdHeadSettings(tmp_path))
+    formants = (580.0, 1750.0, 2750.0)
+    fusion.speaker.enroll_pcm(
+        member_id="family-lola", pcm_bytes=_synth_voice_pcm16(f0_hz=218.0, formants_hz=formants),
+    )
+    familiar = _synth_voice_pcm16(f0_hz=226.0, formants_hz=formants, amplitude=5200.0)
+    unfamiliar = _synth_voice_pcm16(f0_hz=128.0, formants_hz=formants)
+    seen: list[bytes] = []
+
+    def fixture_stt(encoded):
+        seen.append(base64.b64decode(encoded, validate=True))
+        return {"ok": True, "transcript": "Hebben we overmorgen afspraken?"}
+
+    first, second = (
+        recognize_wall_calendar_utterance(
+            base64.b64encode(pcm).decode("ascii"),
+            match_pcm=fusion.speaker.match_pcm, transcribe_pcm_b64=fixture_stt,
+            check_turn=lambda: True,
+        )
+        for pcm in (familiar, unfamiliar)
+    )
+    assert first is not None and first.member_id == "family-lola"
+    assert first.transcript == "Hebben we overmorgen afspraken?"
+    assert second is None
+    assert seen == [familiar]
+    assert not fusion.is_privacy_shield_active()[0], "the read-only matcher must not change presence"

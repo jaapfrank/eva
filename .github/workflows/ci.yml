@@ -233,6 +233,7 @@ jobs:
             development/tests/operations/test_telegram_ingress_wiring.py \
             development/tests/operations/test_wall_dashboard.py \
             development/tests/operations/test_wall_calendar_read.py \
+            development/tests/operations/test_wall_calendar_utterance.py \
             development/tests/operations/test_wall_media_art_budget.py \
             development/tests/operations/test_family_groceries.py \
             development/tests/operations/test_knowledge_bank_read_budget.py \
