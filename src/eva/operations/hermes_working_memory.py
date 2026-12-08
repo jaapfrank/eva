@@ -665,11 +665,14 @@ class HermesWorkingMemoryStore:
             fm, body = parse_skill_md_frontmatter(raw_text)
             if _skill_doc_contains_raw_secret(raw_text, fm):
                 continue
-            title_cand = fm.get("title") if isinstance(fm.get("title"), str) else None
-            name_cand = fm.get("name") if isinstance(fm.get("name"), str) else None
+            title_val = fm.get("title")
+            name_val = fm.get("name")
+            desc_val = fm.get("description")
+            title_cand = title_val if isinstance(title_val, str) else None
+            name_cand = name_val if isinstance(name_val, str) else None
             raw_title = (title_cand or name_cand or sid).strip()
             clean_title = re.sub(r"\s+", " ", raw_title)[:100] or sid
-            raw_desc = fm.get("description").strip() if isinstance(fm.get("description"), str) else ""
+            raw_desc = desc_val.strip() if isinstance(desc_val, str) else ""
             if not raw_desc:
                 first_line = next((ln.lstrip("# ").strip() for ln in body.splitlines() if ln.strip()), clean_title)
                 raw_desc = first_line
