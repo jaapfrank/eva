@@ -274,3 +274,18 @@ def test_natural_grocery_turn_uses_existing_core_capability(tmp_path, monkeypatc
         assert result.status_code == 200 and result.json()["ok"] is True
         assert calls == [{"text": question}]
         assert [row["label"] for row in result.json()["stage"]["family_board"]["groceries"]] == ["Verse bananen"]
+
+
+def test_local_screen_intent_does_not_consume_a_compound_turn(tmp_path):
+    svc = _service(tmp_path)
+    local = svc._fastpath.try_fast_conversational_turn
+    assert local("Open het dashboard", local_controls_only=True)["navigate_url"] == "/wand"
+    assert local("Ga terug naar 3D Eva", local_controls_only=True)["navigate_url"] == "/?kiosk=1&stage=1"
+    assert local("Sluit het gesprek af", local_controls_only=True)["close_live_session"] is True
+    for question in (
+        "Open het dashboard en lees de thermostaat",
+        "Kun je het dashboard openen?",
+        "Open het dashboard niet",
+        "Als ik zeg open het dashboard, wat doe je dan?",
+    ):
+        assert local(question, local_controls_only=True) is None

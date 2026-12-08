@@ -5259,7 +5259,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 openDrawer(ev.conjure_panel, null, ev.conjure_preset || null);
               }
               waveUntil = performance.now() + 1800;
-              if (ev.reply_text) {
+              if (ev.ok && ev.response_mode === 'silent') { $('eva-subtitle').textContent = 'Uitgevoerd.'; } else if (ev.reply_text) {
                 appendTranscriptTurn(payload.text || '', ev.reply_text);
                 const cleanReply = stripSpokenMarkdown(ev.reply_text) || ev.reply_text;
                 $('eva-subtitle').textContent = cleanReply;

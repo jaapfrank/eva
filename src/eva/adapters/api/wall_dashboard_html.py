@@ -1855,7 +1855,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       const cleanClause = sanitizeSpeechClause(clauseText);
       if (!cleanClause) return;
       spokenClauses += 1;
-      // Prefetch neural MP3 immediately while previous sentence or LLM stream is still running!
       const blobPromise = fetchSpeechBlob(cleanClause);
       playbackChain = playbackChain.then(async () => {
         evaSpeaking = true;
@@ -1896,6 +1895,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
                 showEvaReply(fullReply);
               } else if (ev.type === 'speech_clause' && ev.text) {
                 enqueueClauseSpeech(ev.text);
+              } else if (ev.type === 'final' && ev.ok && ev.response_mode === 'silent') { fullReply = ''; showEvaReply('Uitgevoerd.');
               } else if (ev.type === 'final' && (ev.reply || ev.reply_text)) {
                 fullReply = ev.reply || ev.reply_text;
                 showEvaReply(fullReply);

@@ -172,3 +172,42 @@ test('wall preserves the provider stream when supplied', async () => {
   assert.equal(f.audio.srcObject, stream);
   assert.equal(f.audio.playCount, 1);
 });
+
+test('a confirmed silent text turn clears busy state and never speaks success', async () => {
+  const first = source.indexOf('  async function sendEvaTextTurn(');
+  const last = source.indexOf('  function noteWallSpokenTurnActivity(', first);
+  assert.ok(first >= 0 && last > first);
+  const replies = [], audioRequests = [], requests = [];
+  const statusEl = {};
+  const button = { classList: { add() {}, remove() {} } };
+  const sandbox = vm.createContext({
+    $: key => key === 'eva-orb-btn' ? button : statusEl,
+    evaBusy: false, evaSpeaking: false, wakeEnabled: false,
+    currentSpeechAudio: null, wallClientId: 'fixture', TextDecoder,
+    touchActivity() {}, fetchSnapshot: async () => {},
+    showEvaReply: text => replies.push(text),
+    sanitizeSpeechClause: text => text,
+    fetchSpeechBlob: async text => { audioRequests.push(text); return {}; },
+    playSpeechBlob: async () => {},
+    fetch: async (_url, opts) => {
+      requests.push(JSON.parse(opts.body).text);
+      const event = requests.length === 1
+        ? { type: 'final', ok: true, reply_text: '', response_mode: 'silent' }
+        : { type: 'final', ok: true, reply_text: 'De bron is bereikbaar.' };
+      let done = false;
+      return { ok: true, body: { getReader: () => ({ read: async () => {
+        if (done) return { done: true };
+        done = true;
+        return { done: false, value: new TextEncoder().encode(JSON.stringify(event) + '\n') };
+      } }) } };
+    },
+  });
+  vm.runInContext(source.slice(first, last).replaceAll(String.raw`\\n`, String.raw`\n`), sandbox);
+  await sandbox.sendEvaTextTurn('Schakel de testlamp uit.');
+  assert.deepEqual(replies, ['Uitgevoerd.']);
+  assert.deepEqual(audioRequests, []);
+  assert.equal(sandbox.evaBusy, false);
+  await sandbox.sendEvaTextTurn('Is de testbron bereikbaar?');
+  assert.deepEqual(requests, ['Schakel de testlamp uit.', 'Is de testbron bereikbaar?']);
+  assert.deepEqual(audioRequests, ['De bron is bereikbaar.']);
+});
