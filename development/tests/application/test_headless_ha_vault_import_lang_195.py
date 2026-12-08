@@ -595,3 +595,130 @@ def test_reviewer_security_regressions_195(tmp_path: Path) -> None:
     (rt_priv / "appliance-state.json").write_text(json.dumps({"guest_mode_active": True}), encoding="utf-8")
     assert is_headless_ha_blocked(svc.runtime_root) is True
 
+
+def test_ha_pooled_transport_and_assist_ws_consolidation_75(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify #75 consolidated HA REST/WS callers use shared pooled ha_http_request & websockets.sync."""
+    from contextlib import contextmanager
+
+    from eva.adapters.connectors.home_assistant_rooms import ha_http_request, ha_ws_url
+    from eva.operations.appliance_setup import ApplianceSetupService
+    from eva.operations.ha_headless_pairing import HeadlessHaPairingService
+    from eva.operations.mcp_plugins import UniversalIntegrationHub
+    from eva.providers.home_assistant import HomeAssistantProviderSettings
+    from eva.providers.home_assistant_capabilities import HomeAssistantCapabilityProfile
+
+    # 1. Canonical HA WebSocket URL builder & fail-closed ha_http_request URL/port validation
+    assert ha_ws_url("http://192.168.1.10:8123/") == "ws://192.168.1.10:8123/api/websocket"
+    assert ha_ws_url("https://ha.example.test/sub/") == "wss://ha.example.test:443/sub/api/websocket"
+    assert ha_ws_url("http://[::1]:8123") == "ws://[::1]:8123/api/websocket"
+    with pytest.raises(ValueError):
+        ha_ws_url("ftp://bad.local")
+    with pytest.raises(ValueError):
+        ha_ws_url("http://ha.local:99999")
+    for bad_url in ("", "ftp://ha.local:8123", "file:///etc/passwd", "http:///api", "http://ha.local:99999"):
+        assert ha_http_request(bad_url, "secret_tok", "GET", "/api/") == (0, {}, b"")
+
+    # 2. _sync_ha_assist_pipeline_ws uses websockets.sync.client.connect (no raw socket / CERT_NONE)
+    sent_frames: list[dict[str, Any]] = []
+    connect_calls: list[tuple[str, dict[str, Any]]] = []
+    replies = iter([
+        json.dumps({"type": "auth_required"}),
+        json.dumps({"type": "auth_ok"}),
+        json.dumps({"id": 1, "type": "result", "success": True, "result": {"pipelines": [], "preferred_pipeline": None}}),
+        json.dumps({"id": 2, "type": "result", "success": True, "result": {"id": "pl_eva2"}}),
+        json.dumps({"id": 3, "type": "result", "success": True}),
+    ])
+
+    class FakeWs:
+        def recv(self, timeout: float | None = None) -> str:
+            return next(replies)
+
+        def send(self, text: str) -> None:
+            sent_frames.append(json.loads(text))
+
+    @contextmanager
+    def fake_ws_connect(url: str, **kwargs: Any):
+        connect_calls.append((url, kwargs))
+        yield FakeWs()
+
+    monkeypatch.setattr("websockets.sync.client.connect", fake_ws_connect)
+    ws_out = ApplianceSetupService._sync_ha_assist_pipeline_ws(
+        ha_url="http://ha.local:8123",
+        ha_token="tok_test",
+        conv_entity_id="conversation.eva2_voice",
+        old_entry_ids=[],
+        states_list=[{"entity_id": "stt.eva_wyoming", "state": "idle"}],
+        language="nl-NL",
+    )
+    assert ws_out["synced"] is True
+    assert ws_out["preferred_set"] is True
+    assert ws_out["pipeline_id"] == "pl_eva2"
+    assert connect_calls == [("ws://ha.local:8123/api/websocket", {"open_timeout": 2.5, "close_timeout": 2.0, "max_size": 2 * 1024 * 1024})]
+    assert [f.get("type") for f in sent_frames] == [
+        "auth",
+        "assist_pipeline/pipeline/list",
+        "assist_pipeline/pipeline/create",
+        "assist_pipeline/pipeline/set_preferred",
+    ]
+
+    # 3. HeadlessHaPairingService._ha_request delegates to pooled ha_http_request
+    pairing_calls: list[tuple[str, str, str]] = []
+
+    def fake_pairing_http(base_url: str, token: str, method: str, path: str, **_kw: Any):
+        pairing_calls.append((base_url, method, path))
+        if path.endswith("/down"):
+            return 0, {}, b""
+        return 200, {}, b'[{"flow_id":"fl_1","handler":"hue"}]'
+
+    rt = tmp_path / "rt75"
+    (rt / "secrets").mkdir(parents=True, exist_ok=True)
+    (rt / "secrets" / "home-assistant-token").write_text("ha_tok_75", encoding="utf-8")
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_URL", "http://ha.local:8123")
+    monkeypatch.setattr("eva.operations.ha_headless_pairing.ha_http_request", fake_pairing_http)
+    svc = HeadlessHaPairingService(rt)
+    st_ok, data_ok = svc._ha_request("GET", "/api/config/config_entries/flow")
+    assert st_ok == 200 and isinstance(data_ok, list) and data_ok[0]["handler"] == "hue"
+    st_down, data_down = svc._ha_request("GET", "/api/config/config_entries/down")
+    assert st_down == 0 and data_down == {"error": "ha_unreachable"}
+    assert len(pairing_calls) == 2
+
+    # 4. HomeAssistantCapabilityProfile._read_config delegates to pooled ha_http_request & enforces boundaries
+    monkeypatch.setattr(
+        "eva.providers.home_assistant_capabilities.ha_http_request",
+        lambda *_a, **_kw: (200, {}, b'{"version":"2026.12.0"}'),
+    )
+    prof = HomeAssistantCapabilityProfile(
+        HomeAssistantProviderSettings(
+            endpoint_url="http://ha.local:8123",
+            credential="tok_cap",
+            effects_enabled=False,
+            effect_allowlist=(),
+            effect_principal_sha256_allowlist=(),
+            event_domains=(),
+            api_enabled=True,
+        )
+    )
+    assert prof._read_config(timeout=3.0) == {"version": "2026.12.0"}
+    monkeypatch.setattr(
+        "eva.providers.home_assistant_capabilities.ha_http_request",
+        lambda *_a, **_kw: (502, {}, b"bad gateway"),
+    )
+    with pytest.raises(RuntimeError, match="boundary failed"):
+        prof._read_config(timeout=3.0)
+
+    # 5. VaultTransportsMixin HA REST uses pooled ha_http_request and handles unreachable (status 0)
+    monkeypatch.setattr(
+        "eva.operations.mcp_plugins.vault_transports.ha_http_request",
+        lambda *_a, **_kw: (0, {}, b""),
+    )
+    hub = UniversalIntegrationHub(rt)
+    res_down = hub._exec_home_assistant_direct("request", {"method": "GET", "path": "/api/states"})
+    assert res_down["ok"] is False and res_down["status"] == "unreachable" and res_down["http_status"] == 0
+    monkeypatch.setattr(
+        "eva.operations.mcp_plugins.vault_transports.ha_http_request",
+        lambda *_a, **_kw: (200, {}, b'{"message":"API running."}'),
+    )
+    res_up = hub._exec_home_assistant_direct("request", {"method": "GET", "path": "/api/"})
+    assert res_up["ok"] is True and res_up["http_status"] == 200 and res_up["data"] == {"message": "API running."}
+
+

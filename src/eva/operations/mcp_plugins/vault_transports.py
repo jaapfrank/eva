@@ -15,23 +15,14 @@ import tempfile
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from eva.adapters.connectors.home_assistant_rooms import ha_http_request, ha_ws_url
 from eva.data_paths import appliance_state_candidates
 from eva.domain.lean_policy_gate import is_forbidden_ha_domain
 from websockets.sync.client import connect as ws_connect
 
 _WS_FORBIDDEN_TYPE_TOKENS = (
-    "lock",
-    "alarm_control_panel",
-    "shell_command",
-    "python_script",
-    "command_line",
-    "folder_watcher",
-    "homeassistant_hardware",
-    "hassio",
-    "supervisor",
-    "backup",
-    "script",
-    "ssh",
+    "lock", "alarm_control_panel", "shell_command", "python_script", "command_line",
+    "folder_watcher", "homeassistant_hardware", "hassio", "supervisor", "backup", "script", "ssh",
 )
 
 
@@ -134,10 +125,12 @@ class VaultTransportsMixin:
             messages = params.get("messages")
             if not isinstance(messages, list) or not messages:
                 return {"ok": False, "message_nl": "Geef `messages` op als lijst van Home Assistant WebSocket commando's."}
-            ws_url = ("wss://" + ha_url[8:] if ha_url.startswith("https://") else "ws://" + ha_url.removeprefix("http://")) + "/api/websocket"
-            ssl_ctx = self._ssl_context(False) if ws_url.startswith("wss://") else None
             try:
-                with ws_connect(ws_url, ssl=ssl_ctx, open_timeout=4.0, close_timeout=2.0) as ws:
+                ws_url = ha_ws_url(ha_url)
+            except ValueError as exc:
+                return {"ok": False, "base_url": ha_url, "message_nl": str(exc)}
+            try:
+                with ws_connect(ws_url, open_timeout=4.0, close_timeout=2.0, max_size=2 * 1024 * 1024) as ws:
                     _ = json.loads(ws.recv(timeout=4.0))
                     ws.send(json.dumps({"type": "auth", "access_token": token}))
                     auth_reply = json.loads(ws.recv(timeout=4.0))
@@ -176,9 +169,10 @@ class VaultTransportsMixin:
                     return {"ok": False, "message_nl": "Veiligheidsgrens: sloten, alarm, scripts en shell_command zijn geblokkeerd."}
             if body is not None and _contains_forbidden_ha_payload(body):
                 return {"ok": False, "message_nl": "Veiligheidsgrens: sloten, alarm, scripts en shell_command zijn geblokkeerd."}
-        body_bytes = json.dumps(body).encode("utf-8") if body is not None else None
-        hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/json", **({"Content-Type": "application/json"} if body_bytes is not None else {})}
-        st, _, raw = self._http_request(ha_url, method, path, headers=hdrs, body_bytes=body_bytes, verify_tls=False)
+        st, _, raw = ha_http_request(ha_url, token, method, path, body=body, timeout=6.0, max_bytes=1_048_576)
+        if st == 0:
+            self.aide2.record_incident(source="home_assistant_rest", error_text=f"HA onbereikbaar op {method} {path}")
+            return {"ok": False, "http_status": 0, "status": "unreachable", "base_url": ha_url, "message_nl": f"Home Assistant op {ha_url} was niet bereikbaar voor `{method} {path}`."}
         txt = raw.decode("utf-8", errors="replace")[:40_000]
         if st in {401, 403}:
             self.aide2.record_incident(source="home_assistant_rest", error_text=f"HA HTTP {st} op {method} {path}")
@@ -187,9 +181,10 @@ class VaultTransportsMixin:
             data: Any = json.loads(txt) if txt else {}
         except ValueError:
             data = {"raw_text": txt[:8000]}
-        if st < 400:
+        ok = 200 <= st < 400
+        if ok:
             self.aide2.mark_incident_resolved("home_assistant", f"HTTP {st} op {path}")
-        return {"ok": st < 400, "http_status": st, "base_url": ha_url, "data": data, "summary_nl": f"Home Assistant `{method} {path}` -> HTTP {st}."}
+        return {"ok": ok, "http_status": st, "base_url": ha_url, "data": data, "summary_nl": f"Home Assistant `{method} {path}` -> HTTP {st}."}
 
     def _exec_smb_service(self, sid: str, cfg: dict[str, Any], operation: str, params: dict[str, Any]) -> dict[str, Any]:
         raw_url = str(cfg.get("base_url") or "").strip()
