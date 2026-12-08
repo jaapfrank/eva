@@ -662,3 +662,48 @@ def test_wall_snapshot_loads_each_board_config_once(tmp_path, monkeypatch):
         Counter({"wall-dashboard-config.json": 1, "testkamer.json": 1}),
         Counter({"wall-dashboard-config.json": 1}),
     ]
+
+
+def test_wall_snapshot_formats_only_selected_controls_and_supported_domains(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from eva.operations import wall_dashboard as wall
+
+    label_names: list[str] = []
+
+    class TrackedState(dict[str, Any]):
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "friendly_name":
+                label_names.append(self[key])
+            return super().get(key, default)
+
+    def state(entity: str, status: str = "on") -> dict[str, Any]:
+        return {"entity_id": entity, "state": status, "attributes": {"friendly_name": entity}}
+
+    rows = [state(f"sensor.ignored_{i}") for i in range(600)]
+    rows += [state("light.offline", "unavailable"), *(state(f"light.item_{i}") for i in range(20)),
+             state("switch.pinned", "off"), state("scene.pinned"), state("person.fixture", "home")]
+    raw = json.dumps(rows).encode()
+
+    def request(method: str, path: str, _timeout: float) -> tuple[int, bytes]:
+        assert (method, path) == ("GET", "/api/states")
+        return 200, raw
+
+    monkeypatch.setattr(wall, "json", SimpleNamespace(loads=lambda value: json.loads(value, object_hook=TrackedState)))
+    store = WallDashboardStore(tmp_path / "wall.json")
+    config = wall.default_wall_dashboard_config()
+
+    for pins, expected in (
+        (["light.offline"], [f"light.item_{i}" for i in range(8)]),
+        (["scene.pinned", "switch.pinned"], ["switch.pinned", "scene.pinned"]),
+    ):
+        label_names.clear()
+        config["ha_pinned_entities"] = pins
+        snapshot = build_wall_dashboard_snapshot(store=store, family_board={}, ha_requester=request, loaded_config=config)
+        controls = snapshot["home_assistant"]["controls"]
+        assert [control["entity_id"] for control in controls] == expected
+        assert [control["label"] for control in controls] == expected
+        assert [control["pinned"] for control in controls] == [entity in pins for entity in expected]
+        assert snapshot["home_assistant"]["presence"] == [
+            {"entity_id": "person.fixture", "name": "person.fixture", "state": "home"}
+        ]
+        assert sorted(label_names) == sorted(["person.fixture", *expected])
