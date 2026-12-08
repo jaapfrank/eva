@@ -5,6 +5,7 @@ from xml.sax.saxutils import escape
 import pytest
 
 from eva.operations.mcp_plugins import vault_protocols
+from eva.operations.mcp_plugins.vault_calendar_read import _ics_payload
 
 
 class _Clock(datetime):
@@ -133,3 +134,15 @@ def test_real_transport_sends_report_to_configured_collection() -> None:
         finally:
             server.shutdown()
             worker.join(timeout=3)
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r\n", "\r", "\v", "\f", "\x1c", "\x85", "\u2028", "\u2029"])
+def test_calendar_envelope_checks_only_real_boundary_lines(separator: str) -> None:
+    begin, end = "begin:vcalendar", "end:vcalendar"
+    body = separator.join((begin, "VERSION:2.0", "X-NOTE:" + ("a" * 32768), end))
+    assert _ics_payload(" " + body + " ") == body
+    assert _ics_payload(begin + separator + end) == begin + separator + end
+    for invalid in ("", begin, end, "x" + body, body + "x",
+                    body.replace(begin, begin + " "), body.replace(end, " " + end)):
+        with pytest.raises(ValueError, match="Ongeldig iCalendar-antwoord"):
+            _ics_payload(invalid)
