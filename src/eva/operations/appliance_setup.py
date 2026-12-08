@@ -9234,14 +9234,10 @@ class ApplianceSetupService:
         state = self._load_state()
         owner_nm = str(state["profile"].get("owner_name") or "Jaap")
         q: SimpleQueue[dict[str, Any] | None] = SimpleQueue()
-        stream_task_id = (
-            self._integration_hub().start_task_entry(prompt=raw_text)
-            if self._should_log_as_task(raw_text) and not bool(payload.get("preset_id"))
-            else ""
-        )
 
         def _worker() -> None:
             handle = self._foreground_work.begin()
+            stream_task_id = ""
             try:
                 low = raw_text.lower()
                 is_special = (
@@ -9252,6 +9248,13 @@ class ApplianceSetupService:
                     or self._detect_module_or_hey_eva_intent(raw_text) is not None
                 )
                 if is_special or self.dry_run_apply:
+                    # Preserve the legacy local/action bookkeeping; ordinary Core turns
+                    # belong to the conversation, not the background task ledger.
+                    stream_task_id = (
+                        self._integration_hub().start_task_entry(prompt=raw_text)
+                        if self._should_log_as_task(raw_text) and not bool(payload.get("preset_id"))
+                        else ""
+                    )
                     out = self.handle_living_turn(payload, base_origin=base_origin, _stream_task_id=stream_task_id)
                     if stream_task_id:
                         self._integration_hub().finish_task_entry(
@@ -9276,13 +9279,11 @@ class ApplianceSetupService:
                 prev_req_at = (pend_before or {}).get("requested_at")
 
                 fast_hit = None if unknown_voice_s else self._fastpath.try_fast_conversational_turn(
-                    raw_text, owner_name=speaker_nm_s, current_task_id=stream_task_id,
+                    raw_text, owner_name=speaker_nm_s,
                     guest_mode=bool(self._read_household_view().get("guest_mode_active", False)),
                 )
                 if fast_hit is not None and fast_hit.get("reply_text"):
                     reply_fast = str(fast_hit["reply_text"])
-                    if stream_task_id:
-                        self._integration_hub().finish_task_entry(stream_task_id, status="completed", outcome=reply_fast, fastpath_kind=str(fast_hit.get("fastpath_kind") or "snelpad"))
                     pend_fp = self._integration_hub().get_pending_connection()
                     fp_panel = "integrations" if (pend_fp and pend_fp.get("requested_at") != prev_req_at) else None
                     fp_preset = str(pend_fp.get("service_kind") or "auto") if fp_panel and pend_fp else None
@@ -9298,8 +9299,6 @@ class ApplianceSetupService:
                     })
                     return
 
-                if stream_task_id:
-                    self._integration_hub().update_task_activity(stream_task_id, "🧠 Eva denkt na en voert direct de benodigde actie uit…")
                 guest_shield_stream = bool(self._load_state().get("guest_mode_active", False))
                 aud_mode_s, aud_mid_s = self._resolve_living_turn_audience(
                     sp_stream if isinstance(sp_stream, Mapping) else None,
@@ -9344,8 +9343,6 @@ class ApplianceSetupService:
                 if status_code != 200 or isinstance(stream_or_bytes, bytes):
                     # An unconfirmed reply is not proof that Core never received the request.
                     reply = "Ik heb geen bevestigd antwoord ontvangen. Ik heb het verzoek niet opnieuw verstuurd."
-                    if stream_task_id:
-                        self._integration_hub().finish_task_entry(stream_task_id, status="failed", outcome=reply)
                     q.put({"type": "speech_clause", "text": reply})
                     q.put({"type": "final", "ok": False, "reply_text": reply, "applied_changes": []})
                     return
@@ -9354,7 +9351,6 @@ class ApplianceSetupService:
                 deltas: list[str] = []
                 final_text = ""
                 stream_err_code: str | None = None
-                wrote_activity_shown = False
                 for raw_line in stream_or_bytes:
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line:
@@ -9364,12 +9360,6 @@ class ApplianceSetupService:
                     except ValueError:
                         continue
                     if ev.get("contract") == "EvaTextDelta/v1" and isinstance(ev.get("text"), str):
-                        if not wrote_activity_shown and stream_task_id:
-                            wrote_activity_shown = True
-                            self._integration_hub().update_task_activity(
-                                stream_task_id,
-                                "✍️ Eva formuleert en schrijft haar antwoord…",
-                            )
                         delta = ev["text"]
                         deltas.append(delta)
                         q.put({"type": "delta", "text": delta})
@@ -9406,13 +9396,6 @@ class ApplianceSetupService:
                         conjure_panel = "smart_home"
                         conjure_preset = "home_assistant"
 
-                if stream_task_id:
-                    self._integration_hub().finish_task_entry(
-                        stream_task_id,
-                        status="failed" if stream_err_code else "completed",
-                        outcome=reply_text,
-                    )
-
                 q.put(
                     {
                         "type": "final",
@@ -9428,11 +9411,7 @@ class ApplianceSetupService:
                     self.record_stage_activity()
             except Exception as exc:
                 if stream_task_id:
-                    self._integration_hub().finish_task_entry(
-                        stream_task_id,
-                        status="failed",
-                        outcome=str(exc),
-                    )
+                    self._integration_hub().finish_task_entry(stream_task_id, status="failed", outcome=str(exc))
                 q.put({"type": "error", "detail": str(exc)})
             finally:
                 self._foreground_work.finish(handle)

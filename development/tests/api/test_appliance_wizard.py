@@ -3787,6 +3787,7 @@ def test_paired_text_turn_does_not_resubmit_an_unconfirmed_core_request(
             assert events[-1]["ok"] is False
             assert "geen bevestigd antwoord" in events[-1]["reply_text"]
             assert not events[-1]["applied_changes"]
+            assert not svc._tasks_stage_summary()["items"]
         finally:
             server.shutdown()
             thread.join(5)
@@ -3861,5 +3862,51 @@ def test_live_bridge_returns_only_the_confirmed_reply_through_real_core_http(
             lease.revoke()
             voice_server.shutdown()
             voice_server.server_close()
+            server.shutdown()
+            thread.join(5)
+
+
+def test_foreground_wall_lookup_does_not_create_a_stage_task(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    calls = []
+    question = "Neem ik vanmiddag een paraplu mee?"
+    answer = "Vanaf drie uur wordt regen verwacht."
+
+    class Core(BaseHTTPRequestHandler):
+        def do_POST(self):
+            calls.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+            for contract in ("EvaTextDelta/v1", "EvaInternalGroundedReply/v1"):
+                self.wfile.write(json.dumps({"contract": contract, "text": answer}).encode() + b"\n")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Core) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            svc = _service(tmp_path)
+            svc.core_base_url = f"http://127.0.0.1:{server.server_port}"
+            client = _paired_client(svc)
+            svc.dry_run_apply = False
+            (svc._secrets_dir() / "dashboard-token").write_text("test-dashboard-token-0123456789-42")
+            monkeypatch.setattr(svc, "_runtime_health", lambda: {
+                "core_alive": True, "core_ready": True, "dashboard_ready": True, "model_ready": True,
+            })
+            monkeypatch.setattr(svc._fastpath, "try_fast_conversational_turn", lambda *a, **k: None)
+            hub = svc._integration_hub()
+            task = hub.start_task_entry(prompt="Bestaande expliciete taak", channel="🛠️ Zelfstandig werk")
+            response = client.post("/internal/v1/appliance/living/turn-stream", json={
+                "text": question, "channel": "🖥️ Wandscherm",
+            })
+            assert response.status_code == 200
+            events = [json.loads(line) for line in response.text.splitlines()]
+            assert events[-1]["ok"] is True and events[-1]["reply_text"] == answer
+            assert calls == [("/internal/v1/dashboard/conversation/respond", {"text": question})]
+            assert [(item["task_id"], item["status"]) for item in
+                    hub.get_task_ledger()["items"]] == [(task, "running")]
+        finally:
             server.shutdown()
             thread.join(5)
