@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from concurrent.futures import Future
 from datetime import UTC, datetime
 import hashlib
 import hmac
@@ -79,7 +80,8 @@ _ALLOWED_MEDIA_ACTIONS = {
 }
 
 _STAGE_MEDIA_LOCK = threading.Lock()
-_STAGE_MEDIA_CACHE: tuple[float, dict[str, Any]] = (0.0, {"playing": False, "players": []})
+_STAGE_MEDIA_CACHE: tuple[Path, float, dict[str, Any]] | None = None
+_STAGE_MEDIA_REFRESHES: dict[Path, Future[dict[str, Any]]] = {}
 _LIVE_SECRET_LOCK = threading.Lock()
 _SAFE_RASTER_MIMES = frozenset({"image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"})
 _HA_MEDIA_PROXY_PATH_RE = re.compile(r"^/api/media_player_proxy/media_player\.[a-z0-9_]{1,96}$")
@@ -305,15 +307,39 @@ def control_ha_media_player(runtime_root: Path, *, entity_id: str, action: str) 
 
 
 def get_stage_now_playing_cached(runtime_root: Path, *, ttl_s: float = 3.0, guest_mode: bool = False) -> dict[str, Any]:
-    """Return 3s-cached `now_playing` summary for 3D Stage (`0` extra HA requests during steady polling)."""
+    """Reuse a fresh result or one outstanding refresh for the same installation."""
     global _STAGE_MEDIA_CACHE
     if guest_mode:
         return {"playing": False, "players": []}
+    scope = Path(runtime_root).absolute()
     now_m = time.monotonic()
     with _STAGE_MEDIA_LOCK:
-        ts, cached = _STAGE_MEDIA_CACHE
-        if (now_m - ts) < ttl_s:
-            return cached
+        cached = _STAGE_MEDIA_CACHE
+        if cached is not None and cached[0] == scope and now_m - cached[1] < ttl_s:
+            return cached[2]
+        pending = _STAGE_MEDIA_REFRESHES.get(scope)
+        refresh = pending is None
+        if pending is None:
+            pending = Future()
+            _STAGE_MEDIA_REFRESHES[scope] = pending
+
+    if not refresh:
+        return pending.result()
+    try:
+        summary = _read_stage_now_playing(scope)
+    except BaseException as error:
+        with _STAGE_MEDIA_LOCK:
+            del _STAGE_MEDIA_REFRESHES[scope]
+        pending.set_exception(error)
+        raise
+    with _STAGE_MEDIA_LOCK:
+        _STAGE_MEDIA_CACHE = (scope, now_m, summary)
+        del _STAGE_MEDIA_REFRESHES[scope]
+    pending.set_result(summary)
+    return summary
+
+
+def _read_stage_now_playing(runtime_root: Path) -> dict[str, Any]:
     ha_url, token = resolve_runtime_ha_credentials(runtime_root)
     players: list[dict[str, Any]] = []
     if ha_url and token:
@@ -341,14 +367,11 @@ def get_stage_now_playing_cached(runtime_root: Path, *, ttl_s: float = 3.0, gues
         except Exception:
             players = []
     players.sort(key=lambda p: (0 if p["state"] == "playing" else 1, p["label"]))
-    summary: dict[str, Any] = {
+    return {
         "playing": any(p["state"] == "playing" for p in players),
         "active": players[0] if players else None,
         "players": players[:4],
     }
-    with _STAGE_MEDIA_LOCK:
-        _STAGE_MEDIA_CACHE = (now_m, summary)
-    return summary
 
 
 def _live_feed_secret(mp_dir: Path) -> bytes:
