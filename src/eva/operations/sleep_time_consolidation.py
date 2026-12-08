@@ -40,6 +40,7 @@ from eva.operations.hermes_working_memory import (
     MAX_ENV_CARD_ITEMS,
     MAX_PERSON_CARD_CHARS,
     MAX_PERSON_CARD_ITEMS,
+    SKILL_ID_RE,
     normalize_person_key,
 )
 from eva.operations.task_ledger_lock import task_ledger_mutation
@@ -372,11 +373,25 @@ class SleepTimeConsolidator:
             return 0
         removed = 0
         kept: dict[str, Any] = {}
+        skills_dir_ok = not skills_dir.is_symlink() and skills_dir.is_dir()
         for sid, meta in skills_map.items():
-            if not isinstance(sid, str) or not isinstance(meta, dict):
+            if not isinstance(sid, str) or not isinstance(meta, dict) or not SKILL_ID_RE.fullmatch(sid):
                 removed += 1
                 continue
-            if not (skills_dir / f"{sid}.md").is_file():
+            if not skills_dir_ok:
+                removed += 1
+                continue
+            skill_folder = skills_dir / sid
+            skill_md = skill_folder / "SKILL.md"
+            legacy_md = skills_dir / f"{sid}.md"
+            has_skill_md = (
+                not skill_folder.is_symlink()
+                and skill_folder.is_dir()
+                and not skill_md.is_symlink()
+                and skill_md.is_file()
+            )
+            has_legacy_md = not legacy_md.is_symlink() and legacy_md.is_file()
+            if not (has_skill_md or has_legacy_md):
                 removed += 1
                 continue
             kept[sid] = meta
