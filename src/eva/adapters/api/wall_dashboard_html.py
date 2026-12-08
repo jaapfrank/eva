@@ -1947,14 +1947,13 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       sess.connectAbort.abort();
       if (sess.delegationPoller) clearTimeout(sess.delegationPoller);
       if (sess.postWakeCap) { try { sess.postWakeCap.abort(); } catch (_e) {} sess.postWakeCap = null; }
+      if (sess.speakerMon) { try { sess.speakerMon.stop(); } catch (_e) {} sess.speakerMon = null; }
       try { if (sess.dc) sess.dc.close(); } catch (_e) {}
       try { if (sess.pc) sess.pc.close(); } catch (_e) {}
       try { if (sess.stream) sess.stream.getTracks().forEach((t) => t.stop()); } catch (_e) {}
       if (sess.sessionId) {
         fetch('/internal/v1/appliance/living/realtime/stop', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
+          method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ session_id: sess.sessionId })
         }).catch(() => {});
       }
@@ -2017,31 +2016,30 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
     const dc = pc.createDataChannel('oai-events');
     const sess = {
-      pc,
-      dc,
-      stream,
-      sessionId: null,
-      protocol: 'codex_v3',
-      connected: false,
-      ready: false,
-      inFlightAssistantTurn: false,
-      userSpeaking: false,
-      awaitingAssistantReply: false,
-      awaitingReplySinceMs: 0,
-      hasAssistantSpoken: false,
-      hadDelegation: false,
-      delegationRunning: false,
-      delegationStartedAtMs: 0,
-      delegationPoller: null,
-      initialSent: false,
-      providerStarted: false,
-      claimedToolCalls: new Set(),
-      initialPrompt: String(initialPrompt || '').trim(),
-      userBuf: String(initialPrompt || '').trim(),
-      evaBuf: '',
-      connectTimer: null, connectAbort: new AbortController(),
+      pc, dc, stream, sessionId: null, protocol: 'codex_v3', connected: false, ready: false,
+      inFlightAssistantTurn: false, userSpeaking: false, awaitingAssistantReply: false, awaitingReplySinceMs: 0,
+      hasAssistantSpoken: false, hadDelegation: false, delegationRunning: false, delegationStartedAtMs: 0,
+      delegationPoller: null, initialSent: false, providerStarted: false, claimedToolCalls: new Set(),
+      initialPrompt: String(initialPrompt || '').trim(), userBuf: String(initialPrompt || '').trim(), evaBuf: '',
+      connectTimer: null, connectAbort: new AbortController(), lastSpeakerKey: '', speakerMon: null,
       postWakeCap: (wokenByVoice && !String(initialPrompt || '').trim() && window.createEvaPostWakeCapture) ? window.createEvaPostWakeCapture(stream) : null
     };
+    if (window.createEvaLiveSpeakerMonitor) {
+      sess.speakerMon = window.createEvaLiveSpeakerMonitor(stream, {
+        clientId: wallClientId, isPaused: () => wallLiveSession !== sess || evaSpeaking || sess.inFlightAssistantTurn,
+        onMatch: (sp) => {
+          if (wallLiveSession !== sess || !sp) return;
+          const spKey = `${sp.status || ''}:${sp.member_id || sp.display_name || ''}`;
+          if (sp.status === 'household_voice_candidate' && sp.display_name) {
+            $('eva-voice-status').textContent = `🎙️ Stem herkend: ${sp.display_name} (${sp.similarity_pct || 0}%)`;
+            if (sess.lastSpeakerKey !== spKey && sess.protocol === 'codex_v3' && dc.readyState === 'open') {
+              sess.lastSpeakerKey = spKey;
+              dc.send(JSON.stringify({ type: 'session.context.append', channel: 'commentary', content: [{ type: 'input_text', text: `[Lokale stemherkenning op deze uitspraak: de huidige spreker is ${sp.display_name} (${sp.similarity_pct || 0}% match). Spreek ${sp.display_name} persoonlijk aan.]` }] }));
+            }
+          } else if (sp.status === 'unknown_voice' && sess.lastSpeakerKey !== spKey) { sess.lastSpeakerKey = spKey; }
+        }
+      });
+    }
     wallLiveSession = sess;
     touchWallLiveActivity();
 
@@ -2262,9 +2260,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           const role = (ev.turn && ev.turn.role) || '';
           touchWallLiveActivity();
           if (role === 'user') {
-            sess.userSpeaking = false;
-            sess.awaitingAssistantReply = true;
-            sess.awaitingReplySinceMs = Date.now();
+            if (sess.speakerMon) sess.speakerMon.flush();
+            sess.userSpeaking = false; sess.awaitingAssistantReply = true; sess.awaitingReplySinceMs = Date.now();
             const userFinal = String((ev.turn && ev.turn.transcript) || '').trim();
             if (userFinal) sess.userBuf = userFinal;
             $('eva-voice-status').textContent = '🤔 Eva denkt na…';
