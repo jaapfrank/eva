@@ -1101,6 +1101,7 @@ class ApplianceFastPathEngine:
         owner_name: str = "Jaap",
         guest_mode: bool = False,
         allow_home_assistant: bool = True,
+        local_controls_only: bool = False,
         current_task_id: str = "",
     ) -> dict[str, Any] | None:
         """Attempt sub-second verified execution for unambiguous HA or saved-skill turns.
@@ -1115,7 +1116,7 @@ class ApplianceFastPathEngine:
 
         # 0. Instant goodbye / close-session handling + capability confirmation (<15ms!)
         if re.fullmatch(
-            r"[\s,!.:?-]*(?:ok[eé]\s*,?\s*)?(?:doei(?:\s+doei)?|doeg|daag|houdoe|tot\s+(?:zo|straks|ziens|later|morgen)|slaap\s+lekker|welterusten|(?:we\s+)?sluiten\s+(?:nu\s+)?(?:het\s+|dit\s+|ons\s+|de\s+)?(?:gesprek|sessie)(?:\s+af)?|(?:sluit|stop|be[eë]indig|verlaat)\s+(?:nu\s+)?(?:het\s+|dit\s+|ons\s+|de\s+)?(?:gesprek|sessie|verbinding)|gesprek\s+(?:af)?sluiten|sessie\s+(?:af)?sluiten|hang\s+(?:maar\s+)?op|ophangen)(?:\s+eva)?[\s,!.:?-]*",
+            r"[\s,!.:?-]*(?:ok[eé]\s*,?\s*)?(?:doei(?:\s+doei)?|doeg|daag|houdoe|tot\s+(?:zo|straks|ziens|later|morgen)|slaap\s+lekker|welterusten|(?:we\s+)?sluiten\s+(?:nu\s+)?(?:het\s+|dit\s+|ons\s+|de\s+)?(?:gesprek|sessie)(?:\s+af)?|(?:sluit|stop|be[eë]indig|verlaat)\s+(?:nu\s+)?(?:het\s+|dit\s+|ons\s+|de\s+)?(?:gesprek|sessie|verbinding)(?:\s+af)?|gesprek\s+(?:af)?sluiten|sessie\s+(?:af)?sluiten|hang\s+(?:maar\s+)?op|ophangen)(?:\s+eva)?[\s,!.:?-]*",
             low,
         ):
             return {
@@ -1124,6 +1125,24 @@ class ApplianceFastPathEngine:
                 "close_live_session": True,
                 "latency_ms": 2,
             }
+        if local_controls_only:
+            # Treat only a whole, imperative screen command as a client-local action.
+            # In particular, never consume "open het scherm en ..." or a question about it.
+            location = re.fullmatch(
+                r"(?:open|toon|laat|ga (?:terug )?naar)\s+(?:(?:het|de)\s+)?"
+                r"(?P<target>wand\s*scherm|wand\s*dashboard|dashboard|gezinsdashboard|3d\s*(?:eva|scherm|podium))"
+                r"(?:\s+zien)?[.!\s]*", low,
+            )
+            if location is None:
+                return None
+            stage = location["target"].startswith("3d")
+            return {
+                "reply_text": "Ik open het 3D-podium." if stage else "Ik open het wandscherm.",
+                "fastpath_kind": "screen_navigate_stage" if stage else "screen_navigate_wall",
+                "navigate_url": "/?kiosk=1&stage=1" if stage else "/wand",
+                "stage_refresh": False,
+            }
+
         if re.search(r"\b(?:doei|sluiten\s+het\s+gesprek|gesprek\s+sluiten)\b", low) and re.search(
             r"\b(?:kun\s+je|kan\s+je|wil\s+je|kun\s+jij|kan\s+jij)\b.*\b(?:sessie|gesprek|verbinding)\b.*\b(?:sluiten|afsluiten|stoppen|be[eë]indigen)\b",
             low,

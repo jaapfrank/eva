@@ -11,6 +11,7 @@ class CoreReply:
     provider: object = "actief"
     failed: bool = False
     error_code: object = None
+    silent: bool = False
 
 
 def read_core_reply(
@@ -35,7 +36,8 @@ def read_core_reply(
             if event.get("contract") == "EvaInternalGroundedReply/v1":
                 text = event.get("text")
                 return CoreReply(text=text.strip() if isinstance(text, str) else "",
-                                 provider=event.get("provider", "actief"))
+                                 provider=event.get("provider", "actief"),
+                                 silent=event.get("response_mode") == "silent")
         return CoreReply()
     finally:
         close = getattr(stream, "close", None)

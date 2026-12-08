@@ -1596,7 +1596,7 @@ class _LoopbackEvaVoiceBridge:
                                 call.check_live()
                                 text = bridge._handler_fn(user_text)
                                 call.check_live()
-                                out_box.append(str(text or "").strip() or "Ik heb nog geen resultaat.")
+                                out_box.append(text.strip() if text is not None else "Ik heb nog geen resultaat.")
                             except Exception:
                                 out_box.append(
                                     "Ik kan niet bevestigen wat er met de opdracht is gebeurd."
