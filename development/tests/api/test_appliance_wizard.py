@@ -3910,3 +3910,70 @@ def test_foreground_wall_lookup_does_not_create_a_stage_task(tmp_path, monkeypat
         finally:
             server.shutdown()
             thread.join(5)
+
+
+@pytest.mark.parametrize("terminal", ("confirmed", "partial_only", "error"))
+def test_typed_wall_speaks_only_the_confirmed_core_answer(tmp_path, monkeypatch, terminal):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Event, Thread
+
+    calls = []
+    release_tail = Event()
+    tail_finished = Event()
+    question = "Neem ik vanmiddag een paraplu mee?"
+    confirmed = "Vanaf drie uur wordt regen verwacht."
+    provisional = "Het blijft de hele middag droog."
+
+    class Core(BaseHTTPRequestHandler):
+        def do_POST(self):
+            calls.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+            events = [{"contract": "EvaTextDelta/v1", "text": provisional}]
+            if terminal == "confirmed":
+                events.append({"contract": "EvaInternalGroundedReply/v1", "text": confirmed})
+            if terminal == "error":
+                events.append({"contract": "EvaTextStreamError/v1", "code": "model_unavailable"})
+            for item in events:
+                self.wfile.write(json.dumps(item).encode() + b"\n")
+                self.wfile.flush()
+            if terminal == "confirmed":
+                release_tail.wait(3.0)
+                tail_finished.set()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Core) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            svc = _service(tmp_path)
+            svc.core_base_url = f"http://127.0.0.1:{server.server_port}"
+            client = _paired_client(svc)
+            svc.dry_run_apply = False
+            (svc._secrets_dir() / "dashboard-token").write_text("test-dashboard-token-0123456789-42")
+            monkeypatch.setattr(svc, "_runtime_health", lambda: {
+                "core_alive": True, "core_ready": True, "dashboard_ready": True, "model_ready": True,
+            })
+            monkeypatch.setattr(svc._fastpath, "try_fast_conversational_turn", lambda *a, **k: None)
+            response = client.post("/internal/v1/appliance/living/turn-stream", json={
+                "text": question, "channel": "🖥️ Wandscherm",
+            })
+            assert response.status_code == 200
+            assert provisional not in response.text
+            events = [json.loads(line) for line in response.text.splitlines()]
+            assert events[-1]["type"] == "final"
+            assert events[-1]["ok"] is (terminal == "confirmed")
+            voiced = [e["text"] for e in events if e["type"] == "speech_clause"]
+            assert voiced == [events[-1]["reply_text"]]
+            if terminal == "confirmed":
+                assert voiced == [confirmed]
+                assert not tail_finished.is_set(), "Confirmed answer must not wait for HTTP EOF"
+            else:
+                assert "geen bevestigd antwoord" in voiced[0]
+                assert not events[-1]["applied_changes"]
+            assert calls == [("/internal/v1/dashboard/conversation/respond", {"text": question})]
+            assert not svc._tasks_stage_summary()["items"]
+        finally:
+            release_tail.set()
+            server.shutdown()
+            thread.join(5)

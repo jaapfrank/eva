@@ -9340,49 +9340,47 @@ class ApplianceSetupService:
                     body=json.dumps(stream_body, ensure_ascii=False).encode("utf-8"),
                     owner_authenticated=True,
                 )
-                if status_code != 200 or isinstance(stream_or_bytes, bytes):
-                    # An unconfirmed reply is not proof that Core never received the request.
-                    reply = "Ik heb geen bevestigd antwoord ontvangen. Ik heb het verzoek niet opnieuw verstuurd."
+                unconfirmed = "Ik heb geen bevestigd antwoord ontvangen. Ik heb het verzoek niet opnieuw verstuurd."
+                reply_text = ""
+                stream_err_code = ""
+                if status_code == 200 and not isinstance(stream_or_bytes, bytes):
+                    try:
+                        for raw_line in stream_or_bytes:
+                            try:
+                                ev = json.loads(raw_line.decode("utf-8", errors="replace"))
+                            except ValueError:
+                                continue
+                            if not isinstance(ev, dict):
+                                continue
+                            if ev.get("contract") == "EvaTextStreamError/v1":
+                                stream_err_code = str(ev.get("code") or "")
+                                break
+                            # Draft deltas cannot authorize a spoken or displayed answer.
+                            if ev.get("contract") == "EvaInternalGroundedReply/v1":
+                                final = ev.get("text")
+                                reply_text = final.strip() if isinstance(final, str) else ""
+                                break
+                    except (OSError, http.client.HTTPException):
+                        pass
+                    finally:
+                        close = getattr(stream_or_bytes, "close", None)
+                        if callable(close):
+                            close()
+
+                if not reply_text:
+                    reply = (
+                        "Mijn taalmodel meldde tijdelijk een gebruikslimiet. " + unconfirmed
+                        if stream_err_code == "provider_rate_limited" else unconfirmed
+                    )
                     q.put({"type": "speech_clause", "text": reply})
                     q.put({"type": "final", "ok": False, "reply_text": reply, "applied_changes": []})
                     return
 
+                q.put({"type": "delta", "text": reply_text})
                 chunker = SentenceBoundaryChunker(first_clause_min_words=4, steady_min_words=8)
-                deltas: list[str] = []
-                final_text = ""
-                stream_err_code: str | None = None
-                for raw_line in stream_or_bytes:
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
-                    try:
-                        ev = json.loads(line)
-                    except ValueError:
-                        continue
-                    if ev.get("contract") == "EvaTextDelta/v1" and isinstance(ev.get("text"), str):
-                        delta = ev["text"]
-                        deltas.append(delta)
-                        q.put({"type": "delta", "text": delta})
-                        for clause in chunker.feed(delta):
-                            if re.search(r"[A-Za-z0-9À-ÿ]", clause):
-                                q.put({"type": "speech_clause", "text": clause})
-                    elif ev.get("contract") == "EvaInternalGroundedReply/v1":
-                        final_text = str(ev.get("text") or "").strip()
-                    elif ev.get("contract") == "EvaTextStreamError/v1":
-                        stream_err_code = str(ev.get("code") or "stream_error")
-
-                for rem in chunker.flush():
-                    if re.search(r"[A-Za-z0-9À-ÿ]", rem):
-                        q.put({"type": "speech_clause", "text": rem})
-
-                reply_text = final_text or "".join(deltas).strip()
-                if not reply_text and stream_err_code:
-                    reply_text = (
-                        "Mijn taalmodel meldde tijdelijk een gebruikslimiet — probeer het over een paar tellen gerust opnieuw."
-                        if stream_err_code == "provider_rate_limited"
-                        else "Mijn antwoord werd halverwege onderbroken bij het ophalen van de gegevens — vraag het gerust nog een keer!"
-                    )
-                    q.put({"type": "speech_clause", "text": reply_text})
+                for clause in chunker.feed(reply_text) + chunker.flush():
+                    if re.search(r"[A-Za-z0-9À-ÿ]", clause):
+                        q.put({"type": "speech_clause", "text": clause})
                 conjure_panel: str | None = None
                 conjure_preset: str | None = None
                 pend_after = self._integration_hub().get_pending_connection()
