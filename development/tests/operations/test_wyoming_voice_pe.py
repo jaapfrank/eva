@@ -505,24 +505,35 @@ def test_lean4_golden_vectors_and_native_rust_bridge_equivalence() -> None:
         BudgetConfig,
         BudgetRequest,
         BudgetState,
+        CloudFailoverRequest,
         OwnerEdgeRequest,
         ResourceTarget,
+        SmartHomeRequest,
+        classify_ha_domain,
         decide_access,
         decide_background_budget,
+        decide_cloud_failover,
         decide_owner_edge,
+        decide_smart_home_action,
+        is_forbidden_ha_domain,
+        normalize_principal_role,
     )
     from eva.operations.native_rust_bridge import (
         get_native_rust_lib,
+        has_native_policy_abi,
         native_cosine_similarity,
         native_fft_power_512,
         native_pcm_normalize_16k_mono,
+        native_policy_classify_ha_domain,
+        native_policy_decide_cloud_failover,
+        native_policy_decide_smart_home,
     )
 
     repo_root = Path(__file__).resolve().parents[3]
     golden_path = repo_root / "native" / "eva-policy-lean" / "golden_vectors.json"
     assert golden_path.is_file()
     golden = json.loads(golden_path.read_text(encoding="utf-8"))
-    assert golden["contract"] == "EvaLeanPolicyVectors/v1"
+    assert golden["contract"] == "EvaLeanPolicyVectors/v2"
 
     for v in golden["access_vectors"]:
         got = decide_access(
@@ -577,6 +588,41 @@ def test_lean4_golden_vectors_and_native_rust_bridge_equivalence() -> None:
         )
         assert got == v["expected"], f"edge vector mismatch: {v['name']}"
 
+    for v in golden["smart_home_vectors"]:
+        got = decide_smart_home_action(
+            SmartHomeRequest(
+                role=v["role"],
+                guest_shield=bool(v["guest_shield"]),
+                guest_mode=bool(v["guest_mode"]),
+                domain_class=v["domain_class"],
+                is_mutation=bool(v["is_mutation"]),
+            )
+        )
+        assert got == v["expected"], f"smart_home vector mismatch: {v['name']}"
+
+    for v in golden["cloud_failover_vectors"]:
+        got = decide_cloud_failover(
+            CloudFailoverRequest(
+                auto_fallback_enabled=bool(v["auto_fallback_enabled"]),
+                primary_on_cooldown=bool(v["primary_on_cooldown"]),
+                is_target_paid_api=bool(v["is_target_paid_api"]),
+                target_ready=bool(v["target_ready"]),
+                explicit_owner_override=bool(v["explicit_owner_override"]),
+            )
+        )
+        assert got == v["expected"], f"cloud_failover vector mismatch: {v['name']}"
+
+    # Dutch role normalization + HA domain classifier invariants
+    assert normalize_principal_role("gezinshoofd") == "owner"
+    assert normalize_principal_role("familie_extern") == "external_family"
+    assert normalize_principal_role("bekende") == "known_contact"
+    assert normalize_principal_role("unknown_role") == "guest"
+    assert classify_ha_domain("light.woonkamer") == "safe_home"
+    assert classify_ha_domain("lock.voordeur") == "security_critical"
+    assert classify_ha_domain("shell_command") == "privileged_exec"
+    assert is_forbidden_ha_domain("alarm_control_panel.thuis") is True
+    assert is_forbidden_ha_domain("hue") is False
+
     if get_native_rust_lib() is not None:
         stereo_48k = struct.pack("<6h", 1000, 1000, 2000, 2000, 3000, 3000)
         rs_pcm = native_pcm_normalize_16k_mono(stereo_48k, sample_rate=48000, width=2, channels=2)
@@ -589,6 +635,20 @@ def test_lean4_golden_vectors_and_native_rust_bridge_equivalence() -> None:
         pow_spec = native_fft_power_512(win)
         assert pow_spec is not None and len(pow_spec) == 257
         assert pow_spec[16] > 60000.0
+
+        if has_native_policy_abi():
+            assert native_policy_classify_ha_domain("lock.front") == 1
+            assert native_policy_classify_ha_domain("light.kitchen") == 0
+            assert native_policy_decide_smart_home(
+                role_code=2, guest_shield=False, guest_mode=False, domain_class_code=0, is_mutation=True
+            ) == 0
+            assert native_policy_decide_cloud_failover(
+                auto_fallback_enabled=False,
+                primary_on_cooldown=True,
+                is_target_paid_api=True,
+                target_ready=True,
+                explicit_owner_override=False,
+            ) == 0
 
 
 def test_sleep_time_consolidation_and_fase5b_acceptance_tracker(tmp_path: Any) -> None:

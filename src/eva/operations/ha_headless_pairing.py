@@ -17,16 +17,18 @@ from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
 from eva.application.holostage import HoloStageManager
+from eva.domain.lean_policy_gate import (
+    SmartHomeRequest,
+    classify_ha_domain,
+    decide_smart_home_action,
+    is_forbidden_ha_domain,
+)
 from eva.operations.personal_calendar_routes import _is_guest_mode
 from eva.operations.wall_dashboard_boards import resolve_runtime_ha_credentials
 
 _FLOW_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,96}$")
 _HANDLER_RE = re.compile(r"^[a-z0-9_]{2,48}$")
 _FIELD_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-_BLOCKED_HA_HANDLERS = frozenset({
-    "backup", "command_line", "folder_watcher", "hassio",
-    "homeassistant_hardware", "python_script", "shell_command", "ssh",
-})
 _SECRET_FIELD_TOKENS = ("password", "secret", "token", "api_key", "apikey", "pin", "passphrase", "code", "2fa", "otp")
 
 _INTEGRATION_CATALOG: dict[str, tuple[str, tuple[str, ...]]] = {
@@ -56,13 +58,23 @@ _FIELD_LABELS_NL: dict[str, str] = {
 HaJsonRequester = Callable[[str, str, dict[str, Any] | None], tuple[int, Any]]
 
 
-def is_headless_ha_blocked(runtime_root: Path) -> bool:
-    if _is_guest_mode(runtime_root):
-        return True
+def is_headless_ha_blocked(runtime_root: Path, *, handler: str = "hue") -> bool:
+    guest_mode = bool(_is_guest_mode(runtime_root))
+    shield_active = False
     try:
-        return bool(HoloStageManager(runtime_root / "work" / "model-providers").biometrics.is_privacy_shield_active()[0])
+        shield_active = bool(HoloStageManager(runtime_root / "work" / "model-providers").biometrics.is_privacy_shield_active()[0])
     except Exception:
-        return False
+        shield_active = False
+    decision = decide_smart_home_action(
+        SmartHomeRequest(
+            role="owner",
+            guest_shield=shield_active,
+            guest_mode=guest_mode,
+            domain_class=classify_ha_domain(handler),
+            is_mutation=True,
+        )
+    )
+    return decision != "allow"
 
 
 def friendly_integration_title(handler: str) -> str:
@@ -236,7 +248,7 @@ class HeadlessHaPairingService:
             for ent in raw_entries[:60]:
                 if isinstance(ent, Mapping):
                     dom = str(ent.get("domain") or "").strip().lower()
-                    if dom and dom not in _BLOCKED_HA_HANDLERS:
+                    if dom and not is_forbidden_ha_domain(dom):
                         configured.append({
                             "entry_id": str(ent.get("entry_id") or "")[:64],
                             "domain": dom,
@@ -249,7 +261,7 @@ class HeadlessHaPairingService:
             if not isinstance(item, Mapping):
                 continue
             fid, handler = str(item.get("flow_id") or "").strip(), str(item.get("handler") or "").strip().lower()
-            if not _FLOW_ID_RE.fullmatch(fid) or not _HANDLER_RE.fullmatch(handler) or handler in _BLOCKED_HA_HANDLERS:
+            if not _FLOW_ID_RE.fullmatch(fid) or not _HANDLER_RE.fullmatch(handler) or is_forbidden_ha_domain(handler):
                 continue
             ctx_raw = item.get("context")
             ctx: Mapping[str, Any] = ctx_raw if isinstance(ctx_raw, Mapping) else {}
@@ -299,7 +311,7 @@ class HeadlessHaPairingService:
                 raise ValueError("Ongeldig Home Assistant flow-ID")
             pend_cur = hub.get_pending_connection() or {}
             pend_handler = str(pend_cur.get("ha_handler") or "").strip().lower()
-            if pend_handler in _BLOCKED_HA_HANDLERS:
+            if pend_handler and is_forbidden_ha_domain(pend_handler):
                 hub.clear_pending_connection()
                 raise PermissionError(f"Integratie '{pend_handler}' is om veiligheidsredenen geblokkeerd.")
             pend_fields = list(pend_cur.get("flow_fields") or []) if pend_cur.get("ha_flow_id") == clean_fid else []
@@ -324,7 +336,7 @@ class HeadlessHaPairingService:
                     "ok": False, "status": "unknown_target", "flows": flows,
                     "summary_nl": disc["summary_nl"] if flows else "Zeg welk apparaat ik mag koppelen (bijv. Philips Hue, P1 slimme meter, Sonos of Chromecast).",
                 }
-        if handler in _BLOCKED_HA_HANDLERS:
+        if is_forbidden_ha_domain(handler):
             raise PermissionError(f"Integratie '{handler}' is om veiligheidsredenen geblokkeerd.")
 
         matched_flow = next((f for f in flows if f.get("handler") == handler), None)
@@ -368,7 +380,7 @@ class HeadlessHaPairingService:
 
         step_type = str(doc.get("type") or "").strip().lower()
         handler = str(doc.get("handler") or fallback_handler or "device").strip().lower()
-        if handler in _BLOCKED_HA_HANDLERS:
+        if is_forbidden_ha_domain(handler):
             hub.clear_pending_connection()
             raise PermissionError(f"Integratie '{handler}' is om veiligheidsredenen geblokkeerd.")
         friendly = friendly_integration_title(handler)

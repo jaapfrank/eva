@@ -14,7 +14,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from eva.data_paths import appliance_state_candidates
+from eva.domain.lean_policy_gate import is_forbidden_ha_domain
 from websockets.sync.client import connect as ws_connect
+
+_WS_FORBIDDEN_TYPE_TOKENS = ("lock", "alarm_control_panel", "shell_command", "python_script", "hassio")
 
 
 class VaultTransportsMixin:
@@ -63,7 +66,11 @@ class VaultTransportsMixin:
                     for idx, msg_in in enumerate(messages[:16], start=1):
                         if not isinstance(msg_in, dict) or not msg_in.get("type"):
                             continue
-                        if any(bad in str(msg_in["type"]).lower() for bad in ("lock", "alarm_control_panel", "shell_command")):
+                        ws_domain = str(msg_in.get("domain") or "").strip()
+                        ws_type = str(msg_in["type"]).strip().lower()
+                        if (ws_domain and is_forbidden_ha_domain(ws_domain)) or any(
+                            bad in ws_type for bad in _WS_FORBIDDEN_TYPE_TOKENS
+                        ):
                             results.append({"id": idx, "success": False, "error": "blocked_domain"})
                             continue
                         ws.send(json.dumps({**msg_in, "id": idx}))
@@ -81,8 +88,10 @@ class VaultTransportsMixin:
         path = str(params.get("path") or ("/api/states" if op == "summary" else "/api/"))
         if not path.startswith("/api"):
             path = "/api/" + path.lstrip("/")
-        if method != "GET" and any(f"/api/services/{bad}/" in path.lower() for bad in ("lock", "alarm_control_panel", "shell_command")):
-            return {"ok": False, "message_nl": "Veiligheidsgrens: sloten, alarm en shell_command zijn geblokkeerd."}
+        if method != "GET" and "/api/services/" in path.lower():
+            svc_domain = path.lower().split("/api/services/", 1)[1].split("/", 1)[0]
+            if is_forbidden_ha_domain(svc_domain):
+                return {"ok": False, "message_nl": "Veiligheidsgrens: sloten, alarm, scripts en shell_command zijn geblokkeerd."}
         body = params.get("body")
         body_bytes = json.dumps(body).encode("utf-8") if body is not None else None
         hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/json", **({"Content-Type": "application/json"} if body_bytes is not None else {})}

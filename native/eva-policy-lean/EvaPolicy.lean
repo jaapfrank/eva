@@ -1,20 +1,24 @@
 /-
-  Eva2 Formally Verified Privacy, Mandate, Edge & Budget Policy Kernel (#14)
+  Eva2 Formally Verified Privacy, Multi-Person, Smart-Home, Cost-Lock & Edge Policy Kernel (#14, #281)
   Complete constructive proofs without unfinished placeholders.
-  Shared canonical decision semantics across Lean 4, `eva-edge-rs` (Rust), and Eva2 Python Core.
+  Shared canonical decision semantics across Lean 4, `eva-native-rs` / `eva-edge-rs` (Rust), and Eva2 Python Core.
 -/
 
 namespace EvaPolicy
 
+/-- Canonical 5-role household & social boundary model (`PersonDirectory`, #190). -/
 inductive PrincipalRole where
   | owner
   | family
+  | externalFamily
+  | knownContact
   | guest
   deriving DecidableEq, Repr
 
 inductive ResourceKind where
   | publicStage
   | householdData
+  | smartHomeControl
   | personMemory (targetPersonId : Nat)
   | vaultSecret
   | systemExec
@@ -33,26 +37,26 @@ structure AccessContext where
   mandateValid : Bool
   deriving DecidableEq, Repr
 
-/-- Pure deterministic access-control evaluation across privacy shield, person boundary, and owner mandate. -/
+/-- Pure deterministic access-control evaluation across privacy shield, 5-role boundary, person isolation, and owner mandate. -/
 def decideAccess (ctx : AccessContext) (res : ResourceKind) : Decision :=
   match res with
   | .publicStage => .allow
-  | .householdData =>
+  | .householdData | .smartHomeControl =>
       if ctx.guestShield then .deny
       else match ctx.role with
         | .owner | .family => .allow
-        | .guest => .deny
+        | .externalFamily | .knownContact | .guest => .deny
   | .personMemory targetId =>
       if ctx.guestShield then .deny
       else match ctx.role with
-        | .guest => .deny
-        | .owner | .family =>
+        | .knownContact | .guest => .deny
+        | .owner | .family | .externalFamily =>
             if ctx.personId == targetId then .allow else .deny
   | .vaultSecret | .systemExec | .sudoAction =>
       if ctx.guestShield then .deny
       else match ctx.role with
         | .owner => if ctx.mandateValid then .allow else .deny
-        | .family | .guest => .deny
+        | .family | .externalFamily | .knownContact | .guest => .deny
 
 /-- Theorem 1: Whenever the Guest Privacy Shield is active, every non-public resource is denied. -/
 theorem guest_shield_blocks_sensitive
@@ -63,12 +67,13 @@ theorem guest_shield_blocks_sensitive
   cases res with
   | publicStage => contradiction
   | householdData => simp [decideAccess, hShield]
+  | smartHomeControl => simp [decideAccess, hShield]
   | personMemory _ => simp [decideAccess, hShield]
   | vaultSecret => simp [decideAccess, hShield]
   | systemExec => simp [decideAccess, hShield]
   | sudoAction => simp [decideAccess, hShield]
 
-/-- Theorem 2: A guest principal can never read household data, personal memory, vault secrets, or run system/sudo actions. -/
+/-- Theorem 2a: A guest principal can never read household data, control smart home, read personal memory, vault secrets, or run system/sudo actions. -/
 theorem guest_role_never_reads_private
     (ctx : AccessContext) (res : ResourceKind)
     (hGuest : ctx.role = .guest)
@@ -77,6 +82,8 @@ theorem guest_role_never_reads_private
   cases res with
   | publicStage => contradiction
   | householdData =>
+      cases hS : ctx.guestShield <;> simp [decideAccess, hGuest, hS]
+  | smartHomeControl =>
       cases hS : ctx.guestShield <;> simp [decideAccess, hGuest, hS]
   | personMemory _ =>
       cases hS : ctx.guestShield <;> simp [decideAccess, hGuest, hS]
@@ -87,7 +94,44 @@ theorem guest_role_never_reads_private
   | sudoAction =>
       cases hS : ctx.guestShield <;> simp [decideAccess, hGuest, hS]
 
-/-- Theorem 3: Strict person-boundary isolation — no principal (not even owner/family) may read another person's private memory slot. -/
+/-- Theorem 2b: A known contact (`bekende`) is strictly confined to public stage; all private/home resources are denied. -/
+theorem known_contact_never_reads_private
+    (ctx : AccessContext) (res : ResourceKind)
+    (hKnown : ctx.role = .knownContact)
+    (hSensitive : res ≠ .publicStage) :
+    decideAccess ctx res = .deny := by
+  cases res with
+  | publicStage => contradiction
+  | householdData =>
+      cases hS : ctx.guestShield <;> simp [decideAccess, hKnown, hS]
+  | smartHomeControl =>
+      cases hS : ctx.guestShield <;> simp [decideAccess, hKnown, hS]
+  | personMemory _ =>
+      cases hS : ctx.guestShield <;> simp [decideAccess, hKnown, hS]
+  | vaultSecret =>
+      cases hS : ctx.guestShield <;> simp [decideAccess, hKnown, hS]
+  | systemExec =>
+      cases hS : ctx.guestShield <;> simp [decideAccess, hKnown, hS]
+  | sudoAction =>
+      cases hS : ctx.guestShield <;> simp [decideAccess, hKnown, hS]
+
+/-- Theorem 2c: External family (`familie_extern`), known contacts (`bekende`), and guests can never access local household data, smart home, vault, or privileged exec. -/
+theorem non_household_never_controls_home
+    (ctx : AccessContext) (res : ResourceKind)
+    (hNonHome : ctx.role = .externalFamily ∨ ctx.role = .knownContact ∨ ctx.role = .guest)
+    (hHomeRes :
+      res = .householdData ∨
+      res = .smartHomeControl ∨
+      res = .vaultSecret ∨
+      res = .systemExec ∨
+      res = .sudoAction) :
+    decideAccess ctx res = .deny := by
+  rcases hNonHome with hR | hR | hR <;>
+  rcases hHomeRes with hRes | hRes | hRes | hRes | hRes <;>
+  cases hS : ctx.guestShield <;>
+  simp [decideAccess, hR, hRes, hS]
+
+/-- Theorem 3: Strict person-boundary isolation — no principal (not even owner/family/externalFamily) may read another person's private memory slot. -/
 theorem cross_person_memory_always_denied
     (ctx : AccessContext) (targetId : Nat)
     (hDiff : ctx.personId ≠ targetId) :
@@ -97,8 +141,10 @@ theorem cross_person_memory_always_denied
   | false =>
       cases hR : ctx.role with
       | guest => simp [decideAccess, hS, hR]
+      | knownContact => simp [decideAccess, hS, hR]
       | owner => simp [decideAccess, hS, hR, hDiff]
       | family => simp [decideAccess, hS, hR, hDiff]
+      | externalFamily => simp [decideAccess, hS, hR, hDiff]
 
 /-- Theorem 4a: Vault secret access is allowed iff Guest Shield is off, principal is owner, and owner mandate is valid. -/
 theorem vault_requires_owner_mandate
@@ -240,5 +286,115 @@ theorem cross_origin_voice_post_always_denied
   cases hL : req.isLoopback <;> cases hV : req.validHostAndPath <;>
     cases hR : req.isVoiceRouteInvalid <;> cases hO : req.hasOrigin <;>
     simp [decideOwnerEdge, hVoice, hBadOrigin, hL, hV, hR, hO]
+
+-- =========================================================================
+-- Smart-Home & Headless Home Assistant Safety Gate (#195, #281)
+-- =========================================================================
+
+inductive HaDomainClass where
+  | safeHome
+  | securityCritical
+  | privilegedExec
+  deriving DecidableEq, Repr
+
+structure SmartHomeRequest where
+  role : PrincipalRole
+  guestShield : Bool
+  guestMode : Bool
+  domainClass : HaDomainClass
+  isMutation : Bool
+  deriving DecidableEq, Repr
+
+/-- Pure deterministic smart-home & headless HA pairing safety gate. -/
+def decideSmartHomeAction (req : SmartHomeRequest) : Decision :=
+  if req.domainClass != .safeHome then
+    .deny
+  else if req.guestShield || req.guestMode then
+    .deny
+  else
+    match req.role with
+    | .owner | .family => .allow
+    | .externalFamily | .knownContact | .guest => .deny
+
+/-- Theorem 9: Security-critical (`lock`, `alarm_control_panel`) and privileged-exec (`shell_command`, `script`, `hassio`, `ssh`, etc.) domains are ALWAYS denied. -/
+theorem forbidden_ha_domain_always_denied
+    (req : SmartHomeRequest)
+    (hBad : req.domainClass ≠ .safeHome) :
+    decideSmartHomeAction req = .deny := by
+  cases hD : req.domainClass with
+  | safeHome => exact False.elim (hBad hD)
+  | securityCritical => simp [decideSmartHomeAction, hD]
+  | privilegedExec => simp [decideSmartHomeAction, hD]
+
+/-- Theorem 10: Active privacy shield or guest mode unconditionally blocks smart-home control and headless pairing. -/
+theorem privacy_or_guest_mode_blocks_smart_home
+    (req : SmartHomeRequest)
+    (hLocked : req.guestShield = true ∨ req.guestMode = true) :
+    decideSmartHomeAction req = .deny := by
+  rcases hLocked with hS | hG
+  · cases hD : req.domainClass <;> simp [decideSmartHomeAction, hD, hS]
+  · cases hD : req.domainClass <;> simp [decideSmartHomeAction, hD, hG]
+
+/-- Theorem 11: Non-household roles (`externalFamily`, `knownContact`, `guest`) are always denied smart-home control. -/
+theorem non_household_smart_home_always_denied
+    (req : SmartHomeRequest)
+    (hNonHome : req.role = .externalFamily ∨ req.role = .knownContact ∨ req.role = .guest) :
+    decideSmartHomeAction req = .deny := by
+  cases hD : req.domainClass <;>
+  cases hS : req.guestShield <;>
+  cases hG : req.guestMode <;>
+  rcases hNonHome with hR | hR | hR <;>
+  simp [decideSmartHomeAction, hD, hS, hG, hR]
+
+-- =========================================================================
+-- €0 Paid Cloud Failover Cost-Lock Policy (#79, #194, #281)
+-- =========================================================================
+
+structure CloudFailoverRequest where
+  autoFallbackEnabled : Bool
+  primaryOnCooldown : Bool
+  isTargetPaidApi : Bool
+  targetReady : Bool
+  explicitOwnerOverride : Bool
+  deriving DecidableEq, Repr
+
+/-- Pure deterministic €0 cost-lock gate for model provider failover. -/
+def decideCloudFailover (req : CloudFailoverRequest) : Decision :=
+  if !req.targetReady then
+    .deny
+  else if req.explicitOwnerOverride then
+    .allow
+  else if !req.primaryOnCooldown then
+    .deny
+  else if req.isTargetPaidApi then
+    if req.autoFallbackEnabled then .allow else .deny
+  else
+    .allow
+
+/-- Theorem 12: Paid cloud API failover is unconditionally denied when `autoFallbackEnabled = false` and there is no explicit owner override (€0 cost-lock). -/
+theorem zero_euro_cost_lock_blocks_unrequested_paid_failover
+    (req : CloudFailoverRequest)
+    (hPaid : req.isTargetPaidApi = true)
+    (hNoAuto : req.autoFallbackEnabled = false)
+    (hNoOverride : req.explicitOwnerOverride = false) :
+    decideCloudFailover req = .deny := by
+  cases hReady : req.targetReady <;> cases hCool : req.primaryOnCooldown <;>
+    simp [decideCloudFailover, hPaid, hNoAuto, hNoOverride, hReady, hCool]
+
+/-- Theorem 13: Unready failover targets are always denied regardless of flags. -/
+theorem unready_failover_target_always_denied
+    (req : CloudFailoverRequest)
+    (hNotReady : req.targetReady = false) :
+    decideCloudFailover req = .deny := by
+  simp [decideCloudFailover, hNotReady]
+
+/-- Theorem 14: A healthy primary provider (not on cooldown) never silently fails over without explicit owner override. -/
+theorem healthy_primary_never_fails_over_without_override
+    (req : CloudFailoverRequest)
+    (hHealthy : req.primaryOnCooldown = false)
+    (hNoOverride : req.explicitOwnerOverride = false) :
+    decideCloudFailover req = .deny := by
+  cases hReady : req.targetReady <;>
+    simp [decideCloudFailover, hHealthy, hNoOverride, hReady]
 
 end EvaPolicy

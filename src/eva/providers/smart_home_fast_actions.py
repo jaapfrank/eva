@@ -34,13 +34,13 @@ from eva.application.conversation import (
     ConversationToolDescriptor,
 )
 from eva.application.initiative_execution import require_initiative_context
+from eva.domain.lean_policy_gate import is_forbidden_ha_domain
 
 if TYPE_CHECKING:
     from eva.providers.home_assistant import HomeAssistantProviderSettings
 
 
 _READABLE_DOMAINS = frozenset({"climate", "weather", "sensor", "binary_sensor", "light", "switch", "scene", "media_player", "automation", "fan"})
-_FORBIDDEN_DOMAINS = frozenset({"lock", "alarm_control_panel", "script", "shell_command"})
 _REDACTED_ATTR_SUBSTRINGS = ("token", "secret", "password", "latitude", "longitude", "gps", "entity_picture")
 
 SMART_HOME_LIVE = ConversationToolDescriptor(
@@ -285,7 +285,7 @@ class SmartHomeFastActions:
 
     def _fetch_entity_state(self, entity_id: str) -> dict[str, Any] | None:
         domain, dot, obj = entity_id.partition(".")
-        if not dot or not domain or not obj or domain in _FORBIDDEN_DOMAINS:
+        if not dot or not domain or not obj or is_forbidden_ha_domain(domain):
             return None
         safe_id = f"{domain}.{re.sub(r'[^a-z0-9_]', '', obj.casefold())}"
         try:

@@ -36,9 +36,8 @@ from eva.adapters.connectors.home_assistant_rooms import (
     normalize_room_tokens,
     rank_ha_entities,
 )
+from eva.domain.lean_policy_gate import is_forbidden_ha_domain
 from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
-
-_FORBIDDEN_HA_DOMAINS = frozenset({"lock", "alarm_control_panel", "script", "shell_command"})
 
 _WEATHER_STATE_NL: dict[str, str] = {
     "clear-night": "helder",
@@ -939,7 +938,7 @@ class ApplianceFastPathEngine:
                 ]
                 if exact_lights:
                     lights = exact_lights
-            eids = [str(r["entity_id"]) for r in lights[:12] if str(r["entity_id"]).partition(".")[0] not in _FORBIDDEN_HA_DOMAINS]
+            eids = [str(r["entity_id"]) for r in lights[:12] if not is_forbidden_ha_domain(str(r["entity_id"]))]
             svc = "turn_off" if actie == "lampen_uit" else "turn_on"
             svc_body: dict[str, Any] = {"entity_id": eids}
             if actie == "dim_lampen":
@@ -1893,7 +1892,7 @@ class ApplianceFastPathEngine:
                     for rm in mentioned_rooms[:4]:
                         for r in self._rank_entities(states, "light.", rm)[:6]:
                             eid = str(r["entity_id"])
-                            if eid not in all_eids and eid.partition(".")[0] not in _FORBIDDEN_HA_DOMAINS:
+                            if eid not in all_eids and not is_forbidden_ha_domain(eid):
                                 all_eids.append(eid)
                                 all_names.append(str((r.get("attributes") or {}).get("friendly_name") or eid))
                     if all_eids:
@@ -2078,7 +2077,7 @@ def ha_invoke_service(
     """Invoke a Home Assistant domain service via shared pooled LAN HTTP client."""
     clean_dom = re.sub(r"[^a-z0-9_]+", "", (domain or "").lower())
     clean_svc = re.sub(r"[^a-z0-9_]+", "", (service or "").lower())
-    if not clean_dom or not clean_svc or clean_dom in _FORBIDDEN_HA_DOMAINS:
+    if not clean_dom or not clean_svc or is_forbidden_ha_domain(clean_dom):
         return False
     st, _, _ = ha_http_request(
         base_url,
