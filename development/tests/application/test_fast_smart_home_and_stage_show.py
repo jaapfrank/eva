@@ -1043,3 +1043,64 @@ def test_foreground_timing_distinguishes_slow_source_from_model_without_content(
         hashlib.sha256(question.message_id.encode()).hexdigest()}
     emitted = json.dumps(records)
     assert all(value not in emitted for value in (secret, question.text, "climate.proefruimte", "21.5"))
+
+
+def test_read_calendars_merges_owner_calendars_and_blocks_shared_room(monkeypatch) -> None:
+    from dataclasses import replace
+
+    fast = SmartHomeFastActions(HomeAssistantProviderSettings(
+        endpoint_url="http://127.0.0.1:8123", credential="fixture", effects_enabled=False,
+        effect_allowlist=(), effect_principal_sha256_allowlist=(hashlib.sha256(b"owner-jaap").hexdigest(),),
+        event_domains=("light",), api_enabled=True,
+    ))
+    owner = replace(_private_turn("Wat staat er morgen op de agenda?", principal_id="owner-jaap"), occurred_at="2026-12-08T21:00:00Z")
+    shared_room = SimpleNamespace(
+        conversation_id="household:h1:conversation:1",
+        principal_id="owner-jaap",
+        occurred_at="2026-12-08T21:00:00Z",
+        audience=SimpleNamespace(kind="household"),
+    )
+    guest = replace(_private_turn("Wat staat er morgen op de agenda?", principal_id="guest-visitor"), occurred_at="2026-12-08T21:00:00Z")
+
+    def fixture_http(_origin, _token, method, path, **_kwargs):
+        assert method == "GET"
+        if path == "/api/calendars":
+            return 200, {}, json.dumps([
+                {"entity_id": "calendar.shared", "name": "Gezin"},
+                {"entity_id": "calendar.owner_main", "name": "Eigenaar"},
+                {"entity_id": "calendar.broken", "name": "Stuk"},
+            ]).encode()
+        if path.startswith("/api/calendars/calendar.shared?"):
+            return 200, {}, json.dumps([
+                {"summary": "Gezinsdiner", "start": {"dateTime": "2026-12-09T18:00:00+01:00"}, "end": {"dateTime": "2026-12-09T19:00:00+01:00"}},
+            ]).encode()
+        if path.startswith("/api/calendars/calendar.owner_main?"):
+            return 200, {}, json.dumps([
+                {"summary": "Tandarts", "start": {"dateTime": "2026-12-09T09:30:00+01:00"}, "end": {"dateTime": "2026-12-09T10:00:00+01:00"}},
+            ]).encode()
+        if path.startswith("/api/calendars/calendar.broken?"):
+            return 500, {}, b"err"
+        raise AssertionError(f"Unexpected HA path: {path}")
+
+    monkeypatch.setattr("eva.providers.smart_home_fast_actions.ha_http_request", fixture_http)
+    monkeypatch.setenv("EVA_CONVERSATION_TIMEZONE", "Europe/Amsterdam")
+
+    call = ConversationActionCall("cals", SMART_HOME_LIVE.name, {"operation": "read_calendars", "calendar_date": "2026-12-09"})
+    with pytest.raises(ConversationConflict):
+        fast.execute(shared_room, call)
+    with pytest.raises(ConversationConflict):
+        fast.execute(guest, call)
+
+    receipt = fast.execute(owner, call)
+    assert receipt.output["status"] == "verified"
+    assert receipt.output["ok"] is True
+    assert receipt.output["calendars_checked"] == ["Gezin", "Eigenaar"]
+    assert [ev["summary"] for ev in receipt.output["events"]] == ["Tandarts", "Gezinsdiner"]
+    assert [ev["calendar"] for ev in receipt.output["events"]] == ["Eigenaar", "Gezin"]
+
+    filtered = fast.execute(
+        owner,
+        ConversationActionCall("cals-t", SMART_HOME_LIVE.name, {"operation": "read_calendars", "calendar_date": "2026-12-09", "target": "eigenaar"}),
+    )
+    assert filtered.output["calendars_checked"] == ["Eigenaar"]
+    assert [ev["summary"] for ev in filtered.output["events"]] == ["Tandarts"]

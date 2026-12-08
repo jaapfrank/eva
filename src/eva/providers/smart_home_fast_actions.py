@@ -51,11 +51,11 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
         "properties": {
             "operation": {
                 "type": "string",
-                "enum": ["read_climate", "set_climate", "read_status", "read_presence", "read_family_calendar", "control_lights", "activate_scene", "control_media", "list_or_toggle_automation"],
+                "enum": ["read_climate", "set_climate", "read_status", "read_presence", "read_family_calendar", "read_calendars", "control_lights", "activate_scene", "control_media", "list_or_toggle_automation"],
             },
             "target": {"type": ["string", "null"], "maxLength": 120},
             "calendar_date": {"type": ["string", "null"], "maxLength": 10},
-            "calendar_limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 5},
+            "calendar_limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 15},
             "domain": {"type": ["string", "null"], "maxLength": 32},
             "state": {"type": ["string", "null"], "enum": ["on", "off", "toggle", None]},
             "temperature_c": {"type": ["string", "integer", "null"], "maxLength": 16},
@@ -232,10 +232,11 @@ class SmartHomeFastActions:
             "de aangeboden actie de vraag rechtstreeks kan beantwoorden. Als het om een voorspelling op de "
             "locatie van de installatie gaat, gebruik indien beschikbaar de Home Assistant API-response-service "
             "weather/get_forecasts; gebruik geen actuele stand als voorspelling. Een expliciet genoemde andere "
-            "plaats hoort bij een publieke bron, niet bij het weer van thuis. Vermoed geen privéagenda: bij twijfel "
-            "vraag of de gezinsagenda of de persoonlijke agenda is bedoeld. Kies read_family_calendar alleen "
-            "voor de gezinsagenda. Kies calendar_date als lokale YYYY-MM-DD wanneer om een kalenderdag "
-            "wordt gevraagd; laat leeg voor de volgende afspraak. Kies nooit een andere agenda bij ontbrekende configuratie.",
+            "plaats hoort bij een publieke bron, niet bij het weer van thuis. Vermoed geen privéagenda bij een gedeelde kamer: "
+            "kies read_family_calendar alleen voor de gedeelde gezinsagenda. Voor een geverifieerde privé-eigenaar gebruik je "
+            "read_calendars om alle gekoppelde Home Assistant-agenda's (persoonlijk, gezin, afval) direct te lezen "
+            "(met optioneel target voor een specifieke agenda). Kies calendar_date als lokale YYYY-MM-DD wanneer om een kalenderdag "
+            "wordt gevraagd; laat leeg voor aankomende afspraken.",
         )
 
     def contact_reply_allowed(self, turn: Any, receipt: ConversationActionReceipt) -> bool:
@@ -308,6 +309,10 @@ class SmartHomeFastActions:
             getattr(turn.audience, "kind", None) != "private_person" or not self._principal_in_allowlist(turn)
         ):
             raise ConversationConflict("Presence requires private household authority")
+        if op == "read_calendars" and (
+            getattr(turn.audience, "kind", None) != "private_person" or not self._principal_in_allowlist(turn)
+        ):
+            raise ConversationConflict("Reading all Home Assistant calendars requires verified owner/private household authority")
         if op == "read_presence" and any(value is not None for key, value in args.items() if key != "operation"):
             raise ConversationActionInputRejected(("operation",), prompt="Presence only supports aggregate household status.")
         if op == "read_status" and (
@@ -326,6 +331,8 @@ class SmartHomeFastActions:
         try:
             if op == "read_family_calendar":
                 return self._read_family_calendar(turn, call, args)
+            if op == "read_calendars":
+                return self._read_owner_calendars(turn, call, args)
             return self._dispatch(call, args, op=op)
         except (ConversationActionInputRejected, ConversationConflict):
             raise
@@ -375,6 +382,86 @@ class SmartHomeFastActions:
                                       local_day=local_day, limit=(1 if local_day is None else 5) if limit is None else limit)
         return ConversationActionReceipt(call, {"status": "verified" if result["ok"] else "unavailable",
                                                 "operation": "read_family_calendar", **result})
+
+    def _read_owner_calendars(self, turn: Any, call: Any, args: dict[str, Any]) -> ConversationActionReceipt:
+        if getattr(turn.audience, "kind", None) != "private_person" or not self._principal_in_allowlist(turn):
+            raise ConversationConflict("Reading all Home Assistant calendars requires verified owner/private household authority")
+        if any(value is not None for key, value in args.items()
+               if key not in {"operation", "calendar_date", "calendar_limit", "target"}):
+            raise ConversationActionInputRejected(("operation", "calendar_date", "calendar_limit", "target"))
+        label = args.get("calendar_date")
+        limit = args.get("calendar_limit")
+        raw_target = args.get("target")
+        if (label is not None and (not isinstance(label, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", label))
+                or limit is not None and (type(limit) is not int or not 1 <= limit <= 15)
+                or raw_target is not None and (not isinstance(raw_target, str) or len(raw_target) > 120)):
+            raise ConversationActionInputRejected(("calendar_date", "calendar_limit", "target"))
+        try:
+            local_day = date.fromisoformat(label) if isinstance(label, str) else None
+        except ValueError:
+            raise ConversationActionInputRejected(("calendar_date",)) from None
+        now = datetime.fromisoformat(turn.occurred_at.replace("Z", "+00:00")).astimezone(
+            ZoneInfo(os.environ.get("EVA_CONVERSATION_TIMEZONE", "UTC")))
+        if local_day is not None and abs((local_day - now.date()).days) > 31:
+            raise ConversationActionInputRejected(("calendar_date",))
+        raw_cals = self._ha_request("GET", "/api/calendars")
+        if not isinstance(raw_cals, list):
+            return ConversationActionReceipt(call, {"status": "unavailable", "operation": "read_calendars", "reason": "invalid_calendar_list", "events": []})
+        valid_cals: list[tuple[str, str]] = []
+        for row in raw_cals:
+            if not isinstance(row, dict):
+                continue
+            eid = configured_family_calendar_entity(str(row.get("entity_id") or ""))
+            if not eid:
+                continue
+            cname = " ".join(str(row.get("name") or eid.partition(".")[2]).split())[:80]
+            valid_cals.append((eid, cname))
+        raw_needle, tokens = _normalize_tokens(raw_target)
+        selected = valid_cals
+        if raw_needle or tokens:
+            matched = [
+                (eid, cname) for eid, cname in valid_cals
+                if (raw_needle and (raw_needle in cname.casefold() or raw_needle in eid.casefold()))
+                or (tokens and any(tok in cname.casefold() or tok in eid.casefold() for tok in tokens))
+            ]
+            if matched:
+                selected = matched
+        selected = selected[:12]
+        assert self._ha is not None
+        settings = self._ha
+
+        def request(method: str, path: str, timeout: float) -> tuple[int, bytes]:
+            status, _, raw = ha_http_request(settings.endpoint_url, settings.credential, method, path,
+                                             timeout=timeout, max_bytes=256 * 1024 + 1)
+            return status, raw
+
+        eff_limit = (5 if local_day is None else 10) if limit is None else limit
+        per_cal_limit = min(5, eff_limit)
+        combined: list[dict[str, Any]] = []
+        checked_names: list[str] = []
+        any_ok = not selected
+        any_truncated = False
+        for eid, cname in selected:
+            res = read_family_calendar(request, entity_id=eid, now=now, days=14, local_day=local_day, limit=per_cal_limit)
+            if res.get("ok"):
+                any_ok = True
+                checked_names.append(cname)
+                any_truncated = any_truncated or bool(res.get("truncated"))
+                for ev in res.get("events") or []:
+                    combined.append({**ev, "calendar": cname})
+        combined.sort(key=lambda item: (str(item.get("start_iso") or ""), str(item.get("summary") or "")))
+        truncated = any_truncated or len(combined) > eff_limit
+        output: dict[str, Any] = {
+            "status": "verified" if any_ok else "unavailable",
+            "operation": "read_calendars",
+            "ok": any_ok,
+            "calendars_checked": checked_names,
+            "events": combined[:eff_limit],
+            "truncated": truncated,
+        }
+        if local_day is not None:
+            output["local_date"] = local_day.isoformat()
+        return ConversationActionReceipt(call, output)
 
     def _dispatch(self, call: Any, args: dict[str, Any], *, op: str) -> ConversationActionReceipt:
         raw_needle, tokens = _normalize_tokens(args.get("target"))

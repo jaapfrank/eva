@@ -728,7 +728,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         <span class="eva-status-line" id="eva-voice-status">Zeg "Hé Eva" of tik op de microfoon</span>
         <input type="text" class="eva-quick-input" id="eva-quick-input" placeholder="Vraag Eva iets of pas het scherm aan… (Enter)" />
       </div>
-      <button type="button" class="dock-chip-btn" id="wake-toggle-btn">👂 Hé Eva</button>
+      <button type="button" class="dock-chip-btn" id="wake-toggle-btn">👂 Hé Eva</button><span class="dock-chip-btn" id="eva-speaker-pill" hidden style="pointer-events:none;"></span>
     </div>
 
     <div class="top-actions">
@@ -1959,9 +1959,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       }
     }
     const audioEl = $('wall-rt-audio');
-    if (audioEl) {
-      try { audioEl.pause(); audioEl.srcObject = null; } catch (_e) {}
-    }
+    if (audioEl) { try { audioEl.pause(); audioEl.srcObject = null; } catch (_e) {} }
+    if ($('eva-speaker-pill')) { $('eva-speaker-pill').hidden = true; $('eva-speaker-pill').textContent = ''; }
     $('eva-voice-status').textContent = statusText || (
       wakeEnabled
         ? '👂 Lokale "Hé Eva" waker actief · tik op 🎙️ voor ChatGPT Live'
@@ -2031,14 +2030,15 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           if (wallLiveSession !== sess || !sp) return;
           const safeNm = String(sp.display_name || '').replace(/[^\\p{L}\\p{N}\\s_-]/gu, '').replace(/\\s+/g, ' ').trim().slice(0, 40);
           const spKey = `${sp.status || ''}:${sp.member_id || safeNm}`;
+          const spPill = $('eva-speaker-pill');
           if (sp.status === 'household_voice_candidate' && safeNm) {
-            $('eva-voice-status').textContent = `🎙️ Stem herkend: ${safeNm} (${sp.similarity_pct || 0}%)`;
+            if (spPill) { spPill.hidden = false; spPill.textContent = `🎙️ ${safeNm} (${sp.similarity_pct || 0}%)`; }
             if (sess.lastSpeakerKey !== spKey && sess.protocol === 'codex_v3' && dc.readyState === 'open') {
               sess.lastSpeakerKey = spKey;
               dc.send(JSON.stringify({ type: 'session.context.append', channel: 'commentary', content: [{ type: 'input_text', text: `[Lokale stemherkenning op deze uitspraak: de huidige spreker is ${safeNm} (${sp.similarity_pct || 0}% match). Spreek ${safeNm} persoonlijk aan.]` }] }));
             }
           } else if (sp.status === 'unknown_voice' && sess.lastSpeakerKey !== spKey) {
-            sess.lastSpeakerKey = spKey; $('eva-voice-status').textContent = '👤 Onbekende stem — gastmodus actief';
+            sess.lastSpeakerKey = spKey; if (spPill) { spPill.hidden = false; spPill.textContent = '🛡️ Onbekende stem'; }
             if (sess.protocol === 'codex_v3' && dc.readyState === 'open') dc.send(JSON.stringify({ type: 'session.context.append', channel: 'commentary', content: [{ type: 'input_text', text: '[Lokale stemherkenning: huidige spreker is niet herkend als gezinslid — behandel deze uitspraak als gast zonder privégegevens.]' }] }));
           }
         }

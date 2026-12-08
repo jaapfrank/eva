@@ -270,6 +270,19 @@ def test_local_speaker_biometrics_jaap_and_lola_gain_invariance_and_guest_reject
     assert m_stranger["status"] == "unknown_voice"
     assert fusion.is_privacy_shield_active()[0] is True
 
+    # Verified household voice clears automatic unknown_voice_present false alarm immediately
+    m_jaap_after = fusion.observe_voice_pcm(jaap_quiet)
+    assert m_jaap_after["status"] == "household_voice_candidate"
+    assert fusion.is_privacy_shield_active() == (False, "")
+
+    # Manual owner privacy lock is NOT cleared by a household voice match
+    fusion.set_manual_privacy_shield(True)
+    assert fusion.is_privacy_shield_active() == (True, "manual_owner_lock")
+    fusion.observe_voice_pcm(jaap_quiet)
+    assert fusion.is_privacy_shield_active() == (True, "manual_owner_lock")
+    fusion.set_manual_privacy_shield(False)
+    assert fusion.is_privacy_shield_active() == (False, "")
+
     # 192-D ECAPA-TDNN external embedding compatibility
     ecapa_vec = [math.sin(i * 0.17) for i in range(192)]
     fusion.speaker.enroll_embedding(member_id="owner-jaap", embedding=ecapa_vec)

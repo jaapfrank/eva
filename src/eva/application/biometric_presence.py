@@ -1108,6 +1108,11 @@ class BiometricPresenceFusion:
                     "evidence_kind": VOICE_EVIDENCE_KIND,
                 }
                 self._last_household_seen_at = ts
+                # Clear an automatic voice-only false alarm once a household voice is verified;
+                # manual owner locks and visual bystander shields remain enforced.
+                if not self._manual_shield_lock and self._shield_reason == "unknown_voice_present":
+                    self._shield_until = None
+                    self._shield_reason = ""
         return match
 
     def set_manual_privacy_shield(self, locked: bool, *, now: datetime | None = None) -> dict[str, Any]:
