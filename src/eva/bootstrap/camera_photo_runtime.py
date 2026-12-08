@@ -405,22 +405,9 @@ class CameraPhotoConversationActions:
         try:
             from eva.operations.hermes_working_memory import HermesWorkingMemoryStore
 
-            hermes_store = HermesWorkingMemoryStore(mp_dir)
-            cat_line = hermes_store.compact_catalog_line(max_skills=12)
-            if cat_line:
-                lines.append(cat_line)
-            turn_txt_for_skills = str(getattr(turn, "text", "") or "").strip()
-            if turn_txt_for_skills:
-                matched_skills = hermes_store.match_skills_for_text(
-                    turn_txt_for_skills,
-                    limit=2,
-                    max_chars_per_skill=1500,
-                )
-                for ms in matched_skills:
-                    lines.append(
-                        f"On-demand geladen eigen Skill '{ms['title']}' (`{ms['skill_id']}`, v{ms['version']} — pas dit eerder bewezen recept direct toe):\n"
-                        + str(ms["content_md"])
-                    )
+            lines.extend(HermesWorkingMemoryStore(mp_dir).iter_prompt_skill_lines(
+                str(getattr(turn, "text", "") or "")
+            ))
         except Exception:
             pass
 
