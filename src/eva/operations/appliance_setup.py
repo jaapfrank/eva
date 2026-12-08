@@ -5514,7 +5514,7 @@ class ApplianceSetupService:
                     cr_resp = _ws_recv_json()
                     if cr_resp.get("success"):
                         updated_any = True
-                        cr_res = cr_resp.get("result") if isinstance(cr_resp.get("result"), dict) else {}
+                        cr_res: dict[str, Any] = cr_resp["result"] if isinstance(cr_resp.get("result"), dict) else {}
                         target_pl_id = str(cr_res.get("id") or "")
                         out["stt_engine"] = stt_e
                         out["tts_engine"] = tts_e
