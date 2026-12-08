@@ -7,6 +7,8 @@ on:
       - '.github/workflows/wall-voice-browser.yml'
       - 'development/tools/test_wall_voice_browser.py'
       - 'development/tools/test_wall_source_voice_browser.py'
+      - 'development/tools/test_wizard_contact_browser.py'
+      - 'src/eva/adapters/api/appliance_wizard.py'
       - 'src/eva/operations/appliance_setup.py'
       - 'src/eva/operations/appliance_realtime_voice.py'
       - 'development/evidence/product/subscription-voice-20261013/synthetic-eva.wav'
@@ -50,3 +52,9 @@ jobs:
           export PYTHONPATH=src:development:.
           uv run --python 3.12 --extra optional-models --with playwright==1.62.0 --with pytest --with httpx \
             --with espeakng-loader==0.2.4 python development/tools/test_wall_source_voice_browser.py
+      - name: Check one confirmed result per Wizard contact turn
+        run: |
+          export EVA_FIXTURE_CHROMIUM="$(command -v google-chrome)"
+          export PYTHONPATH=src:development:.
+          uv run --python 3.12 --extra optional-models --with playwright==1.62.0 --with pytest --with httpx \
+            python development/tools/test_wizard_contact_browser.py
