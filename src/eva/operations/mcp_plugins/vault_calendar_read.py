@@ -16,8 +16,12 @@ _MAX_REPLY = 2 * 1024 * 1024
 
 def _ics_payload(text: str) -> str:
     payload = text.strip()
-    lines = payload.splitlines()
-    if not lines or lines[0].upper() != "BEGIN:VCALENDAR" or lines[-1].upper() != "END:VCALENDAR":
+    begin, end = "BEGIN:VCALENDAR", "END:VCALENDAR"
+    # Check only the boundary lines; one extra character detects a line that
+    # continues beyond the marker without splitting every interior line.
+    first = payload[:len(begin) + 1].splitlines()
+    last = payload[-(len(end) + 1):].splitlines()
+    if not first or first[0].upper() != begin or last[-1].upper() != end:
         raise ValueError("Ongeldig iCalendar-antwoord")
     return payload
 

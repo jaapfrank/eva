@@ -215,6 +215,7 @@ jobs:
             development/tests/connectors/test_home_assistant_history_group_budget.py \
             development/tests/connectors/test_retained_decode_budget.py \
             development/tests/operations/test_briefing_idle_source.py \
+            development/tests/operations/test_vault_calendar_read.py \
             development/tests/operations/test_calendar_read_budget.py \
             development/tests/connectors/test_home_assistant_page_cost.py \
             development/tests/application/test_holostage_vision_copilot.py \
