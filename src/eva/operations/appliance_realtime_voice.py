@@ -1699,16 +1699,7 @@ class RealtimeVoiceHub:
                     to_close_workers: list[_WarmCodexWorker] = []
                     now = time.monotonic()
                     with self._lock:
-                        exp_sids = [
-                            sid
-                            for sid, sess in self._codex_sessions.items()
-                            if (now - sess.created_at) > self._SESSION_MAX_AGE_SECONDS or sess.proc.poll() is not None
-                        ]
-                        for sid in exp_sids:
-                            s_obj = self._codex_sessions.pop(sid, None)
-                            if s_obj is not None:
-                                s_obj.revoke_delegation()
-                                to_close_sess.append(s_obj)
+                        to_close_sess.extend(self._take_expired_unlocked(now))
                         kept_pool: list[_WarmCodexWorker] = []
                         for w in self._standby_pool:
                             if (
@@ -1735,17 +1726,47 @@ class RealtimeVoiceHub:
 
         threading.Thread(target=_reap_loop, daemon=True, name="eva-codex-rt-reaper").start()
 
-    def _cleanup_expired_unlocked(self) -> None:
-        now = time.monotonic()
+    def _take_expired_unlocked(self, now: float) -> list[_CodexWebrtcProcessSession]:
         expired = [
             sid
             for sid, sess in self._codex_sessions.items()
             if (now - sess.created_at) > self._SESSION_MAX_AGE_SECONDS or sess.proc.poll() is not None
         ]
-        for sid in expired:
-            sess = self._codex_sessions.pop(sid, None)
-            if sess is not None:
-                sess.close()
+        retired = [self._codex_sessions.pop(sid) for sid in expired]
+        for session in retired:
+            session.revoke_delegation()
+        return retired
+
+    def _register_codex_session(self, session_id: str, worker: _WarmCodexWorker) -> None:
+        retired: list[_CodexWebrtcProcessSession] = []
+        try:
+            with self._lock:
+                retired.extend(self._take_expired_unlocked(time.monotonic()))
+                # Revoke under the lock before admitting the next session.
+                while len(self._codex_sessions) >= 2:
+                    oldest_sid = min(self._codex_sessions, key=lambda k: self._codex_sessions[k].created_at)
+                    old = self._codex_sessions.pop(oldest_sid)
+                    old.revoke_delegation()
+                    retired.append(old)
+                self._codex_sessions[session_id] = _CodexWebrtcProcessSession(
+                    session_id=session_id, proc=worker.proc, temp_dir=worker.temp_dir,
+                    bridge_lease=worker.bridge_lease,
+                )
+                if worker.bridge_lease is not None:
+                    try:
+                        process = worker.proc
+                        worker.bridge_lease.activate(
+                            session_id, is_worker_alive=lambda: process.poll() is None,
+                            lifetime_seconds=self._SESSION_MAX_AGE_SECONDS,
+                        )
+                    except Exception:
+                        self._codex_sessions.pop(session_id, None)
+                        raise
+                self._ensure_reaper_unlocked()
+        finally:
+            # Process exit can block; other calls must still be able to stop.
+            for session in retired:
+                session.close()
 
     def close_all(self) -> None:
         sessions_to_close: list[_CodexWebrtcProcessSession] = []
@@ -2295,31 +2316,7 @@ class RealtimeVoiceHub:
             # Switch back to drain-only mode (worker's _reader_loop keeps answering auth refresh during the call!)
             worker.set_capturing(False)
 
-            with self._lock:
-                self._cleanup_expired_unlocked()
-                # Keep up to 2 concurrent sessions; evict oldest above cap and ensure idle reaper is running.
-                while len(self._codex_sessions) >= 2:
-                    oldest_sid = min(self._codex_sessions, key=lambda k: self._codex_sessions[k].created_at)
-                    old = self._codex_sessions.pop(oldest_sid, None)
-                    if old is not None:
-                        old.close()
-                self._codex_sessions[session_id] = _CodexWebrtcProcessSession(
-                    session_id=session_id,
-                    proc=worker.proc,
-                    temp_dir=worker.temp_dir,
-                    bridge_lease=worker.bridge_lease,
-                )
-                if worker.bridge_lease is not None:
-                    try:
-                        process = worker.proc
-                        worker.bridge_lease.activate(
-                            session_id, is_worker_alive=lambda: process.poll() is None,
-                            lifetime_seconds=self._SESSION_MAX_AGE_SECONDS,
-                        )
-                    except Exception:
-                        self._codex_sessions.pop(session_id, None)
-                        raise
-                self._ensure_reaper_unlocked()
+            self._register_codex_session(session_id, worker)
 
             # Replenish at most 1 warm standby worker AFTER SDP answer is ready (avoids CPU contention during handshake)
             self.warm_standby_async(
