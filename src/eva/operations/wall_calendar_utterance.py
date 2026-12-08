@@ -10,7 +10,10 @@ import base64
 import binascii
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import date
 import unicodedata
+
+from eva.operations.wall_calendar_read import WallCalendarCoverage, read_wall_calendar_day
 
 _MIN_PCM = 6400
 _MAX_PCM = 160000
@@ -53,3 +56,32 @@ def recognize_wall_calendar_utterance(
     if not 1 <= len(clean) <= _MAX_TEXT or any(unicodedata.category(c).startswith("C") for c in clean):
         return None
     return WallCalendarUtterance(member, clean)
+
+
+def run_recorded_wall_calendar(
+    recording: str,
+    *,
+    check_turn: Callable[[], bool],
+    match_pcm: Callable[[bytes], Mapping[str, object]],
+    transcribe_pcm_b64: Callable[[str], Mapping[str, object]],
+    select_day: Callable[[str], date | None],
+    read_board: Callable[[WallCalendarCoverage], Mapping[str, object]],
+) -> dict[str, object] | None:
+    """Let the model select a day using only the verified recording's text.
+
+    The caller must own the current recording and the board scope. This
+    operation never exposes a private calendar or supplies a principal to Core.
+    A non-calendar request, an unrecognized voice or a retired turn returns no
+    result and leaves ordinary guest handling available to the transport.
+    """
+    speech = recognize_wall_calendar_utterance(
+        recording, check_turn=check_turn, match_pcm=match_pcm,
+        transcribe_pcm_b64=transcribe_pcm_b64,
+    )
+    if speech is None or not check_turn():
+        return None
+    day = select_day(speech.transcript)
+    if type(day) is not date or not check_turn():
+        return None
+    result = read_wall_calendar_day(read_board, day=day, check_turn=check_turn)
+    return result if check_turn() else None
