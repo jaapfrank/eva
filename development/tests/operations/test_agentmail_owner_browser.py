@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -153,7 +154,8 @@ def live(tmp_path, monkeypatch) -> Iterator[tuple[str, str, list, AgentMailDraft
 
 
 def test_owner_browser_requires_review_and_submits_once(live):
-    from playwright.sync_api import sync_playwright
+    # Only the dedicated browser workflow installs Playwright; absence there is an error.
+    sync_playwright = import_module("playwright.sync_api").sync_playwright
 
     edge, core, calls, tool, owner = live
     headers = {"Authorization": f"Bearer {TOKEN}", "Origin": core, "Sec-Fetch-Site": "same-origin"}
