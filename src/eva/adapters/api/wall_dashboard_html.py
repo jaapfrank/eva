@@ -2021,22 +2021,26 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       hasAssistantSpoken: false, hadDelegation: false, delegationRunning: false, delegationStartedAtMs: 0,
       delegationPoller: null, initialSent: false, providerStarted: false, claimedToolCalls: new Set(),
       initialPrompt: String(initialPrompt || '').trim(), userBuf: String(initialPrompt || '').trim(), evaBuf: '',
-      connectTimer: null, connectAbort: new AbortController(), lastSpeakerKey: '', speakerMon: null,
+      connectTimer: null, connectAbort: new AbortController(), lastSpeakerKey: '', speakerMon: null, speakerPauseUntilMs: 0,
       postWakeCap: (wokenByVoice && !String(initialPrompt || '').trim() && window.createEvaPostWakeCapture) ? window.createEvaPostWakeCapture(stream) : null
     };
     if (window.createEvaLiveSpeakerMonitor) {
       sess.speakerMon = window.createEvaLiveSpeakerMonitor(stream, {
-        clientId: wallClientId, isPaused: () => wallLiveSession !== sess || evaSpeaking || sess.inFlightAssistantTurn,
+        clientId: wallClientId, isPaused: () => wallLiveSession !== sess || evaSpeaking || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
         onMatch: (sp) => {
           if (wallLiveSession !== sess || !sp) return;
-          const spKey = `${sp.status || ''}:${sp.member_id || sp.display_name || ''}`;
-          if (sp.status === 'household_voice_candidate' && sp.display_name) {
-            $('eva-voice-status').textContent = `🎙️ Stem herkend: ${sp.display_name} (${sp.similarity_pct || 0}%)`;
+          const safeNm = String(sp.display_name || '').replace(/[^\\w\\s-]/g, '').replace(/\\s+/g, ' ').trim().slice(0, 40);
+          const spKey = `${sp.status || ''}:${sp.member_id || safeNm}`;
+          if (sp.status === 'household_voice_candidate' && safeNm) {
+            $('eva-voice-status').textContent = `🎙️ Stem herkend: ${safeNm} (${sp.similarity_pct || 0}%)`;
             if (sess.lastSpeakerKey !== spKey && sess.protocol === 'codex_v3' && dc.readyState === 'open') {
               sess.lastSpeakerKey = spKey;
-              dc.send(JSON.stringify({ type: 'session.context.append', channel: 'commentary', content: [{ type: 'input_text', text: `[Lokale stemherkenning op deze uitspraak: de huidige spreker is ${sp.display_name} (${sp.similarity_pct || 0}% match). Spreek ${sp.display_name} persoonlijk aan.]` }] }));
+              dc.send(JSON.stringify({ type: 'session.context.append', channel: 'commentary', content: [{ type: 'input_text', text: `[Lokale stemherkenning op deze uitspraak: de huidige spreker is ${safeNm} (${sp.similarity_pct || 0}% match). Spreek ${safeNm} persoonlijk aan.]` }] }));
             }
-          } else if (sp.status === 'unknown_voice' && sess.lastSpeakerKey !== spKey) { sess.lastSpeakerKey = spKey; }
+          } else if (sp.status === 'unknown_voice' && sess.lastSpeakerKey !== spKey) {
+            sess.lastSpeakerKey = spKey; $('eva-voice-status').textContent = '👤 Onbekende stem — gastmodus actief';
+            if (sess.protocol === 'codex_v3' && dc.readyState === 'open') dc.send(JSON.stringify({ type: 'session.context.append', channel: 'commentary', content: [{ type: 'input_text', text: '[Lokale stemherkenning: huidige spreker is niet herkend als gezinslid — behandel deze uitspraak als gast zonder privégegevens.]' }] }));
+          }
         }
       });
     }
@@ -2086,7 +2090,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         const flushed = Boolean(sess.postWakeCap && window.flushEvaPostWakeCapture && window.flushEvaPostWakeCapture(sess.postWakeCap, (txt) => {
           if (wallLiveSession !== sess || sess.inFlightAssistantTurn) return;
           sess.initialPrompt = txt; sess.userBuf = txt; sess.initialSent = false; sendInitialPromptOnce();
-        }));
+        }, wallClientId));
         sess.postWakeCap = null;
         if (wokenByVoice && !flushed) playWakeChime('ready');
         $('eva-voice-status').textContent = flushed ? '🎙️ Verwerkt wat je net zei…' : '🟢 ChatGPT Live luistert — praat maar! (stopt na 5s stilte)';
@@ -2301,9 +2305,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         touchWallLiveActivity();
         $('eva-voice-status').textContent = '🟢 Eva hoort je…';
       } else if (t === 'input_audio_buffer.speech_stopped') {
-        sess.userSpeaking = false;
-        sess.awaitingAssistantReply = true;
-        sess.awaitingReplySinceMs = Date.now();
+        if (sess.speakerMon) sess.speakerMon.flush();
+        sess.userSpeaking = false; sess.awaitingAssistantReply = true; sess.awaitingReplySinceMs = Date.now();
         touchWallLiveActivity();
         $('eva-voice-status').textContent = '🤔 Eva denkt na…';
       } else if (t === 'response.created') {
@@ -2323,10 +2326,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           showEvaReply(sess.evaBuf.trim());
         }
       } else if (t === 'output_audio_buffer.stopped' || t === 'response.done') {
-        sess.inFlightAssistantTurn = false;
-        sess.awaitingAssistantReply = false;
-        sess.hasAssistantSpoken = true;
-        evaSpeaking = false;
+        sess.inFlightAssistantTurn = false; sess.awaitingAssistantReply = false; sess.hasAssistantSpoken = true;
+        sess.speakerPauseUntilMs = Date.now() + 900; evaSpeaking = false;
         touchWallLiveActivity();
         $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt 5s na stilte)';
       } else if (t === 'response.function_call_arguments.done') {

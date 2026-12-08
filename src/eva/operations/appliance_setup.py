@@ -70,15 +70,13 @@ from eva.operations.identity_pack_lifecycle import IdentityPackLifecycleError, b
 from eva.operations.appliance_core_reply import read_core_reply
 from eva.operations.appliance_family_calendar_setup import home_assistant_connection_inputs, update_family_calendar_env
 from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon
-from eva.operations.voice_speaker_routing import prepare_shared_voice_core_turn, start_async_speaker_probe
+from eva.operations.voice_speaker_routing import (
+    bind_live_call_client, clear_live_speaker_match, prepare_shared_voice_core_turn,
+    record_live_speaker_match, start_async_speaker_probe,
+)
 from eva.adapters.connectors.home_assistant_family_calendar import FAMILY_CALENDAR_ENV, configured_family_calendar_entity
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request, ha_ws_url
-from eva.operations.appliance_mcp_gateway import (
-    UniversalIntegrationHub,
-    build_appliance_gateway_catalog,
-    detect_local_unifi_console,
-    ensure_gateway_runtime_files,
-)
+from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub, build_appliance_gateway_catalog, detect_local_unifi_console, ensure_gateway_runtime_files
 from eva.operations.appliance_foreground_work import ApplianceForegroundWork
 from eva.operations.appliance_stage_connections import has_linked_services
 from eva.operations.appliance_pocket_voice import PocketVoiceHandoff
@@ -4799,15 +4797,13 @@ class ApplianceSetupService:
         audio_pcm_b64 = str(payload.get("audio_pcm_b64") or "").strip()
         if not audio_pcm_b64:
             raise ApplianceSetupError("geen spraakopname ontvangen")
-        inflight_ev = threading.Event()
+        inflight_ev, started_at = threading.Event(), time.monotonic()
         self._voice_check_inflight = inflight_ev
         try:
             match = self._observe_speaker_pcm_if_valid(audio_pcm_b64)
             if match is None:
                 raise ApplianceSetupError("stemopname was te kort voor herkenning (spreek ~0,5–2 sec)")
-            if match.get("status") in {"household_voice_candidate", "unknown_voice"}:
-                self._latest_live_speaker_match = (time.monotonic(), dict(match))
-                self._record_active_voice_client(payload.get("client_id"))
+            record_live_speaker_match(self, match, started_at=started_at, client_id=payload.get("client_id"))
         finally:
             inflight_ev.set()
             if getattr(self, "_voice_check_inflight", None) is inflight_ev:
@@ -8176,6 +8172,8 @@ class ApplianceSetupService:
                 codex_lease_path=lease_path,
                 codex_fallback_auth_path=self.codex_auth_file,
             )
+            if bool(payload.get("for_live_call", True)):
+                bind_live_call_client(self, session_id=str(response.get("session_id") or "") or None, client_id=payload.get("client_id"))
             if (self.private_pocket_handoff is not None and private_pocket_cookie
                     and response.get("backend") == "chatgpt_codex_webrtc"
                     and bool(payload.get("for_live_call", True))):
@@ -8187,6 +8185,7 @@ class ApplianceSetupService:
 
     def stop_realtime_voice_session(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         sid = str(payload.get("session_id") or "").strip() or None
+        clear_live_speaker_match(self, session_id=sid)
         if sid and self.private_pocket_handoff is not None:
             self.private_pocket_handoff.revoke(sid)
         return self._realtime_hub.stop_session(sid)
@@ -8275,10 +8274,11 @@ class ApplianceSetupService:
             handle = self._foreground_work.begin()
             try:
                 if call is not None:
-                    # Voice-verified household members get their own audience; unverified/unknown stays guest.
-                    prompt_v, aud_v, mid_v = prepare_shared_voice_core_turn(self, clean)
-                    extra_kw = {"member_id": mid_v} if mid_v else {}
-                    reply, error = self._try_core_conversation_turn(prompt_v, audience_mode=aud_v, **extra_kw)
+                    prompt_v, aud_v, mid_v = prepare_shared_voice_core_turn(self, clean, session_id=getattr(call, "session_id", None))
+                    reply, error = (
+                        self._try_core_conversation_turn(prompt_v, audience_mode=aud_v, member_id=mid_v)
+                        if mid_v else self._try_core_conversation_turn(prompt_v, audience_mode=aud_v)
+                    )
                     res = {"reply_text": reply or "Ik heb geen bevestigd antwoord ontvangen.", "ok": not error and bool(reply)}
                 else:
                     res = self.handle_living_turn({
@@ -8382,7 +8382,7 @@ class ApplianceSetupService:
         res = self._wake_daemon.transcribe_pcm16_b64(pcm_b64)
         if not self.dry_run_apply:
             if res.get("transcript"):
-                start_async_speaker_probe(self, pcm_b64)
+                start_async_speaker_probe(self, pcm_b64, client_id=payload.get("client_id"))
             peak_val = 0
             try:
                 from array import array as _arr

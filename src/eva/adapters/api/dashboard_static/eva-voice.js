@@ -288,7 +288,7 @@
     }
   };
 
-  window.flushEvaPostWakeCapture = function flushEvaPostWakeCapture(cap, onText) {
+  window.flushEvaPostWakeCapture = function flushEvaPostWakeCapture(cap, onText, clientId) {
     if (!cap) return false;
     const rec = cap.finish();
     if (!rec || !rec.pcmB64) return false;
@@ -296,7 +296,7 @@
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ audio_pcm_b64: rec.pcmB64 })
+      body: JSON.stringify({ audio_pcm_b64: rec.pcmB64, client_id: clientId || '' })
     }).then((r) => r.json()).then((d) => {
       const txt = String((d && (d.transcript || d.text)) || '').trim();
       if (txt.length >= 2) onText(txt);
@@ -306,11 +306,12 @@
 
   // Continuously verify who is speaking on the shared wall mic during a live call (paused while Eva speaks).
   window.createEvaLiveSpeakerMonitor = function createEvaLiveSpeakerMonitor(stream, opts) {
+    let ctx = null;
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC || !stream) return null;
       const cfg = opts || {};
-      const ctx = new AC();
+      ctx = new AC();
       const src = ctx.createMediaStreamSource(stream);
       const sp = ctx.createScriptProcessor(2048, 1, 1);
       const zeroGain = ctx.createGain();
@@ -323,6 +324,7 @@
       let silenceFrames = 0;
       let stopped = false;
       let inFlight = false;
+      let activeAbort = null;
       let lastSentAt = 0;
       let windowLeft = sourceRate;
       let weighted = 0;
@@ -343,20 +345,27 @@
         chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0;
         inFlight = true;
         lastSentAt = Date.now();
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        activeAbort = ctrl;
         fetch('/internal/v1/appliance/living/voice-check', {
           method: 'POST',
           credentials: 'same-origin',
+          signal: ctrl ? ctrl.signal : undefined,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ audio_pcm_b64: b64, client_id: cfg.clientId || '' })
         }).then((r) => (r.ok ? r.json() : null)).then((d) => {
           if (!stopped && d && d.match && typeof cfg.onMatch === 'function') cfg.onMatch(d.match);
-        }).catch(() => {}).finally(() => { inFlight = false; });
+        }).catch(() => {}).finally(() => {
+          if (activeAbort === ctrl) activeAbort = null;
+          inFlight = false;
+        });
       };
 
       sp.onaudioprocess = (ev) => {
         if (stopped) return;
         if (typeof cfg.isPaused === 'function' && cfg.isPaused()) {
           chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0;
+          count = 0; sumSq = 0; windowLeft = sourceRate; weighted = 0;
           return;
         }
         for (const value of ev.inputBuffer.getChannelData(0)) {
@@ -401,6 +410,7 @@
         stop() {
           if (stopped) return;
           stopped = true;
+          if (activeAbort) { try { activeAbort.abort(); } catch (_e) {} activeAbort = null; }
           try { sp.onaudioprocess = null; } catch (_e) {}
           try { sp.disconnect(); } catch (_e) {}
           try { src.disconnect(); } catch (_e) {}
@@ -409,6 +419,7 @@
         }
       };
     } catch (_e) {
+      if (ctx) { try { ctx.close(); } catch (_c) {} }
       return null;
     }
   };
