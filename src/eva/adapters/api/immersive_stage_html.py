@@ -1,6 +1,7 @@
 """Fullscreen 3D Immersive Awakening Stage (`GET /`) with 6-Step Guided Wizard & Member Welcome (`GET /welkom/{token}`)."""
 
 from __future__ import annotations
+from eva.adapters.api.stage_refresh_js import STAGE_REFRESH_JS
 
 IMMERSIVE_STAGE_HTML = """<!doctype html>
 <html lang="nl">
@@ -5083,7 +5084,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const needFastPoll = !!(stage.autonomy?.running || (stage.tasks?.active_count || 0) > 0);
       if (needFastPoll && !autonomyFastTimer) {
         autonomyFastTimer = setInterval(async () => {
-          const st = await refreshStage();
+          const st = await pollStage();
           await pollBackgroundWorkReturns();
           if (!st?.autonomy?.running && !(st?.tasks?.active_count > 0) && !evaThinkingNow && autonomyFastTimer) {
             clearInterval(autonomyFastTimer);
@@ -5183,9 +5184,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         ensureUnifiedVoiceWire().catch(() => {});
       }
       $('eva-subtitle').textContent = `${stage?.eva?.display_name || 'Eva'} denkt met je mee…`;
-      setTimeout(() => { refreshStage().catch(() => {}); }, 220);
+      const liveTurnKick = setTimeout(() => { pollStage().catch(() => {}); }, 220);
       const liveTurnPoll = setInterval(() => {
-        refreshStage().catch(() => {});
+        pollStage().catch(() => {});
       }, 1000);
       try {
         const recentSp = liveCallSession?.currentSpeakerMatch || (window._lastEvaSpeakerMatch && (Date.now() - window._lastEvaSpeakerMatch.at < 28000) ? window._lastEvaSpeakerMatch.match : null);
@@ -5293,6 +5294,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           if (done) break;
         }
       } finally {
+        clearTimeout(liveTurnKick);
         clearInterval(liveTurnPoll);
         evaThinkingNow = false;
         $('btn-send').disabled = false;
@@ -8269,15 +8271,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       c.onclick = () => openDrawer(c.dataset.panel);
     });
 
-    async function refreshStage() {
-      const res = await fetch('/internal/v1/appliance/living/state');
-      if (res.status === 401) { location.href = '/pair'; return null; }
-      if (!res.ok) return null;
-      const d = await res.json();
-      applyStageState(d, { preserveDrawerInputs: !!activeDrawer });
-      return d;
-    }
-
+    /* __EVA_STAGE_REFRESH_JS__ */
     // Live server notifications for the shared Stage.
     const pageBootMs = Date.now() - 4000;
     const seenWorkOps = new Set();
@@ -8479,7 +8473,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
   </script>
 </body>
 </html>
-"""
+""".replace("/* __EVA_STAGE_REFRESH_JS__ */", STAGE_REFRESH_JS, 1)
 
 
 MEMBER_WELCOME_HTML = """<!doctype html>
