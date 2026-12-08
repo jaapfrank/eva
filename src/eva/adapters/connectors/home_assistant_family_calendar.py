@@ -7,7 +7,7 @@ the entity resolved from trusted installation configuration, never model input.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import date, datetime, time, timedelta, tzinfo
 from heapq import nsmallest
 import json
@@ -47,6 +47,21 @@ def _calendar_time(value: object, zone: tzinfo) -> tuple[datetime, bool]:
         if dt.utcoffset() is not None:
             return dt.astimezone(zone), False
     raise ValueError("Invalid calendar event time")
+
+
+def _eligible_calendar_events(
+    rows: list[Any], zone: tzinfo, lower: datetime, cutoff: datetime, *, day_window: bool,
+) -> Iterator[tuple[datetime, datetime, bool, dict[str, Any]]]:
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid calendar event")
+        start, all_day = _calendar_time(row.get("start"), zone)
+        end, end_all_day = _calendar_time(row.get("end"), zone)
+        if all_day != end_all_day or end < start:
+            raise ValueError("Invalid calendar event range")
+        in_window = start < cutoff and end > lower if day_window else lower <= start < cutoff
+        if in_window:
+            yield start, end, all_day, row
 
 
 def read_family_calendar(
@@ -92,22 +107,17 @@ def read_family_calendar(
         rows = json.loads(raw)
         if not isinstance(rows, list) or len(rows) > _MAX_RESULTS_FOR_SORTING:
             raise ValueError("Invalid calendar response")
-        candidates: list[tuple[datetime, datetime, bool, dict[str, Any]]] = []
-        for row in rows:
-            if not isinstance(row, dict):
-                raise ValueError("Invalid calendar event")
-            start, all_day = _calendar_time(row.get("start"), zone)
-            end, end_all_day = _calendar_time(row.get("end"), zone)
-            if all_day != end_all_day or end < start:
-                raise ValueError("Invalid calendar event range")
-            in_window = lower <= start < cutoff if local_day is None else start < cutoff and end > lower
-            if not in_window:
-                continue
-            candidates.append((start, end, all_day, row))
+        # Keep one extra entry only when we need to report truncation. nsmallest
+        # consumes the whole iterator, so a malformed late row still fails the read.
+        candidates = nsmallest(
+            limit + (1 if local_day is not None else 0),
+            _eligible_calendar_events(rows, zone, lower, cutoff, day_window=local_day is not None),
+            key=lambda candidate: candidate[0],
+        )
     except ValueError:
         return _failure("family_calendar_invalid_response")
     events: list[dict[str, Any]] = []
-    for start, end, all_day, row in nsmallest(limit, candidates, key=lambda candidate: candidate[0]):
+    for start, end, all_day, row in candidates[:limit]:
         summary = row.get("summary")
         title = " ".join(summary.split())[:120] if isinstance(summary, str) else ""
         event: dict[str, Any] = {
