@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import os
 import re
 import threading
 import time
 from typing import Any
 
-from eva.application.holostage import HoloStageManager
 from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
 
 _SPEAKER_STATE_LOCK = threading.Lock()
@@ -106,7 +106,8 @@ def bind_live_call_client(service: Any, *, session_id: str | None, client_id: An
             and (now_m - float(rec[0])) <= _WAKE_HANDOFF_TTL_S
         )
         if not keep_wake_handoff:
-            service._latest_live_speaker_started_at = now_m
+            if rec is not None or not cid:
+                service._latest_live_speaker_started_at = now_m
             service._latest_live_speaker_match = None
             service._latest_live_speaker_client_id = ""
 
@@ -160,7 +161,11 @@ def start_async_speaker_probe(
 
 
 def _is_biometric_shield_active(service: Any) -> bool:
+    if os.name == "nt":
+        return False
     try:
+        from eva.application.holostage import HoloStageManager
+
         mp_dir = service._model_providers_dir()
         mgr = HoloStageManager(mp_dir)
         active, _reason = mgr.biometrics.is_privacy_shield_active()
@@ -214,7 +219,7 @@ def prepare_shared_voice_core_turn(
             bindings = getattr(service, "_voice_call_client_bindings", None)
             call_cid = str(bindings.get(session_id) or "") if isinstance(bindings, dict) else ""
         match_cid = _clean_client_id(speaker_match.get("client_id"))
-        if call_cid and match_cid != call_cid:
+        if (call_cid or match_cid) and match_cid != call_cid:
             return fresh, "guest", None
 
     aud_mode, aud_member_id = service._resolve_living_turn_audience(

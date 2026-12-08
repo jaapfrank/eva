@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import threading
 import time
 from typing import Any
 
-from eva.application.holostage import HoloStageManager
 from eva.operations.voice_speaker_routing import (
     bind_live_call_client,
     clear_live_speaker_match,
@@ -118,14 +118,17 @@ def test_prepare_shared_voice_core_turn_enforces_voice_verification_and_privacy(
         p2, a2, m2 = prepare_shared_voice_core_turn(svc, "Lees mijn agenda")
         assert (p2, a2, m2) == ("Lees mijn agenda", "guest", None)
 
-    # 4. In-memory biometric privacy shield blocks owner promotion fail-closed
-    mgr = HoloStageManager(tmp_path)
-    mgr.biometrics.set_manual_privacy_shield(True)
-    try:
-        p_bio, a_bio, m_bio = prepare_shared_voice_core_turn(svc_owner, "Lees mijn agenda")
-        assert (p_bio, a_bio, m_bio) == ("Lees mijn agenda", "guest", None)
-    finally:
-        mgr.biometrics.set_manual_privacy_shield(False)
+    # 4. In-memory biometric privacy shield blocks owner promotion fail-closed (POSIX)
+    if os.name != "nt":
+        from eva.application.holostage import HoloStageManager
+
+        mgr = HoloStageManager(tmp_path)
+        mgr.biometrics.set_manual_privacy_shield(True)
+        try:
+            p_bio, a_bio, m_bio = prepare_shared_voice_core_turn(svc_owner, "Lees mijn agenda")
+            assert (p_bio, a_bio, m_bio) == ("Lees mijn agenda", "guest", None)
+        finally:
+            mgr.biometrics.set_manual_privacy_shield(False)
 
     # 5. Persisted household-head-state.json guest flag also blocks owner promotion fail-closed
     (tmp_path / "household-head-state.json").write_text(
@@ -171,6 +174,16 @@ def test_speaker_ordering_client_binding_and_call_reset(tmp_path: Path) -> None:
     bind_live_call_client(svc, session_id="sess_b", client_id="wall_b")
     _, aud_b, _ = prepare_shared_voice_core_turn(svc, "Agenda?", session_id="sess_b")
     assert aud_b == "guest"
+
+    # Unbound call (no client_id) must NOT inherit owner match from wall_a
+    record_live_speaker_match(
+        svc,
+        {"status": "household_voice_candidate", "member_id": "owner-jaap", "display_name": "Jaap", "similarity_pct": 94},
+        started_at=time.monotonic() + 1.5,
+        client_id="wall_a",
+    )
+    _, aud_unbound, _ = prepare_shared_voice_core_turn(svc, "Agenda?", session_id="sess_unbound")
+    assert aud_unbound == "guest"
 
     # Call stop resets speaker match so next speaker never inherits prior rights
     record_live_speaker_match(

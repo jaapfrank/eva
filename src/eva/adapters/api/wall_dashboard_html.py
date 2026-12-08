@@ -2029,7 +2029,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         clientId: wallClientId, isPaused: () => wallLiveSession !== sess || evaSpeaking || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
         onMatch: (sp) => {
           if (wallLiveSession !== sess || !sp) return;
-          const safeNm = String(sp.display_name || '').replace(/[^\\w\\s-]/g, '').replace(/\\s+/g, ' ').trim().slice(0, 40);
+          const safeNm = String(sp.display_name || '').replace(/[^\\p{L}\\p{N}\\s_-]/gu, '').replace(/\\s+/g, ' ').trim().slice(0, 40);
           const spKey = `${sp.status || ''}:${sp.member_id || safeNm}`;
           if (sp.status === 'household_voice_candidate' && safeNm) {
             $('eva-voice-status').textContent = `🎙️ Stem herkend: ${safeNm} (${sp.similarity_pct || 0}%)`;
