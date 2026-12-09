@@ -1964,7 +1964,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   async function startWallLiveCall({ wokenByVoice = false, initialPrompt = '' } = {}) {
-    if (isEmbeddedWall) { if (voiceBridge) voiceBridge.requestToggle(); return; }
+    if (typeof isEmbeddedWall !== 'undefined' && isEmbeddedWall) { if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.requestToggle(); return; }
     if (wallLiveOpening) return;
     if (wallLiveSession) { stopWallLiveCall(); return; }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -2033,12 +2033,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
               window.evaSendSpeakerContextNote(dc, sess.protocol, '[Lokale stemherkenning: huidige spreker is niet herkend als gezinslid — behandel deze uitspraak als gast zonder privégegevens.]');
             }
           }
-          if (voiceBridge) voiceBridge.pushState();
+          if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.pushState();
         }
       });
     }
     wallLiveSession = sess;
-    if (voiceBridge) voiceBridge.pushState();
+    if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.pushState();
     touchWallLiveActivity();
 
     for (const track of stream.getAudioTracks()) {
@@ -2388,14 +2388,23 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }, 10500);
     try {
       const rtCfg = (snapshot && snapshot.realtime_voice) || {};
-      const neg = await window.evaNegotiateWebrtcOffer(pc, {
-        endpoint: '/internal/v1/appliance/living/realtime/webrtc',
-        clientId: wallClientId, forLiveCall: true,
-        model: rtCfg.selected_model || rtCfg.model || '',
-        voice: rtCfg.selected_voice || rtCfg.voice || '',
-        signal: sess.connectAbort.signal,
-        srflxDelayMs: 0, hostDelayMs: 180, maxWaitMs: 350
-      });
+      const neg = window.evaNegotiateWebrtcOffer
+        ? await window.evaNegotiateWebrtcOffer(pc, {
+            endpoint: '/internal/v1/appliance/living/realtime/webrtc',
+            clientId: wallClientId, forLiveCall: true,
+            model: rtCfg.selected_model || rtCfg.model || '', voice: rtCfg.selected_voice || rtCfg.voice || '',
+            signal: sess.connectAbort.signal, srflxDelayMs: 0, hostDelayMs: 180, maxWaitMs: 350
+          })
+        : await (async () => {
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            const r = await fetch('/internal/v1/appliance/living/realtime/webrtc', {
+              method: 'POST', credentials: 'same-origin', signal: sess.connectAbort.signal, headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ offer_sdp: pc.localDescription?.sdp || offer.sdp, client_id: wallClientId, for_live_call: true })
+            });
+            const d = await r.json().catch(() => ({}));
+            return { ok: Boolean(r.ok && d.answer_sdp), status: r.status, data: d };
+          })();
       const data = neg.data || {};
       if (wallLiveSession !== sess) {
         if (data.session_id && window.evaStopRealtimeSession) window.evaStopRealtimeSession(data.session_id, false);

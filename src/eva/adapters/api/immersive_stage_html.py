@@ -3377,7 +3377,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
     async function toggleRealtimeLiveCall({ isAutoReconnect = false, wokenByVoice = false, initialUserPrompt = '', preferHybridFallback = false } = {}) {
       userUnlockedAudio = true;
-      if (isEmbeddedStage && stageVoiceBridge) {
+      if (typeof isEmbeddedStage !== 'undefined' && isEmbeddedStage && typeof stageVoiceBridge !== 'undefined' && stageVoiceBridge) {
         stageVoiceBridge.requestToggle();
         return;
       }
@@ -3454,7 +3454,42 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const hasEnrolledSpeaker = () => (stage?.household?.members || []).some(m => m.voice_enrolled);
         const pushSpeakerContextToLiveSession = (noteText) => {
           if (!noteText || liveCallSession !== sess) return;
-          window.evaSendSpeakerContextNote?.(sess.dc || sess.wire?.dc, sess.protocol || sess.wire?.protocol || '', noteText, sess.ws);
+          const dc = sess.dc || sess.wire?.dc;
+          const proto = sess.protocol || sess.wire?.protocol || '';
+          window.evaSendSpeakerContextNote?.(dc, proto, noteText, sess.ws);
+        };
+        const handleSpeakerMatch = (sp) => {
+          if (liveCallSession !== sess || sess.privatePocket) return;
+          if (sp.status === 'unconfigured') showPocketSpeakerDiagnostic(sess, 'unconfigured');
+          sess.currentSpeakerMatch = sp;
+          window._lastEvaSpeakerMatch = { at: Date.now(), match: sp };
+          const spKey = `${sp.status}:${sp.member_id || sp.display_name || ''}`;
+          const sinceLastPush = Date.now() - (sess.lastSpeakerPushAt || 0);
+          if (sp.status === 'household_voice_candidate') {
+            const pill = $('hud-speaker-pill');
+            pill.hidden = false;
+            pill.textContent = `🎙️ Stem herkend: ${sp.display_name} (${sp.similarity_pct}%)`;
+            pill.title = '';
+            if (window.innerWidth <= 760 && $('live-call-label')) $('live-call-label').textContent = `Live · ${sp.display_name}`;
+            if (sess.lastSpeakerKey !== spKey || sinceLastPush > 45000) {
+              sess.lastSpeakerKey = spKey;
+              sess.lastSpeakerPushAt = Date.now();
+              pushSpeakerContextToLiveSession(`[Lokale stemherkenning op deze uitspraak: de huidige spreker aan de microfoon is ${sp.display_name} (${sp.similarity_pct}% match). Spreek ${sp.display_name} natuurlijk en persoonlijk aan.]`);
+            }
+          } else if (sp.status === 'unknown_voice') {
+            const pill = $('hud-speaker-pill');
+            pill.hidden = false;
+            const littleVoicedAudio = isPocketMode && Number.isInteger(sp.voiced_frames) && sp.voiced_frames < 38;
+            pill.textContent = littleVoicedAudio ? '🛡️ Onbekende stem · spreek iets langer' : '🛡️ Onbekende stem · Privéschild actief';
+            pill.title = littleVoicedAudio ? 'Er was weinig bruikbaar stemgeluid. Zeg rustig een volledige zin dicht bij de microfoon; Eva houdt privézaken afgeschermd.' : '';
+            if (window.innerWidth <= 760 && $('live-call-label')) $('live-call-label').textContent = littleVoicedAudio ? 'Live · 🛡️ Gast (spreek langer)' : 'Live · 🛡️ Gast';
+            if (sess.lastSpeakerKey !== spKey || sinceLastPush > 45000) {
+              sess.lastSpeakerKey = spKey;
+              sess.lastSpeakerPushAt = Date.now();
+              pushSpeakerContextToLiveSession('[Lokale stemherkenning op deze uitspraak: onbekende stem gedetecteerd — scherm privézaken van het gezin af.]');
+            }
+          }
+          if (typeof stageVoiceBridge !== 'undefined' && stageVoiceBridge) stageVoiceBridge.pushState();
         };
         if (isPocketMode && hasEnrolledSpeaker()) {
           sess.bioDiagnosticTimer = setTimeout(() => {
@@ -3462,91 +3497,67 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             showPocketSpeakerDiagnostic(sess, 'capture_unavailable');
           }, 6000);
         }
-        sess.speakerMon = window.createEvaLiveSpeakerMonitor?.(stream, {
-          ctx,
-          cloneTrack: true,
-          clientId: evaClientId,
-          minIntervalMs: 2200,
-          shouldCheck: () => !sess.privatePocket && hasEnrolledSpeaker(),
-          isPaused: () => liveCallSession !== sess || ttsSpeaking,
-          onAudioFrame: () => {
-            if (sess.bioDiagnosticTimer) {
-              clearTimeout(sess.bioDiagnosticTimer);
-              sess.bioDiagnosticTimer = null;
+        if (window.createEvaLiveSpeakerMonitor) {
+          sess.speakerMon = window.createEvaLiveSpeakerMonitor(stream, {
+            ctx, cloneTrack: true, clientId: evaClientId, minIntervalMs: 2200,
+            shouldCheck: () => !sess.privatePocket && hasEnrolledSpeaker(),
+            isPaused: () => liveCallSession !== sess || ttsSpeaking,
+            onAudioFrame: () => { if (sess.bioDiagnosticTimer) { clearTimeout(sess.bioDiagnosticTimer); sess.bioDiagnosticTimer = null; } },
+            onRms: (rms) => {
+              const micEl = $('btn-mic');
+              if (!micEl) return;
+              if (!ttsSpeaking && rms > 0.008) { touchConversationActivity(); micEl.style.boxShadow = `0 0 ${Math.min(28, Math.round(rms * 240))}px rgba(16, 185, 129, 0.9)`; }
+              else { micEl.style.boxShadow = ''; }
+            },
+            onPcm16Chunk: (int16, rms) => { if (sess.onPcm16Chunk) sess.onPcm16Chunk(int16, rms); },
+            hasPcmConsumer: () => Boolean(sess.onPcm16Chunk),
+            onNoSample: () => showPocketSpeakerDiagnostic(sess, 'no_sample'),
+            onCheckError: (reason, status) => showPocketSpeakerDiagnostic(sess, reason, status),
+            onMatch: handleSpeakerMatch
+          });
+          sess.flushBioVoiceCheck = (forceUtteranceEnd = true) => {
+            const p = sess.speakerMon?.flush(forceUtteranceEnd) || null;
+            if (p) { sess.pendingBioCheckPromise = p; p.finally(() => { if (sess.pendingBioCheckPromise === p) sess.pendingBioCheckPromise = null; }); }
+            return p;
+          };
+        } else {
+          // Minimal fallback when eva-voice.js is absent (e.g. isolated test harnesses).
+          const micSrc = ctx.createMediaStreamSource(stream);
+          const bp = ctx.createScriptProcessor(4096, 1, 1);
+          const sg = ctx.createGain(); sg.gain.value = 0;
+          let bCh = [], bSmp = 0, bInF = false, bLast = 0;
+          const inRate = ctx.sampleRate || 48000;
+          const flushFb = (force = false) => {
+            if (bInF || bSmp < (force ? 6800 : 10400)) {
+              if (force && !bInF && hasEnrolledSpeaker() && Date.now() - bLast > 2200 && !ttsSpeaking) showPocketSpeakerDiagnostic(sess, 'no_sample');
+              return sess.pendingBioCheckPromise || null;
             }
-          },
-          onRms: (rms) => {
-            const micEl = $('btn-mic');
-            if (!micEl) return;
-            if (!ttsSpeaking && rms > 0.008) {
-              touchConversationActivity();
-              const glow = Math.min(28, Math.round(rms * 240));
-              micEl.style.boxShadow = `0 0 ${glow}px rgba(16, 185, 129, 0.9)`;
-            } else {
-              micEl.style.boxShadow = '';
-            }
-          },
-          onPcm16Chunk: (int16, rms) => {
-            if (sess.onPcm16Chunk) sess.onPcm16Chunk(int16, rms);
-          },
-          hasPcmConsumer: () => Boolean(sess.onPcm16Chunk),
-          onNoSample: () => showPocketSpeakerDiagnostic(sess, 'no_sample'),
-          onCheckError: (reason, status) => showPocketSpeakerDiagnostic(sess, reason, status),
-          onMatch: (sp) => {
-            if (liveCallSession !== sess || sess.privatePocket) return;
-            if (sp.status === 'unconfigured') showPocketSpeakerDiagnostic(sess, 'unconfigured');
-            sess.currentSpeakerMatch = sp;
-            window._lastEvaSpeakerMatch = { at: Date.now(), match: sp };
-            const spKey = `${sp.status}:${sp.member_id || sp.display_name || ''}`;
-            const sinceLastPush = Date.now() - (sess.lastSpeakerPushAt || 0);
-            if (sp.status === 'household_voice_candidate') {
-              const pill = $('hud-speaker-pill');
-              pill.hidden = false;
-              pill.textContent = `🎙️ Stem herkend: ${sp.display_name} (${sp.similarity_pct}%)`;
-              pill.title = '';
-              if (window.innerWidth <= 760 && $('live-call-label')) {
-                $('live-call-label').textContent = `Live · ${sp.display_name}`;
-              }
-              if (sess.lastSpeakerKey !== spKey || sinceLastPush > 45000) {
-                sess.lastSpeakerKey = spKey;
-                sess.lastSpeakerPushAt = Date.now();
-                pushSpeakerContextToLiveSession(
-                  `[Lokale stemherkenning op deze uitspraak: de huidige spreker aan de microfoon is ${sp.display_name} (${sp.similarity_pct}% match). Spreek ${sp.display_name} natuurlijk en persoonlijk aan.]`
-                );
-              }
-            } else if (sp.status === 'unknown_voice') {
-              const pill = $('hud-speaker-pill');
-              pill.hidden = false;
-              const littleVoicedAudio = isPocketMode && Number.isInteger(sp.voiced_frames)
-                && sp.voiced_frames < 38;
-              pill.textContent = littleVoicedAudio
-                ? '🛡️ Onbekende stem · spreek iets langer'
-                : '🛡️ Onbekende stem · Privéschild actief';
-              pill.title = littleVoicedAudio
-                ? 'Er was weinig bruikbaar stemgeluid. Zeg rustig een volledige zin dicht bij de microfoon; Eva houdt privézaken afgeschermd.'
-                : '';
-              if (window.innerWidth <= 760 && $('live-call-label')) {
-                $('live-call-label').textContent = littleVoicedAudio ? 'Live · 🛡️ Gast (spreek langer)' : 'Live · 🛡️ Gast';
-              }
-              if (sess.lastSpeakerKey !== spKey || sinceLastPush > 45000) {
-                sess.lastSpeakerKey = spKey;
-                sess.lastSpeakerPushAt = Date.now();
-                pushSpeakerContextToLiveSession(
-                  '[Lokale stemherkenning op deze uitspraak: onbekende stem gedetecteerd — scherm privézaken van het gezin af.]'
-                );
-              }
-            }
-            stageVoiceBridge?.pushState();
-          }
-        }) || null;
-        sess.flushBioVoiceCheck = (forceUtteranceEnd = true) => {
-          const p = sess.speakerMon?.flush(forceUtteranceEnd) || null;
-          if (p) {
-            sess.pendingBioCheckPromise = p;
-            p.finally(() => { if (sess.pendingBioCheckPromise === p) sess.pendingBioCheckPromise = null; });
-          }
-          return p;
-        };
+            bInF = true; bLast = Date.now();
+            const b64 = floatTo16BitPcmB64(bCh, bSmp); bCh = []; bSmp = 0;
+            const p = fetch('/internal/v1/appliance/living/voice-check', {
+              method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ audio_pcm_b64: b64, client_id: evaClientId })
+            }).then(async r => {
+              if (liveCallSession !== sess || sess.privatePocket) return;
+              if (!r.ok) { showPocketSpeakerDiagnostic(sess, 'check_failed', r.status); return; }
+              const sp = (await r.json())?.match;
+              if (!sp) { showPocketSpeakerDiagnostic(sess, 'check_failed'); return; }
+              handleSpeakerMatch(sp);
+            }).catch(() => showPocketSpeakerDiagnostic(sess, 'check_failed')).finally(() => { bInF = false; if (sess.pendingBioCheckPromise === p) sess.pendingBioCheckPromise = null; });
+            sess.pendingBioCheckPromise = p; return p;
+          };
+          sess.flushBioVoiceCheck = flushFb;
+          bp.onaudioprocess = ev => {
+            if (liveCallSession !== sess) return;
+            if (sess.bioDiagnosticTimer) { clearTimeout(sess.bioDiagnosticTimer); sess.bioDiagnosticTimer = null; }
+            const inp = ev.inputBuffer.getChannelData(0), ratio = inRate / 16000, outLen = Math.floor(inp.length / ratio);
+            const i16 = new Int16Array(outLen);
+            for (let i = 0; i < outLen; i++) { const s = Math.max(-1, Math.min(1, inp[Math.floor(i * ratio)])); i16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF; }
+            if (!sess.privatePocket && hasEnrolledSpeaker() && !ttsSpeaking) { bCh.push(i16); bSmp += outLen; }
+          };
+          micSrc.connect(bp); bp.connect(sg); sg.connect(ctx.destination);
+          sess.speakerMon = { flush: flushFb, getPendingPromise: () => sess.pendingBioCheckPromise || null, stop: () => { try { bp.disconnect(); micSrc.disconnect(); sg.disconnect(); } catch (_e) {} } };
+        }
         if (!sess.speakerMon) throw new Error('speaker_monitor_unavailable');
       } catch (_e) {
         if (sess.bioDiagnosticTimer) clearTimeout(sess.bioDiagnosticTimer);
