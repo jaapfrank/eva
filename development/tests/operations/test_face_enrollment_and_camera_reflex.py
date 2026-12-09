@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from PIL import Image
 import pytest
 
 from eva.adapters.connectors.home_assistant_camera import CameraSnapshot
@@ -25,10 +23,12 @@ from eva.operations.protect_highres_capture import (
 )
 
 
-def _make_jpeg(width: int, height: int, color: tuple[int, int, int] = (80, 120, 160)) -> bytes:
-    buf = io.BytesIO()
-    Image.new("RGB", (width, height), color).save(buf, format="JPEG", quality=80)
-    return buf.getvalue()
+def _make_jpeg(width: int, height: int) -> bytes:
+    """Build minimal valid JPEG bytes (SOI + APP0 + SOF0 + EOI) without requiring Pillow."""
+    sof0_payload = b"\x08" + height.to_bytes(2, "big") + width.to_bytes(2, "big") + b"\x03\x01\x11\x00\x02\x11\x01\x03\x11\x01"
+    sof0 = b"\xff\xc0" + (len(sof0_payload) + 2).to_bytes(2, "big") + sof0_payload
+    app0 = b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    return b"\xff\xd8" + app0 + sof0 + b"\xff\xd9" + (b"\x00" * 600)
 
 
 def _assert_no_floats(obj: Any) -> None:

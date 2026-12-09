@@ -33,18 +33,51 @@ _FRIENDLY_SUFFIX_RE = re.compile(
 )
 
 
+def _jpeg_dimensions_pure(data: bytes) -> tuple[int, int]:
+    """Parse `(width, height)` from a JPEG SOF marker without requiring Pillow."""
+    if len(data) < 4 or not data.startswith(b"\xff\xd8"):
+        return 0, 0
+    i = 2
+    n = len(data)
+    while i + 3 < n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        while i < n and data[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = data[i]
+        i += 1
+        if marker in {0xD8, 0xD9, 0x01} or 0xD0 <= marker <= 0xD7:
+            continue
+        if i + 2 > n:
+            break
+        seg_len = int.from_bytes(data[i : i + 2], "big")
+        if seg_len < 2 or i + seg_len > n:
+            break
+        if marker in {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}:
+            if seg_len >= 7:
+                h = int.from_bytes(data[i + 3 : i + 5], "big")
+                w = int.from_bytes(data[i + 5 : i + 7], "big")
+                return w, h
+            break
+        i += seg_len
+    return 0, 0
+
+
 def image_dimensions(image_bytes: bytes) -> tuple[int, int]:
     """Return `(width, height)` for valid image bytes, or `(0, 0)` on unreadable input."""
     if not image_bytes:
         return 0, 0
     try:
-        from PIL import Image
+        from PIL import Image  # type: ignore[import-not-found]
 
         with Image.open(io.BytesIO(image_bytes)) as img:
             w, h = img.size
             return int(w), int(h)
     except Exception:
-        return 0, 0
+        return _jpeg_dimensions_pure(image_bytes)
 
 
 def resolve_sensor_camera_hint(entity_id: str, friendly_name: str = "") -> str:
@@ -70,7 +103,7 @@ def _fit_jpeg_within_limit(raw_jpeg: bytes, *, max_bytes: int = _MAX_JPEG_BYTES)
     if len(raw_jpeg) <= max_bytes:
         return raw_jpeg
     try:
-        from PIL import Image
+        from PIL import Image  # type: ignore[import-not-found]
 
         with Image.open(io.BytesIO(raw_jpeg)) as img:
             rgb = img.convert("RGB")
