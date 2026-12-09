@@ -269,83 +269,43 @@
       .catch(function () {});
   }
 
-  function startFallbackPolling() {
+  function startPolling() {
     if (pollTimer) return;
     pollOnce();
-    pollTimer = setInterval(pollOnce, 3000);
+    pollTimer = setInterval(pollOnce, 1000);
   }
 
-  function stopFallbackPolling() {
+  function stopPolling() {
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
     }
   }
 
-  function connectSse() {
-    if (typeof EventSource === 'undefined') {
-      startFallbackPolling();
-      return;
-    }
-    if (evtSource) {
-      try { evtSource.close(); } catch (_) {}
-      evtSource = null;
-    }
-    try {
-      evtSource = new EventSource(SSE_API, { withCredentials: true });
-      evtSource.addEventListener('overlay', function (ev) {
-        stopFallbackPolling();
-        try {
-          var payload = JSON.parse(ev.data || '{}');
-          applyOverlay(payload.overlay || null);
-        } catch (_) {}
-      });
-      evtSource.onerror = function () {
-        try { evtSource.close(); } catch (_) {}
-        evtSource = null;
-        startFallbackPolling();
-        if (!reconnectTimer) {
-          reconnectTimer = setTimeout(function () {
-            reconnectTimer = null;
-            if (!document.hidden) connectSse();
-          }, 8000);
-        }
-      };
-    } catch (_) {
-      startFallbackPolling();
-    }
-  }
-
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) {
       closeLocalOverlay();
-      if (evtSource) {
-        try { evtSource.close(); } catch (_) {}
-        evtSource = null;
-      }
+      stopPolling();
     } else {
-      pollOnce();
-      connectSse();
+      startPolling();
     }
   });
 
   window.addEventListener('pagehide', function () {
     teardownStream();
-    if (evtSource) {
-      try { evtSource.close(); } catch (_) {}
-      evtSource = null;
-    }
+    stopPolling();
   });
 
   window.__evaWallOverlay = {
     applyOverlay: applyOverlay,
     dismissOverlay: dismissOverlay,
     getActive: function () { return activeOverlay; },
+    sseEndpoint: SSE_API,
   };
 
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', connectSse);
+    document.addEventListener('DOMContentLoaded', startPolling);
   } else {
-    connectSse();
+    startPolling();
   }
 })();

@@ -242,7 +242,7 @@ TOOL_GUIDES_NL: dict[str, str] = {
     "bestuur_echte_browser": "Playwright Chromium met automatische HA-token injectie op gekoppelde HA-origin en SSRF/CAPTCHA-bescherming.",
     "maak_en_publiceer_creatie": "Bouw of lees HTML-webapps/live dashboards/rapporten/CSV's in `/creaties/<slug>` (voor dashboards injecteert Eva automatisch live huis-/weer-/muziekdata).",
     "beheer_dagelijkse_automatiseringen": "Plan dagelijkse acties of roep `stuur_persoonlijke_briefing` aan met soort `weer`/`eerste_afspraak_route`/`dagoverzicht`/`weekoverzicht` (doel=naam of leeg voor huidige spreker).",
-    "beheer_wandscherm": "Pas `/wand` thema, indeling, widgets of borden aan, of toon/sluit direct een live camerastream op het wandscherm via `toon_live_camera` (entity_id=camera.<id>, titel, duur_seconden=5..300) en `sluit_overlay`.",
+    "beheer_wandscherm": "Pas `/wand` thema (skylight-light/midnight-glass/warm-linen/forest-burrow), indeling (agenda-focus/burrow-grid/compact-portrait), widgets (calendar/music/groceries/tasks/notes/timers/home_status/weather_clock), borden (`maak_nieuw_bord`/`wissel_bord`) of live camera-overlay (`toon_live_camera` met entity_id=camera.<id>, titel, duur_seconden=5..300 / `sluit_overlay`) aan.",
     "beheer_werkgeheugen_en_skills": "Werk omgevings-/persoonskaart bij of bewaar/laad herbruikbare Markdown-skills.",
 }
 

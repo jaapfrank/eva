@@ -2527,8 +2527,12 @@ def create_appliance_wizard_app(
             nonlocal overlay_sse_active
             last_sig = "__init__"
             idle_ticks = 0
+            max_ticks = 50  # ~20s bounded lifetime so EventSource reconnects cleanly & never blocks shutdown
             try:
-                while not await request.is_disconnected():
+                yield b"retry: 1000\n\n"
+                for _ in range(max_ticks):
+                    if await request.is_disconnected():
+                        break
                     ov = await asyncio.to_thread(get_active_wall_overlay, rt_root)
                     sig = f"{ov.get('overlay_id')}:{ov.get('kind')}" if isinstance(ov, dict) else "none"
                     if sig != last_sig:
@@ -2538,7 +2542,7 @@ def create_appliance_wizard_app(
                         yield f"event: overlay\ndata: {payload}\n\n".encode("utf-8")
                     else:
                         idle_ticks += 1
-                        if idle_ticks >= 35:
+                        if idle_ticks >= 30:
                             idle_ticks = 0
                             yield b": keepalive\n\n"
                     await asyncio.sleep(0.4)
