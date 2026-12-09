@@ -154,15 +154,30 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "aide2_zelfontwikkeling_en_herstel",
         "operation_kind": "invoke",
-        "description": "Systeemdiagnose, eigen broncode lezen, vaardigheid evolueren of geteste zelf-patch toepassen.",
-        "completion_guidance": "Meld eerlijk de diagnose- of testuitkomst.",
+        "description": "Systeemdiagnose, eigen broncode lezen, vaardigheid evolueren of veilige kern-PR voorbereiden in geïsoleerde worktree.",
+        "completion_guidance": "Meld eerlijk de diagnose-, test- of PR-uitkomst.",
         "input_schema": _obj({
-            "actie": _str(32, enum=["status_en_diagnose", "lees_eigen_broncode", "evolueer_vaardigheid", "zelf_update_broncode", "rollback_laatste_update", "sluit_incident"]),
+            "actie": _str(32, enum=["status_en_diagnose", "lees_eigen_broncode", "evolueer_vaardigheid", "zelf_update_broncode", "stel_kern_pr_voor", "overzicht_kern_prs", "rollback_laatste_update", "sluit_incident"]),
             "doel_pad_of_id": _str(160),
             "hypothese_of_doel": _str(300),
             "nieuwe_code_of_json": _str(64000),
             "test_cases_of_pytest": _str(8192),
             "pas_direct_toe": {"type": "boolean"},
+        }),
+    },
+    {
+        "name": "beheer_eva_extensies",
+        "operation_kind": "invoke",
+        "description": "Bouw, test in dry-run, activeer, live-test, pauzeer of rol persistente Eva-extensies terug (bijv. HA-trigger -> live camerabeeld op `/wand`; overleeft updates).",
+        "completion_guidance": "Meld welke extensie is getest, geactiveerd of aangepast.",
+        "input_schema": _obj({
+            "actie": _str(32, enum=["overzicht", "test_en_activeer", "test_live_nu", "pauzeer", "hervat", "verwijder", "rollback"]),
+            "extensie_id": _str(64),
+            "titel": _str(120),
+            "beschrijving": _str(400),
+            "trigger_json": _str(2000),
+            "acties_json": _str(6000),
+            "voorbeeld_entity_id": _str(160),
         }),
     },
     {
@@ -224,14 +239,14 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "beheer_wandscherm",
         "operation_kind": "invoke",
-        "description": "Beheer `/wand`: thema, widgets (music/calendar/groceries), borden (`maak_nieuw_bord`/`wissel_bord`) en huisknoppen.",
-        "completion_guidance": "Meld wat op `/wand` is aangepast.",
+        "description": "Beheer `/wand`: thema, widgets, borden, huisknoppen en tijdelijke live camera-overlays (`toon_live_camera`/`sluit_overlay`).",
+        "completion_guidance": "Meld wat op `/wand` is aangepast of getoond.",
         "input_schema": _obj({
-            "actie": _str(32, enum=["overzicht", "stel_stijl_in", "beheer_widget", "beheer_gezinslid", "agenda_toevoegen", "agenda_verwijderen", "huis_knop_vastpinnen", "maak_nieuw_bord", "wissel_bord", "verwijder_bord"]),
+            "actie": _str(32, enum=["overzicht", "stel_stijl_in", "beheer_widget", "beheer_gezinslid", "agenda_toevoegen", "agenda_verwijderen", "huis_knop_vastpinnen", "maak_nieuw_bord", "wissel_bord", "verwijder_bord", "toon_live_camera", "sluit_overlay"]),
             "titel": _str(120), "thema": _str(24), "indeling": _str(24), "agenda_weergave": _str(24),
             "widget": _str(64), "zichtbaar": _str(8, enum=["", "ja", "nee"]), "kolom": _str(16), "grootte": _str(16),
             "naam": _str(40), "kleur": _str(12), "datum": _str(16), "starttijd": _str(8), "eindtijd": _str(8),
-            "entity_id": _str(160), "verwijder": _str(8, enum=["", "ja", "nee"]),
+            "entity_id": _str(160), "verwijder": _str(8, enum=["", "ja", "nee"]), "duur_seconden": {"type": "integer"},
         }),
     },
     {
@@ -256,11 +271,12 @@ TOOL_GUIDES_NL: dict[str, str] = {
     "read_personal_source": "Kies email of calendar, een eerder bevestigde service_id of leeg om alleen een unieke koppeling te kiezen, en 1-8 resultaten. Voor de laatste mail is 1 genoeg.",
     "use_vault_service": "home_assistant: ha_discover(), ha_pair(target/flow_id/user_input), request(method,path,body) of ws_rpc(messages); unifi_network: summary/clients/devices/request; unifi_protect: summary/cameras/events; calendar: today/upcoming/create_event; email: inbox_summary/search/read_message; smb: list/read_file/write_file/mkdir/delete_file; ssh: exec/read_file/write_file.",
     "voer_systeem_en_engineering_uit": "Draai Python3 (`draai_python_engineering`), bash (`draai_systeem_commando`, >11.5s loopt op achtergrond tot 60m door) of publiceer artefacten naar `/creaties/<slug>?download=1`.",
-    "aide2_zelfontwikkeling_en_herstel": "status_en_diagnose, lees_eigen_broncode (pad of zoek:term), evolueer_vaardigheid, zelf_update_broncode ({pad,zoek,vervang}), rollback_laatste_update.",
+    "aide2_zelfontwikkeling_en_herstel": "status_en_diagnose, lees_eigen_broncode (pad of zoek:term), evolueer_vaardigheid, stel_kern_pr_voor (geteste worktree + Draft PR met eigenaarakkoord), overzicht_kern_prs, rollback_laatste_update.",
+    "beheer_eva_extensies": "Persistente zelfbouwlaag (/var/lib/eva2-local/extensions): gebruik `overzicht` om bouwstenen te zien, `test_en_activeer` (met trigger_json bijv. ha_state_changed op deurbel/sensor en acties_json bijv. show_wall_overlay met live_camera), `test_live_nu`, `pauzeer`, `hervat`, `verwijder` of `rollback`.",
     "bestuur_echte_browser": "Playwright Chromium met automatische HA-token injectie op gekoppelde HA-origin en SSRF/CAPTCHA-bescherming.",
     "maak_en_publiceer_creatie": "Bouw of lees HTML-webapps/live dashboards/rapporten/CSV's in `/creaties/<slug>` (voor dashboards injecteert Eva automatisch live huis-/weer-/muziekdata).",
     "beheer_dagelijkse_automatiseringen": "Plan dagelijkse acties of roep `stuur_persoonlijke_briefing` aan met soort `weer`/`eerste_afspraak_route`/`dagoverzicht`/`weekoverzicht` (doel=naam of leeg voor huidige spreker).",
-    "beheer_wandscherm": "Pas `/wand` thema (skylight-light/midnight-glass/warm-linen/forest-burrow), indeling (agenda-focus/burrow-grid/compact-portrait), widgets (calendar/music/groceries/tasks/notes/timers/home_status/weather_clock) of extra borden (`maak_nieuw_bord`/`wissel_bord`) aan (ongebruikte velden '').",
+    "beheer_wandscherm": "Pas `/wand` thema, indeling, widgets of borden aan, of toon/sluit direct een live camerastream op het wandscherm via `toon_live_camera` (entity_id=camera.<id>, titel, duur_seconden=5..300) en `sluit_overlay`.",
     "beheer_werkgeheugen_en_skills": "Werk omgevings-/persoonskaart bij of bewaar/laad herbruikbare Markdown-skills.",
 }
 

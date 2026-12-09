@@ -166,6 +166,31 @@ class OpsSandboxMixin:
                 cand_files = {target: code_or_json}
             pt = tests_raw if (tests_raw.startswith("development/tests/") or tests_raw.endswith(".py")) else ""
             return self.aide2.evaluate_and_apply_self_update(tree_id=f"src_{slugify_id(target or 'patch', fallback='patch')}", goal=hypothesis or f"Update {target}", hypothesis=hypothesis or "Zelf-update", mode="self_repair" if "fix" in hypothesis.lower() or "herstel" in hypothesis.lower() else "module_creation", candidate_files=cand_files, validation_python="" if pt else tests_raw, pytest_target=pt, apply_live=apply_live, post_install_callback=(lambda: self._call_loopback_module_action("reload_after_self_update", {})) if apply_live else None)
+        if actie == "stel_kern_pr_voor":
+            from eva.operations.aide2_pr_proposal import Aide2CorePrProposalEngine
+
+            cand_pr: dict[str, str] = {}
+            if code_or_json.strip().startswith("{"):
+                try:
+                    pm = json.loads(code_or_json.strip())
+                    if isinstance(pm, dict) and "zoek" in pm and "vervang" in pm:
+                        raw_p = str(pm.get("pad") or target).strip().replace("\\", "/").lstrip("/")
+                        sf = self.aide2.repo_root / raw_p
+                        if not sf.is_file() or str(pm["zoek"]) not in sf.read_text(encoding="utf-8"):
+                            return {"ok": False, "message_nl": f"Zoekblok niet gevonden in `{raw_p}`."}
+                        cand_pr[raw_p] = sf.read_text(encoding="utf-8").replace(str(pm["zoek"]), str(pm["vervang"]), 1)
+                    elif isinstance(pm, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in pm.items()):
+                        cand_pr = pm
+                except ValueError:
+                    pass
+            if not cand_pr and target and code_or_json.strip():
+                cand_pr = {target: code_or_json}
+            eng = Aide2CorePrProposalEngine(runtime_root=self.runtime_root, repo_root=self.aide2.repo_root)
+            return eng.propose_core_change(title=hypothesis or f"Kernwijziging {target}", summary_nl=hypothesis, candidate_files=cand_pr, pytest_target=tests_raw, open_pr=apply_live)
+        if actie == "overzicht_kern_prs":
+            from eva.operations.aide2_pr_proposal import Aide2CorePrProposalEngine
+
+            return Aide2CorePrProposalEngine(runtime_root=self.runtime_root, repo_root=self.aide2.repo_root).list_proposals()
         if actie == "rollback_laatste_update":
             rb = self.aide2.rollback_self_update(target)
             if rb.get("ok"):
@@ -175,6 +200,44 @@ class OpsSandboxMixin:
             closed = self.aide2.mark_incident_resolved(target or "engineering:", hypothesis or "Afgesloten")
             return {"ok": True, "closed": closed, "open_incidents": self.aide2.summary()["open_incidents"]}
         return {"ok": False, "message_nl": f"Onbekende AIDE² actie: {actie}"}
+
+    def handle_eva_extensions_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        from eva.operations.eva_extensions import EvaExtensionManager
+
+        mgr = EvaExtensionManager(
+            self.runtime_root,
+            capability_runner=lambda cid, params: self.handle_capability_tool({"action": "run", "capability_id": cid, "params_json": json.dumps(params, ensure_ascii=False)}),
+        )
+        actie = str(args.get("actie") or "overzicht").strip().lower()
+        ext_id = str(args.get("extensie_id") or "").strip()
+        if actie == "overzicht":
+            return mgr.list_extensions()
+        try:
+            if actie == "test_en_activeer":
+                trig = json.loads(str(args.get("trigger_json") or "{}") or "{}")
+                acts = json.loads(str(args.get("acties_json") or "[]") or "[]")
+                return mgr.test_and_activate_extension(
+                    extension_id=ext_id or str(args.get("titel") or ""),
+                    title=str(args.get("titel") or ext_id),
+                    description=str(args.get("beschrijving") or ""),
+                    trigger=trig,
+                    actions=acts,
+                    enabled=True,
+                    sample_entity_id=str(args.get("voorbeeld_entity_id") or ""),
+                )
+            if actie == "test_live_nu":
+                return mgr.test_live_now(ext_id)
+            if actie == "pauzeer":
+                return mgr.set_enabled(ext_id, enabled=False)
+            if actie == "hervat":
+                return mgr.set_enabled(ext_id, enabled=True)
+            if actie == "verwijder":
+                return mgr.delete_extension(ext_id)
+            if actie == "rollback":
+                return mgr.rollback_extension(ext_id)
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "message_nl": str(exc)}
+        return {"ok": False, "message_nl": f"Onbekende extensie-actie: {actie}"}
 
     def handle_github_issues_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
         actie, repo = str(args.get("actie") or "status").strip(), str(args.get("repo") or "").strip()

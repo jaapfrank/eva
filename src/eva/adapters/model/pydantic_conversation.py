@@ -2825,7 +2825,7 @@ class PydanticConversationModel:
             prior_actions = self._retain_working_reads(receipts, prior_actions, completed_action,
                 prompt=turn.grounded_text, instructions=instructions, tools=pydantic_catalog)
         initial_output_limit = background_model_output_limit(turn)
-        if initial_output_limit is None and self._resource_budget is not None and set(available_actions).intersection({"maak_en_publiceer_creatie", "beheer_wandscherm", "build_and_run_capability", "voer_systeem_en_engineering_uit", "aide2_zelfontwikkeling_en_herstel"}):
+        if initial_output_limit is None and self._resource_budget is not None and set(available_actions).intersection({"maak_en_publiceer_creatie", "beheer_wandscherm", "build_and_run_capability", "beheer_eva_extensies", "voer_systeem_en_engineering_uit", "aide2_zelfontwikkeling_en_herstel"}):
             initial_output_limit = max(self._resource_budget.max_output_tokens, 8192)
         task_output_limit = (None if initial_output_limit is None else lambda: initial_output_limit if background_model_output_limit(turn) is None else background_model_output_limit(turn))
         usages: list[ConversationModelUsage] = []

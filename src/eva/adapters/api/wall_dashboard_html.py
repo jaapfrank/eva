@@ -16,7 +16,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>Eva · Gezins-Hoofdscherm</title>
-<script src="/internal/v1/appliance/static/eva-voice.js"></script>
+<script src="/internal/v1/appliance/static/eva-voice.js"></script><script src="/internal/v1/appliance/static/eva-wall-overlay.js" defer></script>
 <style>
   :root {
     --bg: #070c18;

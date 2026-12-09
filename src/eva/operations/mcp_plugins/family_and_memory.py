@@ -198,7 +198,29 @@ class FamilyAndMemoryMixin:
 
     def handle_wall_dashboard_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
         mapped = dict(args)
-        if mapped.get("entity_id") and not mapped.get("agenda_entity") and mapped.get("actie") == "beheer_gezinslid":
+        actie = str(mapped.get("actie") or "").strip().lower()
+        if actie == "toon_live_camera":
+            from eva.operations.wall_overlay import show_wall_overlay
+
+            try:
+                ov = show_wall_overlay(
+                    self.runtime_root,
+                    kind="live_camera",
+                    title=str(mapped.get("titel") or "Live camerabeeld"),
+                    subtitle=str(mapped.get("naam") or ""),
+                    camera_entity_id=str(mapped.get("entity_id") or ""),
+                    duration_seconds=int(mapped.get("duur_seconden") or 45),
+                    source="beheer_wandscherm",
+                )
+                return {"ok": True, "overlay": ov, "message_nl": f"Live camerabeeld `{ov['camera_entity_id']}` staat {ov['duration_seconds']}s op `/wand`."}
+            except (ValueError, TypeError) as exc:
+                return {"ok": False, "message_nl": str(exc)}
+        if actie == "sluit_overlay":
+            from eva.operations.wall_overlay import dismiss_wall_overlay
+
+            res = dismiss_wall_overlay(self.runtime_root)
+            return {**res, "message_nl": "De tijdelijke overlay op `/wand` is gesloten."}
+        if mapped.get("entity_id") and not mapped.get("agenda_entity") and actie == "beheer_gezinslid":
             mapped["agenda_entity"] = mapped["entity_id"]
         return self.wall_dashboard.handle_mcp_tool(mapped)
 

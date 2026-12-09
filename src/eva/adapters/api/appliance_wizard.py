@@ -38,7 +38,7 @@ _SESSION_COOKIE = "eva_appliance_session"
 _WELCOME_COOKIE = "eva_welcome_stage"
 _CORTEX_STATIC_DIR = Path(__file__).resolve().parent / "cortex_static"
 _DASHBOARD_STATIC_DIR = Path(__file__).resolve().parent / "dashboard_static"
-_ALLOWED_DASHBOARD_STATIC = {"eva-voice.js", "vad-worklet.js"}
+_ALLOWED_DASHBOARD_STATIC = {"eva-voice.js", "vad-worklet.js", "eva-wall-overlay.js"}
 _STAGE_ASSETS: dict[str, str] = {
     "eva.glb": "model/gltf-binary",
     "three.module.min.js": "application/javascript",
@@ -2499,6 +2499,84 @@ def create_appliance_wizard_app(
         _require_session(request)
         _require_same_origin(request)
         return await _acall(service.toggle_wall_ha_entity, await _read_json(request))
+
+    @app.get("/internal/v1/appliance/wall-dashboard/overlay")
+    async def get_wall_dashboard_overlay(request: Request) -> JSONResponse:
+        _require_session(request)
+        from eva.operations.wall_overlay import get_active_wall_overlay
+
+        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
+        ov = await asyncio.to_thread(get_active_wall_overlay, rt_root)
+        return JSONResponse({"ok": True, "overlay": ov}, headers={**_SECURITY_HEADERS, "Cache-Control": "no-store"})
+
+    @app.get("/internal/v1/appliance/wall-dashboard/overlay/events")
+    async def stream_wall_dashboard_overlay_events(request: Request) -> StreamingResponse:
+        _require_session(request)
+        from eva.operations.wall_overlay import get_active_wall_overlay
+
+        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
+
+        async def _sse():
+            last_sig = "__init__"
+            idle_ticks = 0
+            try:
+                while not await request.is_disconnected():
+                    ov = await asyncio.to_thread(get_active_wall_overlay, rt_root)
+                    sig = f"{ov.get('overlay_id')}:{ov.get('kind')}" if isinstance(ov, dict) else "none"
+                    if sig != last_sig:
+                        last_sig = sig
+                        idle_ticks = 0
+                        payload = json.dumps({"overlay": ov}, ensure_ascii=False, separators=(",", ":"))
+                        yield f"event: overlay\ndata: {payload}\n\n".encode("utf-8")
+                    else:
+                        idle_ticks += 1
+                        if idle_ticks >= 35:
+                            idle_ticks = 0
+                            yield b": keepalive\n\n"
+                    await asyncio.sleep(0.4)
+            except asyncio.CancelledError:
+                return
+
+        sse_hdrs = {
+            **_SECURITY_HEADERS,
+            "Cache-Control": "no-store, no-cache",
+            "X-Accel-Buffering": "no",
+        }
+        return StreamingResponse(_sse(), media_type="text/event-stream", headers=sse_hdrs)
+
+    @app.post("/internal/v1/appliance/wall-dashboard/overlay/dismiss")
+    async def post_wall_dashboard_overlay_dismiss(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        from eva.operations.wall_overlay import dismiss_wall_overlay
+
+        body = await _read_json(request, max_bytes=4096)
+        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
+        try:
+            res = await asyncio.to_thread(dismiss_wall_overlay, rt_root, overlay_id=str(body.get("overlay_id") or ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(res, headers=_SECURITY_HEADERS)
+
+    @app.get("/internal/v1/appliance/wall-dashboard/camera-stream")
+    async def get_wall_dashboard_camera_stream(request: Request) -> StreamingResponse:
+        _require_session(request)
+        from eva.operations.wall_overlay import open_ha_camera_mjpeg_stream
+
+        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
+        entity_id = request.query_params.get("entity_id") or ""
+        try:
+            content_type, chunk_iter = await open_ha_camera_mjpeg_stream(rt_root, entity_id=entity_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        stream_hdrs = {
+            **_SECURITY_HEADERS,
+            "Cache-Control": "no-store, no-cache",
+            "X-Accel-Buffering": "no",
+        }
+        return StreamingResponse(chunk_iter, media_type=content_type, headers=stream_hdrs)
 
     @app.post("/internal/v1/appliance/living/vision-look")
     async def post_living_vision_look(request: Request) -> JSONResponse:

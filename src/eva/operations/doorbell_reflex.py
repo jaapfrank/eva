@@ -646,15 +646,27 @@ def start_doorbell_reflex_daemon_from_env(stop_event: threading.Event) -> thread
                             continue
                         data = (frame.get("event") or {}).get("data") or {}
                         eid = str(data.get("entity_id") or "")
-                        kind = ctrl.classify_trigger_entity(eid)
                         new_state_obj = data.get("new_state") or {}
                         new_s = str(new_state_obj.get("state") or "")
                         old_s = str((data.get("old_state") or {}).get("state") or "")
-                        if kind is None or not new_s or new_s == old_s or new_s in {"unavailable", "unknown", "off"}:
+                        if not eid or not new_s or new_s == old_s:
+                            continue
+                        raw_ns_attrs = new_state_obj.get("attributes")
+                        attrs: dict[str, Any] = raw_ns_attrs if isinstance(raw_ns_attrs, dict) else {}
+                        # Dispatch to persistent Eva extensions (`/var/lib/eva2-local/extensions/`, #325)
+                        from eva.operations.eva_extensions import dispatch_ha_state_change_to_extensions
+
+                        dispatch_ha_state_change_to_extensions(
+                            ctrl.runtime_root,
+                            entity_id=eid,
+                            old_state=old_s,
+                            new_state=new_s,
+                            attributes=attrs,
+                        )
+                        kind = ctrl.classify_trigger_entity(eid)
+                        if kind is None or new_s in {"unavailable", "unknown", "off"}:
                             continue
                         if kind == "camera_person":
-                            raw_ns_attrs = new_state_obj.get("attributes")
-                            attrs: dict[str, Any] = raw_ns_attrs if isinstance(raw_ns_attrs, dict) else {}
                             fname = str(attrs.get("friendly_name") or "")
                             threading.Thread(
                                 target=ctrl.handle_camera_person_trigger,
