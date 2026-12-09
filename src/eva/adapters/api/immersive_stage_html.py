@@ -3209,7 +3209,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     }
 
     function syncLiveCallUi(stateText = null) {
-      const active = !!liveCallSession || (isEmbeddedStage && embeddedHostLiveActive);
+      const active = !!liveCallSession || (typeof isEmbeddedStage !== 'undefined' && isEmbeddedStage && typeof embeddedHostLiveActive !== 'undefined' && embeddedHostLiveActive);
       const isMob = window.innerWidth <= 760;
       $('btn-mic').classList.toggle('recording', active);
       $('btn-live-call').classList.toggle('active-guest', active);
@@ -3227,7 +3227,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 : 'Klik op 🎙️ voor doorlopend live gesprek, of typ Nederlands tegen Eva…'));
       syncWakeSentinelUi();
       if (stateText) $('eva-subtitle').textContent = stateText;
-      stageVoiceBridge?.pushState();
+      if (typeof stageVoiceBridge !== 'undefined' && stageVoiceBridge) stageVoiceBridge.pushState();
     }
 
     async function stopRealtimeLiveCall(reasonMsg = null, { keepIntent = false, resumeWake = true } = {}) {
