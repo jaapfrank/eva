@@ -29,6 +29,7 @@ from eva.application.home_proprioception import HomeProprioceptionManager
 from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.application.voice_context import VoiceContext, voice_context
 from eva.bootstrap.holostage_runtime import MANAGE_HOLOSTAGE, HoloStageConversationActions
+from eva.contracts.base import JsonValue
 from eva.providers.home_assistant import HomeAssistantProviderSettings
 from eva.providers.smart_home_fast_actions import SMART_HOME_LIVE, SmartHomeFastActions
 
@@ -1203,7 +1204,7 @@ def test_multi_source_completeness_never_marks_partial_or_empty_with_missing_sou
     assert fam_down["sources_checked"] == []
     assert fam_down["sources_unavailable"] == ["gezin shared"]
 
-    # 3. Climate (target + fallback), status, and presence across mixed healthy + unavailable HA entities
+    # 3. Climate (named target + broad overview), status, and presence across mixed healthy + unavailable HA entities
     mixed_states = [
         {"entity_id": "climate.woonkamer", "state": "heat", "attributes": {"friendly_name": "Woonkamer", "current_temperature": 20.5}},
         {"entity_id": "climate.slaapkamer", "state": "unavailable", "attributes": {"friendly_name": "climate.slaapkamer"}},
@@ -1222,13 +1223,13 @@ def test_multi_source_completeness_never_marks_partial_or_empty_with_missing_sou
     assert clim["sources_unavailable"] == ["Woonkamer sensor"]
     assert "sensor.woonkamer_temp" not in json.dumps(clim["sources_unavailable"])
 
-    # Climate fallback branch must also report unavailable climate zones (never complete!)
-    clim_fb = fast.execute(owner, ConversationActionCall("cl-fb", SMART_HOME_LIVE.name, {"operation": "read_climate", "target": "zolder"})).output
-    assert clim_fb["status"] == "partial"
-    assert clim_fb["completeness"] == "partial"
-    assert clim_fb["sources_checked"] == ["Woonkamer"]
-    assert clim_fb["sources_unavailable"] == ["slaapkamer"]
-    assert "climate.slaapkamer" not in json.dumps(clim_fb["sources_unavailable"])
+    # The intentionally broad overview still shows mixed availability.
+    overview = fast.execute(owner, ConversationActionCall("cl-overview", SMART_HOME_LIVE.name, {"operation": "read_climate"})).output
+    assert overview["status"] == "partial"
+    assert overview["completeness"] == "partial"
+    assert overview["sources_checked"] == ["Woonkamer"]
+    assert overview["sources_unavailable"] == ["slaapkamer", "Woonkamer sensor"]
+    assert "climate.slaapkamer" not in json.dumps(overview["sources_unavailable"])
 
     st = fast.execute(owner, ConversationActionCall("st-part", SMART_HOME_LIVE.name, {"operation": "read_status", "domain": "light", "state": "on"})).output
     assert st["status"] == "partial"
@@ -1245,3 +1246,123 @@ def test_multi_source_completeness_never_marks_partial_or_empty_with_missing_sou
     assert pres["home_indications"] == 1
     assert pres["unknown_indications"] == 1
     assert "person." not in json.dumps(pres)
+
+
+def test_named_home_source_never_broadens_and_overview_discloses_coverage(monkeypatch) -> None:
+    from dataclasses import replace
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from urllib.parse import urlsplit
+
+    monkeypatch.setenv("EVA_CONVERSATION_TIMEZONE", "Europe/Amsterdam")
+    inventory = [
+        {"entity_id": "calendar.work", "name": "Werkrooster"},
+        {"entity_id": "calendar.empty", "name": "Feestdagen"},
+        {"entity_id": "calendar.down", "name": "Sportclub"},
+        {"entity_id": "calendar.local", "name": "Vrijwilligers Werkrooster"},
+    ]
+    rows = [
+        {"entity_id": "climate.keuken", "state": "heat",
+         "attributes": {"friendly_name": "Keuken", "current_temperature": 21.125}},
+        {"entity_id": "climate.zolder", "state": "unavailable", "attributes": {"friendly_name": "Zolder"}},
+        {"entity_id": "weather.local", "state": "cloudy", "attributes": {"temperature": 8}},
+    ]
+    marker = "UITSLUITEND-WERKROOSTER"
+    event = {"summary": marker, "start": {"dateTime": "2026-12-09T09:00:00+01:00"},
+             "end": {"dateTime": "2026-12-09T09:30:00+01:00"}}
+    paths: list[str] = []
+
+    class HomeAssistantFixture(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+            paths.append(path)
+            body: object
+            status = 200
+            if path == "/api/calendars":
+                body = inventory
+            elif path == "/api/states":
+                body = rows
+            elif path.endswith("/calendar.work"):
+                body = [event]
+            elif path.endswith("/calendar.down"):
+                status, body = 503, {}
+            else:
+                body = []
+            payload = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), HomeAssistantFixture) as server:
+        server_thread = Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        try:
+            fast = SmartHomeFastActions(HomeAssistantProviderSettings(
+                endpoint_url=f"http://127.0.0.1:{server.server_port}", credential="fixture",
+                effects_enabled=False, effect_allowlist=(),
+                effect_principal_sha256_allowlist=(hashlib.sha256(b"owner-jaap").hexdigest(),),
+                event_domains=(), api_enabled=True,
+            ))
+            owner = replace(_private_turn("Controleer de bron"), occurred_at="2026-12-08T21:00:00Z")
+
+            def read(op: str, target: str | None = None) -> ConversationActionReceipt:
+                paths.clear()
+                args: dict[str, JsonValue] = {"operation": op}
+                if op == "read_calendars":
+                    args["calendar_date"] = "2026-12-09"
+                if target is not None:
+                    args["target"] = target
+                return fast.execute(owner, ConversationActionCall("scope", SMART_HOME_LIVE.name, args))
+
+            for target in ("Studieverlof", "Werkrooster archief"):
+                missing = read("read_calendars", target)
+                assert missing.output["status"] == "target_not_found"
+                assert missing.output["events"] == []
+                assert paths == ["/api/calendars"]
+                assert fast.can_continue_after(owner, missing)
+                assert not fast.contact_reply_allowed(owner, missing)
+
+            for target in ("Werkrooster", "calendar.work"):
+                matched = read("read_calendars", target)
+                assert matched.output["status"] == "verified"
+                assert marker in json.dumps(matched.output)
+                assert paths == ["/api/calendars", "/api/calendars/calendar.work"]
+
+            inventory[0]["name"] = "Privé Werkrooster"
+            ambiguous = read("read_calendars", "Werkrooster")
+            assert ambiguous.output["reason"] == "ambiguous_target"
+            assert paths == ["/api/calendars"]
+
+            empty = read("read_calendars", "Feestdagen").output
+            assert empty["status"] == "verified" and empty["events"] == []
+            assert read("read_calendars", "Sportclub").output["status"] == "unavailable"
+            broad = read("read_calendars", "alles").output
+            assert broad["status"] == "partial" and marker in json.dumps(broad)
+
+            for target in ("Serre", "Weerstation serre"):
+                missing_room = read("read_climate", target).output
+                assert missing_room["status"] == "target_not_found"
+                assert missing_room["climate_zones"] == [] and missing_room["outdoor_weather"] == []
+                assert paths == ["/api/states"]
+            assert "21.125" in json.dumps(read("read_climate", "Keuken").output)
+            assert read("read_climate", "Zolder").output["status"] == "unavailable"
+            assert read("read_climate", "buiten").output["climate_zones"] == []
+            assert read("read_climate", "buiten").output["outdoor_weather"]
+            overview = read("read_climate").output
+            assert overview["status"] == "partial" and "21.125" in json.dumps(overview)
+
+            inventory[:] = [{"entity_id": f"calendar.test{i}", "name": f"Test {i}"} for i in range(13)]
+            limited = read("read_calendars").output
+            assert limited["status"] == "partial"
+            assert limited["sources_not_checked_count"] == 1
+            assert limited["sources_unavailable"] == []
+            assert limited["truncated"] is False  # Event pagination and source coverage are distinct.
+            assert len(paths) == 13  # Inventory + at most 12 event reads.
+            assert "/api/calendars/calendar.test12" not in paths
+            assert read("read_calendars", "Test 12").output["status"] == "verified"
+            assert paths == ["/api/calendars", "/api/calendars/calendar.test12"]
+        finally:
+            server.shutdown()
+            server_thread.join()
