@@ -39,6 +39,7 @@ class OpsSandboxMixin:
     _sync_unified_skills_index: Any
     handle_capability_tool: Any
     handle_spatial_card_tool: Any
+    _handle_core_pr_proposal_action: Any
     list_services: Any
     list_capabilities: Any
     list_knowledge_bank_items: Any
@@ -166,6 +167,8 @@ class OpsSandboxMixin:
                 cand_files = {target: code_or_json}
             pt = tests_raw if (tests_raw.startswith("development/tests/") or tests_raw.endswith(".py")) else ""
             return self.aide2.evaluate_and_apply_self_update(tree_id=f"src_{slugify_id(target or 'patch', fallback='patch')}", goal=hypothesis or f"Update {target}", hypothesis=hypothesis or "Zelf-update", mode="self_repair" if "fix" in hypothesis.lower() or "herstel" in hypothesis.lower() else "module_creation", candidate_files=cand_files, validation_python="" if pt else tests_raw, pytest_target=pt, apply_live=apply_live, post_install_callback=(lambda: self._call_loopback_module_action("reload_after_self_update", {})) if apply_live else None)
+        if actie in {"stel_kern_pr_voor", "overzicht_kern_prs"}:
+            return self._handle_core_pr_proposal_action(actie=actie, target=target, hypothesis=hypothesis, code_or_json=code_or_json, tests_raw=tests_raw, open_pr=apply_live)
         if actie == "rollback_laatste_update":
             rb = self.aide2.rollback_self_update(target)
             if rb.get("ok"):

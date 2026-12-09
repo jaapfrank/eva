@@ -1286,7 +1286,7 @@ class LivingConversation:
                 "media players, toggling automations via control_or_read_smart_home), creating a single state "
                 "automation, Chromecast/HoloStage control (manage_holostage), wall/Atelier dashboards & webapps "
                 "(beheer_wandscherm, maak_en_publiceer_creatie), isolated Python skills & AIDE² self-evolution "
-                "(build_and_run_capability, aide2_zelfontwikkeling_en_herstel), personal routes/briefings "
+                "(build_and_run_capability, beheer_eva_extensies, aide2_zelfontwikkeling_en_herstel), personal routes/briefings "
                 "(beheer_dagelijkse_automatiseringen), or factual public lookups "
                 "(search_public_info) — always run those foreground tools directly in this turn! For an open-ended "
                 "dashboard or app request where layout/focus is still unspecified (e.g. 'maak een nieuw dashboard'), "

@@ -75,10 +75,10 @@ def _invoke_raw(hub: UniversalIntegrationHub, tool_name: str, args: dict[str, An
         "voer_systeem_en_engineering_uit": hub.handle_engineering_tool,
         "beheer_github_issues": hub.handle_github_issues_tool,
         "beheer_wandscherm": hub.handle_wall_dashboard_tool,
+        "beheer_eva_extensies": hub.handle_eva_extensions_tool,
         "beheer_werkgeheugen_en_skills": hub.handle_hermes_memory_and_skills_tool,
     }
-    fn = routes.get(tool_name)
-    return fn(args) if fn is not None else {"ok": False, "message_nl": f"Onbekende gateway-tool: {tool_name}"}
+    fn = routes.get(tool_name); return fn(args) if fn is not None else {"ok": False, "message_nl": f"Onbekende gateway-tool: {tool_name}"}
 
 
 def create_fastmcp_server(hub: UniversalIntegrationHub) -> MCPServer:

@@ -888,6 +888,7 @@ def test_persistent_sessions_loopback_auto_pair_universal_vault_and_self_buildin
             "voer_systeem_en_engineering_uit",
             "beheer_github_issues",
             "beheer_wandscherm",
+            "beheer_eva_extensies",
             "beheer_werkgeheugen_en_skills",
         }
         aide2_rpc = adapter._call_tool(

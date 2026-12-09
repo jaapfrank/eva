@@ -146,7 +146,8 @@ def test_official_mcp_streamable_http_client_list_and_call(tmp_path: Path, monke
         assert "discover_tools" in names
         assert "use_vault_service" in names
         assert "beheer_dagelijkse_automatiseringen" in names
-        assert len(names) == 19
+        assert "beheer_eva_extensies" in names
+        assert len(names) == 20
 
         assert "read_personal_source" in names
         _source(hub, "private_mail", "email")
