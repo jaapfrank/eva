@@ -67,9 +67,7 @@ from eva.application.soul_markdown import (
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.contracts.runtime_budget import RuntimeResourceBudget, RuntimeResourceBudgetError
 from eva.operations.identity_pack_lifecycle import IdentityPackLifecycleError, bootstrap_identity_authority
-from eva.operations.appliance_core_reply import (
-    PROVIDER_RATE_LIMITED, read_core_reply, unconfirmed_reply_message,
-)
+from eva.operations.appliance_core_reply import PROVIDER_RATE_LIMITED, read_core_reply, unconfirmed_reply_message
 from eva.operations.appliance_family_calendar_setup import home_assistant_connection_inputs, update_family_calendar_env
 from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon
 from eva.operations.voice_speaker_routing import (
@@ -135,9 +133,7 @@ _ALL_OPTIONAL_PROVIDER_IDS = ("telegram", "home_assistant", "agentmail")
 class ApplianceSetupError(RuntimeError):
     """Domain/operational error presented safely to the wizard UI."""
 
-    def __init__(
-        self, message: str, *, status_code: int = 400, error_code: str | None = None,
-    ) -> None:
+    def __init__(self, message: str, *, status_code: int = 400, error_code: str | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.error_code = error_code
