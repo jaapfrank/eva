@@ -3268,7 +3268,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           try { sess.pc?.close(); } catch (_e) {}
           try { sess.remoteSrc?.disconnect(); } catch (_e) {}
           if (sess.sessionId) {
-            window.evaStopRealtimeSession?.(sess.sessionId, true);
+            window.evaStopRealtimeSession?.(sess.sessionId, false, fetch);
           }
         }
         try {

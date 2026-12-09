@@ -393,6 +393,13 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
       assert.equal(fetchCalls[1].init.keepalive, true);
       assert.equal(fetchCalls[1].init.credentials, 'same-origin');
 
+      // Normal stop (useBeacon=false) skips sendBeacon and honors caller fetchImpl
+      beaconShouldSucceed = true;
+      const customStops = [];
+      hostWin.evaStopRealtimeSession('rt_cdx_3', false, (u) => { customStops.push(u); return Promise.resolve({}); });
+      assert.equal(beaconCalls.length, 2);
+      assert.deepEqual(customStops, ['/internal/v1/appliance/living/realtime/stop']);
+
       // 4. Shared speaker monitor: borrowed ctx stays open, cloned track stops, getPendingPromise tracks flush
       let borrowedClosed = false;
       let clonedStopped = false;

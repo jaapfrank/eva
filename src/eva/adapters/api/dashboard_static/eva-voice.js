@@ -586,10 +586,10 @@
     return { ok: Boolean(res.ok && data && data.answer_sdp), status: res.status, data };
   };
 
-  window.evaStopRealtimeSession = function evaStopRealtimeSession(sessionId, useKeepalive) {
+  window.evaStopRealtimeSession = function evaStopRealtimeSession(sessionId, useBeacon, fetchImpl) {
     if (!sessionId) return;
     const body = JSON.stringify({ session_id: sessionId });
-    if (useKeepalive && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+    if (useBeacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
       try {
         if (navigator.sendBeacon(
           '/internal/v1/appliance/living/realtime/stop',
@@ -599,12 +599,13 @@
         }
       } catch (_e) {}
     }
-    fetch('/internal/v1/appliance/living/realtime/stop', {
+    const doFetch = typeof fetchImpl === 'function' ? fetchImpl : fetch;
+    doFetch('/internal/v1/appliance/living/realtime/stop', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body,
-      keepalive: Boolean(useKeepalive)
+      keepalive: true
     }).catch(() => {});
   };
 
