@@ -73,8 +73,10 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
     completion_guidance=(
         "Antwoord kort met gemeten waarden en eenheden. Controleer altijd status, completeness "
         "(complete, partial, unavailable) en sources_unavailable: presenteer een gedeeltelijk resultaat "
-        "of een lege lijst bij ontbrekende bronnen nooit als volledig gecontroleerd, en meld expliciet "
-        "welke bron wel en welke niet bereikbaar was. Aanwezigheid is een Home Assistant-indicatie, "
+        "of een lege lijst bij ontbrekende bronnen nooit als volledig gecontroleerd. Noem onbereikbare "
+        "of niet gecontroleerde bronnen (sources_not_checked_count). Bij target_not_found: meld dat de "
+        "genoemde bron niet gevonden is, of vraag welke bedoeld wordt bij ambiguous_target; verbreed "
+        "de vraag niet naar andere bronnen. Aanwezigheid is een Home Assistant-indicatie, "
         "geen zekerheid of locatie. Lees geen ruwe entity ID's voor."
     ),
 )
@@ -134,6 +136,22 @@ def _completeness_level(checked_count: int, unavailable_count: int) -> str:
     if checked_count <= 0:
         return "unavailable"
     return "partial" if unavailable_count > 0 else "complete"
+
+
+def _match_calendar_scope(calendars: list[tuple[str, str]], target: str) -> list[tuple[str, str]]:
+    # Resolve exact ID/name before considering a unique whole-word name fragment.
+    by_id = [entry for entry in calendars if target == entry[0].casefold()]
+    if by_id:
+        return by_id
+
+    def words(value: str) -> str:
+        return " ".join(re.findall(r"[^\W_]+", value.casefold()))
+
+    normalized = words(target)
+    if not normalized:
+        return []
+    exact = [entry for entry in calendars if normalized == words(entry[1])]
+    return exact or [entry for entry in calendars if f" {normalized} " in f" {words(entry[1])} "]
 
 
 def _safe_summary(row: dict[str, Any]) -> dict[str, Any]:
@@ -462,17 +480,22 @@ class SmartHomeFastActions:
                 continue
             cname = _sanitize_source_label(str(row.get("name") or ""), eid)
             valid_cals.append((eid, cname))
-        raw_needle, tokens = _normalize_tokens(raw_target)
+        raw_needle, _ = _normalize_tokens(raw_target)
         selected = valid_cals
-        if raw_needle or tokens:
-            matched = [
-                (eid, cname) for eid, cname in valid_cals
-                if (raw_needle and (raw_needle in cname.casefold() or raw_needle in eid.casefold()))
-                or (tokens and any(tok in cname.casefold() or tok in eid.casefold() for tok in tokens))
-            ]
-            if matched:
-                selected = matched
-        selected = selected[:12]
+        if raw_needle:
+            selected = _match_calendar_scope(valid_cals, raw_needle)
+            if len(selected) != 1:
+                return ConversationActionReceipt(call, {
+                    "status": "target_not_found",
+                    "completeness": "unavailable",
+                    "operation": "read_calendars",
+                    "ok": False,
+                    "reason": "ambiguous_target" if selected else "unknown_target",
+                    "sources_checked": [],
+                    "sources_unavailable": [],
+                    "events": [],
+                })
+        not_checked_count = max(0, len(selected) - 12)
         assert self._ha is not None
         settings = self._ha
 
@@ -487,7 +510,7 @@ class SmartHomeFastActions:
         checked_names: list[str] = []
         failed_names: list[str] = []
         any_truncated = False
-        for eid, cname in selected:
+        for eid, cname in selected[:12]:
             res = read_family_calendar(request, entity_id=eid, now=now, days=14, local_day=local_day, limit=per_cal_limit)
             if res.get("ok"):
                 checked_names.append(cname)
@@ -498,7 +521,7 @@ class SmartHomeFastActions:
                 failed_names.append(cname)
         combined.sort(key=lambda item: (str(item.get("start_iso") or ""), str(item.get("summary") or "")))
         truncated = any_truncated or len(combined) > eff_limit
-        completeness = _completeness_level(len(checked_names), len(failed_names))
+        completeness = _completeness_level(len(checked_names), len(failed_names) + not_checked_count)
         status = (
             "verified"
             if completeness == "complete"
@@ -512,6 +535,7 @@ class SmartHomeFastActions:
             "calendars_checked": checked_names,
             "sources_checked": checked_names,
             "sources_unavailable": failed_names,
+            "sources_not_checked_count": not_checked_count,
             "events": combined[:eff_limit],
             "truncated": truncated,
         }
@@ -525,6 +549,7 @@ class SmartHomeFastActions:
 
         if op == "read_climate":
             climates, temp_sensors, weather_items, unavailable_sources = [], [], [], []
+            outdoor_overview = raw_needle in {"", "buiten", "weer", "het weer"}
             for row in states:
                 eid = str(row["entity_id"])
                 dom = eid.partition(".")[0]
@@ -537,7 +562,7 @@ class SmartHomeFastActions:
                         unavailable_sources.append(_friendly_source_name(row))
                     else:
                         climates.append((score, _safe_summary(row)))
-                elif dom == "weather" and (not raw_needle or "buiten" in tokens or "weer" in raw_needle or score > 0):
+                elif dom == "weather" and (outdoor_overview or score > 0):
                     if is_unavail:
                         unavailable_sources.append(_friendly_source_name(row))
                     else:
@@ -552,16 +577,7 @@ class SmartHomeFastActions:
                             temp_sensors.append((score, _safe_summary(row)))
             climates.sort(key=lambda x: (-x[0], x[1]["name"]))
             temp_sensors.sort(key=lambda x: (-x[0], x[1]["name"]))
-            fallback: list[dict[str, Any]] = []
-            if not climates and not temp_sensors and not unavailable_sources:
-                for r in states:
-                    if not str(r["entity_id"]).startswith("climate."):
-                        continue
-                    if str(r.get("state") or "") in {"unavailable", "unknown", ""}:
-                        unavailable_sources.append(_friendly_source_name(r))
-                    else:
-                        fallback.append(_safe_summary(r))
-            climate_zones = [x[1] for x in climates[:8]] or fallback[:8]
+            climate_zones = [x[1] for x in climates[:8]]
             sensor_list = [x[1] for x in temp_sensors[:8]]
             weather_list = weather_items[:2]
             checked_sources = [
@@ -571,9 +587,9 @@ class SmartHomeFastActions:
             readable_count = len(climate_zones) + len(sensor_list) + len(weather_list)
             completeness = _completeness_level(readable_count, len(unavailable_sources))
             status = (
-                "verified"
-                if completeness == "complete"
-                else ("partial" if completeness == "partial" else "unavailable")
+                "target_not_found"
+                if raw_needle and not readable_count and not unavailable_sources
+                else ("verified" if completeness == "complete" else completeness)
             )
             climate_out: dict[str, Any] = {
                 "status": status,
