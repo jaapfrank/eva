@@ -162,10 +162,11 @@ def test_existing_language_repair_uses_same_provider_with_separate_usage(tmp_pat
 def test_default_and_non_interactive_routes_respect_selected_model_across_voice_and_text(tmp_path, monkeypatch):
     from eva.adapters.model.contracts import ConversationModelError
     from eva.application.conversation import ConversationModelResult
-    from eva.application.memory_audience import HouseholdConsentReference, MemoryAudience
+    from eva.application.memory_audience import HouseholdConsentReference, MemoryAudience, TelegramGroupConsentReference
     from eva.application.voice_context import VoiceContext, voice_context
 
     seen = []
+    prep_calls = []
 
     def handler(request):
         body = json.loads(request.content)
@@ -181,6 +182,13 @@ def test_default_and_non_interactive_routes_respect_selected_model_across_voice_
 
     baseline, control, identifier = configured(tmp_path, 'openai_compatible', handler)
     model = OptionalConversationModel(baseline, control)
+    orig_prep = model._prepare_household_and_pulse
+
+    def spy_prep(turn, args, kwargs):
+        prep_calls.append((turn.audience.kind, turn.conversation_id))
+        return orig_prep(turn, args, kwargs)
+
+    monkeypatch.setattr(model, '_prepare_household_and_pulse', spy_prep)
     # Before selecting an optional provider, interactive routes use baseline.
     with monkeypatch.context() as mp:
         mp.setattr(baseline, 'generate', lambda *args, **kwargs: ConversationModelResult('Bestaande route', 'baseline'))
@@ -188,12 +196,12 @@ def test_default_and_non_interactive_routes_respect_selected_model_across_voice_
         assert model.generate(replace(_turn(), conversation_id='voice:default'), _identity(), _memory(), ()).provider == 'baseline'
 
     # Once selected, even though baseline has no credentials (auth_file does not exist),
-    # dashboard, Telegram, voice (with and without voice_context) and shared household
-    # all use the SAME selected model.
+    # dashboard, Telegram, WhatsApp, voice (with and without voice_context) and shared
+    # household all use the SAME selected model.
     control.settings.record_check(identifier, ready=True, usage=None)
     control.settings.select(identifier)
 
-    for conv_id in ('dashboard:same-person', 'telegram:same-person', 'voice:same-person', 'household:member:same-person'):
+    for conv_id in ('dashboard:same-person', 'telegram:same-person', 'whatsapp:same-person', 'voice:same-person', 'household:member:same-person'):
         res = model.generate(replace(_turn(), conversation_id=conv_id), _identity(), _memory(), ())
         assert res.provider == 'openai_compatible:test-model'
         assert res.text == 'Gekozen model antwoordt.'
@@ -203,6 +211,7 @@ def test_default_and_non_interactive_routes_respect_selected_model_across_voice_
         res_vctx = model.generate(replace(_turn(), conversation_id='voice:with-context'), _identity(), _memory(), ())
         assert res_vctx.provider == 'openai_compatible:test-model'
 
+    prep_before_hh = len(prep_calls)
     hh_audience = MemoryAudience(
         kind='household',
         audience_id='household:h1',
@@ -220,11 +229,30 @@ def test_default_and_non_interactive_routes_respect_selected_model_across_voice_
     )
     res_hh = model.generate(hh_turn, _identity(), _memory(), ())
     assert res_hh.provider == 'openai_compatible:test-model'
+    assert len(prep_calls) == prep_before_hh
 
-    # Non-interactive background initiative turns remain on baseline (which fails without auth).
+    # Non-interactive background routes and telegram_group remain on baseline (which fails without auth).
+    for bg_id in ('initiative:unchanged', 'delegated:unchanged'):
+        with pytest.raises(ConversationModelError):
+            model.generate(replace(_turn(), conversation_id=bg_id), _identity(), _memory(), ())
+    tg_group_aud = MemoryAudience(
+        kind='telegram_group',
+        audience_id='telegram-group:-1001234',
+        principal_id='jaap',
+        group_chat_id='-1001234',
+        consent_ref=TelegramGroupConsentReference(
+            principal_id='jaap', group_chat_id='-1001234', operation_id='telegram-group-consent:test',
+        ),
+    )
+    tg_group_turn = replace(
+        _turn(),
+        audience=tg_group_aud,
+        conversation_id='telegram:-1001234',
+        message_id='telegram:-1001234:m1',
+    )
     with pytest.raises(ConversationModelError):
-        model.generate(replace(_turn(), conversation_id='initiative:unchanged'), _identity(), _memory(), ())
-    assert len(seen) == 6
+        model.generate(tg_group_turn, _identity(), _memory(), ())
+    assert len(seen) == 7
 
 
 def test_unchosen_optional_settings_do_not_create_storage_or_block_default(tmp_path):
