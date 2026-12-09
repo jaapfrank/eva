@@ -24,9 +24,12 @@ from tests.api.test_appliance_wizard import _service
 
 WEATHER = "Neem ik vanmiddag een paraplu mee?"
 CALENDAR = "Wat staat er morgen in de gezinsagenda?"
+INBOX = "Welke ongelezen berichten heb ik?"
 CONFIRMED = "Vanaf drie uur wordt regen verwacht."
 UNCONFIRMED = "Ik heb geen bevestigd antwoord ontvangen."
-CASES = {WEATHER: CONFIRMED, CALENDAR: UNCONFIRMED}
+RATE_LIMITED = "Mijn taalmodel meldde tijdelijk een gebruikslimiet. " + UNCONFIRMED
+CASES = {WEATHER: CONFIRMED, CALENDAR: UNCONFIRMED, INBOX: RATE_LIMITED}
+CASE_NAMES = {WEATHER: "delayed_source", CALENDAR: "missing_final", INBOX: "model_rate_limit"}
 
 
 def spoken_samples() -> dict[str, bytes]:
@@ -74,8 +77,8 @@ def spoken_samples() -> dict[str, bytes]:
 def main() -> None:
     clips = spoken_samples()
     calls = []
-    release_tail = Event()
-    tail_finished = Event()
+    release_tail = {question: Event() for question in (WEATHER, INBOX)}
+    tail_finished = {question: Event() for question in release_tail}
     browser_spoke = []
 
     class CoreSource(BaseHTTPRequestHandler):
@@ -96,15 +99,20 @@ def main() -> None:
             self.wfile.flush()
             if question == WEATHER:
                 # A normal lookup survives the former 4.5-second handoff.
-                assert not release_tail.wait(4.65)
+                assert not release_tail[question].wait(4.65)
                 final = {"contract": "EvaInternalGroundedReply/v1", "text": CONFIRMED}
-                self.wfile.write(json.dumps(final).encode() + b"\n")
-                self.wfile.flush()
-                release_tail.wait(3.0)
-                tail_finished.set()
+            elif question == INBOX:
+                final = {"contract": "EvaTextStreamError/v1", "code": "provider_rate_limited"}
+            else:
+                return
+            self.wfile.write(json.dumps(final).encode() + b"\n")
+            self.wfile.flush()
+            release_tail[question].wait(3.0)
+            tail_finished[question].set()
 
     with ExitStack() as cleanup:
-        cleanup.callback(release_tail.set)
+        for gate in release_tail.values():
+            cleanup.callback(gate.set)
         root = Path(cleanup.enter_context(TemporaryDirectory()))
         source = cleanup.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), CoreSource))
         source_thread = Thread(target=source.serve_forever, daemon=True)
@@ -172,14 +180,14 @@ def main() -> None:
               return {...sample, prompts:fake.prompts, sends:fake.replies.length};
             }""", question)
             assert played["prompts"] == [question] and played["sends"] == 1 and browser_spoke[-1] == answer, played
-            if question == WEATHER:
-                assert not tail_finished.is_set(), "Playback waited for Core HTTP closure after confirmed text"
-                release_tail.set()
-            print(json.dumps({"case": "delayed_source" if question == WEATHER else "missing_final", **played},
+            if question in release_tail:
+                assert not tail_finished[question].is_set(), "Playback waited for Core HTTP closure after a final outcome"
+                release_tail[question].set()
+            print(json.dumps({"case": CASE_NAMES[question], **played},
                              ensure_ascii=False), flush=True)
             page.evaluate("wallFixture.stop('test only')")
         page.close()
-        assert browser_spoke == [CONFIRMED, UNCONFIRMED]
+        assert browser_spoke == list(CASES.values())
         assert calls == [("/internal/v1/dashboard/conversation/room-respond", q, "guest") for q in CASES]
         assert service._tasks_stage_summary()["items"] == []
 

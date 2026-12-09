@@ -67,7 +67,7 @@ from eva.application.soul_markdown import (
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.contracts.runtime_budget import RuntimeResourceBudget, RuntimeResourceBudgetError
 from eva.operations.identity_pack_lifecycle import IdentityPackLifecycleError, bootstrap_identity_authority
-from eva.operations.appliance_core_reply import read_core_reply
+from eva.operations.appliance_core_reply import PROVIDER_RATE_LIMITED, read_core_reply, unconfirmed_reply_message
 from eva.operations.appliance_family_calendar_setup import home_assistant_connection_inputs, update_family_calendar_env
 from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon
 from eva.operations.voice_speaker_routing import (
@@ -133,9 +133,10 @@ _ALL_OPTIONAL_PROVIDER_IDS = ("telegram", "home_assistant", "agentmail")
 class ApplianceSetupError(RuntimeError):
     """Domain/operational error presented safely to the wizard UI."""
 
-    def __init__(self, message: str, *, status_code: int = 400) -> None:
+    def __init__(self, message: str, *, status_code: int = 400, error_code: str | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.error_code = error_code
 
 
 def _utc_now_iso() -> str:
@@ -3402,6 +3403,7 @@ class ApplianceSetupService:
                 raise ApplianceSetupError(
                     f"Eva is bereikbaar, maar het AI-model gaf een fout ({code}). Controleer stap 3 (AI-Brein).",
                     status_code=502,
+                    error_code=PROVIDER_RATE_LIMITED if code == PROVIDER_RATE_LIMITED else None,
                 )
             if result.text:
                 return {"ok": True, "prompt": text, "reply_text": result.text,
@@ -4729,6 +4731,8 @@ class ApplianceSetupService:
             if result.failed:
                 return None, str(result.error_code or "model_unavailable")
             return (result.text, None) if result.text else (None, "no_confirmed_reply")
+        except ApplianceSetupError as exc:
+            return None, exc.error_code or str(exc)
         except Exception as exc:
             return None, str(exc)
 
@@ -8279,7 +8283,7 @@ class ApplianceSetupService:
                         self._try_core_conversation_turn(prompt_v, audience_mode=aud_v, member_id=mid_v)
                         if mid_v else self._try_core_conversation_turn(prompt_v, audience_mode=aud_v)
                     )
-                    res = {"reply_text": reply or "Ik heb geen bevestigd antwoord ontvangen.", "ok": not error and bool(reply)}
+                    res = {"reply_text": reply or unconfirmed_reply_message(error), "ok": not error and bool(reply)}
                 else:
                     res = self.handle_living_turn({
                         "text": clean[:1800], "channel": "🎙️ Live Gesprek", "_voice_fast_only": True,
@@ -9206,22 +9210,18 @@ class ApplianceSetupService:
                     body=json.dumps(stream_body, ensure_ascii=False).encode("utf-8"),
                     owner_authenticated=True,
                 )
-                unconfirmed = "Ik heb geen bevestigd antwoord ontvangen. Ik heb het verzoek niet opnieuw verstuurd."
                 reply_text = ""
-                stream_err_code = ""
+                stream_err_code: object = None
                 if status_code == 200 and not isinstance(stream_or_bytes, bytes):
                     try:
                         result = read_core_reply(status_code, stream_or_bytes)
                         reply_text = result.text
-                        stream_err_code = str(result.error_code or "")
+                        stream_err_code = result.error_code
                     except (OSError, http.client.HTTPException):
                         pass
 
                 if not reply_text:
-                    reply = (
-                        "Mijn taalmodel meldde tijdelijk een gebruikslimiet. " + unconfirmed
-                        if stream_err_code == "provider_rate_limited" else unconfirmed
-                    )
+                    reply = unconfirmed_reply_message(stream_err_code, confirm_no_retry=True)
                     q.put({"type": "speech_clause", "text": reply})
                     q.put({"type": "final", "ok": False, "reply_text": reply, "applied_changes": []})
                     return
