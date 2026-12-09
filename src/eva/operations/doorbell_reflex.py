@@ -94,7 +94,7 @@ class DoorbellReflexController:
                 return "ring"
             if "package" in obj or "pakket" in obj:
                 return "package"
-            if "person" in obj:
+            if "person" in obj or "persoon" in obj:
                 return "person"
         elif dom == "event":
             if "package" in obj or "pakket" in obj:
@@ -390,7 +390,8 @@ class DoorbellReflexController:
                 continue
             if str(r.get("state") or "") == "unavailable":
                 continue
-            attrs = r.get("attributes") if isinstance(r.get("attributes"), dict) else {}
+            raw_attrs = r.get("attributes")
+            attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
             fname = str(attrs.get("friendly_name") or eid)
             hay = f"{eid} {fname}".casefold()
             score = 0
@@ -444,7 +445,10 @@ class DoorbellReflexController:
         snap_obj: Any = None
         rt_root = self.mp_dir.parents[1] if (self.mp_dir.name == "model-providers" and len(self.mp_dir.parents) >= 2) else self.mp_dir
         hr_fn = self._capture_highres or capture_protect_highres_frame
-        hr = hr_fn(camera_hint=cam_label, camera_entity_id=cam_eid, runtime_root=rt_root)
+        try:
+            hr = hr_fn(camera_hint=cam_label, camera_entity_id=cam_eid, runtime_root=rt_root)
+        except Exception:
+            hr = None
         if hr is not None:
             hr_bytes, hr_ct, hr_name = hr
             snap_bytes = hr_bytes
@@ -482,13 +486,17 @@ class DoorbellReflexController:
             )
             if known:
                 recognized_face = known[0]
-            if faces:
-                bio_faces: list[Any] = [
-                    {str(k): v for k, v in f.items() if k not in {"role", "member_id"}}
-                    for f in faces
-                    if isinstance(f, dict)
-                ]
-                self.biometrics.observe_camera_frame(source_id=cam_eid or cam_label, room_id=cam_label, faces=bio_faces)
+            # Outdoor camera sightings must NOT activate the indoor bystander privacy shield
+            # for passersby or visitors; only forward verified active household members.
+            hh_faces: list[Any] = [
+                {str(k): v for k, v in f.items() if k not in {"role", "member_id"}}
+                for f in faces
+                if isinstance(f, dict)
+                and f.get("status") == "known_candidate"
+                and f.get("role") in {"gezinshoofd", "gezin"}
+            ]
+            if hh_faces:
+                self.biometrics.observe_camera_frame(source_id=cam_eid or cam_label, room_id=cam_label, faces=hh_faces)
         except Exception:
             pass
 
@@ -645,7 +653,8 @@ def start_doorbell_reflex_daemon_from_env(stop_event: threading.Event) -> thread
                         if kind is None or not new_s or new_s == old_s or new_s in {"unavailable", "unknown", "off"}:
                             continue
                         if kind == "camera_person":
-                            attrs = new_state_obj.get("attributes") if isinstance(new_state_obj.get("attributes"), dict) else {}
+                            raw_ns_attrs = new_state_obj.get("attributes")
+                            attrs: dict[str, Any] = raw_ns_attrs if isinstance(raw_ns_attrs, dict) else {}
                             fname = str(attrs.get("friendly_name") or "")
                             threading.Thread(
                                 target=ctrl.handle_camera_person_trigger,

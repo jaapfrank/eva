@@ -122,9 +122,11 @@ def test_enroll_face_receipt_forbids_floats_and_upgrades_lowres_snapshot(
     assert out["faces_detected"] == 1
     assert out["largest_face_area_px"] == 18400
     assert out["largest_det_score_pct"] == 91
-    assert out["enrolled"]["quality_pct"] == 60
-    assert out["enrolled"]["quality_ppm"] == 603600
-    assert "quality" not in out["enrolled"]
+    enrolled = out["enrolled"]
+    assert isinstance(enrolled, dict)
+    assert enrolled["quality_pct"] == 60
+    assert enrolled["quality_ppm"] == 603600
+    assert "quality" not in enrolled
     assert enrolled_bytes == [high_jpg]
 
 
@@ -185,18 +187,26 @@ def test_enroll_face_failure_returns_factual_resolution_and_detection_diagnostic
 
 def test_protect_rtsp_validation_and_camera_matching() -> None:
     assert _strip_rtsp_query_and_validate("rtsps://192.0.2.10:7441/token123?enableSrtp", "192.0.2.10") == "rtsps://192.0.2.10:7441/token123"
-    # SSRF / host mismatch / scheme / newline rejection
+    # SSRF / empty expected_host / host mismatch / bad port / @ userinfo / scheme / control chars rejection
+    assert _strip_rtsp_query_and_validate("rtsps://192.0.2.10:7441/token123", "") is None
     assert _strip_rtsp_query_and_validate("rtsps://198.51.100.9:7441/token123", "192.0.2.10") is None
     assert _strip_rtsp_query_and_validate("http://192.0.2.10/secret", "192.0.2.10") is None
     assert _strip_rtsp_query_and_validate("rtsps://user:pw@192.0.2.10:7441/x", "192.0.2.10") is None
+    assert _strip_rtsp_query_and_validate("rtsps://@192.0.2.10:7441/x", "192.0.2.10") is None
+    assert _strip_rtsp_query_and_validate("rtsps://192.0.2.10:99999/x", "192.0.2.10") is None
     assert _strip_rtsp_query_and_validate("rtsps://192.0.2.10:7441/x\n-y", "192.0.2.10") is None
+    assert _strip_rtsp_query_and_validate("rtsps://192.0.2.10:7441/x y", "192.0.2.10") is None
 
     cams = [
         {"id": "cam-1", "name": "Garage Door Cam"},
         {"id": "cam-2", "name": "Back Garden Cam"},
     ]
-    assert _match_protect_camera(cams, camera_hint="Back Garden Cam High resolution channel")["id"] == "cam-2"  # type: ignore[index]
-    assert _match_protect_camera(cams, camera_hint="Garage Door Cam")["id"] == "cam-1"  # type: ignore[index]
+    matched_garden = _match_protect_camera(cams, camera_hint="Back Garden Cam High resolution channel")
+    assert matched_garden is not None and matched_garden["id"] == "cam-2"
+    matched_garage = _match_protect_camera(cams, camera_hint="Garage Door Cam")
+    assert matched_garage is not None and matched_garage["id"] == "cam-1"
+    # Ambiguous tie must return None rather than guessing the wrong camera
+    assert _match_protect_camera(cams, camera_hint="Cam") is None
     assert resolve_sensor_camera_hint("binary_sensor.cam_yard_person_detected_2", "Back Garden Cam Person detected") == "Back Garden Cam"
     assert resolve_sensor_camera_hint("binary_sensor.cam_yard_person_detected_2", "") == "cam_yard_2"
 
@@ -360,3 +370,58 @@ def test_discover_configured_cameras_skips_low_resolution_entities(
     cams = csb.discover_configured_cameras()
     eids = [c["camera_entity_id"] for c in cams]
     assert eids == ["camera.yard_high_resolution_channel"]
+
+
+def test_outdoor_camera_unknown_face_never_triggers_indoor_privacy_shield_and_protect_timeout_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from eva.application.biometric_presence import BiometricPresenceFusion
+    from eva.application.household_head_settings import HouseholdHeadSettings
+    from eva.operations import doorbell_reflex
+
+    mp_dir = tmp_path / "mp"
+    hh = HouseholdHeadSettings(mp_dir)
+    bio = BiometricPresenceFusion(mp_dir, hh)
+    assert bio.is_privacy_shield_active()[0] is False
+
+    ha_states = [
+        {"entity_id": "person.alex", "state": "home", "attributes": {"friendly_name": "Alex"}},
+        {"entity_id": "camera.yard_high_resolution_channel", "state": "recording", "attributes": {"friendly_name": "Yard Cam High resolution channel"}},
+    ]
+    monkeypatch.setattr(doorbell_reflex, "ha_list_all_states", lambda url, tok: ha_states)
+
+    ha_fallback_jpg = _make_jpeg(640, 360)
+    fallback_calls: list[str] = []
+
+    class _UnknownFaceStore:
+        def analyze_image_bytes(self, raw: bytes) -> dict[str, Any]:
+            return {
+                "models_ready": True,
+                "faces": [{"status": "unknown", "bbox": [10, 10, 80, 80], "det_score": 0.92, "oppervlak": 4900}],
+            }
+
+    def _timeout_protect(**kwargs: Any) -> None:
+        raise TimeoutError("Protect controller timed out")
+
+    ctrl = DoorbellReflexController(
+        ha_url="http://ha.local:8123",
+        ha_token="tok",
+        mp_dir=mp_dir,
+        face_store=_UnknownFaceStore(),  # type: ignore[arg-type]
+        biometrics=bio,
+        highres_capturer=_timeout_protect,
+        snapshot_capturer=lambda *, camera_entity_id=None, area_or_hint=None: (
+            fallback_calls.append(str(camera_entity_id))
+            or (CameraSnapshot(str(camera_entity_id), "image/jpeg", ha_fallback_jpg, datetime.now(UTC)), "Yard Cam")
+        ),
+    )
+    res = ctrl.handle_camera_person_trigger(
+        entity_id="binary_sensor.yard_person_detected",
+        friendly_name="Yard Cam Person detected",
+    )
+    assert res["status"] == "camera_quiet_person_observed"
+    assert fallback_calls == ["camera.yard_high_resolution_channel"]
+    # Crucial: an outdoor passerby must NEVER activate the indoor bystander privacy shield!
+    assert bio.is_privacy_shield_active()[0] is False
+    # Dutch doorbell person entity stays classified as doorbell "person"
+    assert DoorbellReflexController.is_doorbell_trigger_entity("binary_sensor.voordeur_persoon_gedetecteerd") == "person"

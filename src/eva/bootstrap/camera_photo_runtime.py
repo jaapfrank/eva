@@ -593,7 +593,10 @@ class CameraPhotoConversationActions:
                     resolved_cam_id = str(getattr(snap_f, "entity_id", "") or resolved_cam_id)
                     w_px, h_px = image_dimensions(snap_bytes)
                     if w_px < 1280 or h_px < 720:
-                        hr = capture_protect_highres_frame(camera_hint=area_lbl or hint or "", camera_entity_id=resolved_cam_id)
+                        try:
+                            hr = capture_protect_highres_frame(camera_hint=area_lbl or hint or "", camera_entity_id=resolved_cam_id)
+                        except Exception:
+                            hr = None
                         if hr is not None:
                             hr_bytes, _, hr_name = hr
                             hr_w, hr_h = image_dimensions(hr_bytes)
@@ -611,14 +614,16 @@ class CameraPhotoConversationActions:
                 w_final, h_final = image_dimensions(snap_bytes)
                 # ConversationActionReceipt forbids floating-point JSON numbers; emit scaled integers only.
                 q_val = float(enrolled_raw.get("quality") or 0.0)
+                q_pct_raw = enrolled_raw.get("quality_pct")
+                q_ppm_raw = enrolled_raw.get("quality_ppm")
                 enrolled_receipt: dict[str, Any] = {
                     "ok": bool(enrolled_raw.get("ok", True)),
                     "member_id": str(enrolled_raw.get("member_id") or ""),
                     "display_name": str(enrolled_raw.get("display_name") or person_nm),
                     "role": str(enrolled_raw.get("role") or role_arg),
                     "samples": int(enrolled_raw.get("samples") or 1),
-                    "quality_pct": int(enrolled_raw.get("quality_pct") if enrolled_raw.get("quality_pct") is not None else round(max(0.0, min(1.0, q_val)) * 100)),
-                    "quality_ppm": int(enrolled_raw.get("quality_ppm") if enrolled_raw.get("quality_ppm") is not None else round(max(0.0, min(1.0, q_val)) * 1_000_000)),
+                    "quality_pct": int(q_pct_raw) if isinstance(q_pct_raw, (int, float)) else round(max(0.0, min(1.0, q_val)) * 100),
+                    "quality_ppm": int(q_ppm_raw) if isinstance(q_ppm_raw, (int, float)) else round(max(0.0, min(1.0, q_val)) * 1_000_000),
                     "cloud_storage": bool(enrolled_raw.get("cloud_storage", False)),
                 }
                 return ConversationActionReceipt(

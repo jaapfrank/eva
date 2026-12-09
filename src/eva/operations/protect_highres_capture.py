@@ -12,14 +12,15 @@ import subprocess
 import threading
 import time
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from eva.data_paths import runtime_data_dir
 
 _CAMERAS_CACHE_LOCK = threading.Lock()
-_CAMERAS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_CAMERAS_CACHE: dict[tuple[str, str, str], tuple[float, list[dict[str, Any]]]] = {}
 _CAMERAS_CACHE_TTL_S = 30.0
 _MAX_JPEG_BYTES = 2_000_000
+_SAFE_CAM_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 _SENSOR_SUFFIX_RE = re.compile(
     r"(?:_?(?:person_detected|persoon_gedetecteerd|person|persoon|motion|beweging))(_\d+)?$",
@@ -73,11 +74,12 @@ def _fit_jpeg_within_limit(raw_jpeg: bytes, *, max_bytes: int = _MAX_JPEG_BYTES)
 
         with Image.open(io.BytesIO(raw_jpeg)) as img:
             rgb = img.convert("RGB")
-            for quality, max_w in ((85, 3840), (82, 2560), (78, 1920)):
+            for quality, max_edge in ((85, 3840), (82, 2560), (78, 1920), (70, 1280)):
                 cur = rgb
-                if cur.width > max_w:
-                    scale = max_w / float(cur.width)
-                    cur = cur.resize((max_w, max(1, round(cur.height * scale))))
+                longest = max(cur.width, cur.height)
+                if longest > max_edge:
+                    scale = max_edge / float(longest)
+                    cur = cur.resize((max(1, round(cur.width * scale)), max(1, round(cur.height * scale))))
                 out = io.BytesIO()
                 cur.save(out, format="JPEG", quality=quality, optimize=True)
                 data = out.getvalue()
@@ -90,27 +92,42 @@ def _fit_jpeg_within_limit(raw_jpeg: bytes, *, max_bytes: int = _MAX_JPEG_BYTES)
 
 def _strip_rtsp_query_and_validate(stream_url: str, expected_host: str) -> str | None:
     """Validate an RTSP/RTSPS URL stays on the configured controller host and strip `?enableSrtp`."""
+    exp = (expected_host or "").strip().lower()
     raw = (stream_url or "").strip()
-    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00")):
+    if not exp or not raw or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw):
         return None
-    parsed = urlsplit(raw)
-    if parsed.scheme.lower() not in {"rtsp", "rtsps"}:
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in {"rtsp", "rtsps"}:
+        return None
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         return None
     host = (parsed.hostname or "").strip().lower()
-    if not host or (expected_host and host != expected_host.lower()):
+    if not host or host != exp:
         return None
-    if parsed.username or parsed.password:
+    if port is not None and not (1 <= port <= 65535):
         return None
-    return urlunsplit((parsed.scheme.lower(), parsed.netloc, parsed.path, "", ""))
+    if not parsed.path.startswith("/"):
+        return None
+    host_net = f"[{host}]" if ":" in host else host
+    netloc = f"{host_net}:{port}" if port is not None else host_net
+    return urlunsplit((scheme, netloc, parsed.path, "", ""))
 
 
 def _capture_rtsp_frame_ffmpeg(clean_url: str, *, timeout_s: float = 6.0) -> bytes | None:
     """Grab one crisp MJPEG frame in memory via `ffmpeg` without writing temp files or logging URLs."""
+    if not clean_url or not clean_url.startswith(("rtsp://", "rtsps://")):
+        return None
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return None
     cmd = [
         ffmpeg_bin,
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
@@ -131,6 +148,7 @@ def _capture_rtsp_frame_ffmpeg(clean_url: str, *, timeout_s: float = 6.0) -> byt
     try:
         proc = subprocess.run(  # noqa: S603 - pinned ffmpeg binary, validated local RTSP URL, shell=False
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=max(1.0, float(timeout_s)),
             check=False,
@@ -152,18 +170,16 @@ def _match_protect_camera(
         _FRIENDLY_SUFFIX_RE.sub("", (camera_hint or "").strip()).strip(),
         (camera_entity_id or "").strip(),
     ]
-    needles = [n.casefold() for n in raw_needles if n]
+    needles = [re.sub(r"[._]+", " ", n).strip().casefold() for n in raw_needles if n]
     if not needles:
         return cameras[0] if len(cameras) == 1 else None
 
-    # Exact Protect camera id or exact display name match first
     for c in cameras:
         cid = str(c.get("id") or "").casefold()
         cname = str(c.get("name") or "").casefold()
         if any(n == cid or n == cname for n in needles):
             return c
 
-    # Token overlap scoring (handles e.g. "G5 tuin High resolution channel" -> "G5 tuin")
     stop_words = {"camera", "high", "low", "medium", "resolution", "channel", "pro", "poe", "de", "het", "van", "bij"}
     q_tokens = {
         w
@@ -171,7 +187,7 @@ def _match_protect_camera(
         for w in re.split(r"[^a-z0-9]+", n)
         if len(w) >= 2 and w not in stop_words
     }
-    best: tuple[int, dict[str, Any]] | None = None
+    scored: list[tuple[int, dict[str, Any]]] = []
     for c in cameras:
         cname = str(c.get("name") or "").casefold()
         c_tokens = {w for w in re.split(r"[^a-z0-9]+", cname) if len(w) >= 2 and w not in stop_words}
@@ -181,25 +197,34 @@ def _match_protect_camera(
                 score += 40
             elif n and n in cname:
                 score += 30
-        overlap = q_tokens & c_tokens
-        score += len(overlap) * 15
-        if score > 0 and (best is None or score > best[0]):
-            best = (score, c)
-    return best[1] if best is not None else None
+        score += len(q_tokens & c_tokens) * 15
+        if score > 0:
+            scored.append((score, c))
+    if not scored:
+        return None
+    scored.sort(key=lambda x: x[0], reverse=True)
+    # Never guess ambiguously when two cameras tie for the top match score.
+    if len(scored) > 1 and scored[0][0] == scored[1][0]:
+        return None
+    return scored[0][1]
 
 
 def _list_protect_cameras_cached(
     hub: Any, service_id: str, cfg: dict[str, Any], headers: dict[str, str], *, verify_tls: bool
 ) -> list[dict[str, Any]]:
+    base_url = str(cfg.get("base_url") or "").rstrip("/")
+    cache_key = (str(getattr(hub, "runtime_root", "")), service_id, base_url)
     now = time.monotonic()
     with _CAMERAS_CACHE_LOCK:
-        hit = _CAMERAS_CACHE.get(service_id)
+        hit = _CAMERAS_CACHE.get(cache_key)
         if hit is not None and (now - hit[0]) <= _CAMERAS_CACHE_TTL_S:
             return list(hit[1])
-    base_url = str(cfg.get("base_url") or "").rstrip("/")
-    st, _, raw = hub._http_request(
-        base_url, "GET", "/proxy/protect/integration/v1/cameras", headers=headers, verify_tls=verify_tls
-    )
+    try:
+        st, _, raw = hub._http_request(
+            base_url, "GET", "/proxy/protect/integration/v1/cameras", headers=headers, verify_tls=verify_tls
+        )
+    except Exception:
+        return []
     if st != 200 or not raw:
         return []
     try:
@@ -208,7 +233,7 @@ def _list_protect_cameras_cached(
         return []
     cams = [c for c in parsed if isinstance(c, dict) and c.get("id")] if isinstance(parsed, list) else []
     with _CAMERAS_CACHE_LOCK:
-        _CAMERAS_CACHE[service_id] = (now, cams)
+        _CAMERAS_CACHE[cache_key] = (now, cams)
     return list(cams)
 
 
@@ -261,34 +286,45 @@ def capture_protect_highres_frame(
         cam = _match_protect_camera(cams, camera_hint=camera_hint, camera_entity_id=camera_entity_id)
         if cam is None:
             continue
-        cam_id = str(cam["id"])
+        cam_id = str(cam.get("id") or "").strip()
+        if not _SAFE_CAM_ID_RE.fullmatch(cam_id):
+            continue
+        cam_id_q = quote(cam_id, safe="")
         cam_name = str(cam.get("name") or cam_id)
-        flags = cam.get("featureFlags") if isinstance(cam.get("featureFlags"), dict) else {}
+        raw_flags = cam.get("featureFlags")
+        flags: dict[str, Any] = raw_flags if isinstance(raw_flags, dict) else {}
         supports_fhd = bool(flags.get("supportFullHdSnapshot", True))
 
         # 1. Fast HTTP Full-HD snapshot when supported by the camera
         if supports_fhd:
-            st, r_hdrs, raw = hub._http_request(
-                base_url,
-                "GET",
-                f"/proxy/protect/integration/v1/cameras/{cam_id}/snapshot?highQuality=true",
-                headers=dict(hdrs, Accept="image/jpeg, */*"),
-                verify_tls=verify_tls,
-            )
+            try:
+                st, r_hdrs, raw = hub._http_request(
+                    base_url,
+                    "GET",
+                    f"/proxy/protect/integration/v1/cameras/{cam_id_q}/snapshot?highQuality=true",
+                    headers=dict(hdrs, Accept="image/jpeg, */*"),
+                    verify_tls=verify_tls,
+                )
+            except Exception:
+                st, r_hdrs, raw = 0, {}, b""
             if st == 200 and len(raw) > 512 and raw.startswith(b"\xff\xd8\xff"):
                 w, _ = image_dimensions(raw)
                 if w >= min_width:
-                    ct = (r_hdrs.get("content-type") or "image/jpeg").split(";", 1)[0].strip() or "image/jpeg"
+                    ct_raw = (r_hdrs.get("content-type") or "image/jpeg").split(";", 1)[0].strip().lower()
+                    ct = "image/jpeg" if ct_raw in {"", "image/jpg"} else ct_raw
                     return _fit_jpeg_within_limit(raw), ct, cam_name
 
         # 2. High-resolution RTSPS stream single-frame grab (e.g. 4K on cameras without FHD HTTP snapshots)
-        st_rt, _, raw_rt = hub._http_request(
-            base_url,
-            "GET",
-            f"/proxy/protect/integration/v1/cameras/{cam_id}/rtsps-stream",
-            headers=dict(hdrs, Accept="application/json"),
-            verify_tls=verify_tls,
-        )
+        try:
+            st_rt, _, raw_rt = hub._http_request(
+                base_url,
+                "GET",
+                f"/proxy/protect/integration/v1/cameras/{cam_id_q}/rtsps-stream",
+                headers=dict(hdrs, Accept="application/json"),
+                verify_tls=verify_tls,
+            )
+        except Exception:
+            st_rt, raw_rt = 0, b""
         if st_rt == 200 and raw_rt:
             try:
                 rt_obj = json.loads(raw_rt.decode("utf-8", errors="replace"))
