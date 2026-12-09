@@ -71,8 +71,11 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
         "additionalProperties": False,
     },
     completion_guidance=(
-        "Antwoord kort met gemeten waarden en eenheden. Geen aannames bij unknown, unavailable of geen match. "
-        "Aanwezigheid is een Home Assistant-indicatie, geen zekerheid of locatie. Lees geen ruwe entity ID's voor."
+        "Antwoord kort met gemeten waarden en eenheden. Controleer altijd status, completeness "
+        "(complete, partial, unavailable) en sources_unavailable: presenteer een gedeeltelijk resultaat "
+        "of een lege lijst bij ontbrekende bronnen nooit als volledig gecontroleerd, en meld expliciet "
+        "welke bron wel en welke niet bereikbaar was. Aanwezigheid is een Home Assistant-indicatie, "
+        "geen zekerheid of locatie. Lees geen ruwe entity ID's voor."
     ),
 )
 
@@ -111,6 +114,26 @@ def _scalar(val: Any) -> Any:
     if isinstance(val, float):
         return f"{val:g}"
     return val if isinstance(val, str) else str(val)
+
+
+def _sanitize_source_label(raw_name: str, entity_id: str) -> str:
+    domain, _, slug = entity_id.partition(".")
+    fname = " ".join((raw_name or "").split())[:80]
+    if not fname or fname.casefold() == entity_id.casefold() or (domain and fname.casefold().startswith(f"{domain.casefold()}.")) or "." in fname and fname.casefold().startswith("calendar."):
+        fname = " ".join((slug or entity_id).replace("_", " ").split())[:80]
+    return fname or "onbekende bron"
+
+
+def _friendly_source_name(row: dict[str, Any]) -> str:
+    raw_attrs = row.get("attributes")
+    attrs = raw_attrs if isinstance(raw_attrs, dict) else {}
+    return _sanitize_source_label(str(attrs.get("friendly_name") or ""), str(row.get("entity_id") or ""))
+
+
+def _completeness_level(checked_count: int, unavailable_count: int) -> str:
+    if checked_count <= 0:
+        return "unavailable"
+    return "partial" if unavailable_count > 0 else "complete"
 
 
 def _safe_summary(row: dict[str, Any]) -> dict[str, Any]:
@@ -240,12 +263,16 @@ class SmartHomeFastActions:
         )
 
     def contact_reply_allowed(self, turn: Any, receipt: ConversationActionReceipt) -> bool:
-        return receipt.call.name == SMART_HOME_LIVE.name and receipt.output.get("status") == "verified" and self.available_for(turn)
+        return (
+            receipt.call.name == SMART_HOME_LIVE.name
+            and receipt.output.get("status") in {"verified", "partial"}
+            and self.available_for(turn)
+        )
 
     def can_continue_after(self, turn: Any, receipt: ConversationActionReceipt) -> bool:
         return (
             receipt.call.name == SMART_HOME_LIVE.name
-            and receipt.output.get("status") in {"verified", "authentication_failed", "target_not_found", "unavailable"}
+            and receipt.output.get("status") in {"verified", "partial", "authentication_failed", "target_not_found", "unavailable"}
             and self.available_for(turn)
         )
 
@@ -347,9 +374,9 @@ class SmartHomeFastActions:
                         "guidance": "De Home Assistant-toegangstoken wordt geweigerd (HTTP 401/403). Meld eerlijk dat het Long-Lived Access Token in Instellingen vernieuwd moet worden.",
                     },
                 )
-            return ConversationActionReceipt(call, {"status": "unavailable", "operation": op, "http_status": int(exc.code), "reason": "HTTPError"})
+            return ConversationActionReceipt(call, {"status": "unavailable", "completeness": "unavailable", "operation": op, "http_status": int(exc.code), "reason": "HTTPError"})
         except Exception as exc:
-            return ConversationActionReceipt(call, {"status": "unavailable", "operation": op, "reason": type(exc).__name__})
+            return ConversationActionReceipt(call, {"status": "unavailable", "completeness": "unavailable", "operation": op, "reason": type(exc).__name__})
 
     def _read_family_calendar(self, turn: Any, call: Any, args: dict[str, Any]) -> ConversationActionReceipt:
         if not self._principal_in_allowlist(turn):
@@ -378,10 +405,19 @@ class SmartHomeFastActions:
             ZoneInfo(os.environ.get("EVA_CONVERSATION_TIMEZONE", "UTC")))
         if local_day is not None and abs((local_day - now.date()).days) > 31:
             raise ConversationActionInputRejected(("calendar_date",))
-        result = read_family_calendar(request, entity_id=configured_family_calendar_entity(), now=now,
+        fam_entity = configured_family_calendar_entity()
+        result = read_family_calendar(request, entity_id=fam_entity, now=now,
                                       local_day=local_day, limit=(1 if local_day is None else 5) if limit is None else limit)
-        return ConversationActionReceipt(call, {"status": "verified" if result["ok"] else "unavailable",
-                                                "operation": "read_family_calendar", **result})
+        fam_label = _sanitize_source_label("", fam_entity) if fam_entity else ""
+        fam_out: dict[str, Any] = {
+            "status": "verified" if result["ok"] else "unavailable",
+            "completeness": "complete" if result["ok"] else "unavailable",
+            "sources_checked": [fam_label] if result["ok"] and fam_label else [],
+            "sources_unavailable": [fam_label] if not result["ok"] and fam_label else [],
+            "operation": "read_family_calendar",
+            **result,
+        }
+        return ConversationActionReceipt(call, fam_out)
 
     def _read_owner_calendars(self, turn: Any, call: Any, args: dict[str, Any]) -> ConversationActionReceipt:
         if getattr(turn.audience, "kind", None) != "private_person" or not self._principal_in_allowlist(turn):
@@ -406,7 +442,17 @@ class SmartHomeFastActions:
             raise ConversationActionInputRejected(("calendar_date",))
         raw_cals = self._ha_request("GET", "/api/calendars")
         if not isinstance(raw_cals, list):
-            return ConversationActionReceipt(call, {"status": "unavailable", "operation": "read_calendars", "reason": "invalid_calendar_list", "events": []})
+            inv_out: dict[str, Any] = {
+                "status": "unavailable",
+                "completeness": "unavailable",
+                "operation": "read_calendars",
+                "ok": False,
+                "reason": "invalid_calendar_list",
+                "sources_checked": [],
+                "sources_unavailable": [],
+                "events": [],
+            }
+            return ConversationActionReceipt(call, inv_out)
         valid_cals: list[tuple[str, str]] = []
         for row in raw_cals:
             if not isinstance(row, dict):
@@ -414,7 +460,7 @@ class SmartHomeFastActions:
             eid = configured_family_calendar_entity(str(row.get("entity_id") or ""))
             if not eid:
                 continue
-            cname = " ".join(str(row.get("name") or eid.partition(".")[2]).split())[:80]
+            cname = _sanitize_source_label(str(row.get("name") or ""), eid)
             valid_cals.append((eid, cname))
         raw_needle, tokens = _normalize_tokens(raw_target)
         selected = valid_cals
@@ -439,23 +485,33 @@ class SmartHomeFastActions:
         per_cal_limit = min(5, eff_limit)
         combined: list[dict[str, Any]] = []
         checked_names: list[str] = []
-        any_ok = not selected
+        failed_names: list[str] = []
         any_truncated = False
         for eid, cname in selected:
             res = read_family_calendar(request, entity_id=eid, now=now, days=14, local_day=local_day, limit=per_cal_limit)
             if res.get("ok"):
-                any_ok = True
                 checked_names.append(cname)
                 any_truncated = any_truncated or bool(res.get("truncated"))
                 for ev in res.get("events") or []:
                     combined.append({**ev, "calendar": cname})
+            else:
+                failed_names.append(cname)
         combined.sort(key=lambda item: (str(item.get("start_iso") or ""), str(item.get("summary") or "")))
         truncated = any_truncated or len(combined) > eff_limit
+        completeness = _completeness_level(len(checked_names), len(failed_names))
+        status = (
+            "verified"
+            if completeness == "complete"
+            else ("partial" if completeness == "partial" else "unavailable")
+        )
         output: dict[str, Any] = {
-            "status": "verified" if any_ok else "unavailable",
+            "status": status,
+            "completeness": completeness,
             "operation": "read_calendars",
-            "ok": any_ok,
+            "ok": completeness == "complete",
             "calendars_checked": checked_names,
+            "sources_checked": checked_names,
+            "sources_unavailable": failed_names,
             "events": combined[:eff_limit],
             "truncated": truncated,
         }
@@ -468,26 +524,70 @@ class SmartHomeFastActions:
         states = self._fetch_states()
 
         if op == "read_climate":
-            climates, temp_sensors, weather_items = [], [], []
+            climates, temp_sensors, weather_items, unavailable_sources = [], [], [], []
             for row in states:
                 eid = str(row["entity_id"])
                 dom = eid.partition(".")[0]
-                if dom not in {"climate", "sensor", "weather"} or (str(row.get("state") or "") in {"unavailable", "unknown"} and dom != "climate"):
+                if dom not in {"climate", "sensor", "weather"}:
                     continue
+                is_unavail = str(row.get("state") or "") in {"unavailable", "unknown", ""}
                 score = _matches_entity(row, raw_needle, tokens)
                 if dom == "climate" and score > 0:
-                    climates.append((score, _safe_summary(row)))
+                    if is_unavail:
+                        unavailable_sources.append(_friendly_source_name(row))
+                    else:
+                        climates.append((score, _safe_summary(row)))
                 elif dom == "weather" and (not raw_needle or "buiten" in tokens or "weer" in raw_needle or score > 0):
-                    weather_items.append(_safe_summary(row))
+                    if is_unavail:
+                        unavailable_sources.append(_friendly_source_name(row))
+                    else:
+                        weather_items.append(_safe_summary(row))
                 elif dom == "sensor" and score > 0:
                     attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
                     unit, dcls = str(attrs.get("unit_of_measurement") or ""), str(attrs.get("device_class") or "")
                     if (dcls in {"temperature", "humidity"} or "°c" in unit.casefold() or unit == "%") and "cpu" not in eid and "processor" not in eid and "battery" not in dcls:
-                        temp_sensors.append((score, _safe_summary(row)))
+                        if is_unavail:
+                            unavailable_sources.append(_friendly_source_name(row))
+                        else:
+                            temp_sensors.append((score, _safe_summary(row)))
             climates.sort(key=lambda x: (-x[0], x[1]["name"]))
             temp_sensors.sort(key=lambda x: (-x[0], x[1]["name"]))
-            fallback = [_safe_summary(r) for r in states if str(r["entity_id"]).startswith("climate.")] if not climates and not temp_sensors else []
-            return ConversationActionReceipt(call, {"status": "verified", "operation": "read_climate", "target": raw_needle or "huis", "climate_zones": [x[1] for x in climates[:8]] or fallback[:8], "sensors": [x[1] for x in temp_sensors[:8]], "outdoor_weather": weather_items[:2]})
+            fallback: list[dict[str, Any]] = []
+            if not climates and not temp_sensors and not unavailable_sources:
+                for r in states:
+                    if not str(r["entity_id"]).startswith("climate."):
+                        continue
+                    if str(r.get("state") or "") in {"unavailable", "unknown", ""}:
+                        unavailable_sources.append(_friendly_source_name(r))
+                    else:
+                        fallback.append(_safe_summary(r))
+            climate_zones = [x[1] for x in climates[:8]] or fallback[:8]
+            sensor_list = [x[1] for x in temp_sensors[:8]]
+            weather_list = weather_items[:2]
+            checked_sources = [
+                _sanitize_source_label(str(item.get("name") or ""), str(item.get("entity_id") or ""))
+                for item in (*climate_zones, *sensor_list, *weather_list)
+            ][:12]
+            readable_count = len(climate_zones) + len(sensor_list) + len(weather_list)
+            completeness = _completeness_level(readable_count, len(unavailable_sources))
+            status = (
+                "verified"
+                if completeness == "complete"
+                else ("partial" if completeness == "partial" else "unavailable")
+            )
+            climate_out: dict[str, Any] = {
+                "status": status,
+                "completeness": completeness,
+                "operation": "read_climate",
+                "target": raw_needle or "huis",
+                "climate_zones": climate_zones,
+                "sensors": sensor_list,
+                "outdoor_weather": weather_list,
+                "sources_checked": checked_sources,
+                "unavailable_count": len(unavailable_sources),
+                "sources_unavailable": unavailable_sources[:12],
+            }
+            return ConversationActionReceipt(call, climate_out)
 
         if op == "set_climate":
             raw_temp, hvac_mode = args.get("temperature_c"), args.get("hvac_mode")
@@ -518,8 +618,12 @@ class SmartHomeFastActions:
             indications = [r.get("state") for r in states if str(r["entity_id"]).startswith("person.")]
             at_home = indications.count("home")
             unknown = sum(not isinstance(v, str) or v in {"unknown", "unavailable", ""} for v in indications)
+            known_count = len(indications) - unknown
+            completeness = "unavailable" if known_count <= 0 else ("partial" if unknown > 0 else "complete")
+            status = "unavailable" if known_count <= 0 else ("partial" if unknown > 0 else "verified")
             return ConversationActionReceipt(call, {
-                "status": "verified" if len(indications) > unknown else "unavailable",
+                "status": status,
+                "completeness": completeness,
                 "operation": op, "tracked_people": len(indications), "home_indications": at_home,
                 "unknown_indications": unknown, "coverage": "configured_person_entities_only",
             })
@@ -536,16 +640,31 @@ class SmartHomeFastActions:
                     matched.append((score, row))
             known = [(score, row) for score, row in matched
                      if row.get("state") and row["state"] not in ("unknown", "unavailable")]
+            unavailable_rows = [
+                row for _, row in matched
+                if not row.get("state") or row["state"] in ("unknown", "unavailable")
+            ]
+            unavailable_names = [_friendly_source_name(row) for row in unavailable_rows[:12]]
             selected = [(score, row) for score, row in known
                         if state_filter is None or row["state"] == state_filter]
             selected.sort(key=lambda item: (-item[0], item[1]["entity_id"]))
-            return ConversationActionReceipt(call, {
-                "status": "target_not_found" if not matched else "unavailable" if not known else "verified",
+            completeness = "unavailable" if not matched or not known else ("partial" if unavailable_rows else "complete")
+            status = (
+                "target_not_found"
+                if not matched
+                else ("unavailable" if not known else ("partial" if unavailable_rows else "verified"))
+            )
+            status_out: dict[str, Any] = {
+                "status": status,
+                "completeness": completeness,
                 "operation": op, "target": raw_needle or "huis", "domain": domain,
                 "state_filter": state_filter, "matched_count": len(matched),
-                "unknown_count": len(matched) - len(known), "matching_state_count": len(selected),
+                "unknown_count": len(unavailable_rows), "matching_state_count": len(selected),
+                "sources_checked": [_friendly_source_name(row) for _, row in known[:20]],
+                "sources_unavailable": unavailable_names,
                 "entities": [_safe_summary(row) for _, row in selected[:20]],
-            })
+            }
+            return ConversationActionReceipt(call, status_out)
 
         if op == "control_lights":
             if not raw_needle:

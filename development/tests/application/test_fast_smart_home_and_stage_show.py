@@ -799,7 +799,8 @@ def test_model_selected_home_observations_are_read_only_and_do_not_leak_location
     monkeypatch.setattr(fast, "_ha_request", get_states)
     lights = fast.execute(owner, ConversationActionCall("lights", SMART_HOME_LIVE.name,
         {"operation": "read_status", "domain": "light", "state": "on"})).output
-    assert lights["status"] == "verified"
+    assert lights["status"] == "partial"
+    assert lights["completeness"] == "partial"
     assert lights["matching_state_count"] == 1
     assert lights["unknown_count"] == 1
     light_entities = lights["entities"]
@@ -1102,9 +1103,14 @@ def test_read_calendars_merges_owner_calendars_and_blocks_shared_room(monkeypatc
         fast.execute(guest, call)
 
     receipt = fast.execute(owner, call)
-    assert receipt.output["status"] == "verified"
-    assert receipt.output["ok"] is True
+    assert receipt.output["status"] == "partial"
+    assert receipt.output["completeness"] == "partial"
+    assert receipt.output["ok"] is False
     assert receipt.output["calendars_checked"] == ["Gezin", "Eigenaar"]
+    assert receipt.output["sources_checked"] == ["Gezin", "Eigenaar"]
+    assert receipt.output["sources_unavailable"] == ["Stuk"]
+    assert fast.can_continue_after(owner, receipt) is True
+    assert fast.contact_reply_allowed(owner, receipt) is True
     events = receipt.output["events"]
     assert isinstance(events, list)
     assert [ev["summary"] for ev in events if isinstance(ev, dict)] == ["Tandarts", "Gezinsdiner"]
@@ -1115,7 +1121,127 @@ def test_read_calendars_merges_owner_calendars_and_blocks_shared_room(monkeypatc
         owner,
         ConversationActionCall("cals-t", SMART_HOME_LIVE.name, {"operation": "read_calendars", "calendar_date": "2026-12-09", "target": "eigenaar"}),
     )
+    assert filtered.output["status"] == "verified"
+    assert filtered.output["completeness"] == "complete"
+    assert filtered.output["ok"] is True
     assert filtered.output["calendars_checked"] == ["Eigenaar"]
+    assert filtered.output["sources_unavailable"] == []
     f_events = filtered.output["events"]
     assert isinstance(f_events, list)
     assert [ev["summary"] for ev in f_events if isinstance(ev, dict)] == ["Tandarts"]
+
+
+def test_multi_source_completeness_never_marks_partial_or_empty_with_missing_source_as_complete(monkeypatch) -> None:
+    from dataclasses import replace
+
+    fast = SmartHomeFastActions(HomeAssistantProviderSettings(
+        endpoint_url="http://127.0.0.1:8123", credential="fixture", effects_enabled=False,
+        effect_allowlist=(), effect_principal_sha256_allowlist=(hashlib.sha256(b"owner-jaap").hexdigest(),),
+        event_domains=("light", "climate", "sensor", "person"), api_enabled=True,
+    ))
+    owner = replace(_private_turn("Controleer bronnen", principal_id="owner-jaap"), occurred_at="2026-12-08T21:00:00Z")
+
+    # 1. Calendar: one empty + one unreachable -> partial (NEVER verified!), lists missing source
+    def cal_http(_origin, _token, method, path, **_kwargs):
+        assert method == "GET"
+        if path == "/api/calendars":
+            return 200, {}, json.dumps([
+                {"entity_id": "calendar.empty_one", "name": "Gezin"},
+                {"entity_id": "calendar.down_one", "name": "Werk"},
+            ]).encode()
+        if path.startswith("/api/calendars/calendar.empty_one?"):
+            return 200, {}, b"[]"
+        if path.startswith("/api/calendars/calendar.down_one?"):
+            return 503, {}, b"down"
+        raise AssertionError(f"Unexpected HA path: {path}")
+
+    monkeypatch.setattr("eva.providers.smart_home_fast_actions.ha_http_request", cal_http)
+    monkeypatch.setenv("EVA_CONVERSATION_TIMEZONE", "Europe/Amsterdam")
+    cal_rec = fast.execute(owner, ConversationActionCall("c-part", SMART_HOME_LIVE.name, {
+        "operation": "read_calendars", "calendar_date": "2026-12-09",
+    }))
+    assert cal_rec.output["status"] == "partial"
+    assert cal_rec.output["completeness"] == "partial"
+    assert cal_rec.output["events"] == []
+    assert cal_rec.output["sources_checked"] == ["Gezin"]
+    assert cal_rec.output["sources_unavailable"] == ["Werk"]
+
+    # 2. All calendars unreachable or zero calendars configured -> unavailable (never verified!)
+    def cal_all_down(_origin, _token, method, path, **_kwargs):
+        if path == "/api/calendars":
+            return 200, {}, json.dumps([{"entity_id": "calendar.down_one", "name": "calendar.down_one"}]).encode()
+        return 503, {}, b"down"
+
+    monkeypatch.setattr("eva.providers.smart_home_fast_actions.ha_http_request", cal_all_down)
+    cal_down = fast.execute(owner, ConversationActionCall("c-down", SMART_HOME_LIVE.name, {
+        "operation": "read_calendars", "calendar_date": "2026-12-09",
+    }))
+    assert cal_down.output["status"] == "unavailable"
+    assert cal_down.output["completeness"] == "unavailable"
+    assert cal_down.output["sources_unavailable"] == ["down one"]
+    assert "calendar." not in json.dumps(cal_down.output)
+
+    monkeypatch.setattr("eva.providers.smart_home_fast_actions.ha_http_request", lambda *_a, **_kw: (200, {}, b"[]"))
+    cal_none = fast.execute(owner, ConversationActionCall("c-none", SMART_HOME_LIVE.name, {
+        "operation": "read_calendars", "calendar_date": "2026-12-09",
+    }))
+    assert cal_none.output["status"] == "unavailable"
+    assert cal_none.output["completeness"] == "unavailable"
+    assert cal_none.output["ok"] is False
+
+    # 2b. read_family_calendar completeness + sanitized source lists
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_FAMILY_CALENDAR_ENTITY", "calendar.gezin_shared")
+    fam_ok = fast.execute(owner, ConversationActionCall("f-ok", SMART_HOME_LIVE.name, {"operation": "read_family_calendar"})).output
+    assert fam_ok["status"] == "verified"
+    assert fam_ok["completeness"] == "complete"
+    assert fam_ok["sources_checked"] == ["gezin shared"]
+    assert fam_ok["sources_unavailable"] == []
+    monkeypatch.setattr("eva.providers.smart_home_fast_actions.ha_http_request", lambda *_a, **_kw: (503, {}, b"err"))
+    fam_down = fast.execute(owner, ConversationActionCall("f-down", SMART_HOME_LIVE.name, {"operation": "read_family_calendar"})).output
+    assert fam_down["status"] == "unavailable"
+    assert fam_down["completeness"] == "unavailable"
+    assert fam_down["sources_checked"] == []
+    assert fam_down["sources_unavailable"] == ["gezin shared"]
+
+    # 3. Climate (target + fallback), status, and presence across mixed healthy + unavailable HA entities
+    mixed_states = [
+        {"entity_id": "climate.woonkamer", "state": "heat", "attributes": {"friendly_name": "Woonkamer", "current_temperature": 20.5}},
+        {"entity_id": "climate.slaapkamer", "state": "unavailable", "attributes": {"friendly_name": "climate.slaapkamer"}},
+        {"entity_id": "sensor.woonkamer_temp", "state": "unavailable", "attributes": {"friendly_name": "Woonkamer sensor", "device_class": "temperature", "unit_of_measurement": "°C"}},
+        {"entity_id": "light.bureau", "state": "off", "attributes": {"friendly_name": "Bureaulamp"}},
+        {"entity_id": "light.hal_lamp", "state": "unavailable", "attributes": {"friendly_name": "light.hal_lamp"}},
+        {"entity_id": "person.one", "state": "home"},
+        {"entity_id": "person.two", "state": "unavailable"},
+    ]
+    monkeypatch.setattr(fast, "_ha_request", lambda method, path, payload=None: mixed_states)
+
+    clim = fast.execute(owner, ConversationActionCall("cl-part", SMART_HOME_LIVE.name, {"operation": "read_climate", "target": "woonkamer"})).output
+    assert clim["status"] == "partial"
+    assert clim["completeness"] == "partial"
+    assert clim["sources_checked"] == ["Woonkamer"]
+    assert clim["sources_unavailable"] == ["Woonkamer sensor"]
+    assert "sensor.woonkamer_temp" not in json.dumps(clim["sources_unavailable"])
+
+    # Climate fallback branch must also report unavailable climate zones (never complete!)
+    clim_fb = fast.execute(owner, ConversationActionCall("cl-fb", SMART_HOME_LIVE.name, {"operation": "read_climate", "target": "zolder"})).output
+    assert clim_fb["status"] == "partial"
+    assert clim_fb["completeness"] == "partial"
+    assert clim_fb["sources_checked"] == ["Woonkamer"]
+    assert clim_fb["sources_unavailable"] == ["slaapkamer"]
+    assert "climate.slaapkamer" not in json.dumps(clim_fb["sources_unavailable"])
+
+    st = fast.execute(owner, ConversationActionCall("st-part", SMART_HOME_LIVE.name, {"operation": "read_status", "domain": "light", "state": "on"})).output
+    assert st["status"] == "partial"
+    assert st["completeness"] == "partial"
+    assert st["matching_state_count"] == 0
+    assert st["unknown_count"] == 1
+    assert st["sources_checked"] == ["Bureaulamp"]
+    assert st["sources_unavailable"] == ["hal lamp"]
+    assert "light.hal_lamp" not in json.dumps(st["sources_unavailable"])
+
+    pres = fast.execute(owner, ConversationActionCall("pr-part", SMART_HOME_LIVE.name, {"operation": "read_presence"})).output
+    assert pres["status"] == "partial"
+    assert pres["completeness"] == "partial"
+    assert pres["home_indications"] == 1
+    assert pres["unknown_indications"] == 1
+    assert "person." not in json.dumps(pres)

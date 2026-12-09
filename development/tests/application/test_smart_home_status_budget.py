@@ -60,7 +60,7 @@ def test_status_read_formats_only_visible_results(monkeypatch):
             worker.join(3)
 
     output = receipt.output
-    assert requests == ["/api/states"] and output["status"] == "verified"
+    assert requests == ["/api/states"] and output["status"] == "partial" and output["completeness"] == "partial"
     assert output["matched_count"] == 620 and output["unknown_count"] == 20
     assert output["matching_state_count"] == 300
     expected = [{"entity_id": f"light.fixture_{i:04d}", "name": f"Lamp {i}",
