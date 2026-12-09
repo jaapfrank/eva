@@ -159,15 +159,72 @@ def test_existing_language_repair_uses_same_provider_with_separate_usage(tmp_pat
     assert len(seen)==len(completed)==2
 
 
-def test_default_and_non_text_routes_do_not_use_optional_provider(tmp_path,monkeypatch):
+def test_default_and_non_interactive_routes_respect_selected_model_across_voice_and_text(tmp_path, monkeypatch):
+    from eva.adapters.model.contracts import ConversationModelError
     from eva.application.conversation import ConversationModelResult
-    baseline,control,identifier=configured(tmp_path,'openai_compatible',lambda request:pytest.fail('unexpected network'))
-    monkeypatch.setattr(baseline,'generate',lambda *args,**kwargs:ConversationModelResult('Bestaande route','baseline'))
-    model=OptionalConversationModel(baseline,control)
-    assert model.generate(replace(_turn(),conversation_id='telegram:default')).provider=='baseline'
-    control.settings.record_check(identifier,ready=True,usage=None);control.settings.select(identifier)
-    assert model.generate(replace(_turn(),conversation_id='voice:unchanged')).provider=='baseline'
-    assert model.generate(replace(_turn(),conversation_id='initiative:unchanged')).provider=='baseline'
+    from eva.application.memory_audience import HouseholdConsentReference, MemoryAudience
+    from eva.application.voice_context import VoiceContext, voice_context
+
+    seen = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append(body)
+        chunk = {'id': 'unified-test', 'object': 'chat.completion.chunk', 'created': 1, 'model': body['model'],
+                 'choices': [{'index': 0, 'delta': {'content': 'Gekozen model antwoordt.'}, 'finish_reason': 'stop'}]}
+        usage = {**chunk, 'choices': [], 'usage': {'prompt_tokens': 12, 'completion_tokens': 4, 'total_tokens': 16}}
+        return httpx2.Response(
+            200,
+            headers={'content-type': 'text/event-stream'},
+            text='data: ' + json.dumps(chunk) + '\n\ndata: ' + json.dumps(usage) + '\n\ndata: [DONE]\n\n',
+        )
+
+    baseline, control, identifier = configured(tmp_path, 'openai_compatible', handler)
+    model = OptionalConversationModel(baseline, control)
+    # Before selecting an optional provider, interactive routes use baseline.
+    with monkeypatch.context() as mp:
+        mp.setattr(baseline, 'generate', lambda *args, **kwargs: ConversationModelResult('Bestaande route', 'baseline'))
+        assert model.generate(replace(_turn(), conversation_id='telegram:default'), _identity(), _memory(), ()).provider == 'baseline'
+        assert model.generate(replace(_turn(), conversation_id='voice:default'), _identity(), _memory(), ()).provider == 'baseline'
+
+    # Once selected, even though baseline has no credentials (auth_file does not exist),
+    # dashboard, Telegram, voice (with and without voice_context) and shared household
+    # all use the SAME selected model.
+    control.settings.record_check(identifier, ready=True, usage=None)
+    control.settings.select(identifier)
+
+    for conv_id in ('dashboard:same-person', 'telegram:same-person', 'voice:same-person', 'household:member:same-person'):
+        res = model.generate(replace(_turn(), conversation_id=conv_id), _identity(), _memory(), ())
+        assert res.provider == 'openai_compatible:test-model'
+        assert res.text == 'Gekozen model antwoordt.'
+
+    ctx = VoiceContext(recent=(), active_work=(), stop=lambda _mid: None, event=lambda _ev: None)
+    with voice_context(ctx):
+        res_vctx = model.generate(replace(_turn(), conversation_id='voice:with-context'), _identity(), _memory(), ())
+        assert res_vctx.provider == 'openai_compatible:test-model'
+
+    hh_audience = MemoryAudience(
+        kind='household',
+        audience_id='household:h1',
+        principal_id='jaap',
+        household_id='h1',
+        household_consent_ref=HouseholdConsentReference(
+            principal_id='jaap', household_id='h1', operation_id='household-consent:test',
+        ),
+    )
+    hh_turn = replace(
+        _turn(),
+        audience=hh_audience,
+        conversation_id='household:h1:conversation:live1',
+        message_id='household:h1:conversation:live1:m1',
+    )
+    res_hh = model.generate(hh_turn, _identity(), _memory(), ())
+    assert res_hh.provider == 'openai_compatible:test-model'
+
+    # Non-interactive background initiative turns remain on baseline (which fails without auth).
+    with pytest.raises(ConversationModelError):
+        model.generate(replace(_turn(), conversation_id='initiative:unchanged'), _identity(), _memory(), ())
+    assert len(seen) == 6
 
 
 def test_unchosen_optional_settings_do_not_create_storage_or_block_default(tmp_path):

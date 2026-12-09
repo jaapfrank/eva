@@ -156,10 +156,18 @@ class OptionalConversationModel:
     def __init__(self, baseline, control):
         self.baseline, self.control = baseline, control
 
+    _INTERACTIVE_CONVERSATION_PREFIXES = (
+        "dashboard:",
+        "telegram:",
+        "whatsapp:",
+        "voice:",
+        "household:",
+    )
+
     def __getattr__(self, name):
-        # Research, initiative, development and status retain the configured
-        # subscription route. Only the explicitly offered private text scope is
-        # selectable here; this is not a second agent or tool executor.
+        # Background initiative, research and development routes retain the
+        # configured subscription route; interactive conversations across text
+        # and voice share the same selected model plug here.
         return getattr(self.baseline, name)
 
     def with_context_archive(self, archive):
@@ -353,21 +361,15 @@ class OptionalConversationModel:
 
     def generate(self, turn, *args, **kwargs):
         import json
-        from eva.application.voice_context import current_voice_context
 
         if (
-            turn.audience.kind != "private_person"
-            or not turn.conversation_id.startswith(
-                ("dashboard:", "telegram:", "whatsapp:", "voice:", "household:")
-            )
+            turn.audience.kind not in ("private_person", "household")
+            or not turn.conversation_id.startswith(self._INTERACTIVE_CONVERSATION_PREFIXES)
         ):
             return self.baseline.generate(turn, *args, **kwargs)
 
-        args, kwargs = self._prepare_household_and_pulse(turn, args, kwargs)
-        if current_voice_context() is not None or not turn.conversation_id.startswith(
-            ("dashboard:", "telegram:", "whatsapp:")
-        ):
-            return self.baseline.generate(turn, *args, **kwargs)
+        if turn.audience.kind == "private_person":
+            args, kwargs = self._prepare_household_and_pulse(turn, args, kwargs)
         state = self.control.settings.read()
         identifier = state["selected_id"]
         sub_candidate = self.control.settings.directory / "subscription-llm-state.json"
