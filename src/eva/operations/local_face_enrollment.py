@@ -139,15 +139,44 @@ class LocalFaceEnrollmentStore:
                 total_active = min(12, len(rows))
                 conn.commit()
             self._chmod_db_files()
+        q_clamped = max(0.0, min(1.0, float(quality)))
         return {
             "ok": True,
             "member_id": str(member["member_id"]),
             "display_name": str(member["display_name"]),
             "role": str(member["role"]),
             "samples": total_active,
-            "quality": round(float(quality), 3),
+            "quality": round(q_clamped, 3),
+            "quality_pct": round(q_clamped * 100),
+            "quality_ppm": round(q_clamped * 1_000_000),
             "cloud_storage": False,
         }
+
+    def inspect_photo_diagnostics(self, image_bytes: bytes) -> dict[str, int]:
+        """Return integer-only image resolution and face detection facts for honest receipts."""
+        from eva.operations.protect_highres_capture import image_dimensions
+
+        w, h = image_dimensions(image_bytes)
+        diag: dict[str, int] = {
+            "image_width_px": w,
+            "image_height_px": h,
+            "faces_detected": 0,
+            "largest_face_area_px": 0,
+            "largest_det_score_pct": 0,
+        }
+        try:
+            engine = get_shared_arcface_engine(self.model_root)
+            if engine is None or not image_bytes:
+                return diag
+            faces = engine.extract_faces(image_bytes, det_thresh=0.35, max_faces=4)
+            diag["faces_detected"] = len(faces)
+            if faces:
+                largest = max(faces, key=lambda f: int(f.get("oppervlak") or 0))
+                diag["largest_face_area_px"] = max(0, int(largest.get("oppervlak") or 0))
+                diag["largest_det_score_pct"] = max(0, min(100, round(float(largest.get("det_score") or 0.0) * 100)))
+        except Exception:
+            pass
+        return diag
 
     def enroll_photo(
         self,
@@ -170,12 +199,16 @@ class LocalFaceEnrollmentStore:
             min(1.0, 0.45 * float(chosen["det_score"]) + 0.30 * float(chosen["sharpness"]) + 0.25 * float(chosen["frontal_pose"])),
             4,
         )
-        return self.enroll_embedding(
+        res = self.enroll_embedding(
             person_or_member_id=person_or_member_id,
             embedding=chosen["embedding"],
             quality=qual,
             default_role=default_role,
         )
+        res["faces_detected"] = len(faces)
+        res["largest_face_area_px"] = max(0, int(chosen.get("oppervlak") or 0))
+        res["largest_det_score_pct"] = max(0, min(100, round(float(chosen.get("det_score") or 0.0) * 100)))
+        return res
 
     def delete_person_faces(self, person_or_member_id: str) -> int:
         clean = (person_or_member_id or "").strip()
