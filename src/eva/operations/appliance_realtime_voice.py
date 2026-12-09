@@ -1208,11 +1208,13 @@ class _CodexWebrtcProcessSession:
     def __init__(
         self, *, session_id: str, proc: subprocess.Popen[str],
         temp_dir: tempfile.TemporaryDirectory[str], bridge_lease: _VoiceBridgeLease | None = None,
+        client_id: str = "",
     ) -> None:
         self.bridge_lease = bridge_lease
         self.session_id = session_id
         self.proc = proc
         self.temp_dir = temp_dir
+        self.client_id = client_id
         self.created_at = time.monotonic()
 
     def revoke_delegation(self) -> None:
@@ -1736,11 +1738,29 @@ class RealtimeVoiceHub:
             session.revoke_delegation()
         return retired
 
-    def _register_codex_session(self, session_id: str, worker: _WarmCodexWorker) -> None:
+    @staticmethod
+    def _clean_client_id(raw: Any) -> str:
+        return re.sub(r"[^a-zA-Z0-9_.-]+", "", str(raw or "").strip())[:64]
+
+    def _register_codex_session(
+        self, session_id: str, worker: _WarmCodexWorker, *, client_id: str | None = None
+    ) -> None:
+        clean_cid = self._clean_client_id(client_id)
         retired: list[_CodexWebrtcProcessSession] = []
         try:
             with self._lock:
                 retired.extend(self._take_expired_unlocked(time.monotonic()))
+                # One active live voice session per logical screen/client: retire any older session
+                # for the same client_id before admitting the replacement.
+                if clean_cid:
+                    same_client = [
+                        sid for sid, sess in self._codex_sessions.items()
+                        if sess.client_id == clean_cid
+                    ]
+                    for old_sid in same_client:
+                        old = self._codex_sessions.pop(old_sid)
+                        old.revoke_delegation()
+                        retired.append(old)
                 # Revoke under the lock before admitting the next session.
                 while len(self._codex_sessions) >= 2:
                     oldest_sid = min(self._codex_sessions, key=lambda k: self._codex_sessions[k].created_at)
@@ -1749,7 +1769,7 @@ class RealtimeVoiceHub:
                     retired.append(old)
                 self._codex_sessions[session_id] = _CodexWebrtcProcessSession(
                     session_id=session_id, proc=worker.proc, temp_dir=worker.temp_dir,
-                    bridge_lease=worker.bridge_lease,
+                    bridge_lease=worker.bridge_lease, client_id=clean_cid,
                 )
                 if worker.bridge_lease is not None:
                     try:
@@ -2030,6 +2050,7 @@ class RealtimeVoiceHub:
         codex_lease_path: Path,
         codex_fallback_auth_path: Path | None = None,
         noise_reduction: str | None = None,
+        client_id: str | None = None,
     ) -> dict[str, Any]:
         """Exchange browser WebRTC SDP offer for remote SDP answer using OpenAI Realtime API or ChatGPT/Codex OAuth."""
         if not offer_sdp or not offer_sdp.lstrip().startswith("v=0") or len(offer_sdp) > 131_072:
@@ -2137,6 +2158,7 @@ class RealtimeVoiceHub:
                 session_update_payload=None,
                 codex_lease_path=codex_lease_path,
                 codex_fallback_auth_path=codex_fallback_auth_path,
+                client_id=client_id,
             )
 
         raise RuntimeError(
@@ -2197,6 +2219,7 @@ class RealtimeVoiceHub:
         session_update_payload: dict[str, Any] | None,
         codex_lease_path: Path,
         codex_fallback_auth_path: Path | None = None,
+        client_id: str | None = None,
     ) -> dict[str, Any]:
         access_token, account_id = self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)
         if not access_token or not account_id:
@@ -2232,6 +2255,7 @@ class RealtimeVoiceHub:
             worker = self._spawn_warm_codex_worker(
                 codex_lease_path=codex_lease_path,
                 codex_fallback_auth_path=codex_fallback_auth_path,
+                client_id=client_id,
             )
 
         from queue import Empty
@@ -2315,7 +2339,7 @@ class RealtimeVoiceHub:
             # Switch back to drain-only mode (worker's _reader_loop keeps answering auth refresh during the call!)
             worker.set_capturing(False)
 
-            self._register_codex_session(session_id, worker)
+            self._register_codex_session(session_id, worker, client_id=client_id)
 
             # Replenish at most 1 warm standby worker AFTER SDP answer is ready (avoids CPU contention during handshake)
             self.warm_standby_async(

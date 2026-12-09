@@ -307,23 +307,40 @@
   // Continuously verify who is speaking on the shared wall mic during a live call (paused while Eva speaks).
   window.createEvaLiveSpeakerMonitor = function createEvaLiveSpeakerMonitor(stream, opts) {
     let ctx = null;
+    let ownsCtx = false;
+    let clonedStream = null;
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC || !stream) return null;
       const cfg = opts || {};
-      ctx = new AC();
-      const src = ctx.createMediaStreamSource(stream);
+      if (cfg.ctx) {
+        ctx = cfg.ctx;
+      } else {
+        ctx = new AC();
+        ownsCtx = true;
+      }
+      let captureStream = stream;
+      if (cfg.cloneTrack) {
+        const rawTrack = stream.getAudioTracks && stream.getAudioTracks()[0];
+        if (rawTrack && typeof rawTrack.clone === 'function') {
+          clonedStream = new MediaStream([rawTrack.clone()]);
+          captureStream = clonedStream;
+        }
+      }
+      const src = ctx.createMediaStreamSource(captureStream);
       const sp = ctx.createScriptProcessor(2048, 1, 1);
       const zeroGain = ctx.createGain();
       zeroGain.gain.value = 0;
       const PCM_RATE = 16000;
       const sourceRate = ctx.sampleRate || PCM_RATE;
+      const minIntervalMs = typeof cfg.minIntervalMs === 'number' ? cfg.minIntervalMs : 2500;
       let chunks = [];
       let totalSamples = 0;
       let activeFrames = 0;
       let silenceFrames = 0;
       let stopped = false;
       let inFlight = false;
+      let pendingPromise = null;
       let activeAbort = null;
       let lastSentAt = 0;
       let windowLeft = sourceRate;
@@ -333,42 +350,75 @@
       let sumSq = 0;
 
       const flush = (force) => {
+        const paused = typeof cfg.isPaused === 'function' && cfg.isPaused();
+        const allowCheck = typeof cfg.shouldCheck !== 'function' || cfg.shouldCheck();
+        if (stopped || !allowCheck) return null;
+        if (inFlight) return pendingPromise;
         const minSamples = force ? 6800 : 12000;
-        if (stopped || inFlight || totalSamples < minSamples || activeFrames < 8) {
+        if (totalSamples < minSamples || (!force && activeFrames < 8) || (force && activeFrames < 4)) {
+          if (force && !paused && Date.now() - lastSentAt > 2200 && typeof cfg.onNoSample === 'function') {
+            cfg.onNoSample();
+          }
           if (!force && silenceFrames >= 16) {
             chunks = []; totalSamples = 0; activeFrames = 0;
           }
-          return;
+          return pendingPromise;
         }
-        if (!force && Date.now() - lastSentAt < 2500) return;
+        if (!force && Date.now() - lastSentAt < minIntervalMs) return pendingPromise;
         const b64 = pcm16ChunksToBase64(chunks, totalSamples);
         chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0;
         inFlight = true;
         lastSentAt = Date.now();
         const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
         activeAbort = ctrl;
-        fetch('/internal/v1/appliance/living/voice-check', {
+        const reqPromise = fetch('/internal/v1/appliance/living/voice-check', {
           method: 'POST',
           credentials: 'same-origin',
           signal: ctrl ? ctrl.signal : undefined,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ audio_pcm_b64: b64, client_id: cfg.clientId || '' })
-        }).then((r) => (r.ok ? r.json() : null)).then((d) => {
-          if (!stopped && d && d.match && typeof cfg.onMatch === 'function') cfg.onMatch(d.match);
-        }).catch(() => {}).finally(() => {
+        }).then(async (r) => {
+          if (stopped) return;
+          if (!r.ok) {
+            if (typeof cfg.onCheckError === 'function') cfg.onCheckError('check_failed', r.status);
+            return;
+          }
+          const d = await r.json().catch(() => null);
+          if (stopped) return;
+          if (!d || !d.match) {
+            if (typeof cfg.onCheckError === 'function') cfg.onCheckError('check_failed', 0);
+            return;
+          }
+          if (typeof cfg.onMatch === 'function') cfg.onMatch(d.match);
+        }).catch(() => {
+          if (!stopped && typeof cfg.onCheckError === 'function') cfg.onCheckError('check_failed', 0);
+        }).finally(() => {
           if (activeAbort === ctrl) activeAbort = null;
           inFlight = false;
+          if (pendingPromise === reqPromise) pendingPromise = null;
         });
+        pendingPromise = reqPromise;
+        return reqPromise;
       };
 
       sp.onaudioprocess = (ev) => {
         if (stopped) return;
-        if (typeof cfg.isPaused === 'function' && cfg.isPaused()) {
+        if (typeof cfg.onAudioFrame === 'function') cfg.onAudioFrame();
+        const inp = ev.inputBuffer.getChannelData(0);
+        if (typeof cfg.onRms === 'function') {
+          let bufSq = 0;
+          for (let i = 0; i < inp.length; i += 4) bufSq += inp[i] * inp[i];
+          cfg.onRms(Math.sqrt(bufSq / Math.max(1, inp.length / 4)));
+        }
+        const needPcmCb = typeof cfg.onPcm16Chunk === 'function';
+        const paused = typeof cfg.isPaused === 'function' && cfg.isPaused();
+        const allowCheck = typeof cfg.shouldCheck !== 'function' || cfg.shouldCheck();
+        if ((paused || !allowCheck) && !needPcmCb) {
           chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0;
           count = 0; sumSq = 0; windowLeft = sourceRate; weighted = 0;
           return;
         }
-        for (const value of ev.inputBuffer.getChannelData(0)) {
+        for (const value of inp) {
           let remaining = PCM_RATE;
           while (remaining > 0) {
             const weight = Math.min(remaining, windowLeft);
@@ -383,18 +433,23 @@
             sumSq += s * s;
             if (count === 320) {
               const rms = Math.sqrt(sumSq / 320);
-              if (rms > 0.015) {
-                activeFrames++;
-                silenceFrames = 0;
-                if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
-              } else if (totalSamples > 0) {
-                silenceFrames++;
-                if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
+              if (needPcmCb) cfg.onPcm16Chunk(frame, rms);
+              if (!paused && allowCheck) {
+                if (rms > 0.015) {
+                  activeFrames++;
+                  silenceFrames = 0;
+                  if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
+                } else if (totalSamples > 0) {
+                  silenceFrames++;
+                  if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
+                }
+              } else {
+                chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0;
               }
               frame = new Int16Array(320);
               count = 0;
               sumSq = 0;
-              if (totalSamples >= 12000 && (silenceFrames >= 10 || totalSamples >= 24000)) {
+              if (!paused && allowCheck && totalSamples >= 12000 && (silenceFrames >= 10 || totalSamples >= 24000)) {
                 flush(false);
               }
             }
@@ -406,7 +461,7 @@
       sp.connect(zeroGain);
       zeroGain.connect(ctx.destination);
       return {
-        flush() { flush(true); },
+        flush(force) { return flush(force !== false); },
         stop() {
           if (stopped) return;
           stopped = true;
@@ -415,11 +470,16 @@
           try { sp.disconnect(); } catch (_e) {}
           try { src.disconnect(); } catch (_e) {}
           try { zeroGain.disconnect(); } catch (_e) {}
-          try { ctx.close(); } catch (_e) {}
+          if (clonedStream) {
+            try { clonedStream.getTracks().forEach((t) => t.stop()); } catch (_e) {}
+            clonedStream = null;
+          }
+          if (ownsCtx) { try { ctx.close(); } catch (_e) {} }
         }
       };
     } catch (_e) {
-      if (ctx) { try { ctx.close(); } catch (_c) {} }
+      if (clonedStream) { try { clonedStream.getTracks().forEach((t) => t.stop()); } catch (_c) {} }
+      if (ownsCtx && ctx) { try { ctx.close(); } catch (_c) {} }
       return null;
     }
   };
@@ -430,5 +490,191 @@
     try {
       audioEl.volume = (mode === 'tts') ? 0.68 : 1.0;
     } catch (_e) {}
+  };
+
+  // One shared screen client_id across /wand and 3D Stage so switching views stays one logical screen;
+  // Pocket phones keep an isolated pocket_* client_id.
+  window.getEvaVoiceClientId = function getEvaVoiceClientId(mode) {
+    const isPocket = mode === 'pocket';
+    const key = isPocket ? 'eva_pocket_client_id' : 'eva_display_client_id';
+    const prefix = isPocket ? 'pocket' : 'display';
+    try {
+      const existing = sessionStorage.getItem(key);
+      if (existing && existing.startsWith(prefix + '_')) return existing;
+      const fresh = `${prefix}_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
+      sessionStorage.setItem(key, fresh);
+      return fresh;
+    } catch (_e) {
+      return `${prefix}_${Math.random().toString(36).slice(2, 10)}`;
+    }
+  };
+
+  // Shared WebRTC ICE gathering + SDP negotiation against Eva's single realtime endpoint.
+  window.evaNegotiateWebrtcOffer = async function evaNegotiateWebrtcOffer(pc, opts) {
+    const cfg = opts || {};
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    if (pc.iceGatheringState !== 'complete') {
+      const srflxDelayMs = typeof cfg.srflxDelayMs === 'number' ? cfg.srflxDelayMs : 60;
+      const hostDelayMs = typeof cfg.hostDelayMs === 'number' ? cfg.hostDelayMs : 450;
+      const maxWaitMs = typeof cfg.maxWaitMs === 'number' ? cfg.maxWaitMs : 1100;
+      await new Promise((resolve) => {
+        let done = false;
+        let hostTmr = null;
+        let srflxTmr = null;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(hardTmr);
+          if (hostTmr) clearTimeout(hostTmr);
+          if (srflxTmr) clearTimeout(srflxTmr);
+          pc.removeEventListener('icegatheringstatechange', onGather);
+          pc.removeEventListener('icecandidate', onCand);
+          resolve();
+        };
+        const onGather = () => { if (pc.iceGatheringState === 'complete') finish(); };
+        const onCand = (ev) => {
+          if (!ev.candidate) { finish(); return; }
+          const c = ev.candidate.candidate || '';
+          if (c.indexOf('typ srflx') !== -1) {
+            if (srflxDelayMs <= 0) finish();
+            else if (!srflxTmr) srflxTmr = setTimeout(finish, srflxDelayMs);
+          } else if (c && !hostTmr) {
+            hostTmr = setTimeout(finish, hostDelayMs);
+          }
+        };
+        const hardTmr = setTimeout(finish, maxWaitMs);
+        pc.addEventListener('icegatheringstatechange', onGather);
+        pc.addEventListener('icecandidate', onCand);
+      });
+    }
+    const payload = {
+      offer_sdp: (pc.localDescription && pc.localDescription.sdp) || offer.sdp,
+      client_id: cfg.clientId || '',
+      for_live_call: cfg.forLiveCall !== false
+    };
+    if (cfg.model) payload.model = cfg.model;
+    if (cfg.voice) payload.voice = cfg.voice;
+    const res = await fetch(cfg.endpoint || '/internal/v1/appliance/living/realtime/webrtc', {
+      method: 'POST',
+      credentials: 'same-origin',
+      signal: cfg.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: Boolean(res.ok && data && data.answer_sdp), status: res.status, data };
+  };
+
+  window.evaStopRealtimeSession = function evaStopRealtimeSession(sessionId, useKeepalive) {
+    if (!sessionId) return;
+    const body = JSON.stringify({ session_id: sessionId });
+    if (useKeepalive && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      try {
+        navigator.sendBeacon(
+          '/internal/v1/appliance/living/realtime/stop',
+          new Blob([body], { type: 'application/json' })
+        );
+      } catch (_e) {}
+    }
+    fetch('/internal/v1/appliance/living/realtime/stop', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      keepalive: Boolean(useKeepalive)
+    }).catch(() => {});
+  };
+
+  window.evaSendSpeakerContextNote = function evaSendSpeakerContextNote(dc, protocol, noteText, ws) {
+    if (!noteText) return false;
+    if (dc && dc.readyState === 'open') {
+      if (protocol === 'codex_v3') {
+        dc.send(JSON.stringify({
+          type: 'session.context.append',
+          channel: 'commentary',
+          content: [{ type: 'input_text', text: noteText }]
+        }));
+      } else {
+        dc.send(JSON.stringify({
+          type: 'conversation.item.create',
+          item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: noteText }] }
+        }));
+      }
+      return true;
+    }
+    if (ws && typeof WebSocket !== 'undefined' && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'text', text: noteText }));
+      return true;
+    }
+    return false;
+  };
+
+  // Same-origin cross-frame voice bridge so switching between /wand and 3D overlay controls
+  // the single active parent voice session instead of opening a second WebRTC call.
+  window.createEvaVoicePeerBridge = function createEvaVoicePeerBridge(opts) {
+    const cfg = opts || {};
+    const CHANNEL = 'eva_voice_bridge_v1';
+    const isEmbedded = Boolean(cfg.embedded && window.parent && window.parent !== window);
+    const targetOrigin = (window.location && window.location.origin) || '';
+    const postSafe = (win, payload) => {
+      if (!win || !targetOrigin || targetOrigin === 'null') return false;
+      try {
+        win.postMessage(Object.assign({ channel: CHANNEL }, payload), targetOrigin);
+        return true;
+      } catch (_e) {
+        return false;
+      }
+    };
+    const pushState = (overrideState) => {
+      if (isEmbedded) return false;
+      const ifr = typeof cfg.getIframe === 'function' ? cfg.getIframe() : null;
+      const childWin = ifr && ifr.contentWindow;
+      if (!childWin) return false;
+      const st = overrideState || (typeof cfg.getState === 'function' ? cfg.getState() : null) || {};
+      return postSafe(childWin, {
+        type: 'state',
+        active: Boolean(st.active),
+        statusText: String(st.statusText || ''),
+        speakerText: String(st.speakerText || ''),
+        speakerTitle: String(st.speakerTitle || '')
+      });
+    };
+    const onMessage = (ev) => {
+      if (!ev || ev.origin !== targetOrigin || !ev.data || ev.data.channel !== CHANNEL) return;
+      if (isEmbedded) {
+        if (ev.source !== window.parent) return;
+        if (ev.data.type === 'state' && typeof cfg.onState === 'function') {
+          cfg.onState({
+            active: Boolean(ev.data.active),
+            statusText: String(ev.data.statusText || ''),
+            speakerText: String(ev.data.speakerText || ''),
+            speakerTitle: String(ev.data.speakerTitle || '')
+          });
+        }
+        return;
+      }
+      const ifr = typeof cfg.getIframe === 'function' ? cfg.getIframe() : null;
+      if (!ifr || !ifr.contentWindow || ev.source !== ifr.contentWindow) return;
+      if (ev.data.type === 'query') {
+        pushState();
+      } else if (ev.data.type === 'toggle' && typeof cfg.onToggle === 'function') {
+        cfg.onToggle();
+      } else if (ev.data.type === 'stop' && typeof cfg.onStop === 'function') {
+        cfg.onStop();
+      }
+    };
+    window.addEventListener('message', onMessage);
+    if (isEmbedded) {
+      postSafe(window.parent, { type: 'query' });
+    }
+    return {
+      isEmbedded,
+      pushState,
+      requestToggle() { return isEmbedded && postSafe(window.parent, { type: 'toggle' }); },
+      requestStop() { return isEmbedded && postSafe(window.parent, { type: 'stop' }); },
+      query() { return isEmbedded && postSafe(window.parent, { type: 'query' }); },
+      destroy() { window.removeEventListener('message', onMessage); }
+    };
   };
 })();

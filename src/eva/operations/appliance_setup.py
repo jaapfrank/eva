@@ -8168,13 +8168,9 @@ class ApplianceSetupService:
         lease_path = self.runtime_root / "model-lease" / "auth.json"
         try:
             response = self._realtime_hub.negotiate_openai_or_codex_webrtc(
-                offer_sdp=offer_sdp,
-                model=req_model,
-                voice=req_voice,
-                stage_snapshot=snap,
-                openai_api_key=self._find_realtime_api_key("openai"),
-                codex_lease_path=lease_path,
-                codex_fallback_auth_path=self.codex_auth_file,
+                offer_sdp=offer_sdp, model=req_model, voice=req_voice, stage_snapshot=snap,
+                openai_api_key=self._find_realtime_api_key("openai"), codex_lease_path=lease_path,
+                codex_fallback_auth_path=self.codex_auth_file, client_id=str(payload.get("client_id") or "").strip() or None,
             )
             if bool(payload.get("for_live_call", True)):
                 bind_live_call_client(self, session_id=str(response.get("session_id") or "") or None, client_id=payload.get("client_id"))
