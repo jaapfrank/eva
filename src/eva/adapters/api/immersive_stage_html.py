@@ -2328,8 +2328,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 : { fout: visRes.detail || 'Kon camerabeeld niet ophalen.' };
             } else {
               const verzoek = String(args.verzoek || '').trim() || 'Kijk even in huis';
-              if (sess?.pendingBioCheckPromise) {
-                await Promise.race([sess.pendingBioCheckPromise, new Promise(r => setTimeout(r, 350))]);
+              const bioWait = sess?.pendingBioCheckPromise || sess?.speakerMon?.getPendingPromise?.();
+              if (bioWait) {
+                await Promise.race([bioWait, new Promise(r => setTimeout(r, 350))]);
               }
               const activeSp = sess?.currentSpeakerMatch || (window._lastEvaSpeakerMatch && (Date.now() - window._lastEvaSpeakerMatch.at < 28000) ? window._lastEvaSpeakerMatch.match : null);
               const r = await fetch('/internal/v1/appliance/living/turn', {
@@ -3240,6 +3241,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       liveCallSession = null;
       ttsSpeaking = false;
       if ($('btn-mic')) $('btn-mic').style.boxShadow = '';
+      if ($('hud-speaker-pill')) { $('hud-speaker-pill').hidden = true; $('hud-speaker-pill').textContent = ''; $('hud-speaker-pill').title = ''; }
       syncLiveCallUi(reasonMsg);
       const audioEl = $('rt-remote-audio');
       if (audioEl) {
@@ -3251,7 +3253,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         if (sess.connectTimer) clearTimeout(sess.connectTimer);
         if (sess.bioTimer) clearInterval(sess.bioTimer);
         if (sess.bioDiagnosticTimer) clearTimeout(sess.bioDiagnosticTimer);
-        if (isPocketMode && $('hud-speaker-pill')) $('hud-speaker-pill').hidden = true;
         if (sess.hybridSr) {
           try {
             sess.hybridSr.onend = null;
@@ -3488,6 +3489,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           onPcm16Chunk: (int16, rms) => {
             if (sess.onPcm16Chunk) sess.onPcm16Chunk(int16, rms);
           },
+          hasPcmConsumer: () => Boolean(sess.onPcm16Chunk),
           onNoSample: () => showPocketSpeakerDiagnostic(sess, 'no_sample'),
           onCheckError: (reason, status) => showPocketSpeakerDiagnostic(sess, reason, status),
           onMatch: (sp) => {
@@ -3629,21 +3631,21 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         let speechChunks = [];
         let speechSamples = 0;
         let inSpeech = false;
-        let silenceFrames = 0;
         let noiseFloor = 0.008;
         let sttBusy = false;
-
+        let preRollSamples = 0;
+        let silenceSamples = 0;
         sess.onPcm16Chunk = (int16, rms) => {
           if (liveCallSession !== sess || !sess.voskFallbackActive) return;
           if (ttsSpeaking || turnBusy) {
             inSpeech = false;
             speechChunks = [];
             speechSamples = 0;
-            silenceFrames = 0;
+            silenceSamples = 0;
             return;
           }
           if (!inSpeech) {
-            noiseFloor = noiseFloor * 0.96 + Math.min(rms, 0.045) * 0.04;
+            noiseFloor = noiseFloor * 0.99 + Math.min(rms, 0.045) * 0.01;
           }
           const threshold = Math.max(0.014, noiseFloor * 2.5);
           if (rms > threshold) {
@@ -3651,30 +3653,35 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             if (!inSpeech) {
               inSpeech = true;
               speechChunks = [...preRoll];
-              speechSamples = speechChunks.reduce((acc, c) => acc + c.length, 0);
+              speechSamples = preRollSamples;
+              preRoll = [];
+              preRollSamples = 0;
               $('eva-subtitle').textContent = '🟢 Eva luistert…';
             }
-            silenceFrames = 0;
+            silenceSamples = 0;
             speechChunks.push(int16);
             speechSamples += int16.length;
           } else if (inSpeech) {
             touchConversationActivity();
             speechChunks.push(int16);
             speechSamples += int16.length;
-            silenceFrames += 1;
+            silenceSamples += int16.length;
           } else {
             preRoll.push(int16);
-            if (preRoll.length > 4) preRoll.shift();
+            preRollSamples += int16.length;
+            while (preRollSamples > 6400 && preRoll.length > 1) {
+              preRollSamples -= preRoll.shift().length;
+            }
           }
 
-          // Commit spoken Dutch phrase after ~0.55s silence (5 frames @ 4096/48kHz) or max 8s
-          if (inSpeech && (silenceFrames >= 5 || speechSamples >= 128000)) {
+          // Commit spoken Dutch phrase after ~0.55s silence (8800 samples @ 16kHz) or max 8s
+          if (inSpeech && (silenceSamples >= 8800 || speechSamples >= 128000)) {
             const captured = speechChunks;
             const totalSmp = speechSamples;
             inSpeech = false;
             speechChunks = [];
             speechSamples = 0;
-            silenceFrames = 0;
+            silenceSamples = 0;
             if (!sttBusy && totalSmp >= 5600) {
               sttBusy = true;
               sess.sttBusy = true;

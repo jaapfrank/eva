@@ -2255,7 +2255,6 @@ class RealtimeVoiceHub:
             worker = self._spawn_warm_codex_worker(
                 codex_lease_path=codex_lease_path,
                 codex_fallback_auth_path=codex_fallback_auth_path,
-                client_id=client_id,
             )
 
         from queue import Empty

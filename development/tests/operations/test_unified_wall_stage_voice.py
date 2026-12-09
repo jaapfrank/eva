@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import inspect
+import json
+from queue import SimpleQueue
 import shutil
 import subprocess
 import tempfile
@@ -88,7 +91,92 @@ def test_realtime_hub_replaces_existing_session_for_same_client_id(tmp_path: Pat
         hub._register_codex_session("sid_other_3", w3, client_id="display_other7")  # type: ignore[arg-type]
         assert set(hub._codex_sessions) == {"sid_pocket_1", "sid_other_3"}
         assert w2.bridge_lease.revoked is True
+        assert w2.proc.terminated is True
         assert w_pocket.bridge_lease.revoked is False
+    finally:
+        hub.close_all()
+
+
+def test_realtime_hub_empty_client_id_and_sanitization(tmp_path: Path) -> None:
+    hub = RealtimeVoiceHub(tmp_path)
+    try:
+        assert hub._clean_client_id("  disp!lay@ 123/abc  ") == "display123abc"
+        assert len(hub._clean_client_id("a" * 100)) == 64
+
+        w1, w2 = _FakeWarmWorker(), _FakeWarmWorker()
+        hub._register_codex_session("sid_anon_1", w1, client_id=None)  # type: ignore[arg-type]
+        hub._register_codex_session("sid_anon_2", w2, client_id="")  # type: ignore[arg-type]
+        # Empty/None client_id never falsely retires another anonymous session below cap 2.
+        assert set(hub._codex_sessions) == {"sid_anon_1", "sid_anon_2"}
+        assert not w1.bridge_lease.revoked
+    finally:
+        hub.close_all()
+
+
+def test_negotiate_codex_oauth_webrtc_cold_start_respects_spawn_signature(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hub = RealtimeVoiceHub(tmp_path)
+    lease = tmp_path / "auth.json"
+    lease.write_text(json.dumps({"access_token": "tok_test", "account_id": "acc_test"}), encoding="utf-8")
+
+    spawn_sig = inspect.signature(hub._spawn_warm_codex_worker)
+    spawn_calls: list[dict[str, Any]] = []
+
+    class _FakeColdWorker(_FakeWarmWorker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.thread_id = "thr_cold_1"
+            self.seq = 0
+            self.inbox: SimpleQueue[dict[str, Any] | None] = SimpleQueue()
+
+        def set_capturing(self, capturing: bool) -> None:
+            _ = capturing
+
+        def send_obj(self, payload: dict[str, Any]) -> None:
+            if payload.get("method") == "thread/realtime/start":
+                self.inbox.put({
+                    "method": "thread/realtime/sdp",
+                    "params": {"threadId": self.thread_id, "sdp": "v=0\r\ncold-answer\r\n"},
+                })
+
+        def wait_for_rpc_id(self, rpc_id: int, timeout_s: float = 8.0) -> dict[str, Any]:
+            _ = (rpc_id, timeout_s)
+            return {}
+
+        def close(self) -> None:
+            self.temp_dir.cleanup()
+
+    def _fake_spawn(*args: Any, **kwargs: Any) -> _FakeColdWorker:
+        # Enforce the exact real _spawn_warm_codex_worker signature!
+        spawn_sig.bind(*args, **kwargs)
+        spawn_calls.append(kwargs)
+        return _FakeColdWorker()
+
+    monkeypatch.setattr(hub, "_spawn_warm_codex_worker", _fake_spawn)
+    monkeypatch.setattr(hub, "warm_standby_async", lambda *a, **kw: None)
+    try:
+        res1 = hub._negotiate_codex_oauth_webrtc(
+            offer_sdp="v=0\r\noffer1",
+            requested_model="gpt-realtime-2.1",
+            voice="juniper",
+            instructions="Test",
+            session_update_payload=None,
+            codex_lease_path=lease,
+            client_id="display_cold1",
+        )
+        res2 = hub._negotiate_codex_oauth_webrtc(
+            offer_sdp="v=0\r\noffer2",
+            requested_model="gpt-realtime-2.1",
+            voice="juniper",
+            instructions="Test",
+            session_update_payload=None,
+            codex_lease_path=lease,
+            client_id="display_cold1",
+        )
+        assert res1["ok"] is True and res2["ok"] is True
+        assert len(spawn_calls) == 2
+        assert list(hub._codex_sessions) == [res2["session_id"]]
     finally:
         hub.close_all()
 
@@ -165,10 +253,19 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
 
     const hostWin = makeWindow('https://eva.local:8766', null);
     const childWin = makeWindow('https://eva.local:8766', hostWin);
+    const opaqueWin = makeWindow('null', hostWin);
     const fetchCalls = [];
     const beaconCalls = [];
+    let beaconShouldSucceed = true;
     const makeFetch = () => async (url, init) => {
       fetchCalls.push({ url, init });
+      if (url.endsWith('/voice-check')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ match: { status: 'household_voice_candidate', display_name: 'TestLid', similarity_pct: 91 } })
+        };
+      }
       return {
         ok: true,
         status: 200,
@@ -182,8 +279,10 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
         sessionStorage: sharedStorage,
         WebSocket: { OPEN: 1 },
         Blob: class FakeBlob { constructor(parts, opts) { this.parts = parts; this.opts = opts; } },
-        navigator: { sendBeacon: (url, blob) => { beaconCalls.push({ url, blob }); return true; } },
+        MediaStream: class FakeMediaStream { constructor(tracks) { this._tracks = tracks; } getAudioTracks() { return this._tracks; } getTracks() { return this._tracks; } },
+        navigator: { sendBeacon: (url, blob) => { beaconCalls.push({ url, blob }); return beaconShouldSucceed; } },
         fetch: makeFetch(),
+        btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
         setTimeout, clearTimeout,
         console
       };
@@ -193,6 +292,7 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
 
     runInWindow(hostWin);
     runInWindow(childWin);
+    runInWindow(opaqueWin);
 
     // 1. Shared display client_id across /wand & 3D Stage; isolated pocket client_id
     const wandId = hostWin.getEvaVoiceClientId('display');
@@ -230,10 +330,14 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
     assert.equal(childStates[0].active, true);
     assert.equal(childStates[0].speakerText, '🎙️ Jaap (89%)');
 
-    // Untrusted origin or wrong source must be ignored
+    // Untrusted origin, opaque 'null' origin, or wrong source must be ignored
     hostWin._dispatchMessage({ origin: 'https://evil.example', source: childWin, data: { channel: 'eva_voice_bridge_v1', type: 'toggle' } });
     hostWin._dispatchMessage({ origin: 'https://eva.local:8766', source: {}, data: { channel: 'eva_voice_bridge_v1', type: 'toggle' } });
+    let opaqueReceived = 0;
+    opaqueWin.createEvaVoicePeerBridge({ embedded: true, onState: () => { opaqueReceived += 1; } });
+    opaqueWin._dispatchMessage({ origin: 'null', source: hostWin, data: { channel: 'eva_voice_bridge_v1', type: 'state', active: true } });
     assert.equal(hostToggles, 0);
+    assert.equal(opaqueReceived, 0);
 
     // Embedded child requests toggle -> host toggles single session & pushes updated state
     childBridge.requestToggle();
@@ -275,11 +379,66 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
       assert.equal(body.model, 'gpt-realtime-2.1');
       assert.equal(body.voice, 'juniper');
 
+      // sendBeacon succeeds -> must NOT double-POST via fetch!
+      beaconShouldSucceed = true;
       hostWin.evaStopRealtimeSession('rt_cdx_1', true);
       assert.equal(beaconCalls.length, 1);
       assert.equal(beaconCalls[0].url, '/internal/v1/appliance/living/realtime/stop');
+      assert.equal(fetchCalls.length, 1);
+
+      // sendBeacon fails -> falls back to fetch(keepalive: true)
+      beaconShouldSucceed = false;
+      hostWin.evaStopRealtimeSession('rt_cdx_2', true);
+      assert.equal(fetchCalls.length, 2);
       assert.equal(fetchCalls[1].init.keepalive, true);
       assert.equal(fetchCalls[1].init.credentials, 'same-origin');
+
+      // 4. Shared speaker monitor: borrowed ctx stays open, cloned track stops, getPendingPromise tracks flush
+      let borrowedClosed = false;
+      let clonedStopped = false;
+      let procNode = null;
+      const borrowedCtx = {
+        sampleRate: 16000,
+        destination: {},
+        createMediaStreamSource: () => ({ connect: () => {}, disconnect: () => {} }),
+        createScriptProcessor: () => { procNode = { connect: () => {}, disconnect: () => {}, onaudioprocess: null }; return procNode; },
+        createGain: () => ({ gain: { value: 0 }, connect: () => {}, disconnect: () => {} }),
+        close: () => { borrowedClosed = true; }
+      };
+      hostWin.AudioContext = function FakeAC() { return borrowedCtx; };
+      const fakeStream = {
+        getAudioTracks: () => [{
+          clone: () => ({ stop: () => { clonedStopped = true; } })
+        }]
+      };
+      const matches = [];
+      const pcmFrames = [];
+      let consumerActive = false;
+      const mon = hostWin.createEvaLiveSpeakerMonitor(fakeStream, {
+        ctx: borrowedCtx,
+        cloneTrack: true,
+        clientId: wandId,
+        hasPcmConsumer: () => consumerActive,
+        onPcm16Chunk: (f) => pcmFrames.push(f.length),
+        onMatch: (m) => matches.push(m)
+      });
+      const loudBuf = new Float32Array(8000);
+      for (let i = 0; i < loudBuf.length; i++) loudBuf[i] = 0.25 * Math.sin(i * 0.1);
+      procNode.onaudioprocess({ inputBuffer: { getChannelData: () => loudBuf } });
+      assert.equal(pcmFrames.length, 0); // hasPcmConsumer=false skipped PCM callback
+      consumerActive = true;
+      procNode.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(320) } });
+      assert.equal(pcmFrames.length, 1);
+      assert.equal(pcmFrames[0], 320);
+      const pending = mon.flush(true);
+      assert.ok(pending);
+      assert.equal(mon.getPendingPromise(), pending);
+      await pending;
+      assert.equal(matches.length, 1);
+      assert.equal(matches[0].display_name, 'TestLid');
+      mon.stop();
+      assert.equal(clonedStopped, true);
+      assert.equal(borrowedClosed, false);
     })().catch((err) => { console.error(err); process.exitCode = 1; });
     """
     script = f"const VOICE_JS = {voice_js!r};\n" + harness

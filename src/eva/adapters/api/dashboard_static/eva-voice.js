@@ -410,7 +410,7 @@
           for (let i = 0; i < inp.length; i += 4) bufSq += inp[i] * inp[i];
           cfg.onRms(Math.sqrt(bufSq / Math.max(1, inp.length / 4)));
         }
-        const needPcmCb = typeof cfg.onPcm16Chunk === 'function';
+        const needPcmCb = typeof cfg.onPcm16Chunk === 'function' && (typeof cfg.hasPcmConsumer !== 'function' || cfg.hasPcmConsumer());
         const paused = typeof cfg.isPaused === 'function' && cfg.isPaused();
         const allowCheck = typeof cfg.shouldCheck !== 'function' || cfg.shouldCheck();
         if ((paused || !allowCheck) && !needPcmCb) {
@@ -462,6 +462,7 @@
       zeroGain.connect(ctx.destination);
       return {
         flush(force) { return flush(force !== false); },
+        getPendingPromise() { return pendingPromise; },
         stop() {
           if (stopped) return;
           stopped = true;
@@ -518,19 +519,37 @@
       const srflxDelayMs = typeof cfg.srflxDelayMs === 'number' ? cfg.srflxDelayMs : 60;
       const hostDelayMs = typeof cfg.hostDelayMs === 'number' ? cfg.hostDelayMs : 450;
       const maxWaitMs = typeof cfg.maxWaitMs === 'number' ? cfg.maxWaitMs : 1100;
-      await new Promise((resolve) => {
+      const sig = cfg.signal;
+      if (sig && sig.aborted) {
+        const abortErr = new Error('Aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      await new Promise((resolve, reject) => {
         let done = false;
         let hostTmr = null;
         let srflxTmr = null;
-        const finish = () => {
-          if (done) return;
-          done = true;
+        const cleanup = () => {
           clearTimeout(hardTmr);
           if (hostTmr) clearTimeout(hostTmr);
           if (srflxTmr) clearTimeout(srflxTmr);
           pc.removeEventListener('icegatheringstatechange', onGather);
           pc.removeEventListener('icecandidate', onCand);
+          if (sig && typeof sig.removeEventListener === 'function') sig.removeEventListener('abort', onAbort);
+        };
+        const finish = () => {
+          if (done) return;
+          done = true;
+          cleanup();
           resolve();
+        };
+        const onAbort = () => {
+          if (done) return;
+          done = true;
+          cleanup();
+          const abortErr = new Error('Aborted');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
         };
         const onGather = () => { if (pc.iceGatheringState === 'complete') finish(); };
         const onCand = (ev) => {
@@ -546,6 +565,7 @@
         const hardTmr = setTimeout(finish, maxWaitMs);
         pc.addEventListener('icegatheringstatechange', onGather);
         pc.addEventListener('icecandidate', onCand);
+        if (sig && typeof sig.addEventListener === 'function') sig.addEventListener('abort', onAbort, { once: true });
       });
     }
     const payload = {
@@ -571,10 +591,12 @@
     const body = JSON.stringify({ session_id: sessionId });
     if (useKeepalive && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
       try {
-        navigator.sendBeacon(
+        if (navigator.sendBeacon(
           '/internal/v1/appliance/living/realtime/stop',
           new Blob([body], { type: 'application/json' })
-        );
+        )) {
+          return;
+        }
       } catch (_e) {}
     }
     fetch('/internal/v1/appliance/living/realtime/stop', {
@@ -641,6 +663,7 @@
       });
     };
     const onMessage = (ev) => {
+      if (!targetOrigin || targetOrigin === 'null') return;
       if (!ev || ev.origin !== targetOrigin || !ev.data || ev.data.channel !== CHANNEL) return;
       if (isEmbedded) {
         if (ev.source !== window.parent) return;

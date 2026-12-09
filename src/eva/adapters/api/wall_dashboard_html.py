@@ -2397,7 +2397,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         srflxDelayMs: 0, hostDelayMs: 180, maxWaitMs: 350
       });
       const data = neg.data || {};
-      if (wallLiveSession !== sess) return;
+      if (wallLiveSession !== sess) {
+        if (data.session_id && window.evaStopRealtimeSession) window.evaStopRealtimeSession(data.session_id, false);
+        return;
+      }
       if (!neg.ok) {
         stopWallLiveCall('Kon ChatGPT Live niet openen: ' + (data.detail || neg.status));
         return;
