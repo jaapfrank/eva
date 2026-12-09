@@ -20,8 +20,6 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
-import httpx
-
 _CAMERA_ENTITY_RE = re.compile(r"^camera\.[a-z0-9_]{1,120}$")
 _SAFE_OVERLAY_ID_RE = re.compile(r"^ovl_[a-z0-9]{6,24}$")
 _VALID_KINDS = frozenset({"live_camera", "notice"})
@@ -29,6 +27,8 @@ _STATE_LOCK = threading.Lock()
 _ACTIVE_STREAMS_LOCK = threading.Lock()
 _ACTIVE_STREAMS = 0
 _MAX_CONCURRENT_STREAMS = 3
+_STAT_CACHE_LOCK = threading.Lock()
+_STAT_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any] | None]] = {}
 
 
 def validate_camera_entity_id(entity_id: str) -> str:
@@ -65,13 +65,28 @@ def _atomic_write_private_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _read_overlay_doc(path: Path) -> dict[str, Any] | None:
-    if not path.is_file() or path.is_symlink():
+    key = str(path)
+    try:
+        st = path.stat() if not path.is_symlink() else None
+    except OSError:
+        st = None
+    if st is None:
+        with _STAT_CACHE_LOCK:
+            _STAT_CACHE.pop(key, None)
         return None
+    sig = (st.st_mtime_ns, st.st_ino, st.st_size)
+    with _STAT_CACHE_LOCK:
+        cached = _STAT_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            return dict(cached[1]) if cached[1] is not None else None
     try:
         parsed = json.loads(path.read_text(encoding="utf-8"))
-        return parsed if isinstance(parsed, dict) else None
+        doc = parsed if isinstance(parsed, dict) else None
     except (OSError, ValueError):
-        return None
+        doc = None
+    with _STAT_CACHE_LOCK:
+        _STAT_CACHE[key] = (sig, dict(doc) if doc is not None else None)
+    return doc
 
 
 def show_wall_overlay(
@@ -143,7 +158,10 @@ def dismiss_wall_overlay(
     path = _overlay_state_path(runtime_root)
     with _STATE_LOCK:
         cur = _read_overlay_doc(path)
-        if cur is None:
+        if cur is None or bool(cur.get("dismissed", False)):
+            return {"ok": True, "dismissed": False, "active": False}
+        exp = cur.get("expires_at_epoch")
+        if not isinstance(exp, int) or isinstance(exp, bool) or exp <= now_i:
             return {"ok": True, "dismissed": False, "active": False}
         if clean_id and str(cur.get("overlay_id") or "") != clean_id:
             return {"ok": True, "dismissed": False, "active": True, "overlay_id": str(cur.get("overlay_id") or "")}
@@ -165,7 +183,7 @@ def get_active_wall_overlay(
     if not doc or bool(doc.get("dismissed", False)):
         return None
     expires = doc.get("expires_at_epoch")
-    if not isinstance(expires, int) or expires <= now_i:
+    if not isinstance(expires, int) or isinstance(expires, bool) or expires <= now_i:
         return None
     kind = str(doc.get("kind") or "")
     if kind not in _VALID_KINDS:
@@ -240,6 +258,8 @@ async def open_ha_camera_mjpeg_stream(
 ) -> tuple[str, AsyncIterator[bytes]]:
     """Open a bounded live MJPEG stream from Home Assistant `/api/camera_proxy_stream/<entity>`."""
     global _ACTIVE_STREAMS
+    import httpx
+
     clean_cam = validate_camera_entity_id(entity_id)
     ha_url, token = resolve_ha_connection(runtime_root)
     stream_url = f"{ha_url}/api/camera_proxy_stream/{clean_cam}"
@@ -248,6 +268,17 @@ async def open_ha_camera_mjpeg_stream(
         if _ACTIVE_STREAMS >= _MAX_CONCURRENT_STREAMS:
             raise RuntimeError("Maximaal aantal gelijktijdige live camerastreams bereikt.")
         _ACTIVE_STREAMS += 1
+
+    released = False
+
+    def _release_slot() -> None:
+        nonlocal released
+        global _ACTIVE_STREAMS
+        if released:
+            return
+        released = True
+        with _ACTIVE_STREAMS_LOCK:
+            _ACTIVE_STREAMS = max(0, _ACTIVE_STREAMS - 1)
 
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=connect_timeout, read=25.0, write=5.0, pool=5.0),
@@ -258,32 +289,32 @@ async def open_ha_camera_mjpeg_stream(
         stream_url,
         headers={"Authorization": f"Bearer {token}", "Accept": "multipart/x-mixed-replace,*/*"},
     )
+    entered = False
     try:
         resp = await stream_cm.__aenter__()
+        entered = True
         if resp.status_code != 200:
-            code = resp.status_code
-            await stream_cm.__aexit__(None, None, None)
-            await client.aclose()
-            with _ACTIVE_STREAMS_LOCK:
-                _ACTIVE_STREAMS = max(0, _ACTIVE_STREAMS - 1)
-            raise RuntimeError(f"Home Assistant camerastream gaf HTTP {code} terug voor `{clean_cam}`.")
+            raise RuntimeError(f"Home Assistant camerastream gaf HTTP {resp.status_code} terug voor `{clean_cam}`.")
         content_type = resp.headers.get("content-type", "multipart/x-mixed-replace; boundary=--frameboundary")
         if not (
             content_type.lower().startswith("multipart/x-mixed-replace")
             or content_type.lower().startswith("image/jpeg")
         ):
             content_type = "multipart/x-mixed-replace; boundary=--frameboundary"
-    except Exception:
+    except BaseException:
+        if entered:
+            try:
+                await stream_cm.__aexit__(None, None, None)
+            except BaseException:
+                pass
         try:
             await client.aclose()
-        except Exception:
+        except BaseException:
             pass
-        with _ACTIVE_STREAMS_LOCK:
-            _ACTIVE_STREAMS = max(0, _ACTIVE_STREAMS - 1)
+        _release_slot()
         raise
 
     async def _aiter() -> AsyncIterator[bytes]:
-        global _ACTIVE_STREAMS
         try:
             async for chunk in resp.aiter_bytes(chunk_size=16_384):
                 if chunk:
@@ -292,15 +323,16 @@ async def open_ha_camera_mjpeg_stream(
             return
         finally:
             try:
-                await stream_cm.__aexit__(None, None, None)
-            except Exception:
-                pass
-            try:
-                await client.aclose()
-            except Exception:
-                pass
-            with _ACTIVE_STREAMS_LOCK:
-                _ACTIVE_STREAMS = max(0, _ACTIVE_STREAMS - 1)
+                try:
+                    await stream_cm.__aexit__(None, None, None)
+                except BaseException:
+                    pass
+                try:
+                    await client.aclose()
+                except BaseException:
+                    pass
+            finally:
+                _release_slot()
 
     return content_type, _aiter()
 

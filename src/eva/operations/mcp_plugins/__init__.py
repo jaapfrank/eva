@@ -12,6 +12,7 @@ from eva.operations.mcp_plugins.atelier_and_missions import AtelierMissionsMixin
 from eva.operations.mcp_plugins.browser_tools import BrowserToolsMixin
 from eva.operations.mcp_plugins.common import ensure_private_dir
 from eva.operations.mcp_plugins.engineering_runner import EngineeringRunnerMixin
+from eva.operations.mcp_plugins.extensions_and_pr import ExtensionsAndPrMixin
 from eva.operations.mcp_plugins.family_and_memory import FamilyAndMemoryMixin
 from eva.operations.mcp_plugins.household_tools import HouseholdToolsMixin
 from eva.operations.mcp_plugins.ops_sandbox_tools import OpsSandboxMixin
@@ -34,6 +35,7 @@ class UniversalIntegrationHub(
     AtelierMissionsMixin,
     EngineeringRunnerMixin,
     OpsSandboxMixin,
+    ExtensionsAndPrMixin,
     ScheduledAutomationsMixin,
 ):
     """Lightweight modular hub wiring Eva's pre-LLM vault, household, browser, and sandbox plugins."""

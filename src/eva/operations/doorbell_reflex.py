@@ -81,6 +81,10 @@ class DoorbellReflexController:
         self._last_welcome_by_member: dict[str, float] = {}
         self._courier_followup_active = False
 
+    @property
+    def runtime_root(self) -> Path:
+        return self.mp_dir.parents[1] if (self.mp_dir.name == "model-providers" and len(self.mp_dir.parents) >= 2) else self.mp_dir
+
     @staticmethod
     def is_doorbell_trigger_entity(entity_id: str) -> str | None:
         eid = (entity_id or "").strip().lower()
@@ -654,15 +658,18 @@ def start_doorbell_reflex_daemon_from_env(stop_event: threading.Event) -> thread
                         raw_ns_attrs = new_state_obj.get("attributes")
                         attrs: dict[str, Any] = raw_ns_attrs if isinstance(raw_ns_attrs, dict) else {}
                         # Dispatch to persistent Eva extensions (`/var/lib/eva2-local/extensions/`, #325)
-                        from eva.operations.eva_extensions import dispatch_ha_state_change_to_extensions
+                        from eva.operations.eva_extensions import EvaExtensionManager, dispatch_ha_state_change_to_extensions
 
-                        dispatch_ha_state_change_to_extensions(
-                            ctrl.runtime_root,
-                            entity_id=eid,
-                            old_state=old_s,
-                            new_state=new_s,
-                            attributes=attrs,
-                        )
+                        if EvaExtensionManager(ctrl.runtime_root).has_matching_extension(
+                            entity_id=eid, old_state=old_s, new_state=new_s
+                        ):
+                            threading.Thread(
+                                target=dispatch_ha_state_change_to_extensions,
+                                args=(ctrl.runtime_root,),
+                                kwargs={"entity_id": eid, "old_state": old_s, "new_state": new_s, "attributes": attrs},
+                                daemon=True,
+                                name="eva-extension-dispatch",
+                            ).start()
                         kind = ctrl.classify_trigger_entity(eid)
                         if kind is None or new_s in {"unavailable", "unknown", "off"}:
                             continue

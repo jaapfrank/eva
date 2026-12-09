@@ -38,7 +38,7 @@ _STORE_LOCK = threading.Lock()
 _COOLDOWN_LOCK = threading.Lock()
 _LAST_TRIGGER_MONO: dict[str, float] = {}
 _REG_CACHE_LOCK = threading.Lock()
-_REG_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_REG_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
 
 
 def _utc_now_iso() -> str:
@@ -86,10 +86,11 @@ def validate_trigger(raw: Mapping[str, Any]) -> dict[str, Any]:
     if kind not in _VALID_TRIGGER_KINDS:
         raise ValueError(f"Onbekend triggertype `{kind}`; ondersteund: `ha_state_changed`.")
     pattern = str(raw.get("entity_id") or "").strip().lower()
-    if not _ENTITY_PATTERN_RE.fullmatch(pattern) or pattern.endswith(".*") and pattern.count("*") == len(pattern.split(".", 1)[1]):
-        if not _ENTITY_PATTERN_RE.fullmatch(pattern):
-            raise ValueError("Ongeldige trigger `entity_id`; verwacht `<domein>.<naam_of_patroon>`.")
-        raise ValueError("Te brede wildcard `<domein>.*` geweigerd; specificeer minimaal een deel van de entiteitsnaam.")
+    if not _ENTITY_PATTERN_RE.fullmatch(pattern):
+        raise ValueError("Ongeldige trigger `entity_id`; verwacht `<domein>.<naam_of_patroon>`.")
+    after_dot = pattern.split(".", 1)[1]
+    if not re.search(r"[a-z0-9]", after_dot):
+        raise ValueError("Te brede wildcard geweigerd; specificeer minimaal één letter of cijfer in de entiteitsnaam.")
     to_state = str(raw.get("to_state") or "").strip()[:64]
     raw_ignore = raw.get("ignore_states")
     if isinstance(raw_ignore, list):
@@ -177,7 +178,8 @@ def trigger_matches_event(
     target = str(trigger.get("to_state") or "").strip()
     if target:
         return ns.casefold() == target.casefold()
-    ignore = {str(x).strip().lower() for x in (trigger.get("ignore_states") or _DEFAULT_IGNORE_STATES)}
+    raw_ig = trigger.get("ignore_states")
+    ignore = {str(x).strip().lower() for x in raw_ig} if isinstance(raw_ig, list) else set(_DEFAULT_IGNORE_STATES)
     return ns.lower() not in ignore
 
 
@@ -206,15 +208,16 @@ class EvaExtensionManager:
             with _REG_CACHE_LOCK:
                 _REG_CACHE.pop(key, None)
             return {"contract": "EvaExtensionRegistry/v1", "updated_at": "", "extensions": {}}
+        sig = (st.st_mtime_ns, st.st_ino, st.st_size)
         with _REG_CACHE_LOCK:
             cached = _REG_CACHE.get(key)
-            if cached is not None and cached[0] == st.st_mtime_ns:
+            if cached is not None and cached[0] == sig:
                 return json.loads(json.dumps(cached[1]))
         doc = _read_json_dict(self.registry_file)
         if not doc or not isinstance(doc.get("extensions"), dict):
             return {"contract": "EvaExtensionRegistry/v1", "updated_at": "", "extensions": {}}
         with _REG_CACHE_LOCK:
-            _REG_CACHE[key] = (st.st_mtime_ns, json.loads(json.dumps(doc)))
+            _REG_CACHE[key] = (sig, json.loads(json.dumps(doc)))
         return doc
 
     def _save_registry_unlocked(self, doc: dict[str, Any]) -> None:
@@ -227,7 +230,7 @@ class EvaExtensionManager:
     def _backup_existing_unlocked(self, ext_id: str, existing: Mapping[str, Any]) -> str:
         bdir = self.backups_dir / ext_id
         bdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        bpath = bdir / f"{int(time.time())}_{os.getpid()}.json"
+        bpath = bdir / f"{time.time_ns()}_{os.getpid()}.json"
         _atomic_write_private_json(bpath, existing)
         for old in sorted(bdir.glob("*.json"))[:-10]:
             old.unlink(missing_ok=True)
@@ -270,8 +273,9 @@ class EvaExtensionManager:
         # Dry-run verification: synthetic positive event MUST match, negative event MUST NOT match
         probe_entity = str(sample_entity_id or norm_trigger["entity_id"].replace("*", "sample").replace("?", "1")).strip().lower()
         pos_state = norm_trigger["to_state"] or "2026-12-09T12:00:00Z"
-        pos_ok = trigger_matches_event(norm_trigger, entity_id=probe_entity, old_state="off", new_state=pos_state)
-        neg_off_ok = not trigger_matches_event(norm_trigger, entity_id=probe_entity, old_state=pos_state, new_state="off")
+        neg_state = "on" if pos_state.casefold() == "off" else "off"
+        pos_ok = trigger_matches_event(norm_trigger, entity_id=probe_entity, old_state=neg_state, new_state=pos_state)
+        neg_off_ok = not trigger_matches_event(norm_trigger, entity_id=probe_entity, old_state=pos_state, new_state=neg_state)
         neg_other_ok = not trigger_matches_event(norm_trigger, entity_id="sensor.__eva_unrelated_probe__", old_state="0", new_state="1")
         if not (pos_ok and neg_off_ok and neg_other_ok):
             return {
@@ -345,8 +349,7 @@ class EvaExtensionManager:
     def test_live_now(self, extension_id: str) -> dict[str, Any]:
         ext_id = _slugify_ext_id(extension_id)
         with _STORE_LOCK:
-            doc = self._load_registry_unlocked()
-            rec = doc["extensions"].get(ext_id)
+            rec = self._load_registry_unlocked()["extensions"].get(ext_id)
         if not isinstance(rec, dict):
             return {"ok": False, "message_nl": f"Extensie `{ext_id}` niet gevonden."}
         results = self.execute_actions(list(rec.get("actions") or []), source=f"ext_test:{ext_id}")
@@ -361,8 +364,7 @@ class EvaExtensionManager:
             if not isinstance(rec, dict):
                 return {"ok": False, "message_nl": f"Extensie `{ext_id}` niet gevonden."}
             self._backup_existing_unlocked(ext_id, rec)
-            rec["enabled"] = bool(enabled)
-            rec["updated_at"] = _utc_now_iso()
+            rec["enabled"] = bool(enabled); rec["updated_at"] = _utc_now_iso()
             self._save_registry_unlocked(doc)
         return {"ok": True, "extension": rec, "message_nl": f"Extensie `{ext_id}` is nu {'actief' if enabled else 'gepauzeerd'}."}
 
@@ -379,20 +381,38 @@ class EvaExtensionManager:
 
     def rollback_extension(self, extension_id: str) -> dict[str, Any]:
         ext_id = _slugify_ext_id(extension_id)
-        bdir = self.backups_dir / ext_id
-        backups = sorted(bdir.glob("*.json")) if bdir.is_dir() else []
-        if not backups:
-            return {"ok": False, "message_nl": f"Geen backup beschikbaar om `{ext_id}` terug te draaien."}
-        latest = backups[-1]
-        restored = _read_json_dict(latest)
-        if not restored:
-            return {"ok": False, "message_nl": f"Backup `{latest.name}` voor `{ext_id}` is onleesbaar."}
         with _STORE_LOCK:
+            bdir = self.backups_dir / ext_id
+            backups = sorted(bdir.glob("*.json")) if bdir.is_dir() else []
+            if not backups:
+                return {"ok": False, "message_nl": f"Geen backup beschikbaar om `{ext_id}` terug te draaien."}
+            latest = backups[-1]
+            restored = _read_json_dict(latest)
+            if not restored:
+                return {"ok": False, "message_nl": f"Backup `{latest.name}` voor `{ext_id}` is onleesbaar."}
+            try:
+                restored["trigger"] = validate_trigger(restored.get("trigger") or {})
+                restored["actions"] = validate_actions(restored.get("actions"))
+            except ValueError as exc:
+                return {"ok": False, "message_nl": f"Backup `{latest.name}` is ongeldig: {exc}"}
             doc = self._load_registry_unlocked()
+            if ext_id not in doc["extensions"] and len(doc["extensions"]) >= _MAX_EXTENSIONS:
+                return {"ok": False, "message_nl": f"Maximum aantal extensies ({_MAX_EXTENSIONS}) bereikt."}
+            restored["extension_id"] = ext_id
             restored["updated_at"] = _utc_now_iso()
             doc["extensions"][ext_id] = restored
             self._save_registry_unlocked(doc)
         return {"ok": True, "extension": restored, "restored_from": latest.name, "message_nl": f"Extensie `{ext_id}` teruggezet vanuit backup `{latest.name}`."}
+
+    def has_matching_extension(self, *, entity_id: str, old_state: str, new_state: str) -> bool:
+        with _STORE_LOCK:
+            doc = self._load_registry_unlocked()
+            exts = list(doc["extensions"].values())
+        for v in exts:
+            if isinstance(v, dict) and v.get("enabled") and v.get("verified") and isinstance(v.get("trigger"), dict):
+                if trigger_matches_event(v["trigger"], entity_id=entity_id, old_state=old_state, new_state=new_state):
+                    return True
+        return False
 
     def dispatch_ha_state_change(
         self,
@@ -449,30 +469,17 @@ class EvaExtensionManager:
         return fired
 
 
-def dispatch_ha_state_change_to_extensions(
-    runtime_root: Path,
-    *,
-    entity_id: str,
-    old_state: str,
-    new_state: str,
-    attributes: Mapping[str, Any] | None = None,
-) -> list[dict[str, Any]]:
+def dispatch_ha_state_change_to_extensions(runtime_root: Path, *, entity_id: str, old_state: str, new_state: str, attributes: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     """Fault-isolated entrypoint called by Eva's HA WebSocket listener."""
     try:
-        return EvaExtensionManager(runtime_root).dispatch_ha_state_change(
-            entity_id=entity_id,
-            old_state=old_state,
-            new_state=new_state,
-            attributes=attributes,
-        )
+        def _run_cap(cid: str, params: dict[str, Any]) -> dict[str, Any]:
+            from eva.operations.mcp_plugins import UniversalIntegrationHub
+
+            return UniversalIntegrationHub(runtime_root).handle_capability_tool({"action": "run", "capability_id": cid, "params_json": json.dumps(params, ensure_ascii=False)})
+
+        return EvaExtensionManager(runtime_root, capability_runner=_run_cap).dispatch_ha_state_change(entity_id=entity_id, old_state=old_state, new_state=new_state, attributes=attributes)
     except Exception:
         return []
 
 
-__all__ = [
-    "EvaExtensionManager",
-    "dispatch_ha_state_change_to_extensions",
-    "trigger_matches_event",
-    "validate_actions",
-    "validate_trigger",
-]
+__all__ = ["EvaExtensionManager", "dispatch_ha_state_change_to_extensions", "trigger_matches_event", "validate_actions", "validate_trigger"]

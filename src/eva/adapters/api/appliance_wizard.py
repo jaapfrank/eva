@@ -2509,14 +2509,22 @@ def create_appliance_wizard_app(
         ov = await asyncio.to_thread(get_active_wall_overlay, rt_root)
         return JSONResponse({"ok": True, "overlay": ov}, headers={**_SECURITY_HEADERS, "Cache-Control": "no-store"})
 
+    overlay_sse_active = 0
+    overlay_sse_max = 16
+
     @app.get("/internal/v1/appliance/wall-dashboard/overlay/events")
     async def stream_wall_dashboard_overlay_events(request: Request) -> StreamingResponse:
+        nonlocal overlay_sse_active
         _require_session(request)
+        if overlay_sse_active >= overlay_sse_max:
+            raise HTTPException(status_code=503, detail="Maximaal aantal gelijktijdige overlay-streams bereikt")
+        overlay_sse_active += 1
         from eva.operations.wall_overlay import get_active_wall_overlay
 
         rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
 
         async def _sse():
+            nonlocal overlay_sse_active
             last_sig = "__init__"
             idle_ticks = 0
             try:
@@ -2536,6 +2544,8 @@ def create_appliance_wizard_app(
                     await asyncio.sleep(0.4)
             except asyncio.CancelledError:
                 return
+            finally:
+                overlay_sse_active = max(0, overlay_sse_active - 1)
 
         sse_hdrs = {
             **_SECURITY_HEADERS,

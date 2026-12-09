@@ -265,7 +265,7 @@ def test_aide2_pr_proposal_blocks_protected_paths(forbidden_path: str) -> None:
 
 def test_aide2_pr_proposal_blocks_secrets_and_private_ips() -> None:
     leaks = scan_candidate_for_leaks("src/eva/operations/demo.py", "url = 'https://10.0.20.133/api'\ntok = 'Bearer abcdefghijklmnopqrstuvwxyz1234'")
-    assert any("lan_ip_10_0_20" in item for item in leaks)
+    assert any("rfc1918_lan_ip" in item for item in leaks)
     assert any("bearer_secret" in item for item in leaks)
 
 
@@ -329,3 +329,153 @@ def test_aide2_pr_proposal_isolated_worktree_verification(tmp_path: Path) -> Non
     listed = eng.list_proposals()
     assert listed["count"] == 1
     assert listed["proposals"][0]["proposal_id"] == ok["proposal_id"]
+
+
+def test_review_regressions_extensions_pr_and_doorbell_runtime_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from eva.operations import wall_overlay
+    from eva.operations.doorbell_reflex import DoorbellReflexController
+
+    # 1. DoorbellReflexController.runtime_root property works without AttributeError
+    mp_dir = tmp_path / "work" / "model-providers"
+    mp_dir.mkdir(parents=True)
+    ctrl = DoorbellReflexController(ha_url="http://127.0.0.1:8123", ha_token="tok", mp_dir=mp_dir)
+    assert ctrl.runtime_root == tmp_path
+
+    # 2. Broad wildcards with ?/* only rejected; to_state="off" & ignore_states=[] work; rapid backups don't collide
+    mgr = EvaExtensionManager(tmp_path)
+    for bad_pat in ("binary_sensor.*?", "binary_sensor.?*", "binary_sensor.**"):
+        with pytest.raises(ValueError):
+            mgr.test_and_activate_extension(
+                extension_id="bad_glob",
+                title="bad",
+                description="",
+                trigger={"kind": "ha_state_changed", "entity_id": bad_pat, "to_state": "on"},
+                actions=[{"type": "dismiss_wall_overlay"}],
+            )
+    off_ext = mgr.test_and_activate_extension(
+        extension_id="close_on_off",
+        title="Sluit bij uit",
+        description="Test to_state=off",
+        trigger={"kind": "ha_state_changed", "entity_id": "binary_sensor.door_sensor", "to_state": "off", "ignore_states": []},
+        actions=[{"type": "dismiss_wall_overlay"}],
+    )
+    assert off_ext["ok"] is True
+    assert mgr.has_matching_extension(entity_id="binary_sensor.door_sensor", old_state="on", new_state="off") is True
+    assert mgr.set_enabled("close_on_off", enabled=False)["ok"] is True
+    assert mgr.delete_extension("close_on_off")["ok"] is True
+    backups = sorted((tmp_path / "extensions" / "backups" / "close_on_off").glob("*.json"))
+    assert len(backups) >= 2
+    assert mgr.rollback_extension("close_on_off")["ok"] is True
+
+    # 3. Non-canonical ./ and // bypasses rejected + MCP search/replace path traversal refused before disk read
+    for bypass in (
+        "src/eva/./adapters/credentials/runtime_files.py",
+        "src/eva//application/conversation.py",
+        "src/eva/./operations/appliance_setup.py",
+    ):
+        with pytest.raises(ValueError):
+            normalize_repo_rel_path(bypass)
+
+    hub = UniversalIntegrationHub(tmp_path)
+    trav = dispatch_hub_tool(
+        hub,
+        "aide2_zelfontwikkeling_en_herstel",
+        {
+            "actie": "stel_kern_pr_voor",
+            "doel_pad_of_id": "../../../../etc/passwd",
+            "hypothese_of_doel": "traversal test",
+            "nieuwe_code_of_json": json.dumps({"pad": "../../../../etc/passwd", "zoek": "root", "vervang": "x"}),
+            "test_cases_of_pytest": "",
+            "pas_direct_toe": False,
+        },
+    )
+    assert trav["ok"] is False
+    assert trav["status"] == "protected_boundary_refused"
+
+    # 4. pytest_target constrained to development/tests/*.py & host env secrets NOT exposed to candidate code
+    repo = tmp_path / "repo_sec"
+    (repo / "src" / "eva" / "operations").mkdir(parents=True)
+    (repo / "development" / "tests").mkdir(parents=True)
+    (repo / "src" / "eva" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "src" / "eva" / "operations" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "src" / "eva" / "operations" / "env_probe.py").write_text("OK = True\n", encoding="utf-8")
+    for args in (("init",), ("config", "user.name", "T"), ("config", "user.email", "t@example.com"), ("add", "."), ("commit", "-m", "init")):
+        assert subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False).returncode == 0
+    monkeypatch.setenv("EVA_SENSITIVE_PROBE_KEY", "super_secret_should_not_leak")
+    eng = Aide2CorePrProposalEngine(runtime_root=tmp_path / "rt2", repo_root=repo)
+    bad_pt = eng.propose_core_change(
+        title="Bad pytest target",
+        summary_nl="test",
+        candidate_files={"src/eva/operations/env_probe.py": "OK = True\n"},
+        pytest_target=".",
+        open_pr=False,
+    )
+    assert bad_pt["ok"] is False
+    assert bad_pt["status"] == "invalid_pytest_target"
+    env_chk = eng.propose_core_change(
+        title="Ensure host env secret hidden",
+        summary_nl="test",
+        candidate_files={
+            "src/eva/operations/env_probe.py": "import os\nassert 'EVA_SENSITIVE_PROBE_KEY' not in os.environ\nOK = True\n"
+        },
+        open_pr=False,
+    )
+    assert env_chk["ok"] is True
+
+    # 5. open_ha_camera_mjpeg_stream semaphore restored on HTTP error AND CancelledError (no leak / no double decrement)
+    (tmp_path / "secrets").mkdir(parents=True, exist_ok=True)
+    tok_f = tmp_path / "secrets" / "home-assistant-token"
+    tok_f.write_text("dummy_token", encoding="utf-8")
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_URL", "http://127.0.0.1:18123")
+    monkeypatch.setenv("EVA_HOME_ASSISTANT_TOKEN_FILE", str(tok_f))
+
+    class _FakeResp:
+        def __init__(self, status_code: int) -> None:
+            self.status_code = status_code
+            self.headers = {"content-type": "multipart/x-mixed-replace; boundary=frame"}
+
+        async def aiter_bytes(self, chunk_size: int = 16384):
+            yield b"--frame\r\n"
+            raise asyncio.CancelledError()
+
+    class _FakeStreamCM:
+        def __init__(self, resp: _FakeResp) -> None:
+            self._resp = resp
+
+        async def __aenter__(self) -> _FakeResp:
+            return self._resp
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    class _FakeClient:
+        def __init__(self, status_code: int) -> None:
+            self._code = status_code
+
+        def stream(self, *args: object, **kwargs: object) -> _FakeStreamCM:
+            return _FakeStreamCM(_FakeResp(self._code))
+
+        async def aclose(self) -> None:
+            return None
+
+    import httpx
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: _FakeClient(502))
+    assert wall_overlay._ACTIVE_STREAMS == 0
+    with pytest.raises(RuntimeError):
+        asyncio.run(wall_overlay.open_ha_camera_mjpeg_stream(tmp_path, entity_id="camera.front_doorbell"))
+    assert wall_overlay._ACTIVE_STREAMS == 0
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: _FakeClient(200))
+
+    async def _run_cancel() -> None:
+        _, aiter = await wall_overlay.open_ha_camera_mjpeg_stream(tmp_path, entity_id="camera.front_doorbell")
+        assert wall_overlay._ACTIVE_STREAMS == 1
+        with pytest.raises(asyncio.CancelledError):
+            async for _chunk in aiter:
+                pass
+
+    asyncio.run(_run_cancel())
+    assert wall_overlay._ACTIVE_STREAMS == 0
+

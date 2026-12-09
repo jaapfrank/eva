@@ -276,6 +276,7 @@ approved_asset_changes() {
     case "$path" in
       src/eva/adapters/api/dashboard_static/index.html|\
       src/eva/adapters/api/dashboard_static/eva-voice.js|\
+      src/eva/adapters/api/dashboard_static/eva-wall-overlay.js|\
       src/eva/adapters/api/dashboard_static/vad-worklet.js) ;;
       *) return 1 ;;
     esac

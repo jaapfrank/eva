@@ -157,11 +157,13 @@
     });
   }
 
+  var BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
+
   function teardownStream() {
     if (imgEl) {
       imgEl.classList.remove('visible');
+      imgEl.src = BLANK_GIF;
       imgEl.removeAttribute('src');
-      imgEl.src = '';
     }
     if (countdownTimer) {
       clearInterval(countdownTimer);
@@ -195,6 +197,7 @@
     if (!ov || !ov.wake_screensaver) return;
     var ss = document.getElementById('screensaver');
     if (ss && ss.classList.contains('open')) {
+      try { ss.click(); } catch (_) {}
       ss.classList.remove('open');
     }
   }
@@ -315,9 +318,7 @@
 
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) {
-      if (activeOverlay && activeOverlay.kind === 'live_camera') {
-        teardownStream();
-      }
+      closeLocalOverlay();
       if (evtSource) {
         try { evtSource.close(); } catch (_) {}
         evtSource = null;

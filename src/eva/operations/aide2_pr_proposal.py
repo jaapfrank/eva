@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import secrets
 import shutil
@@ -38,9 +39,10 @@ _FORBIDDEN_EXACT_OR_PREFIXES = (
 )
 _SECRET_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("openai_or_gh_token", re.compile(r"\b(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    ("api_or_gh_token", re.compile(r"\b(?:sk-[A-Za-z0-9_-]{20,}|gh[po]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{35})\b")),
+    ("telegram_bot_token", re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{30,}\b")),
     ("bearer_secret", re.compile(r"Bearer\s+[A-Za-z0-9._-]{24,}")),
-    ("lan_ip_10_0_20", re.compile(r"\b10\.0\.20\.\d{1,3}\b")),
+    ("rfc1918_lan_ip", re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")),
     ("tailscale_host", re.compile(r"[a-z0-9-]+\.[a-z0-9-]+\.ts\.net\b", re.IGNORECASE)),
     ("email_address", re.compile(r"\b[A-Za-z0-9._%+-]+@(?!example\.com\b|example\.org\b|localhost\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
 )
@@ -61,9 +63,16 @@ def _utc_now_iso() -> str:
 
 
 def normalize_repo_rel_path(raw_path: str) -> str:
-    clean = str(raw_path or "").strip().replace("\\", "/").lstrip("/")
-    if not clean or ".." in Path(clean).parts:
+    raw = str(raw_path or "").strip()
+    if not raw or any(ord(c) < 32 for c in raw):
         raise ValueError(f"Ongeldig pad `{raw_path}`.")
+    clean = raw.replace("\\", "/")
+    if clean.startswith("/") or clean.endswith("/") or "//" in clean:
+        raise ValueError(f"Ongeldig niet-canoniek pad `{raw_path}`.")
+    parts = clean.split("/")
+    if any(p in {"", ".", ".."} for p in parts):
+        raise ValueError(f"Ongeldige padsegmenten in `{raw_path}`.")
+    clean = posixpath.normpath(clean)
     if not clean.startswith(_ALLOWED_ROOT_PREFIXES):
         raise ValueError(f"Kern-PR mag alleen bestanden onder `src/eva/` of `development/tests/` aanpassen (`{clean}`).")
     if any(clean == p or clean.startswith(p) for p in _FORBIDDEN_EXACT_OR_PREFIXES):
@@ -73,6 +82,35 @@ def normalize_repo_rel_path(raw_path: str) -> str:
         if Aide2SelfEvolutionEngine.is_protected_source_path(eva_rel):
             raise ValueError(f"Beschermde autoriteits-/geheimengrens `{clean}` mag niet door zelfbouw gewijzigd worden.")
     return clean
+
+
+def _sanitized_sandbox_env(worktree_src: Path) -> dict[str, str]:
+    """Minimal environment for untrusted candidate import/pytest runs (no host secrets)."""
+    env: dict[str, str] = {"PYTHONPATH": str(worktree_src)}
+    for key in ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "SYSTEMROOT"):
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    return env
+
+
+def _atomic_write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    raw = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb", closefd=True) as fh:
+            fh.write(raw)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def scan_candidate_for_leaks(rel_path: str, content: str) -> list[str]:
@@ -100,11 +138,20 @@ class Aide2CorePrProposalEngine:
         )
         self.proposals_dir = self.runtime_root / "work" / "model-providers" / "pr-proposals"
 
-    def _run(self, cmd: list[str], *, cwd: Path, timeout: float = 45.0, env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def _run(
+        self,
+        cmd: list[str],
+        *,
+        cwd: Path,
+        timeout: float = 45.0,
+        env: Mapping[str, str] | None = None,
+        inherit_env: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
+        run_env = dict(os.environ, **(dict(env) if env else {})) if inherit_env else dict(env or {})
         return subprocess.run(
             cmd,  # noqa: S603
             cwd=str(cwd),
-            env=dict(os.environ, **(dict(env) if env else {})),
+            env=run_env,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -212,6 +259,7 @@ class Aide2CorePrProposalEngine:
         pr_url = ""
         pr_note = ""
 
+        branch_created = False
         try:
             add_wt = self._run(["git", "worktree", "add", "--detach", str(wt_dir), base_sha], cwd=self.repo_root, timeout=30.0)
             if add_wt.returncode != 0:
@@ -235,8 +283,8 @@ class Aide2CorePrProposalEngine:
                 )
                 diffs.append("".join(diff_lines)[:8000])
 
-            # Import verification for every touched src/eva/*.py inside isolated worktree
-            wt_env = {"PYTHONPATH": str(wt_dir / "src")}
+            # Import verification for every touched src/eva/*.py inside isolated worktree (sanitized env!)
+            wt_env = _sanitized_sandbox_env(wt_dir / "src")
             mods = [
                 "eva." + p.removeprefix("src/eva/")[:-3].replace("/", ".").removesuffix(".__init__")
                 for p in normalized
@@ -244,7 +292,7 @@ class Aide2CorePrProposalEngine:
             ]
             if mods:
                 imp_cmd = [sys.executable, "-c", "import importlib\n" + "\n".join(f"importlib.import_module({m!r})" for m in mods)]
-                imp_res = self._run(imp_cmd, cwd=wt_dir, timeout=30.0, env=wt_env)
+                imp_res = self._run(imp_cmd, cwd=wt_dir, timeout=30.0, env=wt_env, inherit_env=False)
                 if imp_res.returncode != 0:
                     return {
                         "ok": False,
@@ -252,13 +300,19 @@ class Aide2CorePrProposalEngine:
                         "message_nl": f"Importcontrole in geïsoleerde worktree faalde: {(imp_res.stderr or imp_res.stdout).strip()[-350:]}",
                     }
 
-            # Optional targeted pytest verification inside worktree
-            clean_pt = str(pytest_target or "").strip().replace("\\", "/").lstrip("/")
-            if clean_pt:
+            # Optional targeted pytest verification inside worktree (strictly a single .py test under development/tests/)
+            raw_pt = str(pytest_target or "").strip()
+            if raw_pt:
+                try:
+                    clean_pt = normalize_repo_rel_path(raw_pt)
+                except ValueError as exc:
+                    return {"ok": False, "status": "invalid_pytest_target", "message_nl": str(exc)}
+                if not (clean_pt.startswith("development/tests/") and clean_pt.endswith(".py")):
+                    return {"ok": False, "status": "invalid_pytest_target", "message_nl": "Pytest-pad moet een `.py`-testbestand onder `development/tests/` zijn."}
                 pt_path = (wt_dir / clean_pt).resolve()
-                if not pt_path.is_relative_to(wt_dir.resolve()) or not pt_path.exists():
+                if not pt_path.is_relative_to(wt_dir.resolve()) or not pt_path.is_file():
                     return {"ok": False, "status": "pytest_target_missing", "message_nl": f"Pytest-pad `{clean_pt}` niet gevonden in worktree."}
-                pt_res = self._run([sys.executable, "-m", "pytest", "-q", str(pt_path)], cwd=wt_dir, timeout=60.0, env=wt_env)
+                pt_res = self._run([sys.executable, "-m", "pytest", "-q", str(pt_path)], cwd=wt_dir, timeout=60.0, env=wt_env, inherit_env=False)
                 test_summary = (pt_res.stdout + "\n" + pt_res.stderr).strip()[-500:]
                 if pt_res.returncode != 0:
                     return {
@@ -276,6 +330,8 @@ class Aide2CorePrProposalEngine:
                     pr_note = "GitHub CLI (`gh`) niet aanwezig; geverifieerd lokaal PR-voorstel opgeslagen."
                 else:
                     chk_b = self._run(["git", "checkout", "-b", branch_name], cwd=wt_dir, timeout=15.0)
+                    if chk_b.returncode == 0:
+                        branch_created = True
                     add_f = self._run(["git", "add", "--", *sorted(normalized.keys())], cwd=wt_dir, timeout=15.0)
                     com_f = self._run(
                         [
@@ -287,7 +343,7 @@ class Aide2CorePrProposalEngine:
                         cwd=wt_dir,
                         timeout=20.0,
                     )
-                    if chk_b.returncode == 0 and add_f.returncode == 0 and com_f.returncode == 0:
+                    if branch_created and add_f.returncode == 0 and com_f.returncode == 0:
                         push_r = self._run(["git", "push", "-u", "origin", branch_name], cwd=wt_dir, timeout=30.0)
                         if push_r.returncode == 0:
                             pr_body = (
@@ -302,8 +358,9 @@ class Aide2CorePrProposalEngine:
                                 cwd=wt_dir,
                                 timeout=30.0,
                             )
-                            if pr_r.returncode == 0:
-                                pr_url = pr_r.stdout.strip().splitlines()[-1].strip()
+                            lines_out = [ln.strip() for ln in pr_r.stdout.splitlines() if ln.strip()]
+                            if pr_r.returncode == 0 and lines_out:
+                                pr_url = lines_out[-1]
                             else:
                                 pr_note = f"Branch gepusht maar `gh pr create` faalde: {pr_r.stderr.strip()[:200]}"
                         else:
@@ -312,6 +369,8 @@ class Aide2CorePrProposalEngine:
                         pr_note = "Commit in worktree niet voltooid; geverifieerd lokaal voorstel bewaard."
         finally:
             self._run(["git", "worktree", "remove", "--force", str(wt_dir)], cwd=self.repo_root, timeout=15.0)
+            if branch_created:
+                self._run(["git", "branch", "-D", branch_name], cwd=self.repo_root, timeout=10.0)
             shutil.rmtree(wt_parent, ignore_errors=True)
 
         diff_joined = "\n".join(d for d in diffs if d)[:24000]
@@ -331,13 +390,8 @@ class Aide2CorePrProposalEngine:
             "test_summary": test_summary,
             "created_at": _utc_now_iso(),
         }
-        self.proposals_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         out_path = self.proposals_dir / f"{proposal_id}.json"
-        out_path.write_text(json.dumps(proposal_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        try:
-            os.chmod(out_path, 0o600)
-        except OSError:
-            pass
+        _atomic_write_private_json(out_path, proposal_doc)
 
         return {
             "ok": True,
