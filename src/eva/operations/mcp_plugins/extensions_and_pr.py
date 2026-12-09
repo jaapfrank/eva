@@ -76,10 +76,16 @@ class ExtensionsAndPrMixin:
                 cfg = json.loads(cfg_raw) if cfg_raw.startswith("{") else {}
                 if not isinstance(cfg, dict):
                     cfg = {}
-                trig = cfg.get("trigger") if isinstance(cfg.get("trigger"), dict) else json.loads(str(args.get("trigger_json") or "{}") or "{}")
-                acts = cfg.get("acties") if isinstance(cfg.get("acties"), list) else (
-                    cfg.get("actions") if isinstance(cfg.get("actions"), list) else json.loads(str(args.get("acties_json") or "[]") or "[]")
-                )
+                raw_trig = cfg.get("trigger")
+                if isinstance(raw_trig, Mapping):
+                    trig: Mapping[str, Any] = raw_trig
+                else:
+                    parsed_trig = json.loads(str(args.get("trigger_json") or "{}") or "{}")
+                    trig = parsed_trig if isinstance(parsed_trig, Mapping) else {}
+                raw_acts = cfg.get("acties")
+                if not isinstance(raw_acts, list):
+                    raw_acts = cfg.get("actions")
+                acts: Any = raw_acts if isinstance(raw_acts, list) else json.loads(str(args.get("acties_json") or "[]") or "[]")
                 return mgr.test_and_activate_extension(
                     extension_id=ext_id or str(args.get("titel") or ""),
                     title=str(args.get("titel") or cfg.get("titel") or ext_id),
