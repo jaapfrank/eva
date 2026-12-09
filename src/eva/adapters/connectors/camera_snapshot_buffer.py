@@ -362,6 +362,8 @@ def discover_configured_cameras() -> list[dict[str, Any]]:
         try:
             inv = HomeAssistantCameraDiscovery(base_url=base_url, token=token).discover()
             for d in inv.devices:
+                if "low_resolution" in d.camera_entity_id.lower() or "valetudo" in d.camera_entity_id.lower():
+                    continue
                 seen.add(d.camera_entity_id)
                 out.append(
                     {

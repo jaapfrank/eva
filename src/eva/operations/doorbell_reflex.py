@@ -38,6 +38,7 @@ _COURIER_KEYWORDS_RE = re.compile(
 _DOORBELL_RING_COOLDOWN_S = 12.0
 _PACKAGE_DETECT_COOLDOWN_S = 15.0
 _PERSON_DETECT_COOLDOWN_S = 90.0
+_CAMERA_PERSON_COOLDOWN_S = 60.0
 _RESIDENT_WELCOME_COOLDOWN_S = 900.0
 
 
@@ -55,6 +56,7 @@ class DoorbellReflexController:
         telegram_bot_token: str | None = None,
         tts_synthesizer: Callable[[str], tuple[bytes, str] | None] | None = None,
         snapshot_capturer: Callable[..., tuple[Any, str]] | None = None,
+        highres_capturer: Callable[..., tuple[bytes, str, str] | None] | None = None,
         vision_analyzer: Callable[[bytes], str] | None = None,
         wizard_port: int = 8765,
     ) -> None:
@@ -67,6 +69,7 @@ class DoorbellReflexController:
         self.telegram_bot_token = (telegram_bot_token or "").strip()
         self._tts_synth = tts_synthesizer or (lambda txt: synthesize_neural_dutch_mp3(txt, language="nl-NL"))
         self._capture_snapshot = snapshot_capturer or capture_live_configured_camera
+        self._capture_highres = highres_capturer
         self._vision_analyzer = vision_analyzer
         self.wizard_port = wizard_port
 
@@ -74,6 +77,7 @@ class DoorbellReflexController:
         self._last_ring_mono = 0.0
         self._last_package_mono = 0.0
         self._last_person_mono = 0.0
+        self._last_camera_person_mono: dict[str, float] = {}
         self._last_welcome_by_member: dict[str, float] = {}
         self._courier_followup_active = False
 
@@ -97,6 +101,22 @@ class DoorbellReflexController:
                 return "package"
             if obj.endswith(("_doorbell", "_deurbel")):
                 return "ring"
+        return None
+
+    @classmethod
+    def classify_trigger_entity(cls, entity_id: str) -> str | None:
+        """Classify both doorbell triggers and general camera person-detection sensors."""
+        doorbell_kind = cls.is_doorbell_trigger_entity(entity_id)
+        if doorbell_kind is not None:
+            return doorbell_kind
+        eid = (entity_id or "").strip().lower()
+        if not eid.startswith("binary_sensor."):
+            return None
+        obj = eid.split(".", 1)[1]
+        if any(skip in obj for skip in ("occupancy", "count", "home", "zone", "away")):
+            return None
+        if re.search(r"(?:^|_)(?:person_detected|persoon_gedetecteerd|person|persoon)(?:_\d+)?$", obj):
+            return "camera_person"
         return None
 
     def discover_doorbell_topology(self, states: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -353,6 +373,158 @@ class DoorbellReflexController:
             return {"status": "away_courier_instructed", "is_courier": is_courier, "spoken": spoken, "telegram_sent": tg_sent}
         return {"status": "away_person_observed", "is_courier": False}
 
+    def _resolve_camera_for_sensor(
+        self, entity_id: str, friendly_name: str, states: list[dict[str, Any]]
+    ) -> tuple[str, str]:
+        from eva.operations.protect_highres_capture import resolve_sensor_camera_hint
+
+        hint = resolve_sensor_camera_hint(entity_id, friendly_name)
+        hint_low = hint.casefold()
+        suffix_m = re.search(r"(_\d+)$", (entity_id or "").strip().lower())
+        want_suffix = suffix_m.group(1) if suffix_m else ""
+        cams: list[tuple[int, str, str]] = []
+        for r in states:
+            eid = str(r.get("entity_id") or "")
+            low = eid.lower()
+            if not low.startswith("camera.") or "low_resolution" in low or "valetudo" in low or "package" in low:
+                continue
+            if str(r.get("state") or "") == "unavailable":
+                continue
+            attrs = r.get("attributes") if isinstance(r.get("attributes"), dict) else {}
+            fname = str(attrs.get("friendly_name") or eid)
+            hay = f"{eid} {fname}".casefold()
+            score = 0
+            if hint_low and hint_low in fname.casefold():
+                score += 40
+            if hint_low and hint_low in low:
+                score += 25
+            for tok in re.split(r"[^a-z0-9]+", hint_low):
+                if len(tok) >= 2 and tok in hay:
+                    score += 10
+            if want_suffix:
+                score += 20 if low.endswith(want_suffix) else -15
+            elif re.search(r"_\d+$", low):
+                score -= 10
+            if "high" in low:
+                score += 5
+            if score > 0:
+                cams.append((score, eid, re.sub(r"\s+High resolution channel$", "", fname, flags=re.IGNORECASE).strip() or fname))
+        if cams:
+            cams.sort(key=lambda x: x[0], reverse=True)
+            return cams[0][1], cams[0][2]
+        return "", hint or entity_id
+
+    def handle_camera_person_trigger(
+        self,
+        *,
+        entity_id: str,
+        friendly_name: str = "",
+        stop_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Event-driven face recognition for non-doorbell cameras (0% idle CPU, high-res on person)."""
+        _ = stop_event
+        now_m = time.monotonic()
+        key = (entity_id or "").strip().lower()
+        with self._lock:
+            last_m = self._last_camera_person_mono.get(key, 0.0)
+            if last_m > 0.0 and (now_m - last_m) < _CAMERA_PERSON_COOLDOWN_S:
+                return {"status": "debounced", "trigger": "camera_person", "entity_id": entity_id}
+            self._last_camera_person_mono[key] = now_m
+
+        states = ha_list_all_states(self.ha_url, self.ha_token)
+        topo = self.discover_doorbell_topology(states)
+        someone_home = bool(topo["someone_home"])
+        cam_eid, cam_label = self._resolve_camera_for_sensor(entity_id, friendly_name, states)
+
+        from datetime import UTC, datetime
+        from eva.adapters.connectors.home_assistant_camera import CameraSnapshot
+        from eva.operations.protect_highres_capture import capture_protect_highres_frame, image_dimensions
+
+        snap_bytes = b""
+        snap_obj: Any = None
+        rt_root = self.mp_dir.parents[1] if (self.mp_dir.name == "model-providers" and len(self.mp_dir.parents) >= 2) else self.mp_dir
+        hr_fn = self._capture_highres or capture_protect_highres_frame
+        hr = hr_fn(camera_hint=cam_label, camera_entity_id=cam_eid, runtime_root=rt_root)
+        if hr is not None:
+            hr_bytes, hr_ct, hr_name = hr
+            snap_bytes = hr_bytes
+            cam_label = hr_name or cam_label
+            try:
+                snap_obj = CameraSnapshot(cam_eid or f"camera.{re.sub(r'[^a-z0-9_]+', '_', cam_label.lower()).strip('_') or 'protect'}", hr_ct, hr_bytes, datetime.now(UTC))
+            except Exception:
+                snap_obj = None
+        if not snap_bytes and cam_eid:
+            try:
+                snap_obj, cap_lbl = self._capture_snapshot(camera_entity_id=cam_eid)
+                snap_bytes = bytes(getattr(snap_obj, "data", b"") or b"")
+                cam_label = cap_lbl or cam_label
+            except Exception:
+                snap_bytes = b""
+        if not snap_bytes:
+            return {"status": "no_snapshot", "trigger": "camera_person", "camera": cam_label}
+
+        if snap_obj is not None:
+            try:
+                CameraSnapshotRingBuffer(self.mp_dir / "camera-snapshots").record_snapshot(
+                    snap_obj, area_id=cam_label, camera_label=cam_label, source_kind="camera_person_reflex"
+                )
+            except Exception:
+                pass
+
+        w_px, h_px = image_dimensions(snap_bytes)
+        recognized_face: dict[str, Any] | None = None
+        try:
+            faces = self.face_store.analyze_image_bytes(snap_bytes).get("faces") or []
+            known = sorted(
+                [f for f in faces if f.get("status") == "known_candidate"],
+                key=lambda x: int(x.get("similarity_ppm") or 0),
+                reverse=True,
+            )
+            if known:
+                recognized_face = known[0]
+            if faces:
+                bio_faces: list[Any] = [
+                    {str(k): v for k, v in f.items() if k not in {"role", "member_id"}}
+                    for f in faces
+                    if isinstance(f, dict)
+                ]
+                self.biometrics.observe_camera_frame(source_id=cam_eid or cam_label, room_id=cam_label, faces=bio_faces)
+        except Exception:
+            pass
+
+        if recognized_face is not None and recognized_face.get("role") in {"gezinshoofd", "gezin"}:
+            name = str(recognized_face.get("person_label") or "thuis")
+            mid = str(recognized_face.get("member_id") or name.lower())
+            with self._lock:
+                last_w = self._last_welcome_by_member.get(mid, 0.0)
+                if last_w > 0.0 and (now_m - last_w) < _RESIDENT_WELCOME_COOLDOWN_S:
+                    return {"status": "resident_cooldown", "person": name, "camera": cam_label}
+                self._last_welcome_by_member[mid] = now_m
+            msg = f"Hoi {name}! Ik zie je bij {cam_label}."
+            _append_wall_proactive_alert(self.mp_dir, title=f"Gezien bij {cam_label}", text=msg, kind="camera_resident_arrival")
+            return {"status": "camera_resident_recognized", "person": name, "camera": cam_label, "width_px": w_px, "height_px": h_px}
+
+        if recognized_face is not None:
+            name = str(recognized_face.get("person_label") or "Bekende")
+            mid = str(recognized_face.get("member_id") or name.lower())
+            with self._lock:
+                last_w = self._last_welcome_by_member.get(mid, 0.0)
+                if last_w > 0.0 and (now_m - last_w) < _RESIDENT_WELCOME_COOLDOWN_S:
+                    return {"status": "visitor_cooldown", "person": name, "camera": cam_label}
+                self._last_welcome_by_member[mid] = now_m
+            alert = f"👋 {name} gezien bij {cam_label}."
+            _append_wall_proactive_alert(self.mp_dir, title=f"Bekende bij {cam_label}", text=alert, kind="camera_known_visitor")
+            tg_sent = self._notify_household_telegram(alert, image_bytes=snap_bytes)
+            return {"status": "camera_known_visitor_recognized", "person": name, "camera": cam_label, "telegram_sent": tg_sent}
+
+        if not someone_home:
+            alert = f"👀 Onbekende persoon gezien bij {cam_label} (niemand thuis)."
+            _append_wall_proactive_alert(self.mp_dir, title=f"Melding {cam_label}", text=alert, kind="camera_away_person")
+            tg_sent = self._notify_household_telegram(alert, image_bytes=snap_bytes)
+            return {"status": "camera_away_person_notified", "camera": cam_label, "telegram_sent": tg_sent}
+
+        return {"status": "camera_quiet_person_observed", "camera": cam_label, "someone_home": True, "width_px": w_px, "height_px": h_px}
+
     def _start_courier_followup(
         self,
         *,
@@ -466,18 +638,29 @@ def start_doorbell_reflex_daemon_from_env(stop_event: threading.Event) -> thread
                             continue
                         data = (frame.get("event") or {}).get("data") or {}
                         eid = str(data.get("entity_id") or "")
-                        kind = ctrl.is_doorbell_trigger_entity(eid)
-                        new_s = str((data.get("new_state") or {}).get("state") or "")
+                        kind = ctrl.classify_trigger_entity(eid)
+                        new_state_obj = data.get("new_state") or {}
+                        new_s = str(new_state_obj.get("state") or "")
                         old_s = str((data.get("old_state") or {}).get("state") or "")
                         if kind is None or not new_s or new_s == old_s or new_s in {"unavailable", "unknown", "off"}:
                             continue
-                        threading.Thread(
-                            target=ctrl.handle_trigger,
-                            args=(kind,),
-                            kwargs={"entity_id": eid, "stop_event": stop_event},
-                            daemon=True,
-                            name=f"eva-doorbell-{kind}",
-                        ).start()
+                        if kind == "camera_person":
+                            attrs = new_state_obj.get("attributes") if isinstance(new_state_obj.get("attributes"), dict) else {}
+                            fname = str(attrs.get("friendly_name") or "")
+                            threading.Thread(
+                                target=ctrl.handle_camera_person_trigger,
+                                kwargs={"entity_id": eid, "friendly_name": fname, "stop_event": stop_event},
+                                daemon=True,
+                                name="eva-camera-person",
+                            ).start()
+                        else:
+                            threading.Thread(
+                                target=ctrl.handle_trigger,
+                                args=(kind,),
+                                kwargs={"entity_id": eid, "stop_event": stop_event},
+                                daemon=True,
+                                name=f"eva-doorbell-{kind}",
+                            ).start()
             except Exception:
                 if stop_event.wait(backoff):
                     return
