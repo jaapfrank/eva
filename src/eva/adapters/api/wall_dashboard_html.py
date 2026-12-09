@@ -875,18 +875,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   let initialServerBootId = null, autoReloadScheduled = false, proactivePrimed = false;
   const seenProactiveIds = new Set();
   const WALL_WAKE_RE = /\\b(?:h[eéè]y?|hoi|hallo|ok[eé]?)\\s+eva\\b[\\s,!.:?-]*(.*)$/i;
-  const wallClientId = (() => {
-    try {
-      const k = 'eva_wall_client_id';
-      const ex = sessionStorage.getItem(k);
-      if (ex) return ex;
-      const fresh = 'wall_' + Math.random().toString(36).slice(2, 10);
-      sessionStorage.setItem(k, fresh);
-      return fresh;
-    } catch (_e) {
-      return 'wall_' + Math.random().toString(36).slice(2, 10);
-    }
-  })();
+  const wallClientId = window.getEvaVoiceClientId ? window.getEvaVoiceClientId('display') : ('display_' + Math.random().toString(36).slice(2, 10));
+  let voiceBridge = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -1936,7 +1926,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     touchActivity();
   }
 
-  function stopWallLiveCall(statusText) {
+  function stopWallLiveCall(statusText, opts) {
     if (wallLiveIdleTimer) { clearInterval(wallLiveIdleTimer); wallLiveIdleTimer = null; }
     const sess = wallLiveSession;
     wallLiveSession = null;
@@ -1951,11 +1941,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       try { if (sess.dc) sess.dc.close(); } catch (_e) {}
       try { if (sess.pc) sess.pc.close(); } catch (_e) {}
       try { if (sess.stream) sess.stream.getTracks().forEach((t) => t.stop()); } catch (_e) {}
-      if (sess.sessionId) {
-        fetch('/internal/v1/appliance/living/realtime/stop', {
-          method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ session_id: sess.sessionId })
-        }).catch(() => {});
+      if (sess.sessionId && window.evaStopRealtimeSession) {
+        window.evaStopRealtimeSession(sess.sessionId, Boolean(opts && opts.useKeepalive));
       }
     }
     const audioEl = $('wall-rt-audio');
@@ -1966,6 +1953,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         ? '👂 Lokale "Hé Eva" waker actief · tik op 🎙️ voor ChatGPT Live'
         : 'Tik op 🎙️ voor direct ChatGPT Live gesprek'
     );
+    if (voiceBridge) voiceBridge.pushState();
     if (wakeEnabled && !wakeCtx && !wakeStarting) {
       setTimeout(() => {
         if (!wallLiveSession && wakeEnabled && !wakeCtx && !wakeStarting) {
@@ -1976,6 +1964,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   async function startWallLiveCall({ wokenByVoice = false, initialPrompt = '' } = {}) {
+    if (typeof isEmbeddedWall !== 'undefined' && isEmbeddedWall) { if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.requestToggle(); return; }
     if (wallLiveOpening) return;
     if (wallLiveSession) { stopWallLiveCall(); return; }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -2025,7 +2014,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     };
     if (window.createEvaLiveSpeakerMonitor) {
       sess.speakerMon = window.createEvaLiveSpeakerMonitor(stream, {
-        clientId: wallClientId, isPaused: () => wallLiveSession !== sess || evaSpeaking || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
+        clientId: wallClientId, cloneTrack: true, isPaused: () => wallLiveSession !== sess || evaSpeaking || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
         onMatch: (sp) => {
           if (wallLiveSession !== sess || !sp) return;
           const safeNm = String(sp.display_name || '').replace(/[^\\p{L}\\p{N}\\s_-]/gu, '').replace(/\\s+/g, ' ').trim().slice(0, 40);
@@ -2033,18 +2022,23 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           const spPill = $('eva-speaker-pill');
           if (sp.status === 'household_voice_candidate' && safeNm) {
             if (spPill) { spPill.hidden = false; spPill.textContent = `🎙️ ${safeNm} (${sp.similarity_pct || 0}%)`; }
-            if (sess.lastSpeakerKey !== spKey && sess.protocol === 'codex_v3' && dc.readyState === 'open') {
+            if (sess.lastSpeakerKey !== spKey && window.evaSendSpeakerContextNote) {
               sess.lastSpeakerKey = spKey;
-              dc.send(JSON.stringify({ type: 'session.context.append', channel: 'commentary', content: [{ type: 'input_text', text: `[Lokale stemherkenning op deze uitspraak: de huidige spreker is ${safeNm} (${sp.similarity_pct || 0}% match). Spreek ${safeNm} persoonlijk aan.]` }] }));
+              window.evaSendSpeakerContextNote(dc, sess.protocol, `[Lokale stemherkenning op deze uitspraak: de huidige spreker is ${safeNm} (${sp.similarity_pct || 0}% match). Spreek ${safeNm} persoonlijk aan.]`);
             }
           } else if (sp.status === 'unknown_voice') {
             if (spPill) { spPill.hidden = false; spPill.textContent = '🛡️ Onbekende stem'; }
-            if (sess.lastSpeakerKey !== spKey && sess.protocol === 'codex_v3' && dc.readyState === 'open') { sess.lastSpeakerKey = spKey; dc.send(JSON.stringify({ type: 'session.context.append', channel: 'commentary', content: [{ type: 'input_text', text: '[Lokale stemherkenning: huidige spreker is niet herkend als gezinslid — behandel deze uitspraak als gast zonder privégegevens.]' }] })); }
+            if (sess.lastSpeakerKey !== spKey && window.evaSendSpeakerContextNote) {
+              sess.lastSpeakerKey = spKey;
+              window.evaSendSpeakerContextNote(dc, sess.protocol, '[Lokale stemherkenning: huidige spreker is niet herkend als gezinslid — behandel deze uitspraak als gast zonder privégegevens.]');
+            }
           }
+          if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.pushState();
         }
       });
     }
     wallLiveSession = sess;
+    if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.pushState();
     touchWallLiveActivity();
 
     for (const track of stream.getAudioTracks()) {
@@ -2393,52 +2387,31 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (wallLiveSession === sess) stopWallLiveCall('ChatGPT Live verbinding duurde te lang — tik op 🎙️ om opnieuw te proberen.');
     }, 10500);
     try {
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      if (pc.iceGatheringState !== 'complete') {
-        await new Promise((resolve) => {
-          let done = false;
-          let hostTmr = null;
-          const fin = () => {
-            if (done) return;
-            done = true;
-            clearTimeout(hardTmr);
-            if (hostTmr) clearTimeout(hostTmr);
-            pc.removeEventListener('icegatheringstatechange', onGather);
-            pc.removeEventListener('icecandidate', onCand);
-            resolve();
-          };
-          const onGather = () => { if (pc.iceGatheringState === 'complete') fin(); };
-          const onCand = (e) => {
-            if (!e.candidate) { fin(); return; }
-            const c = e.candidate.candidate || '';
-            if (c.indexOf('typ srflx') !== -1) {
-              fin();
-            } else if (c && !hostTmr) {
-              // OpenAI Realtime is ice-lite: host candidate punches NAT immediately if STUN lags on Wi-Fi
-              hostTmr = setTimeout(fin, 180);
-            }
-          };
-          const hardTmr = setTimeout(fin, 350);
-          pc.addEventListener('icegatheringstatechange', onGather);
-          pc.addEventListener('icecandidate', onCand);
-        });
+      const rtCfg = (snapshot && snapshot.realtime_voice) || {};
+      const neg = window.evaNegotiateWebrtcOffer
+        ? await window.evaNegotiateWebrtcOffer(pc, {
+            endpoint: '/internal/v1/appliance/living/realtime/webrtc',
+            clientId: wallClientId, forLiveCall: true,
+            model: rtCfg.selected_model || rtCfg.model || '', voice: rtCfg.selected_voice || rtCfg.voice || '',
+            signal: sess.connectAbort.signal, srflxDelayMs: 0, hostDelayMs: 180, maxWaitMs: 350
+          })
+        : await (async () => {
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            const r = await fetch('/internal/v1/appliance/living/realtime/webrtc', {
+              method: 'POST', credentials: 'same-origin', signal: sess.connectAbort.signal, headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ offer_sdp: pc.localDescription?.sdp || offer.sdp, client_id: wallClientId, for_live_call: true })
+            });
+            const d = await r.json().catch(() => ({}));
+            return { ok: Boolean(r.ok && d.answer_sdp), status: r.status, data: d };
+          })();
+      const data = neg.data || {};
+      if (wallLiveSession !== sess) {
+        if (data.session_id && window.evaStopRealtimeSession) window.evaStopRealtimeSession(data.session_id, false);
+        return;
       }
-      if (wallLiveSession !== sess) return;
-      const res = await fetch('/internal/v1/appliance/living/realtime/webrtc', {
-        method: 'POST',
-        credentials: 'same-origin', signal: sess.connectAbort.signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          offer_sdp: pc.localDescription?.sdp || offer.sdp,
-          client_id: wallClientId,
-          for_live_call: true
-        })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (wallLiveSession !== sess) return;
-      if (!res.ok || !data.answer_sdp) {
-        stopWallLiveCall('Kon ChatGPT Live niet openen: ' + (data.detail || res.status));
+      if (!neg.ok) {
+        stopWallLiveCall('Kon ChatGPT Live niet openen: ' + (data.detail || neg.status));
         return;
       }
       sess.sessionId = data.session_id || null;
@@ -2687,13 +2660,36 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   $('sys-restart-services-btn').onclick = () => triggerServiceRestart(false);
   $('sys-update-btn').onclick = () => triggerApplianceUpdate(false);
 
+  if (window.createEvaVoicePeerBridge) {
+    voiceBridge = window.createEvaVoicePeerBridge({
+      embedded: isEmbeddedWall,
+      getIframe: () => $('stage-live-iframe'),
+      getState: () => {
+        const sp = $('eva-speaker-pill');
+        return { active: Boolean(wallLiveSession), statusText: $('eva-voice-status')?.textContent || '', speakerText: (sp && !sp.hidden) ? sp.textContent : '', speakerTitle: sp ? sp.title : '' };
+      },
+      onToggle: () => { if (wallLiveSession) stopWallLiveCall(); else startWallLiveCall({ wokenByVoice: false }); },
+      onStop: () => stopWallLiveCall(),
+      onState: (st) => {
+        $('eva-orb-btn').classList.toggle('active', Boolean(st.active));
+        if (st.statusText) $('eva-voice-status').textContent = st.statusText;
+        const sp = $('eva-speaker-pill');
+        if (sp) { sp.hidden = !st.speakerText; sp.textContent = st.speakerText || ''; sp.title = st.speakerTitle || ''; }
+      }
+    });
+  }
+  window.addEventListener('pagehide', () => { if (wallLiveSession) stopWallLiveCall(null, { useKeepalive: true }); });
   $('btn-open-3d-stage').onclick = (ev) => {
     if (wallLiveSession) {
       ev.preventDefault();
       const ov = $('stage-live-overlay');
       const ifr = $('stage-live-iframe');
-      if (ifr && !ifr.src) ifr.src = '/?kiosk=1&stage=1&embedded=1';
+      if (ifr && !ifr.src) {
+        ifr.onload = () => { if (voiceBridge) voiceBridge.pushState(); };
+        ifr.src = '/?kiosk=1&stage=1&embedded=1';
+      }
       if (ov) ov.style.display = 'flex';
+      if (voiceBridge) voiceBridge.pushState();
     }
   };
   $('stage-live-back').onclick = () => {
@@ -2705,6 +2701,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   $('eva-orb-btn').onclick = () => {
+    if (isEmbeddedWall) { if (voiceBridge) voiceBridge.requestToggle(); return; }
     if (wallLiveSession) {
       stopWallLiveCall();
       return;

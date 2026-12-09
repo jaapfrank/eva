@@ -971,20 +971,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     let activeAtelierTab = '';
     let autonomyFastTimer = null;
     const transcriptHistory = [];
-    const evaClientId = (() => {
-      try {
-        const sp = new URLSearchParams(location.search);
-        const prefix = sp.get('kiosk') === '1' ? 'kiosk' : (sp.get('pocket') === '1' ? 'pocket' : 'web');
-        const key = 'eva_stage_client_id';
-        const existing = sessionStorage.getItem(key);
-        if (existing && existing.startsWith(prefix + '_')) return existing;
-        const fresh = `${prefix}_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
-        sessionStorage.setItem(key, fresh);
-        return fresh;
-      } catch (_e) {
-        return `web_${Math.random().toString(36).slice(2, 10)}`;
-      }
-    })();
+    const isEmbeddedStage = new URLSearchParams(location.search).get('embedded') === '1';
+    const isPocketMode = new URLSearchParams(location.search).get('pocket') === '1';
+    const evaClientId = window.getEvaVoiceClientId
+      ? window.getEvaVoiceClientId(isPocketMode ? 'pocket' : 'display')
+      : `${isPocketMode ? 'pocket' : 'display'}_${Math.random().toString(36).slice(2, 10)}`;
+    let stageVoiceBridge = null;
+    let embeddedHostLiveActive = false;
     let lastKnownActiveVoiceClient = '';
     let lastLocalUserInteractionAt = 0;
     function markLocalInteraction() {
@@ -1668,21 +1661,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         try { audioEl.pause(); audioEl.srcObject = null; } catch (_e) {}
       }
       if (wire.sessionId) {
-        const body = JSON.stringify({ session_id: wire.sessionId });
-        if (useKeepalive && navigator.sendBeacon) {
-          try {
-            navigator.sendBeacon(
-              '/internal/v1/appliance/living/realtime/stop',
-              new Blob([body], { type: 'application/json' })
-            );
-          } catch (_e) {}
-        }
-        fetch('/internal/v1/appliance/living/realtime/stop', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body,
-          keepalive: true
-        }).catch(() => {});
+        window.evaStopRealtimeSession?.(wire.sessionId, useKeepalive);
       }
     }
 
@@ -1852,57 +1831,22 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           }
         };
 
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-
-        // Gather public `typ srflx` STUN + host ICE candidates cleanly (60ms after first srflx, 1200ms max cap for mobile Wi-Fi).
-        if (pc.iceGatheringState !== 'complete') {
-          await new Promise(resolve => {
-            let done = false;
-            let hostFallbackTmr = null;
-            const finish = () => {
-              if (done) return;
-              done = true;
-              clearTimeout(tmr);
-              if (hostFallbackTmr) clearTimeout(hostFallbackTmr);
-              pc.removeEventListener('icegatheringstatechange', onGather);
-              pc.removeEventListener('icecandidate', onCand);
-              resolve();
-            };
-            const onGather = () => { if (pc.iceGatheringState === 'complete') finish(); };
-            const onCand = ev => {
-              if (!ev.candidate) { finish(); return; }
-              const c = ev.candidate.candidate || '';
-              if (c.includes('typ srflx')) {
-                setTimeout(finish, 60);
-              } else if (c && !hostFallbackTmr) {
-                hostFallbackTmr = setTimeout(finish, 650);
-              }
-            };
-            const tmr = setTimeout(finish, 1200);
-            pc.addEventListener('icegatheringstatechange', onGather);
-            pc.addEventListener('icecandidate', onCand);
-          });
-        }
-
-        const fullOfferSdp = pc.localDescription?.sdp || offer.sdp;
-        const res = await fetch('/internal/v1/appliance/living/realtime/webrtc', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            offer_sdp: fullOfferSdp,
-            model: wantModel,
-            voice: wantVoice,
-            client_id: evaClientId,
-            for_live_call: isPocketMode ? Boolean(wantMic && liveSess)
-              : Boolean(liveCallSession || userIntendedLiveCall)
-          })
+        const neg = await window.evaNegotiateWebrtcOffer(pc, {
+          endpoint: '/internal/v1/appliance/living/realtime/webrtc',
+          clientId: evaClientId,
+          model: wantModel,
+          voice: wantVoice,
+          forLiveCall: isPocketMode ? Boolean(wantMic && liveSess)
+            : Boolean(liveCallSession || userIntendedLiveCall),
+          srflxDelayMs: 60,
+          hostDelayMs: 650,
+          maxWaitMs: 1200
         });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.answer_sdp) {
+        const data = neg.data || {};
+        if (!neg.ok) {
           sharedVoiceWireFailed = true;
           sharedVoiceWireRetryAfter = Date.now() + 20000;
-          const err = new Error(data.detail || `WebRTC fout (${res.status})`);
+          const err = new Error(data.detail || `WebRTC fout (${neg.status})`);
           rejectReady(err);
           closeUnifiedVoiceWire();
           throw err;
@@ -2384,8 +2328,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 : { fout: visRes.detail || 'Kon camerabeeld niet ophalen.' };
             } else {
               const verzoek = String(args.verzoek || '').trim() || 'Kijk even in huis';
-              if (sess?.pendingBioCheckPromise) {
-                await Promise.race([sess.pendingBioCheckPromise, new Promise(r => setTimeout(r, 350))]);
+              const bioWait = sess?.pendingBioCheckPromise || sess?.speakerMon?.getPendingPromise?.();
+              if (bioWait) {
+                await Promise.race([bioWait, new Promise(r => setTimeout(r, 350))]);
               }
               const activeSp = sess?.currentSpeakerMatch || (window._lastEvaSpeakerMatch && (Date.now() - window._lastEvaSpeakerMatch.at < 28000) ? window._lastEvaSpeakerMatch.match : null);
               const r = await fetch('/internal/v1/appliance/living/turn', {
@@ -3264,7 +3209,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     }
 
     function syncLiveCallUi(stateText = null) {
-      const active = !!liveCallSession;
+      const active = !!liveCallSession || (typeof isEmbeddedStage !== 'undefined' && isEmbeddedStage && typeof embeddedHostLiveActive !== 'undefined' && embeddedHostLiveActive);
       const isMob = window.innerWidth <= 760;
       $('btn-mic').classList.toggle('recording', active);
       $('btn-live-call').classList.toggle('active-guest', active);
@@ -3282,6 +3227,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 : 'Klik op 🎙️ voor doorlopend live gesprek, of typ Nederlands tegen Eva…'));
       syncWakeSentinelUi();
       if (stateText) $('eva-subtitle').textContent = stateText;
+      if (typeof stageVoiceBridge !== 'undefined' && stageVoiceBridge) stageVoiceBridge.pushState();
     }
 
     async function stopRealtimeLiveCall(reasonMsg = null, { keepIntent = false, resumeWake = true } = {}) {
@@ -3295,6 +3241,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       liveCallSession = null;
       ttsSpeaking = false;
       if ($('btn-mic')) $('btn-mic').style.boxShadow = '';
+      if ($('hud-speaker-pill')) { $('hud-speaker-pill').hidden = true; $('hud-speaker-pill').textContent = ''; $('hud-speaker-pill').title = ''; }
       syncLiveCallUi(reasonMsg);
       const audioEl = $('rt-remote-audio');
       if (audioEl) {
@@ -3306,7 +3253,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         if (sess.connectTimer) clearTimeout(sess.connectTimer);
         if (sess.bioTimer) clearInterval(sess.bioTimer);
         if (sess.bioDiagnosticTimer) clearTimeout(sess.bioDiagnosticTimer);
-        if (isPocketMode && $('hud-speaker-pill')) $('hud-speaker-pill').hidden = true;
         if (sess.hybridSr) {
           try {
             sess.hybridSr.onend = null;
@@ -3322,12 +3268,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           try { sess.pc?.close(); } catch (_e) {}
           try { sess.remoteSrc?.disconnect(); } catch (_e) {}
           if (sess.sessionId) {
-            fetch('/internal/v1/appliance/living/realtime/stop', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ session_id: sess.sessionId }),
-              keepalive: true
-            }).catch(() => {});
+            window.evaStopRealtimeSession?.(sess.sessionId, false, fetch);
           }
         }
         try {
@@ -3336,11 +3277,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           }
           sess.ws?.close();
         } catch (_e) {}
-        try { sess.proc?.disconnect(); } catch (_e) {}
-        try { sess.micSrc?.disconnect(); } catch (_e) {}
-        for (const t of (sess.bioStream?.getTracks() || [])) {
-          try { t.stop(); } catch (_e) {}
-        }
+        try { sess.speakerMon?.stop(); } catch (_e) {}
+        sess.speakerMon = null;
         for (const t of (sess.stream?.getTracks() || [])) {
           try { t.stop(); } catch (_e) {}
         }
@@ -3439,6 +3377,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
     async function toggleRealtimeLiveCall({ isAutoReconnect = false, wokenByVoice = false, initialUserPrompt = '', preferHybridFallback = false } = {}) {
       userUnlockedAudio = true;
+      if (typeof isEmbeddedStage !== 'undefined' && isEmbeddedStage && typeof stageVoiceBridge !== 'undefined' && stageVoiceBridge) {
+        stageVoiceBridge.requestToggle();
+        return;
+      }
       if (liveCallSession && !isAutoReconnect) {
         await stopRealtimeLiveCall(
           wakeSentinelEnabled
@@ -3507,185 +3449,116 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       startIdleSleepWatchdog();
       syncLiveCallUi(`🎙️ Microfoon actief — live verbinding openen met ${selModel}…`);
 
-      // Background local 64-D speaker verification + mic level glow on a CLONED track
-      // so the primary hardware `stream` handed to WebRTC `pc.addTrack()` stays 100% untouched!
+      // Shared local ONNX speaker verification + mic level glow on a CLONED track via eva-voice.js.
       try {
-        const rawMicTrack = stream.getAudioTracks()[0];
-        const bioStream = rawMicTrack && typeof rawMicTrack.clone === 'function'
-          ? new MediaStream([rawMicTrack.clone()])
-          : stream;
-        sess.bioStream = bioStream !== stream ? bioStream : null;
-        const micSrc = ctx.createMediaStreamSource(bioStream);
-        const bioProc = ctx.createScriptProcessor(4096, 1, 1);
-        sess.micSrc = micSrc;
-        sess.proc = bioProc;
-        let bioChunks = [], bioSamples = 0, lastBioCheck = 0, bioSilenceFrames = 0, bioInFlight = false;
-        const inRate = ctx.sampleRate || 48000;
+        const hasEnrolledSpeaker = () => (stage?.household?.members || []).some(m => m.voice_enrolled);
         const pushSpeakerContextToLiveSession = (noteText) => {
           if (!noteText || liveCallSession !== sess) return;
           const dc = sess.dc || sess.wire?.dc;
           const proto = sess.protocol || sess.wire?.protocol || '';
-          if (dc?.readyState === 'open') {
-            if (proto === 'codex_v3') {
-              dc.send(JSON.stringify({
-                type: 'session.context.append',
-                channel: 'commentary',
-                content: [{ type: 'input_text', text: noteText }]
-              }));
-            } else {
-              dc.send(JSON.stringify({
-                type: 'conversation.item.create',
-                item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: noteText }] }
-              }));
-            }
-          } else if (sess.ws && sess.ws.readyState === WebSocket.OPEN) {
-            sess.ws.send(JSON.stringify({ type: 'text', text: noteText }));
-          }
+          window.evaSendSpeakerContextNote?.(dc, proto, noteText, sess.ws);
         };
-        const hasEnrolledSpeaker = () => (stage?.household?.members || []).some(m => m.voice_enrolled);
-        const flushBioVoiceCheck = (forceUtteranceEnd = false) => {
-          const minSamples = forceUtteranceEnd ? 6800 : 10400;
-          if (bioInFlight || bioSamples < minSamples) {
-            if (forceUtteranceEnd && !bioInFlight && hasEnrolledSpeaker()
-                && Date.now() - lastBioCheck > 2200 && !ttsSpeaking) {
-              showPocketSpeakerDiagnostic(sess, 'no_sample');
+        const handleSpeakerMatch = (sp) => {
+          if (liveCallSession !== sess || sess.privatePocket) return;
+          if (sp.status === 'unconfigured') showPocketSpeakerDiagnostic(sess, 'unconfigured');
+          sess.currentSpeakerMatch = sp;
+          window._lastEvaSpeakerMatch = { at: Date.now(), match: sp };
+          const spKey = `${sp.status}:${sp.member_id || sp.display_name || ''}`;
+          const sinceLastPush = Date.now() - (sess.lastSpeakerPushAt || 0);
+          if (sp.status === 'household_voice_candidate') {
+            const pill = $('hud-speaker-pill');
+            pill.hidden = false;
+            pill.textContent = `🎙️ Stem herkend: ${sp.display_name} (${sp.similarity_pct}%)`;
+            pill.title = '';
+            if (window.innerWidth <= 760 && $('live-call-label')) $('live-call-label').textContent = `Live · ${sp.display_name}`;
+            if (sess.lastSpeakerKey !== spKey || sinceLastPush > 45000) {
+              sess.lastSpeakerKey = spKey;
+              sess.lastSpeakerPushAt = Date.now();
+              pushSpeakerContextToLiveSession(`[Lokale stemherkenning op deze uitspraak: de huidige spreker aan de microfoon is ${sp.display_name} (${sp.similarity_pct}% match). Spreek ${sp.display_name} natuurlijk en persoonlijk aan.]`);
             }
-            if (!forceUtteranceEnd && bioSamples < minSamples && bioSilenceFrames >= 14) {
-              bioChunks = [];
-              bioSamples = 0;
+          } else if (sp.status === 'unknown_voice') {
+            const pill = $('hud-speaker-pill');
+            pill.hidden = false;
+            const littleVoicedAudio = isPocketMode && Number.isInteger(sp.voiced_frames) && sp.voiced_frames < 38;
+            pill.textContent = littleVoicedAudio ? '🛡️ Onbekende stem · spreek iets langer' : '🛡️ Onbekende stem · Privéschild actief';
+            pill.title = littleVoicedAudio ? 'Er was weinig bruikbaar stemgeluid. Zeg rustig een volledige zin dicht bij de microfoon; Eva houdt privézaken afgeschermd.' : '';
+            if (window.innerWidth <= 760 && $('live-call-label')) $('live-call-label').textContent = littleVoicedAudio ? 'Live · 🛡️ Gast (spreek langer)' : 'Live · 🛡️ Gast';
+            if (sess.lastSpeakerKey !== spKey || sinceLastPush > 45000) {
+              sess.lastSpeakerKey = spKey;
+              sess.lastSpeakerPushAt = Date.now();
+              pushSpeakerContextToLiveSession('[Lokale stemherkenning op deze uitspraak: onbekende stem gedetecteerd — scherm privézaken van het gezin af.]');
             }
-            return sess.pendingBioCheckPromise || null;
           }
-          bioInFlight = true;
-          lastBioCheck = Date.now();
-          const b64 = floatTo16BitPcmB64(bioChunks, bioSamples);
-          bioChunks = [];
-          bioSamples = 0;
-          const p = fetch('/internal/v1/appliance/living/voice-check', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ audio_pcm_b64: b64, client_id: evaClientId })
-          }).then(async r => {
-            if (liveCallSession !== sess || sess.privatePocket) return;
-            if (!r.ok) {
-              showPocketSpeakerDiagnostic(sess, 'check_failed', r.status);
-              return;
-            }
-            const sp = (await r.json())?.match;
-            if (liveCallSession !== sess || sess.privatePocket) return;
-            if (!sp) {
-              showPocketSpeakerDiagnostic(sess, 'check_failed');
-              return;
-            }
-            if (sp.status === 'unconfigured') showPocketSpeakerDiagnostic(sess, 'unconfigured');
-            sess.currentSpeakerMatch = sp;
-            window._lastEvaSpeakerMatch = { at: Date.now(), match: sp };
-            const spKey = `${sp.status}:${sp.member_id || sp.display_name || ''}`;
-            const sinceLastPush = Date.now() - (sess.lastSpeakerPushAt || 0);
-            if (sp.status === 'household_voice_candidate') {
-              const pill = $('hud-speaker-pill');
-              pill.hidden = false;
-              pill.textContent = `🎙️ Stem herkend: ${sp.display_name} (${sp.similarity_pct}%)`;
-              pill.title = '';
-              if (window.innerWidth <= 760 && $('live-call-label')) {
-                $('live-call-label').textContent = `Live · ${sp.display_name}`;
-              }
-              if (sess.lastSpeakerKey !== spKey || sinceLastPush > 45000) {
-                sess.lastSpeakerKey = spKey;
-                sess.lastSpeakerPushAt = Date.now();
-                pushSpeakerContextToLiveSession(
-                  `[Lokale stemherkenning op deze uitspraak: de huidige spreker aan de microfoon is ${sp.display_name} (${sp.similarity_pct}% match). Spreek ${sp.display_name} natuurlijk en persoonlijk aan.]`
-                );
-              }
-            } else if (sp.status === 'unknown_voice') {
-              const pill = $('hud-speaker-pill');
-              pill.hidden = false;
-              // The matcher counts voiced analysis frames at 16 ms hops. This
-              // only gives a retry hint; unknown always remains a guest result.
-              const littleVoicedAudio = isPocketMode && Number.isInteger(sp.voiced_frames)
-                && sp.voiced_frames < 38;
-              pill.textContent = littleVoicedAudio
-                ? '🛡️ Onbekende stem · spreek iets langer'
-                : '🛡️ Onbekende stem · Privéschild actief';
-              pill.title = littleVoicedAudio
-                ? 'Er was weinig bruikbaar stemgeluid. Zeg rustig een volledige zin dicht bij de microfoon; Eva houdt privézaken afgeschermd.'
-                : '';
-              if (window.innerWidth <= 760 && $('live-call-label')) {
-                $('live-call-label').textContent = littleVoicedAudio ? 'Live · 🛡️ Gast (spreek langer)' : 'Live · 🛡️ Gast';
-              }
-              if (sess.lastSpeakerKey !== spKey || sinceLastPush > 45000) {
-                sess.lastSpeakerKey = spKey;
-                sess.lastSpeakerPushAt = Date.now();
-                pushSpeakerContextToLiveSession(
-                  '[Lokale stemherkenning op deze uitspraak: onbekende stem gedetecteerd — scherm privézaken van het gezin af.]'
-                );
-              }
-            }
-          }).catch(() => showPocketSpeakerDiagnostic(sess, 'check_failed')).finally(() => {
-            bioInFlight = false;
-            if (sess.pendingBioCheckPromise === p) sess.pendingBioCheckPromise = null;
-          });
-          sess.pendingBioCheckPromise = p;
-          return p;
+          if (typeof stageVoiceBridge !== 'undefined' && stageVoiceBridge) stageVoiceBridge.pushState();
         };
-        sess.flushBioVoiceCheck = flushBioVoiceCheck;
         if (isPocketMode && hasEnrolledSpeaker()) {
           sess.bioDiagnosticTimer = setTimeout(() => {
             sess.bioDiagnosticTimer = null;
             showPocketSpeakerDiagnostic(sess, 'capture_unavailable');
           }, 6000);
         }
-        bioProc.onaudioprocess = ev => {
-          if (liveCallSession !== sess) return;
-          if (sess.bioDiagnosticTimer) {
-            clearTimeout(sess.bioDiagnosticTimer);
-            sess.bioDiagnosticTimer = null;
-          }
-          const inp = ev.inputBuffer.getChannelData(0);
-          let sumSq = 0;
-          for (let i = 0; i < inp.length; i += 4) sumSq += inp[i] * inp[i];
-          const rms = Math.sqrt(sumSq / (inp.length / 4));
-          const micEl = $('btn-mic');
-          if (micEl) {
-            if (!ttsSpeaking && rms > 0.008) {
-              touchConversationActivity();
-              const glow = Math.min(28, Math.round(rms * 240));
-              micEl.style.boxShadow = `0 0 ${glow}px rgba(16, 185, 129, 0.9)`;
-            } else {
-              micEl.style.boxShadow = '';
+        if (window.createEvaLiveSpeakerMonitor) {
+          sess.speakerMon = window.createEvaLiveSpeakerMonitor(stream, {
+            ctx, cloneTrack: true, clientId: evaClientId, minIntervalMs: 2200,
+            shouldCheck: () => !sess.privatePocket && hasEnrolledSpeaker(),
+            isPaused: () => liveCallSession !== sess || ttsSpeaking,
+            onAudioFrame: () => { if (sess.bioDiagnosticTimer) { clearTimeout(sess.bioDiagnosticTimer); sess.bioDiagnosticTimer = null; } },
+            onRms: (rms) => {
+              const micEl = $('btn-mic');
+              if (!micEl) return;
+              if (!ttsSpeaking && rms > 0.008) { touchConversationActivity(); micEl.style.boxShadow = `0 0 ${Math.min(28, Math.round(rms * 240))}px rgba(16, 185, 129, 0.9)`; }
+              else { micEl.style.boxShadow = ''; }
+            },
+            onPcm16Chunk: (int16, rms) => { if (sess.onPcm16Chunk) sess.onPcm16Chunk(int16, rms); },
+            hasPcmConsumer: () => Boolean(sess.onPcm16Chunk),
+            onNoSample: () => showPocketSpeakerDiagnostic(sess, 'no_sample'),
+            onCheckError: (reason, status) => showPocketSpeakerDiagnostic(sess, reason, status),
+            onMatch: handleSpeakerMatch
+          });
+          sess.flushBioVoiceCheck = (forceUtteranceEnd = true) => {
+            const p = sess.speakerMon?.flush(forceUtteranceEnd) || null;
+            if (p) { sess.pendingBioCheckPromise = p; p.finally(() => { if (sess.pendingBioCheckPromise === p) sess.pendingBioCheckPromise = null; }); }
+            return p;
+          };
+        } else {
+          // Minimal fallback when eva-voice.js is absent (e.g. isolated test harnesses).
+          const micSrc = ctx.createMediaStreamSource(stream);
+          const bp = ctx.createScriptProcessor(4096, 1, 1);
+          const sg = ctx.createGain(); sg.gain.value = 0;
+          let bCh = [], bSmp = 0, bInF = false, bLast = 0;
+          const inRate = ctx.sampleRate || 48000;
+          const flushFb = (force = false) => {
+            if (bInF || bSmp < (force ? 6800 : 10400)) {
+              if (force && !bInF && hasEnrolledSpeaker() && Date.now() - bLast > 2200 && !ttsSpeaking) showPocketSpeakerDiagnostic(sess, 'no_sample');
+              return sess.pendingBioCheckPromise || null;
             }
-          }
-          const ratio = inRate / 16000;
-          const outLen = Math.floor(inp.length / ratio);
-          const int16 = new Int16Array(outLen);
-          for (let i = 0; i < outLen; i++) {
-            const s = Math.max(-1, Math.min(1, inp[Math.floor(i * ratio)]));
-            int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-          }
-          if (sess.onPcm16Chunk) sess.onPcm16Chunk(int16, rms);
-          if (sess.privatePocket || !hasEnrolledSpeaker() || ttsSpeaking) {
-            bioSilenceFrames = 0;
-            return;
-          }
-          if (rms > 0.015) {
-            bioSilenceFrames = 0;
-            bioChunks.push(int16);
-            bioSamples += outLen;
-            if (bioSamples >= 16000 && (Date.now() - lastBioCheck) > 2200) {
-              flushBioVoiceCheck();
-            }
-          } else if (bioSamples > 0) {
-            bioSilenceFrames += 1;
-            if (bioSilenceFrames >= 7) {
-              flushBioVoiceCheck();
-            }
-          }
-        };
-        const silentGain = ctx.createGain();
-        silentGain.gain.value = 0;
-        micSrc.connect(bioProc);
-        bioProc.connect(silentGain);
-        silentGain.connect(ctx.destination);
+            bInF = true; bLast = Date.now();
+            const b64 = floatTo16BitPcmB64(bCh, bSmp); bCh = []; bSmp = 0;
+            const p = fetch('/internal/v1/appliance/living/voice-check', {
+              method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ audio_pcm_b64: b64, client_id: evaClientId })
+            }).then(async r => {
+              if (liveCallSession !== sess || sess.privatePocket) return;
+              if (!r.ok) { showPocketSpeakerDiagnostic(sess, 'check_failed', r.status); return; }
+              const sp = (await r.json())?.match;
+              if (!sp) { showPocketSpeakerDiagnostic(sess, 'check_failed'); return; }
+              handleSpeakerMatch(sp);
+            }).catch(() => showPocketSpeakerDiagnostic(sess, 'check_failed')).finally(() => { bInF = false; if (sess.pendingBioCheckPromise === p) sess.pendingBioCheckPromise = null; });
+            sess.pendingBioCheckPromise = p; return p;
+          };
+          sess.flushBioVoiceCheck = flushFb;
+          bp.onaudioprocess = ev => {
+            if (liveCallSession !== sess) return;
+            if (sess.bioDiagnosticTimer) { clearTimeout(sess.bioDiagnosticTimer); sess.bioDiagnosticTimer = null; }
+            const inp = ev.inputBuffer.getChannelData(0), ratio = inRate / 16000, outLen = Math.floor(inp.length / ratio);
+            const i16 = new Int16Array(outLen);
+            for (let i = 0; i < outLen; i++) { const s = Math.max(-1, Math.min(1, inp[Math.floor(i * ratio)])); i16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF; }
+            if (!sess.privatePocket && hasEnrolledSpeaker() && !ttsSpeaking) { bCh.push(i16); bSmp += outLen; }
+          };
+          micSrc.connect(bp); bp.connect(sg); sg.connect(ctx.destination);
+          sess.speakerMon = { flush: flushFb, getPendingPromise: () => sess.pendingBioCheckPromise || null, stop: () => { try { bp.disconnect(); micSrc.disconnect(); sg.disconnect(); } catch (_e) {} } };
+        }
+        if (!sess.speakerMon) throw new Error('speaker_monitor_unavailable');
       } catch (_e) {
         if (sess.bioDiagnosticTimer) clearTimeout(sess.bioDiagnosticTimer);
         sess.bioDiagnosticTimer = null;
@@ -3769,21 +3642,21 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         let speechChunks = [];
         let speechSamples = 0;
         let inSpeech = false;
-        let silenceFrames = 0;
         let noiseFloor = 0.008;
         let sttBusy = false;
-
+        let preRollSamples = 0;
+        let silenceSamples = 0;
         sess.onPcm16Chunk = (int16, rms) => {
           if (liveCallSession !== sess || !sess.voskFallbackActive) return;
           if (ttsSpeaking || turnBusy) {
             inSpeech = false;
             speechChunks = [];
             speechSamples = 0;
-            silenceFrames = 0;
+            silenceSamples = 0;
             return;
           }
           if (!inSpeech) {
-            noiseFloor = noiseFloor * 0.96 + Math.min(rms, 0.045) * 0.04;
+            noiseFloor = noiseFloor * 0.99 + Math.min(rms, 0.045) * 0.01;
           }
           const threshold = Math.max(0.014, noiseFloor * 2.5);
           if (rms > threshold) {
@@ -3791,30 +3664,35 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             if (!inSpeech) {
               inSpeech = true;
               speechChunks = [...preRoll];
-              speechSamples = speechChunks.reduce((acc, c) => acc + c.length, 0);
+              speechSamples = preRollSamples;
+              preRoll = [];
+              preRollSamples = 0;
               $('eva-subtitle').textContent = '🟢 Eva luistert…';
             }
-            silenceFrames = 0;
+            silenceSamples = 0;
             speechChunks.push(int16);
             speechSamples += int16.length;
           } else if (inSpeech) {
             touchConversationActivity();
             speechChunks.push(int16);
             speechSamples += int16.length;
-            silenceFrames += 1;
+            silenceSamples += int16.length;
           } else {
             preRoll.push(int16);
-            if (preRoll.length > 4) preRoll.shift();
+            preRollSamples += int16.length;
+            while (preRollSamples > 6400 && preRoll.length > 1) {
+              preRollSamples -= preRoll.shift().length;
+            }
           }
 
-          // Commit spoken Dutch phrase after ~0.55s silence (5 frames @ 4096/48kHz) or max 8s
-          if (inSpeech && (silenceFrames >= 5 || speechSamples >= 128000)) {
+          // Commit spoken Dutch phrase after ~0.55s silence (8800 samples @ 16kHz) or max 8s
+          if (inSpeech && (silenceSamples >= 8800 || speechSamples >= 128000)) {
             const captured = speechChunks;
             const totalSmp = speechSamples;
             inSpeech = false;
             speechChunks = [];
             speechSamples = 0;
-            silenceFrames = 0;
+            silenceSamples = 0;
             if (!sttBusy && totalSmp >= 5600) {
               sttBusy = true;
               sess.sttBusy = true;
@@ -8055,7 +7933,33 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     };
 
     const isKioskMode = new URLSearchParams(location.search).get('kiosk') === '1';
-    const isEmbeddedStage = new URLSearchParams(location.search).get('embedded') === '1';
+    if (window.createEvaVoicePeerBridge) {
+      stageVoiceBridge = window.createEvaVoicePeerBridge({
+        embedded: isEmbeddedStage,
+        getIframe: () => $('wall-live-iframe'),
+        getState: () => {
+          const pill = $('hud-speaker-pill');
+          return {
+            active: Boolean(liveCallSession),
+            statusText: $('eva-subtitle')?.textContent || '',
+            speakerText: (pill && !pill.hidden) ? pill.textContent : '',
+            speakerTitle: pill ? pill.title : ''
+          };
+        },
+        onToggle: () => { toggleRealtimeLiveCall().catch(() => {}); },
+        onStop: () => { stopRealtimeLiveCall().catch(() => {}); },
+        onState: (st) => {
+          embeddedHostLiveActive = Boolean(st.active);
+          syncLiveCallUi(st.statusText || null);
+          const pill = $('hud-speaker-pill');
+          if (pill) {
+            pill.hidden = !st.speakerText;
+            pill.textContent = st.speakerText || '';
+            pill.title = st.speakerTitle || '';
+          }
+        }
+      });
+    }
     if ($('btn-wall-dashboard')) {
       if (isEmbeddedStage) {
         $('btn-wall-dashboard').style.display = 'none';
@@ -8065,8 +7969,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             ev.preventDefault();
             const ov = $('wall-live-overlay');
             const ifr = $('wall-live-iframe');
-            if (ifr && !ifr.src) ifr.src = '/wand?embedded=1';
+            if (ifr && !ifr.src) {
+              ifr.onload = () => stageVoiceBridge?.pushState();
+              ifr.src = '/wand?embedded=1';
+            }
             if (ov) ov.style.display = 'flex';
+            stageVoiceBridge?.pushState();
           }
         };
       }
@@ -8077,7 +7985,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         if (ov) ov.style.display = 'none';
       };
     }
-    const isPocketMode = new URLSearchParams(location.search).get('pocket') === '1';
     if (isPocketMode) {
       document.body.classList.add('pocket-mode');
     }
