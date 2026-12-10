@@ -160,13 +160,21 @@ def test_speaker_ordering_client_binding_and_call_reset(tmp_path: Path) -> None:
     assert svc._latest_live_speaker_match is not None
     assert svc._latest_live_speaker_match[1]["status"] == "unknown_voice"
 
-    # Cross-client isolation: match on wall_a must NOT grant owner on call bound to wall_b
+    # Non-speech ambient sound (`no_speech`) must NEVER clobber a verified speaker match!
     assert record_live_speaker_match(
         svc,
         {"status": "household_voice_candidate", "member_id": "owner-jaap", "display_name": "Jaap", "similarity_pct": 94},
         started_at=t_guest_start + 1.0,
         client_id="wall_a",
     ) is True
+    assert record_live_speaker_match(
+        svc,
+        {"status": "no_speech", "reason": "silero_vad_no_speech", "similarity_pct": 0},
+        started_at=t_guest_start + 1.2,
+        client_id="wall_a",
+    ) is False
+    assert svc._latest_live_speaker_match is not None
+    assert svc._latest_live_speaker_match[1]["member_id"] == "owner-jaap"
     bind_live_call_client(svc, session_id="sess_a", client_id="wall_a")
     _, aud_a, _ = prepare_shared_voice_core_turn(svc, "Agenda?", session_id="sess_a")
     assert aud_a == "owner"

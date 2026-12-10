@@ -338,6 +338,12 @@
       let totalSamples = 0;
       let activeFrames = 0;
       let silenceFrames = 0;
+      let noiseFloor = 0.006;
+      let ambientSuppressFloor = 0;
+      let ambientSuppressUntilMs = 0;
+      let burstPeakRms = 0;
+      let hpPrev = 0;
+      let hpOut = 0;
       let stopped = false;
       let inFlight = false;
       let pendingPromise = null;
@@ -348,25 +354,29 @@
       let frame = new Int16Array(320);
       let count = 0;
       let sumSq = 0;
+      let hpSumSq = 0;
 
       const flush = (force) => {
         const paused = typeof cfg.isPaused === 'function' && cfg.isPaused();
         const allowCheck = typeof cfg.shouldCheck !== 'function' || cfg.shouldCheck();
         if (stopped || !allowCheck) return null;
         if (inFlight) return pendingPromise;
-        const minSamples = force ? 6800 : 12000;
-        if (totalSamples < minSamples || (!force && activeFrames < 8) || (force && activeFrames < 4)) {
+        const minSamples = force ? 6800 : 14400;
+        const minActiveFrames = force ? 5 : 16;
+        if (totalSamples < minSamples || activeFrames < minActiveFrames) {
           if (force && !paused && Date.now() - lastSentAt > 2200 && typeof cfg.onNoSample === 'function') {
             cfg.onNoSample();
           }
           if (!force && silenceFrames >= 16) {
-            chunks = []; totalSamples = 0; activeFrames = 0;
+            chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
           }
           return pendingPromise;
         }
         if (!force && Date.now() - lastSentAt < minIntervalMs) return pendingPromise;
         const b64 = pcm16ChunksToBase64(chunks, totalSamples);
-        chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0;
+        const sentPeakRms = burstPeakRms;
+        const prevLastSentAt = lastSentAt;
+        chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
         inFlight = true;
         lastSentAt = Date.now();
         const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
@@ -389,6 +399,19 @@
             if (typeof cfg.onCheckError === 'function') cfg.onCheckError('check_failed', 0);
             return;
           }
+          if (d.match.status === 'no_speech') {
+            // Ambient household sound (cough, footsteps, coffee machine): briefly suppress steady hum
+            // at this level (capped at 0.055 and auto-expiring after 4.5s — never latches onto speech!)
+            // and restore lastSentAt so Pocket utterance-end diagnostics remain accurate.
+            lastSentAt = prevLastSentAt;
+            if (sentPeakRms > 0) {
+              ambientSuppressFloor = Math.min(0.055, sentPeakRms * 1.15);
+              ambientSuppressUntilMs = Date.now() + 4500;
+            }
+            return;
+          }
+          ambientSuppressFloor = 0;
+          ambientSuppressUntilMs = 0;
           if (typeof cfg.onMatch === 'function') cfg.onMatch(d.match);
         }).catch(() => {
           if (!stopped && typeof cfg.onCheckError === 'function') cfg.onCheckError('check_failed', 0);
@@ -414,8 +437,8 @@
         const paused = typeof cfg.isPaused === 'function' && cfg.isPaused();
         const allowCheck = typeof cfg.shouldCheck !== 'function' || cfg.shouldCheck();
         if ((paused || !allowCheck) && !needPcmCb) {
-          chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0;
-          count = 0; sumSq = 0; windowLeft = sourceRate; weighted = 0;
+          chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
+          count = 0; sumSq = 0; hpSumSq = 0; hpPrev = 0; hpOut = 0; windowLeft = sourceRate; weighted = 0;
           return;
         }
         for (const value of inp) {
@@ -429,27 +452,42 @@
             const s = Math.max(-1, Math.min(1, weighted / sourceRate));
             weighted = 0;
             windowLeft = sourceRate;
+            // 1-pole ~115 Hz high-pass on the gate meter suppresses footsteps/rumble without altering raw PCM.
+            hpOut = 0.957 * (hpOut + s - hpPrev);
+            hpPrev = s;
             frame[count++] = s < 0 ? s * 32768 : s * 32767;
             sumSq += s * s;
+            hpSumSq += hpOut * hpOut;
             if (count === 320) {
               const rms = Math.sqrt(sumSq / 320);
+              const gateRms = Math.sqrt(hpSumSq / 320);
               if (needPcmCb) cfg.onPcm16Chunk(frame, rms);
               if (!paused && allowCheck) {
-                if (rms > 0.015) {
+                const suppress = Date.now() < ambientSuppressUntilMs ? ambientSuppressFloor : 0;
+                const threshold = Math.max(0.018, noiseFloor * 2.2, suppress);
+                if (gateRms > threshold) {
                   activeFrames++;
                   silenceFrames = 0;
+                  if (gateRms > burstPeakRms) burstPeakRms = gateRms;
                   if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
-                } else if (totalSamples > 0) {
-                  silenceFrames++;
-                  if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
+                } else {
+                  // Only track quiet room floor below 0.025 so sustained speech can never latch noiseFloor upward.
+                  if (gateRms <= 0.025) {
+                    noiseFloor = noiseFloor * 0.985 + gateRms * 0.015;
+                  }
+                  if (totalSamples > 0) {
+                    silenceFrames++;
+                    if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
+                  }
                 }
               } else {
-                chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0;
+                chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
               }
               frame = new Int16Array(320);
               count = 0;
               sumSq = 0;
-              if (!paused && allowCheck && totalSamples >= 12000 && (silenceFrames >= 10 || totalSamples >= 24000)) {
+              hpSumSq = 0;
+              if (!paused && allowCheck && totalSamples >= 14400 && (silenceFrames >= 12 || totalSamples >= 28800)) {
                 flush(false);
               }
             }

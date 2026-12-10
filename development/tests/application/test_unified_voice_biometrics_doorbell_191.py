@@ -409,3 +409,182 @@ def test_doorbell_reflex_home_visitor_resident_arrival_and_away_courier_shed_loo
     inbox_file = mp_dir / "proactive-inbox.json"
     assert inbox_file.is_file() and stat.S_IMODE(inbox_file.stat().st_mode) == 0o600
     assert len(read_wall_proactive_alerts(mp_dir, since_ms=int(time.time() * 1000) - 60_000)) >= 3
+
+
+def test_ambient_household_noises_never_trigger_privacy_shield_while_real_strangers_still_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Coughs, footsteps, and coffee-machine noise must return `no_speech` without activating the Privacy Shield."""
+    import random
+
+    hh = HouseholdHeadSettings(tmp_path)
+    fusion = BiometricPresenceFusion(tmp_path, hh)
+    jaap_pcm = _synth_voice_pcm16(f0_hz=112.0, formants_hz=(480.0, 1380.0, 2420.0), amplitude=10500.0)
+    stranger_pcm = _synth_voice_pcm16(f0_hz=168.0, formants_hz=(310.0, 920.0, 3680.0), amplitude=10000.0)
+    fusion.speaker.enroll_pcm(member_id="owner-jaap", pcm_bytes=jaap_pcm)
+
+    # First verify Jaap cleanly
+    m_jaap = fusion.observe_voice_pcm(jaap_pcm)
+    assert m_jaap["status"] == "household_voice_candidate"
+    assert m_jaap["member_id"] == "owner-jaap"
+    assert fusion.is_privacy_shield_active() == (False, "")
+
+    rng = random.Random(2026)
+
+    # 1. Cough bursts (sharp broadband unvoiced impulses)
+    cough = [0] * 24000
+    for st_i in (4000, 12500):
+        for k in range(1800):
+            env = math.sin(math.pi * k / 1800.0) ** 2
+            cough[st_i + k] = int(rng.uniform(-16000, 16000) * env)
+    cough_pcm = struct.pack(f"<{len(cough)}h", *cough)
+
+    # 2. Footsteps (damped 65 Hz thumps + floor rattle)
+    steps = [0] * 24000
+    for st_i in (2500, 10500, 18500):
+        for k in range(1600):
+            t = k / 16000.0
+            env = math.exp(-t * 30.0)
+            val = (0.4 * math.sin(2.0 * math.pi * 65.0 * t) + 0.55 * rng.uniform(-1.0, 1.0)) * env
+            steps[st_i + k] = int(max(-30000, min(30000, val * 14000)))
+    steps_pcm = struct.pack(f"<{len(steps)}h", *steps)
+
+    # 3. Broadband coffee grinder / hiss noise
+    grinder_pcm = struct.pack("<24000h", *(int(rng.uniform(-6500, 6500)) for _ in range(24000)))
+
+    # 4. Quiet room silence
+    silence_pcm = struct.pack("<16000h", *(int(rng.uniform(-40, 40)) for _ in range(16000)))
+
+    for label, clip in (
+        ("cough", cough_pcm),
+        ("footsteps", steps_pcm),
+        ("grinder", grinder_pcm),
+        ("silence", silence_pcm),
+    ):
+        res = fusion.observe_voice_pcm(clip)
+        assert res["status"] == "no_speech", f"{label} misclassified as {res}"
+        assert fusion.is_privacy_shield_active() == (False, ""), f"{label} triggered privacy shield!"
+        cand = fusion.snapshot()["household_candidate"]
+        assert cand is not None and cand["member_id"] == "owner-jaap"
+
+    # 5. Silero VAD gate rejects periodic 100 Hz coffee-machine pump hum even if autocorrelation sees a tone
+    pump = [
+        int(max(-30000, min(30000, (0.35 * math.sin(2.0 * math.pi * 100.0 * (i / 16000.0)) + 0.2 * rng.uniform(-1.0, 1.0)) * 12000)))
+        for i in range(24000)
+    ]
+    pump_pcm = struct.pack(f"<{len(pump)}h", *pump)
+    monkeypatch.setattr(
+        "eva.operations.sherpa_speaker_bridge.extract_sherpa_vad_speech_pcm",
+        lambda _pcm, **_kw: b"",
+    )
+    res_pump = fusion.observe_voice_pcm(pump_pcm)
+    assert res_pump["status"] == "no_speech"
+    assert res_pump["reason"] == "silero_vad_no_speech"
+    assert fusion.is_privacy_shield_active() == (False, "")
+
+    # 6. Silero VAD extracts clean speech from noisy buffer -> Jaap still matches cleanly
+    monkeypatch.setattr(
+        "eva.operations.sherpa_speaker_bridge.extract_sherpa_vad_speech_pcm",
+        lambda _pcm, **_kw: jaap_pcm,
+    )
+    res_jaap_noisy = fusion.observe_voice_pcm(pump_pcm)
+    assert res_jaap_noisy["status"] == "household_voice_candidate"
+    assert res_jaap_noisy["member_id"] == "owner-jaap"
+    assert fusion.is_privacy_shield_active() == (False, "")
+
+    # 7. Real unknown human speech STILL triggers `unknown_voice` + Bystander Privacy Shield fail-closed!
+    monkeypatch.setattr(
+        "eva.operations.sherpa_speaker_bridge.extract_sherpa_vad_speech_pcm",
+        lambda _pcm, **_kw: stranger_pcm,
+    )
+    res_stranger = fusion.observe_voice_pcm(stranger_pcm)
+    assert res_stranger["status"] == "unknown_voice"
+    assert fusion.is_privacy_shield_active()[0] is True
+
+    # Clear voice-only alarm via Jaap speaking again
+    monkeypatch.setattr(
+        "eva.operations.sherpa_speaker_bridge.extract_sherpa_vad_speech_pcm",
+        lambda _pcm, **_kw: jaap_pcm,
+    )
+    assert fusion.observe_voice_pcm(jaap_pcm)["status"] == "household_voice_candidate"
+    assert fusion.is_privacy_shield_active() == (False, "")
+
+    # 8. Adversarial quiet & short whispered unknown commands (>= 0.35s Silero speech, even below RMS 180!) STILL fail closed!
+    for label, n_smp, amp in (("short_whisper_0.40s", 6400, 4500), ("quiet_whisper_rms_120", 12800, 210)):
+        whisper_pcm = struct.pack(f"<{n_smp}h", *(int(rng.uniform(-amp, amp)) for _ in range(n_smp)))
+        monkeypatch.setattr(
+            "eva.operations.sherpa_speaker_bridge.extract_sherpa_vad_speech_pcm",
+            lambda _pcm, _w=whisper_pcm, **_kw: _w,
+        )
+        res_whisper = fusion.observe_voice_pcm(whisper_pcm)
+        assert res_whisper["status"] == "unknown_voice", f"{label} failed open: {res_whisper}"
+        assert fusion.is_privacy_shield_active()[0] is True
+        monkeypatch.setattr(
+            "eva.operations.sherpa_speaker_bridge.extract_sherpa_vad_speech_pcm",
+            lambda _pcm, **_kw: jaap_pcm,
+        )
+        assert fusion.observe_voice_pcm(jaap_pcm)["status"] == "household_voice_candidate"
+        assert fusion.is_privacy_shield_active() == (False, "")
+
+    # 9. `no_speech` on shared wall MUST fail closed to `guest` when voiceprints are enrolled!
+    svc = ApplianceSetupService(
+        workspace=tmp_path / "ws",
+        runtime_root=tmp_path / "rt",
+        repo_root=Path(__file__).resolve().parents[3],
+        codex_auth_file=tmp_path / "codex" / "auth.json",
+        dry_run_apply=True,
+        http_get_json=lambda _url: (0, None),
+    )
+    mp_dir = svc._model_providers_dir()
+    mp_dir.mkdir(parents=True, exist_ok=True)
+    (mp_dir / "biometric-voiceprints.json").write_text(
+        json.dumps({"contract": "EvaLocalVoiceprints/v1", "profiles": {"owner-jaap": {"spaces": {"dsp64": {"vector": [1.0]}}}}}),
+        encoding="utf-8",
+    )
+    assert svc._resolve_living_turn_audience(
+        {"status": "no_speech", "reason": "silero_vad_no_speech"},
+        guest_mode_active=False,
+        shared_wall=True,
+    ) == ("guest", None)
+
+
+def test_live_silero_vad_gate_if_installed() -> None:
+    """When live Sherpa Silero VAD assets exist on disk, verify real speech passes and household noise is rejected."""
+    import os
+    import random
+    from eva.operations.sherpa_speaker_bridge import SherpaSileroVadGate
+
+    if os.name == "nt":
+        pytest.skip("Sherpa ONNX C-API is POSIX-only")
+    lib_dir = Path("/var/lib/eva2-local/wakeword/sherpa/lib")
+    vad_model = Path("/var/lib/eva2-local/wakeword/sherpa/silero_vad.onnx")
+    greeting_wav = Path(__file__).resolve().parents[3] / "src/eva/voice_service/greetings/0.wav"
+    if not (vad_model.is_file() and (lib_dir / "libsherpa-onnx-c-api.so").is_file() and greeting_wav.is_file()):
+        pytest.skip("Live Silero VAD assets not present on this host")
+
+    gate = SherpaSileroVadGate(lib_dir=lib_dir, model_path=vad_model)
+    try:
+        with wave.open(str(greeting_wav), "rb") as wf:
+            sr = wf.getframerate()
+            ch = wf.getnchannels()
+            raw = wf.readframes(wf.getnframes())
+        s16 = struct.unpack(f"<{len(raw) // 2}h", raw)
+        mono = [s16[i] for i in range(0, len(s16), ch)]
+        if sr != 16000:
+            ratio = sr / 16000.0
+            mono = [mono[min(len(mono) - 1, int(i * ratio))] for i in range(int(len(mono) / ratio))]
+        speech_pcm = struct.pack(f"<{min(32000, len(mono))}h", *mono[:32000])
+        extracted = gate.extract_speech_pcm16(speech_pcm)
+        assert len(extracted) >= 8000
+
+        rng = random.Random(99)
+        coffee_pcm = struct.pack(
+            "<32000h",
+            *(
+                int(max(-30000, min(30000, (0.2 * math.sin(2.0 * math.pi * 100.0 * (i / 16000.0)) + 0.15 * rng.uniform(-1.0, 1.0)) * 18000)))
+                for i in range(32000)
+            ),
+        )
+        assert gate.extract_speech_pcm16(coffee_pcm) == b""
+    finally:
+        gate.close()
