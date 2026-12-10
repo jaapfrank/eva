@@ -137,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
                     port=args.https_port,
                     loop="asyncio",
                     log_level="warning",
+                    timeout_keep_alive=65,
                     ssl_certfile=str(cert_path),
                     ssl_keyfile=str(key_path),
                 )
@@ -148,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Let op: kon HTTPS poort {args.https_port} niet starten: {exc}", file=sys.stderr)
 
     try:
-        uvicorn.run(app, host=args.host, port=args.port, loop="asyncio", log_level="warning")
+        uvicorn.run(app, host=args.host, port=args.port, loop="asyncio", log_level="warning", timeout_keep_alive=65)
     finally:
         if handoff is not None:
             handoff.close()

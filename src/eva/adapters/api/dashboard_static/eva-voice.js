@@ -43,11 +43,11 @@
     zeroGain.gain.value = 0;
 
     // 20 ms frames @ 16 kHz (320 samples/frame):
-    // - 300 ms end-of-speech cutoff (~15 silent frames; fast wake without splitting "Hey Eva")
+    // - 420 ms end-of-speech cutoff (~21 silent frames; keeps "Hé ... Eva" in one utterance)
     // - 2.5s max pre-roll ring buffer (keep last 400 ms pre-speech on utterance start, max 5s utterance)
     const PCM_RATE = 16000;
     const FRAME_MS = 20;
-    const SILENCE_CUTOFF_MS = 300;
+    const SILENCE_CUTOFF_MS = 420;
     const MAX_UTTERANCE_SAMPLES = 80000; // 5.0 s @ 16 kHz
     const MIN_UTTERANCE_SAMPLES = 4800;  // 0.30 s @ 16 kHz
     const PRE_ROLL_MAX_SAMPLES = 40000;  // 2.5 s circular ring buffer
@@ -575,13 +575,24 @@
     };
     if (cfg.model) payload.model = cfg.model;
     if (cfg.voice) payload.voice = cfg.voice;
-    const res = await fetch(cfg.endpoint || '/internal/v1/appliance/living/realtime/webrtc', {
+    const endpoint = cfg.endpoint || '/internal/v1/appliance/living/realtime/webrtc';
+    const reqInit = {
       method: 'POST',
       credentials: 'same-origin',
       signal: cfg.signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
-    });
+    };
+    let res;
+    try {
+      res = await fetch(endpoint, reqInit);
+    } catch (netErr) {
+      if ((cfg.signal && cfg.signal.aborted) || (netErr && netErr.name === 'AbortError')) throw netErr;
+      // Retry once on transient stale keep-alive / Wi-Fi socket reset ("Failed to fetch")
+      await new Promise((r) => setTimeout(r, 180));
+      if (cfg.signal && cfg.signal.aborted) throw netErr;
+      res = await fetch(endpoint, reqInit);
+    }
     const data = await res.json().catch(() => ({}));
     return { ok: Boolean(res.ok && data && data.answer_sdp), status: res.status, data };
   };

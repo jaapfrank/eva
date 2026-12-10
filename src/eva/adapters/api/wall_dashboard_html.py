@@ -857,7 +857,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   const activeBoardQuery = new URLSearchParams(window.location.search).get('bord') || '';
   let snapshot = null, draftConfig = null, selectedMemberFilter = 'all', localTimers = [], lastActivityMs = Date.now(), wakeEnabled = true;
   const isEmbeddedWall = new URLSearchParams(window.location.search).get('embedded') === '1';
-  let wakeCtx = null, wakeStream = null, wakeNodes = null, wakeSr = null, wallWebSpeechHealthy = false, wakeStarting = false, wakeChecking = false, wakeTriggerLock = false;
+  let wakeCtx = null, wakeStream = null, wakeNodes = null, wakeSr = null, wallWebSpeechHealthy = false, wakeStarting = false, wakeChecking = false, wakePending = null, wakeTriggerLock = false;
   let evaBusy = false, evaSpeaking = false, currentSpeechAudio = null, wallLiveSession = null, wallLiveOpening = false, wallLiveLastActivityMs = 0;
   let dismissedPendingVaultAt = '', activePendingVaultKey = '';
   let wallLiveIdleTimer = null;
@@ -2604,21 +2604,21 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           else $('wake-toggle-btn').textContent = '👂 Hé Eva';
         },
         onUtterance: (b64, sr) => {
-          if (wakeChecking) return;
-          wakeChecking = true;
-          fetch('/internal/v1/appliance/living/wake-check', {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ audio_pcm_b64: b64, client_id: wallClientId, src_sample_rate: sr })
-          }).then((r) => r.json()).then((d) => {
-            if (d && d.detected) {
-              handleWallWakeTrigger(d.remainder_nl || '');
-            }
-          }).catch(() => {}).finally(() => {
-            wakeChecking = false;
-            $('wake-toggle-btn').textContent = '👂 Hé Eva';
-          });
+          const runCheck = (pcmB64, rate) => {
+            wakeChecking = true;
+            fetch('/internal/v1/appliance/living/wake-check', {
+              method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ audio_pcm_b64: pcmB64, client_id: wallClientId, src_sample_rate: rate })
+            }).then((r) => r.json()).then((d) => {
+              if (d && d.detected && wakeEnabled && wakeCtx) { wakePending = null; handleWallWakeTrigger(d.remainder_nl || ''); }
+            }).catch(() => {}).finally(() => {
+              const next = wakePending; wakePending = null;
+              if (next && wakeCtx && wakeEnabled && !wallLiveSession && !evaBusy) { runCheck(next.b64, next.sr); return; }
+              wakeChecking = false; $('wake-toggle-btn').textContent = '👂 Hé Eva';
+            });
+          };
+          if (wakeChecking) { wakePending = { b64, sr }; return; }
+          runCheck(b64, sr);
         }
       });
       $('eva-orb-btn').classList.add('listening');
@@ -2646,7 +2646,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       try { if (wakeNodes.zeroGain) wakeNodes.zeroGain.disconnect(); } catch (_e) {}
       wakeNodes = null;
     }
-    if (wakeCtx) { try { wakeCtx.close(); } catch (_e) {} wakeCtx = null; }
+    wakePending = null; if (wakeCtx) { try { wakeCtx.close(); } catch (_e) {} wakeCtx = null; }
     if (wakeStream) { wakeStream.getTracks().forEach((t) => t.stop()); wakeStream = null; }
     $('eva-orb-btn').classList.remove('listening');
     $('wake-toggle-btn').classList.remove('on');

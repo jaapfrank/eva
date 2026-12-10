@@ -372,3 +372,21 @@ def test_cronjob_manage_tool_scoping_and_validation(tmp_path: Path):
     assert tool.available_for(_turn(remote_pid)) is False
     with pytest.raises(ConversationConflict):
         tool.execute(_turn(remote_pid), _call({"action": "list"}))
+
+
+def test_runtime_contact_model_shares_heartbeat_tools_with_primary_model() -> None:
+    """Regression guard: contact_model must register the exact same conversation_tools (including cronjob_manage)."""
+    from pathlib import Path
+    import ast
+
+    runtime_src = Path(__file__).resolve().parents[3] / "src" / "eva" / "bootstrap" / "runtime.py"
+    tree = ast.parse(runtime_src.read_text(encoding="utf-8"))
+    model_tool_exprs: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "PydanticConversationModel":
+            for kw in node.keywords:
+                if kw.arg == "conversation_tools":
+                    model_tool_exprs.append(ast.unparse(kw.value))
+    assert len(model_tool_exprs) == 2
+    assert model_tool_exprs[0] == model_tool_exprs[1] == "conversation_tools"
+    assert "+ heartbeat_tools" in runtime_src.read_text(encoding="utf-8")

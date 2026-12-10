@@ -257,7 +257,9 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
     const fetchCalls = [];
     const beaconCalls = [];
     let beaconShouldSucceed = true;
+    let fetchOverride = null;
     const makeFetch = () => async (url, init) => {
+      if (fetchOverride) return fetchOverride(url, init);
       fetchCalls.push({ url, init });
       if (url.endsWith('/voice-check')) {
         return {
@@ -399,6 +401,31 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
       hostWin.evaStopRealtimeSession('rt_cdx_3', false, (u) => { customStops.push(u); return Promise.resolve({}); });
       assert.equal(beaconCalls.length, 2);
       assert.deepEqual(customStops, ['/internal/v1/appliance/living/realtime/stop']);
+
+      // Transient stale keep-alive network failure ("Failed to fetch") retries once cleanly
+      let flakyAttempts = 0;
+      fetchOverride = async (url, init) => {
+        flakyAttempts += 1;
+        if (flakyAttempts === 1) throw new TypeError('Failed to fetch');
+        return { ok: true, status: 200, json: async () => ({ ok: true, session_id: 'rt_cdx_retry', answer_sdp: 'v=0\r\n' }) };
+      };
+      const retried = await hostWin.evaNegotiateWebrtcOffer(fakePc, { clientId: wandId, forLiveCall: true });
+      assert.equal(retried.ok, true);
+      assert.equal(flakyAttempts, 2);
+
+      // Aborted signal must NOT retry on AbortError
+      let abortAttempts = 0;
+      fetchOverride = async () => {
+        abortAttempts += 1;
+        const e = new Error('Aborted'); e.name = 'AbortError'; throw e;
+      };
+      let sawAbort = false;
+      try {
+        await hostWin.evaNegotiateWebrtcOffer(fakePc, { clientId: wandId, signal: { aborted: false } });
+      } catch (e) { sawAbort = e && e.name === 'AbortError'; }
+      assert.equal(sawAbort, true);
+      assert.equal(abortAttempts, 1);
+      fetchOverride = null;
 
       // 4. Shared speaker monitor: borrowed ctx stays open, cloned track stops, getPendingPromise tracks flush
       let borrowedClosed = false;

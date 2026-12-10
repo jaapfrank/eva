@@ -21,6 +21,7 @@ use std::time::Instant;
 const MIN_PCM_BYTES: usize = 3_200;
 const MAX_PCM_BYTES: usize = 256_000;
 const LEAD_SILENCE_SAMPLES: usize = 1_600;
+const SECOND_PASS_LEAD_SILENCE_SAMPLES: usize = 4_160; // +160ms breaks Zipformer chunk-16 (640ms) phase blind spots
 const ENERGY_PEAK_THRESHOLD: f32 = 320.0;
 const AGC_TARGET_PEAK: f32 = 21_000.0;
 const AGC_TRIGGER_PEAK: f32 = 18_000.0;
@@ -35,7 +36,7 @@ pub const DEFAULT_KEYWORDS: &[&str] = &[
     "▁HE Y ▁E V A :1.9 #0.18 @hey_eva",
     "▁HE ▁E V A :1.9 #0.18 @he_eva",
     "▁HE Y ▁A V A :1.9 #0.18 @hey_ava",
-    "▁HE ▁A V A :1.9 #0.18 @he_ava",
+    "▁HE ▁A V A :1.8 #0.22 @he_ava",
     "▁HA Y ▁E V A :1.9 #0.18 @hay_eva",
     "▁HA Y ▁A V A :1.9 #0.18 @hay_ava",
     "▁E Y ▁E V A :2.2 #0.12 @ey_eva",
@@ -48,7 +49,7 @@ pub const DEFAULT_KEYWORDS: &[&str] = &[
     "▁HA Y ▁A F A :2.2 #0.12 @hay_afa",
     // Fluent Dutch vowel elision ('Hey-va' / 'Hé-va' / 'Hey-fa' / 'Hey-ee-fa')
     "▁HE Y V A :2.2 #0.12 @hey_eva_merged",
-    "▁HE Y F A :2.2 #0.12 @hey_efa_merged",
+    "▁HE Y F A :1.8 #0.20 @hey_efa_merged",
     "▁HA Y V A :2.2 #0.14 @hay_eva_merged",
     "▁HE Y ▁E VER :2.0 #0.14 @hey_ever",
     "▁HE Y ▁E E F A :2.2 #0.12 @hey_eefa",
@@ -637,12 +638,23 @@ mod sherpa_ffi {
         }
 
         pub fn spot_keyword(&self, samples: &[f32]) -> Option<(String, u64)> {
+            self.spot_keyword_with_lead(samples, LEAD_SILENCE_SAMPLES)
+                .or_else(|| self.spot_keyword_with_lead(samples, SECOND_PASS_LEAD_SILENCE_SAMPLES))
+        }
+
+        fn spot_keyword_with_lead(
+            &self,
+            samples: &[f32],
+            lead_samples: usize,
+        ) -> Option<(String, u64)> {
             unsafe {
                 let stream = (self.api.create_stream)(self.kws);
                 if stream.is_null() {
                     return None;
                 }
-                let lead = [0.0f32; LEAD_SILENCE_SAMPLES];
+                static LEAD_ZEROS: [f32; SECOND_PASS_LEAD_SILENCE_SAMPLES] =
+                    [0.0f32; SECOND_PASS_LEAD_SILENCE_SAMPLES];
+                let lead = &LEAD_ZEROS[..lead_samples.min(LEAD_ZEROS.len())];
                 (self.api.accept_waveform)(stream, 16_000, lead.as_ptr(), lead.len() as c_int);
                 (self.api.accept_waveform)(
                     stream,
@@ -654,7 +666,7 @@ mod sherpa_ffi {
                 (self.api.accept_waveform)(stream, 16_000, tail.as_ptr(), tail.len() as c_int);
                 (self.api.input_finished)(stream);
 
-                let lead_sec = LEAD_SILENCE_SAMPLES as f64 / 16_000.0;
+                let lead_sec = lead_samples as f64 / 16_000.0;
                 let mut hit: Option<(String, u64)> = None;
                 while (self.api.is_ready)(self.kws, stream) != 0 {
                     (self.api.decode_stream)(self.kws, stream);

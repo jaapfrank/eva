@@ -1361,17 +1361,18 @@ def create_runtime_app() -> FastAPI:
         telegram_bindings_file=settings.telegram_principal_bindings_file,
     )
     heartbeat_tools = (heartbeat_bundle.tool_descriptor,)
+    conversation_tools = (
+        (() if provider_bundle is None else provider_bundle.conversation_tools)
+        + learning_tools + public_lookup_tools + activity_tools + holostage_tools
+        + delegated_tools + heartbeat_tools
+    )
     model = PydanticConversationModel(
         auth_file=Path(settings.conversation_auth_file),
         model=settings.conversation_model,
         discoverable_action_names=discoverable_names,
         reasoning_effort=settings.conversation_reasoning_effort,  # type: ignore[arg-type]
         resource_budget=settings.runtime_resource_budget,
-        conversation_tools=(
-            (() if provider_bundle is None else provider_bundle.conversation_tools)
-            + learning_tools + public_lookup_tools + activity_tools + holostage_tools
-            + delegated_tools + heartbeat_tools
-        ),
+        conversation_tools=conversation_tools,
     )
     file_batch = (
         None
@@ -1454,11 +1455,7 @@ def create_runtime_app() -> FastAPI:
             discoverable_action_names=discoverable_names,
             reasoning_effort=settings.conversation_contact_reasoning_effort,
             resource_budget=settings.runtime_resource_budget,
-            conversation_tools=(
-                (() if provider_bundle is None else provider_bundle.conversation_tools)
-                + learning_tools + public_lookup_tools + activity_tools + holostage_tools
-                + delegated_tools
-            ),
+            conversation_tools=conversation_tools,
         ))
     from eva.bootstrap.private_continuity import search_private_history
     conversation = LivingConversation(
