@@ -377,16 +377,23 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
     hostWin.applyEvaSpeechVolume(dummyAudio, 'webrtc');
     assert.equal(dummyAudio.volume, 1.0);
 
-    // WebRTC stream triggers soft-limited GainNode boost (>1.0), respects late mute/unmute without doubling, and cleans up on 'off'
-    let gainVal = 0, compConnected = false, disconnected = 0;
+    // WebRTC stream routes through GainNode(2.35) + DynamicsCompressor -> MediaStreamDestination assigned to audioEl.srcObject,
+    // keeping audioEl.muted=false & audioEl.volume=1.0 authoritative (zero double-playback, native mute works cleanly).
+    let gainVal = 0, compConnected = false, disconnected = 0, destStopped = 0, sinkCreated = 0, sinkPaused = 0;
     const docListeners = hostWin._docListeners;
+    hostWin.document.createElement = () => {
+      sinkCreated++;
+      return { muted: false, autoplay: false, playsInline: false, srcObject: null, play: () => Promise.resolve(), pause: () => { sinkPaused++; } };
+    };
     let fakeCtxState = 'running', lastAc = null;
+    const boostedOutStream = { id: 'boosted-out', getTracks: () => [{ stop: () => { destStopped++; } }], getAudioTracks: () => [{ id: 't-out' }] };
     hostWin.AudioContext = function FakeAC() {
       this.state = fakeCtxState;
       lastAc = this;
       this.destination = { id: 'dest' };
       this.resume = async () => { this.state = 'running'; };
       this.createMediaStreamSource = () => ({ connect: () => {}, disconnect: () => { disconnected++; } });
+      this.createMediaStreamDestination = () => ({ stream: boostedOutStream });
       this.createGain = () => {
         const g = { gain: {}, connect: (n) => { if (n && n.isComp) compConnected = true; }, disconnect: () => { disconnected++; } };
         Object.defineProperty(g.gain, 'value', { set(v) { gainVal = v; }, get() { return gainVal; } });
@@ -398,38 +405,32 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
         connect: () => {}, disconnect: () => { disconnected++; }
       });
     };
-    const fakeStream = { getAudioTracks: () => [{ addEventListener: () => {}, removeEventListener: () => {} }] };
-    const rtAudio = { volume: 0.5, muted: false, srcObject: fakeStream };
+    const fakeStream = { id: 'raw-in', getAudioTracks: () => [{ addEventListener: () => {}, removeEventListener: () => {} }] };
+    const rtAudio = { volume: 0.5, muted: false, srcObject: fakeStream, play: () => Promise.resolve() };
     hostWin.applyEvaSpeechVolume(rtAudio, 'webrtc');
     assert.equal(rtAudio.volume, 1.0);
-    assert.equal(rtAudio.muted, true); // muted once AudioContext is running so Chromium doesn't double audio
+    assert.equal(rtAudio.muted, false, 'audioEl stays unmuted so native mute/E2E monitor see live boosted audio');
+    assert.equal(rtAudio.srcObject, boostedOutStream);
+    assert.equal(sinkCreated, 1, 'hidden muted sink keeps raw WebRTC stream pumping in Chromium');
     assert.ok(gainVal > 2.0 && gainVal <= 2.5, 'expected ~2.35x WebRTC vocal boost');
     assert.equal(compConnected, true);
 
-    // Late mute silences boosted GainNode to 0; unmute restores 2.35x WITHOUT unmuting raw <audio> (zero doubling!)
+    // Late mute/unmute updates audioEl.muted directly (sole audible output -> zero doubling!)
     hostWin.setEvaSpeechMuted(rtAudio, true);
-    assert.equal(gainVal, 0);
     assert.equal(rtAudio.muted, true);
     hostWin.setEvaSpeechMuted(rtAudio, false);
-    assert.ok(gainVal > 2.0 && gainVal <= 2.5);
-    assert.equal(rtAudio.muted, true);
+    assert.equal(rtAudio.muted, false);
 
-    // Call teardown via 'off' disconnects all Web Audio nodes even without track 'ended' event
+    // Call teardown via 'off' disconnects Web Audio nodes, stops destination tracks, and pauses hidden sink
     hostWin.applyEvaSpeechVolume(rtAudio, 'off');
     assert.ok(disconnected >= 2, 'off must clean up boost nodes on call end');
+    assert.equal(destStopped, 1);
+    assert.equal(sinkPaused, 1);
 
-    // Explicitly muted WebRTC audio element must NEVER be bypassed by Web Audio boost
-    gainVal = 0;
-    const mutedRtAudio = { volume: 0.5, muted: true, srcObject: fakeStream };
-    hostWin.setEvaSpeechMuted(mutedRtAudio, true);
-    hostWin.applyEvaSpeechVolume(mutedRtAudio, 'webrtc');
-    assert.equal(gainVal, 0);
-    assert.equal(mutedRtAudio.muted, true);
-
-    // Suspended AudioContext registers pointerdown unlock and cleans it up cleanly on 'off'
+    // Suspended AudioContext keeps rawStream on audioEl until resumed, and 'off' removes pointerdown unlock listener
     if (lastAc) lastAc.state = 'closed';
     fakeCtxState = 'suspended';
-    const suspAudio = { volume: 0.5, muted: false, srcObject: fakeStream };
+    const suspAudio = { volume: 0.5, muted: false, srcObject: fakeStream, play: () => Promise.resolve() };
     const origAc = hostWin.AudioContext;
     hostWin.AudioContext = function FakeSuspendedAC() {
       const ac = new origAc();
@@ -438,7 +439,8 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
       return ac;
     };
     hostWin.applyEvaSpeechVolume(suspAudio, 'webrtc');
-    assert.equal(suspAudio.muted, false, 'must NOT mute raw <audio> while AudioContext is suspended');
+    assert.equal(suspAudio.muted, false);
+    assert.equal(suspAudio.srcObject, fakeStream, 'must keep raw stream playable while AudioContext is suspended');
     assert.equal(docListeners.length, 1, 'suspended AudioContext should register pointerdown unlock');
     hostWin.applyEvaSpeechVolume(suspAudio, 'off');
     assert.equal(docListeners.length, 0, 'off must remove pending pointerdown unlock listener');

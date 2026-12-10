@@ -486,8 +486,9 @@
   };
 
   // Keep speech loudness uniform and clear across /wand, 3D Stage, TTS and WebRTC.
-  // OpenAI Realtime WebRTC PCM is mastered ~6-8 dB quieter than neural TTS; boost it cleanly
-  // through a soft-limited Web Audio chain (GainNode + DynamicsCompressorNode) with safe fallback.
+  // OpenAI Realtime WebRTC PCM is mastered ~6-8 dB quieter than neural TTS; route the incoming
+  // WebRTC stream through a soft-limited Web Audio chain into a MediaStreamDestination assigned
+  // back to audioEl.srcObject so native audioEl.muted / audioEl.volume / play() stay 100% authoritative.
   const WEBRTC_VOCAL_BOOST_GAIN = 2.35; // +7.4 dB clean vocal presence boost matching neural TTS loudness
   let sharedWebRtcBoostCtx = null;
 
@@ -504,31 +505,18 @@
     try { if (g.src) g.src.disconnect(); } catch (_e) {}
     try { if (g.gain) g.gain.disconnect(); } catch (_e) {}
     try { if (g.comp) g.comp.disconnect(); } catch (_e) {}
-  }
-
-  function syncBoostedGainAndRawMute(audioEl, ctx, stream) {
-    const g = audioEl && audioEl._evaBoostGraph;
-    if (!g || g.stream !== stream || !ctx || ctx.state !== 'running' || audioEl.srcObject !== stream) return false;
-    try { g.gain.gain.value = audioEl._evaExplicitMuted ? 0 : WEBRTC_VOCAL_BOOST_GAIN; } catch (_e) {}
-    // Keep raw <audio> muted once Web Audio is running so Chromium pumps WebRTC packets without doubling audio.
-    try { audioEl.muted = true; } catch (_e) {}
-    return true;
+    try { if (g.dest && g.dest.stream && g.dest.stream.getTracks) g.dest.stream.getTracks().forEach((t) => t.stop()); } catch (_e) {}
+    try {
+      if (g.sinkEl) {
+        g.sinkEl.pause();
+        g.sinkEl.srcObject = null;
+      }
+    } catch (_e) {}
   }
 
   window.setEvaSpeechMuted = function setEvaSpeechMuted(audioEl, muted) {
     if (!audioEl) return;
-    const isMuted = Boolean(muted);
-    audioEl._evaExplicitMuted = isMuted;
-    const g = audioEl._evaBoostGraph;
-    if (g && sharedWebRtcBoostCtx && sharedWebRtcBoostCtx.state === 'running' && audioEl.srcObject === g.stream) {
-      try { g.gain.gain.value = isMuted ? 0 : WEBRTC_VOCAL_BOOST_GAIN; } catch (_e) {}
-      try { audioEl.muted = true; } catch (_e) {}
-      return;
-    }
-    try { audioEl.muted = isMuted; } catch (_e) {}
-    if (!isMuted && audioEl.srcObject && typeof audioEl.srcObject.getAudioTracks === 'function') {
-      window.applyEvaSpeechVolume(audioEl, 'webrtc');
-    }
+    try { audioEl.muted = Boolean(muted); } catch (_e) {}
   };
 
   window.applyEvaSpeechVolume = function applyEvaSpeechVolume(audioEl, mode) {
@@ -540,28 +528,17 @@
       cleanupEvaBoostGraph(audioEl);
       return;
     }
-    const stream = audioEl.srcObject;
-    const tracks = stream && typeof stream.getAudioTracks === 'function' ? stream.getAudioTracks() : [];
-    if (!stream || !tracks.length) {
+    const rawStream = audioEl.srcObject;
+    const tracks = rawStream && typeof rawStream.getAudioTracks === 'function' ? rawStream.getAudioTracks() : [];
+    if (!rawStream || !tracks.length) {
       cleanupEvaBoostGraph(audioEl);
       return;
     }
-    const alreadyBoosted = Boolean(audioEl._evaBoostGraph && audioEl._evaBoostGraph.stream === stream);
-    if (alreadyBoosted) {
-      if (sharedWebRtcBoostCtx) {
-        if (sharedWebRtcBoostCtx.state === 'running') {
-          syncBoostedGainAndRawMute(audioEl, sharedWebRtcBoostCtx, stream);
-        } else if (sharedWebRtcBoostCtx.state === 'suspended' && typeof sharedWebRtcBoostCtx.resume === 'function') {
-          sharedWebRtcBoostCtx.resume().then(() => {
-            syncBoostedGainAndRawMute(audioEl, sharedWebRtcBoostCtx, stream);
-          }).catch(() => {});
-        }
+    const existing = audioEl._evaBoostGraph;
+    if (existing && (existing.rawStream === rawStream || existing.outStream === rawStream)) {
+      if (sharedWebRtcBoostCtx && sharedWebRtcBoostCtx.state === 'suspended' && typeof sharedWebRtcBoostCtx.resume === 'function') {
+        sharedWebRtcBoostCtx.resume().catch(() => {});
       }
-      return;
-    }
-    if (audioEl._evaExplicitMuted || audioEl.muted) {
-      audioEl._evaExplicitMuted = true;
-      cleanupEvaBoostGraph(audioEl);
       return;
     }
     cleanupEvaBoostGraph(audioEl);
@@ -572,10 +549,17 @@
         sharedWebRtcBoostCtx = new AC();
       }
       const ctx = sharedWebRtcBoostCtx;
-      if (typeof ctx.createMediaStreamSource !== 'function' || typeof ctx.createGain !== 'function') return;
-      const src = ctx.createMediaStreamSource(stream);
+      if (
+        typeof ctx.createMediaStreamSource !== 'function'
+        || typeof ctx.createGain !== 'function'
+        || typeof ctx.createMediaStreamDestination !== 'function'
+      ) {
+        return;
+      }
+      const src = ctx.createMediaStreamSource(rawStream);
       const gain = ctx.createGain();
-      gain.gain.value = audioEl._evaExplicitMuted ? 0 : WEBRTC_VOCAL_BOOST_GAIN;
+      gain.gain.value = WEBRTC_VOCAL_BOOST_GAIN;
+      const dest = ctx.createMediaStreamDestination();
       let lastNode = gain;
       src.connect(gain);
       let comp = null;
@@ -589,27 +573,47 @@
         gain.connect(comp);
         lastNode = comp;
       }
-      lastNode.connect(ctx.destination);
+      lastNode.connect(dest);
+      const outStream = dest.stream;
       const track = tracks[0];
       const onEnded = () => {
-        if (audioEl._evaBoostGraph && audioEl._evaBoostGraph.stream === stream) cleanupEvaBoostGraph(audioEl);
+        if (audioEl._evaBoostGraph && audioEl._evaBoostGraph.rawStream === rawStream) cleanupEvaBoostGraph(audioEl);
       };
       try { if (track && typeof track.addEventListener === 'function') track.addEventListener('ended', onEnded, { once: true }); } catch (_e) {}
-      const graph = { stream, src, gain, comp, track, onEnded, unlock: null };
+      const graph = { rawStream, outStream, src, gain, comp, dest, sinkEl: null, track, onEnded, unlock: null };
       audioEl._evaBoostGraph = graph;
-      const activateBoost = () => {
-        syncBoostedGainAndRawMute(audioEl, ctx, stream);
+
+      const swapToBoosted = () => {
+        if (audioEl._evaBoostGraph !== graph || ctx.state !== 'running') return;
+        if (audioEl.srcObject !== rawStream && audioEl.srcObject !== outStream) return;
+        // Hidden muted sink forces Chromium to keep pumping remote WebRTC packets into MediaStreamAudioSourceNode (crbug/933677).
+        if (!graph.sinkEl && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+          try {
+            const sink = document.createElement('audio');
+            sink.muted = true;
+            sink.autoplay = true;
+            sink.playsInline = true;
+            sink.srcObject = rawStream;
+            if (typeof sink.play === 'function') sink.play().catch(() => {});
+            graph.sinkEl = sink;
+          } catch (_s) {}
+        }
+        if (audioEl.srcObject !== outStream) {
+          audioEl.srcObject = outStream;
+          if (typeof audioEl.play === 'function') audioEl.play().catch(() => {});
+        }
       };
+
       if (ctx.state === 'running') {
-        activateBoost();
+        swapToBoosted();
       } else if (typeof ctx.resume === 'function') {
-        ctx.resume().then(activateBoost).catch(() => {});
+        ctx.resume().then(swapToBoosted).catch(() => {});
         if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
           const unlock = () => {
             graph.unlock = null;
             if (audioEl._evaBoostGraph !== graph) return;
-            if (ctx.state !== 'running') ctx.resume().then(activateBoost).catch(() => {});
-            else activateBoost();
+            if (ctx.state !== 'running') ctx.resume().then(swapToBoosted).catch(() => {});
+            else swapToBoosted();
           };
           graph.unlock = unlock;
           document.addEventListener('pointerdown', unlock, { once: true });
@@ -617,7 +621,7 @@
       }
     } catch (_e) {
       cleanupEvaBoostGraph(audioEl);
-      try { audioEl.muted = Boolean(audioEl._evaExplicitMuted); audioEl.volume = 1.0; } catch (_m) {}
+      try { audioEl.volume = 1.0; } catch (_v) {}
     }
   };
 
