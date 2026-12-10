@@ -195,8 +195,15 @@ class DoorbellReflexController:
         try:
             bridge = HoloStageVisionBridge.from_runtime_settings()
             if bridge is not None and image_bytes:
+                from eva.operations.protect_highres_capture import fit_jpeg_within_limit
+
+                vis_bytes = (
+                    fit_jpeg_within_limit(image_bytes, max_bytes=1_100_000)
+                    if len(image_bytes) > 1_100_000
+                    else image_bytes
+                )
                 vis = bridge.analyze_frame(
-                    image_bytes,
+                    vis_bytes,
                     media_type="image/jpeg",
                     focus_hint="Beschrijf kort in het Nederlands wie er voor de deur staat en noem 'pakketbezorger' of 'pakket' bij een doos/pakje.",
                 )
@@ -267,16 +274,43 @@ class DoorbellReflexController:
         someone_home = bool(topo["someone_home"])
 
         snap_bytes = b""
+        snap_obj: Any = None
         cam_label = "Voordeur"
         try:
             cam_target = topo["main_camera_id"] or None
-            snap, cam_label = self._capture_snapshot(camera_entity_id=cam_target, area_or_hint="voordeur" if not cam_target else None)
-            snap_bytes = bytes(getattr(snap, "data", b"") or b"")
+            snap_obj, cam_label = self._capture_snapshot(camera_entity_id=cam_target, area_or_hint="voordeur" if not cam_target else None)
+            snap_bytes = bytes(getattr(snap_obj, "data", b"") or b"")
         except Exception:
             snap_bytes = b""
+
         if snap_bytes:
             try:
-                CameraSnapshotRingBuffer(self.mp_dir / "camera-snapshots").record_snapshot(snap, area_id="voordeur", camera_label=cam_label, source_kind="doorbell_reflex")  # type: ignore[possibly-unbound]
+                from datetime import UTC, datetime
+                from eva.adapters.connectors.home_assistant_camera import CameraSnapshot
+                from eva.operations.protect_highres_capture import capture_protect_highres_frame, image_dimensions
+
+                w_px, h_px = image_dimensions(snap_bytes)
+                if w_px < 1280 or h_px < 720:
+                    hr_fn = self._capture_highres or capture_protect_highres_frame
+                    hr = hr_fn(
+                        camera_hint=cam_label,
+                        camera_entity_id=topo["main_camera_id"] or "",
+                        runtime_root=self.runtime_root,
+                    )
+                    if hr is not None:
+                        hr_bytes, hr_ct, hr_name = hr
+                        hr_w, hr_h = image_dimensions(hr_bytes)
+                        if hr_w > w_px or hr_h > h_px:
+                            norm_ct = "image/jpeg" if hr_bytes.startswith(b"\xff\xd8\xff") else (hr_ct or "image/jpeg")
+                            upgraded_obj = CameraSnapshot(
+                                topo["main_camera_id"] or "camera.voordeur",
+                                norm_ct,
+                                hr_bytes,
+                                datetime.now(UTC),
+                            )
+                            snap_obj = upgraded_obj
+                            snap_bytes = hr_bytes
+                            cam_label = hr_name or cam_label
             except Exception:
                 pass
 
@@ -287,9 +321,28 @@ class DoorbellReflexController:
                 known = sorted([f for f in faces if f.get("status") == "known_candidate"], key=lambda x: int(x.get("similarity_ppm") or 0), reverse=True)
                 if known:
                     recognized_face = known[0]
-                if faces:
-                    bio_faces: list[Any] = [{str(k): v for k, v in f.items() if k not in {"role", "member_id"}} for f in faces if isinstance(f, dict)]
-                    self.biometrics.observe_camera_frame(source_id=topo["main_camera_id"] or "camera.voordeur", room_id="gang", faces=bio_faces)
+                # Outdoor doorbell camera sightings must NOT activate the indoor bystander privacy shield
+                # for couriers, passersby, or visitors; only forward verified active household members.
+                hh_faces: list[Any] = [
+                    {str(k): v for k, v in f.items() if k not in {"role", "member_id"}}
+                    for f in faces
+                    if isinstance(f, dict)
+                    and f.get("status") == "known_candidate"
+                    and f.get("role") in {"gezinshoofd", "gezin"}
+                ]
+                if hh_faces:
+                    self.biometrics.observe_camera_frame(source_id=topo["main_camera_id"] or "camera.voordeur", room_id="gang", faces=hh_faces)
+            except Exception:
+                pass
+        if snap_bytes and snap_obj is not None:
+            try:
+                desc_db = ""
+                if recognized_face is not None:
+                    sim_pct = max(0, min(100, round(int(recognized_face.get("similarity_ppm") or 0) / 10_000)))
+                    desc_db = f"Lokaal herkend via gezichtsherkenning: {recognized_face.get('person_label')} ({sim_pct}%)."
+                CameraSnapshotRingBuffer(self.mp_dir / "camera-snapshots").record_snapshot(
+                    snap_obj, area_id="voordeur", camera_label=cam_label, scene_description=desc_db, source_kind="doorbell_reflex"
+                )
             except Exception:
                 pass
 
@@ -425,9 +478,9 @@ class DoorbellReflexController:
         entity_id: str,
         friendly_name: str = "",
         stop_event: threading.Event | None = None,
+        followup_retry_delay_s: float = 0.0,
     ) -> dict[str, Any]:
         """Event-driven face recognition for non-doorbell cameras (0% idle CPU, high-res on person)."""
-        _ = stop_event
         now_m = time.monotonic()
         key = (entity_id or "").strip().lower()
         with self._lock:
@@ -445,44 +498,50 @@ class DoorbellReflexController:
         from eva.adapters.connectors.home_assistant_camera import CameraSnapshot
         from eva.operations.protect_highres_capture import capture_protect_highres_frame, image_dimensions
 
-        snap_bytes = b""
-        snap_obj: Any = None
-        rt_root = self.mp_dir.parents[1] if (self.mp_dir.name == "model-providers" and len(self.mp_dir.parents) >= 2) else self.mp_dir
+        rt_root = self.runtime_root
         hr_fn = self._capture_highres or capture_protect_highres_frame
-        try:
-            hr = hr_fn(camera_hint=cam_label, camera_entity_id=cam_eid, runtime_root=rt_root)
-        except Exception:
-            hr = None
-        if hr is not None:
-            hr_bytes, hr_ct, hr_name = hr
-            snap_bytes = hr_bytes
-            cam_label = hr_name or cam_label
+
+        def _grab_once(*, allow_ha_fallback: bool) -> tuple[bytes, Any, str, bool]:
+            raw_b = b""
+            s_obj: Any = None
+            lbl = cam_label
+            used_hr = False
             try:
-                snap_obj = CameraSnapshot(cam_eid or f"camera.{re.sub(r'[^a-z0-9_]+', '_', cam_label.lower()).strip('_') or 'protect'}", hr_ct, hr_bytes, datetime.now(UTC))
+                hr = hr_fn(camera_hint=lbl, camera_entity_id=cam_eid, runtime_root=rt_root)
             except Exception:
-                snap_obj = None
-        if not snap_bytes and cam_eid:
-            try:
-                snap_obj, cap_lbl = self._capture_snapshot(camera_entity_id=cam_eid)
-                snap_bytes = bytes(getattr(snap_obj, "data", b"") or b"")
-                cam_label = cap_lbl or cam_label
-            except Exception:
-                snap_bytes = b""
+                hr = None
+            if hr is not None:
+                hr_bytes, hr_ct, hr_name = hr
+                raw_b = hr_bytes
+                lbl = hr_name or lbl
+                used_hr = True
+                try:
+                    s_obj = CameraSnapshot(
+                        cam_eid or f"camera.{re.sub(r'[^a-z0-9_]+', '_', lbl.lower()).strip('_') or 'protect'}",
+                        hr_ct,
+                        hr_bytes,
+                        datetime.now(UTC),
+                    )
+                except Exception:
+                    s_obj = None
+            if not raw_b and allow_ha_fallback and cam_eid:
+                try:
+                    s_obj, cap_lbl = self._capture_snapshot(camera_entity_id=cam_eid)
+                    raw_b = bytes(getattr(s_obj, "data", b"") or b"")
+                    lbl = cap_lbl or lbl
+                except Exception:
+                    raw_b = b""
+            return raw_b, s_obj, lbl, used_hr
+
+        snap_bytes, snap_obj, cam_label, used_hr = _grab_once(allow_ha_fallback=True)
         if not snap_bytes:
             return {"status": "no_snapshot", "trigger": "camera_person", "camera": cam_label}
 
-        if snap_obj is not None:
-            try:
-                CameraSnapshotRingBuffer(self.mp_dir / "camera-snapshots").record_snapshot(
-                    snap_obj, area_id=cam_label, camera_label=cam_label, source_kind="camera_person_reflex"
-                )
-            except Exception:
-                pass
-
         w_px, h_px = image_dimensions(snap_bytes)
         recognized_face: dict[str, Any] | None = None
+        faces: list[dict[str, Any]] = []
         try:
-            faces = self.face_store.analyze_image_bytes(snap_bytes).get("faces") or []
+            faces = list(self.face_store.analyze_image_bytes(snap_bytes).get("faces") or [])
             known = sorted(
                 [f for f in faces if f.get("status") == "known_candidate"],
                 key=lambda x: int(x.get("similarity_ppm") or 0),
@@ -490,6 +549,24 @@ class DoorbellReflexController:
             )
             if known:
                 recognized_face = known[0]
+            elif used_hr and followup_retry_delay_s > 0.0:
+                # Motion onset often captures an oblique/walking frame; grab 1 follow-up high-res frame.
+                cancelled = stop_event.wait(followup_retry_delay_s) if stop_event is not None else (time.sleep(followup_retry_delay_s) or False)
+                if not cancelled:
+                    retry_bytes, retry_obj, retry_lbl, _ = _grab_once(allow_ha_fallback=False)
+                    if retry_bytes:
+                        retry_faces = list(self.face_store.analyze_image_bytes(retry_bytes).get("faces") or [])
+                        retry_known = sorted(
+                            [f for f in retry_faces if f.get("status") == "known_candidate"],
+                            key=lambda x: int(x.get("similarity_ppm") or 0),
+                            reverse=True,
+                        )
+                        if retry_known or (retry_faces and not faces):
+                            snap_bytes, snap_obj, cam_label = retry_bytes, retry_obj, retry_lbl
+                            w_px, h_px = image_dimensions(snap_bytes)
+                            faces = retry_faces
+                            if retry_known:
+                                recognized_face = retry_known[0]
             # Outdoor camera sightings must NOT activate the indoor bystander privacy shield
             # for passersby or visitors; only forward verified active household members.
             hh_faces: list[Any] = [
@@ -503,6 +580,18 @@ class DoorbellReflexController:
                 self.biometrics.observe_camera_frame(source_id=cam_eid or cam_label, room_id=cam_label, faces=hh_faces)
         except Exception:
             pass
+
+        if snap_obj is not None:
+            try:
+                desc_cam = ""
+                if recognized_face is not None:
+                    sim_pct = max(0, min(100, round(int(recognized_face.get("similarity_ppm") or 0) / 10_000)))
+                    desc_cam = f"Lokaal herkend via gezichtsherkenning: {recognized_face.get('person_label')} ({sim_pct}%)."
+                CameraSnapshotRingBuffer(self.mp_dir / "camera-snapshots").record_snapshot(
+                    snap_obj, area_id=cam_label, camera_label=cam_label, scene_description=desc_cam, source_kind="camera_person_reflex"
+                )
+            except Exception:
+                pass
 
         if recognized_face is not None and recognized_face.get("role") in {"gezinshoofd", "gezin"}:
             name = str(recognized_face.get("person_label") or "thuis")
@@ -686,7 +775,12 @@ def start_doorbell_reflex_daemon_from_env(stop_event: threading.Event) -> thread
                             fname = str(attrs.get("friendly_name") or "")
                             threading.Thread(
                                 target=ctrl.handle_camera_person_trigger,
-                                kwargs={"entity_id": eid, "friendly_name": fname, "stop_event": stop_event},
+                                kwargs={
+                                    "entity_id": eid,
+                                    "friendly_name": fname,
+                                    "stop_event": stop_event,
+                                    "followup_retry_delay_s": 1.5,
+                                },
                                 daemon=True,
                                 name="eva-camera-person",
                             ).start()

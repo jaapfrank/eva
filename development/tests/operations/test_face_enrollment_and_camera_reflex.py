@@ -425,3 +425,443 @@ def test_outdoor_camera_unknown_face_never_triggers_indoor_privacy_shield_and_pr
     assert bio.is_privacy_shield_active()[0] is False
     # Dutch doorbell person entity stays classified as doorbell "person"
     assert DoorbellReflexController.is_doorbell_trigger_entity("binary_sensor.voordeur_persoon_gedetecteerd") == "person"
+
+
+def test_inspect_camera_and_all_cameras_upgrade_highres_run_arcface_and_guard_vision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from eva.adapters.connectors.camera_snapshot_buffer import CameraSnapshotRingBuffer
+    from eva.operations import local_face_enrollment, protect_highres_capture
+
+    low_jpg = _make_jpeg(640, 360)
+    # Build >1.1 MB high-res JPEG to prove ArcFace receives full bytes while vision receives capped bytes.
+    big_high_jpg = _make_jpeg(3840, 2160) + (b"\x00" * 1_200_000)
+    capped_jpg = _make_jpeg(1920, 1080)
+    face_seen_sizes: list[int] = []
+    vision_calls: list[tuple[int, str]] = []
+    protect_calls: list[tuple[str, str]] = []
+
+    class _FakeStore:
+        def analyze_image_bytes(self, image_bytes: bytes) -> dict[str, Any]:
+            face_seen_sizes.append(len(image_bytes))
+            if len(image_bytes) == len(big_high_jpg):
+                return {
+                    "models_ready": True,
+                    "faces": [
+                        {
+                            "status": "known_candidate",
+                            "person_label": "Alex",
+                            "similarity_ppm": 514000,
+                            "margin_ppm": 1000000,
+                            "bbox": [100, 100, 260, 300],
+                        }
+                    ],
+                }
+            return {"models_ready": True, "faces": []}
+
+    class _FakeVision:
+        def analyze_frame(self, data: bytes, *, media_type: str = "image/jpeg", focus_hint: str | None = None) -> Any:
+            vision_calls.append((len(data), str(focus_hint or "")))
+            return SimpleNamespace(summary_nl="Eén persoon in een jas staat op de oprit.")
+
+    monkeypatch.setattr(local_face_enrollment, "LocalFaceEnrollmentStore", _FakeStore)
+    monkeypatch.setattr(
+        protect_highres_capture,
+        "capture_protect_highres_frame",
+        lambda **kwargs: (
+            protect_calls.append((str(kwargs.get("camera_hint") or ""), str(kwargs.get("camera_entity_id") or "")))
+            or (big_high_jpg, "image/jpeg", "Garage Cam")
+        ),
+    )
+    monkeypatch.setattr(
+        protect_highres_capture,
+        "fit_jpeg_within_limit",
+        lambda raw, max_bytes=1_100_000: capped_jpg,
+    )
+
+    buf = CameraSnapshotRingBuffer(tmp_path / "snaps")
+    runtime = SimpleNamespace(
+        _delegated_work_owner_service=None,
+        _dashboard_owner_principal_id="owner-alpha",
+    )
+    provider = CameraPhotoConversationActions(runtime_loader=lambda: runtime, buffer_factory=lambda: buf)
+    monkeypatch.setattr(provider, "_vision_bridge", lambda _rt: _FakeVision())
+    cams = [
+        {"camera_entity_id": "camera.garage_high", "label": "Garage Cam High resolution channel", "area_id": "garage"},
+        {"camera_entity_id": "camera.doorbell_package_camera", "label": "Doorbell Package Camera", "area_id": "door"},
+    ]
+    monkeypatch.setattr(provider, "_discover_all_cameras", lambda: cams)
+    monkeypatch.setattr(
+        provider,
+        "_capture_any_camera",
+        lambda all_cams, camera_entity_id=None, area_or_hint=None: (
+            CameraSnapshot(camera_entity_id or "camera.garage_high", "image/jpeg", low_jpg, datetime.now(UTC)),
+            "Doorbell Package Camera" if "package" in str(camera_entity_id or "") else "Garage Cam High resolution channel",
+        ),
+    )
+
+    # 1. inspect_camera upgrades to 4K, feeds full 4K bytes to ArcFace, caps bytes to vision, guards focus_hint
+    r_single = provider.execute(
+        _owner_turn(),
+        ConversationActionCall(
+            "call-insp-1",
+            "send_camera_photo",
+            {"operation": "inspect_camera", "area_or_hint": "garage", "prompt": "Herken je mij?"},
+        ),
+    )
+    out_single: Any = r_single.output
+    _assert_no_floats(out_single)
+    assert out_single["status"] == "verified"
+    obs: Any = out_single["observations"][0]
+    assert obs["used_highres_source"] is True
+    assert obs["image_width_px"] == 3840 and obs["image_height_px"] == 2160
+    assert obs["recognized_people"] == ["Alex"]
+    assert obs["face_matches"] == [{"person": "Alex", "similarity_pct": 51, "similarity_ppm": 514000}]
+    assert obs["faces_detected"] == 1 and obs["unknown_faces"] == 0
+    assert face_seen_sizes == [len(big_high_jpg)]
+    assert vision_calls[0][0] == len(capped_jpg)
+    assert "lokale gezichtsherkenning" in vision_calls[0][1]
+    recent = buf.list_recent(limit=2)
+    assert recent and "[Lokaal herkend via gezichtsherkenning: Alex (51%)]" in recent[0]["scene_description"]
+
+    # 2. inspect_all_cameras upgrades main camera + runs ArcFace, while skipping Protect upgrade on package_camera
+    protect_calls.clear()
+    r_all = provider.execute(
+        _owner_turn(),
+        ConversationActionCall("call-insp-all", "send_camera_photo", {"operation": "inspect_all_cameras"}),
+    )
+    out_all: Any = r_all.output
+    _assert_no_floats(out_all)
+    assert out_all["status"] == "verified"
+    by_eid: dict[str, Any] = {str(o["camera_entity_id"]): o for o in out_all["observations"]}
+    assert by_eid["camera.garage_high"]["recognized_people"] == ["Alex"]
+    assert by_eid["camera.garage_high"]["used_highres_source"] is True
+    assert by_eid["camera.doorbell_package_camera"]["used_highres_source"] is False
+    assert all("package" not in eid for _, eid in protect_calls)
+
+
+def test_package_camera_never_matches_main_protect_camera_and_discovery_deduplicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from eva.bootstrap import camera_photo_runtime as cpr
+    from eva.operations import appliance_mcp_gateway
+
+    protect_cams = [
+        {"id": "cam-db", "name": "G4 Doorbell Pro PoE"},
+        {"id": "cam-g5", "name": "G5 tuin"},
+    ]
+    assert (
+        _match_protect_camera(
+            protect_cams,
+            camera_hint="G4 Doorbell Pro PoE Package Camera",
+            camera_entity_id="camera.g4_doorbell_pro_poe_package_camera",
+        )
+        is None
+    )
+    main_db = _match_protect_camera(
+        protect_cams,
+        camera_hint="G4 Doorbell Pro PoE High resolution channel",
+        camera_entity_id="camera.g4_doorbell_pro_poe_high_resolution_channel",
+    )
+    assert main_db is not None and main_db["id"] == "cam-db"
+
+    class _FakeHub:
+        def __init__(self, rt: Path) -> None:
+            _ = rt
+
+        def list_services(self) -> list[dict[str, Any]]:
+            return [{"service_id": "unifi_protect", "service_kind": "unifi_protect", "has_credential": True}]
+
+        def execute_service(self, sid: str, op: str, args: dict[str, Any]) -> dict[str, Any]:
+            return {"cameras": protect_cams}
+
+    monkeypatch.setattr(appliance_mcp_gateway, "UniversalIntegrationHub", _FakeHub)
+    monkeypatch.setattr(
+        cpr,
+        "discover_configured_cameras",
+        lambda: [
+            {"camera_entity_id": "camera.g5_high_2", "label": "G5 tuin High resolution channel", "area_id": ""},
+            {"camera_entity_id": "camera.g4_db_high", "label": "G4 Doorbell Pro PoE High resolution channel", "area_id": ""},
+        ],
+    )
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path / "work" / "model-providers"))
+    (tmp_path / "work" / "model-providers").mkdir(parents=True, exist_ok=True)
+    provider = CameraPhotoConversationActions(lambda: None)
+    discovered = provider._discover_all_cameras()
+    # Neither Protect camera should be appended as a duplicate when HA already exposes the High resolution channel.
+    assert [c["camera_entity_id"] for c in discovered] == ["camera.g5_high_2", "camera.g4_db_high"]
+
+
+def test_camera_person_reflex_followup_retry_recognizes_resident_and_doorbell_upgrades_highres(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from eva.adapters.connectors.camera_snapshot_buffer import CameraSnapshotRingBuffer
+    from eva.operations import doorbell_reflex
+
+    ha_states = [
+        {"entity_id": "person.alex", "state": "home", "attributes": {"friendly_name": "Alex"}},
+        {"entity_id": "camera.yard_high", "state": "recording", "attributes": {"friendly_name": "Yard Cam High resolution channel"}},
+        {"entity_id": "camera.doorbell_high", "state": "recording", "attributes": {"friendly_name": "Doorbell High resolution channel"}},
+        {"entity_id": "media_player.doorbell_speaker", "state": "idle", "attributes": {}},
+    ]
+    monkeypatch.setattr(doorbell_reflex, "ha_list_all_states", lambda url, tok: ha_states)
+
+    low_jpg = _make_jpeg(640, 360)
+    high_jpg_1 = _make_jpeg(3840, 2160)
+    high_jpg_2 = _make_jpeg(3840, 2160) + b"\x00"
+
+    grab_n = {"n": 0}
+
+    def _two_frame_hr(**kw: Any) -> tuple[bytes, str, str]:
+        grab_n["n"] += 1
+        return (high_jpg_1 if grab_n["n"] == 1 else high_jpg_2), "image/jpeg", "Yard Cam"
+
+    class _SecondFrameFaceStore:
+        def analyze_image_bytes(self, raw: bytes) -> dict[str, Any]:
+            if raw == high_jpg_2:
+                return {
+                    "models_ready": True,
+                    "faces": [
+                        {
+                            "status": "known_candidate",
+                            "person_label": "Alex",
+                            "role": "gezinshoofd",
+                            "member_id": "owner-alex",
+                            "similarity_ppm": 620000,
+                        }
+                    ],
+                }
+            return {"models_ready": True, "faces": [{"status": "unknown", "bbox": [10, 10, 80, 80]}]}
+
+    class _NoopBio:
+        def observe_camera_frame(self, **kw: Any) -> None:
+            return None
+
+    mp_dir = tmp_path / "mp"
+    ctrl = DoorbellReflexController(
+        ha_url="http://ha.local:8123",
+        ha_token="tok",
+        mp_dir=mp_dir,
+        face_store=_SecondFrameFaceStore(),  # type: ignore[arg-type]
+        biometrics=_NoopBio(),  # type: ignore[arg-type]
+        highres_capturer=_two_frame_hr,
+    )
+    res = ctrl.handle_camera_person_trigger(
+        entity_id="binary_sensor.yard_person_detected",
+        friendly_name="Yard Cam Person detected",
+        followup_retry_delay_s=0.01,
+    )
+    assert res["status"] == "camera_resident_recognized"
+    assert res["person"] == "Alex"
+    assert grab_n["n"] == 2
+    snaps = CameraSnapshotRingBuffer(mp_dir / "camera-snapshots").list_recent(limit=2)
+    assert snaps and "Lokaal herkend via gezichtsherkenning: Alex (62%)." in snaps[0]["scene_description"]
+
+    # Doorbell handle_trigger also upgrades <1280x720 HA thumbnails to high-res before ArcFace
+    seen_doorbell_bytes: list[bytes] = []
+
+    class _DoorbellFaceStore:
+        def analyze_image_bytes(self, raw: bytes) -> dict[str, Any]:
+            seen_doorbell_bytes.append(raw)
+            return {
+                "models_ready": True,
+                "faces": [
+                    {
+                        "status": "known_candidate",
+                        "person_label": "Alex",
+                        "role": "gezinshoofd",
+                        "member_id": "owner-alex",
+                        "similarity_ppm": 710000,
+                    }
+                ],
+            }
+
+    ctrl_db = DoorbellReflexController(
+        ha_url="http://ha.local:8123",
+        ha_token="tok",
+        mp_dir=tmp_path / "mp_db",
+        face_store=_DoorbellFaceStore(),  # type: ignore[arg-type]
+        biometrics=_NoopBio(),  # type: ignore[arg-type]
+        snapshot_capturer=lambda **kw: (CameraSnapshot("camera.doorbell_high", "image/jpeg", low_jpg, datetime.now(UTC)), "Doorbell"),
+        highres_capturer=lambda **kw: (high_jpg_2, "image/jpeg", "Doorbell"),
+        tts_synthesizer=lambda txt: None,
+    )
+    monkeypatch.setattr(ctrl_db, "speak_on_doorbell", lambda *a, **kw: True)
+    r_db = ctrl_db.handle_trigger("ring")
+    assert r_db["status"] == "resident_welcomed"
+    assert seen_doorbell_bytes == [high_jpg_2]
+
+
+def test_arcface_highres_tiled_fallback_and_native_crop_refinement() -> None:
+    import io
+    np: Any = pytest.importorskip("numpy")
+    pil_image: Any = pytest.importorskip("PIL.Image")
+    from eva.operations.local_arcface_onnx import LocalArcFaceEngine
+
+    eng = object.__new__(LocalArcFaceEngine)
+    eng._infer_lock = __import__("threading").Lock()
+    eng._rec_in = "in"
+
+    class _FakeRec:
+        def run(self, _outs: Any, _feed: dict[str, Any]) -> list[Any]:
+            vec = np.zeros((1, 512), dtype=np.float32)
+            vec[0, 0] = 1.0
+            return [vec]
+
+    eng._rec = _FakeRec()  # type: ignore[assignment]
+    calls: list[tuple[int, int]] = []
+
+    def _fake_detect(pil_rgb: Any, *, det_thresh: float, max_faces: int, np: Any, image_cls: Any) -> list[Any]:
+        w, h = pil_rgb.size
+        calls.append((w, h))
+        # Global 1920x1080 returns 0 faces; tile returns 1 face; native refinement crop returns sharper landmarks
+        if (w, h) == (1920, 1080):
+            return []
+        if len(calls) == 2:
+            bx = np.array([100.0, 120.0, 220.0, 260.0], dtype=np.float32)
+            kp = np.array([[135.0, 165.0], [185.0, 165.0], [160.0, 195.0], [140.0, 225.0], [180.0, 225.0]], dtype=np.float32)
+            return [(0.75, bx, kp)]
+        if w == 700 and h == 700:
+            # Native refinement window: side = max(640, 140 * 5.0) = 700 centered near (160, 190) -> cropped at (0, 0, 700, 700)
+            bx = np.array([102.0, 122.0, 218.0, 258.0], dtype=np.float32)
+            kp = np.array([[136.0, 166.0], [184.0, 166.0], [160.0, 194.0], [141.0, 224.0], [179.0, 224.0]], dtype=np.float32)
+            return [(0.91, bx, kp)]
+        return []
+
+    eng._detect_on_pil = _fake_detect  # type: ignore[method-assign]
+    buf = io.BytesIO()
+    pil_image.new("RGB", (1920, 1080), (120, 120, 120)).save(buf, format="JPEG", quality=85)
+    faces = eng.extract_faces(buf.getvalue(), det_thresh=0.50)
+    assert len(faces) == 1
+    assert faces[0]["det_score"] == 0.91
+    assert faces[0]["bbox"] == [102, 122, 218, 258]
+    # Verify sequence: 1 global (1920x1080) + 4 tiles (2x2) + 1 native-crop refinement (700x700)
+    assert calls[0] == (1920, 1080)
+    assert (700, 700) in calls[5:]
+
+
+def test_doorbell_highres_unknown_face_never_triggers_indoor_privacy_shield_and_caps_vision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from eva.application.biometric_presence import BiometricPresenceFusion
+    from eva.application.household_head_settings import HouseholdHeadSettings
+    from eva.operations import doorbell_reflex, protect_highres_capture
+
+    mp_dir = tmp_path / "mp"
+    hh = HouseholdHeadSettings(mp_dir)
+    bio = BiometricPresenceFusion(mp_dir, hh)
+    assert bio.is_privacy_shield_active()[0] is False
+
+    ha_states = [
+        {"entity_id": "person.alex", "state": "home", "attributes": {"friendly_name": "Alex"}},
+        {"entity_id": "camera.doorbell_high", "state": "recording", "attributes": {"friendly_name": "Doorbell High"}},
+        {"entity_id": "media_player.doorbell_speaker", "state": "idle", "attributes": {}},
+    ]
+    monkeypatch.setattr(doorbell_reflex, "ha_list_all_states", lambda url, tok: ha_states)
+
+    low_jpg = _make_jpeg(640, 360)
+    big_4k_jpg = _make_jpeg(3840, 2160) + (b"\x00" * 1_200_000)
+    capped_jpg = _make_jpeg(1920, 1080)
+    vision_seen_lens: list[int] = []
+
+    class _FakeBridge:
+        def analyze_frame(self, data: bytes, *, media_type: str = "image/jpeg", focus_hint: str | None = None) -> Any:
+            vision_seen_lens.append(len(data))
+            return SimpleNamespace(summary_nl="Een pakketbezorger met een doos staat voor de deur.")
+
+    class _UnknownFaceStore:
+        def analyze_image_bytes(self, raw: bytes) -> dict[str, Any]:
+            return {
+                "models_ready": True,
+                "faces": [{"status": "unknown", "bbox": [100, 100, 280, 320], "det_score": 0.91, "oppervlak": 39600}],
+            }
+
+    monkeypatch.setattr(doorbell_reflex.HoloStageVisionBridge, "from_runtime_settings", classmethod(lambda cls: _FakeBridge()))
+    monkeypatch.setattr(protect_highres_capture, "fit_jpeg_within_limit", lambda raw, max_bytes=1_100_000: capped_jpg)
+
+    ctrl = DoorbellReflexController(
+        ha_url="http://ha.local:8123",
+        ha_token="tok",
+        mp_dir=mp_dir,
+        face_store=_UnknownFaceStore(),  # type: ignore[arg-type]
+        biometrics=bio,
+        snapshot_capturer=lambda **kw: (CameraSnapshot("camera.doorbell_high", "image/jpeg", low_jpg, datetime.now(UTC)), "Doorbell"),
+        highres_capturer=lambda **kw: (big_4k_jpg, "image/jpeg", "Doorbell"),
+        tts_synthesizer=lambda txt: None,
+    )
+    monkeypatch.setattr(ctrl, "speak_on_doorbell", lambda *a, **kw: True)
+    monkeypatch.setattr(ctrl, "_notify_household_telegram", lambda *a, **kw: 1)
+
+    res = ctrl.handle_trigger("ring")
+    assert res["status"] == "someone_home_notified"
+    assert res["is_courier"] is True
+    assert vision_seen_lens == [len(capped_jpg)]
+    # Crucial: an outdoor courier/stranger on a 4K doorbell frame must NEVER activate the indoor privacy shield!
+    assert bio.is_privacy_shield_active()[0] is False
+
+
+def test_inspect_camera_keeps_scene_guard_first_and_handles_png_reencode_and_oversized_hr_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from eva.adapters.connectors.camera_snapshot_buffer import CameraSnapshotRingBuffer
+    from eva.operations import local_face_enrollment, protect_highres_capture
+
+    low_jpg = _make_jpeg(640, 360)
+    oversized_hr = _make_jpeg(3840, 2160) + (b"\x00" * 2_200_000)  # Exceeds CameraSnapshot's 2 MiB limit -> safe fallback
+    long_prompt = "Herken je mij op deze camera? " + ("x" * 240)
+    seen_focus: list[str] = []
+    seen_mt: list[str] = []
+
+    class _FakeStore:
+        def analyze_image_bytes(self, image_bytes: bytes) -> dict[str, Any]:
+            return {"models_ready": True, "faces": []}
+
+    class _FakeVision:
+        def analyze_frame(self, data: bytes, *, media_type: str = "image/jpeg", focus_hint: str | None = None) -> Any:
+            seen_focus.append(str(focus_hint or ""))
+            seen_mt.append(media_type)
+            return SimpleNamespace(summary_nl="Rustige tuin.")
+
+    monkeypatch.setattr(local_face_enrollment, "LocalFaceEnrollmentStore", _FakeStore)
+    monkeypatch.setattr(protect_highres_capture, "capture_protect_highres_frame", lambda **kw: (oversized_hr, "application/octet-stream", "Garden"))
+
+    buf = CameraSnapshotRingBuffer(tmp_path / "snaps")
+    runtime = SimpleNamespace(_delegated_work_owner_service=None, _dashboard_owner_principal_id="owner-alpha")
+    provider = CameraPhotoConversationActions(runtime_loader=lambda: runtime, buffer_factory=lambda: buf)
+    monkeypatch.setattr(provider, "_vision_bridge", lambda _rt: _FakeVision())
+    monkeypatch.setattr(provider, "_discover_all_cameras", lambda: [{"camera_entity_id": "camera.garden", "label": "Garden", "area_id": "garden"}])
+    monkeypatch.setattr(
+        provider,
+        "_capture_any_camera",
+        lambda all_cams, **kw: (CameraSnapshot("camera.garden", "image/jpeg", low_jpg, datetime.now(UTC)), "Garden"),
+    )
+
+    res = provider.execute(
+        _owner_turn(),
+        ConversationActionCall("call-guard-1", "send_camera_photo", {"operation": "inspect_camera", "area_or_hint": "garden", "prompt": long_prompt}),
+    )
+    out_guard: Any = res.output
+    _assert_no_floats(out_guard)
+    assert out_guard["status"] == "verified"
+    assert out_guard["observations"][0]["used_highres_source"] is False
+    # Scene guard is at the start so 280-char truncation in HoloStageVisionBridge cannot cut it off
+    assert seen_focus[0].startswith("Beschrijf alleen omgeving")
+    assert len(seen_focus[0][:280]) <= 280 and "lokale gezichtsherkenning" in seen_focus[0][:280]
+    assert seen_mt == ["image/jpeg"]
+
+    # Also verify large >1.1 MB PNG re-encoded by fit_jpeg_within_limit sends media_type='image/jpeg'
+    seen_mt.clear()
+    big_png = b"\x89PNG\r\n\x1a\n" + (b"\x00" * 1_150_000)
+    monkeypatch.setattr(protect_highres_capture, "fit_jpeg_within_limit", lambda raw, max_bytes=1_100_000: low_jpg)
+    monkeypatch.setattr(
+        provider,
+        "_capture_any_camera",
+        lambda all_cams, **kw: (CameraSnapshot("camera.garden", "image/png", big_png, datetime.now(UTC)), "Garden"),
+    )
+    res_png = provider.execute(
+        _owner_turn(),
+        ConversationActionCall("call-guard-2", "send_camera_photo", {"operation": "inspect_camera", "area_or_hint": "garden"}),
+    )
+    out_png: Any = res_png.output
+    assert out_png["status"] == "verified"
+    assert seen_mt == ["image/jpeg"]
