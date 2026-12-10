@@ -122,6 +122,10 @@ class TelegramPrincipalBindings:
             raise ValueError("Telegram principal bindings are ambiguous")
         self._by_user = {item.telegram_user_id: item for item in bindings}
 
+    @property
+    def bindings(self) -> tuple[TelegramPrincipalBinding, ...]:
+        return tuple(self._by_user.values())
+
     def resolve(self, sender_id: int, chat_id: str) -> str | None:
         binding = self._by_user.get(sender_id)
         if binding is None or chat_id not in binding.allowed_chat_ids:
