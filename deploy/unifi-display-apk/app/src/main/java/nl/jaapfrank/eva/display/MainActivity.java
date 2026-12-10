@@ -7,6 +7,7 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.database.ContentObserver;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -17,6 +18,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.util.Log;
@@ -60,7 +62,7 @@ import java.util.List;
  */
 public final class MainActivity extends Activity {
 
-    private static final String APP_VERSION = "2.1.0";
+    private static final String APP_VERSION = "2.2.0";
     private static final String PREFS_NAME = "eva_unifi_display_prefs";
     private static final String KEY_STAGE_URL = "stage_https_url";
     private static final int REQ_RECORD_AUDIO = 1001;
@@ -88,6 +90,7 @@ public final class MainActivity extends Activity {
     private long lastCornerTapMs = 0L;
     private int consecutiveLoadErrors = 0;
     private boolean autoRediscoveryRunning = false;
+    private ContentObserver volumeSyncObserver;
 
     private final Runnable reconnectRetryRunnable = new Runnable() {
         @Override
@@ -111,6 +114,7 @@ public final class MainActivity extends Activity {
         );
         enterImmersiveFullscreen();
         enableHardwareEchoCancellation();
+        registerVolumeSyncObserver();
         ensureMicrophoneRuntimePermission();
 
         discovery = new EvaLanDiscovery(this);
@@ -223,8 +227,15 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        enableHardwareEchoCancellation();
+    }
+
+    @Override
     protected void onDestroy() {
         destroying = true;
+        unregisterVolumeSyncObserver();
         mainHandler.removeCallbacksAndMessages(null);
         if (discovery != null) discovery.cancel();
         disposeStageWebView(webView);
@@ -251,9 +262,58 @@ public final class MainActivity extends Activity {
             if (am != null) {
                 am.setMode(AudioManager.MODE_IN_COMMUNICATION);
                 am.setSpeakerphoneOn(true);
+                syncVoiceCallVolume(am);
             }
         } catch (Exception ignored) {
         }
+    }
+
+    private void syncVoiceCallVolume(AudioManager am) {
+        try {
+            int maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            int musicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+            int maxCall = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL);
+            int minCall = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? am.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL)
+                    : 0;
+            int targetCall = AudioVolumePolicy.targetVoiceCallVolume(musicVol, maxMusic, minCall, maxCall);
+            if (targetCall >= 0 && am.getStreamVolume(AudioManager.STREAM_VOICE_CALL) != targetCall) {
+                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, targetCall, 0);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void registerVolumeSyncObserver() {
+        if (volumeSyncObserver != null) return;
+        try {
+            volumeSyncObserver = new ContentObserver(mainHandler) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    if (destroying) return;
+                    AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                    if (am != null) {
+                        syncVoiceCallVolume(am);
+                    }
+                }
+            };
+            getContentResolver().registerContentObserver(
+                    Settings.System.CONTENT_URI,
+                    true,
+                    volumeSyncObserver
+            );
+        } catch (Exception ignored) {
+            volumeSyncObserver = null;
+        }
+    }
+
+    private void unregisterVolumeSyncObserver() {
+        if (volumeSyncObserver == null) return;
+        try {
+            getContentResolver().unregisterContentObserver(volumeSyncObserver);
+        } catch (Exception ignored) {
+        }
+        volumeSyncObserver = null;
     }
 
     private void ensureMicrophoneRuntimePermission() {
@@ -699,6 +759,7 @@ public final class MainActivity extends Activity {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             enterImmersiveFullscreen();
+            enableHardwareEchoCancellation();
         }
     }
 

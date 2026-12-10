@@ -485,11 +485,11 @@
     }
   };
 
-  // Match loudness between WebRTC live speech (~-21 LUFS) and mastered TTS MP3s (~-14 LUFS).
-  window.applyEvaSpeechVolume = function applyEvaSpeechVolume(audioEl, mode) {
+  // Keep speech loudness uniform across /wand, 3D Stage, TTS and WebRTC (system/display volume controls output).
+  window.applyEvaSpeechVolume = function applyEvaSpeechVolume(audioEl, _mode) {
     if (!audioEl) return;
     try {
-      audioEl.volume = (mode === 'tts') ? 0.68 : 1.0;
+      audioEl.volume = 1.0;
     } catch (_e) {}
   };
 

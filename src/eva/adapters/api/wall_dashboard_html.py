@@ -2086,7 +2086,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           sess.initialPrompt = txt; sess.userBuf = txt; sess.initialSent = false; sendInitialPromptOnce();
         }, wallClientId));
         sess.postWakeCap = null;
-        if (wokenByVoice && !flushed) playWakeChime('ready');
         $('eva-voice-status').textContent = flushed ? '🎙️ Verwerkt wat je net zei…' : '🟢 ChatGPT Live luistert — praat maar! (stopt na 5s stilte)';
         return;
       }

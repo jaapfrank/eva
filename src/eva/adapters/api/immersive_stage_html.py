@@ -1775,7 +1775,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           const audioEl = $('rt-remote-audio');
           if (audioEl) {
             audioEl.srcObject = remoteStream;
-            audioEl.muted = !audioEnabled || wire.mutedByStop;
+            audioEl.muted = !audioEnabled || wire.mutedByStop; if (window.applyEvaSpeechVolume) window.applyEvaSpeechVolume(audioEl, 'webrtc');
             audioEl.play().then(() => {
               userUnlockedAudio = true;
               $('first-voice-unlock').hidden = true;

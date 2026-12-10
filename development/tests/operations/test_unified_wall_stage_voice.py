@@ -358,6 +358,14 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
     assert.equal(hostWin.evaSendSpeakerContextNote(dc, 'openai_realtime', 'Hallo 2'), true);
     assert.equal(sentDc[1].type, 'conversation.item.create');
 
+    // Uniform 1.0 volume across TTS and WebRTC so /wand and 3D Stage match system display volume
+    const dummyAudio = { volume: 0.2 };
+    hostWin.applyEvaSpeechVolume(dummyAudio, 'tts');
+    assert.equal(dummyAudio.volume, 1.0);
+    dummyAudio.volume = 0.2;
+    hostWin.applyEvaSpeechVolume(dummyAudio, 'webrtc');
+    assert.equal(dummyAudio.volume, 1.0);
+
     const fakePc = {
       iceGatheringState: 'complete',
       localDescription: { sdp: 'v=0\r\nfake-offer' },
