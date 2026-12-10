@@ -343,6 +343,11 @@ def test_doorbell_reflex_home_visitor_resident_arrival_and_away_courier_shed_loo
 
     monkeypatch.setattr(
         face_store,
+        "analyze_image_bytes_with_embeddings",
+        lambda _b: {"models_ready": True, "faces": face_store.match_detections(next_face_detections)},
+    )
+    monkeypatch.setattr(
+        face_store,
         "analyze_image_bytes",
         lambda _b: {"models_ready": True, "faces": face_store.match_detections(next_face_detections)},
     )

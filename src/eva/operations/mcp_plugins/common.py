@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover - POSIX
 
 from eva.contracts.canonical_json import canonical_json_bytes
 from eva.operations.installer_identity_storage import atomic_write_private
+from eva.operations.private_file_owner import inherit_existing_owner
 
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.RLock] = {}
@@ -153,6 +154,7 @@ def atomic_write_private_blob(path: Path, raw: bytes) -> None:
             os.chmod(tmp_path, 0o600)
         except OSError:
             pass
+        inherit_existing_owner(tmp_path, path, parent)
         with os.fdopen(fd, "wb", closefd=True) as fh:
             fh.write(raw)
             fh.flush()
