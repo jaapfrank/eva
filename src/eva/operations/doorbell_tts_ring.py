@@ -236,6 +236,7 @@ def notify_household_telegram(
     household_status: dict[str, Any],
     text: str,
     image_bytes: bytes | None = None,
+    roles: frozenset[str] = frozenset({"gezinshoofd", "gezin"}),
 ) -> int:
     """Deliver doorbell/camera alert + optional snapshot photo to active residents on Telegram."""
     if not bot_token:
@@ -246,7 +247,7 @@ def notify_household_telegram(
         if (
             isinstance(m, dict)
             and m.get("status") == "active"
-            and m.get("role") in {"gezinshoofd", "gezin"}
+            and m.get("role") in roles
             and type(raw_uid) is int
             and raw_uid > 0
             and raw_uid not in {1000000001, 1000000002}

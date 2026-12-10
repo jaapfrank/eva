@@ -146,7 +146,7 @@ def test_camera_reflex_asks_who_is_this_once_and_marks_snapshot(tmp_path: Path, 
         biometrics=_Bio(),  # type: ignore[arg-type]
         highres_capturer=lambda *, camera_hint, camera_entity_id, runtime_root=None: (high_jpg, "image/jpeg", "Yard Cam High resolution channel"),
     )
-    monkeypatch.setattr(ctrl, "_notify_household_telegram", lambda text, *, image_bytes=None: sent.append((text, len(image_bytes or b""))) or 1)
+    monkeypatch.setattr(ctrl, "_notify_household_telegram", lambda text, *, image_bytes=None, owner_only=False: sent.append((text, len(image_bytes or b"")) if owner_only else ("NOT-OWNER-ONLY", 0)) or 1)
 
     res = ctrl.handle_camera_person_trigger(entity_id="binary_sensor.yard_person_detected", friendly_name="Yard Cam Person detected")
     assert res["status"] == "camera_quiet_person_observed"
@@ -195,7 +195,7 @@ def test_camera_reflex_never_asks_for_multiple_unknown_faces_or_without_profiles
             biometrics=object(),  # type: ignore[arg-type]
             highres_capturer=lambda *, camera_hint, camera_entity_id, runtime_root=None: (high_jpg, "image/jpeg", "Yard Cam"),
         )
-        monkeypatch.setattr(ctrl, "_notify_household_telegram", lambda text, *, image_bytes=None, _s=sent: _s.append(text) or 1)
+        monkeypatch.setattr(ctrl, "_notify_household_telegram", lambda text, *, image_bytes=None, owner_only=False, _s=sent: _s.append(text) or 1)
         ctrl.handle_camera_person_trigger(entity_id="binary_sensor.yard_person_detected", friendly_name="Yard Cam Person detected")
         assert sent == [], name
         assert not (tmp_path / name / "unknown-faces.json").exists(), name
@@ -243,3 +243,36 @@ def test_root_rewrite_keeps_service_owner_on_private_json(tmp_path: Path, monkey
     ref = target.stat()
     assert seen and seen[-1][1:] == (ref.st_uid, ref.st_gid)
     assert json.loads(target.read_text(encoding="utf-8")) == {"services": {}}
+
+
+def test_who_is_this_goes_only_to_the_owner_on_telegram(monkeypatch: pytest.MonkeyPatch) -> None:
+    from eva.operations import doorbell_tts_ring
+
+    sent_to: list[str] = []
+
+    class _FakeTelegram:
+        def __init__(self, *, bot_token: str, timeout_seconds: int = 8) -> None:
+            pass
+
+        def send_photo_bytes(self, cid: str, *, filename: str, raw_bytes: bytes, caption: str | None = None, **kw: Any) -> str:
+            sent_to.append(cid)
+            return "ok"
+
+        def call_envelope(self, method: str, payload: dict[str, Any]) -> None:
+            sent_to.append(str(payload["chat_id"]))
+
+    monkeypatch.setattr(doorbell_tts_ring, "TelegramBotApiAdapter", _FakeTelegram)
+    monkeypatch.delenv("EVA_TELEGRAM_PROACTIVE_CHAT_ID", raising=False)
+    status = {
+        "members": [
+            {"status": "active", "role": "gezinshoofd", "telegram_user_id": 7001},
+            {"status": "active", "role": "gezin", "telegram_user_id": 7002},
+        ]
+    }
+    image = b"\xff\xd8" + b"x" * 400
+    doorbell_tts_ring.notify_household_telegram(bot_token="t", household_status=status, text="Wie is dit?", image_bytes=image,
+                                                roles=frozenset({"gezinshoofd"}))
+    assert sent_to == ["7001"]
+    sent_to.clear()
+    doorbell_tts_ring.notify_household_telegram(bot_token="t", household_status=status, text="Hoi", image_bytes=image)
+    assert sent_to == ["7001", "7002"]
