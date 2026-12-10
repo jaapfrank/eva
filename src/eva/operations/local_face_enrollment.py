@@ -192,6 +192,22 @@ class LocalFaceEnrollmentStore:
         valid = [f for f in faces if int(f["oppervlak"]) >= 1100 and float(f["det_score"]) >= 0.55]
         if not valid:
             raise ValueError("Geen scherp gezicht herkend op deze foto — kijk recht in de camera met voldoende licht")
+        if len(valid) > 1:
+            # A resident standing next to a newcomer: enroll the person Eva does not know yet, but only when
+            # the given name is not already one of the recognised people in the photo (never re-label them).
+            matched = self.match_detections(valid)
+            named = {
+                str(m.get(key) or "").casefold()
+                for m in matched if m["status"] == "known_candidate" for key in ("person_label", "member_id")
+            } - {""}
+            wanted = re.sub(r"\s+", " ", (person_or_member_id or "").strip()).casefold()
+            biggest = max(int(f["oppervlak"]) for f in valid)
+            unnamed = [
+                f for f, m in zip(valid, matched)
+                if m["status"] != "known_candidate" and int(f["oppervlak"]) >= biggest * 0.35
+            ]
+            if wanted not in named and len(unnamed) == 1:
+                valid = unnamed
         if len(valid) > 1 and int(valid[1]["oppervlak"]) > int(valid[0]["oppervlak"]) * 0.45:
             raise ValueError("Meerdere gezichten zichtbaar op de foto — gebruik een foto met één persoon in beeld")
         chosen = valid[0]
@@ -302,6 +318,26 @@ class LocalFaceEnrollmentStore:
         if engine is None:
             return {"models_ready": False, "faces": []}
         return {"models_ready": True, "faces": self.match_detections(engine.extract_faces(image_bytes))}
+
+    def analyze_image_bytes_with_embeddings(self, image_bytes: bytes) -> dict[str, Any]:
+        """Like `analyze_image_bytes`, plus a private `_embedding` per face for the unknown-face ledger.
+
+        Callers must pop `_embedding` immediately; it never leaves the reflex process.
+        """
+        engine = get_shared_arcface_engine(self.model_root)
+        if engine is None:
+            return {"models_ready": False, "faces": []}
+        detections = engine.extract_faces(image_bytes)
+        faces = self.match_detections(detections)
+        profiles_ready = False
+        if self.db_path.is_file():
+            try:
+                profiles_ready = bool(read_enrolled_profiles(self.db_path)[0])
+            except Exception:
+                profiles_ready = False
+        for face, det in zip(faces, detections[:8]):
+            face["_embedding"] = [float(v) for v in det["embedding"]]
+        return {"models_ready": True, "profiles_ready": profiles_ready, "faces": faces}
 
 
 __all__ = [

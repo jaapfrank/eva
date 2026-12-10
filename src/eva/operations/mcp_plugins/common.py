@@ -141,6 +141,18 @@ def read_private_json(path: Path, default: dict[str, Any]) -> dict[str, Any]:
             return dict(default)
 
 
+def _inherit_existing_owner(tmp_path: Path, target: Path, parent: Path) -> None:
+    """When root rewrites a service-owned file, keep the service user as owner (never lock Core out)."""
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is None or geteuid() != 0:
+        return
+    try:
+        ref = target.stat() if target.exists() else parent.stat()
+        os.chown(tmp_path, ref.st_uid, ref.st_gid)
+    except OSError:
+        pass
+
+
 def atomic_write_private_blob(path: Path, raw: bytes) -> None:
     """Atomically write an owner-only (`0600`) file without the 64 KiB identity-pack cap."""
     if path.is_symlink():
@@ -153,6 +165,7 @@ def atomic_write_private_blob(path: Path, raw: bytes) -> None:
             os.chmod(tmp_path, 0o600)
         except OSError:
             pass
+        _inherit_existing_owner(tmp_path, path, parent)
         with os.fdopen(fd, "wb", closefd=True) as fh:
             fh.write(raw)
             fh.flush()
