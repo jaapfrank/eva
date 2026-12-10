@@ -193,7 +193,7 @@ class PostgresHindsightMemoryRuntime:
         self._dashboard_authority_scope = dashboard_authority_scope
         self._telegram_principal_bindings_loader = telegram_principal_bindings_loader
         self._memory_storage_budget = memory_storage_budget
-        self.heartbeat: Any = None
+        self.heartbeat: object = None
         self._household_provision_runtime = household_provision_runtime
         self._memory_writer = BudgetedConversationMemoryWriter(
             memory, memory_storage_budget
