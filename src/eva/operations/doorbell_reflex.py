@@ -264,16 +264,19 @@ class DoorbellReflexController:
             _append_wall_proactive_alert(
                 self.mp_dir, title="Wie is dit?", text=question, kind="escalation_card", tier=2
             )
-            self._notify_household_telegram(question, image_bytes=snap_bytes)
+            self._notify_household_telegram(question, image_bytes=snap_bytes, owner_only=True)
         except Exception:
             pass
 
-    def _notify_household_telegram(self, text: str, *, image_bytes: bytes | None = None) -> int:
+    def _notify_household_telegram(
+        self, text: str, *, image_bytes: bytes | None = None, owner_only: bool = False
+    ) -> int:
         return notify_household_telegram(
             bot_token=self.telegram_bot_token,
             household_status=self.hh.status(),
             text=text,
             image_bytes=image_bytes,
+            roles=frozenset({"gezinshoofd"}) if owner_only else frozenset({"gezinshoofd", "gezin"}),
         )
 
     def _dispatch_parallel(

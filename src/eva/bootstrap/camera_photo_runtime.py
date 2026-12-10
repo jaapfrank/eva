@@ -74,7 +74,10 @@ SEND_CAMERA_PHOTO = ConversationToolDescriptor(
         "camera\\'s bekijken?', 'En de overige camera\\'s?') or ALL cameras ('Geef een overzicht van alle camera\\'s'). "
         "Use operation='send_photo' when the owner asks to send/attach a photo, operation='enroll_face' when the owner "
         "asks to remember/register someone's face via a camera (e.g. 'Onthoud mijn gezicht via de voordeurcamera'), "
-        "and operation='list_snapshots' to list available cameras and recent camera observations."
+        "and operation='list_snapshots' to list available cameras and recent camera observations. "
+        "When the owner answers a 'Wie is dit?' question with a name (the newest snapshot whose scene_description says "
+        "'Onbekend gezicht ... nog niet benoemd'), use operation='list_snapshots' if the snapshot id is unknown and then "
+        "operation='enroll_face' with that snapshot_id_or_sha256, person_name and person_role (gezin, familie_extern or bekende)."
     ),
     input_schema={
         "type": "object",
