@@ -571,13 +571,14 @@ def test_slice1_unified_eva_dashboard_aliases_voice_context_and_cross_channel_ph
 
     monkeypatch.setattr("eva.adapters.connectors.telegram.TelegramBotApiAdapter.send_photo_bytes", _fake_send_photo)
 
+    now_utc = datetime.now(UTC).replace(microsecond=0)
     buf = CameraSnapshotRingBuffer(directory=tmp_path / "cam_buf")
     buf.record_snapshot(
         CameraSnapshot(
             entity_id="camera.voordeur",
             content_type="image/jpeg",
             data=b"\xff\xd8\xff\xe0testjpeg",
-            retrieved_at=datetime(2026, 12, 7, 9, 0, 0, tzinfo=UTC),
+            retrieved_at=now_utc,
         ),
         area_id="voordeur",
         camera_label="Voordeur",
@@ -595,7 +596,7 @@ def test_slice1_unified_eva_dashboard_aliases_voice_context_and_cross_channel_ph
         conversation_id="dashboard:22222222-2222-4222-8222-222222222222",
         message_id="dashboard:999",
         text="Stuur de foto van de voordeur naar mijn Telegram",
-        occurred_at="2026-12-07T09:00:00Z",
+        occurred_at=now_utc.isoformat().replace("+00:00", "Z"),
     )
     receipt = cam_actions.execute(
         wand_turn,
