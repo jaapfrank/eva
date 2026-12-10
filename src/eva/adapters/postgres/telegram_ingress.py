@@ -89,6 +89,8 @@ class PostgresTelegramIngressStore:
 
     def reject(self, message: TelegramInboundMessage, *, reason: str) -> str:
         if reason not in {
+            "callback_not_authorized",
+            "callback_query_handled",
             "group_consent_required",
             "sender_or_chat_not_authorized",
             "unsupported_non_text_message",

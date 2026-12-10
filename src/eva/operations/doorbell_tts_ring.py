@@ -108,26 +108,96 @@ def read_doorbell_tts_clip(token: str, *, mp_dir: Path | None = None) -> tuple[b
         return None
 
 
-def append_wall_proactive_alert(mp_dir: Path, *, title: str, text: str, kind: str = "doorbell_alert") -> dict[str, Any]:
-    """Push an immediate `0o600` alert into `proactive-inbox.json` so `/wand` & Stage show and speak it."""
+def append_wall_proactive_alert(
+    mp_dir: Path,
+    *,
+    title: str,
+    text: str,
+    kind: str = "doorbell_alert",
+    notification_id: str | None = None,
+    principal_id: str | None = None,
+    topic_key: str | None = None,
+    tier: int | None = None,
+    wait_until_greeted: bool = False,
+    actions: list[dict[str, str]] | tuple[dict[str, str], ...] | None = None,
+    chime: bool = False,
+    open_followup_mic: bool = False,
+) -> dict[str, Any]:
+    """Push an immediate `0o600` alert into `proactive-inbox.json` so `/wand` & Stage show it."""
     inbox = mp_dir / "proactive-inbox.json"
     now_ms = int(time.time() * 1000)
-    items = read_wall_proactive_alerts(mp_dir, since_ms=now_ms - 1_800_000)
-    entry = {
-        "id": f"db_{now_ms}_{secrets.token_hex(3)}",
+    items = read_wall_proactive_alerts(mp_dir, since_ms=now_ms - 1_800_000, include_internal=True)
+    clean_nid = str(notification_id or "").strip() or f"db_{now_ms}_{secrets.token_hex(3)}"
+    entry: dict[str, Any] = {
+        "id": clean_nid,
+        "notification_id": clean_nid,
         "created_ms": now_ms,
         "kind": kind,
         "title": title[:120],
         "text": text[:600],
         "outcome": "succeeded",
     }
+    if principal_id:
+        entry["principal_id"] = str(principal_id).strip()[:64]
+    if topic_key:
+        entry["topic_key"] = str(topic_key).strip()[:120]
+    if tier is not None:
+        entry["tier"] = int(tier)
+    if wait_until_greeted:
+        entry["wait_until_greeted"] = True
+    if actions:
+        entry["actions"] = [
+            {"action": str(a.get("action") or ""), "label": str(a.get("label") or "")}
+            for a in actions
+            if isinstance(a, dict) and a.get("action") and a.get("label")
+        ][:4]
+    if chime:
+        entry["chime"] = True
+    if open_followup_mic:
+        entry["open_followup_mic"] = True
+    items = [
+        item for item in items
+        if str(item.get("notification_id") or item.get("id") or "") != clean_nid
+    ]
     items = items[-23:] + [entry]
     _atomic_write_json_0600(mp_dir, ".proactive-inbox", inbox, items)
     return entry
 
 
-def read_wall_proactive_alerts(mp_dir: Path, *, since_ms: int = 0) -> list[dict[str, Any]]:
-    """Read bounded proactive alerts written by Core (`DoorbellReflexController`, etc.) for `:8765` `/wand` & Stage."""
+def dismiss_wall_proactive_alert(mp_dir: Path, notification_id: str) -> bool:
+    """Remove an acknowledged/dismissed proactive card from `proactive-inbox.json`."""
+    clean_nid = str(notification_id or "").strip()
+    if not clean_nid:
+        return False
+    inbox = Path(mp_dir) / "proactive-inbox.json"
+    if not inbox.is_file() or inbox.is_symlink():
+        return False
+    items = read_wall_proactive_alerts(mp_dir, since_ms=0, include_internal=True)
+    kept = [
+        item for item in items
+        if str(item.get("notification_id") or item.get("id") or "") != clean_nid
+    ]
+    if len(kept) == len(items):
+        return False
+    _atomic_write_json_0600(Path(mp_dir), ".proactive-inbox", inbox, kept)
+    return True
+
+
+def read_wall_proactive_alerts(
+    mp_dir: Path,
+    *,
+    since_ms: int = 0,
+    guest_mode: bool = False,
+    include_internal: bool = False,
+) -> list[dict[str, Any]]:
+    """Read bounded proactive alerts written by Core for `:8765` `/wand` & Stage.
+
+    In ``guest_mode=True``, strictly shields personal alerts and lets ONLY
+    Tier 4 safety overrides (`tier == 4` or `kind == "safety_override"`) pass.
+    Silent glanceable escalation cards (`kind == "escalation_card"`) remain
+    visible for up to 30 minutes until acted upon. Raw ``principal_id`` UUIDs
+    are stripped unless ``include_internal=True``.
+    """
     inbox = Path(mp_dir) / "proactive-inbox.json"
     if not inbox.is_file() or inbox.is_symlink():
         return []
@@ -138,11 +208,24 @@ def read_wall_proactive_alerts(mp_dir: Path, *, since_ms: int = 0) -> list[dict[
             if isinstance(parsed, list)
             else (list(parsed["items"]) if isinstance(parsed, dict) and isinstance(parsed.get("items"), list) else [])
         )
-        return [
-            dict(x)
-            for x in raw_items
-            if isinstance(x, dict) and int(x.get("created_ms") or 0) >= since_ms
-        ][-24:]
+        now_ms = int(time.time() * 1000)
+        card_floor_ms = now_ms - 1_800_000
+        out: list[dict[str, Any]] = []
+        for x in raw_items:
+            if not isinstance(x, dict):
+                continue
+            is_safety = x.get("tier") == 4 or x.get("kind") == "safety_override"
+            if guest_mode and not is_safety:
+                continue
+            created = int(x.get("created_ms") or 0)
+            is_card = x.get("kind") in ("escalation_card", "safety_override")
+            min_ms = min(since_ms, card_floor_ms) if (is_card and since_ms > 0) else since_ms
+            if created >= min_ms:
+                item = dict(x)
+                if not include_internal:
+                    item.pop("principal_id", None)
+                out.append(item)
+        return out[-24:]
     except Exception:
         return []
 
@@ -193,6 +276,7 @@ def notify_household_telegram(
 __all__ = [
     "append_wall_proactive_alert",
     "detect_lan_ipv4",
+    "dismiss_wall_proactive_alert",
     "notify_household_telegram",
     "read_doorbell_tts_clip",
     "read_wall_proactive_alerts",

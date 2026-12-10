@@ -91,7 +91,7 @@ def test_container_boundary_and_dependencies():
 def test_installation_can_load_the_sealed_migration_chain():
     repo = Path(__file__).resolve().parents[3]
     migration = ScriptDirectory.from_config(Config(str(repo / "deploy/alembic.ini")))
-    assert migration.get_current_head() == "4e_0014_household_triggers"
+    assert migration.get_current_head() == "4e_0015_proactive_feedback"
     assert "4d_0003_core_continuity" in {revision.revision for revision in migration.walk_revisions()}
 
 

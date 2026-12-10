@@ -56,3 +56,74 @@
       return true;
     } catch (_err) { showEvaReply('Wijziging niet bevestigd. Controleer de verbinding.'); return false; }
   }
+
+  function renderCalmProactiveCards() {
+    let host = document.getElementById('eva-calm-cards');
+    const alerts = Array.isArray(snapshot && snapshot.proactive_alerts)
+      ? snapshot.proactive_alerts.filter((a) => a && (a.kind === 'escalation_card' || a.kind === 'safety_override' || (Array.isArray(a.actions) && a.actions.length)))
+      : [];
+    if (!alerts.length) {
+      if (host) host.remove();
+      return;
+    }
+    if (!host) {
+      host = document.createElement('div');
+      host.id = 'eva-calm-cards';
+      host.setAttribute('aria-live', 'polite');
+      host.style.cssText = 'position:fixed;right:18px;bottom:84px;z-index:85;display:flex;flex-direction:column;gap:10px;max-width:360px;width:calc(100vw - 36px);';
+      document.body.appendChild(host);
+    }
+    host.innerHTML = '';
+    alerts.slice(-3).forEach((a) => {
+      const nid = String(a.notification_id || a.id || '');
+      const card = document.createElement('div');
+      const isSafety = a.tier === 4 || a.kind === 'safety_override';
+      card.style.cssText = `background:${isSafety ? 'rgba(127,29,29,0.95)' : 'rgba(15,23,42,0.92)'};border:1px solid ${isSafety ? 'rgba(248,113,113,0.85)' : 'rgba(148,163,184,0.35)'};border-radius:16px;padding:12px 14px;color:#f8fafc;box-shadow:0 10px 28px rgba(0,0,0,0.45);backdrop-filter:blur(10px);`;
+      const titleEl = document.createElement('div');
+      titleEl.style.cssText = 'font-weight:600;font-size:14px;margin-bottom:4px;';
+      titleEl.textContent = (isSafety ? '⚠️ ' : '✨ ') + String(a.title || 'Eva');
+      const bodyEl = document.createElement('div');
+      bodyEl.style.cssText = 'font-size:13px;line-height:1.35;color:rgba(241,245,249,0.92);margin-bottom:10px;';
+      bodyEl.textContent = String(a.text || '');
+      card.appendChild(titleEl);
+      card.appendChild(bodyEl);
+      const actions = Array.isArray(a.actions) && a.actions.length ? a.actions : [
+        { action: 'execute', label: 'Uitvoeren' },
+        { action: 'snooze', label: 'Niet nu' },
+        { action: 'mute', label: 'Niet meer melden' },
+      ];
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;';
+      actions.forEach((chip) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-sm' + (chip.action === 'execute' ? ' btn-primary' : '');
+        btn.textContent = String(chip.label || chip.action || '');
+        btn.onclick = async () => {
+          btn.disabled = true;
+          try {
+            const res = await fetch('/internal/v1/appliance/wall-dashboard/proactive/action', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ notification_id: nid, action: chip.action }),
+            });
+            const data = await res.json();
+            if (data && data.message_nl) showEvaReply(data.message_nl);
+            if (res.ok && data && data.ok) {
+              card.remove();
+              await fetchSnapshot(true);
+            } else {
+              btn.disabled = false;
+            }
+          } catch (_err) {
+            btn.disabled = false;
+            showEvaReply('Actie niet bevestigd.');
+          }
+        };
+        row.appendChild(btn);
+      });
+      card.appendChild(row);
+      host.appendChild(card);
+    });
+  }

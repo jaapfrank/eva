@@ -422,7 +422,45 @@ def _compose_worker(
         person_directory=person_directory,
         pending_vault_marker_reader=_pending_vault_callbacks()[0],
         pending_vault_link_provider=_pending_vault_callbacks()[1],
+        callback_handler=_proactive_callback_handler(
+            engine=engine, tenant_id=tenant_id, installation_id=installation_id
+        ),
     )
+
+
+def _proactive_callback_handler(
+    *, engine: sa.Engine, tenant_id: str, installation_id: str
+):
+    from eva.adapters.postgres.proactive_feedback import (
+        FeedbackScope,
+        PostgresProactiveFeedbackStore,
+    )
+    from eva.application.calm_escalation import parse_callback_data
+    from eva.bootstrap.calm_escalation_runtime import get_active_escalation_dispatcher
+
+    def _handle(principal_id: str, message: Any) -> str:
+        active = get_active_escalation_dispatcher()
+        if active is not None:
+            return active.make_telegram_callback_handler()(principal_id, message)
+        parsed = parse_callback_data(getattr(message, "callback_data", None))
+        if parsed is None:
+            return "Onbekende knop."
+        action, nid = parsed
+        store = PostgresProactiveFeedbackStore(
+            engine,
+            scope=FeedbackScope(tenant_id=tenant_id, installation_id=installation_id),
+        )
+        updated = store.record_action(nid, principal_id=principal_id, action=action)
+        if updated is None:
+            return "Melding niet gevonden of behoort toe aan iemand anders."
+        return {
+            "execute": "Uitgevoerd.",
+            "snooze": "Prima, ik stel dit even uit.",
+            "dismiss": "Melding weggehaald.",
+            "mute": "Begrepen, ik meld dit niet meer.",
+        }.get(action, "Opgeslagen.")
+
+    return _handle
 
 
 async def run_embedded_telegram_ingress(
@@ -447,6 +485,7 @@ async def run_embedded_telegram_ingress(
         bot_token=bot_token,
         api_base_url=os.environ.get("EVA_TELEGRAM_API_BASE_URL", "https://api.telegram.org"),
         timeout_seconds=5,
+        allow_callbacks=True,
     )
     core = InProcessLivingCoreTurnAdapter(
         runtime,
@@ -537,6 +576,7 @@ def main() -> int:
             "EVA_TELEGRAM_API_BASE_URL", "https://api.telegram.org"
         ),
         timeout_seconds=10,
+        allow_callbacks=True,
     )
     core = LivingCoreTurnHttpAdapter(
         base_url=os.environ.get("EVA_LIVING_CORE_URL", "http://core:8080"),
