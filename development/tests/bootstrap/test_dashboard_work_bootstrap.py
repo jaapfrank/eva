@@ -72,7 +72,7 @@ def test_http_runtime_and_existing_service_share_saved_stop_and_private_result(m
     # existing Postgres lifecycle tests cover its durable implementation.
     runtime = PostgresHindsightMemoryRuntime(
         engine=None, memory=None, conversation=None, cold_path=None,
-        prototype_store=None, release_store=None, conversation_actions=None,
+        conversation_actions=None,
         runtime_tenant_id="11111111-1111-1111-1111-111111111111",
         runtime_installation_id="22222222-2222-2222-2222-222222222222",
         delegated_work_store=store, delegated_work_owner_service=service,
