@@ -112,11 +112,6 @@ class RuntimeSettings:
     telegram_proactive_chat_id: str | None = None
     telegram_bot_token: str | None = None
     telegram_principal_bindings_file: str | None = None
-    stripe_account_id: str | None = None
-    stripe_secret_key: str | None = None
-    stripe_webhook_secret: str | None = None
-    commerce_public_base_url: str | None = None
-    stripe_live_mode: bool = False
     file_batch_root: str | None = None
     fanout_recipient_endpoints: dict[str, str] | None = None
     fanout_allow_insecure_http: bool = False
@@ -323,21 +318,6 @@ class RuntimeSettings:
         telegram_principal_bindings_file = _environment_optional(
             "EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE"
         )
-        stripe_account_id = _environment_optional("EVA_STRIPE_ACCOUNT_ID")
-        stripe_secret_key = (
-            _file_only_environment_secret(
-                "EVA_STRIPE_SECRET_KEY", "EVA_STRIPE_SECRET_KEY_FILE"
-            )
-            or None
-        )
-        stripe_webhook_secret = (
-            _file_only_environment_secret(
-                "EVA_STRIPE_WEBHOOK_SECRET", "EVA_STRIPE_WEBHOOK_SECRET_FILE"
-            )
-            or None
-        )
-        commerce_public_base_url = _environment_optional("EVA_COMMERCE_PUBLIC_BASE_URL")
-        stripe_live_mode = _environment_bool("EVA_STRIPE_LIVE_MODE")
         file_batch_root = _environment_optional("EVA_FILE_BATCH_ROOT")
         fanout_raw = _environment_value("EVA_FANOUT_RECIPIENT_ENDPOINTS_JSON")
         fanout_recipient_endpoints: dict[str, str] | None = None
@@ -401,17 +381,6 @@ class RuntimeSettings:
             raise RuntimeError("Eva runtime tenant and installation scope are required")
         if telegram_proactive_chat_id is not None and telegram_bot_token is None:
             raise RuntimeError("Eva proactive Telegram configuration is incomplete")
-        _require_complete_configuration(
-            "Eva Stripe commerce configuration is incomplete",
-            stripe_account_id,
-            stripe_secret_key,
-            stripe_webhook_secret,
-            commerce_public_base_url,
-        )
-        if stripe_account_id is not None and (
-            background_tenant_id is None or background_installation_id is None
-        ):
-            raise RuntimeError("Eva Stripe webhook scope is incomplete")
         if not 1 <= cold_path_idle_seconds <= 86_400:
             raise RuntimeError("Eva cold-path idle period is outside 1..86400 seconds")
         if not 10 <= personal_interest_lease_seconds <= 600:
@@ -462,11 +431,6 @@ class RuntimeSettings:
             telegram_proactive_chat_id=telegram_proactive_chat_id,
             telegram_bot_token=telegram_bot_token,
             telegram_principal_bindings_file=telegram_principal_bindings_file,
-            stripe_account_id=stripe_account_id,
-            stripe_secret_key=stripe_secret_key,
-            stripe_webhook_secret=stripe_webhook_secret,
-            commerce_public_base_url=commerce_public_base_url,
-            stripe_live_mode=stripe_live_mode,
             file_batch_root=file_batch_root,
             fanout_recipient_endpoints=fanout_recipient_endpoints,
             fanout_allow_insecure_http=fanout_allow_insecure_http,

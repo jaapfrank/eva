@@ -86,12 +86,7 @@ def build_embedded_gateway_server(
     reg_token = _read_or_create_token(secrets_dir / "mcp-registration-token")
     sync_appliance_gateway_catalog(runtime_root)
     hub = UniversalIntegrationHub(runtime_root)
-    try:
-        from eva.operations.sleep_time_consolidation import start_sleep_consolidation_daemon
-
-        start_sleep_consolidation_daemon(runtime_root)
-    except Exception:
-        pass
+    # Nightly SleepTimeConsolidator is now driven by unified EvaHeartbeat (#101).
     try:
         return ApplianceMcpGatewayServer(
             (host, port),

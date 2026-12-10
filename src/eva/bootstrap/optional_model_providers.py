@@ -311,6 +311,7 @@ class OptionalConversationModel:
                     "list_telegram_contacts",
                     "send_telegram_message",
                     "record_human_understanding",
+                    "cronjob_manage",
                 }
                 kwargs = {
                     **kwargs,

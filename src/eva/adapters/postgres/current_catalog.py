@@ -264,6 +264,8 @@ __all__ = [
 
 # Post-freeze owner-private outbox data; never part of the sealed portable catalog.
 from eva.adapters.postgres.agentmail_drafts import agentmail_draft_table
+from eva.adapters.postgres.household_triggers import household_triggers_table
 
 
 agentmail_drafts = agentmail_draft_table(metadata)
+household_triggers = household_triggers_table(metadata)

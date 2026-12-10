@@ -1,0 +1,322 @@
+"""Core-native conversational tool `cronjob_manage` for EvaHeartbeat (#101).
+
+Strictly fail-closed RBAC bound to verified `turn.principal_id` against
+`PersonDirectory` (`HouseholdHeadSettings`), never letting `conversation_id`
+escalate a non-owner principal, and locking `agentmail` triggers strictly to
+the verified AgentMail owner principal.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+from typing import Any
+
+from eva.adapters.postgres.household_triggers import (
+    HouseholdTrigger,
+    HouseholdTriggerStore,
+    VALID_EXECUTION_MODES,
+    VALID_TRIGGER_KINDS,
+)
+from eva.application.conversation import (
+    ConversationActionCall,
+    ConversationActionReceipt,
+    ConversationConflict,
+    ConversationToolDescriptor,
+    ConversationTurn,
+)
+from eva.application.cron_schedule import (
+    next_cron_fire_utc,
+    parse_cron_expression,
+    resolve_timezone,
+)
+from eva.application.eva_heartbeat import MAX_AGENT_TOKENS
+
+CRONJOB_MANAGE_ACTION = "cronjob_manage"
+_REMOTE_FAMILY_ALLOWED_KINDS = frozenset({"cron", "one_shot", "calendar", "webhook"})
+_MAX_MATCH_CONFIG_BYTES = 2048
+
+CRONJOB_MANAGE_DESCRIPTOR = ConversationToolDescriptor(
+    CRONJOB_MANAGE_ACTION,
+    "Beheer timers, terugkerende cron-taken, e-mail/agenda-triggers en optionele "
+    "thuiskomst- of smart-home-herinneringen via EvaHeartbeat (per persoon).",
+    {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "action": {"type": "string", "enum": ["add", "list", "pause", "resume", "remove"]},
+            "trigger_id": {"type": "string", "maxLength": 64},
+            "name": {"type": "string", "maxLength": 160},
+            "trigger_kind": {"type": "string", "enum": sorted(VALID_TRIGGER_KINDS)},
+            "execution_mode": {"type": "string", "enum": sorted(VALID_EXECUTION_MODES)},
+            "timezone_name": {"type": "string", "maxLength": 64},
+            "cron_expr": {"type": "string", "maxLength": 100},
+            "fire_at": {"type": "string", "description": "ISO-8601 tijdstip met tijdzone voor one_shot timers.", "maxLength": 64},
+            "message": {"type": "string", "maxLength": 800},
+            "prompt": {"type": "string", "maxLength": 800},
+            "max_tokens": {"type": "integer", "minimum": 32, "maximum": MAX_AGENT_TOKENS},
+            "target_member": {"type": "string", "description": "Optionele naam van een gezinslid (alleen gezinshoofd).", "maxLength": 80},
+            "match_config": {"type": "object"},
+        },
+        "required": ["action"],
+    },
+    "Bevestig kort de aangemaakte, gepauzeerde, hervatte of verwijderde trigger met naam en eerstvolgende tijdstip.",
+)
+
+
+def _serialize_trigger(trig: HouseholdTrigger) -> dict[str, Any]:
+    return {
+        "trigger_id": trig.trigger_id,
+        "principal_id": trig.principal_id,
+        "name": trig.name,
+        "trigger_kind": trig.trigger_kind,
+        "execution_mode": trig.execution_mode,
+        "status": trig.status,
+        "timezone_name": trig.timezone_name,
+        "cron_expr": trig.cron_expr,
+        "fire_at": None if trig.fire_at is None else trig.fire_at.isoformat(),
+        "fire_count": trig.fire_count,
+        "last_fired_at": None if trig.last_fired_at is None else trig.last_fired_at.isoformat(),
+    }
+
+
+def _parse_iso_utc(raw: str, tz_name: str) -> datetime:
+    cleaned = raw.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    dt = datetime.fromisoformat(cleaned)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=resolve_timezone(tz_name))
+    return dt.astimezone(timezone.utc)
+
+
+def _validate_match_config(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConversationConflict("match_config moet een JSON-object zijn")
+    cleaned = {k: v for k, v in raw.items() if isinstance(k, str) and not k.startswith("_")}
+    try:
+        encoded = json.dumps(cleaned, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ConversationConflict("match_config is niet geldig serialiseerbaar") from exc
+    if len(encoded) > _MAX_MATCH_CONFIG_BYTES:
+        raise ConversationConflict("match_config is te groot")
+    if "for_seconds" in cleaned:
+        fs = cleaned["for_seconds"]
+        if isinstance(fs, bool) or not isinstance(fs, (int, float)) or not (0 <= float(fs) <= 86_400):
+            raise ConversationConflict("for_seconds moet tussen 0 en 86400 seconden liggen")
+    if "lead_minutes" in cleaned:
+        lm = cleaned["lead_minutes"]
+        if isinstance(lm, bool) or not isinstance(lm, int) or not (1 <= lm <= 1440):
+            raise ConversationConflict("lead_minutes moet tussen 1 en 1440 minuten liggen")
+    return cleaned
+
+
+class CronjobManageConversation:
+    """Core external tool handler for `cronjob_manage` backed by `HouseholdTriggerStore`."""
+
+    action_names = (CRONJOB_MANAGE_ACTION,)
+
+    def __init__(
+        self,
+        store: HouseholdTriggerStore,
+        *,
+        settings_dir: Path | None = None,
+        agentmail_owner_principal_id: str | None = None,
+        clock: Any = None,
+    ) -> None:
+        self.store = store
+        self._settings_dir = settings_dir
+        self._agentmail_owner_principal_id = (agentmail_owner_principal_id or "").strip() or None
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+
+    def _load_members(self) -> list[dict[str, Any]]:
+        if self._settings_dir is None:
+            return []
+        from eva.application.household_head_settings import HouseholdHeadSettings
+
+        hh = HouseholdHeadSettings(self._settings_dir)
+        if not hh.state_file.is_file():
+            return []
+        members = (hh.status() or {}).get("members") or []
+        return [m for m in members if isinstance(m, dict)]
+
+    def _resolve_caller(self, turn: ConversationTurn) -> tuple[str, str]:
+        """Strictly resolve `(speaker_role, canonical_principal_id)` by `turn.principal_id` (fail-closed)."""
+        if turn.observation_binding is not None:
+            raise ConversationConflict("Triggers zijn niet beschikbaar voor passieve observaties")
+        clean_pid = (turn.principal_id or "").strip()
+        if not clean_pid:
+            raise ConversationConflict("Onbekende aanroeper voor triggers")
+        try:
+            members = self._load_members()
+        except Exception as exc:
+            raise ConversationConflict("PersonDirectory is momenteel niet leesbaar") from exc
+        if not members:
+            raise ConversationConflict("PersonDirectory is niet geconfigureerd")
+        matched = next(
+            (m for m in members if str(m.get("principal_id") or "").strip() == clean_pid),
+            None,
+        )
+        if matched is None:
+            raise ConversationConflict("Onbekende gebruiker in PersonDirectory")
+        if str(matched.get("status") or "") != "active":
+            raise ConversationConflict("Deze koppeling is gepauzeerd door het gezinshoofd")
+        role = str(matched.get("role") or "gast")
+        canonical_pid = str(matched.get("principal_id") or clean_pid).strip()
+        return role, canonical_pid
+
+    def _resolve_target_principal(self, caller_role: str, caller_pid: str, target_member: str | None) -> str:
+        if not target_member or not target_member.strip():
+            return caller_pid
+        if caller_role != "gezinshoofd":
+            raise ConversationConflict("Alleen het gezinshoofd mag triggers voor een ander gezinslid instellen")
+        needle = target_member.strip().lower()
+        for member in self._load_members():
+            if str(member.get("status") or "") != "active":
+                continue
+            names = {
+                str(member.get("display_name") or "").strip().lower(),
+                str(member.get("member_id") or "").strip().lower(),
+                str(member.get("principal_id") or "").strip().lower(),
+            }
+            if needle in names and member.get("principal_id"):
+                return str(member["principal_id"]).strip()
+        raise ConversationConflict(f"Onbekend actief gezinslid voor trigger: {target_member}")
+
+    def available_for(self, turn: ConversationTurn) -> bool:
+        try:
+            role, _ = self._resolve_caller(turn)
+        except ConversationConflict:
+            return False
+        return role in ("gezinshoofd", "gezin", "familie_extern")
+
+    def pending(self, turn: ConversationTurn) -> None:
+        return None
+
+    @staticmethod
+    def contact_reply_allowed(turn: ConversationTurn, receipt: ConversationActionReceipt) -> bool:
+        return receipt.call.name == CRONJOB_MANAGE_ACTION
+
+    def execute(self, turn: ConversationTurn, call: ConversationActionCall) -> ConversationActionReceipt:
+        role, caller_pid = self._resolve_caller(turn)
+        if role not in ("gezinshoofd", "gezin", "familie_extern"):
+            raise ConversationConflict("Gasten mogen geen timers of triggers beheren")
+        args = dict(call.arguments or {})
+        action = str(args.get("action") or "").strip().lower()
+        now = self._clock()
+
+        if action == "list":
+            target_raw = args.get("target_member")
+            if role == "gezinshoofd" and target_raw == "*":
+                scope_pid: str | None = None
+            elif role == "gezinshoofd" and isinstance(target_raw, str) and target_raw.strip():
+                scope_pid = self._resolve_target_principal(role, caller_pid, target_raw)
+            else:
+                scope_pid = caller_pid
+            items = self.store.list_triggers(principal_id=scope_pid)
+            return ConversationActionReceipt(
+                call,
+                {"status": "ok", "action": "list", "count": len(items), "triggers": [_serialize_trigger(t) for t in items]},
+            )
+
+        if action in ("pause", "resume", "remove"):
+            tid = str(args.get("trigger_id") or "").strip()
+            if not tid:
+                raise ConversationConflict("trigger_id is verplicht")
+            scope_pid = None if role == "gezinshoofd" else caller_pid
+            if action == "remove":
+                if not self.store.remove_trigger(tid, principal_id=scope_pid):
+                    raise ConversationConflict("Trigger niet gevonden of geen toegang")
+                return ConversationActionReceipt(call, {"status": "removed", "trigger_id": tid})
+            if action == "resume":
+                existing = self.store.get_trigger(tid)
+                if existing is None or (scope_pid is not None and existing.principal_id != scope_pid):
+                    raise ConversationConflict("Trigger niet gevonden of geen toegang")
+                if existing.trigger_kind == "one_shot" and existing.status == "completed":
+                    raise ConversationConflict("Een afgeronde one_shot timer kan niet worden hervat")
+                if existing.trigger_kind == "cron" and existing.cron_expr:
+                    try:
+                        new_fire = next_cron_fire_utc(existing.cron_expr, existing.timezone_name, now)
+                    except ValueError as exc:
+                        raise ConversationConflict(str(exc)) from None
+                else:
+                    new_fire = existing.fire_at
+                updated = self.store.set_status(
+                    tid, "active", principal_id=scope_pid, now=now, fire_at=new_fire, update_fire_at=(existing.trigger_kind == "cron")
+                )
+            else:
+                updated = self.store.set_status(tid, "paused", principal_id=scope_pid, now=now)
+            if updated is None:
+                raise ConversationConflict("Trigger niet gevonden of geen toegang")
+            return ConversationActionReceipt(call, {"status": updated.status, "trigger": _serialize_trigger(updated)})
+
+        if action == "add":
+            kind = str(args.get("trigger_kind") or "one_shot").strip().lower()
+            if kind not in VALID_TRIGGER_KINDS:
+                raise ConversationConflict(f"Ongeldig trigger_kind: {kind}")
+            if role == "familie_extern" and kind not in _REMOTE_FAMILY_ALLOWED_KINDS:
+                raise ConversationConflict("Familie op afstand kan alleen tijd-, agenda- of webhook-triggers instellen")
+            mode = str(args.get("execution_mode") or "deterministic").strip().lower()
+            if mode not in VALID_EXECUTION_MODES:
+                raise ConversationConflict(f"Ongeldig execution_mode: {mode}")
+            name = str(args.get("name") or args.get("message") or "").strip()[:160]
+            if not name:
+                raise ConversationConflict("Naam of bericht is verplicht voor een nieuwe trigger")
+            tz_name = str(args.get("timezone_name") or "Europe/Amsterdam").strip()
+            try:
+                resolve_timezone(tz_name)
+            except ValueError as exc:
+                raise ConversationConflict(str(exc)) from None
+
+            target_pid = self._resolve_target_principal(role, caller_pid, args.get("target_member"))
+            if kind == "agentmail":
+                if self._agentmail_owner_principal_id is None or target_pid != self._agentmail_owner_principal_id or role != "gezinshoofd":
+                    raise ConversationConflict("AgentMail-triggers zijn uitsluitend beschikbaar voor de eigenaar van de inbox")
+
+            cron_expr: str | None = None
+            fire_at: datetime | None = None
+            if kind == "cron":
+                cron_expr = str(args.get("cron_expr") or "").strip()
+                if not cron_expr:
+                    raise ConversationConflict("cron_expr is verplicht voor trigger_kind='cron'")
+                try:
+                    parse_cron_expression(cron_expr)
+                    fire_at = next_cron_fire_utc(cron_expr, tz_name, now)
+                except ValueError as exc:
+                    raise ConversationConflict(str(exc)) from None
+            elif kind == "one_shot":
+                raw_fire = str(args.get("fire_at") or "").strip()
+                if not raw_fire:
+                    raise ConversationConflict("fire_at is verplicht voor trigger_kind='one_shot'")
+                try:
+                    fire_at = _parse_iso_utc(raw_fire, tz_name)
+                except ValueError as exc:
+                    raise ConversationConflict(f"Ongeldig fire_at tijdstip: {exc}") from None
+
+            match_cfg = _validate_match_config(args.get("match_config"))
+            if kind == "arrival" and args.get("target_member") and "person_name" not in match_cfg:
+                match_cfg["person_name"] = str(args["target_member"]).strip()
+            raw_tok_in = args.get("max_tokens", MAX_AGENT_TOKENS)
+            if isinstance(raw_tok_in, bool) or not isinstance(raw_tok_in, int):
+                raise ConversationConflict("max_tokens moet een geheel getal zijn")
+            action_payload: dict[str, Any] = {
+                "message": str(args.get("message") or name).strip()[:800],
+                "max_tokens": max(32, min(raw_tok_in, MAX_AGENT_TOKENS)),
+            }
+            if args.get("prompt"):
+                action_payload["prompt"] = str(args["prompt"]).strip()[:800]
+
+            created = self.store.add_trigger(
+                principal_id=target_pid, name=name, trigger_kind=kind, execution_mode=mode,
+                timezone_name=tz_name, cron_expr=cron_expr, fire_at=fire_at,
+                match_config=match_cfg, action_payload=action_payload, now=now,
+            )
+            return ConversationActionReceipt(call, {"status": "created", "trigger": _serialize_trigger(created)})
+
+        raise ConversationConflict(f"Onbekende cronjob_manage actie: {action}")
+
+
+__all__ = ["CRONJOB_MANAGE_ACTION", "CRONJOB_MANAGE_DESCRIPTOR", "CronjobManageConversation"]

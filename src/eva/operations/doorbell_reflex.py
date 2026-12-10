@@ -670,6 +670,15 @@ def start_doorbell_reflex_daemon_from_env(stop_event: threading.Event) -> thread
                                 daemon=True,
                                 name="eva-extension-dispatch",
                             ).start()
+                        # Fan out HA state transitions to EvaHeartbeat optional smart-home/arrival triggers (#101)
+                        try:
+                            from eva.application.eva_heartbeat import dispatch_ha_state_to_heartbeat
+
+                            dispatch_ha_state_to_heartbeat(
+                                entity_id=eid, old_state=old_s, new_state=new_s, attributes=attrs
+                            )
+                        except Exception:
+                            pass
                         kind = ctrl.classify_trigger_entity(eid)
                         if kind is None or new_s in {"unavailable", "unknown", "off"}:
                             continue

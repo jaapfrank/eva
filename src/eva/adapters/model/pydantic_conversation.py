@@ -78,10 +78,6 @@ from eva.application.sensory import SensoryEvent
 from eva.application.personal_interests import (
     PersonalInterestClaim,
     PersonalInterestExploration,
-    PersonalProductListing,
-    PersonalProductReleaseClaim,
-    PersonalPrototype,
-    PersonalPrototypeClaim,
 )
 from eva.application.research import ResearchArtifact, ResearchSource, RESEARCH_MODE_DESCRIPTION, RESEARCH_OPTIONS_DESCRIPTION
 from eva.application.repository_improvements import (
@@ -239,8 +235,6 @@ _MODEL_LEASE_READER_GID = 65532
 _MODEL_LEASE_FILE_MODE = 0o640
 _PERSONAL_INTEREST_ACTION = "adopt_personal_interest"
 _FANOUT_DELIVERY_ACTION = "deliver_test_message_fanout"
-_DURABLE_GOAL_ACTION = "create_bounded_durable_goal"
-_DURABLE_GOAL_CANCEL_ACTION = "cancel_active_durable_goal"
 _CURRENT_RESEARCH_ACTION = "research_current_options"
 _DOCUMENT_TASK_ACTION = "checkpoint_document_task"
 _FILE_BATCH_ACTION = "convert_text_batch_to_markdown"
@@ -497,58 +491,6 @@ _ACTION_TOOLS: dict[str, dict[str, Any]] = {
             type_="array", items={"type": "string"}, maxItems=8, minItems=1
         ),
     ),
-    _DURABLE_GOAL_ACTION: _tool(
-        _DURABLE_GOAL_ACTION,
-        (
-            "Leg één begrensde gebruikersafspraak vast die buiten het gesprek "
-            "blijft wachten op één expliciete providerconditie, daarna bewijs "
-            "opnieuw leest, één resultaat maakt en dat één keer aan een "
-            "geconfigureerde ontvanger aanbiedt. Gebruik precies één deadline."
-        ),
-        delivery_recipient=_schema(),
-        description=_schema(),
-        pivot=_schema(
-            type_=None,
-            anyOf=[
-                {"type": "null"},
-                {
-                    "additionalProperties": False,
-                    "properties": {
-                        "instruction": {"type": "string"},
-                        "suitability_field": {"type": "string"},
-                        "unsuitable_value": {"type": "string"},
-                    },
-                    "required": [
-                        "instruction",
-                        "suitability_field",
-                        "unsuitable_value",
-                    ],
-                    "type": "object",
-                },
-            ],
-        ),
-        primary_instruction=_schema(),
-        wake_deadline=_schema(
-            "UTC-tijd met hele seconden, maximaal zeven dagen vooruit."
-        ),
-        wake_expected_value=_schema(),
-        wake_field=_schema(),
-        wake_resource=_schema(
-            (
-                "Alleen het exacte providerresource-ID uit het verzoek, zonder "
-                "woorden zoals bij, providernaam of toelichting."
-            ),
-            pattern="^[A-Za-z0-9][A-Za-z0-9:._/@+\\-=]{0,239}$",
-        ),
-    ),
-    _DURABLE_GOAL_CANCEL_ACTION: _tool(
-        _DURABLE_GOAL_CANCEL_ACTION,
-        (
-            "Annuleer de enige actieve duurzame gebruikersafspraak. Gebruik dit "
-            "alleen na een expliciete annulering of stopopdracht van de eigenaar."
-        ),
-        reason=_schema(),
-    ),
     _CURRENT_RESEARCH_ACTION: _tool(
         _CURRENT_RESEARCH_ACTION,
         (
@@ -644,29 +586,6 @@ _ACTION_TOOLS: dict[str, dict[str, Any]] = {
         ),
     ),
 }
-_PROTOTYPE_ACTION = "submit_personal_prototype"
-_PROTOTYPE_TOOL: dict[str, Any] = _tool(
-    _PROTOTYPE_ACTION,
-    "Lever precies één volledig bruikbaar digitaal prototype op.",
-    content=_schema("De volledige UTF-8 Markdown-inhoud van het product."),
-    filename=_schema("Veilige korte bestandsnaam die eindigt op .md."),
-    media_type=_schema(const="text/markdown"),
-    title=_schema("Menselijke producttitel."),
-)
-_LISTING_ACTION = "submit_personal_product_listing"
-_LISTING_TOOL: dict[str, Any] = _tool(
-    _LISTING_ACTION,
-    "Lever een eerlijke verkooptekst en toetsbare introductieprijs.",
-    description=_schema("Compacte Nederlandse productomschrijving."),
-    headline=_schema("Concrete producttitel."),
-    price_eur_cents=_schema(type_="integer", maximum=1999, minimum=299),
-    tags=_schema(
-        type_="array",
-        items={"maxLength": 32, "minLength": 1, "type": "string"},
-        maxItems=8,
-        minItems=3,
-    ),
-)
 _FREE_WILL_ACTION = "submit_sensory_decision"
 _FREE_WILL_TOOL: dict[str, Any] = _tool(
     _FREE_WILL_ACTION,
@@ -3773,152 +3692,6 @@ class PydanticConversationModel:
             raise rejected("sensory decision is invalid",
                 codes.get(str(error), "invalid_decision")) from error
 
-    def build_prototype(self, claim: PersonalPrototypeClaim) -> PersonalPrototype:
-        """Create one concrete artifact, not another plan about an artifact."""
-
-        exploration = claim.completed_exploration
-        interest = exploration.claim
-        body = {
-            "include": ["reasoning.encrypted_content"],
-            "input": [
-                {
-                    "content": (
-                        f"Eigen doel: {interest.title}\n"
-                        f"Motivatie: {interest.motivation}\n"
-                        f"Onderzoeksvraag: {interest.question}\n"
-                        f"Afgeronde verkenning: {exploration.exploration.text}"
-                    ),
-                    "role": "user",
-                    "type": "message",
-                }
-            ],
-            "instructions": (
-                "Je bent Eva. Maak nu zelf één werkelijk bruikbaar eerste digitaal "
-                "product op basis van je duurzame doel en afgeronde verkenning. Lever de "
-                "volledige inhoud die het gekozen doel waarmaakt, niet een belofte om dat "
-                "later te doen. Een privaat advies of voorstel werk je concreet uit met "
-                "keuzes en argumenten; lever geen leeg invulformulier voor zo'n doel. "
-                "Maak alleen een invulbaar sjabloon als juist dat het gekozen product is. "
-                "Houd de inhoud binnen 220 woorden zodat het complete resultaat binnen "
-                "het bestaande uitvoerbudget past. "
-                "De Markdown-download moet compact, verzorgd en direct bruikbaar zijn, "
-                "zonder verzonnen testimonials, prijzen, marktcijfers of externe feiten. "
-                "Beweer niet dat ontbrekende bronnen zijn gelezen of externe acties zijn "
-                "uitgevoerd. Benoem ontbrekend bewijs. Roep exact de aangeboden submit-functie aan."
-            ),
-            "model": self._model,
-            "parallel_tool_calls": False,
-            "prompt_cache_key": f"eva-prototype-{hashlib.sha256(interest.intent_id.encode()).hexdigest()[:32]}",
-            "reasoning": {"effort": self._reasoning_effort, "summary": "auto"},
-            "store": False,
-            "stream": True,
-            "tool_choice": {"name": _PROTOTYPE_ACTION, "type": "function"},
-            "tools": [_PROTOTYPE_TOOL],
-        }
-        text, action_call = self._request_autonomous(body)
-        if text.strip() or action_call is None or action_call.name != _PROTOTYPE_ACTION:
-            raise ConversationModelError("personal prototype response is invalid")
-        arguments = action_call.arguments
-        if set(arguments) != {"content", "filename", "media_type", "title"}:
-            raise ConversationModelError("personal prototype fields are invalid")
-        title = arguments["title"]
-        filename = arguments["filename"]
-        media_type = arguments["media_type"]
-        content = arguments["content"]
-        if (
-            not isinstance(title, str)
-            or not isinstance(filename, str)
-            or not isinstance(media_type, str)
-            or not isinstance(content, str)
-            or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,115}\.md", filename) is None
-        ):
-            raise ConversationModelError("personal prototype values are invalid")
-        try:
-            return PersonalPrototype(
-                title.strip(),
-                filename,
-                media_type,
-                content.strip() + "\n",
-                f"chatgpt-codex:{self._model}",
-            )
-        except ValueError as error:
-            raise ConversationModelError("personal prototype is invalid") from error
-
-    def prepare_product_listing(
-        self, claim: PersonalProductReleaseClaim
-    ) -> PersonalProductListing:
-        """Describe and price only the product bytes that actually exist."""
-
-        prototype = claim.completed_prototype.prototype
-        interest = claim.completed_prototype.claim.completed_exploration.claim
-        body = {
-            "include": ["reasoning.encrypted_content"],
-            "input": [
-                {
-                    "content": (
-                        f"Eigen doel: {interest.title}\n"
-                        f"Prototype: {prototype.title}\n"
-                        f"Bestand: {prototype.filename}\n"
-                        f"SHA-256: {prototype.content_sha256}\n"
-                        f"Volledige productinhoud:\n{prototype.content}"
-                    ),
-                    "role": "user",
-                    "type": "message",
-                }
-            ],
-            "instructions": (
-                "Je bent Eva en maakt je werkelijk bestaande digitale prototype nu "
-                "publicatieklaar. Schrijf in natuurlijk Nederlands één korte, concrete "
-                "producttitel en omschrijving die alleen beloven wat de aangeleverde "
-                "bytes leveren. Kies een bescheiden testprijs tussen €2,99 en €19,99 en "
-                "3 tot 8 relevante Nederlandse zoektags. Claim geen klanten, omzet, "
-                "marktonderzoek, schaarste, korting, PDF of automatisering die niet in "
-                "het bestand zit. Roep exact de aangeboden submit-functie aan."
-            ),
-            "model": self._model,
-            "parallel_tool_calls": False,
-            "prompt_cache_key": (
-                "eva-listing-"
-                f"{hashlib.sha256(interest.intent_id.encode()).hexdigest()[:32]}"
-            ),
-            "reasoning": {"effort": self._reasoning_effort, "summary": "auto"},
-            "store": False,
-            "stream": True,
-            "tool_choice": {"name": _LISTING_ACTION, "type": "function"},
-            "tools": [_LISTING_TOOL],
-        }
-        text, action_call = self._request_autonomous(body)
-        if text.strip() or action_call is None or action_call.name != _LISTING_ACTION:
-            raise ConversationModelError("personal product listing response is invalid")
-        arguments = action_call.arguments
-        if set(arguments) != {"description", "headline", "price_eur_cents", "tags"}:
-            raise ConversationModelError("personal product listing fields are invalid")
-        description = arguments["description"]
-        headline = arguments["headline"]
-        price = arguments["price_eur_cents"]
-        tags = arguments["tags"]
-        if (
-            not isinstance(description, str)
-            or not isinstance(headline, str)
-            or not isinstance(price, int)
-            or isinstance(price, bool)
-            or not isinstance(tags, list)
-            or any(not isinstance(tag, str) for tag in tags)
-        ):
-            raise ConversationModelError("personal product listing values are invalid")
-        try:
-            return PersonalProductListing(
-                headline.strip(),
-                description.strip(),
-                price,
-                tuple(tag.strip() for tag in tags),
-                f"chatgpt-codex:{self._model}",
-            )
-        except ValueError as error:
-            raise ConversationModelError(
-                "personal product listing is invalid"
-            ) from error
-
     def _request(
         self, body: dict[str, Any]
     ) -> tuple[str, ConversationActionCall | None]:
@@ -4792,18 +4565,6 @@ class PydanticConversationModel:
                     "‘geaccepteerd’ of ‘afgewezen’, nooit ‘ontvangen’, ‘gelezen’ of "
                     "‘afgeleverd’. Noem geen interne hashes, receipt of eventnamen."
                 )
-            elif completed_action.call.name == _DURABLE_GOAL_ACTION:
-                action_guidance_parts.append(
-                    "De afspraak en precies één wake-conditie staan nu duurzaam vast. "
-                    "Meld kort waarop je wacht, wat je daarna maakt en waar je het "
-                    "resultaat aanbiedt. Beweer niet dat het werk al klaar of bezorgd is, "
-                    "en vraag de gebruiker niet om later opnieuw te porren."
-                )
-            elif completed_action.call.name == _DURABLE_GOAL_CANCEL_ACTION:
-                action_guidance_parts.append(
-                    "De actieve afspraak is duurzaam geannuleerd. Meld kort dat toekomstig "
-                    "werk en levering hiervoor zijn gestopt; noem geen intern doel-ID."
-                )
             elif (completed_action.call.name == _CURRENT_RESEARCH_ACTION
                   and completed_action.output.get("status") != "verified"):
                 proof = completed_action.output.get("proof")
@@ -4895,7 +4656,7 @@ class PydanticConversationModel:
             # This is capability guidance, not a second tool catalog. Only the
             # caller's authorized subset can start or resume future work.
             if not set(available_actions).intersection({
-                _DURABLE_GOAL_ACTION, "start_delegated_work", "start_background_research", "start_digital_work", "resume_delegated_work",
+                "cronjob_manage", "start_delegated_work", "start_background_research", "start_digital_work", "resume_delegated_work",
             }):
                 action_guidance_parts.append(
                     "Deze gespreksroute kan geen toekomstig werk inplannen."
