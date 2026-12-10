@@ -107,7 +107,8 @@ def _fit_jpeg_within_limit(raw_jpeg: bytes, *, max_bytes: int = _MAX_JPEG_BYTES)
 
         with Image.open(io.BytesIO(raw_jpeg)) as img:
             rgb = img.convert("RGB")
-            for quality, max_edge in ((85, 3840), (82, 2560), (78, 1920), (70, 1280)):
+            smallest: bytes | None = None
+            for quality, max_edge in ((85, 3840), (82, 2560), (78, 1920), (70, 1280), (60, 960), (50, 720)):
                 cur = rgb
                 longest = max(cur.width, cur.height)
                 if longest > max_edge:
@@ -116,8 +117,12 @@ def _fit_jpeg_within_limit(raw_jpeg: bytes, *, max_bytes: int = _MAX_JPEG_BYTES)
                 out = io.BytesIO()
                 cur.save(out, format="JPEG", quality=quality, optimize=True)
                 data = out.getvalue()
+                if smallest is None or len(data) < len(smallest):
+                    smallest = data
                 if len(data) <= max_bytes:
                     return data
+            if smallest is not None:
+                return smallest
     except Exception:
         pass
     return raw_jpeg
@@ -206,6 +211,12 @@ def _match_protect_camera(
     needles = [re.sub(r"[._]+", " ", n).strip().casefold() for n in raw_needles if n]
     if not needles:
         return cameras[0] if len(cameras) == 1 else None
+
+    wants_package = any(("package" in n or "pakket" in n) for n in needles)
+    if wants_package:
+        cameras = [c for c in cameras if any(k in str(c.get("name") or "").casefold() for k in ("package", "pakket"))]
+        if not cameras:
+            return None
 
     for c in cameras:
         cid = str(c.get("id") or "").casefold()
@@ -378,8 +389,11 @@ def capture_protect_highres_frame(
     return None
 
 
+fit_jpeg_within_limit = _fit_jpeg_within_limit
+
 __all__ = [
     "capture_protect_highres_frame",
+    "fit_jpeg_within_limit",
     "image_dimensions",
     "resolve_sensor_camera_hint",
 ]

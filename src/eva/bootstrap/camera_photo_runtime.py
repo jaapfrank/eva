@@ -99,6 +99,10 @@ SEND_CAMERA_PHOTO = ConversationToolDescriptor(
     },
     completion_guidance=(
         "Describe naturally and warmly in Dutch what you observed on each inspected camera (naming the camera clearly). "
+        "CRITICAL: `recognized_people` and `face_matches` are the authoritative local ArcFace biometric face-recognition results "
+        "computed on-device. When `recognized_people` contains a known person (e.g. a household member or known visitor), ALWAYS state clearly that you recognize "
+        "them by name (never let a generic visual scene summary contradict `recognized_people`). When `recognized_people` is empty "
+        "and `faces_detected` is 0 or `unknown_faces` > 0, explain honestly based on `image_width_px`x`image_height_px` and `faces_detected`. "
         "If operation='send_photo' returned status='telegram_photo_queued', mention that the photo is attached AND "
         "briefly share `vision_summary_nl` when present so the owner immediately knows what is visible on the photo. "
         "If status='unavailable', explain honestly which cameras are or aren't reachable without inventing visual details."
@@ -179,7 +183,13 @@ class CameraPhotoConversationActions:
 
     def _discover_all_cameras(self) -> list[dict[str, Any]]:
         cams = list(discover_configured_cameras())
-        existing_labels = {str(c.get("label") or c.get("area_id") or "").lower() for c in cams}
+        res_suffix_re = re.compile(r"\s+(?:high|low|medium)\s+resolution\s+channel$", re.IGNORECASE)
+        existing_labels: set[str] = set()
+        for c in cams:
+            for raw_lbl in (str(c.get("label") or ""), str(c.get("area_id") or "")):
+                clean = res_suffix_re.sub("", raw_lbl.strip()).strip().lower()
+                if clean:
+                    existing_labels.add(clean)
         try:
             from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
 
@@ -195,7 +205,7 @@ class CameraPhotoConversationActions:
                             if not isinstance(pc, dict) or not pc.get("id"):
                                 continue
                             pname = str(pc.get("name") or pc["id"])
-                            if pname.lower() in existing_labels:
+                            if pname.strip().lower() in existing_labels:
                                 continue
                             cams.append(
                                 {
@@ -208,6 +218,142 @@ class CameraPhotoConversationActions:
         except Exception:
             pass
         return cams
+
+    def _upgrade_snapshot_highres(
+        self, snap: Any, area_lbl: str, *, hint: str = ""
+    ) -> tuple[Any, str, bool]:
+        """Upgrade low-resolution (<1280x720) HA proxy frames via configured UniFi Protect high-res capture."""
+        from eva.adapters.connectors.home_assistant_camera import CameraSnapshot
+        from eva.operations.protect_highres_capture import capture_protect_highres_frame, image_dimensions
+
+        snap_bytes = bytes(getattr(snap, "data", b"") or b"")
+        resolved_cam_id = str(getattr(snap, "entity_id", "") or "")
+        cam_ident_text = f"{resolved_cam_id} {area_lbl}".strip() or hint
+        if any(tok in cam_ident_text.lower() for tok in ("package", "pakket")):
+            return snap, area_lbl, False
+        w_px, h_px = image_dimensions(snap_bytes)
+        if w_px >= 1280 and h_px >= 720:
+            return snap, area_lbl, False
+        try:
+            hr = capture_protect_highres_frame(camera_hint=area_lbl or hint or "", camera_entity_id=resolved_cam_id)
+        except Exception:
+            hr = None
+        if hr is None:
+            return snap, area_lbl, False
+        hr_bytes, hr_ct, hr_name = hr
+        hr_w, hr_h = image_dimensions(hr_bytes)
+        if hr_w <= w_px and hr_h <= h_px:
+            return snap, area_lbl, False
+        norm_ct = "image/jpeg" if hr_bytes.startswith(b"\xff\xd8\xff") else (hr_ct or "image/jpeg")
+        try:
+            upgraded = CameraSnapshot(
+                resolved_cam_id or "camera.protect_highres",
+                norm_ct,
+                hr_bytes,
+                datetime.now(UTC),
+            )
+        except Exception:
+            return snap, area_lbl, False
+        return upgraded, (hr_name or area_lbl), True
+
+    def _inspect_snapshot_with_face_and_vision(
+        self,
+        snap: Any,
+        area_lbl: str,
+        *,
+        vision: HoloStageVisionBridge,
+        buf: CameraSnapshotRingBuffer,
+        prompt_q: str | None,
+        hint: str = "",
+        now: datetime,
+    ) -> dict[str, Any]:
+        """Upgrade low-res frame, run local ArcFace first, then run scene-only cloud vision."""
+        from eva.operations.protect_highres_capture import fit_jpeg_within_limit, image_dimensions
+
+        snap_use, lbl_use, used_highres = self._upgrade_snapshot_highres(snap, area_lbl, hint=hint)
+        snap_bytes = bytes(getattr(snap_use, "data", b"") or b"")
+        w_px, h_px = image_dimensions(snap_bytes)
+
+        recognized_people: list[str] = []
+        face_matches: list[dict[str, Any]] = []
+        faces_detected = 0
+        unknown_faces = 0
+        try:
+            from eva.operations.local_face_enrollment import LocalFaceEnrollmentStore
+
+            f_res = LocalFaceEnrollmentStore().analyze_image_bytes(snap_bytes)
+            faces = list(f_res.get("faces") or [])
+            faces_detected = len(faces)
+            seen_people: set[str] = set()
+            for f in faces:
+                if f.get("status") == "known_candidate" and f.get("person_label"):
+                    plbl = str(f["person_label"])
+                    ppm = int(f.get("similarity_ppm") or 0)
+                    pct = max(0, min(100, round(ppm / 10_000)))
+                    face_matches.append({"person": plbl, "similarity_pct": pct, "similarity_ppm": ppm})
+                    if plbl not in seen_people:
+                        seen_people.add(plbl)
+                        recognized_people.append(plbl)
+                else:
+                    unknown_faces += 1
+        except Exception:
+            recognized_people = []
+            face_matches = []
+            faces_detected = 0
+            unknown_faces = 0
+
+        # Keep full 4K bytes for local ArcFace above; cap the copy sent to cloud vision under its 1.25 MB limit.
+        vision_bytes = (
+            fit_jpeg_within_limit(snap_bytes, max_bytes=1_100_000)
+            if len(snap_bytes) > 1_100_000
+            else snap_bytes
+        )
+        orig_bytes = bytes(getattr(snap, "data", b"") or b"")
+        if len(vision_bytes) > 1_250_000 and 64 <= len(orig_bytes) <= 1_250_000:
+            vision_bytes = orig_bytes
+        vision_media_type = (
+            "image/jpeg"
+            if vision_bytes.startswith(b"\xff\xd8\xff")
+            else str(getattr(snap_use, "content_type", "") or "image/jpeg")
+        )
+        # Put scene_guard FIRST so HoloStageVisionBridge's 280-char focus_hint cap can never truncate it away.
+        scene_guard = (
+            "Beschrijf alleen omgeving, houding, kleding en activiteit; "
+            "doe geen uitspraak over profielmatches of identiteit (lokale gezichtsherkenning doet dat)."
+        )
+        vision_focus = f"{scene_guard} Focus: {prompt_q[:110]}" if prompt_q else scene_guard
+        vis_rec = vision.analyze_frame(
+            vision_bytes, media_type=vision_media_type, focus_hint=vision_focus
+        )
+        summary_nl = vis_rec.summary_nl
+        if face_matches:
+            match_txt = ", ".join(f"{m['person']} ({m['similarity_pct']}%)" for m in face_matches)
+            stored_desc = f"[Lokaal herkend via gezichtsherkenning: {match_txt}] {summary_nl}"
+        else:
+            stored_desc = summary_nl
+        meta_s = buf.record_snapshot(
+            snap_use,
+            area_id=lbl_use,
+            camera_label=lbl_use,
+            scene_description=stored_desc,
+            source_kind="live_owner_inspect",
+            now=now,
+        )
+        obs_entry: dict[str, Any] = {
+            "camera_entity_id": snap_use.entity_id,
+            "camera_label": lbl_use,
+            "summary_nl": summary_nl,
+            "captured_at": meta_s["captured_at"],
+            "used_highres_source": used_highres,
+            "image_width_px": w_px,
+            "image_height_px": h_px,
+            "faces_detected": faces_detected,
+            "unknown_faces": unknown_faces,
+        }
+        if recognized_people:
+            obs_entry["recognized_people"] = recognized_people
+            obs_entry["face_matches"] = face_matches
+        return obs_entry
 
     def _capture_any_camera(
         self,
@@ -574,7 +720,7 @@ class CameraPhotoConversationActions:
             used_highres_stream = False
             try:
                 from eva.operations.local_face_enrollment import LocalFaceEnrollmentStore
-                from eva.operations.protect_highres_capture import capture_protect_highres_frame, image_dimensions
+                from eva.operations.protect_highres_capture import image_dimensions
 
                 if ident:
                     stored = buf.get_snapshot(ident, camera_entity_id=cam_id, area_id=hint, now=now)
@@ -589,21 +735,11 @@ class CameraPhotoConversationActions:
                             {"status": "unavailable", "reason": "Geen gekoppelde camera's gevonden voor gezichtsregistratie."},
                         )
                     snap_f, area_lbl = self._capture_any_camera(all_cams, camera_entity_id=cam_id, area_or_hint=hint or "voordeur")
+                    snap_f, area_lbl, used_highres_stream = self._upgrade_snapshot_highres(
+                        snap_f, area_lbl, hint=hint or "voordeur"
+                    )
                     snap_bytes = bytes(getattr(snap_f, "data", b"") or b"")
                     resolved_cam_id = str(getattr(snap_f, "entity_id", "") or resolved_cam_id)
-                    w_px, h_px = image_dimensions(snap_bytes)
-                    if w_px < 1280 or h_px < 720:
-                        try:
-                            hr = capture_protect_highres_frame(camera_hint=area_lbl or hint or "", camera_entity_id=resolved_cam_id)
-                        except Exception:
-                            hr = None
-                        if hr is not None:
-                            hr_bytes, _, hr_name = hr
-                            hr_w, hr_h = image_dimensions(hr_bytes)
-                            if hr_w > w_px or hr_h > h_px:
-                                snap_bytes = hr_bytes
-                                area_lbl = hr_name or area_lbl
-                                used_highres_stream = True
                 role_arg = str(args.get("person_role") or "bekende").strip()
                 store = LocalFaceEnrollmentStore()
                 enrolled_raw = store.enroll_photo(
@@ -734,37 +870,15 @@ class CameraPhotoConversationActions:
                     snap_single, area_lbl = self._capture_any_camera(
                         all_cams, camera_entity_id=cam_id, area_or_hint=hint
                     )
-                    vis_rec = vision.analyze_frame(
-                        snap_single.data, media_type=snap_single.content_type, focus_hint=prompt_q
-                    )
-                    meta_s = buf.record_snapshot(
+                    obs_entry = self._inspect_snapshot_with_face_and_vision(
                         snap_single,
-                        area_id=area_lbl,
-                        camera_label=area_lbl,
-                        scene_description=vis_rec.summary_nl,
-                        source_kind="live_owner_inspect",
+                        area_lbl,
+                        vision=vision,
+                        buf=buf,
+                        prompt_q=prompt_q,
+                        hint=hint or "",
                         now=now,
                     )
-                    recognized_people: list[str] = []
-                    try:
-                        from eva.operations.local_face_enrollment import LocalFaceEnrollmentStore
-
-                        f_res = LocalFaceEnrollmentStore().analyze_image_bytes(snap_single.data)
-                        recognized_people = [
-                            str(f["person_label"])
-                            for f in (f_res.get("faces") or [])
-                            if f.get("status") == "known_candidate" and f.get("person_label")
-                        ]
-                    except Exception:
-                        recognized_people = []
-                    obs_entry: dict[str, Any] = {
-                        "camera_entity_id": snap_single.entity_id,
-                        "camera_label": area_lbl,
-                        "summary_nl": vis_rec.summary_nl,
-                        "captured_at": meta_s["captured_at"],
-                    }
-                    if recognized_people:
-                        obs_entry["recognized_people"] = recognized_people
                     return ConversationActionReceipt(
                         call,
                         {
@@ -789,21 +903,15 @@ class CameraPhotoConversationActions:
                 lbl = str(cam_row.get("label") or cam_row.get("area_id") or eid)
                 try:
                     snap_i, _ = self._capture_any_camera(all_cams, camera_entity_id=eid)
-                    vr = vision.analyze_frame(snap_i.data, media_type=snap_i.content_type, focus_hint=prompt_q)
-                    meta_i = buf.record_snapshot(
+                    return self._inspect_snapshot_with_face_and_vision(
                         snap_i,
-                        area_id=lbl,
-                        camera_label=lbl,
-                        scene_description=vr.summary_nl,
-                        source_kind="live_owner_inspect",
+                        lbl,
+                        vision=vision,
+                        buf=buf,
+                        prompt_q=prompt_q,
+                        hint=lbl,
                         now=now,
                     )
-                    return {
-                        "camera_entity_id": eid,
-                        "camera_label": lbl,
-                        "summary_nl": vr.summary_nl,
-                        "captured_at": meta_i["captured_at"],
-                    }
                 except Exception as exc_i:
                     return {
                         "camera_entity_id": eid,
@@ -886,9 +994,21 @@ class CameraPhotoConversationActions:
             try:
                 vision = self._vision_bridge(runtime)
                 if vision is not None:
+                    from eva.operations.protect_highres_capture import fit_jpeg_within_limit
+
+                    vis_bytes = (
+                        fit_jpeg_within_limit(raw_bytes, max_bytes=1_100_000)
+                        if len(raw_bytes) > 1_100_000
+                        else raw_bytes
+                    )
+                    vis_mt = (
+                        "image/jpeg"
+                        if vis_bytes.startswith(b"\xff\xd8\xff")
+                        else str(meta_out.get("content_type") or "image/jpeg")
+                    )
                     vis_photo = vision.analyze_frame(
-                        raw_bytes,
-                        media_type=str(meta_out.get("content_type") or "image/jpeg"),
+                        vis_bytes,
+                        media_type=vis_mt,
                         focus_hint=prompt_q,
                     )
                     vision_summary_nl = str(getattr(vis_photo, "summary_nl", "") or "").strip()

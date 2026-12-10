@@ -92,6 +92,17 @@ def _umeyama_similarity_2d(src: Any, dst: Any, np: Any) -> Any:
     return t
 
 
+def _bbox_iou(box_a: Any, box_b: Any) -> float:
+    xx1 = max(float(box_a[0]), float(box_b[0]))
+    yy1 = max(float(box_a[1]), float(box_b[1]))
+    xx2 = min(float(box_a[2]), float(box_b[2]))
+    yy2 = min(float(box_a[3]), float(box_b[3]))
+    inter = max(0.0, xx2 - xx1) * max(0.0, yy2 - yy1)
+    area_a = max(0.0, float(box_a[2]) - float(box_a[0])) * max(0.0, float(box_a[3]) - float(box_a[1]))
+    area_b = max(0.0, float(box_b[2]) - float(box_b[0])) * max(0.0, float(box_b[3]) - float(box_b[1]))
+    return inter / max(1e-6, area_a + area_b - inter)
+
+
 class LocalArcFaceEngine:
     """Pure `onnxruntime` + `numpy` + `Pillow` CPU SCRFD + ArcFace extractor."""
 
@@ -114,35 +125,26 @@ class LocalArcFaceEngine:
         self._rec_in = self._rec.get_inputs()[0].name
         self._infer_lock = threading.Lock()
 
-    def extract_faces(
-        self, image_bytes: bytes, *, det_thresh: float = 0.50, max_faces: int = 8
-    ) -> list[dict[str, Any]]:
-        if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
-            raise ValueError("Afbeelding ontbreekt of is groter dan 6 MB")
-        import numpy as _np  # type: ignore[import-not-found]
-        from PIL import Image, ImageOps  # type: ignore[import-not-found]
-
-        np: Any = _np
-
-        try:
-            opened_ctx = Image.open(io.BytesIO(image_bytes))
-        except Exception as exc:
-            raise ValueError("Ongeldig of onleesbaar afbeeldingsbestand") from exc
-        with opened_ctx as opened:
-            if opened.width * opened.height > MAX_PIXELS:
-                raise ValueError("Afbeeldingsresolutie overschrijdt limiet")
-            try:
-                pil_rgb = ImageOps.exif_transpose(opened).convert("RGB")
-            except Exception as exc:
-                raise ValueError("Afbeelding kon niet worden gedecodeerd") from exc
-            orig_w, orig_h = pil_rgb.size
-            im_ratio = float(orig_h) / float(orig_w)
-            new_h, new_w = (640, max(1, int(round(640 / im_ratio)))) if im_ratio > 1.0 else (max(1, int(round(640 * im_ratio))), 640)
-            det_scale = float(new_h) / float(orig_h)
-            canvas = Image.new("RGB", (640, 640), (0, 0, 0))
-            canvas.paste(pil_rgb.resize((new_w, new_h), Image.Resampling.BILINEAR), (0, 0))
-            det_arr = np.asarray(canvas, dtype=np.float32)
-            full_arr = np.asarray(pil_rgb, dtype=np.float32)
+    def _detect_on_pil(
+        self,
+        pil_rgb: Any,
+        *,
+        det_thresh: float,
+        max_faces: int,
+        np: Any,
+        image_cls: Any,
+    ) -> list[tuple[float, Any, Any]]:
+        orig_w, orig_h = pil_rgb.size
+        im_ratio = float(orig_h) / float(orig_w)
+        new_h, new_w = (
+            (640, max(1, int(round(640 / im_ratio))))
+            if im_ratio > 1.0
+            else (max(1, int(round(640 * im_ratio))), 640)
+        )
+        det_scale = float(new_h) / float(orig_h)
+        canvas = image_cls.new("RGB", (640, 640), (0, 0, 0))
+        canvas.paste(pil_rgb.resize((new_w, new_h), image_cls.Resampling.BILINEAR), (0, 0))
+        det_arr = np.asarray(canvas, dtype=np.float32)
 
         det_blob = ((det_arr - 127.5) / 128.0).transpose(2, 0, 1)[None, ...]
         with self._infer_lock:
@@ -195,17 +197,104 @@ class LocalArcFaceEngine:
             inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
             order = rest[inter / np.maximum(1e-6, areas_raw[i] + areas_raw[rest] - inter) <= 0.40]
 
-        keep_indices.sort(key=lambda idx: float(all_sc[idx]) * math.sqrt(max(1.0, float(areas_raw[idx]))), reverse=True)
+        keep_indices.sort(key=lambda i_idx: float(all_sc[i_idx]) * math.sqrt(max(1.0, float(areas_raw[i_idx]))), reverse=True)
+        return [(float(all_sc[i_idx]), all_bx[i_idx], all_kp[i_idx]) for i_idx in keep_indices[:max_faces]]
+
+    def extract_faces(
+        self, image_bytes: bytes, *, det_thresh: float = 0.50, max_faces: int = 8
+    ) -> list[dict[str, Any]]:
+        if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
+            raise ValueError("Afbeelding ontbreekt of is groter dan 6 MB")
+        import numpy as _np  # type: ignore[import-not-found]
+        from PIL import Image, ImageOps  # type: ignore[import-not-found]
+
+        np: Any = _np
+
+        try:
+            opened_ctx = Image.open(io.BytesIO(image_bytes))
+        except Exception as exc:
+            raise ValueError("Ongeldig of onleesbaar afbeeldingsbestand") from exc
+        with opened_ctx as opened:
+            if opened.width * opened.height > MAX_PIXELS:
+                raise ValueError("Afbeeldingsresolutie overschrijdt limiet")
+            try:
+                pil_rgb = ImageOps.exif_transpose(opened).convert("RGB")
+            except Exception as exc:
+                raise ValueError("Afbeelding kon niet worden gedecodeerd") from exc
+            orig_w, orig_h = pil_rgb.size
+            full_arr = np.asarray(pil_rgb, dtype=np.float32)
+
+        highres = max(orig_w, orig_h) >= 1600
+        detections = self._detect_on_pil(pil_rgb, det_thresh=det_thresh, max_faces=max_faces, np=np, image_cls=Image)
+        if not detections and highres:
+            # 2x2 overlapping tile scan catches distant faces on 4K frames that shrink below SCRFD's floor at 640px.
+            tw, th = max(640, int(round(orig_w * 0.58))), max(640, int(round(orig_h * 0.58)))
+            xs = (0, max(0, orig_w - tw)) if orig_w > tw else (0,)
+            ys = (0, max(0, orig_h - th)) if orig_h > th else (0,)
+            tiled_raw: list[tuple[float, Any, Any]] = []
+            for ty in ys:
+                for tx in xs:
+                    crop = pil_rgb.crop((tx, ty, min(orig_w, tx + tw), min(orig_h, ty + th)))
+                    for sc_t, bx_t, kp_t in self._detect_on_pil(
+                        crop, det_thresh=det_thresh, max_faces=max_faces, np=np, image_cls=Image
+                    ):
+                        tiled_raw.append(
+                            (
+                                sc_t,
+                                bx_t + np.array([tx, ty, tx, ty], dtype=np.float32),
+                                kp_t + np.array([[tx, ty]], dtype=np.float32),
+                            )
+                        )
+            tiled_raw.sort(
+                key=lambda item: item[0]
+                * math.sqrt(max(1.0, max(0.0, float(item[1][2] - item[1][0])) * max(0.0, float(item[1][3] - item[1][1])))),
+                reverse=True,
+            )
+            for cand in tiled_raw:
+                if all(_bbox_iou(cand[1], prev[1]) <= 0.40 for prev in detections):
+                    detections.append(cand)
+                    if len(detections) >= max_faces:
+                        break
+
+        if not detections:
+            return []
+
         dst_pts = np.asarray(_ARCFACE_DST_5PTS, dtype=np.float64)
         out_faces: list[dict[str, Any]] = []
-        for idx in keep_indices[:max_faces]:
-            x1 = max(0, min(orig_w, int(round(float(all_bx[idx, 0])))))
-            y1 = max(0, min(orig_h, int(round(float(all_bx[idx, 1])))))
-            x2 = max(0, min(orig_w, int(round(float(all_bx[idx, 2])))))
-            y2 = max(0, min(orig_h, int(round(float(all_bx[idx, 3])))))
+        for det_score, bx, kp in detections[:max_faces]:
+            if highres:
+                # Native-resolution >=640px crop refinement eliminates 4K->640px landmark quantization without upscaling.
+                bw, bh = float(bx[2] - bx[0]), float(bx[3] - bx[1])
+                cx, cy = float(bx[0] + bx[2]) * 0.5, float(bx[1] + bx[3]) * 0.5
+                side = int(round(min(float(max(orig_w, orig_h)), max(640.0, max(bw, bh) * 5.0))))
+                rx1 = max(0, min(orig_w - side, int(round(cx - side * 0.5))))
+                ry1 = max(0, min(orig_h - side, int(round(cy - side * 0.5))))
+                rx2 = min(orig_w, rx1 + side)
+                ry2 = min(orig_h, ry1 + side)
+                if (rx2 - rx1 < orig_w or ry2 - ry1 < orig_h) and rx2 - rx1 >= 320 and ry2 - ry1 >= 320:
+                    sub_dets = self._detect_on_pil(
+                        pil_rgb.crop((rx1, ry1, rx2, ry2)),
+                        det_thresh=max(0.35, det_thresh - 0.10),
+                        max_faces=4,
+                        np=np,
+                        image_cls=Image,
+                    )
+                    overlapping = []
+                    for ssc, sbx, skp in sub_dets:
+                        gbx = sbx + np.array([rx1, ry1, rx1, ry1], dtype=np.float32)
+                        if _bbox_iou(gbx, bx) >= 0.30:
+                            overlapping.append((ssc, gbx, skp + np.array([[rx1, ry1]], dtype=np.float32)))
+                    if overlapping:
+                        overlapping.sort(key=lambda item: item[0], reverse=True)
+                        det_score, bx, kp = overlapping[0]
+
+            x1 = max(0, min(orig_w, int(round(float(bx[0])))))
+            y1 = max(0, min(orig_h, int(round(float(bx[1])))))
+            x2 = max(0, min(orig_w, int(round(float(bx[2])))))
+            y2 = max(0, min(orig_h, int(round(float(bx[3])))))
             if x2 - x1 < 16 or y2 - y1 < 16:
                 continue
-            src_pts = all_kp[idx].astype(np.float64)
+            src_pts = kp.astype(np.float64)
             try:
                 m_inv = np.linalg.inv(_umeyama_similarity_2d(src_pts, dst_pts, np))
             except Exception:
@@ -235,7 +324,7 @@ class LocalArcFaceEngine:
                 {
                     "bbox": [x1, y1, x2, y2],
                     "oppervlak": (x2 - x1) * (y2 - y1),
-                    "det_score": round(float(all_sc[idx]), 4),
+                    "det_score": round(float(det_score), 4),
                     "sharpness": round(sharpness, 4),
                     "frontal_pose": round(max(0.15, min(1.0, 1.0 - asym * 1.15)), 4),
                     "embedding": [float(v / norm) for v in emb_raw],
