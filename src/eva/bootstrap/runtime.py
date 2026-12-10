@@ -27,19 +27,9 @@ from eva.adapters.connectors.validated_edits import LocalValidatedTextEditAdapte
 from eva.adapters.connectors.repository_improvements import (
     LocalRepositoryImprovementAdapter,
 )
-from eva.adapters.connectors.stripe import (
-    StripePublicationAdapter,
-    StripePublicationConfig,
-)
-from eva.adapters.connectors.stripe_webhook import (
-    StripeWebhookConfig,
-    StripeWebhookVerifier,
-)
 from eva.adapters.postgres.conversation_actions import (
     PostgresConversationActions,
     PostgresPersonalInterestStore,
-    PostgresPersonalProductReleaseStore,
-    PostgresPersonalPrototypeStore,
 )
 from eva.adapters.postgres.connection import sqlalchemy_postgres_dsn
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
@@ -67,10 +57,6 @@ from eva.bootstrap.action_chain_effect_controls import (
     DashboardActionChainEffectStop,
 )
 from eva.adapters.postgres.sensory_events import PostgresSensoryEventStore
-from eva.adapters.postgres.commerce import (
-    PostgresPaidOrderStore,
-    PostgresProductPublicationStore,
-)
 from eva.adapters.projection.hindsight import (
     ActiveHouseholdConsentResolver,
 )
@@ -118,26 +104,11 @@ from eva.application.telegram_group_consent import TelegramGroupConsentStorePort
 from eva.application.telegram_ingress import TelegramPrincipalBindings
 from eva.application.durable_goals import DurableGoalSpec, DurableGoalState
 from eva.application.memory_background import HindsightColdPathWorker
-from eva.application.personal_interests import (
-    PersonalInterestWorker,
-    PersonalProductReleaseArtifact,
-    PersonalProductReleaseWorker,
-    PersonalPrototypeArtifact,
-    PersonalPrototypeWorker,
-)
+from eva.application.personal_interests import PersonalInterestWorker
 from eva.application.research import ResearchArtifact
-from eva.application.commerce import (
-    CommerceError,
-    DigitalFulfillmentDownload,
-    ProductPublicationApproval,
-    ProductPublicationPlan,
-    ProductPublicationReceipt,
-    publication_plan,
-)
 from eva.application.free_will import (
     ProactiveExpressionClaim,
     ProactiveExpressionWorker,
-    SensoryDecisionWorker,
 )
 from eva.application.sensory import SensoryIngestionWorker, SensoryEventRevalidatorPort
 from eva.adapters.credentials.runtime_files import (
@@ -163,16 +134,10 @@ class PostgresHindsightMemoryRuntime:
         memory: SemanticMemoryProviderPort,
         conversation: LivingConversation,
         cold_path: HindsightColdPathWorker,
-        prototype_store: PostgresPersonalPrototypeStore,
-        release_store: PostgresPersonalProductReleaseStore,
         conversation_actions: PostgresConversationActions,
         sensory_worker: SensoryIngestionWorker | None = None,
         sensory_store: PostgresSensoryEventStore | None = None,
         conversation_model: PydanticConversationModel | None = None,
-        stripe_publication: StripePublicationAdapter | None = None,
-        stripe_webhook: StripeWebhookVerifier | None = None,
-        commerce_tenant_id: str | None = None,
-        commerce_installation_id: str | None = None,
         runtime_tenant_id: str | None = None,
         runtime_installation_id: str | None = None,
         group_consent: TelegramGroupConsentStorePort | None = None,
@@ -202,16 +167,10 @@ class PostgresHindsightMemoryRuntime:
         if type(background_work_enabled) is not bool:
             raise ValueError("background work switch must be a boolean")
         self._background_work_enabled = background_work_enabled
-        self._prototype_store = prototype_store
-        self._release_store = release_store
         self._conversation_actions = conversation_actions
         self._sensory_worker = sensory_worker
         self._sensory_store = sensory_store
         self._conversation_model = conversation_model
-        self._stripe_publication = stripe_publication
-        self._stripe_webhook = stripe_webhook
-        self._commerce_tenant_id = commerce_tenant_id
-        self._commerce_installation_id = commerce_installation_id
         if (runtime_tenant_id is None) != (runtime_installation_id is None):
             raise ValueError("conversation runtime scope must be complete")
         self._runtime_tenant_id = runtime_tenant_id
@@ -234,6 +193,7 @@ class PostgresHindsightMemoryRuntime:
         self._dashboard_authority_scope = dashboard_authority_scope
         self._telegram_principal_bindings_loader = telegram_principal_bindings_loader
         self._memory_storage_budget = memory_storage_budget
+        self.heartbeat: object = None
         self._household_provision_runtime = household_provision_runtime
         self._memory_writer = BudgetedConversationMemoryWriter(
             memory, memory_storage_budget
@@ -1117,26 +1077,6 @@ class PostgresHindsightMemoryRuntime:
             operation_document_id=document_id,
         )
 
-    def latest_personal_prototype(
-        self, tenant_id: str, installation_id: str, principal_id: str
-    ) -> PersonalPrototypeArtifact | None:
-        return self._prototype_store.latest(
-            tenant_id=tenant_id,
-            installation_id=installation_id,
-            principal_id=principal_id,
-            now=datetime.now(tz=UTC).replace(microsecond=0),
-        )
-
-    def latest_personal_product_release(
-        self, tenant_id: str, installation_id: str, principal_id: str
-    ) -> PersonalProductReleaseArtifact | None:
-        return self._release_store.latest(
-            tenant_id=tenant_id,
-            installation_id=installation_id,
-            principal_id=principal_id,
-            now=datetime.now(tz=UTC).replace(microsecond=0),
-        )
-
     def latest_current_research(
         self, tenant_id: str, installation_id: str, principal_id: str
     ) -> ResearchArtifact | None:
@@ -1145,202 +1085,6 @@ class PostgresHindsightMemoryRuntime:
             installation_id=installation_id,
             principal_id=principal_id,
         )
-
-    def _product_publication_store(
-        self, tenant_id: str, installation_id: str
-    ) -> PostgresProductPublicationStore:
-        return PostgresProductPublicationStore(
-            self._engine,
-            tenant_id=tenant_id,
-            installation_id=installation_id,
-        )
-
-    def plan_product_publication(
-        self, *, tenant_id: str, installation_id: str, principal_id: str
-    ) -> dict[str, object]:
-        if self._stripe_publication is None:
-            raise RuntimeError("Stripe publication connector is unavailable")
-        now = datetime.now(tz=UTC).replace(microsecond=0)
-        artifact = self._release_store.latest(
-            tenant_id=tenant_id,
-            installation_id=installation_id,
-            principal_id=principal_id,
-            now=now,
-        )
-        if artifact is None:
-            raise CommerceError("no release candidate exists for publication")
-        plan = publication_plan(
-            artifact,
-            tenant_id=tenant_id,
-            installation_id=installation_id,
-            principal_id=principal_id,
-            provider_account_id=self._stripe_publication.account_id,
-            live_mode=self._stripe_publication.live_mode,
-            created_at=now,
-        )
-        disposition = self._product_publication_store(
-            tenant_id, installation_id
-        ).retain_plan(plan)
-        return {
-            "disposition": disposition,
-            "plan": plan.to_payload(),
-            "plan_sha256": plan.sha256,
-        }
-
-    def approve_product_publication(
-        self,
-        *,
-        tenant_id: str,
-        installation_id: str,
-        plan_sha256: str,
-        approved_by: str,
-    ) -> ProductPublicationApproval:
-        store = self._product_publication_store(tenant_id, installation_id)
-        plan = store.plan(plan_sha256)
-        now = datetime.now(tz=UTC).replace(microsecond=0)
-        approval = ProductPublicationApproval(
-            approval_id=f"approval:publication:{plan.sha256[:48]}",
-            plan_sha256=plan.sha256,
-            release_sha256=plan.release_sha256,
-            provider_account_id=plan.provider_account_id,
-            live_mode=plan.live_mode,
-            approved_by=approved_by,
-            approved_at=now,
-            expires_at=now + timedelta(minutes=15),
-        )
-        store.approve(plan, approval, now=now)
-        return approval
-
-    async def publish_approved_product(
-        self,
-        *,
-        tenant_id: str,
-        installation_id: str,
-        plan_sha256: str,
-        approval_sha256: str,
-    ) -> dict[str, object]:
-        if self._stripe_publication is None:
-            raise RuntimeError("Stripe publication connector is unavailable")
-        store = self._product_publication_store(tenant_id, installation_id)
-        plan = store.plan(plan_sha256)
-        approval = store.approval(plan_sha256)
-        if approval.sha256 != approval_sha256:
-            raise CommerceError("publication approval hash differs")
-        now = datetime.now(tz=UTC).replace(microsecond=0)
-        opened = store.open_call(
-            plan_sha256=plan_sha256,
-            approval_sha256=approval_sha256,
-            now=now,
-        )
-        if opened == "already_verified":
-            existing = store.receipt(plan_sha256)
-            if existing is None:
-                raise CommerceError("verified publication receipt is missing")
-            return {"disposition": opened, "receipt": existing.to_payload()}
-        try:
-            receipt = await self._stripe_publication.publish(plan, approval, now=now)
-        except Exception as error:
-            try:
-                store.record_failure(plan_sha256=plan_sha256, error=error, now=now)
-            except Exception:
-                pass
-            raise
-        disposition = store.record_verified(
-            plan, approval, receipt, now=receipt.observed_at
-        )
-        return {"disposition": disposition, "receipt": receipt.to_payload()}
-
-    async def reconcile_product_publication(
-        self,
-        *,
-        tenant_id: str,
-        installation_id: str,
-        plan_sha256: str,
-        approval_sha256: str,
-        provider_resource_id: str,
-    ) -> dict[str, object]:
-        if self._stripe_publication is None:
-            raise RuntimeError("Stripe publication connector is unavailable")
-        store = self._product_publication_store(tenant_id, installation_id)
-        plan: ProductPublicationPlan = store.plan(plan_sha256)
-        approval = store.approval(plan_sha256)
-        if approval.sha256 != approval_sha256:
-            raise CommerceError("publication approval hash differs")
-        now = datetime.now(tz=UTC).replace(microsecond=0)
-        receipt: ProductPublicationReceipt = await self._stripe_publication.readback(
-            plan, resource_id=provider_resource_id, now=now
-        )
-        disposition = store.record_verified(plan, approval, receipt, now=now)
-        return {"disposition": disposition, "receipt": receipt.to_payload()}
-
-    def record_stripe_webhook(
-        self, *, payload: bytes, signature_header: str
-    ) -> dict[str, object]:
-        if (
-            self._stripe_webhook is None
-            or self._commerce_tenant_id is None
-            or self._commerce_installation_id is None
-        ):
-            raise RuntimeError("Stripe paid-order webhook is unavailable")
-        receipt = self._stripe_webhook.verify(
-            payload,
-            signature_header,
-            now=datetime.now(tz=UTC).replace(microsecond=0),
-        )
-        publication_store = self._product_publication_store(
-            self._commerce_tenant_id, self._commerce_installation_id
-        )
-        publication = publication_store.receipt(receipt.plan_sha256)
-        if publication is None:
-            raise CommerceError("paid order has no verified publication")
-        order_store = PostgresPaidOrderStore(
-            self._engine,
-            tenant_id=self._commerce_tenant_id,
-            installation_id=self._commerce_installation_id,
-        )
-        disposition = order_store.retain_paid(receipt, publication)
-        durable = order_store.load(receipt.checkout_session_id)
-        return {
-            "checkout_session_id": durable.checkout_session_id,
-            "disposition": disposition,
-            "receipt_sha256": durable.sha256,
-        }
-
-    def paid_product_download(
-        self, *, checkout_session_id: str
-    ) -> DigitalFulfillmentDownload:
-        if self._commerce_tenant_id is None or self._commerce_installation_id is None:
-            raise RuntimeError("paid product fulfillment is unavailable")
-        now = datetime.now(tz=UTC).replace(microsecond=0)
-        orders = PostgresPaidOrderStore(
-            self._engine,
-            tenant_id=self._commerce_tenant_id,
-            installation_id=self._commerce_installation_id,
-        )
-        paid = orders.load(checkout_session_id)
-        plan = self._product_publication_store(
-            self._commerce_tenant_id, self._commerce_installation_id
-        ).plan(paid.plan_sha256)
-        try:
-            artifact = self._release_store.exact(
-                tenant_id=self._commerce_tenant_id,
-                installation_id=self._commerce_installation_id,
-                principal_id=plan.principal_id,
-                intent_id=plan.release_intent_id,
-                release_sha256=paid.release_sha256,
-                now=now,
-            )
-        except (ConversationConflict, ValueError) as error:
-            raise CommerceError("paid product artifact is unavailable") from error
-        release = artifact.release
-        _disposition, grant = orders.grant_fulfillment(
-            checkout_session_id=checkout_session_id,
-            release_sha256=release.content_sha256,
-            filename=release.filename,
-            byte_length=len(release.content),
-            now=now,
-        )
-        return DigitalFulfillmentDownload(release.content, grant)
 
     def _journal(self, turn: ConversationTurn) -> PostgresConversationJournal:
         return PostgresConversationJournal(
@@ -1606,6 +1350,17 @@ def create_runtime_app() -> FastAPI:
         delegated_tools = public_lookup_guidance(delegated_tools)
     from eva.bootstrap.contact_catalog import discoverable_contact_actions
     discoverable_names = discoverable_contact_actions(settings.external_provider)
+    proactive_delivery = _build_proactive_delivery(settings, engine)
+    from eva.bootstrap.eva_heartbeat_runtime import build_eva_heartbeat_bundle
+
+    heartbeat_bundle = build_eva_heartbeat_bundle(
+        engine=engine,
+        tenant_id=settings.background_tenant_id,
+        installation_id=settings.background_installation_id,
+        proactive_delivery=proactive_delivery,
+        telegram_bindings_file=settings.telegram_principal_bindings_file,
+    )
+    heartbeat_tools = (heartbeat_bundle.tool_descriptor,)
     model = PydanticConversationModel(
         auth_file=Path(settings.conversation_auth_file),
         model=settings.conversation_model,
@@ -1615,32 +1370,9 @@ def create_runtime_app() -> FastAPI:
         conversation_tools=(
             (() if provider_bundle is None else provider_bundle.conversation_tools)
             + learning_tools + public_lookup_tools + activity_tools + holostage_tools
-            + delegated_tools
+            + delegated_tools + heartbeat_tools
         ),
     )
-    stripe_publication = (
-        None
-        if settings.stripe_account_id is None or settings.stripe_secret_key is None
-        else StripePublicationAdapter(
-            StripePublicationConfig(
-                account_id=settings.stripe_account_id,
-                secret_key=settings.stripe_secret_key,
-                fulfillment_base_url=settings.commerce_public_base_url or "",
-                live_mode=settings.stripe_live_mode,
-            )
-        )
-    )
-    stripe_webhook = (
-        None
-        if settings.stripe_webhook_secret is None
-        else StripeWebhookVerifier(
-            StripeWebhookConfig(
-                signing_secret=settings.stripe_webhook_secret,
-                live_mode=settings.stripe_live_mode,
-            )
-        )
-    )
-    proactive_delivery = _build_proactive_delivery(settings, engine)
     file_batch = (
         None
         if settings.file_batch_root is None
@@ -1712,7 +1444,7 @@ def create_runtime_app() -> FastAPI:
             + (() if human_understanding_actions is None else (human_understanding_actions,))
             + (() if delegated_work_actions is None else (delegated_work_actions,))
             + (() if public_lookup is None else (public_lookup,))
-            + (activity_actions, holostage_actions, camera_photo_actions)
+            + (activity_actions, holostage_actions, camera_photo_actions, heartbeat_bundle.tool_handler)
         ),
     )
     contact_model = (None if settings.conversation_contact_model is None else
@@ -1813,12 +1545,6 @@ def create_runtime_app() -> FastAPI:
         )
     )
     memory_writer = BudgetedConversationMemoryWriter(memory, storage_budget)
-    prototype_store = PostgresPersonalPrototypeStore(
-        engine, lease_seconds=settings.personal_interest_lease_seconds
-    )
-    release_store = PostgresPersonalProductReleaseStore(
-        engine, lease_seconds=settings.personal_interest_lease_seconds
-    )
     if (
         settings.background_tenant_id is not None
         and settings.background_installation_id is not None
@@ -1830,37 +1556,6 @@ def create_runtime_app() -> FastAPI:
             model,
             memory_writer,
             execute_native=lambda claim: runtime.execute_native_initiative(claim),
-        )
-        prototype_worker = PersonalPrototypeWorker(
-            prototype_store,
-            model,
-            memory_writer,
-        )
-        release_worker = PersonalProductReleaseWorker(
-            release_store, model, memory_writer
-        )
-        decision_worker = (
-            None
-            if settings.background_principal_id is None or sensory_store is None
-            else SensoryDecisionWorker(
-                sensory_store,
-                model,
-                memory,
-                identity,
-                tenant_id=settings.background_tenant_id,
-                installation_id=settings.background_installation_id,
-                principal_id=settings.background_principal_id,
-                # Background conversations retain the canonical owner. The memory
-                # adapter resolves trusted aliases under the current private binding.
-                admission_blocker=model.autonomous_admission_blocker,
-                clock=lambda: datetime.now(tz=UTC).replace(microsecond=0),
-                revalidator=(
-                    provider_bundle.event_source
-                    if provider_bundle is not None
-                    and isinstance(provider_bundle.event_source, SensoryEventRevalidatorPort)
-                    else None
-                ),
-            )
         )
         def private_capability_context(policy, mandate_sha, now):
             # Capture existing host declarations only. Actual discovery and work
@@ -1912,35 +1607,6 @@ def create_runtime_app() -> FastAPI:
                     else delegated_work_service.private_initiative_work_context),
             )
         )
-        from eva.bootstrap.private_continuity import (
-            private_initiative_day_context, private_initiative_day_context_current,
-        )
-        context_decision_worker = (
-            None
-            if settings.background_principal_id is None or context_review_store is None
-            else SensoryDecisionWorker(
-                context_review_store,
-                model,
-                memory,
-                identity,
-                tenant_id=settings.background_tenant_id,
-                installation_id=settings.background_installation_id,
-                principal_id=settings.background_principal_id,
-                # Background conversations retain the canonical owner. The memory
-                # adapter resolves trusted aliases under the current private binding.
-                admission_blocker=model.autonomous_admission_blocker,
-                context_review_budget=reflection_budget,
-                context_review_authorizer=lambda: runtime._initiative_authority().policy(),
-                context_review_admission=lambda claim, now: admit_initiative_review(
-                    runtime._initiative_authority(), model, reflection_budget, claim, now=now),
-                source_outcome_reader=lambda now, work_id=None: runtime._initiative_source_outcomes(now=now, work_id=work_id),
-                private_day_context_reader=lambda now: private_initiative_day_context(runtime, now=now),
-                private_day_context_revalidator=lambda context, now: private_initiative_day_context_current(runtime, context, now=now),
-                dispatch_ready=lambda: not runtime._cold_path.foreground_active,
-                clock=lambda: datetime.now(tz=UTC).replace(microsecond=0),
-
-            )
-        )
         if context_review_store is not None and proactive_delivery is not None:
             from eva.bootstrap.native_initiative_work import private_contact_delivery
             service_tasks = (*service_tasks,
@@ -1964,57 +1630,6 @@ def create_runtime_app() -> FastAPI:
                 now=now,
             )
 
-        def build_one_prototype() -> str:
-            now = datetime.now(tz=UTC).replace(microsecond=0)
-            return prototype_worker.run_once(
-                tenant_id=settings.background_tenant_id or "",
-                installation_id=settings.background_installation_id or "",
-                now=now,
-            )
-
-        def prepare_one_release() -> str:
-            now = datetime.now(tz=UTC).replace(microsecond=0)
-            return release_worker.run_once(
-                tenant_id=settings.background_tenant_id or "",
-                installation_id=settings.background_installation_id or "",
-                now=now,
-            )
-
-        _will_min_interval_s = max(
-            0.0, float(os.environ.get("EVA_WILL_MIN_INTERVAL_SECONDS", "2700"))
-        )
-        _will_last_sensory_mono = 0.0
-        _will_last_private_mono = 0.0
-
-        def _in_will_quiet_hours() -> bool:
-            if _will_min_interval_s <= 0.0:
-                return False
-            try:
-                from zoneinfo import ZoneInfo
-
-                local_now = datetime.now(ZoneInfo("Europe/Amsterdam"))
-                hm = local_now.hour * 60 + local_now.minute
-                return hm >= (22 * 60 + 30) or hm < (7 * 60 + 30)
-            except Exception:
-                return False
-
-        def evaluate_one_sensory_event() -> str:
-            nonlocal _will_last_sensory_mono
-            if decision_worker is None:
-                return "idle"
-            if _in_will_quiet_hours():
-                return "idle"
-            now_mono = time.monotonic()
-            if _will_last_sensory_mono > 0.0 and _will_min_interval_s > 0.0:
-                if (now_mono - _will_last_sensory_mono) < _will_min_interval_s:
-                    return "idle"
-            outcome = decision_worker.run_once(
-                now=datetime.now(tz=UTC).replace(microsecond=0)
-            )
-            if outcome != "idle":
-                _will_last_sensory_mono = now_mono
-            return outcome
-
         def deliver_one_proactive_expression() -> str:
             if expression_worker is None:
                 return "idle"
@@ -2022,38 +1637,9 @@ def create_runtime_app() -> FastAPI:
                 now=datetime.now(tz=UTC).replace(microsecond=0)
             )
 
-        def consider_one_private_opportunity() -> str:
-            nonlocal _will_last_private_mono
-            if context_review_store is None or context_decision_worker is None:
-                return "idle"
-            now_mono = time.monotonic()
-            if _will_last_private_mono > 0.0 and _will_min_interval_s > 0.0:
-                if (now_mono - _will_last_private_mono) < _will_min_interval_s or _in_will_quiet_hours():
-                    return "idle"
-            # Check current authority before private recall as well as at adoption/dispatch.
-            try:
-                runtime._initiative_authority().policy()
-            except Exception:
-                return "idle"
-            if model.autonomous_admission_blocker() is not None:
-                return "idle"
-            now = datetime.now(tz=UTC).replace(microsecond=0)
-            context_review_store.schedule_context_review(now=now,
-                source_outcomes=runtime._initiative_source_outcomes(now=now))
-            outcome = context_decision_worker.run_once(now=now)
-            if outcome != "idle":
-                _will_last_private_mono = now_mono
-            return outcome
-
-        # Adopt before executing so newly selected work does not wait another
-        # full idle interval. The cold path rechecks foreground/capacity before
-        # each step, including the handoff to interest execution.
+        # Legacy sensory/private-opportunity/prototype/release loops retired in favor of EvaHeartbeat (#101).
         idle_tasks = (
-            consider_one_private_opportunity,
             explore_one_interest,
-            build_one_prototype,
-            prepare_one_release,
-            evaluate_one_sensory_event,
             deliver_one_proactive_expression,
         )
     if (settings.delegated_result_delivery_enabled
@@ -2125,14 +1711,12 @@ def create_runtime_app() -> FastAPI:
                 household_provision_factory=(None if household_provision_runtime is None
                                              else household_provision_runtime.factory_for)))
         service_tasks = (*service_tasks, *provider_services.tasks)
-        if provider_services.owns_sensory_decisions:
-            idle_tasks = tuple(task for task in idle_tasks
-                               if task is not evaluate_one_sensory_event)
     if delegated_work_service is not None:
         from eva.bootstrap.delegated_work_memory import DelegatedWorkMemory
         work_memory = DelegatedWorkMemory(
             engine, delegated_work_service, lambda document: runtime._cold_path.submit(document))
         service_tasks = (*service_tasks, work_memory.run_once)
+    service_tasks = (*service_tasks, heartbeat_bundle.service_task)
     from eva.bootstrap.native_initiative_work import (
         admit_initiative_review, subscription_initiative_available,
     )
@@ -2158,18 +1742,12 @@ def create_runtime_app() -> FastAPI:
             conversation_erasure=conversation_erasure,
             restore_authority_erasure=restore_authority_erasure,
         ),
-        prototype_store,
-        release_store,
         conversation_actions,
         sensory_worker,
         sensory_store,
         model,
         conversation_maximum_requests=settings.conversation_maximum_requests,
         background_work_enabled=settings.background_work_enabled,
-        stripe_publication=stripe_publication,
-        stripe_webhook=stripe_webhook,
-        commerce_tenant_id=settings.background_tenant_id,
-        commerce_installation_id=settings.background_installation_id,
         runtime_tenant_id=settings.background_tenant_id,
         runtime_installation_id=settings.background_installation_id,
         group_consent=group_consent,
@@ -2193,6 +1771,7 @@ def create_runtime_app() -> FastAPI:
     if delegated_work_store is not None:
         delegated_work_store._initiative_authority_loader = runtime._initiative_authority
     runtime._work_memory = None if delegated_work_service is None else work_memory
+    runtime.heartbeat = heartbeat_bundle.engine
     from eva.bootstrap.self_repair import compose_self_repair
     runtime._self_repair = compose_self_repair(runtime)
     from eva.bootstrap.component_maintenance import compose_component_maintenance

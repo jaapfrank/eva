@@ -45,17 +45,8 @@ from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_json_bytes
 from eva.application.personal_interests import (
     CompletedPersonalExploration,
-    CompletedPersonalProductRelease,
-    CompletedPersonalPrototype,
     PersonalInterestClaim,
     PersonalInterestExploration,
-    PersonalProductListing,
-    PersonalProductRelease,
-    PersonalProductReleaseArtifact,
-    PersonalProductReleaseClaim,
-    PersonalPrototype,
-    PersonalPrototypeArtifact,
-    PersonalPrototypeClaim,
 )
 from eva.application.research import (
     CurrentResearchPort,
@@ -2876,32 +2867,22 @@ class _PostgresPersonalClaimStore:
         self._actions = PostgresConversationActions(engine)
         self._lease_seconds = lease_seconds
 
+    @staticmethod
+    def _claim_from_events(
+        tenant_id: str,
+        installation_id: str,
+        events: tuple[TimelineEvent, ...],
+        revision: int,
+    ) -> PersonalInterestClaim:
+        raise NotImplementedError
+
     def claim_next(
         self, *, tenant_id: str, installation_id: str, now: datetime
-    ) -> (
-        PersonalInterestClaim
-        | PersonalPrototypeClaim
-        | PersonalProductReleaseClaim
-        | None
-    ):
+    ) -> PersonalInterestClaim | None:
         stage = self._stage
-        phases, statuses, event_type = {
-            "exploration": (
-                ("intent_adopted", "exploration_claimed"),
-                ("active", "failed", "waiting_for_proof"),
-                "PERSONAL_EXPLORATION_CLAIMED",
-            ),
-            "prototype": (
-                ("exploration_projected", "prototype_claimed"),
-                ("completed", "failed", "waiting_for_proof"),
-                "PERSONAL_PROTOTYPE_CLAIMED",
-            ),
-            "release": (
-                ("prototype_projected", "release_claimed"),
-                ("completed", "failed", "waiting_for_proof"),
-                "PERSONAL_PRODUCT_RELEASE_CLAIMED",
-            ),
-        }[stage]
+        phases = ("intent_adopted", "exploration_claimed")
+        statuses = ("active", "failed", "waiting_for_proof")
+        event_type = "PERSONAL_EXPLORATION_CLAIMED"
         timeline = self._actions._timeline_for(tenant_id, installation_id)
         candidates = timeline.list_checkpoints(
             thread_prefix=self._PREFIX,
@@ -2913,52 +2894,27 @@ class _PostgresPersonalClaimStore:
             if state.status == "waiting_for_proof":
                 if state.deadline is None or state.deadline > now:
                     continue
-                expired = (
-                    "lease-expired"
-                    if stage == "exploration"
-                    else f"{stage}-lease-expired"
-                )
-                lease_name = "product release" if stage == "release" else stage
                 failed = timeline.record_recovery_failure(
                     thread_id=state.thread_id,
                     expected_revision=state.revision,
-                    checkpoint_id=f"{state.thread_id}:{expired}:{state.revision + 1}",
+                    checkpoint_id=f"{state.thread_id}:lease-expired:{state.revision + 1}",
                     operation_id=state.operation_id,
-                    error_text=f"personal {lease_name} lease expired",
+                    error_text="personal exploration lease expired",
                     occurred_at=now,
                 )
                 if failed.status == "needs_help":
                     continue
                 state = failed
             events = timeline.events(state.thread_id)
-            if stage == "exploration":
-                source = self._claim_from_events(
-                    tenant_id, installation_id, events, state.revision + 1
-                )
-                operation_id = source.intent_id
-                data = {
-                    "intent_id": source.intent_id,
-                    "question": source.question,
-                    "title": source.title,
-                }
-            elif stage == "prototype":
-                source = self._exploration_from_events(
-                    tenant_id, installation_id, events, state.revision
-                )
-                operation_id = source.claim.intent_id
-                data = {
-                    "exploration_sha256": source.exploration.text_sha256,
-                    "intent_id": operation_id,
-                }
-            else:
-                source = self._completed_prototype(
-                    tenant_id, installation_id, events, state.revision
-                )
-                operation_id = source.claim.completed_exploration.claim.intent_id
-                data = {
-                    "intent_id": operation_id,
-                    "prototype_sha256": source.prototype.content_sha256,
-                }
+            source = self._claim_from_events(
+                tenant_id, installation_id, events, state.revision + 1
+            )
+            operation_id = source.intent_id
+            data = {
+                "intent_id": source.intent_id,
+                "question": source.question,
+                "title": source.title,
+            }
             try:
                 claimed = timeline.transition(
                     thread_id=state.thread_id,
@@ -2976,26 +2932,18 @@ class _PostgresPersonalClaimStore:
                 )
             except CheckpointConflict:
                 continue
-            if stage == "exploration":
-                return PersonalInterestClaim(
-                    **{
-                        field: getattr(source, field)
-                        for field in source.__dataclass_fields__
-                        if field != "revision"
-                    },
-                    revision=claimed.revision,
-                )
-            if stage == "prototype":
-                return PersonalPrototypeClaim(source, claimed.revision)
-            return PersonalProductReleaseClaim(source, claimed.revision)
+            return PersonalInterestClaim(
+                **{
+                    field: getattr(source, field)
+                    for field in source.__dataclass_fields__
+                    if field != "revision"
+                },
+                revision=claimed.revision,
+            )
         return None
 
     def _interest(self, value: Any) -> PersonalInterestClaim:
-        if self._stage == "exploration":
-            return value
-        if self._stage == "prototype":
-            return value.completed_exploration.claim
-        return value.completed_prototype.claim.completed_exploration.claim
+        return value
 
     def _transition(
         self,
@@ -3297,327 +3245,7 @@ class PostgresPersonalInterestStore(_PostgresPersonalClaimStore):
         )
 
 
-class PostgresPersonalPrototypeStore(_PostgresPersonalClaimStore):
-    """Persist one concrete prototype after a durable exploration."""
-
-    _stage = "prototype"
-
-    def completed_unprojected(
-        self, *, tenant_id: str, installation_id: str, now: datetime
-    ) -> CompletedPersonalPrototype | None:
-        candidate = self._completed_events(
-            tenant_id=tenant_id, installation_id=installation_id, now=now
-        )
-        if candidate is None:
-            return None
-        state, events = candidate
-        claim = PersonalPrototypeClaim(
-            self._exploration_from_events(
-                tenant_id, installation_id, events, state.revision
-            ),
-            state.revision,
-        )
-        prototype_event = self._latest_event(events, "PERSONAL_PROTOTYPE_COMPLETED")
-        if prototype_event is None:
-            raise ConversationConflict("completed prototype has no artifact event")
-        data = PostgresConversationActions._event_data(prototype_event)
-        prototype = self._prototype_from_data(data)
-        return CompletedPersonalPrototype(claim, prototype, state.revision)
-
-    def complete(
-        self,
-        claim: PersonalPrototypeClaim,
-        prototype: PersonalPrototype,
-        *,
-        now: datetime,
-    ) -> CompletedPersonalPrototype:
-        interest = self._interest(claim)
-        completed = self._transition(
-            interest,
-            expected_revision=claim.revision,
-            checkpoint="prototype-completed",
-            phase="prototype_completed",
-            status="active",
-            event_type="PERSONAL_PROTOTYPE_COMPLETED",
-            now=now,
-            data={
-                "content": prototype.content,
-                "content_sha256": prototype.content_sha256,
-                "filename": prototype.filename,
-                "intent_id": interest.intent_id,
-                "media_type": prototype.media_type,
-                "provider": prototype.provider,
-                "title": prototype.title,
-                "utf8_byte_length": len(prototype.content.encode("utf-8")),
-            },
-        )
-        return CompletedPersonalPrototype(claim, prototype, completed.revision)
-
-    def latest(
-        self,
-        *,
-        tenant_id: str,
-        installation_id: str,
-        principal_id: str,
-        now: datetime,
-    ) -> PersonalPrototypeArtifact | None:
-        candidate = self._latest_artifact_events(
-            tenant_id=tenant_id,
-            installation_id=installation_id,
-            principal_id=principal_id,
-            now=now,
-        )
-        if candidate is None:
-            return None
-        intent_id, events = candidate
-        prototype_event = self._latest_event(events, "PERSONAL_PROTOTYPE_COMPLETED")
-        if prototype_event is None:
-            return None
-        return PersonalPrototypeArtifact(
-            intent_id,
-            self._prototype_from_data(
-                PostgresConversationActions._event_data(prototype_event)
-            ),
-        )
-
-    @staticmethod
-    def _exploration_from_events(
-        tenant_id: str,
-        installation_id: str,
-        events: tuple[TimelineEvent, ...],
-        revision: int,
-    ) -> CompletedPersonalExploration:
-        interest = PostgresPersonalInterestStore._claim_from_events(
-            tenant_id, installation_id, events, revision
-        )
-        result_event = _PostgresPersonalClaimStore._latest_event(
-            events, "PERSONAL_EXPLORATION_COMPLETED"
-        )
-        if result_event is None:
-            raise ConversationConflict("prototype lacks completed exploration")
-        data = PostgresConversationActions._event_data(result_event)
-        text = data.get("exploration_text")
-        provider = data.get("provider")
-        expected_hash = data.get("exploration_sha256")
-        if (
-            not isinstance(text, str)
-            or not isinstance(provider, str)
-            or hashlib.sha256(text.encode("utf-8")).hexdigest() != expected_hash
-        ):
-            raise ConversationConflict("prototype exploration differs")
-        return CompletedPersonalExploration(
-            interest, PersonalInterestExploration(text, provider), revision
-        )
-
-    @staticmethod
-    def _prototype_from_data(data: dict[str, JsonValue]) -> PersonalPrototype:
-        values = [
-            data.get("title"),
-            data.get("filename"),
-            data.get("media_type"),
-            data.get("content"),
-            data.get("provider"),
-        ]
-        if any(not isinstance(value, str) for value in values):
-            raise ConversationConflict("personal prototype event is malformed")
-        prototype = PersonalPrototype(*values)  # type: ignore[arg-type]
-        if prototype.content_sha256 != data.get("content_sha256"):
-            raise ConversationConflict("personal prototype hash differs")
-        if len(prototype.content.encode("utf-8")) != data.get("utf8_byte_length"):
-            raise ConversationConflict("personal prototype length differs")
-        return prototype
-
-
-class PostgresPersonalProductReleaseStore(_PostgresPersonalClaimStore):
-    """Persist a channel-neutral sales bundle without claiming publication."""
-
-    _stage = "release"
-
-    def completed_unprojected(
-        self, *, tenant_id: str, installation_id: str, now: datetime
-    ) -> CompletedPersonalProductRelease | None:
-        candidate = self._completed_events(
-            tenant_id=tenant_id, installation_id=installation_id, now=now
-        )
-        if candidate is None:
-            return None
-        state, events = candidate
-        claim = PersonalProductReleaseClaim(
-            self._completed_prototype(
-                tenant_id, installation_id, events, state.revision
-            ),
-            state.revision,
-        )
-        release_event = self._release_event(events)
-        return CompletedPersonalProductRelease(
-            claim,
-            self._release_from_data(
-                PostgresConversationActions._event_data(release_event)
-            ),
-            state.revision,
-        )
-
-    def complete(
-        self,
-        claim: PersonalProductReleaseClaim,
-        release: PersonalProductRelease,
-        *,
-        now: datetime,
-    ) -> CompletedPersonalProductRelease:
-        interest = self._interest(claim)
-        completed = self._transition(
-            interest,
-            expected_revision=claim.revision,
-            checkpoint="release-completed",
-            phase="release_completed",
-            status="active",
-            event_type="PERSONAL_PRODUCT_RELEASE_COMPLETED",
-            now=now,
-            data={
-                "content_base64": release.content_base64,
-                "content_sha256": release.content_sha256,
-                "filename": release.filename,
-                "headline": release.listing.headline,
-                "description": release.listing.description,
-                "intent_id": interest.intent_id,
-                "price_eur_cents": release.listing.price_eur_cents,
-                "provider": release.listing.provider,
-                "publication_status": "unpublished_release_candidate",
-                "tags": list(release.listing.tags),
-                "byte_length": len(release.content),
-            },
-        )
-        return CompletedPersonalProductRelease(claim, release, completed.revision)
-
-    def latest(
-        self,
-        *,
-        tenant_id: str,
-        installation_id: str,
-        principal_id: str,
-        now: datetime,
-    ) -> PersonalProductReleaseArtifact | None:
-        candidate = self._latest_artifact_events(
-            tenant_id=tenant_id,
-            installation_id=installation_id,
-            principal_id=principal_id,
-            now=now,
-        )
-        if candidate is None:
-            return None
-        intent_id, events = candidate
-        return PersonalProductReleaseArtifact(
-            intent_id,
-            self._release_from_data(
-                PostgresConversationActions._event_data(self._release_event(events))
-            ),
-        )
-
-    def exact(
-        self,
-        *,
-        tenant_id: str,
-        installation_id: str,
-        principal_id: str,
-        intent_id: str,
-        release_sha256: str,
-        now: datetime,
-    ) -> PersonalProductReleaseArtifact:
-        candidate = self._latest_artifact_events(
-            tenant_id=tenant_id,
-            installation_id=installation_id,
-            principal_id=principal_id,
-            now=now,
-            intent_id=intent_id,
-            limit=128,
-        )
-        if candidate is None:
-            raise ConversationConflict("paid product release does not exist")
-        _, events = candidate
-        release = self._release_from_data(
-            PostgresConversationActions._event_data(self._release_event(events))
-        )
-        if release.content_sha256 != release_sha256:
-            raise ConversationConflict("paid release content hash differs")
-        return PersonalProductReleaseArtifact(intent_id, release)
-
-    @staticmethod
-    def _completed_prototype(
-        tenant_id: str,
-        installation_id: str,
-        events: tuple[TimelineEvent, ...],
-        revision: int,
-    ) -> CompletedPersonalPrototype:
-        exploration = PostgresPersonalPrototypeStore._exploration_from_events(
-            tenant_id, installation_id, events, revision
-        )
-        prototype_event = _PostgresPersonalClaimStore._latest_event(
-            events, "PERSONAL_PROTOTYPE_COMPLETED"
-        )
-        if prototype_event is None:
-            raise ConversationConflict("product release lacks completed prototype")
-        return CompletedPersonalPrototype(
-            PersonalPrototypeClaim(exploration, revision),
-            PostgresPersonalPrototypeStore._prototype_from_data(
-                PostgresConversationActions._event_data(prototype_event)
-            ),
-            revision,
-        )
-
-    @staticmethod
-    def _release_event(events: tuple[TimelineEvent, ...]) -> TimelineEvent:
-        event = _PostgresPersonalClaimStore._latest_event(
-            events, "PERSONAL_PRODUCT_RELEASE_COMPLETED"
-        )
-        if event is None:
-            raise ConversationConflict("completed product release has no bundle event")
-        return event
-
-    @staticmethod
-    def _release_from_data(data: dict[str, JsonValue]) -> PersonalProductRelease:
-        headline = data.get("headline")
-        description = data.get("description")
-        price = data.get("price_eur_cents")
-        tags = data.get("tags")
-        provider = data.get("provider")
-        filename = data.get("filename")
-        encoded = data.get("content_base64")
-        if (
-            not isinstance(headline, str)
-            or not isinstance(description, str)
-            or not isinstance(price, int)
-            or not isinstance(tags, list)
-            or any(not isinstance(tag, str) for tag in tags)
-            or not isinstance(provider, str)
-            or not isinstance(filename, str)
-            or not isinstance(encoded, str)
-        ):
-            raise ConversationConflict("personal product release event is malformed")
-        try:
-            content = base64.b64decode(encoded, validate=True)
-            release = PersonalProductRelease(
-                PersonalProductListing(
-                    headline, description, price, tuple(tags), provider
-                ),
-                filename,
-                content,
-            )
-        except (ValueError, TypeError) as error:
-            raise ConversationConflict(
-                "personal product release bytes are invalid"
-            ) from error
-        if (
-            release.content_sha256 != data.get("content_sha256")
-            or len(release.content) != data.get("byte_length")
-            or data.get("publication_status") != "unpublished_release_candidate"
-        ):
-            raise ConversationConflict("personal product release binding differs")
-        return release
-
-
 __all__ = [
-    "PostgresConversationActions",
-    "PostgresPersonalInterestStore",
-    "PostgresPersonalProductReleaseStore",
-    "PostgresPersonalPrototypeStore",
+    'PostgresConversationActions',
+    'PostgresPersonalInterestStore',
 ]

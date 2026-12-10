@@ -113,7 +113,7 @@ def delegated_engine() -> Engine:
     finally:
         for name, disabled in logger_states.items():
             logging.getLogger(name).disabled = disabled
-    assert receipt.final_revision == "4e_0013_agentmail_drafts"
+    assert receipt.final_revision == "4e_0014_household_triggers"
     try:
         yield engine
     finally:

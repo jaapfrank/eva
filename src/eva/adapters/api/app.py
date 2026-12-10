@@ -66,16 +66,7 @@ from eva.application.memory_audience import (
 )
 from eva.application.people_memory_overview import PeopleMemoryOverview
 from eva.contracts.workboard import WorkBoard
-from eva.application.personal_interests import (
-    PersonalProductReleaseArtifact,
-    PersonalPrototypeArtifact,
-)
 from eva.application.research import ResearchArtifact
-from eva.application.commerce import (
-    CommerceError,
-    DigitalFulfillmentDownload,
-    ProductPublicationApproval,
-)
 from eva.application.free_will import ProactiveExpressionClaim
 from eva.application.durable_goals import (
     DurableGoalError,
@@ -246,14 +237,6 @@ class MemoryRecallRuntime(Protocol):
     ) -> GroundedReply: ...
 
     def after_response(self, turn: ConversationTurn, reply: GroundedReply) -> None: ...
-
-    def latest_personal_prototype(
-        self, tenant_id: str, installation_id: str, principal_id: str
-    ) -> PersonalPrototypeArtifact | None: ...
-
-    def latest_personal_product_release(
-        self, tenant_id: str, installation_id: str, principal_id: str
-    ) -> PersonalProductReleaseArtifact | None: ...
 
     def latest_current_research(
         self, tenant_id: str, installation_id: str, principal_id: str
@@ -1152,65 +1135,6 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
-    @app.post("/public/v1/commerce/stripe/webhook")
-    async def stripe_paid_order_webhook(request: Request) -> dict[str, object]:
-        record = getattr(runtime, "record_stripe_webhook", None)
-        if not callable(record):
-            raise HTTPException(status_code=501, detail="Stripe webhook unavailable")
-        content_length = request.headers.get("content-length")
-        if content_length is not None:
-            try:
-                if int(content_length) > 1_048_576:
-                    raise HTTPException(status_code=413, detail="Webhook is too large")
-            except ValueError as error:
-                raise HTTPException(
-                    status_code=400, detail="Webhook content length is invalid"
-                ) from error
-        signature = request.headers.get("stripe-signature", "")
-        if not signature:
-            raise HTTPException(status_code=400, detail="Stripe signature is missing")
-        payload = await request.body()
-        if len(payload) > 1_048_576:
-            raise HTTPException(status_code=413, detail="Webhook is too large")
-        try:
-            return record(payload=payload, signature_header=signature)
-        except CommerceError as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
-        except RuntimeError as error:
-            raise HTTPException(status_code=503, detail=str(error)) from error
-
-    @app.get("/public/v1/commerce/orders/{checkout_session_id}/download")
-    def paid_product_download(checkout_session_id: str) -> Response:
-        load = getattr(runtime, "paid_product_download", None)
-        if not callable(load):
-            raise HTTPException(status_code=501, detail="paid download unavailable")
-        if (
-            not checkout_session_id.startswith("cs_")
-            or len(checkout_session_id) > 168
-            or not checkout_session_id.isascii()
-        ):
-            raise HTTPException(status_code=404, detail="paid order not found")
-        try:
-            download: DigitalFulfillmentDownload = load(
-                checkout_session_id=checkout_session_id
-            )
-        except (CommerceError, RuntimeError, ValueError) as error:
-            raise HTTPException(
-                status_code=404, detail="paid order not found"
-            ) from error
-        return Response(
-            content=download.content,
-            media_type="application/zip",
-            headers={
-                "Cache-Control": "private, no-store",
-                "Content-Disposition": (
-                    f'attachment; filename="{download.grant.filename}"'
-                ),
-                "ETag": f'"{download.grant.release_sha256}"',
-                "X-Eva-Fulfillment-Grant": download.grant.sha256,
-            },
-        )
-
     @app.post("/internal/v1/memory/recall")
     def recall(payload: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -1566,157 +1490,6 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(error)) from error
         return {"contract": "EvaProactiveExpressionReceipt/v1", "status": "accepted"}
 
-
-    @app.post("/internal/v1/commerce/publications/plan")
-    def plan_product_publication(payload: dict[str, Any]) -> dict[str, object]:
-        planner = getattr(runtime, "plan_product_publication", None)
-        if not callable(planner):
-            raise HTTPException(status_code=501, detail="commerce planning unavailable")
-        if (
-            set(payload) != _COMMERCE_PLAN_KEYS
-            or payload.get("mode") != "plan_latest_release"
-        ):
-            raise HTTPException(
-                status_code=422,
-                detail="commerce plan has unknown, missing or invalid fields",
-            )
-        values = _bounded_string_fields(
-            payload,
-            _COMMERCE_PLAN_KEYS - {"mode"},
-            prefix="commerce plan",
-        )
-        try:
-            return planner(**values)
-        except (CommerceError, RuntimeError, ValueError) as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-
-    @app.post("/internal/v1/commerce/publications/approve")
-    def approve_product_publication(payload: dict[str, Any]) -> dict[str, object]:
-        approve = getattr(runtime, "approve_product_publication", None)
-        if not callable(approve):
-            raise HTTPException(status_code=501, detail="commerce approval unavailable")
-        if (
-            set(payload) != _COMMERCE_APPROVAL_KEYS
-            or payload.get("mode") != "approve_exact_plan"
-        ):
-            raise HTTPException(
-                status_code=422,
-                detail="commerce approval has unknown, missing or invalid fields",
-            )
-        values = _bounded_string_fields(
-            payload,
-            _COMMERCE_APPROVAL_KEYS - {"mode"},
-            prefix="commerce approval",
-        )
-        try:
-            approval: ProductPublicationApproval = approve(**values)
-        except (CommerceError, RuntimeError, ValueError) as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        return {**approval.to_payload(), "approval_sha256": approval.sha256}
-
-    @app.post("/internal/v1/commerce/publications/publish")
-    async def publish_product(payload: dict[str, Any]) -> dict[str, object]:
-        publish = getattr(runtime, "publish_approved_product", None)
-        if not callable(publish):
-            raise HTTPException(
-                status_code=501, detail="commerce publication unavailable"
-            )
-        if (
-            set(payload) != _COMMERCE_PUBLISH_KEYS
-            or payload.get("mode") != "publish_approved_plan"
-        ):
-            raise HTTPException(
-                status_code=422,
-                detail="commerce publication has unknown, missing or invalid fields",
-            )
-        values = _bounded_string_fields(
-            payload,
-            _COMMERCE_PUBLISH_KEYS - {"mode"},
-            prefix="commerce publication",
-        )
-        try:
-            return await publish(**values)
-        except (CommerceError, RuntimeError, ValueError) as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-
-    @app.post("/internal/v1/commerce/publications/reconcile")
-    async def reconcile_product_publication(
-        payload: dict[str, Any],
-    ) -> dict[str, object]:
-        reconcile = getattr(runtime, "reconcile_product_publication", None)
-        if not callable(reconcile):
-            raise HTTPException(
-                status_code=501, detail="commerce reconciliation unavailable"
-            )
-        if (
-            set(payload) != _COMMERCE_RECONCILE_KEYS
-            or payload.get("mode") != "reconcile_provider_readback"
-        ):
-            raise HTTPException(
-                status_code=422,
-                detail="commerce reconciliation has unknown, missing or invalid fields",
-            )
-        values = _bounded_string_fields(
-            payload,
-            _COMMERCE_RECONCILE_KEYS - {"mode"},
-            prefix="commerce reconciliation",
-        )
-        try:
-            return await reconcile(**values)
-        except (CommerceError, RuntimeError, ValueError) as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-
-    @app.get("/internal/v1/personal-projects/latest/download")
-    def download_latest_personal_project(
-        tenant_id: str, installation_id: str, principal_id: str
-    ) -> Response:
-        if not all(
-            value.strip() for value in (tenant_id, installation_id, principal_id)
-        ):
-            raise HTTPException(status_code=422, detail="project scope is incomplete")
-        loader = getattr(runtime, "latest_personal_prototype", None)
-        if not callable(loader):
-            raise HTTPException(status_code=501, detail="project artifacts unavailable")
-        artifact = loader(tenant_id, installation_id, principal_id)
-        if artifact is None:
-            raise HTTPException(status_code=404, detail="personal prototype not found")
-        prototype = artifact.prototype
-        return Response(
-            content=prototype.content.encode("utf-8"),
-            media_type=prototype.media_type,
-            headers={
-                "Content-Disposition": f'attachment; filename="{prototype.filename}"',
-                "ETag": f'"{prototype.content_sha256}"',
-                "X-Eva-Intent-Id": artifact.intent_id,
-            },
-        )
-
-    @app.get("/internal/v1/personal-projects/latest/release")
-    def download_latest_personal_release(
-        tenant_id: str, installation_id: str, principal_id: str
-    ) -> Response:
-        if not all(
-            value.strip() for value in (tenant_id, installation_id, principal_id)
-        ):
-            raise HTTPException(status_code=422, detail="project scope is incomplete")
-        loader = getattr(runtime, "latest_personal_product_release", None)
-        if not callable(loader):
-            raise HTTPException(status_code=501, detail="product releases unavailable")
-        artifact = loader(tenant_id, installation_id, principal_id)
-        if artifact is None:
-            raise HTTPException(status_code=404, detail="product release not found")
-        release = artifact.release
-        return Response(
-            content=release.content,
-            media_type="application/zip",
-            headers={
-                "Content-Disposition": f'attachment; filename="{release.filename}"',
-                "ETag": f'"{release.content_sha256}"',
-                "X-Eva-Intent-Id": artifact.intent_id,
-                "X-Eva-Publication-Status": "unpublished_release_candidate",
-                "X-Eva-Suggested-Price-Eur-Cents": str(release.listing.price_eur_cents),
-            },
-        )
 
     @app.get("/internal/v1/research/latest/download")
     def download_latest_current_research(

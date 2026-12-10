@@ -500,11 +500,7 @@ class ApplianceSetupService:
                 daemon=True,
                 name="eva-tts-prewarm",
             ).start()
-            threading.Thread(
-                target=self._autonomous_mind_daemon_loop,
-                daemon=True,
-                name="eva-autonomous-mind",
-            ).start()
+            # Background automations, briefings & health checks now run in unified EvaHeartbeat (#101).
     def _ensure_runtime_contracts_synced(self) -> bool:
         """Keep `mcp-gateway-catalog.json` and `household-research-policy.json` locked to current code & policies."""
         changed = False
@@ -9940,42 +9936,6 @@ class ApplianceSetupService:
         finally:
             self._auto_cycle_running = False
             self._auto_mind_lock.release()
-
-    def _autonomous_mind_daemon_loop(self) -> None:
-        """Background heartbeat: runs due daily automations every 60s (0 LLM tokens) and wakes Eva during daytime."""
-        from zoneinfo import ZoneInfo
-
-        time.sleep(28.0)
-        while True:
-            try:
-                state = self._load_state()
-                tz_name = str(state.get("profile", {}).get("time_zone") or "Europe/Amsterdam")
-                # 1. Deterministic scheduled daily/interval automations (0 LLM tokens, live-logged to task-ledger)
-                self._integration_hub().run_due_scheduled_automations(tz_name=tz_name)
-                # 2. Periodic daytime free-will heartbeat
-                now_nl = datetime.now(ZoneInfo(tz_name))
-                if 7 <= now_nl.hour <= 22:
-                    char = self._load_character()
-                    if (
-                        not bool(state.get("guest_mode_active", False))
-                        and char.get("proactivity", "balanced") != "quiet"
-                        and self._runtime_health().get("core_ready")
-                    ):
-                        auto_st = self._integration_hub().get_autonomous_state()
-                        should_wake = not bool(auto_st.get("last_auto_cycle_at"))
-                        if not should_wake:
-                            try:
-                                prev_dt = datetime.fromisoformat(
-                                    str(auto_st["last_auto_cycle_at"]).replace("Z", "+00:00")
-                                )
-                                should_wake = (datetime.now(UTC) - prev_dt).total_seconds() >= 14_400
-                            except ValueError:
-                                should_wake = True
-                        if should_wake:
-                            self._execute_autonomous_mind_cycle_sync(force=False)
-            except Exception:
-                pass
-            time.sleep(60.0)
 
 
 __all__ = [

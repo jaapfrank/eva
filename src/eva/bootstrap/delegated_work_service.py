@@ -64,9 +64,15 @@ from eva.adapters.credentials.runtime_files import read_runtime_secret_file
 from eva.operations.delegated_work_worker import ChildRunner, DelegatedWorkWorker
 
 # These revisions preserve existing work contracts. The newest revision adds
-# owner-private mail drafts; the previous revision adds a scoped ingress lock.
-_SCHEMA_HEAD = "4e_0013_agentmail_drafts"
-_COMPATIBLE_SCHEMA_HEADS = frozenset({"4e_0010_memory_compaction", "4e_0011_timeline_type_time", "4e_0012_conversation_source_lock", _SCHEMA_HEAD})
+# EvaHeartbeat household_triggers (#101); previous revisions remain compatible.
+_SCHEMA_HEAD = "4e_0014_household_triggers"
+_COMPATIBLE_SCHEMA_HEADS = frozenset({
+    "4e_0010_memory_compaction",
+    "4e_0011_timeline_type_time",
+    "4e_0012_conversation_source_lock",
+    "4e_0013_agentmail_drafts",
+    _SCHEMA_HEAD,
+})
 
 
 def _provider_release() -> DelegatedWorkReleaseSelector:

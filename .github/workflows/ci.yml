@@ -209,6 +209,7 @@ jobs:
             development/tests/application/test_headless_ha_vault_import_lang_195.py \
             development/tests/application/test_fast_smart_home_and_stage_show.py \
             development/tests/application/test_smart_home_status_budget.py \
+            development/tests/application/test_eva_heartbeat.py \
             development/tests/application/test_free_will.py \
             development/tests/bootstrap/test_initiative_quiet_delivery.py \
             development/tests/operations/test_home_assistant_family_calendar.py \
