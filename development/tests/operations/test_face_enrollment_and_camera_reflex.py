@@ -509,9 +509,10 @@ def test_inspect_camera_and_all_cameras_upgrade_highres_run_arcface_and_guard_vi
             {"operation": "inspect_camera", "area_or_hint": "garage", "prompt": "Herken je mij?"},
         ),
     )
-    _assert_no_floats(r_single.output)
-    assert r_single.output["status"] == "verified"
-    obs = r_single.output["observations"][0]
+    out_single: Any = r_single.output
+    _assert_no_floats(out_single)
+    assert out_single["status"] == "verified"
+    obs: Any = out_single["observations"][0]
     assert obs["used_highres_source"] is True
     assert obs["image_width_px"] == 3840 and obs["image_height_px"] == 2160
     assert obs["recognized_people"] == ["Alex"]
@@ -529,9 +530,10 @@ def test_inspect_camera_and_all_cameras_upgrade_highres_run_arcface_and_guard_vi
         _owner_turn(),
         ConversationActionCall("call-insp-all", "send_camera_photo", {"operation": "inspect_all_cameras"}),
     )
-    _assert_no_floats(r_all.output)
-    assert r_all.output["status"] == "verified"
-    by_eid = {o["camera_entity_id"]: o for o in r_all.output["observations"]}
+    out_all: Any = r_all.output
+    _assert_no_floats(out_all)
+    assert out_all["status"] == "verified"
+    by_eid: dict[str, Any] = {str(o["camera_entity_id"]): o for o in out_all["observations"]}
     assert by_eid["camera.garage_high"]["recognized_people"] == ["Alex"]
     assert by_eid["camera.garage_high"]["used_highres_source"] is True
     assert by_eid["camera.doorbell_package_camera"]["used_highres_source"] is False
@@ -692,8 +694,8 @@ def test_camera_person_reflex_followup_retry_recognizes_resident_and_doorbell_up
 
 def test_arcface_highres_tiled_fallback_and_native_crop_refinement() -> None:
     import io
-    import numpy as np
-    from PIL import Image
+    np: Any = pytest.importorskip("numpy")
+    pil_image: Any = pytest.importorskip("PIL.Image")
     from eva.operations.local_arcface_onnx import LocalArcFaceEngine
 
     eng = object.__new__(LocalArcFaceEngine)
@@ -728,7 +730,7 @@ def test_arcface_highres_tiled_fallback_and_native_crop_refinement() -> None:
 
     eng._detect_on_pil = _fake_detect  # type: ignore[method-assign]
     buf = io.BytesIO()
-    Image.new("RGB", (1920, 1080), (120, 120, 120)).save(buf, format="JPEG", quality=85)
+    pil_image.new("RGB", (1920, 1080), (120, 120, 120)).save(buf, format="JPEG", quality=85)
     faces = eng.extract_faces(buf.getvalue(), det_thresh=0.50)
     assert len(faces) == 1
     assert faces[0]["det_score"] == 0.91
@@ -801,14 +803,9 @@ def test_doorbell_highres_unknown_face_never_triggers_indoor_privacy_shield_and_
 def test_inspect_camera_keeps_scene_guard_first_and_handles_png_reencode_and_oversized_hr_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import io
-    from PIL import Image
     from eva.adapters.connectors.camera_snapshot_buffer import CameraSnapshotRingBuffer
     from eva.operations import local_face_enrollment, protect_highres_capture
 
-    png_buf = io.BytesIO()
-    Image.new("RGB", (1280, 720), (80, 90, 100)).save(png_buf, format="PNG")
-    # Valid PNG padded with benign trailing bytes? No — CameraSnapshot checks PNG magic, pad to >1.1 MB with tEXt-free IEND or use high-res noisy PNG:
     low_jpg = _make_jpeg(640, 360)
     oversized_hr = _make_jpeg(3840, 2160) + (b"\x00" * 2_200_000)  # Exceeds CameraSnapshot's 2 MiB limit -> safe fallback
     long_prompt = "Herken je mij op deze camera? " + ("x" * 240)
@@ -843,9 +840,10 @@ def test_inspect_camera_keeps_scene_guard_first_and_handles_png_reencode_and_ove
         _owner_turn(),
         ConversationActionCall("call-guard-1", "send_camera_photo", {"operation": "inspect_camera", "area_or_hint": "garden", "prompt": long_prompt}),
     )
-    _assert_no_floats(res.output)
-    assert res.output["status"] == "verified"
-    assert res.output["observations"][0]["used_highres_source"] is False
+    out_guard: Any = res.output
+    _assert_no_floats(out_guard)
+    assert out_guard["status"] == "verified"
+    assert out_guard["observations"][0]["used_highres_source"] is False
     # Scene guard is at the start so 280-char truncation in HoloStageVisionBridge cannot cut it off
     assert seen_focus[0].startswith("Beschrijf alleen omgeving")
     assert len(seen_focus[0][:280]) <= 280 and "lokale gezichtsherkenning" in seen_focus[0][:280]
@@ -853,7 +851,7 @@ def test_inspect_camera_keeps_scene_guard_first_and_handles_png_reencode_and_ove
 
     # Also verify large >1.1 MB PNG re-encoded by fit_jpeg_within_limit sends media_type='image/jpeg'
     seen_mt.clear()
-    big_png = png_buf.getvalue() + (b"\x00" * 1_150_000)
+    big_png = b"\x89PNG\r\n\x1a\n" + (b"\x00" * 1_150_000)
     monkeypatch.setattr(protect_highres_capture, "fit_jpeg_within_limit", lambda raw, max_bytes=1_100_000: low_jpg)
     monkeypatch.setattr(
         provider,
@@ -864,5 +862,6 @@ def test_inspect_camera_keeps_scene_guard_first_and_handles_png_reencode_and_ove
         _owner_turn(),
         ConversationActionCall("call-guard-2", "send_camera_photo", {"operation": "inspect_camera", "area_or_hint": "garden"}),
     )
-    assert res_png.output["status"] == "verified"
+    out_png: Any = res_png.output
+    assert out_png["status"] == "verified"
     assert seen_mt == ["image/jpeg"]
