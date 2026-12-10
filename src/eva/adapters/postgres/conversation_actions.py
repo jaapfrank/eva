@@ -2867,6 +2867,15 @@ class _PostgresPersonalClaimStore:
         self._actions = PostgresConversationActions(engine)
         self._lease_seconds = lease_seconds
 
+    @staticmethod
+    def _claim_from_events(
+        tenant_id: str,
+        installation_id: str,
+        events: tuple[TimelineEvent, ...],
+        revision: int,
+    ) -> PersonalInterestClaim:
+        raise NotImplementedError
+
     def claim_next(
         self, *, tenant_id: str, installation_id: str, now: datetime
     ) -> PersonalInterestClaim | None:

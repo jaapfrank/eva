@@ -116,13 +116,15 @@ def test_quiet_hour_zero_llm_calls_and_paused_trigger_never_fires():
     assert delivered == []
 
     # Advance to fire time of agent trigger -> bounded strictly to MAX_AGENT_TOKENS (400)
+    assert t_future.fire_at is not None
     clock_now[0] = t_future.fire_at + timedelta(seconds=1)
     rep = engine.tick()
     assert len(rep.fired) == 1
     assert rep.llm_calls == 1
     assert llm_calls == [("Vat avond samen", MAX_AGENT_TOKENS)]
     assert delivered == [(pid, "Agent: Vat avond samen")]
-    assert store.get_trigger(t_future.trigger_id).status == "completed"
+    done_future = store.get_trigger(t_future.trigger_id)
+    assert done_future is not None and done_future.status == "completed"
 
 
 def test_restart_idempotency_across_engine_rebuild_and_without_ha():
@@ -243,11 +245,13 @@ def test_optional_ha_state_hysteresis_and_arrival_prospective_memory():
 
         # Transient open -> close after 30s must NOT fire
         dispatch_ha_state_to_heartbeat(entity_id="binary_sensor.raam_zolder", old_state="off", new_state="on")
-        assert store.get_trigger(t_win.trigger_id).pending_since is not None
+        win_row = store.get_trigger(t_win.trigger_id)
+        assert win_row is not None and win_row.pending_since is not None
         now[0] += timedelta(seconds=30)
         assert engine.tick().fired == ()
         dispatch_ha_state_to_heartbeat(entity_id="binary_sensor.raam_zolder", old_state="on", new_state="off")
-        assert store.get_trigger(t_win.trigger_id).pending_since is None
+        win_row2 = store.get_trigger(t_win.trigger_id)
+        assert win_row2 is not None and win_row2.pending_since is None
 
         # Sustained open for 125s DOES fire once
         dispatch_ha_state_to_heartbeat(entity_id="binary_sensor.raam_zolder", old_state="off", new_state="on")
@@ -261,7 +265,8 @@ def test_optional_ha_state_hysteresis_and_arrival_prospective_memory():
             "ha_state",
             {"entity_id": "light.lola_bedroom", "old_state": "off", "new_state": "on", "person_name": "Lola"},
         ) == []
-        assert store.get_trigger(t_arr.trigger_id).status == "active"
+        arr_row = store.get_trigger(t_arr.trigger_id)
+        assert arr_row is not None and arr_row.status == "active"
 
         # Real person.lola arrival fires once & auto-completes
         fired_arr = engine.ingest_event(
@@ -269,7 +274,8 @@ def test_optional_ha_state_hysteresis_and_arrival_prospective_memory():
             {"entity_id": "person.lola", "old_state": "not_home", "new_state": "home", "person_name": "Lola"},
         )
         assert len(fired_arr) == 1
-        assert store.get_trigger(t_arr.trigger_id).status == "completed"
+        arr_done = store.get_trigger(t_arr.trigger_id)
+        assert arr_done is not None and arr_done.status == "completed"
         assert len(delivered) == 2
     finally:
         register_active_heartbeat(None)
@@ -327,8 +333,10 @@ def test_cronjob_manage_tool_scoping_and_validation(tmp_path: Path):
         }),
     )
     assert r_add.output["status"] == "created"
-    assert r_add.output["trigger"]["principal_id"] == lola_pid
-    lola_tid = r_add.output["trigger"]["trigger_id"]
+    add_trig = r_add.output["trigger"]
+    assert isinstance(add_trig, dict)
+    assert add_trig["principal_id"] == lola_pid
+    lola_tid = str(add_trig["trigger_id"])
 
     # Remote family can create own cron, CANNOT create ha_state, CANNOT pause Lola's trigger
     r_rem = tool.execute(
@@ -336,13 +344,17 @@ def test_cronjob_manage_tool_scoping_and_validation(tmp_path: Path):
         _call({"action": "add", "trigger_kind": "cron", "cron_expr": "0 9 * * *", "name": "Ochtendpil"}),
     )
     assert r_rem.output["status"] == "created"
-    rem_tid = r_rem.output["trigger"]["trigger_id"]
+    rem_trig = r_rem.output["trigger"]
+    assert isinstance(rem_trig, dict)
+    rem_tid = str(rem_trig["trigger_id"])
 
     # Pause remote cron, jump 3 days ahead, resume -> recomputes future fire_at (no stale fire!)
     tool.execute(_turn(remote_pid), _call({"action": "pause", "trigger_id": rem_tid}))
     now[0] += timedelta(days=3)
     r_res = tool.execute(_turn(remote_pid), _call({"action": "resume", "trigger_id": rem_tid}))
-    assert datetime.fromisoformat(r_res.output["trigger"]["fire_at"]) > now[0]
+    res_trig = r_res.output["trigger"]
+    assert isinstance(res_trig, dict)
+    assert datetime.fromisoformat(str(res_trig["fire_at"])) > now[0]
 
     with pytest.raises(ConversationConflict):
         tool.execute(_turn(remote_pid), _call({"action": "add", "trigger_kind": "ha_state", "name": "Huis lamp"}))

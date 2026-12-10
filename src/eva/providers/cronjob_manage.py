@@ -11,7 +11,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+
+from eva.contracts.base import JsonValue
 
 from eva.adapters.postgres.household_triggers import (
     HouseholdTrigger,
@@ -41,26 +43,29 @@ CRONJOB_MANAGE_DESCRIPTOR = ConversationToolDescriptor(
     CRONJOB_MANAGE_ACTION,
     "Beheer timers, terugkerende cron-taken, e-mail/agenda-triggers en optionele "
     "thuiskomst- of smart-home-herinneringen via EvaHeartbeat (per persoon).",
-    {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "action": {"type": "string", "enum": ["add", "list", "pause", "resume", "remove"]},
-            "trigger_id": {"type": "string", "maxLength": 64},
-            "name": {"type": "string", "maxLength": 160},
-            "trigger_kind": {"type": "string", "enum": sorted(VALID_TRIGGER_KINDS)},
-            "execution_mode": {"type": "string", "enum": sorted(VALID_EXECUTION_MODES)},
-            "timezone_name": {"type": "string", "maxLength": 64},
-            "cron_expr": {"type": "string", "maxLength": 100},
-            "fire_at": {"type": "string", "description": "ISO-8601 tijdstip met tijdzone voor one_shot timers.", "maxLength": 64},
-            "message": {"type": "string", "maxLength": 800},
-            "prompt": {"type": "string", "maxLength": 800},
-            "max_tokens": {"type": "integer", "minimum": 32, "maximum": MAX_AGENT_TOKENS},
-            "target_member": {"type": "string", "description": "Optionele naam van een gezinslid (alleen gezinshoofd).", "maxLength": 80},
-            "match_config": {"type": "object"},
+    cast(
+        dict[str, JsonValue],
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "action": {"type": "string", "enum": ["add", "list", "pause", "resume", "remove"]},
+                "trigger_id": {"type": "string", "maxLength": 64},
+                "name": {"type": "string", "maxLength": 160},
+                "trigger_kind": {"type": "string", "enum": sorted(VALID_TRIGGER_KINDS)},
+                "execution_mode": {"type": "string", "enum": sorted(VALID_EXECUTION_MODES)},
+                "timezone_name": {"type": "string", "maxLength": 64},
+                "cron_expr": {"type": "string", "maxLength": 100},
+                "fire_at": {"type": "string", "description": "ISO-8601 tijdstip met tijdzone voor one_shot timers.", "maxLength": 64},
+                "message": {"type": "string", "maxLength": 800},
+                "prompt": {"type": "string", "maxLength": 800},
+                "max_tokens": {"type": "integer", "minimum": 32, "maximum": MAX_AGENT_TOKENS},
+                "target_member": {"type": "string", "description": "Optionele naam van een gezinslid (alleen gezinshoofd).", "maxLength": 80},
+                "match_config": {"type": "object"},
+            },
+            "required": ["action"],
         },
-        "required": ["action"],
-    },
+    ),
     "Bevestig kort de aangemaakte, gepauzeerde, hervatte of verwijderde trigger met naam en eerstvolgende tijdstip.",
 )
 
@@ -271,7 +276,9 @@ class CronjobManageConversation:
             except ValueError as exc:
                 raise ConversationConflict(str(exc)) from None
 
-            target_pid = self._resolve_target_principal(role, caller_pid, args.get("target_member"))
+            raw_target = args.get("target_member")
+            target_member = raw_target if isinstance(raw_target, str) else None
+            target_pid = self._resolve_target_principal(role, caller_pid, target_member)
             if kind == "agentmail":
                 if self._agentmail_owner_principal_id is None or target_pid != self._agentmail_owner_principal_id or role != "gezinshoofd":
                     raise ConversationConflict("AgentMail-triggers zijn uitsluitend beschikbaar voor de eigenaar van de inbox")
