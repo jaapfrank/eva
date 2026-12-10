@@ -391,7 +391,7 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     assert 'id="sys-update-btn"' in WALL_DASHBOARD_HTML
     assert "/internal/v1/appliance/living/realtime/webrtc" in WALL_DASHBOARD_HTML
     assert "startWallLiveCall" in WALL_DASHBOARD_HTML
-    assert "WALL_LIVE_IDLE_MS = 5000" in WALL_DASHBOARD_HTML
+    assert "WALL_LIVE_IDLE_MS = 30000" in WALL_DASHBOARD_HTML
     assert "sampleRate: 16000" in WALL_DASHBOARD_HTML
     assert "startWallWebSpeechEngine" in WALL_DASHBOARD_HTML
     assert "server_boot_id" in WALL_DASHBOARD_HTML
@@ -411,7 +411,7 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     assert vw_js.status_code == 200 and "eva-vad-worklet" in vw_js.text
     assert "pendingWakeTimer" in IMMERSIVE_STAGE_HTML
     assert "pendingWakeTimer" in WALL_DASHBOARD_HTML
-    assert "const AUTO_SLEEP_IDLE_MS = 5000;" in IMMERSIVE_STAGE_HTML
+    assert "const AUTO_SLEEP_IDLE_MS = 30000;" in IMMERSIVE_STAGE_HTML
 
     # Regression guard: Android WebView stub SpeechRecognition must NEVER disable offline Vosk /wake-check!
     assert "sr.onstart = () => { wallWebSpeechHealthy = true; }" not in WALL_DASHBOARD_HTML

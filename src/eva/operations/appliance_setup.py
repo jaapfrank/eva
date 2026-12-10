@@ -72,7 +72,7 @@ from eva.operations.appliance_family_calendar_setup import home_assistant_connec
 from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon
 from eva.operations.voice_speaker_routing import (
     bind_live_call_client, clear_live_speaker_match, prepare_shared_voice_core_turn,
-    record_live_speaker_match, start_async_speaker_probe,
+    record_live_speaker_match, run_deduped_voice_core_turn, start_async_speaker_probe,
 )
 from eva.adapters.connectors.home_assistant_family_calendar import FAMILY_CALENDAR_ENV, configured_family_calendar_entity
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request, ha_ws_url
@@ -8270,11 +8270,9 @@ class ApplianceSetupService:
             handle = self._foreground_work.begin()
             try:
                 if call is not None:
-                    prompt_v, aud_v, mid_v = prepare_shared_voice_core_turn(self, clean, session_id=getattr(call, "session_id", None))
-                    reply, error = (
-                        self._try_core_conversation_turn(prompt_v, audience_mode=aud_v, member_id=mid_v)
-                        if mid_v else self._try_core_conversation_turn(prompt_v, audience_mode=aud_v)
-                    )
+                    sid_c = getattr(call, "session_id", None)
+                    prompt_v, aud_v, mid_v = prepare_shared_voice_core_turn(self, clean, session_id=sid_c)
+                    reply, error = run_deduped_voice_core_turn(self, prompt_v, audience_mode=aud_v, member_id=mid_v, session_id=sid_c)
                     res = {"reply_text": reply or unconfirmed_reply_message(error), "ok": not error and bool(reply)}
                 else:
                     res = self.handle_living_turn({

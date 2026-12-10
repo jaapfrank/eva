@@ -485,12 +485,144 @@
     }
   };
 
-  // Keep speech loudness uniform across /wand, 3D Stage, TTS and WebRTC (system/display volume controls output).
-  window.applyEvaSpeechVolume = function applyEvaSpeechVolume(audioEl, _mode) {
+  // Keep speech loudness uniform and clear across /wand, 3D Stage, TTS and WebRTC.
+  // OpenAI Realtime WebRTC PCM is mastered ~6-8 dB quieter than neural TTS; route the incoming
+  // WebRTC stream through a soft-limited Web Audio chain into a MediaStreamDestination assigned
+  // back to audioEl.srcObject so native audioEl.muted / audioEl.volume / play() stay 100% authoritative.
+  const WEBRTC_VOCAL_BOOST_GAIN = 2.35; // +7.4 dB clean vocal presence boost matching neural TTS loudness
+  let sharedWebRtcBoostCtx = null;
+
+  function cleanupEvaBoostGraph(audioEl) {
+    const g = audioEl && audioEl._evaBoostGraph;
+    if (!g) return;
+    audioEl._evaBoostGraph = null;
+    try { if (g.track && g.onEnded) g.track.removeEventListener('ended', g.onEnded); } catch (_e) {}
+    try {
+      if (g.unlock && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('pointerdown', g.unlock);
+      }
+    } catch (_e) {}
+    try { if (g.src) g.src.disconnect(); } catch (_e) {}
+    try { if (g.gain) g.gain.disconnect(); } catch (_e) {}
+    try { if (g.comp) g.comp.disconnect(); } catch (_e) {}
+    try { if (g.dest && g.dest.stream && g.dest.stream.getTracks) g.dest.stream.getTracks().forEach((t) => t.stop()); } catch (_e) {}
+    try {
+      if (g.sinkEl) {
+        g.sinkEl.pause();
+        g.sinkEl.srcObject = null;
+      }
+    } catch (_e) {}
+  }
+
+  window.setEvaSpeechMuted = function setEvaSpeechMuted(audioEl, muted) {
+    if (!audioEl) return;
+    try { audioEl.muted = Boolean(muted); } catch (_e) {}
+  };
+
+  window.applyEvaSpeechVolume = function applyEvaSpeechVolume(audioEl, mode) {
     if (!audioEl) return;
     try {
       audioEl.volume = 1.0;
     } catch (_e) {}
+    if (mode !== 'webrtc') {
+      cleanupEvaBoostGraph(audioEl);
+      return;
+    }
+    const rawStream = audioEl.srcObject;
+    const tracks = rawStream && typeof rawStream.getAudioTracks === 'function' ? rawStream.getAudioTracks() : [];
+    if (!rawStream || !tracks.length) {
+      cleanupEvaBoostGraph(audioEl);
+      return;
+    }
+    const existing = audioEl._evaBoostGraph;
+    if (existing && (existing.rawStream === rawStream || existing.outStream === rawStream)) {
+      if (sharedWebRtcBoostCtx && sharedWebRtcBoostCtx.state === 'suspended' && typeof sharedWebRtcBoostCtx.resume === 'function') {
+        sharedWebRtcBoostCtx.resume().catch(() => {});
+      }
+      return;
+    }
+    cleanupEvaBoostGraph(audioEl);
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (typeof AC !== 'function') return;
+    try {
+      if (!sharedWebRtcBoostCtx || sharedWebRtcBoostCtx.state === 'closed') {
+        sharedWebRtcBoostCtx = new AC();
+      }
+      const ctx = sharedWebRtcBoostCtx;
+      if (
+        typeof ctx.createMediaStreamSource !== 'function'
+        || typeof ctx.createGain !== 'function'
+        || typeof ctx.createMediaStreamDestination !== 'function'
+      ) {
+        return;
+      }
+      const src = ctx.createMediaStreamSource(rawStream);
+      const gain = ctx.createGain();
+      gain.gain.value = WEBRTC_VOCAL_BOOST_GAIN;
+      const dest = ctx.createMediaStreamDestination();
+      let lastNode = gain;
+      src.connect(gain);
+      let comp = null;
+      if (typeof ctx.createDynamicsCompressor === 'function') {
+        comp = ctx.createDynamicsCompressor();
+        comp.threshold.value = -8;
+        comp.knee.value = 8;
+        comp.ratio.value = 12;
+        comp.attack.value = 0.003;
+        comp.release.value = 0.1;
+        gain.connect(comp);
+        lastNode = comp;
+      }
+      lastNode.connect(dest);
+      const outStream = dest.stream;
+      const track = tracks[0];
+      const onEnded = () => {
+        if (audioEl._evaBoostGraph && audioEl._evaBoostGraph.rawStream === rawStream) cleanupEvaBoostGraph(audioEl);
+      };
+      try { if (track && typeof track.addEventListener === 'function') track.addEventListener('ended', onEnded, { once: true }); } catch (_e) {}
+      const graph = { rawStream, outStream, src, gain, comp, dest, sinkEl: null, track, onEnded, unlock: null };
+      audioEl._evaBoostGraph = graph;
+
+      const swapToBoosted = () => {
+        if (audioEl._evaBoostGraph !== graph || ctx.state !== 'running') return;
+        if (audioEl.srcObject !== rawStream && audioEl.srcObject !== outStream) return;
+        // Hidden muted sink forces Chromium to keep pumping remote WebRTC packets into MediaStreamAudioSourceNode (crbug/933677).
+        if (!graph.sinkEl && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+          try {
+            const sink = document.createElement('audio');
+            sink.muted = true;
+            sink.autoplay = true;
+            sink.playsInline = true;
+            sink.srcObject = rawStream;
+            if (typeof sink.play === 'function') sink.play().catch(() => {});
+            graph.sinkEl = sink;
+          } catch (_s) {}
+        }
+        if (audioEl.srcObject !== outStream) {
+          audioEl.srcObject = outStream;
+          if (typeof audioEl.play === 'function') audioEl.play().catch(() => {});
+        }
+      };
+
+      if (ctx.state === 'running') {
+        swapToBoosted();
+      } else if (typeof ctx.resume === 'function') {
+        ctx.resume().then(swapToBoosted).catch(() => {});
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          const unlock = () => {
+            graph.unlock = null;
+            if (audioEl._evaBoostGraph !== graph) return;
+            if (ctx.state !== 'running') ctx.resume().then(swapToBoosted).catch(() => {});
+            else swapToBoosted();
+          };
+          graph.unlock = unlock;
+          document.addEventListener('pointerdown', unlock, { once: true });
+        }
+      }
+    } catch (_e) {
+      cleanupEvaBoostGraph(audioEl);
+      try { audioEl.volume = 1.0; } catch (_v) {}
+    }
   };
 
   // One shared screen client_id across /wand and 3D Stage so switching views stays one logical screen;

@@ -1658,7 +1658,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       try { wire.silent?.stop(); } catch (_e) {}
       const audioEl = $('rt-remote-audio');
       if (audioEl && !liveCallSession) {
-        try { audioEl.pause(); audioEl.srcObject = null; } catch (_e) {}
+        try { audioEl.pause(); audioEl.srcObject = null; window.applyEvaSpeechVolume?.(audioEl, 'off'); } catch (_e) {}
       }
       if (wire.sessionId) {
         window.evaStopRealtimeSession?.(wire.sessionId, useKeepalive);
@@ -1775,7 +1775,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           const audioEl = $('rt-remote-audio');
           if (audioEl) {
             audioEl.srcObject = remoteStream;
-            audioEl.muted = !audioEnabled || wire.mutedByStop; if (window.applyEvaSpeechVolume) window.applyEvaSpeechVolume(audioEl, 'webrtc');
+            if (window.setEvaSpeechMuted) window.setEvaSpeechMuted(audioEl, !audioEnabled || wire.mutedByStop); else audioEl.muted = !audioEnabled || wire.mutedByStop; if (window.applyEvaSpeechVolume) window.applyEvaSpeechVolume(audioEl, 'webrtc');
             audioEl.play().then(() => {
               userUnlockedAudio = true;
               $('first-voice-unlock').hidden = true;
@@ -1929,7 +1929,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 wire.mutedByStop = false;
                 wire.resetSafetyTimer?.();
                 const audioEl = $('rt-remote-audio');
-                if (audioEl) audioEl.muted = !audioEnabled;
+                if (audioEl) { if (window.setEvaSpeechMuted) window.setEvaSpeechMuted(audioEl, !audioEnabled); else audioEl.muted = !audioEnabled; }
                 ttsSpeaking = true;
                 wire.evaTranscriptBuf = '';
                 if (sess) touchConversationActivity();
@@ -2225,7 +2225,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             wire.mutedByStop = false;
             wire.resetSafetyTimer?.();
             const audioEl = $('rt-remote-audio');
-            if (audioEl) audioEl.muted = !audioEnabled;
+            if (audioEl) { if (window.setEvaSpeechMuted) window.setEvaSpeechMuted(audioEl, !audioEnabled); else audioEl.muted = !audioEnabled; }
           } else if (t === 'output_audio_buffer.started') {
             wire.outputBufferStopped = false;
             if (!wire.mutedByStop) ttsSpeaking = true;
@@ -2538,7 +2538,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if (audioEl) {
         if (!wire.inFlightAssistantTurn) {
           wire.mutedByStop = false;
-          audioEl.muted = !audioEnabled;
+          if (window.setEvaSpeechMuted) window.setEvaSpeechMuted(audioEl, !audioEnabled); else audioEl.muted = !audioEnabled;
         }
         try {
           await audioEl.play();
@@ -2577,7 +2577,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           // Mute & close the WebRTC wire BEFORE falling back to Edge TTS so two different voices can NEVER overlap!
           wire.mutedByStop = true;
           const remEl = $('rt-remote-audio');
-          if (remEl) remEl.muted = true;
+          if (remEl) { if (window.setEvaSpeechMuted) window.setEvaSpeechMuted(remEl, true); else remEl.muted = true; }
           if (!liveCallSession) closeUnifiedVoiceWire();
           sharedVoiceWireFailed = true;
           sharedVoiceWireRetryAfter = Date.now() + 25000;
@@ -2698,7 +2698,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         if (sharedVoiceWire.inFlightAssistantTurn) {
           sharedVoiceWire.mutedByStop = true;
           const audioEl = $('rt-remote-audio');
-          if (audioEl) audioEl.muted = true;
+          if (audioEl) { if (window.setEvaSpeechMuted) window.setEvaSpeechMuted(audioEl, true); else audioEl.muted = true; }
           if (sharedVoiceWire.protocol === 'openai_realtime' && sharedVoiceWire.dc?.readyState === 'open') {
             try { sharedVoiceWire.dc.send(JSON.stringify({ type: 'response.cancel' })); } catch (_e) {}
           }
@@ -2930,7 +2930,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     const WAKE_PHRASE_RE = /(?:^|\\b)(?:h[eé]y?|hoi|hallo|dag|lieve|luister|ok[eé])\\s+eva\\b[\\s,!.:?-]*(.*)$/i;
     const GOODBYE_PHRASE_RE = /\\b(?:doei(?:\\s+doei)?|doeg|daag|houdoe|tot\\s+(?:zo|straks|ziens|later|morgen)(?:\\s+eva)?|slaap\\s+lekker(?:\\s+eva)?|welterusten(?:\\s+eva)?|(?:we\\s+)?sluiten\\s+(?:nu\\s+)?(?:het\\s+|dit\\s+|ons\\s+|de\\s+)?(?:gesprek|sessie)(?:\\s+af)?|(?:sluit|stop|be[eë]indig|verlaat)\\s+(?:nu\\s+)?(?:het\\s+|dit\\s+|ons\\s+|de\\s+)?(?:gesprek|sessie|verbinding)|(?:gesprek|sessie)\\s+(?:af)?sluiten|hang\\s+(?:maar\\s+)?op|ophangen|dat\\s+was\\s+het(?:\\s+eva)?|klaar\\s+voor\\s+nu)\\b/i;
     const UNBACKED_PROMISE_RE = /\\b(?:ik\\s+ga\\s+(?:even\\s+|meteen\\s+|direct\\s+|nu\\s+)?(?:kijken|zoeken|uitzoeken|controleren|checken|proberen|bouwen|maken|regelen|ophalen|halen|samenvoegen)|ik\\s+duik\\s+er(?:\\s*even)?\\s+in|ik\\s+zet\\s+het\\s+(?:voor\\s+je\\s+)?in\\s+gang|ik\\s+ben\\s+ermee\\s+bezig|ik\\s+pak\\s+het\\s+(?:meteen\\s+)?op)\\b/i;
-    const AUTO_SLEEP_IDLE_MS = 5000;
+    const AUTO_SLEEP_IDLE_MS = 30000;
 
     function scheduleGoodbyeHangup(sess) {
       if (!sess || sess.sleepAfterReply) return;
@@ -3197,12 +3197,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           touchConversationActivity();
           return;
         }
-        // Stop listening cleanly after 5 seconds of silence (re-arms local "Hé Eva" sentinel if enabled)
+        // Stop listening cleanly after 30 seconds of silence (re-arms local "Hé Eva" sentinel if enabled)
         if (Date.now() - lastConversationActivityAt >= AUTO_SLEEP_IDLE_MS) {
           stopRealtimeLiveCall(
             wakeSentinelEnabled
-              ? '💤 Na 5s stilte gestopt — zeg "Hé Eva" voor een volgende opdracht.'
-              : '💤 Na 5s stilte gestopt.'
+              ? '💤 Na 30s stilte gestopt — zeg "Hé Eva" voor een volgende opdracht.'
+              : '💤 Na 30s stilte gestopt.'
           );
         }
       }, 500);
@@ -3245,7 +3245,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       syncLiveCallUi(reasonMsg);
       const audioEl = $('rt-remote-audio');
       if (audioEl) {
-        try { audioEl.pause(); audioEl.srcObject = null; } catch (_e) {}
+        try { audioEl.pause(); audioEl.srcObject = null; window.applyEvaSpeechVolume?.(audioEl, 'off'); } catch (_e) {}
       }
       if (sess) {
         sess.onPcm16Chunk = null;
@@ -3866,7 +3866,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
         const audioEl = $('rt-remote-audio');
         if (audioEl) {
-          audioEl.muted = !audioEnabled;
+          if (window.setEvaSpeechMuted) window.setEvaSpeechMuted(audioEl, !audioEnabled); else audioEl.muted = !audioEnabled;
           audioEl.play().catch(() => {});
         }
 
@@ -8136,7 +8136,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       if ($('mob-btn-audio')) $('mob-btn-audio').classList.toggle('active-cyan', audioEnabled);
       if ($('mob-audio-lbl')) $('mob-audio-lbl').textContent = audioEnabled ? 'Stem aan' : 'Stil';
       const rtAudio = $('rt-remote-audio');
-      if (rtAudio) rtAudio.muted = !audioEnabled;
+      if (rtAudio) { if (window.setEvaSpeechMuted) window.setEvaSpeechMuted(rtAudio, !audioEnabled); else rtAudio.muted = !audioEnabled; }
       if (!audioEnabled) stopSpeaking();
     };
     $('btn-hear-greeting').onclick = () => {

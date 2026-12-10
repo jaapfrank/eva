@@ -14,8 +14,11 @@ from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
 _SPEAKER_STATE_LOCK = threading.Lock()
 _SPEAKER_PROBE_SEM = threading.BoundedSemaphore(2)
 _MAX_CALL_BINDINGS = 64
-_DEFAULT_SHARED_VOICE_TTL_S = 15.0
+_DEFAULT_SHARED_VOICE_TTL_S = 35.0
 _WAKE_HANDOFF_TTL_S = 8.0
+_VOICE_DEDUP_LOCK = threading.Lock()
+_VOICE_DEDUP_WINDOW_S = 6.0
+_VOICE_DEDUP_MAX_ENTRIES = 32
 
 
 def sanitize_speaker_display_name(raw: Any) -> str:
@@ -234,9 +237,87 @@ def prepare_shared_voice_core_turn(
     if display_name:
         sim_pct = _safe_similarity_pct(speaker_match)
         prompt = (
-            f"[Stemherkenning deze spreekbeurt: de huidige spreker is {display_name} ({sim_pct}% stemmatch)] "
+            f"[Stemherkenning: geverifieerde spreker is {display_name} ({sim_pct}% stemmatch)] "
             f"{fresh}"
         )
     else:
         prompt = fresh
     return prompt, aud_mode, aud_member_id
+
+
+def run_deduped_voice_core_turn(
+    service: Any,
+    prompt: str,
+    *,
+    audience_mode: str,
+    member_id: str | None = None,
+    session_id: str | None = None,
+) -> tuple[str | None, Any]:
+    """Coalesce identical rapid/in-flight Codex voice delegations on the same session & audience."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return (
+            service._try_core_conversation_turn(prompt, audience_mode=audience_mode, member_id=member_id)
+            if member_id
+            else service._try_core_conversation_turn(prompt, audience_mode=audience_mode)
+        )
+
+    norm = re.sub(r"\s+", " ", (prompt or "").strip()).casefold()
+    key = (id(service), sid, audience_mode, str(member_id or ""), norm)
+    now_m = time.monotonic()
+
+    with _VOICE_DEDUP_LOCK:
+        raw_inflight = getattr(service, "_voice_core_inflight", None)
+        if isinstance(raw_inflight, dict):
+            inflight: dict[tuple[Any, ...], tuple[threading.Event, list[tuple[str | None, Any]]]] = raw_inflight
+        else:
+            inflight = {}
+            service._voice_core_inflight = inflight
+        raw_recent = getattr(service, "_voice_core_recent", None)
+        if isinstance(raw_recent, dict):
+            recent: dict[tuple[Any, ...], tuple[float, str]] = raw_recent
+        else:
+            recent = {}
+            service._voice_core_recent = recent
+
+        # Prune expired cache entries
+        for rk in [k for k, (ts, _) in recent.items() if (now_m - ts) > _VOICE_DEDUP_WINDOW_S]:
+            recent.pop(rk, None)
+
+        hit = recent.get(key)
+        if hit is not None and (now_m - hit[0]) <= _VOICE_DEDUP_WINDOW_S:
+            return hit[1], None
+
+        existing = inflight.get(key)
+        if existing is not None:
+            wait_ev, box = existing
+            is_leader = False
+        else:
+            wait_ev = threading.Event()
+            box = []
+            inflight[key] = (wait_ev, box)
+            is_leader = True
+
+    if not is_leader:
+        wait_ev.wait(timeout=16.0)
+        return box[0] if box else (None, "timeout")
+
+    reply: str | None = None
+    error: Any = "error"
+    try:
+        raw_res = (
+            service._try_core_conversation_turn(prompt, audience_mode=audience_mode, member_id=member_id)
+            if member_id
+            else service._try_core_conversation_turn(prompt, audience_mode=audience_mode)
+        )
+        reply, error = raw_res
+        return reply, error
+    finally:
+        with _VOICE_DEDUP_LOCK:
+            box.append((reply, error))
+            inflight.pop(key, None)
+            if not error and reply:
+                if len(recent) >= _VOICE_DEDUP_MAX_ENTRIES:
+                    recent.pop(next(iter(recent)), None)
+                recent[key] = (time.monotonic(), reply)
+            wait_ev.set()
