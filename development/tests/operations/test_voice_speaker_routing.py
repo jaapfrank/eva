@@ -217,3 +217,146 @@ def test_wall_speaker_pill_and_stage_guest_toggle_contract() -> None:
     assert "spPill.textContent = `🎙️ ${safeNm} (${sp.similarity_pct || 0}%)`" in WALL_DASHBOARD_HTML
     assert "privacy_shield_active || document.body.classList.contains('guest-mode')" in IMMERSIVE_STAGE_HTML
     assert "method: 'POST', credentials: 'same-origin'" in IMMERSIVE_STAGE_HTML
+
+
+def test_run_deduped_voice_core_turn_coalesces_concurrent_and_rapid_duplicates() -> None:
+    import threading
+    import pytest
+    from eva.operations.voice_speaker_routing import run_deduped_voice_core_turn
+
+    calls: list[tuple[str, str, str | None]] = []
+    gate = threading.Event()
+
+    class _CoreSvc:
+        def _try_core_conversation_turn(
+            self, prompt: str, *, audience_mode: str = "guest", member_id: str | None = None
+        ) -> tuple[str | None, Any]:
+            calls.append((prompt, audience_mode, member_id))
+            gate.wait(timeout=1.5)
+            return f"reply:{len(calls)}:{audience_mode}", None
+
+    svc = _CoreSvc()
+    results: list[tuple[str | None, Any]] = []
+
+    def _run() -> None:
+        results.append(
+            run_deduped_voice_core_turn(
+                svc, "Wat staat er op mijn agenda?", audience_mode="owner", session_id="s1"
+            )
+        )
+
+    t1 = threading.Thread(target=_run)
+    t2 = threading.Thread(target=_run)
+    t1.start()
+    time.sleep(0.03)
+    t2.start()
+    time.sleep(0.03)
+    gate.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+
+    # Concurrent identical requests coalesce into ONE Core call
+    assert len(calls) == 1
+    assert results == [("reply:1:owner", None), ("reply:1:owner", None)]
+
+    # Immediate rapid repeat within dedup window reuses cached reply
+    r3 = run_deduped_voice_core_turn(svc, "Wat staat er op mijn agenda?", audience_mode="owner", session_id="s1")
+    assert r3 == ("reply:1:owner", None)
+    assert len(calls) == 1
+
+    # Different session or different audience NEVER shares cached replies
+    r_other_sess = run_deduped_voice_core_turn(svc, "Wat staat er op mijn agenda?", audience_mode="owner", session_id="s2")
+    r_guest = run_deduped_voice_core_turn(svc, "Wat staat er op mijn agenda?", audience_mode="guest", session_id="s1")
+    assert len(calls) == 3
+    assert r_other_sess == ("reply:2:owner", None)
+    assert r_guest == ("reply:3:guest", None)
+
+    # Error responses are never cached, and exceptions unblock concurrent waiters cleanly
+    err_calls = {"n": 0}
+    err_entered = threading.Event()
+    err_gate = threading.Event()
+
+    class _ErrSvc:
+        def _try_core_conversation_turn(
+            self, prompt: str, *, audience_mode: str = "guest", member_id: str | None = None
+        ) -> tuple[str | None, Any]:
+            err_calls["n"] += 1
+            if err_calls["n"] == 1:
+                return None, "rate_limited"
+            if err_calls["n"] == 2:
+                err_entered.set()
+                err_gate.wait(timeout=1.5)
+                raise RuntimeError("boom")
+            return "ok-after-error", None
+
+    esvc = _ErrSvc()
+    assert run_deduped_voice_core_turn(esvc, "test", audience_mode="owner", session_id="s3") == (None, "rate_limited")
+    waiter_res: list[tuple[str | None, Any]] = []
+    wt = threading.Thread(
+        target=lambda: waiter_res.append(run_deduped_voice_core_turn(esvc, "test", audience_mode="owner", session_id="s3"))
+    )
+
+    def _spawn_waiter_then_release() -> None:
+        assert err_entered.wait(timeout=1.5)
+        wt.start()
+        time.sleep(0.05)
+        err_gate.set()
+
+    coord = threading.Thread(target=_spawn_waiter_then_release)
+    coord.start()
+    try:
+        with pytest.raises(RuntimeError):
+            run_deduped_voice_core_turn(esvc, "test", audience_mode="owner", session_id="s3")
+    finally:
+        coord.join(timeout=2.0)
+        wt.join(timeout=2.0)
+    assert waiter_res == [(None, "error")]
+    assert run_deduped_voice_core_turn(esvc, "test", audience_mode="owner", session_id="s3") == ("ok-after-error", None)
+
+
+def test_smart_home_calendar_instructions_authorize_verified_owner_and_restrict_shared_room() -> None:
+    import hashlib
+    from types import SimpleNamespace
+    from eva.providers.smart_home_fast_actions import SMART_HOME_LIVE, SmartHomeFastActions
+
+    owner_pid = "owner-alpha-1"
+    ha_cfg: Any = SimpleNamespace(
+        endpoint_url="http://ha.local:8123",
+        credential="tok-secret-1234567890",
+        effects_enabled=True,
+        effect_principal_sha256_allowlist=frozenset({hashlib.sha256(owner_pid.encode("utf-8")).hexdigest()}),
+    )
+    actions = SmartHomeFastActions(ha_cfg)
+
+    owner_turn = SimpleNamespace(
+        principal_id=owner_pid,
+        conversation_id="dashboard:owner",
+        project_id=None,
+        audience=SimpleNamespace(kind="private_person", principal_id=owner_pid),
+    )
+    owner_instr = "\n".join(actions.conversation_instructions(owner_turn, (SMART_HOME_LIVE.name,)))
+    assert "geverifieerd en gemachtigd" in owner_instr
+    assert "weiger NOOIT om een stemherkenningslabel" in owner_instr
+    assert "read_calendars" in owner_instr
+
+    shared_turn = SimpleNamespace(
+        principal_id=owner_pid,
+        conversation_id="voice:room:living",
+        project_id=None,
+        audience=SimpleNamespace(kind="household", principal_id=owner_pid),
+    )
+    shared_instr = "\n".join(actions.conversation_instructions(shared_turn, (SMART_HOME_LIVE.name,)))
+    assert "Vermoed geen privéagenda bij een gedeelde kamer" in shared_instr
+    assert "read_family_calendar" in shared_instr
+    assert "read_calendars" not in shared_instr
+
+    # Non-owner private_person (not in allowlist) also stays restricted to read_family_calendar
+    non_owner_turn = SimpleNamespace(
+        principal_id="family-member-2",
+        conversation_id="voice:room:living",
+        project_id=None,
+        audience=SimpleNamespace(kind="private_person", principal_id="family-member-2"),
+    )
+    non_owner_instr = "\n".join(actions.conversation_instructions(non_owner_turn, (SMART_HOME_LIVE.name,)))
+    assert "read_calendars" not in non_owner_instr
+    assert "read_family_calendar" in non_owner_instr

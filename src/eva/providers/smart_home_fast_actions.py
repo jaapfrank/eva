@@ -264,6 +264,19 @@ class SmartHomeFastActions:
     def conversation_instructions(self, turn: Any, available_names: tuple[str, ...]) -> tuple[str, ...]:
         if SMART_HOME_LIVE.name not in available_names or not self.available_for(turn):
             return ()
+        is_verified_owner = (
+            getattr(turn.audience, "kind", None) == "private_person"
+            and self._principal_in_allowlist(turn)
+        )
+        cal_guidance = (
+            "De privé-eigenaar voor deze sessie is al door het systeem geverifieerd en gemachtigd. "
+            "Gebruik read_calendars direct om alle gekoppelde Home Assistant-agenda's (persoonlijk, gezin, afval) "
+            "te lezen zodra om de agenda of afspraken wordt gevraagd (met optioneel target voor een specifieke agenda); "
+            "weiger NOOIT om een stemherkenningslabel of profielnaam wanneer deze tool beschikbaar is. "
+            if is_verified_owner
+            else "Vermoed geen privéagenda bij een gedeelde kamer: "
+            "kies read_family_calendar alleen voor de gedeelde gezinsagenda. "
+        )
         return (
             "Kies uit actuele Home Assistant-acties op basis van de betekenis van de vraag. "
             "Gebruik control_or_read_smart_home direct bij huisstatus: read_climate voor temperatuur, "
@@ -273,10 +286,8 @@ class SmartHomeFastActions:
             "de aangeboden actie de vraag rechtstreeks kan beantwoorden. Als het om een voorspelling op de "
             "locatie van de installatie gaat, gebruik indien beschikbaar de Home Assistant API-response-service "
             "weather/get_forecasts; gebruik geen actuele stand als voorspelling. Een expliciet genoemde andere "
-            "plaats hoort bij een publieke bron, niet bij het weer van thuis. Vermoed geen privéagenda bij een gedeelde kamer: "
-            "kies read_family_calendar alleen voor de gedeelde gezinsagenda. Voor een geverifieerde privé-eigenaar gebruik je "
-            "read_calendars om alle gekoppelde Home Assistant-agenda's (persoonlijk, gezin, afval) direct te lezen "
-            "(met optioneel target voor een specifieke agenda). Kies calendar_date als lokale YYYY-MM-DD wanneer om een kalenderdag "
+            f"plaats hoort bij een publieke bron, niet bij het weer van thuis. {cal_guidance}"
+            "Kies calendar_date als lokale YYYY-MM-DD wanneer om een kalenderdag "
             "wordt gevraagd; laat leeg voor aankomende afspraken.",
         )
 

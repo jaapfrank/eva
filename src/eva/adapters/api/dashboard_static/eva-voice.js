@@ -485,12 +485,140 @@
     }
   };
 
-  // Keep speech loudness uniform across /wand, 3D Stage, TTS and WebRTC (system/display volume controls output).
-  window.applyEvaSpeechVolume = function applyEvaSpeechVolume(audioEl, _mode) {
+  // Keep speech loudness uniform and clear across /wand, 3D Stage, TTS and WebRTC.
+  // OpenAI Realtime WebRTC PCM is mastered ~6-8 dB quieter than neural TTS; boost it cleanly
+  // through a soft-limited Web Audio chain (GainNode + DynamicsCompressorNode) with safe fallback.
+  const WEBRTC_VOCAL_BOOST_GAIN = 2.35; // +7.4 dB clean vocal presence boost matching neural TTS loudness
+  let sharedWebRtcBoostCtx = null;
+
+  function cleanupEvaBoostGraph(audioEl) {
+    const g = audioEl && audioEl._evaBoostGraph;
+    if (!g) return;
+    audioEl._evaBoostGraph = null;
+    try { if (g.track && g.onEnded) g.track.removeEventListener('ended', g.onEnded); } catch (_e) {}
+    try {
+      if (g.unlock && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('pointerdown', g.unlock);
+      }
+    } catch (_e) {}
+    try { if (g.src) g.src.disconnect(); } catch (_e) {}
+    try { if (g.gain) g.gain.disconnect(); } catch (_e) {}
+    try { if (g.comp) g.comp.disconnect(); } catch (_e) {}
+  }
+
+  function syncBoostedGainAndRawMute(audioEl, ctx, stream) {
+    const g = audioEl && audioEl._evaBoostGraph;
+    if (!g || g.stream !== stream || !ctx || ctx.state !== 'running' || audioEl.srcObject !== stream) return false;
+    try { g.gain.gain.value = audioEl._evaExplicitMuted ? 0 : WEBRTC_VOCAL_BOOST_GAIN; } catch (_e) {}
+    // Keep raw <audio> muted once Web Audio is running so Chromium pumps WebRTC packets without doubling audio.
+    try { audioEl.muted = true; } catch (_e) {}
+    return true;
+  }
+
+  window.setEvaSpeechMuted = function setEvaSpeechMuted(audioEl, muted) {
+    if (!audioEl) return;
+    const isMuted = Boolean(muted);
+    audioEl._evaExplicitMuted = isMuted;
+    const g = audioEl._evaBoostGraph;
+    if (g && sharedWebRtcBoostCtx && sharedWebRtcBoostCtx.state === 'running' && audioEl.srcObject === g.stream) {
+      try { g.gain.gain.value = isMuted ? 0 : WEBRTC_VOCAL_BOOST_GAIN; } catch (_e) {}
+      try { audioEl.muted = true; } catch (_e) {}
+      return;
+    }
+    try { audioEl.muted = isMuted; } catch (_e) {}
+    if (!isMuted && audioEl.srcObject && typeof audioEl.srcObject.getAudioTracks === 'function') {
+      window.applyEvaSpeechVolume(audioEl, 'webrtc');
+    }
+  };
+
+  window.applyEvaSpeechVolume = function applyEvaSpeechVolume(audioEl, mode) {
     if (!audioEl) return;
     try {
       audioEl.volume = 1.0;
     } catch (_e) {}
+    if (mode !== 'webrtc') {
+      cleanupEvaBoostGraph(audioEl);
+      return;
+    }
+    const stream = audioEl.srcObject;
+    const tracks = stream && typeof stream.getAudioTracks === 'function' ? stream.getAudioTracks() : [];
+    if (!stream || !tracks.length) {
+      cleanupEvaBoostGraph(audioEl);
+      return;
+    }
+    const alreadyBoosted = Boolean(audioEl._evaBoostGraph && audioEl._evaBoostGraph.stream === stream);
+    if (alreadyBoosted) {
+      if (sharedWebRtcBoostCtx) {
+        if (sharedWebRtcBoostCtx.state === 'running') {
+          syncBoostedGainAndRawMute(audioEl, sharedWebRtcBoostCtx, stream);
+        } else if (sharedWebRtcBoostCtx.state === 'suspended' && typeof sharedWebRtcBoostCtx.resume === 'function') {
+          sharedWebRtcBoostCtx.resume().then(() => {
+            syncBoostedGainAndRawMute(audioEl, sharedWebRtcBoostCtx, stream);
+          }).catch(() => {});
+        }
+      }
+      return;
+    }
+    if (audioEl._evaExplicitMuted || audioEl.muted) {
+      audioEl._evaExplicitMuted = true;
+      cleanupEvaBoostGraph(audioEl);
+      return;
+    }
+    cleanupEvaBoostGraph(audioEl);
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (typeof AC !== 'function') return;
+    try {
+      if (!sharedWebRtcBoostCtx || sharedWebRtcBoostCtx.state === 'closed') {
+        sharedWebRtcBoostCtx = new AC();
+      }
+      const ctx = sharedWebRtcBoostCtx;
+      if (typeof ctx.createMediaStreamSource !== 'function' || typeof ctx.createGain !== 'function') return;
+      const src = ctx.createMediaStreamSource(stream);
+      const gain = ctx.createGain();
+      gain.gain.value = audioEl._evaExplicitMuted ? 0 : WEBRTC_VOCAL_BOOST_GAIN;
+      let lastNode = gain;
+      src.connect(gain);
+      let comp = null;
+      if (typeof ctx.createDynamicsCompressor === 'function') {
+        comp = ctx.createDynamicsCompressor();
+        comp.threshold.value = -8;
+        comp.knee.value = 8;
+        comp.ratio.value = 12;
+        comp.attack.value = 0.003;
+        comp.release.value = 0.1;
+        gain.connect(comp);
+        lastNode = comp;
+      }
+      lastNode.connect(ctx.destination);
+      const track = tracks[0];
+      const onEnded = () => {
+        if (audioEl._evaBoostGraph && audioEl._evaBoostGraph.stream === stream) cleanupEvaBoostGraph(audioEl);
+      };
+      try { if (track && typeof track.addEventListener === 'function') track.addEventListener('ended', onEnded, { once: true }); } catch (_e) {}
+      const graph = { stream, src, gain, comp, track, onEnded, unlock: null };
+      audioEl._evaBoostGraph = graph;
+      const activateBoost = () => {
+        syncBoostedGainAndRawMute(audioEl, ctx, stream);
+      };
+      if (ctx.state === 'running') {
+        activateBoost();
+      } else if (typeof ctx.resume === 'function') {
+        ctx.resume().then(activateBoost).catch(() => {});
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          const unlock = () => {
+            graph.unlock = null;
+            if (audioEl._evaBoostGraph !== graph) return;
+            if (ctx.state !== 'running') ctx.resume().then(activateBoost).catch(() => {});
+            else activateBoost();
+          };
+          graph.unlock = unlock;
+          document.addEventListener('pointerdown', unlock, { once: true });
+        }
+      }
+    } catch (_e) {
+      cleanupEvaBoostGraph(audioEl);
+      try { audioEl.muted = Boolean(audioEl._evaExplicitMuted); audioEl.volume = 1.0; } catch (_m) {}
+    }
   };
 
   // One shared screen client_id across /wand and 3D Stage so switching views stays one logical screen;

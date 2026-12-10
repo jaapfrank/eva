@@ -861,8 +861,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   let evaBusy = false, evaSpeaking = false, currentSpeechAudio = null, wallLiveSession = null, wallLiveOpening = false, wallLiveLastActivityMs = 0;
   let dismissedPendingVaultAt = '', activePendingVaultKey = '';
   let wallLiveIdleTimer = null;
-  const WALL_LIVE_IDLE_MS = 5000;
-  const WALL_LIVE_INITIAL_LISTEN_MS = 10000;
+  const WALL_LIVE_IDLE_MS = 30000;
+  const WALL_LIVE_INITIAL_LISTEN_MS = 20000;
   const WALL_LIVE_THINKING_MAX_MS = 32000;
   let captureMode = 'wake'; // 'wake' | 'command'
   let cmdChunks = [];
@@ -1946,7 +1946,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       }
     }
     const audioEl = $('wall-rt-audio');
-    if (audioEl) { try { audioEl.pause(); audioEl.srcObject = null; } catch (_e) {} }
+    if (audioEl) { try { audioEl.pause(); audioEl.srcObject = null; window.applyEvaSpeechVolume?.(audioEl, 'off'); } catch (_e) {} }
     if ($('eva-speaker-pill')) { $('eva-speaker-pill').hidden = true; $('eva-speaker-pill').textContent = ''; }
     $('eva-voice-status').textContent = statusText || (
       wakeEnabled
@@ -2049,7 +2049,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (wallLiveSession !== sess) return;
       const audioEl = $('wall-rt-audio');
       if (audioEl && ev.track.kind === 'audio') {
-        audioEl.srcObject = ev.streams[0] || new MediaStream([ev.track]); audioEl.muted = false;
+        audioEl.srcObject = ev.streams[0] || new MediaStream([ev.track]); if (window.setEvaSpeechMuted) window.setEvaSpeechMuted(audioEl, false); else audioEl.muted = false;
         if (window.applyEvaSpeechVolume) window.applyEvaSpeechVolume(audioEl, 'webrtc');
         audioEl.play().catch(() => {
           $('eva-voice-status').textContent = '🔇 Tik eenmaal op het scherm voor Eva-geluid';
@@ -2086,7 +2086,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           sess.initialPrompt = txt; sess.userBuf = txt; sess.initialSent = false; sendInitialPromptOnce();
         }, wallClientId));
         sess.postWakeCap = null;
-        $('eva-voice-status').textContent = flushed ? '🎙️ Verwerkt wat je net zei…' : '🟢 ChatGPT Live luistert — praat maar! (stopt na 5s stilte)';
+        $('eva-voice-status').textContent = flushed ? '🎙️ Verwerkt wat je net zei…' : '🟢 ChatGPT Live luistert — praat maar! (stopt na 30s stilte)';
         return;
       }
       sess.inFlightAssistantTurn = true;
@@ -2281,7 +2281,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
                 evaSpeaking = false;
                 touchWallLiveActivity();
                 if (!sess.delegationRunning) {
-                  $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt 5s na stilte)';
+                  $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt 30s na stilte)';
                 }
               }
             }, 1400);
@@ -2322,7 +2322,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         sess.inFlightAssistantTurn = false; sess.awaitingAssistantReply = false; sess.hasAssistantSpoken = true;
         sess.speakerPauseUntilMs = Date.now() + 900; evaSpeaking = false;
         touchWallLiveActivity();
-        $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt 5s na stilte)';
+        $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt 30s na stilte)';
       } else if (t === 'response.function_call_arguments.done') {
         if (!sess.ready) return;
         const callId = ev.call_id || '';
@@ -2439,8 +2439,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         if (Date.now() - wallLiveLastActivityMs >= idleLimitMs) {
           stopWallLiveCall(
             wakeEnabled
-              ? '💤 Na 5s stilte gestopt — zeg "Hé Eva" of tik op 🎙️'
-              : '💤 Na 5s stilte gestopt — tik op 🎙️ om weer te praten'
+              ? '💤 Na 30s stilte gestopt — zeg "Hé Eva" of tik op 🎙️'
+              : '💤 Na 30s stilte gestopt — tik op 🎙️ om weer te praten'
           );
         }
       }, 500);

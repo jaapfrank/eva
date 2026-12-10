@@ -231,10 +231,20 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
     function makeWindow(origin, parentWin) {
       const listeners = [];
       const posted = [];
+      const docListeners = [];
       const win = {
         location: { origin },
         sessionStorage: sharedStorage,
         WebSocket: { OPEN: 1 },
+        document: {
+          addEventListener: (ev, cb) => { docListeners.push({ ev, cb }); },
+          removeEventListener: (ev, cb) => {
+            for (let i = docListeners.length - 1; i >= 0; i--) {
+              if (docListeners[i].ev === ev && docListeners[i].cb === cb) docListeners.splice(i, 1);
+            }
+          }
+        },
+        _docListeners: docListeners,
         addEventListener: (ev, fn) => { if (ev === 'message') listeners.push(fn); },
         removeEventListener: (ev, fn) => {
           const idx = listeners.indexOf(fn);
@@ -278,6 +288,7 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
     const runInWindow = (win) => {
       const ctx = {
         window: win,
+        document: win.document,
         sessionStorage: sharedStorage,
         WebSocket: { OPEN: 1 },
         Blob: class FakeBlob { constructor(parts, opts) { this.parts = parts; this.opts = opts; } },
@@ -358,13 +369,79 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
     assert.equal(hostWin.evaSendSpeakerContextNote(dc, 'openai_realtime', 'Hallo 2'), true);
     assert.equal(sentDc[1].type, 'conversation.item.create');
 
-    // Uniform 1.0 volume across TTS and WebRTC so /wand and 3D Stage match system display volume
-    const dummyAudio = { volume: 0.2 };
+    // Uniform 1.0 volume across TTS and WebRTC, plus Web Audio loudness boost for active WebRTC streams
+    const dummyAudio = { volume: 0.2, muted: false };
     hostWin.applyEvaSpeechVolume(dummyAudio, 'tts');
     assert.equal(dummyAudio.volume, 1.0);
     dummyAudio.volume = 0.2;
     hostWin.applyEvaSpeechVolume(dummyAudio, 'webrtc');
     assert.equal(dummyAudio.volume, 1.0);
+
+    // WebRTC stream triggers soft-limited GainNode boost (>1.0), respects late mute/unmute without doubling, and cleans up on 'off'
+    let gainVal = 0, compConnected = false, disconnected = 0;
+    const docListeners = hostWin._docListeners;
+    let fakeCtxState = 'running', lastAc = null;
+    hostWin.AudioContext = function FakeAC() {
+      this.state = fakeCtxState;
+      lastAc = this;
+      this.destination = { id: 'dest' };
+      this.resume = async () => { this.state = 'running'; };
+      this.createMediaStreamSource = () => ({ connect: () => {}, disconnect: () => { disconnected++; } });
+      this.createGain = () => {
+        const g = { gain: {}, connect: (n) => { if (n && n.isComp) compConnected = true; }, disconnect: () => { disconnected++; } };
+        Object.defineProperty(g.gain, 'value', { set(v) { gainVal = v; }, get() { return gainVal; } });
+        return g;
+      };
+      this.createDynamicsCompressor = () => ({
+        isComp: true,
+        threshold: { value: 0 }, knee: { value: 0 }, ratio: { value: 1 }, attack: { value: 0 }, release: { value: 0 },
+        connect: () => {}, disconnect: () => { disconnected++; }
+      });
+    };
+    const fakeStream = { getAudioTracks: () => [{ addEventListener: () => {}, removeEventListener: () => {} }] };
+    const rtAudio = { volume: 0.5, muted: false, srcObject: fakeStream };
+    hostWin.applyEvaSpeechVolume(rtAudio, 'webrtc');
+    assert.equal(rtAudio.volume, 1.0);
+    assert.equal(rtAudio.muted, true); // muted once AudioContext is running so Chromium doesn't double audio
+    assert.ok(gainVal > 2.0 && gainVal <= 2.5, 'expected ~2.35x WebRTC vocal boost');
+    assert.equal(compConnected, true);
+
+    // Late mute silences boosted GainNode to 0; unmute restores 2.35x WITHOUT unmuting raw <audio> (zero doubling!)
+    hostWin.setEvaSpeechMuted(rtAudio, true);
+    assert.equal(gainVal, 0);
+    assert.equal(rtAudio.muted, true);
+    hostWin.setEvaSpeechMuted(rtAudio, false);
+    assert.ok(gainVal > 2.0 && gainVal <= 2.5);
+    assert.equal(rtAudio.muted, true);
+
+    // Call teardown via 'off' disconnects all Web Audio nodes even without track 'ended' event
+    hostWin.applyEvaSpeechVolume(rtAudio, 'off');
+    assert.ok(disconnected >= 2, 'off must clean up boost nodes on call end');
+
+    // Explicitly muted WebRTC audio element must NEVER be bypassed by Web Audio boost
+    gainVal = 0;
+    const mutedRtAudio = { volume: 0.5, muted: true, srcObject: fakeStream };
+    hostWin.setEvaSpeechMuted(mutedRtAudio, true);
+    hostWin.applyEvaSpeechVolume(mutedRtAudio, 'webrtc');
+    assert.equal(gainVal, 0);
+    assert.equal(mutedRtAudio.muted, true);
+
+    // Suspended AudioContext registers pointerdown unlock and cleans it up cleanly on 'off'
+    if (lastAc) lastAc.state = 'closed';
+    fakeCtxState = 'suspended';
+    const suspAudio = { volume: 0.5, muted: false, srcObject: fakeStream };
+    const origAc = hostWin.AudioContext;
+    hostWin.AudioContext = function FakeSuspendedAC() {
+      const ac = new origAc();
+      ac.state = 'suspended';
+      ac.resume = () => new Promise(() => {});
+      return ac;
+    };
+    hostWin.applyEvaSpeechVolume(suspAudio, 'webrtc');
+    assert.equal(suspAudio.muted, false, 'must NOT mute raw <audio> while AudioContext is suspended');
+    assert.equal(docListeners.length, 1, 'suspended AudioContext should register pointerdown unlock');
+    hostWin.applyEvaSpeechVolume(suspAudio, 'off');
+    assert.equal(docListeners.length, 0, 'off must remove pending pointerdown unlock listener');
 
     const fakePc = {
       iceGatheringState: 'complete',
