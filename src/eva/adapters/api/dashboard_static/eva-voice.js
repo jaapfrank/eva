@@ -575,13 +575,24 @@
     };
     if (cfg.model) payload.model = cfg.model;
     if (cfg.voice) payload.voice = cfg.voice;
-    const res = await fetch(cfg.endpoint || '/internal/v1/appliance/living/realtime/webrtc', {
+    const endpoint = cfg.endpoint || '/internal/v1/appliance/living/realtime/webrtc';
+    const reqInit = {
       method: 'POST',
       credentials: 'same-origin',
       signal: cfg.signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
-    });
+    };
+    let res;
+    try {
+      res = await fetch(endpoint, reqInit);
+    } catch (netErr) {
+      if ((cfg.signal && cfg.signal.aborted) || (netErr && netErr.name === 'AbortError')) throw netErr;
+      // Retry once on transient stale keep-alive / Wi-Fi socket reset ("Failed to fetch")
+      await new Promise((r) => setTimeout(r, 180));
+      if (cfg.signal && cfg.signal.aborted) throw netErr;
+      res = await fetch(endpoint, reqInit);
+    }
     const data = await res.json().catch(() => ({}));
     return { ok: Boolean(res.ok && data && data.answer_sdp), status: res.status, data };
   };
