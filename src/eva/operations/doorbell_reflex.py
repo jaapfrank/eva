@@ -224,7 +224,7 @@ class DoorbellReflexController:
     def _analyze_faces(self, image_bytes: bytes) -> tuple[list[dict[str, Any]], list[tuple[tuple[float, ...], dict[str, Any]]]]:
         """Match faces once; also return sharp unknown faces (with private embeddings) for the ledger."""
         fn: Any = getattr(self.face_store, "analyze_image_bytes_with_embeddings", None)
-        if callable(fn):
+        if fn is not None:
             res: dict[str, Any] = fn(image_bytes)
             faces = list(res.get("faces") or [])
             cands = split_unknown_embeddings(faces)
