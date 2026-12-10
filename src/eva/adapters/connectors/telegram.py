@@ -10,7 +10,7 @@ import ipaddress
 import json
 import re
 import socket
-from typing import Any, Callable, Coroutine, TypeVar
+from typing import Any, Callable, Coroutine, Sequence, TypeVar
 from urllib import error, request as urllib_request
 from urllib.parse import urlsplit
 
@@ -534,6 +534,7 @@ class TelegramBotApiAdapter:
         bot_token: str,
         timeout_seconds: int = 10,
         api_base_url: str = "https://api.telegram.org",
+        allow_callbacks: bool = False,
     ) -> None:
         if ":" not in bot_token or any(character.isspace() for character in bot_token):
             raise ValueError("Telegram bot token is invalid")
@@ -545,6 +546,7 @@ class TelegramBotApiAdapter:
         self._api_base_url = api_base_url.rstrip("/")
         self._base_url = f"{self._api_base_url}/bot{bot_token}"
         self._timeout = timeout_seconds
+        self._allow_callbacks = bool(allow_callbacks)
         # Validate token eagerly via aiogram.Bot so invalid tokens fail fast
         self._dispatcher = Dispatcher()
 
@@ -720,13 +722,79 @@ class TelegramBotApiAdapter:
         """Collect stop controls without keeping a completed turn in a long poll."""
         return self._poll_updates(offset=offset, wait_seconds=1)
 
+    def send_inline_message(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        buttons: Sequence[Sequence[dict[str, str]]],
+        disable_notification: bool = True,
+    ) -> str | None:
+        """Send a private Telegram message with inline keyboard buttons and return verified receipt."""
+        clean_chat = str(chat_id or "").strip()
+        if not clean_chat or not (clean_chat.isascii() and clean_chat.isdigit() and int(clean_chat) > 0) or not text.strip():
+            raise ValueError("Telegram inline message requires a positive private chat_id and text")
+        keyboard = [
+            [
+                {"text": str(btn["text"])[:64], "callback_data": str(btn["callback_data"])[:64]}
+                for btn in row
+                if isinstance(btn, dict) and btn.get("text") and btn.get("callback_data")
+            ]
+            for row in buttons
+        ]
+        keyboard = [row for row in keyboard if row]
+        payload: dict[str, object] = {
+            "chat_id": clean_chat,
+            "text": text[:TELEGRAM_MAXIMUM_TEXT_CHARACTERS],
+            "disable_notification": bool(disable_notification),
+        }
+        if keyboard:
+            payload["reply_markup"] = {"inline_keyboard": keyboard}
+        result = self._call("sendMessage", payload, maximum_response_bytes=65_536)
+        if not isinstance(result, dict):
+            return None
+        msg_id = result.get("message_id")
+        chat = result.get("chat")
+        if (
+            type(msg_id) is not int
+            or msg_id < 1
+            or not isinstance(chat, dict)
+            or str(chat.get("id")) != clean_chat
+            or chat.get("type") != "private"
+        ):
+            raise RuntimeError("Telegram sendMessage receipt does not match private recipient")
+        return f"telegram:{clean_chat}:{msg_id}"
+
+    def answer_callback_query(self, callback_query_id: str, text: str = "") -> bool:
+        clean_id = str(callback_query_id or "").strip()
+        if not clean_id:
+            return False
+        payload: dict[str, object] = {"callback_query_id": clean_id}
+        if text.strip():
+            payload["text"] = text.strip()[:200]
+        return self.call_envelope("answerCallbackQuery", payload, timeout_seconds=4.0) is not None
+
+    def clear_inline_keyboard(self, chat_id: str, message_id: int) -> bool:
+        clean_chat = str(chat_id or "").strip()
+        if not clean_chat or message_id < 1:
+            return False
+        return (
+            self.call_envelope(
+                "editMessageReplyMarkup",
+                {"chat_id": clean_chat, "message_id": int(message_id), "reply_markup": {"inline_keyboard": []}},
+                timeout_seconds=4.0,
+            )
+            is not None
+        )
+
     def _poll_updates(self, *, offset: int, wait_seconds: int) -> tuple[TelegramInboundMessage, ...]:
         if offset < 0:
             raise ValueError("Telegram polling offset is invalid")
+        allowed = ["message", "callback_query"] if self._allow_callbacks else ["message"]
         result = self._call(
             "getUpdates",
             {
-                "allowed_updates": ["message"],
+                "allowed_updates": allowed,
                 "limit": 32,
                 "offset": offset,
                 "timeout": wait_seconds,
@@ -743,9 +811,45 @@ class TelegramBotApiAdapter:
         for item in result:
             if not isinstance(item, dict):
                 raise RuntimeError("Telegram update is invalid")
-            message = item.get("message")
             update_id = item.get("update_id")
-            if not isinstance(update_id, int) or not isinstance(message, dict):
+            if not isinstance(update_id, int):
+                raise RuntimeError("Telegram update identity is invalid")
+            callback = item.get("callback_query")
+            if isinstance(callback, dict):
+                cb_id = callback.get("id")
+                sender = callback.get("from")
+                cb_msg = callback.get("message")
+                cb_chat = cb_msg.get("chat") if isinstance(cb_msg, dict) else None
+                cb_msg_id = cb_msg.get("message_id") if isinstance(cb_msg, dict) else None
+                cb_date = cb_msg.get("date") if isinstance(cb_msg, dict) else None
+                cb_data = callback.get("data")
+                if not isinstance(cb_id, str) or not cb_id.strip():
+                    raise RuntimeError("Telegram callback_query id is invalid")
+                sender_id_val = sender.get("id") if isinstance(sender, dict) else None
+                if type(sender_id_val) is not int or sender_id_val < 1:
+                    sender_id_val = 1
+                chat_id_val = (
+                    cb_chat.get("id")
+                    if isinstance(cb_chat, dict) and type(cb_chat.get("id")) is int
+                    else 0  # Non-message/inline callback -> never matches private sender_id
+                )
+                msg_id_val = cb_msg_id if type(cb_msg_id) is int and cb_msg_id >= 1 else 1
+                ts_sec = cb_date if type(cb_date) is int and cb_date >= 0 else int(datetime.now(tz=UTC).timestamp())
+                updates.append(
+                    TelegramInboundMessage(
+                        update_id,
+                        str(chat_id_val),
+                        msg_id_val,
+                        sender_id_val,
+                        datetime.fromtimestamp(ts_sec, tz=UTC),
+                        None,
+                        callback_query_id=cb_id.strip(),
+                        callback_data=cb_data[:256] if isinstance(cb_data, str) else None,
+                    )
+                )
+                continue
+            message = item.get("message")
+            if not isinstance(message, dict):
                 raise RuntimeError("Telegram update identity is invalid")
             chat = message.get("chat")
             sender = message.get("from")

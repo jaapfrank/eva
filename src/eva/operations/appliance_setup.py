@@ -9357,7 +9357,9 @@ class ApplianceSetupService:
             with self._lock:
                 recent = [dict(x) for x in self._stage_broadcast_events if int(x.get("created_ms") or 0) >= cutoff_ms]
             seen_ids = {str(x.get("id")) for x in recent}
-            for ext in read_wall_proactive_alerts(self._model_providers_dir(), since_ms=cutoff_ms):
+            from eva.bootstrap.calm_escalation_runtime import is_guest_mode_active
+            guest_stage = is_guest_mode_active(self._model_providers_dir(), self.runtime_root)
+            for ext in read_wall_proactive_alerts(self._model_providers_dir(), since_ms=cutoff_ms, guest_mode=guest_stage):
                 if str(ext.get("id")) not in seen_ids:
                     recent.append(ext)
             recent.sort(key=lambda r: int(r.get("created_ms") or 0))
@@ -9427,15 +9429,8 @@ class ApplianceSetupService:
         from eva.operations.doorbell_tts_ring import read_wall_proactive_alerts
 
         hub = self._integration_hub()
-        from eva.operations.ha_headless_pairing import is_headless_ha_blocked
-        guest_on = bool(state.get("guest_mode_active", False)) or is_headless_ha_blocked(self.runtime_root)
-        if not guest_on and os.name != "nt":
-            try:
-                from eva.application.holostage import HoloStageManager
-
-                guest_on = bool(HoloStageManager(self._model_providers_dir()).biometrics.is_privacy_shield_active()[0])
-            except Exception:
-                pass
+        from eva.bootstrap.calm_escalation_runtime import is_guest_mode_active
+        guest_on = bool(state.get("guest_mode_active", False)) or is_guest_mode_active(self._model_providers_dir(), self.runtime_root)
         if guest_on:
             snap["events"], snap["family_board"], snap["automations"], snap["pending_connection"] = [], {}, [], None
             if isinstance(snap.get("home_assistant"), dict):
@@ -9445,7 +9440,7 @@ class ApplianceSetupService:
             snap["pending_connection"] = hub.get_pending_connection()
         # A paired wall is not the authenticated owner cockpit, even with privacy shield off.
         snap["live_tasks"] = hub.get_task_ledger(stage_only=True)
-        snap["proactive_alerts"] = [] if guest_on else read_wall_proactive_alerts(self._model_providers_dir(), since_ms=int(time.time() * 1000) - 90_000)
+        snap["proactive_alerts"] = read_wall_proactive_alerts(self._model_providers_dir(), since_ms=int(time.time() * 1000) - 90_000, guest_mode=guest_on)
         return snap
 
     def update_wall_dashboard_config(self, payload: Mapping[str, Any]) -> dict[str, Any]:

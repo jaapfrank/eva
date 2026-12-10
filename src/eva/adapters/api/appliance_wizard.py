@@ -2572,6 +2572,27 @@ def create_appliance_wizard_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse(res, headers=_SECURITY_HEADERS)
 
+    @app.post("/internal/v1/appliance/wall-dashboard/proactive/action")
+    async def post_wall_dashboard_proactive_action(request: Request) -> JSONResponse:
+        _require_session(request)
+        _require_same_origin(request)
+        from eva.bootstrap.calm_escalation_runtime import (
+            handle_wall_proactive_action_cross_process,
+        )
+
+        body = await _read_json(request, max_bytes=4096)
+        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
+        mp_fn = getattr(service, "_model_providers_dir", None)
+        mp_dir = Path(str(mp_fn())) if callable(mp_fn) else (rt_root / "work" / "model-providers")
+        res = await asyncio.to_thread(
+            handle_wall_proactive_action_cross_process,
+            runtime_root=rt_root,
+            mp_dir=mp_dir,
+            notification_id=str(body.get("notification_id") or ""),
+            action=str(body.get("action") or ""),
+        )
+        return JSONResponse(res, status_code=200 if res.get("ok") else 400, headers=_SECURITY_HEADERS)
+
     @app.get("/internal/v1/appliance/wall-dashboard/camera-stream")
     async def get_wall_dashboard_camera_stream(request: Request) -> StreamingResponse:
         _require_session(request)

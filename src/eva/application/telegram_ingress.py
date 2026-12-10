@@ -63,6 +63,8 @@ class TelegramInboundMessage:
     sender_id: int
     occurred_at: datetime
     text: str | None
+    callback_query_id: str | None = None
+    callback_data: str | None = None
 
     def __post_init__(self) -> None:
         if self.update_id < 0 or self.message_id < 1 or self.sender_id < 1:
@@ -82,6 +84,8 @@ class TelegramInboundMessage:
             raise ValueError("Telegram ingress timestamp must use whole seconds")
         if self.text is not None and (not self.text.strip() or len(self.text) > 4096):
             raise ValueError("Telegram ingress text is invalid")
+        if self.callback_data is not None and len(self.callback_data) > 256:
+            raise ValueError("Telegram callback data is invalid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +121,10 @@ class TelegramPrincipalBindings:
         if len(set(users)) != len(users):
             raise ValueError("Telegram principal bindings are ambiguous")
         self._by_user = {item.telegram_user_id: item for item in bindings}
+
+    @property
+    def bindings(self) -> tuple[TelegramPrincipalBinding, ...]:
+        return tuple(self._by_user.values())
 
     def resolve(self, sender_id: int, chat_id: str) -> str | None:
         binding = self._by_user.get(sender_id)
@@ -286,6 +294,7 @@ class TelegramIngressWorker:
         person_directory: Any | None = None,
         pending_vault_marker_reader: Callable[[], str] | None = None,
         pending_vault_link_provider: Callable[[str, str], str | None] | None = None,
+        callback_handler: Callable[[str, TelegramInboundMessage], str | None] | None = None,
     ) -> None:
         if delegated_work_commands is not None and (
             tenant_id is None or installation_id is None
@@ -308,6 +317,7 @@ class TelegramIngressWorker:
         self._person_directory = person_directory
         self._pending_vault_marker_reader = pending_vault_marker_reader
         self._pending_vault_link_provider = pending_vault_link_provider
+        self._callback_handler = callback_handler
         self._next_draft_at = 0.0
         self._active_lock = Lock()
         self._active_reply: tuple[TelegramInboundMessage, str, MemoryAudience] | None = None
@@ -377,6 +387,39 @@ class TelegramIngressWorker:
         if not updates:
             return "idle"
         for message in sorted(updates, key=lambda item: item.update_id):
+            if message.callback_query_id is not None:
+                principal_id, identity_conflict = self._resolve_principal(message)
+                answer_fn = getattr(self._provider, "answer_callback_query", None)
+                clear_fn = getattr(self._provider, "clear_inline_keyboard", None)
+                if (
+                    identity_conflict
+                    or principal_id is None
+                    or message.chat_id != str(message.sender_id)
+                ):
+                    if callable(answer_fn):
+                        answer_fn(message.callback_query_id, "Niet toegestaan.")
+                    self._store.reject(message, reason="callback_not_authorized")
+                    continue
+                ack = "Opgeslagen."
+                handled_ok = False
+                if self._callback_handler is not None:
+                    try:
+                        res_ack = self._callback_handler(principal_id, message)
+                        if res_ack:
+                            ack = res_ack
+                        low = ack.lower()
+                        handled_ok = not any(
+                            w in low for w in ("niet gevonden", "toegestaan", "mislukt", "onbekende", "ongeldig")
+                        )
+                    except Exception:
+                        ack = "Actie mislukt."
+                        handled_ok = False
+                if callable(answer_fn):
+                    answer_fn(message.callback_query_id, ack)
+                if callable(clear_fn) and handled_ok:
+                    clear_fn(message.chat_id, message.message_id)
+                self._store.reject(message, reason="callback_query_handled")
+                continue
             if message.text is None:
                 self._store.reject(message, reason="unsupported_non_text_message")
                 continue

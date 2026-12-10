@@ -19,10 +19,15 @@ from eva.adapters.postgres.household_triggers import (
     PostgresHouseholdTriggerStore,
     TriggerScope,
 )
+from eva.application.calm_escalation import EscalationRequest
 from eva.application.conversation import ConversationToolDescriptor
 from eva.application.eva_heartbeat import (
     EvaHeartbeatEngine,
     register_active_heartbeat,
+)
+from eva.bootstrap.calm_escalation_runtime import (
+    CalmEscalationDispatcher,
+    build_calm_escalation_dispatcher,
 )
 from eva.data_paths import core_model_provider_dir
 from eva.providers.cronjob_manage import (
@@ -38,6 +43,7 @@ class EvaHeartbeatBundle:
     tool_descriptor: ConversationToolDescriptor
     tool_handler: CronjobManageConversation
     service_task: Callable[[], str]
+    escalation_dispatcher: CalmEscalationDispatcher | None = None
 
 
 def _resolve_runtime_root() -> Path | None:
@@ -309,14 +315,61 @@ def build_eva_heartbeat_bundle(
         store = InMemoryHouseholdTriggerStore()
 
     mail_reader, mail_owner_pid = _load_agentmail_reader_and_owner()
+    dispatcher: CalmEscalationDispatcher | None = None
+    if engine is not None and tenant_id and installation_id:
+        tz_raw = os.environ.get("EVA_TIMEZONE", "Europe/Amsterdam").strip() or "Europe/Amsterdam"
+        try:
+            ZoneInfo(tz_raw)
+            tz_safe = tz_raw
+        except Exception:
+            tz_safe = "Europe/Amsterdam"
+        dispatcher = build_calm_escalation_dispatcher(
+            engine=engine,
+            tenant_id=tenant_id,
+            installation_id=installation_id,
+            settings_dir=s_dir,
+            runtime_root=rt_root or s_dir.parent.parent,
+            proactive_delivery=proactive_delivery,
+            telegram_bindings_file=telegram_bindings_file,
+            timezone_name=tz_safe,
+        )
+
+    fallback_deliver = _build_deliver_fn(
+        proactive_delivery=proactive_delivery,
+        telegram_bindings_file=telegram_bindings_file,
+        settings_dir=s_dir,
+    )
+
+    def _deliver_via_escalation(
+        trigger: HouseholdTrigger, text: str, context: dict[str, Any]
+    ) -> bool:
+        if dispatcher is None:
+            return fallback_deliver(trigger, text, context)
+        payload = trigger.action_payload if isinstance(trigger.action_payload, dict) else {}
+        req_tier = payload.get("requested_tier")
+        if not isinstance(req_tier, int) or isinstance(req_tier, bool):
+            req_tier = 2
+        topic_key = str(payload.get("topic_key") or f"trigger:{trigger.trigger_kind}:{trigger.name}").strip()[:120]
+        device_class = str(context.get("device_class") or payload.get("device_class") or "").strip() or None
+        req = EscalationRequest(
+            principal_id=trigger.principal_id,
+            topic_key=topic_key,
+            title=trigger.name,
+            body=text,
+            requested_tier=max(0, min(4, req_tier)),
+            is_safety_override=bool(payload.get("is_safety_override") or context.get("is_safety_override")),
+            device_class=device_class,
+            time_sensitive=bool(payload.get("time_sensitive") or trigger.trigger_kind in ("arrival", "calendar")),
+            wait_until_greeted=bool(payload.get("wait_until_greeted")),
+            action_payload=dict(payload),
+        )
+        _decision, sent = dispatcher.dispatch(req)
+        return sent
+
     hb = EvaHeartbeatEngine(
         store,
         clock=clock,
-        deliver_fn=_build_deliver_fn(
-            proactive_delivery=proactive_delivery,
-            telegram_bindings_file=telegram_bindings_file,
-            settings_dir=s_dir,
-        ),
+        deliver_fn=_deliver_via_escalation,
         agent_fn=agent_fn,
         agentmail_reader=mail_reader,
         agentmail_owner_principal_id=mail_owner_pid,
@@ -331,8 +384,17 @@ def build_eva_heartbeat_bundle(
         clock=clock,
     )
 
+    last_expire = [0.0]
+
     def _service_task() -> str:
         try:
+            now_dt = (clock or (lambda: datetime.now(timezone.utc)))()
+            if dispatcher is not None and (now_dt.timestamp() - last_expire[0]) >= 300.0:
+                last_expire[0] = now_dt.timestamp()
+                try:
+                    dispatcher.router.store.expire_stale(now=now_dt)
+                except Exception:
+                    pass
             report = hb.tick()
             return "fired" if report.fired else "idle"
         except Exception:
@@ -344,6 +406,7 @@ def build_eva_heartbeat_bundle(
         tool_descriptor=CRONJOB_MANAGE_DESCRIPTOR,
         tool_handler=tool_handler,
         service_task=_service_task,
+        escalation_dispatcher=dispatcher,
     )
 
 
