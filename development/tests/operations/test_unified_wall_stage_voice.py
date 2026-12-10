@@ -557,6 +557,61 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
       await pending;
       assert.equal(matches.length, 1);
       assert.equal(matches[0].display_name, 'TestLid');
+
+      // Server `no_speech` response (ambient cough/coffee machine) must NOT fire onMatch or onCheckError,
+      // and raises the adaptive noise floor so steady noise at the same level stops re-triggering.
+      let checkErrors = 0;
+      const monNoSpeech = hostWin.createEvaLiveSpeakerMonitor(fakeStream, {
+        ctx: borrowedCtx,
+        cloneTrack: false,
+        clientId: wandId,
+        minIntervalMs: 0,
+        onMatch: (m) => matches.push(m),
+        onCheckError: () => { checkErrors += 1; }
+      });
+      fetchOverride = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ match: { status: 'no_speech', reason: 'silero_vad_no_speech' } })
+      });
+      const humBuf = new Float32Array(8000);
+      for (let i = 0; i < humBuf.length; i++) humBuf[i] = 0.05 * Math.sin(i * 0.12);
+      procNode.onaudioprocess({ inputBuffer: { getChannelData: () => humBuf } });
+      const pNoSpeech = monNoSpeech.flush(true);
+      assert.ok(pNoSpeech);
+      await pNoSpeech;
+      assert.equal(matches.length, 1, 'no_speech must not clobber active speaker via onMatch');
+      assert.equal(checkErrors, 0, 'no_speech must not trigger onCheckError');
+
+      // Same-level hum after no_speech adaptation must no longer qualify as active speech
+      procNode.onaudioprocess({ inputBuffer: { getChannelData: () => humBuf } });
+      assert.equal(monNoSpeech.flush(true), null, 'adapted suppress floor must suppress repeated steady hum');
+
+      // Loud cough/clap no_speech must NOT latch the threshold above normal speech (capped at 0.055)
+      const clapBuf = new Float32Array(8000);
+      for (let i = 0; i < clapBuf.length; i++) clapBuf[i] = 0.45 * Math.sin(i * 0.12);
+      procNode.onaudioprocess({ inputBuffer: { getChannelData: () => clapBuf } });
+      const pClap = monNoSpeech.flush(true);
+      assert.ok(pClap);
+      await pClap;
+
+      // Normal conversational stranger speech (~0.10 amp, gateRms ~0.065 > 0.055 cap) STILL fires unknown_voice immediately!
+      fetchOverride = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ match: { status: 'unknown_voice' } })
+      });
+      const strangerBuf = new Float32Array(8000);
+      for (let i = 0; i < strangerBuf.length; i++) strangerBuf[i] = 0.10 * Math.sin(i * 0.12);
+      procNode.onaudioprocess({ inputBuffer: { getChannelData: () => strangerBuf } });
+      const pStranger = monNoSpeech.flush(true);
+      assert.ok(pStranger);
+      await pStranger;
+      assert.equal(matches.length, 2);
+      assert.equal(matches[1].status, 'unknown_voice');
+      fetchOverride = null;
+      monNoSpeech.stop();
+
       mon.stop();
       assert.equal(clonedStopped, true);
       assert.equal(borrowedClosed, false);

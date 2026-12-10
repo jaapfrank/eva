@@ -61,6 +61,27 @@ SHERPA_VOICEPRINT_DIMS: frozenset[int] = frozenset({192, 256, 512})
 MAX_F0_SEMITONE_DIFF = 5.2  # Hard gender/pitch guard (~35% F0 ratio; blocks male<->female cross-matches)
 
 _SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{1,79}$")
+MIN_SPEECH_PCM_BYTES = 8_000  # 0.25s @ 16 kHz mono s16le of Silero-confirmed speech
+SUSTAINED_WHISPER_SECONDS = 0.35  # Silero-confirmed human speech >= 0.35s always scored fail-closed
+MIN_DSP_VOICED_FRAMES = 10
+MIN_DSP_PITCHED_FRAMES = 5
+MIN_DSP_VOICING_RATIO = 0.20
+
+
+def _has_enrolled_household_profiles_in_state(
+    state: dict[str, Any], allowed: dict[str, dict[str, Any]]
+) -> bool:
+    profiles = state.get("profiles") or {}
+    for mid, entry in profiles.items():
+        if mid not in allowed or not isinstance(entry, dict):
+            continue
+        spaces = entry.get("spaces") or {}
+        if any(
+            isinstance(sp, dict) and isinstance(sp.get("vector"), list) and len(sp["vector"]) > 0
+            for sp in spaces.values()
+        ):
+            return True
+    return False
 
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -353,7 +374,7 @@ def extract_pcm16_voiceprint(pcm_bytes: bytes) -> tuple[tuple[float, ...], dict[
             if double_lag <= 222 and corrs[double_lag] >= best_corr * 0.88:
                 best_lag = double_lag
                 best_corr = corrs[double_lag]
-            if best_corr >= 0.32:
+            if best_corr >= 0.45:
                 interp_lag = float(best_lag)
                 if 45 <= best_lag <= 221:
                     c_l, c_0, c_r = corrs[best_lag - 1], corrs[best_lag], corrs[best_lag + 1]
@@ -689,37 +710,112 @@ class LocalSpeakerBiometrics:
 
     def match_pcm(self, pcm_bytes: bytes, *, now: datetime | None = None) -> dict[str, Any]:
         ts = _utc_now(now)
-        vec, meta = extract_pcm16_voiceprint(pcm_bytes)
+        if not isinstance(pcm_bytes, (bytes, bytearray)) or len(pcm_bytes) < 6400:
+            raise ValueError("Spraakfragment is te kort (minimaal 0,2s 16 kHz PCM vereist)")
+        if len(pcm_bytes) > MAX_PCM_BYTES or len(pcm_bytes) % 2 != 0:
+            raise ValueError("Ongeldige PCM-framegrootte voor lokale stemanalyse")
+
+        allowed = self._active_household_map(ts)
+        if not self.state_file.is_file():
+            return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
+        with self._locked():
+            enrolled_ready = _has_enrolled_household_profiles_in_state(self._read_unlocked(), allowed)
+        if not enrolled_ready:
+            return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
+
+        eval_pcm = bytes(pcm_bytes)
+        silero_speech_s: float | None = None
+        try:
+            from eva.operations.sherpa_speaker_bridge import extract_sherpa_vad_speech_pcm
+
+            vad_pcm = extract_sherpa_vad_speech_pcm(eval_pcm, biometric_dir=self.directory)
+        except Exception:
+            vad_pcm = None
+        if vad_pcm is not None:
+            silero_speech_s = len(vad_pcm) / float(PCM_SAMPLE_RATE * 2)
+            if len(vad_pcm) < MIN_SPEECH_PCM_BYTES:
+                return {
+                    "status": "no_speech",
+                    "reason": "silero_vad_no_speech",
+                    "voiced_frames": 0,
+                    "speech_seconds": round(silero_speech_s, 3),
+                    "evidence_kind": VOICE_EVIDENCE_KIND,
+                }
+            try:
+                from eva.operations.sherpa_speaker_bridge import normalize_pcm16_loudness
+
+                eval_pcm = normalize_pcm16_loudness(vad_pcm, target_rms=4200.0, max_gain=5.0)
+            except Exception:
+                eval_pcm = vad_pcm
+
+        sustained_whisper = silero_speech_s is not None and silero_speech_s >= SUSTAINED_WHISPER_SECONDS
+        try:
+            vec, meta = extract_pcm16_voiceprint(eval_pcm)
+        except ValueError:
+            if sustained_whisper:
+                return {
+                    "status": "unknown_voice",
+                    "reason": "unvoiced_silero_speech",
+                    "voiced_frames": 0,
+                    "evidence_kind": VOICE_EVIDENCE_KIND,
+                }
+            return {
+                "status": "no_speech",
+                "reason": "insufficient_voiced_audio",
+                "voiced_frames": 0,
+                "evidence_kind": VOICE_EVIDENCE_KIND,
+            }
+
+        voiced_frames = int(meta.get("voiced_frames") or 0)
+        pitched_frames = int(meta.get("pitched_frames") or 0)
+        voicing_ratio = float(meta.get("voicing_ratio") or 0.0)
+        # Household ambient noises (coughs, footsteps, clatter, appliances) lack sustained
+        # vocal-fold periodicity. Any Silero-confirmed human speech >= 0.35s (including
+        # quiet/short whispered commands) is still scored fail-closed!
+        if not sustained_whisper and (
+            voiced_frames < MIN_DSP_VOICED_FRAMES
+            or pitched_frames < MIN_DSP_PITCHED_FRAMES
+            or voicing_ratio < MIN_DSP_VOICING_RATIO
+        ):
+            return {
+                "status": "no_speech",
+                "reason": "non_speech_ambient_audio",
+                "voiced_frames": voiced_frames,
+                "pitched_frames": pitched_frames,
+                "voicing_ratio": round(voicing_ratio, 3),
+                "evidence_kind": VOICE_EVIDENCE_KIND,
+            }
+
         obs_f0 = (
             float(meta["f0_median_hz"])
             if isinstance(meta.get("f0_median_hz"), (int, float))
-            and int(meta.get("pitched_frames") or 0) >= 3
+            and pitched_frames >= 3
             else None
         )
         try:
             from eva.operations.sherpa_speaker_bridge import extract_sherpa_speaker_embedding
 
-            sherpa_hit = extract_sherpa_speaker_embedding(pcm_bytes, biometric_dir=self.directory)
+            sherpa_hit = extract_sherpa_speaker_embedding(eval_pcm, biometric_dir=self.directory)
         except Exception:
             sherpa_hit = None
         if sherpa_hit is not None:
             s_vec, s_space = sherpa_hit
             s_res = self._match_vector(s_vec, space=s_space, now=ts, observed_f0_hz=obs_f0, require_f0=True)
             if s_res.get("status") != "unconfigured":
-                s_res["voiced_frames"] = meta["voiced_frames"]
+                s_res["voiced_frames"] = voiced_frames
                 if obs_f0 is not None:
                     s_res["f0_median_hz"] = round(obs_f0, 1)
                 return s_res
-        ecapa_vec = extract_ecapa192_onnx_if_available(pcm_bytes)
+        ecapa_vec = extract_ecapa192_onnx_if_available(eval_pcm)
         if ecapa_vec is not None:
             ecapa_res = self._match_vector(ecapa_vec, space="ecapa192", now=ts, observed_f0_hz=obs_f0, require_f0=True)
             if ecapa_res.get("status") != "unconfigured":
-                ecapa_res["voiced_frames"] = meta["voiced_frames"]
+                ecapa_res["voiced_frames"] = voiced_frames
                 if obs_f0 is not None:
                     ecapa_res["f0_median_hz"] = round(obs_f0, 1)
                 return ecapa_res
         res = self._match_vector(vec, space="dsp64", now=ts, observed_f0_hz=obs_f0, require_f0=True)
-        res["voiced_frames"] = meta["voiced_frames"]
+        res["voiced_frames"] = voiced_frames
         if obs_f0 is not None:
             res["f0_median_hz"] = round(obs_f0, 1)
         return res

@@ -40,6 +40,214 @@ class _SherpaSpeakerExtractorConfig(ctypes.Structure):
     ]
 
 
+class _SherpaSileroVadModelConfig(ctypes.Structure):
+    _fields_ = [
+        ("model", ctypes.c_char_p),
+        ("threshold", ctypes.c_float),
+        ("min_silence_duration", ctypes.c_float),
+        ("min_speech_duration", ctypes.c_float),
+        ("window_size", ctypes.c_int32),
+        ("max_speech_duration", ctypes.c_float),
+    ]
+
+
+class _SherpaTenVadModelConfig(ctypes.Structure):
+    _fields_ = [
+        ("model", ctypes.c_char_p),
+        ("threshold", ctypes.c_float),
+        ("min_silence_duration", ctypes.c_float),
+        ("min_speech_duration", ctypes.c_float),
+        ("window_size", ctypes.c_int32),
+        ("max_speech_duration", ctypes.c_float),
+    ]
+
+
+class _SherpaVadModelConfig(ctypes.Structure):
+    _fields_ = [
+        ("silero_vad", _SherpaSileroVadModelConfig),
+        ("sample_rate", ctypes.c_int32),
+        ("num_threads", ctypes.c_int32),
+        ("provider", ctypes.c_char_p),
+        ("debug", ctypes.c_int32),
+        ("ten_vad", _SherpaTenVadModelConfig),
+    ]
+
+
+class _SherpaSpeechSegment(ctypes.Structure):
+    _fields_ = [
+        ("start", ctypes.c_int32),
+        ("samples", ctypes.POINTER(ctypes.c_float)),
+        ("n", ctypes.c_int32),
+    ]
+
+
+class SherpaSileroVadGate:
+    """Thread-safe C-API wrapper around `SherpaOnnxVoiceActivityDetector` (Silero VAD ONNX)."""
+
+    def __init__(
+        self,
+        *,
+        lib_dir: Path,
+        model_path: Path,
+        threshold: float = 0.50,
+        min_silence_duration: float = 0.25,
+        min_speech_duration: float = 0.22,
+    ) -> None:
+        self.lib_dir = Path(lib_dir)
+        self.model_path = Path(model_path)
+        self.threshold = float(threshold)
+        self.min_silence_duration = float(min_silence_duration)
+        self.min_speech_duration = float(min_speech_duration)
+        self._lock = threading.Lock()
+        self._api: Any = None
+        self._vad: ctypes.c_void_p | None = None
+        self._init_c_api()
+
+    def _init_c_api(self) -> None:
+        ort_so = self.lib_dir / "libonnxruntime.so"
+        api_so = self.lib_dir / "libsherpa-onnx-c-api.so"
+        if not ort_so.is_file() or not api_so.is_file() or not self.model_path.is_file():
+            raise FileNotFoundError("sherpa-onnx Silero VAD C-API or model missing")
+
+        rtld_global = getattr(os, "RTLD_GLOBAL", ctypes.RTLD_GLOBAL)
+        ctypes.CDLL(str(ort_so), mode=rtld_global)
+        api = ctypes.CDLL(str(api_so), mode=ctypes.RTLD_LOCAL)
+
+        api.SherpaOnnxCreateVoiceActivityDetector.argtypes = [
+            ctypes.POINTER(_SherpaVadModelConfig),
+            ctypes.c_float,
+        ]
+        api.SherpaOnnxCreateVoiceActivityDetector.restype = ctypes.c_void_p
+        api.SherpaOnnxDestroyVoiceActivityDetector.argtypes = [ctypes.c_void_p]
+        api.SherpaOnnxDestroyVoiceActivityDetector.restype = None
+        api.SherpaOnnxVoiceActivityDetectorAcceptWaveform.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_int32,
+        ]
+        api.SherpaOnnxVoiceActivityDetectorAcceptWaveform.restype = None
+        api.SherpaOnnxVoiceActivityDetectorEmpty.argtypes = [ctypes.c_void_p]
+        api.SherpaOnnxVoiceActivityDetectorEmpty.restype = ctypes.c_int32
+        api.SherpaOnnxVoiceActivityDetectorFront.argtypes = [ctypes.c_void_p]
+        api.SherpaOnnxVoiceActivityDetectorFront.restype = ctypes.POINTER(_SherpaSpeechSegment)
+        api.SherpaOnnxVoiceActivityDetectorPop.argtypes = [ctypes.c_void_p]
+        api.SherpaOnnxVoiceActivityDetectorPop.restype = None
+        api.SherpaOnnxVoiceActivityDetectorFlush.argtypes = [ctypes.c_void_p]
+        api.SherpaOnnxVoiceActivityDetectorFlush.restype = None
+        api.SherpaOnnxVoiceActivityDetectorReset.argtypes = [ctypes.c_void_p]
+        api.SherpaOnnxVoiceActivityDetectorReset.restype = None
+        api.SherpaOnnxDestroySpeechSegment.argtypes = [ctypes.POINTER(_SherpaSpeechSegment)]
+        api.SherpaOnnxDestroySpeechSegment.restype = None
+
+        model_bytes = str(self.model_path).encode("utf-8")
+        provider_bytes = b"cpu"
+        cfg = _SherpaVadModelConfig(
+            silero_vad=_SherpaSileroVadModelConfig(
+                model=model_bytes,
+                threshold=self.threshold,
+                min_silence_duration=self.min_silence_duration,
+                min_speech_duration=self.min_speech_duration,
+                window_size=512,
+                max_speech_duration=15.0,
+            ),
+            sample_rate=16000,
+            num_threads=1,
+            provider=provider_bytes,
+            debug=0,
+            ten_vad=_SherpaTenVadModelConfig(
+                model=None,
+                threshold=0.5,
+                min_silence_duration=0.25,
+                min_speech_duration=0.22,
+                window_size=256,
+                max_speech_duration=15.0,
+            ),
+        )
+        handle = api.SherpaOnnxCreateVoiceActivityDetector(ctypes.byref(cfg), 30.0)
+        if not handle:
+            raise RuntimeError("SherpaOnnxCreateVoiceActivityDetector returned NULL")
+        self._api = api
+        self._vad = ctypes.c_void_p(handle)
+
+    def close(self) -> None:
+        with self._lock:
+            vad = self._vad
+            api = self._api
+            self._vad = None
+            if vad is not None and api is not None:
+                try:
+                    api.SherpaOnnxDestroyVoiceActivityDetector(vad)
+                except Exception:
+                    pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def extract_speech_pcm16(
+        self, pcm_bytes: bytes, *, sample_rate: int = 16000
+    ) -> bytes:
+        """Return concatenated original s16le PCM slices containing Silero-confirmed human speech."""
+        n_bytes = min(320_000, len(pcm_bytes) - (len(pcm_bytes) % 2))
+        if sample_rate != 16000 or n_bytes < 6400 or self._vad is None or self._api is None:
+            return b""
+        norm_bytes = normalize_pcm16_loudness(pcm_bytes[:n_bytes], target_rms=4800.0, max_gain=5.0)
+        samples_i16 = array("h")
+        samples_i16.frombytes(norm_bytes[:n_bytes])
+        if array("h", [1]).tobytes() != b"\x01\x00":
+            samples_i16.byteswap()
+        peak = max(abs(min(samples_i16)), abs(max(samples_i16))) if samples_i16 else 0
+        if peak < 320:
+            return b""
+        n_samples = len(samples_i16)
+        FloatBuf = ctypes.c_float * n_samples
+        f_buf = FloatBuf(*(max(-1.0, min(1.0, float(s) / 32768.0)) for s in samples_i16))
+        elem_size = ctypes.sizeof(ctypes.c_float)
+
+        spans: list[tuple[int, int]] = []
+        with self._lock:
+            api = self._api
+            vad = self._vad
+            if vad is None or api is None:
+                return b""
+            api.SherpaOnnxVoiceActivityDetectorReset(vad)
+            try:
+                offset = 0
+                while offset < n_samples:
+                    chunk = min(512, n_samples - offset)
+                    ptr = ctypes.cast(ctypes.byref(f_buf, offset * elem_size), ctypes.POINTER(ctypes.c_float))
+                    api.SherpaOnnxVoiceActivityDetectorAcceptWaveform(vad, ptr, chunk)
+                    offset += chunk
+                api.SherpaOnnxVoiceActivityDetectorFlush(vad)
+                while not api.SherpaOnnxVoiceActivityDetectorEmpty(vad):
+                    seg_ptr = api.SherpaOnnxVoiceActivityDetectorFront(vad)
+                    if seg_ptr:
+                        try:
+                            st = max(0, min(n_samples, int(seg_ptr.contents.start)))
+                            en = max(st, min(n_samples, st + int(seg_ptr.contents.n)))
+                            if en > st:
+                                spans.append((st, en))
+                        finally:
+                            api.SherpaOnnxDestroySpeechSegment(seg_ptr)
+                    api.SherpaOnnxVoiceActivityDetectorPop(vad)
+            finally:
+                api.SherpaOnnxVoiceActivityDetectorReset(vad)
+
+        if not spans:
+            return b""
+        spans.sort()
+        out_parts: list[bytes] = []
+        prev_end = 0
+        for st, en in spans:
+            s_clamped = max(prev_end, st)
+            if en > s_clamped:
+                out_parts.append(pcm_bytes[s_clamped * 2 : en * 2])
+                prev_end = en
+        return b"".join(out_parts)
+
+
 class SherpaSpeakerExtractor:
     """Thread-safe C-API wrapper around `SherpaOnnxSpeakerEmbeddingExtractor`."""
 
@@ -201,6 +409,71 @@ def resolve_sherpa_speaker_assets(biometric_dir: Path | None = None) -> tuple[Pa
         ):
             return lib_d, mod_p
     return None
+
+
+_VAD_LOCK = threading.Lock()
+_VAD_CACHE: dict[str, SherpaSileroVadGate | None] = {}
+
+
+def resolve_sherpa_vad_assets(biometric_dir: Path | None = None) -> tuple[Path, Path] | None:
+    """Locate `(lib_dir, silero_vad_model_path)` hermetically for live/local Silero VAD."""
+    explicit_model = os.environ.get("EVA_SILERO_VAD_MODEL", "").strip()
+    explicit_lib = os.environ.get("EVA_SHERPA_LIB_DIR", "").strip()
+
+    candidates: list[tuple[Path, Path]] = []
+    if explicit_model:
+        mp = Path(explicit_model)
+        ld = Path(explicit_lib) if explicit_lib else (mp.parent / "lib")
+        candidates.append((ld, mp))
+
+    if biometric_dir is not None:
+        b_dir = Path(biometric_dir)
+        local_sherpa = b_dir / "sherpa"
+        candidates.append((local_sherpa / "lib", local_sherpa / "silero_vad.onnx"))
+        try:
+            rt_root = runtime_data_dir()
+            if b_dir.resolve().is_relative_to(rt_root.resolve()):
+                sh = rt_root / "wakeword" / "sherpa"
+                candidates.append((sh / "lib", sh / "silero_vad.onnx"))
+        except Exception:
+            pass
+
+    for lib_d, mod_p in candidates:
+        if (
+            mod_p.is_file()
+            and (lib_d / "libsherpa-onnx-c-api.so").is_file()
+            and (lib_d / "libonnxruntime.so").is_file()
+        ):
+            return lib_d, mod_p
+    return None
+
+
+def extract_sherpa_vad_speech_pcm(
+    pcm_bytes: bytes,
+    *,
+    biometric_dir: Path | None = None,
+    sample_rate: int = 16000,
+) -> bytes | None:
+    """Return Silero-confirmed human-speech PCM (`b""` if non-speech), or `None` if VAD unavailable."""
+    if os.name == "nt":
+        return None
+    assets = resolve_sherpa_vad_assets(biometric_dir)
+    if assets is None:
+        return None
+    lib_dir, model_path = assets
+    cache_key = f"{lib_dir}:{model_path}"
+    with _VAD_LOCK:
+        if cache_key not in _VAD_CACHE:
+            try:
+                _VAD_CACHE[cache_key] = SherpaSileroVadGate(
+                    lib_dir=lib_dir, model_path=model_path
+                )
+            except Exception:
+                _VAD_CACHE[cache_key] = None
+        gate = _VAD_CACHE.get(cache_key)
+    if gate is None:
+        return None
+    return gate.extract_speech_pcm16(pcm_bytes, sample_rate=sample_rate)
 
 
 def extract_sherpa_speaker_embedding(
@@ -386,10 +659,13 @@ def synthesize_ha_local_tts_fallback(
 
 __all__ = [
     "SHERPA_ALLOWED_DIMS",
+    "SherpaSileroVadGate",
     "SherpaSpeakerExtractor",
     "extract_sherpa_speaker_embedding",
+    "extract_sherpa_vad_speech_pcm",
     "normalize_pcm16_loudness",
     "normalize_wav_bytes_loudness",
     "resolve_sherpa_speaker_assets",
+    "resolve_sherpa_vad_assets",
     "synthesize_ha_local_tts_fallback",
 ]

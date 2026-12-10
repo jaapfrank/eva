@@ -4647,7 +4647,7 @@ class ApplianceSetupService:
         """Resolve `('guest' | 'household_member' | 'owner', member_id)` for Stage / `/wand` turns."""
         if guest_mode_active:
             return "guest", None
-        if speaker_match is None and shared_wall:
+        if shared_wall and (not isinstance(speaker_match, Mapping) or str(speaker_match.get("status") or "").strip() != "household_voice_candidate"):
             vp_path = self._model_providers_dir() / "biometric-voiceprints.json"
             try:
                 if vp_path.is_file() and (json.loads(vp_path.read_text(encoding="utf-8")).get("profiles") or {}):
@@ -7064,9 +7064,9 @@ class ApplianceSetupService:
                     audio_pcm_b64=audio_pcm_b64,
                 )
             else:
-                speaker_match = self._observe_speaker_pcm_if_valid(audio_pcm_b64)
-                if isinstance(speaker_match, dict) and speaker_match.get("status") in {"household_voice_candidate", "unknown_voice"}:
-                    self._latest_live_speaker_match = (time.monotonic(), dict(speaker_match))
+                obs_sp = self._observe_speaker_pcm_if_valid(audio_pcm_b64)
+                if isinstance(obs_sp, dict) and obs_sp.get("status") in {"household_voice_candidate", "unknown_voice"}:
+                    speaker_match = obs_sp; self._latest_live_speaker_match = (time.monotonic(), dict(obs_sp))
         if speaker_match is None:
             hint_sp = payload.get("speaker_match")
             active_members_by_id = {
@@ -7506,9 +7506,8 @@ class ApplianceSetupService:
             and speaker_match.get("display_name")
             else owner_nm
         )
-        unknown_voice = (
-            isinstance(speaker_match, dict) and speaker_match.get("status") == "unknown_voice"
-        )
+        shared_wall_turn = "wand" in turn_channel.lower()
+        unknown_voice = (isinstance(speaker_match, dict) and speaker_match.get("status") == "unknown_voice") or (shared_wall_turn and self._resolve_living_turn_audience(speaker_match, guest_mode_active=False, shared_wall=True)[0] == "guest")
         eva_nm = snap_now["eva"]["display_name"]
         fam_members = snap_now["household"]["family_members"]
         reply_text: str | None = locals().get("self_activated_reply")
@@ -9128,8 +9127,8 @@ class ApplianceSetupService:
                     return
 
                 raw_sp_stream = payload.get("speaker_match")
-                sp_stream = dict(raw_sp_stream) if isinstance(raw_sp_stream, Mapping) else self._recent_live_speaker_match(max_age_s=28.0)
-                unknown_voice_s = isinstance(sp_stream, Mapping) and sp_stream.get("status") == "unknown_voice"
+                sp_stream = dict(raw_sp_stream) if isinstance(raw_sp_stream, Mapping) and str(raw_sp_stream.get("status") or "") in {"household_voice_candidate", "unknown_voice"} else self._recent_live_speaker_match(max_age_s=28.0)
+                unknown_voice_s = (isinstance(sp_stream, Mapping) and sp_stream.get("status") == "unknown_voice") or ("wand" in str(payload.get("channel") or "").lower() and self._resolve_living_turn_audience(sp_stream, guest_mode_active=False, shared_wall=True)[0] == "guest")
                 speaker_nm_s = (
                     str(sp_stream["display_name"])
                     if isinstance(sp_stream, Mapping) and sp_stream.get("status") == "household_voice_candidate" and sp_stream.get("display_name")
