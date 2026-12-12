@@ -219,7 +219,7 @@ def test_character_axes_synthesis_and_uniform_core_and_voice_projection(
     assert "droogkomische humor" in rich["persona_summary"]
     assert "Geen overbodige uitroeptekens" in rich["tone_guidelines"]
     assert len(rich["example_responses"]) == 3
-    assert any("19,5" in ex["eva"] for ex in rich["example_responses"])
+    assert any("zou ik hem niet afzeggen" in ex["eva"] for ex in rich["example_responses"])
 
     live_char = {
         "contract": "EvaCharacterLive/v1",
