@@ -82,3 +82,43 @@ def test_rule_edits_and_brevity_do_not_reset_profile(tmp_path: Path) -> None:
     assert "bondig" in wizard._read_household_view()["eva_profile"]["tone_guidelines"]
     wizard.handle_living_turn({"text": "Minder vaak storen."})
     assert wizard._load_character()["proactivity"] == "quiet"
+
+
+def test_long_undo_history_remains_readable_and_reversible(tmp_path: Path) -> None:
+    from eva.operations.installer_identity_storage import (
+        IdentityPackLifecycleError,
+        atomic_write_private,
+        read_private_artifact,
+    )
+
+    wizard = ApplianceSetupService(
+        workspace=tmp_path / "wizard", runtime_root=tmp_path / "runtime",
+        repo_root=Path(__file__).resolve().parents[3], dry_run_apply=True,
+        http_get_json=lambda _url: (0, None),
+    )
+    wizard.save_character({"preset_id": "warm_huisgenoot", "persona_note": "Blijf nieuwsgierig."})
+    wizard._record_living_undo("Oorspronkelijk")
+    ledger = wizard._living_undo_path()
+    entry = json.loads(ledger.read_bytes())["entries"][0]
+    entry["character"]["custom_rules"] = "é" * 1900
+    history = [{**entry, "change_id": f"previous_{i}"} for i in range(20)]
+    raw = json.dumps({"entries": history}, ensure_ascii=False).encode()
+    assert len(raw) > 65_536
+    atomic_write_private(ledger, raw)
+    change = wizard._record_living_undo("Nieuw karakter")
+    assert len(json.loads(ledger.read_bytes())["entries"]) == 20
+    wizard.save_character({"preset_id": "nuchter_direct"})
+    wizard.undo_living_change(change)
+    assert wizard._load_character()["persona_note"] == "Blijf nieuwsgierig."
+
+    other = tmp_path / "other.json"
+    atomic_write_private(other, raw)
+    with pytest.raises(IdentityPackLifecycleError):
+        read_private_artifact(other, label="different file")
+    ledger.chmod(0o644)
+    with pytest.raises(IdentityPackLifecycleError):
+        read_private_artifact(ledger, label="unsafe history")
+    ledger.chmod(0o600)
+    ledger.write_bytes(b"x" * (20 * 65_536 + 1))
+    with pytest.raises(IdentityPackLifecycleError):
+        read_private_artifact(ledger, label="oversize history")
