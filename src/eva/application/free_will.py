@@ -578,6 +578,13 @@ class SensoryDecisionWorker:
                     # caused this private review or displace its verified pages.
                     source_outcomes = tuple(value for value in source_outcomes
                         if all(value.get(key) == expected for key, expected in trigger.items()))
+                    if getattr(self._store, "private_followups_only", False) is True and not any(
+                            item.get("work_outcome", {}).get("state") in {"succeeded", "verified"}
+                            and item.get("result_sha256") for item in source_outcomes):
+                        self._store.complete(claim, FreeWillDecision(
+                            "silence", "De aanleiding voor deze terugkoppeling is niet meer beschikbaar.",
+                            0, "eva:private-result-unavailable"), now=self._current_time(now))
+                        return "silence"
                     if not source_outcomes:
                         source_outcomes = ({"work_id": trigger.get("work_id"), "status": "unavailable",
                             "reason": "original_native_outcome_no_longer_available", "verified_reads": []},)

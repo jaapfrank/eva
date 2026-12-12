@@ -104,6 +104,7 @@ class PostgresSensoryEventStore:
         initiative_principal_id: str | None = None,
         initiative_authorizer=None,
         context_reviews_only: bool = False,
+        private_followups_only: bool = False,
         household_binding=None,
         private_work_context_reader=None,
         private_review_profile: str | None = None,
@@ -155,6 +156,9 @@ class PostgresSensoryEventStore:
         self._initiative_authorizer = initiative_authorizer
         if context_reviews_only and (initiative_principal_id is None or initiative_authorizer is None):
             raise ValueError("private context reviews require the current owner mandate")
+        if private_followups_only and (not context_reviews_only or household_binding is not None):
+            raise ValueError("private follow-ups require the private owner review store")
+        self.private_followups_only = private_followups_only
         self._household_binding = household_binding
         if household_binding is not None:
             from eva.application.household_initiative import HouseholdInitiativeBinding
@@ -249,6 +253,8 @@ class PostgresSensoryEventStore:
                         and re.fullmatch(r"[0-9a-f]{64}", str(reported.get("output_sha256"))) is not None
                         and re.fullmatch(r"[0-9a-f]{64}", str(outcome.get("result_sha256"))) is not None
                     )
+                    if self.private_followups_only and not completed_result:
+                        continue  # No failed/ambiguous work, even with partial receipts.
                     if not outcome.get("verified_reads") and not completed_result:
                         continue  # An uncertain failure alone is not a new paid review.
                     # A retained completed own result can be used as historical
@@ -342,6 +348,11 @@ class PostgresSensoryEventStore:
                     return "idle"
             if (latest is not None and completion_source is None and not attention_due
                     and attention is not None and feedback_source is None and maintenance_source is None):
+                return "idle"
+            # Keep eligibility under the existing advisory lock. Neither first
+            # boot, a clock tick nor a configuration change is a follow-up.
+            if (self.private_followups_only and not attention_due
+                    and completion_source is None and feedback_source is None):
                 return "idle"
             private_capability_context = None
             review_profile = self._private_review_profile
@@ -821,7 +832,11 @@ class PostgresSensoryEventStore:
         feedback_source = claim.event.payload.get("feedback_source")
         maintenance_source = (claim.event.payload.get("maintenance_source")
             if claim.event.payload.get("review_cause") == "component_source_changed" else None)
-        if reference is None and feedback_source is None and maintenance_source is None:
+        # Retire pre-upgrade clock-only observations without a model call.
+        # Do not skip them in claim_next: an unclaimed head blocks newer work.
+        unsupported = (self.private_followups_only and reference is None
+            and feedback_source is None and claim.event.payload.get("native_completion_source") is None)
+        if not unsupported and reference is None and feedback_source is None and maintenance_source is None:
             return False
         if not self._context_reviews_only or not claim.thread_id.startswith(self._decision_prefix):
             raise ValueError("attention claim audience differs")
@@ -834,7 +849,9 @@ class PostgresSensoryEventStore:
                                else self._decision_prefix)
             connection.execute(sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                 {"key": schedule_prefix})
-            if maintenance_source is not None:
+            if unsupported:
+                cancellation_reason = "no_private_followup_source"
+            elif maintenance_source is not None:
                 if self._maintenance_review_source_current(connection, maintenance_source, now=now):
                     return False
                 cancellation_reason = "maintenance_source_or_policy_changed"
@@ -2000,7 +2017,9 @@ class PostgresSensoryEventStore:
             return {"status": "not_admitted", "reason": "owner_scope_unavailable"}
         if self._initiative_authorizer is not None:
             try:
-                self._initiative_authorizer()
+                authority = self._initiative_authorizer()
+                if self.private_followups_only and not authority[0].get("digital_work"):
+                    return {"status": "not_admitted", "reason": "digital_work_not_authorized"}
             except Exception:
                 return {"status": "not_admitted", "reason": "initiative_mandate_unavailable"}
         from eva.adapters.postgres.initiative_adoption import adopt_private_initiative

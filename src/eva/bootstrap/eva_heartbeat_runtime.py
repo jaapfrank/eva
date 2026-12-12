@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+from threading import Event
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
@@ -43,6 +44,7 @@ class EvaHeartbeatBundle:
     tool_descriptor: ConversationToolDescriptor
     tool_handler: CronjobManageConversation
     service_task: Callable[[], str]
+    private_followup_tick: Event
     escalation_dispatcher: CalmEscalationDispatcher | None = None
 
 
@@ -366,6 +368,16 @@ def build_eva_heartbeat_bundle(
         _decision, sent = dispatcher.dispatch(req)
         return sent
 
+    # Coalesce wakeups only. The idle worker owns the durable source selection,
+    # credentials and model work, never the serial transport/service thread.
+    private_followup_tick = Event()
+    house_hooks = _build_house_hooks(rt_root)
+
+    def _on_house_tick(now: datetime) -> None:
+        private_followup_tick.set()
+        if house_hooks is not None:
+            house_hooks(now)
+
     hb = EvaHeartbeatEngine(
         store,
         clock=clock,
@@ -374,7 +386,7 @@ def build_eva_heartbeat_bundle(
         agentmail_reader=mail_reader,
         agentmail_owner_principal_id=mail_owner_pid,
         calendar_reader=_build_calendar_reader(rt_root, s_dir),
-        house_hooks=_build_house_hooks(rt_root),
+        house_hooks=_on_house_tick,
     )
     register_active_heartbeat(hb)
     tool_handler = CronjobManageConversation(
@@ -406,6 +418,7 @@ def build_eva_heartbeat_bundle(
         tool_descriptor=CRONJOB_MANAGE_DESCRIPTOR,
         tool_handler=tool_handler,
         service_task=_service_task,
+        private_followup_tick=private_followup_tick,
         escalation_dispatcher=dispatcher,
     )
 
