@@ -38,6 +38,7 @@ from urllib.parse import quote
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
+from eva.application.guest_conversation import GUEST_INSTRUCTIONS, guest_session
 from eva.data_paths import model_provider_dir
 
 
@@ -582,7 +583,7 @@ def _snapshot_language(stage_snapshot: Mapping[str, Any] | None) -> LanguageProf
     snap = stage_snapshot or {}
     hh = snap.get("household") or {}
     eva = snap.get("eva") or {}
-    live_char = _load_live_character_voice_fallback()
+    live_char = {} if guest_session(snap) else _load_live_character_voice_fallback()
     raw = (
         (hh.get("language") if isinstance(hh, Mapping) else None)
         or (eva.get("language") if isinstance(eva, Mapping) else None)
@@ -594,6 +595,8 @@ def _snapshot_language(stage_snapshot: Mapping[str, Any] | None) -> LanguageProf
 
 def build_codex_v3_dutch_initial_items(stage_snapshot: Mapping[str, Any] | None = None) -> list[dict[str, str]]:
     """Anchor Codex `v3` Frameless Bidi sessions in the configured household language before live audio starts."""
+    if guest_session(stage_snapshot):
+        return [{"role": "developer", "text": _snapshot_language(stage_snapshot).lock_top}]
     hh = (stage_snapshot or {}).get("household") or {}
     owner_name = str(hh.get("owner_name") or "Jaap").strip() or "Jaap"
     lang = _snapshot_language(stage_snapshot)
@@ -626,8 +629,7 @@ _REFERENCE_RULE_NL = (
 
 def _build_recent_context_lines(stage_snapshot: Mapping[str, Any]) -> list[str]:
     """Render recent work, never conversation text from a shared Stage snapshot."""
-    hh = stage_snapshot.get("household") or {}
-    if bool(hh.get("guest_mode_active", False)):
+    if guest_session(stage_snapshot):
         return []
     body: list[str] = []
     for w in stage_snapshot.get("recent_work") or []:
@@ -655,6 +657,9 @@ def _build_recent_context_lines(stage_snapshot: Mapping[str, Any]) -> list[str]:
 
 def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     """Build Eva's full-duplex Dutch system instructions grounded in her household & connected tools."""
+    if guest_session(stage_snapshot):
+        lang = _snapshot_language(stage_snapshot)
+        return "\n".join((lang.lock_top, GUEST_INSTRUCTIONS, lang.lock_bottom))
     eva = dict(stage_snapshot.get("eva") or {})
     live_char = _load_live_character_voice_fallback()
     hh = stage_snapshot.get("household") or {}
@@ -677,7 +682,6 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         if isinstance(ex, Mapping) and str(ex.get("eva") or "").strip()
     ]
     rules = [str(r) for r in (hh.get("custom_rules") or [])[:10]]
-    guest_on = bool(hh.get("guest_mode_active", False))
 
     ha_health = str(sh.get("health_status") or "")
     ha_status = (
@@ -750,14 +754,9 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         "10. Verzin nooit zelf sensorwaarden, camerabeelden, firmwarebestanden, e-mails of apparaatstatussen: haal ze altijd echt op via je tools.",
         f"Huidige huisstatus: Home Assistant is {ha_status}. Hey Eva huiskamerspeakers in Home Assistant: {hv_status_nl}. Eva-modules AAN: {', '.join(mods_on) if mods_on else 'standaard'}; UIT: {', '.join(mods_off) if mods_off else 'geen'}. Beschikbare camera's ({len(cam_list)}): {', '.join(cam_list) if cam_list else 'nog niet ontdekt (probeer bekijk_camera_beeld gerust)'}. Gekoppelde kluis-diensten: {', '.join(vault_svcs) if vault_svcs else 'nog geen'}. Zelfgebouwde skills (direct uitvoerbaar!): {', '.join(caps) if caps else '0'}. Gezins-Kennisbank naslagitems: {', '.join(kb_items) if kb_items else '0'}.",
     ]
-    if not guest_on:
-        lines.extend(_load_owner_person_card_voice_lines())
-    if recent_vis and not guest_on:
+    lines.extend(_load_owner_person_card_voice_lines())
+    if recent_vis:
         lines.append("Recente eigen camerawaarnemingen van jou (onthoud dat je dit net zelf hebt gezien!): " + " | ".join(recent_vis))
-    if guest_on:
-        lines.append(
-            "LET OP: Visite-modus (Privéschild) staat NU AAN. Deel geen privé-agenda's of vertrouwelijke gezinszaken hardop."
-        )
     if rules:
         lines.append("Actieve huisafspraken: " + "; ".join(rules))
     lines.extend(_build_recent_context_lines(stage_snapshot))
@@ -767,6 +766,9 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
 
 def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     """Build concise Dutch instructions tailored to Codex `v3` WebRTC internal delegation."""
+    if guest_session(stage_snapshot):
+        lang = _snapshot_language(stage_snapshot)
+        return "\n".join((lang.lock_top, GUEST_INSTRUCTIONS, lang.lock_bottom))
     eva = dict(stage_snapshot.get("eva") or {})
     live_char = _load_live_character_voice_fallback()
     hh = stage_snapshot.get("household") or {}
@@ -786,7 +788,6 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         if isinstance(ex, Mapping) and str(ex.get("eva") or "").strip()
     ]
     rules = [str(r) for r in (hh.get("custom_rules") or [])[:8]]
-    guest_on = bool(hh.get("guest_mode_active", False))
 
     lang_profile = _snapshot_language(stage_snapshot)
     from datetime import UTC, datetime
@@ -824,10 +825,7 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         "FEITELIJKE RELAY IN EIGEN TOON: Blijf na een delegatie-uitkomst 100% feitelijk trouw aan wat er echt is uitgevoerd (verzin nooit extra stappen en voeg geen 'Als je wilt kan ik...' toe), maar verwoord het resultaat wel vlot en met jouw eigen persoonlijkheid en humor!",
         "BELANGRIJKE VOORLEESREGEL: Wanneer een interne commentary-instructie begint met 'Spreek exact uit:', lees dan uitsluitend die exacte Nederlandse tekst precies één keer warm en natuurlijk voor zonder iets toe te voegen, zonder te delegeren en zonder vervolgvraag — en blijf daarna stil luisteren.",
     ]
-    if not guest_on:
-        lines.extend(_load_owner_person_card_voice_lines())
-    if guest_on:
-        lines.append("LET OP: Visite-modus (Privéschild) staat AAN — deel geen privézaken of agenda's hardop.")
+    lines.extend(_load_owner_person_card_voice_lines())
     if rules:
         lines.append("Actieve huisafspraken: " + "; ".join(rules))
     lines.append(_REFERENCE_RULE_NL)
@@ -2060,7 +2058,7 @@ class RealtimeVoiceHub:
         allowed_all_voices = CODEX_V3_SUPPORTED_VOICES | {"marin", "cedar", "coral", "sage", "alloy", "shimmer"}
         safe_voice = voice if voice in allowed_all_voices else "juniper"
         instructions = build_realtime_eva_instructions(stage_snapshot)
-        tools = build_openai_realtime_tools()
+        tools = [] if guest_session(stage_snapshot) else build_openai_realtime_tools()
         # Browser getUserMedia already applies WebRTC hardware AEC + NS + AGC; stacking server-side
         # far_field NR on top clips soft laptop speech so utterances get dropped!
         nr_cfg = (
@@ -2402,7 +2400,7 @@ async def run_gemini_live_bridge(
 
     safe_voice = voice if voice in {"Aoede", "Kore", "Leda", "Puck", "Charon", "Fenrir"} else "Aoede"
     instructions = build_realtime_eva_instructions(stage_snapshot)
-    tools = build_gemini_live_tools()
+    tools = [] if guest_session(stage_snapshot) else build_gemini_live_tools()
 
     model_candidates = [
         f"models/{requested_model}" if not requested_model.startswith("models/") else requested_model,
@@ -2565,7 +2563,7 @@ async def run_gemini_live_bridge(
                         await browser_ws.send_json({"type": "turn_complete"})
 
                 tool_call = ev.get("toolCall")
-                if isinstance(tool_call, dict):
+                if tools and isinstance(tool_call, dict):
                     fn_responses = []
                     for fc in tool_call.get("functionCalls") or []:
                         if not isinstance(fc, dict):

@@ -321,3 +321,14 @@ def run_deduped_voice_core_turn(
                     recent.pop(next(iter(recent)), None)
                 recent[key] = (time.monotonic(), reply)
             wait_ev.set()
+
+
+def voice_session_snapshot(service: Any, state: Mapping[str, Any], client_id: object) -> dict[str, Any]:
+    """Resolve the audience before collecting private context for a new live session."""
+    match = service._recent_live_speaker_match(max_age_s=_DEFAULT_SHARED_VOICE_TTL_S)
+    if isinstance(match, Mapping) and _clean_client_id(match.get("client_id")) != _clean_client_id(client_id):
+        match = {"status": "unknown_voice"}
+    if service._stage_guest({"channel": "Wandscherm", "speaker_match": match}):
+        profile = state.get("profile") or {}
+        return {"household": {"guest_mode_active": True, "language": profile.get("language") or "nl-NL"}}
+    return service._fast_realtime_stage_snapshot(state)

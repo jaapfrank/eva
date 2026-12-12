@@ -51,6 +51,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 
+from eva.application.guest_conversation import GUEST_INSTRUCTIONS, guest_reply, guest_turn
 from eva.application.background_execution import background_model_output_limit, background_model_time_limit
 from eva.application.conversation import (
     ConversationActionCall,
@@ -2591,6 +2592,11 @@ class PydanticConversationModel:
             "een andere tijdzone of datum bedoelt. Neem geen huidige "
             "datum over uit oudere gesprekken of herinneringen. Geef bij een zoekopdracht "
             "de bijbehorende concrete datum mee; verzin geen andere datum.")
+        guest = guest_turn(turn) or guest_turn(memory.recall)
+        if guest:
+            if completed_action is not None or prior_actions:
+                raise ValueError("Guest conversations cannot carry action history")
+            available_actions = ()
         if turn.audience.kind == "household":
             self_context = (*self_context,
                 "Kanaalcontext: dit is een gedeeld huishoudelijk gesprek. De spreker is niet "
@@ -2638,8 +2644,8 @@ class PydanticConversationModel:
             )
         # A spoken thinking turn is delivery, not a completed memory lookup.
         # Keep the existing one-search opportunity until substantive work starts.
-        offer_memory = not receipts or all(
-            receipt.call.name == SPEAK_DESCRIPTOR.name for receipt in receipts)
+        offer_memory = not guest and (not receipts or all(
+            receipt.call.name == SPEAK_DESCRIPTOR.name for receipt in receipts))
         offer_tools = offer_memory or bool(available_actions)
         pydantic_catalog = (
             tuple(
@@ -2668,7 +2674,7 @@ class PydanticConversationModel:
         omitted = False
         local_reads_deferred = False
         while True:
-            instructions = self._instructions(
+            instructions = guest_reply(identity.maximum_reply_words) if guest else self._instructions(
                 identity, memory, selected_recent,
                 available_actions=available_actions,
                 completed_action=completed_action, self_context=self_context,
@@ -4364,6 +4370,8 @@ class PydanticConversationModel:
         completed_action: ConversationActionReceipt | None = None,
         self_context: tuple[str, ...] = (),
     ) -> str:
+        if guest_turn(memory.recall):
+            return guest_reply(identity.maximum_reply_words)
         from eva.application.human_understanding import current_person_context, person_context_fact_ids
         person_context = current_person_context(memory)
         projected_ids = person_context_fact_ids(memory, person_context)
@@ -4815,26 +4823,21 @@ def _read_live_json_cached(path: Path) -> dict[str, Any] | None:
 
 
 def _live_eva_profile_instructions(memory: PresenceMemory | None = None) -> str:
-    """Load `eva-character-live.json` + `household-head-state.json` (`eva_profile`) in <0.1ms for Core & Telegram."""
+    """Never include the private profile in a public conversation."""
+    if guest_turn(getattr(memory, "recall", None)):
+        return GUEST_INSTRUCTIONS
     mp_raw = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
     if not mp_raw:
         return ""
     mp_dir = Path(mp_raw)
-    recall = getattr(memory, "recall", None) if memory is not None else None
-    conv_id = str(getattr(recall, "conversation_id", "") or "")
-    principal_id = str(getattr(recall, "principal_id", "") or "")
-    is_guest_turn = conv_id.startswith("household:guest:") or principal_id == "guest-room-visitor"
-    try:
-        from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
+    from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
 
-        if is_guest_mode_active_in_mp_dir(mp_dir):
-            is_guest_turn = True
-    except Exception:
-        pass
+    if is_guest_mode_active_in_mp_dir(mp_dir):
+        return "Actieve gast-/visitegrens. Houd privézaken buiten gedeelde antwoorden.\n\n"
     live_char = _read_live_json_cached(mp_dir / "eva-character-live.json")
     hh_state = _read_live_json_cached(mp_dir / "household-head-state.json")
     eva_prof = hh_state.get("eva_profile") if isinstance(hh_state, dict) else None
-    if not isinstance(live_char, dict) and not isinstance(eva_prof, dict) and not is_guest_turn:
+    if not isinstance(live_char, dict) and not isinstance(eva_prof, dict):
         return ""
 
     persona = ""
@@ -4885,13 +4888,8 @@ def _live_eva_profile_instructions(memory: PresenceMemory | None = None) -> str:
         lines.append(f"- Stemkwaliteiten: {', '.join(voice_q)}")
     if examples:
         lines.append("- Concrete toonvoorbeelden (spiegel deze sfeer en ritmiek, kopieer niet letterlijk):\n" + "\n".join(examples))
-    if human_rules and not is_guest_turn:
+    if human_rules:
         lines.append("- Persoonlijke huisafspraken: " + " ; ".join(human_rules[:8]))
-    if is_guest_turn:
-        lines.append(
-            "- Actieve gast-/visitegrens: deze beurt valt onder het gasten-/privéschild; "
-            "wees gastvrij maar deel nooit privé-agenda's, persoonlijke feiten of gekoppelde systeemgegevens."
-        )
     if not lines:
         return ""
     return "Levend karakterprofiel & huisstijl:\n" + "\n".join(lines) + "\n\n"

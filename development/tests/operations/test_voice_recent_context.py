@@ -102,3 +102,27 @@ def test_realtime_prompt_normalizes_each_owner_memory_line_once(tmp_path, monkey
             guest_prompt = build(_snapshot(guest=True, with_context=False))
             clean.assert_not_called()
         assert "Fictieve klus" not in guest_prompt and "Fictieve voorkeur" not in guest_prompt
+
+
+def test_guest_voice_bootstrap_does_not_read_or_send_private_data(monkeypatch):
+    from eva.operations import appliance_realtime_voice as voice
+
+    def unexpected_read():
+        raise AssertionError("Private profile was accessed")
+
+    monkeypatch.setattr(voice, "_load_live_character_voice_fallback", unexpected_read)
+    monkeypatch.setattr(voice, "_load_owner_person_card_voice_lines", unexpected_read)
+    snap = _snapshot(guest=False, with_context=True)
+    snap["eva"] = {"tone_guidelines": "PrivateMarker", "example_responses": [{"eva": "PrivateMarker"}]}
+    snap["household"].update(owner_name="PrivateMarker", family_members=["PrivateMarker"], custom_rules=["PrivateMarker"])
+    for guest in ({"household": {**snap["household"], "guest_mode_active": True}},
+                  {"guest_mode_active": True}, {"guest_shield": {"manual_enabled": True}}):
+        data = {**snap, **guest}
+        for build in (voice.build_codex_v3_eva_instructions, voice.build_realtime_eva_instructions):
+            prompt = build(data)
+            assert "gast-/visitegrens" in prompt
+            assert "Schoolportaal" not in prompt
+            assert "PrivateMarker" not in prompt
+        primer = voice.build_codex_v3_dutch_initial_items(data)
+        assert [item["role"] for item in primer] == ["developer"]
+        assert "PrivateMarker" not in str(primer)
