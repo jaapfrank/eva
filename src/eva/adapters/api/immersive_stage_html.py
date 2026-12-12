@@ -3921,7 +3921,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
     async function startGeminiLiveWsSession(sess, ctx) {
       const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${wsProto}//${location.host}/internal/v1/appliance/living/realtime/gemini-ws?model=${encodeURIComponent(sess.model)}&voice=${encodeURIComponent(sess.voice)}`;
+      const url = `${wsProto}//${location.host}/internal/v1/appliance/living/realtime/gemini-ws?model=${encodeURIComponent(sess.model)}&voice=${encodeURIComponent(sess.voice)}&client_id=${encodeURIComponent(evaClientId)}`;
       const ws = new WebSocket(url);
       sess.ws = ws;
       let nextPlayTime = 0;

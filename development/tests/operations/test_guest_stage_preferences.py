@@ -158,3 +158,17 @@ def test_webrtc_checks_audience_before_building_household_context(wizard, monkey
     snapshot, = seen
     assert snapshot["household"]["guest_mode_active"]
     assert "fixture" not in repr(snapshot)
+
+
+@pytest.mark.parametrize("member,private", [("owner-test", True), ("child-test", False), ("", False)])
+def test_shared_voice_only_loads_personal_profile_for_matched_owner(wizard, monkeypatch, member, private):
+    from eva.operations.voice_speaker_routing import voice_session_snapshot
+
+    match = {"status": "household_voice_candidate", "member_id": member, "client_id": "display_1"} if member else None
+    monkeypatch.setattr(wizard, "_recent_live_speaker_match", lambda **_: match)
+    monkeypatch.setattr(wizard, "_fast_realtime_stage_snapshot", lambda state: {"private": True})
+    snap = voice_session_snapshot(wizard, wizard._load_state(), "display_1")
+    assert bool(snap.get("private")) is private
+    if private:
+        wizard.set_guest_mode(enabled=True)
+        assert not voice_session_snapshot(wizard, wizard._load_state(), "display_1").get("private")

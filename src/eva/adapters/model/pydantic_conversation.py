@@ -4833,7 +4833,7 @@ def _live_eva_profile_instructions(memory: PresenceMemory | None = None) -> str:
     from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
 
     if is_guest_mode_active_in_mp_dir(mp_dir):
-        return "Actieve gast-/visitegrens. Houd privézaken buiten gedeelde antwoorden.\n\n"
+        return "Actieve gast-/visitegrens. Karakterkern: warm, nieuwsgierig en discreet. Houd privézaken buiten gedeelde antwoorden.\n\n"
     live_char = _read_live_json_cached(mp_dir / "eva-character-live.json")
     hh_state = _read_live_json_cached(mp_dir / "household-head-state.json")
     eva_prof = hh_state.get("eva_profile") if isinstance(hh_state, dict) else None

@@ -8083,7 +8083,7 @@ class ApplianceSetupService:
                     "ha_auto_configured": bool(state["modules"]["voice"].get("ha_auto_configured", False)),
                 },
             },
-            "recent_camera_observations": self._recent_camera_observations(limit=4),
+            "recent_camera_observations": [] if state.get("guest_mode_active") else self._recent_camera_observations(limit=4),
             "integrations": {
                 "services": hub.list_services(),
                 "capabilities": hub.list_capabilities(),
@@ -8091,7 +8091,7 @@ class ApplianceSetupService:
             },
             # Only Core reads conversation text under the admitted turn.
             "recent_turns": [],
-            "recent_work": self._recent_voice_work(max_items=2),
+            "recent_work": [] if state.get("guest_mode_active") else self._recent_voice_work(max_items=2),
         }
 
     def _recent_voice_work(self, *, max_items: int) -> list[dict[str, Any]]:
@@ -8428,7 +8428,7 @@ class ApplianceSetupService:
             eff_model = "gemini-3.8-live"
         eff_voice = voice or str(rt_cfg.get("voice") or "Aoede")
         from eva.operations.voice_speaker_routing import voice_session_snapshot
-        snap = await asyncio.to_thread(voice_session_snapshot, self, state, None)
+        snap = await asyncio.to_thread(voice_session_snapshot, self, state, websocket.query_params.get("client_id"))
         gem_key = await asyncio.to_thread(self._find_realtime_api_key, "gemini")
         await run_gemini_live_bridge(
             browser_ws=websocket,
