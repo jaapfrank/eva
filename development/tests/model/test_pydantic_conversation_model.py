@@ -2092,7 +2092,7 @@ def test_guest_request_has_only_public_context_and_no_tools(tmp_path, monkeypatc
     )
     assert result.text == "Hoi!"
     request, = scripted.captures
-    assert "gast-/visitegrens" in request.instructions
+    assert request.instructions and "gast-/visitegrens" in request.instructions
     assert "Dag Eva" in str(request.messages)
     assert "PrivateMarker" not in repr(request)
     assert not request.offered_tool_names

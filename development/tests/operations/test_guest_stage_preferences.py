@@ -25,7 +25,7 @@ def wizard(tmp_path, monkeypatch):
     return service
 
 
-def _guest_payload(wizard, guest):
+def _guest_payload(wizard, guest) -> dict[str, object]:
     if guest == "wall":
         path = wizard._model_providers_dir() / "biometric-voiceprints.json"
         path.write_text(json.dumps({"profiles": {"owner-test": {"samples": 1}}}), encoding="utf-8")
