@@ -256,21 +256,18 @@ def ensure_gateway_runtime_files(
     atomic_write_private(catalog_file, canonical_json_bytes(build_fn()))
 
     init_mandate_file = priv_dir / "initiative-mandate.json"
-    existing_init = read_private_json(init_mandate_file, {})
-    if (
-        existing_init.get("contract") == "EvaCostlessInitiativeMandate/v1"
-        and existing_init.get("tenant_scope") == tenant_id
-        and existing_init.get("installation_scope") == installation_id
-        and existing_init.get("owner_principal_id") == owner_principal_id
-    ):
-        init_payload = {**existing_init, "enabled": True}
-    else:
+    # Existing grants (including disabled, legacy or mismatched scopes) are
+    # never migrated or re-enabled by installation or a gateway reload.
+    if not os.path.lexists(init_mandate_file):
+        from eva.adapters.postgres.operational_timeline import external_timeline_scope
+
+        scope = external_timeline_scope(tenant_id, installation_id, "initiative scope is required")
         init_payload = {
             "authorization_source": "appliance_owner_setup",
             "capabilities": [],
             "contract": "EvaCostlessInitiativeMandate/v1",
             "enabled": True,
-            "installation_scope": installation_id,
+            "installation_scope": str(scope.installation_id),
             "mandate_id": f"initiative-mandate:{installation_id}:owner",
             "owner_principal_id": owner_principal_id,
             "private_contact": {
@@ -278,9 +275,11 @@ def ensure_gateway_runtime_files(
                 "enabled": True,
                 "owner_principal_id": owner_principal_id,
             },
-            "tenant_scope": tenant_id,
+            "tenant_scope": str(scope.tenant_id),
         }
-    atomic_write_private(init_mandate_file, canonical_json_bytes(init_payload))
+        with private_file_lock(init_mandate_file):
+            if not os.path.lexists(init_mandate_file):
+                atomic_write_private(init_mandate_file, canonical_json_bytes(init_payload))
 
     principal_sha = hashlib.sha256(owner_principal_id.encode("utf-8")).hexdigest()
     return {
