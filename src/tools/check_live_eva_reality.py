@@ -373,7 +373,11 @@ def _recent_core_failure_events() -> int | None:
     )
     if rc != 0 or error or not output:
         return None
+    return _count_core_failures(output)
 
+
+def _count_core_failures(output: str) -> int | None:
+    """Count failures in `journalctl --output=json`; `None` when entries are unreadable."""
     failures = 0
     for line in output.splitlines():
         try:
@@ -381,6 +385,10 @@ def _recent_core_failure_events() -> int | None:
         except ValueError:
             return None
         message = entry.get("MESSAGE") if isinstance(entry, dict) else None
+        if isinstance(entry, dict) and "MESSAGE" in entry and message is None:
+            continue  # empty stdout line (e.g. at service stop): no failure evidence, not unreadable
+        if isinstance(message, list) and all(isinstance(b, int) and 0 <= b < 256 for b in message):
+            message = bytes(message).decode("utf-8", errors="replace")  # journald binary-safe encoding
         if not isinstance(message, str):
             return None
         text = re.sub(r"^(?:WARNING|ERROR|CRITICAL):eva[\w.]*:", "", message)

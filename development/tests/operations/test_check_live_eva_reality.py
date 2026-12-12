@@ -214,6 +214,22 @@ def test_brain_gate_counts_structured_core_failures_and_not_mentions(tmp_path: P
     assert healthy_gate["metrics"]["core_failure_events_15m"] == 0
 
 
+def test_empty_stdout_line_and_binary_encoded_message_do_not_make_the_journal_unknown(tmp_path: Path) -> None:
+    repo, runtime = _brain_fixture(tmp_path)
+    blank_line = json.dumps({"MESSAGE": None, "_PID": "843"})  # journald encodes an empty line as null
+    colored = json.dumps({"MESSAGE": list("INFO: klaar".encode("utf-8"))})  # journald binary-safe encoding
+    failure = json.dumps({"MESSAGE": list(b'ERROR:eva.adapters.api:{"event":"conversation_http_failure"}')})
+    with mock.patch.object(mod, "_run", return_value=(0, "\n".join([blank_line, colored]), "")):
+        gate = mod.check_brain_and_persona(repo, runtime)
+    assert gate["ok"] and gate["metrics"]["core_failure_events_15m"] == 0
+    with mock.patch.object(mod, "_run", return_value=(0, "\n".join([blank_line, failure]), "")):
+        assert mod.check_brain_and_persona(repo, runtime)["metrics"]["core_failure_events_15m"] == 1
+    # A missing MESSAGE key or an unsupported type is still unreadable evidence, never a clean zero
+    for bad in (json.dumps({"_PID": "1"}), json.dumps({"MESSAGE": 7})):
+        with mock.patch.object(mod, "_run", return_value=(0, bad, "")):
+            assert mod.check_brain_and_persona(repo, runtime)["metrics"]["core_failure_events_15m"] is None
+
+
 def test_proactive_budget_reports_missing_or_invalid_metering_without_false_green(tmp_path: Path) -> None:
     rt = tmp_path / "rt"
     (rt / "private").mkdir(parents=True)
