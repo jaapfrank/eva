@@ -312,7 +312,7 @@ def _pitch_correlations_python(seg: tuple[int, ...]) -> list[float]:
     return corrs
 
 
-def extract_pcm16_voiceprint(pcm_bytes: bytes) -> tuple[tuple[float, ...], dict[str, Any]]:
+def extract_pcm16_voiceprint(pcm_bytes: bytes | bytearray) -> tuple[tuple[float, ...], dict[str, Any]]:
     """Extract a gain-invariant 64-D Mel-cepstral + prosodic voiceprint from 16 kHz mono s16le PCM."""
     if not isinstance(pcm_bytes, (bytes, bytearray)) or len(pcm_bytes) < 6400:
         raise ValueError("Spraakfragment is te kort (minimaal 0,2s 16 kHz PCM vereist)")
