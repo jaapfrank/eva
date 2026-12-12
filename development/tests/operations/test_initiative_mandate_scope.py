@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import create_engine
 
 from eva.adapters.postgres.initiative_execution import InitiativeMandateDenied
+from eva.adapters.postgres.operational_timeline import TimelineScope
 from eva.adapters.postgres.owner_initiatives import PostgresOwnerInitiatives
 from eva.bootstrap.native_initiative_work import configured_initiative_authority
 from eva.operations.mcp_plugins.common import ensure_gateway_runtime_files
@@ -21,7 +22,8 @@ def provision(tmp_path, monkeypatch):
     path = Path(env["EVA_INITIATIVE_MANDATE_FILE"])
     monkeypatch.setenv("EVA_INITIATIVE_MANDATE_FILE", str(path))
     engine = create_engine("postgresql+psycopg://", creator=lambda: pytest.fail("No database access"))
-    store = PostgresOwnerInitiatives(engine, **ids, owner=owner, binding=None, authority_scope=None)
+    store = PostgresOwnerInitiatives(engine, **ids, owner=owner, binding=UUID(int=1),
+                                     authority_scope=TimelineScope(UUID(int=2), UUID(int=3)))
     return path, configured_initiative_authority(store)
 
 

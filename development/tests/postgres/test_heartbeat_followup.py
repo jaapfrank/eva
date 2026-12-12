@@ -52,7 +52,10 @@ def reviews(auth, old, **kw):
 
 
 def finish(store, at=NOW, choice=None, proposal=None):
-    claim = store.mark_model_started(store.claim_next(now=at), now=at)
+    pending = store.claim_next(now=at)
+    assert pending is not None
+    claim = store.mark_model_started(pending, now=at)
+    assert claim is not None
     store.complete(claim, FreeWillDecision("silence", "Context", 0, "test",
         next_attention=choice, initiative=proposal), now=at)
     return claim
