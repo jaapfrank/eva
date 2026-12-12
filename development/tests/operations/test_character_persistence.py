@@ -47,6 +47,13 @@ def test_save_reload_and_undo_preserve_personal_tone(
 @pytest.mark.parametrize("remark", [
     "Het was gezellig.", "Die film had droge humor.", "Gezellig!",
     "Doe de verwarming iets warmer.", "Wees niet speelser.",
+    "Ik ga morgen samen met Sam wandelen.", "Mijn dochter Noor is op bezoek.",
+    "Ik ben Sam tegengekomen.", "Ik noem je een voorbeeld.", "Mijn hond heet voortaan Boris.",
+    "Ik ga voortaan op de fiets naar kantoor.", "Doordeweeks werk ik thuis.",
+    "Na 21:00 uur kom ik terug.", "Op zondag wandel ik graag.", "Afspraak met de tandarts.",
+    "Doe iets warmer.", "Iets warmer.", "Kun je iets warmer praten?",
+    "Wees gezellig met de visite.", "Gebruik droge humor in dat ene gedicht.",
+    "Onthoud dat ik van plek wissel.", "Ik wil graag dat je een recept zoekt.",
 ])
 def test_casual_remark_does_not_change_personality(remark: str) -> None:
     from eva.application.living_onboarding import (
@@ -55,7 +62,63 @@ def test_casual_remark_does_not_change_personality(remark: str) -> None:
     )
 
     assert detect_living_intent(remark)["kind"] == "none"
-    assert parse_awakening_utterance(remark, current_owner="Ada", current_eva_name="Eva")["preset_hint"] is None
+    parsed = parse_awakening_utterance(remark, current_owner="Ada", current_eva_name="Eva")
+    assert not any(parsed.values())
+
+
+def test_explicit_introductions_and_preference_commands_still_work() -> None:
+    from eva.application.living_onboarding import detect_living_intent, parse_awakening_utterance
+
+    intro = parse_awakening_utterance("Hoi Eva! Ik ben Ada en ik woon hier samen met mijn dochter Noor en Sam.")
+    assert intro["owner_name"] == "Ada" and intro["family_members"] == ["Noor", "Sam"]
+    assert parse_awakening_utterance("Eva, noem jezelf Iris.")["eva_name"] == "Iris"
+    assert detect_living_intent("Kun je voortaan bondiger antwoorden?")["kind"] == "tone_preference"
+    assert detect_living_intent("Spreek iets warmer.")["preset_hint"] == "warm_huisgenoot"
+    assert detect_living_intent("Na 21:00 uur alleen storen als het dringend is.")["kind"] == "household_rule"
+    assert detect_living_intent("Onthoud als afspraak dat de deurbel na negen stil is.")["kind"] == "household_rule"
+    assert detect_living_intent("Gebruik voortaan drie korte actiepunten.")["kind"] == "household_rule"
+
+
+def test_paired_conversation_preserves_profile_until_explicit_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from eva.adapters.api.appliance_wizard import create_appliance_wizard_app
+
+    wizard = ApplianceSetupService(
+        workspace=tmp_path / "wizard", runtime_root=tmp_path / "runtime",
+        repo_root=Path(__file__).resolve().parents[3], dry_run_apply=True,
+        codex_auth_file=tmp_path / "codex" / "auth.json", http_get_json=lambda _url: (0, None),
+    )
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(wizard._model_providers_dir()))
+    wizard.save_character({"preset_id": "nuchter_direct", "persona_note": "Geef je mening."})
+    client = TestClient(
+        create_appliance_wizard_app(wizard),
+        headers={"host": "127.0.0.1:8765", "origin": "http://127.0.0.1:8765"},
+        client=("127.0.0.1", 51000),
+    )
+    assert client.post("/internal/v1/appliance/pair", json={"code": wizard.initial_pairing_code()}).status_code == 204
+
+    def turn(text: str) -> dict:
+        response = client.post("/internal/v1/appliance/living/turn", json={"text": text})
+        assert response.status_code == 200
+        return response.json()
+
+    turn("Hoi Eva! Ik ben Ada en ik woon hier samen met mijn dochter Noor.")
+    before = wizard._load_state()["profile"]
+    assert before["owner_name"] == "Ada" and "Noor" in before["family_members"]
+    character = wizard._load_character()
+    for remark in (
+        "Ik ga morgen samen met Sam wandelen.", "Ik noem je een voorbeeld.",
+        "Ik ga voortaan op de fiets naar kantoor.", "Iets warmer.",
+    ):
+        assert not turn(remark)["applied_changes"]
+    assert wizard._load_state()["profile"] == before
+    assert wizard._load_character() == character
+    change = turn("Huisregel: laat de deurbel na negen uur stil.")
+    assert any(item["kind"] == "household_rule" for item in change["applied_changes"])
+    assert "deurbel" in wizard._load_character()["custom_rules"]
 
 
 def test_rule_edits_and_brevity_do_not_reset_profile(tmp_path: Path) -> None:
