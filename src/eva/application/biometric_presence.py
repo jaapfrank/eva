@@ -298,6 +298,20 @@ def extract_ecapa192_onnx_if_available(pcm_bytes: bytes) -> tuple[float, ...] | 
     return None
 
 
+def _pitch_correlations_python(seg: tuple[int, ...]) -> list[float]:
+    """Normalized autocorrelation for lags 44 through 222 at 16 kHz."""
+    corr_win = 256
+    norm0 = sum(float(s) * float(s) for s in seg[:corr_win])
+    if norm0 <= 1.0:
+        return [0.0] * (222 - 44 + 1)
+    corrs = []
+    for lag in range(44, 223):
+        norm_lag = sum(float(seg[i + lag]) * float(seg[i + lag]) for i in range(corr_win))
+        denom = math.sqrt(norm0 * max(norm_lag, 1.0))
+        corrs.append(sum(float(seg[i]) * float(seg[i + lag]) for i in range(corr_win)) / denom)
+    return corrs
+
+
 def extract_pcm16_voiceprint(pcm_bytes: bytes) -> tuple[tuple[float, ...], dict[str, Any]]:
     """Extract a gain-invariant 64-D Mel-cepstral + prosodic voiceprint from 16 kHz mono s16le PCM."""
     if not isinstance(pcm_bytes, (bytes, bytearray)) or len(pcm_bytes) < 6400:
@@ -305,12 +319,13 @@ def extract_pcm16_voiceprint(pcm_bytes: bytes) -> tuple[tuple[float, ...], dict[
     if len(pcm_bytes) > MAX_PCM_BYTES or len(pcm_bytes) % 2 != 0:
         raise ValueError("Ongeldige PCM-framegrootte voor lokale stemanalyse")
 
+    pcm_bytes = bytes(pcm_bytes)
     sample_count = len(pcm_bytes) // 2
     samples = struct.unpack(f"<{sample_count}h", pcm_bytes)
 
     # Frame-level voiced speech selection (reject silence / clicks)
     mfcc_frames: list[tuple[float, ...]] = []
-    pitch_lags: list[float] = []
+    voiced_offsets: list[int] = []
     spectral_tilts: list[float] = []
     rms_values: list[float] = []
 
@@ -353,40 +368,40 @@ def extract_pcm16_voiceprint(pcm_bytes: bytes) -> tuple[tuple[float, ...], dict[
         high_band = sum(centered_mel[16:]) / 8.0
         spectral_tilts.append(low_band - high_band)
 
-        # Normalized autocorrelation in human F0 range (72 Hz .. 360 Hz -> lag 44 .. 222 at 16 kHz)
-        # with parabolic sub-sample peak interpolation for accurate gender/pitch separation.
-        corr_win = 256
-        norm0 = sum(float(s) * float(s) for s in seg[:corr_win])
-        if norm0 > 1.0:
-            corrs: list[float] = [0.0] * 225
-            best_corr = 0.0
-            best_lag = 100
-            for lag in range(44, 223):
-                norm_lag = sum(float(seg[i + lag]) * float(seg[i + lag]) for i in range(corr_win))
-                denom = math.sqrt(norm0 * max(norm_lag, 1.0))
-                corr = sum(float(seg[i]) * float(seg[i + lag]) for i in range(corr_win)) / denom
-                corrs[lag] = corr
-                if corr > best_corr:
-                    best_corr = corr
-                    best_lag = lag
-            # Sub-harmonic octave check: if 2*best_lag has nearly equal correlation, true F0 is the lower pitch
-            double_lag = best_lag * 2
-            if double_lag <= 222 and corrs[double_lag] >= best_corr * 0.88:
-                best_lag = double_lag
-                best_corr = corrs[double_lag]
-            if best_corr >= 0.45:
-                interp_lag = float(best_lag)
-                if 45 <= best_lag <= 221:
-                    c_l, c_0, c_r = corrs[best_lag - 1], corrs[best_lag], corrs[best_lag + 1]
-                    denom_p = c_l - 2.0 * c_0 + c_r
-                    if abs(denom_p) > 1e-6:
-                        delta_p = max(-0.5, min(0.5, 0.5 * (c_l - c_r) / denom_p))
-                        interp_lag = best_lag + delta_p
-                pitch_lags.append(PCM_SAMPLE_RATE / interp_lag)
+        voiced_offsets.append(offset)
 
     voiced_count = len(mfcc_frames)
     if voiced_count < 8:
         raise ValueError("Onvoldoende stemgeluid gedetecteerd in audiofragment")
+
+    # Send the selected windows in their original order in one call per clip.
+    from eva.operations.native_rust_bridge import native_pitch_correlations_512
+
+    frames = b"".join(pcm_bytes[2 * i : 2 * (i + FFT_SIZE)] for i in voiced_offsets)
+    batch = native_pitch_correlations_512(frames)
+    pitch_lags: list[float] = []
+    for frame, offset in enumerate(voiced_offsets):
+        row = (
+            batch[frame] if batch is not None
+            else _pitch_correlations_python(samples[offset : offset + FFT_SIZE])
+        )
+        corrs = [0.0] * 44 + row
+        best_lag = max(range(44, 223), key=corrs.__getitem__)
+        best_corr = corrs[best_lag]
+        # Sub-harmonic octave check: if 2*best_lag has nearly equal correlation, true F0 is the lower pitch
+        double_lag = best_lag * 2
+        if double_lag <= 222 and corrs[double_lag] >= best_corr * 0.88:
+            best_lag = double_lag
+            best_corr = corrs[double_lag]
+        if best_corr >= 0.45:
+            interp_lag = float(best_lag)
+            if 45 <= best_lag <= 221:
+                c_l, c_0, c_r = corrs[best_lag - 1], corrs[best_lag], corrs[best_lag + 1]
+                denom_p = c_l - 2.0 * c_0 + c_r
+                if abs(denom_p) > 1e-6:
+                    delta_p = max(-0.5, min(0.5, 0.5 * (c_l - c_r) / denom_p))
+                    interp_lag = best_lag + delta_p
+            pitch_lags.append(PCM_SAMPLE_RATE / interp_lag)
 
     # Build 64-D feature vector:
     # [0..15]: mean MFCC c1..c16
