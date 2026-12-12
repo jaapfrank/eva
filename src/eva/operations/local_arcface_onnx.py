@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import threading
+import time
 from typing import Any
 
 from eva.data_paths import runtime_data_dir
@@ -30,6 +31,24 @@ _VERIFIED_HASH_CACHE: dict[tuple[str, int, int], str] = {}
 _ENGINE_LOCK = threading.Lock()
 _SHARED_ENGINE: LocalArcFaceEngine | None = None
 _SHARED_ENGINE_KEY: str = ""
+_RELEASE_TIMER: threading.Timer | None = None
+
+
+def _idle_release_seconds() -> float:
+    """Seconds without a face request before the ~450 MB ONNX engine is released (default 120)."""
+    try:
+        return max(1.0, float(os.environ.get("EVA_FACE_ENGINE_IDLE_S", "120")))
+    except ValueError:
+        return 120.0
+
+
+def _trim_native_heap() -> None:
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 
 def _sha256_file(path: Path) -> str:
@@ -106,6 +125,9 @@ def _bbox_iou(box_a: Any, box_b: Any) -> float:
 class LocalArcFaceEngine:
     """Pure `onnxruntime` + `numpy` + `Pillow` CPU SCRFD + ArcFace extractor."""
 
+    busy: int = 0
+    last_used: float = 0.0
+
     def __init__(self, models: dict[str, Path]) -> None:
         import onnxruntime as ort  # type: ignore[import-not-found]
 
@@ -114,6 +136,9 @@ class LocalArcFaceEngine:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 2
         opts.inter_op_num_threads = 1
+        # Event-driven camera reflex: no retained CPU arena / memory pattern (keeps idle RSS low).
+        opts.enable_cpu_mem_arena = False
+        opts.enable_mem_pattern = False
         self._det = ort.InferenceSession(
             str(models["det_10g.onnx"]), sess_options=opts, providers=["CPUExecutionProvider"]
         )
@@ -124,6 +149,8 @@ class LocalArcFaceEngine:
         self._det_outs = [o.name for o in self._det.get_outputs()]
         self._rec_in = self._rec.get_inputs()[0].name
         self._infer_lock = threading.Lock()
+        self.busy = 0
+        self.last_used = time.monotonic()
 
     def _detect_on_pil(
         self,
@@ -203,6 +230,18 @@ class LocalArcFaceEngine:
     def extract_faces(
         self, image_bytes: bytes, *, det_thresh: float = 0.50, max_faces: int = 8
     ) -> list[dict[str, Any]]:
+        with _ENGINE_LOCK:
+            self.busy += 1
+        try:
+            return self._extract_faces_impl(image_bytes, det_thresh=det_thresh, max_faces=max_faces)
+        finally:
+            with _ENGINE_LOCK:
+                self.busy -= 1
+                self.last_used = time.monotonic()
+
+    def _extract_faces_impl(
+        self, image_bytes: bytes, *, det_thresh: float = 0.50, max_faces: int = 8
+    ) -> list[dict[str, Any]]:
         if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
             raise ValueError("Afbeelding ontbreekt of is groter dan 6 MB")
         import numpy as _np  # type: ignore[import-not-found]
@@ -222,7 +261,7 @@ class LocalArcFaceEngine:
             except Exception as exc:
                 raise ValueError("Afbeelding kon niet worden gedecodeerd") from exc
             orig_w, orig_h = pil_rgb.size
-            full_arr = np.asarray(pil_rgb, dtype=np.float32)
+            full_arr = np.asarray(pil_rgb)  # uint8: a 4K float32 copy would cost ~100 MB
 
         highres = max(orig_w, orig_h) >= 1600
         detections = self._detect_on_pil(pil_rgb, det_thresh=det_thresh, max_faces=max_faces, np=np, image_cls=Image)
@@ -312,7 +351,7 @@ class LocalArcFaceEngine:
             norm = float(np.linalg.norm(emb_raw))
             if not math.isfinite(norm) or norm <= 1e-6 or emb_raw.shape[0] != 512:
                 continue
-            crop_gray = full_arr[y1:y2, x1:x2].mean(axis=2)
+            crop_gray = full_arr[y1:y2, x1:x2].astype(np.float32).mean(axis=2)
             sharpness = (
                 max(0.15, min(1.0, float((np.abs(crop_gray[:, 1:] - crop_gray[:, :-1]).mean() + np.abs(crop_gray[1:, :] - crop_gray[:-1, :]).mean()) / 22.0)))
                 if crop_gray.shape[0] >= 4 and crop_gray.shape[1] >= 4
@@ -333,8 +372,35 @@ class LocalArcFaceEngine:
         return out_faces
 
 
+def _release_if_idle() -> None:
+    """Drop the shared engine after the idle window so Core RSS returns to its resting size."""
+    global _SHARED_ENGINE, _SHARED_ENGINE_KEY, _RELEASE_TIMER
+    released = False
+    with _ENGINE_LOCK:
+        eng = _SHARED_ENGINE
+        _RELEASE_TIMER = None
+        if eng is None:
+            return
+        left = _idle_release_seconds() - (time.monotonic() - eng.last_used)
+        if eng.busy > 0 or left > 0:
+            _RELEASE_TIMER = threading.Timer(
+                max(1.0, left) if eng.busy == 0 else min(5.0, _idle_release_seconds()), _release_if_idle
+            )
+            _RELEASE_TIMER.daemon = True
+            _RELEASE_TIMER.start()
+            return
+        _SHARED_ENGINE, _SHARED_ENGINE_KEY = None, ""
+        released = True
+    if released:
+        del eng
+        import gc
+
+        gc.collect()
+        _trim_native_heap()
+
+
 def get_shared_arcface_engine(model_root: Path | str | None = None) -> LocalArcFaceEngine | None:
-    global _SHARED_ENGINE, _SHARED_ENGINE_KEY
+    global _SHARED_ENGINE, _SHARED_ENGINE_KEY, _RELEASE_TIMER
     models = resolve_pinned_buffalo_models(model_root)
     if models is None:
         return None
@@ -347,6 +413,12 @@ def get_shared_arcface_engine(model_root: Path | str | None = None) -> LocalArcF
             except Exception:
                 _SHARED_ENGINE = None
                 _SHARED_ENGINE_KEY = ""
+        if _SHARED_ENGINE is not None:
+            _SHARED_ENGINE.last_used = time.monotonic()
+            if _RELEASE_TIMER is None:
+                _RELEASE_TIMER = threading.Timer(_idle_release_seconds(), _release_if_idle)
+                _RELEASE_TIMER.daemon = True
+                _RELEASE_TIMER.start()
         return _SHARED_ENGINE
 
 
