@@ -9,7 +9,6 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
-
 LivingIntentKind = Literal[
     "none",
     "guest_mode_on",
@@ -108,9 +107,30 @@ _TONE_CUES: tuple[tuple[re.Pattern[str], str, str | None], ...] = (
     (
         re.compile(r"\b(?:rustig\s+op\s+de\s+achtergrond|minder\s+vaak\s+storen|alleen\s+als\s+ik\s+iets\s+vraag)\b", re.IGNORECASE),
         "Blijf rustig op de achtergrond en onderbreek alleen wanneer het echt nodig is.",
-        "stille_regelaar",
+        "kalm_zorgvuldig",
     ),
 )
+
+# Casual remarks such as "Het was gezellig" must not rewrite a persistent profile.
+_TONE_REQUEST = re.compile(
+    r"^(?:eva[,! ]+)?(?:wil je |kun je |kan je |zou je )?(?:voortaan |graag )?"
+    r"(?:praat|spreek|antwoord|reageer|wees|doe|gebruik|klink|word|blijf|mag je|je mag|ik wil dat je)\s+"
+    r"(?:(?:maar|wel|eens|graag|voortaan|wat|een beetje|iets|veel|meer)\s+)*$",
+    re.IGNORECASE,
+)
+
+
+def _tone_requested(sample: str, pattern: re.Pattern[str]) -> bool:
+    text = sample.strip(" .!?")
+    cue = pattern.search(text)
+    if not cue:
+        return False
+    if _TONE_REQUEST.fullmatch(text[:cue.start()]):
+        return True
+    # Also accept short direct preferences, excluding ambiguous casual remarks.
+    short = re.sub(r"^(?:eva[, ]+)?(?:graag |voortaan )?", "", text, flags=re.IGNORECASE)
+    return bool(pattern.fullmatch(short)) and short.casefold() not in {"gezellig", "lekker droog"}
+
 
 _RULE_TRIGGERS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^(?:eva[,:\s]+)?(?:nieuwe\s+)?(?:huisafspraak|huisregel|afspraak)\s*[:\-]?\s*(.+)$", re.IGNORECASE),
@@ -194,7 +214,7 @@ def parse_awakening_utterance(
     result["family_members"] = fam_found[:8]
 
     for pattern, tone_line, preset_id in _TONE_CUES:
-        if pattern.search(sample):
+        if _tone_requested(sample, pattern):
             result["tone_guideline"] = tone_line
             if preset_id:
                 result["preset_hint"] = preset_id
@@ -234,6 +254,16 @@ def detect_living_intent(text: str) -> dict[str, Any]:
     # Avoid treating pure questions ("Kun je ...?") as permanent household rules unless "voortaan" is present
     is_question = sample.endswith("?") and "voortaan" not in sample.lower()
     if not is_question:
+        for pattern, tone_line, preset_id in _TONE_CUES:
+            if _tone_requested(sample, pattern):
+                return {
+                    "kind": "tone_preference",
+                    "tone_guideline": tone_line,
+                    "preset_hint": preset_id,
+                    "title": "Spreekstijl & karakter bijgesteld",
+                    "summary": tone_line,
+                }
+
         for pat in _RULE_TRIGGERS:
             m = pat.match(sample)
             if m:
@@ -245,16 +275,6 @@ def detect_living_intent(text: str) -> dict[str, Any]:
                         "title": "Nieuwe huisafspraak vastgelegd",
                         "summary": rule_txt,
                     }
-
-        for pattern, tone_line, preset_id in _TONE_CUES:
-            if pattern.search(sample):
-                return {
-                    "kind": "tone_preference",
-                    "tone_guideline": tone_line,
-                    "preset_hint": preset_id,
-                    "title": "Spreekstijl & karakter bijgesteld",
-                    "summary": tone_line,
-                }
 
     return {"kind": "none"}
 
