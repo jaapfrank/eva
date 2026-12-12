@@ -6503,28 +6503,18 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     let draftCharAxes = null;
     function computeClientPreviewExamples(ownerName, axes) {
       const ow = ownerName || 'huisgenoot';
-      const hm = axes.humour_style || 'subtiel_warm';
-      const br = axes.brevity || 'vlot_natuurlijk';
-      const op = axes.opinion || 'meedenkend';
-      let morning = `Goedemorgen ${ow}! Het is fris buiten, maar binnen staat de verwarming al lekker aan en je ochtend is nog rustig.`;
-      let evening = 'Zal ik wat makkelijks meedenken voor het eten vanavond? We hebben nog genoeg in huis voor een snelle maaltijd.';
-      if (hm === 'droog_gevat') {
-        morning = `Goedemorgen ${ow}. Buiten 7 graden en motregen — ik heb de woonkamer alvast op 20 graden gezet, scheelt weer een ochtendhumeur.`;
-        evening = 'Het is al half zeven; als we nu nog een uur gaan koken eten we om acht uur. Zal ik iets snels van 15 minuten op het Gezinsbord zetten?';
-      } else if (hm === 'speels_plagerig') {
-        morning = `Hé ${ow}, wakker! Koffietijd lijkt me geen overbodige luxe vandaag; buiten miezert het toch, binnen is het lekker warm.`;
-        evening = 'Weer de eeuwige "wat eten we"-vraag? Ik zeg: snelle pasta, klaar in een kwartier en niemand die klaagt.';
-      }
-      let task = 'Is geregeld hoor! De lampen beneden zijn gedimd en alles staat netjes op de avondstand.';
-      if (br === 'kort_krachtig') {
-        task = 'Geregeld: tuinverlichting staat uit en het nachtslot zit erop.';
-      } else if (op === 'eigenwijs_eerlijk') {
-        task = 'Ik heb de lampen gedimd, maar de verwarming op 23 graden zetten vlak voor het slapengaan lijkt me zonde — ik heb hem op 19,5 gezet.';
-      }
+      const social = {
+        droog_gevat: `Goedemorgen ${ow}. Ik vind dat een dag best even mag wachten tot de koffie er is.`,
+        speels_plagerig: `Goedemorgen ${ow}! Daar ben je weer. Ik hoop voor je dat de dag aardig voor je begint.`
+      }[axes.humour_style] || `Goedemorgen ${ow}, fijn je te horen. Ik hoop dat je goed geslapen hebt.`;
+      const opinion = {
+        eigenwijs_eerlijk: 'Eerlijk gezegd zou ik hem niet afzeggen. Geen zin hebben is zelden een reden, en achteraf ben je er vaak blij mee. Maar jij weet beter dan ik hoe het zit.',
+        meedenkend: 'Ik snap dat. Kost het je echt energie, dan is afzeggen prima. Is het vooral opzien ertegen, dan zou ik het toch doen.'
+      }[axes.opinion] || 'Dat kan, het is jouw keuze.';
       return [
-        { scene: '☕ Ochtend in de keuken', eva: morning },
-        { scene: '🍝 Drukke avond', eva: evening },
-        { scene: '🏡 Slimme klus in huis', eva: task }
+        { scene: '☕ Gewoon gezellig praten', eva: social },
+        { scene: '💬 Eigen mening geven', eva: opinion },
+        { scene: '🤍 Even serieus luisteren', eva: `Dat vind ik vervelend om te horen, ${ow}. Ik luister, vertel maar.` }
       ];
     }
 

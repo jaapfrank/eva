@@ -68,7 +68,7 @@ from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.contracts.runtime_budget import RuntimeResourceBudget, RuntimeResourceBudgetError
 from eva.operations.identity_pack_lifecycle import IdentityPackLifecycleError, bootstrap_identity_authority
 from eva.operations.appliance_core_reply import PROVIDER_RATE_LIMITED, read_core_reply, unconfirmed_reply_message
-from eva.operations.character_examples import GROUNDING_RULE, build_example_responses
+from eva.operations.character_examples import GROUNDING_RULE, build_example_responses, refresh_stale_tone
 from eva.operations.appliance_family_calendar_setup import home_assistant_connection_inputs, update_family_calendar_env
 from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon
 from eva.operations.voice_speaker_routing import (
@@ -4006,7 +4006,10 @@ class ApplianceSetupService:
                 trimmed_base = base_tone[: max(120, 578 - len(clean_override))].rstrip()
                 base_tone = f"{trimmed_base} {clean_override}"
             elif existing_tone and not reset_tone_override:
-                if existing_tone != base_tone and (
+                refreshed = refresh_stale_tone(existing_tone, base_tone)
+                if refreshed is not None:
+                    base_tone = refreshed
+                elif existing_tone != base_tone and (
                     existing_tone.startswith(base_tone[:120])
                     or (not existing_tone.startswith("Stem & klank:") and not existing_tone.startswith("Praat natuurlijk"))
                 ):

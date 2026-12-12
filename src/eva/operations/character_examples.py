@@ -14,14 +14,14 @@ GROUNDING_RULE = (
 
 _SOCIAL = {
     "droog_gevat": "Goedemorgen {owner}. Ik vind dat een dag best even mag wachten tot de koffie er is.",
-    "speels_plagerig": "Goedemorgen {owner}! Daar is hij weer. Ik hoop voor je dat de dag aardiger is dan de wekker.",
+    "speels_plagerig": "Goedemorgen {owner}! Daar ben je weer. Ik hoop voor je dat de dag aardig voor je begint.",
 }
 _SOCIAL_DEFAULT = "Goedemorgen {owner}, fijn je te horen. Ik hoop dat je goed geslapen hebt."
 
 _OPINION = {
     "eigenwijs_eerlijk": (
         "Eerlijk gezegd zou ik hem niet afzeggen. Geen zin hebben is zelden een reden, en achteraf ben je er "
-        "meestal blij mee. Maar jij weet beter dan ik hoe het zit."
+        "vaak blij mee. Maar jij weet beter dan ik hoe het zit."
     ),
     "meedenkend": (
         "Ik snap dat. Kost het je echt energie, dan is afzeggen prima. Is het vooral opzien ertegen, "
@@ -29,6 +29,21 @@ _OPINION = {
     ),
 }
 _OPINION_DEFAULT = "Dat kan, het is jouw keuze."
+
+
+def refresh_stale_tone(existing_tone: str, base_tone: str) -> str | None:
+    """Replace a pre-#339 generated tone by the new base, keeping the owner's explicit tone cues.
+
+    Returns `None` when `existing_tone` is not a stale generated tone (already grounded, or hand-written).
+    """
+    if GROUNDING_RULE in existing_tone or not existing_tone.startswith("Stem & klank:"):
+        return None
+    from eva.application.living_onboarding import _TONE_CUES
+
+    tail = " ".join(sentence for _pattern, sentence, _preset in _TONE_CUES if sentence in existing_tone)[:180]
+    if not tail:
+        return base_tone
+    return f"{base_tone[: max(120, 578 - len(tail))].rstrip()} {tail}"
 
 
 def build_example_responses(owner_name: str, humour_style: str, opinion: str) -> list[dict[str, str]]:
