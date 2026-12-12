@@ -219,7 +219,11 @@ def test_character_axes_synthesis_and_uniform_core_and_voice_projection(
     assert "droogkomische humor" in rich["persona_summary"]
     assert "Geen overbodige uitroeptekens" in rich["tone_guidelines"]
     assert len(rich["example_responses"]) == 3
-    assert any("19,5" in ex["eva"] for ex in rich["example_responses"])
+    curious, listening, opinion = rich["example_responses"]
+    assert "?" in curious["eva"]
+    assert "?" not in listening["eva"]
+    assert "niet volplannen" in opinion["eva"]
+    assert all("ik heb" not in ex["eva"].casefold() for ex in rich["example_responses"])
 
     live_char = {
         "contract": "EvaCharacterLive/v1",
@@ -251,6 +255,7 @@ def test_character_axes_synthesis_and_uniform_core_and_voice_projection(
     assert "Geen overbodige uitroeptekens" in core_block
     assert "Stemkwaliteiten: helder, vlot, warm" in core_block
     assert "Concrete toonvoorbeelden" in core_block
+    assert all(ex["eva"] in core_block for ex in rich["example_responses"])
     assert "Na 21:00 uur alleen storen als het echt dringend is" in core_block
     # Technical operational prefixes must NOT clutter the character block
     assert "Eigen omgeving:" not in core_block
@@ -284,6 +289,8 @@ def test_character_axes_synthesis_and_uniform_core_and_voice_projection(
     assert "Karakterkern:" in v3_instr
     assert "Toon & spreekritme:" in v3_instr
     assert "Voorbeelden van jouw toon:" in v3_instr
+    for example in (curious, listening):
+        assert example["eva"] in rt_instr and example["eva"] in v3_instr
 
 
 def test_immersive_stage_character_studio_and_rules_drawer_contracts() -> None:

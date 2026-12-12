@@ -53,6 +53,7 @@ from eva.application.appliance_setup import (
     recommend_hardware_tier,
     render_character_preview,
 )
+from eva.application.character_examples import character_examples
 from eva.application.living_onboarding import (
     detect_living_intent,
     parse_awakening_utterance,
@@ -994,7 +995,7 @@ class ApplianceSetupService:
                 "opinion": "eigenwijs_eerlijk",
                 "proactivity": proactivity or "proactive",
             },
-            "stille_regelaar": {
+            "kalm_zorgvuldig": {
                 "energy": "rustig",
                 "humour_style": "subtiel_warm",
                 "brevity": "kort_krachtig",
@@ -1070,35 +1071,12 @@ class ApplianceSetupService:
             + (f" Let extra op: {clean_note}" if clean_note else "")
         )[:580]
 
-        # Concrete example responses tailored to chosen axes so models mirror the exact voice
-        if norm_axes["humour_style"] == "droog_gevat":
-            ex_morning = f"Goedemorgen {owner_name}. Buiten 7 graden en motregen — ik heb de woonkamer alvast op 20 graden gezet, scheelt weer een ochtendhumeur."
-            ex_evening = "Het is al half zeven; als we nu nog een uur gaan koken eten we om acht uur. Zal ik iets snels van 15 minuten op het Gezinsbord zetten?"
-        elif norm_axes["humour_style"] == "speels_plagerig":
-            ex_morning = f"Hé {owner_name}, wakker! Koffietijd lijkt me geen overbodige luxe vandaag; buiten miezert het toch, binnen is het lekker warm."
-            ex_evening = "Weer de eeuwige 'wat eten we'-vraag? Ik zeg: snelle pasta, klaar in een kwartier en niemand die klaagt."
-        else:
-            ex_morning = f"Goedemorgen {owner_name}! Het is fris buiten, maar binnen staat de verwarming al lekker aan en je ochtend is nog rustig."
-            ex_evening = "Zal ik wat makkelijks meedenken voor het eten vanavond? We hebben nog genoeg in huis voor een snelle maaltijd."
-
-        if norm_axes["brevity"] == "kort_krachtig":
-            ex_task = "Geregeld: tuinverlichting staat uit en het nachtslot zit erop."
-        elif norm_axes["opinion"] == "eigenwijs_eerlijk":
-            ex_task = "Ik heb de lampen gedimd, maar de verwarming op 23 graden zetten vlak voor het slapengaan lijkt me zonde — ik heb 'm op 19,5 gezet."
-        else:
-            ex_task = "Is geregeld hoor! De lampen beneden zijn gedimd en alles staat netjes op de avondstand."
-
-        examples = [
-            {"scene": "Ochtend in de keuken", "user": "Goedemorgen!", "eva": ex_morning},
-            {"scene": "Drukke avond", "user": "Ik weet echt niet wat we moeten eten…", "eva": ex_evening},
-            {"scene": "Klus in huis", "user": "Maak het beneden vast klaar voor de avond.", "eva": ex_task},
-        ]
         return {
             "personality_axes": norm_axes,
             "persona_note": clean_note,
             "persona_summary": persona_summary,
             "tone_guidelines": tone_guidelines,
-            "example_responses": examples,
+            "example_responses": character_examples(norm_axes),
         }
 
     def _write_live_character_projection(self, character: Mapping[str, Any], state: Mapping[str, Any]) -> dict[str, Any]:
@@ -1546,7 +1524,7 @@ class ApplianceSetupService:
             humour=str(payload.get("humour", "")),
         )
 
-    def save_character(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def save_character(self, payload: Mapping[str, Any], *, reset_tone_override: bool = True) -> dict[str, Any]:
         preset_id = str(payload.get("preset_id", "warm_huisgenoot")).strip()
         preset = get_character_preset(preset_id) if preset_id != "custom" else CHARACTER_PRESETS[0]
         display_name = str(payload.get("display_name", "Eva")).strip()
@@ -1699,7 +1677,7 @@ class ApplianceSetupService:
         }
         _write_json_private(self._character_path(), saved_char)
         self._write_live_character_projection(saved_char, self._load_state())
-        self._sync_household_head_settings(reset_tone_override=True)
+        self._sync_household_head_settings(reset_tone_override=reset_tone_override)
         self._refresh_core_identity_async()
         return {
             "ok": True,
@@ -4204,6 +4182,8 @@ class ApplianceSetupService:
                 "humour": str(char.get("humour", "")),
                 "voice_qualities": [str(x) for x in (char.get("voice_qualities") or [])],
                 "proactivity": str(char.get("proactivity", "balanced")),
+                "personality_axes": dict(char["personality_axes"]),
+                "persona_note": str(char.get("persona_note") or ""),
                 "custom_rules": str(char.get("custom_rules", "")),
             },
             "household_eva_profile": {
@@ -4285,17 +4265,8 @@ class ApplianceSetupService:
         char = self._load_character()
         char_custom = [r for r in remaining_user_rules if not r.startswith("Voorkeur van ")]
         self.save_character(
-            {
-                "preset_id": char.get("preset_id", "warm_huisgenoot"),
-                "display_name": char.get("display_name", "Eva"),
-                "proactivity": char.get("proactivity", "balanced"),
-                "temperament": char.get("temperament", []),
-                "humour": char.get("humour", ""),
-                "voice_qualities": char.get("voice_qualities", []),
-                "custom_rules": "\n".join(char_custom),
-            }
+            {**char, "custom_rules": "\n".join(char_custom)}, reset_tone_override=False,
         )
-        # Also remove if it was a "Voorkeur van ..." rule in HouseholdHeadSettings
         mp_dir = self._model_providers_dir()
         core_rules = [r for r in all_rules if self._is_core_safety_rule(r)]
         if os.name != "nt":
@@ -4519,7 +4490,7 @@ class ApplianceSetupService:
             "warm_huisgenoot": {"color": "#38bdf8", "accent": "#10b981", "orb": "Warm & Gezellig"},
             "nuchter_direct": {"color": "#22d3ee", "accent": "#818cf8", "orb": "Scherp & Droog"},
             "creatief_nieuwsgierig": {"color": "#c084fc", "accent": "#f472b6", "orb": "Speels & Creatief"},
-            "stille_regelaar": {"color": "#34d399", "accent": "#64748b", "orb": "Rustig op Achtergrond"},
+            "kalm_zorgvuldig": {"color": "#34d399", "accent": "#64748b", "orb": "Rustig op Achtergrond"},
         }
 
         welcomes_raw = _read_json_if_present(self._member_welcomes_path()) or {"records": []}
@@ -7141,7 +7112,7 @@ class ApplianceSetupService:
                         f"Oeh, leuk {owner_nm}! Met dit karakter daag ik jullie af en toe speels uit en kom ik met "
                         f"verrassende ideeën voor in huis{fam_bit}."
                     ),
-                    "stille_regelaar": (
+                    "kalm_zorgvuldig": (
                         f"Begrepen, {owner_nm}. Ik regel alles stil en betrouwbaar op de achtergrond en trek alleen "
                         "aan de bel als het echt belangrijk is."
                     ),
@@ -7184,6 +7155,7 @@ class ApplianceSetupService:
                 if awk["eva_name"] or (awk["preset_hint"] and intent["kind"] != "tone_preference"):
                     self.save_character(
                         {
+                            **({} if awk["preset_hint"] else char),
                             "preset_id": awk["preset_hint"] or char.get("preset_id", "warm_huisgenoot"),
                             "display_name": awk["eva_name"] or char.get("display_name", "Eva"),
                             "custom_rules": char.get("custom_rules", ""),
@@ -7237,15 +7209,7 @@ class ApplianceSetupService:
                 if rule_txt.lower() not in {x.lower() for x in existing_custom}:
                     existing_custom.append(rule_txt)
                 self.save_character(
-                    {
-                        "preset_id": char.get("preset_id", "warm_huisgenoot"),
-                        "display_name": char.get("display_name", "Eva"),
-                        "proactivity": char.get("proactivity", "balanced"),
-                        "temperament": char.get("temperament", []),
-                        "humour": char.get("humour", ""),
-                        "voice_qualities": char.get("voice_qualities", []),
-                        "custom_rules": "\n".join(existing_custom[:20]),
-                    }
+                    {**char, "custom_rules": "\n".join(existing_custom[:20])}, reset_tone_override=False,
                 )
                 if os.name != "nt":
                     from eva.application.holostage import HoloStageManager
@@ -7270,14 +7234,14 @@ class ApplianceSetupService:
             elif intent["kind"] == "tone_preference":
                 chg_id = self._record_living_undo(f"Spreekstijl: {intent['summary'][:60]}")
                 char = self._load_character()
-                new_preset = intent.get("preset_hint") or char.get("preset_id", "warm_huisgenoot")
-                self.save_character(
-                    {
+                new_preset = intent.get("preset_hint")
+                if new_preset and new_preset != char.get("preset_id"):
+                    self.save_character({
                         "preset_id": new_preset,
                         "display_name": char.get("display_name", "Eva"),
                         "custom_rules": char.get("custom_rules", ""),
-                    }
-                )
+                        "persona_note": char.get("persona_note", ""),
+                    })
                 self._sync_household_head_settings(tone_override=str(intent["tone_guideline"]))
                 applied_changes.append(
                     {
