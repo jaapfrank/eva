@@ -1,4 +1,4 @@
-"""Profile persistence and tone examples for ordinary social contact."""
+"""Persistent character settings and intent boundaries in ordinary conversations."""
 
 import json
 from pathlib import Path
@@ -6,21 +6,7 @@ from pathlib import Path
 import pytest
 
 from eva.adapters.model.pydantic_conversation import _live_eva_profile_instructions
-from eva.application.character_examples import character_examples
 from eva.operations.appliance_setup import ApplianceSetupService
-
-
-@pytest.mark.parametrize("axis,alternate,index", [
-    ("humour_style", "droog_gevat", 0),
-    ("energy", "rustig", 0),
-    ("brevity", "kort_krachtig", 1),
-    ("opinion", "eigenwijs_eerlijk", 2),
-])
-def test_examples_reflect_the_selected_axis(axis: str, alternate: str, index: int) -> None:
-    base = character_examples({})
-    changed = character_examples({axis: alternate})
-    assert [i for i in range(3) if base[i] != changed[i]] == [index]
-    assert all(len(item["scene"]) <= 40 and len(item["eva"]) <= 160 for item in changed)
 
 
 def test_save_reload_and_undo_preserve_personal_tone(

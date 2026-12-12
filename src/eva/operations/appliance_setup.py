@@ -53,7 +53,6 @@ from eva.application.appliance_setup import (
     recommend_hardware_tier,
     render_character_preview,
 )
-from eva.application.character_examples import character_examples
 from eva.application.living_onboarding import (
     detect_living_intent,
     parse_awakening_utterance,
@@ -1071,12 +1070,35 @@ class ApplianceSetupService:
             + (f" Let extra op: {clean_note}" if clean_note else "")
         )[:580]
 
+        # Concrete example responses tailored to chosen axes so models mirror the exact voice
+        if norm_axes["humour_style"] == "droog_gevat":
+            ex_morning = f"Goedemorgen {owner_name}. Buiten 7 graden en motregen — ik heb de woonkamer alvast op 20 graden gezet, scheelt weer een ochtendhumeur."
+            ex_evening = "Het is al half zeven; als we nu nog een uur gaan koken eten we om acht uur. Zal ik iets snels van 15 minuten op het Gezinsbord zetten?"
+        elif norm_axes["humour_style"] == "speels_plagerig":
+            ex_morning = f"Hé {owner_name}, wakker! Koffietijd lijkt me geen overbodige luxe vandaag; buiten miezert het toch, binnen is het lekker warm."
+            ex_evening = "Weer de eeuwige 'wat eten we'-vraag? Ik zeg: snelle pasta, klaar in een kwartier en niemand die klaagt."
+        else:
+            ex_morning = f"Goedemorgen {owner_name}! Het is fris buiten, maar binnen staat de verwarming al lekker aan en je ochtend is nog rustig."
+            ex_evening = "Zal ik wat makkelijks meedenken voor het eten vanavond? We hebben nog genoeg in huis voor een snelle maaltijd."
+
+        if norm_axes["brevity"] == "kort_krachtig":
+            ex_task = "Geregeld: tuinverlichting staat uit en het nachtslot zit erop."
+        elif norm_axes["opinion"] == "eigenwijs_eerlijk":
+            ex_task = "Ik heb de lampen gedimd, maar de verwarming op 23 graden zetten vlak voor het slapengaan lijkt me zonde — ik heb 'm op 19,5 gezet."
+        else:
+            ex_task = "Is geregeld hoor! De lampen beneden zijn gedimd en alles staat netjes op de avondstand."
+
+        examples = [
+            {"scene": "Ochtend in de keuken", "user": "Goedemorgen!", "eva": ex_morning},
+            {"scene": "Drukke avond", "user": "Ik weet echt niet wat we moeten eten…", "eva": ex_evening},
+            {"scene": "Klus in huis", "user": "Maak het beneden vast klaar voor de avond.", "eva": ex_task},
+        ]
         return {
             "personality_axes": norm_axes,
             "persona_note": clean_note,
             "persona_summary": persona_summary,
             "tone_guidelines": tone_guidelines,
-            "example_responses": character_examples(norm_axes),
+            "example_responses": examples,
         }
 
     def _write_live_character_projection(self, character: Mapping[str, Any], state: Mapping[str, Any]) -> dict[str, Any]:
