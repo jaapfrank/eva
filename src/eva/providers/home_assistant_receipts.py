@@ -194,6 +194,14 @@ def retained_source_observation(action_name, arguments):
     return None, "only_retained_rest_get_or_inventory"
 
 
+def state_read_arguments(target: str):
+    """Build the exact inverse of a state read, without resolving names or sending a request."""
+    if not re.fullmatch(r"(light|switch|climate|sensor)\.[a-z0-9_]{1,140}", target):
+        raise ValueError("Invalid inventory state target")
+    return {"transport": "rest", "method": "GET", "path": "/api/states/" + target,
+            "target_query": "", "body_json": "", "response_pointer": "/state", "offset": 0, "limit": 1}
+
+
 def state_read_target(arguments) -> str | None:
     """Extract only the exact entity of a single REST state GET, never a service or list."""
     if arguments.get("transport") != "rest" or arguments.get("method") != "GET":

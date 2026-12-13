@@ -95,9 +95,10 @@ def alternative_read(receipts: Sequence[ConversationActionReceipt],
         else:
             # The worker may have only the inventory and the scoped REST route.
             name = "home_assistant_request"
-            arguments = {"transport": "rest", "method": "GET", "path": "/api/states/" + target,
-                         "target_query": "", "body_json": "", "response_pointer": "/state",
-                         "offset": 0, "limit": 1}
+            policy = receipt_policy(name)
+            if policy is None:
+                return None
+            arguments = policy.state_read_arguments(target)
     elif receipt.call.name == "use_connector_tool" and _failed_read(receipt, "mcp_gateway_read_error"):
         connector = receipt.output.get("connector_id")
         tool = receipt.output.get("tool_id")
