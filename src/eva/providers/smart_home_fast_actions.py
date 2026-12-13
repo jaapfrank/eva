@@ -265,10 +265,10 @@ class SmartHomeFastActions:
             return None
         return house_lights.light_call(turn, SMART_HOME_LIVE.name)
 
-    def direct_voice_reply(self, turn, receipts):
-        if len(receipts) != 1 or self.explicit_action(turn) != receipts[0].call:
+    def explicit_command_result(self, turn, receipt):
+        if self.explicit_action(turn) != receipt.call:
             return None
-        return house_lights.light_reply(turn, receipts[0])
+        return house_lights.light_reply(turn, receipt)
 
     def active_context(self, turn: Any) -> tuple[str, ...]:
         _ = turn

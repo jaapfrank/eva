@@ -1509,11 +1509,12 @@ class LivingConversation:
                 check_cancellation()
             from eva.application.turn_recovery import next_action, rejected_timer, timer_question
             alternative = next_action(turn, completed, receipts, available_names)
-            selector = getattr(self._actions, "explicit_action", None)
+            selector = getattr(self._actions, "select_explicit_command", None)
+            command_result = getattr(self._actions, "explicit_command_result", None)
             explicit = (selector(turn, available_names)
                         if alternative is None and not receipts and completed is None and not memory_searched
                         and not direct_contact and not is_ephemeral_guest and initiative is None
-                        and callable(selector) and callable(direct_reader) and callable(guard_factory)
+                        and callable(selector) and callable(command_result) and callable(guard_factory)
                         else None)
             if isinstance(explicit, ConversationActionCall):
                 generated = ConversationModelResult(None, "eva:direct-command", explicit)
@@ -1703,10 +1704,10 @@ class LivingConversation:
             if voice is not None:
                 voice.event({"type": "action_finished", "name": call.name,
                              "status": completed.output.get("status", "unknown")})
-            if isinstance(explicit, ConversationActionCall) and callable(direct_reader) and callable(guard_factory):
+            if isinstance(explicit, ConversationActionCall) and callable(command_result) and callable(guard_factory):
                 checkpoint()
                 check_cancellation()
-                direct = direct_reader(turn, (completed,))
+                direct = command_result(turn, completed)
                 direct_guard = guard_factory(turn, (completed,))
                 if isinstance(direct, str) and direct.strip() and callable(direct_guard):
                     reply_guard = direct_guard
