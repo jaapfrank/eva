@@ -1042,10 +1042,15 @@ class DelegatedDigitalRunner:
                             return reply
                         if (progress_state and progress_state.get("work_id") == spec.work_id
                                 and any(step["state"] == "blocked" for step in remaining)):
+                            from eva.application.conversation import ConversationTurn
+                            if not isinstance(source, ConversationTurn):
+                                raise _BlockedWorkPlan("original turn unavailable")
                             actual = journal.model_usage(source)
                             checkpoint(source, actual)
                             if (native_guard is not None or type(spec) is not DelegatedDigitalWorkSpec
                                     or actual.measurement != "measured"
+                                    or actual.model_attempts is None or actual.input_tokens is None
+                                    or actual.output_tokens is None
                                     or actual.model_attempts + 3 > spec.grant.maximum_model_runs
                                     or actual.model_attempts + 3 > spec.grant.maximum_completed_model_responses
                                     or actual.input_tokens >= spec.grant.maximum_input_tokens
