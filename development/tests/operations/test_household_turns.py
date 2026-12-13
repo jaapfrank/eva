@@ -288,7 +288,11 @@ def test_briefing_receipt_distinguishes_display_from_delivery(tmp_path, monkeypa
     assert sent == [False, True]
 
 
-def test_paired_screen_cannot_assert_owner_identity_without_matching_observation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("hint", [
+    {"status": "household_voice_candidate", "member_id": "owner-jaap", "display_name": "Jaap", "similarity_pct": 99},
+    {"member_id": "owner-jaap"}, {"status": "other", "member_id": "owner-jaap"}, {},
+])
+def test_paired_screen_cannot_assert_owner_identity_without_matching_observation(tmp_path, monkeypatch, hint):
     from tests.api.test_appliance_wizard import _paired_client
 
     s = _service(tmp_path)
@@ -304,8 +308,7 @@ def test_paired_screen_cannot_assert_owner_identity_without_matching_observation
     monkeypatch.setattr(s, "_try_core_conversation_turn", core)
     response = client.post("/internal/v1/appliance/living/turn", json={
         "channel": "🎙️ Live Spraak", "client_id": "test-stage", "text": "Wie praat er nu tegen jou?",
-        "speaker_match": {"status": "household_voice_candidate", "member_id": "owner-jaap",
-                          "display_name": "Jaap", "similarity_pct": 99},
+        "speaker_match": hint,
     })
     assert response.status_code == 200 and response.json()["reply_text"] == "guest"
     assert calls == [("Wie praat er nu tegen jou?", "guest")]

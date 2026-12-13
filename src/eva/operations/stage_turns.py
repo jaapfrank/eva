@@ -72,14 +72,17 @@ def dispatch_once(
             return invoke(bound)
         return service._handle_living_turn_inner(bound, base_origin=origin)
 
-    if not text or text.startswith("/") or any(payload.get(k) for k in (
+    special = not text or text.startswith("/") or any(payload.get(k) for k in (
         "preset_id", "complete_awakening", "enroll_voice", "audio_pcm_b64",
-    )):
-        return run()
+    ))
     channel = str(payload.get("channel") or "").casefold()
     voice = any(kind in channel for kind in ("live", "spraak", "voice"))
     client = str(payload.get("client_id") or "")
     hint = payload.get("speaker_match")
+    if special and hint is None:
+        return run()
+    if hint is not None and not isinstance(hint, Mapping):
+        return service._guest_stage_reply(dict(payload, speaker_match={"status": "unknown_voice"}), text)
     shared = voice or "wand" in channel or isinstance(hint, Mapping)
 
     def audience(*, bind: bool = False):
@@ -94,11 +97,13 @@ def dispatch_once(
                 speaker = observed
                 if bind:
                     bound["speaker_match"] = dict(observed)
-            elif isinstance(hint, Mapping) and hint.get("status") == "household_voice_candidate":
+            elif isinstance(hint, Mapping):
                 return None
         status = str(speaker.get("status") or "") if isinstance(speaker, Mapping) else ""
         member = str(speaker.get("member_id") or "") if isinstance(speaker, Mapping) else ""
-        if status == "unknown_voice":
+        if isinstance(speaker, Mapping) and (
+            status != "household_voice_candidate" or not member or speaker.get("matched") is False
+        ):
             return None
         return status, member
 
@@ -108,6 +113,8 @@ def dispatch_once(
     scope = audience(bind=True)
     if scope is None:
         return service._guest_stage_reply(dict(payload, speaker_match={"status": "unknown_voice"}), text)
+    if special:
+        return run()
     # Legacy clients send the same spoken command twice, with an urgency suffix
     # on the later transcript. Never strip numbers, negations, targets or quotes.
     statement = re.sub(r"(?i)\s+nu meteen[.!]?$", "", text) if voice else text
