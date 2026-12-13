@@ -144,6 +144,17 @@ jobs:
   unit-and-api-tests:
     name: Core Unit & API Tests
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: docker.io/library/postgres@sha256:472efd9a66f2b2f1a5aeb18b28de74332e6ef88c2b93a1a5d812fb6db67a5f60
+        env:
+          POSTGRES_PASSWORD: local-fixture
+          POSTGRES_DB: eva2_4b_disposable_private_contact
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d eva2_4b_disposable_private_contact"
+          --health-interval 2s --health-timeout 3s --health-retries 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -174,6 +185,41 @@ jobs:
           uv pip install --python .venv-ci/bin/python -r /tmp/ci-reqs.txt
           SITE_PKGS=$(.venv-ci/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
           printf '%s/src\n%s\n' "$PWD" "$PWD" > "$SITE_PKGS/eva2_local.pth"
+
+      - name: Private contact, recovery and delivery on disposable PostgreSQL 16.13
+        env:
+          PYTHONPATH: src:development:.
+          EVA2_TEST_POSTGRES_DSN: "postgresql+psycopg://postgres:local-fixture@127.0.0.1:${{ job.services.postgres.ports[5432] }}/eva2_4b_disposable_private_contact"
+        run: |
+          .venv-ci/bin/python -m pytest -q \
+            development/tests/postgres/test_feedback_completion_delivery.py \
+            development/tests/postgres/test_private_initiative_contact.py \
+            development/tests/postgres/test_next_attention.py \
+            development/tests/postgres/test_heartbeat_delivery.py
+          # The channel fixture owns its migration cycle. The first pytest
+          # process must finish its session downgrade before this one starts.
+          .venv-ci/bin/python -m pytest -q development/tests/postgres/test_private_channel_continuity.py
+
+      - name: Local conversation, work and recovery regressions
+        env:
+          PYTHONPATH: src:development:.
+        run: |
+          .venv-ci/bin/python -m pytest -q \
+            development/tests/application/test_foreground_read_alternatives.py \
+            development/tests/application/test_delegated_read_alternatives.py \
+            development/tests/application/test_delegated_read_recovery.py \
+            development/tests/application/test_eva_heartbeat_delivery.py \
+            development/tests/application/test_home_effect_recovery.py \
+            development/tests/application/test_turn_recovery.py \
+            development/tests/bootstrap/test_delegated_research_composition.py \
+            development/tests/bootstrap/test_delegated_work_commands.py \
+            development/tests/bootstrap/test_delegated_work_provider.py \
+            development/tests/bootstrap/test_native_work_delivery_fairness.py \
+            development/tests/model/test_prompt_cache_prefix.py \
+            development/tests/model/test_conversation_model.py \
+            development/tests/application/test_next_attention.py \
+            development/tests/model/test_private_contact_payload.py \
+            development/tests/operations/test_sleep_acceptance.py
 
       - name: Run fast Postgres-free unit and API tests
         env:
