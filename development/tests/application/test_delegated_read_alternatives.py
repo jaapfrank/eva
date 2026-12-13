@@ -277,7 +277,17 @@ def test_worker_recovers_an_exact_failed_inventory_read_with_its_offered_api(mon
         dispatch(turn, call, step_index=step_index)
         if step_index == 0:
             assert call == request
-            result = failure(call, "home_assistant_inventory_read_error")
+            from eva.providers.home_assistant_receipts import historical_read_error_proof
+            proof = historical_read_error_proof({
+                "action_name": INVENTORY, "request_tool_name": INVENTORY,
+                "action_arguments": call.arguments, "request_arguments": call.arguments,
+                "request_expected_proof": call.arguments, "observation_output_key": "inventory",
+                "receipt_output": {"provider": "home_assistant"},
+            }, "RECOVERY_FAILED")
+            assert proof and proof["evidence"]["classification"] == "historical_host_admission"
+            from eva.contracts.base import validate_json_value
+            validate_json_value(proof)
+            result = Receipt(call, {"status": "failed", "recoverable_read_error": True, "proof": json.loads(json.dumps(proof))})
         else:
             assert step_index == 1 and call.name == API and call.arguments == GET
             result = Receipt(call, {"status": "verified", "result": {
@@ -299,3 +309,28 @@ def test_worker_recovers_an_exact_failed_inventory_read_with_its_offered_api(mon
     assert [r.call.name for r in executed] == [INVENTORY, API]
     assert unresolved_state_read(executed) == (state != "on")
     assert outcome.status == ("succeeded" if state == "on" else "incomplete_work")
+
+
+@pytest.mark.parametrize("limit", [1, 50, 200, None])
+def test_exact_inventory_limits_do_not_grant_raw_sensor_or_snapshot_access(limit):
+    from eva.application.read_alternative import failed_inventory_target
+
+    sample = alternative_read([failure(Call("other", API, GET))], (INVENTORY,))
+    assert sample
+    args = dict(sample.arguments)
+    if limit is None:
+        del args["limit"]
+    else:
+        args["limit"] = limit
+
+    def choose(**change):
+        receipt = failure(Call("inv", INVENTORY, {**args, **change}), "home_assistant_inventory_read_error")
+        return failed_inventory_target(receipt), alternative_read([receipt], (API,))
+
+    target, allowed = choose()
+    assert target == ENTITY and allowed and allowed.arguments == GET
+    assert choose(query="entity_id=sensor.private", domain="sensor") == (None, None)
+    assert choose(snapshot_sha256="e" * 64) == (None, None)
+    assert choose(limit=201) == (None, None)
+    assert choose(offset=1) == (None, None)
+    assert choose(fields=["state", "attributes"]) == (None, None)

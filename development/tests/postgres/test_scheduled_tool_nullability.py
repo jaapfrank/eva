@@ -71,3 +71,45 @@ def test_real_scheduler_still_rejects_missing_time_or_two_dependencies(database,
     with pytest.raises(ValueError, match="at most one predecessor" if both else "requires its UTC time"):
         PostgresDelegatedWorkActions(database, service).execute(turn, call)
     assert ScheduledOwnerWork(service).list()["schedules"] == []
+
+
+def test_rejected_timer_reaches_owner_work_once_through_the_real_conversation(database, monkeypatch):
+    from eva.application.conversation import LivingConversation
+    from eva.adapters.postgres.conversation_actions import PostgresConversationActions
+    from eva.providers.cronjob_manage import CronjobManageConversation
+    from tests.application.test_contact_model import IDENTITY, Model
+    from tests.application.test_conversation import _Memory
+
+    service, turn, clock = configured(database, "timer-recovery")
+    due = (clock[0] + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    from eva.adapters.postgres.household_triggers import InMemoryHouseholdTriggerStore
+    timers = InMemoryHouseholdTriggerStore()
+    timer = CronjobManageConversation(timers, clock=lambda: clock[0])
+    monkeypatch.setattr(timer, "_load_members", lambda: [
+        {"principal_id": turn.principal_id, "status": "active", "role": "gezinshoofd"}])
+    worker = PostgresDelegatedWorkActions(database, service)
+    routes = PostgresConversationActions(database, external_tools=(timer, worker))
+
+    def choose(t, context):
+        last = context["completed_action"]
+        if last is None:
+            return ConversationActionCall("timer", "cronjob_manage", {
+                "execution_mode": "agent", "action": "add", "trigger_kind": "one_shot",
+                "prompt": t.text, "fire_at": due,
+            })
+        assert last.call.name == "schedule_digital_work"
+        assert last.call.arguments == {"schedule": {"task": t.text, "run_at": due}}
+        assert last.output["operation_result"]["schedule_id"]
+        return "De opdracht staat ingepland."
+
+    model = Model(choose)
+    flow = LivingConversation(_Memory(), model, IDENTITY, routes, contact_model=model)
+    assert flow.respond(turn).text == "De opdracht staat ingepland."
+    assert len(model.calls) == 2
+    saved = worker.pending(turn)
+    assert saved is not None
+    assert flow.respond(turn).text == "De opdracht staat ingepland."
+    assert worker.pending(turn) == saved
+    rows = ScheduledOwnerWork(service).list()["schedules"]
+    assert len(rows) == 1 and rows[0]["state"] == "scheduled"
+    assert timers.list_triggers() == []

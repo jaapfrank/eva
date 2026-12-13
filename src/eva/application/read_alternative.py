@@ -62,11 +62,17 @@ def failed_inventory_target(receipt: ConversationActionReceipt) -> str | None:
             or not isinstance(query, str) or not query.startswith("entity_id=")):
         return None
     target = query.removeprefix("entity_id=")
-    if (not _ENTITY.fullmatch(target) or args != {
-        "section": "entities", "domain": target.split(".")[0], "query": query,
-        "fields": ["entity_id", "state"], "area_id": "", "offset": 0, "limit": 1,
-        "snapshot_sha256": "", "automation_ids": [],
-    }):
+    # Inventory withholds arbitrary sensor states. Without an observed device
+    # class there is no proof that a direct API read preserves that boundary.
+    limit = args.get("limit", 50)
+    if (not _ENTITY.fullmatch(target) or target.startswith("sensor.")
+            or type(limit) is not int or not 1 <= limit <= 200
+            or type(args.get("offset")) is not int
+            or {k: v for k, v in args.items() if k != "limit"} != {
+                "section": "entities", "domain": target.split(".")[0], "query": query,
+                "fields": ["entity_id", "state"], "area_id": "", "offset": 0,
+                "snapshot_sha256": "", "automation_ids": [],
+            }):
         return None
     return target
 

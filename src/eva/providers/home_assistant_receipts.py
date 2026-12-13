@@ -196,7 +196,7 @@ def retained_source_observation(action_name, arguments):
 
 def state_read_arguments(target: str):
     """Build the exact inverse of a state read, without resolving names or sending a request."""
-    if not re.fullmatch(r"(light|switch|climate|sensor)\.[a-z0-9_]{1,140}", target):
+    if not re.fullmatch(r"(light|switch|climate)\.[a-z0-9_]{1,140}", target):
         raise ValueError("Invalid inventory state target")
     return {"transport": "rest", "method": "GET", "path": "/api/states/" + target,
             "target_query": "", "body_json": "", "response_pointer": "/state", "offset": 0, "limit": 1}

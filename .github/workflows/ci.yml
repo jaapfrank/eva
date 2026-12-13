@@ -199,6 +199,8 @@ jobs:
           # The channel fixture owns its migration cycle. The first pytest
           # process must finish its session downgrade before this one starts.
           .venv-ci/bin/python -m pytest -q development/tests/postgres/test_private_channel_continuity.py
+          # The scheduler fixture creates and drops its own isolated database.
+          EVA2_IN002_TEST_ADMIN_DSN="$EVA2_TEST_POSTGRES_DSN" .venv-ci/bin/python -m pytest -q development/tests/postgres/test_scheduled_tool_nullability.py
 
       - name: Local conversation, work and recovery regressions
         env:
