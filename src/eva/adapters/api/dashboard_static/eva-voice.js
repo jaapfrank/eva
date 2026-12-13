@@ -137,7 +137,7 @@
       // Verify a prefix while the speaker continues. Keep the whole utterance
       // for a normal second pass if the prefix was ambiguous or too short.
       if (display && opts.onPrefix && inSpeech && !prefixChecked && !silenceMs &&
-          speechChunks.length - leadFrames >= 60 && speechActiveMs >= 380) {
+          speechChunks.length - leadFrames >= 52 && speechActiveMs >= 380) {
         prefixChecked = true;
         opts.onPrefix(pcm16ChunksToBase64(speechChunks, speechSamples), PCM_RATE,
                       speechChunks.slice(leadFrames));
@@ -271,16 +271,23 @@
         const res = await fetch('/internal/v1/appliance/living/wake-check', {
           method: 'POST', credentials: 'same-origin', signal: controller.signal,
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ audio_pcm_b64: clip.b64, client_id: opts.clientId, src_sample_rate: clip.sr })
+          body: JSON.stringify({ audio_pcm_b64: clip.b64, prefix: Boolean(clip.prefix), client_id: opts.clientId, src_sample_rate: clip.sr })
         });
         const d = res.ok && await res.json();
         // Older CPU-only installations should pay for at most one speculative check.
-        if (clip.prefix && !d?.engine?.startsWith('nl-gpu-')) prefixEnabled = false;
-        const complete = !clip.prefix || (d?.engine === 'nl-gpu-confirmed' && d.remainder_nl);
+        if (clip.prefix && d?.engine?.startsWith('nl-local-')) prefixEnabled = false;
+        const complete = !clip.prefix || d?.engine === 'nl-gpu-confirmed' || d?.engine === 'rust-prefix';
         if (complete && d?.detected && !controller.signal.aborted && valid(clip)) {
           // A separate wake without a question must never elicit an invented reply.
-          if (d.remainder_nl && Array.isArray(clip.speech)) clip.tail.prepend(clip.speech);
-          opts.trigger(d.remainder_nl || '', clip.tail);
+          if (clip.prefix) {
+            // A partial decode may be wrong. Use it solely to open the peer.
+            clip.tail.prefix = true;
+            clip.tail.prepend(clip.speech);
+            opts.trigger('', clip.tail);
+          } else {
+            if (d.remainder_nl && Array.isArray(clip.speech)) clip.tail.prepend(clip.speech);
+            opts.trigger(d.remainder_nl || '', clip.tail);
+          }
         }
       } catch (_err) {
         // A timeout or rejected check cannot open the microphone to the provider.
@@ -298,7 +305,7 @@
     }
     return {
       isPaused() {
-        if (opts.current() && opts.session()?.postWakeCap) return false;
+        if (opts.current() && (opts.session()?.postWakeCap || opts.session()?.speakerMon?.feed)) return false;
         if (!blocked()) return false;
         if (checking) { checking.cancelled = true; checking.tail.abort(); }
         pending?.tail.abort();
@@ -309,6 +316,7 @@
         const session = opts.session();
         if (session) {
           session.postWakeCap?.push(frame, rms);
+          session.speakerMon?.feed?.(frame, rms);
           return true;
         }
         if (tap) { tap.push(frame, rms); return true; }
@@ -328,114 +336,24 @@
     };
   };
 
-  // UniFi keeps one hardware clock. Only the authenticated LAN peer in WSL
-  // negotiates WebRTC. The provider alone determines speech turn boundaries.
-  window.runEvaDisplayVoice = async function (s, ui) {
-    const signal = s.connectAbort.signal;
-    let ctx = ui.context, graph, ws, timer, tick, next = 0, last = Date.now();
-    const playing = new Set();
-    function interrupt() {
-      for (const source of playing) { try { source.stop(); } catch (_) {} }
-      playing.clear();
-      next = 0;
-    }
-    function play(data) {
-      if (!data.byteLength || data.byteLength % 2 || data.byteLength > 5760) return;
-      const pcm = new Int16Array(data);
-      // RTP keeps running while Eva listens. Advance the clock through digital
-      // silence without allocating and connecting 50 Web Audio nodes a second.
-      if (next < ctx.currentTime + 0.006) next = ctx.currentTime + 0.16;
-      if (next > ctx.currentTime + 1.5) throw Error('slow playback');
-      let peak = 0;
-      for (const sample of pcm) peak = Math.max(peak, Math.abs(sample));
-      if (peak <= 2) { next += pcm.length / 24000; return; }
-      if (peak > 400) last = Date.now();
-      const buf = ctx.createBuffer(1, pcm.length, 24000);
-      const samples = buf.getChannelData(0);
-      for (let i=0; i<pcm.length; i++) samples[i] = pcm[i]/32768;
-      const src = ctx.createBufferSource();
-      src.buffer = buf;
-      src.connect(ctx.destination);
-      playing.add(src);
-      src.onended = () => { playing.delete(src); src.disconnect(); };
-      src.start(next);
-      next += buf.duration;
-    }
-    const stop = () => {
-      clearTimeout(timer);
-      clearInterval(tick);
-      interrupt();
-      if (ws) { ws.onclose = ws.onerror = ws.onmessage = null; ws.close(); }
-      if (graph) {
-        graph.proc.onaudioprocess = null;
-        for (const n of [graph.proc, graph.filter, graph.src, graph.zeroGain]) n.disconnect();
-      }
-      if (ctx && !s.sharedWake) ctx.close().catch(() => {});
-      s.stream?.getTracks().forEach(t => t.stop());
-    };
-    const failed = () => ui.stop('Verbinding weg. Je vraag is niet opnieuw verstuurd.');
-    signal.addEventListener('abort', stop, {once:true});
-    try {
-      ui.status('🎙️ Ik luister…');
-      timer = setTimeout(failed, 16000);
-      if (!s.sharedWake) {
-        s.stream = await window.evaOpenWallMicrophone();
-        if (signal.aborted) { stop(); return; }
-        ctx = new (window.AudioContext || window.webkitAudioContext)();
-        graph = await window.createEvaWakeSentinel({
-          ctx, stream:s.stream, legacyProcessor:true,
-          onFrame(frame, rms) { s.postWakeCap?.push(frame, rms); return true; }
-        });
-        if (signal.aborted) { stop(); return; }
-      }
-      if (ctx.state === 'suspended') ctx.resume().catch(failed);
-      const url = new URL('/internal/v1/appliance/living/wall-live', location.href);
-      url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(url.href);
-      ws.binaryType = 'arraybuffer';
-      ws.onerror = ws.onclose = failed;
-      const beginAudio = () => {
-        if (signal.aborted) return;
-        try {
-          s.postWakeCap.pipe(block => {
-            if (signal.aborted) return;
-            if (ws.readyState !== 1 || ws.bufferedAmount > 352000) { failed(); return; }
-            ws.send(block);
-          });
-        } catch (_e) { failed(); }
-      };
-      ws.onmessage = ({data}) => {
-        if (signal.aborted) return;
-        try {
-          if (typeof data !== 'string') { play(data); return; }
-          const event = JSON.parse(data);
-          last = Date.now();
-          if (event.event === 'ready' && !s.ready) {
-            s.ready = true;
-            clearTimeout(timer);
-            beginAudio();
-            if (signal.aborted) return;
-            ui.status('🎙️ Ik luister…');
-            tick = setInterval(() => {
-              if (Date.now() - last > 30000) ui.stop();
-            }, 1000);
-          }
-          if (event.event === 'turn.created' && event.role === 'user') interrupt();
-          if (event.event === 'turn.interrupted') interrupt();
-          if (event.event === 'turn.created' && event.role === 'assistant') ui.status('Eva praat…');
-          if (event.event === 'turn.done' && event.role === 'assistant') ui.status('🎙️ Ik luister…');
-        } catch (_e) { failed(); }
-      };
-    } catch (_e) { if (!signal.aborted) failed(); }
-  };
-
   // Frames start immediately after the submitted wake clip, before the verifier replies.
   // Keep them local until the wake is confirmed and the provider is ready.
   window.createEvaWakeTail = function () {
     const chunks = [];
     let opening = [];
     let voiced = 0, quiet = 0, stopped = false, finishing = false;
-    let resolveEnd, timer, sink;
+    let resolveEnd, timer, direct, pending;
+    function decode(clientId, signal) {
+      if (pending?.version === voiced) return pending.result;
+      const clip = opening.concat(chunks.slice(0, chunks.length - Math.max(0, quiet - 15)));
+      const result = fetch('/internal/v1/appliance/living/stt', {
+        method: 'POST', credentials: 'same-origin', signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ audio_pcm_b64: pcm16ChunksToBase64(clip, clip.length * 320), client_id: clientId || '' })
+      }).then(r => r.ok ? r.json() : null).catch(() => null);
+      pending = {version:voiced, result};
+      return result;
+    }
     function settle() {
       if (timer) clearTimeout(timer);
       if (resolveEnd) resolveEnd();
@@ -443,7 +361,6 @@
     }
     function abort() {
       stopped = true;
-      sink = null;
       opening = [];
       chunks.length = 0;
       settle();
@@ -452,32 +369,23 @@
       prepend(frames) {
         if (!stopped && !finishing) opening = frames;
       },
+      prepare(clientId, signal, prefix) {
+        direct = {clientId, signal, prefix};
+        if (!prefix) opening = []; // Full wake-check already returned the spoken request.
+        if (prefix && opening.length) voiced += opening.length;
+        if (voiced >= 5 && quiet >= 15) decode(clientId, signal);
+      },
       push(frame, rms) {
         if (stopped) return;
-        if (sink) { sink(frame.buffer); return; }
         if (chunks.length >= 600) return abort(); // 12 seconds at 20 ms per frame
         chunks.push(frame);
         if (rms > 0.016) { voiced++; quiet = 0; }
         else quiet++;
         if (resolveEnd && quiet >= 15) settle();
+        else if (direct && !finishing && quiet === 15 && voiced >= 5)
+          decode(direct.clientId, direct.signal);
       },
       abort,
-      pipe(write) {
-        if (finishing || stopped) throw new Error('cancelled');
-        finishing = true;
-        const backlog = opening.concat(chunks);
-        opening = [];
-        chunks.length = 0;
-        if (backlog.length > 550) throw new Error('incomplete');
-        // Keep a single ordered path from the opening through live speech.
-        sink = write;
-        for (let i=0; i<backlog.length && !stopped; i+=10) {
-          const frames = backlog.slice(i, i+10);
-          const block = new Int16Array(frames.length * 320);
-          frames.forEach((frame, j) => block.set(frame, j*320));
-          write(block.buffer);
-        }
-      },
       async forward(sender, mic, ctx, signal) {
         if (finishing || stopped || signal.aborted) throw new Error('cancelled');
         finishing = true;
@@ -529,20 +437,18 @@
             // A short correction must not silently turn into permission for the prefix.
             if (voiced < 5) break;
             const submitted = voiced;
-            const clip = chunks.slice(0, chunks.length - Math.max(0, quiet - 15));
-            const response = await fetch('/internal/v1/appliance/living/stt', {
-              method: 'POST', credentials: 'same-origin', signal,
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ audio_pcm_b64: pcm16ChunksToBase64(clip, clip.length * 320), client_id: clientId || '' })
-            });
-            if (!response.ok) throw new Error('transcription unavailable');
-            const result = await response.json();
+            const result = await decode(clientId, signal);
+            if (!result) throw new Error('transcription unavailable');
             if (stopped || signal.aborted) break;
             // Keep the uplink muted during recognition. A correction invalidates
             // the older transcript and is decoded together with the original.
             if (voiced !== submitted) continue;
             const text = String(result.transcript || result.text || '').trim();
             if (result.ok === false || !text) break;
+            if (direct?.prefix) {
+              // Preserve the entire question, never speak an incomplete wake transcript.
+              return text.replace(/^(?:h[eéè]+y?|hei|hoi|hallo|hai|hij|hi|ey)[\s,.:;!?-]*(?:eva|ewa|éva|e[ -]va)\b[\s,!.:?-]*/i, '').trim();
+            }
             return text;
           }
           throw new Error('incomplete');
@@ -602,10 +508,11 @@
           captureStream = clonedStream;
         }
       }
-      const src = ctx.createMediaStreamSource(captureStream);
-      const sp = ctx.createScriptProcessor(2048, 1, 1);
-      const zeroGain = ctx.createGain();
-      zeroGain.gain.value = 0;
+      const shared = cfg.sharedFrames === true;
+      const src = shared ? null : ctx.createMediaStreamSource(captureStream);
+      const sp = shared ? null : ctx.createScriptProcessor(2048, 1, 1);
+      const zeroGain = shared ? null : ctx.createGain();
+      if (zeroGain) zeroGain.gain.value = 0;
       const PCM_RATE = 16000;
       const sourceRate = ctx.sampleRate || PCM_RATE;
       const minIntervalMs = typeof cfg.minIntervalMs === 'number' ? cfg.minIntervalMs : 2500;
@@ -699,7 +606,33 @@
         return reqPromise;
       };
 
-      sp.onaudioprocess = (ev) => {
+      function observe(frame, gateRms, paused, allowCheck) {
+        if (!paused && allowCheck) {
+          const suppress = Date.now() < ambientSuppressUntilMs ? ambientSuppressFloor : 0;
+          const threshold = Math.max(0.018, noiseFloor * 2.2, suppress);
+          if (gateRms > threshold) {
+            activeFrames++;
+            silenceFrames = 0;
+            if (gateRms > burstPeakRms) burstPeakRms = gateRms;
+            if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
+          } else {
+            // Only track quiet room floor below 0.025 so sustained speech can never latch noiseFloor upward.
+            if (gateRms <= 0.025) {
+              noiseFloor = noiseFloor * 0.985 + gateRms * 0.015;
+            }
+            if (totalSamples > 0) {
+              silenceFrames++;
+              if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
+            }
+          }
+        } else {
+          chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
+        }
+        if (!paused && allowCheck && totalSamples >= 14400 && (silenceFrames >= 12 || totalSamples >= 28800)) {
+          flush(false);
+        }
+      }
+      if (sp) sp.onaudioprocess = (ev) => {
         if (stopped) return;
         if (typeof cfg.onAudioFrame === 'function') cfg.onAudioFrame();
         const inp = ev.inputBuffer.getChannelData(0);
@@ -737,43 +670,25 @@
               const rms = Math.sqrt(sumSq / 320);
               const gateRms = Math.sqrt(hpSumSq / 320);
               if (needPcmCb) cfg.onPcm16Chunk(frame, rms);
-              if (!paused && allowCheck) {
-                const suppress = Date.now() < ambientSuppressUntilMs ? ambientSuppressFloor : 0;
-                const threshold = Math.max(0.018, noiseFloor * 2.2, suppress);
-                if (gateRms > threshold) {
-                  activeFrames++;
-                  silenceFrames = 0;
-                  if (gateRms > burstPeakRms) burstPeakRms = gateRms;
-                  if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
-                } else {
-                  // Only track quiet room floor below 0.025 so sustained speech can never latch noiseFloor upward.
-                  if (gateRms <= 0.025) {
-                    noiseFloor = noiseFloor * 0.985 + gateRms * 0.015;
-                  }
-                  if (totalSamples > 0) {
-                    silenceFrames++;
-                    if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
-                  }
-                }
-              } else {
-                chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
-              }
+              observe(frame, gateRms, paused, allowCheck);
               frame = new Int16Array(320);
               count = 0;
               sumSq = 0;
               hpSumSq = 0;
-              if (!paused && allowCheck && totalSamples >= 14400 && (silenceFrames >= 12 || totalSamples >= 28800)) {
-                flush(false);
-              }
             }
           }
         }
       };
 
-      src.connect(sp);
-      sp.connect(zeroGain);
-      zeroGain.connect(ctx.destination);
+      if (sp) {
+        src.connect(sp);
+        sp.connect(zeroGain);
+        zeroGain.connect(ctx.destination);
+      }
       return {
+        feed: shared ? (frame, rms) => {
+          if (!stopped) observe(frame, rms, Boolean(cfg.isPaused?.()), true);
+        } : null,
         flush(force) { return flush(force !== false); },
         getPendingPromise() { return pendingPromise; },
         captureContext: ctx,
@@ -781,10 +696,10 @@
           if (stopped) return;
           stopped = true;
           if (activeAbort) { try { activeAbort.abort(); } catch (_e) {} activeAbort = null; }
-          try { sp.onaudioprocess = null; } catch (_e) {}
-          try { sp.disconnect(); } catch (_e) {}
-          try { src.disconnect(); } catch (_e) {}
-          try { zeroGain.disconnect(); } catch (_e) {}
+          if (sp) sp.onaudioprocess = null;
+          try { sp?.disconnect(); } catch (_e) {}
+          try { src?.disconnect(); } catch (_e) {}
+          try { zeroGain?.disconnect(); } catch (_e) {}
           if (clonedStream) {
             try { clonedStream.getTracks().forEach((t) => t.stop()); } catch (_e) {}
             clonedStream = null;

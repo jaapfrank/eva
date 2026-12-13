@@ -1,3 +1,0 @@
-[env]
-# The vendored libopus in audiopus_sys still declares a pre-3.5 CMake baseline.
-CMAKE_POLICY_VERSION_MINIMUM = "3.5"

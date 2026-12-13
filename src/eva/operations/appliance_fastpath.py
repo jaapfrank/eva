@@ -634,6 +634,7 @@ class LocalDutchWakeWordDaemon:
         audio_pcm_b64: str,
         *,
         language: str = "nl",
+        prefix: bool = False,
         initial_prompt: str = "Nederlands gesprek met Eva, niet even.",
     ) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -692,6 +693,14 @@ class LocalDutchWakeWordDaemon:
         if "detected" in res:
             detected = bool(res.get("detected"))
             remainder = str(res.get("remainder_nl") or "").strip()
+            # Match the original Rust wake route. Only a literal name in an
+            # opening can skip the second decoder. Never use partial text as an action.
+            if prefix and res.get("ok") and detected and res.get("vad") and not res.get("sleep_requested") and (
+                res.get("keyword_id") in {"hey_eva", "he_eva", "hoi_eva", "hallo_eva"}
+            ):
+                return {"ok": True, "detected": True, "engine": "rust-prefix",
+                        "wake_phrase": "hé eva", "remainder_nl": "", "sleep_requested": False,
+                        "latency_ms": latency_ms}
             dutch_gpu = self._stt_engine == "faster-whisper-cuda"
             if ((not detected or dutch_gpu) and res.get("ok") and res.get("vad") is True
                     and not res.get("sleep_requested") and (language or "nl").split("-")[0].lower() == "nl"):

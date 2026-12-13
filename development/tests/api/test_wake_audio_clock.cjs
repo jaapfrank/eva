@@ -532,15 +532,22 @@ test('a late correction stays on the same sender and a silent opening sends noth
 });
 
 for (const early of [true,false]) {
-  test('UniFi verifies during speech and forwards every frame once, early=' + early, async () => {
+  test('UniFi ignores partial text and sends one complete question, early=' + early, async () => {
     const window={EvaDisplayNative:{}}, requests=[], frames=[];
     let active=null, calls=0;
+    const signal=new AbortController().signal;
     vm.runInNewContext(sentinel, {
       window, AbortController, setTimeout, clearTimeout, btoa:s=>Buffer.from(s,'binary').toString('base64'),
-      fetch: async (_,opts) => {
-        requests.push(JSON.parse(opts.body).audio_pcm_b64);
-        return {ok:true,json:async()=>({detected:true,engine:'nl-gpu-confirmed',
-          remainder_nl: early || requests.length > 1 ? 'hoe laat' : ''})};
+      fetch: async (url,opts) => {
+        const data=JSON.parse(opts.body);
+        if (url.endsWith('/stt')) {
+          const raw=Buffer.from(data.audio_pcm_b64,'base64');
+          frames.push(...new Int16Array(raw.buffer,raw.byteOffset,raw.length/2));
+          return {ok:true,json:async()=>({ok:true,transcript:'Hé Eva, hoe laat is het?'})};
+        }
+        requests.push(data.prefix);
+        return {ok:true,json:async()=>({detected:early || !data.prefix,engine:'nl-gpu-confirmed',
+          remainder_nl: data.prefix ? 'mei' : 'hoe laat is het?'})};
       },
     });
     const nodes=await window.createEvaWakeSentinel({
@@ -548,7 +555,7 @@ for (const early of [true,false]) {
         createGain:graphNode,createScriptProcessor:graphNode},stream:{},
       ...window.createEvaWakeVerifier({
         current:()=>true, generation:()=>1, session:()=>active, blocked:()=>false, idle(){},
-        trigger(_,cap){calls++;active={postWakeCap:cap};cap.pipe(data=>frames.push(...new Int16Array(data)));},
+        trigger(text,cap){calls++;active={postWakeCap:cap,text};cap.prepare('wall',signal,cap.prefix);},
       }),
     });
     const feed=(n,v)=>nodes.proc.onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array(320*n).fill(v)}});
@@ -559,9 +566,12 @@ for (const early of [true,false]) {
     feed(40,.2);feed(20,0);
     await new Promise(resolve=>setImmediate(resolve));
     assert.equal(calls,1);
-    assert.equal(requests.length,early ? 1 : 2);
-    assert.equal(frames.filter(x=>x>0).length,105*320);
-    assert.equal(frames[0],3276);
-    assert.equal(frames[65*320],6553);
+    assert.deepEqual(requests,early ? [true] : [true,false]);
+    assert.equal(active.text + await active.postWakeCap.finish('wall',signal),'hoe laat is het?');
+    if (early) {
+      assert.equal(frames.filter(x=>x>0).length,105*320);
+      assert.equal(frames[0],3276);
+      assert.equal(frames[65*320],6553);
+    } else assert.equal(frames.length,0);
   });
 }

@@ -8111,6 +8111,7 @@ class ApplianceSetupService:
             pcm_b64,
             language=lang_profile.short_code,
             initial_prompt=lang_profile.wake_prompt,
+            prefix=payload.get("prefix") is True,
         )
         client_tag = re.sub(r"[^a-zA-Z0-9_.-]+", "", str(payload.get("client_id") or "anon"))[:32] or "anon"
         if not self.dry_run_apply:

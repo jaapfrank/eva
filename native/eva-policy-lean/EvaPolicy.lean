@@ -397,23 +397,4 @@ theorem healthy_primary_never_fails_over_without_override
   cases hReady : req.targetReady <;>
     simp [decideCloudFailover, hHealthy, hNoOverride, hReady]
 
-inductive WallFrame where
-  | stop
-  | silence
-  | send
-  deriving DecidableEq, Repr
-
-/-- Mirror of the 16 kHz, mono, signed PCM16 wall worker. One frame is 20 ms. -/
-def wallFrame (connected closed : Bool) (depth bytes : Nat) : WallFrame :=
-  if !connected || closed || decide (depth >= 600) then .stop
-  else if depth = 0 then .silence
-  else if bytes = 640 then .send
-  else .stop
-
-theorem wall_frame_admission (connected closed : Bool) (depth bytes : Nat) :
-    wallFrame connected closed depth bytes = .send ↔
-      connected = true ∧ closed = false ∧ 0 < depth ∧ depth < 600 ∧ bytes = 640 := by
-  cases connected <;> cases closed <;> simp [wallFrame]
-  by_cases high : 600 ≤ depth <;> by_cases zero : depth = 0 <;> by_cases size : bytes = 640 <;> simp [high, zero, size] <;> omega
-
 end EvaPolicy

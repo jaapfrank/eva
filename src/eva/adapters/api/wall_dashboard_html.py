@@ -1882,7 +1882,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       clearTimeout(sess.connectTimer);
       clearTimeout(sess.disconnectTimer);
       sess.connectAbort.abort();
-      if (sess.displayPcm) { currentSpeechAudio?.pause(); window.speechSynthesis?.cancel(); }
       if (sess.delegationPoller) clearTimeout(sess.delegationPoller);
       if (sess.postWakeCap) { try { sess.postWakeCap.abort(); } catch (_e) {} sess.postWakeCap = null; }
       if (sess.speakerMon) { try { sess.speakerMon.stop(); } catch (_e) {} sess.speakerMon = null; }
@@ -1899,7 +1898,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (audioEl) { try { audioEl.pause(); audioEl.srcObject = null; window.applyEvaSpeechVolume?.(audioEl, 'off'); } catch (_e) {} }
     if ($('eva-speaker-pill')) { $('eva-speaker-pill').hidden = true; $('eva-speaker-pill').textContent = ''; }
     $('eva-voice-status').textContent = statusText || (
-      window.EvaDisplayNative ? (wakeEnabled ? '👂 Hé Eva · of tik om te praten' : 'Tik om te praten') : wakeEnabled
+      wakeEnabled
         ? '👂 Lokale "Hé Eva" waker actief · tik op 🎙️ voor ChatGPT Live'
         : 'Tik op 🎙️ voor direct ChatGPT Live gesprek'
     );
@@ -1920,22 +1919,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       showEvaReply('Microfoon is alleen beschikbaar via HTTPS (:8766) of de UniFi Display APK.'); return;
     }
-    if (window.EvaDisplayNative || /EvaUnifiDisplay/i.test(navigator.userAgent || '')) {
-      if (initialPrompt && !wokenByVoice) return showEvaReply("Tik op de microfoon om je Live-stem te testen.");
-      if (evaBusy || wallSuspended) return;
-      const sharedWake = Boolean(wakeStream?.active && wakeNodes);
-      const cap = wakeTail || window.takeEvaTap?.() || window.createEvaWakeTail();
-      const sess = { sharedWake, postWakeCap:cap, connectAbort:new AbortController(), displayPcm:true };
-      wallLiveSession = sess;
-      wakeGeneration++;
-      touchWallLiveActivity();
-      $('eva-orb-btn').classList.add('active');
-      return window.runEvaDisplayVoice(sess, {
-        context:sharedWake ? wakeCtx : null,
-        status:text => { $('eva-voice-status').textContent = text; },
-        stop:text => { if (wallLiveSession === sess) stopWallLiveCall(text); }
-      });
-    }
     if (typeof RTCPeerConnection !== 'function') {
       showEvaReply('WebRTC wordt niet ondersteund op deze browser.'); return;
     }
@@ -1946,6 +1929,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (!wakeTail && !initialPrompt && window.createEvaWakeTail) {
       wakeTail = (!wokenByVoice && sharedWake && window.takeEvaTap?.()) || window.createEvaWakeTail();
     }
+    const displayCall = Boolean(window.EvaDisplayNative) || /EvaUnifiDisplay/i.test(navigator.userAgent || '');
     if (sharedWake && wakeSr) {
       try { wakeSr.onend = wakeSr.onresult = null; wakeSr.abort(); } catch (_e) {}
       wakeSr = null;
@@ -2009,6 +1993,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     };
     if (window.createEvaLiveSpeakerMonitor) {
       sess.speakerMon = window.createEvaLiveSpeakerMonitor(sharedWake ? wakeStream : stream, {
+        sharedFrames: displayCall && sharedWake,
         hasPcmConsumer: () => !sharedWake && Boolean(sess.postWakeCap),
         onPcm16Chunk: (frame, rms) => sess.postWakeCap?.push(frame, rms),
         ctx: sharedWake ? wakeCtx : null, clientId: wallClientId, cloneTrack: !sharedWake, isPaused: () => wallLiveSession !== sess || evaSpeaking || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
@@ -2040,6 +2025,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       else { wakeTail.abort(); sess.postWakeCap = null; }
     }
     wallLiveSession = sess;
+    if (displayCall && sess.postWakeCap) {
+      sess.postWakeCap.prepare(wallClientId, sess.connectAbort.signal, Boolean(sess.postWakeCap.prefix));
+    }
     if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.pushState();
     touchWallLiveActivity();
 
@@ -2411,7 +2399,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         return;
       }
       sess.sessionId = data.session_id || null;
-      sess.audioOpening = data.backend === 'chatgpt_codex_webrtc';
+      sess.audioOpening = !displayCall && data.backend === 'chatgpt_codex_webrtc';
       sess.protocol = (data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc') ? 'codex_v3' : 'openai_realtime';
       sess.sessionUpdate = data.session_update || null;
       await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });

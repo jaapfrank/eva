@@ -492,14 +492,6 @@ EOFCG
 
   # Bouw of download de native Rust edge-daemon (`eva-edge-rs`) & DSP-bibliotheek (`libeva_native_rs.so`) — fail-loud (#14, #68)
   if [ -f "$EVA_REPO_DIR/native/Cargo.toml" ]; then
-    # Include the wall module via the manifest in the existing distribution hash.
-    if [ -f "$EVA_REPO_DIR/native/eva-edge-rs/src/wall_rtc.rs" ]; then
-      WALL_SHA=$(tr -d '\r' < "$EVA_REPO_DIR/native/eva-edge-rs/src/wall_rtc.rs" | sha256sum | awk '{print $1}')
-      if ! grep -Fxq "wall-rtc-sha256 = \"$WALL_SHA\"" "$EVA_REPO_DIR/native/eva-edge-rs/Cargo.toml"; then
-        echo "Rust-audiobron komt niet overeen met het manifest." >&2
-        exit 1
-      fi
-    fi
     NATIVE_SRC_SHA="$(
       for nf in \
         native/Cargo.toml \
@@ -585,9 +577,6 @@ EOFCG
           echo "==> [Rust Edge] C-linker (build-essential) ontbreekt; installeren via apt-get..."
           DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config curl
         fi
-        if ! command -v cmake >/dev/null 2>&1; then
-          DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cmake
-        fi
         CARGO_BIN=""
         for cand_cargo in "/home/$EVA_USER/.cargo/bin/cargo" "/root/.cargo/bin/cargo" "$(command -v cargo 2>/dev/null || true)"; do
           if [ -n "$cand_cargo" ] && [ -x "$cand_cargo" ]; then
@@ -608,11 +597,11 @@ EOFCG
         CARGO_DIR="$(dirname "$CARGO_BIN")"
         mkdir -p /tmp/eva-cargo-target && chmod 1777 /tmp/eva-cargo-target
         if [ "$EVA_USER" != "root" ]; then
-          sudo -u "$EVA_USER" env CMAKE_POLICY_VERSION_MINIMUM=3.5 OPUS_STATIC=1 OPUS_NO_PKG=1 PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR=/tmp/eva-cargo-target \
-            "$CARGO_BIN" build --release --workspace --locked --features wall-rtc --manifest-path "$EVA_REPO_DIR/native/Cargo.toml"
+          sudo -u "$EVA_USER" env PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR=/tmp/eva-cargo-target \
+            "$CARGO_BIN" build --release --workspace --locked --manifest-path "$EVA_REPO_DIR/native/Cargo.toml"
         else
-          env CMAKE_POLICY_VERSION_MINIMUM=3.5 OPUS_STATIC=1 OPUS_NO_PKG=1 PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR=/tmp/eva-cargo-target \
-            "$CARGO_BIN" build --release --workspace --locked --features wall-rtc --manifest-path "$EVA_REPO_DIR/native/Cargo.toml"
+          env PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR=/tmp/eva-cargo-target \
+            "$CARGO_BIN" build --release --workspace --locked --manifest-path "$EVA_REPO_DIR/native/Cargo.toml"
         fi
         mkdir -p /usr/local/lib/eva2
         install -m 0755 /tmp/eva-cargo-target/release/eva-edge-rs /usr/local/bin/eva-edge-rs

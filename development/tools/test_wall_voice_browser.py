@@ -89,7 +89,7 @@ window.fetch=async (input,params)=>{
     if(pc.iceGatheringState!=='complete'){
       await new Promise(resolve=>{pc.addEventListener('icegatheringstatechange',()=>{if(pc.iceGatheringState==='complete')resolve()});});
     }
-    return new Response(JSON.stringify({answer_sdp:pc.localDescription.sdp,protocol:'codex_v3',session_id:'fixture-'+n}),{status:200});
+    return new Response(JSON.stringify({answer_sdp:pc.localDescription.sdp,backend:window.EvaDisplayNative?'chatgpt_codex_webrtc':'fixture',protocol:'codex_v3',session_id:'fixture-'+n}),{status:200});
   }
   return originalFetch(input,params);
 };
@@ -226,7 +226,7 @@ if __name__ == '__main__':
             page.on("pageerror", lambda e: errors.append(str(e)))
             encoded = json.dumps(base64.b64encode(clip_bytes).decode("ascii"))
             page.add_init_script(f'window.fixtureSpeech = {encoded};\n' + injection + r"""
-              window.SpeechRecognition = window.webkitSpeechRecognition = undefined;
+              window.EvaDisplayNative = { getAppVersion: () => '2.0.0' };
               const previousFetch = window.fetch;
               const ctx = new AudioContext({sampleRate:48000}), output = ctx.createMediaStreamDestination();
               const tone = ctx.createOscillator(), level = ctx.createGain();
@@ -323,67 +323,57 @@ if __name__ == '__main__':
                 assert data[0]==1+int(cold) and len(data[1])==1 and data[1][0]>7500
                 assert data[2]==['hoe laat is het'] and not errors
 
-            # The UniFi WebView crashed during peer calls. Exercise the same physical
-            # buttons and wake graph with RTCPeerConnection unavailable on the display.
-            page.close()
+            # UniFi must keep one input open, with no audio replay or secondary peer.
             page=b.new_page()
             errors=[]
             page.on("pageerror", lambda e: errors.append(str(e)))
             page.add_init_script(f'window.fixtureSpeech = {encoded};\n' + injection + r"""
               window.EvaDisplayNative = { getAppVersion: () => '2.3.1' };
-              window.RTCPeerConnection = undefined;
               const ctx = new AudioContext({sampleRate:48000}), output = ctx.createMediaStreamDestination();
               navigator.mediaDevices.getUserMedia = async () => {
                 fake.mics++; fake.source = output.stream.clone(); await ctx.resume(); return fake.source;
               };
-              fake.burst = () => {
+              fake.burst = (seconds) => {
                 const osc=ctx.createOscillator(); osc.connect(output);
-                osc.start(); osc.stop(ctx.currentTime+0.52);
+                osc.start(); osc.stop(ctx.currentTime+seconds);
               };
-              fake.pcm=[]; fake.sockets=0; fake.closed=0; fake.otherVoice=0;
-              window.WebSocket=class {
-                constructor(url) {
-                  if(!url.endsWith("/wall-live")) throw Error("unexpected socket");
-                  fake.sockets++; this.readyState=1; this.bufferedAmount=0;
-                  setTimeout(()=>{if(this.readyState===1) {this.onopen?.(); this.onmessage({data:'{"event":"ready"}'});}}, 90);
-                }
-                send(block) {
-                  if(this.readyState!==1) throw Error("late audio");
-                  const active = new Int16Array(block).filter(x=>Math.abs(x)>500).length;
-                  if(active) {
-                    if(!this.active) {fake.pcm.push(0);this.active=true;}
-                    this.silent=0;
-                    fake.pcm[fake.pcm.length-1]+=active;
-                  } else if (++this.silent>6) this.active=false;
-                }
-                close() {this.readyState=3; fake.closed++;}
+              fake.blocks=[]; fake.processors=0; fake.other=0;
+              const create=AudioContext.prototype.createScriptProcessor;
+              AudioContext.prototype.createScriptProcessor=function(...args){
+                fake.processors++; return create.apply(this,args);
               };
+              RTCRtpSender.prototype.replaceTrack = () => {fake.other++;throw Error('replay');};
+              window.WebSocket=class {constructor(){fake.other++;throw Error("unexpected socket");}};
               const oldFetch = window.fetch;
               window.fetch = async (url, opts) => {
-                if (String(url).endsWith('/wake-check')) return Response.json({detected:true,remainder_nl:'hoe laat is het'});
-                if (/\/(wall-voice|speech|stt|webrtc)$/.test(String(url))) fake.otherVoice++;
+                if (String(url).endsWith('/wake-check')) {
+                  fake.prefix = JSON.parse(opts.body).prefix;
+                  return Response.json({detected:true,engine:'rust-prefix',remainder_nl:'mei'});
+                }
+                if (String(url).endsWith('/stt')) {
+                  fake.blocks.push(atob(JSON.parse(opts.body).audio_pcm_b64).length);
+                  return Response.json({ok:true,transcript:fake.blocks.length===1
+                    ? 'Hé Eva, zet de lichten in de woonkamer uit' : 'hoe laat is het'});
+                }
                 return oldFetch(url,opts);
               };
             """)
             page.route('**/*',wall_assets)
             page.goto('http://127.0.0.1:8765/wand')
             page.wait_for_function("() => document.getElementById('wake-toggle-btn').classList.contains('on')")
-            def burst_and_wait(n):
-                page.evaluate("fake.burst()")
-                page.wait_for_function(f"fake.pcm.length === {n} && fake.pcm[{n}-1]>7400", timeout=5000)
-                page.wait_for_timeout(420)
-            burst_and_wait(1)
-            burst_and_wait(2)
-            assert page.evaluate("fake.sockets") == 1
+            page.evaluate("fake.burst(2.2)")
+            page.wait_for_function("fake.prompts.length === 1", timeout=6000)
+            page.wait_for_timeout(450)
             page.locator('#eva-orb-btn').click()
             page.locator('#eva-orb-btn').click()
-            burst_and_wait(3)
-            page.evaluate("pauseEvaWallAudio()")
-            page.wait_for_timeout(600)
-            result=page.evaluate("[fake.mics,fake.offers,fake.sockets,fake.closed,fake.source.active,fake.otherVoice,fake.pcm]")
-            assert result[:6]==[1,0,2,2,False,0] and not errors,(result,errors)
-            assert len(result[6])==3 and all(7400<v<9500 for v in result[6]),result
-            print('UniFi wake, follow-up, tap and cancel',result,flush=True)
+            page.evaluate("fake.burst(0.65)")
+            page.wait_for_function("fake.prompts.length === 2", timeout=6000)
+            page.evaluate('wallFixture.stop()')
+            result=page.evaluate("[fake.mics,fake.offers,fake.processors,fake.other,fake.prefix,fake.prompts,fake.blocks]")
+            assert result[:5]==[1,2,1,0,True] and not errors,(result,errors)
+            assert result[5]==['zet de lichten in de woonkamer uit','hoe laat is het'],result
+            assert len(result[6])==2 and 72500<result[6][0]<83500 and result[6][1]>23000,result
+            print('UniFi direct wake and tap',result,flush=True)
             page.close()
 
             # Resuming while Android still owes the previous microphone must not revive the call.

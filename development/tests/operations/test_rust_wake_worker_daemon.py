@@ -222,3 +222,22 @@ def test_gpu_model_is_opt_in_and_must_pass_inference_probe(tmp_path, monkeypatch
         assert scope["engine_name"] == "faster-whisper-base"
         if enable:
             assert calls[0][1]["local_files_only"] is True
+
+
+def test_direct_rust_prefix_never_submits_partial_words_or_near_names(tmp_path, monkeypatch):
+    daemon = LocalDutchWakeWordDaemon(tmp_path)
+    clip = base64.b64encode(struct.pack("<24000h", *([4600, -4600] * 12000))).decode()
+    hit = {"ok": True, "detected": True, "vad": True, "remainder_nl": "mei"}
+    monkeypatch.setattr(daemon, "_proc", _FakeRustWorkerProc([
+        dict(hit, keyword_id="hey_eva"), dict(hit, keyword_id="hey_ever")]))
+    daemon._proc_is_rust = True
+    worker = _FakeRustWorkerProc([{"ok": True, "full_text": "Hey even wachten"}])
+    monkeypatch.setattr(daemon, "_stt_proc", worker)
+    daemon._stt_engine = "faster-whisper-cuda"
+    try:
+        result = daemon.check_pcm16_b64(clip, prefix=True)
+        assert result["detected"] and result["engine"] == "rust-prefix"
+        assert result["remainder_nl"] == "" and not worker.stdin.getvalue()
+        assert daemon.check_pcm16_b64(clip, prefix=True)["detected"] is False
+    finally:
+        daemon.close()

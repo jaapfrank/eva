@@ -2694,12 +2694,6 @@ def create_appliance_wizard_app(
         body = await _read_json(request, max_bytes=360_000)
         return await _acall(service.check_wake_audio, body)
 
-    @app.websocket("/internal/v1/appliance/living/wall-live")
-    async def wall_live(websocket: WebSocket) -> None:
-        from eva.adapters.api.wall_live import serve_wall_live
-
-        await serve_wall_live(websocket, service, _SESSION_COOKIE)
-
     @app.post("/internal/v1/appliance/living/stt")
     async def post_living_stt(request: Request) -> JSONResponse:
         _require_session(request)
