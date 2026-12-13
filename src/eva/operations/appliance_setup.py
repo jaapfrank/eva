@@ -5191,11 +5191,10 @@ class ApplianceSetupService:
                 expected_tenant_id=str(ids["tenant_id"]),
                 expected_installation_id=str(ids["installation_id"]),
             )
+            from eva.bootstrap.delegated_work_provider import MODEL_NAME, MODEL_ENDPOINT, RESEARCH_EFFORT
             model = PydanticConversationModel(
                 auth_file=lease_file,
-                model="gpt-6.2-astra",
-                endpoint="https://chatgpt.com/backend-api/codex/responses",
-                reasoning_effort="medium",
+                model=MODEL_NAME, endpoint=MODEL_ENDPOINT, reasoning_effort=RESEARCH_EFFORT,
                 timeout_seconds=60,
                 research_timeout_seconds=60,
                 research_maximum_tool_calls=3,

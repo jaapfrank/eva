@@ -129,3 +129,30 @@ def test_topic_answer_depth_is_bound_without_changing_comparison_or_limits(monke
     before = model.research_configuration_sha256()
     monkeypatch.setattr(provider, "_TOPIC_RESEARCH_INSTRUCTIONS", "changed policy")
     assert model.research_configuration_sha256() != before
+
+
+def test_appliance_binds_household_to_the_running_research_model(tmp_path, monkeypatch):
+    import json
+    from eva.operations.appliance_setup import ApplianceSetupService
+    budget = fixtures(monkeypatch)
+    service = object.__new__(ApplianceSetupService)
+    service.runtime_root = tmp_path
+    lease = tmp_path / "lease"
+    policy = tmp_path / "voice.json"
+    monkeypatch.setattr(service, "_ha_voice_policy_path", lambda: policy)
+    monkeypatch.setattr(service, "_ha_voice_token_path", lambda: tmp_path / "token")
+    for folder in ("private", "identity"):
+        (tmp_path / folder).mkdir(mode=0o700)
+    for artifact in (lease, tmp_path / "token", tmp_path / "identity/current.json", tmp_path / "identity/trust.json"):
+        artifact.write_bytes(b"fixture")
+    (tmp_path / "private/runtime-budget.json").write_bytes(budget.to_bytes())
+    ids = dict(tenant_id=budget.tenant_id, installation_id=budget.installation_id)
+    policy.write_text(json.dumps(dict(**ids, state="enabled", owner_principal_id="owner", policy_id="test",
+        household_id="home", principal_binding_id="binding", consent_operation_id="consent",
+        devices={"test": "test"}, effective_at="2026-10-10T00:00:00Z", expires_at="2026-12-31T23:59:59Z")))
+    policy.chmod(0o600)
+    config = service._provision_household_work_files({"ids": ids}, lease_file=lease)
+    assert config is not None
+    current = json.loads(Path(json.loads(config.read_bytes())["research_policy_file"]).read_bytes())
+    _, profile = build_public_research_composition(model_access_lease_file=lease, resource_budget=budget)
+    assert current["provider_configuration_sha256"] == profile.configuration_sha256

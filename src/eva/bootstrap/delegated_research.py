@@ -129,14 +129,14 @@ def build_public_research_composition(*, model_access_lease_file: Path, resource
     from eva.adapters.model.pydantic_conversation import PydanticConversationModel
     from eva.contracts.runtime_budget import RuntimeResourceBudget
     from eva.bootstrap.delegated_work_provider import (
-        MODEL_NAME, MODEL_ENDPOINT, validate_delegated_model_access_lease)
+        MODEL_NAME, MODEL_ENDPOINT, RESEARCH_EFFORT, validate_delegated_model_access_lease)
     if not isinstance(resource_budget, RuntimeResourceBudget):
         raise TypeError("public research requires the installed runtime resource budget")
     if not model_access_lease_file.is_absolute():
         raise ValueError("public research lease must use an absolute path")
     validate_delegated_model_access_lease(model_access_lease_file)
     research = PydanticConversationModel(auth_file=model_access_lease_file,
-        model=MODEL_NAME, endpoint=MODEL_ENDPOINT, reasoning_effort="max",
+        model=MODEL_NAME, endpoint=MODEL_ENDPOINT, reasoning_effort=RESEARCH_EFFORT,
         timeout_seconds=60, research_timeout_seconds=60, research_maximum_tool_calls=3,
         resource_budget=resource_budget)
     profile = DelegatedResearchProfile(MODEL_PROFILE_ID, research.research_configuration_sha256(),

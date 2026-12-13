@@ -43,6 +43,7 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 MODEL_PROFILE_ID = "model:codex:gpt-6.3-astra:v1"
 WORKER_PROFILE_ID = "worker:research:v1"
 MODEL_NAME = "gpt-6.3-astra"
+RESEARCH_EFFORT = "max"
 MODEL_ENDPOINT = "https://chatgpt.com/backend-api/codex/responses"
 MODEL_TIMEOUT_SECONDS = 30
 MODEL_MAXIMUM_REQUEST_BYTES = 256 * 1024
@@ -77,7 +78,7 @@ MODEL_PROFILE_RELEASE_SHA256 = canonical_sha256(
         ),
         "input_price_usd_micros_per_million": INPUT_PRICE_USD_MICROS_PER_MILLION,
         "pydantic_ai": PYDANTIC_AI_VERSION,
-        "reasoning_effort": "max",
+        "reasoning_effort": RESEARCH_EFFORT,
         "timeout_seconds": MODEL_TIMEOUT_SECONDS,
     }
 )
@@ -282,7 +283,7 @@ class _CodexDelegatedWorkRunner:
                 endpoint=MODEL_ENDPOINT,
                 model_name=MODEL_NAME,
                 timeout_seconds=MODEL_TIMEOUT_SECONDS,
-                reasoning_effort="max",
+                reasoning_effort=RESEARCH_EFFORT,
                 maximum_request_bytes=MODEL_MAXIMUM_REQUEST_BYTES,
                 maximum_response_bytes=MODEL_MAXIMUM_RESPONSE_BYTES,
             ),
