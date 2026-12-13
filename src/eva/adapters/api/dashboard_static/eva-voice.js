@@ -208,6 +208,65 @@
     return { src, filter, proc: procNode, zeroGain };
   };
 
+  // Check one clip at a time. Audio following each candidate stays private
+  // until its own verified wake transfers the buffer to the live session.
+  window.createEvaWakeVerifier = function (opts) {
+    let checking = null, pending = null;
+    const blocked = () => !opts.current() || opts.blocked() || Boolean(opts.session());
+    const valid = clip => !blocked() && !clip.cancelled && clip.generation === opts.generation();
+    async function runCheck(clip) {
+      checking = clip;
+      const controller = new AbortController();
+      const deadline = setTimeout(() => controller.abort(), 6500);
+      try {
+        const res = await fetch('/internal/v1/appliance/living/wake-check', {
+          method: 'POST', credentials: 'same-origin', signal: controller.signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ audio_pcm_b64: clip.b64, client_id: opts.clientId, src_sample_rate: clip.sr })
+        });
+        const d = res.ok && await res.json();
+        if (d?.detected && !controller.signal.aborted && valid(clip)) opts.trigger(d.remainder_nl || '', clip.tail);
+      } catch (_err) {
+        // A timeout or rejected check cannot open the microphone to the provider.
+      } finally {
+        clearTimeout(deadline);
+        if (opts.session()?.postWakeCap !== clip.tail) clip.tail.abort();
+        const next = pending;
+        checking = pending = null;
+        if (next && valid(next)) runCheck(next);
+        else {
+          next?.tail.abort();
+          if (opts.current()) opts.idle();
+        }
+      }
+    }
+    return {
+      isPaused() {
+        if (opts.current() && opts.session()?.postWakeCap) return false;
+        if (!blocked()) return false;
+        if (checking) { checking.cancelled = true; checking.tail.abort(); }
+        pending?.tail.abort();
+        pending = null;
+        return true;
+      },
+      onFrame(frame, rms) {
+        const session = opts.session();
+        if (session) {
+          session.postWakeCap?.push(frame, rms);
+          return true;
+        }
+        checking?.tail.push(frame, rms);
+        pending?.tail.push(frame, rms);
+        return false;
+      },
+      onUtterance(b64, sr) {
+        const clip = { b64, sr, generation: opts.generation(), tail: window.createEvaWakeTail() };
+        if (checking) { pending?.tail.abort(); pending = clip; }
+        else runCheck(clip);
+      }
+    };
+  };
+
   // Frames start immediately after the submitted wake clip, before the verifier replies.
   // Keep them local until the wake is confirmed and the provider is ready.
   window.createEvaWakeTail = function () {

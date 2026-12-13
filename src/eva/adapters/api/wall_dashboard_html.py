@@ -2562,65 +2562,23 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (!display) startWallWebSpeechEngine();
 
       // Engine 2: Shared AudioWorklet + adaptive noise-floor + 2.5s pre-roll ring buffer (#72)
-      let checking = null, pending = null;
-      const blocked = () => wakeCtx !== ctx || !wakeEnabled || evaBusy || evaSpeaking || wallWebSpeechHealthy;
-      const runCheck = async clip => {
-        checking = clip;
-        const controller = new AbortController();
-        const deadline = setTimeout(() => controller.abort(), 6500);
-        const valid = () => !blocked() && !wallLiveSession && !wallLiveOpening && clip.generation === wakeGeneration;
-        try {
-          const res = await fetch('/internal/v1/appliance/living/wake-check', {
-            method: 'POST', credentials: 'same-origin', signal: controller.signal,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ audio_pcm_b64: clip.b64, client_id: wallClientId, src_sample_rate: clip.sr })
-          });
-          const d = res.ok && await res.json();
-          if (d?.detected && valid()) handleWallWakeTrigger(d.remainder_nl || '', clip.tail);
-        } catch (_err) {
-          // A timeout or rejected check cannot open the microphone to the provider.
-        } finally {
-          clearTimeout(deadline);
-          if (wallLiveSession?.postWakeCap !== clip.tail) clip.tail.abort();
-          const next = pending;
-          checking = pending = null;
-          if (next && !blocked() && !wallLiveSession && !wallLiveOpening && next.generation === wakeGeneration) runCheck(next);
-          else {
-            next?.tail.abort();
-            if (wakeCtx === ctx) $('wake-toggle-btn').textContent = '👂 Hé Eva';
-          }
-        }
-      };
       const graph = await window.createEvaWakeSentinel({
         ctx, stream, legacyProcessor: display,
         workletUrl: '/internal/v1/appliance/static/vad-worklet.js',
-        isPaused: () => {
-          if (wallLiveSession?.postWakeCap && wakeCtx === ctx) return false;
-          if (blocked() || wallLiveSession || wallLiveOpening) {
-            if (checking && checking.generation === wakeGeneration) wakeGeneration++;
-            return true;
-          }
-          return false;
-        },
-        onFrame: (frame, rms) => {
-          if (wallLiveSession) {
-            wallLiveSession.postWakeCap?.push(frame, rms);
-            return true;
-          }
-          checking?.tail.push(frame, rms);
-          pending?.tail.push(frame, rms);
-          return false;
-        },
+        ...window.createEvaWakeVerifier({
+          clientId: wallClientId,
+          current: () => wakeCtx === ctx,
+          generation: () => wakeGeneration,
+          session: () => wallLiveSession,
+          blocked: () => !wakeEnabled || wallLiveOpening || evaBusy || evaSpeaking || wallWebSpeechHealthy,
+          trigger: handleWallWakeTrigger,
+          idle: () => { $('wake-toggle-btn').textContent = '👂 Hé Eva'; }
+        }),
         onSpeechState: (st) => {
           if (st === 'speech') $('wake-toggle-btn').textContent = '👂 Hoort spraak…';
           else if (st === 'checking') $('wake-toggle-btn').textContent = '🔎 Checkt…';
           else $('wake-toggle-btn').textContent = '👂 Hé Eva';
         },
-        onUtterance: (b64, sr) => {
-          const clip = { b64, sr, generation: wakeGeneration, tail: window.createEvaWakeTail() };
-          if (checking) { pending?.tail.abort(); pending = clip; }
-          else runCheck(clip);
-        }
       });
       if (wakeCtx !== ctx) {
         for (const node of [graph.proc, graph.filter, graph.src, graph.zeroGain]) node?.disconnect();

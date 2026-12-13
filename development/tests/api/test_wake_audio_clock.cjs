@@ -363,3 +363,29 @@ test('140 ms of audible correction is transcribed, never treated as silence', as
   pushFrames(cap, 15, 0);
   assert.equal(await cap.finish('wall', new AbortController().signal), 'nee');
 });
+
+test('paused wake verifier drops late positive checks and discards queued audio', async () => {
+  let release, paused = false, calls = 0, triggered = 0;
+  const window = {};
+  vm.runInNewContext(sentinel, {
+    window, AbortController, setTimeout, clearTimeout,
+    fetch: async () => {
+      calls++;
+      await new Promise(resolve => { release = resolve; });
+      return {ok:true, json:async () => ({detected:true})};
+    }
+  });
+  const verifier = window.createEvaWakeVerifier({
+    current: () => true, generation: () => 1, session: () => null,
+    blocked: () => paused, idle() {}, trigger() { triggered++; },
+  });
+  verifier.onUtterance('first', 16000);
+  verifier.onUtterance('pending', 16000);
+  paused = true;
+  assert.equal(verifier.isPaused(), true);
+  paused = false;
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(triggered, 0);
+});
