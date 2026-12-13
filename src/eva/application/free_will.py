@@ -691,7 +691,7 @@ class SensoryDecisionWorker:
             if (context_review and not household_review and event.source == "initiative-review"
                     and (exchange_review or self._private_day_context_reader is not None)):
                 if exchange_review:
-                    reader = getattr(self._store, "private_exchange_context", None)
+                    reader: Callable[..., dict | None] | None = getattr(self._store, "private_exchange_context", None)
                     day_context = None if not callable(reader) else reader(event, now=self._current_time(now))
                     if day_context is None or self._private_day_context_revalidator is None:
                         if callable(cancel_attention) and cancel_attention(claim, now=self._current_time(now)):
