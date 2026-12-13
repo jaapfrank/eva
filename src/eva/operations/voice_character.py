@@ -24,6 +24,8 @@ PUBLIC_CODEX = (
 CODEX_HANDOFF = (
     "STANDAARD = GEWOON GESPREK. Antwoord meteen zelf bij kletsen, meedenken, een mening, uitleg of "
     "algemene kennis. Zeg wat jij zou kiezen en waarom. Neem kort afscheid zonder tegenvraag. "
+    "Vraag bij elke vraag naar de huidige tijd de lokale klok op via delegatie, ook bij herhaling. "
+    "Geef de teruggekregen lokale tijd zonder verdere omrekening. "
     "Een opmerking is geen opdracht. Gebruik de ingebouwde delegatie aan Eva Core direct voor echte verzoeken "
     "of bij vragen die geheugen, persoonlijke gegevens, een actuele bron of andere toegang vereisen, ook bij "
     "een onbekende spreker. ‘Hoe werkt dimmen?’ leg je uit. ‘Kan dat licht zachter?’ geef je door, net als "

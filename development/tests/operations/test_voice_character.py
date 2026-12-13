@@ -85,3 +85,30 @@ def test_known_speaker_uses_selected_voice_with_the_same_core_boundary(tmp_path,
     snapshot["eva"]["personality_axes"] = {"energy": "rustig", "opinion": "volgend"}
     quiet = voice.build_codex_v3_eva_instructions(snapshot)
     assert "Neem je tijd" in quiet and "Durf van mening te verschillen" not in quiet
+
+
+def test_household_clock_refreshes_and_preserves_other_requests() -> None:
+    from datetime import UTC, datetime
+
+    from eva.operations.voice_speaker_routing import local_clock_reply
+
+    service = SimpleNamespace(_load_state=lambda: {"profile": {"time_zone": "Europe/Amsterdam"}})
+    for month, minute, expected in [(12, 8, "17:08"), (12, 11, "17:11"), (7, 8, "18:08")]:
+        stamp = datetime(2026, month, 13, 16, minute, tzinfo=UTC)
+        for text in ("Hoe laat is het?", "Hoe laat is het dan nu?", "Geef de actuele tijd.",
+                     "Wat is de tijd?\n[Eerder in dit lopende spraakgesprek: verkeerde tijd]"):
+            assert local_clock_reply(service, text, instant=stamp) == f"Het is nu {expected}."
+    for other in ("Hoe laat is het in Londen?", "Hoe laat is het concert?", "Wat is de tijd van de trein?",
+                  "Hoe laat is het en zet het licht uit", "Maak een timer", "Zet een wekker om 7 uur"):
+        assert local_clock_reply(service, other) is None
+
+
+def test_live_clock_requires_active_call_but_no_model_or_private_data() -> None:
+    from eva.operations.voice_speaker_routing import live_codex_reply
+
+    service = SimpleNamespace(_load_state=lambda: {"profile": {"time_zone": "Europe/Amsterdam"}},
+                              _voice_call_client_bindings={"s": "wall"})
+    call = SimpleNamespace(check_live=lambda: None, session_id="s")
+    assert live_codex_reply(service, call, "Hoe laat is het?", pytest.fail, timeout=1).startswith("Het is nu ")
+    service._voice_call_client_bindings.clear()
+    assert "niet actief" in live_codex_reply(service, call, "Hoe laat is het?", pytest.fail, timeout=1)

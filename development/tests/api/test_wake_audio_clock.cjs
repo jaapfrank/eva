@@ -434,3 +434,17 @@ test('UniFi plays the original WebRTC stream without a second output audio clock
   assert.equal(audio.muted, true);
   assert.equal(clocks, 0);
 });
+
+test('UniFi keeps a soft syllable and a 400 ms pause in the same opening', async () => {
+  const {events,nodes} = await newSentinel(16000,true,() => false,{EvaDisplayNative:{}});
+  const feed = (frames,value) => nodes.proc.onaudioprocess({
+    inputBuffer:{getChannelData: () => new Float32Array(frames*320).fill(value)},
+  });
+  feed(20,.003); feed(16,.08); feed(9,.014); feed(20,0);
+  assert.equal(events.length,0);
+  feed(45,.07); feed(15,0);
+  assert.equal(events.length,1);
+  assert.equal(events[0].pcm.length,125*640);
+  feed(20,.08); feed(24,0);
+  assert.equal(events.length,2);
+});

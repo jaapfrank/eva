@@ -47,6 +47,7 @@
     // - 2.5s max pre-roll ring buffer (keep last 400 ms pre-speech on utterance start, max 5s utterance)
     const PCM_RATE = 16000;
     const FRAME_MS = 20;
+    const display = Boolean(window.EvaDisplayNative);
     const SILENCE_CUTOFF_MS = 300;
     const MAX_UTTERANCE_SAMPLES = 80000; // 5.0 s @ 16 kHz
     const MIN_UTTERANCE_SAMPLES = 4800;  // 0.30 s @ 16 kHz
@@ -104,7 +105,10 @@
         // Track steady room hum slowly so fan/AC never false-triggers
         noiseFloor = noiseFloor * 0.985 + Math.min(rms, 0.06) * 0.015;
       }
-      const threshold = Math.max(0.015, noiseFloor * 2.8);
+      // Android sometimes attenuates the second syllable. Keep the start
+      // threshold for ambient noise, then follow softer speech already in progress.
+      const threshold = display && inSpeech
+        ? Math.max(0.009, noiseFloor * 1.65) : Math.max(0.015, noiseFloor * 2.8);
       if (rms > threshold) {
         if (!inSpeech) {
           inSpeech = true;
@@ -128,7 +132,10 @@
         pushRing(pcm16);
       }
 
-      if (inSpeech && (silenceMs >= SILENCE_CUTOFF_MS || speechSamples >= MAX_UTTERANCE_SAMPLES)) {
+      // A brief hesitation between the name and the question should not
+      // send two independently decoded clips. Keep the normal cutoff for long phrases.
+      const endSilence = display && speechSamples - silenceMs * 16 <= 20800 ? 480 : SILENCE_CUTOFF_MS;
+      if (inSpeech && (silenceMs >= endSilence || speechSamples >= MAX_UTTERANCE_SAMPLES)) {
         const captured = speechChunks;
         const total = speechSamples;
         const activeMs = speechActiveMs;

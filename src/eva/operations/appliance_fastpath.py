@@ -794,7 +794,7 @@ class LocalDutchWakeWordDaemon:
                     "latency_ms": round((time.monotonic() - t0) * 1000),
                 }
             try:
-                request = {"mode": "transcribe", "pcm_b64": clean_b64}
+                request: dict[str, str | bool] = {"mode": "transcribe", "pcm_b64": clean_b64}
                 if neutral:
                     request["initial_prompt"] = " "  # stripped inside the offline worker
                     request["check_pair"] = True

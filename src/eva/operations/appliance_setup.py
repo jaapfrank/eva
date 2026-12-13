@@ -1479,6 +1479,7 @@ class ApplianceSetupService:
                 self._publish_runtime_identity_files()
                 env_vals = _parse_env_file(env_path)
                 env_vals["TZ"] = state["profile"].get("time_zone", "Europe/Amsterdam")
+                env_vals["EVA_CONVERSATION_TIMEZONE"] = env_vals["TZ"]
                 env_vals["EVA_IDENTITY_NAME"] = character["display_name"]
                 env_vals["EVA_IDENTITY_DESCRIPTION"] = self._build_identity_description(state, character)
                 _write_env_file(env_path, env_vals)
@@ -2658,6 +2659,7 @@ class ApplianceSetupService:
                 ),
                 "EVA_CONVERSATION_REASONING_EFFORT": state["model"].get("reasoning_effort", "low"),
                 "TZ": state["profile"].get("time_zone", "Europe/Amsterdam"),
+                "EVA_CONVERSATION_TIMEZONE": state["profile"].get("time_zone", "Europe/Amsterdam"),
                 "EVA_RUNTIME_TENANT_ID": ids["tenant_id"],
                 "EVA_RUNTIME_INSTALLATION_ID": ids["installation_id"],
                 "EVA_RUNTIME_PRINCIPAL_ID": ids["principal_id"],
