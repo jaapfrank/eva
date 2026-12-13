@@ -3026,17 +3026,24 @@ def test_geheugen_stem_en_runtime_20261201_end_to_end(tmp_path: Path, monkeypatc
         "_try_core_conversation_turn",
         lambda text: (captured_core_prompts.append(text) or ("Hoi Jaap, ik hoor dat jij het bent!", None)),
     )
+    # A browser hint is not a voiceprint. Forward the current server observation
+    # for the same device, even when the browser still has an older score.
+    monkeypatch.setattr(svc, "_recent_live_speaker_match", lambda **kw: {
+        "client_id": "test-stage", "status": "household_voice_candidate",
+        "member_id": "owner-jaap", "display_name": "Jaap", "similarity_pct": 99,
+        "matched": True,
+    })
     turn_resp = client.post(
         "/internal/v1/appliance/living/turn",
         json={
             "text": "Wie praat er nu tegen jou?",
-            "channel": "🎙️ Live Spraak",
+            "channel": "🎙️ Live Spraak", "client_id": "test-stage",
             "_voice_recent_context": "SYNTHETIC_UNBOUND_CONTEXT",
             "speaker_match": {
                 "status": "household_voice_candidate",
                 "member_id": "owner-jaap",
                 "display_name": "Jaap",
-                "similarity_pct": 99,
+                "similarity_pct": 76,
             },
         },
         headers={"Origin": "http://127.0.0.1:8765"},

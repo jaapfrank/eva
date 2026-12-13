@@ -286,3 +286,43 @@ def test_briefing_receipt_distinguishes_display_from_delivery(tmp_path, monkeypa
     reply = run("Stuur mijn weekoverzicht naar Telegram", owner_name="A")
     assert reply and reply["verified"] is False and "niet bevestigd" in reply["reply_text"]
     assert sent == [False, True]
+
+
+def test_paired_screen_cannot_assert_owner_identity_without_matching_observation(tmp_path, monkeypatch):
+    from tests.api.test_appliance_wizard import _paired_client
+
+    s = _service(tmp_path)
+    client = _paired_client(s)
+    monkeypatch.setattr(s, "_runtime_health", lambda: {"core_ready": True})
+    monkeypatch.setattr(s, "_recent_live_speaker_match", lambda **kw: None)
+    calls = []
+
+    def core(text, *, audience_mode="owner", **kw):
+        calls.append((text, audience_mode))
+        return "guest" if audience_mode == "guest" else "private", None
+
+    monkeypatch.setattr(s, "_try_core_conversation_turn", core)
+    response = client.post("/internal/v1/appliance/living/turn", json={
+        "channel": "🎙️ Live Spraak", "client_id": "test-stage", "text": "Wie praat er nu tegen jou?",
+        "speaker_match": {"status": "household_voice_candidate", "member_id": "owner-jaap",
+                          "display_name": "Jaap", "similarity_pct": 99},
+    })
+    assert response.status_code == 200 and response.json()["reply_text"] == "guest"
+    assert calls == [("Wie praat er nu tegen jou?", "guest")]
+
+
+def test_short_voice_action_uses_observed_name_and_preserves_receipt(tmp_path, monkeypatch):
+    s = _service(tmp_path)
+    current = {"client_id": "a", "status": "household_voice_candidate",
+               "member_id": "owner-test", "display_name": "Alex"}
+    monkeypatch.setattr(s, "_recent_live_speaker_match", lambda **kw: current)
+    seen = []
+
+    def shortcut(*a, **kw):
+        seen.append(kw["owner_name"])
+        return {"reply_text": "Geen bevestiging", "verified": False}
+
+    monkeypatch.setattr(s._fastpath, "try_fast_conversational_turn", shortcut)
+    response = s.handle_living_turn({"channel": "Live Spraak", "client_id": "a",
+                                     "text": "Stuur mijn weekoverzicht naar Telegram"})
+    assert seen == ["Alex"] and response["verified"] is False

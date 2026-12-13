@@ -6844,7 +6844,8 @@ class ApplianceSetupService:
                 and not (audio_pcm_b64 or explicit_enroll or clicked_preset or complete_awakening)
                 and not state.get("guest_mode_active") and not raw_text.startswith("/")):
             passed_spk = payload.get("speaker_match") if isinstance(payload.get("speaker_match"), Mapping) else None
-            name = passed_spk.get("display_name") if passed_spk and passed_spk.get("matched") else None
+            name = (passed_spk.get("display_name") if passed_spk
+                    and passed_spk.get("status") == "household_voice_candidate" else None)
             fast_early = self._fastpath.try_fast_conversational_turn(
                 raw_text, owner_name=str(name or state["profile"].get("owner_name") or "Jaap"),
                 guest_mode=False,
@@ -6857,6 +6858,7 @@ class ApplianceSetupService:
                 out_early: dict[str, Any] = {
                     "ok": True,
                     "reply_text": early_reply,
+                    **({"verified": fast_early["verified"]} if "verified" in fast_early else {}),
                     "fastpath_kind": str(fast_early.get("fastpath_kind") or "snelpad"),
                     "applied_changes": early_changes,
                     "conjure_panel": None,
