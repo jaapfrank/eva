@@ -96,7 +96,7 @@
     }
 
     function handleFrame(pcm16, rms, frameMs) {
-      if (isPaused()) {
+      if (isPaused() || opts.onFrame?.(pcm16, rms)) {
         discardPausedAudio();
         return;
       }
@@ -147,7 +147,7 @@
     }
 
     let procNode = null;
-    if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+    if (!opts.legacyProcessor && ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
         await ctx.audioWorklet.addModule(workletUrl);
         procNode = new AudioWorkletNode(ctx, 'eva-vad-worklet');
@@ -208,100 +208,66 @@
     return { src, filter, proc: procNode, zeroGain };
   };
 
-  // Capture user speech seamlessly while WebRTC connects after "Hey Eva" (~1.7s) so the user never has to pause.
-  window.createEvaPostWakeCapture = function createEvaPostWakeCapture(stream) {
-    try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC || !stream) return null;
-      const ctx = new AC();
-      const src = ctx.createMediaStreamSource(stream);
-      const sp = ctx.createScriptProcessor(2048, 1, 1);
-      const zeroGain = ctx.createGain();
-      zeroGain.gain.value = 0;
-      const PCM_RATE = 16000;
-      const sourceRate = ctx.sampleRate || PCM_RATE;
-      const chunks = [];
-      let totalSamples = 0;
-      let activeFrames = 0;
-      let stopped = false;
-      let windowLeft = sourceRate;
-      let weighted = 0;
-      let frame = new Int16Array(320);
-      let count = 0;
-      let sumSq = 0;
-
-      sp.onaudioprocess = (ev) => {
-        if (stopped || totalSamples >= 96000) return;
-        for (const value of ev.inputBuffer.getChannelData(0)) {
-          let remaining = PCM_RATE;
-          while (remaining > 0) {
-            const weight = Math.min(remaining, windowLeft);
-            weighted += value * weight;
-            windowLeft -= weight;
-            remaining -= weight;
-            if (windowLeft > 0) continue;
-            const s = Math.max(-1, Math.min(1, weighted / sourceRate));
-            weighted = 0;
-            windowLeft = sourceRate;
-            frame[count++] = s < 0 ? s * 32768 : s * 32767;
-            sumSq += s * s;
-            if (count === 320) {
-              if (Math.sqrt(sumSq / 320) > 0.016) activeFrames++;
-              chunks.push(frame);
-              totalSamples += 320;
-              frame = new Int16Array(320);
-              count = 0;
-              sumSq = 0;
-            }
-          }
-        }
-      };
-
-      src.connect(sp);
-      sp.connect(zeroGain);
-      zeroGain.connect(ctx.destination);
-
-      return {
-        finish() {
-          if (stopped) return null;
-          stopped = true;
-          try { sp.onaudioprocess = null; } catch (_e) {}
-          try { sp.disconnect(); } catch (_e) {}
-          try { src.disconnect(); } catch (_e) {}
-          try { zeroGain.disconnect(); } catch (_e) {}
-          try { ctx.close(); } catch (_e) {}
-          if (activeFrames < 9 || totalSamples < 4800) return null;
-          return { pcmB64: pcm16ChunksToBase64(chunks, totalSamples), sampleRate: PCM_RATE };
-        },
-        abort() {
-          if (stopped) return;
-          stopped = true;
-          try { sp.onaudioprocess = null; } catch (_e) {}
-          try { sp.disconnect(); } catch (_e) {}
-          try { src.disconnect(); } catch (_e) {}
-          try { zeroGain.disconnect(); } catch (_e) {}
-          try { ctx.close(); } catch (_e) {}
-        }
-      };
-    } catch (_e) {
-      return null;
+  // Frames start immediately after the submitted wake clip, before the verifier replies.
+  // Keep them local until the wake is confirmed and the provider is ready.
+  window.createEvaWakeTail = function () {
+    const chunks = [];
+    let voiced = 0, quiet = 0, stopped = false, finishing = false;
+    let resolveEnd, timer;
+    function settle() {
+      if (timer) clearTimeout(timer);
+      if (resolveEnd) resolveEnd();
+      resolveEnd = null;
     }
-  };
-
-  window.flushEvaPostWakeCapture = function flushEvaPostWakeCapture(cap, onText, clientId) {
-    if (!cap) return false;
-    const rec = cap.finish();
-    if (!rec || !rec.pcmB64) return false;
-    fetch('/internal/v1/appliance/living/transcribe', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ audio_pcm_b64: rec.pcmB64, client_id: clientId || '' })
-    }).then((r) => r.json()).then((d) => {
-      const txt = String((d && (d.transcript || d.text)) || '').trim();
-      if (txt.length >= 2) onText(txt);
-    }).catch(() => {});
-    return true;
+    function abort() {
+      stopped = true;
+      chunks.length = 0;
+      settle();
+    }
+    return {
+      push(frame, rms) {
+        if (stopped) return;
+        if (chunks.length >= 600) return abort(); // 12 seconds at 20 ms per frame
+        chunks.push(frame);
+        if (rms > 0.016) { voiced++; quiet = 0; }
+        else quiet++;
+        if (resolveEnd && quiet >= 15) settle();
+      },
+      abort,
+      async finish(clientId, signal) {
+        if (finishing || stopped || signal.aborted) throw new Error('cancelled');
+        finishing = true;
+        try {
+          while (!stopped && !signal.aborted) {
+            if (voiced && quiet < 15) await new Promise(resolve => {
+              resolveEnd = resolve;
+              timer = setTimeout(abort, 12000 - chunks.length * 20);
+            });
+            if (stopped || signal.aborted) break;
+            if (!voiced) return '';
+            // A short correction must not silently turn into permission for the prefix.
+            if (voiced < 5) break;
+            const submitted = voiced;
+            const clip = chunks.slice(0, chunks.length - Math.max(0, quiet - 15));
+            const response = await fetch('/internal/v1/appliance/living/stt', {
+              method: 'POST', credentials: 'same-origin', signal,
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ audio_pcm_b64: pcm16ChunksToBase64(clip, clip.length * 320), client_id: clientId || '' })
+            });
+            if (!response.ok) throw new Error('transcription unavailable');
+            const result = await response.json();
+            if (stopped || signal.aborted) break;
+            // Keep the uplink muted during recognition. A correction invalidates
+            // the older transcript and is decoded together with the original.
+            if (voiced !== submitted) continue;
+            const text = String(result.transcript || result.text || '').trim();
+            if (result.ok === false || !text) break;
+            return text;
+          }
+          throw new Error('incomplete');
+        } finally { abort(); }
+      }
+    };
   };
 
   // Continuously verify who is speaking on the shared wall mic during a live call (paused while Eva speaks).

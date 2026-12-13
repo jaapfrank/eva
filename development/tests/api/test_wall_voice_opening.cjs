@@ -57,6 +57,7 @@ async function fixture({ codex = true, status = 200, result = {}, launch = true,
   const launchCall = (initialPrompt = 'hallo') => sandbox.startWallLiveCall({ wokenByVoice: true, initialPrompt });
   if (launch) await launchCall();
   return { start: launchCall, get microphoneRequests() { return microphoneRequests; }, get offers() { return offers; }, dc, sent, actions, stopped, chimes, timers, audio, ontrack: event => peer.ontrack(event),
+    connection(state) { peer.connectionState = state; peer.onconnectionstatechange(); },
     message: data => dc.onmessage({ data: JSON.stringify(data) }),
     open: () => { dc.readyState = 'open'; dc.onopen(); },
     elapse: ms => { for (const [id, t] of [...timers]) if (t.ms <= ms) { timers.delete(id); t.callback(); } },
@@ -171,4 +172,22 @@ test('wall preserves the provider stream when supplied', async () => {
   f.ontrack({ streams: [stream], track: { kind: 'audio' } });
   assert.equal(f.audio.srcObject, stream);
   assert.equal(f.audio.playCount, 1);
+});
+
+test('wall retains the same call across a transient disconnect and never replays the prompt', async () => {
+  const f = await fixture();
+  f.open();
+  await f.message({type: 'session.started'});
+  f.connection('disconnected');
+  f.elapse(3000);
+  assert.deepEqual(f.stopped, []);
+  f.connection('connected');
+  f.elapse(4600);
+  assert.deepEqual(f.stopped, []);
+  assert.equal(f.offers, 1);
+  assert.equal(f.sent.filter(m => m.channel === 'speakable').length, 1);
+  f.connection('disconnected');
+  f.elapse(4600);
+  assert.equal(f.stopped.length, 1);
+  assert.equal(f.offers, 1);
 });

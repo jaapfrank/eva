@@ -219,3 +219,76 @@ if __name__ == '__main__':
             }""")
             print(json.dumps({'signalingTimeout':stalled,'lateResponseRetry':late,'basic':basic,'silentTrackRejected':silent,'duplicate':race},ensure_ascii=False),flush=True)
             assert race['mic']==1 and race['offers']==1 and race['prompts']==['eerste hallo'] and race['replies']==1, race
+            page.close()
+            # Real wall JS, hardware-rate audio graph and WebRTC, synthetic microphone and local STT.
+            page=b.new_page()
+            errors=[]
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            encoded = json.dumps(base64.b64encode(clip_bytes).decode("ascii"))
+            page.add_init_script(f'window.fixtureSpeech = {encoded};\n' + injection + r"""
+              window.EvaDisplayNative = { getAppVersion: () => '2.0.0' };
+              const previousFetch = window.fetch;
+              const ctx = new AudioContext({sampleRate:48000}), output = ctx.createMediaStreamDestination();
+              const tone = ctx.createOscillator(), level = ctx.createGain();
+              level.gain.value = 0;
+              tone.connect(level); level.connect(output); tone.start();
+              navigator.mediaDevices.getUserMedia = async () => {
+                fake.mics++; fake.source = output.stream; await ctx.resume();
+                return output.stream;
+              };
+              fake.burst = (ms, freq) => {
+                tone.frequency.value = freq;
+                level.gain.value = 0.19;
+                setTimeout(() => { level.gain.value = 0; }, ms);
+              };
+              const add = RTCPeerConnection.prototype.addTrack;
+              RTCPeerConnection.prototype.addTrack = function(track, stream) {
+                fake.uplink = track;
+                return add.call(this, track, stream);
+              };
+              fake.delay = 250;
+              fake.suppressClip = true;
+              fake.checks = 0; fake.transcriptions = [];
+              window.fetch = async (url, opts) => {
+                if (String(url).endsWith('/wake-check')) {
+                  fake.checks++;
+                  fake.burst(1100, 620);
+                  await new Promise(resolve => setTimeout(resolve, 400));
+                  return Response.json({ok:true, detected:true, remainder_nl:'zet de'});
+                }
+                if (String(url).endsWith('/stt')) {
+                  const raw = atob(JSON.parse(opts.body).audio_pcm_b64);
+                  const pcm = new Int16Array(Uint8Array.from(raw, c => c.charCodeAt(0)).buffer);
+                  fake.transcriptions.push(pcm.filter(x => Math.abs(x) > 500).length);
+                  if (fake.uplink.enabled) throw new Error('Unmuted during STT');
+                  if (fake.transcriptions.length === 1) {
+                    fake.burst(450, 520);
+                    await new Promise(resolve => setTimeout(resolve, 350));
+                    return Response.json({ok:true, transcript:'lamp aan'});
+                  }
+                  return Response.json({ok:true, transcript:'lamp aan, nee uit'});
+                }
+                return previousFetch(url,opts);
+              };
+            """)
+            def wall_assets(route):
+                name=route.request.url.rsplit('/',1)[-1]
+                if name in ('eva-voice.js','vad-worklet.js'):
+                    route.fulfill(path=p.parent/'dashboard_static'/name,content_type='application/javascript')
+                elif name.endswith('snapshot'):
+                    route.fulfill(json={'config':{'wake_word_enabled':True},'language':'nl-NL'})
+                else:
+                    local(route)
+            page.route('**/*',wall_assets)
+            page.goto('http://127.0.0.1:8765/wand')
+            page.wait_for_function("() => fake.mics === 1 && document.getElementById('wake-toggle-btn').classList.contains('on')",timeout=6000)
+            page.evaluate("() => fake.burst(540, 440)")
+            page.wait_for_function("() => fake.prompts.length > 0",timeout=10000)
+            got=page.evaluate("""() => {
+              if (!fake.uplink.enabled) throw new Error('Uplink remained muted');
+              wallFixture.stop();
+              return [fake.mics,fake.offers,fake.checks,fake.transcriptions,fake.prompts,fake.source.active];
+            }""")
+            print('Wall wake handover',got,errors,flush=True)
+            assert not errors and got[:3]==[1,1,1] and got[4:]==[['zet de lamp aan, nee uit'],True],got
+            assert len(got[3])==2 and got[3][0]>14000 and got[3][1]>got[3][0]+4800,got

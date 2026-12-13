@@ -268,3 +268,98 @@ test('both stage and wall route automatic browser recognition through the local-
   assert.equal(stage.split('window.createEvaLocalSpeechRecognition?.()').length - 1, 2);
   assert.doesNotMatch(wall + stage, /new SR\(/);
 });
+
+function wakeTail(fetch) {
+  const window = {};
+  vm.runInNewContext(sentinel, {
+    window, fetch, setTimeout, clearTimeout,
+    btoa: binary => Buffer.from(binary, 'binary').toString('base64'),
+  });
+  return window.createEvaWakeTail();
+}
+
+function pushFrames(cap, count, value) {
+  for (let i=0; i<count; i++) cap.push(new Int16Array(320).fill(value), value/32768);
+}
+
+test('speech continues over readiness, with one local STT request and no duplicate uplink', async () => {
+  const order = [];
+  const cap = wakeTail(async (url, opts) => {
+    order.push('stt');
+    assert.equal(url, '/internal/v1/appliance/living/stt');
+    const body = JSON.parse(opts.body);
+    assert.equal(body.client_id, 'wall');
+    const samples = Buffer.from(body.audio_pcm_b64, 'base64');
+    assert.equal(samples.length, 35*640);
+    assert.equal(samples.readInt16LE(0), 3000);
+    assert.equal(samples.readInt16LE(19*640), 4400);
+    return {ok:true, json:async () => ({transcript:'lamp aan'})};
+  });
+  pushFrames(cap, 10, 3000);
+  const signal = new AbortController().signal;
+  const text = cap.finish('wall', signal);
+  pushFrames(cap, 10, 4400);
+  pushFrames(cap, 14, 0);
+  assert.deepEqual(order, []);
+  pushFrames(cap, 1, 0);
+  assert.equal(await text, 'lamp aan');
+  await assert.rejects(cap.finish('wall', signal));
+  assert.deepEqual(order, ['stt']);
+});
+
+test('quiet, cancellation, and overflow never submit a partial command', async () => {
+  const cap = wakeTail(assert.fail);
+  const signal = new AbortController().signal;
+  assert.equal(await cap.finish('wall', signal), '');
+  const stopped = wakeTail(assert.fail);
+  pushFrames(stopped, 12, 3000);
+  const pending = stopped.finish('wall', signal);
+  stopped.abort();
+  await assert.rejects(pending);
+  const tooShort = wakeTail(assert.fail);
+  pushFrames(tooShort, 4, 3100);
+  pushFrames(tooShort, 15, 0);
+  await assert.rejects(tooShort.finish('wall', signal));
+  const long = wakeTail(assert.fail);
+  pushFrames(long, 601, 3000);
+  await assert.rejects(long.finish('wall', signal));
+});
+
+test('failed or late transcription cannot be treated as a successful handover', async () => {
+  for (const kind of ['http','empty','cancelled']) {
+    const controller = new AbortController();
+    const cap = wakeTail(async () => {
+      if (kind === 'cancelled') controller.abort();
+      return {ok:kind !== 'http', json:async () => ({transcript: kind === 'empty' ? '' : 'lamp aan'})};
+    });
+    pushFrames(cap, 15, 3200);
+    pushFrames(cap, 15, 0);
+    await assert.rejects(cap.finish('wall', controller.signal));
+  }
+});
+
+test('correction during local STT invalidates the first transcript before delivery', async () => {
+  const submitted = [];
+  let release;
+  const cap = wakeTail(async (_, opts) => {
+    submitted.push(Buffer.from(JSON.parse(opts.body).audio_pcm_b64, 'base64').length);
+    if (submitted.length === 1) await new Promise(resolve => { release = resolve; });
+    return {ok:true, json:async () => ({transcript:submitted.length===1 ? 'aan' : 'aan, nee uit'})};
+  });
+  pushFrames(cap, 15, 3500);
+  pushFrames(cap, 15, 0);
+  const pending = cap.finish('wall', new AbortController().signal);
+  await new Promise(resolve => setImmediate(resolve));
+  pushFrames(cap, 12, 3000);
+  pushFrames(cap, 15, 0);
+  release();
+  assert.equal(await pending, 'aan, nee uit');
+  assert.deepEqual(submitted, [30*640,57*640]);
+});
+
+test('140 ms of audible correction is transcribed, never treated as silence', async () => {
+  const cap = wakeTail(async () => ({ok:true, json:async () => ({transcript:'nee'})}));
+  pushFrames(cap, 7, 4900);
+  pushFrames(cap, 15, 0);
+  assert.equal(await cap.finish('wall', new AbortController().signal), 'nee');
+});

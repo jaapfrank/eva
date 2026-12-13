@@ -859,7 +859,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   const activeBoardQuery = new URLSearchParams(window.location.search).get('bord') || '';
   let snapshot = null, draftConfig = null, selectedMemberFilter = 'all', localTimers = [], lastActivityMs = Date.now(), wakeEnabled = true;
   const isEmbeddedWall = new URLSearchParams(window.location.search).get('embedded') === '1';
-  let wakeCtx = null, wakeStream = null, wakeNodes = null, wakeSr = null, wallWebSpeechHealthy = false, wakeStarting = false, wakeChecking = false, wakePending = null, wakeTriggerLock = false;
+  let wakeCtx = null, wakeStream = null, wakeNodes = null, wakeSr = null, wallWebSpeechHealthy = false, wakeStarting = false, wakeGeneration = 0, wakeTriggerLock = false;
   let evaBusy = false, evaSpeaking = false, currentSpeechAudio = null, wallLiveSession = null, wallLiveOpening = false, wallLiveLastActivityMs = 0;
   let dismissedPendingVaultAt = '', activePendingVaultKey = '';
   let wallLiveIdleTimer = null;
@@ -914,7 +914,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     $('ss-clock').textContent = hhmm;
     $('ss-date').textContent = dateLong;
     const mins = snapshot?.config?.screensaver_after_minutes || 0;
-    if (mins > 0 && !evaBusy && captureMode !== 'command' && !$('drawer-backdrop').classList.contains('open')) {
+    if (mins > 0 && !wallLiveOpening && !wallLiveSession && !evaSpeaking && !evaBusy && captureMode !== 'command' && !$('drawer-backdrop').classList.contains('open')) {
       if (Date.now() - lastActivityMs > mins * 60000) {
         $('screensaver').classList.add('open');
       }
@@ -1065,6 +1065,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       await waitForEvaOnlineAndReload(line);
     }
   }
+  function wallCanReload() {
+    return !evaBusy && !evaSpeaking && !wallLiveOpening && !wallLiveSession && !wakeTriggerLock
+      && captureMode !== 'command' && !$('drawer-backdrop').classList.contains('open')
+      && !$('eva-quick-input').value.trim();
+  }
+
   let passiveSnapshotPending = false;
   async function fetchSnapshot(silent = false, passive = false) {
     if (passive && passiveSnapshotPending) return;
@@ -1080,8 +1086,13 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       const data = await res.json();
       if (data.server_boot_id) {
         if (!initialServerBootId) initialServerBootId = data.server_boot_id;
-        else if (data.server_boot_id !== initialServerBootId && !autoReloadScheduled && !evaBusy && !wallLiveSession && captureMode !== 'command' && !$('drawer-backdrop').classList.contains('open')) {
-          autoReloadScheduled = true; showEvaReply('Eva is bijgewerkt — wandscherm ververst automatisch…'); setTimeout(reloadWallScreen, 2000);
+        else if (data.server_boot_id !== initialServerBootId && !autoReloadScheduled && wallCanReload()) {
+          autoReloadScheduled = true;
+          showEvaReply('Eva is bijgewerkt — wandscherm ververst automatisch…');
+          setTimeout(() => {
+            if (wallCanReload()) reloadWallScreen();
+            else autoReloadScheduled = false;
+          }, 2000);
         }
       }
       const pAlerts = Array.isArray(data.proactive_alerts) ? data.proactive_alerts : [];
@@ -1892,6 +1903,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     $('eva-orb-btn').classList.remove('active');
     if (sess) {
       clearTimeout(sess.connectTimer);
+      clearTimeout(sess.disconnectTimer);
       sess.connectAbort.abort();
       if (sess.delegationPoller) clearTimeout(sess.delegationPoller);
       if (sess.postWakeCap) { try { sess.postWakeCap.abort(); } catch (_e) {} sess.postWakeCap = null; }
@@ -1899,6 +1911,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       try { if (sess.dc) sess.dc.close(); } catch (_e) {}
       try { if (sess.pc) sess.pc.close(); } catch (_e) {}
       try { if (sess.stream) sess.stream.getTracks().forEach((t) => t.stop()); } catch (_e) {}
+      if (sess.sharedWake && (!wakeEnabled || opts?.useKeepalive || !wakeStream?.active)) stopWakeWordSentinel();
+      else if (sess.sharedWake && !window.EvaDisplayNative) startWallWebSpeechEngine();
       if (sess.sessionId && window.evaStopRealtimeSession) {
         window.evaStopRealtimeSession(sess.sessionId, Boolean(opts && opts.useKeepalive));
       }
@@ -1921,7 +1935,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
-  async function startWallLiveCall({ wokenByVoice = false, initialPrompt = '' } = {}) {
+  async function startWallLiveCall({ wokenByVoice = false, initialPrompt = '', wakeTail = null } = {}) {
     if (typeof isEmbeddedWall !== 'undefined' && isEmbeddedWall) { if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.requestToggle(); return; }
     if (wallLiveOpening) return;
     if (wallLiveSession) { stopWallLiveCall(); return; }
@@ -1933,23 +1947,37 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
     touchActivity();
     if (currentSpeechAudio) { try { currentSpeechAudio.pause(); } catch (_e) {} currentSpeechAudio = null; }
-    stopWakeWordSentinel();
-
+    const sourceTrack = typeof wakeStream !== 'undefined' && wakeStream?.getAudioTracks()[0];
+    const sharedWake = Boolean(sourceTrack && sourceTrack.readyState === 'live' && wakeNodes);
+    if (sharedWake && wokenByVoice && !wakeTail) wakeTail = window.createEvaWakeTail();
+    if (sharedWake && wakeSr) {
+      try { wakeSr.onend = wakeSr.onresult = null; wakeSr.abort(); } catch (_e) {}
+      wakeSr = null;
+      wallWebSpeechHealthy = false;
+    }
+    if (sharedWake) wakeGeneration++;
+    else stopWakeWordSentinel();
     $('eva-orb-btn').classList.add('active');
     $('eva-voice-status').textContent = '🟢 Verbinden met ChatGPT Live…';
-    if (wokenByVoice) playWakeChime('wake');
+    if (wokenByVoice && !wakeTail) playWakeChime('wake');
 
     // A second wake or tap must not take over while the first microphone request is pending.
     wallLiveOpening = true;
     let stream;
     try {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          video: false
-        });
-      } catch (_ce) {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      if (sharedWake) {
+        const uplink = sourceTrack.clone();
+        uplink.enabled = !wakeTail;
+        stream = new MediaStream([uplink]);
+      } else {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            video: false
+          });
+        } catch (_ce) {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        }
       }
     } catch (err) {
       const errName = (err && err.name) ? err.name : 'fout';
@@ -1959,8 +1987,18 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       wallLiveOpening = false;
     }
 
-    const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-    const dc = pc.createDataChannel('oai-events'); window.prepareEvaSpeechAudio?.();
+    let pc, dc;
+    try {
+      pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+      dc = pc.createDataChannel('oai-events');
+      window.prepareEvaSpeechAudio?.();
+    } catch (_err) {
+      wakeTail?.abort();
+      pc?.close();
+      stream.getTracks().forEach(t => t.stop());
+      stopWallLiveCall('De spraakverbinding kon niet starten. Probeer het nog eens.');
+      return;
+    }
     const sess = {
       pc, dc, stream, sessionId: null, protocol: 'codex_v3', connected: false, ready: false,
       inFlightAssistantTurn: false, userSpeaking: false, awaitingAssistantReply: false, awaitingReplySinceMs: 0,
@@ -1968,11 +2006,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       delegationPoller: null, initialSent: false, providerStarted: false, claimedToolCalls: new Set(),
       initialPrompt: String(initialPrompt || '').trim(), userBuf: String(initialPrompt || '').trim(), evaBuf: '',
       connectTimer: null, connectAbort: new AbortController(), lastSpeakerKey: '', speakerMon: null, speakerPauseUntilMs: 0,
-      postWakeCap: (wokenByVoice && !String(initialPrompt || '').trim() && window.createEvaPostWakeCapture) ? window.createEvaPostWakeCapture(stream) : null
+      sharedWake, postWakeCap: sharedWake ? wakeTail : null
     };
     if (window.createEvaLiveSpeakerMonitor) {
-      sess.speakerMon = window.createEvaLiveSpeakerMonitor(stream, {
-        clientId: wallClientId, cloneTrack: true, isPaused: () => wallLiveSession !== sess || evaSpeaking || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
+      sess.speakerMon = window.createEvaLiveSpeakerMonitor(sharedWake ? wakeStream : stream, {
+        ctx: sharedWake ? wakeCtx : null, clientId: wallClientId, cloneTrack: !sharedWake, isPaused: () => wallLiveSession !== sess || evaSpeaking || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
         onMatch: (sp) => {
           if (wallLiveSession !== sess || !sp) return;
           const safeNm = String(sp.display_name || '').replace(/[^\\p{L}\\p{N}\\s_-]/gu, '').replace(/\\s+/g, ' ').trim().slice(0, 40);
@@ -2023,28 +2061,52 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     pc.onconnectionstatechange = () => {
       if (wallLiveSession !== sess) return;
       if (pc.connectionState === 'connected') {
+        clearTimeout(sess.disconnectTimer);
+        sess.disconnectTimer = null;
         sess.connected = true;
         touchWallLiveActivity();
-      } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+      } else if (pc.connectionState === 'disconnected') {
+        // A short network interruption can recover without a new offer or replay.
+        if (!sess.disconnectTimer) sess.disconnectTimer = setTimeout(() => {
+          sess.disconnectTimer = null;
+          if (wallLiveSession === sess && pc.connectionState === 'disconnected') {
+            stopWallLiveCall('De verbinding viel weg. Je opdracht is niet opnieuw verstuurd.');
+          }
+        }, 4500);
+      } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
         stopWallLiveCall('Verbinding met ChatGPT Live verbroken.');
       }
     };
 
-    const sendInitialPromptOnce = () => {
+    const sendInitialPromptOnce = async () => {
       if (sess.initialSent || wallLiveSession !== sess || dc.readyState !== 'open') return;
       if (sess.protocol === 'codex_v3' && !sess.providerStarted) return;
       sess.initialSent = true;
-      sess.ready = true;
       if (sess.connectTimer) { clearTimeout(sess.connectTimer); sess.connectTimer = null; }
       sess.connected = true;
       touchWallLiveActivity();
+      if (sess.postWakeCap) {
+        $('eva-voice-status').textContent = '🎙️ Ik luister…';
+        sess.connectTimer = setTimeout(() => {
+          if (wallLiveSession === sess) stopWallLiveCall('Ik miste een deel van je zin. Zeg je het nog eens?');
+        }, 15500);
+        try {
+          const tail = await sess.postWakeCap.finish(wallClientId, sess.connectAbort.signal);
+          if (wallLiveSession !== sess || dc.readyState !== 'open') return;
+          sess.initialPrompt = [sess.initialPrompt, tail].filter(Boolean).join(' ');
+          sess.userBuf = sess.initialPrompt;
+        } catch (_err) {
+          if (wallLiveSession === sess) stopWallLiveCall('Ik miste een deel van je zin. Zeg je het nog eens?');
+          return;
+        } finally {
+          clearTimeout(sess.connectTimer);
+          sess.postWakeCap = null;
+        }
+      }
+      sess.ready = true;
       if (!sess.initialPrompt) {
-        const flushed = Boolean(sess.postWakeCap && window.flushEvaPostWakeCapture && window.flushEvaPostWakeCapture(sess.postWakeCap, (txt) => {
-          if (wallLiveSession !== sess || sess.inFlightAssistantTurn) return;
-          sess.initialPrompt = txt; sess.userBuf = txt; sess.initialSent = false; sendInitialPromptOnce();
-        }, wallClientId));
-        sess.postWakeCap = null;
-        $('eva-voice-status').textContent = flushed ? '🎙️ Verwerkt wat je net zei…' : '🟢 ChatGPT Live luistert — praat maar! (stopt na 30s stilte)';
+        if (sharedWake) stream.getAudioTracks()[0].enabled = true;
+        $('eva-voice-status').textContent = '🟢 Ik luister…';
         return;
       }
       sess.inFlightAssistantTurn = true;
@@ -2077,8 +2139,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }));
         dc.send(JSON.stringify({ type: 'response.create' }));
       }
+      if (sharedWake) stream.getAudioTracks()[0].enabled = true;
     };
 
+    dc.onclose = () => {
+      if (wallLiveSession === sess) stopWallLiveCall('Het gesprek is afgesloten. Je opdracht is niet opnieuw verstuurd.');
+    };
     dc.onopen = () => {
       if (wallLiveSession !== sess) return;
       if (sess.protocol !== 'codex_v3' && sess.sessionUpdate) {
@@ -2362,13 +2428,13 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
-  function handleWallWakeTrigger(remainderText) {
+  function handleWallWakeTrigger(remainderText, wakeTail = null) {
     if (wakeTriggerLock || evaBusy || wallLiveOpening || wallLiveSession) return;
     wakeTriggerLock = true;
     setTimeout(() => { wakeTriggerLock = false; }, 1400);
     touchActivity();
     const rem = String(remainderText || '').trim();
-    startWallLiveCall({ wokenByVoice: true, initialPrompt: rem });
+    startWallLiveCall({ wokenByVoice: true, initialPrompt: rem, wakeTail });
   }
 
   function startWallWebSpeechEngine() {
@@ -2411,7 +2477,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }
       };
       sr.onresult = (ev) => {
-        if (!wakeEnabled || evaBusy || evaSpeaking || captureMode === 'command') return;
+        if (wakeSr !== sr || !wakeEnabled || wallLiveOpening || wallLiveSession || evaBusy || evaSpeaking || captureMode === 'command') return;
         for (let i = ev.resultIndex; i < ev.results.length; i++) {
           const transcript = String((ev.results[i] && ev.results[i][0] && ev.results[i][0].transcript) || '').trim();
           if (transcript) wallWebSpeechHealthy = true;
@@ -2429,7 +2495,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             pendingWakeTimer = setTimeout(() => {
               const capturedRem = pendingWakeRem;
               clearPendingWake();
-              handleWallWakeTrigger(capturedRem);
+              if (wakeSr === sr && wakeEnabled) handleWallWakeTrigger(capturedRem);
             }, 700);
             return;
           }
@@ -2442,28 +2508,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
-  function pcm16ToBase64(chunks, totalSamples) {
-    const merged = new Int16Array(totalSamples);
-    let offset = 0;
-    for (const c of chunks) {
-      merged.set(c, offset);
-      offset += c.length;
-    }
-    const bytes = new Uint8Array(merged.buffer);
-    let bin = '';
-    for (let i = 0; i < bytes.length; i += 0x8000) {
-      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-    }
-    return btoa(bin);
-  }
-
   async function startWakeWordSentinel() {
-    if (wakeCtx || wakeStarting) return;
+    if (wakeCtx || wakeStarting || wallLiveOpening || wallLiveSession || !wakeEnabled) return;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       $('eva-voice-status').textContent = 'Microfoon vereist HTTPS (:8766) of de UniFi Display APK';
       return;
     }
     wakeStarting = true;
+    const generation = ++wakeGeneration;
     try {
       let stream;
       try {
@@ -2474,12 +2526,17 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       } catch (_constraintErr) {
         stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
       }
+      if (generation !== wakeGeneration || !wakeEnabled || wallLiveOpening || wallLiveSession) {
+        stream.getTracks().forEach(t => t.stop());
+        return;
+      }
       wakeStream = stream;
       const Ctx = window.AudioContext || window.webkitAudioContext;
-      // Prefer native 16 kHz AudioContext (Chromium Sinc resampler) to prevent aliasing on Android WebView!
+      // Keep the display on its hardware clock. Resample once in the existing PCM processor.
+      const display = Boolean(window.EvaDisplayNative) || /EvaUnifiDisplay/i.test(navigator.userAgent || '');
       let ctx;
       try {
-        ctx = new Ctx({ sampleRate: 16000 });
+        ctx = display ? new Ctx() : new Ctx({ sampleRate: 16000 });
       } catch (_srErr) {
         ctx = new Ctx();
       }
@@ -2490,7 +2547,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         ctx.resume().catch(() => {});
       }
       const updateWakeStatusLine = () => {
-        if (evaBusy || captureMode === 'command') return;
+        if (wallLiveSession || wallLiveOpening || evaBusy || captureMode === 'command') return;
         if (!wakeEnabled) {
           $('eva-voice-status').textContent = '"Hé Eva" waker gepauzeerd · tik op 🎙️ om te praten';
         } else if (ctx.state === 'suspended') {
@@ -2499,48 +2556,91 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           $('eva-voice-status').textContent = '👂 Lokale "Hé Eva" waker actief (0 cloudverbruik in rust)';
         }
       };
-      ctx.onstatechange = updateWakeStatusLine;
+      ctx.onstatechange = () => { if (wakeCtx === ctx) updateWakeStatusLine(); };
 
       // Engine 1: Instant browser SpeechRecognition when supported (Chrome/Edge)
-      startWallWebSpeechEngine();
+      if (!display) startWallWebSpeechEngine();
 
       // Engine 2: Shared AudioWorklet + adaptive noise-floor + 2.5s pre-roll ring buffer (#72)
-      wakeNodes = await window.createEvaWakeSentinel({
-        ctx,
-        stream,
+      let checking = null, pending = null;
+      const blocked = () => wakeCtx !== ctx || !wakeEnabled || evaBusy || evaSpeaking || wallWebSpeechHealthy;
+      const runCheck = async clip => {
+        checking = clip;
+        const controller = new AbortController();
+        const deadline = setTimeout(() => controller.abort(), 6500);
+        const valid = () => !blocked() && !wallLiveSession && !wallLiveOpening && clip.generation === wakeGeneration;
+        try {
+          const res = await fetch('/internal/v1/appliance/living/wake-check', {
+            method: 'POST', credentials: 'same-origin', signal: controller.signal,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ audio_pcm_b64: clip.b64, client_id: wallClientId, src_sample_rate: clip.sr })
+          });
+          const d = res.ok && await res.json();
+          if (d?.detected && valid()) handleWallWakeTrigger(d.remainder_nl || '', clip.tail);
+        } catch (_err) {
+          // A timeout or rejected check cannot open the microphone to the provider.
+        } finally {
+          clearTimeout(deadline);
+          if (wallLiveSession?.postWakeCap !== clip.tail) clip.tail.abort();
+          const next = pending;
+          checking = pending = null;
+          if (next && !blocked() && !wallLiveSession && !wallLiveOpening && next.generation === wakeGeneration) runCheck(next);
+          else {
+            next?.tail.abort();
+            if (wakeCtx === ctx) $('wake-toggle-btn').textContent = '👂 Hé Eva';
+          }
+        }
+      };
+      const graph = await window.createEvaWakeSentinel({
+        ctx, stream, legacyProcessor: display,
         workletUrl: '/internal/v1/appliance/static/vad-worklet.js',
-        isPaused: () => evaBusy || evaSpeaking || Boolean(wallLiveSession) || !wakeEnabled || wallWebSpeechHealthy,
+        isPaused: () => {
+          if (wallLiveSession?.postWakeCap && wakeCtx === ctx) return false;
+          if (blocked() || wallLiveSession || wallLiveOpening) {
+            if (checking && checking.generation === wakeGeneration) wakeGeneration++;
+            return true;
+          }
+          return false;
+        },
+        onFrame: (frame, rms) => {
+          if (wallLiveSession) {
+            wallLiveSession.postWakeCap?.push(frame, rms);
+            return true;
+          }
+          checking?.tail.push(frame, rms);
+          pending?.tail.push(frame, rms);
+          return false;
+        },
         onSpeechState: (st) => {
           if (st === 'speech') $('wake-toggle-btn').textContent = '👂 Hoort spraak…';
           else if (st === 'checking') $('wake-toggle-btn').textContent = '🔎 Checkt…';
           else $('wake-toggle-btn').textContent = '👂 Hé Eva';
         },
         onUtterance: (b64, sr) => {
-          const runCheck = (pcmB64, rate) => {
-            wakeChecking = true;
-            fetch('/internal/v1/appliance/living/wake-check', {
-              method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ audio_pcm_b64: pcmB64, client_id: wallClientId, src_sample_rate: rate })
-            }).then((r) => r.json()).then((d) => {
-              if (d && d.detected && wakeEnabled && wakeCtx) { wakePending = null; handleWallWakeTrigger(d.remainder_nl || ''); }
-            }).catch(() => {}).finally(() => {
-              const next = wakePending; wakePending = null;
-              if (next && wakeCtx && wakeEnabled && !wallLiveSession && !evaBusy) { runCheck(next.b64, next.sr); return; }
-              wakeChecking = false; $('wake-toggle-btn').textContent = '👂 Hé Eva';
-            });
-          };
-          if (wakeChecking) { wakePending = { b64, sr }; return; }
-          runCheck(b64, sr);
+          const clip = { b64, sr, generation: wakeGeneration, tail: window.createEvaWakeTail() };
+          if (checking) { pending?.tail.abort(); pending = clip; }
+          else runCheck(clip);
         }
       });
+      if (wakeCtx !== ctx) {
+        for (const node of [graph.proc, graph.filter, graph.src, graph.zeroGain]) node?.disconnect();
+        return;
+      }
+      wakeNodes = graph;
       $('eva-orb-btn').classList.add('listening');
       $('wake-toggle-btn').classList.add('on');
       updateWakeStatusLine();
     } catch (err) {
+      if (generation !== wakeGeneration) return;
+      stopWakeWordSentinel();
+      wakeEnabled = false;
       const errName = (err && err.name) ? err.name : 'fout';
       $('eva-voice-status').textContent = `Tik op 🎙️ om microfoon te activeren (${errName})`;
     } finally {
       wakeStarting = false;
+      if (generation !== wakeGeneration && wakeEnabled && !wakeCtx && !wallLiveSession && !wallLiveOpening) {
+        setTimeout(() => startWakeWordSentinel(), 1000);
+      }
     }
   }
 
@@ -2551,6 +2651,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       wallWebSpeechHealthy = false;
     }
     if (wakeNodes) {
+      if (wakeNodes.proc) wakeNodes.proc.onaudioprocess = null;
       try { if (wakeNodes.proc && wakeNodes.proc.port) wakeNodes.proc.port.onmessage = null; } catch (_e) {}
       try { wakeNodes.proc.disconnect(); } catch (_e) {}
       try { wakeNodes.filter.disconnect(); } catch (_e) {}
@@ -2558,7 +2659,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       try { if (wakeNodes.zeroGain) wakeNodes.zeroGain.disconnect(); } catch (_e) {}
       wakeNodes = null;
     }
-    wakePending = null; if (wakeCtx) { try { wakeCtx.close(); } catch (_e) {} wakeCtx = null; }
+    wakeGeneration++; if (wakeCtx) { try { wakeCtx.close(); } catch (_e) {} wakeCtx = null; }
     if (wakeStream) { wakeStream.getTracks().forEach((t) => t.stop()); wakeStream = null; }
     $('eva-orb-btn').classList.remove('listening');
     $('wake-toggle-btn').classList.remove('on');
@@ -2624,8 +2725,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   $('wake-toggle-btn').onclick = () => {
     wakeEnabled = !wakeEnabled;
     if (wakeEnabled) {
+      if (wallLiveSession?.sharedWake) { $('wake-toggle-btn').classList.add('on'); return; }
       startWakeWordSentinel();
     } else {
+      if (wallLiveSession?.sharedWake) { $('wake-toggle-btn').classList.remove('on'); return; }
       stopWakeWordSentinel();
       $('eva-voice-status').textContent = '"Hé Eva" waker gepauzeerd · tik op 🎙️ om te praten';
     }
