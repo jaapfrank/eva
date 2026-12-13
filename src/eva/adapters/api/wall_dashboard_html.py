@@ -1781,11 +1781,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
-  async function enqueueClauseSpeech(reply) {
+  async function enqueueClauseSpeech(reply, signal) {
     let speech = sanitizeSpeechClause(reply);
     if (speech) {
       evaSpeaking = true;
-      while (speech && evaSpeaking) {
+      while (speech && evaSpeaking && !signal?.aborted) {
         let cut = speech.length;
         if (cut > 1300) {
           cut = speech.lastIndexOf(' ', 1300);
@@ -1795,7 +1795,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         speech = speech.slice(cut).trimStart();
         try {
           const audio = await fetchSpeechBlob(part);
-          if (evaSpeaking) await playSpeechBlob(audio, part);
+          if (evaSpeaking && !signal?.aborted) await playSpeechBlob(audio, part);
         } catch (_audio) { break; }
       }
     }
@@ -1882,6 +1882,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       clearTimeout(sess.connectTimer);
       clearTimeout(sess.disconnectTimer);
       sess.connectAbort.abort();
+      if (sess.displayPcm) { currentSpeechAudio?.pause(); window.speechSynthesis?.cancel(); }
       if (sess.delegationPoller) clearTimeout(sess.delegationPoller);
       if (sess.postWakeCap) { try { sess.postWakeCap.abort(); } catch (_e) {} sess.postWakeCap = null; }
       if (sess.speakerMon) { try { sess.speakerMon.stop(); } catch (_e) {} sess.speakerMon = null; }
@@ -1898,7 +1899,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (audioEl) { try { audioEl.pause(); audioEl.srcObject = null; window.applyEvaSpeechVolume?.(audioEl, 'off'); } catch (_e) {} }
     if ($('eva-speaker-pill')) { $('eva-speaker-pill').hidden = true; $('eva-speaker-pill').textContent = ''; }
     $('eva-voice-status').textContent = statusText || (
-      wakeEnabled
+      window.EvaDisplayNative ? (wakeEnabled ? '👂 Hé Eva · of tik om te praten' : 'Tik om te praten') : wakeEnabled
         ? '👂 Lokale "Hé Eva" waker actief · tik op 🎙️ voor ChatGPT Live'
         : 'Tik op 🎙️ voor direct ChatGPT Live gesprek'
     );
@@ -1918,6 +1919,23 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (wallLiveSession) { stopWallLiveCall(); return; }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       showEvaReply('Microfoon is alleen beschikbaar via HTTPS (:8766) of de UniFi Display APK.'); return;
+    }
+    if (window.EvaDisplayNative || /EvaUnifiDisplay/i.test(navigator.userAgent || '')) {
+      if (initialPrompt && !wokenByVoice) return speakShortReply(initialPrompt);
+      if (evaBusy || wallSuspended) return;
+      const sharedWake = Boolean(wakeStream?.active && wakeNodes);
+      const cap = wakeTail || window.takeEvaTap?.() || window.createEvaWakeTail();
+      const sess = { sharedWake, postWakeCap:cap, connectAbort:new AbortController(), displayPcm:true };
+      wallLiveSession = sess;
+      wakeGeneration++;
+      touchWallLiveActivity();
+      $('eva-orb-btn').classList.add('active');
+      return window.runEvaDisplayVoice(sess, {
+        clientId:wallClientId, show:showEvaReply, speak:enqueueClauseSpeech,
+        followUp:() => wakeEnabled && wakeStream?.active,
+        status:text => { $('eva-voice-status').textContent = text; },
+        stop:text => { if (wallLiveSession === sess) stopWallLiveCall(text); }
+      });
     }
     if (typeof RTCPeerConnection !== 'function') {
       showEvaReply('WebRTC wordt niet ondersteund op deze browser.'); return;

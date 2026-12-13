@@ -311,13 +311,75 @@
     };
   };
 
+  // UniFi Android 9: use a single PCM graph for wake, tap and follow-up.
+  // Never negotiate a peer or replace a microphone track inside this WebView.
+  window.runEvaDisplayVoice = async function (s, ui) {
+    const signal = s.connectAbort.signal;
+    let graph, ctx, deadline;
+    const listen = '🎙️ Ik luister…';
+    try {
+      ui.status(listen);
+      if (!s.sharedWake) {
+        s.stream = await window.evaOpenWallMicrophone();
+        if (signal.aborted) return;
+        ctx = new (window.AudioContext || window.webkitAudioContext)();
+        ctx.resume().catch(() => {});
+        graph = await window.createEvaWakeSentinel({
+          ctx, stream: s.stream, legacyProcessor: true,
+          isPaused: () => !s.postWakeCap,
+          onFrame(frame, rms) { s.postWakeCap?.push(frame, rms); return true; }
+        });
+      }
+      while (!signal.aborted) {
+        const clip = await s.postWakeCap.collect(signal);
+        if (!clip || signal.aborted) return;
+        s.postWakeCap = null;
+        ui.status('Eva denkt even na…');
+        deadline = setTimeout(() => ui.stop('Nog geen bevestiging. Ik heb niets opnieuw verstuurd.'), 45000);
+        const res = await fetch('/internal/v1/appliance/living/wall-voice', {
+          method: 'POST', credentials: 'same-origin', signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ client_id: ui.clientId, ...clip })
+        });
+        if (signal.aborted) return;
+        if (!res.ok) throw new Error('unconfirmed');
+        const result = await res.json();
+        if (signal.aborted || result.end) return;
+        if (!result.ok || !result.reply_text) {
+          ui.stop('Ik miste je vraag. Tik om opnieuw te praten.');
+          return;
+        }
+        ui.status('Eva antwoordt…');
+        ui.show(result.reply_text);
+        await ui.speak(result.reply_text, signal);
+        clearTimeout(deadline);
+        if (signal.aborted || !s.sharedWake || !ui.followUp()) return;
+        ui.status('🎙️ Ik luister nog even…');
+        s.postWakeCap = window.createEvaWakeTail();
+      }
+    } catch (e) {
+      if (!signal.aborted) ui.stop(e.message === 'incomplete'
+        ? 'Ik miste het einde van je vraag. Er is niets verstuurd.'
+        : 'Nog geen bevestiging. Ik heb niets opnieuw verstuurd.');
+    } finally {
+      clearTimeout(deadline);
+      if (graph) {
+        graph.proc.onaudioprocess = null;
+        for (const n of [graph.proc, graph.filter, graph.src, graph.zeroGain]) n.disconnect();
+      }
+      ctx?.close().catch(() => {});
+      s.stream?.getTracks().forEach(t => t.stop());
+      if (!signal.aborted) ui.stop();
+    }
+  };
+
   // Frames start immediately after the submitted wake clip, before the verifier replies.
   // Keep them local until the wake is confirmed and the provider is ready.
   window.createEvaWakeTail = function () {
     const chunks = [];
     let opening = [];
     let voiced = 0, quiet = 0, stopped = false, finishing = false;
-    let resolveEnd, timer;
+    let resolveEnd, timer, collecting = false;
     function settle() {
       if (timer) clearTimeout(timer);
       if (resolveEnd) resolveEnd();
@@ -339,9 +401,35 @@
         chunks.push(frame);
         if (rms > 0.016) { voiced++; quiet = 0; }
         else quiet++;
-        if (resolveEnd && quiet >= 15) settle();
+        if (resolveEnd && (collecting ? voiced && quiet >= 20 : quiet >= 15)) settle();
       },
       abort,
+      async collect(signal) {
+        if (finishing || stopped || signal.aborted) throw new Error('incomplete');
+        collecting = finishing = true;
+        signal.addEventListener('abort', abort, {once:true});
+        try {
+          // Wait for speech on a tap or a bare greeting, and for the end of
+          // any continuation already captured while WSL checked the wake.
+          if (!opening.length && !voiced) await new Promise(resolve => {
+            resolveEnd = resolve;
+            timer = setTimeout(settle, 6000);
+          });
+          if (stopped || signal.aborted) return null;
+          if (!opening.length && !voiced) return null;
+          if (voiced && quiet < 20) await new Promise(resolve => {
+            resolveEnd = resolve;
+            timer = setTimeout(abort, 10000);
+          });
+          if (stopped || signal.aborted || (voiced && voiced < 5)) throw new Error('incomplete');
+          const frames = opening.concat(voiced ? chunks.slice(0, chunks.length - Math.max(0, quiet - 12)) : []);
+          if (frames.length > 500) throw new Error('incomplete');
+          return {opening: Boolean(opening.length), audio_pcm_b64: pcm16ChunksToBase64(frames, frames.length * 320)};
+        } finally {
+          signal.removeEventListener('abort', abort);
+          abort();
+        }
+      },
       async forward(sender, mic, ctx, signal) {
         if (finishing || stopped || signal.aborted) throw new Error('cancelled');
         finishing = true;

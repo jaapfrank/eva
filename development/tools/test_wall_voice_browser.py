@@ -226,7 +226,7 @@ if __name__ == '__main__':
             page.on("pageerror", lambda e: errors.append(str(e)))
             encoded = json.dumps(base64.b64encode(clip_bytes).decode("ascii"))
             page.add_init_script(f'window.fixtureSpeech = {encoded};\n' + injection + r"""
-              window.EvaDisplayNative = { getAppVersion: () => '2.0.0' };
+              window.SpeechRecognition = window.webkitSpeechRecognition = undefined;
               const previousFetch = window.fetch;
               const ctx = new AudioContext({sampleRate:48000}), output = ctx.createMediaStreamDestination();
               const tone = ctx.createOscillator(), level = ctx.createGain();
@@ -322,6 +322,62 @@ if __name__ == '__main__':
                 print('Tap while connecting',cold,data,flush=True)
                 assert data[0]==1+int(cold) and len(data[1])==1 and data[1][0]>7500
                 assert data[2]==['hoe laat is het'] and not errors
+
+            # The UniFi WebView crashed during peer calls. Exercise the same physical
+            # buttons and wake graph with RTCPeerConnection unavailable on the display.
+            page.close()
+            page=b.new_page()
+            errors=[]
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.add_init_script(f'window.fixtureSpeech = {encoded};\n' + injection + r"""
+              window.EvaDisplayNative = { getAppVersion: () => '2.3.1' };
+              window.RTCPeerConnection = undefined;
+              const ctx = new AudioContext({sampleRate:48000}), output = ctx.createMediaStreamDestination();
+              navigator.mediaDevices.getUserMedia = async () => {
+                fake.mics++; fake.source = output.stream.clone(); await ctx.resume(); return fake.source;
+              };
+              fake.burst = () => {
+                const osc=ctx.createOscillator(); osc.connect(output);
+                osc.start(); osc.stop(ctx.currentTime+0.52);
+              };
+              fake.pcm=[]; fake.played=0;
+              document.addEventListener('ended', () => fake.played++, true);
+              const oldFetch = window.fetch;
+              window.fetch = async (url, opts) => {
+                if (String(url).endsWith('/wake-check')) return Response.json({detected:true,remainder_nl:'hoe laat is het'});
+                if (String(url).endsWith('/wall-voice')) {
+                  const body=JSON.parse(opts.body);
+                  fake.pcm.push([body.opening,atob(body.audio_pcm_b64).length]);
+                  return Response.json({ok:true, reply_text:'Het is twaalf uur.'});
+                }
+                if (String(url).endsWith('/speech')) {
+                  const audio=Uint8Array.from(atob(window.fixtureSpeech), byte=>byte.charCodeAt(0));
+                  return new Response(audio, {headers:{'Content-Type':'audio/wav'}});
+                }
+                return oldFetch(url,opts);
+              };
+            """)
+            page.route('**/*',wall_assets)
+            page.goto('http://127.0.0.1:8765/wand')
+            page.wait_for_function("() => document.getElementById('wake-toggle-btn').classList.contains('on')")
+            def burst_and_wait(n):
+                page.evaluate("fake.burst()")
+                page.wait_for_function(f"fake.pcm.length === {n}", timeout=5000)
+                page.wait_for_function("document.getElementById('eva-voice-status').textContent.includes('nog even')",timeout=12000)
+            burst_and_wait(1)
+            burst_and_wait(2)
+            page.locator('#eva-orb-btn').click()
+            page.locator('#eva-orb-btn').click()
+            burst_and_wait(3)
+            page.evaluate("fake.burst()")
+            page.wait_for_timeout(230)
+            page.evaluate("pauseEvaWallAudio()")
+            page.wait_for_timeout(600)
+            result=page.evaluate("[fake.mics,fake.offers,fake.pcm,fake.source.active]")
+            assert result[:2]==[1,0] and not result[3] and not errors,(result,errors)
+            assert [v[0] for v in result[2]]==[True,False,False] and all(v[1]>11500 for v in result[2]),result
+            print('UniFi wake, follow-up, tap and cancel',result,flush=True)
+            page.close()
 
             # Resuming while Android still owes the previous microphone must not revive the call.
             page=open_wall()

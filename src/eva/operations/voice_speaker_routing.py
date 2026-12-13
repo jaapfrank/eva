@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime
+import base64
 import os
 import re
 import threading
@@ -264,6 +265,7 @@ def prepare_shared_voice_core_turn(
     clean_text: str,
     *,
     session_id: str | None = None,
+    clip_match: Mapping[str, Any] | None = None,
 ) -> tuple[str, str, str | None]:
     """Resolve `(prompt_text, audience_mode, member_id)` for a shared live voice call.
 
@@ -297,7 +299,9 @@ def prepare_shared_voice_core_turn(
     if guest_shield:
         return fresh, "guest", None
 
-    speaker_match = service._recent_live_speaker_match(max_age_s=_DEFAULT_SHARED_VOICE_TTL_S)
+    # A standalone display turn uses only evidence from that exact utterance.
+    speaker_match = (clip_match if clip_match is not None else
+                     service._recent_live_speaker_match(max_age_s=_DEFAULT_SHARED_VOICE_TTL_S))
     if (not isinstance(speaker_match, Mapping) or speaker_match.get("status") != "household_voice_candidate"
             or speaker_match.get("matched") is False):
         return fresh, "guest", None
@@ -318,8 +322,9 @@ def prepare_shared_voice_core_turn(
     )
     speaker_id = str(speaker_match.get("member_id") or "")
     pending = getattr(service, "_voice_check_inflight", None)
-    if (isinstance(pending, threading.Event) and not pending.is_set()
-            or recorded is not getattr(service, "_latest_live_speaker_match", None)
+    if ((clip_match is None and (
+            (isinstance(pending, threading.Event) and not pending.is_set())
+            or recorded is not getattr(service, "_latest_live_speaker_match", None)))
             or aud_mode not in {"owner", "household_member"} or not speaker_id
             or (aud_mode == "owner" and speaker_id != "owner" and not speaker_id.startswith("owner-"))
             or (aud_mode == "household_member" and not aud_member_id)):
@@ -527,3 +532,56 @@ def voice_session_snapshot(service: Any, state: Mapping[str, Any], client_id: ob
         return service._fast_realtime_stage_snapshot(state)
     profile = state.get("profile") or {}
     return {"household": {"guest_mode_active": True, "language": profile.get("language") or "nl-NL"}}
+
+
+def wall_pcm_turn(service: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """One bounded display utterance, no peer connection or client-provided speaker/text."""
+    from eva.operations.appliance_fastpath import _WAKE_RE, _wake_prompt_echo
+    from eva.operations.appliance_core_reply import unconfirmed_reply_message
+
+    pcm = payload.get("audio_pcm_b64")
+    client = _clean_client_id(payload.get("client_id"))
+    empty = {"ok": False, "reason": "empty"}
+    if not client or not isinstance(pcm, str) or len(pcm) > 426668:
+        return empty
+    try:
+        size = len(base64.b64decode(pcm, validate=True))
+    except ValueError:
+        return empty
+    if not 6400 <= size <= 320000 or size % 2:
+        return empty
+    start = time.monotonic()
+    result = service._wake_daemon.transcribe_pcm16_b64(pcm, wake_context=payload.get("opening") is True)
+    clean = str(result.get("transcript") or "").strip() if result.get("ok") else ""
+    if match := _WAKE_RE.match(clean):
+        clean = match.group(1).strip()
+    if (len(clean) > 1800 or not re.search(r"\w", clean) or _wake_prompt_echo(clean)
+            or re.fullmatch(r"(?:h[eé]+y?[\s,]+)?eva[\s,!.?]*", clean, re.I)):
+        print("Eva wall-pcm empty", flush=True)
+        return empty
+    if re.fullmatch(r"(?:stop|klaar|tot zo|bedankt|dank je(?: wel)?)(?: eva)?[.! ]*", clean, re.I):
+        return {"ok": True, "end": True}
+
+    reply = local_clock_reply(service, clean)
+    kind = "clock" if reply else "core"
+    if not reply:
+        # Never inherit the previous speaker's permissions when this sample fails.
+        observed = service._observe_speaker_pcm_if_valid(pcm) or {}
+        prompt, audience, member = prepare_shared_voice_core_turn(service, clean, clip_match=observed)
+        if not prompt or len(prompt.encode("utf-8")) > 4096:
+            return empty
+        handle = service._foreground_work.begin()
+        try:
+            answer, error = run_deduped_voice_core_turn(
+                service, prompt, audience_mode=audience, member_id=member,
+                session_id="wall-pcm:" + client, utterance=clean,
+            )
+        finally:
+            service._foreground_work.finish(handle)
+        if audience != "guest" and prepare_shared_voice_core_turn(
+            service, clean, clip_match=observed
+        )[1:] != (audience, member):
+            return {"ok": True, "reply_text": "Controleer het antwoord privé."}
+        reply = str(answer or "").strip() or unconfirmed_reply_message(error)
+    print(f"Eva wall-pcm {kind} elapsed_ms={round((time.monotonic() - start) * 1000)}", flush=True)
+    return {"ok": True, "reply_text": reply}
