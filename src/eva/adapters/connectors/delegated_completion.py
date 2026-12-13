@@ -4,6 +4,7 @@ Stored receipts and wire formats stay unchanged. The generic worker consumes thi
 result; it does not interpret provider resources, protocol payloads or readbacks.
 """
 import json
+from eva.application.read_alternative import failed_state_target, state_read_target
 from eva.adapters.connectors.home_assistant_completion import (
     _automation_config_target, _full_automation_readback, _automation_batch_readbacks,
 )
@@ -31,6 +32,8 @@ def undispatched_native_status_refusal(receipt):
 
 
 def recoverable_read_error(receipt):
+    if failed_state_target(receipt):
+        return True
     proof = receipt.output.get("proof")
     evidence = proof.get("evidence") if isinstance(proof, dict) else None
     if isinstance(evidence, dict) and evidence.get("source") == "public_research_source_read_error":
@@ -87,7 +90,7 @@ def catalog_after_failed_read(receipts):
     """
     catalog = False
     for receipt in reversed(receipts):
-        if receipt.output.get("status") != "verified":
+        if receipt.output.get("status") != "verified" or failed_state_target(receipt):
             return catalog and recoverable_completion_context(receipt)
         name = receipt.call.name
         if name in {"save_work_progress", "get_delegated_work"}:
@@ -101,9 +104,50 @@ def catalog_after_failed_read(receipts):
     return False
 
 
+def unresolved_state_read(receipts):
+    """A fresh result must contain the specific state, not just an accepted inventory request."""
+    missing = set()
+    for receipt in receipts:
+        failed = failed_state_target(receipt)
+        if failed:
+            missing.add(failed)
+            continue
+        if not missing or receipt.output.get("status") != "verified":
+            continue
+        args = receipt.call.arguments
+        if receipt.call.name == "read_home_assistant_inventory" and not args.get("snapshot_sha256"):
+            page = receipt.output.get("inventory")
+            if not isinstance(page, dict) or page.get("section") != "entities":
+                continue
+            rows = page.get("items")
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict) and isinstance(row.get("entity_id"), str) and _state_known(row.get("state")):
+                        missing.discard(row["entity_id"])
+        elif receipt.call.name == "home_assistant_request" and args.get("method") == "GET":
+            result = receipt.output.get("result")
+            if not isinstance(result, dict) or result.get("success") is not True:
+                continue
+            target = state_read_target(receipt)
+            if target not in missing:
+                continue
+            try:
+                value = json.loads(result.get("response_json", ""))
+            except (TypeError, ValueError):
+                continue
+            if (args.get("response_pointer") == "/state" and _state_known(value)
+                    or isinstance(value, dict) and value.get("entity_id") == target and _state_known(value.get("state"))):
+                missing.discard(target)
+    return bool(missing)
+
+
+def _state_known(value):
+    return isinstance(value, str) and value.strip().casefold() not in {"", "unknown", "unavailable"}
+
+
 def completed_tool_evidence(receipts):
     """Discovery after a read failure is context, not a recovered task result."""
-    if catalog_after_failed_read(receipts):
+    if catalog_after_failed_read(receipts) or unresolved_state_read(receipts):
         return False
     component_positions = [index for index, receipt in enumerate(receipts)
                            if receipt.call.name in {DRAFT, EVALUATE, PREPARE, COMPARE}]

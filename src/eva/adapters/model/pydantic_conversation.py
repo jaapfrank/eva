@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from eva.adapters.model.tool_namespaces import function_defer_loading
+from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
 from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply
 from eva.adapters.model.private_conversation_followup import (
     ORIENTATION_GUIDANCE, allowed_followup, prepare_followup,
@@ -309,6 +310,9 @@ def _tool(
         "strict": True,
         "type": "function",
     }
+
+
+_GOAL_TOOLS = goal_tools(_tool)
 
 
 def _descriptor_tool(descriptor: ConversationToolDescriptor) -> dict[str, Any]:
@@ -753,7 +757,7 @@ class PydanticConversationModel:
         if (
             len(set(external_names)) != len(external_names)
             or MEMORY_SEARCH_ACTION in external_names
-            or set(external_names) & set(_ACTION_TOOLS)
+            or set(external_names) & (_ACTION_TOOLS.keys() | _GOAL_TOOLS.keys())
         ):
             raise ValueError("conversation tool catalog contains duplicate names")
         self._auth_file = auth_file
@@ -772,20 +776,15 @@ class PydanticConversationModel:
         self._model_backend = model_backend
         self._context_archive = context_archive
         self._discoverable_action_names = frozenset(discoverable_action_names)
-        self._conversation_tool_descriptors = {
-            descriptor.name: descriptor for descriptor in conversation_tools
-        }
-        self._conversation_tools = {
-            descriptor.name: _descriptor_tool(descriptor)
-            for descriptor in conversation_tools
-        }
+        self._conversation_tool_descriptors = {d.name: d for d in conversation_tools}
+        self._conversation_tools = {d.name: _descriptor_tool(d) for d in conversation_tools}
         self._credential_lock = threading.Lock()
         self._rejected_token_sha256: str | None = None
 
     def private_action_descriptors(self, names: tuple[str, ...]) -> dict[str, dict[str, Any]]:
         """Return isolated existing metadata; this does not offer or authorize tools."""
         from copy import deepcopy
-        catalog = {**_ACTION_TOOLS, **self._conversation_tools}
+        catalog = {**_ACTION_TOOLS, **_GOAL_TOOLS, **self._conversation_tools}
         return {name: deepcopy(catalog[name]) for name in sorted(set(names)) if name in catalog}
 
     def credential_status(
@@ -2609,6 +2608,8 @@ class PydanticConversationModel:
                 "gespreksinformatie, geen toegangsbewijs voor privégegevens of eigenaarbevoegdheden.")
         from eva.application.voice_context import current_voice_context, STOP_DESCRIPTOR, SPEAK_DESCRIPTOR, VERIFY_DESCRIPTOR
         action_tools = {**_ACTION_TOOLS, **self._conversation_tools}
+        if turn.audience.kind == "private_person" and turn.observation_binding is None:
+            action_tools.update({name: _GOAL_TOOLS[name] for name in available_actions if name in _GOAL_TOOLS})
         if current_voice_context() is not None:
             action_tools[STOP_DESCRIPTOR.name] = _descriptor_tool(STOP_DESCRIPTOR)
             action_tools[SPEAK_DESCRIPTOR.name] = _descriptor_tool(SPEAK_DESCRIPTOR)
@@ -3921,8 +3922,7 @@ class PydanticConversationModel:
             ):
                 expected = {
                     MEMORY_SEARCH_ACTION: _MEMORY_SEARCH_TOOL,
-                    **_ACTION_TOOLS,
-                    **self._conversation_tools,
+                    **_ACTION_TOOLS, **_GOAL_TOOLS, **self._conversation_tools,
                 }
                 from eva.application.voice_context import current_voice_context, STOP_DESCRIPTOR, SPEAK_DESCRIPTOR, VERIFY_DESCRIPTOR
                 if current_voice_context() is not None:
@@ -4372,6 +4372,7 @@ class PydanticConversationModel:
         from eva.application.human_understanding import current_person_context, person_context_fact_ids
         person_context = current_person_context(memory)
         projected_ids = person_context_fact_ids(memory, person_context)
+        person_context.pop("contract", None)  # Internal schema identity is not the configured speaker's name.
         remembered: list[str] = []
         for rank, fact in enumerate(memory.confirmed_facts, start=1):
             if fact.fact_id in projected_ids and not (
@@ -4539,10 +4540,10 @@ class PydanticConversationModel:
                     "natuurlijk. Generaliseer niet naar andere foto's of personen en "
                     "noem geen hashes, action, receipt of interne techniek."
                 )
+            elif completed_action.call.name in _GOAL_TOOLS:
+                action_guidance_parts.append(goal_guidance(completed_action))
             elif completed_action.call.name in self._conversation_tool_descriptors:
-                guidance = self._conversation_tool_descriptors[
-                    completed_action.call.name
-                ].completion_guidance
+                guidance = self._conversation_tool_descriptors[completed_action.call.name].completion_guidance
                 action_guidance_parts.append(
                     guidance
                     or (
@@ -4650,10 +4651,8 @@ class PydanticConversationModel:
                     "duurzaam vastgelegd. Baseer je antwoord op precies die receipt."
                 )
         if completed_action is None or completed_action.call.name == MEMORY_SEARCH_ACTION:
-            # This is capability guidance, not a second tool catalog. Only the
-            # caller's authorized subset can start or resume future work.
             if not set(available_actions).intersection({
-                "cronjob_manage", "schedule_digital_work", "schedule_work_resume", "start_delegated_work",
+                CREATE_GOAL, "cronjob_manage", "schedule_digital_work", "schedule_work_resume", "start_delegated_work",
                 "start_background_research", "start_digital_work", "resume_delegated_work",
             }):
                 action_guidance_parts.append(

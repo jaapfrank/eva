@@ -1125,7 +1125,7 @@
           "accepted": "partial",
           "gap": "I1.2: stilte op ongepaste momenten. Echte nuts- en timingbeoordeling ontvangen; algemene gezinsacceptatie blijft apart.",
           "detail": "AU-008 en de eerder geaccepteerde bijdrage blijven behouden. De bredere initiatiefuitkomst bevat nog technisch werk: zelfgekozen werk werkelijk uitvoeren en terugbrengen, relevante bronnen zelf kiezen en automatiseringen maken. Een ontbrekende speakersessie blokkeert alleen die hoorbare afleverroute.",
-          "evidence": "development/evidence/product/AU-008-current-review-delivery-2026-09-12.json · development/reviews/AU-008-current-status-e96b2054.md · #355 lokale proeven voor timerclaim en bezorgbevestiging apart gecontroleerd",
+          "evidence": "development/evidence/product/AU-008-current-review-delivery-2026-09-12.json · development/reviews/AU-008-current-status-e96b2054.md · #355 lokale proeven voor timerclaim en bezorgbevestiging apart gecontroleerd · #352 privécontact en eenmalige aflevering op tijdelijke PostgreSQL",
           "outcomes": [
             {
               "id": "initiative-private-result",
@@ -1167,7 +1167,7 @@
           "accepted": "no",
           "gap": "Niet iedere toekomstige dienst/account of familieopdracht bewezen; werkverbruik blijft hoog.",
           "detail": "De algemene route gebruikt nu werkelijk Home Assistant en documenten samen: zelf ontdekken, actueel lezen, één notitie opslaan en apart teruglezen. Geïnstalleerd en onafhankelijk bestandsbewijs.",
-          "evidence": "TL-001, TL-002 en AU-001 · vierstapsopdracht live bewezen 9 september; gezinsacceptatie open · #355 lokale proeven voor alternatieve leesroute, controle van iedere gevraagde lamp en terugmelding",
+          "evidence": "TL-001, TL-002 en AU-001 · vierstapsopdracht live bewezen 9 september; gezinsacceptatie open · #355 lokale proeven voor alternatieve leesroute, controle van iedere gevraagde lamp en terugmelding · #342 bevoegdheden bij herstel en actuele controle per apparaat",
           "outcomes": [
             {
               "id": "documents",
@@ -10911,10 +10911,26 @@
               "development/tests/operations/test_fast_light_delivery.py",
               "development/tests/operations/test_household_turns.py",
               "development/tests/postgres/test_heartbeat_delivery.py",
-              "development/tests/postgres/test_private_channel_continuity.py"
+              "development/tests/postgres/test_private_channel_continuity.py",
+              "development/tests/application/test_foreground_read_alternatives.py",
+              "development/tests/application/test_delegated_read_alternatives.py",
+              "development/tests/application/test_home_effect_recovery.py",
+              "development/tests/application/test_turn_recovery.py",
+              "development/tests/operations/test_sleep_acceptance.py",
+              "development/tests/postgres/test_feedback_completion_delivery.py",
+              "development/tests/postgres/test_private_initiative_contact.py",
+              "development/tests/postgres/test_next_attention.py"
             ],
             "review": "Sprekerwissel tijdens verwerking, leesfout gevolgd door catalogus, afwijkende lampstand, geldigheid van timerclaims en bezorgbewijs.",
-            "remaining": "Eerste hoorbare reactie, karakter en uitvoering in echt gebruik. Het scherm toont alleen eigen schermactiviteit. Geen acceptatie op basis van simulaties."
+            "remaining": "Eerste hoorbare reactie, karakter en uitvoering in echt gebruik. Het scherm toont alleen eigen schermactiviteit. Geen acceptatie op basis van simulaties.",
+            "pullRequest": "https://github.com/jaapfrank/eva/pull/356",
+            "routeRecovery": {
+              "execution": "#342 Controleer na een mislukte lezing de oorspronkelijke bevoegdheid en de nieuwe route direct voor uitvoering. Gebruik voor dezelfde entiteit de beschikbare andere uitlezing. De catalogus van een gekoppelde dienst telt alleen als tussenstap.",
+              "effects": "Controleer bij huisbediening de gevraagde eigenschappen van elk gekozen doel. Gebruik bij ontbrekend bewijs de tweede uitlezing voor de resterende doelen. Geen herhaling van een mogelijk uitgevoerde wijziging.",
+              "planning": "#341 Een afgewezen, volledige eenmalige werkopdracht kan in dezelfde beurt naar de werkplanner. Bevestig het eindresultaat pas na uitvoering en aflevering.",
+              "initiative": "#352 Controleer eigendom, herstel en eenmalige aflevering op een tijdelijke database. Toets nachtelijk gebruik alleen op opeenvolgende, gedocumenteerde dagen van dezelfde versie.",
+              "open": "Meet afgeronde doelen en aflevering in werkelijk gebruik apart. Ontbrekende toegang, onzekere uitkomst en een bewuste stop blijven zichtbaar."
+            }
           }
         },
         "upstreamReusePlan": {
@@ -18316,10 +18332,26 @@
             "development/tests/operations/test_fast_light_delivery.py",
             "development/tests/operations/test_household_turns.py",
             "development/tests/postgres/test_heartbeat_delivery.py",
-            "development/tests/postgres/test_private_channel_continuity.py"
+            "development/tests/postgres/test_private_channel_continuity.py",
+            "development/tests/application/test_foreground_read_alternatives.py",
+            "development/tests/application/test_delegated_read_alternatives.py",
+            "development/tests/application/test_home_effect_recovery.py",
+            "development/tests/application/test_turn_recovery.py",
+            "development/tests/operations/test_sleep_acceptance.py",
+            "development/tests/postgres/test_feedback_completion_delivery.py",
+            "development/tests/postgres/test_private_initiative_contact.py",
+            "development/tests/postgres/test_next_attention.py"
           ],
           "review": "Sprekerwissel tijdens verwerking, leesfout gevolgd door catalogus, afwijkende lampstand, geldigheid van timerclaims en bezorgbewijs.",
-          "remaining": "Eerste hoorbare reactie, karakter en uitvoering in echt gebruik. Het scherm toont alleen eigen schermactiviteit. Geen acceptatie op basis van simulaties."
+          "remaining": "Eerste hoorbare reactie, karakter en uitvoering in echt gebruik. Het scherm toont alleen eigen schermactiviteit. Geen acceptatie op basis van simulaties.",
+          "pullRequest": "https://github.com/jaapfrank/eva/pull/356",
+          "routeRecovery": {
+            "execution": "#342 Controleer na een mislukte lezing de oorspronkelijke bevoegdheid en de nieuwe route direct voor uitvoering. Gebruik voor dezelfde entiteit de beschikbare andere uitlezing. De catalogus van een gekoppelde dienst telt alleen als tussenstap.",
+            "effects": "Controleer bij huisbediening de gevraagde eigenschappen van elk gekozen doel. Gebruik bij ontbrekend bewijs de tweede uitlezing voor de resterende doelen. Geen herhaling van een mogelijk uitgevoerde wijziging.",
+            "planning": "#341 Een afgewezen, volledige eenmalige werkopdracht kan in dezelfde beurt naar de werkplanner. Bevestig het eindresultaat pas na uitvoering en aflevering.",
+            "initiative": "#352 Controleer eigendom, herstel en eenmalige aflevering op een tijdelijke database. Toets nachtelijk gebruik alleen op opeenvolgende, gedocumenteerde dagen van dezelfde versie.",
+            "open": "Meet afgeronde doelen en aflevering in werkelijk gebruik apart. Ontbrekende toegang, onzekere uitkomst en een bewuste stop blijven zichtbaar."
+          }
         }
       },
       "upstreamReusePlan": {

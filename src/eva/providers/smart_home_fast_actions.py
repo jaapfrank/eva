@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Any
 from urllib import error, parse
 from zoneinfo import ZoneInfo
 
+from eva.application.cancellation import WorkInterrupted
+from eva.providers.home_effects import verify_changes
 from eva.adapters.connectors.home_assistant_family_calendar import (
     configured_family_calendar_entity, read_family_calendar,
 )
@@ -312,6 +314,9 @@ class SmartHomeFastActions:
         def _guard(text: str) -> str:
             if not self.available_for(turn):
                 raise ConversationConflict("Smart home authority is unavailable")
+            if any(r.call.name == SMART_HOME_LIVE.name and r.output.get("status") == "effect_unconfirmed"
+                   for r in receipts):
+                return "Ik heb de stand opnieuw gecontroleerd. De gevraagde wijziging is nog niet bevestigd."
             return text
 
         return _guard
@@ -348,6 +353,12 @@ class SmartHomeFastActions:
         try:
             res = self._ha_request("GET", f"/api/states/{parse.quote(safe_id, safe='._')}")
             return res if isinstance(res, dict) else None
+        except (ConversationConflict, WorkInterrupted):
+            raise
+        except error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise
+            return None
         except Exception:
             return None
 
@@ -360,6 +371,14 @@ class SmartHomeFastActions:
             raise ConversationActionInputRejected(("operation",))
 
         op = str(args.get("operation") or "")
+        if op not in {"read_climate", "set_climate", "read_status", "read_presence", "read_family_calendar",
+                      "read_calendars", "control_lights", "activate_scene", "control_media", "list_or_toggle_automation"}:
+            raise ConversationActionInputRejected(("operation",))
+        if op == "control_media" and (
+            args.get("media_action") not in {"play", "pause", "stop", "turn_on", "turn_off", "volume_set"}
+            or (args.get("volume_pct") is not None) != (args.get("media_action") == "volume_set")
+        ):
+            raise ConversationActionInputRejected(("media_action", "volume_pct"))
         auto_act = str(args.get("automation_action") or "list")
         if op == "read_presence" and (
             getattr(turn.audience, "kind", None) != "private_person" or not self._principal_in_allowlist(turn)
@@ -390,7 +409,7 @@ class SmartHomeFastActions:
             if op == "read_calendars":
                 return self._read_owner_calendars(turn, call, args)
             return self._dispatch(call, args, op=op)
-        except (ConversationActionInputRejected, ConversationConflict):
+        except (ConversationActionInputRejected, ConversationConflict, WorkInterrupted):
             raise
         except error.HTTPError as exc:
             if exc.code in {401, 403}:
@@ -557,6 +576,8 @@ class SmartHomeFastActions:
     def _dispatch(self, call: Any, args: dict[str, Any], *, op: str) -> ConversationActionReceipt:
         raw_needle, tokens = _normalize_tokens(args.get("target"))
         states = self._fetch_states()
+        if op in {"control_lights", "set_climate", "activate_scene", "control_media", "list_or_toggle_automation"} and re.fullmatch(r"[a-z_]+\.[a-z0-9_]+", raw_needle):
+            states = [r for r in states if r["entity_id"] == raw_needle]
 
         if op == "read_climate":
             climates, temp_sensors, weather_items, unavailable_sources = [], [], [], []
@@ -634,11 +655,14 @@ class SmartHomeFastActions:
             if not candidates:
                 return ConversationActionReceipt(call, {"status": "target_not_found", "available_climate_zones": [_safe_summary(r) for r in states if str(r["entity_id"]).startswith("climate.")]})
             chosen_id = str(candidates[0]["entity_id"])
-            if hvac_mode in {"heat", "off", "auto", "cool"}:
-                self._ha_request("POST", "/api/services/climate/set_hvac_mode", {"entity_id": chosen_id, "hvac_mode": hvac_mode})
+            commands: list[tuple[str, dict[str, Any]]] = []
+            if hvac_mode is not None:
+                if hvac_mode not in {"heat", "off", "auto", "cool"}:
+                    raise ConversationActionInputRejected(("hvac_mode",))
+                commands.append(("/api/services/climate/set_hvac_mode", {"entity_id": chosen_id, "hvac_mode": hvac_mode}))
             if parsed_temp is not None:
-                self._ha_request("POST", "/api/services/climate/set_temperature", {"entity_id": chosen_id, "temperature": round(parsed_temp * 2.0) / 2.0})
-            return ConversationActionReceipt(call, {"status": "verified", "operation": "set_climate", "climate": _safe_summary(self._fetch_entity_state(chosen_id) or candidates[0])})
+                commands.append(("/api/services/climate/set_temperature", {"entity_id": chosen_id, "temperature": round(parsed_temp * 2.0) / 2.0}))
+            return verify_changes(self, call, candidates[:1], commands, _safe_summary, "climate")
 
         if op == "read_presence":
             # Never return a person's name, zone, coordinates or tracker attributes.
@@ -698,21 +722,32 @@ class SmartHomeFastActions:
                 raise ConversationActionInputRejected(("target",))
             desired = str(args.get("state") or "on")
             bri, kelvin, rgb = args.get("brightness_pct"), args.get("color_temp_kelvin"), args.get("rgb_color")
-            if (bri is not None or kelvin is not None or rgb is not None) and desired == "off":
-                desired = "on"
+            dim = bri is not None or kelvin is not None or rgb is not None
+            if desired not in {"on", "off", "toggle"} or dim and desired != "on":
+                raise ConversationActionInputRejected(("state",))
+            if bri is not None and (type(bri) is not int or not 1 <= bri <= 100):
+                raise ConversationActionInputRejected(("brightness_pct",))
+            if kelvin is not None and (type(kelvin) is not int or not 2000 <= kelvin <= 6500):
+                raise ConversationActionInputRejected(("color_temp_kelvin",))
+            if rgb is not None and (kelvin is not None or not isinstance(rgb, list) or len(rgb) != 3
+                                    or not all(type(c) is int and 0 <= c <= 255 for c in rgb)):
+                raise ConversationActionInputRejected(("rgb_color",))
             hits = [
                 (_matches_entity(r, raw_needle, tokens), r)
                 for r in states
                 if str(r["entity_id"]).partition(".")[0] in {"light", "switch"}
                 and not ("led_ring" in str(r["entity_id"]) and "ring" not in raw_needle)
-                and str(r.get("state") or "") != "unavailable"
             ]
             hits = [h for h in hits if h[0] > 0]
             if not hits:
                 return ConversationActionReceipt(call, {"status": "target_not_found", "target": raw_needle})
             hits.sort(key=lambda x: -x[0])
             exact = [r for sc, r in hits if sc >= 100]
-            selected = exact[:2] if exact else [r for sc, r in hits if sc >= max(15, hits[0][0] - 15)][:8]
+            selected = exact or [r for sc, r in hits if sc >= max(15, hits[0][0] - 15)]
+            if not selected or len(selected) > 8:
+                return ConversationActionReceipt(call, {"status": "ambiguous_target", "target": raw_needle})
+            if any(r.get("state") not in {"on", "off"} for r in selected):
+                return ConversationActionReceipt(call, {"status": "unavailable", "operation": op, "action_admitted": False})
             entity_ids = [str(r["entity_id"]) for r in selected]
             svc = {"on": "turn_on", "off": "turn_off", "toggle": "toggle"}.get(desired, "turn_on")
             assert self._ha is not None
@@ -720,20 +755,18 @@ class SmartHomeFastActions:
                 raise ConversationConflict("Target light/switch effect is outside the configured allowlist")
             light_ids = [e for e in entity_ids if e.startswith("light.")]
             switch_ids = [e for e in entity_ids if e.startswith("switch.")]
+            if dim and switch_ids:
+                raise ConversationActionInputRejected(("target",))
+            commands = []
             if light_ids:
                 payload: dict[str, Any] = {"entity_id": light_ids}
-                if svc == "turn_on":
-                    if isinstance(bri, int) and not isinstance(bri, bool) and 1 <= bri <= 100:
-                        payload["brightness_pct"] = bri
-                    if isinstance(kelvin, int) and not isinstance(kelvin, bool) and 2000 <= kelvin <= 6500:
-                        payload["color_temp_kelvin"] = kelvin
-                    if isinstance(rgb, list) and len(rgb) == 3 and all(isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= 255 for c in rgb):
-                        payload["rgb_color"] = rgb
-                self._ha_request("POST", f"/api/services/light/{svc}", payload)
+                for key in ("brightness_pct", "color_temp_kelvin", "rgb_color"):
+                    if args.get(key) is not None:
+                        payload[key] = args[key]
+                commands.append((f"/api/services/light/{svc}", payload))
             if switch_ids:
-                self._ha_request("POST", f"/api/services/switch/{svc}", {"entity_id": switch_ids})
-            verified = [_safe_summary(st_row) for eid in entity_ids[:6] if (st_row := self._fetch_entity_state(eid)) is not None]
-            return ConversationActionReceipt(call, {"status": "verified", "operation": "control_lights", "service": svc, "entities": verified})
+                commands.append((f"/api/services/switch/{svc}", {"entity_id": switch_ids}))
+            return verify_changes(self, call, selected, commands, _safe_summary, "entities", service=svc)
 
         if op == "activate_scene":
             if not raw_needle:
@@ -742,8 +775,8 @@ class SmartHomeFastActions:
             if not scenes:
                 return ConversationActionReceipt(call, {"status": "target_not_found", "available_scenes": [_safe_summary(r) for r in states if str(r["entity_id"]).startswith("scene.")][:12]})
             chosen = str(scenes[0]["entity_id"])
-            self._ha_request("POST", "/api/services/scene/turn_on", {"entity_id": chosen})
-            return ConversationActionReceipt(call, {"status": "verified", "operation": "activate_scene", "scene": _safe_summary(self._fetch_entity_state(chosen) or scenes[0])})
+            return verify_changes(self, call, scenes[:1], [
+                ("/api/services/scene/turn_on", {"entity_id": chosen})], _safe_summary, "scene")
 
         if op == "control_media":
             if not raw_needle:
@@ -752,15 +785,15 @@ class SmartHomeFastActions:
             if not players:
                 return ConversationActionReceipt(call, {"status": "target_not_found", "target": raw_needle})
             chosen_mp = str(players[0]["entity_id"])
-            svc_name = {"play": "media_play", "pause": "media_pause", "stop": "media_stop", "turn_on": "turn_on", "turn_off": "turn_off", "volume_set": "volume_set"}.get(str(args.get("media_action") or "play"), "media_play")
+            svc_name = {"play": "media_play", "pause": "media_pause", "stop": "media_stop", "turn_on": "turn_on", "turn_off": "turn_off", "volume_set": "volume_set"}[str(args["media_action"])]
             mp_payload: dict[str, Any] = {"entity_id": chosen_mp}
             if svc_name == "volume_set":
                 vol = args.get("volume_pct")
                 if not isinstance(vol, int) or isinstance(vol, bool) or not 0 <= vol <= 100:
                     raise ConversationActionInputRejected(("volume_pct",))
                 mp_payload["volume_level"] = round(vol / 100.0, 2)
-            self._ha_request("POST", f"/api/services/media_player/{svc_name}", mp_payload)
-            return ConversationActionReceipt(call, {"status": "verified", "operation": "control_media", "action": svc_name, "media_player": _safe_summary(self._fetch_entity_state(chosen_mp) or players[0])})
+            return verify_changes(self, call, players[:1], [
+                (f"/api/services/media_player/{svc_name}", mp_payload)], _safe_summary, "media_player", action=svc_name)
 
         auto_action = str(args.get("automation_action") or "list")
         autos = [r for r in states if str(r["entity_id"]).startswith("automation.")]
@@ -773,9 +806,11 @@ class SmartHomeFastActions:
         if not matched_autos:
             return ConversationActionReceipt(call, {"status": "target_not_found", "available_automations": [_safe_summary(r) for r in autos[:16]]})
         chosen_auto = str(matched_autos[0]["entity_id"])
-        if auto_action in {"turn_on", "turn_off", "toggle", "trigger"}:
-            self._ha_request("POST", f"/api/services/automation/{auto_action}", {"entity_id": chosen_auto})
-        return ConversationActionReceipt(call, {"status": "verified", "operation": "list_or_toggle_automation", "automation_action": auto_action, "automation": _safe_summary(self._fetch_entity_state(chosen_auto) or matched_autos[0])})
+        if auto_action not in {"turn_on", "turn_off", "toggle", "trigger"}:
+            raise ConversationActionInputRejected(("automation_action",))
+        return verify_changes(self, call, matched_autos[:1], [
+            (f"/api/services/automation/{auto_action}", {"entity_id": chosen_auto})],
+            _safe_summary, "automation", automation_action=auto_action)
 
 
 __all__ = ["SMART_HOME_LIVE", "SmartHomeFastActions"]

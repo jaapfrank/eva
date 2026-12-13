@@ -189,6 +189,15 @@ class PostgresExternalConversationTools:
             return False
         return True
 
+    def can_continue_after(self, turn, receipt):
+        """Recheck the original grant before offering an independent read."""
+        from eva.application.read_alternative import alternative_read
+        if turn.audience.kind != "private_person" or receipt.call.name not in self.action_names:
+            return False
+        return (alternative_read((receipt,), ("read_home_assistant_inventory",
+                "read_home_assistant_state", "discover_connector_tools")) is not None
+                and self.available_for(turn))
+
     def historical_receipt(self, current, source, thread_id, admission):
         """Read an already terminal receipt under this provider's current grant."""
         if (not self._allow_historical_receipt

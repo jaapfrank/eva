@@ -194,6 +194,15 @@ def retained_source_observation(action_name, arguments):
     return None, "only_retained_rest_get_or_inventory"
 
 
+def state_read_target(arguments) -> str | None:
+    """Extract only the exact entity of a single REST state GET, never a service or list."""
+    if arguments.get("transport") != "rest" or arguments.get("method") != "GET":
+        return None
+    path = arguments.get("path")
+    match = re.fullmatch(r"/api/states/([a-z][a-z0-9_]*\.[a-zA-Z0-9_]+)", path) if isinstance(path, str) else None
+    return match.group(1) if match else None
+
+
 def retained_source_attention_selectors(action_name, arguments, observation):
     """Only IDs from an actual read target/page, never query prose or a write."""
     import json
@@ -205,9 +214,9 @@ def retained_source_attention_selectors(action_name, arguments, observation):
             and arguments.get("method") == "GET" and observation.get("success") is True
             and observation.get("http_status") == 200 and not observation.get("selection_error")):
         path = arguments.get("path", "")
-        exact = re.fullmatch(r"/api/states/([a-z][a-z0-9_]*\.[a-zA-Z0-9_]+)", path)
+        exact = state_read_target(arguments)
         if exact:
-            entities = [exact.group(1)]
+            entities = [exact]
         elif path == "/api/states" and observation.get("truncated") is False:
             try:
                 page = json.loads(observation.get("response_json", ""))

@@ -13,7 +13,7 @@ from eva.adapters.postgres.sensory_events import PostgresSensoryEventStore
 from eva.application.conversation import IdentityProfile
 from eva.application.free_will import FreeWillDecision, ProactiveExpressionWorker, SensoryDecisionWorker
 from eva.contracts.canonical_json import canonical_sha256
-from tests.postgres.test_owner_initiatives import costless_native, NOW
+from tests.support.native_initiative import costless_native, NOW
 from tests.postgres.test_household_observation_initiative import _binding, _shared
 
 

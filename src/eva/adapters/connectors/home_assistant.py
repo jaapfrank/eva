@@ -496,6 +496,8 @@ class HomeAssistantConversationReadPlanner:
                 resolved = self._native_target(turn, arguments)
                 if resolved is None:
                     resolved = await resolver(arguments["target"])
+                    if _ENTITY.fullmatch(arguments["target"]) and resolved["entity_id"] != arguments["target"]:
+                        raise ValueError("the exact requested device is unavailable")
             except ValueError as error:
                 subject = (
                     "lamp" if arguments["entity_kind"] == "light" else "apparaat"

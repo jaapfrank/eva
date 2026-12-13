@@ -76,6 +76,7 @@ _EXECUTION_SOURCES = (
     "providers/bundled.py", "providers/runtime.py", "providers/contracts.py",
     "providers/receipt_policies.py",
     "application/conversation.py", "adapters/model/tool_namespaces.py",
+    "application/read_alternative.py", "application/turn_recovery.py",
     "adapters/postgres/conversation_actions.py",
     "providers/procedure_reference_actions.py",
     "adapters/postgres/procedure_reference_host.py",

@@ -309,6 +309,8 @@ class HomeAssistantAdminAdapter:
                 aliases = inventory.get("_search_aliases", {})
 
                 def matches(row):
+                    if needle.startswith("entity_id="):
+                        return row.get("entity_id") == needle.removeprefix("entity_id=")
                     area = row.get("area_id")
                     values = [row.get("entity_id"), row.get("name"), area_names.get(area)]
                     values.extend(aliases.get("entities", {}).get(row.get("entity_id"), []))
@@ -472,7 +474,7 @@ class HomeAssistantHouseholdTool:
             "section": {"type": "string", "enum": ["overview", "areas", "devices", "entities", "automations", "automation_details", "automation_configurations"]},
             "area_id": {"type": "string", "description": "Leeg voor alle ruimtes; anders een eerder gelezen area_id."},
             "domain": {"type": "string", "description": "Bij entities: filter op de gevraagde HA-apparaatsoort, bijvoorbeeld camera, light, climate of sensor. Leeg voor alle soorten of andere secties. Filter gebeurt vóór paginering."},
-            "query": {"type": "string", "maxLength": 200, "description": "Bij entities: een onderscheidend naamdeel om gericht te zoeken vóór paginering en fields. Hoofdletterongevoelige deeltekst in entity_id, naam, ruimtenaam of echte entity-/ruimte-registeraliassen; geen synoniemen of betekeniszoeker. Leeg behoudt de volledige selectie. Gebruik dezelfde query bij vervolgpagina’s; geen match bewijst niet dat een bedoeld apparaat ontbreekt."},
+            "query": {"type": "string", "maxLength": 200, "description": "Bij entities: een onderscheidend naamdeel om gericht te zoeken vóór paginering en fields. Hoofdletterongevoelige deeltekst in entity_id, naam, ruimtenaam of echte entity-/ruimte-registeraliassen; geen synoniemen of betekeniszoeker. Met entity_id=light.keuken geldt alleen de exacte ID. Leeg behoudt de volledige selectie. Gebruik dezelfde query bij vervolgpagina’s; geen match bewijst niet dat een bedoeld apparaat ontbreekt."},
             "offset": {"type": "integer", "minimum": 0, "description": "Begin bij 0; gebruik daarna next_offset."},
             "snapshot_sha256": {"type": "string", "description": "Leeg voor een nieuwe actuele opname; gebruik de teruggegeven hash voor pagina's uit diezelfde opname. Bij snapshot_unavailable: begin opnieuw met offset=0 en lege hash."},
             "fields": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "Kies alleen velden nodig voor de vraag, bijvoorbeeld name en state voor een namen/statusoverzicht; entity_id alleen als een apparaat bediend moet worden. [] geeft alle velden. Niet geselecteerde velden zijn niet gelezen. Alleen areas/devices/entities/automations."},

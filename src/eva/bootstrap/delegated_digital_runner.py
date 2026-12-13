@@ -13,6 +13,7 @@ from typing import Any
 from eva.data_paths import runtime_data_dir
 from eva.adapters.connectors.delegated_completion import (
     catalog_after_failed_read, completed_tool_evidence, recoverable_completion_context, recoverable_read_error,
+    unresolved_state_read,
 )
 from eva.adapters.connectors.mcp_gateway import (
     McpGatewayToolUnreachable,
@@ -1081,6 +1082,10 @@ class DelegatedDigitalRunner:
                             continue
                         actual = journal.model_usage(source)
                         checkpoint(source, actual)
+                        if unresolved_state_read(actions.receipts) and any(
+                                item.call.call_id.startswith("eva_alt_") and item.call.name == "read_home_assistant_inventory"
+                                for item in actions.receipts):
+                            raise _BlockedWorkPlan("the alternate source did not establish the requested state")
                         if actions.duplicate_read_declined:
                             raise _BlockedWorkPlan("no alternative to failed read")
                         catalog_only = catalog_after_failed_read(actions.receipts)
@@ -1222,6 +1227,8 @@ class DelegatedDigitalRunner:
                 # Do not forward an unsupported model success or connector diagnostics.
                 report = ("Ik kon de gevraagde informatie niet uitlezen. Ik heb de beschikbare "
                           "hulpmiddelen bekeken, maar het antwoord nog niet kunnen controleren.")
+            if status == "incomplete_work" and actions is not None and unresolved_state_read(actions.receipts):
+                report = "Ik kon de actuele stand van het gevraagde apparaat niet vaststellen."
             if status == "budget_exceeded" and isinstance(error, ConversationModelInputBudgetExceeded):
                 report = ("input_budget_exceeded: De behouden taakcontext past niet binnen "
                           "de invoergrens. De opdracht is niet afgerond.")

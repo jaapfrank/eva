@@ -1080,6 +1080,15 @@ class LivingConversation:
             if before_step is not None:
                 before_step(turn, usage)
 
+        def needs_read_grant(receipt: ConversationActionReceipt) -> bool:
+            if getattr(self._actions, "requires_bound_read", False) is not True:
+                return False
+            # A verified HTTP exchange can still contain a downstream failure.
+            result = receipt.output.get("result")
+            return (receipt.output.get("recoverable_read_error") is True
+                    or (receipt.call.name == "home_assistant_request"
+                        and isinstance(result, dict) and result.get("success") is False))
+
         def continuation_names(receipt: ConversationActionReceipt) -> tuple[str, ...]:
             selector = getattr(self._actions, "continuation_action_names", None)
             admitted_work = any(item.call.name in {
@@ -1100,10 +1109,18 @@ class LivingConversation:
                              if name == "schedule_digital_work")
             if not callable(selector):
                 return ()
-            if receipt.output.get("status") != "verified":
+            bound_read = needs_read_grant(receipt)
+            if bound_read or receipt.output.get("status") != "verified":
                 permits = getattr(self._actions, "can_continue_after", None)
                 if not callable(permits) or permits(turn, receipt) is not True:
                     return ()
+                if bound_read:
+                    from eva.application.read_alternative import alternative_read
+                    choices = selector(turn)
+                    if turn.audience.kind != "private_person" or not isinstance(choices, tuple):
+                        return ()
+                    next_read = alternative_read(receipts, choices)
+                    return () if next_read is None else (next_read.name,)
             return selector(turn)
 
         checkpoint()
@@ -1114,14 +1131,16 @@ class LivingConversation:
             pending_step = getattr(self._actions, "pending_step", None)
             # Recover admitted steps before asking the model to choose again.
             while callable(pending_step):
-                if completed.output.get("status") != "verified":
+                checkpoint()
+                if needs_read_grant(completed) or completed.output.get("status") != "verified":
                     permits = getattr(self._actions, "can_continue_after", None)
                     if not callable(permits) or permits(turn, completed) is not True:
                         break
-                checkpoint()
                 recovered = pending_step(turn, step_index=len(receipts))
                 if recovered is None:
                     break
+                if not isinstance(recovered, ConversationActionReceipt):
+                    raise ConversationConflict("recovered step returned an invalid receipt")
                 if recovered.call.call_id in {item.call.call_id for item in receipts}:
                     raise ConversationConflict("conversation replay has duplicate call IDs")
                 receipts.append(recovered)
@@ -1440,7 +1459,8 @@ class LivingConversation:
                 available_names = tuple(name for name in available_names if name not in deferred_actions)
             checkpoint()
             check_cancellation()
-            repairing_input = completed is not None and completed.output.get("status") == "invalid_input"
+            repairing_input = (completed is not None and completed.output.get("status") == "invalid_input"
+                               and completed not in receipts and action_input_repaired)
             prior_actions = (receipts if repairing_input or (
                 completed is not None and completed not in receipts) else receipts[:-1])
             if memory_receipt is not None and completed is not memory_receipt:
@@ -1484,55 +1504,64 @@ class LivingConversation:
             use_contact_model = (contact_model is not None
                 and (completed is None or contact_receipt(completed))
                 and all(contact_receipt(item) for item in receipts))
-            model = contact_model if use_contact_model else self._model
+            model = contact_model if use_contact_model and contact_model is not None else self._model
             if not use_contact_model and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION:
                 # A real work continuation still receives the existing memory
                 # preparation; only the first contact choice was made earlier.
                 memory = initial_memory()
                 checkpoint()
                 check_cancellation()
-            individual_requests = getattr(model, "journals_provider_requests", False) is True
-            request_id = (None if model_journal is None or individual_requests
-                          else model_journal.begin_model_request(turn))
-            style_digest = (None if memory.style_mirror is None else
-                            hashlib.sha256(memory.style_mirror.encode('utf-8')).hexdigest())
-            if request_id is not None:
-                _record_model_memory_context(turn, model_journal, request_id, style_digest)
-            guard_factory = getattr(self._actions, "reply_guard", None)
-            reply_guard = (guard_factory(turn, tuple(
-                item for item in receipts if item.call.name not in {STOP_VOICE_WORK, SPEAK_AND_CONTINUE, VERIFY_VOICE}
-            )) if callable(guard_factory) else None)
-            # A durable action may change while its acknowledgement is being
-            # generated. Do not publish provisional claims before its guard.
-            with observe_model_requests(turn, model_journal if individual_requests else None,
-                                        style_mirror_sha256=style_digest), (
-                stream_conversation_text(lambda _delta: None)
-                if reply_guard is not None or repairing_input else nullcontext()
-            ):
-                model_started_at = monotonic()
-                generated = model.generate(
-                    turn,
-                    self._identity,
-                    memory,
-                    recent_messages,
-                    available_actions=available_names,
-                    completed_action=completed,
-                    self_context=self_context,
-                    **history,
-                )
-            _INITIAL_MEMORY_TIMING_LOG.info("conversation_model_phase_timing %s", json.dumps({
-                "message_id_sha256": hashlib.sha256(turn.message_id.encode()).hexdigest(),
-                "phase_index": len(timings), "receipt_count": len(receipts),
-                "elapsed_ms": round((monotonic() - model_started_at) * 1000),
-                "first_content_ms": generated.timing.first_content_ms,
-                "input_tokens": generated.usage.input_tokens,
-                "output_tokens": generated.usage.output_tokens,
-                "requested_action": generated.action_call is not None,
-            }, separators=(",", ":")))
-            if model_journal is not None and request_id is not None:
-                model_journal.complete_model_request(turn, request_id, generated.usage)
-            usages.append(generated.usage)
-            timings.append(generated.timing)
+            from eva.application.turn_recovery import next_action, rejected_timer, timer_question
+            alternative = next_action(turn, completed, receipts, available_names)
+            if alternative is not None:
+                generated = ConversationModelResult(None, "eva:authorized-alternative", alternative)
+            elif completed is not None and rejected_timer(completed):
+                generated = ConversationModelResult(timer_question(completed, available_names), "eva:work-planning")
+                reply_guard = None
+                break
+            else:
+                individual_requests = getattr(model, "journals_provider_requests", False) is True
+                request_id = (None if model_journal is None or individual_requests
+                              else model_journal.begin_model_request(turn))
+                style_digest = (None if memory.style_mirror is None else
+                                hashlib.sha256(memory.style_mirror.encode('utf-8')).hexdigest())
+                if request_id is not None:
+                    _record_model_memory_context(turn, model_journal, request_id, style_digest)
+                guard_factory = getattr(self._actions, "reply_guard", None)
+                reply_guard = (guard_factory(turn, tuple(
+                    item for item in receipts if item.call.name not in {STOP_VOICE_WORK, SPEAK_AND_CONTINUE, VERIFY_VOICE}
+                )) if callable(guard_factory) else None)
+                # A durable action may change while its acknowledgement is being
+                # generated. Do not publish provisional claims before its guard.
+                with observe_model_requests(turn, model_journal if individual_requests else None,
+                                            style_mirror_sha256=style_digest), (
+                    stream_conversation_text(lambda _delta: None)
+                    if reply_guard is not None or repairing_input else nullcontext()
+                ):
+                    model_started_at = monotonic()
+                    generated = model.generate(
+                        turn,
+                        self._identity,
+                        memory,
+                        recent_messages,
+                        available_actions=available_names,
+                        completed_action=completed,
+                        self_context=self_context,
+                        **history,
+                    )
+                _INITIAL_MEMORY_TIMING_LOG.info("conversation_model_phase_timing %s", json.dumps({
+                    "message_id_sha256": hashlib.sha256(turn.message_id.encode()).hexdigest(),
+                    "phase_index": len(timings), "receipt_count": len(receipts),
+                    "elapsed_ms": round((monotonic() - model_started_at) * 1000),
+                    "first_content_ms": generated.timing.first_content_ms,
+                    "input_tokens": generated.usage.input_tokens,
+                    "output_tokens": generated.usage.output_tokens,
+                    "requested_action": generated.action_call is not None,
+                }, separators=(",", ":")))
+                if model_journal is not None and request_id is not None:
+                    model_journal.complete_model_request(turn, request_id, generated.usage)
+                usages.append(generated.usage)
+                timings.append(generated.timing)
             call = generated.action_call
             if call is None:
                 if repairing_input:
@@ -1617,8 +1646,11 @@ class LivingConversation:
                     execute_step = getattr(self._actions, "execute_step", None)
                     if not callable(execute_step):
                         raise ConversationConflict("conversation continuation is unavailable")
+                    if alternative is not None and completed is not None and completed is receipts[-1] and not rejected_timer(completed):
+                        from eva.application.read_alternative import recheck_alternative
+                        recheck_alternative(self._actions, turn, receipts, call)
                     completed = execute_step(turn, call, step_index=sum(item.call.name not in {STOP_VOICE_WORK, SPEAK_AND_CONTINUE, VERIFY_VOICE} for item in receipts))
-                    if completed.call != call:
+                    if not isinstance(completed, ConversationActionReceipt) or completed.call != call:
                         raise ConversationConflict("conversation step returned another call")
                 else:
                     completed = self._actions.execute(turn, call)
@@ -1649,6 +1681,11 @@ class LivingConversation:
                     model_usage=total_usage(),
                     model_timing=ConversationModelTiming.aggregate(tuple(timings)),
                 )
+            # A refused timer has no journal slot. Its replacement must occupy the
+            # original slot so restart recovery finds the durable schedule first.
+            if rejected_timer(completed):
+                available_names = continuation_names(completed)
+                continue
             receipts.append(completed)
             _INITIAL_MEMORY_TIMING_LOG.info("conversation_action_completion %s", json.dumps({
                 "message_id_sha256": hashlib.sha256(turn.message_id.encode()).hexdigest(),

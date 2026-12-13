@@ -282,6 +282,8 @@ class PostgresConversationActions:
         research_steps = self._native_research if native is not None else self._owner_research_steps
         return self._external_tools + ((research_steps,) if research_steps is not None else ())
 
+    requires_bound_read = True
+
     def can_continue_after(self, turn, receipt):
         """Only the registered receipt owner can admit its native continuation."""
         provider = self._external_tool_by_action.get(receipt.call.name)
