@@ -27,6 +27,7 @@ _SOCIAL = re.compile(
     r"ik wil (?:gewoon )?(?:even )?(?:(?:mijn|m[’']?n) verhaal kwijt|mopperen|praten)|"
     r"(?:ik wil )?(?:alleen )?even (?:kletsen|praten)|"
     r"ik ben (?:echt |zo |best |heel )?(?:blij|trots|verdrietig|moe|gesloopt|teleurgesteld)|"
+    r"ik ben (?:(?:echt|zo|heel) )?(?:trots op|blij met) (?:je|jou)|"
     rf"wat een (?:dag|opluchting|ellende)){_NAME}[.!?,…]*"
 )
 # A question about completion still needs its receipts.

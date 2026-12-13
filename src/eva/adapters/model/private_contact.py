@@ -89,7 +89,7 @@ def moment(text: str) -> str:
         return "opinion"
     if not re.search(r"[?]|\b(?:niet|geen|nooit|mislukt|helaas|maar)\b", words) and re.search(
             r"\b(?:eindelijk gelukt|het is me (?:toch )?gelukt|ik (?:ben geslaagd|heb gewonnen)|"
-            r"ik ben (?:echt |zo |heel )?(?:trots|blij)|wat een opluchting)\b", words):
+            r"ik ben (?:(?:echt|zo|heel) )*trots op mezelf|wat een opluchting)\b", words):
         return "news"
     if re.search(r"\b(?:hoe (?:is|gaat) (?:het|[’']t)|alles goed)(?: ermee| met (?:je|jou))?(?:,? eva)?[!?.…]*$", words):
         return "personal"

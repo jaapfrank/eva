@@ -44,7 +44,7 @@ def test_one_tool_free_request_keeps_character_and_next_command(tmp_path, monkey
 @pytest.mark.parametrize("text", [
     "Dankjewel! 😊", "Hé Eva, hoe is het ermee?", "Hey Eva! Alles goed?", "Hoe gaat ’t met je?",
     "Eindelijk gelukt!", "Ik heb gewonnen!", "Ik wil gewoon even m’n verhaal kwijt.",
-    "Ik ben echt teleurgesteld.", "Ik wil even kletsen.", "Eva, bedankt!",
+    "Ik ben trots op je.", "Ik ben blij met jou, Eva!", "Ik ben echt teleurgesteld.", "Ik wil even kletsen.", "Eva, bedankt!",
 ])
 def test_everyday_contact_needs_no_work_catalog(text):
     assert plain_social_contact(turn(text=text))

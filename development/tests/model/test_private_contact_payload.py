@@ -126,6 +126,7 @@ def test_private_turns_use_the_right_context_without_copying_an_unrelated_exampl
 
 @pytest.mark.parametrize("text", [
     "Zou jij de lamp aan willen doen?", "Je snapt het!", "Ik ben niet verdrietig.",
+    "Ik ben trots op je.", "Ik ben blij met jou.", "Ik ben blij dat je het vraagt.",
     "Het is me niet gelukt.", "Ik heb gewonnen? Weet je dat zeker?", "Ik wil even ventileren.",
 ])
 def test_no_false_social_direction_for_ambiguous_or_negated_requests(text):
