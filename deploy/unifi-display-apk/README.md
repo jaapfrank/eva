@@ -1,6 +1,20 @@
 # Eva Hoofdscherm APK v2 voor Ubiquiti UniFi Connect Display (`UC-Display21`)
 
-Dit pakket ontgrendelt elke **Ubiquiti UniFi Connect Display (`UC-Display21` / `UC-Display-SE-21`, 21,5" Full HD, Android 9 `arm64-v8a`)** als centraal **Gezins-Hoofdscherm** van Eva — met werkende **ingebouwde microfoon, stereo speakers, hardware echo-onderdrukking (AEC), altijd-aan `"Hey Eva"` en automatische netwerk-ontdekking** in elk huishouden (zonder hardcoded IP-adressen).
+## Eva Spraak 2.3.0 naast een gekoppelde app
+
+De extra installatie heeft pakketnaam `nl.jaapfrank.eva.display.voice`. Upload deze APK als nieuwe Android-app in UniFi Connect en selecteer **Eva Spraak** op het display. Laat **Eva Hoofdscherm** beschikbaar. Kies de server in de nieuwe app, koppel eenmalig en geef microfoontoestemming. Beide apps bewaren hun eigen sessie. Wissel terug naar de oude app als de toesteltest niet slaagt. Deze APK kan geen eerdere versie met een andere pakketnaam vervangen.
+
+Het display houdt één microfoon open op het gezinsbord. De eerste woorden na een tik of ‘Hé Eva’ blijven tijdens het verbinden lokaal beschikbaar. Vosk controleert op het scherm tijdens de eindstilte of het begin op een Nederlandse begroeting lijkt. Dit kan de eerste visuele reactie versnellen en een duidelijke verwerping lokaal afhandelen. Bij twijfel, traagheid of een ontbrekend model blijft de bestaande serverroute beschikbaar. De server beslist over activering en identiteit. Bij gemiste Nederlandse spraak probeert die na de lokale spraakdetectie ook een onafhankelijke transcriptie zonder voorgezegde naam. Spraakfragmenten kunnen daarvoor naar de gekoppelde Eva-server gaan. Er komt geen nieuwe spraakdienst bij.
+
+Bouw de aparte variant met JDK 17, Android SDK 33 en Gradle 8.5 vanuit deze map. De build verifieert de SHA-256 van het [Nederlandse Vosk-model](https://alphacephei.com/vosk/models). Alleen deze optie neemt het model en de Android-bibliotheken voor Vosk en JNA op.
+
+```bash
+model="$(mktemp --suffix=.zip)"
+curl -fLsS https://alphacephei.com/vosk/models/vosk-model-small-nl-0.22.zip -o "$model"
+gradle --no-daemon -PevaSideBySide -PevaDutchModel="$model" testDebugUnitTest assembleRelease
+```
+
+De Gradle-uitvoer is een testbuild. Onderteken voor gebruik het bestand in `app/build/outputs/apk/release/` met een eigen stabiele sleutel en controleer pakket, versie, certificaat en rechten. Bewaar de sleutel buiten de bronmap. Test op het scherm een zin zonder pauze, een tik met direct gesproken woorden, een correctie, een lange opdracht en terugkeer uit de achtergrond. De bestaande scripts voor versiecontrole hieronder zijn voor het oorspronkelijke pakket.
 
 ---
 

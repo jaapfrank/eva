@@ -39,6 +39,7 @@ public class WebViewRecoveryTest {
         MainActivity activity = (MainActivity) instrumentation.startActivitySync(
                 new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         WebView first = waitForPairedView(activity, null);
+        assertLocalWakeAvailable(activity);
         long initialAppPss = Debug.getPss();
 
         crashFixtureRenderer(first);
@@ -66,6 +67,29 @@ public class WebViewRecoveryTest {
         assertNotSame(third, waitForPairedView(activity, third));
         assertTrue(Debug.getPss() > 0L);
         android.util.Log.i("EvaFixture", "appPssKib before=" + initialAppPss + " after=" + Debug.getPss());
+    }
+
+    private void assertLocalWakeAvailable(MainActivity activity) throws Exception {
+        Field field = MainActivity.class.getDeclaredField("dutchWake");
+        field.setAccessible(true);
+        AtomicReference<DutchWake> worker = new AtomicReference<>();
+        String silence = android.util.Base64.encodeToString(new byte[32000], android.util.Base64.NO_WRAP);
+        long until = SystemClock.elapsedRealtime() + 30000;
+        while (SystemClock.elapsedRealtime() < until) {
+            instrumentation.runOnMainSync(() -> {
+                try { worker.set((DutchWake) field.get(activity)); }
+                catch (IllegalAccessException e) { throw new AssertionError(e); }
+            });
+            DutchWake wake = worker.get();
+            int id = wake == null ? 0 : wake.submit(silence);
+            if (id > 0) {
+                while (wake.poll(id) == -1 && SystemClock.elapsedRealtime() < until) SystemClock.sleep(50);
+                assertEquals(0, wake.poll(id));
+                return;
+            }
+            SystemClock.sleep(200);
+        }
+        fail("No on-device Dutch wake worker");
     }
 
     private void clickNativeButton(MainActivity activity, String label) {

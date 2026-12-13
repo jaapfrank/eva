@@ -233,8 +233,8 @@ if __name__ == '__main__':
               level.gain.value = 0;
               tone.connect(level); level.connect(output); tone.start();
               navigator.mediaDevices.getUserMedia = async () => {
-                fake.mics++; fake.source = output.stream; await ctx.resume();
-                return output.stream;
+                fake.mics++; fake.source = output.stream.clone(); await ctx.resume();
+                return fake.source;
               };
               fake.burst = (ms, freq) => {
                 tone.frequency.value = freq;
@@ -261,6 +261,7 @@ if __name__ == '__main__':
                   const pcm = new Int16Array(Uint8Array.from(raw, c => c.charCodeAt(0)).buffer);
                   fake.transcriptions.push(pcm.filter(x => Math.abs(x) > 500).length);
                   if (fake.uplink.enabled) throw new Error('Unmuted during STT');
+                  if (fake.tapTest) return Response.json({ok:true, transcript:'hoe laat is het'});
                   if (fake.transcriptions.length === 1) {
                     fake.burst(450, 520);
                     await new Promise(resolve => setTimeout(resolve, 350));
@@ -292,3 +293,45 @@ if __name__ == '__main__':
             print('Wall wake handover',got,errors,flush=True)
             assert not errors and got[:3]==[1,1,1] and got[4:]==[['zet de lamp aan, nee uit'],True],got
             assert len(got[3])==2 and got[3][0]>14000 and got[3][1]>got[3][0]+4800,got
+            # Keep speaking over a real press/release, then repeat with the sentinel disabled.
+            for cold in (False, True):
+                if cold:
+                    page.locator('#wake-toggle-btn').click()
+                page.evaluate("""() => {
+                  fake.delay=1100;
+                  fake.prompts.length=0;
+                  fake.transcriptions.length=0;
+                  fake.tapTest=true;
+                }""")
+                box=page.locator('#eva-orb-btn').bounding_box()
+                assert box
+                page.mouse.move(box['x']+box['width']/2,box['y']+box['height']/2)
+                page.mouse.down()
+                if not cold:
+                    page.evaluate("() => fake.burst(650, 540)")
+                    page.wait_for_timeout(270)
+                page.mouse.up()
+                if cold:
+                    page.wait_for_function("() => fake.mics===2")
+                    page.evaluate("() => fake.burst(650, 540)")
+                page.wait_for_function('() => fake.prompts.length > 0',timeout=6500)
+                data=page.evaluate("""() => {
+                  wallFixture.stop();
+                  return [fake.mics,fake.transcriptions,fake.prompts];
+                }""")
+                print('Tap while connecting',cold,data,flush=True)
+                assert data[0]==1+int(cold) and len(data[1])==1 and data[1][0]>7500
+                assert data[2]==['hoe laat is het'] and not errors
+
+            # Resuming while Android still owes the previous microphone must not revive the call.
+            page=open_wall()
+            page.evaluate('''() => {
+              fake.hold=new Promise(resolve => fake.release=resolve);
+              wallFixture.start();
+            }''')
+            page.wait_for_function("() => fake.mics===1")
+            page.evaluate('''() => {
+              window.pauseEvaWallAudio(); window.resumeEvaWallAudio(); fake.release();
+            }''')
+            page.wait_for_function("() => fake.tracks.length===1 && fake.tracks[0].readyState==='ended'",timeout=5000)
+            assert page.evaluate('fake.offers')==0

@@ -1,15 +1,4 @@
-"""Sub-second LAN Fast-Path & Offline Dutch 'Hé Eva' Wake-Word Engine for Eva's 3D Stage.
-
-Provides two critical capabilities without touching external cloud LLM queues when not needed:
-1. `LocalDutchWakeWordDaemon`: Runs a warm, offline Dutch Vosk model (`vosk-model-small-nl-0.22`)
-   inside an isolated persistent Python worker subprocess (`0` third-party AST imports in
-   `eva.operations`, `0` cloud audio uploads, `<35ms` inference per 1.2s 16 kHz PCM clip) so
-   GMS-free Android 9 displays (`UC-Display-SE-21`) and all browsers can wake hands-free on
-   `"Hé Eva"` / `"Hey Eva"` / `"Hoi Eva"` with zero continuous WebRTC cost.
-2. `ApplianceFastPathEngine`: Executes unambiguous Home Assistant reads/controls (`<95ms` LAN
-   round-trip with domain safety blocklist & readback verification) and already-verified custom
-   Python skills (`<120ms` sandbox execution, bypassing the 60s+ background digital worker).
-"""
+"""Local Dutch wake detection, speech transcription and verified LAN controls."""
 
 from __future__ import annotations
 
@@ -627,7 +616,18 @@ class LocalDutchWakeWordDaemon:
         if "detected" in res:
             detected = bool(res.get("detected"))
             remainder = str(res.get("remainder_nl") or "").strip()
-            if detected and not remainder:
+            if (not detected and res.get("ok") and res.get("vad") is True
+                    and not res.get("sleep_requested") and (language or "nl").split("-")[0].lower() == "nl"):
+                # The English keyword spotter can miss a clearly spoken Dutch greeting.
+                # Never prime this independent decoder with the name it must verify.
+                probe = self.transcribe_pcm16_b64(clean_b64, neutral=True)
+                text = str(probe.get("transcript") or "").strip()
+                match = re.match(r"^(?:h[eéè]y?|hee|hoi|hallo)[\s,.:;-]+eva\b[\s,!.:?-]*(.*)$", text, re.I)
+                if probe.get("ok") and match and not _SLEEP_RE.search(text):
+                    res = dict(res, engine="nl-local-confirmed", wake_phrase="hé eva")
+                    detected, remainder = True, match.group(1).strip()
+                latency_ms = round((time.monotonic() - t0) * 1000)
+            elif detected and not remainder:
                 kw_end_ms = int(res.get("keyword_end_ms") or 0)
                 dur_ms = int(res.get("audio_duration_ms") or (len(raw_pcm) * 1000 // 32000))
                 if dur_ms - kw_end_ms >= 420:
@@ -714,7 +714,7 @@ class LocalDutchWakeWordDaemon:
             "latency_ms": latency_ms,
         }
 
-    def transcribe_pcm16_b64(self, audio_pcm_b64: str, *, wake_context: bool = False) -> dict[str, Any]:
+    def transcribe_pcm16_b64(self, audio_pcm_b64: str, *, wake_context: bool = False, neutral: bool = False) -> dict[str, Any]:
         """Transcribe a Dutch 16 kHz mono PCM16 utterance locally via offline Vosk NL (`<60ms`)."""
         t0 = time.monotonic()
         clean_b64 = (audio_pcm_b64 or "").strip()
@@ -738,7 +738,9 @@ class LocalDutchWakeWordDaemon:
                 }
             try:
                 request = {"mode": "transcribe", "pcm_b64": clean_b64}
-                if wake_context:
+                if neutral:
+                    request["initial_prompt"] = " "  # stripped inside the offline worker
+                elif wake_context:
                     request["initial_prompt"] = f"Hé Eva, {_WAKE_CONTEXT_NL}."
                 proc.stdin.write(json.dumps(request) + "\n")
                 proc.stdin.flush()

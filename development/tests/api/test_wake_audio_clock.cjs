@@ -389,3 +389,24 @@ test('paused wake verifier drops late positive checks and discards queued audio'
   assert.equal(calls, 1);
   assert.equal(triggered, 0);
 });
+
+test('display evidence never authorizes a call and stale local votes cannot open a new session', async () => {
+  const window = {};
+  let calls = 0, trigger = 0, generation = 1, hints = 0;
+  vm.runInNewContext(sentinel, {
+    window, AbortController, setTimeout, clearTimeout,
+    fetch: async () => { calls++; return {ok:true, json:async () => ({detected:false})}; }
+  });
+  const verifier = window.createEvaWakeVerifier({
+    current: () => true, generation: () => generation, session: () => null,
+    blocked: () => false, idle() {}, trigger() { trigger++; }, candidate() { hints++; },
+  });
+  verifier.onUtterance('positive',16000,Promise.resolve(1));
+  await new Promise(resolve => setImmediate(resolve));
+  verifier.onUtterance('clear negative',16000,Promise.resolve(2));
+  await new Promise(resolve => setImmediate(resolve));
+  verifier.onUtterance('stale',16000,Promise.resolve(1));
+  generation++;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([hints,calls,trigger], [1,1,0]);
+});

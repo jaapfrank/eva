@@ -126,3 +126,30 @@ def test_one_breath_preserves_first_word_and_rejects_context_echo(tmp_path: Path
         assert base64.b64decode(requests[-1]["pcm_b64"]) == speech[1080 * 32:]
     finally:
         daemon.close()
+
+
+def test_native_miss_requires_independent_dutch_wake_at_start(tmp_path: Path) -> None:
+    daemon = LocalDutchWakeWordDaemon(tmp_path, auto_warm=False)
+    speech = struct.pack("<24000h", *([4500, -4500] * 12000))
+    clip = base64.b64encode(speech).decode()
+    miss = {"ok": True, "detected": False, "vad": True, "engine": "rust-sherpa-kws-3.3m"}
+    cases = ["Hé Eva, hoe laat is het?", "Hey Eva!", "Hey Emma", "Hé even wachten",
+             "Ik heet Eva", "Zei je hé Eva?", "Hé Eva, slaap lekker Eva."]
+    daemon._proc = _FakeRustWorkerProc(  # type: ignore[assignment]
+        [miss] * len(cases) + [dict(miss, vad=False), dict(miss, sleep_requested=True), miss])
+    daemon._proc_is_rust = True
+    worker = _FakeRustWorkerProc([{"ok": True, "full_text": text} for text in cases])
+    daemon._stt_proc = worker  # type: ignore[assignment]
+    try:
+        replies = [daemon.check_pcm16_b64(clip) for _ in cases]
+        assert [x["detected"] for x in replies] == [True, True, False, False, False, False, False]
+        assert replies[0]["remainder_nl"] == "hoe laat is het?"
+        assert replies[1]["remainder_nl"] == ""
+        assert daemon.check_pcm16_b64(clip)["detected"] is False
+        assert daemon.check_pcm16_b64(clip)["sleep_requested"] is True
+        assert daemon.check_pcm16_b64(clip, language="en")["detected"] is False
+        requests = [json.loads(line) for line in worker.stdin.getvalue().splitlines()]
+        assert len(requests) == len(cases)
+        assert not any(req["initial_prompt"].strip() for req in requests)
+    finally:
+        daemon.close()
