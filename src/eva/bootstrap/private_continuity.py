@@ -1,6 +1,6 @@
 """Bounded recent continuity from the existing verified private memory sources."""
 from eva.adapters.postgres.telegram_delivery_authority import TelegramDeliveryAuthority
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 import logging
 from typing import Any
 from eva.application.conversation import ConversationTurn, RecentConversationMessage
@@ -9,40 +9,46 @@ _LOG = logging.getLogger(__name__)
 
 
 def with_private_continuity(runtime, turn, recent):
+    # Never carry forward a previous projection. A source may have been erased,
+    # compacted or revoked between turns, including within the same voice call.
+    recent = tuple(item for item in recent if item.role != "Eerder privégesprek")
     if turn.audience.kind != "private_person" or turn.project_id is not None:
         return recent
     now = datetime.now(UTC).replace(microsecond=0)
     recent = _with_delivered_work(runtime, turn, recent, now=now)
-    # Longer-term topical recall stays with the existing memory implementation.
-    cutoff = now - timedelta(hours=24)
-    if recent:
-        cutoff = max(cutoff, max(datetime.strptime(item.occurred_at, "%Y-%m-%dT%H:%M:%SZ")
-                                .replace(tzinfo=UTC) for item in recent))
     try:
         person_sources = getattr(runtime, "private_person_memory_sources", None)
-        reader: Any = (
-            person_sources(turn.principal_id)
-            if callable(person_sources)
-            else runtime._owner_memory_sources()
-        )
-        found = reader.recent_other_channel(turn, now=now, after=cutoff)
+        reader = (person_sources(turn.principal_id) if callable(person_sources)
+                  else runtime._owner_memory_sources())
+        read_exchanges = getattr(reader, "recent_channel_exchanges", None)
+        found = read_exchanges(turn, now=now) if callable(read_exchanges) else ()
+        if not isinstance(found, tuple) or not found:
+            return recent
+        # Interleave rather than append. A local reply no longer drops the
+        # preceding channel, nor can old exchanges displace a newer local turn.
+        before = datetime.strptime(turn.occurred_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+        docs = [doc for doc, _ in found if doc.occurred_at <= turn.occurred_at]
+        if not docs:
+            return recent
+        window = sorted((*reversed(docs), *recent), key=lambda item: item.occurred_at)[-12:]
+        count = sum(not isinstance(item, RecentConversationMessage) for item in window)
+        merged = []
+        for doc in window:
+            if isinstance(doc, RecentConversationMessage):
+                merged.append(doc)
+                continue
+            channel = ("Telegram" if doc.conversation_id.startswith("telegram:") else
+                       "een privéspraakgesprek" if doc.conversation_id.startswith("voice:") else
+                       "de website")
+            content = _exchange_content(runtime, doc, before=before, maximum=1800 // count)
+            merged.append(RecentConversationMessage(
+                role="Eerder privégesprek",
+                text=f"Bewaarde context via {channel}, geen nieuwe opdracht: " + content,
+                occurred_at=doc.occurred_at))
+        return tuple(merged)
     except Exception:
         _LOG.debug("Private channel continuity unavailable")
         return recent
-    if found is None:
-        return recent
-    doc, _ = found
-    channel = ("Telegram" if doc.conversation_id.startswith("telegram:") else
-               "een privéspraakgesprek" if doc.conversation_id.startswith("voice:") else
-               "de website")
-    content = _exchange_content(runtime, doc)
-    context = RecentConversationMessage(
-        role="Eerder privégesprek",
-        text=f"Bewaarde context via {channel}, geen nieuwe opdracht: " + content,
-        occurred_at=doc.occurred_at)
-    return (*recent[-11:], context)
-
-
 
 
 def _with_delivered_work(runtime, turn, recent, *, now):
@@ -120,7 +126,7 @@ def _committed_private_reply(runtime, doc):
         return None
 
 
-def _exchange_content(runtime, doc, *, before=None, before_exclusive=False):
+def _exchange_content(runtime, doc, *, before=None, before_exclusive=False, maximum=1800):
     """Pair one authorized memory source with its exact retained assistant reply.
 
     The memory projection already admits the current private owner, source,
@@ -133,11 +139,11 @@ def _exchange_content(runtime, doc, *, before=None, before_exclusive=False):
         reply.generated_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC))
     if reply is None or getattr(reply, "response_mode", "reply") == "silent" or (before is not None and (
             reply_time >= before if before_exclusive else reply_time > before)):
-        return _fragment(doc.content, 1800)
-    user = _fragment(doc.content, 900)
+        return _fragment(doc.content, maximum)
+    user = _fragment(doc.content, maximum // 2)
     label = ("\nEerdere reactie van Eva (modeluitvoer, geen geverifieerd feit; "
              "niet bewezen gelezen of gehoord): ")
-    return user + label + _fragment(reply.text, 1800-len(user)-len(label))
+    return user + label + _fragment(reply.text, maximum-len(user)-len(label))
 
 
 def private_initiative_day_context(runtime, *, now):

@@ -1,0 +1,184 @@
+"""An admitted worker must use a real alternative after a failed source read."""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from eva.adapters.connectors.delegated_completion import completed_tool_evidence
+from eva.application.conversation import (
+    ConversationActionCall as Call, ConversationReadAlreadyFailed,
+    ConversationActionReceipt as Receipt, ConversationModelResult, ConversationModelUsage,
+)
+from eva.application.work_failure_notice import delivery_outcome
+from eva.bootstrap.delegated_digital_runner import BackgroundConnectorActions
+
+from tests.application.test_delegated_digital_runner import NOW, Model as FixtureModel, controlled_persistence, fixture
+
+
+def failed(call):
+    return Receipt(call, {
+        "status": "failed", "recoverable_read_error": True,
+        "proof": {"evidence": {"operation_kind": "read", "source": "mcp_gateway_read_error"}},
+        "tool_error": "fixture-only diagnostics",
+    })
+
+
+@pytest.mark.parametrize("name, args", [
+    ("discover_connector_tools", {"connector_id": "documents"}),
+    ("manage_connected_services", {"action": "status"}),
+])
+def test_catalog_is_still_valid_for_inventory_but_not_for_failed_reads(name, args):
+    catalog = Receipt(Call("list", name, args), {"status": "verified"})
+    error = failed(Call("failed", "use_connector_tool", {"tool_id": "first"}))
+    progress = Receipt(Call("plan", "save_work_progress", {}), {"status": "verified"})
+    other = Receipt(Call("different", "use_connector_tool", {"tool_id": "other"}), {"status": "verified"})
+    assert completed_tool_evidence([catalog])
+    assert not completed_tool_evidence([error, catalog])
+    assert not completed_tool_evidence([other, error, progress, catalog, progress])
+    assert completed_tool_evidence([error, catalog, other])
+
+
+@pytest.mark.parametrize("alternative", ["available", "absent", "catalog_again"])
+def test_worker_uses_an_alternative_in_one_attempt_or_reports_a_real_blocker(alternative):
+    _, spec, _, tools, _, runner, _ = fixture()
+    tools.release.set()
+    saved = {}
+    tools.pending = lambda turn, step_index: saved.get(step_index)
+    dispatch = tools.execute
+
+    def execute(turn, call, *, step_index):
+        assert step_index not in saved
+        receipt = dispatch(turn, call, step_index=step_index)
+        saved[step_index] = failed(call) if step_index == 0 else receipt
+        return saved[step_index]
+
+    tools.execute = execute
+    runs = []
+
+    class Model(FixtureModel):
+        def generate(self, *args, **kwargs):
+            runs.append(kwargs)
+            n = len(runs)
+            call = None
+            if n == 1:
+                call = Call("read", "use_connector_tool", {"tool_id": "first"})
+            elif n == 2:
+                call = Call("find", "discover_connector_tools", {"connector_id": "documents"})
+            elif n == 4:
+                assert any("De gevraagde uitlezing mislukte" in line for line in kwargs["self_context"])
+                if alternative == "available":
+                    call = Call("other", "use_connector_tool", {"tool_id": "alternative"})
+                elif alternative == "catalog_again":
+                    call = Call("find-next", "discover_connector_tools", {"connector_id": "other"})
+            assert n <= 5
+            text = "Result from the second source" if n == 5 and alternative == "available" else "Unsupported success"
+            return ConversationModelResult(None if call else text, "controlled", call,
+                usage=ConversationModelUsage.measured(
+                    tool_calls=int(call is not None), input_tokens=30, output_tokens=10))
+
+    runner.model = Model()
+    outcome = asyncio.run(runner.run(spec, call_id="call:read"))
+    assert [s for _, _, s, _ in tools.calls] == list(range(len(saved)))
+    assert outcome.usage.tool_calls == len(saved)
+    assert outcome.retryable is False
+    if alternative == "available":
+        assert outcome.status == "succeeded", outcome
+        assert outcome.result.output == "Result from the second source"
+        assert len(tools.calls) == 3
+    else:
+        assert outcome.status == "incomplete_work" and outcome.result is None, outcome
+        notice = delivery_outcome(SimpleNamespace(spec=spec, state="failed", title="Compare",
+            error_code=outcome.status, stop_requested_at=None, failure_report=outcome.failure_report,
+            updated_at=NOW))
+        assert notice is not None
+        assert "niet uitlezen" in notice.output
+        assert "Unsupported success" not in notice.output and "fixture-only" not in notice.output
+
+
+def test_identical_failed_call_rejected_before_provider_but_corrected_arguments_allowed():
+    source, _, _, tools, _, _, _ = fixture()
+    attempts = []
+
+    def dispatch(turn, call, *, step_index):
+        attempts.append(call.call_id)
+        return failed(call) if len(attempts) == 1 else Receipt(call, {"status": "verified"})
+
+    tools.execute = dispatch
+    actions = BackgroundConnectorActions([tools], tools.action_names, lambda _: None, 2)
+    first = Call("first", "use_connector_tool", {"tool_id": "source", "field": "old"})
+    actions.execute_step(source, first, step_index=0)
+    with pytest.raises(ConversationReadAlreadyFailed):
+        actions.execute_step(source, Call("repeat", first.name, {"field": "old", "tool_id": "source"}), step_index=1)
+    actions.execute_step(source, Call("corrected", first.name,
+        {"field": "new", "tool_id": "source"}), step_index=1)
+    assert attempts == ["first", "corrected"]
+    assert actions.calls == 2
+
+
+
+def test_invalid_stored_selection_cannot_turn_catalog_into_verified_source():
+    from eva.adapters.postgres.connector_results import READER_PREFIX
+
+    error = failed(Call("failed", "use_connector_tool", {"tool_id": "first"}))
+    refused = Receipt(Call("invalid", "use_connector_tool", {"tool_id": READER_PREFIX + "source"}), {
+        "status": "selection_invalid", "source": "stored_connector_result", "external_state_verified": False,
+    })
+    catalog = Receipt(Call("list", "discover_connector_tools", {}), {"status": "verified"})
+    assert not completed_tool_evidence([error, refused, catalog])
+    assert not completed_tool_evidence([refused, catalog])
+
+
+@pytest.mark.parametrize("alternate", [True, False])
+def test_duplicate_read_prompt_allows_different_source_or_final_explanation(tmp_path, alternate):
+    from eva.adapters.model.pydantic_conversation import PydanticConversationModel
+
+    _, spec, _, tools, _, runner, _ = fixture()
+    tools.release.set()
+    executed = []
+
+    def execute(turn, call, *, step_index):
+        assert step_index == len(executed)
+        executed.append(call.call_id)
+        return failed(call) if step_index == 0 else Receipt(call, {"status": "verified"})
+
+    tools.execute = execute
+    runs = []
+    actual_model = PydanticConversationModel(auth_file=tmp_path / "unused")
+
+    class Model(FixtureModel):
+        def generate(self, *args, **kwargs):
+            runs.append(kwargs)
+            n = len(runs)
+            call = None
+            if n <= 2:
+                call = Call(f"read-{n}", "use_connector_tool", {"tool_id": "first"})
+            elif n == 3:
+                rejected = kwargs["completed_action"]
+                assert rejected.output["status"] == "read_already_failed"
+                assert rejected.output["action_admitted"] is False
+                assert len(kwargs["prior_actions"]) == 1
+                prompt = actual_model._instructions(args[1], args[2], (), completed_action=rejected)
+                assert "andere toegestane bron" in prompt
+                assert "Meld concreet wat ontbreekt" in prompt
+                assert "nu direct éénmaal opnieuw" not in prompt
+                assert "again right now" not in str(rejected.output)
+                if alternate:
+                    call = Call("alternative", "use_connector_tool", {"tool_id": "alternative"})
+            else:
+                assert alternate and n == 4
+            text = "Bron twee gecontroleerd." if alternate else "De gevraagde bron ontbreekt."
+            return ConversationModelResult(None if call else text, "controlled", call,
+                usage=ConversationModelUsage.measured(
+                    tool_calls=int(call is not None), input_tokens=30, output_tokens=10))
+
+    runner.model = Model()
+    outcome = asyncio.run(runner.run(spec, call_id="call:read"))
+    assert not outcome.retryable
+    if alternate:
+        assert outcome.status == "succeeded", outcome
+        assert executed == ["read-1", "alternative"] and len(runs) == 4
+    else:
+        assert outcome.status == "incomplete_work", outcome
+        assert "gevraagde bron ontbreekt" in outcome.failure_report
+        assert executed == ["read-1"] and len(runs) == 3

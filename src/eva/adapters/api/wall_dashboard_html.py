@@ -1773,8 +1773,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     return String(text || '')
       .replace(/[*_`#]+/g, '')
       .replace(/\\s+/g, ' ')
-      .trim()
-      .slice(0, 700);
+      .trim();
   }
 
   function fetchSpeechBlob(cleanText) {
@@ -1798,7 +1797,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           if (currentSpeechAudio === audio) currentSpeechAudio = null;
           resolve();
         };
-        audio.onended = done;
+        audio.onpause = audio.onended = done;
         audio.onerror = done;
         audio.play().catch(done);
       });
@@ -1819,7 +1818,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   async function speakShortReply(text) {
-    const clean = sanitizeSpeechClause(text);
+    const clean = sanitizeSpeechClause(text).slice(0, 700);
     if (!clean) return;
     if (currentSpeechAudio) { try { currentSpeechAudio.pause(); } catch (_e) {} currentSpeechAudio = null; }
     evaSpeaking = true;
@@ -1831,80 +1830,76 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
+  async function enqueueClauseSpeech(reply) {
+    let speech = sanitizeSpeechClause(reply);
+    if (speech) {
+      evaSpeaking = true;
+      while (speech && evaSpeaking) {
+        let cut = speech.length;
+        if (cut > 1300) {
+          cut = speech.lastIndexOf(' ', 1300);
+          if (cut < 1) cut = /[\\uD800-\\uDBFF]/.test(speech[1299]) ? 1299 : 1300;
+        }
+        const part = speech.slice(0, cut);
+        speech = speech.slice(cut).trimStart();
+        try {
+          const audio = await fetchSpeechBlob(part);
+          if (evaSpeaking) await playSpeechBlob(audio, part);
+        } catch (_audio) { break; }
+      }
+    }
+  }
+
   async function sendEvaTextTurn(messageText) {
     const clean = String(messageText || '').trim();
-    if (!clean || evaBusy) return;
+    if (!clean) return;
+    if (evaBusy) {
+      const field = $('eva-quick-input');
+      if (!field.value.trim()) field.value = clean;
+      showEvaReply('Je bericht staat nog in het invoervak. Verstuur het zodra ik klaar ben.');
+      return;
+    }
     touchActivity();
     evaBusy = true;
     $('eva-orb-btn').classList.add('active');
-    $('eva-voice-status').textContent = 'Eva luistert & werkt bij…';
+    $('eva-voice-status').textContent = 'Eva denkt even na…';
     if (currentSpeechAudio) { try { currentSpeechAudio.pause(); } catch (_e) {} currentSpeechAudio = null; }
-    let spokenClauses = 0;
-    let playbackChain = Promise.resolve();
-    const enqueueClauseSpeech = (clauseText) => {
-      const cleanClause = sanitizeSpeechClause(clauseText);
-      if (!cleanClause) return;
-      spokenClauses += 1;
-      // Prefetch neural MP3 immediately while previous sentence or LLM stream is still running!
-      const blobPromise = fetchSpeechBlob(cleanClause);
-      playbackChain = playbackChain.then(async () => {
-        evaSpeaking = true;
-        try {
-          const blob = await blobPromise;
-          await playSpeechBlob(blob, cleanClause);
-        } catch (_e) {}
-      });
-    };
+    let final = null;
     try {
       const res = await fetch('/internal/v1/appliance/living/turn-stream', {
-        method: 'POST',
-        credentials: 'same-origin',
+        method: 'POST', credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: clean, channel: '🖥️ Wandscherm', client_id: wallClientId })
       });
-      if (!res.ok) {
-        showEvaReply('Eva kon dit nu niet verwerken (' + res.status + ').');
-        return;
-      }
-      const reader = res.body && res.body.getReader ? res.body.getReader() : null;
-      let fullReply = '';
-      if (reader) {
-        const dec = new TextDecoder();
-        let buf = '';
-        while (true) {
+      if (!res.ok || !res.body) throw new Error('No response');
+      const reader = res.body.getReader(), dec = new TextDecoder();
+      let buf = '';
+      try {
+        while (!final) {
           const { value, done } = await reader.read();
-          if (done) break;
-          buf += dec.decode(value, { stream: true });
+          buf += dec.decode(value, {stream: !done});
           const lines = buf.split('\\n');
-          buf = lines.pop() || '';
+          buf = done ? '' : lines.pop() || '';
           for (const line of lines) {
             if (!line.trim()) continue;
-            try {
-              const ev = JSON.parse(line);
-              if (ev.type === 'delta' && ev.text) {
-                fullReply += ev.text;
-                showEvaReply(fullReply);
-              } else if (ev.type === 'speech_clause' && ev.text) {
-                enqueueClauseSpeech(ev.text);
-              } else if (ev.type === 'final' && (ev.reply || ev.reply_text)) {
-                fullReply = ev.reply || ev.reply_text;
-                showEvaReply(fullReply);
-                if (ev.navigate_url && String(ev.navigate_url).startsWith('/') && !String(ev.navigate_url).startsWith('//')) {
-                  setTimeout(() => { location.assign(String(ev.navigate_url)); }, 1100);
-                }
-              }
-            } catch (_e) {}
+            const ev = JSON.parse(line);
+            if (ev.type === 'speech_clause') continue; // Only the terminal reply authorises playback.
+            if (ev.type === 'error') throw new Error('Unconfirmed');
+            if (ev.type === 'final') { final = ev; break; }
           }
+          if (done) break;
         }
+      } finally { reader.cancel?.().catch(() => {}); }
+      const reply = String(final?.reply_text || final?.reply || '').trim();
+      if (!reply || final.ok === false) throw new Error('Unconfirmed');
+      showEvaReply(reply);
+      if (final.navigate_url && String(final.navigate_url).startsWith('/') && !String(final.navigate_url).startsWith('//')) {
+        setTimeout(() => { location.assign(String(final.navigate_url)); }, 1100);
       }
-      if (fullReply && spokenClauses === 0) {
-        enqueueClauseSpeech(fullReply);
-      }
-      await playbackChain;
-      evaSpeaking = false;
-      await fetchSnapshot(true);
+      fetchSnapshot(true).catch(() => {});
+      await enqueueClauseSpeech(reply);
     } catch (_err) {
-      showEvaReply('Verbinding met Eva viel even weg.');
+      showEvaReply('Ik heb geen bevestigd antwoord. Ik heb je bericht niet opnieuw verstuurd.');
     } finally {
       evaSpeaking = false;
       evaBusy = false;
@@ -2676,7 +2671,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   $('eva-quick-input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       const val = e.target.value;
-      e.target.value = '';
+      if (!evaBusy) e.target.value = '';
       sendEvaTextTurn(val);
     }
   });

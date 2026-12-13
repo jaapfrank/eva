@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from eva.adapters.model.tool_namespaces import function_defer_loading
+from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply
 from eva.adapters.model.private_conversation_followup import (
     ORIENTATION_GUIDANCE, allowed_followup, prepare_followup,
 )
@@ -59,7 +60,7 @@ from eva.application.background_execution import background_model_output_limit, 
 from eva.application.direct_contact import plain_social_contact
 from eva.application.conversation import (
     ConversationActionCall,
-    ConversationActionReceipt,
+    ConversationActionReceipt, ConversationReadAlreadyFailed,
     ConversationConflict,
     ConversationModelResult,
     ConversationModelTiming,
@@ -2680,7 +2681,7 @@ class PydanticConversationModel:
             instructions = guest_reply(identity.maximum_reply_words) if guest else self._instructions(
                 identity, memory, selected_recent,
                 available_actions=available_actions,
-                private_dialogue=turn.audience.kind == "private_person",
+                private_dialogue=turn.audience.kind == "private_person", social_contact=social,
                 completed_action=completed_action, self_context=self_context,
             )
             if compact_catalog:
@@ -2715,7 +2716,7 @@ class PydanticConversationModel:
                     "taakafronding. Alle gewone aangeboden tools blijven beschikbaar; "
                     "een beperkt aanbod uit een eerdere fase is geen blijvende blokkade."
                 )
-            if omitted:
+            if omitted and not social:
                 instructions += (
                     "\nOudere gespreksbeurten zijn buiten deze invoer gelaten, niet "
                     "gewist. Gebruik geheugenzoeken als ontbrekende geschiedenis "
@@ -4361,6 +4362,7 @@ class PydanticConversationModel:
         recent_messages: tuple[RecentConversationMessage, ...],
         *,
         private_dialogue: bool = False,
+        social_contact: bool = False,
         available_actions: tuple[str, ...] = (),
         completed_action: ConversationActionReceipt | None = None,
         self_context: tuple[str, ...] = (),
@@ -4465,17 +4467,6 @@ class PydanticConversationModel:
                     "Pas relevante duurzame bijsturing toe op de huidige opdracht. "
                     "Dit oude bericht start geen handelingen opnieuw en verruimt geen bevoegdheden."
                 )
-        memory_deferred = memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION
-        memories = ("\n".join(remembered) if remembered else (
-            "- Historisch geheugen is nog niet opgehaald; dit is geen lege zoekuitkomst. "
-            "Gebruik de recente gesprekscontext en actieve werkcontext voor wat al bekend is. "
-            "Als een antwoord, doelkeuze of handeling ontbrekende geschiedenis, voorkeuren, "
-            "relaties, correcties of afspraken nodig heeft, gebruik dan eerst "
-            "search_personal_memory. Verzin geen herinneringen en beweer niet dat er geen "
-            "zijn. Bij eenvoudig contact of een duidelijk verzoek dat deze context niet "
-            "nodig heeft kun je direct antwoorden of de beschikbare passende actie kiezen."
-            if memory_deferred else "- Geen relevante herinnering."
-        ))
         style_mirror_section = (
             f"Duurzame stijlspiegel (afgeleid; verse correcties gaan voor):\n{memory.style_mirror.strip()}\n\n"
             if memory.style_mirror is not None and memory.style_mirror.strip()
@@ -4489,6 +4480,12 @@ class PydanticConversationModel:
                            for message in recent_messages[-12:])
         if not recent:
             recent = "Geen eerdere berichten in deze actieve context."
+        if social_contact and private_dialogue:
+            return social_reply(
+                identity, identity_rules=self._identity_instructions(identity), live_style=_live_eva_profile_instructions(memory),
+                style_mirror=style_mirror_section, recent=recent, remembered=remembered,
+                person_context=person_context, self_context=self_context)
+        memories = render_memory(remembered, memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION, private_dialogue)
         durable_self = (
             "\n".join(f"- {item}" for item in self_context)
             if self_context
@@ -4497,6 +4494,7 @@ class PydanticConversationModel:
         action_guidance_parts: list[str] = []
         if completed_action is None:
             action_guidance_parts.append(
+                FIRST_CHOICE if private_dialogue else
                 "Gebruik geheugenzoeken alleen als een betrouwbaar antwoord of extern doel afhangt van ontbrekende persoonlijke "
                 "geschiedenis, voorkeuren, relaties, correcties of gebeurtenissen. Geef dan nog geen feitelijk eindantwoord maar "
                 "kies één compacte zoekquery. Vraagt iemand wat die eerder vond, wilde, koos of zei, dan is dit verplicht als het "
@@ -4506,11 +4504,10 @@ class PydanticConversationModel:
                 "plaats van alleen uit te leggen waarom het eerder niet lukte."
             )
         if completed_action is not None:
-            if (
-                isinstance(completed_action.output, dict)
-                and completed_action.output.get("status") == "invalid_input"
-                and completed_action.output.get("action_admitted") is False
-            ):
+            rejected = completed_action.output if completed_action.output.get("action_admitted") is False else {}
+            if rejected.get("status") == "read_already_failed":
+                action_guidance_parts.append(ConversationReadAlreadyFailed.instruction)
+            elif rejected.get("status") == "invalid_input":
                 action_guidance_parts.append(
                     f"De vorige aanroep van {completed_action.call.name} is NIET gestart omdat de "
                     "argumenten niet aan de invoerregels voldeden (zie invalid_fields en reason in "
@@ -4656,7 +4653,8 @@ class PydanticConversationModel:
             # This is capability guidance, not a second tool catalog. Only the
             # caller's authorized subset can start or resume future work.
             if not set(available_actions).intersection({
-                "cronjob_manage", "start_delegated_work", "start_background_research", "start_digital_work", "resume_delegated_work",
+                "cronjob_manage", "schedule_digital_work", "schedule_work_resume", "start_delegated_work",
+                "start_background_research", "start_digital_work", "resume_delegated_work",
             }):
                 action_guidance_parts.append(
                     "Deze gespreksroute kan geen toekomstig werk inplannen."
@@ -4691,7 +4689,7 @@ class PydanticConversationModel:
         spoken_contract = ("" if voice is None else
                            "\n\nActuele mondelinge antwoordvorm:\n" + voice.spoken_instructions())
         tone = (
-            "Geef je eigen digitaal perspectief en antwoord als jezelf, niet vanuit een vaste antwoordvorm. "
+            DIRECT_REPLY + "Geef je eigen digitaal perspectief en antwoord als jezelf, niet vanuit een vaste antwoordvorm. "
             "Haak warm in op één detail dat ertoe doet. Zeg wat jij zou kiezen en waarom als je om raad wordt gevraagd. "
             "Verzin geen menselijke belevenissen. Gebruik een herinnering alleen als die hier iets verandert. "
             "Reageer op een bedankje of bevestiging achteraf kort, zonder taakoverzicht. "
@@ -4729,8 +4727,8 @@ class PydanticConversationModel:
             "tijdelijke uitzondering vervangt een blijvende voorkeur niet buiten die periode. Betrek vandaag of morgen in een "
             "oude herinnering op de oorspronkelijke datum, niet op vandaag; verzin geen ontbrekende einddatum. Bij onbekende "
             "brondatum kun je relatieve dagen niet dateren; vraag alleen om verduidelijking als de huidige beslissing daarvan "
-            "afhangt. Een afgelopen uitzondering mag als geschiedenis worden genoemd, maar niet als huidige voorkeur. Een korte "
-            "bevestiging van jouw direct voorafgaande voorstel is een uitvoeringsverzoek. Vraag alleen door wanneer meerdere "
+            "afhangt. Een afgelopen uitzondering mag als geschiedenis worden genoemd, maar niet als huidige voorkeur. Een duidelijke "
+            "bevestiging van jouw direct voorafgaande voorstel is een uitvoeringsverzoek voor precies dat voorstel. Vraag alleen door wanneer meerdere "
             "doelen openblijven. Verzin geen fysieke feiten. Berichten met dezelfde beurtcode horen bij dezelfde oorspronkelijke "
             "vraag. Antwoorden kunnen later dan een tussenvraag verschijnen; koppel ze niet automatisch aan het direct "
             "voorafgaande bericht. De recente tijdlijn komt uit de duurzame gespreksgeschiedenis en kan een herstart van core of "

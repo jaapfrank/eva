@@ -117,6 +117,11 @@ class ConversationClarificationRequired(RuntimeError):
         super().__init__(prompt)
 
 
+class ConversationReadAlreadyFailed(ConversationClarificationRequired):
+    instruction = ("Dezelfde uitlezing is al mislukt. Kies een andere toegestane bron of corrigeer de invoer. "
+                   "Herhaal deze uitlezing niet. Meld concreet wat ontbreekt als verdergaan niet kan.")
+
+
 class ConversationActionInputRejected(ConversationClarificationRequired):
     """A tool input failed validation before admission or side effects."""
 
@@ -1618,32 +1623,27 @@ class LivingConversation:
                 else:
                     completed = self._actions.execute(turn, call)
             except ConversationClarificationRequired as clarification:
+                if isinstance(clarification, ConversationReadAlreadyFailed) and not action_input_repaired:
+                    action_input_repaired = True
+                    completed = ConversationActionReceipt(call, {"status": "read_already_failed",
+                        "action_admitted": False, "instruction": clarification.instruction})
+                    continue
                 if isinstance(clarification, ConversationActionInputRejected) and not action_input_repaired:
-                    # Nothing was admitted. Let the same model correct its own
-                    # arguments once, within the existing request/turn budget.
                     action_input_repaired = True
                     input_rejection_prompt = clarification.prompt
                     completed = ConversationActionReceipt(call, {
                         "status": "invalid_input", "action_admitted": False,
-                        "invalid_fields": list(clarification.fields),
-                        "reason": clarification.prompt,
-                        "instruction": (
-                            f"Call {call.name} again right now with corrected arguments matching reason and its schema. "
-                            "Do not reply with plain text without calling the corrected tool; no work has started."
-                        ),
+                        "invalid_fields": list(clarification.fields), "reason": clarification.prompt,
+                        "instruction": f"Call {call.name} again right now with corrected arguments matching reason and its schema. "
+                            "Do not reply with plain text without calling the corrected tool; no work has started.",
                     })
                     continue
                 return GroundedReply(
                     conversation_id=turn.conversation_id,
                     message_id=turn.message_id,
-                    text=(
-                        _human_input_rejection_text(clarification.prompt)
-                        if isinstance(clarification, ConversationActionInputRejected)
-                        else clarification.prompt
-                    ),
-                    evidence_memory_ids=tuple(
-                        item.fact_id for item in memory.recall.selected
-                    ),
+                    text=(_human_input_rejection_text(clarification.prompt)
+                          if isinstance(clarification, ConversationActionInputRejected) else clarification.prompt),
+                    evidence_memory_ids=tuple(item.fact_id for item in memory.recall.selected),
                     generated_at=turn.occurred_at,
                     provider=generated.provider,
                     model_usage=total_usage(),

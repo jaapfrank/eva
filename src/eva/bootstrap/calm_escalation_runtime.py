@@ -149,6 +149,56 @@ def resolve_active_member_telegram_chat_id(
     return True, None
 
 
+def _verified_receipt(receipt: Any, chat_id: str) -> bool:
+    prefix = f"telegram:{chat_id}:"
+    if not isinstance(receipt, str) or not receipt.startswith(prefix):
+        return False
+    message_id = receipt[len(prefix):]
+    return message_id.isascii() and message_id.isdigit() and not message_id.startswith("0")
+
+
+def send_private_telegram(
+    delivery: Any, chat_id: str, text: str, *, silent: bool, buttons: list[list[dict[str, str]]] | None = None,
+) -> bool:
+    """Accept only a verified message ID for the resolved private recipient."""
+    if not _is_private_chat_id(chat_id) or not text.strip():
+        return False
+    api = getattr(delivery, "_api", None)
+    send_inline = getattr(api, "send_inline_message", None)
+    if buttons and callable(send_inline):
+        try:
+            receipt = send_inline(chat_id, text, buttons=buttons, disable_notification=silent)
+        except Exception:
+            return False
+        return _verified_receipt(receipt, chat_id)
+    try:
+        receipt = delivery.deliver_text(text, expected_chat_id=chat_id)
+    except RuntimeError as exc:
+        # Only this exact *pre-send* owner check permits a separate member send.
+        send = getattr(api, "_call", None)
+        if str(exc) != "saved Telegram destination differs from verified owner" or not callable(send):
+            return False
+        try:
+            res = send(
+                "sendMessage", {"chat_id": chat_id, "disable_notification": silent, "text": text},
+                timeout_seconds=10, maximum_response_bytes=65_536,
+            )
+        except Exception:
+            return False
+        if not isinstance(res, dict):
+            return False
+        chat = res.get("chat")
+        return (
+            isinstance(chat, dict) and chat.get("type") == "private"
+            and type(chat.get("id")) is int and str(chat["id"]) == chat_id
+            and type(res.get("message_id")) is int and res["message_id"] > 0
+            and res.get("text") == text
+        )
+    except Exception:
+        return False
+    return _verified_receipt(receipt, chat_id)
+
+
 class CalmEscalationDispatcher:
     """Multi-channel dispatcher executing `CalmEscalationRouter` decisions."""
 
@@ -208,28 +258,9 @@ class CalmEscalationDispatcher:
             return False
         text = f"{title}\n{body}".strip() if title and title.lower() not in body.lower() else body
         buttons = [[{"text": a["label"], "callback_data": a["callback_data"]} for a in decision.actions]] if decision.actions else []
-        silent = decision.effective_tier < 4
-        api = getattr(self._proactive_delivery, "_api", None)
-        if api is not None and buttons and hasattr(api, "send_inline_message"):
-            try:
-                return bool(api.send_inline_message(chat_id, text[:4096], buttons=buttons, disable_notification=silent))
-            except Exception as exc:
-                LOGGER.warning("CalmEscalation Telegram inline send failed: %s", exc)
-                return False
-        try:
-            self._proactive_delivery.deliver_text(text[:4096], expected_chat_id=chat_id)
-            return True
-        except RuntimeError as exc:
-            if "saved Telegram destination differs from verified owner" not in str(exc) or api is None or not hasattr(api, "_call"):
-                return False
-            try:
-                res = api._call("sendMessage", {"chat_id": chat_id, "disable_notification": silent, "text": text[:4096]})
-                chat = res.get("chat") if isinstance(res, dict) else None
-                return isinstance(chat, dict) and str(chat.get("id")) == chat_id and chat.get("type") == "private"
-            except Exception:
-                return False
-        except Exception:
-            return False
+        return send_private_telegram(
+            self._proactive_delivery, chat_id, text[:4096], silent=decision.effective_tier < 4, buttons=buttons
+        )
 
     def _send_wall_card(
         self, principal_id: str, title: str, body: str, decision: EscalationDecision,

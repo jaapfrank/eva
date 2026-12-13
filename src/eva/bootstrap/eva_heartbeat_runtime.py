@@ -24,15 +24,18 @@ from eva.application.calm_escalation import EscalationRequest
 from eva.application.conversation import ConversationToolDescriptor
 from eva.application.eva_heartbeat import (
     EvaHeartbeatEngine,
+    TriggerSuppressed,
     register_active_heartbeat,
 )
 from eva.bootstrap.calm_escalation_runtime import (
     CalmEscalationDispatcher,
     build_calm_escalation_dispatcher,
+    resolve_active_member_telegram_chat_id,
+    send_private_telegram,
 )
 from eva.data_paths import core_model_provider_dir
 from eva.providers.cronjob_manage import (
-    CRONJOB_MANAGE_DESCRIPTOR,
+    cronjob_descriptor,
     CronjobManageConversation,
 )
 
@@ -161,89 +164,16 @@ def _build_deliver_fn(
     telegram_bindings_file: str | None,
     settings_dir: Path,
 ) -> Callable[[HouseholdTrigger, str, dict[str, Any]], bool]:
-    def _is_private_chat_id(raw: Any) -> str | None:
-        s = str(raw or "").strip()
-        if s.isascii() and s.isdigit() and int(s) > 0 and str(int(s)) == s and len(s) <= 16:
-            return s
-        return None
-
-    def _resolve_chat_id(principal_id: str) -> str | None:
-        active_member: dict[str, Any] | None = None
-        try:
-            from eva.application.household_head_settings import HouseholdHeadSettings
-
-            hh = HouseholdHeadSettings(settings_dir)
-            if hh.state_file.is_file():
-                active_member = next(
-                    (
-                        m
-                        for m in ((hh.status() or {}).get("members") or [])
-                        if isinstance(m, dict)
-                        and str(m.get("principal_id") or "") == str(principal_id)
-                        and str(m.get("status") or "") == "active"
-                        and str(m.get("role") or "") in ("gezinshoofd", "gezin", "familie_extern")
-                    ),
-                    None,
-                )
-                if active_member is None:
-                    return None
-        except Exception:
-            return None
-
-        if telegram_bindings_file and Path(telegram_bindings_file).is_file():
-            try:
-                from eva.adapters.credentials.telegram_bindings import load_principal_bindings
-
-                loaded = load_principal_bindings(telegram_bindings_file)
-                for b in getattr(loaded, "bindings", ()) or ():
-                    if str(getattr(b, "principal_id", "")) == str(principal_id):
-                        for raw_cid in getattr(b, "allowed_chat_ids", ()) or ():
-                            cid = _is_private_chat_id(raw_cid)
-                            if cid is not None:
-                                return cid
-            except Exception:
-                pass
-        if active_member is not None:
-            tg_id = active_member.get("telegram_user_id")
-            if isinstance(tg_id, int) and not isinstance(tg_id, bool) and tg_id > 0:
-                return _is_private_chat_id(tg_id)
-        return None
-
     def _deliver(trigger: HouseholdTrigger, text: str, context: dict[str, Any]) -> bool:
         del context
         if proactive_delivery is None or not text.strip():
             return False
-        chat_id = _resolve_chat_id(trigger.principal_id)
-        if not chat_id:
+        active, chat_id = resolve_active_member_telegram_chat_id(
+            trigger.principal_id, settings_dir=settings_dir, telegram_bindings_file=telegram_bindings_file
+        )
+        if not active or not chat_id:
             return False
-        try:
-            deliver_text = getattr(proactive_delivery, "deliver_text", None)
-            if callable(deliver_text):
-                try:
-                    deliver_text(text, expected_chat_id=chat_id)
-                    return True
-                except RuntimeError as err:
-                    # Only route non-owner active members via verified private sendMessage (never double-send on receipt/network errors!)
-                    if "saved Telegram destination differs from verified owner" not in str(err):
-                        return False
-                    api = getattr(proactive_delivery, "_api", None)
-                    call_api = getattr(api, "_call", None)
-                    if callable(call_api):
-                        res = call_api(
-                            "sendMessage",
-                            {"chat_id": chat_id, "disable_notification": True, "text": text[:4096]},
-                            timeout_seconds=10,
-                            maximum_response_bytes=65_536,
-                        )
-                        chat = res.get("chat") if isinstance(res, dict) else None
-                        return (
-                            isinstance(chat, dict)
-                            and str(chat.get("id")) == chat_id
-                            and chat.get("type") == "private"
-                        )
-        except Exception:
-            return False
-        return False
+        return send_private_telegram(proactive_delivery, chat_id, text, silent=True)
 
     return _deliver
 
@@ -365,7 +295,9 @@ def build_eva_heartbeat_bundle(
             wait_until_greeted=bool(payload.get("wait_until_greeted")),
             action_payload=dict(payload),
         )
-        _decision, sent = dispatcher.dispatch(req)
+        decision, sent = dispatcher.dispatch(req)
+        if decision.suppressed or decision.effective_tier == 0:
+            raise TriggerSuppressed
         return sent
 
     # Coalesce wakeups only. The idle worker owns the durable source selection,
@@ -392,6 +324,7 @@ def build_eva_heartbeat_bundle(
     tool_handler = CronjobManageConversation(
         store,
         settings_dir=s_dir,
+        agent_available=agent_fn is not None,
         agentmail_owner_principal_id=mail_owner_pid,
         clock=clock,
     )
@@ -415,7 +348,7 @@ def build_eva_heartbeat_bundle(
     return EvaHeartbeatBundle(
         store=store,
         engine=hb,
-        tool_descriptor=CRONJOB_MANAGE_DESCRIPTOR,
+        tool_descriptor=cronjob_descriptor(agent_fn is not None),
         tool_handler=tool_handler,
         service_task=_service_task,
         private_followup_tick=private_followup_tick,

@@ -734,10 +734,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
   <!-- Minimalist Ambient Top HUD -->
   <header class="top-hud">
     <div class="hud-group">
-      <button type="button" class="pill active-cyan" id="btn-organism-pulse" title="Bekijk Eva's levende bewustzijn, homeostase &amp; proactieve voorstellen">
+      <button type="button" class="pill active-cyan" id="btn-organism-pulse" title="Bekijk wat Eva op dit scherm doet">
         <span class="dot" id="hud-dot"></span>
         <span id="hud-eva-name">Eva</span>
-        <span id="hud-pulse-tag" style="opacity:0.82; font-weight:500; padding-left:4px; border-left:1px solid rgba(148,163,184,0.28);">Warm &amp; betrokken</span>
+        <span id="hud-pulse-tag" style="opacity:0.82; font-weight:500; padding-left:4px; border-left:1px solid rgba(148,163,184,0.28);">Activiteit</span>
       </button>
       <span class="pill static" id="kiosk-clock" hidden></span>
       <a href="/wand" class="pill active-cyan" id="btn-wall-dashboard" style="text-decoration:none;" title="Schakel met 1 tik naar het aanpasbare Gezins-Hoofdscherm (agenda, boodschappen, weer, timers &amp; lampen)">
@@ -4094,7 +4094,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       const creations = Array.isArray(auto.creations) ? auto.creations : [];
       const allCreations = Array.isArray(auto.all_creations) && auto.all_creations.length ? auto.all_creations : creations;
       const missions = Array.isArray(auto.missions) ? auto.missions : [];
-      const thoughts = Array.isArray(auto.thoughts) ? auto.thoughts : [];
       const browser = auto.browser || {};
       const spCards = guestOn ? [] : (stage.spatial_cards || []);
       const fb = stage.family_board || { groceries: [], focus_items: [], pinned_note: {} };
@@ -4212,7 +4211,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       let autonomyCardHtml = '';
       if (!guestOn && stage.wizard_completed) {
-        const topThought = thoughts[0] || null;
         const activeMissions = missions.slice(0, 3);
         const aide2 = auto.aide2 || {};
         const aideTrees = Array.isArray(aide2.trees) ? aide2.trees.slice(0, 2) : [];
@@ -4221,7 +4219,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         autonomyCardHtml = `
           <div class="spatial-card ${auto.running ? 'accent-violet' : 'accent-cyan'}">
             <div class="sp-head">
-              <div class="sp-title">🧬 AIDE² Geest, Zelfherstel &amp; Evolutie</div>
+              <div class="sp-title">Onderhoud en projecten</div>
               <span style="font-size:0.7rem;font-weight:700;color:${auto.running ? '#e9d5ff' : '#7dd3fc'};">
                 ${auto.running ? '⚡ Bezig…' : `${aide2.trees_count || 0} bomen · ${aideUpdates.length} updates`}
               </span>
@@ -4236,17 +4234,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 </span>
               `).join('')}
             </div>
-            ${topThought ? `
-              <div style="padding:8px 10px;border-radius:12px;background:rgba(8,47,73,0.46);border:1px solid rgba(56,189,248,0.28);margin-bottom:7px;">
-                <div style="font-size:0.72rem;color:#7dd3fc;font-weight:700;margin-bottom:2px;">💭 ${escapeHtml(topThought.titel || 'Reflectie')}</div>
-                <div style="font-size:0.76rem;color:#e2e8f0;line-height:1.42;">${renderSafeInlineLinks(topThought.tekst || '')}</div>
-                ${topThought.creatie_slug ? `<button type="button" class="sp-act-btn" data-open-atelier="${escapeHtml(topThought.creatie_slug)}" style="margin-top:6px;padding:4px 9px;font-size:0.71rem;">🎨 Open webapp</button>` : ''}
-              </div>
-            ` : `
-              <div class="sp-sub" style="margin-bottom:7px;">
-                Eva denkt zelfstandig na, opent haar eigen browser voor echte data en bouwt interactieve webapps voor Jaap &amp; Lola.
-              </div>
-            `}
             ${activeMissions.map(m => `
               <div style="padding:7px 9px;border-radius:11px;background:rgba(15,23,42,0.62);border:1px solid rgba(148,163,184,0.16);margin-bottom:6px;">
                 <div style="display:flex;justify-content:space-between;gap:6px;font-size:0.77rem;font-weight:700;color:#f1f5f9;">
@@ -4566,7 +4553,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         browser: [browser.active, browser.updated_at, browser.url, browser.title],
         autoRunning: !!auto.running,
         aide2: auto.aide2?.updated_at || '',
-        thoughts: thoughts.slice(0, 1).map(t => t.id),
         missions: missions.slice(0, 3).map(m => [m.missie_id, m.status, m.updated_at]),
         spCards,
         fb
@@ -4768,15 +4754,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         }
       }
       const sh = stage.channels?.smart_home || {};
-      const org = stage.organism || {};
-
       const famNames = (hh.family_members || []).filter(Boolean);
       const householdLabel = famNames.length ? `${hh.owner_name || 'Jaap'} & ${famNames.join(', ')}` : (hh.owner_name || 'Thuis');
       $('hud-eva-name').innerHTML = `<span>${escapeHtml(eva.display_name || 'Eva')}</span><span class="hide-mobile"> · ${escapeHtml(householdLabel)}</span>`;
       if ($('hud-pulse-tag')) {
         $('hud-pulse-tag').textContent = hh.guest_mode_active
           ? 'Privéschild'
-          : `${org.mood_label_nl || 'Warm & betrokken'} · ⚡${org.drives?.energy_pct ?? 84}%`;
+          : stage.autonomy?.running ? 'Bezig op de achtergrond'
+          : stage.tasks?.active_count ? 'Opdracht bezig' : 'Activiteit';
       }
       $('rules-count').textContent = `(${(hh.custom_rules || []).length})`;
 
@@ -4852,7 +4837,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         autonomyFastTimer = null;
       }
 
-      if (!preserveDrawerInputs && activeDrawer) {
+      if (activeDrawer && (!preserveDrawerInputs || activeDrawer === 'organism')) {
         renderDrawer(activeDrawer);
       }
     }
@@ -4940,7 +4925,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         ensureUnifiedVoiceWire().catch(() => {});
       }
       $('eva-subtitle').textContent = `${stage?.eva?.display_name || 'Eva'} denkt met je mee…`;
-      let receivedStage = false;
+      let receivedStage = false, confirmed = false;
       try {
         const recentSp = liveCallSession?.currentSpeakerMatch || (window._lastEvaSpeakerMatch && (Date.now() - window._lastEvaSpeakerMatch.at < 28000) ? window._lastEvaSpeakerMatch.match : null);
         const turnPayload = (recentSp && !payload.speaker_match && liveCallSession)
@@ -4959,11 +4944,12 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
-        let buf = '', draftText = '', clauseCount = 0;
+        let buf = '', draftText = '';
 
         while (true) {
           const { value, done } = await reader.read();
           buf += decoder.decode(value || new Uint8Array(), { stream: !done });
+          if (done && buf.trim()) buf += '\\n';
           let nl;
           while ((nl = buf.indexOf('\\n')) >= 0) {
             const line = buf.slice(0, nl).trim();
@@ -4982,13 +4968,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               setBackgroundStatusBanner('');
               draftText += ev.text;
               $('eva-subtitle').textContent = stripSpokenMarkdown(draftText) || draftText;
-            } else if (ev.type === 'speech_clause' && ev.text) {
-              evaThinkingNow = false;
-              if (!useUnifiedVoice) {
-                clauseCount += 1;
-                enqueueSpeechClause(ev.text, { reset: false, updateSubtitle: !draftText });
-              }
             } else if (ev.type === 'final') {
+              if (ev.ok === false || (!ev.reply_text && !ev.stage && !ev.applied_changes?.length)) throw new Error('Unconfirmed');
+              confirmed = true;
               evaThinkingNow = false;
               setBackgroundStatusBanner('');
               if (ev.stage) {
@@ -5015,9 +4997,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 appendTranscriptTurn(payload.text || '', ev.reply_text);
                 const cleanReply = stripSpokenMarkdown(ev.reply_text) || ev.reply_text;
                 $('eva-subtitle').textContent = cleanReply;
-                if (useUnifiedVoice || clauseCount === 0) {
-                  enqueueSpeechClause(cleanReply, { reset: false, updateSubtitle: false });
-                }
+                enqueueSpeechClause(cleanReply, { reset: false, updateSubtitle: false });
               }
               if (ev.close_live_session) {
                 setTimeout(() => {
@@ -5035,13 +5015,17 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                   }
                 }, 1600);
               }
+              break;
             } else if (ev.type === 'error') {
-              evaThinkingNow = false;
-              $('eva-subtitle').textContent = ev.detail || 'Er ging iets mis.';
+              throw new Error('Unconfirmed');
             }
           }
-          if (done) break;
+          if (confirmed || done) break;
         }
+        if (!confirmed) throw new Error('Missing final reply');
+      } catch (_err) {
+        setBackgroundStatusBanner('');
+        if (!confirmed) $('eva-subtitle').textContent = 'Ik heb geen bevestigd antwoord. Ik heb je bericht niet opnieuw verstuurd.';
       } finally {
         evaThinkingNow = false;
         $('btn-send').disabled = false;
@@ -6849,78 +6833,33 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         return;
       }
       if (kind === 'organism') {
-        const org = stage.organism || {};
-        const d = org.drives || {};
-        const ode = org.liquid_ode || {};
-        const syn = org.synaptic_memory || {};
-        const auto = stage.autonomy || {};
-        const realThoughts = Array.isArray(auto.thoughts) ? auto.thoughts : [];
-        const realMissions = Array.isArray(auto.missions) ? auto.missions : [];
-        const realCreations = Array.isArray(auto.creations) ? auto.creations : [];
-        $('drawer-title').textContent = '🧠 Eva’s Levende Bewustzijn & Autonomie';
-        const mkBar = (lbl, val, col) => `
-          <div style="margin-bottom:8px;">
-            <div style="display:flex;justify-content:space-between;font-size:0.77rem;margin-bottom:3px;">
-              <span style="color:#cbd5e1;">${escapeHtml(lbl)}</span>
-              <strong style="color:#f8fafc;">${Number(val ?? 75)}%</strong>
-            </div>
-            <div style="height:6px;border-radius:999px;background:rgba(15,23,42,0.9);overflow:hidden;">
-              <div style="height:100%;width:${Math.max(4, Math.min(100, Number(val ?? 75)))}%;background:${col};border-radius:999px;"></div>
-            </div>
-          </div>
-        `;
-        $('drawer-body').innerHTML = `
-          <div class="card-sec" style="border-color:rgba(56,189,248,0.45);">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-              <strong style="font-size:0.9rem;">✨ Actuele Gemoedstoestand</strong>
-              <span class="badge-ok">${escapeHtml(org.mood_label_nl || 'Warm & betrokken')}</span>
-            </div>
-            ${realThoughts[0] ? `<div style="font-size:0.82rem;color:#e0f2fe;line-height:1.45;margin-bottom:8px;">"${renderSafeInlineLinks(realThoughts[0].tekst)}"</div>` : ''}
-            <button type="button" class="btn-primary" id="btn-org-pulse-now" ${auto.running ? 'disabled' : ''} style="margin-top:4px;">
-              ${auto.running ? '⏳ Eva onderzoekt & bouwt nu zelfstandig…' : '⚡ Laat Eva nu zelf nadenken, browsen & iets bouwen'}
-            </button>
-          </div>
-          <div class="card-sec">
-            <strong style="display:block;font-size:0.86rem;margin-bottom:9px;">💓 5D Bio-Homeostatische Drijfveren (0 LLM-tokens)</strong>
-            ${mkBar('Circadiane Energie', d.energy_pct, 'linear-gradient(90deg,#38bdf8,#10b981)')}
-            ${mkBar('Sociale Warmte & Betrokkenheid', d.warmth_pct, 'linear-gradient(90deg,#10b981,#34d399)')}
-            ${mkBar('Nieuwsgierigheid & Proactiviteit', d.curiosity_pct, 'linear-gradient(90deg,#818cf8,#c084fc)')}
-            ${mkBar('Huishoudharmonie', d.harmony_pct, 'linear-gradient(90deg,#22d3ee,#38bdf8)')}
-            ${mkBar('Overgangs-anticipatie (Ochtend/Avond)', d.anticipation_pct, 'linear-gradient(90deg,#f59e0b,#fbbf24)')}
-          </div>
-          <div class="card-sec">
-            <strong style="display:block;font-size:0.86rem;margin-bottom:6px;">⚡ Post-LLM Neurale Kern &amp; Atelier</strong>
-            <div style="font-size:0.78rem;color:#cbd5e1;line-height:1.5;">
-              <div>• <strong>Liquid Time-Constant dx/dt:</strong> τ = ${escapeHtml(ode.tau_s ?? 1.8)}s · fasesnelheid = ${escapeHtml(ode.phase_velocity ?? 0.08)} ${ode.native_c ? '(Native C/Rust actief)' : ''}</div>
-              <div>• <strong>Titans Synaptisch Geheugen:</strong> ${escapeHtml(syn.status_nl || 'Actief')}</div>
-              <div>• <strong>Atelier-creaties:</strong> ${realCreations.length} live webapps/rapporten · <strong>Python-skills:</strong> ${(stage.integrations?.capabilities || []).length}</div>
-            </div>
-          </div>
-          ${realMissions.length ? `
-            <div class="card-sec" style="border-color:rgba(16,185,129,0.45);">
-              <strong style="display:block;font-size:0.86rem;margin-bottom:8px;">🧭 Eva’s Eigen Missies (${realMissions.length})</strong>
-              ${realMissions.map(m => `
-                <div style="padding:9px 10px;border-radius:11px;background:rgba(6,78,59,0.28);border:1px solid rgba(16,185,129,0.3);margin-bottom:7px;">
-                  <div style="font-weight:700;font-size:0.82rem;color:#a7f3d0;">${escapeHtml(m.titel)} (${escapeHtml(m.status || 'actief')})</div>
-                  <div style="font-size:0.76rem;color:#e2e8f0;margin:3px 0;">${escapeHtml(m.volgende_stap_of_inzicht || '')}</div>
-                  ${m.creatie_slug ? `<button type="button" class="btn-ghost" data-org-open-c="${escapeHtml(m.creatie_slug)}" style="margin-top:4px;padding:5px 10px;font-size:0.75rem;">🎨 Open gebouwde webapp</button>` : ''}
-                </div>
-              `).join('')}
-            </div>
-          ` : ''}
-        `;
-        if ($('btn-org-pulse-now')) {
-          $('btn-org-pulse-now').onclick = () => {
-            closeDrawer();
-            triggerAutonomousPulse('');
-          };
+        $('drawer-title').textContent = 'Wat Eva doet';
+        const body = $('drawer-body');
+        if (stage.household?.guest_mode_active) {
+          body.textContent = 'Activiteit is afgeschermd in gastmodus.';
+          return;
         }
-        $('drawer-body').querySelectorAll('[data-org-open-c]').forEach(b => {
-          b.onclick = () => {
-            closeDrawer();
-            openAtelierModal(b.dataset.orgOpenC || '');
-          };
-        });
+        const stamp = value => {
+          const time = value && new Date(value);
+          return time && Number.isFinite(time.getTime())
+            ? time.toLocaleString('nl-NL', { dateStyle: 'medium', timeStyle: 'short' })
+            : 'Tijdstip onbekend';
+        };
+        const items = Array.isArray(stage.tasks?.items) ? stage.tasks.items : null;
+        const labels = new Map([['running','Bezig'],['completed','Afgerond'],['failed','Mislukt'],
+                                ['cancelled','Gestopt'],['pending','In de wachtrij']]);
+        const cycle = stage.autonomy?.last_auto_cycle_at;
+        const info = stage.autonomy?.running ? 'Er loopt een achtergrondcontrole.'
+          : cycle ? 'Laatste achtergrondcontrole op ' + stamp(cycle)
+          : 'Geen achtergrondcontrole geregistreerd.';
+        const rows = items?.slice(0, 8).map(item => `
+          <li style="margin:12px 0">
+            <strong>${labels.get(item.status) || 'Uitkomst onbekend'}</strong>
+            <div class="sp-sub">${stamp(item.updated_epoch_ms || item.started_epoch_ms)}</div>
+          </li>`).join('');
+        body.innerHTML = `<p>${info}</p><h3>Opdrachten op dit scherm</h3>
+          ${rows ? '<ul>' + rows + '</ul>' : items ? 'Nog geen activiteit op dit scherm.' : 'Opdrachten niet beschikbaar.'}
+          <p class="sp-sub">Privéopdrachten blijven op je eigen apparaat.</p>`;
         return;
       }
       if (kind === 'voice_engine') {
@@ -8027,6 +7966,10 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       userUnlockedAudio = true;
       const v = $('talk-input').value.trim();
       if (!v) return;
+      if (livingTurnInFlight) {
+        $('eva-subtitle').textContent = 'Je bericht staat nog in het invoervak. Verstuur het zodra ik klaar ben.';
+        return;
+      }
       $('talk-input').value = '';
       await sendLivingTurn({ text: v });
     };

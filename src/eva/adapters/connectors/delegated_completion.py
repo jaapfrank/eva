@@ -79,8 +79,32 @@ def recoverable_completion_context(receipt):
             and receipt.output.get("external_state_verified") is False)
 
 
+def catalog_after_failed_read(receipts):
+    """A tool catalog cannot replace a failed source read.
+
+    A task that only requests an inventory still has its ordinary completion
+    rules. A fresh substantive operation also keeps its own evidence checks.
+    """
+    catalog = False
+    for receipt in reversed(receipts):
+        if receipt.output.get("status") != "verified":
+            return catalog and recoverable_completion_context(receipt)
+        name = receipt.call.name
+        if name in {"save_work_progress", "get_delegated_work"}:
+            continue
+        if (name in {"discover_tools", "discover_connector_tools",
+                     "list_reusable_procedures", PROGRAMMING_LIST}
+                or (name == "manage_connected_services" and receipt.call.arguments == {"action": "status"})):
+            catalog = True
+            continue
+        return False
+    return False
+
+
 def completed_tool_evidence(receipts):
-    """Discovery is useful context, but cannot alone prove completed work."""
+    """Discovery after a read failure is context, not a recovered task result."""
+    if catalog_after_failed_read(receipts):
+        return False
     component_positions = [index for index, receipt in enumerate(receipts)
                            if receipt.call.name in {DRAFT, EVALUATE, PREPARE, COMPARE}]
     if component_positions:

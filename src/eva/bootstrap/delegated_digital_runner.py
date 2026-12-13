@@ -12,7 +12,7 @@ from typing import Any
 
 from eva.data_paths import runtime_data_dir
 from eva.adapters.connectors.delegated_completion import (
-    completed_tool_evidence, recoverable_completion_context,
+    catalog_after_failed_read, completed_tool_evidence, recoverable_completion_context, recoverable_read_error,
 )
 from eva.adapters.connectors.mcp_gateway import (
     McpGatewayToolUnreachable,
@@ -544,6 +544,8 @@ class BackgroundConnectorActions:
         self._activity_observer = activity_observer
         self._recovered_slots = None
         self.recovered_call_ids = set()
+        self._failed_reads = set()
+        self.duplicate_read_declined = False
         self.calls = 0
         self.dispatches = 0
         self.receipts = []
@@ -731,6 +733,12 @@ class BackgroundConnectorActions:
             if self._final_checks is not None:
                 raise _BlockedWorkPlan("final check cannot dispatch this action")
             raise ConversationConflict("background action was not admitted")
+        # Only failures dispatched in this attempt enter the guard. An owner
+        # resuming an old journal is still free to authorize a fresh read.
+        if self._failed_reads and (call.name, canonical_sha256(call.arguments)) in self._failed_reads:
+            from eva.application.conversation import ConversationReadAlreadyFailed
+            self.duplicate_read_declined = True
+            raise ConversationReadAlreadyFailed("Ik kon de informatie niet uitlezen en heb dezelfde stap niet herhaald.")
         if call.name == "save_work_progress":
             self._require_new_evidence(call)
         if self._final_checks is not None:
@@ -747,6 +755,9 @@ class BackgroundConnectorActions:
         if self._activity_observer is not None:
             self._activity_observer()
         self.receipts.append(receipt)
+        self.duplicate_read_declined = False
+        if recoverable_read_error(receipt):
+            self._failed_reads.add((call.name, canonical_sha256(call.arguments)))
         if self._final_checks is not None:
             self._final_checks = ({"save_work_progress"} if call.name != "save_work_progress"
                                   and _has_completed_tool_evidence([receipt]) else set())
@@ -1070,7 +1081,14 @@ class DelegatedDigitalRunner:
                             continue
                         actual = journal.model_usage(source)
                         checkpoint(source, actual)
-                        state_key = (None if not progress_state else progress_state["revision"], actions.calls)
+                        if actions.duplicate_read_declined:
+                            raise _BlockedWorkPlan("no alternative to failed read")
+                        catalog_only = catalog_after_failed_read(actions.receipts)
+                        # Repeated discovery does not earn another follow-up pass.
+                        state_key = (("source_read",) if catalog_only else
+                                     (None if not progress_state else progress_state["revision"], actions.calls))
+                        if catalog_only and state_key in prompted_states:
+                            raise _BlockedWorkPlan("catalog cannot verify a failed source read")
                         if state_key in prompted_states:
                             raise _UnfinishedWorkPlan("task made no progress after continuation")
                         if actual.measurement != "measured":
@@ -1100,7 +1118,14 @@ class DelegatedDigitalRunner:
                             "Bij een echte blokkade: bewaar die met state blocked, de reden en een "
                             "bruikbare hervatnotitie; verzin geen succes en vergroot het mandaat niet."
                         ),)
-                        if not progress_state:
+                        if catalog_only:
+                            task_model.continuation_feedback = (
+                                "De gevraagde uitlezing mislukte. Het overzicht van hulpmiddelen geeft "
+                                "nog geen antwoord. Controleer de ontbrekende informatie via een andere "
+                                "toegestane bron of met gecorrigeerde invoer. Herhaal geen mislukte "
+                                "aanroep en voer geen wijziging uit als vervanging voor een controle. "
+                                "Behoud open stappen en meld wat ontbreekt als een controle niet lukt.",)
+                        elif not progress_state:
                             task_model.continuation_feedback = (
                                 "Je slotantwoord sluit de opdracht nog niet af: er zijn geen "
                                 "gecontroleerde taakresultaten die dat onderbouwen. Gebruik de aangeboden "
@@ -1192,6 +1217,11 @@ class DelegatedDigitalRunner:
                 # the reason and invite an undiagnosed model retry.
                 report = ("Niet afgerond; geen gecontroleerd taakresultaat. "
                           "Onbevestigde verklaring van de uitvoerder: " + reply.text)[:4_096]
+            if (status == "incomplete_work" and actions is not None
+                    and catalog_after_failed_read(actions.receipts)):
+                # Do not forward an unsupported model success or connector diagnostics.
+                report = ("Ik kon de gevraagde informatie niet uitlezen. Ik heb de beschikbare "
+                          "hulpmiddelen bekeken, maar het antwoord nog niet kunnen controleren.")
             if status == "budget_exceeded" and isinstance(error, ConversationModelInputBudgetExceeded):
                 report = ("input_budget_exceeded: De behouden taakcontext past niet binnen "
                           "de invoergrens. De opdracht is niet afgerond.")

@@ -449,6 +449,8 @@ class ApplianceSetupService:
         self._http_get_json = http_get_json or self._default_http_get_json
         self._clock = clock
         self._lock = threading.Lock()
+        from eva.operations.stage_turns import StageTurns
+        self._stage_turns = StageTurns()
         self._sessions: dict[str, float] = {}
         self._session_wall_expiries: dict[str, int] = {}
         self._paired_devices: dict[str, _ApplianceDevice] = {}
@@ -3633,88 +3635,18 @@ class ApplianceSetupService:
             self._cached_integration_hub = cached
         return cached
 
-    def _pulse_engine(self) -> Any:
-        inst = getattr(self, "_living_pulse_instance", None)
-        if inst is not None:
-            return inst
-        from eva.application.living_entity_pulse import HomeostaticDrives, LivingEntityPulseEngine
-
-        inst = LivingEntityPulseEngine(
-            initial_drives=HomeostaticDrives(
-                energy=0.84,
-                social_warmth=0.78,
-                curiosity=0.76,
-                household_harmony=0.90,
-                anticipation=0.52,
-            ),
-            activation_threshold=0.68,
-            persist_path=self._model_providers_dir() / "living-cortex-state.json",
-        )
-        self._living_pulse_instance = inst
-        return inst
-
-    def _organism_stage_summary(self, *, guest_mode: bool = False) -> dict[str, Any]:
-        mood_nl_map = {
-            "serene_observant": "Rustig waakzaam",
-            "warm_engaged": "Warm & betrokken",
-            "deep_focus": "Diepe focus",
-            "curious_exploring": "Nieuwsgierig & meedenkend",
-            "protective_attentive": "Alert op huis & ritme",
-            "resting_dreaming": "Stille droomconsolidatie",
-        }
-        try:
-            snap = self._pulse_engine().snapshot()
-            d = snap.drives
-            staged = (
-                []
-                if guest_mode
-                else [
-                    {
-                        "action_id": a.action_id,
-                        "title_nl": a.title_nl,
-                        "summary_nl": a.prepared_summary_nl,
-                        "why_now_nl": a.why_now_nl,
-                        "confidence_pct": round(a.confidence * 100),
-                    }
-                    for a in snap.jarvis_staged_actions
-                    if a.status == "staged"
-                ][:4]
-            )
-            return {
-                "mood": snap.mood,
-                "mood_label_nl": mood_nl_map.get(snap.mood, "Warm & betrokken"),
-                "drives": {
-                    "energy_pct": round(d.energy * 100),
-                    "warmth_pct": round(d.social_warmth * 100),
-                    "curiosity_pct": round(d.curiosity * 100),
-                    "harmony_pct": round(d.household_harmony * 100),
-                    "anticipation_pct": round(d.anticipation * 100),
-                },
-                "inner_monologue_nl": "" if guest_mode else snap.inner_monologue_nl,
-                "planned_intent_nl": "" if guest_mode else snap.planned_intent_nl,
-                "liquid_ode": {
-                    "phase_velocity": round(float(snap.liquid_ode.phase_velocity), 4),
-                    "tau_s": round(float(snap.liquid_ode.mean_tau_seconds), 2),
-                    "native_c": bool(snap.liquid_ode.native_c_active),
-                },
-                "synaptic_memory": {
-                    "updates": snap.synaptic_memory.updates_count,
-                    "surprise_pct": round(snap.synaptic_memory.last_surprise_score * 100, 1),
-                    "status_nl": snap.synaptic_memory.status_nl,
-                },
-                "jarvis_actions": staged,
-            }
-        except Exception:
-            return {
-                "mood": "warm_engaged",
-                "mood_label_nl": "Warm & betrokken",
-                "drives": {"energy_pct": 84, "warmth_pct": 78, "curiosity_pct": 76, "harmony_pct": 90, "anticipation_pct": 52},
-                "inner_monologue_nl": "",
-                "planned_intent_nl": "",
-                "liquid_ode": {"phase_velocity": 0.08, "tau_s": 1.8, "native_c": False},
-                "synaptic_memory": {"updates": 1, "surprise_pct": 0.0, "status_nl": "Actief"},
-                "jarvis_actions": [],
-            }
+    def _organism_stage_summary(self, board: Mapping[str, Any]) -> dict[str, Any]:
+        """Keep legacy nullable keys for older screens. Only offer a real board check."""
+        groceries = board.get("groceries") or []
+        actions = []
+        if groceries:
+            revision = hashlib.sha256(json.dumps(groceries, sort_keys=True).encode()).hexdigest()[:20]
+            action_id = f"board-{revision}"
+            if getattr(self, "_reviewed_board", None) != action_id:
+                actions.append({"action_id": action_id, "title_nl": "Controleer de boodschappenlijst",
+                                "summary_nl": "Tel hoeveel boodschappen nog openstaan.",
+                                "why_now_nl": "Er staan boodschappen op het gezinsbord."})
+        return {"mood": None, "drives": {"energy_pct": None}, "jarvis_actions": actions}
 
     def _probe_ha_health_cached(self) -> str:
         """Check live Home Assistant API token health (cached 25s; skipped in dry-run unit tests)."""
@@ -4518,6 +4450,11 @@ class ApplianceSetupService:
         from eva.operations.wall_dashboard_boards import get_stage_now_playing_cached
 
         is_guest_stage = bool(state.get("guest_mode_active", False) or shield_active)
+        board = (
+            {"contract": "EvaFamilyBoard/v1", "groceries": [], "focus_items": [],
+             "pinned_note": {"text": "", "for_whom": "Gezin", "updated_at": ""}}
+            if is_guest_stage else self._integration_hub().get_family_board()
+        )
         return {
             "contract": "EvaLivingStage/v1",
             "primary_origin": primary_origin,
@@ -4551,15 +4488,11 @@ class ApplianceSetupService:
                     "family_calendar_entity": state["modules"]["smart_home"].get("family_calendar_entity", ""),
                 },
             },
-            "organism": self._organism_stage_summary(guest_mode=is_guest_stage),
+            "organism": self._organism_stage_summary(board),
             "autonomy": self._autonomy_stage_summary(guest_mode=is_guest_stage),
             "tasks": self._tasks_stage_summary(guest_mode=is_guest_stage),
             "spatial_cards": [] if is_guest_stage else self._integration_hub().list_spatial_cards(),
-            "family_board": (
-                {"contract": "EvaFamilyBoard/v1", "groceries": [], "focus_items": [], "pinned_note": {"text": "", "for_whom": "Gezin", "updated_at": ""}}
-                if bool(state.get("guest_mode_active", False) or shield_active)
-                else self._integration_hub().get_family_board()
-            ),
+            "family_board": board,
             "integrations": {
                 "services": [] if is_guest_stage else self._integration_hub().list_services(),
                 "capabilities": [] if is_guest_stage else self._integration_hub().list_capabilities(),
@@ -6378,7 +6311,7 @@ class ApplianceSetupService:
                 del bindings[:-12]
 
     def _consume_wyoming_speaker_binding(self, text: str) -> dict[str, Any] | None:
-        """Consume a fresh (<10s) Voice PE speaker binding matching `text` (or sole <5s Voice PE utterance)."""
+        """Consume a fresh (<10s) Voice PE speaker binding matching the full transcript."""
         norm_q = self._normalize_utterance_for_dedup(text)
         now_m = time.monotonic()
         bindings: list[dict[str, Any]] = getattr(self, "_wyoming_speaker_bindings", None)
@@ -6391,7 +6324,7 @@ class ApplianceSetupService:
             matched_idx: int | None = None
             for idx in range(len(bindings) - 1, -1, -1):
                 b_norm = str(bindings[idx].get("norm_text") or "")
-                if norm_q and b_norm and (b_norm == norm_q or self._utterances_overlap(b_norm, norm_q)):
+                if norm_q and b_norm == norm_q:
                     matched_idx = idx
                     break
             if matched_idx is None:
@@ -6768,21 +6701,7 @@ class ApplianceSetupService:
     @staticmethod
     def _normalize_utterance_for_dedup(text: str) -> str:
         head = (text or "").split("\n[Eerder in dit lopende spraakgesprek:", 1)[0]
-        return re.sub(r"[^a-z0-9à-öø-ÿ]+", " ", head.lower()).strip()
-
-    @classmethod
-    def _utterances_overlap(cls, a: str, b: str) -> bool:
-        na = cls._normalize_utterance_for_dedup(a)
-        nb = cls._normalize_utterance_for_dedup(b)
-        if not na or not nb:
-            return False
-        if na == nb:
-            return True
-        shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
-        if len(shorter) >= 14 and len(shorter) >= int(len(longer) * 0.58):
-            if longer.startswith(shorter) or longer.endswith(shorter) or shorter in longer:
-                return True
-        return False
+        return " ".join(head.casefold().split()).strip(" .!?")
 
     def _stage_guest(self, payload: Mapping[str, Any]) -> bool:
         """Check the audience before sharing cached replies, shortcuts or preference handlers."""
@@ -6835,77 +6754,8 @@ class ApplianceSetupService:
             raise ApplianceSetupError("bericht mag maximaal 2400 tekens bevatten")
         if self._stage_guest(payload):
             return self._guest_stage_reply(payload, raw_text)
-        is_voice_channel = any(k in str(payload.get("channel") or "").lower() for k in ("live", "spraak", "voice"))
-        norm_u = self._normalize_utterance_for_dedup(raw_text)
-        can_dedup = (len(norm_u) >= 8 and not raw_text.startswith("/")
-                     and not any(payload.get(k) for k in ("preset_id", "complete_awakening", "audio_pcm_b64")))
-        if not can_dedup:
-            return self._handle_living_turn_inner(payload, base_origin=base_origin)
-
-        dedup_lock = getattr(self, "_turn_dedup_lock", None)
-        if dedup_lock is None:
-            dedup_lock = threading.Lock()
-            self._turn_dedup_lock = dedup_lock
-        inflight_list: list[dict[str, Any]] = getattr(self, "_inflight_turn_entries", None)
-        if inflight_list is None:
-            inflight_list = []
-            self._inflight_turn_entries = inflight_list
-        recent_done: list[tuple[float, str, dict[str, Any]]] = getattr(self, "_recent_completed_turns", None)
-        if recent_done is None:
-            recent_done = []
-            self._recent_completed_turns = recent_done
-
-        now_m = time.monotonic()
-        wait_entry: dict[str, Any] | None = None
-        my_entry: dict[str, Any] | None = None
-        with dedup_lock:
-            inflight_list[:] = [
-                e for e in inflight_list if not e["event"].is_set() and (now_m - float(e["started_m"])) < 120.0
-            ]
-            recent_done[:] = [item for item in recent_done if (now_m - item[0]) < 20.0]
-            for e in inflight_list:
-                if self._utterances_overlap(str(e["raw"]), raw_text):
-                    wait_entry = e
-                    break
-            if wait_entry is None and is_voice_channel:
-                for done_m, prev_raw, prev_res in reversed(recent_done):
-                    if (now_m - done_m) < 14.0 and self._utterances_overlap(prev_raw, raw_text):
-                        out_cached = dict(prev_res)
-                        out_cached["coalesced_duplicate"] = True
-                        return out_cached
-            if wait_entry is None:
-                my_entry = {
-                    "raw": raw_text,
-                    "started_m": now_m,
-                    "event": threading.Event(),
-                    "result": None,
-                }
-                inflight_list.append(my_entry)
-
-        if wait_entry is not None:
-            wait_entry["event"].wait(timeout=75.0)
-            res_shared = wait_entry.get("result")
-            if isinstance(res_shared, dict):
-                out_shared = dict(res_shared)
-                out_shared["coalesced_duplicate"] = True
-                return out_shared
-
-        try:
-            res_live = self._handle_living_turn_inner(payload, base_origin=base_origin)
-            if my_entry is not None:
-                my_entry["result"] = res_live
-            if res_live.get("ok"):
-                with dedup_lock:
-                    recent_done.append((time.monotonic(), raw_text, dict(res_live)))
-                    if len(recent_done) > 16:
-                        del recent_done[:-16]
-            return res_live
-        finally:
-            if my_entry is not None:
-                my_entry["event"].set()
-                with dedup_lock:
-                    if my_entry in inflight_list:
-                        inflight_list.remove(my_entry)
+        from eva.operations.stage_turns import dispatch_once
+        return dispatch_once(self, payload, raw_text, base_origin)
 
     def _handle_living_turn_inner(
         self, payload: Mapping[str, Any], *, base_origin: str | None = None,
@@ -7475,6 +7325,7 @@ class ApplianceSetupService:
             )
         )
 
+        fast_hit = None
         if raw_text and not pure_local_preference and conjure_panel is None and not unknown_voice:
             prev_fp_req = (self._integration_hub().get_pending_connection() or {}).get("requested_at")
             fast_hit = self._fastpath.try_fast_conversational_turn(
@@ -7584,6 +7435,7 @@ class ApplianceSetupService:
             "applied_changes": applied_changes,
             "conjure_panel": conjure_panel,
             "conjure_preset": conjure_preset,
+            **({"verified": fast_hit["verified"]} if fast_hit and "verified" in fast_hit else {}),
             "open_spatial_tab": locals().get("open_spatial_tab"),
             "navigate_url": locals().get("navigate_url"),
             "voice_enrolled": voice_res is not None,
@@ -8199,7 +8051,7 @@ class ApplianceSetupService:
             handle = self._foreground_work.begin()
             try:
                 res = self.handle_living_turn({
-                    "text": clean, "channel": "🎙️ Live Gesprek", "_voice_fast_only": True,
+                    "text": clean, "channel": "🎙️ Live Gesprek", "_voice_fast_only": True, "client_id": origin_client_id,
                     "speaker_match": self._recent_live_speaker_match(max_age_s=28.0),
                 })
             except Exception:
@@ -8224,7 +8076,7 @@ class ApplianceSetupService:
                         "title": "Vervolg uit Live Gesprek" if is_async_followup else "Antwoord uit Live Gesprek",
                         "user_text": clean[:1200],
                         "text": reply_txt,
-                        "outcome": ("unknown" if reply_txt == no_reply
+                        "outcome": ("unknown" if reply_txt == no_reply or res.get("verified") is False
                                     else "failed" if res.get("ok") is False else "succeeded"),
                         "applied_changes": res.get("applied_changes") or [],
                         "conjure_panel": res.get("conjure_panel"),
@@ -8318,6 +8170,15 @@ class ApplianceSetupService:
             )
         return res
 
+    def _confirmed_fast_result(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            out = self._fastpath.execute_fast_tool(payload)
+        except Exception:
+            out = {"ok": False, "fout_nl": "Het resultaat is niet bevestigd. Ik heb dit niet opnieuw uitgevoerd."}
+        if out.get("verified") is False:
+            out = dict(out, ok=False)
+        return out
+
     def execute_fast_action(
         self, payload: Mapping[str, Any], *, base_origin: str | None = None
     ) -> dict[str, Any]:
@@ -8328,8 +8189,8 @@ class ApplianceSetupService:
             prompt=f"{tool_name}({args_desc})",
             channel="🎙️ Live Gesprek",
         )
-        out = self._fastpath.execute_fast_tool(payload)
-        summary_reply = str(out.get("summary_nl") or out.get("reply_text") or out.get("detail") or "").strip()
+        out = self._confirmed_fast_result(payload)
+        summary_reply = str(out.get("fout_nl") or out.get("summary_nl") or out.get("reply_text") or out.get("detail") or "").strip()
         if fast_tid:
             self._integration_hub().finish_task_entry(
                 fast_tid,
@@ -8372,14 +8233,14 @@ class ApplianceSetupService:
             execute_core_turn=lambda txt: self.handle_living_turn(
                 {
                     "text": txt,
-                    "channel": "🎙️ Gemini Live",
+                    "channel": "🎙️ Gemini Live", "client_id": websocket.query_params.get("client_id"),
                     "speaker_match": self._recent_live_speaker_match(max_age_s=28.0),
                 },
                 base_origin=base_origin,
             ),
             set_guest_mode_fn=lambda on: self.set_guest_mode(enabled=on),
             execute_vision_look=lambda cam, q: self.handle_vision_look({"camera_hint": cam, "prompt": q}),
-            execute_fast_tool=lambda fn, a: self._fastpath.execute_fast_tool({"tool": fn, "args": a}),
+            execute_fast_tool=lambda fn, a: self._confirmed_fast_result({"tool": fn, "args": a}),
         )
 
     # ------------------------------------------------------------------
@@ -9019,6 +8880,115 @@ class ApplianceSetupService:
         owner_nm = "" if guest else str(self._load_state()["profile"].get("owner_name") or "Jaap")
         q: SimpleQueue[dict[str, Any] | None] = SimpleQueue()
 
+        def _stream_result(payload: Mapping[str, Any]) -> dict[str, Any]:
+            low = raw_text.lower()
+            raw_sp_stream = payload.get("speaker_match")
+            sp_stream = dict(raw_sp_stream) if isinstance(raw_sp_stream, Mapping) else None
+            speaker_nm_s = (
+                str(sp_stream["display_name"])
+                if isinstance(sp_stream, Mapping) and sp_stream.get("status") == "household_voice_candidate" and sp_stream.get("display_name")
+                else owner_nm
+            )
+            pend_before = self._integration_hub().get_pending_connection()
+            prev_req_at = (pend_before or {}).get("requested_at")
+
+            fast_hit = self._fastpath.try_fast_conversational_turn(
+                raw_text, owner_name=speaker_nm_s,
+                guest_mode=bool(self._read_household_view().get("guest_mode_active", False)),
+            )
+            if fast_hit is not None and fast_hit.get("reply_text"):
+                reply_fast = str(fast_hit["reply_text"])
+                pend_fp = self._integration_hub().get_pending_connection()
+                fp_panel = "integrations" if (pend_fp and pend_fp.get("requested_at") != prev_req_at) else None
+                fp_preset = str(pend_fp.get("service_kind") or "auto") if fp_panel and pend_fp else None
+                self.record_stage_activity()
+                return {
+                    **({"verified": fast_hit["verified"]} if "verified" in fast_hit else {}),
+                    "ok": True, "reply_text": reply_fast, "fastpath_kind": fast_hit.get("fastpath_kind"),
+                    "latency_ms": fast_hit.get("latency_ms"), "applied_changes": list(fast_hit.get("applied_changes") or []),
+                    "conjure_panel": fp_panel, "conjure_preset": fp_preset, "open_spatial_tab": fast_hit.get("open_spatial_tab"),
+                    "navigate_url": fast_hit.get("navigate_url"), "close_live_session": bool(fast_hit.get("close_live_session")),
+                    "stage": None if defer_stage or "wand" in str(payload.get("channel")).lower() else self.living_stage_snapshot(base_origin=base_origin),
+                }
+
+            guest_shield_stream = bool(self._load_state().get("guest_mode_active", False))
+            aud_mode_s, aud_mid_s = self._resolve_living_turn_audience(
+                sp_stream if isinstance(sp_stream, Mapping) else None,
+                guest_mode_active=guest_shield_stream,
+                shared_wall=("wand" in str(payload.get("channel") or "").lower()),
+            )
+            stream_core_text = raw_text
+            if (
+                aud_mode_s != "guest"
+                and isinstance(sp_stream, Mapping)
+                and sp_stream.get("status") == "household_voice_candidate"
+            ):
+                sp_nm = re.sub(r"[^\w\s-]", "", str(sp_stream.get("display_name") or "")).strip()[:40]
+                sp_pct = int(sp_stream.get("similarity_pct") or 0)
+                if sp_nm:
+                    stream_core_text = (
+                        f"[Stemherkenning deze spreekbeurt: de huidige spreker is {sp_nm} ({sp_pct}% stemmatch)] "
+                        f"{raw_text}"
+                    )
+
+            if len(stream_core_text.encode("utf-8")) > 4096:
+                raise ApplianceSetupError("Dit bericht is te lang. Ik heb niets verstuurd.")
+            if aud_mode_s == "owner":
+                stream_path = "/internal/v1/dashboard/conversation/respond"
+                stream_body: dict[str, Any] = {"text": stream_core_text}
+            else:
+                stream_path = "/internal/v1/dashboard/conversation/room-respond"
+                stream_body = {"text": stream_core_text, "audience_mode": aud_mode_s}
+                if aud_mid_s:
+                    stream_body["member_id"] = aud_mid_s
+
+            status_code, _, stream_or_bytes = self.open_dashboard_stream(
+                method="POST",
+                path=stream_path,
+                query="",
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/x-ndjson",
+                    "Origin": self.core_base_url,
+                },
+                body=json.dumps(stream_body, ensure_ascii=False).encode("utf-8"),
+                owner_authenticated=True,
+            )
+            reply_text = ""
+            stream_err_code: object = None
+            if status_code == 200 and not isinstance(stream_or_bytes, bytes):
+                try:
+                    result = read_core_reply(status_code, stream_or_bytes)
+                    reply_text = result.text
+                    stream_err_code = result.error_code
+                except (OSError, http.client.HTTPException):
+                    pass
+
+            if not reply_text:
+                reply = unconfirmed_reply_message(stream_err_code, confirm_no_retry=True)
+                return {"ok": False, "reply_text": reply, "applied_changes": []}
+
+            conjure_panel: str | None = None
+            conjure_preset: str | None = None
+            pend_after = self._integration_hub().get_pending_connection()
+            if pend_after and pend_after.get("requested_at") != prev_req_at:
+                conjure_panel = "integrations"
+                conjure_preset = str(pend_after.get("service_kind") or "auto")
+            elif re.search(r"\b(?:koppel|koppelen|verbind|verbinden|aansluiten|instellen)\b", low):
+                sh_cfg = self._load_state()["modules"]["smart_home"]
+                ha_already = bool(sh_cfg.get("enabled") and (self._secrets_dir() / "home-assistant-token").is_file())
+                if ("home assistant" in low or "homeassistant" in low) and (not ha_already or "opnieuw" in low or "token" in low):
+                    conjure_panel = "smart_home"
+                    conjure_preset = "home_assistant"
+
+            self.record_stage_activity()
+            return {
+                "ok": True, "reply_text": reply_text, "applied_changes": [],
+                "conjure_panel": conjure_panel, "conjure_preset": conjure_preset,
+                "stage": None if defer_stage or "wand" in str(payload.get("channel")).lower() else self.living_stage_snapshot(base_origin=base_origin),
+            }
+
+
         def _worker() -> None:
             handle = self._foreground_work.begin()
             try:
@@ -9031,7 +9001,6 @@ class ApplianceSetupService:
                     q.put({"type": "speech_clause", "text": out["reply_text"]})
                     q.put({"type": "final", **out})
                     return
-                low = raw_text.lower()
                 is_special = (
                     not raw_text
                     or bool(payload.get("preset_id") or payload.get("audio_pcm_b64"))
@@ -9046,128 +9015,18 @@ class ApplianceSetupService:
                     q.put({"type": "final", **out})
                     return
 
-                raw_sp_stream = payload.get("speaker_match")
-                sp_stream = dict(raw_sp_stream) if isinstance(raw_sp_stream, Mapping) and str(raw_sp_stream.get("status") or "") in {"household_voice_candidate", "unknown_voice"} else self._recent_live_speaker_match(max_age_s=28.0)
-                unknown_voice_s = (isinstance(sp_stream, Mapping) and sp_stream.get("status") == "unknown_voice") or ("wand" in str(payload.get("channel") or "").lower() and self._resolve_living_turn_audience(sp_stream, guest_mode_active=False, shared_wall=True)[0] == "guest")
-                speaker_nm_s = (
-                    str(sp_stream["display_name"])
-                    if isinstance(sp_stream, Mapping) and sp_stream.get("status") == "household_voice_candidate" and sp_stream.get("display_name")
-                    else owner_nm
-                )
-                pend_before = self._integration_hub().get_pending_connection()
-                prev_req_at = (pend_before or {}).get("requested_at")
-
-                fast_hit = None if unknown_voice_s else self._fastpath.try_fast_conversational_turn(
-                    raw_text, owner_name=speaker_nm_s,
-                    guest_mode=bool(self._read_household_view().get("guest_mode_active", False)),
-                )
-                if fast_hit is not None and fast_hit.get("reply_text"):
-                    reply_fast = str(fast_hit["reply_text"])
-                    pend_fp = self._integration_hub().get_pending_connection()
-                    fp_panel = "integrations" if (pend_fp and pend_fp.get("requested_at") != prev_req_at) else None
-                    fp_preset = str(pend_fp.get("service_kind") or "auto") if fp_panel and pend_fp else None
-                    self.record_stage_activity()
-                    q.put({"type": "delta", "text": reply_fast})
-                    q.put({"type": "speech_clause", "text": reply_fast})
-                    q.put({
-                        "type": "final", "ok": True, "reply_text": reply_fast, "fastpath_kind": fast_hit.get("fastpath_kind"),
-                        "latency_ms": fast_hit.get("latency_ms"), "applied_changes": list(fast_hit.get("applied_changes") or []),
-                        "conjure_panel": fp_panel, "conjure_preset": fp_preset, "open_spatial_tab": fast_hit.get("open_spatial_tab"),
-                        "navigate_url": fast_hit.get("navigate_url"), "close_live_session": bool(fast_hit.get("close_live_session")),
-                        "stage": None if defer_stage else self.living_stage_snapshot(base_origin=base_origin),
-                    })
-                    return
-
-                guest_shield_stream = bool(self._load_state().get("guest_mode_active", False))
-                aud_mode_s, aud_mid_s = self._resolve_living_turn_audience(
-                    sp_stream if isinstance(sp_stream, Mapping) else None,
-                    guest_mode_active=guest_shield_stream,
-                    shared_wall=("wand" in str(payload.get("channel") or "").lower()),
-                )
-                stream_core_text = raw_text
-                if (
-                    aud_mode_s != "guest"
-                    and isinstance(sp_stream, Mapping)
-                    and sp_stream.get("status") == "household_voice_candidate"
-                ):
-                    sp_nm = re.sub(r"[^\w\s-]", "", str(sp_stream.get("display_name") or "")).strip()[:40]
-                    sp_pct = int(sp_stream.get("similarity_pct") or 0)
-                    if sp_nm:
-                        stream_core_text = (
-                            f"[Stemherkenning deze spreekbeurt: de huidige spreker is {sp_nm} ({sp_pct}% stemmatch)] "
-                            f"{raw_text}"
-                        )
-
-                if len(stream_core_text.encode("utf-8")) > 4096:
-                    raise ApplianceSetupError("Dit bericht is te lang. Ik heb niets verstuurd.")
-                if aud_mode_s == "owner":
-                    stream_path = "/internal/v1/dashboard/conversation/respond"
-                    stream_body: dict[str, Any] = {"text": stream_core_text}
-                else:
-                    stream_path = "/internal/v1/dashboard/conversation/room-respond"
-                    stream_body = {"text": stream_core_text, "audience_mode": aud_mode_s}
-                    if aud_mid_s:
-                        stream_body["member_id"] = aud_mid_s
-
-                status_code, _, stream_or_bytes = self.open_dashboard_stream(
-                    method="POST",
-                    path=stream_path,
-                    query="",
-                    headers={
-                        "Content-Type": "application/json",
-                        "Accept": "application/x-ndjson",
-                        "Origin": self.core_base_url,
-                    },
-                    body=json.dumps(stream_body, ensure_ascii=False).encode("utf-8"),
-                    owner_authenticated=True,
-                )
-                reply_text = ""
-                stream_err_code: object = None
-                if status_code == 200 and not isinstance(stream_or_bytes, bytes):
-                    try:
-                        result = read_core_reply(status_code, stream_or_bytes)
-                        reply_text = result.text
-                        stream_err_code = result.error_code
-                    except (OSError, http.client.HTTPException):
-                        pass
-
-                if not reply_text:
-                    reply = unconfirmed_reply_message(stream_err_code, confirm_no_retry=True)
-                    q.put({"type": "speech_clause", "text": reply})
-                    q.put({"type": "final", "ok": False, "reply_text": reply, "applied_changes": []})
-                    return
-
-                q.put({"type": "delta", "text": reply_text})
-                chunker = SentenceBoundaryChunker(first_clause_min_words=4, steady_min_words=8)
-                for clause in chunker.feed(reply_text) + chunker.flush():
-                    if re.search(r"[A-Za-z0-9À-ÿ]", clause):
-                        q.put({"type": "speech_clause", "text": clause})
-                conjure_panel: str | None = None
-                conjure_preset: str | None = None
-                pend_after = self._integration_hub().get_pending_connection()
-                if pend_after and pend_after.get("requested_at") != prev_req_at:
-                    conjure_panel = "integrations"
-                    conjure_preset = str(pend_after.get("service_kind") or "auto")
-                elif re.search(r"\b(?:koppel|koppelen|verbind|verbinden|aansluiten|instellen)\b", low):
-                    sh_cfg = self._load_state()["modules"]["smart_home"]
-                    ha_already = bool(sh_cfg.get("enabled") and (self._secrets_dir() / "home-assistant-token").is_file())
-                    if ("home assistant" in low or "homeassistant" in low) and (not ha_already or "opnieuw" in low or "token" in low):
-                        conjure_panel = "smart_home"
-                        conjure_preset = "home_assistant"
-
-                q.put(
-                    {
-                        "type": "final",
-                        "ok": True,
-                        "reply_text": reply_text,
-                        "applied_changes": [],
-                        "conjure_panel": conjure_panel,
-                        "conjure_preset": conjure_preset,
-                        "stage": None if defer_stage or payload.get("channel") == "🖥️ Wandscherm" else self.living_stage_snapshot(base_origin=base_origin),
-                    }
-                )
-                if raw_text:
-                    self.record_stage_activity()
+                from eva.operations.stage_turns import dispatch_once
+                out = dispatch_once(self, payload, raw_text, base_origin, _stream_result)
+                reply_text = str(out.get("reply_text") or "")
+                if out.get("ok") and reply_text:
+                    q.put({"type": "delta", "text": reply_text})
+                    chunker = SentenceBoundaryChunker(first_clause_min_words=4, steady_min_words=8)
+                    for clause in chunker.feed(reply_text) + chunker.flush():
+                        if re.search(r"[A-Za-z0-9À-ÿ]", clause):
+                            q.put({"type": "speech_clause", "text": clause})
+                elif reply_text:
+                    q.put({"type": "speech_clause", "text": reply_text})
+                q.put({"type": "final", **out})
             except Exception as exc:
                 q.put({"type": "error", "detail": str(exc)})
             finally:
@@ -9358,16 +9217,21 @@ class ApplianceSetupService:
     def decide_stage_jarvis_action(
         self, action_id: str, payload: Mapping[str, Any], *, base_origin: str | None = None
     ) -> dict[str, Any]:
-        decision_raw = str(payload.get("decision") or "confirm").strip().lower()
-        decision = "confirm" if decision_raw == "confirm" else "dismiss"
-        updated = self._pulse_engine().decide_jarvis_staged_action(action_id, decision=decision)
-        return {
-            "ok": True,
-            "action_id": updated.action_id,
-            "status": updated.status,
-            "title_nl": updated.title_nl,
-            "stage": self.living_stage_snapshot(base_origin=base_origin),
-        }
+        decision = str(payload.get("decision") or "").strip().lower()
+        if decision not in {"confirm", "dismiss"}:
+            raise ApplianceSetupError("Kies bevestigen of sluiten.")
+        with self._lock:
+            if self._stage_guest({}):
+                raise ApplianceSetupError("Het gezinsbord is afgeschermd.", status_code=403)
+            board = self._integration_hub().get_family_board()
+            actions = self._organism_stage_summary(board)["jarvis_actions"]
+            if not actions or actions[0]["action_id"] != action_id:
+                raise ApplianceSetupError("De lijst is veranderd. Open het gezinsbord opnieuw.", status_code=409)
+            result = {"open_count": sum(not x.get("done") for x in board["groceries"])} if decision == "confirm" else {}
+            self._reviewed_board = action_id
+        return {"ok": True, "action_id": action_id, "title_nl": actions[0]["title_nl"],
+                "status": "confirmed" if result else "dismissed", **result,
+                "stage": self.living_stage_snapshot(base_origin=base_origin)}
 
     def _tasks_stage_summary(self, *, guest_mode: bool = False) -> dict[str, Any]:
         if guest_mode:
@@ -9426,7 +9290,7 @@ class ApplianceSetupService:
             "running": bool(self._auto_cycle_running),
             "last_auto_cycle_at": str(auto_st.get("last_auto_cycle_at") or ""),
             "missions": list(auto_st.get("missions") or []),
-            "thoughts": list(auto_st.get("thoughts") or []),
+            "thoughts": [{"recorded": True} for _ in auto_st.get("thoughts") or []],
             "creations": hub.list_creations(include_hidden=False),
             "all_creations": hub.list_creations(include_hidden=True),
             "browser": hub.get_live_browser_state(),

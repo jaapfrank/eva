@@ -132,13 +132,12 @@ class PostgresOwnerMemorySources:
                 return {"display_name": name[:120] if isinstance(name, str) and name else "Jij",
                         "scope": "own_private_memory"}
 
-    def recent_other_channel(self, turn, *, now, after=None):
-        """Read one retained private exchange across the verified owner bridge."""
+    def _private_channels(self, turn):
+        """Validate the destination before reading any retained channel."""
         alias = None if self._bindings is None else self._bindings.private_bridge_principal(
             principal_id=str(self._owner), principal_binding_id=self._binding)
         owner = str(self._owner)
         dashboard = f"dashboard:{self._binding}"
-        private = turn.audience.kind == "private_person"
         admitted = ((turn.principal_id == owner and
                      (turn.conversation_id == dashboard
                       or turn.conversation_id.startswith("voice:")
@@ -146,13 +145,27 @@ class PostgresOwnerMemorySources:
                     or (alias is not None and turn.principal_id == alias
                         and turn.conversation_id == alias))
         if (turn.tenant_id != self._tenant or turn.installation_id != self._installation
-                or not private or turn.audience.principal_id != turn.principal_id
+                or turn.audience.kind != "private_person" or turn.audience.principal_id != turn.principal_id
                 or not admitted or turn.project_id is not None):
+            return ()
+        return (dashboard,) if alias is None else (dashboard, alias)
+
+    def recent_other_channel(self, turn, *, now, after=None):
+        """Read one retained private exchange across the verified owner bridge."""
+        channels = self._private_channels(turn)
+        if not channels:
             return None
-        channels = tuple(value for value in (dashboard, alias)
-                         if value is not None and value != turn.conversation_id)
         return self._read(now=now, limit=1, context_conversations=channels, after=after,
                           context_voice=True, exclude_conversation=turn.conversation_id)
+
+    def recent_channel_exchanges(self, turn, *, now):
+        """Revalidate both ingresses and current retention in one bounded day snapshot."""
+        channels = self._private_channels(turn)
+        if not channels:
+            return ()
+        return self._read(now=now, limit=2, context_conversations=channels, context_voice=True,
+                          exclude_conversation=turn.conversation_id, _recent_private_exchanges=True,
+                          _channel_through=turn.occurred_at)
 
     def recent_private_exchanges(self, *, now: datetime, limit: int = 3):
         """Current owner's bounded day sources, before optional dream retention.
@@ -172,26 +185,13 @@ class PostgresOwnerMemorySources:
         conversations are eligible. This does not rank semantic relevance or claim
         an exhaustive history; current private owner authority is checked in _read.
         """
-        owner = str(self._owner)
-        alias = None if self._bindings is None else self._bindings.private_bridge_principal(
-            principal_id=owner, principal_binding_id=self._binding)
-        dashboard = f"dashboard:{self._binding}"
-        admitted = ((turn.principal_id == owner and
-                     (turn.conversation_id == dashboard
-                      or turn.conversation_id.startswith("voice:")
-                      or (alias is not None and turn.conversation_id == alias)))
-                    or (alias is not None and turn.principal_id == alias
-                        and turn.conversation_id == alias))
-        if (turn.tenant_id != self._tenant or turn.installation_id != self._installation
-                or turn.audience.kind != "private_person"
-                or turn.audience.principal_id != turn.principal_id
-                or not admitted or turn.project_id is not None):
+        channels = self._private_channels(turn)
+        if not channels:
             return ()
         if (not isinstance(query_text, str) or not query_text.strip()
                 or len(query_text.encode("utf-8")) > 1024
                 or type(limit) is not int or not 1 <= limit <= 3):
             raise ValueError("private history query or result limit is invalid")
-        channels = tuple(value for value in (dashboard, alias) if value is not None)
         return self._read(now=now, limit=limit, context_conversations=channels,
                           context_voice=True, history_query=query_text)
 
@@ -482,7 +482,7 @@ class PostgresOwnerMemorySources:
               _connection=None, _learning_document: bool = False,
               _follow_learning_revisions: bool = True, _recent_learning: bool = False,
               _reference_lookup=None, _recent_private_exchanges: bool = False,
-              _verified_auth=None):
+              _verified_auth=None, _channel_through: str | None = None):
         cursor = memory_source_page_request(limit, before)
         if now.tzinfo is None or now.utcoffset() != timedelta(0) or now.microsecond:
             raise ValueError("memory source time must be whole-second UTC")
@@ -585,7 +585,7 @@ class PostgresOwnerMemorySources:
                     ).where(
                         channels, audience["kind"].astext == "private_person",
                         e.occurred_at >= now - timedelta(hours=24),
-                        data["occurred_at"].astext <= stamp,
+                        data["occurred_at"].astext <= min(stamp, _channel_through or stamp),
                         data["project_id"].astext.is_(None),
                         data["trust"].astext == "direct_user",
                         data["retention_mode"].astext == "dream",

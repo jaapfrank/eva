@@ -1041,7 +1041,7 @@
           "accepted": "partial",
           "gap": "Volledige gezinsbeoordeling en langdurige stabiliteit",
           "detail": "Telegram-tussenvragen tijdens werk en latere privé-onderwerpvoortzetting zijn afgerond. Jaap accepteert op 5 oktober ook M3.3: persoonlijkheid in gewoon gebruik. Fysieke speakerconversatie en microfoononderbreking C3/C4 blijven open; volledige gezinsacceptatie blijft apart.",
-          "evidence": "RT-001 · CO-007 · eerdere positieve feedback Jaap; volledige gezinsacceptatie open",
+          "evidence": "RT-001 · CO-007 · eerdere positieve feedback Jaap; volledige gezinsacceptatie open · #355 lokale proeven voor compacte privébegroeting en gesprek zonder onbedoelde actie",
           "outcomes": [],
           "works": "Privégesprekken werken; Jaap meldde dat het gesprek prima loopt.",
           "ownerSummary": "Telegram-tussenvragen tijdens werk en latere privé-onderwerpvoortzetting zijn afgerond. Jaap accepteert op 5 oktober ook M3.3: persoonlijkheid in gewoon gebruik. Nog open: Twee Telegramvragen liepen op 5 oktober tegen de modeldeadline van 60 seconden aan; nog niet opgelost. Fysieke speakerconversatie/microfoononderbreking C3/C4 en volledige gezinsacceptatie blijven apart.",
@@ -1068,7 +1068,7 @@
           "accepted": "partial",
           "gap": "GE-01 en GE-02 zijn afgerond en geaccepteerd. Bredere langetermijn- en gezinskwaliteit is afzonderlijk vervolgwerk.",
           "detail": "De reparatie voor gewijzigde geheugenbronnen en verouderde recall is live. Selectie en broncorrectie zijn gericht bewezen; bestaand gesprek blijft na omschakeling beschikbaar. Volledige langetermijnkwaliteit en historische needs_help blijven open.",
-          "evidence": "CO-008 / GE-01 en CO-004 / CO-005 / GE-02 · eigenaaracceptaties 10 en 12 september",
+          "evidence": "CO-008 / GE-01 en CO-004 / CO-005 / GE-02 · eigenaaracceptaties 10 en 12 september · #355 lokale proeven voor twee brongecontroleerde privé-uitwisselingen over kanalen",
           "outcomes": [
             {
               "id": "memory-source",
@@ -1125,7 +1125,7 @@
           "accepted": "partial",
           "gap": "I1.2: stilte op ongepaste momenten. Echte nuts- en timingbeoordeling ontvangen; algemene gezinsacceptatie blijft apart.",
           "detail": "AU-008 en de eerder geaccepteerde bijdrage blijven behouden. De bredere initiatiefuitkomst bevat nog technisch werk: zelfgekozen werk werkelijk uitvoeren en terugbrengen, relevante bronnen zelf kiezen en automatiseringen maken. Een ontbrekende speakersessie blokkeert alleen die hoorbare afleverroute.",
-          "evidence": "development/evidence/product/AU-008-current-review-delivery-2026-09-12.json · development/reviews/AU-008-current-status-e96b2054.md",
+          "evidence": "development/evidence/product/AU-008-current-review-delivery-2026-09-12.json · development/reviews/AU-008-current-status-e96b2054.md · #355 lokale proeven voor timerclaim en bezorgbevestiging apart gecontroleerd",
           "outcomes": [
             {
               "id": "initiative-private-result",
@@ -1167,7 +1167,7 @@
           "accepted": "no",
           "gap": "Niet iedere toekomstige dienst/account of familieopdracht bewezen; werkverbruik blijft hoog.",
           "detail": "De algemene route gebruikt nu werkelijk Home Assistant en documenten samen: zelf ontdekken, actueel lezen, één notitie opslaan en apart teruglezen. Geïnstalleerd en onafhankelijk bestandsbewijs.",
-          "evidence": "TL-001, TL-002 en AU-001 · vierstapsopdracht live bewezen 9 september; gezinsacceptatie open",
+          "evidence": "TL-001, TL-002 en AU-001 · vierstapsopdracht live bewezen 9 september; gezinsacceptatie open · #355 lokale proeven voor alternatieve leesroute, controle van iedere gevraagde lamp en terugmelding",
           "outcomes": [
             {
               "id": "documents",
@@ -1223,7 +1223,7 @@
           "accepted": "partial",
           "gap": "Een overal bereikbaar realtime gesprek: gewone spraakonderbreking, mobiel gebruik en toegelaten personen. Bij #353 blijven tijd tot eerste geluid, stembeleving en echte uitvoering per apparaat open.",
           "detail": "Eén digitale huisgenote, bereikbaar in spraak en chat via telefoon en laptop en vrij aanspreekbaar via bestaande thuisapparaten. De auto gebruikt als uitgangspunt de telefoonroute. Home Assistant is een mogelijke aansluiting, geen transportvereiste. Eva begrijpt ook ongeziene vragen en opdrachten, kiest passende informatie en tools, handelt binnen herbruikbare rechten en controleert het resultaat. Gesprek en advies, privégegevens raadplegen en acties uitvoeren zijn afzonderlijke bevoegdheden; voorbeelden als aanwezigheid en deurstatus zijn geen uitputtende featurelijst. Eigenaar, dochter en eventueel toegelaten vrienden houden eigen context en persoonsgeheugen. Onbekende identiteit of toegang geeft geen privégegevens. Eerste oplevering: eigenaar mobiel spraak/chat; daarna andere toegelaten personen en expliciet gedeelde huisinformatie. Gewenste stemervaring: natuurlijk Nederlands, doorlopende sessie, gewone spraakonderbreking en nieuwe inbreng verwerken, context/geheugen behouden, tekst of artifact zichtbaar terwijl gesprek en lang werk doorgaan, duidelijk beëindigen en herstellen bij verbindingsverlies. Huisapparaten en telefoonverbinding zijn nog niet op compatibiliteit gecontroleerd; geen CarPlay/Android Auto-claim. Acceptatie: live demonstratie, gemeten antwoord- en onderbrekingsvertraging, Jaaps oordeel, ongeziene vragen en toegestane én geweigerde combinatietaken. SP-01 en SP-02 bewijzen alleen hun beperkte uitkomst. Geen uitnodigingen, publieke ontsluiting, apparaten- of rechtenwijzigingen binnen deze dashboardopdracht.",
-          "evidence": "VB-001 · SP-01 en SP-02 geaccepteerd · SP-03 gebouwd als kandidaat, nog niet live · #353 gespreks- en opdrachtproeven met gesimuleerde spraak",
+          "evidence": "VB-001 · SP-01 en SP-02 geaccepteerd · SP-03 gebouwd als kandidaat, nog niet live · #353 gespreks- en opdrachtproeven met gesimuleerde spraak · #355 lokale proeven voor controle van sprekerwissels, tweede invoer en afgebroken antwoord",
           "outcomes": [
             {
               "id": "voice-audio",
@@ -10888,6 +10888,33 @@
             "remaining": "Tijd tot hoorbaar antwoord, stembeleving en praktijkbewijs voor uitvoering per apparaat.",
             "pullRequest": "https://github.com/jaapfrank/eva/pull/354",
             "localCheck": "Wijzigingen t/m 3f0763c1 lokaal gecombineerd met eerder werk. 882 Python-tests en 10 wandtests geslaagd. De vijf diensten zijn actief en vier uitvoeringsprofielen komen overeen. Nog geen beoordeling in echt gebruik."
+          },
+          "integrated355": {
+            "issue": "https://github.com/jaapfrank/eva/issues/355",
+            "status": "partial",
+            "goal": "Eén gesprek over privékanalen, snelle gewone reacties en aantoonbare uitvoering tot en met de terugmelding.",
+            "scope": [
+              "#339",
+              "#340",
+              "#341",
+              "#342",
+              "#343",
+              "#344",
+              "#353",
+              "#355"
+            ],
+            "checks": [
+              "development/tests/application/test_delegated_read_recovery.py",
+              "development/tests/application/test_eva_heartbeat_delivery.py",
+              "development/tests/bootstrap/test_native_work_delivery_fairness.py",
+              "development/tests/model/test_private_contact_payload.py",
+              "development/tests/operations/test_fast_light_delivery.py",
+              "development/tests/operations/test_household_turns.py",
+              "development/tests/postgres/test_heartbeat_delivery.py",
+              "development/tests/postgres/test_private_channel_continuity.py"
+            ],
+            "review": "Sprekerwissel tijdens verwerking, leesfout gevolgd door catalogus, afwijkende lampstand, geldigheid van timerclaims en bezorgbewijs.",
+            "remaining": "Eerste hoorbare reactie, karakter en uitvoering in echt gebruik. Het scherm toont alleen eigen schermactiviteit. Geen acceptatie op basis van simulaties."
           }
         },
         "upstreamReusePlan": {
@@ -18266,6 +18293,33 @@
           "remaining": "Tijd tot hoorbaar antwoord, stembeleving en praktijkbewijs voor uitvoering per apparaat.",
           "pullRequest": "https://github.com/jaapfrank/eva/pull/354",
           "localCheck": "Wijzigingen t/m 3f0763c1 lokaal gecombineerd met eerder werk. 882 Python-tests en 10 wandtests geslaagd. De vijf diensten zijn actief en vier uitvoeringsprofielen komen overeen. Nog geen beoordeling in echt gebruik."
+        },
+        "integrated355": {
+          "issue": "https://github.com/jaapfrank/eva/issues/355",
+          "status": "partial",
+          "goal": "Eén gesprek over privékanalen, snelle gewone reacties en aantoonbare uitvoering tot en met de terugmelding.",
+          "scope": [
+            "#339",
+            "#340",
+            "#341",
+            "#342",
+            "#343",
+            "#344",
+            "#353",
+            "#355"
+          ],
+          "checks": [
+            "development/tests/application/test_delegated_read_recovery.py",
+            "development/tests/application/test_eva_heartbeat_delivery.py",
+            "development/tests/bootstrap/test_native_work_delivery_fairness.py",
+            "development/tests/model/test_private_contact_payload.py",
+            "development/tests/operations/test_fast_light_delivery.py",
+            "development/tests/operations/test_household_turns.py",
+            "development/tests/postgres/test_heartbeat_delivery.py",
+            "development/tests/postgres/test_private_channel_continuity.py"
+          ],
+          "review": "Sprekerwissel tijdens verwerking, leesfout gevolgd door catalogus, afwijkende lampstand, geldigheid van timerclaims en bezorgbewijs.",
+          "remaining": "Eerste hoorbare reactie, karakter en uitvoering in echt gebruik. Het scherm toont alleen eigen schermactiviteit. Geen acceptatie op basis van simulaties."
         }
       },
       "upstreamReusePlan": {

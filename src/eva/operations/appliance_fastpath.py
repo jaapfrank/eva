@@ -792,12 +792,12 @@ class ApplianceFastPathEngine:
         self, url: str, token: str, entity_ids: list[str]
     ) -> list[dict[str, Any]]:
         """Read back live Home Assistant states after a write effect to verify actual outcome."""
-        rows: list[dict[str, Any]] = []
-        for eid in entity_ids[:4]:
-            st, data = self._ha_request(url, token, "GET", f"/api/states/{eid}")
-            if st == 200 and isinstance(data, dict):
-                rows.append(data)
-        return rows
+        if len(entity_ids) == 1:
+            eid = entity_ids[0]
+            st, row = self._ha_request(url, token, "GET", f"/api/states/{eid}")
+            return [row] if st == 200 and isinstance(row, dict) and row.get("entity_id") == eid else []
+        wanted = set(entity_ids)
+        return [r for r in self._fetch_ha_states(url, token, force_fresh=True) if r["entity_id"] in wanted]
 
     def _fetch_ha_states(self, url: str, token: str, *, force_fresh: bool = False) -> list[dict[str, Any]]:
         now = time.monotonic()
@@ -856,7 +856,7 @@ class ApplianceFastPathEngine:
         actie = str(args.get("actie") or "lees_status").strip().lower()
         target = str(args.get("kamer_of_apparaat") or "").strip()
         waarde = str(args.get("waarde") or "").strip()
-        states = self._fetch_ha_states(url, token)
+        states = self._fetch_ha_states(url, token, force_fresh=not actie.startswith("lees_"))
 
         if actie == "lees_weer":
             weathers = self._rank_entities(states, "weather.", "")
@@ -912,7 +912,7 @@ class ApplianceFastPathEngine:
             off_count = sum(1 for r in lights if r.get("state") == "off")
             return {
                 "ok": True,
-                "lampen_aan": on_lights[:16],
+                "lampen_aan": on_lights,
                 "aantal_lampen_aan": len(on_lights),
                 "aantal_lampen_uit": off_count,
             }
@@ -920,50 +920,44 @@ class ApplianceFastPathEngine:
         if actie in {"lampen_aan", "lampen_uit", "dim_lampen"}:
             if not allow_effects:
                 return {"ok": False, "fout_nl": "Bedienen van apparaten staat nog uit in de Home Assistant-koppeling."}
-            lights = self._rank_entities(states, "light.", target)
+            if "kamer_of_apparaat" not in args or not isinstance(args["kamer_of_apparaat"], str):
+                return {"ok": False, "fout_nl": "Voor welke kamer of lamp?"}
+            lights = self._resolve_ha_light_targets(states, target)
             if not lights:
-                return {"ok": False, "fout_nl": f"Geen lampen gevonden voor '{target or 'huis'}'."}
-            if target:
-                t_slug = re.sub(r"[^a-z0-9]+", "_", target.lower()).strip("_")
-                exact_lights = [
-                    r
-                    for r in lights
-                    if str(r.get("entity_id") or "").lower().removeprefix("light.") == t_slug
-                    or re.sub(
-                        r"[^a-z0-9]+",
-                        "_",
-                        str((r.get("attributes") or {}).get("friendly_name") or "").lower(),
-                    ).strip("_")
-                    == t_slug
-                ]
-                if exact_lights:
-                    lights = exact_lights
-            eids = [str(r["entity_id"]) for r in lights[:12] if not is_forbidden_ha_domain(str(r["entity_id"]))]
+                return {"ok": False, "fout_nl": "Ik kon niet alle gevraagde lampen vinden of bereiken. Ik heb niets gewijzigd."}
+            eids = list(lights)
             svc = "turn_off" if actie == "lampen_uit" else "turn_on"
-            svc_body: dict[str, Any] = {"entity_id": eids}
+            body: dict[str, Any] = {"entity_id": eids}
             if actie == "dim_lampen":
-                nums = re.findall(r"\d+", waarde)
-                if nums:
-                    svc_body["brightness_pct"] = max(1, min(100, int(nums[0])))
-            st_code, _ = self._ha_request(url, token, "POST", f"/api/services/light/{svc}", svc_body)
+                pct = re.fullmatch(r"([1-9]\d?|100)\s*(?:%|procent)?", waarde.lower())
+                if not pct:
+                    return {"ok": False, "fout_nl": "Welke helderheid tussen 1 en 100 procent bedoel je?"}
+                body["brightness_pct"] = int(pct[1])
+            uncertain = "Ik kan de stand van de lampen niet bevestigen. Controleer die eerst, ik herhaal de opdracht niet."
             self._states_cache = None
-            if not (200 <= st_code < 300):
-                return {"ok": False, "fout_nl": f"Home Assistant weigerde lichtactie (HTTP {st_code})."}
-            expected_state = "off" if actie == "lampen_uit" else "on"
-            readback_rows = self._readback_entity_states(url, token, eids)
-            verified_states = [
-                {"entity_id": str(r.get("entity_id") or ""), "state": str(r.get("state") or "")}
-                for r in readback_rows
-            ]
-            verified = bool(readback_rows) and all(str(r.get("state") or "") == expected_state for r in readback_rows)
-            names = [str((r.get("attributes") or {}).get("friendly_name") or r["entity_id"]) for r in lights[:4]]
+            try:
+                status, _ = self._ha_request(url, token, "POST", f"/api/services/light/{svc}", body)
+                if not 200 <= status < 300:
+                    return {"ok": False, "verified": False, "fout_nl": uncertain}
+                rows = self._readback_entity_states(url, token, eids)
+            except (OSError, ValueError):
+                return {"ok": False, "verified": False, "fout_nl": uncertain}
+            expected = "off" if svc == "turn_off" else "on"
+            complete = len(rows) == len(eids) and {r.get("entity_id") for r in rows} == set(eids)
+            verified = complete and all(r.get("state") == expected for r in rows)
+            if verified and "brightness_pct" in body:
+                level = round(body["brightness_pct"] * 255 / 100)
+                for row in rows:
+                    attrs = row.get("attributes")
+                    value = attrs.get("brightness") if isinstance(attrs, dict) else None
+                    if type(value) is not int or not 1 <= value <= 255 or abs(level - value) > 1:
+                        verified = False
+                        break
             return {
-                "ok": True,
-                "uitgevoerd": svc,
-                "lampen": names,
-                "aantal": len(eids),
-                "verified": verified,
-                "readback_states": verified_states,
+                "ok": complete, "verified": verified, "aantal": len(eids),
+                "lampen": list(lights.values()),
+                "readback_states": [{"entity_id": r["entity_id"], "state": r.get("state")} for r in rows],
+                **({"uitgevoerd": svc} if verified else {"fout_nl": uncertain}),
             }
 
         if actie == "stel_thermostaat_in":
@@ -1113,6 +1107,9 @@ class ApplianceFastPathEngine:
             return None
         low = text.lower()
 
+        if re.search(r"\b(?:geen|niet|nooit|zonder|behalve|waarom|stel dat|wat als|hoe werkt|bedoelde)\b", low):
+            return None
+
         # 0. Instant goodbye / close-session handling + capability confirmation (<15ms!)
         if re.fullmatch(
             r"[\s,!.:?-]*(?:ok[eé]\s*,?\s*)?(?:doei(?:\s+doei)?|doeg|daag|houdoe|tot\s+(?:zo|straks|ziens|later|morgen)|slaap\s+lekker|welterusten|(?:we\s+)?sluiten\s+(?:nu\s+)?(?:het\s+|dit\s+|ons\s+|de\s+)?(?:gesprek|sessie)(?:\s+af)?|(?:sluit|stop|be[eë]indig|verlaat)\s+(?:nu\s+)?(?:het\s+|dit\s+|ons\s+|de\s+)?(?:gesprek|sessie|verbinding)|gesprek\s+(?:af)?sluiten|sessie\s+(?:af)?sluiten|hang\s+(?:maar\s+)?op|ophangen)(?:\s+eva)?[\s,!.:?-]*",
@@ -1137,12 +1134,12 @@ class ApplianceFastPathEngine:
                 "latency_ms": 3,
             }
 
-        # 0B. Instant screen switching ("laat wandscherm zien", "open het dashboard", "laat 3D Eva zien")
-        if re.search(
-            r"\b(?:laat|toon|open|ga\s+naar|schakel(?:\s+over)?\s+naar|zet)\b.{0,32}\b(?:wandscherm|wand\s*dashboard|gezinsdashboard|hoofdscherm\s*dashboard|dashboard|skylight)\b"
-            r"|\b(?:wandscherm|gezinsdashboard)\b.{0,20}\b(?:zien|tonen|openen)\b",
-            low,
-        ) and not re.search(r"\b(?:kleur|thema|widget|verberg|verwijder|voeg|titel|pas\s+aan|nieuw\w*|maak\w*|bouw\w*|ontwerp\w*|cre[eë]er\w*|genereer\w*)\b", low):
+        screen = re.sub(r"^eva[,\s]+", "", " ".join(low.split())).strip(" .!?")
+        if re.fullmatch(
+            r"(?:laat|toon|open|ga naar|schakel (?:over )?naar|zet) (?:me |mij )?(?:het |de )?"
+            r"(?:wandscherm|wand ?dashboard|gezinsdashboard|hoofdscherm dashboard|dashboard|skylight)"
+            r"(?: zien| aan)?", screen,
+        ):
             return {
                 "reply_text": "Ik schakel het scherm nu direct naar het Wandscherm!",
                 "fastpath_kind": "screen_navigate_wall",
@@ -1150,9 +1147,9 @@ class ApplianceFastPathEngine:
                 "stage_refresh": False,
                 "latency_ms": 2,
             }
-        if re.search(
-            r"\b(?:laat|toon|open|ga(?:\s+terug)?\s+naar|schakel(?:\s+terug)?\s+naar|terug\s+naar)\b.{0,28}\b(?:3d\s*eva|3d[\s-]*scherm|3d[\s-]*podium|avatar[\s-]*scherm)\b",
-            low,
+        if re.fullmatch(
+            r"(?:laat|toon|open|ga (?:terug )?naar|schakel (?:terug )?naar|terug naar) (?:me |mij )?"
+            r"(?:het |de )?(?:3d ?eva|3d[ -]?scherm|3d[ -]?podium|avatar[ -]?scherm)(?: zien)?", screen,
         ):
             return {
                 "reply_text": "Ik schakel het scherm terug naar 3D Eva!",
@@ -1169,11 +1166,19 @@ class ApplianceFastPathEngine:
         ):
             return None
 
-        # 0C. Direct personal briefing / route / weekly overview ("stuur mijn weekoverzicht naar Telegram", "vertrekroute eerste afspraak")
-        if not guest_mode and re.search(
-            r"\b(?:weekoverzicht|ochtendbriefing|dagoverzicht|vertrekroute|vertrekadvies|eerste\s+afspraak.{0,24}\broute\b|route\s+naar\s+(?:mijn\s+)?eerste\s+afspraak|stuur\s+(?:het\s+|mijn\s+)?weer(?:bericht)?\s+naar\s+(?:mijn\s+)?telegram)\b",
-            low,
-        ):
+        # Only a complete, single briefing request may use this shortcut.
+        # Explanations, recipients, corrections and compound requests belong to Core.
+        simple = re.sub(r"^eva[,\s]+", "", " ".join(low.split())).strip(" .!?")
+        briefing = re.fullmatch(
+            r"(?:(?P<verb>stuur|verstuur|toon|geef|laat|lees) (?:me )?)?"
+            r"(?:het |de |mijn )?(?:weekoverzicht|ochtendbriefing|dagoverzicht|vertrekroute|"
+            r"vertrekadvies|route naar (?:mijn )?eerste afspraak|weerbericht)"
+            r"(?: zien| voor)?(?P<telegram> (?:naar|via|op) (?:mijn )?telegram)?", simple,
+        )
+        if briefing and not guest_mode:
+            wants_tg = briefing["verb"] in ("stuur", "verstuur")
+            if wants_tg != bool(briefing["telegram"]):
+                return None
             from eva.operations.personal_briefing_daemon import PersonalBriefingService
 
             t0_b = time.monotonic()
@@ -1186,7 +1191,6 @@ class ApplianceFastPathEngine:
                     else ("weer" if "weer" in low else "dagoverzicht")
                 )
             )
-            wants_tg = "telegram" in low or "stuur" in low or "app" in low
             from eva.application.household_head_settings import HouseholdHeadSettings
 
             hh_mems = [
@@ -1210,21 +1214,30 @@ class ApplianceFastPathEngine:
                 deliver_telegram=wants_tg,
             )
             if b_res.get("ok"):
-                tg_note = " (ook naar je Telegram gestuurd!)" if b_res.get("telegram_delivered") else ""
+                tg_note = ""
+                if wants_tg:
+                    tg_note = (" Ook naar Telegram gestuurd." if b_res.get("telegram_delivered")
+                               else " De bezorging via Telegram is niet bevestigd.")
                 return {
                     "reply_text": f"{b_res['text_nl']}{tg_note}",
+                    **({"verified": bool(b_res.get("telegram_delivered"))} if wants_tg else {}),
                     "fastpath_kind": f"personal_briefing_{b_kind}",
                     "latency_ms": max(1, round((time.monotonic() - t0_b) * 1000)),
                 }
 
+        if re.search(r"\b(?:weekoverzicht|ochtendbriefing|dagoverzicht|vertrekroute|vertrekadvies)\b", low):
+            return None
         # Never hijack general future-day questions unless handled above
         if re.search(r"\b(?:morgen|maandag|dinsdag|woensdag|donderdag|vrijdag|weekend)\b", low):
             return None
 
         # A. Check if the turn invokes an already-saved verified Python skill!
-        skill_hit = self._try_fast_saved_capability(text, low)
-        if skill_hit is not None:
-            return skill_hit
+        if not guest_mode and re.match(
+            r"^(?:gebruik|start|voer|draai|bereken|reken)\s", simple,
+        ) and not re.search(r"\b(?:en dan|en daarna|maar|als|tenzij)\b", low):
+            skill_hit = self._try_fast_saved_capability(text, low)
+            if skill_hit is not None:
+                return skill_hit
 
         # B. Check unambiguous Gezinsbord / Boodschappenlijstje turns (<10ms!)
         if not guest_mode:
@@ -1322,13 +1335,12 @@ class ApplianceFastPathEngine:
         t0 = time.monotonic()
         hub = self._hub()
 
-        # 1. Active & completed tasks / "laat alle opdrachten zien" / "welke opdrachten" / "waar ben je mee bezig?"
-        if (
-            re.search(
-                r"\b(?:waar\s+ben\s+je\s+(?:nu\s+)?mee\s+bezig|wat\s+ben\s+je\s+aan\s+het\s+doen|welke\s+(?:opdrachten|taken)\b|(?:laat|toon|geef|bekijk|open|zie)\b.*\b(?:opdrachten|taken)\b|\b(?:alle|mijn|openstaande|uitgevoerde|recente|laatste)\s+(?:opdrachten|taken)\b|wat\s+heb\s+je\s+(?:allemaal|net|recent|vandaag)\s+(?:gedaan|uitgevoerd))\b",
-                low,
-            )
-            and not re.search(r"\b(?:wis|verwijder|maak\s+leeg)\b", low)
+        # Status on this screen is not a personal activity history.
+        query = re.sub(r"^eva[,\s]+", "", " ".join(low.split())).strip(" .!?")
+        if re.fullmatch(
+            r"waar ben je (?:nu )?mee bezig|wat ben je aan het doen|"
+            r"(?:(?:laat|toon|bekijk|open) )?(?:(?:de|alle|openstaande|recente) )?"
+            r"(?:takenkaart|opdrachtenkaart|opdrachten|taken)(?: zien)?", query
         ):
             items = hub.get_task_ledger(stage_only=True, exclude_task_id=current_task_id).get("items") or []
             running = [t for t in items if t.get("status") == "running"]
@@ -1338,7 +1350,7 @@ class ApplianceFastPathEngine:
                 cur = running[0]
                 steps = cur.get("steps") or []
                 step_bit = f" (laatste stap: {steps[-1].get('label')})" if steps else ""
-                reply = f"Ik voer een opdracht uit ({cur.get('elapsed_s', 1)}s){step_bit}. Ik heb de opdrachtenkaart geopend."
+                reply = f"Op dit scherm loopt een opdracht{step_bit}."
             elif items:
                 failed = sum(t.get("status") == "failed" for t in done)
                 ready = sum(t.get("status") == "completed" for t in done)
@@ -1347,7 +1359,7 @@ class ApplianceFastPathEngine:
                             (len(done) - ready - failed, "onbekende status")) if n]
                 reply = f"Op dit scherm staan {len(items)} opdrachten: " + "; ".join(parts_t) + "."
             else:
-                reply = f"Er staan op dit moment nog geen opdrachten in het overzicht, {owner_name} — ik heb de kaart rechts voor je geopend!"
+                reply = "Op dit scherm staat nu geen lopende taak."
             return {
                 "reply_text": reply,
                 "fastpath_kind": "tasks_status_check",
@@ -1356,10 +1368,11 @@ class ApplianceFastPathEngine:
                 "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
             }
 
-        # 1B. Screen / UI visibility helper ("er staat niks in mijn scherm", "ik zie niks", "open het overzicht/atelier")
-        if re.search(
-            r"\b(?:er\s+staat\s+(?:niks|niets)\s+(?:in|op)\s+(?:mijn\s+|het\s+)?scherm|ik\s+zie\s+(?:niks|niets|geen\s+opdrachten|geen\s+kaarten)|(?:mijn\s+|het\s+)?scherm\s+is\s+leeg|waar\s+(?:staat|staan|zie\s+ik)\s+(?:mijn\s+|de\s+|alle\s+)?(?:opdrachten|taken|creaties|kaarten)|open\s+(?:het\s+|mijn\s+)?(?:opdrachtenpaneel|podium|overzicht|rechterpaneel|atelier))\b",
-            low,
+        if re.fullmatch(
+            r"(?:er staat (?:niks|niets) (?:in|op) (?:mijn |het )?scherm|"
+            r"ik zie geen (?:opdrachten|kaarten)|(?:mijn |het )?scherm is leeg|"
+            r"waar (?:staat|staan|zie ik) (?:mijn |de |alle )?(?:opdrachten|taken|creaties|kaarten)|"
+            r"open (?:het |mijn )?(?:opdrachtenpaneel|podium|overzicht|rechterpaneel|atelier))", query,
         ):
             target_tab = "atelier" if ("atelier" in low or "creatie" in low) else "opdrachten"
             items_cnt = len(hub.get_task_ledger(stage_only=True, exclude_task_id=current_task_id).get("items") or [])
@@ -1472,34 +1485,37 @@ class ApplianceFastPathEngine:
         hub = self._hub()
         who = owner_name if owner_name in {"Jaap", "Lola"} else "Gezin"
 
-        m_add = re.search(
-            r"\b(?:zet|voeg|plaats|schrijf)\s+(.{1,120}?)\s+(?:toe\s+)?(?:op|aan|bij)\s+(?:het\s+|de\s+|ons\s+|onze\s+)?boodschappen(?:lijst(?:je)?)?\b",
-            text,
+        if re.search(r"\b(?:geen|niet|nooit|zonder|behalve|als|maar|straks|morgen|later)\b", low):
+            return None
+        command = re.sub(r"^eva[,\s]+", "", text.strip(" .!"), flags=re.IGNORECASE)
+        m_add = re.fullmatch(
+            r"\b(?:zet|voeg|plaats|schrijf)\s+(.{1,120}?)\s+(?:toe\s+)?(?:op|aan|bij)\s+(?:het\s+|de\s+|ons\s+|onze\s+)?boodschappen(?:lijst(?:je)?)?(?:\s+toe)?",
+            command,
             re.IGNORECASE,
         )
         if m_add and "?" not in text:
             raw_items = re.split(r"\s*(?:,|\ben\b)\s*", m_add.group(1))
+            items = [re.sub(r"^(?:een|wat|nog|ook|graag|even)\s+", "", part.strip(),
+                            flags=re.IGNORECASE).strip(" .!?\"'") for part in raw_items]
+            if len(items) > 8 or any(not 1 < len(item) <= 80 for item in items):
+                return None
             added: list[str] = []
-            for part in raw_items[:8]:
-                cleaned = re.sub(
-                    r"^(?:een|wat|nog|ook|graag|even)\s+",
-                    "",
-                    part.strip(),
-                    flags=re.IGNORECASE,
-                ).strip(" .!?\"'")
-                if 1 < len(cleaned) <= 80:
-                    lbl = cleaned[0].upper() + cleaned[1:]
-                    result = hub.handle_family_board_tool(
-                        {
-                            "actie": "boodschap_toevoegen",
-                            "tekst": lbl,
-                            "voor_wie": who,
-                            "detail": "",
-                        }
-                    )
-                    if not result.get("ok"):
-                        return {"reply_text": result.get("message_nl") or "Boodschap niet opgeslagen.", "stage_refresh": bool(added)}
-                    added.append(lbl)
+            for item in items:
+                lbl = item[0].upper() + item[1:]
+                result = hub.handle_family_board_tool(
+                    {
+                        "actie": "boodschap_toevoegen",
+                        "tekst": lbl,
+                        "voor_wie": who,
+                        "detail": "",
+                    }
+                )
+                if not result.get("ok"):
+                    done = f"{', '.join(added)} staat al op de lijst. " if added else ""
+                    rest = ", ".join(items[len(added):])
+                    return {"reply_text": f"{done}Voor {rest} heb ik geen bevestiging.",
+                            "stage_refresh": bool(added)}
+                added.append(lbl)
             if added:
                 joined = ", ".join(added)
                 verb = "staan" if len(added) > 1 or added[0].lower().endswith("s") else "staat"
@@ -1520,9 +1536,9 @@ class ApplianceFastPathEngine:
                     "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
                 }
 
-        m_rem = re.search(
-            r"\b(?:haal|verwijder|streep|vink)\s+(.{1,120}?)\s+(?:af\s+)?(?:van|uit|op|door\s+op)\s+(?:het\s+|de\s+|ons\s+|onze\s+)?boodschappen(?:lijst(?:je)?)?\b",
-            text,
+        m_rem = re.fullmatch(
+            r"\b(?:haal|verwijder|streep|vink)\s+(.{1,120}?)\s+(?:af\s+)?(?:van|uit|op|door\s+op)\s+(?:het\s+|de\s+|ons\s+|onze\s+)?boodschappen(?:lijst(?:je)?)?(?:\s+af)?",
+            command,
             re.IGNORECASE,
         )
         if m_rem and "?" not in text:
@@ -1873,82 +1889,24 @@ class ApplianceFastPathEngine:
                     "latency_ms": round((time.monotonic() - t0) * 1000),
                 }
 
-        # 4. Direct natural-Dutch/English light/switch toggle or dim (<180ms LAN FastPath — zero Core roundtrip!)
-        if allow_effects:
-            parsed_light = self._parse_natural_light_command(low)
-            if parsed_light is not None:
-                actie, target_hint, dim_val = parsed_light
-                states = self._fetch_ha_states(url, token)
-                # Detect all mentioned canonical rooms (supports multi-room commands like "keuken en woonkamer")
-                from eva.adapters.connectors.home_assistant_rooms import ROOM_SYNONYMS
-
-                mentioned_rooms: list[str] = []
-                for canonical, syns in ROOM_SYNONYMS.items():
-                    if any(re.search(rf"\b{re.escape(s)}\b", low) for s in syns):
-                        mentioned_rooms.append(canonical)
-                if len(mentioned_rooms) >= 2:
-                    all_eids: list[str] = []
-                    all_names: list[str] = []
-                    for rm in mentioned_rooms[:4]:
-                        for r in self._rank_entities(states, "light.", rm)[:6]:
-                            eid = str(r["entity_id"])
-                            if eid not in all_eids and not is_forbidden_ha_domain(eid):
-                                all_eids.append(eid)
-                                all_names.append(str((r.get("attributes") or {}).get("friendly_name") or eid))
-                    if all_eids:
-                        svc = "turn_off" if actie == "lampen_uit" else "turn_on"
-                        svc_body: dict[str, Any] = {"entity_id": all_eids[:16]}
-                        if actie == "dim_lampen":
-                            nums = re.findall(r"\d+", dim_val)
-                            if nums:
-                                svc_body["brightness_pct"] = max(1, min(100, int(nums[0])))
-                        st_code, _ = self._ha_request(url, token, "POST", f"/api/services/light/{svc}", svc_body)
-                        self._states_cache = None
-                        if 200 <= st_code < 300:
-                            rooms_nl = " en ".join(mentioned_rooms[:4])
-                            desired_nl = "aan" if actie == "lampen_aan" else ("uit" if actie == "lampen_uit" else f"op {dim_val}")
-                            return {
-                                "reply_text": f"Klaar, de lampen in de {rooms_nl} staan {desired_nl}.",
-                                "fastpath_kind": "ha_lights_control",
-                                "verified": True,
-                                "latency_ms": round((time.monotonic() - t0) * 1000),
-                            }
-
-                resolved_target = self._resolve_ha_light_target(states, detected_room, target_hint)
-                if resolved_target:
-                    res = self._exec_fast_smart_home_tool(
-                        {
-                            "actie": actie,
-                            "kamer_of_apparaat": resolved_target,
-                            "waarde": dim_val,
-                        }
-                    )
-                    if res.get("ok"):
-                        lamps = res.get("lampen") or []
-                        label_nl = (
-                            str(lamps[0])
-                            if len(lamps) == 1
-                            else (f"de {resolved_target}" if detected_room else resolved_target)
-                        )
-                        if actie == "dim_lampen":
-                            reply_nl = f"Het licht bij {label_nl} staat nu op {dim_val}."
-                        else:
-                            desired_nl = "aan" if actie == "lampen_aan" else "uit"
-                            if res.get("verified") is False and res.get("readback_states"):
-                                reply_nl = (
-                                    f"Ik heb het schakelcommando voor {label_nl} gestuurd, "
-                                    f"maar Home Assistant meldde nog niet direct '{desired_nl}'."
-                                )
-                            else:
-                                reply_nl = f"Klaar, {label_nl} staat {desired_nl}."
-                        return {
-                            "reply_text": reply_nl,
-                            "fastpath_kind": "ha_lights_control",
-                            "verified": bool(res.get("verified", False)),
-                            "latency_ms": round((time.monotonic() - t0) * 1000),
-                        }
-
-        return None
+        parsed = self._parse_natural_light_command(low) if allow_effects else None
+        if not parsed:
+            return None
+        actie, target, dim_val = parsed
+        if not target:
+            return None
+        result = self._exec_fast_smart_home_tool({"actie": actie, "kamer_of_apparaat": target, "waarde": dim_val})
+        verified = bool(result.get("verified"))
+        if verified:
+            desired = {"lampen_aan": "aan", "lampen_uit": "uit"}.get(actie, f"op {dim_val}")
+            names = result["lampen"]
+            reply = f"{names[0]} staat {desired}." if len(names) == 1 else f"Alle {len(names)} lampen staan {desired}."
+        else:
+            reply = result["fout_nl"]
+        return {
+            "reply_text": reply, "fastpath_kind": "ha_lights_control", "verified": verified,
+            "latency_ms": round((time.monotonic() - t0) * 1000),
+        }
 
     @staticmethod
     def _parse_light_clause(clause: str) -> tuple[str, str, str] | None:
@@ -1964,31 +1922,17 @@ class ApplianceFastPathEngine:
         ):
             return None
 
-        dim_m = re.search(r"\b(?:dim(?:men)?|zet\s+.{0,32}\bop)\b.{0,32}\b(\d{1,3})\s*(?:%|procent\b)", clause)
-        has_on = bool(
-            re.search(
-                r"\b(?:aanzet(?:ten)?|aandoen?|inschakel(?:en)?|"
-                r"aan\s+(?:willen|kunnen|mogen)?\s*(?:zet(?:ten)?|doen?)|"
-                r"(?:zet|doe|mag|weer|maar|graag|even)\b.{0,55}\baan|"
-                r"(?:turn|switch)\s+on|(?:turn|switch)\b.{0,40}\bon)\b"
-                r"|\baan\s+(?:in|op|bij)\b|\baan[.!?]*$",
-                clause,
-            )
-        )
-        has_off = bool(
-            re.search(
-                r"\b(?:uitzet(?:ten)?|uitdoen?|uitschakel(?:en)?|"
-                r"uit\s+(?:willen|kunnen|mogen)?\s*(?:zet(?:ten)?|doen?)|"
-                r"(?:zet|doe|mag|weer|maar|graag|even)\b.{0,55}\buit|"
-                r"(?:turn|switch)\s+off|(?:turn|switch)\b.{0,40}\boff)\b"
-                r"|\buit\s+(?:in|op|bij)\b|\buit[.!?]*$",
-                clause,
-            )
-        )
-
+        dim_m = re.search(r"\b(?:dim(?:men)?|zet\s+.*?\bop)\b.*?\b(\d{1,3})\s*(?:%|procent\b)", clause)
+        has_on = bool(re.search(r"\b(?:aan|on|aanzet(?:ten)?|aandoen?|inschakel(?:en)?)\b", clause))
+        has_off = bool(re.search(r"\b(?:uit|off|uitzet(?:ten)?|uitdoen?|uitschakel(?:en)?)\b", clause))
         if dim_m:
+            if has_off or has_on or not 1 <= int(dim_m[1]) <= 100:
+                return None
             actie = "dim_lampen"
-            dim_val = f"{max(1, min(100, int(dim_m.group(1))))}%"
+            dim_val = f"{int(dim_m[1])}%"
+            clause = clause[:dim_m.start(1)] + clause[dim_m.end():]
+        elif re.search(r"\b(?:dim|dimmen|procent)\b|%", clause):
+            return None
         elif has_on and not has_off:
             actie = "lampen_aan"
             dim_val = ""
@@ -2001,10 +1945,10 @@ class ApplianceFastPathEngine:
         # Strip conversational & modal filler words to isolate the target room/device phrase
         cleaned = re.sub(
             r"\b(?:eva|hey|h[eé]|hoi|hallo|nou|ok[eé]|ja|ik|wil|willen|kunnen|mogen|graag|dat|je|jij|kun|kan|zou|mag|"
-            r"even|maar|weer|ook|nog|nu|wel|een|paar|wat|alle|het|de|in|op|bij|van|voor|naar|is|en|opdracht|geven|"
+            r"even|maar|weer|ook|nog|nu|wel|alle|het|de|in|op|bij|van|voor|naar|is|opdracht|geven|"
             r"zet|zetten|doe|doen|aanzet(?:ten)?|uitzet(?:ten)?|aandoen?|uitdoen?|inschakel(?:en)?|uitschakel(?:en)?|"
             r"aan|uit|dim(?:men)?|licht(?:en|je)?|lamp(?:en|je)?|verlichting|alsjeblieft|aub|procent|"
-            r"please|turn|switch|the|lights?|lamps?|on|off|\d+%?)\b",
+            r"please|turn|switch|the|lights?|lamps?|on|off)\b",
             " ",
             clause,
         )
@@ -2024,33 +1968,59 @@ class ApplianceFastPathEngine:
         """Parse natural Dutch/English light/switch on/off/dim commands (including polite prefixes & modal verbs)."""
         if not low or len(low) > 280:
             return None
-        # Reject explicit meta-questions about why/how long something took across the whole utterance
-        if re.search(r"\b(?:waarom|nagaan|duurde|automatisering|schema|timer|over\s+\d+\s*(?:min|sec|uur))\b", low):
+        if re.search(
+            r"\b(?:niet|geen|nooit|nee|niets|niks|behalve|zonder|tenzij|als|straks|later|morgen|over|waarom|hoe|"
+            r"nagaan|duurde|automatisering|schema|timer|don['\u2019]t|not|never|except|unless|if|instead|no)\b"
+            r"|[;:\u2018\u2019\u201c\u201d\"]|\d[.,]\d|[-+]\s*\d", low,
+        ):
             return None
-        # First try focused trailing clause (strips conversational lead-ins like "Ja dat lijkt me beter. En dat is, zou jij...")
-        clauses = [c.strip() for c in re.split(r"(?:[.!?;]+|\ben\s+dat\s+is\b|,\s*)", low) if c.strip()]
-        if len(clauses) >= 2:
-            for tail in (clauses[-1], " ".join(clauses[-2:])):
-                if re.search(r"\b(?:lamp|licht|verlichting|light|dim)\w*", tail):
-                    parsed_tail = cls._parse_light_clause(tail)
-                    if parsed_tail is not None:
-                        return parsed_tail
-        return cls._parse_light_clause(low)
+        # A spoken introduction may precede the request, never discard an earlier light target/action.
+        low = low.strip().rstrip(".!")
+        chunks = re.split(r"[.!]+|,\s*(?=(?:zou|kun|kan|wil|zet|doe|dim|please|turn|switch)\b)", low)
+        prefix, clause = " ".join(chunks[:-1]), chunks[-1].strip()
+        if re.search(r"\b(?:aan|uit|zet|doe|dim|on|off|turn|switch)\b|licht|lamp|[?]", prefix) or detect_room_in_text(prefix):
+            return None
+        clause = re.sub(r"^(?:(?:eva|hey|h[eé]|hoi|hallo|nou|ja|ok[eé]|please|graag)[,\s]+)+", "", clause)
+        modal = re.match(r"(?:kun|kan|wil|zou)\s+(?:je|jij)\b", clause)
+        if modal and not re.search(r"\b(?:(?:aan|uit)?(?:zet(?:ten)?|doen?)|(?:in|uit)schakelen|dimmen)\b", clause):
+            return None
+        if not modal and (not re.match(r"(?:zet|doe|dim|turn|switch|ik wil dat je|maar weer)\b", clause) or "?" in clause):
+            return None
+        if "?" in clause.rstrip("?") or re.search(r"\b(?:staat|staan|is|zijn|blijft|controleren|kijken|checken)\b", clause):
+            return None
+        if len(re.findall(r"\b(?:aan|uit|on|off)\b", clause)) > 1:
+            return None
+        return cls._parse_light_clause(clause.replace(",", " en "))
 
-    def _resolve_ha_light_target(
-        self, states: list[dict[str, Any]], detected_room: str, target_hint: str
-    ) -> str:
-        """Resolve either a direct live Home Assistant `light.*` entity match or canonical room."""
-        # Prefer canonical room when target_hint is noisy multi-word filler, else exact hint first
-        hint = (target_hint or "").strip()
-        cands = (detected_room, hint) if (detected_room and len(hint.split()) > 3) else (hint, detected_room)
-        for cand in cands:
-            c = (cand or "").strip()
-            if not c:
-                continue
-            if self._rank_entities(states, "light.", c):
-                return c
-        return ""
+    @staticmethod
+    def _resolve_ha_light_targets(states: list[dict[str, Any]], target: str) -> dict[str, str]:
+        """Resolve the entire request before any effect. Never expand a partial device name to a room."""
+        chosen: dict[str, str] = {}
+        parts = re.split(r"\s+(?:en|and)\s+|\s*,\s*", target.casefold())
+        for part in parts:
+            whole_house = part in {"", "huis", "alles", "all", "thuis"}
+            if whole_house and len(parts) > 1:
+                return {}
+            tokens = _ROOM_SYNONYMS.get(part, (part,))
+            match = re.compile(r"(?:^|[\W_])(?:" + "|".join(map(re.escape, tokens)) + r")(?:[\W_]|$)")
+            slug = part.removeprefix("light.").replace(" ", "_")
+            room = any(part in syns for syns in _ROOM_SYNONYMS.values())
+            found = {}
+            for row in states:
+                eid = row["entity_id"]
+                if not eid.startswith("light.") or is_forbidden_ha_domain(eid):
+                    continue
+                attrs = row.get("attributes")
+                name = str(attrs.get("friendly_name") or eid) if isinstance(attrs, dict) else eid
+                exact = slug in (eid[6:], name.casefold().replace(" ", "_"))
+                if whole_house or exact or (room and match.search(f"{eid[6:]} {name}".casefold())):
+                    if row.get("state") not in {"on", "off"}:
+                        return {}
+                    found[eid] = name
+            if not found or (not room and not whole_house and len(found) > 1):
+                return {}
+            chosen.update(found)
+        return chosen
 
 
 def ha_list_all_states(base_url: str, token: str, *, timeout: float = 4.0) -> list[dict[str, Any]]:
