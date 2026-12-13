@@ -37,6 +37,7 @@ from eva.application.conversation import ConversationActionReceipt, Conversation
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.delegated_work import DelegatedWorkUsage
 from eva.contracts.timestamps import parse_utc_timestamp
+from eva.providers.mcp_discovery import McpArgumentFieldsRejected
 
 
 class _DigitalBudgetExceeded(ConversationConflict):
@@ -546,6 +547,8 @@ class BackgroundConnectorActions:
         self._recovered_slots = None
         self.recovered_call_ids = set()
         self._failed_reads = set()
+        self.connector_repair: tuple[int, McpArgumentFieldsRejected] | None = None
+        self._connector_repair_used = False
         self.duplicate_read_declined = False
         self.calls = 0
         self.dispatches = 0
@@ -734,6 +737,10 @@ class BackgroundConnectorActions:
             if self._final_checks is not None:
                 raise _BlockedWorkPlan("final check cannot dispatch this action")
             raise ConversationConflict("background action was not admitted")
+        if self.connector_repair is not None:
+            slot, rejected = self.connector_repair
+            if slot != step_index or not rejected.accepts(call, self.receipts):
+                raise _BlockedWorkPlan("connector correction must preserve the slot and avoid repeated effects")
         # Only failures dispatched in this attempt enter the guard. An owner
         # resuming an old journal is still free to authorize a fresh read.
         if self._failed_reads and (call.name, canonical_sha256(call.arguments)) in self._failed_reads:
@@ -752,7 +759,22 @@ class BackgroundConnectorActions:
         self.calls += 1
         if self._activity_observer is not None:
             self._activity_observer()
-        receipt = self._receipt(self._by_name[call.name].execute(turn, call, step_index=step_index))
+        dispatched = self.dispatches
+        try:
+            receipt = self._receipt(self._by_name[call.name].execute(turn, call, step_index=step_index))
+        except McpArgumentFieldsRejected as rejected:
+            from eva.application.conversation import ConversationActionInputRejected
+            if (self.dispatches != dispatched or call.name != "use_connector_tool"
+                    or call.arguments.get("tool_id") != rejected.tool_id):
+                raise
+            if self._connector_repair_used:
+                raise _BlockedWorkPlan("connector arguments still invalid after correction") from None
+            if self.calls >= self._maximum_calls or dispatched >= self._maximum_calls:
+                raise _DigitalBudgetExceeded("no remaining calls for connector correction") from None
+            self._connector_repair_used = True
+            self.connector_repair = (step_index, rejected.with_traceback(None))
+            raise ConversationActionInputRejected(rejected.fields, prompt=rejected.prompt) from None
+        self.connector_repair = None
         if self._activity_observer is not None:
             self._activity_observer()
         self.receipts.append(receipt)
@@ -1013,6 +1035,9 @@ class DelegatedDigitalRunner:
                         authorize(source)
                         if final_check:
                             raise _BlockedWorkPlan("task plan contains a recorded blocker")
+                        if actions.connector_repair is not None:
+                            reply = None
+                            raise _BlockedWorkPlan("connector arguments were not corrected")
                         if _INTERNAL_TOOL_REJECTION_MARKER in (reply.text or ""):
                             turn_ref: Any = source
                             actual = journal.model_usage(turn_ref)
