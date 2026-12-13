@@ -37,18 +37,18 @@ _MODEL_LEASE_READER_GID = 65532
 _MODEL_LEASE_FILE_MODE = 0o640
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
-# Owner-selected work model, 2026-09-28.
+# Owner-selected work model, 2026-12-13.
 # API-equivalent accounting rates, not a ChatGPT subscription invoice:
-# https://developers.openai.com/api/docs/models/gpt-6-astra
-MODEL_PROFILE_ID = "model:codex:gpt-6.2-astra:v1"
+# https://developers.openai.com/api/docs/models/gpt-6.3-astra
+MODEL_PROFILE_ID = "model:codex:gpt-6.3-astra:v1"
 WORKER_PROFILE_ID = "worker:research:v1"
-MODEL_NAME = "gpt-6.2-astra"
+MODEL_NAME = "gpt-6.3-astra"
 MODEL_ENDPOINT = "https://chatgpt.com/backend-api/codex/responses"
 MODEL_TIMEOUT_SECONDS = 30
 MODEL_MAXIMUM_REQUEST_BYTES = 256 * 1024
 MODEL_MAXIMUM_RESPONSE_BYTES = 256 * 1024
-INPUT_PRICE_USD_MICROS_PER_MILLION = 10_000_000
-OUTPUT_PRICE_USD_MICROS_PER_MILLION = 50_000_000
+INPUT_PRICE_USD_MICROS_PER_MILLION = 8_000_000
+OUTPUT_PRICE_USD_MICROS_PER_MILLION = 40_000_000
 PYDANTIC_AI_VERSION = "2.66.0"
 OPENAI_SDK_VERSION = "3.46.0"
 GENAI_PRICES_VERSION = "0.2.1"
@@ -77,7 +77,7 @@ MODEL_PROFILE_RELEASE_SHA256 = canonical_sha256(
         ),
         "input_price_usd_micros_per_million": INPUT_PRICE_USD_MICROS_PER_MILLION,
         "pydantic_ai": PYDANTIC_AI_VERSION,
-        "reasoning_effort": "medium",
+        "reasoning_effort": "max",
         "timeout_seconds": MODEL_TIMEOUT_SECONDS,
     }
 )
@@ -282,7 +282,7 @@ class _CodexDelegatedWorkRunner:
                 endpoint=MODEL_ENDPOINT,
                 model_name=MODEL_NAME,
                 timeout_seconds=MODEL_TIMEOUT_SECONDS,
-                reasoning_effort="medium",
+                reasoning_effort="max",
                 maximum_request_bytes=MODEL_MAXIMUM_REQUEST_BYTES,
                 maximum_response_bytes=MODEL_MAXIMUM_RESPONSE_BYTES,
             ),

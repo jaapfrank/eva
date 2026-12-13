@@ -736,7 +736,7 @@ class PydanticConversationModel:
         timeout_seconds: float = 60.0,
         research_timeout_seconds: float = 90.0,
         research_maximum_tool_calls: int | None = None,
-        reasoning_effort: Literal["none", "low", "medium", "high"] = "medium",
+        reasoning_effort: Literal["none", "low", "medium", "high", "xhigh", "max"] = "medium",
         resource_budget: RuntimeResourceBudget | None = None,
         conversation_tools: tuple[ConversationToolDescriptor, ...] = (),
         model_backend: Model | None = None,
@@ -751,7 +751,7 @@ class PydanticConversationModel:
             raise ValueError("conversation timeout must be 1..120 seconds")
         if not 10 <= research_timeout_seconds <= 180:
             raise ValueError("research timeout must be 10..180 seconds")
-        if reasoning_effort not in {"none", "low", "medium", "high"}:
+        if reasoning_effort not in {"none", "low", "medium", "high", "xhigh", "max"}:
             raise ValueError("conversation reasoning effort is invalid")
         external_names = [descriptor.name for descriptor in conversation_tools]
         if (
@@ -2586,6 +2586,8 @@ class PydanticConversationModel:
         self_context: tuple[str, ...] = (),
         context_archive=None,
     ) -> ConversationModelResult:
+        from eva.application.model_routing import for_request
+        self = for_request(self, turn, completed_action, prior_actions)
         local_time = datetime.fromisoformat(turn.occurred_at.replace("Z", "+00:00")).astimezone(self._conversation_timezone)
         self_context = (*self_context,
             f"Tijdstip van dit actuele bericht (UTC): {turn.occurred_at}. "

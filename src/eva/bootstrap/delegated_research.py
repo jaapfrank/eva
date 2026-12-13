@@ -136,7 +136,7 @@ def build_public_research_composition(*, model_access_lease_file: Path, resource
         raise ValueError("public research lease must use an absolute path")
     validate_delegated_model_access_lease(model_access_lease_file)
     research = PydanticConversationModel(auth_file=model_access_lease_file,
-        model=MODEL_NAME, endpoint=MODEL_ENDPOINT, reasoning_effort="medium",
+        model=MODEL_NAME, endpoint=MODEL_ENDPOINT, reasoning_effort="max",
         timeout_seconds=60, research_timeout_seconds=60, research_maximum_tool_calls=3,
         resource_budget=resource_budget)
     profile = DelegatedResearchProfile(MODEL_PROFILE_ID, research.research_configuration_sha256(),

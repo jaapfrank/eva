@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from eva.application.cancellation import WorkInterrupted
 from eva.providers.home_effects import verify_changes
-from eva.providers import house_lights
+from eva.providers import house_lights, learned_controls
 from eva.adapters.connectors.home_assistant_family_calendar import (
     configured_family_calendar_entity, read_family_calendar,
 )
@@ -263,11 +263,14 @@ class SmartHomeFastActions:
     def explicit_action(self, turn):
         if self._ha is None or not self._ha.api_enabled or not self._is_authorized(turn, write_effect=True):
             return None
-        return house_lights.light_call(turn, SMART_HOME_LIVE.name)
+        return (house_lights.light_call(turn, SMART_HOME_LIVE.name)
+                or learned_controls.lookup(turn, self._ha.endpoint_url, SMART_HOME_LIVE.name))
 
     def explicit_command_result(self, turn, receipt):
-        if self.explicit_action(turn) != receipt.call:
+        if receipt.output.get("action_admitted") is False or self.explicit_action(turn) != receipt.call:
             return None
+        if receipt.call.call_id.startswith("eva_saved_"):
+            return learned_controls.result(receipt)
         return house_lights.light_reply(turn, receipt)
 
     def active_context(self, turn: Any) -> tuple[str, ...]:
@@ -325,6 +328,10 @@ class SmartHomeFastActions:
         def _guard(text: str) -> str:
             if not self.available_for(turn):
                 raise ConversationConflict("Smart home authority is unavailable")
+            if len(receipts) == 1 and receipts[0].call.call_id.startswith("eva_saved_"):
+                if not self._is_authorized(turn, write_effect=True):
+                    raise ConversationConflict("Device authority changed")
+                return learned_controls.result(receipts[0]) or "Ik heb nog geen bevestiging van het apparaat."
             if len(receipts) == 1 and receipts[0].call.call_id.startswith("eva_lights_"):
                 if self.explicit_action(turn) != receipts[0].call:
                     raise ConversationConflict("Light control permission has changed")
@@ -332,6 +339,8 @@ class SmartHomeFastActions:
             if any(r.call.name == SMART_HOME_LIVE.name and r.output.get("status") == "effect_unconfirmed"
                    for r in receipts):
                 return "Ik heb de stand opnieuw gecontroleerd. De gevraagde wijziging is nog niet bevestigd."
+            if self._ha is not None and self._is_authorized(turn, write_effect=True) and self._ha.api_enabled:
+                learned_controls.learn(turn, self._ha.endpoint_url, receipts, SMART_HOME_LIVE.name)
             return text
 
         return _guard
@@ -427,18 +436,36 @@ class SmartHomeFastActions:
                     return ConversationActionReceipt(call, {"status": "ambiguous_target", "action_admitted": False})
                 request = house_lights.light_request(turn.text)
                 assert request is not None
-                registered = house_lights.ordinary_lights(self._ha.endpoint_url, self._ha.credential, request.room)
+                try:
+                    registered = house_lights.ordinary_lights(self._ha.endpoint_url, self._ha.credential, request.room)
+                    before = self._fetch_states()
+                except (ConversationConflict, WorkInterrupted, error.HTTPError):
+                    raise
+                except (OSError, RuntimeError, ValueError):
+                    return learned_controls.missed(call)
                 def switch(ids, state):
                     if self.explicit_action(turn) != call:
                         raise ConversationConflict("Light permission has changed before dispatch")
                     service = "turn_on" if state == "on" else "turn_off"
                     return self._ha_request("POST", f"/api/services/light/{service}", {"entity_id": ids})
                 return house_lights.change_lights(
-                    call, registered, self._fetch_states(), switch, self._fetch_states, self._fetch_entity_state)
+                    call, registered, before, switch, self._fetch_states, self._fetch_entity_state)
             if op == "read_family_calendar":
                 return self._read_family_calendar(turn, call, args)
             if op == "read_calendars":
                 return self._read_owner_calendars(turn, call, args)
+            if call.call_id.startswith("eva_saved_"):
+                if self._ha is None or self.explicit_action(turn) != call:
+                    return learned_controls.missed(call)
+                try:
+                    rows = learned_controls.resolve_rows(turn, self._ha.endpoint_url, call, self._fetch_states())
+                except (ConversationConflict, WorkInterrupted, error.HTTPError):
+                    raise
+                except (OSError, RuntimeError, ValueError):
+                    return learned_controls.missed(call)
+                if not rows or self.explicit_action(turn) != call:
+                    return learned_controls.missed(call)
+                return self._dispatch(call, args, op=op, current=rows)
             return self._dispatch(call, args, op=op)
         except (ConversationActionInputRejected, ConversationConflict, WorkInterrupted):
             raise
@@ -604,9 +631,9 @@ class SmartHomeFastActions:
             output["local_date"] = local_day.isoformat()
         return ConversationActionReceipt(call, output)
 
-    def _dispatch(self, call: Any, args: dict[str, Any], *, op: str) -> ConversationActionReceipt:
+    def _dispatch(self, call: Any, args: dict[str, Any], *, op: str, current=None) -> ConversationActionReceipt:
         raw_needle, tokens = _normalize_tokens(args.get("target"))
-        states = self._fetch_states()
+        states = self._fetch_states() if current is None else current
         if op in {"control_lights", "set_climate", "activate_scene", "control_media", "list_or_toggle_automation"} and re.fullmatch(r"[a-z_]+\.[a-z0-9_]+", raw_needle):
             states = [r for r in states if r["entity_id"] == raw_needle]
 

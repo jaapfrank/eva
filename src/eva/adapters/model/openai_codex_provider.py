@@ -233,7 +233,7 @@ class OpenAICodexProviderSettings:
     endpoint: str
     model_name: str
     timeout_seconds: float = 30.0
-    reasoning_effort: Literal["none", "low", "medium", "high"] = "medium"
+    reasoning_effort: Literal["none", "low", "medium", "high", "xhigh", "max"] = "medium"
     maximum_request_bytes: int = 8 * 1024 * 1024
     maximum_response_bytes: int = 8 * 1024 * 1024
     namespace_functions: bool = False
@@ -251,7 +251,7 @@ class OpenAICodexProviderSettings:
                 or not isinstance(self.timeout_seconds, (int, float))
                 or not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0):
             raise ValueError("Codex phase timeout must be positive and finite")
-        if self.reasoning_effort not in {"none", "low", "medium", "high"}:
+        if self.reasoning_effort not in {"none", "low", "medium", "high", "xhigh", "max"}:
             raise ValueError("Codex reasoning effort is invalid")
         for value in (self.maximum_request_bytes, self.maximum_response_bytes):
             if not 4_096 <= value <= 8 * 1024 * 1024:
@@ -963,6 +963,7 @@ class OpenAICodexProvider:
                 "gpt-6-astra",
                 "gpt-6-sol",
                 "gpt-6-luna",
+                "gpt-6.3-astra",
                 "gpt-6.2-astra",
                 "gpt-6.2-sol",
                 "gpt-6.2-luna",

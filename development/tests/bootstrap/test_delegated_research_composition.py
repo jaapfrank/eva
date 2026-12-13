@@ -50,14 +50,14 @@ def test_core_and_worker_factories_have_identical_release_and_budget(monkeypatch
     assert "max_tool_calls" not in payload  # Rejected by the subscription endpoint.
     assert "maximaal 3 webacties" in payload["instructions"]
     assert worker_profile.maximum_tool_calls == 3
-    assert payload["model"] == "gpt-6.2-astra"
-    assert payload["reasoning"]["effort"] == "medium"
-    assert worker_profile.maximum_cost_usd_micros == 715_360
+    assert payload["model"] == "gpt-6.3-astra"
+    assert payload["reasoning"]["effort"] == "max"
+    assert worker_profile.maximum_cost_usd_micros == 572_288
     previous_hash = worker_model.research_configuration_sha256()
     worker_model._reasoning_effort = "high"
     assert worker_model.research_configuration_sha256() != previous_hash
-    worker_model._reasoning_effort = "medium"
-    assert worker_model._model=='gpt-6.2-astra' and worker_model._reasoning_effort=='medium'
+    worker_model._reasoning_effort = "max"
+    assert worker_model._model=='gpt-6.3-astra' and worker_model._reasoning_effort=='max'
     assert worker_model._research_timeout_seconds==60 and worker_profile.maximum_tool_calls==3
     assert worker_profile.maximum_input_tokens==65536 and worker_profile.maximum_output_tokens==1200
     for field in ['research_tenant_id','research_installation_id']:

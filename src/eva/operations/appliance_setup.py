@@ -867,7 +867,7 @@ class ApplianceSetupService:
             },
             "model": {
                 "mode": "codex",
-                "conversation_model": env_vals.get("EVA_CONVERSATION_MODEL", "gpt-6.2-astra"),
+                "conversation_model": env_vals.get("EVA_CONVERSATION_MODEL", "gpt-6.3-astra"),
                 "reasoning_effort": env_vals.get("EVA_CONVERSATION_REASONING_EFFORT", "low"),
                 "selected_api_id": None,
             },
@@ -2651,8 +2651,9 @@ class ApplianceSetupService:
                     str(self.runtime_root / "model-lease" / "auth.json"),
                 ),
                 "EVA_CONVERSATION_MODEL": (
-                    "gpt-6.2-astra"
-                    if state["model"].get("conversation_model") in {None, "", "gpt-6-astra"}
+                    "gpt-6.3-astra" if state["model"].get("mode", "codex") == "codex"
+                    and state["model"].get("conversation_model") in {None, "", "gpt-6-astra", "gpt-6.2-astra"}
+                    else "gpt-6.2-astra" if state["model"].get("conversation_model") in {None, "", "gpt-6-astra"}
                     else state["model"].get("conversation_model", "gpt-6.2-astra")
                 ),
                 "EVA_CONVERSATION_REASONING_EFFORT": state["model"].get("reasoning_effort", "low"),
@@ -2850,13 +2851,11 @@ class ApplianceSetupService:
         )
         env_vals.update(gw_env)
 
-        # Two-gear engine: smart & fast `gpt-6.2-sol` (`reasoning_effort=low`, ~4s) for foreground contact,
-        # tool selection & verified tool replies, paired with `gpt-6.2-astra` (`medium`) for deep multi-step work!
-        if state["model"].get("mode", "codex") == "codex" and env_vals.get("EVA_CONVERSATION_MODEL") == "gpt-6.2-astra":
-            env_vals["EVA_CONVERSATION_CONTACT_MODEL"] = "gpt-6.2-sol"
+        if state["model"].get("mode", "codex") == "codex" and env_vals.get("EVA_CONVERSATION_MODEL") == "gpt-6.3-astra":
+            env_vals["EVA_CONVERSATION_CONTACT_MODEL"] = "gpt-6.3-astra"
             env_vals["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "low"
-            if env_vals.get("EVA_CONVERSATION_REASONING_EFFORT") not in {"medium", "high"}:
-                env_vals["EVA_CONVERSATION_REASONING_EFFORT"] = "medium"
+            if env_vals.get("EVA_CONVERSATION_REASONING_EFFORT") not in {"high", "xhigh", "max"}:
+                env_vals["EVA_CONVERSATION_REASONING_EFFORT"] = "high"
         elif state["model"].get("mode", "codex") == "codex" and env_vals.get("EVA_CONVERSATION_MODEL") == "gpt-6-astra":
             env_vals["EVA_CONVERSATION_CONTACT_MODEL"] = "gpt-6-sol"
             env_vals["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "none"

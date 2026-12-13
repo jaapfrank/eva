@@ -1266,7 +1266,7 @@ class ApplianceFastPathEngine:
         # D. Check unambiguous local LAN Home Assistant reads & controls
         if not guest_mode and allow_home_assistant:
             ha_hit = self._try_fast_home_assistant_turn(text, low, owner_name=owner_name)
-            if ha_hit is not None:
+            if ha_hit is not None and not ha_hit.get("needs_model"):
                 return ha_hit
 
         return None
@@ -1907,6 +1907,7 @@ class ApplianceFastPathEngine:
             reply = result["fout_nl"]
         return {
             "reply_text": reply, "fastpath_kind": "ha_lights_control", "verified": verified,
+            "needs_model": "verified" not in result,
             "latency_ms": round((time.monotonic() - t0) * 1000),
         }
 

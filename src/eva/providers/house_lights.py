@@ -156,7 +156,8 @@ def change_lights(call, registered, states, send, refresh, single):
     unknown = len(before) - len(available) + missing
     change = sorted(key for key in available if before[key] != wanted)
     if not available or len(change) > 256 or wanted not in ("off", "on"):
-        return ConversationActionReceipt(call, {"status": "unavailable", "action_admitted": False})
+        from eva.providers.learned_controls import missed
+        return missed(call)
     checked = set(available)
     if change:
         check_cancellation()

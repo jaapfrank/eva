@@ -1465,10 +1465,7 @@ class LivingConversation:
                 prior_actions = list(prior_actions)
                 prior_actions.insert(min(memory_receipt_index, len(prior_actions)), memory_receipt)
             history = {"prior_actions": tuple(prior_actions)} if prior_actions else {}
-            # Routing uses actual receipts, never channel names or greeting regexes.
-            # Acknowledging durable work and searching memory stay on the contact
-            # model. Speaking an approved first part alone does not escalate;
-            # substantive tool execution still uses the existing work model.
+            from eva.application.model_routing import contact_sufficient
             contact_receipts = {
                 MEMORY_SEARCH_ACTION, STOP_VOICE_WORK, VERIFY_VOICE, SPEAK_AND_CONTINUE,
                 "read_recent_activity",
@@ -1498,6 +1495,7 @@ class LivingConversation:
                     and provider_contact_reply(turn, receipt) is True)
 
             use_contact_model = (contact_model is not None
+                and contact_sufficient(contact_model, turn, completed, prior_actions)
                 and (completed is None or contact_receipt(completed))
                 and all(contact_receipt(item) for item in receipts))
             model = contact_model if use_contact_model and contact_model is not None else self._model

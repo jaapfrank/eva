@@ -371,6 +371,10 @@ class _TaskModel:
             "Wijzig of installeer geen draaiende component via andere tools. Beschrijf "
             "verwachte winst als hypothese zolang er geen meting is; tekstcontroles bewijzen "
             "geen algemene functionele kwaliteit. Geef de echte vindplaats en beperkingen terug.",
+            "Ontbreekt directe bediening, voer de gevraagde taak nu uit met de toegestane tools. "
+            "Als een alternatief aantoonbaar werkte en herbruikbaar is, leg de gecontroleerde "
+            "werkwijze binnen dezelfde opdracht vast met de bestaande proceduretools. Herhaal "
+            "geen effecten om te oefenen. Bewaar geen toegang of persoonlijke taakinhoud. "
             "Bij een opdracht om een vaardigheid te leren: raadpleeg de relevante documentatie "
             "met beschikbare tools en pas de aanpak toe binnen de opdracht en het bestaande "
             "mandaat. Bewaar een bruikbare werkwijze met save_workspace_document en registreer "
