@@ -25,7 +25,8 @@ def test_failure_delivery_reuses_report_and_respects_stop(error_code):
     notice = delivery_outcome(work)
     assert isinstance(notice, WorkFailureNotice) and notice.state == "failed"
     assert notice.output.endswith("Saved draft.")
-    assert "niet om dit af te maken" in notice.output
+    assert "Het lukte me niet" not in notice.output
+    assert ("Nog open." if error_code == "incomplete_work" else "limiet") in notice.output
     assert work.result is None
     work.stop_requested_at = work.updated_at
     assert delivery_outcome(work) is None
@@ -46,7 +47,7 @@ def test_automatic_failure_return_is_short_while_full_details_remain_saved(state
     if state == "ambiguous":
         assert "niet nog eens" in notice.output
     else:
-        assert "niet afgemaakt" in notice.output or "niet af" in notice.output
+        assert ("Nog open." if error_code == "incomplete_work" else "limiet") in notice.output
     assert work_failure_description("incomplete_work", report).endswith(report)
 
 
@@ -84,8 +85,20 @@ def test_long_incomplete_work_report_preserves_concise_human_reason_and_strips_w
     assert isinstance(notice, WorkFailureNotice)
     assert notice.state == "failed"
     assert len(notice.output) < 400
-    assert "Het is nog niet af:" in notice.output
+    assert "Nog open." in notice.output
     assert "https://github.com/settings/apps" in notice.output
     assert "Ik liep vast bij het uitvoeren" not in notice.output
     assert "work:" not in notice.output
     assert report not in notice.output
+
+
+def test_short_report_gives_next_step_without_identifiers_or_claiming_success():
+    work = SimpleNamespace(state="failed", error_code="incomplete_work",
+        failure_report="Het concept staat klaar. Voor verzending ontbreekt het adres. work:internal-id",
+        title="Brief work:internal-id", stop_requested_at=None, result=None,
+        updated_at=datetime(2026, 12, 1, tzinfo=UTC),
+        spec=SimpleNamespace(work_id="work:internal-id", sha256="d"*64))
+    notice = delivery_outcome(work)
+    assert notice.state == "failed" and work.result is None
+    assert "adres" in notice.output and "Nog open." in notice.output
+    assert "internal-id" not in notice.output
