@@ -213,6 +213,14 @@ jobs:
             development/tests/application/test_spoken_house_lights.py \
             development/tests/application/test_action_rejection.py \
             development/tests/application/test_foreground_read_alternatives.py \
+            development/tests/application/test_delegated_connector_repair.py \
+            development/tests/connectors/test_mcp_discovery.py \
+            development/tests/connectors/test_home_assistant_snapshot_continuation.py \
+            development/tests/operations/test_fast_light_delivery.py \
+            development/tests/application/test_initiative_source_feedback.py \
+            development/tests/bootstrap/test_work_failure_presentation.py \
+            development/tests/application/test_voice_preparation_flow.py \
+            development/tests/model/test_voice_presentation.py \
             development/tests/application/test_delegated_read_alternatives.py \
             development/tests/application/test_delegated_read_recovery.py \
             development/tests/application/test_eva_heartbeat_delivery.py \
