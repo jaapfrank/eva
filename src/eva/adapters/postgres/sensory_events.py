@@ -207,6 +207,31 @@ class PostgresSensoryEventStore:
                 datetime.fromtimestamp(0, tz=UTC)
             ).source_event_id.rsplit(":", 1)[0] + ":"
 
+    def _next_exchange_id(self, connection, scope, today: str, now: datetime) -> str | None:
+        """Under the owner advisory lock, allow one message and at most three looks."""
+        c, e = operational_checkpoints.c, operational_events.c
+        for slot in range(3):
+            key: dict[str, JsonValue] = {"private_exchange_day": today}
+            if slot:
+                key["after_silence"] = str(slot)
+            suffix = str(int(canonical_sha256(key), 16))
+            thread = self._decision_prefix + suffix
+            row = connection.execute(sa.select(c.phase, c.updated_at).where(
+                c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
+                c.thread_id == thread)).first()
+            if row is None:
+                return suffix
+            if row.phase != "will_decided" or now - row.updated_at < timedelta(hours=3):
+                return None
+            quiet = connection.execute(sa.select(e.thread_id).where(
+                e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
+                e.thread_id == thread, e.event_type == "WILL_DECIDED",
+                e.payload["data"]["disposition"].astext == "silence",
+                e.payload["data"]["expression"].astext.is_(None))).first()
+            if quiet is None:
+                return None
+        return None
+
     def schedule_context_review(self, *, now: datetime, source_outcomes: tuple[dict, ...] = ()) -> str:
         """Hourly opportunity or one new retained native completion; never catch up."""
         if not self._context_reviews_only:
@@ -365,13 +390,10 @@ class PostgresSensoryEventStore:
                 if (today is None or attention is not None
                         or latest is not None and now - reviewed_at < timedelta(hours=1)):
                     return "idle"
-                # One occasion per private owner and local day, including quiet
-                # decisions, restarts and cancellations. Skip even reading text
-                # once the durable occasion exists.
-                exchange_id = str(int(canonical_sha256({"private_exchange_day": today}), 16))
-                if connection.execute(sa.select(c.thread_id).where(
-                        c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
-                        c.thread_id == self._decision_prefix + exchange_id)).first() is not None:
+                # Keep the original day key across upgrades. Reconsider only
+                # after a recorded silence, never after a send or uncertain result.
+                exchange_id = self._next_exchange_id(connection, scope, today, now)
+                if exchange_id is None:
                     return "idle"
                 if not self.private_contact_allowed():
                     return "idle"

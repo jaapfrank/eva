@@ -506,3 +506,24 @@ def test_first_exchange_local_day_crossing_utc_midnight(opening, monkeypatch):
     assert state.run() == "silence"
     event = state.model.evaluate_sensory_event.call_args.args[0]
     assert event.payload["private_exchange_source"]["local_date"] == "2026-08-27"
+
+def test_new_exchange_after_silence_gets_a_bounded_new_opportunity(opening):
+    state = opening
+    seed(state.case, "early", seconds=1200)
+    state.tick()
+    assert state.run() == "silence"
+    state.now += timedelta(hours=3)
+    state.tick()
+    assert state.run() == "idle"  # the same conversation cannot wake Eva again
+    seed(state.case, "new", seconds=1200-3*3600)
+    state.now += timedelta(minutes=2)
+    state.tick()
+    assert state.run() == "silence"
+    assert state.model.evaluate_sensory_event.call_count == 2
+    latest = state.model.evaluate_sensory_event.call_args.kwargs["private_day_context"]
+    assert latest["sources"][0]["reply_text"].startswith("Synthetic answer new")
+    state.now += timedelta(hours=3)
+    seed(state.case, "evening", seconds=1200-6*3600)
+    state.tick()
+    assert state.run() == "silence"
+    assert state.model.evaluate_sensory_event.call_count == 3

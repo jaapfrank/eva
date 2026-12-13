@@ -303,10 +303,14 @@ def build_eva_heartbeat_bundle(
     # Coalesce wakeups only. The idle worker owns the durable source selection,
     # credentials and model work, never the serial transport/service thread.
     private_followup_tick = Event()
+    from eva.bootstrap.scene_confirmation import scene_hook
+    scene_check = scene_hook()
     house_hooks = _build_house_hooks(rt_root)
 
     def _on_house_tick(now: datetime) -> None:
         private_followup_tick.set()
+        if scene_check is not None:
+            scene_check(now)
         if house_hooks is not None:
             house_hooks(now)
 

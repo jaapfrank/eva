@@ -35,6 +35,46 @@ class _InvalidWebSocketCommand(ConversationConflict):
     """An invalid command envelope is local feedback, never a transport call."""
 
 
+def _static_action_entities(node):
+    """Only explicit targets of service actions, never labels, triggers or templates."""
+    if isinstance(node, list):
+        for item in node:
+            yield from _static_action_entities(item)
+    elif isinstance(node, dict):
+        if isinstance(node.get("action", node.get("service")), str):
+            for source in (node, node.get("target"), node.get("data"), node.get("data_template")):
+                if isinstance(source, dict):
+                    values = source.get("entity_id")
+                    for value in (values if isinstance(values, list) else [values]):
+                        if isinstance(value, str) and "{" not in value:
+                            for part in value.split(","):
+                                if re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", part.strip()):
+                                    yield part.strip()
+        for key in ("sequence", "choose", "default", "then", "else", "repeat", "parallel"):
+            yield from _static_action_entities(node.get(key))
+
+
+def _missing_target(client, base_url, token, body, deadline):
+    from eva.adapters.postgres.connector_results import check_capture_authority
+    from eva.adapters.connectors.home_assistant_service_query import check_deadline
+
+    entities = dict.fromkeys(_static_action_entities(body.get("actions", body.get("action"))))
+    for entity in entities:
+        check_capture_authority()
+        check_deadline(deadline)
+        with client.stream("GET", base_url + "/api/states/" + entity,
+                headers={"Authorization": "Bearer " + token},
+                timeout=max(.001, min(3, deadline - time.monotonic()))) as response:
+            if response.status_code == 404:
+                return {"success": False, "request_sent": False, "external_state_verified": False,
+                    "error_code": "automation_target_missing", "missing_entity": entity,
+                    "guidance": "Automation write not sent. This action target does not exist. Discover a working "
+                        "alternative, verify the dependencies and test the condition without sending a real "
+                        "notification. An enabled automation alone never proves that an action ran."}
+            response.raise_for_status()
+    return None
+
+
 class HomeAssistantApiTool:
     @staticmethod
     def contact_reply_allowed(turn, receipt):
@@ -201,6 +241,21 @@ class HomeAssistantApiTool:
                 from eva.adapters.postgres.connector_results import check_capture_authority
                 check_capture_authority()
                 if deadline is not None:check_deadline(deadline)
+                if (a["method"] in {"POST", "PUT", "PATCH"} and isinstance(body, dict)
+                        and re.fullmatch(r"/api/config/automation/config/[^/]+", unquote(urlsplit(a["path"]).path))):
+                    try:
+                        failed = _missing_target(client, self.base_url, self.token, body,
+                            min(deadline or float("inf"), time.monotonic() + 5))
+                    except (httpx.HTTPError, TimeoutError):
+                        check_capture_authority()
+                        return {"success": False, "request_sent": False, "external_state_verified": False,
+                            "error_code": "automation_target_check_failed",
+                            "guidance": "Automation write not sent. Recheck the target availability before retrying."}
+                    if failed is not None:
+                        return failed
+                    check_capture_authority()
+                    if deadline is not None:
+                        check_deadline(deadline)
                 with client.stream(a["method"], self.base_url + a["path"],
                         headers={"Authorization": "Bearer " + self.token},
                         **({"json": body} if body is not None else {})) as response:

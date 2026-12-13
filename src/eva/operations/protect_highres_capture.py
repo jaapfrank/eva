@@ -286,6 +286,7 @@ def capture_protect_highres_frame(
     camera_hint: str,
     camera_entity_id: str = "",
     runtime_root: Path | None = None,
+    required_source: tuple[str, str] | None = None,
     min_width: int = 1280,
     ffmpeg_timeout_s: float = 6.0,
 ) -> tuple[bytes, str, str] | None:
@@ -314,6 +315,8 @@ def capture_protect_highres_frame(
         if svc.get("service_kind") != "unifi_protect" or not svc.get("has_credential"):
             continue
         sid = str(svc.get("service_id") or "")
+        if required_source is not None and required_source[0] != sid:
+            continue
         cfg = hub._load_service_cfg(sid)
         if not isinstance(cfg, dict):
             continue
@@ -327,7 +330,12 @@ def capture_protect_highres_frame(
         except Exception:
             continue
         cams = _list_protect_cameras_cached(hub, sid, cfg, dict(hdrs, Accept="application/json"), verify_tls=verify_tls)
-        cam = _match_protect_camera(cams, camera_hint=camera_hint, camera_entity_id=camera_entity_id)
+        if required_source is not None:
+            # Scheduled observation never falls back to a similarly named device.
+            matches = [c for c in cams if c.get("id") == required_source[1] and c.get("name") == camera_hint]
+            cam = matches[0] if len(matches) == 1 else None
+        else:
+            cam = _match_protect_camera(cams, camera_hint=camera_hint, camera_entity_id=camera_entity_id)
         if cam is None:
             continue
         cam_id = str(cam.get("id") or "").strip()
