@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import Mock
 
 import pytest
@@ -178,7 +179,7 @@ def opening(idle_lane, monkeypatch):
     return state
 
 
-def seed(case, name, *, reply_mode="reply", reply_delay=0, **kwargs):
+def seed(case, name, *, reply_mode: Literal["reply", "silent"] | None = "reply", reply_delay=0, **kwargs):
     doc = seed_source(case, name, **kwargs)
     if reply_mode is not None:
         turn = ConversationTurn(tenant_id=doc.tenant_id, installation_id=doc.installation_id,

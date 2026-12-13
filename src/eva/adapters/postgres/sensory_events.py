@@ -359,7 +359,9 @@ class PostgresSensoryEventStore:
             if (self.private_followups_only and not attention_due
                     and completion_source is None and feedback_source is None):
                 reader = self._private_exchange_reader
-                today = None if reader is None else reader.local_date(now)
+                if reader is None:
+                    return "idle"
+                today = reader.local_date(now)
                 if (today is None or attention is not None
                         or latest is not None and now - reviewed_at < timedelta(hours=1)):
                     return "idle"
@@ -415,7 +417,7 @@ class PostgresSensoryEventStore:
                 maintenance_id if maintenance_source is not None else
                 profile_source if profile_source is not None else str(window))
             thread_id = "sensory:" + source_id
-            payload = {"review_window": window}
+            payload: dict = {"review_window": window}
             if feedback_source is not None and not attention_due and completion_source is None:
                 payload["feedback_source"] = feedback_source
                 payload["review_cause"] = "owner_feedback"

@@ -687,7 +687,7 @@ class SensoryDecisionWorker:
                     search_context = _bounded_private_memory_search_context(expanded, query_text)
                     return deepcopy(search_context)
 
-            day_context = None
+            day_context: dict[str, Any] | None = None
             if (context_review and not household_review and event.source == "initiative-review"
                     and (exchange_review or self._private_day_context_reader is not None)):
                 if exchange_review:
@@ -697,7 +697,7 @@ class SensoryDecisionWorker:
                         if callable(cancel_attention) and cancel_attention(claim, now=self._current_time(now)):
                             return "cancelled"
                         raise RuntimeError("private exchange unavailable before dispatch")
-                else:
+                elif self._private_day_context_reader is not None:
                     day_context = self._private_day_context_reader(now=self._current_time(now))
                 self._context_review_authorizer()
                 if callable(cancel_attention) and cancel_attention(claim, now=self._current_time(now)):
