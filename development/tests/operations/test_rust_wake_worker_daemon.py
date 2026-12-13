@@ -241,3 +241,24 @@ def test_direct_rust_prefix_never_submits_partial_words_or_near_names(tmp_path, 
         assert daemon.check_pcm16_b64(clip, prefix=True)["detected"] is False
     finally:
         daemon.close()
+
+
+def test_wake_handles_clipped_dutch_greeting_without_guessing_an_action(tmp_path, monkeypatch):
+    daemon = LocalDutchWakeWordDaemon(tmp_path)
+    clip = base64.b64encode(struct.pack("<24000h", *([4600, -4600] * 12000))).decode()
+    hit = {"ok": True, "detected": True, "vad": True, "keyword_id": "hey_ava"}
+    texts = ["Hij Eva, hoe laat is het?", "… Eva, hoe is het?", "hoe laat is het?",
+             "Zei je hey Eva?", "Ik heet Eva", "Hey even wachten", "Hey Emma", "Stop Eva"]
+    monkeypatch.setattr(daemon, "_proc", _FakeRustWorkerProc([hit]*len(texts)))
+    daemon._proc_is_rust = True
+    worker = _FakeRustWorkerProc([{"ok": True, "full_text": t, "acoustic_pair": True} for t in texts])
+    monkeypatch.setattr(daemon, "_stt_proc", worker)
+    daemon._stt_engine = "faster-whisper-cuda"
+    try:
+        replies = [daemon.check_pcm16_b64(clip) for _ in texts]
+        assert [x["detected"] for x in replies] == [True]*3 + [False]*5
+        assert replies[0]["remainder_nl"] == "hoe laat is het?"
+        assert replies[1]["remainder_nl"] == "hoe is het?"
+        assert replies[2]["buffer_opening"] and not replies[2]["remainder_nl"]
+    finally:
+        daemon.close()

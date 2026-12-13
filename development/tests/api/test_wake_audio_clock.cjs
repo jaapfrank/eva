@@ -575,3 +575,33 @@ for (const early of [true,false]) {
     } else assert.equal(frames.length,0);
   });
 }
+
+test('empty wall STT forwards the accepted opening and correction only once', async () => {
+  const io=openingAudio(), signal=new AbortController().signal;
+  const cap=wakeTail(async()=>({ok:true,json:async()=>({ok:true,transcript:''})}));
+  cap.prepend(Array.from({length:31},()=>new Int16Array(320).fill(2700)));
+  cap.prepare('wall',signal,false);
+  pushFrames(cap,13,3900);
+  pushFrames(cap,15,0);
+  assert.equal(await cap.finish('wall',signal,io),null);
+  assert.equal(io.buffers.length,1);
+  assert.equal(io.buffers[0].length,44*320);
+  assert.ok(io.buffers[0][31*320] > io.buffers[0][0]);
+  assert.deepEqual(io.swaps,[io.tx,io.mic]);
+  await assert.rejects(cap.finish('wall',signal,io));
+});
+
+test('cancellation and rejected STT authorization cannot forward any audio', async () => {
+  for (const cancelled of [true,false]) {
+    const io=openingAudio(), ctrl=new AbortController();
+    const cap=wakeTail(async()=>{
+      if (cancelled) ctrl.abort();
+      return {ok:cancelled,json:async()=>({ok:true,transcript:''})};
+    });
+    cap.prepare('wall',ctrl.signal,false);
+    pushFrames(cap,20,3900);
+    pushFrames(cap,15,0);
+    await assert.rejects(cap.finish('wall',ctrl.signal,io));
+    assert.deepEqual(io.swaps,[]);
+  }
+});

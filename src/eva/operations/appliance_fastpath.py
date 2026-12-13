@@ -59,7 +59,8 @@ def _dutch_opening(text: str, acoustic_pair: bool) -> tuple[bool, str, str]:
     """Only a sentence-initial greeting. Never add a guessed device command."""
     if _SLEEP_RE.search(text):
         return False, "", "sleep"
-    start = re.match(r"^(?:h[eéè]+y?|hei|hoi|hallo|hai|hi|ey)[\s,.:;!?-]+", text, re.I)
+    text = text.lstrip(" ….,!?«“\"-")
+    start = re.match(r"^(?:h[eéè]+y?|hei|hoi|hallo|hai|hij|hi|ey)[\s,.:;!?-]+", text, re.I)
     rest = text[start.end():] if start else ""
     if start and (name := re.match(r"^(?:eva|ewa|e[ -]va)\b[\s,!.:?-]*(.*)$", rest, re.I)):
         return True, name.group(1).strip(), "confirmed"
@@ -67,7 +68,8 @@ def _dutch_opening(text: str, acoustic_pair: bool) -> tuple[bool, str, str]:
         # Constrained recognition alone can turn unrelated names into Eva.
         phonetic = re.match(r"^(?:efa|efer|ever|eeva|ava|iva|éva)\b[\s,!.:?-]*(.*)$", rest, re.I)
         fused = re.match(r"^(?:heyeva|heva|heeva|heyva|héva)\b[\s,!.:?-]*(.*)$", text, re.I)
-        if hit := phonetic or fused:
+        clipped = re.match(r"^(?:eva|ewa|éva)\b[\s,!.:?-]*(.*)$", text, re.I)
+        if hit := phonetic or fused or clipped:
             return True, hit.group(1).strip(), "corroborated"
     return False, "", "empty" if not text else "name-miss" if start else "greeting-miss"
 
@@ -701,6 +703,7 @@ class LocalDutchWakeWordDaemon:
                 return {"ok": True, "detected": True, "engine": "rust-prefix",
                         "wake_phrase": "hé eva", "remainder_nl": "", "sleep_requested": False,
                         "latency_ms": latency_ms}
+            buffer_opening = False
             dutch_gpu = self._stt_engine == "faster-whisper-cuda"
             if ((not detected or dutch_gpu) and res.get("ok") and res.get("vad") is True
                     and not res.get("sleep_requested") and (language or "nl").split("-")[0].lower() == "nl"):
@@ -710,6 +713,17 @@ class LocalDutchWakeWordDaemon:
                 text = str(probe.get("transcript") or "").strip()
                 pair = bool(probe.get("acoustic_pair"))
                 found, words, reason = _dutch_opening(text, pair or detected)
+                # Keep the original keyword hit when a second acoustic check agrees,
+                # even if free-form transcription omitted the greeting. A quoted
+                # wake, another name, sleep or an explicit near miss never qualifies.
+                literal = res.get("keyword_id") in {"hey_eva", "he_eva", "hoi_eva", "hallo_eva"}
+                conflict = re.search(
+                    r"\b(?:even|geven|leven|zeven|emma|heet|zei|zeg|zei[dt]|zeggen|roep|noem)\b"
+                    r"|.+\b(?:hey|hé|hee|hoi|hallo)\s+eva\b", text, re.I)
+                if (dutch_gpu and not prefix and not found and detected and (pair or literal)
+                        and reason in {"empty", "greeting-miss"} and not conflict):
+                    found, words, reason = True, "", "corroborated"
+                    buffer_opening = True
                 # The English spotter also fires on "even" or a quoted greeting.
                 # A full Dutch decode can veto those without triggering a turn.
                 if dutch_gpu:
@@ -752,6 +766,7 @@ class LocalDutchWakeWordDaemon:
             return {
                 "ok": bool(res.get("ok", True)),
                 "detected": detected,
+                **({"buffer_opening": True} if buffer_opening and detected else {}),
                 "engine": str(res.get("engine") or getattr(self, "_engine_name", "rust-sherpa-kws-3.3m")),
                 "wake_phrase": str(res.get("wake_phrase") or "") if detected else "",
                 "remainder_nl": remainder,

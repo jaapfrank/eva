@@ -2097,9 +2097,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             if (!sent) $('eva-voice-status').textContent = '🟢 Ik luister…';
             return;
           }
-          const tail = await sess.postWakeCap.finish(wallClientId, sess.connectAbort.signal);
+          const backup = displayCall && sess.protocol === 'codex_v3' ? {
+            sender:sess.sender, mic:stream.getAudioTracks()[0], ctx:sharedWake ? wakeCtx : sess.speakerMon?.captureContext
+          } : null;
+          const tail = await sess.postWakeCap.finish(wallClientId, sess.connectAbort.signal, backup);
           if (wallLiveSession !== sess || dc.readyState !== 'open') return;
-          sess.initialPrompt = [sess.initialPrompt, tail].filter(Boolean).join(' ');
+          sess.initialPrompt = tail === null ? '' : [sess.initialPrompt, tail].filter(Boolean).join(' ');
           sess.userBuf = sess.initialPrompt;
         } catch (_err) {
           if (wallLiveSession === sess) stopWallLiveCall('Ik miste een deel van je zin. Zeg je het nog eens?');

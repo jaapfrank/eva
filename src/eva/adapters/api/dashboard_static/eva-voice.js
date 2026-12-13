@@ -276,10 +276,11 @@
         const d = res.ok && await res.json();
         // Older CPU-only installations should pay for at most one speculative check.
         if (clip.prefix && d?.engine?.startsWith('nl-local-')) prefixEnabled = false;
-        const complete = !clip.prefix || d?.engine === 'nl-gpu-confirmed' || d?.engine === 'rust-prefix';
+        const complete = !clip.prefix || d?.engine === 'nl-gpu-confirmed' ||
+          d?.engine === 'nl-gpu-corroborated' || d?.engine === 'rust-prefix';
         if (complete && d?.detected && !controller.signal.aborted && valid(clip)) {
           // A separate wake without a question must never elicit an invented reply.
-          if (clip.prefix) {
+          if (clip.prefix || d.buffer_opening) {
             // A partial decode may be wrong. Use it solely to open the peer.
             clip.tail.prefix = true;
             clip.tail.prepend(clip.speech);
@@ -361,6 +362,7 @@
     }
     function abort() {
       stopped = true;
+      direct = pending = null;
       opening = [];
       chunks.length = 0;
       settle();
@@ -370,7 +372,7 @@
         if (!stopped && !finishing) opening = frames;
       },
       prepare(clientId, signal, prefix) {
-        direct = {clientId, signal, prefix};
+        direct = {clientId, signal, prefix, original:opening};
         if (!prefix) opening = []; // Full wake-check already returned the spoken request.
         if (prefix && opening.length) voiced += opening.length;
         if (voiced >= 5 && quiet >= 15) decode(clientId, signal);
@@ -423,7 +425,7 @@
           abort();
         }
       },
-      async finish(clientId, signal) {
+      async finish(clientId, signal, backup) {
         if (finishing || stopped || signal.aborted) throw new Error('cancelled');
         finishing = true;
         try {
@@ -438,13 +440,21 @@
             if (voiced < 5) break;
             const submitted = voiced;
             const result = await decode(clientId, signal);
-            if (!result) throw new Error('transcription unavailable');
             if (stopped || signal.aborted) break;
             // Keep the uplink muted during recognition. A correction invalidates
             // the older transcript and is decoded together with the original.
             if (voiced !== submitted) continue;
-            const text = String(result.transcript || result.text || '').trim();
-            if (result.ok === false || !text) break;
+            const text = String(result?.transcript || result?.text || '').trim();
+            if (!result || result.ok === false) break;
+            if (!text) {
+              // No command has crossed the peer yet. Only this confirmed display
+              // opening may use the existing sender, never a partial transcript.
+              if (!direct || !backup || stopped || signal.aborted) break;
+              opening = direct.original;
+              finishing = false;
+              await this.forward(backup.sender, backup.mic, backup.ctx, signal);
+              return null;
+            }
             if (direct?.prefix) {
               // Preserve the entire question, never speak an incomplete wake transcript.
               return text.replace(/^(?:h[eéè]+y?|hei|hoi|hallo|hai|hij|hi|ey)[\s,.:;!?-]*(?:eva|ewa|éva|e[ -]va)\b[\s,!.:?-]*/i, '').trim();

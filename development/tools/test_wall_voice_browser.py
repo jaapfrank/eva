@@ -54,6 +54,18 @@ window.fetch=async (input,params)=>{
     const {offer_sdp}=JSON.parse(params.body), pc=new Original({iceServers:[]}), ctx=new AudioContext(), out=ctx.createMediaStreamDestination();
     const bytes=Uint8Array.from(atob(window.fixtureSpeech), byte=>byte.charCodeAt(0));
     const reply=await ctx.decodeAudioData(bytes.buffer);
+    if (fake.emptyTranscript) {
+      pc.ontrack=({track})=>{
+        const src=ctx.createMediaStreamSource(new MediaStream([track]));
+        const analyser=ctx.createAnalyser();
+        src.connect(analyser);
+        const samples=new Float32Array(512);
+        fake.meter=setInterval(()=>{
+          analyser.getFloatTimeDomainData(samples);
+          if(samples.some(x=>Math.abs(x)>0.015)) fake.voicedTicks++;
+        },20);
+      };
+    }
     await ctx.resume();
     const track=out.stream.getAudioTracks()[0];
     if(window.fake.streamless) pc.addTrack(track); else pc.addTrack(track,out.stream);
@@ -342,7 +354,12 @@ if __name__ == '__main__':
               AudioContext.prototype.createScriptProcessor=function(...args){
                 fake.processors++; return create.apply(this,args);
               };
-              RTCRtpSender.prototype.replaceTrack = () => {fake.other++;throw Error('replay');};
+              const swap=RTCRtpSender.prototype.replaceTrack;
+              RTCRtpSender.prototype.replaceTrack = async function(track) {
+                if (!fake.emptyTranscript) {fake.other++;throw Error('unnecessary replay');}
+                await swap.call(this,track);
+                fake.swaps++;fake.lastTrack=track;
+              };
               window.WebSocket=class {constructor(){fake.other++;throw Error("unexpected socket");}};
               const oldFetch = window.fetch;
               window.fetch = async (url, opts) => {
@@ -352,6 +369,7 @@ if __name__ == '__main__':
                 }
                 if (String(url).endsWith('/stt')) {
                   fake.blocks.push(atob(JSON.parse(opts.body).audio_pcm_b64).length);
+                  if(fake.emptyTranscript) return Response.json({ok:true,transcript:''});
                   return Response.json({ok:true,transcript:fake.blocks.length===1
                     ? 'Hé Eva, zet de lichten in de woonkamer uit' : 'hoe laat is het'});
                 }
@@ -374,6 +392,14 @@ if __name__ == '__main__':
             assert result[5]==['zet de lichten in de woonkamer uit','hoe laat is het'],result
             assert len(result[6])==2 and 72500<result[6][0]<83500 and result[6][1]>23000,result
             print('UniFi direct wake and tap',result,flush=True)
+            # Reproduce an accepted wake followed by a 2.68 s clip and an empty STT reply.
+            page.evaluate("fake.emptyTranscript=true;fake.swaps=0;fake.voicedTicks=0;fake.burst(2.38)")
+            page.wait_for_function("fake.swaps===2 && fake.lastTrack.enabled",timeout=9000)
+            page.wait_for_timeout(250)
+            result=page.evaluate("[fake.mics,fake.offers,fake.processors,fake.other,fake.prompts.length,fake.voicedTicks]")
+            assert result[:5]==[1,3,1,0,2] and 75<result[5]<145 and not errors,(result,errors)
+            print('UniFi empty transcript, one verified audio opening and live mic',result,flush=True)
+            page.evaluate('clearInterval(fake.meter);wallFixture.stop()')
             page.close()
 
             # Resuming while Android still owes the previous microphone must not revive the call.
