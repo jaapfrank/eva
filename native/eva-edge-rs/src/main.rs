@@ -9,6 +9,8 @@
 //!   4. `wake-worker`     — Native Rust/ONNX Silero VAD + 3.3M Zipformer KWS wake-word worker (#77).
 
 mod wake_worker;
+#[cfg(feature = "wall-rtc")]
+mod wall_rtc;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -44,6 +46,8 @@ fn main() {
         "owner-proxy" => cmd_owner_proxy(&args[2..]),
         "lease-publisher" => cmd_lease_publisher(&args[2..]),
         "wyoming-stt" => cmd_wyoming_stt(&args[2..]),
+        #[cfg(feature = "wall-rtc")]
+        "wall-rtc" => wall_rtc::run(),
         "wake-worker" => wake_worker::cmd_wake_worker(&args[2..]),
         "--version" | "-V" => {
             println!("eva-edge-rs {}", env!("CARGO_PKG_VERSION"));

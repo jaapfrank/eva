@@ -468,7 +468,7 @@ class ApplianceSetupService:
         if not dry_run_apply and lease_p.is_file():
             self._realtime_hub.warm_standby_async(lease_p)
         self._wake_daemon = LocalDutchWakeWordDaemon(
-            self.runtime_root, auto_warm=False
+            self.runtime_root, auto_warm=not dry_run_apply and bool(os.environ.get("EVA_WALL_WHISPER_MODEL"))
         )
         self._fastpath = ApplianceFastPathEngine(
             runtime_root=self.runtime_root,

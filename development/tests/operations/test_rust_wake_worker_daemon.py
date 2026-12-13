@@ -166,3 +166,59 @@ def test_dutch_opening_needs_corroboration_for_soundalikes() -> None:
         assert not _dutch_opening(negative, True)[0]
     assert _wake_prompt_echo("Zet de opties op een rij. Ik wil ermee verder.")
     assert not _wake_prompt_echo("Hoe is het ermee?")
+
+
+def test_warm_dutch_model_checks_rust_hits_and_misses_without_name_hint(tmp_path: Path, monkeypatch) -> None:
+    daemon = LocalDutchWakeWordDaemon(tmp_path)
+    clip = base64.b64encode(struct.pack("<24000h", *([4600, -4600] * 12000))).decode()
+    hit = {"ok": True, "detected": True, "vad": True, "remainder_nl": "ongecontroleerd"}
+    cases = ["Hei Eva, hoe laat is het?", "Zei je hé Eva?", "Hé, even wachten.", "Ik heet Eva.",
+             "Hey Emma", "Hoe laat is het?", "", "Hé Eva, stop Eva", "Hey Eva, doe het niet."]
+    replies_raw: list[dict[str, object]] = [{**hit, "detected": i > 0} for i in range(len(cases))]
+    monkeypatch.setattr(daemon, "_proc", _FakeRustWorkerProc(replies_raw))
+    daemon._proc_is_rust = True
+    worker = _FakeRustWorkerProc([{"ok": True, "full_text": text} for text in cases])
+    monkeypatch.setattr(daemon, "_stt_proc", worker)
+    daemon._stt_engine = "faster-whisper-cuda"
+    try:
+        replies = [daemon.check_pcm16_b64(clip) for _ in cases]
+        assert [x["detected"] for x in replies] == [True] + [False] * 7 + [True]
+        assert replies[0]["remainder_nl"] == "hoe laat is het?"
+        assert replies[-1]["remainder_nl"] == "doe het niet."
+        assert all(not x["remainder_nl"] for x in replies[1:-1])
+        assert all(not json.loads(x)["initial_prompt"].strip() for x in worker.stdin.getvalue().splitlines())
+    finally:
+        daemon.close()
+
+
+def test_gpu_model_is_opt_in_and_must_pass_inference_probe(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import sys
+
+    from eva.operations.appliance_fastpath import _VOSK_WORKER_SCRIPT
+
+    calls = []
+
+    def load(model, **kwargs):
+        calls.append((model, kwargs))
+        def decode(*args, **kw):
+            raise RuntimeError("no compatible GPU library")
+        return SimpleNamespace(transcribe=decode)
+
+    (tmp_path / "model.bin").touch()
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=load))
+    monkeypatch.setitem(sys.modules, "numpy", SimpleNamespace(zeros=lambda *a, **k: [], float32=float))
+    monkeypatch.setattr(sys, "argv", ["worker", "", str(tmp_path)])
+    setup = _VOSK_WORKER_SCRIPT.split("# Optional Dutch pronunciation check")[0]
+    for enable in (False, True):
+        calls.clear()
+        if enable:
+            monkeypatch.setenv("EVA_WALL_WHISPER_MODEL", str(tmp_path))
+        else:
+            monkeypatch.delenv("EVA_WALL_WHISPER_MODEL", raising=False)
+        scope = {}
+        exec(setup, scope)
+        assert [kw["device"] for _, kw in calls] == (["cuda", "cpu"] if enable else ["cpu"])
+        assert scope["engine_name"] == "faster-whisper-base"
+        if enable:
+            assert calls[0][1]["local_files_only"] is True

@@ -13,3 +13,28 @@ sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[package.metadata.appliance]
+wall-rtc-sha256 = "32fdd6e2977c4107fcac44005701330d01db172021b1296b921b259a329fbf46"
+
+[features]
+default = ["wall-rtc"]
+wall-rtc = ["dep:audiopus_sys", "dep:webrtc", "dep:tokio", "dep:opus"]
+
+[dependencies.webrtc]
+version = "0.14.0"
+optional = true
+
+[dependencies.tokio]
+version = "1"
+features = ["macros", "rt-multi-thread", "sync", "time"]
+optional = true
+
+[dependencies.opus]
+version = "0.3.1"
+optional = true
+
+[dependencies.audiopus_sys]
+version = "0.2.2"
+features = ["static"]
+optional = true

@@ -1781,11 +1781,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
-  async function enqueueClauseSpeech(reply, signal) {
+  async function enqueueClauseSpeech(reply) {
     let speech = sanitizeSpeechClause(reply);
     if (speech) {
       evaSpeaking = true;
-      while (speech && evaSpeaking && !signal?.aborted) {
+      while (speech && evaSpeaking) {
         let cut = speech.length;
         if (cut > 1300) {
           cut = speech.lastIndexOf(' ', 1300);
@@ -1795,7 +1795,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         speech = speech.slice(cut).trimStart();
         try {
           const audio = await fetchSpeechBlob(part);
-          if (evaSpeaking && !signal?.aborted) await playSpeechBlob(audio, part);
+          if (evaSpeaking) await playSpeechBlob(audio, part);
         } catch (_audio) { break; }
       }
     }
@@ -1921,7 +1921,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       showEvaReply('Microfoon is alleen beschikbaar via HTTPS (:8766) of de UniFi Display APK.'); return;
     }
     if (window.EvaDisplayNative || /EvaUnifiDisplay/i.test(navigator.userAgent || '')) {
-      if (initialPrompt && !wokenByVoice) return speakShortReply(initialPrompt);
+      if (initialPrompt && !wokenByVoice) return showEvaReply("Tik op de microfoon om je Live-stem te testen.");
       if (evaBusy || wallSuspended) return;
       const sharedWake = Boolean(wakeStream?.active && wakeNodes);
       const cap = wakeTail || window.takeEvaTap?.() || window.createEvaWakeTail();
@@ -1931,8 +1931,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       touchWallLiveActivity();
       $('eva-orb-btn').classList.add('active');
       return window.runEvaDisplayVoice(sess, {
-        clientId:wallClientId, show:showEvaReply, speak:enqueueClauseSpeech,
-        followUp:() => wakeEnabled && wakeStream?.active,
+        context:sharedWake ? wakeCtx : null,
         status:text => { $('eva-voice-status').textContent = text; },
         stop:text => { if (wallLiveSession === sess) stopWallLiveCall(text); }
       });

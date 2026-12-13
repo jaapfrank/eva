@@ -59,7 +59,7 @@ def _dutch_opening(text: str, acoustic_pair: bool) -> tuple[bool, str, str]:
     """Only a sentence-initial greeting. Never add a guessed device command."""
     if _SLEEP_RE.search(text):
         return False, "", "sleep"
-    start = re.match(r"^(?:h[eéè]+y?|hoi|hallo|hai|hey|hi|ey)[\s,.:;!?-]+", text, re.I)
+    start = re.match(r"^(?:h[eéè]+y?|hei|hoi|hallo|hai|hi|ey)[\s,.:;!?-]+", text, re.I)
     rest = text[start.end():] if start else ""
     if start and (name := re.match(r"^(?:eva|ewa|e[ -]va)\b[\s,!.:?-]*(.*)$", rest, re.I)):
         return True, name.group(1).strip(), "confirmed"
@@ -73,7 +73,7 @@ def _dutch_opening(text: str, acoustic_pair: bool) -> tuple[bool, str, str]:
 
 
 _WAKE_RE = re.compile(
-    r"(?:^|\b)(?:h[eéè]y?|hee|hij|hi|ey|ei|hoi|hallo|dag|lieve|luister|ok[eé])[\s,.:;-]+(?:eva|efa)\b[\s,!.:?-]*(.*)$",
+    r"(?:^|\b)(?:h[eéè]y?|hee|hei|hij|hi|ey|ei|hoi|hallo|dag|lieve|luister|ok[eé])[\s,.:;-]+(?:eva|efa)\b[\s,!.:?-]*(.*)$",
     re.IGNORECASE,
 )
 _SLEEP_RE = re.compile(
@@ -123,15 +123,28 @@ try:
 
     os.makedirs(whisper_dir or ".", exist_ok=True)
     threads = max(2, min(6, (os.cpu_count() or 4) // 2))
-    whisper_model = WhisperModel(
-        "base",
-        device="cpu",
-        compute_type="int8",
-        cpu_threads=threads,
-        download_root=whisper_dir or None,
-    )
+    # Optional local model. Probe a real decode: a visible CUDA device does
+    # not guarantee that the matching cuBLAS libraries are available.
+    gpu_dir = os.environ.get("EVA_WALL_WHISPER_MODEL", "")
+    if gpu_dir and os.path.isfile(os.path.join(gpu_dir, "model.bin")):
+        try:
+            whisper_model = WhisperModel(
+                gpu_dir, device="cuda", compute_type="float16", local_files_only=True,
+            )
+            list(whisper_model.transcribe(
+                _np.zeros(16000, dtype=_np.float32), language="nl",
+                temperature=0, beam_size=1, max_new_tokens=8,
+            )[0])
+            engine_name = "faster-whisper-cuda"
+        except Exception:
+            whisper_model = None
+    if whisper_model is None:
+        whisper_model = WhisperModel(
+            "base", device="cpu", compute_type="int8", cpu_threads=threads,
+            download_root=whisper_dir or None,
+        )
+        engine_name = "faster-whisper-base"
     np_mod = _np
-    engine_name = "faster-whisper-base"
 except Exception:
     whisper_model = None
 
@@ -226,7 +239,7 @@ for raw_line in sys.stdin:
                 max_new_tokens=160 if is_full_transcribe else 32,
                 vad_filter=False,
                 condition_on_previous_text=False,
-                initial_prompt=req_prompt,
+                initial_prompt=None if engine_name == "faster-whisper-cuda" else req_prompt,
             )
             parts = []
             for seg in segs:
@@ -336,6 +349,8 @@ class LocalDutchWakeWordDaemon:
         self._download_started = False
         self._last_used_mono = 0.0
         self._stt_last_used_mono = 0.0
+        self._stt_engine = ""
+        self._keep_stt_ready = auto_warm and bool(os.environ.get("EVA_WALL_WHISPER_MODEL"))
         self._reaper_running = False
         atexit.register(self.close)
         if auto_warm and os.name != "nt":
@@ -360,6 +375,8 @@ class LocalDutchWakeWordDaemon:
         time.sleep(1.5)
         with self._lock:
             self._ensure_worker_locked()
+            if self._keep_stt_ready:
+                self._ensure_stt_worker_locked()
 
     def close(self) -> None:
         with self._lock:
@@ -424,7 +441,8 @@ class LocalDutchWakeWordDaemon:
 
                         if self._stt_proc is not None and self._stt_proc.poll() is not None:
                             self._stt_proc = None
-                        elif self._stt_proc is not None and (now - self._stt_last_used_mono) >= self.STT_IDLE_REAP_SECONDS:
+                        elif (self._stt_proc is not None and not self._keep_stt_ready
+                              and (now - self._stt_last_used_mono) >= self.STT_IDLE_REAP_SECONDS):
                             stale_stt = self._stt_proc
                             self._stt_proc = None
 
@@ -563,6 +581,9 @@ class LocalDutchWakeWordDaemon:
         if proc is None:
             return None
         self._stt_proc = proc
+        self._stt_engine = _engine
+        if self._keep_stt_ready:
+            print(f"Eva local speech ready engine={_engine}", flush=True)
         self._ensure_reaper_locked()
         return proc
 
@@ -580,6 +601,7 @@ class LocalDutchWakeWordDaemon:
         return {
             "offline_model_ready": model_present,
             "engine": getattr(self, "_engine_name", default_engine),
+            "transcriber": self._stt_engine if self._stt_proc is not None else "",
             "wake_phrases": ["Hé Eva", "Hey Eva", "Hoi Eva", "Hallo Eva"],
         }
 
@@ -670,19 +692,25 @@ class LocalDutchWakeWordDaemon:
         if "detected" in res:
             detected = bool(res.get("detected"))
             remainder = str(res.get("remainder_nl") or "").strip()
-            if (not detected and res.get("ok") and res.get("vad") is True
+            dutch_gpu = self._stt_engine == "faster-whisper-cuda"
+            if ((not detected or dutch_gpu) and res.get("ok") and res.get("vad") is True
                     and not res.get("sleep_requested") and (language or "nl").split("-")[0].lower() == "nl"):
                 # The English keyword spotter can miss a clearly spoken Dutch greeting.
                 # Never prime this independent decoder with the name it must verify.
                 probe = self.transcribe_pcm16_b64(clean_b64, neutral=True)
                 text = str(probe.get("transcript") or "").strip()
                 pair = bool(probe.get("acoustic_pair"))
-                found, words, reason = _dutch_opening(text, pair)
+                found, words, reason = _dutch_opening(text, pair or detected)
+                # The English spotter also fires on "even" or a quoted greeting.
+                # A full Dutch decode can veto those without triggering a turn.
+                if dutch_gpu:
+                    detected, remainder = False, ""
+                backend = "gpu" if dutch_gpu else "local"
                 if probe.get("ok") and found:
-                    res = dict(res, engine=f"nl-local-{reason}", wake_phrase="hé eva")
+                    res = dict(res, engine=f"nl-{backend}-{reason}", wake_phrase="hé eva")
                     detected, remainder = True, words
                 else:
-                    res = dict(res, engine=f"nl-local-{reason}" + ("-pair" if pair else ""))
+                    res = dict(res, engine=f"nl-{backend}-{reason}" + ("-pair" if pair else ""))
                 latency_ms = round((time.monotonic() - t0) * 1000)
             elif detected and not remainder:
                 kw_end_ms = int(res.get("keyword_end_ms") or 0)

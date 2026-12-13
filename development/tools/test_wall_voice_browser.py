@@ -340,20 +340,28 @@ if __name__ == '__main__':
                 const osc=ctx.createOscillator(); osc.connect(output);
                 osc.start(); osc.stop(ctx.currentTime+0.52);
               };
-              fake.pcm=[]; fake.played=0;
-              document.addEventListener('ended', () => fake.played++, true);
+              fake.pcm=[]; fake.sockets=0; fake.closed=0; fake.otherVoice=0;
+              window.WebSocket=class {
+                constructor(url) {
+                  if(!url.endsWith("/wall-live")) throw Error("unexpected socket");
+                  fake.sockets++; this.readyState=1; this.bufferedAmount=0;
+                  setTimeout(()=>{if(this.readyState===1) {this.onopen?.(); this.onmessage({data:'{"event":"ready"}'});}}, 90);
+                }
+                send(block) {
+                  if(this.readyState!==1) throw Error("late audio");
+                  const active = new Int16Array(block).filter(x=>Math.abs(x)>500).length;
+                  if(active) {
+                    if(!this.active) {fake.pcm.push(0);this.active=true;}
+                    this.silent=0;
+                    fake.pcm[fake.pcm.length-1]+=active;
+                  } else if (++this.silent>6) this.active=false;
+                }
+                close() {this.readyState=3; fake.closed++;}
+              };
               const oldFetch = window.fetch;
               window.fetch = async (url, opts) => {
                 if (String(url).endsWith('/wake-check')) return Response.json({detected:true,remainder_nl:'hoe laat is het'});
-                if (String(url).endsWith('/wall-voice')) {
-                  const body=JSON.parse(opts.body);
-                  fake.pcm.push([body.opening,atob(body.audio_pcm_b64).length]);
-                  return Response.json({ok:true, reply_text:'Het is twaalf uur.'});
-                }
-                if (String(url).endsWith('/speech')) {
-                  const audio=Uint8Array.from(atob(window.fixtureSpeech), byte=>byte.charCodeAt(0));
-                  return new Response(audio, {headers:{'Content-Type':'audio/wav'}});
-                }
+                if (/\/(wall-voice|speech|stt|webrtc)$/.test(String(url))) fake.otherVoice++;
                 return oldFetch(url,opts);
               };
             """)
@@ -362,20 +370,19 @@ if __name__ == '__main__':
             page.wait_for_function("() => document.getElementById('wake-toggle-btn').classList.contains('on')")
             def burst_and_wait(n):
                 page.evaluate("fake.burst()")
-                page.wait_for_function(f"fake.pcm.length === {n}", timeout=5000)
-                page.wait_for_function("document.getElementById('eva-voice-status').textContent.includes('nog even')",timeout=12000)
+                page.wait_for_function(f"fake.pcm.length === {n} && fake.pcm[{n}-1]>7400", timeout=5000)
+                page.wait_for_timeout(420)
             burst_and_wait(1)
             burst_and_wait(2)
+            assert page.evaluate("fake.sockets") == 1
             page.locator('#eva-orb-btn').click()
             page.locator('#eva-orb-btn').click()
             burst_and_wait(3)
-            page.evaluate("fake.burst()")
-            page.wait_for_timeout(230)
             page.evaluate("pauseEvaWallAudio()")
             page.wait_for_timeout(600)
-            result=page.evaluate("[fake.mics,fake.offers,fake.pcm,fake.source.active]")
-            assert result[:2]==[1,0] and not result[3] and not errors,(result,errors)
-            assert [v[0] for v in result[2]]==[True,False,False] and all(v[1]>11500 for v in result[2]),result
+            result=page.evaluate("[fake.mics,fake.offers,fake.sockets,fake.closed,fake.source.active,fake.otherVoice,fake.pcm]")
+            assert result[:6]==[1,0,2,2,False,0] and not errors,(result,errors)
+            assert len(result[6])==3 and all(7400<v<9500 for v in result[6]),result
             print('UniFi wake, follow-up, tap and cancel',result,flush=True)
             page.close()
 
