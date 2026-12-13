@@ -530,3 +530,38 @@ test('a late correction stays on the same sender and a silent opening sends noth
   assert.deepEqual(io.swaps,[io.tx,io.mic]);
   assert.deepEqual(io.buffers.map(b=>b.length),[18*320,10*320]);
 });
+
+for (const early of [true,false]) {
+  test('UniFi verifies during speech and forwards every frame once, early=' + early, async () => {
+    const window={EvaDisplayNative:{}}, requests=[], frames=[];
+    let active=null, calls=0;
+    vm.runInNewContext(sentinel, {
+      window, AbortController, setTimeout, clearTimeout, btoa:s=>Buffer.from(s,'binary').toString('base64'),
+      fetch: async (_,opts) => {
+        requests.push(JSON.parse(opts.body).audio_pcm_b64);
+        return {ok:true,json:async()=>({detected:true,engine:'nl-gpu-confirmed',
+          remainder_nl: early || requests.length > 1 ? 'hoe laat' : ''})};
+      },
+    });
+    const nodes=await window.createEvaWakeSentinel({
+      ctx:{sampleRate:16000,createMediaStreamSource:graphNode,createBiquadFilter:graphNode,
+        createGain:graphNode,createScriptProcessor:graphNode},stream:{},
+      ...window.createEvaWakeVerifier({
+        current:()=>true, generation:()=>1, session:()=>active, blocked:()=>false, idle(){},
+        trigger(_,cap){calls++;active={postWakeCap:cap};cap.pipe(data=>frames.push(...new Int16Array(data)));},
+      }),
+    });
+    const feed=(n,v)=>nodes.proc.onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array(320*n).fill(v)}});
+    feed(20,0);feed(65,.1);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(requests.length,1);
+    assert.equal(calls,Number(early));
+    feed(40,.2);feed(20,0);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(calls,1);
+    assert.equal(requests.length,early ? 1 : 2);
+    assert.equal(frames.filter(x=>x>0).length,105*320);
+    assert.equal(frames[0],3276);
+    assert.equal(frames[65*320],6553);
+  });
+}

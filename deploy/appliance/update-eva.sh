@@ -608,10 +608,10 @@ EOFCG
         CARGO_DIR="$(dirname "$CARGO_BIN")"
         mkdir -p /tmp/eva-cargo-target && chmod 1777 /tmp/eva-cargo-target
         if [ "$EVA_USER" != "root" ]; then
-          sudo -u "$EVA_USER" env OPUS_STATIC=1 OPUS_NO_PKG=1 PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR=/tmp/eva-cargo-target \
+          sudo -u "$EVA_USER" env CMAKE_POLICY_VERSION_MINIMUM=3.5 OPUS_STATIC=1 OPUS_NO_PKG=1 PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR=/tmp/eva-cargo-target \
             "$CARGO_BIN" build --release --workspace --locked --features wall-rtc --manifest-path "$EVA_REPO_DIR/native/Cargo.toml"
         else
-          env OPUS_STATIC=1 OPUS_NO_PKG=1 PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR=/tmp/eva-cargo-target \
+          env CMAKE_POLICY_VERSION_MINIMUM=3.5 OPUS_STATIC=1 OPUS_NO_PKG=1 PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR=/tmp/eva-cargo-target \
             "$CARGO_BIN" build --release --workspace --locked --features wall-rtc --manifest-path "$EVA_REPO_DIR/native/Cargo.toml"
         fi
         mkdir -p /usr/local/lib/eva2

@@ -54,7 +54,7 @@
     const PRE_ROLL_MAX_SAMPLES = 40000;  // 2.5 s circular ring buffer
 
     let inSpeech = false;
-    let speechChunks = [], leadFrames = 0;
+    let speechChunks = [], leadFrames = 0, prefixChecked = false;
     let speechSamples = 0;
     let speechActiveMs = 0;
     let silenceMs = 0;
@@ -114,6 +114,7 @@
           inSpeech = true;
           const pre = takeRecentPreRoll(6400); // 400 ms lead-in so first syllable never clips
           clearRing(); // A lead-in belongs to exactly one contiguous utterance.
+          prefixChecked = false;
           leadFrames = pre.chunks.length;
           speechChunks = pre.chunks;
           speechSamples = pre.total;
@@ -131,6 +132,15 @@
         speechSamples += pcm16.length;
       } else {
         pushRing(pcm16);
+      }
+
+      // Verify a prefix while the speaker continues. Keep the whole utterance
+      // for a normal second pass if the prefix was ambiguous or too short.
+      if (display && opts.onPrefix && inSpeech && !prefixChecked && !silenceMs &&
+          speechChunks.length - leadFrames >= 60 && speechActiveMs >= 380) {
+        prefixChecked = true;
+        opts.onPrefix(pcm16ChunksToBase64(speechChunks, speechSamples), PCM_RATE,
+                      speechChunks.slice(leadFrames));
       }
 
       // A brief hesitation between the name and the question should not
@@ -250,7 +260,7 @@
   // Check one clip at a time. Audio following each candidate stays private
   // until its own verified wake transfers the buffer to the live session.
   window.createEvaWakeVerifier = function (opts) {
-    let checking = null, pending = null;
+    let checking = null, pending = null, prefixEnabled = true;
     const blocked = () => !opts.current() || opts.blocked() || Boolean(opts.session());
     const valid = clip => !tap && !blocked() && !clip.cancelled && clip.generation === opts.generation();
     async function runCheck(clip) {
@@ -264,7 +274,10 @@
           body: JSON.stringify({ audio_pcm_b64: clip.b64, client_id: opts.clientId, src_sample_rate: clip.sr })
         });
         const d = res.ok && await res.json();
-        if (d?.detected && !controller.signal.aborted && valid(clip)) {
+        // Older CPU-only installations should pay for at most one speculative check.
+        if (clip.prefix && !d?.engine?.startsWith('nl-gpu-')) prefixEnabled = false;
+        const complete = !clip.prefix || (d?.engine === 'nl-gpu-confirmed' && d.remainder_nl);
+        if (complete && d?.detected && !controller.signal.aborted && valid(clip)) {
           // A separate wake without a question must never elicit an invented reply.
           if (d.remainder_nl && Array.isArray(clip.speech)) clip.tail.prepend(clip.speech);
           opts.trigger(d.remainder_nl || '', clip.tail);
@@ -303,6 +316,10 @@
         pending?.tail.push(frame, rms);
         return false;
       },
+      onPrefix(b64, sr, speech) {
+        if (!prefixEnabled || checking || pending || blocked() || tap) return;
+        runCheck({ b64, sr, speech, prefix:true, generation:opts.generation(), tail:window.createEvaWakeTail() });
+      },
       onUtterance(b64, sr, speech) {
         const clip = { b64, sr, speech, generation: opts.generation(), tail: window.createEvaWakeTail() };
         if (checking) { pending?.tail.abort(); pending = clip; }
@@ -325,7 +342,14 @@
     function play(data) {
       if (!data.byteLength || data.byteLength % 2 || data.byteLength > 5760) return;
       const pcm = new Int16Array(data);
-      if (pcm.some(sample => Math.abs(sample) > 400)) last = Date.now();
+      // RTP keeps running while Eva listens. Advance the clock through digital
+      // silence without allocating and connecting 50 Web Audio nodes a second.
+      if (next < ctx.currentTime + 0.006) next = ctx.currentTime + 0.16;
+      if (next > ctx.currentTime + 1.5) throw Error('slow playback');
+      let peak = 0;
+      for (const sample of pcm) peak = Math.max(peak, Math.abs(sample));
+      if (peak <= 2) { next += pcm.length / 24000; return; }
+      if (peak > 400) last = Date.now();
       const buf = ctx.createBuffer(1, pcm.length, 24000);
       const samples = buf.getChannelData(0);
       for (let i=0; i<pcm.length; i++) samples[i] = pcm[i]/32768;
@@ -334,8 +358,6 @@
       src.connect(ctx.destination);
       playing.add(src);
       src.onended = () => { playing.delete(src); src.disconnect(); };
-      if (next < ctx.currentTime + 0.006) next = ctx.currentTime + 0.16;
-      if (next > ctx.currentTime + 1.5) throw Error('slow playback');
       src.start(next);
       next += buf.duration;
     }
