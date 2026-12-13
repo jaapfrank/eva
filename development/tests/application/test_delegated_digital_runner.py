@@ -2449,6 +2449,12 @@ def test_worker_keeps_private_content_out_of_the_legacy_status_file(tmp_path, mo
         assert private_text not in raw
 
 
+def _validate_progress(call):
+    from eva.adapters.postgres.background_work_progress import progress_descriptor
+    from eva.application.schema_validation import validate_schema_value
+    validate_schema_value(call.arguments, progress_descriptor().input_schema, "work_progress")
+
+
 @pytest.mark.parametrize("mode", ["verified", "stuck", "skip_blocker", "duplicate", "unrelated"])
 def test_split_blocker_allows_only_a_fresh_scoped_check(monkeypatch, mode):
     from eva.contracts.base import JsonValue
@@ -2460,7 +2466,7 @@ def test_split_blocker_allows_only_a_fresh_scoped_check(monkeypatch, mode):
     tools.release.set()
     blocked: dict[str, JsonValue] = {"id": "install", "state": "blocked", "title": "Install", "evidence": "Physical visit needed"}
     plan = {"work_id": spec.work_id, "revision": 1, "steps": [
-        blocked, {"id": "inspect", "state": "pending", "title": "Check the room list"}]}
+        blocked, {"id": "inspect", "state": "pending", "title": "Check the room list", "evidence": ""}]}
     monkeypatch.setattr(module, "load_work_progress", lambda *args: plan)
     original_execute = tools.execute
     calls = []
@@ -2472,6 +2478,7 @@ def test_split_blocker_allows_only_a_fresh_scoped_check(monkeypatch, mode):
     def execute(turn, call, *, step_index):
         receipt = original_execute(turn, call, step_index=step_index)
         if call.name == "save_work_progress":
+            _validate_progress(call)
             plan.update(revision=2, steps=call.arguments["steps"])
         return receipt
 
@@ -2494,7 +2501,7 @@ def test_split_blocker_allows_only_a_fresh_scoped_check(monkeypatch, mode):
                     action = ConversationActionCall("save", "save_work_progress", {"steps": [
                         {**blocked, "state": "skipped"} if mode == "skip_blocker" else blocked,
                         {"id": "inspect", "title": "Check the room list", "state": "done",
-                         "evidence": "Room list checked"}]})
+                         "evidence": "Room list checked"}], "handoff": "Physical visit still needed"})
                 else:
                     assert not calls[-1]
             return ConversationModelResult(None if action else "A physical visit is still needed.",
@@ -2527,6 +2534,7 @@ def test_saved_blocker_can_be_resolved_inside_existing_attempt(monkeypatch):
     def execute(turn, call, *, step_index):
         receipt = original_execute(turn, call, step_index=step_index)
         if call.name == "save_work_progress":
+            _validate_progress(call)
             plan.update(revision=step_index+1, steps=call.arguments["steps"])
         return receipt
 
@@ -2538,12 +2546,14 @@ def test_saved_blocker_can_be_resolved_inside_existing_attempt(monkeypatch):
             action = None
             if last is None:
                 action = ConversationActionCall("block", "save_work_progress", {"steps": [
-                    {"state": "blocked", "id": "compare", "evidence": "First source offline"}]})
+                    {"state": "blocked", "id": "compare", "title": "Compare documents",
+                     "evidence": "First source offline"}], "handoff": "Check retained copies"})
             elif any("Je hebt een blokkade genoteerd" in line for line in kwargs["self_context"]):
                 action = ConversationActionCall("compare-copies", "use_connector_tool", {"operation": "compare_copies"})
             elif last.call.call_id == "compare-copies":
                 action = ConversationActionCall("finish", "save_work_progress", {"steps": [
-                    {"state": "done", "id": "compare", "evidence": "Compared both retained copies"}]})
+                    {"state": "done", "id": "compare", "title": "Compare documents",
+                     "evidence": "Compared both retained copies"}], "handoff": ""})
             return ConversationModelResult(None if action else "The retained documents agree.",
                 "controlled", action, usage=ConversationModelUsage.measured(
                     tool_calls=int(action is not None), input_tokens=30, output_tokens=10))

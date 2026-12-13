@@ -847,13 +847,13 @@
     "title": "Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen",
     "status": "in_progress",
     "doneWhen": "Een echte interne fout wordt zonder nieuwe eigenaaropdracht idempotent aan een blijvend hersteldoel gekoppeld, met oorspronkelijke bron, huidige release, privacy en status. Na daadwerkelijke registratie/uitvoering volgt één korte passende melding; herhaling bundelt bewijs in hetzelfde doel. Eva onderzoekt de oorzaak en maakt via de bestaande ontwikkeluitvoerder een kandidaat voor het werkelijk getroffen onderdeel, ook als dat nog geen historische componentproef was. Een gescheiden actuele beoordeling controleert oorspronkelijke fout en regressies; alleen bewezen verbetering gaat via de bestaande beheerde installatie met controle van huidig werk/configuratie, STOP, gegevensbehoud en herstelmogelijkheid. Pas controle van het oorspronkelijke gedrag op de werkelijk geïnstalleerde versie sluit het hersteldoel. Onzekere huis- of andere externe effecten worden niet herhaald; ontbrekende toegang, onzekere toepassing en mislukte reparaties blijven zichtbaar en krijgen passend begrensd vervolg. Een latere onafhankelijke fout of concrete verbeterkans gebruikt dezelfde route zonder handmatige Codex-kandidaat of nieuwe hostoverdracht per fout. Oorspronkelijke criteria en eerdere afrondingen blijven intact; volledige betrouwbaarheid of gezinsacceptatie wordt niet uit een beperkte proef afgeleid.",
-    "nextAction": "Vier concrete live productie- en kwaliteitsleveringen zijn op 15 november opgelost, onafhankelijk gereviewd (VERDICT: APPROVED), lockstep op eva2-managed-b-slot3 geïnstalleerd (core/worker 4 OCI-lagen, check_delegated_runtime_profiles compatible=true, F2.1 rel-f4d4b55de9093346-4c8e1ed17e1c65e9 intact) en live geverifieerd: (1) HoloStage :44711 local-owner proxy (e7105f3d) laat veilige top-level GET HTML-navigaties door met intacte mutatiebescherming; (2) volledige 3-paden spraakherstel (7cc4b0b6 + f429e31b) voor huishoudspeakers/HA-ingang 10.0.20.46:44714 (vernieuwde HouseholdVoicePolicy/v1, eva2-voice-ingress.service gebonden aan eva2-telegram.service en /rtc/v1), LiveKit-sessies zonder event-loop-starvation of metadata-weigering (sessie-opbouw ~1.1s, _ffi_queue cleanup) en Eva Pocket/PC-dashboard spraaktoelating (allow_owner_voice op telefoon Jaap, fail-closed urlsplit/stream-guards); (3) MCP-gatewayherstel en CPU-gezichtsextractie (87327b69: per-(execute, observe)-isolatie zodat gestopte legacy containers de 6 actieve workspace-tools niet blokkeren, gezonde eva2-mcp-gateway op 172.30.0.2 en local_face_cpu van >30s timeout naar 1.42s HTTP 200); en (4) E4.11 geheugenrestanten-classificatie en verwerkingsoverzicht-waarheid (6337f6bc: memory_chronology_cleanup.py + classify_memory_remnants.py, validate_historical_retain_prefix voorkomt vals-groene up_to_date op onopgeloste memory_needs_help, met behoud van STOP-/wis-/WorkSourceRetention-grenzen; live read-only slot3-controle bevestigt 84/84 valid:up_to_date tijdlijnen, 11/11 voltooide droombatches en 0 ongeldige of corrupte bronnen). Volg nu het volgende echte autonome hersteldoel én de lopende meerdaagse gezinswaarneming (F2.1/F2.2).",
+    "nextAction": "Volg bij nieuw gebruik of Eva na een blokkade een andere bron benut, het resultaat controleert en het één keer bij de juiste persoon aflevert. Beoordeel daarnaast wanneer een privévervolg echt iets toevoegt. De lokale installatie met #348 en #351 is technisch gecontroleerd. De volledige zelfstandige herstelcyclus blijft open.",
     "ownerActionRequired": false,
     "startedAt": "2026-11-06T14:59:35.338758+00:00",
     "executionStep": "Provide complete proven original import closure for the same independent assessment",
     "originalCriteriaPreserved": true,
     "fullCardCompleted": false,
-    "checkedAt": "2026-11-15T15:45:00+00:00",
+    "checkedAt": "2026-12-13T00:54:14+00:00",
     "completedOutcome": {
       "status": "completed",
       "built": true,
@@ -3675,8 +3675,8 @@
         "now": {
           "taskId": "E4.16",
           "title": "E4.16 · Dezelfde achtergrondfout autonoom herstellen",
-          "summary": "Oorspronkelijke afhankelijkheidsketen completeren na vastgelegde beoordelingsblokkade.",
-          "detail": "Eva heeft de onafhankelijke vervolgbeoordeling zelf gestart. Die stopte terecht: de oorspronkelijke code kon niet laden doordat onderliggende bronmodules ontbraken. De volledige oorspronkelijke afhankelijkheidsketen wordt nu gecontroleerd. Beide weigeringen en Eva’s kandidaat blijven behouden; er is geen geldig oordeel, installatie van de reparatie of hergebruik bewezen.",
+          "summary": "Een taak na een blokkade voortzetten en het resultaat controleren.",
+          "detail": "Volg bij nieuw gebruik of Eva na een blokkade een andere bron benut, het resultaat controleert en het één keer bij de juiste persoon aflevert. Beoordeel daarnaast wanneer een privévervolg echt iets toevoegt. De lokale installatie met #348 en #351 is technisch gecontroleerd. De volledige zelfstandige herstelcyclus blijft open.",
           "doneWhen": "Een echte interne fout wordt zonder nieuwe eigenaaropdracht idempotent aan een blijvend hersteldoel gekoppeld, met oorspronkelijke bron, huidige release, privacy en status. Na daadwerkelijke registratie/uitvoering volgt één korte passende melding; herhaling bundelt bewijs in hetzelfde doel. Eva onderzoekt de oorzaak en maakt via de bestaande ontwikkeluitvoerder een kandidaat voor het werkelijk getroffen onderdeel, ook als dat nog geen historische componentproef was. Een gescheiden actuele beoordeling controleert oorspronkelijke fout en regressies; alleen bewezen verbetering gaat via de bestaande beheerde installatie met controle van huidig werk/configuratie, STOP, gegevensbehoud en herstelmogelijkheid. Pas controle van het oorspronkelijke gedrag op de werkelijk geïnstalleerde versie sluit het hersteldoel. Onzekere huis- of andere externe effecten worden niet herhaald; ontbrekende toegang, onzekere toepassing en mislukte reparaties blijven zichtbaar en krijgen passend begrensd vervolg. Een latere onafhankelijke fout of concrete verbeterkans gebruikt dezelfde route zonder handmatige Codex-kandidaat of nieuwe hostoverdracht per fout. Oorspronkelijke criteria en eerdere afrondingen blijven intact; volledige betrouwbaarheid of gezinsacceptatie wordt niet uit een beperkte proef afgeleid.",
           "state": "Bezig · HoloStage :44711, 3-paden spraak, MCP-gateway & E4.11 geheugenoverzicht live hersteld; F2.1 actief",
           "checkedAt": "2026-11-15T15:45:00+00:00",
@@ -3719,15 +3719,15 @@
           {
             "name": "Persoonlijkheid",
             "state": "observed",
-            "label": "Door jou geaccepteerd · M3.3",
-            "result": "Warmte, eigen oordeel en stijl in gewoon gebruik: jouw acceptatie van 5 oktober blijft staan. Dit is de M3-scope; geen bewijs van algemene voorsprong.",
-            "remaining": "M3.3 en HUE1–4 behouden. Samenhangend dagelijks gebruik en finale gezinsacceptatie.",
+            "label": "Gewone gesprekken aangepast · oordeel in dagelijks gebruik open",
+            "result": "Warmte, eigen oordeel en stijl in gewoon gebruik: jouw acceptatie van 5 oktober blijft staan. Dit is de M3-scope; geen bewijs van algemene voorsprong. De nieuwe gespreksinstructies laten Eva bij een correctie voortbouwen op wat al klopt. Bij een bedankje kan een korte reactie volstaan (#339).",
+            "remaining": "De eerdere acceptatie gold voor M3.3. Herkenbaarheid, eigen oordeel en toon van deze versie vragen nog praktijkbewijs.",
             "evidencePaths": [
               "development/evidence/product/m3-personality-owner-accepted-20261005.json",
               "development/evidence/reassessment/e51-joint-installed-candidate-20261018.json",
               "development/evidence/reassessment/actual-autonomy-observation-20261018.json"
             ],
-            "checkedAt": "2026-10-13T12:00:00+02:00"
+            "checkedAt": "2026-12-13T00:54:14+00:00"
           },
           {
             "name": "Geheugen",
@@ -3766,9 +3766,9 @@
           {
             "name": "Eigen initiatief",
             "state": "incomplete",
-            "label": "Beoordelingsroute vrijgemaakt · gekoppeld aan Bio-Homeostatische Cortex",
-            "result": "De afgebroken privé- en huishoudbeoordelingen zijn gesloten via de officiële eigenaarroute (POST /internal/v1/dashboard/initiatives/review/abandon; unresolved_review=null op zowel private als household). De autonome beoordelingsroute is gekoppeld aan de 5D Bio-Homeostatische Bewustzijnskern (LivingEntityPulseEngine) en het geselecteerde abonnements-LLM (gemini_argon).",
-            "remaining": "Afgebroken beoordelingen gesloten via eigenaarroute (unresolved_review=null) en gekoppeld aan actief abonnements-LLM. Dagelijks passend initiatief en meerdaags nut blijven open.",
+            "label": "Eenmalig vervolg op een nieuw privégesprek lokaal geïnstalleerd",
+            "result": "De afgebroken privé- en huishoudbeoordelingen zijn gesloten via de officiële eigenaarroute (POST /internal/v1/dashboard/initiatives/review/abandon; unresolved_review=null op zowel private als household). De autonome beoordelingsroute is gekoppeld aan de 5D Bio-Homeostatische Bewustzijnskern (LivingEntityPulseEngine) en het geselecteerde abonnements-LLM (gemini_argon). De bestaande heartbeat kan na twintig minuten rust eenmaal per lokale dag kiezen tussen stilte en een eigen bijdrage. De controle gebruikt alleen de nieuwste bevoegde uitwisseling. De route is beproefd met nagebootste antwoorden en bezorging (#67, #348).",
+            "remaining": "Het eerste echte vervolg, de timing en het nut over meerdere dagen zijn nog open.",
             "evidencePaths": [
               "development/evidence/product/i1-private-contribution-readback-20261002.json",
               "development/evidence/product/i2-self-chosen-research-installed-20261005.json",
@@ -3788,14 +3788,14 @@
               "development/evidence/product/initiative-continuity-live-readback-20261107.json",
               "development/evidence/reassessment/e415-e416-unified-sandbox-20261113/completion-evidence.json"
             ],
-            "checkedAt": "2026-11-13T05:53:00+01:00"
+            "checkedAt": "2026-12-13T00:54:14+00:00"
           },
           {
             "name": "Zelfstandig werk",
             "state": "incomplete",
-            "label": "Werkend en geïnstalleerd · gezinsgebruik open",
-            "result": "De gewone HA/documentopdracht en het zelf maken, verbeteren en later hergebruiken van een hulpmiddel zijn bewezen en geïnstalleerd. Nu ook dezelfde digitale uitvoerder aangesloten voor eigen initiatieven; 224 gerichte controles groen. Oude fouten/verliezen blijven zichtbaar. De onafhankelijk beoordeelde hulpmiddeltoepassing is nu ook aangesloten voor de oorspronkelijke native initiatiefherkomst. Volledig opgeslagen resultaat nu werkelijk bij de oorspronkelijke Telegramvraag geleverd; bytes teruggelezen. Standaard geen bijlage. HUE6 technisch afgerond: agentvariant werkelijk beoordeeld; gelijkspel, dus referentie behouden en later gebruikt. Bestaande codewinst/toepassing/later gebruik behouden. E2.3: gesprekgebonden opdrachten met voortgang, beschikbare oorspronkelijke gespreksbron en opgeslagen resultaat zijn bedienbaar; stoppen/hervatten via bestaande dienst, volledig resultaat op verzoek. E4.5: één eigen codeverbetering onafhankelijk gemeten, automatisch toegepast en later in echte taakverwerking gebruikt; geen onbeperkte zelfwijzigingsclaim.",
-            "remaining": "Bediening en afgebakende onderhoudsfase technisch afgerond. Samenhangend dagelijks gezinsgebruik en jouw acceptatie blijven F2.1/F2.2.",
+            "label": "Een andere bron proberen en voortgang controleren · lokaal geïnstalleerd",
+            "result": "De gewone HA/documentopdracht en het zelf maken, verbeteren en later hergebruiken van een hulpmiddel zijn bewezen en geïnstalleerd. Nu ook dezelfde digitale uitvoerder aangesloten voor eigen initiatieven; 224 gerichte controles groen. Oude fouten/verliezen blijven zichtbaar. De onafhankelijk beoordeelde hulpmiddeltoepassing is nu ook aangesloten voor de oorspronkelijke native initiatiefherkomst. Volledig opgeslagen resultaat nu werkelijk bij de oorspronkelijke Telegramvraag geleverd; bytes teruggelezen. Standaard geen bijlage. HUE6 technisch afgerond: agentvariant werkelijk beoordeeld; gelijkspel, dus referentie behouden en later gebruikt. Bestaande codewinst/toepassing/later gebruik behouden. E2.3: gesprekgebonden opdrachten met voortgang, beschikbare oorspronkelijke gespreksbron en opgeslagen resultaat zijn bedienbaar; stoppen/hervatten via bestaande dienst, volledig resultaat op verzoek. E4.5: één eigen codeverbetering onafhankelijk gemeten, automatisch toegepast en later in echte taakverwerking gebruikt; geen onbeperkte zelfwijzigingsclaim. Na een blokkade kan Eva binnen de lopende opdracht een andere bron proberen. Een nieuwe voortgangsnotitie alleen bewijst geen resultaat. Een bezette luidspreker kan wachten, een gewijzigde bestemming stopt de overdracht (#342, #351).",
+            "remaining": "Bij nieuwe opdrachten meten hoeveel taken inhoudelijk slagen en hoeveel resultaten de juiste ontvanger bereiken. Gezinsacceptatie blijft open.",
             "evidencePaths": [
               "development/evidence/product/p2-published-results-20261006.json",
               "development/evidence/product/p2-provider-history-independent-result-20261006.json",
@@ -3833,7 +3833,7 @@
               "development/evidence/reassessment/e51-joint-installed-candidate-20261018.json",
               "development/evidence/reassessment/actual-autonomy-observation-20261018.json"
             ],
-            "checkedAt": "2026-10-16T12:49:32.967702+00:00"
+            "checkedAt": "2026-12-13T00:54:14+00:00"
           }
         ]
       },
@@ -3921,7 +3921,7 @@
           {
             "number": 4,
             "title": "Passend eigen initiatief afronden",
-            "state": "HUE5-bijdrage en later feedbackgebruik afgerond; algemeen dagelijks initiatief en aandacht/stilte nog open",
+            "state": "HUE5 en het latere feedbackgebruik zijn afgerond. Een eerste privévervolg is lokaal geïnstalleerd en met synthetische gesprekken getest. Dagelijks passend initiatief en meerdaags nut blijven open.",
             "doneWhen": "Eva kiest en voltooit nuttig werk, beoordeelt timing en leert aantoonbaar van de menselijke reactie.",
             "existingCards": [
               "AU-007",
@@ -10837,7 +10837,7 @@
             "activeOtherWorkPreserved": "E5.1 and currentWork remain owned by the ongoing core executor; no parallel primary task started."
           }
         },
-        "checkedAt": "2026-11-14T20:18:00+00:00",
+        "checkedAt": "2026-12-13T00:54:14+00:00",
         "voiceFluencyExecution": {
           "scopeOrigin": "voice-fluency-20261019",
           "taskIds": [
@@ -11285,7 +11285,7 @@
         {
           "number": 4,
           "title": "Passend eigen initiatief afronden",
-          "state": "HUE5-bijdrage en later feedbackgebruik afgerond; algemeen dagelijks initiatief en aandacht/stilte nog open",
+          "state": "HUE5 en het latere feedbackgebruik zijn afgerond. Een eerste privévervolg is lokaal geïnstalleerd en met synthetische gesprekken getest. Dagelijks passend initiatief en meerdaags nut blijven open.",
           "doneWhen": "Eva kiest en voltooit nuttig werk, beoordeelt timing en leert aantoonbaar van de menselijke reactie.",
           "existingCards": [
             "AU-007",
@@ -18201,7 +18201,7 @@
           "activeOtherWorkPreserved": "E5.1 and currentWork remain owned by the ongoing core executor; no parallel primary task started."
         }
       },
-      "checkedAt": "2026-11-14T20:18:00+00:00",
+      "checkedAt": "2026-12-13T00:54:14+00:00",
       "voiceFluencyExecution": {
         "scopeOrigin": "voice-fluency-20261019",
         "taskIds": [
