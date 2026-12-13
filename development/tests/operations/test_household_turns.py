@@ -326,3 +326,33 @@ def test_short_voice_action_uses_observed_name_and_preserves_receipt(tmp_path, m
     response = s.handle_living_turn({"channel": "Live Spraak", "client_id": "a",
                                      "text": "Stuur mijn weekoverzicht naar Telegram"})
     assert seen == ["Alex"] and response["verified"] is False
+
+
+def test_same_name_never_selects_someone_elses_telegram_or_pairing_role(tmp_path, monkeypatch):
+    s = _service(tmp_path)
+    people = [
+        {"display_name": "A", "status": "active", "member_id": "first", "role": "gezinshoofd"},
+        {"display_name": "a", "status": "active", "member_id": "other", "role": "gezin"},
+    ]
+    monkeypatch.setattr("eva.application.household_head_settings.HouseholdHeadSettings.status",
+                        lambda *a, **k: {"members": people})
+    sent = []
+
+    def build(self, **kw):
+        sent.append((kw["target_person"], kw["caller_member_id"], kw["caller_role"]))
+        return {"ok": True, "text_nl": "Overzicht.", "telegram_delivered": True}
+
+    monkeypatch.setattr("eva.operations.personal_briefing_daemon.PersonalBriefingService.build_and_deliver_briefing", build)
+    run = s._fastpath.try_fast_conversational_turn
+    text = "Stuur mijn weekoverzicht naar Telegram"
+    assert run(text, owner_name="A") is None
+    assert run(text, owner_name="A", speaker_member_id="missing") is None
+    assert not sent
+    observed = {"client_id": "a", "status": "household_voice_candidate",
+                "member_id": "other", "display_name": "A", "matched": True}
+    monkeypatch.setattr(s, "_recent_live_speaker_match", lambda **kw: dict(observed))
+    monkeypatch.setattr(s, "living_stage_snapshot", lambda **kw: {})
+    out = s.handle_living_turn({"text": text, "client_id": "a", "channel": "Live Spraak"})
+    assert out["verified"] and sent == [("other", "other", "gezin")]
+    assert s._fastpath._try_fast_headless_ha_pairing_turn(
+        "op de hue knop gedrukt", owner_name="A", speaker_member_id="other") is None

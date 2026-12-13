@@ -6848,6 +6848,7 @@ class ApplianceSetupService:
                     and passed_spk.get("status") == "household_voice_candidate" else None)
             fast_early = self._fastpath.try_fast_conversational_turn(
                 raw_text, owner_name=str(name or state["profile"].get("owner_name") or "Jaap"),
+                speaker_member_id=str((passed_spk or {}).get("member_id") or ""),
                 guest_mode=False,
                 allow_home_assistant=not model_selects_home_action,
             )
@@ -7332,6 +7333,7 @@ class ApplianceSetupService:
             prev_fp_req = (self._integration_hub().get_pending_connection() or {}).get("requested_at")
             fast_hit = self._fastpath.try_fast_conversational_turn(
                 raw_text, owner_name=speaker_nm,
+                speaker_member_id=str((speaker_match or {}).get("member_id") or ""),
                 guest_mode=bool(snap_now["household"].get("guest_mode_active", False)), allow_home_assistant=not model_selects_home_action,
             )
             if fast_hit is not None and fast_hit.get("reply_text"):
@@ -8896,6 +8898,7 @@ class ApplianceSetupService:
 
             fast_hit = self._fastpath.try_fast_conversational_turn(
                 raw_text, owner_name=speaker_nm_s,
+                speaker_member_id=str((sp_stream or {}).get("member_id") or ""),
                 guest_mode=bool(self._read_household_view().get("guest_mode_active", False)),
             )
             if fast_hit is not None and fast_hit.get("reply_text"):

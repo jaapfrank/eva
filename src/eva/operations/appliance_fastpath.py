@@ -1088,11 +1088,25 @@ class ApplianceFastPathEngine:
     # 2. Conversational Stage Fast-Path (`<250ms` for unambiguous turns)
     # ------------------------------------------------------------------
 
+    def _active_speaker(self, name: str, member_id: str) -> dict[str, Any] | None:
+        """A shared display name never selects a personal destination or an elevated role."""
+        from eva.application.household_head_settings import HouseholdHeadSettings
+
+        settings = HouseholdHeadSettings(self.runtime_root / "work" / "model-providers")
+        matches = [
+            m for m in settings.status().get("members", [])
+            if isinstance(m, dict) and m.get("status") == "active" and m.get("member_id")
+            and str(m.get("display_name") or "").strip().casefold() == name.strip().casefold()
+            and (not member_id or m["member_id"] == member_id)
+        ]
+        return matches[0] if len(matches) == 1 else None
+
     def try_fast_conversational_turn(
         self,
         raw_text: str,
         *,
         owner_name: str = "Jaap",
+        speaker_member_id: str = "",
         guest_mode: bool = False,
         allow_home_assistant: bool = True,
         current_task_id: str = "",
@@ -1191,17 +1205,7 @@ class ApplianceFastPathEngine:
                     else ("weer" if "weer" in low else "dagoverzicht")
                 )
             )
-            from eva.application.household_head_settings import HouseholdHeadSettings
-
-            hh_mems = [
-                m
-                for m in HouseholdHeadSettings(self.runtime_root / "work" / "model-providers").status().get("members", [])
-                if isinstance(m, dict) and m.get("status") == "active"
-            ]
-            c_mem = next(
-                (m for m in hh_mems if str(m.get("display_name") or "").strip().casefold() == owner_name.strip().casefold()),
-                None,
-            )
+            c_mem = self._active_speaker(owner_name, speaker_member_id)
             if c_mem is None or str(c_mem.get("role") or "") not in {"gezinshoofd", "gezin", "familie_extern"}:
                 return None
             c_mid = str(c_mem["member_id"])
@@ -1247,7 +1251,9 @@ class ApplianceFastPathEngine:
 
         # B2. Zero-UI Headless Home Assistant Discovery & 1-Voice Pairing (#195 — gezinshoofd only)
         if not guest_mode and allow_home_assistant:
-            ha_pair_hit = self._try_fast_headless_ha_pairing_turn(low, owner_name=owner_name)
+            ha_pair_hit = self._try_fast_headless_ha_pairing_turn(
+                low, owner_name=owner_name, speaker_member_id=speaker_member_id,
+            )
             if ha_pair_hit is not None:
                 return ha_pair_hit
 
@@ -1266,7 +1272,7 @@ class ApplianceFastPathEngine:
         return None
 
     def _try_fast_headless_ha_pairing_turn(
-        self, low: str, *, owner_name: str
+        self, low: str, *, owner_name: str, speaker_member_id: str = ""
     ) -> dict[str, Any] | None:
         """Drive Zero-UI Home Assistant Config Flow discovery & pairing locally (<150ms, gezinshoofd only)."""
         is_btn = bool(
@@ -1288,18 +1294,9 @@ class ApplianceFastPathEngine:
         )
         if not (is_btn or m_pair or is_disc):
             return None
-        from eva.application.household_head_settings import HouseholdHeadSettings
         from eva.operations.ha_headless_pairing import HeadlessHaPairingService
 
-        hh_mems = [
-            m
-            for m in HouseholdHeadSettings(self.runtime_root / "work" / "model-providers").status().get("members", [])
-            if isinstance(m, dict) and m.get("status") == "active"
-        ]
-        c_mem = next(
-            (m for m in hh_mems if str(m.get("display_name") or "").strip().casefold() == owner_name.strip().casefold()),
-            None,
-        )
+        c_mem = self._active_speaker(owner_name, speaker_member_id)
         if c_mem is None or str(c_mem.get("role") or "") != "gezinshoofd":
             return None
         t0 = time.monotonic()
