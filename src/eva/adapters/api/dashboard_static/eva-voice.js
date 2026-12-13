@@ -52,7 +52,7 @@
     const MIN_UTTERANCE_SAMPLES = 4800;  // 0.30 s @ 16 kHz
     const PRE_ROLL_MAX_SAMPLES = 40000;  // 2.5 s circular ring buffer
 
-    let inSpeech = false, localVote = null;
+    let inSpeech = false;
     let speechChunks = [];
     let speechSamples = 0;
     let speechActiveMs = 0;
@@ -87,7 +87,6 @@
     }
 
     function discardPausedAudio() {
-      localVote = null;
       inSpeech = false;
       speechChunks = [];
       speechSamples = 0;
@@ -107,7 +106,6 @@
       }
       const threshold = Math.max(0.015, noiseFloor * 2.8);
       if (rms > threshold) {
-        localVote = null;
         if (!inSpeech) {
           inSpeech = true;
           const pre = takeRecentPreRoll(6400); // 400 ms lead-in so first syllable never clips
@@ -130,11 +128,6 @@
         pushRing(pcm16);
       }
 
-      // Hide the native recognition cost inside the existing end-of-speech window.
-      if (inSpeech && silenceMs === 100 && speechActiveMs >= 160 && opts.dutch?.()
-          && window.EvaDisplayNative?.submitWake) {
-        localVote = localWakeVote(pcm16ChunksToBase64(speechChunks, speechSamples));
-      }
       if (inSpeech && (silenceMs >= SILENCE_CUTOFF_MS || speechSamples >= MAX_UTTERANCE_SAMPLES)) {
         const captured = speechChunks;
         const total = speechSamples;
@@ -146,8 +139,7 @@
         silenceMs = 0;
         if (total >= MIN_UTTERANCE_SAMPLES && activeMs >= 160) {
           onSpeechState('checking');
-          onUtterance(pcm16ChunksToBase64(captured, total), PCM_RATE, localVote);
-          localVote = null;
+          onUtterance(pcm16ChunksToBase64(captured, total), PCM_RATE);
         } else {
           onSpeechState('idle');
         }
@@ -247,24 +239,6 @@
     window.addEventListener('pagehide', cancel);
   };
 
-  // Optional native Dutch shortlist. The display never receives an identity
-  // or grants access. Missing, busy and old bridges fall through to Eva.
-  async function localWakeVote(pcm) {
-    const bridge = window.EvaDisplayNative;
-    if (!bridge?.submitWake || !bridge?.wakeResult) return 0;
-    try {
-      const id = bridge.submitWake(pcm);
-      if (!(id > 0)) return 0;
-      const until = performance.now() + 220;
-      while (performance.now() < until) {
-        const result = bridge.wakeResult(id);
-        if (result !== -1) return result;
-        await new Promise(resolve => setTimeout(resolve, 16));
-      }
-    } catch (_ignored) {}
-    return 0;
-  }
-
   // Check one clip at a time. Audio following each candidate stays private
   // until its own verified wake transfers the buffer to the live session.
   window.createEvaWakeVerifier = function (opts) {
@@ -276,11 +250,6 @@
       const controller = new AbortController();
       const deadline = setTimeout(() => controller.abort(), 6500);
       try {
-        if (clip.localVote) {
-          const vote = await clip.localVote;
-          if (!valid(clip) || vote === 2) return;
-          if (vote === 1) opts.candidate?.();
-        }
         const res = await fetch('/internal/v1/appliance/living/wake-check', {
           method: 'POST', credentials: 'same-origin', signal: controller.signal,
           headers: { 'Content-Type': 'application/json' },
@@ -322,9 +291,8 @@
         pending?.tail.push(frame, rms);
         return false;
       },
-      dutch: opts.dutch,
-      onUtterance(b64, sr, localVote) {
-        const clip = { b64, sr, localVote, generation: opts.generation(), tail: window.createEvaWakeTail() };
+      onUtterance(b64, sr) {
+        const clip = { b64, sr, generation: opts.generation(), tail: window.createEvaWakeTail() };
         if (checking) { pending?.tail.abort(); pending = clip; }
         else runCheck(clip);
       }
@@ -619,6 +587,9 @@
   let peakCurve = null;
 
   window.prepareEvaSpeechAudio = function prepareEvaSpeechAudio() {
+    // UniFi uses Android call volume. Keep the receiver on the native WebRTC
+    // clock instead of running a second stream through a WebAudio destination.
+    if (window.EvaDisplayNative) return null;
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!sharedWebRtcBoostCtx || sharedWebRtcBoostCtx.state === 'closed') {

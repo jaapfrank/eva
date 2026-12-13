@@ -62,7 +62,7 @@ import java.util.List;
  */
 public final class MainActivity extends Activity {
 
-    private static final String APP_VERSION = "2.3.0";
+    private static final String APP_VERSION = "2.3.1";
     private static final String PREFS_NAME = "eva_unifi_display_prefs";
     private static final String KEY_STAGE_URL = "stage_https_url";
     private static final int REQ_RECORD_AUDIO = 1001;
@@ -76,7 +76,6 @@ public final class MainActivity extends Activity {
     private volatile boolean trustedPage;
     private boolean microphoneGranted;
     private boolean reloadAfterPause;
-    private volatile DutchWake dutchWake;
     private final RendererRecoveryBudget rendererRecovery = new RendererRecoveryBudget();
     private EvaLanDiscovery discovery;
 
@@ -268,7 +267,6 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroying = true;
-        if (dutchWake != null) dutchWake.close();
         unregisterVolumeSyncObserver();
         mainHandler.removeCallbacksAndMessages(null);
         if (discovery != null) discovery.cancel();
@@ -383,7 +381,7 @@ public final class MainActivity extends Activity {
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         s.setUserAgentString(s.getUserAgentString() + " EvaUnifiDisplay/" + APP_VERSION);
 
-        wv.addJavascriptInterface(new EvaNativeBridge(wv), "EvaDisplayNative");
+        wv.addJavascriptInterface(new EvaNativeBridge(), "EvaDisplayNative");
 
         wv.setWebChromeClient(new WebChromeClient() {
             @Override
@@ -431,7 +429,6 @@ public final class MainActivity extends Activity {
                 super.onPageFinished(view, url);
                 if (destroying || view != webView) return;
                 trustedPage = DisplayOrigin.matches(getSavedStageUrl(), url);
-                if (trustedPage && dutchWake == null) dutchWake = new DutchWake(getApplicationContext());
                 CookieManager.getInstance().flush();
                 if (url != null && (url.startsWith("https://") || url.startsWith("http://"))) {
                     consecutiveLoadErrors = 0;
@@ -815,23 +812,6 @@ public final class MainActivity extends Activity {
      * and the upcoming Skylight/Burrow Wall Dashboard.
      */
     private final class EvaNativeBridge {
-        private final WebView owner;
-        EvaNativeBridge(WebView owner) { this.owner = owner; }
-
-        private boolean available() {
-            return !destroying && foreground && trustedPage && owner == webView && dutchWake != null;
-        }
-
-        @JavascriptInterface
-        public int submitWake(String pcm) {
-            return available() ? dutchWake.submit(pcm) : 0;
-        }
-
-        @JavascriptInterface
-        public int wakeResult(int ticket) {
-            return available() ? dutchWake.poll(ticket) : 0;
-        }
-
         @JavascriptInterface
         public String getAppVersion() {
             return APP_VERSION;

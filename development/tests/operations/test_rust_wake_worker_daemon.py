@@ -153,3 +153,16 @@ def test_native_miss_requires_independent_dutch_wake_at_start(tmp_path: Path) ->
         assert not any(req["initial_prompt"].strip() for req in requests)
     finally:
         daemon.close()
+
+
+def test_dutch_opening_needs_corroboration_for_soundalikes() -> None:
+    from eva.operations.appliance_fastpath import _dutch_opening, _wake_prompt_echo
+
+    assert _dutch_opening("Hey Ewa, hoe is het ermee?", False)[:2] == (True, "hoe is het ermee?")
+    assert _dutch_opening("Hee Efer!", True)[:2] == (True, "")
+    assert not _dutch_opening("Hee Efer!", False)[0]
+    assert _dutch_opening("Heeva, doe het niet", True)[:2] == (True, "doe het niet")
+    for negative in ["", "Hey even wachten", "Hey Emma", "Ik heet Eva", "Hé Efi", "Hé Eva, stop Eva"]:
+        assert not _dutch_opening(negative, True)[0]
+    assert _wake_prompt_echo("Zet de opties op een rij. Ik wil ermee verder.")
+    assert not _wake_prompt_echo("Hoe is het ermee?")

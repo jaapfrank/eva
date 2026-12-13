@@ -14,11 +14,4 @@ public class DisplayVoiceTest {
         assertFalse(DisplayOrigin.matches(saved, "https://user@eva.local:8766"));
         assertFalse(DisplayOrigin.matches(saved, null));
     }
-    @Test public void neverDropUncertainOrIncompleteSpeech() {
-        assertEquals(1, WakeVerdict.classify("hee", "eva", .42, .99, 1.1, false));
-        assertEquals(0, WakeVerdict.classify("ik", "eva", .99, .99, 1.1, true));
-        assertEquals(0, WakeVerdict.classify("hee", "eva", .42, .45, 1.1, true));
-        assertEquals(0, WakeVerdict.classify("even", "wachten", .98, .99, 1.3, false));
-        assertEquals(2, WakeVerdict.classify("even", "wachten", .98, .99, 1.3, true));
-    }
 }

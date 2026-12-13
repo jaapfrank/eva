@@ -4365,3 +4365,15 @@ def test_wizard_voice_assets_revalidate_without_reusing_changed_bytes(tmp_path, 
     assert changed.headers["etag"] != previous.headers["etag"]
     asset.unlink()
     assert lan.get(url, headers={"If-None-Match": "*"}).status_code == 404
+
+
+def test_display_discovery_reuses_only_an_existing_kiosk_session(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    with _paired_client(service) as client:
+        assert client.get("/pair", follow_redirects=False).status_code == 200
+        resume = client.get("/pair?kiosk=1", follow_redirects=False)
+        assert resume.status_code == 303
+        assert resume.headers["location"] == "/?kiosk=1#"
+        client.cookies.clear()
+        assert client.get("/pair?kiosk=1", follow_redirects=False).status_code == 200
+        assert client.get("/?kiosk=1").status_code == 401

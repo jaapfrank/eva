@@ -41,8 +41,8 @@ function graphNode() {
   return { connect() {}, gain: {}, frequency: {} };
 }
 
-async function newSentinel(rate, fallback = false, isPaused = () => false) {
-  const events = [], window = {};
+async function newSentinel(rate, fallback = false, isPaused = () => false, window = {}) {
+  const events = [];
   const ctx = {
     sampleRate: rate,
     createMediaStreamSource: graphNode, createBiquadFilter: graphNode, createGain: graphNode,
@@ -54,7 +54,7 @@ async function newSentinel(rate, fallback = false, isPaused = () => false) {
     btoa: binary => Buffer.from(binary, 'binary').toString('base64'),
   });
   const nodes = await window.createEvaWakeSentinel({
-    ctx, stream: {}, isPaused, onUtterance: (b64, sr) => events.push({pcm: Buffer.from(b64, 'base64'), sr}),
+    ctx, stream: {}, isPaused, dutch: () => true, onUtterance: (b64, sr) => events.push({pcm: Buffer.from(b64, 'base64'), sr}),
   });
   return {events, nodes};
 }
@@ -390,12 +390,12 @@ test('paused wake verifier drops late positive checks and discards queued audio'
   assert.equal(triggered, 0);
 });
 
-test('display evidence never authorizes a call and stale local votes cannot open a new session', async () => {
+test('only current server approval can open a call, even on legacy displays', async () => {
   const window = {};
   let calls = 0, trigger = 0, generation = 1, hints = 0;
   vm.runInNewContext(sentinel, {
     window, AbortController, setTimeout, clearTimeout,
-    fetch: async () => { calls++; return {ok:true, json:async () => ({detected:false})}; }
+    fetch: async () => { calls++; return {ok:true, json:async () => ({detected:calls === 3})}; }
   });
   const verifier = window.createEvaWakeVerifier({
     current: () => true, generation: () => generation, session: () => null,
@@ -408,5 +408,29 @@ test('display evidence never authorizes a call and stale local votes cannot open
   verifier.onUtterance('stale',16000,Promise.resolve(1));
   generation++;
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual([hints,calls,trigger], [1,1,0]);
+  assert.deepEqual([hints,calls,trigger], [0,3,0]);
+});
+
+test('2.3.0 never receives audio over the native bridge even during a mid-sentence pause', async () => {
+  let submissions = 0;
+  const legacy = {EvaDisplayNative: {submitWake() { submissions++; return 0; }, wakeResult() { return 0; }}};
+  const {events, nodes} = await newSentinel(16000, true, () => false, legacy);
+  for (const [seconds, level] of [[.5,.1],[.14,0],[1,.1],[.4,0]]) {
+    nodes.proc.onaudioprocess({inputBuffer:{getChannelData: () => synth(16000,seconds,level)}});
+  }
+  assert.equal(submissions, 0);
+  assert.equal(events.length, 1);
+  assert.ok(events[0].pcm.length > 1.6*32000);
+});
+
+test('UniFi plays the original WebRTC stream without a second output audio clock', () => {
+  let clocks = 0;
+  const window = { EvaDisplayNative: {}, AudioContext: class { constructor() { clocks++; } } };
+  vm.runInNewContext(sentinel, { window });
+  const stream = {getAudioTracks: () => [{}]}, audio = {muted: true};
+  window.prepareEvaSpeechAudio();
+  window.applyEvaSpeechVolume(audio, 'webrtc', stream);
+  assert.equal(audio.srcObject, stream);
+  assert.equal(audio.muted, true);
+  assert.equal(clocks, 0);
 });

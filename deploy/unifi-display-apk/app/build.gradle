@@ -1,20 +1,6 @@
 apply plugin: "com.android.application"
 
-def bundled = project.hasProperty('evaDutchModel')
 def companion = project.hasProperty('evaSideBySide')
-if (companion && !bundled) throw new GradleException('Eva Spraak requires -PevaDutchModel=<zip>')
-if (bundled) {
-    def model = file(project.property('evaDutchModel'))
-    def digest = java.security.MessageDigest.getInstance('SHA-256')
-    model.eachByte(65536) { bytes, n -> digest.update(bytes, 0, n) }
-    if (digest.digest().encodeHex().toString() != '039811c3b829de64e4f123a9f684a53784005b212a346ac0b899dc7efce2ed0a')
-        throw new GradleException('Unexpected Dutch speech model checksum')
-    tasks.register('unpackDutchWake', Sync) {
-        from zipTree(model)
-        into layout.buildDirectory.dir('wakeAssets')
-    }
-}
-
 android {
     namespace "nl.jaapfrank.eva.display"
     compileSdk 33
@@ -25,25 +11,10 @@ android {
         // UC-Display / UC-Display21 runs Android 9.0 (API 28) on arm64-v8a
         minSdk 28
         targetSdk 33
-        versionCode 5
-        versionName "2.3.0"
+        versionCode 6
+        versionName "2.3.1"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
-        ndk {
-            abiFilters "arm64-v8a", "armeabi-v7a"
-            if (project.hasProperty('evaEmulator')) abiFilters 'x86_64'
-        }
     }
-
-    sourceSets {
-        main {
-            java.srcDir bundled ? 'src/dutch/java' : 'src/basic/java'
-            if (bundled) {
-                assets.srcDir layout.buildDirectory.dir('wakeAssets')
-                assets.srcDir 'src/dutch/assets'
-            }
-        }
-    }
-    if (bundled) preBuild.dependsOn tasks.named('unpackDutchWake')
 
     buildTypes {
         release {
@@ -63,8 +34,6 @@ android {
 }
 
 dependencies {
-    if (bundled) implementation 'com.alphacephei:vosk-android:0.3.47@aar'
-    if (bundled) implementation 'net.java.dev.jna:jna:5.13.0@aar'
     testImplementation "junit:junit:4.13.2"
     androidTestImplementation "androidx.test:runner:1.6.2"
     androidTestImplementation "androidx.test.ext:junit:1.2.1"

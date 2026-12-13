@@ -46,7 +46,32 @@ _WEATHER_STATE_NL: dict[str, str] = {
     "windy-variant": "winderig en bewolkt",
 }
 
-_WAKE_CONTEXT_NL = "luister naar mijn vraag of opdracht"
+_WAKE_CONTEXT_NL = "zet de opties op een rij, ik wil ermee verder"
+_WAKE_ECHO_NL = ("luister naar mijn vraag of opdracht", "zet de opties op een rij", "ik wil ermee verder")
+
+
+def _wake_prompt_echo(text: str) -> bool:
+    folded = re.sub(r"[^a-z]+", " ", text.casefold())
+    return any(part in folded for part in _WAKE_ECHO_NL)
+
+
+def _dutch_opening(text: str, acoustic_pair: bool) -> tuple[bool, str, str]:
+    """Only a sentence-initial greeting. Never add a guessed device command."""
+    if _SLEEP_RE.search(text):
+        return False, "", "sleep"
+    start = re.match(r"^(?:h[eéè]+y?|hoi|hallo|hai|hey|hi|ey)[\s,.:;!?-]+", text, re.I)
+    rest = text[start.end():] if start else ""
+    if start and (name := re.match(r"^(?:eva|ewa|e[ -]va)\b[\s,!.:?-]*(.*)$", rest, re.I)):
+        return True, name.group(1).strip(), "confirmed"
+    if acoustic_pair:
+        # Constrained recognition alone can turn unrelated names into Eva.
+        phonetic = re.match(r"^(?:efa|efer|ever|eeva|ava|iva|éva)\b[\s,!.:?-]*(.*)$", rest, re.I)
+        fused = re.match(r"^(?:heyeva|heva|heeva|heyva|héva)\b[\s,!.:?-]*(.*)$", text, re.I)
+        if hit := phonetic or fused:
+            return True, hit.group(1).strip(), "corroborated"
+    return False, "", "empty" if not text else "name-miss" if start else "greeting-miss"
+
+
 _WAKE_RE = re.compile(
     r"(?:^|\b)(?:h[eéè]y?|hee|hij|hi|ey|ei|hoi|hallo|dag|lieve|luister|ok[eé])[\s,.:;-]+(?:eva|efa)\b[\s,!.:?-]*(.*)$",
     re.IGNORECASE,
@@ -109,6 +134,34 @@ try:
     engine_name = "faster-whisper-base"
 except Exception:
     whisper_model = None
+
+# Optional Dutch pronunciation check, in this isolated offline CPU process.
+pair_model = None
+if whisper_model is not None and os.path.isdir(os.path.join(vosk_model_path, "conf")):
+    try:
+        from vosk import Model, KaldiRecognizer, SetLogLevel
+        SetLogLevel(-1)
+        pair_model = Model(vosk_model_path)
+    except Exception:
+        pass
+
+
+def acoustic_pair(pcm):
+    if pair_model is None:
+        return False
+    try:
+        grammar = ["he eva", "hee eva", "hey eva", "hoi eva", "hallo eva",
+                   "hey emma", "ik heet eva", "even wachten", "geven", "leven", "zeven", "[unk]"]
+        pair = KaldiRecognizer(pair_model, 16000, json.dumps(grammar))
+        pair.SetWords(True)
+        pair.AcceptWaveform(pcm[:72000])
+        words = json.loads(pair.FinalResult()).get("result") or []
+        return (len(words) >= 2 and words[0]["word"] in ("he","hee","hey","hoi","hallo")
+                and words[1]["word"] == "eva" and words[1]["conf"] >= 0.8
+                and words[0]["start"] < 0.85 and words[1]["end"] <= 2.0)
+    except Exception:
+        return False
+
 
 rec_gram = None
 rec_full = None
@@ -193,6 +246,7 @@ for raw_line in sys.stdin:
                         "engine": engine_name,
                         "grammar_text": "",
                         "eva_conf": 0.95 if has_eva else 0.0,
+                        "acoustic_pair": bool(req.get("check_pair")) and acoustic_pair(pcm),
                         "full_text": full_text,
                     }
                 )
@@ -622,10 +676,13 @@ class LocalDutchWakeWordDaemon:
                 # Never prime this independent decoder with the name it must verify.
                 probe = self.transcribe_pcm16_b64(clean_b64, neutral=True)
                 text = str(probe.get("transcript") or "").strip()
-                match = re.match(r"^(?:h[eéè]y?|hee|hoi|hallo)[\s,.:;-]+eva\b[\s,!.:?-]*(.*)$", text, re.I)
-                if probe.get("ok") and match and not _SLEEP_RE.search(text):
-                    res = dict(res, engine="nl-local-confirmed", wake_phrase="hé eva")
-                    detected, remainder = True, match.group(1).strip()
+                pair = bool(probe.get("acoustic_pair"))
+                found, words, reason = _dutch_opening(text, pair)
+                if probe.get("ok") and found:
+                    res = dict(res, engine=f"nl-local-{reason}", wake_phrase="hé eva")
+                    detected, remainder = True, words
+                else:
+                    res = dict(res, engine=f"nl-local-{reason}" + ("-pair" if pair else ""))
                 latency_ms = round((time.monotonic() - t0) * 1000)
             elif detected and not remainder:
                 kw_end_ms = int(res.get("keyword_end_ms") or 0)
@@ -646,13 +703,13 @@ class LocalDutchWakeWordDaemon:
                         cand = match.group(1).strip() if match else ""
                         # If the contextual decoder heard only the greeting or echoed
                         # its prompt, retry actual speech beyond the keyword locally.
-                        if len(cand) < 3 or _WAKE_CONTEXT_NL in cand.casefold():
+                        if len(cand) < 3 or _wake_prompt_echo(cand):
                             cand = ""
                             if not match or self._silero_vad_trim_pcm16(raw_pcm[kw_end_ms * 32:])[0]:
                                 stt = self.transcribe_pcm16_b64(base64.b64encode(tail_pcm).decode("ascii"))
                                 cand = str(stt.get("transcript") or "").strip() if stt.get("ok") else ""
                                 cand = re.sub(r"^(?:h[eé]y?|hoi|hallo|ok[eé])?\s*(?:eva|efa)\b[\s,!.:?-]*", "", cand, flags=re.IGNORECASE).strip()
-                        if len(cand) >= 3 and _WAKE_CONTEXT_NL not in cand.casefold():
+                        if len(cand) >= 3 and not _wake_prompt_echo(cand):
                             remainder = cand
                             latency_ms = round((time.monotonic() - t0) * 1000)
             return {
@@ -740,6 +797,7 @@ class LocalDutchWakeWordDaemon:
                 request = {"mode": "transcribe", "pcm_b64": clean_b64}
                 if neutral:
                     request["initial_prompt"] = " "  # stripped inside the offline worker
+                    request["check_pair"] = True
                 elif wake_context:
                     request["initial_prompt"] = f"Hé Eva, {_WAKE_CONTEXT_NL}."
                 proc.stdin.write(json.dumps(request) + "\n")
@@ -762,6 +820,7 @@ class LocalDutchWakeWordDaemon:
         return {
             "ok": bool(res.get("ok", True)),
             "transcript": transcript,
+            **({"acoustic_pair": bool(res.get("acoustic_pair"))} if neutral else {}),
             "text": transcript,
             "latency_ms": round((time.monotonic() - t0) * 1000),
         }

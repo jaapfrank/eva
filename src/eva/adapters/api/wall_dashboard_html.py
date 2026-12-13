@@ -2575,8 +2575,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           generation: () => wakeGeneration,
           session: () => wallLiveSession,
           blocked: () => !wakeEnabled || wallLiveOpening || evaBusy || evaSpeaking || wallWebSpeechHealthy,
-          dutch: () => (snapshot?.language || 'nl').toLowerCase().startsWith('nl'),
-          candidate: () => { $('wake-toggle-btn').textContent = '👂 Hé Eva gehoord…'; },
           trigger: handleWallWakeTrigger,
           idle: () => { $('wake-toggle-btn').textContent = '👂 Hé Eva'; }
         }),

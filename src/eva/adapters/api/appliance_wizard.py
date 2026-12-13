@@ -1520,8 +1520,10 @@ def create_appliance_wizard_app(
         )
 
     @app.get("/pair", response_class=HTMLResponse)
-    def pair_page(request: Request) -> HTMLResponse:
+    def pair_page(request: Request) -> Response:
         _require_lan(request)
+        if request.query_params.get("kiosk") == "1" and service.is_paired_session(request.cookies.get(_SESSION_COOKIE)):
+            return RedirectResponse(url="/?kiosk=1#", status_code=303, headers=_SECURITY_HEADERS)
         return HTMLResponse(_PAIR_HTML, headers=_SECURITY_HEADERS)
 
     @app.get("/", response_class=HTMLResponse)
