@@ -107,3 +107,67 @@ def test_hybrid_interim_correction_is_display_only():
       assert.deepEqual(seen, ['Zet het licht aan de overkant uit']);
     })().catch(error => {console.error(error); process.exitCode = 1});
     """)
+
+
+def test_stream_preserves_correction_and_defers_the_stage(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    service.dry_run_apply = False
+    monkeypatch.setattr(service, "_stage_guest", lambda *_: False)
+    monkeypatch.setattr(service, "_detect_module_or_hey_eva_intent", lambda _: None)
+    monkeypatch.setattr(service._fastpath, "try_fast_conversational_turn", lambda *a, **k: None)
+    snapshots, sent = [], []
+    monkeypatch.setattr(service, "living_stage_snapshot", lambda **kw: snapshots.append(kw))
+
+    def core(**request):
+        sent.append(json.loads(request["body"])["text"])
+        return 200, {}, iter([b'{"contract":"EvaInternalGroundedReply/v1","text":"Prima."}\n'])
+
+    monkeypatch.setattr(service, "open_dashboard_stream", core)
+    text = "Gedachte. " * 105 + "Alleen advies, niets wijzigen."
+    events = [json.loads(row) for row in service.stream_living_turn_ndjson({
+        "text": text, "defer_stage_snapshot": True,
+    })]
+    assert sent == [text] and not snapshots
+    assert events[-1]["reply_text"] == "Prima." and events[-1]["stage"] is None
+
+
+@pytest.mark.parametrize("unified", (True, False))
+def test_spoken_answer_never_queues_behind_filler_or_refresh(unified):
+    start = STAGE.index("async function _sendLivingTurnImpl")
+    run_js("const unified = " + json.dumps(unified) + r""";
+    const assert = require('node:assert/strict');
+    const noop = () => {}, astraStream = null, liveCallSession = null, stage = {}, window = {};
+    const audioEnabled = true, evaClientId = 'client', $ = () => ({}), markLocalInteraction = noop,
+      stopSpeaking = noop, appendTranscriptTurn = noop, setBackgroundStatusBanner = noop,
+      canUseUnifiedCodexVoice = () => unified, ensureUnifiedVoiceWire = async () => {},
+      stripSpokenMarkdown = text => text, sequence = [], enqueueSpeechClause = text => sequence.push(text),
+      refreshStage = async () => sequence.push('refresh');
+    let evaThinkingNow = false, waveUntil = 0;
+    async function fetch(url, request) {
+      assert.equal(JSON.parse(request.body).defer_stage_snapshot, true);
+      const lines = [{type:'filler',text:'Ik kijk even…'}, {type:'delta',text:'Mooi.'},
+        {type:'speech_clause',text:'Mooi.'}, {type:'final',reply_text:'Mooi.'}];
+      const value = new TextEncoder().encode(lines.map(row => JSON.stringify(row) + '\n').join('') + '\n');
+      return {ok:true,body:{getReader:() => ({read: async () => ({done:true,value})})}};
+    }
+    """ + STAGE[start:STAGE.index("// --- 6. Guided", start)] + """
+    _sendLivingTurnImpl({text:'Wat vind je ervan?'}).then(() => {
+      assert.deepEqual(sequence, ['Mooi.', 'refresh']);
+    }).catch(error => {console.error(error); process.exitCode = 1});
+    """)
+
+
+@pytest.mark.parametrize("audience", ("owner", "guest"))
+def test_shared_helper_never_truncates_a_correction(tmp_path, monkeypatch, audience):
+    service = _service(tmp_path)
+    sent = []
+
+    def core(**request):
+        sent.append(json.loads(request["body"])["text"])
+        return 200, {}, iter([b'{"contract":"EvaInternalGroundedReply/v1","text":"Prima."}\\n'])
+
+    monkeypatch.setattr(service, "open_dashboard_stream", core)
+    text = "Gedachte. " * 105 + "Alleen advies, niets wijzigen."
+    service._try_core_conversation_turn(text, audience_mode=audience)
+    _, error = service._try_core_conversation_turn("🎶" * 1025, audience_mode=audience)
+    assert error == "message_too_long" and sent == [text]

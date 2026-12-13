@@ -10878,14 +10878,16 @@
           "conversationAndAction353": {
             "issue": "https://github.com/jaapfrank/eva/issues/353",
             "goal": "Eva reageert vlot en herkenbaar. Gewoon praten blijft een gesprek. Een gevraagd effect vereist een bevestigde uitkomst.",
-            "status": "candidate",
+            "status": "partial",
             "checks": [
               "development/tests/operations/test_voice_character.py",
               "development/tests/operations/test_codex_live_voice_delegation.py",
               "development/tests/operations/test_voice_turn_delivery.py",
               "development/tests/model/test_tool_free_contact.py"
             ],
-            "remaining": "Tijd tot hoorbaar antwoord, stembeleving en praktijkbewijs voor uitvoering per apparaat."
+            "remaining": "Tijd tot hoorbaar antwoord, stembeleving en praktijkbewijs voor uitvoering per apparaat.",
+            "pullRequest": "https://github.com/jaapfrank/eva/pull/354",
+            "localCheck": "Versie 0bf90dbf draait lokaal in combinatie met eerdere wijzigingen. De vijf diensten zijn actief en vier uitvoeringsprofielen komen overeen. Nog geen beoordeling in echt gebruik."
           }
         },
         "upstreamReusePlan": {
@@ -18254,14 +18256,16 @@
         "conversationAndAction353": {
           "issue": "https://github.com/jaapfrank/eva/issues/353",
           "goal": "Eva reageert vlot en herkenbaar. Gewoon praten blijft een gesprek. Een gevraagd effect vereist een bevestigde uitkomst.",
-          "status": "candidate",
+          "status": "partial",
           "checks": [
             "development/tests/operations/test_voice_character.py",
             "development/tests/operations/test_codex_live_voice_delegation.py",
             "development/tests/operations/test_voice_turn_delivery.py",
             "development/tests/model/test_tool_free_contact.py"
           ],
-          "remaining": "Tijd tot hoorbaar antwoord, stembeleving en praktijkbewijs voor uitvoering per apparaat."
+          "remaining": "Tijd tot hoorbaar antwoord, stembeleving en praktijkbewijs voor uitvoering per apparaat.",
+          "pullRequest": "https://github.com/jaapfrank/eva/pull/354",
+          "localCheck": "Versie 0bf90dbf draait lokaal in combinatie met eerdere wijzigingen. De vijf diensten zijn actief en vier uitvoeringsprofielen komen overeen. Nog geen beoordeling in echt gebruik."
         }
       },
       "upstreamReusePlan": {

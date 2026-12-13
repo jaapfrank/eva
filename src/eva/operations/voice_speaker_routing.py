@@ -425,10 +425,10 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
         require_live_microphone(service, call)
     except RuntimeError:
         return "Deze microfoonsessie is niet actief. Open een nieuw spraakgesprek."
-    if len(clean) > 1800:
+    if len(clean) > 1800 or len(clean.encode("utf-8")) > 4096:
         # Keep a complete request when only the optional history overflows.
         clean = clean.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0].strip()
-        if len(clean) > 1800:
+        if len(clean) > 1800 or len(clean.encode("utf-8")) > 4096:
             return too_long
     if service.private_pocket_handoff is not None:
         try:
@@ -458,7 +458,7 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
         try:
             sid = call.session_id
             prompt, audience, member = prepare(service, clean, session_id=sid)
-            if not prompt or len(prompt) > 980:
+            if not prompt or len(prompt.encode("utf-8")) > 4096:
                 result = too_long if prompt else "Ik verstond je vraag niet. Kun je die herhalen?"
                 return
             require_live_microphone(service, call)

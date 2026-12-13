@@ -161,11 +161,21 @@ def test_shield_enabled_during_core_does_not_share_late_reply(service):
     assert not service._stage_broadcast_events
 
 
-@pytest.mark.parametrize("size", [970, 1000, 1801])
-def test_no_half_command_even_after_speaker_annotation(service, size):
+@pytest.mark.parametrize("size", [970, 1000, 1800])
+def test_long_voice_request_is_passed_whole_after_speaker_annotation(service, size):
     speaker(service)
     call = start(service)
-    result = delegate(service, call, "x" * size)
+    text = ("x" * (size - 12)) + " niet sturen"
+    assert delegate(service, call, text) == "Bevestigd."
+    service._try_core_conversation_turn.assert_called_once()
+    assert service._try_core_conversation_turn.call_args.args[0].endswith(text)
+
+
+@pytest.mark.parametrize("text", ["x" * 1801, "🎶" * 1025, "🎶" * 1020])
+def test_no_half_command_even_after_speaker_annotation(service, text):
+    speaker(service)
+    call = start(service)
+    result = delegate(service, call, text)
     assert "korter" in result and "niets verstuurd" in result
     service._try_core_conversation_turn.assert_not_called()
     assert not service._stage_broadcast_events

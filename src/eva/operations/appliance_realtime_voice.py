@@ -367,40 +367,6 @@ def _render_neural_dutch_audio(
     return audio_bytes, mime_type
 
 
-def pick_dutch_filler_phrase(user_text: str, owner_name: str = "Jaap") -> str:
-    """Select a natural, warm Dutch interim phrase ('tussenzinnetje') matched to the user's request."""
-    low = (user_text or "").lower()
-    if any(k in low for k in ("lamp", "licht", "temperatuur", "thermostaat", "home assistant", "sensor", "schakelaar")):
-        options = (
-            "Even in je huis kijken hoor…",
-            "Momentje, ik check Home Assistant meteen even…",
-            "Ik kijk gelijk even voor je wat er aanstaat…",
-        )
-    elif any(k in low for k in ("unifi", "wifi", "wi-fi", "netwerk", "camera", "deurbel", "protect")):
-        options = (
-            "Even op je thuisnetwerk kijken hoor…",
-            "Momentje, ik check je UniFi meteen even…",
-        )
-    elif any(k in low for k in ("agenda", "afspraak", "kalender", "mail", "e-mail", "inbox")):
-        options = (
-            "Ik pak je overzicht er meteen even bij…",
-            "Momentje hoor, ik kijk gelijk even voor je…",
-        )
-    elif any(k in low for k in ("maak", "bouw", "programmeer", "zoek uit", "onderzoek")):
-        options = (
-            f"Goede vraag {owner_name}, ik duik er meteen even in…",
-            "Oeh leuk, ik zoek dat meteen even voor je uit…",
-        )
-    else:
-        options = (
-            "Even kijken hoor…",
-            "Momentje, ik pak het er gelijk bij…",
-            "Even meedenken hoor…",
-        )
-    idx = sum(ord(c) for c in low[:48]) % len(options)
-    return options[idx]
-
-
 def _load_live_character_voice_fallback() -> dict[str, Any]:
     mp_dir = model_provider_dir()
     raw = _read_voice_json_mtime_cached(mp_dir / "eva-character-live.json")
@@ -2578,7 +2544,6 @@ __all__ = [
     "build_openai_realtime_tools",
     "build_realtime_eva_instructions",
     "clean_spoken_dutch",
-    "pick_dutch_filler_phrase",
     "run_gemini_live_bridge",
     "synthesize_neural_dutch_mp3",
 ]

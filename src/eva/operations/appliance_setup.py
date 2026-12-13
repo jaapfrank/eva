@@ -87,7 +87,6 @@ from eva.operations.appliance_realtime_voice import (
     SUPPORTED_LANGUAGES_PUBLIC,
     RealtimeVoiceHub,
     VALID_REALTIME_MODELS,
-    pick_dutch_filler_phrase,
     resolve_language_profile,
     run_gemini_live_bridge,
     synthesize_neural_dutch_mp3,
@@ -3370,8 +3369,8 @@ class ApplianceSetupService:
         if not text:
             eva_name = self._load_character().get("display_name", "Eva")
             text = f"Hoi {eva_name}! Stel jezelf in twee korte zinnen voor en noem voor wie je hier in huis klaarstaat."
-        if len(text) > 1000:
-            raise ApplianceSetupError("testbericht mag maximaal 1000 tekens bevatten")
+        if len(text.encode("utf-8")) > 4096:
+            raise ApplianceSetupError("Dit bericht is te lang. Ik heb niets verstuurd.")
 
         t0 = time.monotonic()
         status_code, _, stream_or_bytes = self.open_dashboard_stream(
@@ -4695,7 +4694,9 @@ class ApplianceSetupService:
         member_id: str | None = None,
     ) -> tuple[str | None, str | None]:
         try:
-            clean_txt = prompt_text[:980].strip()
+            clean_txt = prompt_text.strip()
+            if len(clean_txt.encode("utf-8")) > 4096:
+                return "Dit bericht is te lang. Ik heb niets verstuurd.", "message_too_long"
             if not clean_txt:
                 return None, None
             if audience_mode == "owner":
@@ -8220,7 +8221,7 @@ class ApplianceSetupService:
         if call is not None:
             return live_codex_reply(self, call, clean, prepare_shared_voice_core_turn, timeout=_LIVE_CORE_REPLY_SECONDS)
         # Separate local Stage path. A live Codex result never enters its broadcast ring.
-        if len(clean) > 980:
+        if len(clean) > 2400 or len(clean.encode("utf-8")) > 4096:
             return "Dat was te lang om door te geven. Ik heb niets verstuurd. Kun je het korter zeggen?"
         origin_client_id = self._get_active_voice_client()
         no_reply, done_ev = "Ik heb nog geen resultaat voor die opdracht.", threading.Event()
@@ -9039,11 +9040,12 @@ class ApplianceSetupService:
     def stream_living_turn_ndjson(
         self, payload: Mapping[str, Any], *, base_origin: str | None = None
     ) -> Generator[bytes, None, None]:
-        """Stream NDJSON turn with automatic Dutch 'tussenzinnetje' after 1.1s if Core is busy with tools/recall."""
+        """Stream an acknowledged reply before any optional screen refresh."""
         from eva.application.holostage import SentenceBoundaryChunker
         from queue import Empty, SimpleQueue
 
         raw_text = str(payload.get("text") or payload.get("message") or "").strip()
+        defer_stage = payload.get("defer_stage_snapshot") is True
         guest = self._stage_guest(payload)
         if not guest:
             self._record_active_voice_client(payload.get("client_id"))
@@ -9053,9 +9055,11 @@ class ApplianceSetupService:
         def _worker() -> None:
             handle = self._foreground_work.begin()
             try:
+                if len(raw_text) > 2400:
+                    raise ApplianceSetupError("bericht mag maximaal 2400 tekens bevatten")
+                if len(raw_text.encode("utf-8")) > 4096:
+                    raise ApplianceSetupError("Dit bericht is te lang. Ik heb niets verstuurd.")
                 if guest:
-                    if len(raw_text) > 2400:
-                        raise ApplianceSetupError("bericht mag maximaal 2400 tekens bevatten")
                     out = self._guest_stage_reply(payload, raw_text)
                     q.put({"type": "speech_clause", "text": out["reply_text"]})
                     q.put({"type": "final", **out})
@@ -9103,7 +9107,7 @@ class ApplianceSetupService:
                         "latency_ms": fast_hit.get("latency_ms"), "applied_changes": list(fast_hit.get("applied_changes") or []),
                         "conjure_panel": fp_panel, "conjure_preset": fp_preset, "open_spatial_tab": fast_hit.get("open_spatial_tab"),
                         "navigate_url": fast_hit.get("navigate_url"), "close_live_session": bool(fast_hit.get("close_live_session")),
-                        "stage": self.living_stage_snapshot(base_origin=base_origin),
+                        "stage": None if defer_stage else self.living_stage_snapshot(base_origin=base_origin),
                     })
                     return
 
@@ -9113,7 +9117,7 @@ class ApplianceSetupService:
                     guest_mode_active=guest_shield_stream,
                     shared_wall=("wand" in str(payload.get("channel") or "").lower()),
                 )
-                stream_core_text = raw_text[:980]
+                stream_core_text = raw_text
                 if (
                     aud_mode_s != "guest"
                     and isinstance(sp_stream, Mapping)
@@ -9125,8 +9129,10 @@ class ApplianceSetupService:
                         stream_core_text = (
                             f"[Stemherkenning deze spreekbeurt: de huidige spreker is {sp_nm} ({sp_pct}% stemmatch)] "
                             f"{raw_text}"
-                        )[:980]
+                        )
 
+                if len(stream_core_text.encode("utf-8")) > 4096:
+                    raise ApplianceSetupError("Dit bericht is te lang. Ik heb niets verstuurd.")
                 if aud_mode_s == "owner":
                     stream_path = "/internal/v1/dashboard/conversation/respond"
                     stream_body: dict[str, Any] = {"text": stream_core_text}
@@ -9190,7 +9196,7 @@ class ApplianceSetupService:
                         "applied_changes": [],
                         "conjure_panel": conjure_panel,
                         "conjure_preset": conjure_preset,
-                        "stage": None if payload.get("channel") == "🖥️ Wandscherm" else self.living_stage_snapshot(base_origin=base_origin),
+                        "stage": None if defer_stage or payload.get("channel") == "🖥️ Wandscherm" else self.living_stage_snapshot(base_origin=base_origin),
                     }
                 )
                 if raw_text:
@@ -9204,26 +9210,6 @@ class ApplianceSetupService:
         threading.Thread(target=_worker, daemon=True, name="eva-living-turn-stream").start()
         filler_sent = False
         first_speech_seen = False
-        low_for_filler = raw_text.lower()
-        is_action_query = any(
-            k in low_for_filler
-            for k in (
-                "kijk", "check", "zoek", "lamp", "weer", "camera", "bouw", "maak", "koppel",
-                "verbind", "agenda", "mail", "unifi", "protect", "home assistant", "sensor", "stroom",
-            )
-        )
-        is_social_ack = (
-            not is_action_query
-            and "?" not in raw_text
-            and len(raw_text.split()) <= 8
-            and bool(
-                re.search(
-                    r"\b(?:hoi|hallo|hey|goedemorgen|goedemiddag|goedenavond|welterusten|dankjewel|dank\s+je|bedankt|top|super|prima|ok[eé]|fijn|doei)\b",
-                    low_for_filler,
-                )
-            )
-        )
-        filler_delay_s = 999.0 if is_social_ack else (1.25 if is_action_query else 3.40)
         t0 = time.monotonic()
         last_progress_emit = t0
         while True:
@@ -9233,39 +9219,18 @@ class ApplianceSetupService:
                 if guest or payload.get("audio_pcm_b64"):
                     continue  # No owner fillers or task progress for unverified speakers.
                 elapsed_now = time.monotonic() - t0
-                if not filler_sent and not first_speech_seen and raw_text and elapsed_now >= filler_delay_s:
+                if not filler_sent and not first_speech_seen and raw_text and elapsed_now >= 1.5:
                     filler_sent = True
                     last_progress_emit = time.monotonic()
-                    filler_txt = pick_dutch_filler_phrase(raw_text, owner_nm)
+                    filler_txt = "Eva denkt even na…"
                     yield (json.dumps({"type": "filler", "text": filler_txt}, ensure_ascii=False) + "\n").encode("utf-8")
                 elif not first_speech_seen and raw_text and (time.monotonic() - last_progress_emit) >= 6.0:
                     last_progress_emit = time.monotonic()
                     secs = int(round(elapsed_now))
-                    latest_step_lbl = ""
-                    try:
-                        led = self._integration_hub().get_task_ledger(stage_only=True)
-                        act_item = next((x for x in (led.get("items") or []) if x.get("status") == "running"), None)
-                        if act_item and act_item.get("steps"):
-                            latest_step_lbl = str(act_item["steps"][-1].get("label") or "")
-                    except Exception:
-                        pass
-                    prog_txt = (
-                        f"🛠️ Eva ({secs}s) · {latest_step_lbl}"
-                        if latest_step_lbl
-                        else f"🛠️ Eva is je opdracht nu aan het uitvoeren ({secs}s)…"
-                    )
-                    yield (
-                        json.dumps(
-                            {
-                                "type": "progress",
-                                "elapsed_s": secs,
-                                "latest_step": latest_step_lbl,
-                                "text": prog_txt,
-                            },
-                            ensure_ascii=False,
-                        )
-                        + "\n"
-                    ).encode("utf-8")
+                    # A different running task can never attest progress on this turn.
+                    yield (json.dumps({"type": "progress", "elapsed_s": secs, "latest_step": "",
+                                      "text": f"Nog geen antwoord na {secs} seconden."},
+                                     ensure_ascii=False) + "\n").encode("utf-8")
                 continue
             if item is None:
                 return
@@ -9288,7 +9253,7 @@ class ApplianceSetupService:
             {
                 "running": True,
                 "elapsed_s": max(1, int(round(active_age))),
-                "label": "Eva voert een opdracht uit",
+                "label": "Eva is bezig met een gesprek",
                 "latest_step": latest_step_now,
             }
             if active_age is not None

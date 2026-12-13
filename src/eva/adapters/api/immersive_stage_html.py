@@ -1953,9 +1953,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                   }
                   sess.partialUserTranscript = sess.userTranscriptAcc || piece;
                   $('eva-subtitle').textContent = `🎙️ Jij: "${sess.partialUserTranscript}"`;
-                  if (GOODBYE_PHRASE_RE.test(sess.partialUserTranscript) || GOODBYE_PHRASE_RE.test(piece)) {
-                    scheduleGoodbyeHangup(sess);
-                  }
                 }
               }
               return;
@@ -3692,7 +3689,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         sendLivingTurn({ text: initP }).catch(() => {});
       } else if (!sess.isReconnect) {
         // Silent ready state — no unsolicited greeting so the user can immediately state their request
-        $('eva-subtitle').textContent = '🟢 Ik luister — zeg je opdracht…';
+        $('eva-subtitle').textContent = '🟢 Ik luister.';
       }
     }
 
@@ -3758,7 +3755,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           sess.initialTurnSent = true;
           if (!sess.initialUserPrompt) {
             // Silent ready state — no unsolicited greeting; wait for user's command directly
-            $('eva-subtitle').textContent = '🟢 Ik luister — zeg je opdracht…';
+            $('eva-subtitle').textContent = '🟢 Ik luister.';
             return;
           }
           if (isCodexV3) {
@@ -3839,7 +3836,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             sess.initialUserPrompt = '';
             ws.send(JSON.stringify({ type: 'text', text: initP }));
           } else {
-            $('eva-subtitle').textContent = '🟢 Ik luister — zeg je opdracht…';
+            $('eva-subtitle').textContent = '🟢 Ik luister.';
           }
         } else if (msg.type === 'interrupted') {
           flushGeminiAudio();
@@ -4943,8 +4940,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         ensureUnifiedVoiceWire().catch(() => {});
       }
       $('eva-subtitle').textContent = `${stage?.eva?.display_name || 'Eva'} denkt met je mee…`;
-      setTimeout(() => { pollStage().catch(() => {}); }, 220);
-      const liveTurnPoll = setInterval(() => { pollStage().catch(() => {}); }, 1000);
+      let receivedStage = false;
       try {
         const recentSp = liveCallSession?.currentSpeakerMatch || (window._lastEvaSpeakerMatch && (Date.now() - window._lastEvaSpeakerMatch.at < 28000) ? window._lastEvaSpeakerMatch.match : null);
         const turnPayload = (recentSp && !payload.speaker_match && liveCallSession)
@@ -4953,7 +4949,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const res = await fetch('/internal/v1/appliance/living/turn-stream', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(turnPayload)
+          body: JSON.stringify({ ...turnPayload, defer_stage_snapshot: true })
         });
         if (!res.ok || !res.body) {
           const d = await res.json().catch(() => ({}));
@@ -4976,11 +4972,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             let ev;
             try { ev = JSON.parse(line); } catch (_e) { continue; }
             if (ev.type === 'filler' && ev.text) {
-              if (useUnifiedVoice) {
-                $('eva-subtitle').textContent = ev.text;
-              } else {
-                enqueueSpeechClause(ev.text, { reset: true, updateSubtitle: true });
-              }
+              // A wait indicator must never queue audio ahead of the actual answer.
+              if (!draftText) $('eva-subtitle').textContent = ev.text;
             } else if (ev.type === 'progress' && ev.text) {
               if (!draftText) $('eva-subtitle').textContent = ev.text;
               setBackgroundStatusBanner(ev.text);
@@ -5000,8 +4993,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               setBackgroundStatusBanner('');
               if (ev.stage) {
                 applyStageState(ev.stage, { preserveDrawerInputs: !!activeDrawer });
-              } else {
-                refreshStage().catch(() => {});
+                receivedStage = true;
               }
               if (Array.isArray(ev.applied_changes)) ev.applied_changes.forEach(pushHeardCard);
               if (ev.open_spatial_tab) {
@@ -5051,10 +5043,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           if (done) break;
         }
       } finally {
-        clearInterval(liveTurnPoll);
         evaThinkingNow = false;
         $('btn-send').disabled = false;
-        refreshStage().catch(() => {});
+        if (!receivedStage) refreshStage().catch(() => {});
       }
     }
 
