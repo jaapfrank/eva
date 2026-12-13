@@ -9,8 +9,11 @@ from unittest.mock import Mock
 
 import pytest
 
+from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+from eva.adapters.postgres.memory_outbox import PostgresMemoryOutbox
+from eva.adapters.postgres.people_memory_overview import PostgresOwnerMemorySources
 from eva.adapters.postgres.sensory_events import PostgresSensoryEventStore
-from eva.application.conversation import IdentityProfile
+from eva.application.conversation import ConversationModelUsage, ConversationTurn, GroundedReply, IdentityProfile
 from eva.application.free_will import FreeWillDecision, PersonalInitiativeProposal
 from eva.application.resident_attention import NextAttention
 from eva.bootstrap import eva_heartbeat_runtime as heartbeat, private_followup
@@ -21,6 +24,7 @@ from eva.adapters.postgres.runtime_resource_usage import PostgresDailyReflection
 from eva.application.sensory import SensoryEvent
 from tests.postgres.test_delegated_work_store import _id, _seed_authority
 from tests.postgres.test_runtime_resource_usage import _budget
+from tests.postgres.test_recent_private_exchanges import seed as seed_source
 
 NOW = datetime(2026, 8, 26, 12, 0, tzinfo=UTC)
 SOURCE = ({"work_id": "work:eva-initiative:" + "a"*64, "spec_sha256": "b"*64,
@@ -41,6 +45,7 @@ def scope(postgres_engine, tmp_path, monkeypatch):
         "authorization_source": "test", "capabilities": []}
     monkeypatch.setattr(initiative_execution, "datetime", SimpleNamespace(now=lambda tz: NOW))
     auth = initiative_execution.PostgresInitiativeAuthority(control, lambda: json.dumps(policy))
+    ids.policy = policy
     return auth, ids
 
 
@@ -101,14 +106,13 @@ def test_only_the_watched_change_wakes_attention(scope):
 
 
 @pytest.fixture
-def lane(scope, monkeypatch, tmp_path):
+def idle_lane(scope, monkeypatch, tmp_path):
     auth, old = scope
     control = auth.owner
     budget = PostgresDailyReflectionBudget(control._engine, tenant_id=old.tenant_id,
         installation_id=old.installation_id, resource_budget=replace(_budget(),
             tenant_id=old.tenant_id, installation_id=old.installation_id))
-    legacy = reviews(auth, old)
-    assert legacy.schedule_context_review(now=NOW) == "scheduled"
+    monkeypatch.delenv("EVA_PRIVATE_FOLLOWUP_AFTER_UTC", raising=False)
     monkeypatch.setenv("EVA_TIMEZONE", "Europe/Amsterdam")
     monkeypatch.setenv("EVA_WILL_MIN_INTERVAL_SECONDS", "2700")
     monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path / "work/model-providers"))
@@ -133,7 +137,7 @@ def lane(scope, monkeypatch, tmp_path):
         evaluate_sensory_event=Mock(return_value=FreeWillDecision("silence", "No action", 0, "test")),
     )
     memory = SimpleNamespace(recall_for_presence=Mock(return_value=object()))
-    store = followups(auth, old)
+    store = followups(auth, old, private_exchange_reader=private_followup.PrivateExchangeSource(lambda: runtime))
     settings = SimpleNamespace(
         background_tenant_id=old.tenant_id, background_installation_id=old.installation_id,
         background_principal_id=old.principal_id, background_work_enabled=True)
@@ -143,8 +147,54 @@ def lane(scope, monkeypatch, tmp_path):
         budget=budget, clock=lambda: state.now)
     state.tick = bundle.service_task
     state.model, state.memory, state.runtime = model, memory, runtime
-    state.store, state.auth, state.old, state.control, state.legacy = store, auth, old, control, legacy
+    state.store, state.auth, state.old, state.control = store, auth, old, control
     return state
+
+
+@pytest.fixture
+def lane(idle_lane):
+    idle_lane.legacy = reviews(idle_lane.auth, idle_lane.old)
+    assert idle_lane.legacy.schedule_context_review(now=NOW) == "scheduled"
+    return idle_lane
+
+
+@pytest.fixture
+def opening(idle_lane, monkeypatch):
+    state = idle_lane
+    owner = state.control
+    scope = dict(tenant_id=state.old.tenant_id, installation_id=state.old.installation_id)
+    reader = PostgresOwnerMemorySources(owner._engine, **scope, owner=owner._owner,
+        binding=owner._binding, authority_scope=owner._authority)
+    state.runtime._owner_memory_sources = Mock(return_value=reader)
+    state.model.supports_private_context_search = True
+    state.old.policy["private_contact"] = {"enabled": True, "channel": "telegram",
+        "owner_principal_id": state.old.principal_id}
+    journal = PostgresConversationJournal(owner._engine, owner._scope)
+    state.runtime._journal = lambda turn: journal
+    state.case = SimpleNamespace(owner=owner._owner, binding=owner._binding, journal=journal,
+        query=SimpleNamespace(**scope, recall_id=state.old.tenant_id),
+        timeline=state.store._timeline, outbox=PostgresMemoryOutbox(owner._engine, **scope))
+    monkeypatch.setenv("EVA_PRIVATE_FOLLOWUP_AFTER_UTC", "2026-08-26T05:00:00Z")
+    return state
+
+
+def seed(case, name, *, reply_mode="reply", reply_delay=0, **kwargs):
+    doc = seed_source(case, name, **kwargs)
+    if reply_mode is not None:
+        turn = ConversationTurn(tenant_id=doc.tenant_id, installation_id=doc.installation_id,
+            principal_id=doc.principal_id, conversation_id=doc.conversation_id, message_id=doc.source_ref,
+            text=doc.content, occurred_at=doc.occurred_at, audience=doc.audience, project_id=doc.project_id)
+        at = datetime.fromisoformat(doc.occurred_at) + timedelta(seconds=reply_delay)
+        reply = GroundedReply(turn.conversation_id, turn.message_id, "Synthetic answer " + name + "!"*475,
+            (), at.strftime("%Y-%m-%dT%H:%M:%SZ"), "test", response_mode=reply_mode)
+        case.journal.commit_reply(turn, reply)
+    return doc
+
+
+def erase(state, doc):
+    state.case.outbox.erase_content(
+        principal_sha256=hashlib.sha256(str(state.case.owner).encode()).hexdigest(),
+        document_id=doc.document_id, operation_sha256="ab"*32, erased_at=state.now)
 
 
 def test_old_hourly_observation_retires_without_recall_or_model(lane):
@@ -271,3 +321,187 @@ def test_no_admission_no_recall_no_model(lane, monkeypatch):
     denied.assert_called_once()
     lane.memory.recall_for_presence.assert_not_called()
     lane.model.evaluate_sensory_event.assert_not_called()
+
+
+def test_first_exchange_only_once_per_local_day_across_restarts(opening):
+    state = opening
+    seed(state.case, "preactivation", seconds=8*3600)
+    doc = seed(state.case, "completed", seconds=1200)
+    state.tick()
+    assert state.run() == "silence"
+    call = state.model.evaluate_sensory_event.call_args
+    event = call.args[0]
+    assert event.payload["review_cause"] == "recent_private_exchange"
+    binding = event.payload["private_exchange_source"]
+    assert binding["local_date"] == "2026-08-26" and len(binding["source_sha256"]) == 64
+    assert set(binding) == {"local_date", "source_sha256"}
+    assert call.kwargs["private_contact_allowed"] is True
+    assert "private_context_search" not in call.kwargs and "initiative_history" not in call.kwargs
+    state.memory.recall_for_presence.assert_not_called()
+    source, = call.kwargs["private_day_context"]["sources"]
+    assert source["text"] == doc.content
+    assert source["reply_text"].startswith("Synthetic answer completed")
+    assert len(source["reply_text"]) == 450 and source["reply_truncated"] is True
+    assert source["reply_classification"] == "unconfirmed_model_output_not_delivery_proof"
+    recorded = str(state.store._timeline.events("sensory:" + event.source_event_id))
+    assert doc.content not in recorded and doc.document_id not in recorded
+    assert "Synthetic answer" not in recorded and "reply_text" not in recorded
+    assert "life_context" not in event.payload
+    seed(state.case, "another", seconds=-1800)
+    state.now += timedelta(hours=2)
+    state.runtime._owner_memory_sources.reset_mock()
+    restarted = followups(state.auth, state.old,
+        private_exchange_reader=private_followup.PrivateExchangeSource(lambda: state.runtime))
+    assert restarted.schedule_context_review(now=state.now) == "idle"
+    state.tick()
+    assert state.run() == "idle"
+    state.runtime._owner_memory_sources.assert_not_called()
+    state.model.evaluate_sensory_event.assert_called_once()
+    state.now = NOW + timedelta(days=1)
+    assert restarted.schedule_context_review(now=state.now) == "idle"
+    seed(state.case, "tomorrow", seconds=1800-86400)
+    state.tick()
+    assert state.run() == "silence"
+    assert state.model.evaluate_sensory_event.call_count == 2
+
+
+@pytest.mark.parametrize("reason", ["disabled", "invalid", "at_activation", "young", "expired",
+                                    "absent", "erased", "unverified", "project", "newer", "no_contact",
+                                    "no_reply", "silent", "recent_reply", "reply_before_turn"])
+def test_first_review_requires_a_current_authorized_exchange(opening, monkeypatch, reason):
+    state = opening
+    if reason == "disabled":
+        monkeypatch.delenv("EVA_PRIVATE_FOLLOWUP_AFTER_UTC")
+    if reason == "invalid":
+        monkeypatch.setenv("EVA_PRIVATE_FOLLOWUP_AFTER_UTC", "not-a-timestamp")
+    if reason == "at_activation":
+        monkeypatch.setenv("EVA_PRIVATE_FOLLOWUP_AFTER_UTC", "2026-08-26T11:30:00Z")
+    if reason == "no_contact":
+        del state.old.policy["private_contact"]
+    if reason != "absent":
+        doc = seed(state.case, "source",
+            reply_mode={"no_reply": None, "silent": "silent"}.get(reason, "reply"),
+            reply_delay={"recent_reply": 601, "reply_before_turn": -1}.get(reason, 0),
+            seconds={"young": 1199, "expired": 21601}.get(reason, 1800),
+            project="project:other" if reason == "project" else None,
+            ingress_changes={"text": None} if reason == "unverified" else {})
+        if reason == "erased":
+            erase(state, doc)
+        if reason == "newer":
+            seed(state.case, "ongoing", seconds=20)
+    state.tick()
+    assert state.run() == "idle"
+    state.memory.recall_for_presence.assert_not_called()
+    state.model.evaluate_sensory_event.assert_not_called()
+    if reason in {"disabled", "invalid", "no_contact"}:
+        state.runtime._owner_memory_sources.assert_not_called()
+
+
+def test_first_exchange_erased_after_scheduling_is_cancelled(opening):
+    doc = seed(opening.case, "completed", seconds=1800)
+    assert opening.store.schedule_context_review(now=opening.now) == "scheduled"
+    erase(opening, doc)
+    opening.tick()
+    assert opening.run() == "cancelled"
+    opening.model.evaluate_sensory_event.assert_not_called()
+
+
+def test_first_exchange_needs_existing_review_budget(opening, monkeypatch):
+    seed(opening.case, "completed", seconds=1800)
+    denied = Mock(return_value=SimpleNamespace(admitted=False))
+    monkeypatch.setattr(private_followup, "admit_initiative_review", denied)
+    opening.tick()
+    assert opening.run() == "waiting_for_budget"
+    denied.assert_called_once()
+    opening.memory.recall_for_presence.assert_not_called()
+    opening.model.evaluate_sensory_event.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["erased", "journal_erased", "replaced", "too_old", "disabled"])
+def test_exchange_rechecked_immediately_before_private_delivery(opening, reason, monkeypatch):
+    state = opening
+    doc = seed(state.case, "completed", seconds=21600 if reason == "too_old" else 1800,
+        content="Long new turn. " * 89 + "different ending")
+    state.model.evaluate_sensory_event.return_value = FreeWillDecision(
+        "respond", "Useful", 1, "test", expression="Synthetic suggestion")
+    state.tick()
+    assert state.run() == "respond"
+    claim = state.store.claim_next_expression(now=state.now)
+    assert claim is not None
+    state.store.authorize_private_expression(claim, now=state.now)
+    if reason == "erased":
+        erase(state, doc)
+    elif reason == "journal_erased":
+        receipt = state.case.journal.erase_message_content(
+            principal_id=doc.principal_id, message_id=doc.source_ref,
+            operation_sha256="ba"*32, erased_at=state.now)
+        assert receipt.redacted_event_count == 2
+    elif reason == "replaced":
+        # A newer exchange remains disqualifying even if the bounded
+        # model-visible fragment happens to be identical.
+        seed(state.case, "new", seconds=1200, content="Long new turn. " * 90)
+    elif reason == "disabled":
+        monkeypatch.delenv("EVA_PRIVATE_FOLLOWUP_AFTER_UTC")
+    state.now += timedelta(seconds=1)
+    with pytest.raises(ValueError, match="private expression source"):
+        state.store.authorize_private_expression(claim, now=state.now)
+
+
+def test_exchange_erased_by_model_return_records_usage_without_effect_or_retry(opening):
+    state = opening
+    doc = seed(state.case, "completed", seconds=1800)
+
+    def simulate_return(*args, **kwargs):
+        erase(state, doc)
+        return FreeWillDecision("respond", "Useful", 1, "test", expression="Synthetic",
+            usage=ConversationModelUsage.measured(
+                model_attempts=1, tool_calls=0, input_tokens=100, output_tokens=10))
+
+    state.model.evaluate_sensory_event.side_effect = simulate_return
+    state.tick()
+    assert state.run() == "failed"
+    event = state.model.evaluate_sensory_event.call_args.args[0]
+    thread = "sensory:" + event.source_event_id
+    assert state.store._timeline.load(thread).phase == "will_decision_rejected"
+    data = state.store._timeline.events(thread)[-1].payload["data"]
+    assert data["effects_applied"] is False and data["automatic_retry"] is False
+    assert data["usage"]["model_attempts"] == 1
+    assert state.store.claim_next_expression(now=state.now) is None
+    state.now += timedelta(hours=2)
+    seed(state.case, "another", seconds=-1800)
+    state.tick()
+    assert state.run() == "idle"
+    state.model.evaluate_sensory_event.assert_called_once()
+
+
+def test_new_exchange_cannot_override_pending_attention_or_duplicate_its_context(opening):
+    state = opening
+    seed(state.case, "completed", seconds=1800)
+    earlier = reviews(state.auth, state.old)
+    before = NOW - timedelta(hours=2)
+    assert earlier.schedule_context_review(now=before) == "scheduled"
+    finish(earlier, before, choice=NextAttention(NOW + timedelta(minutes=5), "Planned"))
+    state.tick()
+    assert state.run() == "idle"
+    state.now += timedelta(minutes=5)
+    state.tick()
+    assert state.run() == "silence"
+    event = state.model.evaluate_sensory_event.call_args.args[0]
+    assert "attention_origin" in event.payload and "private_exchange_source" not in event.payload
+    state.now += timedelta(hours=2)
+    state.tick()
+    assert state.run() == "idle"
+    state.model.evaluate_sensory_event.assert_called_once()
+
+
+def test_first_exchange_local_day_crossing_utc_midnight(opening, monkeypatch):
+    state = opening
+    monkeypatch.setenv("EVA_PRIVATE_FOLLOWUP_AFTER_UTC", "2026-08-26T18:00:00Z")
+    # At 00:30 UTC it is 10:30 in Brisbane. An exchange at 23:30 UTC is today.
+    monkeypatch.setenv("EVA_TIMEZONE", "Australia/Brisbane")
+    state.now = NOW.replace(hour=0, minute=30) + timedelta(days=1)
+    seed(state.case, "today", seconds=45000-86400)
+    state.tick()
+    assert state.run() == "silence"
+    event = state.model.evaluate_sensory_event.call_args.args[0]
+    assert event.payload["private_exchange_source"]["local_date"] == "2026-08-27"

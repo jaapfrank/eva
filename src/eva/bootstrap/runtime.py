@@ -1586,6 +1586,9 @@ def create_runtime_app() -> FastAPI:
             )
 
         from eva.adapters.postgres.initiative_failure_context import recorded_failure
+        from eva.bootstrap.private_followup import (
+            PrivateExchangeSource, build_private_followup, private_window_open,
+        )
         context_review_store = (
             None if settings.background_principal_id is None else PostgresSensoryEventStore(
                 engine, tenant_id=settings.background_tenant_id,
@@ -1595,6 +1598,7 @@ def create_runtime_app() -> FastAPI:
                 initiative_failure_context_reader=lambda intent_id, now: recorded_failure(
                     runtime._initiative_authority(), intent_id, now=now),
                 context_reviews_only=True, private_followups_only=True, decision_lease_seconds=300,
+                private_exchange_reader=PrivateExchangeSource(lambda: runtime),
                 private_review_profile=getattr(model, "private_opportunity_profile", None),
                 private_capability_context_reader=(private_capability_context
                     if callable(getattr(model, "private_action_descriptors", None)) else None),
@@ -1604,7 +1608,6 @@ def create_runtime_app() -> FastAPI:
                     else delegated_work_service.private_initiative_work_context),
             )
         )
-        from eva.bootstrap.private_followup import build_private_followup, private_window_open
         consider_one_private_opportunity = build_private_followup(
             tick=heartbeat_bundle.private_followup_tick, runtime=lambda: runtime,
             store=context_review_store, settings=settings, model=model, memory=memory,

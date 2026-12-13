@@ -11,7 +11,7 @@ from eva.adapters.model.pydantic_conversation import (
 from eva.application.conversation import ConversationActionCall, ConversationModelUsage, IdentityProfile
 from eva.application.sensory import SensoryEvent
 from eva.contracts.canonical_json import canonical_json_bytes
-from tests.model.test_conversation_model import _memory
+from tests.model.test_pydantic_conversation_model import _memory
 
 NOW = datetime(2026, 10, 19, 1, tzinfo=UTC)
 IDENTITY = IdentityProfile("Eva", "Housemate", ("Honest",), 80)
@@ -231,3 +231,47 @@ def test_private_missing_context_uses_existing_search_without_forcing_activity(m
     assert decision.initiative is None
     model.evaluate_sensory_event(event("household-initiative"), IDENTITY, _memory())
     assert "De eerste geheugenselectie is onvolledig." not in bodies[-1]["instructions"]
+
+
+@pytest.mark.parametrize("permitted,changes,accepted", [
+    (True, {}, True),
+    (False, {"disposition": "silence", "expression": None, "urgency": 0}, True),
+    (False, {}, False),
+    (True, {"urgency": 3}, False),
+    (True, {"next_attention": {"at": "2030-01-01T10:00:00Z", "reason": "again"}}, False),
+    (True, {"initiative": {"title": "New automatic work"}}, False),
+])
+def test_one_private_thought_never_grants_new_work(monkeypatch, tmp_path, permitted, changes, accepted):
+    from dataclasses import replace
+    from eva.adapters.model.contracts import ConversationModelError
+
+    model = PydanticConversationModel(auth_file=tmp_path / "unused")
+    seen = []
+    def request(body, *args, **kwargs):
+        seen.append(body)
+        values = {**DECISION, "disposition": "respond", "urgency": 1,
+                  "expression": "En, is de eerste tomaat al rood?", **changes}
+        return ("", ConversationActionCall("final", "submit_sensory_decision", values)), USAGE
+
+    monkeypatch.setattr(model, "_request_using", request)
+    context = {"contract": "EvaPrivateDayContext/v1", "available": True,
+               "is_execution_permission": False, "as_of": "2026-10-19T13:00:00Z",
+               "sources": [{"occurred_at": "2026-10-19T12:00:00Z", "truncated": False,
+                            "text": "Vandaag ga ik de tomaten bekijken.", "source_ref": "HiddenIdentifier",
+                            "reply_text": "Ik duim voor rood.", "reply_truncated": False}]}
+    def run():
+        return model.evaluate_sensory_event(
+            replace(event(), payload={"review_cause": "recent_private_exchange"}), IDENTITY, _memory(),
+            private_contact_allowed=permitted, private_day_context=context,
+            private_context_search=lambda _: pytest.fail("No history query"),
+            initiative_history=({"other": "UnrelatedHistory"},))
+    if accepted:
+        assert run().disposition == changes.get("disposition", "respond")
+    else:
+        with pytest.raises(ConversationModelError, match="exceeds its scope"):
+            run()
+    body, = seen
+    assert "tomaten" in str(body["input"]) and "duim" in str(body["input"])
+    assert "HiddenIdentifier" not in repr(body) and "UnrelatedHistory" not in repr(body)
+    assert "Kies stilte" in body["instructions"]
+    assert len(body["tools"]) == 1

@@ -1,6 +1,6 @@
 """One private, evidence-backed review on the existing idle worker."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import math
 import os
 from zoneinfo import ZoneInfo
@@ -12,9 +12,12 @@ from eva.application.resident_attention import _inside_quiet_hours
 from eva.bootstrap.calm_escalation_runtime import is_guest_mode_active
 from eva.bootstrap.native_initiative_work import admit_initiative_review
 from eva.bootstrap.private_continuity import (
+    private_day_exchange_reply,
     private_initiative_day_context,
     private_initiative_day_context_current,
 )
+from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
+from eva.contracts.timestamps import parse_utc_timestamp
 from eva.data_paths import core_model_provider_dir
 
 
@@ -22,9 +25,71 @@ def _clock():
     return datetime.now(UTC).replace(microsecond=0)
 
 
+def _timezone():
+    return os.environ.get("EVA_TIMEZONE") or os.environ.get("TZ") or "Europe/Amsterdam"
+
+
+class PrivateExchangeSource:
+    """Bind one newly completed owner exchange without persisting its text."""
+
+    def __init__(self, runtime):
+        self._runtime = runtime
+
+    @staticmethod
+    def local_date(now):
+        try:
+            after = parse_utc_timestamp(os.environ.get("EVA_PRIVATE_FOLLOWUP_AFTER_UTC", ""))
+            if now - after > timedelta(minutes=20):
+                return now.astimezone(ZoneInfo(_timezone())).date().isoformat()
+        except (ValueError, KeyError):
+            pass
+        return None
+
+    def current(self, now):
+        today = self.local_date(now)
+        if today is None:
+            return None
+        runtime = self._runtime()
+        view = private_initiative_day_context(runtime, now=now)
+        if view.get("available") is not True or not view["sources"]:
+            return None
+        # Always inspect the newest exchange. Never fall back to an older
+        # conversation while another one is active or still settling.
+        item = view["sources"][0]
+        try:
+            stamp = parse_utc_timestamp(item["occurred_at"])
+            after = parse_utc_timestamp(os.environ.get("EVA_PRIVATE_FOLLOWUP_AFTER_UTC", ""))
+            if (stamp <= after or not timedelta(minutes=20) <= now - stamp <= timedelta(hours=6)
+                    or stamp.astimezone(ZoneInfo(_timezone())).date().isoformat() != today
+                    or not item["text"].strip()):
+                return None
+        except (TypeError, ValueError, KeyError):
+            return None
+        reply = private_day_exchange_reply(runtime, item, now=now)
+        if reply is None:
+            return None
+        try:
+            completed = parse_utc_timestamp(reply.generated_at)
+        except (ValueError, TypeError):
+            return None
+        if not stamp <= completed <= now - timedelta(minutes=20):
+            return None
+        exchange = {**item, "reply_text": reply.text[:450], "reply_truncated": len(reply.text) > 450,
+            "reply_classification": "unconfirmed_model_output_not_delivery_proof"}
+        selected = {**view, "sources": [exchange],
+                    "truncated": view["truncated"] or len(view["sources"]) > 1}
+        if len(canonical_json_bytes(selected)) > 4096:
+            return None
+        identity = {key: item[key] for key in ("document_id", "principal_id", "source_ref",
+                                               "evidence_ref", "occurred_at", "content_sha256")}
+        binding = {"local_date": today, "source_sha256": canonical_sha256({
+            **identity, "reply_at": reply.generated_at, "reply_sha256": reply.text_sha256})}
+        return binding, selected
+
+
 def private_window_open(now: datetime) -> bool:
     """Check at first startup, before dispatch, and again before delivery."""
-    timezone = os.environ.get("EVA_TIMEZONE") or os.environ.get("TZ") or "Europe/Amsterdam"
+    timezone = _timezone()
     try:
         policy = default_attention_policy(timezone)
         local = now.astimezone(ZoneInfo(timezone)).time()
