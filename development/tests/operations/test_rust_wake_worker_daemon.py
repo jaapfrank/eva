@@ -95,3 +95,34 @@ def test_reality_check_counts_rust_wake_worker_resources() -> None:
     assert res["ok"] is True
     assert res["metrics"]["wake_rss_mb"] == 50.0
     assert res["metrics"]["wake_cpu_pct"] == 1.5
+
+
+def test_one_breath_preserves_first_word_and_rejects_context_echo(tmp_path: Path) -> None:
+    daemon = LocalDutchWakeWordDaemon(tmp_path, auto_warm=False)
+    speech = struct.pack("<32000h", *([4500, -4500] * 16000))
+    clip = base64.b64encode(speech).decode()
+    hit = {"ok": True, "detected": True, "keyword_end_ms": 1200, "audio_duration_ms": 2000}
+    daemon._proc = _FakeRustWorkerProc([hit, hit, hit, hit])  # type: ignore[assignment]
+    daemon._proc_is_rust = True
+    worker = _FakeRustWorkerProc([
+        {"ok": True, "full_text": "Hé Eva, zet de lamp aan."},
+        {"ok": True, "full_text": "Hey Eva!"},
+        {"ok": True, "full_text": "Doe het niet."},
+        {"ok": True, "full_text": "Hé Eva, luister naar mijn vraag of opdracht. Doe het niet."},
+        {"ok": True, "full_text": "Luister naar mijn vraag of opdracht,"},
+        {"ok": True, "full_text": "Gesprek van eerder. Hé Eva, verkeerde opdracht."},
+        {"ok": True, "full_text": "Doe het niet."},
+    ])
+    daemon._stt_proc = worker  # type: ignore[assignment]
+    try:
+        assert daemon.check_pcm16_b64(clip)["remainder_nl"] == "zet de lamp aan."
+        assert daemon.check_pcm16_b64(clip)["remainder_nl"] == "Doe het niet."
+        assert daemon.check_pcm16_b64(clip)["remainder_nl"] == ""
+        assert daemon.check_pcm16_b64(clip)["remainder_nl"] == "Doe het niet."
+        requests = [json.loads(line) for line in worker.stdin.getvalue().splitlines()]
+        assert len(requests) == 7
+        assert requests[0]["pcm_b64"] == clip and "initial_prompt" in requests[0]
+        assert "initial_prompt" not in requests[-1]
+        assert base64.b64decode(requests[-1]["pcm_b64"]) == speech[1080 * 32:]
+    finally:
+        daemon.close()

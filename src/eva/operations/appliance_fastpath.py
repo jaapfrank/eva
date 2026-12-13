@@ -57,6 +57,7 @@ _WEATHER_STATE_NL: dict[str, str] = {
     "windy-variant": "winderig en bewolkt",
 }
 
+_WAKE_CONTEXT_NL = "luister naar mijn vraag of opdracht"
 _WAKE_RE = re.compile(
     r"(?:^|\b)(?:h[eéè]y?|hee|hij|hi|ey|ei|hoi|hallo|dag|lieve|luister|ok[eé])[\s,.:;-]+(?:eva|efa)\b[\s,!.:?-]*(.*)$",
     re.IGNORECASE,
@@ -635,10 +636,23 @@ class LocalDutchWakeWordDaemon:
                     tail_pcm = raw_pcm[start_byte:]
                     has_tail, _ = self._silero_vad_trim_pcm16(tail_pcm)
                     if has_tail and len(tail_pcm) >= 6400:
-                        stt = self.transcribe_pcm16_b64(base64.b64encode(tail_pcm).decode("ascii"))
-                        cand = str(stt.get("transcript") or "").strip()
-                        cand = re.sub(r"^(?:h[eé]y?|hoi|hallo|ok[eé])?\s*(?:eva|efa)\b[\s,!.:?-]*", "", cand, flags=re.IGNORECASE).strip()
-                        if len(cand) >= 3:
+                        # A keyword timestamp is approximate. Keep the first verb intact by
+                        # decoding the whole local opening, stripping only a verified prefix.
+                        match = None
+                        if (language or "nl").split("-")[0].lower() == "nl" and 0 < kw_end_ms <= 2000:
+                            opening = self.transcribe_pcm16_b64(clean_b64, wake_context=True)
+                            if opening.get("ok"):
+                                match = _WAKE_RE.match(str(opening.get("transcript") or ""))
+                        cand = match.group(1).strip() if match else ""
+                        # If the contextual decoder heard only the greeting or echoed
+                        # its prompt, retry actual speech beyond the keyword locally.
+                        if len(cand) < 3 or _WAKE_CONTEXT_NL in cand.casefold():
+                            cand = ""
+                            if not match or self._silero_vad_trim_pcm16(raw_pcm[kw_end_ms * 32:])[0]:
+                                stt = self.transcribe_pcm16_b64(base64.b64encode(tail_pcm).decode("ascii"))
+                                cand = str(stt.get("transcript") or "").strip() if stt.get("ok") else ""
+                                cand = re.sub(r"^(?:h[eé]y?|hoi|hallo|ok[eé])?\s*(?:eva|efa)\b[\s,!.:?-]*", "", cand, flags=re.IGNORECASE).strip()
+                        if len(cand) >= 3 and _WAKE_CONTEXT_NL not in cand.casefold():
                             remainder = cand
                             latency_ms = round((time.monotonic() - t0) * 1000)
             return {
@@ -700,7 +714,7 @@ class LocalDutchWakeWordDaemon:
             "latency_ms": latency_ms,
         }
 
-    def transcribe_pcm16_b64(self, audio_pcm_b64: str) -> dict[str, Any]:
+    def transcribe_pcm16_b64(self, audio_pcm_b64: str, *, wake_context: bool = False) -> dict[str, Any]:
         """Transcribe a Dutch 16 kHz mono PCM16 utterance locally via offline Vosk NL (`<60ms`)."""
         t0 = time.monotonic()
         clean_b64 = (audio_pcm_b64 or "").strip()
@@ -723,7 +737,10 @@ class LocalDutchWakeWordDaemon:
                     "latency_ms": round((time.monotonic() - t0) * 1000),
                 }
             try:
-                proc.stdin.write(json.dumps({"mode": "transcribe", "pcm_b64": clean_b64}) + "\n")
+                request = {"mode": "transcribe", "pcm_b64": clean_b64}
+                if wake_context:
+                    request["initial_prompt"] = f"Hé Eva, {_WAKE_CONTEXT_NL}."
+                proc.stdin.write(json.dumps(request) + "\n")
                 proc.stdin.flush()
                 resp_line = proc.stdout.readline().strip()
                 res = json.loads(resp_line) if resp_line else {}
