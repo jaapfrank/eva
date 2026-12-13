@@ -21,7 +21,8 @@ ALL_LIGHTS = "alle lampen"
 _OPENING = frozenset(("eva", "hey", "hè", "hé", "hoi", "hallo", "ja", "goed", "top", "prima",
                      "mooi", "dank", "dankje", "dankjewel", "bedankt", "wel", "uh", "eh",
                      "uhm", "ehm", "ok", "oke", "oké", "nou", "en", "dan", "graag", "alsjeblieft"))
-_NOUN = r"(?:alle(?: de)? (?:lampen|lichten|verlichting)|(?:de )?(?:lampen|lichten|verlichting) (?:overal|in (?:heel|het hele) huis))"
+_NOUN = (r"(?:alle(?: de)? (?:lampen|lichten|verlichting)|"
+         r"(?:(?:de )?(?:lampen|lichten|verlichting)|het licht) (?:overal|in (?:het |heel |het hele )?huis))")
 _FILL = r"(?:(?:nu|dan|even|graag|eens|maar|alsjeblieft|ook|nog|toch|voor me) )*"
 _AT_HOME = r"(?: (?:in (?:het |heel |het hele )?huis|overal|thuis))?"
 _COMMAND = re.compile(
@@ -125,6 +126,13 @@ def ordinary_lights(endpoint, token, room=""):
     return {key for key, area in registry["lights"].items() if area == matches[0]}
 
 
+def is_individual_light(key, attrs) -> bool:
+    """Shared by the registry path and legacy named-device or dimming requests."""
+    return (isinstance(attrs, dict) and "entity_id" not in attrs and not attrs.get("is_hue_group")
+            and key != "light.all" and "led_ring" not in key
+            and not re.search(r"\bled[\s_-]*ring\b", str(attrs.get("friendly_name") or ""), re.I))
+
+
 def _individual(rows, allowed):
     selected = {}
     for row in rows:
@@ -133,10 +141,7 @@ def _individual(rows, allowed):
             continue
         if key in selected:
             raise ValueError("Duplicate light in response")
-        attrs = row.get("attributes", {})
-        if (not isinstance(attrs, dict) or "entity_id" in attrs or attrs.get("is_hue_group")
-                or key == "light.all" or "led_ring" in key
-                or re.search(r"\bled[\s_-]*ring\b", str(attrs.get("friendly_name") or ""), re.I)):
+        if not is_individual_light(key, row.get("attributes", {})):
             continue
         selected[key] = row.get("state")
     return selected

@@ -67,6 +67,7 @@ def scenario(monkeypatch, mode="normal"):
 
 
 @pytest.mark.parametrize("text", [
+    "Doe de lampen in huis uit.", "Doe het licht in huis uit.",
     SPOKEN, "Zet alle lampen uit", "Alle lichten uit.", "Wil je even alle verlichting uitschakelen?",
     "Doe de lampen in het hele huis uit.", "Bedankt, kun jij alle lampen uitzetten?",
     "Doe alle lampen uit.\n[Eerder in dit lopende spraakgesprek: doe de lampen aan]",
@@ -189,10 +190,12 @@ def test_a_second_bulk_observation_invalidates_the_first(monkeypatch):
     assert receipt.output["status"] == "partial" and receipt.output["confirmed"] == 4
 
 
-def test_legacy_parser_leaves_whole_house_scope_to_core(tmp_path, monkeypatch):
+def test_legacy_parser_leaves_registered_scope_to_core(tmp_path, monkeypatch):
     from eva.operations.appliance_fastpath import ApplianceFastPathEngine
     engine = ApplianceFastPathEngine(runtime_root=tmp_path, ha_config_loader=lambda: {})
     monkeypatch.setattr(engine, "_ha_connection_params", lambda: ("fake", "fake", True))
     monkeypatch.setattr(engine, "_ha_request", lambda *args: pytest.fail("unexpected dispatch"))
-    for text in (SPOKEN, "Doe alle lampen in huis uit.", "Wil je alle lampen uit doen want we gaan slapen?"):
+    for text in (SPOKEN, "Doe de lampen in huis uit.", "Doe het licht in huis uit.", "Zet alle lampen thuis uit.",
+                 "Doe alle lampen in de keuken uit.", "Kun je de lampen in de keuken aanzetten?",
+                 "Zet de lichten bij huis aan.", "Doe alle lampen in huis uit.", "Wil je alle lampen uit doen want we gaan slapen?"):
         assert engine._try_fast_home_assistant_turn(text, text.lower(), owner_name="test") is None

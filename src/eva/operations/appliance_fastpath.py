@@ -1886,17 +1886,16 @@ class ApplianceFastPathEngine:
                     "latency_ms": round((time.monotonic() - t0) * 1000),
                 }
 
-        # Whole-house commands need the same current registry and principal
-        # as Core. Never broaden them to every light.* in the raw state list.
+        # Let Core bind the current principal and resolve the exact registered
+        # room before acting. A name match here could include other rooms.
         from eva.providers.house_lights import light_request
-        request = light_request(text)
-        if request is not None and not request.room:
+        if light_request(text) is not None:
             return None
         parsed = self._parse_natural_light_command(low) if allow_effects else None
         if not parsed:
             return None
         actie, target, dim_val = parsed
-        if not target:
+        if not target or target in {"huis", "alles", "all", "thuis"}:
             return None
         result = self._exec_fast_smart_home_tool({"actie": actie, "kamer_of_apparaat": target, "waarde": dim_val})
         verified = bool(result.get("verified"))
@@ -1998,6 +1997,8 @@ class ApplianceFastPathEngine:
     @staticmethod
     def _resolve_ha_light_targets(states: list[dict[str, Any]], target: str) -> dict[str, str]:
         """Resolve the entire request before any effect. Never expand a partial device name to a room."""
+        from eva.providers.house_lights import is_individual_light
+
         chosen: dict[str, str] = {}
         parts = re.split(r"\s+(?:en|and)\s+|\s*,\s*", target.casefold())
         for part in parts:
@@ -2013,7 +2014,9 @@ class ApplianceFastPathEngine:
                 eid = row["entity_id"]
                 if not eid.startswith("light.") or is_forbidden_ha_domain(eid):
                     continue
-                attrs = row.get("attributes")
+                attrs = row.get("attributes", {})
+                if not is_individual_light(eid, attrs):
+                    continue
                 name = str(attrs.get("friendly_name") or eid) if isinstance(attrs, dict) else eid
                 exact = slug in (eid[6:], name.casefold().replace(" ", "_"))
                 if whole_house or exact or (room and match.search(f"{eid[6:]} {name}".casefold())):

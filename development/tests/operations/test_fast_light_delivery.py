@@ -125,7 +125,10 @@ def test_readback_requires_actual_brightness(home, value):
 def test_unavailable_lamp_blocks_partial_effect(home):
     turn, posts, before, *_ = home
     before.append(light("keuken_2", "unavailable"))
-    result = turn("Kun je de lampen in de keuken aanzetten?")
+    # The natural single-room command is handled by the registered Core path.
+    assert turn("Kun je de lampen in de keuken aanzetten?") is None
+    assert not posts
+    result = turn("Kun je de lampen in de keuken en woonkamer aanzetten?")
     assert not posts and not result["verified"]
 
 
@@ -146,3 +149,16 @@ def test_explicit_bad_dim_never_turns_on_by_default(home, value):
     *_, engine = home
     result = engine._exec_fast_smart_home_tool({"actie": "dim_lampen", "kamer_of_apparaat": "keuken", "waarde": value})
     assert not result["ok"] and not home[1]
+
+
+def test_legacy_multi_room_ignores_groups_and_configuration_lights(home):
+    turn, posts, before, *_ = home
+    before.extend([
+        {**light("keuken"), "attributes": {"is_hue_group": True}},
+        {**light("woonkamer_groep"), "attributes": {"entity_id": ["light.woonkamer_1"]}},
+        light("keuken_led_ring"),
+        {**light("keuken_status"), "attributes": {"friendly_name": "Led ring"}},
+    ])
+    result = turn("Zet de lampen in de keuken en woonkamer aan")
+    assert result["verified"] and len(posts) == 1
+    assert set(posts[0][1]["entity_id"]) == {"light.keuken_1", "light.woonkamer_1"}
