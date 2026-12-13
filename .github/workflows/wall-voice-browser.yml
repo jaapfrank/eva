@@ -20,6 +20,7 @@ on:
       - 'src/eva/adapters/api/dashboard_static/vad-worklet.js'
       - 'development/tests/api/test_wall_voice_opening.cjs'
       - 'src/eva/adapters/api/wall_dashboard_html.py'
+      - 'src/eva/adapters/api/wall_light_rooms.py'
   workflow_dispatch:
 
 permissions:
@@ -46,7 +47,10 @@ jobs:
           export EVA_FIXTURE_CHROMIUM="$(command -v google-chrome)"
           test -x "$EVA_FIXTURE_CHROMIUM"
           "$EVA_FIXTURE_CHROMIUM" --version
-          uv run --no-project --python 3.12 --with playwright==1.62.0 python development/tools/test_wall_voice_browser.py
+          # The composed wall imports the API package and its room widget.
+          export PYTHONPATH=src:development:.
+          uv run --python 3.12 --extra optional-models --with playwright==1.62.0 --with pytest --with httpx \
+            --with espeakng-loader==0.2.4 python development/tools/test_wall_voice_browser.py
           uv run --no-project --python 3.12 --with playwright==1.62.0 python development/tools/test_stage_wake_browser.py
       - name: Play a confirmed delayed source answer through the running Wizard
         run: |
