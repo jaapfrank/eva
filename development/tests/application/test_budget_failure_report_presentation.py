@@ -40,6 +40,7 @@ def test_automatic_failure_return_is_short_while_full_details_remain_saved(state
         updated_at=datetime(2026, 10, 21, tzinfo=UTC),
         spec=SimpleNamespace(work_id="work:private-internal-id", sha256="a" * 64))
     notice = delivery_outcome(work)
+    assert isinstance(notice, WorkFailureNotice)
     assert notice.state == state and work.result is None
     assert len(notice.output) < 400
     assert report not in notice.output and work.failure_report == report
@@ -99,6 +100,7 @@ def test_short_report_gives_next_step_without_identifiers_or_claiming_success():
         updated_at=datetime(2026, 12, 1, tzinfo=UTC),
         spec=SimpleNamespace(work_id="work:internal-id", sha256="d"*64))
     notice = delivery_outcome(work)
+    assert isinstance(notice, WorkFailureNotice)
     assert notice.state == "failed" and work.result is None
     assert "adres" in notice.output and "Nog open." in notice.output
     assert "internal-id" not in notice.output

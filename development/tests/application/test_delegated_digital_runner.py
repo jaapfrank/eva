@@ -2451,13 +2451,14 @@ def test_worker_keeps_private_content_out_of_the_legacy_status_file(tmp_path, mo
 
 @pytest.mark.parametrize("mode", ["verified", "stuck", "skip_blocker", "duplicate", "unrelated"])
 def test_split_blocker_allows_only_a_fresh_scoped_check(monkeypatch, mode):
+    from eva.contracts.base import JsonValue
     import eva.bootstrap.delegated_digital_runner as module
 
     monkeypatch.setattr(Tools, "action_names",
                         (*Tools.action_names, "read_home_assistant_inventory", "save_work_progress"))
     _, spec, _, tools, _, runner, _ = fixture()
     tools.release.set()
-    blocked = {"id": "install", "state": "blocked", "title": "Install", "evidence": "Physical visit needed"}
+    blocked: dict[str, JsonValue] = {"id": "install", "state": "blocked", "title": "Install", "evidence": "Physical visit needed"}
     plan = {"work_id": spec.work_id, "revision": 1, "steps": [
         blocked, {"id": "inspect", "state": "pending", "title": "Check the room list"}]}
     monkeypatch.setattr(module, "load_work_progress", lambda *args: plan)
@@ -2466,7 +2467,7 @@ def test_split_blocker_allows_only_a_fresh_scoped_check(monkeypatch, mode):
     first = ("use_connector_tool" if mode == "unrelated" else "read_home_assistant_inventory")
     saved = {0: ConversationActionReceipt(ConversationActionCall("old", first, {"section": "entities"}),
                                           {"status": "verified"})}
-    tools.pending = lambda turn, step_index: saved.get(step_index)
+    monkeypatch.setattr(tools, "pending", lambda turn, *, step_index: saved.get(step_index))
 
     def execute(turn, call, *, step_index):
         receipt = original_execute(turn, call, step_index=step_index)
@@ -2500,7 +2501,7 @@ def test_split_blocker_allows_only_a_fresh_scoped_check(monkeypatch, mode):
                 "controlled", action, usage=ConversationModelUsage.measured(
                     tool_calls=int(action is not None), input_tokens=30, output_tokens=10))
 
-    runner.model = CheckOtherSource()
+    monkeypatch.setattr(runner, "model", CheckOtherSource())
     outcome = asyncio.run(runner.run(spec, call_id="call:partial"))
     assert outcome.status == "incomplete_work" and outcome.result is None, outcome
     assert plan["steps"][0] == blocked
@@ -2547,7 +2548,7 @@ def test_saved_blocker_can_be_resolved_inside_existing_attempt(monkeypatch):
                 "controlled", action, usage=ConversationModelUsage.measured(
                     tool_calls=int(action is not None), input_tokens=30, output_tokens=10))
 
-    runner.model = Alternative()
+    monkeypatch.setattr(runner, "model", Alternative())
     outcome = asyncio.run(runner.run(spec, call_id="call:recover"))
     assert outcome.status == "succeeded", outcome
     assert [item[1] for item in tools.calls] == ["save_work_progress", "use_connector_tool", "save_work_progress"]
@@ -2555,12 +2556,12 @@ def test_saved_blocker_can_be_resolved_inside_existing_attempt(monkeypatch):
 
 
 @pytest.mark.parametrize("terminal", ["done", "skipped"])
-def test_progress_note_cannot_clear_a_blocker_with_only_older_evidence(terminal):
+def test_progress_note_cannot_clear_a_blocker_with_only_older_evidence(terminal, monkeypatch):
     from eva.application.conversation import ConversationActionInputRejected
     from eva.bootstrap.delegated_digital_runner import BackgroundConnectorActions
 
     source, _, _, tools, _, _, _ = fixture()
-    tools.action_names = (*tools.action_names, "save_work_progress")
+    monkeypatch.setattr(tools, "action_names", (*tools.action_names, "save_work_progress"))
     actions = BackgroundConnectorActions([tools], tools.action_names, lambda _: None, 6)
     tools.release.set()
     def note(state):
