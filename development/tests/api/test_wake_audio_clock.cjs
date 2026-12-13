@@ -448,3 +448,85 @@ test('UniFi keeps a soft syllable and a 400 ms pause in the same opening', async
   feed(20,.08); feed(24,0);
   assert.equal(events.length,2);
 });
+
+function openingAudio(hold = false) {
+  const buffers = [], swaps = [];
+  let stopped = 0, release;
+  const mic = {enabled:false}, tx = {stop() { stopped++; }};
+  const sender = {async replaceTrack(track) { swaps.push(track); }};
+  const dest = {stream:{getAudioTracks:()=>[tx],getTracks:()=>[tx]}};
+  const ctx = {
+    createMediaStreamDestination: () => dest,
+    createBuffer(channels,n,rate) {
+      assert.equal(channels,1); assert.equal(rate,16000);
+      const data = new Float32Array(n);
+      buffers.push(data);
+      return {getChannelData: () => data};
+    },
+    createBufferSource() { return {
+      connect(out) { assert.equal(out,dest); }, disconnect() {}, stop() {},
+      start() { release=()=>this.onended?.(); if (!hold) release(); },
+    }; },
+  };
+  return {sender,mic,tx,ctx,buffers,swaps,get stopped() {return stopped;},finish:()=>release()};
+}
+
+test('verified opening excludes pre-roll and uses the muted RTP sender exactly once', async () => {
+  const io=openingAudio(), window={};
+  const opts={ctx:{sampleRate:16000,createMediaStreamSource:graphNode,createBiquadFilter:graphNode,
+    createGain:graphNode,createScriptProcessor:graphNode},stream:{}};
+  const controller=new AbortController();
+  let active=null, delivery;
+  vm.runInNewContext(sentinel, {
+    window, AbortController, setTimeout, clearTimeout, btoa:s=>Buffer.from(s,'binary').toString('base64'),
+    fetch: async url => {
+      assert.ok(url.endsWith('/wake-check'));
+      return {ok:true,json:async()=>({detected:true,remainder_nl:'test'})};
+    }
+  });
+  const verifier=window.createEvaWakeVerifier({
+    current:()=>true, generation:()=>1, session:()=>active, blocked:()=>false, idle(){},
+    trigger(_,cap){active={postWakeCap:cap};delivery=cap.forward(io.sender,io.mic,io.ctx,controller.signal);},
+  });
+  const nodes=await window.createEvaWakeSentinel({...opts,...verifier});
+  for (const [n,v] of [[20,-.005],[25,.2],[15,0]]) {
+    nodes.proc.onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array(320*n).fill(v)}});
+  }
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(await delivery,true);
+  assert.deepEqual(io.swaps,[io.tx,io.mic]);
+  assert.equal(io.stopped,1);
+  assert.equal(io.buffers.length,1);
+  assert.equal(io.buffers[0].length,25*320);
+  assert.ok(io.buffers[0].every(s=>s>0));
+  await assert.rejects(active.postWakeCap.forward(io.sender,io.mic,io.ctx,controller.signal));
+});
+
+test('tap audio is cancelled without restoring a live microphone or sending another request', async () => {
+  const io=openingAudio(true), cap=wakeTail(assert.fail), controller=new AbortController();
+  pushFrames(cap,18,3600); pushFrames(cap,15,0);
+  const delivery=cap.forward(io.sender,io.mic,io.ctx,controller.signal);
+  await new Promise(resolve=>setImmediate(resolve));
+  controller.abort();
+  await assert.rejects(delivery);
+  assert.deepEqual(io.swaps,[io.tx]);
+  assert.equal(io.mic.enabled,false);
+  assert.equal(io.stopped,1);
+});
+
+test('a late correction stays on the same sender and a silent opening sends nothing', async () => {
+  const io=openingAudio(true), controller=new AbortController();
+  assert.equal(await wakeTail(assert.fail).forward(io.sender,io.mic,io.ctx,controller.signal),false);
+  assert.deepEqual(io.swaps,[]);
+  const cap=wakeTail(assert.fail);
+  pushFrames(cap,18,3600);pushFrames(cap,15,0);
+  const delivery=cap.forward(io.sender,io.mic,io.ctx,controller.signal);
+  await new Promise(resolve=>setImmediate(resolve));
+  pushFrames(cap,10,4700);pushFrames(cap,15,0);
+  io.finish();
+  await new Promise(resolve=>setImmediate(resolve));
+  io.finish();
+  assert.equal(await delivery,true);
+  assert.deepEqual(io.swaps,[io.tx,io.mic]);
+  assert.deepEqual(io.buffers.map(b=>b.length),[18*320,10*320]);
+});

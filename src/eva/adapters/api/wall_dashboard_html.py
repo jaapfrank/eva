@@ -2050,7 +2050,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     touchWallLiveActivity();
 
     for (const track of stream.getAudioTracks()) {
-      pc.addTrack(track, stream);
+      sess.sender = pc.addTrack(track, stream);
     }
 
     pc.ontrack = (ev) => {
@@ -2103,6 +2103,18 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           if (wallLiveSession === sess) stopWallLiveCall('Ik miste een deel van je zin. Zeg je het nog eens?');
         }, 15500);
         try {
+          if (sess.audioOpening && sess.postWakeCap.forward) {
+            const mic = stream.getAudioTracks()[0];
+            const sent = await sess.postWakeCap.forward(sess.sender, mic,
+              sharedWake ? wakeCtx : sess.speakerMon?.captureContext, sess.connectAbort.signal);
+            if (wallLiveSession !== sess || dc.readyState !== 'open') return;
+            mic.enabled = true;
+            sess.ready = true;
+            sess.initialPrompt = '';
+            touchWallLiveActivity();
+            if (!sent) $('eva-voice-status').textContent = '🟢 Ik luister…';
+            return;
+          }
           const tail = await sess.postWakeCap.finish(wallClientId, sess.connectAbort.signal);
           if (wallLiveSession !== sess || dc.readyState !== 'open') return;
           sess.initialPrompt = [sess.initialPrompt, tail].filter(Boolean).join(' ');
@@ -2405,6 +2417,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         return;
       }
       sess.sessionId = data.session_id || null;
+      sess.audioOpening = data.backend === 'chatgpt_codex_webrtc';
       sess.protocol = (data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc') ? 'codex_v3' : 'openai_realtime';
       sess.sessionUpdate = data.session_update || null;
       await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });

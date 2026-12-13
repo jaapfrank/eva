@@ -54,7 +54,7 @@
     const PRE_ROLL_MAX_SAMPLES = 40000;  // 2.5 s circular ring buffer
 
     let inSpeech = false;
-    let speechChunks = [];
+    let speechChunks = [], leadFrames = 0;
     let speechSamples = 0;
     let speechActiveMs = 0;
     let silenceMs = 0;
@@ -114,6 +114,7 @@
           inSpeech = true;
           const pre = takeRecentPreRoll(6400); // 400 ms lead-in so first syllable never clips
           clearRing(); // A lead-in belongs to exactly one contiguous utterance.
+          leadFrames = pre.chunks.length;
           speechChunks = pre.chunks;
           speechSamples = pre.total;
           speechActiveMs = 0;
@@ -136,7 +137,7 @@
       // send two independently decoded clips. Keep the normal cutoff for long phrases.
       const endSilence = display && speechSamples - silenceMs * 16 <= 20800 ? 480 : SILENCE_CUTOFF_MS;
       if (inSpeech && (silenceMs >= endSilence || speechSamples >= MAX_UTTERANCE_SAMPLES)) {
-        const captured = speechChunks;
+        const captured = speechChunks, lastSpeech = captured.length - silenceMs / FRAME_MS;
         const total = speechSamples;
         const activeMs = speechActiveMs;
         inSpeech = false;
@@ -146,7 +147,7 @@
         silenceMs = 0;
         if (total >= MIN_UTTERANCE_SAMPLES && activeMs >= 160) {
           onSpeechState('checking');
-          onUtterance(pcm16ChunksToBase64(captured, total), PCM_RATE);
+          onUtterance(pcm16ChunksToBase64(captured, total), PCM_RATE, captured.slice(leadFrames, lastSpeech));
         } else {
           onSpeechState('idle');
         }
@@ -263,7 +264,11 @@
           body: JSON.stringify({ audio_pcm_b64: clip.b64, client_id: opts.clientId, src_sample_rate: clip.sr })
         });
         const d = res.ok && await res.json();
-        if (d?.detected && !controller.signal.aborted && valid(clip)) opts.trigger(d.remainder_nl || '', clip.tail);
+        if (d?.detected && !controller.signal.aborted && valid(clip)) {
+          // A separate wake without a question must never elicit an invented reply.
+          if (d.remainder_nl && Array.isArray(clip.speech)) clip.tail.prepend(clip.speech);
+          opts.trigger(d.remainder_nl || '', clip.tail);
+        }
       } catch (_err) {
         // A timeout or rejected check cannot open the microphone to the provider.
       } finally {
@@ -298,8 +303,8 @@
         pending?.tail.push(frame, rms);
         return false;
       },
-      onUtterance(b64, sr) {
-        const clip = { b64, sr, generation: opts.generation(), tail: window.createEvaWakeTail() };
+      onUtterance(b64, sr, speech) {
+        const clip = { b64, sr, speech, generation: opts.generation(), tail: window.createEvaWakeTail() };
         if (checking) { pending?.tail.abort(); pending = clip; }
         else runCheck(clip);
       }
@@ -310,6 +315,7 @@
   // Keep them local until the wake is confirmed and the provider is ready.
   window.createEvaWakeTail = function () {
     const chunks = [];
+    let opening = [];
     let voiced = 0, quiet = 0, stopped = false, finishing = false;
     let resolveEnd, timer;
     function settle() {
@@ -319,10 +325,14 @@
     }
     function abort() {
       stopped = true;
+      opening = [];
       chunks.length = 0;
       settle();
     }
     return {
+      prepend(frames) {
+        if (!stopped && !finishing) opening = frames;
+      },
       push(frame, rms) {
         if (stopped) return;
         if (chunks.length >= 600) return abort(); // 12 seconds at 20 ms per frame
@@ -332,6 +342,43 @@
         if (resolveEnd && quiet >= 15) settle();
       },
       abort,
+      async forward(sender, mic, ctx, signal) {
+        if (finishing || stopped || signal.aborted) throw new Error('cancelled');
+        finishing = true;
+        let dest;
+        try {
+          if (!opening.length && !voiced) return false;
+          if (!ctx || !sender?.replaceTrack || mic.enabled) throw new Error('no muted sender');
+          if (ctx.state === 'suspended') await ctx.resume();
+          if (stopped || signal.aborted) throw new Error('cancelled');
+          dest = ctx.createMediaStreamDestination();
+          await sender.replaceTrack(dest.stream.getAudioTracks()[0]);
+          // One RTP path. Never play to the local speaker or also send a text command.
+          // Keep capturing corrections while the buffered question catches up.
+          let sent = 0;
+          while (!stopped && !signal.aborted) {
+            if (voiced && quiet < 15) await new Promise(resolve => {
+              resolveEnd = resolve;
+              timer = setTimeout(abort, 12000 - chunks.length * 20);
+            });
+            if (stopped || signal.aborted || (voiced && voiced < 5)) break;
+            const frames = opening.concat(chunks.slice(0, chunks.length - quiet));
+            if (!frames.length) {
+              await sender.replaceTrack(mic);
+              return sent > 0;
+            }
+            opening = [];
+            chunks.length = voiced = quiet = 0;
+            sent += frames.length;
+            if (sent > 600) break;
+            await playOpening(ctx, dest, frames, signal);
+          }
+          throw new Error('incomplete');
+        } finally {
+          if (dest) dest.stream.getTracks().forEach(track => track.stop());
+          abort();
+        }
+      },
       async finish(clientId, signal) {
         if (finishing || stopped || signal.aborted) throw new Error('cancelled');
         finishing = true;
@@ -367,6 +414,34 @@
       }
     };
   };
+
+  function playOpening(ctx, dest, frames, signal) {
+    const buffer = ctx.createBuffer(1, frames.length * 320, 16000);
+    const samples = buffer.getChannelData(0);
+    let offset = 0;
+    for (const frame of frames) {
+      for (const value of frame) samples[offset++] = value / 32768;
+    }
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(dest);
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        source.onended = null;
+        source.disconnect();
+        signal.removeEventListener('abort', cancel);
+      };
+      function cancel() {
+        cleanup();
+        try { source.stop(); } catch (_ignored) {}
+        reject(new Error('cancelled'));
+      }
+      source.onended = () => { cleanup(); resolve(); };
+      signal.addEventListener('abort', cancel, {once:true});
+      if (signal.aborted) return cancel();
+      try { source.start(); } catch (error) { cleanup(); reject(error); }
+    });
+  }
 
   // Continuously verify who is speaking on the shared wall mic during a live call (paused while Eva speaks).
   window.createEvaLiveSpeakerMonitor = function createEvaLiveSpeakerMonitor(stream, opts) {
@@ -565,6 +640,7 @@
       return {
         flush(force) { return flush(force !== false); },
         getPendingPromise() { return pendingPromise; },
+        captureContext: ctx,
         stop() {
           if (stopped) return;
           stopped = true;
