@@ -1382,30 +1382,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
-  function renderNotesWidget(card, wItem, icon) {
-    const pinned = snapshot.family_board?.pinned_note || {};
-    const text = pinned.text || 'Tik om een gezinsnotitie neer te zetten of vraag het aan Eva.';
-    card.innerHTML = `<div class="widget-head"><div class="widget-title">${icon} ${escapeHtml(wItem.title)}</div></div>`;
-    const box = document.createElement('div');
-    box.className = 'note-box';
-    box.textContent = text;
-    card.appendChild(box);
-
-    const form = document.createElement('form');
-    form.className = 'inline-form';
-    form.innerHTML = `<input class="input" placeholder="Nieuwe notitie…" /><button class="btn btn-sm" type="submit">Bewaar</button>`;
-    form.onsubmit = async (e) => {
-      e.preventDefault();
-      const inp = form.querySelector('input');
-      const val = (inp.value || '').trim();
-      if (!val) return;
-      inp.value = '';
-      await mutateFamilyBoard({ kind: 'note', text: val, for_whom: 'Gezin' });
-    };
-    card.appendChild(form);
-  }
-
-  /* EVA_WALL_FAMILY_BOARD */
+/* EVA_WALL_FAMILY_BOARD */
 
   function renderTasksWidget(card, wItem, icon) {
     const items = snapshot.family_board?.focus_items || [];
