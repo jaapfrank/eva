@@ -195,7 +195,7 @@ class PostgresExternalConversationTools:
         if turn.audience.kind != "private_person" or receipt.call.name not in self.action_names:
             return False
         return (alternative_read((receipt,), ("read_home_assistant_inventory",
-                "read_home_assistant_state", "discover_connector_tools")) is not None
+                "read_home_assistant_state", "home_assistant_request", "discover_connector_tools")) is not None
                 and self.available_for(turn))
 
     def historical_receipt(self, current, source, thread_id, admission):

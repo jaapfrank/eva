@@ -246,3 +246,56 @@ def test_host_mcp_discovery_precedes_model_refusal_and_is_never_replayed(monkeyp
     assert len(runs) == (2 if resume else 3)
     assert outcome.status == "incomplete_work" and outcome.result is None
     assert outcome.failure_report and "Unverified success" not in outcome.failure_report
+
+
+def test_recovery_and_effect_verifiers_are_bound_by_the_installed_release():
+    from types import SimpleNamespace
+    from eva.bootstrap.delegated_digital_composition import execution_sources
+    from eva.providers.home_assistant import HomeAssistantProviderFactory
+    provider = SimpleNamespace(provider_id="home_assistant", factory=HomeAssistantProviderFactory)
+    settings = SimpleNamespace(external_provider=SimpleNamespace(providers=(provider,)))
+    assert {"providers/home_effects.py", "adapters/model/conditional_goals.py",
+            "application/turn_recovery.py", "application/read_alternative.py"} <= set(execution_sources(settings))
+
+
+@pytest.mark.parametrize("state", ["on", "unknown", "unavailable", None])
+def test_worker_recovers_an_exact_failed_inventory_read_with_its_offered_api(monkeypatch, state):
+    import json
+    from eva.adapters.connectors.delegated_completion import unresolved_state_read
+
+    monkeypatch.setattr(Tools, "action_names", (API, INVENTORY))
+    _, spec, _, tools, _, runner, _ = fixture()
+    tools.release.set()
+    sample = alternative_read([failure(Call("other", API, GET))], (INVENTORY,))
+    assert sample
+    request = Call("first", INVENTORY, sample.arguments)
+    executed = []
+    dispatch = tools.execute
+
+    def execute(turn, call, *, step_index):
+        assert step_index == len(executed)
+        dispatch(turn, call, step_index=step_index)
+        if step_index == 0:
+            assert call == request
+            result = failure(call, "home_assistant_inventory_read_error")
+        else:
+            assert step_index == 1 and call.name == API and call.arguments == GET
+            result = Receipt(call, {"status": "verified", "result": {
+                "success": True, "response_json": json.dumps(state)}})
+        executed.append(result)
+        return result
+
+    monkeypatch.setattr(tools, "execute", execute)
+
+    class Model(FixtureModel):
+        def generate(self, *args, **kwargs):
+            call = None if executed else request
+            return ConversationModelResult(None if call else "It is on.", "controlled", call,
+                usage=ConversationModelUsage.measured(
+                    tool_calls=int(call is not None), input_tokens=30, output_tokens=10))
+
+    runner.model = Model()
+    outcome = asyncio.run(runner.run(spec, call_id="call:check"))
+    assert [r.call.name for r in executed] == [INVENTORY, API]
+    assert unresolved_state_read(executed) == (state != "on")
+    assert outcome.status == ("succeeded" if state == "on" else "incomplete_work")

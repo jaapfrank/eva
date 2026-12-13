@@ -4,7 +4,7 @@ Stored receipts and wire formats stay unchanged. The generic worker consumes thi
 result; it does not interpret provider resources, protocol payloads or readbacks.
 """
 import json
-from eva.application.read_alternative import failed_state_target, state_read_target
+from eva.application.read_alternative import failed_inventory_target, failed_state_target, state_read_target
 from eva.adapters.connectors.home_assistant_completion import (
     _automation_config_target, _full_automation_readback, _automation_batch_readbacks,
 )
@@ -108,7 +108,7 @@ def unresolved_state_read(receipts):
     """A fresh result must contain the specific state, not just an accepted inventory request."""
     missing = set()
     for receipt in receipts:
-        failed = failed_state_target(receipt)
+        failed = failed_state_target(receipt) or failed_inventory_target(receipt)
         if failed:
             missing.add(failed)
             continue
@@ -124,6 +124,12 @@ def unresolved_state_read(receipts):
                 for row in rows:
                     if isinstance(row, dict) and isinstance(row.get("entity_id"), str) and _state_known(row.get("state")):
                         missing.discard(row["entity_id"])
+        elif receipt.call.name == "read_home_assistant_state":
+            state = receipt.output.get("state")
+            target = args.get("target")
+            if (isinstance(state, dict) and isinstance(target, str) and state.get("entity_id") == target
+                    and state.get("source") == "home_assistant_state" and _state_known(state.get("state"))):
+                missing.discard(target)
         elif receipt.call.name == "home_assistant_request" and args.get("method") == "GET":
             result = receipt.output.get("result")
             if not isinstance(result, dict) or result.get("success") is not True:

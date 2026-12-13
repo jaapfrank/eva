@@ -1083,7 +1083,8 @@ class DelegatedDigitalRunner:
                         actual = journal.model_usage(source)
                         checkpoint(source, actual)
                         if unresolved_state_read(actions.receipts) and any(
-                                item.call.call_id.startswith("eva_alt_") and item.call.name == "read_home_assistant_inventory"
+                                item.call.call_id.startswith("eva_alt_") and item.call.name in {
+                                    "read_home_assistant_inventory", "home_assistant_request", "read_home_assistant_state"}
                                 for item in actions.receipts):
                             raise _BlockedWorkPlan("the alternate source did not establish the requested state")
                         if actions.duplicate_read_declined:

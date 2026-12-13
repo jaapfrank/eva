@@ -118,7 +118,7 @@ class HomeAssistantProviderFactory:
         "adapters/connectors/home_assistant_service_query.py",
         "adapters/connectors/home_assistant_admin.py",
         "adapters/connectors/home_assistant_automations.py",
-        "providers/smart_home_fast_actions.py",
+        "providers/smart_home_fast_actions.py", "providers/home_effects.py",
         "application/household_head_settings.py",
         "data_paths.py",
     )

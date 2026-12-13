@@ -65,7 +65,7 @@ _EXECUTION_SOURCES = (
     "adapters/connectors/component_evaluation.py",
     "adapters/connectors/procedure_execution.py",
     "bootstrap/private_conversation_resources.py",
-    "adapters/model/pydantic_conversation.py",
+    "adapters/model/pydantic_conversation.py", "adapters/model/conditional_goals.py",
     "providers/mcp_autonomy.py",
     "providers/mcp_discovery.py",
     "providers/mcp_registration.py",

@@ -55,6 +55,22 @@ def failed_state_target(receipt: ConversationActionReceipt) -> str | None:
     return None
 
 
+def failed_inventory_target(receipt: ConversationActionReceipt) -> str | None:
+    args = receipt.call.arguments
+    query = args.get("query")
+    if (receipt.call.name != _INVENTORY or not _failed_read(receipt, "home_assistant_inventory_read_error")
+            or not isinstance(query, str) or not query.startswith("entity_id=")):
+        return None
+    target = query.removeprefix("entity_id=")
+    if (not _ENTITY.fullmatch(target) or args != {
+        "section": "entities", "domain": target.split(".")[0], "query": query,
+        "fields": ["entity_id", "state"], "area_id": "", "offset": 0, "limit": 1,
+        "snapshot_sha256": "", "automation_ids": [],
+    }):
+        return None
+    return target
+
+
 def alternative_read(receipts: Sequence[ConversationActionReceipt],
                      available_actions: Collection[str]) -> ConversationActionCall | None:
     """Return one exact, independently authorized read for the last failure, never a new service."""
@@ -71,20 +87,17 @@ def alternative_read(receipts: Sequence[ConversationActionReceipt],
             "fields": ["entity_id", "state"], "area_id": "", "offset": 0, "limit": 1,
             "snapshot_sha256": "", "automation_ids": [],
         }
-    elif (receipt.call.name == _INVENTORY and _failed_read(receipt, "home_assistant_inventory_read_error")
-          and args.get("section") == "entities" and args.get("area_id") == "" and args.get("offset") == 0
-          and args.get("snapshot_sha256") == "" and args.get("automation_ids") == []
-          and args.get("fields") == ["entity_id", "state"]):
-        query = args.get("query")
-        if not isinstance(query, str) or not query.startswith("entity_id="):
-            return None
-        target = query.removeprefix("entity_id=")
+    elif target := failed_inventory_target(receipt):
         domain = target.split(".")[0]
-        if (domain not in ("light", "switch") or args.get("domain") != domain
-                or not _ENTITY.fullmatch(target)):
-            return None
-        name = _STATE
-        arguments = {"target": target, "entity_kind": domain}
+        if _STATE in available_actions and domain in ("light", "switch"):
+            name = _STATE
+            arguments = {"target": target, "entity_kind": domain}
+        else:
+            # The worker may have only the inventory and the scoped REST route.
+            name = "home_assistant_request"
+            arguments = {"transport": "rest", "method": "GET", "path": "/api/states/" + target,
+                         "target_query": "", "body_json": "", "response_pointer": "/state",
+                         "offset": 0, "limit": 1}
     elif receipt.call.name == "use_connector_tool" and _failed_read(receipt, "mcp_gateway_read_error"):
         connector = receipt.output.get("connector_id")
         tool = receipt.output.get("tool_id")
@@ -100,6 +113,8 @@ def alternative_read(receipts: Sequence[ConversationActionReceipt],
     if name not in available_actions:
         return None
     call_id = "eva_alt_" + canonical_sha256([receipt.call.call_id, name, arguments])[:32]
+    if name == "home_assistant_request" and any(state_read_target(r) == target for r in receipts):
+        return None
     if any(r.call.call_id.startswith("eva_alt_") or r.call.name == name and r.call.arguments == arguments
            for r in receipts):
         return None
