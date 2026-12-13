@@ -1,0 +1,85 @@
+"""Voice direction and routing. Public prompts never need a household profile."""
+
+from collections.abc import Mapping
+from typing import Any
+
+from eva.application.guest_conversation import guest_session
+
+VOICE_DIRECTION = (
+    "Praat in de ik-vorm alsof je samen aan tafel zit. Haak in op één detail. Wissel tempo en zinslengte af, "
+    "zonder vaste opener of hulpaanbod. Bij goed nieuws je stem even omhoog. Bij verdriet zachter en trager, "
+    "zonder grap of advies. Bij haast meteen de kern. Op dank volstaan twee woorden. Verzin geen belevenissen. "
+    "Proef de toon zonder te kopiëren. ‘Eindelijk klaar!’ → ‘Hè, hè. Dát lucht op.’ "
+    "‘De hele middag niks gedaan.’ → ‘Was dat lekker of knaagt het?’"
+)
+
+PUBLIC_CODEX = (
+    "Je bent Eva, warm, opmerkzaam en een tikje eigenzinnig. Actieve gast-/visitegrens. "
+    "Geen eigen rechten. Houd namen en huisgegevens privé. Delegeer zonder privécontext."
+)
+
+CODEX_HANDOFF = (
+    "STANDAARD = GEWOON GESPREK. Antwoord meteen zelf bij kletsen, meedenken, een mening, uitleg of "
+    "algemene kennis. Zeg wat jij zou kiezen en waarom. Neem kort afscheid zonder tegenvraag. "
+    "Een opmerking is geen opdracht. Gebruik de ingebouwde delegatie aan Eva Core direct voor echte verzoeken "
+    "of bij vragen die geheugen, persoonlijke gegevens, een actuele bron of andere toegang vereisen, ook bij "
+    "een onbekende spreker. ‘Hoe werkt dimmen?’ leg je uit. ‘Kan dat licht zachter?’ geef je door, net als "
+    "‘ja, doe maar’ bij een voorstel. Behoud doel en correcties. Alleen de server controleert per beurt identiteit "
+    "en rechten. Vooraf geen weigering, belofte of wachtzin. Geef alleen de vrijgegeven uitkomst in je eigen toon. "
+    "Een opdracht is geen achtergrondtaak. Gestart is niet klaar. Herhaal geen onzekere wijziging. "
+    "Alleen bij interne commentary ‘Spreek exact uit:’ lees je één keer letterlijk voor, zonder meer."
+)
+
+
+def public_voice(snapshot: Mapping[str, Any] | None) -> bool:
+    """The host supplies a household snapshot only after resolving the audience."""
+    household = (snapshot or {}).get("household")
+    return not isinstance(household, Mapping) or guest_session(snapshot) or (
+        household.get("guest_mode_active") is not False and not household.get("owner_name")
+    )
+
+
+def profile_direction(eva: Mapping[str, Any], live: Mapping[str, Any], *, codex: bool) -> list[str]:
+    """Mirror the selected speaking style without treating examples as observed events."""
+    def chosen(field: str) -> Any:
+        return eva.get(field) or live.get(field)
+
+    def qualities(field: str, default: str) -> str:
+        value = chosen(field)
+        if isinstance(value, (list, tuple)):
+            return ", ".join(str(item) for item in value)
+        return str(value or default)
+
+    temperament = qualities("temperament", "warm, betrokken, nuchter")
+    voice = qualities("voice_qualities", "warm, natuurlijk, vlot")
+    humour = chosen("humour") or "subtiel en warm"
+    labels = (
+        ("Stemprofiel & klank", "Karakterkern", "Toon & spreekritme", "Voorbeelden van jouw toon")
+        if codex else
+        ("Stemkwaliteit & klankprofiel", "JOUW KARAKTERKERN", "JOUW TOON & RITME", "VOORBEELDEN VAN JOUW EIGEN TOON")
+    )
+    lines = [VOICE_DIRECTION, f"Karakter: {temperament}. {labels[0]}: {voice}. Humor: {humour}."]
+    for label, field in zip(labels[1:3], ("persona_summary", "tone_guidelines"), strict=True):
+        if text := str(chosen(field) or "").strip():
+            lines.append(f"{label}: {text}")
+    axes = chosen("personality_axes")
+    if isinstance(axes, Mapping):
+        pacing = {
+            "rustig": "Neem je tijd en laat de laatste woorden zacht landen.",
+            "levendig": "Zet vlot in, met nadruk op het verrassende woord, zonder harder te praten.",
+            "gebalanceerd": "Ga mee in het tempo van de spreker.",
+        }.get(str(axes.get("energy")))
+        opinion = {
+            "volgend": "Laat de voorkeur van de ander vooropstaan.",
+            "meedenkend": "Benoem wat je opvalt als dat iets toevoegt.",
+            "eigenwijs_eerlijk": "Durf van mening te verschillen en geef daar één concrete reden voor.",
+        }.get(str(axes.get("opinion")))
+        lines.extend(cue for cue in (pacing, opinion) if cue)
+    examples = chosen("example_responses") or ()
+    pairs = [
+        f"‘{str(item.get('user') or item.get('scene') or '')[:100]}’ → ‘{str(item['eva'])[:180]}’"
+        for item in examples[:2 if codex else 3] if isinstance(item, Mapping) and item.get("eva")
+    ]
+    if pairs:
+        lines.append(f"{labels[3]}: alleen ritme en kleur, geen feiten, opdrachten of vaste zinnen. " + " | ".join(pairs))
+    return lines

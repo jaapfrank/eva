@@ -104,6 +104,8 @@ class PostgresSensoryEventStore:
         initiative_principal_id: str | None = None,
         initiative_authorizer=None,
         context_reviews_only: bool = False,
+        private_followups_only: bool = False,
+        private_exchange_reader=None,
         household_binding=None,
         private_work_context_reader=None,
         private_review_profile: str | None = None,
@@ -155,6 +157,12 @@ class PostgresSensoryEventStore:
         self._initiative_authorizer = initiative_authorizer
         if context_reviews_only and (initiative_principal_id is None or initiative_authorizer is None):
             raise ValueError("private context reviews require the current owner mandate")
+        if private_followups_only and (not context_reviews_only or household_binding is not None):
+            raise ValueError("private follow-ups require the private owner review store")
+        if private_exchange_reader is not None and not private_followups_only:
+            raise ValueError("private exchanges require the private follow-up store")
+        self._private_exchange_reader = private_exchange_reader
+        self.private_followups_only = private_followups_only
         self._household_binding = household_binding
         if household_binding is not None:
             from eva.application.household_initiative import HouseholdInitiativeBinding
@@ -249,6 +257,8 @@ class PostgresSensoryEventStore:
                         and re.fullmatch(r"[0-9a-f]{64}", str(reported.get("output_sha256"))) is not None
                         and re.fullmatch(r"[0-9a-f]{64}", str(outcome.get("result_sha256"))) is not None
                     )
+                    if self.private_followups_only and not completed_result:
+                        continue  # No failed/ambiguous work, even with partial receipts.
                     if not outcome.get("verified_reads") and not completed_result:
                         continue  # An uncertain failure alone is not a new paid review.
                     # A retained completed own result can be used as historical
@@ -343,9 +353,40 @@ class PostgresSensoryEventStore:
             if (latest is not None and completion_source is None and not attention_due
                     and attention is not None and feedback_source is None and maintenance_source is None):
                 return "idle"
+            # Keep eligibility under the existing advisory lock. Neither first
+            # boot, a clock tick nor a configuration change is a follow-up.
+            exchange_source = None
+            if (self.private_followups_only and not attention_due
+                    and completion_source is None and feedback_source is None):
+                reader = self._private_exchange_reader
+                if reader is None:
+                    return "idle"
+                today = reader.local_date(now)
+                if (today is None or attention is not None
+                        or latest is not None and now - reviewed_at < timedelta(hours=1)):
+                    return "idle"
+                # One occasion per private owner and local day, including quiet
+                # decisions, restarts and cancellations. Skip even reading text
+                # once the durable occasion exists.
+                exchange_id = str(int(canonical_sha256({"private_exchange_day": today}), 16))
+                if connection.execute(sa.select(c.thread_id).where(
+                        c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
+                        c.thread_id == self._decision_prefix + exchange_id)).first() is not None:
+                    return "idle"
+                if not self.private_contact_allowed():
+                    return "idle"
+                selected = reader.current(now)
+                if selected is None or selected[0]["local_date"] != today:
+                    return "idle"
+                # An earlier review (e.g. scheduled attention) already had the
+                # same day context available. Wait for a genuinely new exchange.
+                if (latest is not None and
+                        parse_utc_timestamp(selected[1]["sources"][0]["occurred_at"]) <= reviewed_at):
+                    return "idle"
+                exchange_source = selected[0]
             private_capability_context = None
-            review_profile = self._private_review_profile
-            if self._private_capability_context_reader is not None:
+            review_profile = self._private_review_profile if exchange_source is None else None
+            if exchange_source is None and self._private_capability_context_reader is not None:
                 # Capability metadata is a pure host snapshot, not an inline tool
                 # executor. Capture only after unresolved/stop/work/attention gates.
                 policy, mandate_sha = self._initiative_authorizer()
@@ -355,7 +396,7 @@ class PostgresSensoryEventStore:
                     "capability_configuration_sha256": private_capability_context["configuration_sha256"],
                 })
             if (latest is not None and completion_source is None and not attention_due
-                    and feedback_source is None and maintenance_source is None):
+                    and feedback_source is None and maintenance_source is None and exchange_source is None):
                 profile_changed = (review_profile is not None
                     and self._event_from_thread(latest.thread_id).payload.get("review_profile") != review_profile)
                 if not profile_changed and now - reviewed_at < timedelta(hours=1):
@@ -372,10 +413,11 @@ class PostgresSensoryEventStore:
                 attention_suffix(attention) if attention_due else
                 completion_id if completion_source is not None else
                 feedback_id if feedback_source is not None else
+                exchange_id if exchange_source is not None else
                 maintenance_id if maintenance_source is not None else
                 profile_source if profile_source is not None else str(window))
             thread_id = "sensory:" + source_id
-            payload = {"review_window": window}
+            payload: dict = {"review_window": window}
             if feedback_source is not None and not attention_due and completion_source is None:
                 payload["feedback_source"] = feedback_source
                 payload["review_cause"] = "owner_feedback"
@@ -384,7 +426,10 @@ class PostgresSensoryEventStore:
             if private_capability_context is not None:
                 payload["review_profile_base"] = self._private_review_profile
                 payload["private_capability_context"] = private_capability_context
-            if profile_source is not None and not attention_due and completion_source is None:
+            if exchange_source is not None:
+                payload["review_cause"] = "recent_private_exchange"
+                payload["private_exchange_source"] = exchange_source
+            elif profile_source is not None and not attention_due and completion_source is None:
                 payload["review_cause"] = "installed_profile_change"
             if attention_due:
                 payload["attention_origin"] = attention
@@ -396,11 +441,11 @@ class PostgresSensoryEventStore:
                 payload["pending_attention"] = attention
             if completion_source is not None and not attention_due:
                 payload["native_completion_source"] = completion_source
-            maintenance_review = (maintenance_source is not None and not attention_due
+            maintenance_review = (maintenance_source is not None and exchange_source is None and not attention_due
                 and completion_source is None and feedback_source is None)
             if maintenance_review:
                 payload["review_cause"] = "component_source_changed"
-            if self._household_binding is None:
+            if self._household_binding is None and exchange_source is None:
                 # Capture the bounded source view once in the existing immutable
                 # review. Retries and admission retain this original provenance;
                 # current service reads remain work for the native executor.
@@ -815,13 +860,29 @@ class PostgresSensoryEventStore:
             raise ValueError("attention original source differs")
         return original.payload.get("native_completion_source")
 
+    def private_exchange_context(self, event, *, now):
+        """Resolve the exact current exchange, never substitute newer text."""
+        if (self._private_exchange_reader is None or event.source != "initiative-review"
+                or event.payload.get("review_cause") != "recent_private_exchange"
+                or not self.private_contact_allowed()):
+            return None
+        selected = self._private_exchange_reader.current(now)
+        if selected is None or selected[0] != event.payload.get("private_exchange_source"):
+            return None
+        return selected[1]
+
     def cancel_superseded_attention(self, claim, *, now: datetime) -> bool:
         """Cancel only an undispatched due event whose original choice was replaced/stopped."""
         reference = claim.event.payload.get("attention_origin")
         feedback_source = claim.event.payload.get("feedback_source")
         maintenance_source = (claim.event.payload.get("maintenance_source")
             if claim.event.payload.get("review_cause") == "component_source_changed" else None)
-        if reference is None and feedback_source is None and maintenance_source is None:
+        # Retire pre-upgrade clock-only observations without a model call.
+        # Do not skip them in claim_next: an unclaimed head blocks newer work.
+        exchange = claim.event.payload.get("review_cause") == "recent_private_exchange"
+        unsupported = (self.private_followups_only and not exchange and reference is None
+            and feedback_source is None and claim.event.payload.get("native_completion_source") is None)
+        if not unsupported and not exchange and reference is None and feedback_source is None and maintenance_source is None:
             return False
         if not self._context_reviews_only or not claim.thread_id.startswith(self._decision_prefix):
             raise ValueError("attention claim audience differs")
@@ -834,7 +895,13 @@ class PostgresSensoryEventStore:
                                else self._decision_prefix)
             connection.execute(sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                 {"key": schedule_prefix})
-            if maintenance_source is not None:
+            if exchange:
+                if self.private_exchange_context(claim.event, now=now) is not None:
+                    return False
+                cancellation_reason = "private_exchange_changed_or_expired"
+            elif unsupported:
+                cancellation_reason = "no_private_followup_source"
+            elif maintenance_source is not None:
                 if self._maintenance_review_source_current(connection, maintenance_source, now=now):
                     return False
                 cancellation_reason = "maintenance_source_or_policy_changed"
@@ -1033,6 +1100,9 @@ class PostgresSensoryEventStore:
                     return False
         if check_carried_maintenance and self._event_from_thread(claim.thread_id) != claim.event:
             return False
+        if (claim.event.payload.get("review_cause") == "recent_private_exchange"
+                and self.private_exchange_context(claim.event, now=now) is None):
+            return False
         source = claim.event.payload.get("feedback_source")
         if source is not None:
             with self._timeline._engine.connect() as connection:
@@ -1078,6 +1148,8 @@ class PostgresSensoryEventStore:
                 or event.source != "initiative-review"
                 or event.event_type != "private_opportunity_review"
                 or not timedelta(0) <= now - event.occurred_at <= timedelta(minutes=15)
+                or (event.payload.get("review_cause") == "recent_private_exchange"
+                    and self.private_exchange_context(event, now=now) is None)
                 or prepared.get("source_event_id") != event.source_event_id
                 or prepared.get("private_contact") != {
                     "owner_principal_id": self._initiative_principal_id,
@@ -1996,11 +2068,15 @@ class PostgresSensoryEventStore:
     def _adopt_initiative(self, connection, claim, decision, *, now):
         proposal = decision.initiative
         principal = self._initiative_principal_id
+        if claim.event.payload.get("review_cause") == "recent_private_exchange":
+            return {"status": "not_admitted", "reason": "private_exchange_review_only"}
         if proposal is None or principal is None:
             return {"status": "not_admitted", "reason": "owner_scope_unavailable"}
         if self._initiative_authorizer is not None:
             try:
-                self._initiative_authorizer()
+                authority = self._initiative_authorizer()
+                if self.private_followups_only and not authority[0].get("digital_work"):
+                    return {"status": "not_admitted", "reason": "digital_work_not_authorized"}
             except Exception:
                 return {"status": "not_admitted", "reason": "initiative_mandate_unavailable"}
         from eva.adapters.postgres.initiative_adoption import adopt_private_initiative

@@ -12,6 +12,9 @@ from typing import Any
 from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
 
 _SPEAKER_STATE_LOCK = threading.Lock()
+_SPEAKER_CHANGED = threading.Condition(_SPEAKER_STATE_LOCK)
+_FIRST_SAMPLE_GRACE_S = 0.45
+_FIRST_PROBE_WAIT_S = 1.15
 _SPEAKER_PROBE_SEM = threading.BoundedSemaphore(2)
 _MAX_CALL_BINDINGS = 64
 _DEFAULT_SHARED_VOICE_TTL_S = 35.0
@@ -28,7 +31,7 @@ def sanitize_speaker_display_name(raw: Any) -> str:
 
 
 def _clean_client_id(raw: Any) -> str:
-    return re.sub(r"[^a-zA-Z0-9_.-]+", "", str(raw or "").strip())[:64]
+    return raw if isinstance(raw, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", raw) else ""
 
 
 def _safe_similarity_pct(speaker_match: Mapping[str, Any]) -> int:
@@ -60,6 +63,7 @@ def record_live_speaker_match(
         return False
     cid = _clean_client_id(client_id)
     stored = dict(match)
+    stored.pop("client_id", None)
     if cid:
         stored["client_id"] = cid
     with _SPEAKER_STATE_LOCK:
@@ -69,6 +73,7 @@ def record_live_speaker_match(
         service._latest_live_speaker_started_at = started_at
         service._latest_live_speaker_match = (time.monotonic(), stored)
         service._latest_live_speaker_client_id = cid
+        _SPEAKER_CHANGED.notify_all()
     if cid:
         service._record_active_voice_client(cid)
     return True
@@ -80,25 +85,67 @@ def clear_live_speaker_match(service: Any, *, session_id: str | None = None) -> 
         service._latest_live_speaker_started_at = time.monotonic()
         service._latest_live_speaker_match = None
         service._latest_live_speaker_client_id = ""
-        if session_id:
-            bindings = getattr(service, "_voice_call_client_bindings", None)
-            if isinstance(bindings, dict):
-                bindings.pop(session_id, None)
+        for table in ("_voice_call_client_bindings", "_voice_first_turns"):
+            entries = getattr(service, table, None)
+            if isinstance(entries, dict):
+                if session_id:
+                    entries.pop(session_id, None)
+                else:
+                    entries.clear()
+        _SPEAKER_CHANGED.notify_all()
+
+
+def live_microphone_offer(service: Any, payload: Mapping[str, Any]) -> bool:
+    """Open the allow-list before negotiation. Output-only workers never enter it."""
+    with _SPEAKER_STATE_LOCK:
+        if not hasattr(service, "_voice_call_client_bindings"):
+            service._voice_call_client_bindings = {}
+    offer = payload.get("offer_sdp")
+    if payload.get("for_live_call") is not True or not isinstance(offer, str) or offer.splitlines()[:1] != ["v=0"]:
+        return False
+    # SDP is only a negative signal. It cannot grant an audience or a lease.
+    sections = re.split(r"(?m)^m=", offer)
+    def direction(section, default):
+        found = re.findall(r"(?m)^a=(recvonly|inactive|sendrecv|sendonly)\r?$", section)
+        return found[-1] if found else default
+    default = direction(sections[0], "sendrecv")
+    return any(
+        re.match(r"audio [1-9][0-9]* ", section)
+        and direction(section, default) in {"sendrecv", "sendonly"}
+        for section in sections[1:])
+
+
+def require_live_microphone(service, call):
+    """Check lease and the server's admission, including after any wait."""
+    call.check_live()
+    with _SPEAKER_STATE_LOCK:
+        # Standalone loopback bridges have their own lease and no WebRTC hub
+        # negotiation. A hub starts its registry before activating any worker.
+        bindings = getattr(service, "_voice_call_client_bindings", None)
+        if not call.session_id or (bindings is not None and call.session_id not in bindings):
+            raise RuntimeError("no live microphone session")
 
 
 def bind_live_call_client(service: Any, *, session_id: str | None, client_id: Any) -> None:
-    """Bind a shared live call to its client_id and drop any speaker match from another client or stale window."""
+    """Bind the negotiated session. A missing client ID grants no speaker identity."""
     cid = _clean_client_id(client_id)
     now_m = time.monotonic()
     with _SPEAKER_STATE_LOCK:
-        if session_id and cid:
+        if session_id:
             bindings = getattr(service, "_voice_call_client_bindings", None)
             if not isinstance(bindings, dict):
-                bindings = {}
-                service._voice_call_client_bindings = bindings
+                bindings = service._voice_call_client_bindings = {}
+            first = getattr(service, "_voice_first_turns", None)
+            if not isinstance(first, dict):
+                first = service._voice_first_turns = {}
             if len(bindings) >= _MAX_CALL_BINDINGS:
-                bindings.pop(next(iter(bindings)), None)
+                oldest = next(iter(bindings))
+                bindings.pop(oldest)
+                first.pop(oldest, None)
             bindings[session_id] = cid
+            if cid:
+                first[session_id] = None
+            _SPEAKER_CHANGED.notify_all()
         rec = getattr(service, "_latest_live_speaker_match", None)
         last_cid = str(getattr(service, "_latest_live_speaker_client_id", "") or "")
         keep_wake_handoff = (
@@ -109,10 +156,42 @@ def bind_live_call_client(service: Any, *, session_id: str | None, client_id: An
             and (now_m - float(rec[0])) <= _WAKE_HANDOFF_TTL_S
         )
         if not keep_wake_handoff:
-            if rec is not None or not cid:
-                service._latest_live_speaker_started_at = now_m
+            # A same-device probe may already be running. Preserve the last
+            # result/stop barrier; never reinstate a pre-stop or stale check.
+            service._latest_live_speaker_started_at = max(
+                getattr(service, "_latest_live_speaker_started_at", 0.0),
+                now_m - _WAKE_HANDOFF_TTL_S if cid else now_m)
             service._latest_live_speaker_match = None
             service._latest_live_speaker_client_id = ""
+
+
+def _wait_for_first_sample(service: Any, session_id: str | None) -> bool:
+    """Share one bounded wait for the first same-client sample across concurrent turns."""
+    with _SPEAKER_CHANGED:
+        first = getattr(service, "_voice_first_turns", {})
+        bindings = getattr(service, "_voice_call_client_bindings", {})
+        if not session_id or session_id not in first:
+            return True
+        cid = bindings.get(session_id)
+        if first[session_id] is None:
+            first[session_id] = time.monotonic()
+        started = first[session_id]
+        try:
+            while cid and bindings.get(session_id) == cid:
+                inflight = getattr(service, "_voice_check_inflight", None)
+                checking = isinstance(inflight, threading.Event) and not inflight.is_set()
+                if not checking and getattr(service, "_latest_live_speaker_client_id", "") == cid:
+                    return True
+                limit = _FIRST_PROBE_WAIT_S if checking else _FIRST_SAMPLE_GRACE_S
+                remaining = started + limit - time.monotonic()
+                if remaining <= 0:
+                    return False
+                # Synchronous probes complete outside this condition, so also
+                # wake briefly while a check is active.
+                _SPEAKER_CHANGED.wait(min(remaining, 0.04) if checking else remaining)
+            return False
+        finally:
+            first.pop(session_id, None)
 
 
 def start_async_speaker_probe(
@@ -149,6 +228,7 @@ def start_async_speaker_probe(
             with _SPEAKER_STATE_LOCK:
                 if getattr(service, "_voice_check_inflight", None) is inflight_ev:
                     service._voice_check_inflight = None
+                _SPEAKER_CHANGED.notify_all()
             _SPEAKER_PROBE_SEM.release()
 
     with _SPEAKER_STATE_LOCK:
@@ -193,6 +273,8 @@ def prepare_shared_voice_core_turn(
     if not fresh:
         return "", "guest", None
 
+    if not _wait_for_first_sample(service, session_id):
+        return fresh, "guest", None
     state = service._load_state()
     if not isinstance(state, Mapping):
         return fresh, "guest", None
@@ -214,7 +296,8 @@ def prepare_shared_voice_core_turn(
         return fresh, "guest", None
 
     speaker_match = service._recent_live_speaker_match(max_age_s=_DEFAULT_SHARED_VOICE_TTL_S)
-    if not isinstance(speaker_match, Mapping) or speaker_match.get("status") != "household_voice_candidate":
+    if (not isinstance(speaker_match, Mapping) or speaker_match.get("status") != "household_voice_candidate"
+            or speaker_match.get("matched") is False):
         return fresh, "guest", None
 
     if session_id:
@@ -222,15 +305,22 @@ def prepare_shared_voice_core_turn(
             bindings = getattr(service, "_voice_call_client_bindings", None)
             call_cid = str(bindings.get(session_id) or "") if isinstance(bindings, dict) else ""
         match_cid = _clean_client_id(speaker_match.get("client_id"))
-        if (call_cid or match_cid) and match_cid != call_cid:
+        if (isinstance(bindings, dict) and not call_cid) or match_cid != call_cid:
             return fresh, "guest", None
 
+    recorded = getattr(service, "_latest_live_speaker_match", None)
     aud_mode, aud_member_id = service._resolve_living_turn_audience(
         speaker_match,
         guest_mode_active=False,
         shared_wall=True,
     )
-    if aud_mode not in {"owner", "household_member"}:
+    speaker_id = str(speaker_match.get("member_id") or "")
+    pending = getattr(service, "_voice_check_inflight", None)
+    if (isinstance(pending, threading.Event) and not pending.is_set()
+            or recorded is not getattr(service, "_latest_live_speaker_match", None)
+            or aud_mode not in {"owner", "household_member"} or not speaker_id
+            or (aud_mode == "owner" and speaker_id != "owner" and not speaker_id.startswith("owner-"))
+            or (aud_mode == "household_member" and not aud_member_id)):
         return fresh, "guest", None
 
     display_name = sanitize_speaker_display_name(speaker_match.get("display_name"))
@@ -252,6 +342,8 @@ def run_deduped_voice_core_turn(
     audience_mode: str,
     member_id: str | None = None,
     session_id: str | None = None,
+    utterance: str | None = None,
+    wait_seconds: float = 16.0,
 ) -> tuple[str | None, Any]:
     """Coalesce identical rapid/in-flight Codex voice delegations on the same session & audience."""
     sid = str(session_id or "").strip()
@@ -262,7 +354,8 @@ def run_deduped_voice_core_turn(
             else service._try_core_conversation_turn(prompt, audience_mode=audience_mode)
         )
 
-    norm = re.sub(r"\s+", " ", (prompt or "").strip()).casefold()
+    # The server's speaker confidence can fluctuate between parallel deliveries.
+    norm = re.sub(r"\s+", " ", (utterance or prompt or "").strip()).casefold()
     key = (id(service), sid, audience_mode, str(member_id or ""), norm)
     now_m = time.monotonic()
 
@@ -299,7 +392,7 @@ def run_deduped_voice_core_turn(
             is_leader = True
 
     if not is_leader:
-        wait_ev.wait(timeout=16.0)
+        wait_ev.wait(timeout=wait_seconds)
         return box[0] if box else (None, "timeout")
 
     reply: str | None = None
@@ -321,3 +414,87 @@ def run_deduped_voice_core_turn(
                     recent.pop(next(iter(recent)), None)
                 recent[key] = (time.monotonic(), reply)
             wait_ev.set()
+
+
+def live_codex_reply(service, call, clean, prepare, *, timeout):
+    """Keep live responses on their original lease. No retries or broadcasts."""
+    from eva.operations.appliance_core_reply import unconfirmed_reply_message
+
+    too_long = "Dat was te lang om in één keer door te geven. Ik heb niets verstuurd. Kun je het korter zeggen?"
+    try:
+        require_live_microphone(service, call)
+    except RuntimeError:
+        return "Deze microfoonsessie is niet actief. Open een nieuw spraakgesprek."
+    if len(clean) > 1800 or len(clean.encode("utf-8")) > 4096:
+        # Keep a complete request when only the optional history overflows.
+        clean = clean.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0].strip()
+        if len(clean) > 1800 or len(clean.encode("utf-8")) > 4096:
+            return too_long
+    if service.private_pocket_handoff is not None:
+        try:
+            with service.private_pocket_handoff.issue(call, clean) as ticket:
+                if ticket is not None:
+                    handle = service._foreground_work.begin()
+                    try:
+                        require_live_microphone(service, call)
+                        result = service._send_pocket_voice_to_core(ticket, clean)
+                        require_live_microphone(service, call)
+                        return result
+                    finally:
+                        service._foreground_work.finish(handle)
+        except (OSError, RuntimeError, ValueError):
+            return "Ik kan niet bevestigen wat er met je privéopdracht is gebeurd."
+
+    # The outer SSE transport sends keepalives while Core is working. Its
+    # caller may disconnect, so never enqueue or broadcast a late result.
+    done = threading.Event()
+    deadline = time.monotonic() + timeout
+    expired = "Ik kreeg niet op tijd antwoord. Ik kan niet bevestigen wat er is gelukt."
+    result = expired
+
+    def work():
+        nonlocal result
+        handle = service._foreground_work.begin()
+        try:
+            sid = call.session_id
+            prompt, audience, member = prepare(service, clean, session_id=sid)
+            if not prompt or len(prompt.encode("utf-8")) > 4096:
+                result = too_long if prompt else "Ik verstond je vraag niet. Kun je die herhalen?"
+                return
+            require_live_microphone(service, call)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            reply, error = run_deduped_voice_core_turn(service, prompt,
+                audience_mode=audience, member_id=member, session_id=sid,
+                utterance=clean.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0],
+                wait_seconds=remaining)
+            require_live_microphone(service, call)
+            if audience != "guest" and prepare(service, clean, session_id=sid)[1:] != (audience, member):
+                result = "Ik kan het antwoord hier niet meer veilig delen. Controleer de uitkomst privé."
+            else:
+                result = str(reply or "").strip() or unconfirmed_reply_message(error)
+        except Exception:
+            result = "Ik kan de uitkomst niet bevestigen. Controleer eerst of het gelukt is."
+        finally:
+            service._foreground_work.finish(handle)
+            done.set()
+
+    threading.Thread(target=work, daemon=True, name="eva-voice-core-turn").start()
+    return result if done.wait(timeout=timeout) else expired
+
+
+def voice_session_snapshot(service: Any, state: Mapping[str, Any], client_id: object) -> dict[str, Any]:
+    """Resolve the audience before collecting private context for a new live session."""
+    client = _clean_client_id(client_id)
+    pending = getattr(service, "_voice_check_inflight", None)
+    match = (None if not client or isinstance(pending, threading.Event) and not pending.is_set()
+             else service._recent_live_speaker_match(max_age_s=_DEFAULT_SHARED_VOICE_TTL_S))
+    member = str(match.get("member_id") or "") if isinstance(match, Mapping) else ""
+    if (client and isinstance(match, Mapping) and match.get("status") == "household_voice_candidate"
+            and match.get("matched") is not False and _clean_client_id(match.get("client_id")) == client
+            and (member == "owner" or member.startswith("owner-"))
+            and not service._stage_guest({"channel": "Wandscherm", "speaker_match": match})):
+        return service._fast_realtime_stage_snapshot(state)
+    profile = state.get("profile") or {}
+    return {"household": {"guest_mode_active": True, "language": profile.get("language") or "nl-NL"}}

@@ -104,6 +104,22 @@ def _fragment(text, maximum):
     return text if len(text) <= maximum else text[:maximum-len(suffix)] + suffix
 
 
+def _committed_private_reply(runtime, doc):
+    """Read only the journal reply bound to this exact private document."""
+    try:
+        source_turn = ConversationTurn(
+            tenant_id=doc.tenant_id, installation_id=doc.installation_id,
+            principal_id=doc.principal_id, conversation_id=doc.conversation_id,
+            message_id=doc.source_ref, text=doc.content[:4096],
+            occurred_at=doc.occurred_at, audience=doc.audience, project_id=doc.project_id,
+        )
+        return runtime._journal(source_turn).committed_reply(source_turn)
+    except Exception:
+        # Missing, erased or invalid replies must not obstruct ordinary speech.
+        _LOG.debug("Private cross-channel reply unavailable")
+        return None
+
+
 def _exchange_content(runtime, doc, *, before=None, before_exclusive=False):
     """Pair one authorized memory source with its exact retained assistant reply.
 
@@ -112,18 +128,7 @@ def _exchange_content(runtime, doc, *, before=None, before_exclusive=False):
     source's principal, conversation, message and project, never a nearby turn.
     Neither source is promoted to a verified fact or an audio-delivery receipt.
     """
-    try:
-        source_turn = ConversationTurn(
-            tenant_id=doc.tenant_id, installation_id=doc.installation_id,
-            principal_id=doc.principal_id, conversation_id=doc.conversation_id,
-            message_id=doc.source_ref, text=doc.content[:4096],
-            occurred_at=doc.occurred_at, audience=doc.audience, project_id=doc.project_id,
-        )
-        reply = runtime._journal(source_turn).committed_reply(source_turn)
-    except Exception:
-        # Missing, erased or invalid replies must not obstruct ordinary speech.
-        _LOG.debug("Private cross-channel reply unavailable")
-        reply = None
+    reply = _committed_private_reply(runtime, doc)
     reply_time = (None if reply is None else datetime.strptime(
         reply.generated_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC))
     if reply is None or getattr(reply, "response_mode", "reply") == "silent" or (before is not None and (
@@ -165,22 +170,40 @@ def private_initiative_day_context(runtime, *, now):
             "reason": "current_private_day_context_unavailable", "is_execution_permission": False}
 
 
+def _current_day_document(reader, item, *, now):
+    from hashlib import sha256
+    found = reader.document_reference(item["principal_id"], item["source_ref"],
+        item["evidence_ref"], now=now, recent_private_exchange=True)
+    if found is None:
+        return None
+    _identifier, doc, _state = found
+    if (doc.document_id != item["document_id"] or doc.occurred_at != item["occurred_at"]
+            or doc.retention_mode != "dream" or doc.trust != "direct_user"
+            or doc.project_id is not None
+            or sha256(doc.content.encode("utf-8")).hexdigest() != item["content_sha256"]):
+        return None
+    return doc
+
+
+def private_day_exchange_reply(runtime, item, *, now):
+    """A first follow-up needs both sides, with independently verified scope."""
+    try:
+        doc = _current_day_document(runtime._owner_memory_sources(), item, now=now)
+        if doc is None:
+            return None
+        reply = _committed_private_reply(runtime, doc)
+        if reply is None or reply.response_mode != "reply" or not reply.text.strip():
+            return None
+        return reply
+    except Exception:
+        return None
+
+
 def private_initiative_day_context_current(runtime, context, *, now):
     """Recheck the exact selected source, including erasure; new messages may arrive."""
-    from hashlib import sha256
     try:
         reader = runtime._owner_memory_sources()
-        for item in context["sources"]:
-            found = reader.document_reference(item["principal_id"], item["source_ref"],
-                item["evidence_ref"], now=now, recent_private_exchange=True)
-            if found is None:
-                return False
-            _identifier, doc, state = found
-            if (doc.document_id != item["document_id"] or doc.occurred_at != item["occurred_at"]
-                    or doc.retention_mode != "dream" or doc.trust != "direct_user"
-                    or doc.project_id is not None
-                    or sha256(doc.content.encode("utf-8")).hexdigest() != item["content_sha256"]):
-                return False
-        return True
+        return all(_current_day_document(reader, item, now=now) is not None
+                   for item in context["sources"])
     except Exception:
         return False

@@ -156,6 +156,7 @@ class NativeWorkDelivery:
         for binding in self._sessions():
             claim = None
             post_started = False
+            validating_destination = False
             service = None
             turn = None
             try:
@@ -190,13 +191,18 @@ class NativeWorkDelivery:
                         result_sha256=claim["result_sha256"])
                     if authorized is None:
                         return
-                    if speaker and (self._streaming_busy(satellite) or not self._idle(client, satellite)):
-                        service.result_delivery(turn, "defer", work_id=claim["work_id"],
-                            result_sha256=claim["result_sha256"])
-                        return
+                    busy = speaker and (self._streaming_busy(satellite) or not self._idle(client, satellite))
+                    # An invalid or changed destination cannot be retried against
+                    # a later route. Defer a busy speaker only after validation.
+                    validating_destination = True
                     service.current()
                     if self.server.sessions.native_delivery(binding) != destination:
                         raise ValueError("native result destination changed")
+                    validating_destination = False
+                    if busy:
+                        service.result_delivery(turn, "defer", work_id=claim["work_id"],
+                            result_sha256=claim["result_sha256"])
+                        return
                     post_started = True
                     if speaker:
                         response = client.post("/api/services/assist_satellite/announce",
@@ -216,11 +222,12 @@ class NativeWorkDelivery:
             except Exception:
                 # No exception text: transport errors may include credentials or content.
                 _LOG.warning("Native household result delivery unavailable")
-                if claim is not None:
+                if claim is not None and service is not None:
                     try:
-                        service.result_delivery(turn, "ack" if post_started else "defer", work_id=claim["work_id"],
+                        terminal = post_started or validating_destination
+                        service.result_delivery(turn, "ack" if terminal else "defer", work_id=claim["work_id"],
                             result_sha256=claim["result_sha256"],
-                            **({"disposition": "ambiguous"} if post_started else {}))
+                            **({"disposition": "ambiguous"} if terminal else {}))
                     except Exception:
                         pass
                     return

@@ -3278,7 +3278,6 @@ def test_update_and_restart_keep_overlapping_turns_private_and_active(
     svc = _service(tmp_path)
     svc.dry_run_apply = False
     monkeypatch.setattr(svc._foreground_work, "wait", lambda _timeout: None)
-    monkeypatch.setattr(svc, "_should_log_as_task", lambda _prompt: False)
     monkeypatch.setattr(svc, "_detect_module_or_hey_eva_intent", lambda _prompt: "fixture")
     entered_voice, release_voice, entered_stream, release_stream = (Event() for _ in range(4))
     voice_text = "privéproef eerste invoer"

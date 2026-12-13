@@ -66,6 +66,7 @@ class VoiceContext:
 
     request_identity: Callable[[], dict] | None = None
     allow_interim_speech: bool = True
+    literal_speech: bool = False
 
     def verify_identity(self, call):
         if call.arguments or self.request_identity is None:

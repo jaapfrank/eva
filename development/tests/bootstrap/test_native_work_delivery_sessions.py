@@ -17,6 +17,9 @@ def fixture(monkeypatch, idle_states, satellite="assist_satellite.room"):
             phase=phase, deadline=now + timedelta(seconds=seconds))
     rows = [row("new"), row("old", "closed")]
     connection = Mock(); connection.execute.return_value.all.return_value = rows
+    # These are session-bound results. No explicit destination or live audio stream.
+    connection.execute.return_value.scalars.return_value.all.return_value = []
+    connection.scalar.return_value = False
     import sqlalchemy as sa
     from eva.adapters.postgres.current_catalog import delegated_work_runs as runs
     monkeypatch.setattr("eva.bootstrap.native_work_delivery.pending_household_results",
@@ -160,3 +163,25 @@ def test_changed_automation_destination_does_not_publish(monkeypatch):
     delivery.run_once()
     assert not sent and not gets
     assert acknowledgments[-1][2]["disposition"] == "ambiguous"
+    assert all(action != "defer" for _, action, _ in acknowledgments)
+    delivery.run_once()
+    assert not sent and not gets
+
+
+@pytest.mark.parametrize("invalid", [True, False])
+def test_busy_speaker_with_invalid_or_changed_route_never_retargets(monkeypatch, invalid):
+    delivery, sent, acknowledgments, polls, gets = fixture(monkeypatch, ["idle", "listening"])
+    calls = []
+    def destination(binding):
+        calls.append(binding["session_id"])
+        if len(calls) < 3:
+            return {"mode": "speaker"}
+        if len(calls) == 3 and invalid:
+            raise ValueError("invalid delivery binding")
+        return {"mode": "automation", "conversation_id": "different"}
+    delivery.server.sessions.native_delivery = destination
+    delivery.run_once()
+    delivery.run_once()
+    assert not sent and len(gets) == 2
+    assert acknowledgments[-1][2]["disposition"] == "ambiguous"
+    assert all(action != "defer" for _, action, _ in acknowledgments)

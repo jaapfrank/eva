@@ -1586,6 +1586,9 @@ def create_runtime_app() -> FastAPI:
             )
 
         from eva.adapters.postgres.initiative_failure_context import recorded_failure
+        from eva.bootstrap.private_followup import (
+            PrivateExchangeSource, build_private_followup, private_window_open,
+        )
         context_review_store = (
             None if settings.background_principal_id is None else PostgresSensoryEventStore(
                 engine, tenant_id=settings.background_tenant_id,
@@ -1594,7 +1597,8 @@ def create_runtime_app() -> FastAPI:
                 initiative_authorizer=lambda: runtime._initiative_authority().policy(),
                 initiative_failure_context_reader=lambda intent_id, now: recorded_failure(
                     runtime._initiative_authority(), intent_id, now=now),
-                context_reviews_only=True, decision_lease_seconds=300,
+                context_reviews_only=True, private_followups_only=True, decision_lease_seconds=300,
+                private_exchange_reader=PrivateExchangeSource(lambda: runtime),
                 private_review_profile=getattr(model, "private_opportunity_profile", None),
                 private_capability_context_reader=(private_capability_context
                     if callable(getattr(model, "private_action_descriptors", None)) else None),
@@ -1604,11 +1608,16 @@ def create_runtime_app() -> FastAPI:
                     else delegated_work_service.private_initiative_work_context),
             )
         )
+        consider_one_private_opportunity = build_private_followup(
+            tick=heartbeat_bundle.private_followup_tick, runtime=lambda: runtime,
+            store=context_review_store, settings=settings, model=model, memory=memory,
+            identity=identity, budget=reflection_budget)
         if context_review_store is not None and proactive_delivery is not None:
             from eva.bootstrap.native_initiative_work import private_contact_delivery
             service_tasks = (*service_tasks,
                 private_contact_delivery(context_review_store, proactive_delivery,
-                    can_send=lambda: not runtime._cold_path.foreground_active))
+                    can_send=lambda: not runtime._cold_path.foreground_active
+                    and private_window_open(datetime.now(UTC))))
         expression_worker = (
             None
             if sensory_store is None or proactive_delivery is None
@@ -1634,8 +1643,9 @@ def create_runtime_app() -> FastAPI:
                 now=datetime.now(tz=UTC).replace(microsecond=0)
             )
 
-        # Legacy sensory/private-opportunity/prototype/release loops retired in favor of EvaHeartbeat (#101).
+        # Only the existing heartbeat can wake a private follow-up.
         idle_tasks = (
+            consider_one_private_opportunity,
             explore_one_interest,
             deliver_one_proactive_expression,
         )
@@ -1715,7 +1725,7 @@ def create_runtime_app() -> FastAPI:
         service_tasks = (*service_tasks, work_memory.run_once)
     service_tasks = (*service_tasks, heartbeat_bundle.service_task)
     from eva.bootstrap.native_initiative_work import (
-        admit_initiative_review, subscription_initiative_available,
+        subscription_initiative_available,
     )
     from eva.bootstrap.idle_capacity import idle_capacity_available
     runtime = PostgresHindsightMemoryRuntime(

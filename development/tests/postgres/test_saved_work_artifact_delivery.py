@@ -155,6 +155,8 @@ def test_closed_text_attempt_is_preserved_when_document_format_is_delivered(dele
     artifact = saved_work_artifacts(store, store.load(spec.work_id, **auth))
     old_sha = canonical_sha256(list(artifact.manifest))
     old_thread = delivery._delivery_thread(spec.work_id, old_sha)
+    old_events = (sa.select(operational_events).where(operational_events.c.thread_id == old_thread)
+                  .order_by(operational_events.c.sequence))
     with delegated_engine.begin() as c:
         store._scope(c)
         insert_initial_timeline_thread(c, store.scope, thread_id=old_thread, checkpoint_id=old_thread+':claimed',
@@ -164,11 +166,11 @@ def test_closed_text_attempt_is_preserved_when_document_format_is_delivered(dele
             checkpoint_id=old_thread+':ambiguous', occurred_at=NOW+timedelta(seconds=15),
             event_type='DELEGATED_DELIVERY_AMBIGUOUS', phase='delivery_ambiguous', status='needs_help',
             data={'error_code': 'RuntimeError'})
-        original=c.execute(sa.select(operational_events).where(operational_events.c.thread_id==old_thread)).mappings().all()
+        original=c.execute(old_events).mappings().all()
     claim=delivery.claim_next(now=NOW+timedelta(seconds=16), saved_document_work_id=spec.work_id)
     assert claim.artifact_sha256==artifact.sha256 and artifact.sha256!=old_sha
     assert claim.to_payload()['representation']=='utf8_document/v1'
     delivery.acknowledge(claim, 'telegram:42:9:sha256:'+hashlib.sha256(artifact.output.encode()).hexdigest(), now=NOW+timedelta(seconds=17))
     assert delivery.claim_next(now=NOW+timedelta(seconds=18), saved_document_work_id=spec.work_id) is None
     with delegated_engine.connect() as c:
-        assert c.execute(sa.select(operational_events).where(operational_events.c.thread_id==old_thread)).mappings().all()==original
+        assert c.execute(old_events).mappings().all()==original

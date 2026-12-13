@@ -2100,7 +2100,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (sess.protocol === 'codex_v3') {
         const activeLang = (snapshot && snapshot.language) || 'nl-NL';
         const commentaryText = activeLang.toLowerCase().startsWith('nl')
-          ? `De spreker zei net in het Nederlands direct na het wakeword: "${sess.initialPrompt}". Reageer hier NU direct hardop op — uitsluitend in natuurlijk Nederlands (Nederland), nooit in het Engels.`
+          ? `De spreker zei net in het Nederlands direct na het wakeword: "${sess.initialPrompt}". Antwoord natuurlijk in het Nederlands. Geef een gevraagde actie meteen één keer door aan je eigen kern.`
           : `The speaker just said right after the wake word: "${sess.initialPrompt}". Respond aloud immediately and exclusively in ${activeLang}.`;
         dc.send(JSON.stringify({
           type: 'session.context.append',
@@ -2187,70 +2187,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           sess.awaitingReplySinceMs = Date.now();
           sess.delegationStartedAtMs = Date.now();
           touchWallLiveActivity();
-          $('eva-voice-status').textContent = '⏳ Eva voert je opdracht uit…';
+          $('eva-voice-status').textContent = '⏳ Eva zoekt het uit…';
           if (sess.delegationPoller) clearTimeout(sess.delegationPoller);
-          const startedAt = sess.delegationStartedAtMs;
-          const pollDelegation = async () => {
+          sess.delegationPoller = setTimeout(() => {
             sess.delegationPoller = null;
-            if (wallLiveSession !== sess || !sess.delegationRunning) return;
-            try {
-              const pr = await fetch('/internal/v1/appliance/living/proactive/poll', {
-                method: 'POST',
-                credentials: 'same-origin',
-                cache: 'no-store',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ since_ms: startedAt - 1000, client_id: wallClientId })
-              });
-              if (pr.ok) {
-                const pd = await pr.json();
-                if (pd && pd.active_work && pd.active_work.running) {
-                  touchWallLiveActivity();
-                  const secs = pd.active_work.elapsed_s || Math.round((Date.now() - startedAt) / 1000);
-                  $('eva-voice-status').textContent = `🛠️ Eva is bezig (${secs}s)…`;
-                  if (Date.now() - startedAt < 45000) {
-                    sess.delegationPoller = setTimeout(pollDelegation, 1500);
-                  } else {
-                    sess.delegationRunning = false;
-                    sess.hadDelegation = false;
-                  }
-                  return;
-                }
-                const doneEv = (pd && Array.isArray(pd.messages) ? pd.messages : []).find(
-                  (m) => (m.kind === 'voice_delegation' || m.kind === 'work_return') && (m.created_ms || 0) >= startedAt - 500
-                );
-                if (doneEv) {
-                  sess.delegationRunning = false;
-                  sess.hadDelegation = false;
-                  fetchSnapshot(true).catch(() => {});
-                  if (doneEv.kind === 'work_return' && doneEv.text && dc.readyState === 'open' && !sess.inFlightAssistantTurn) {
-                    const cleanDone = sanitizeSpeechClause(doneEv.text) || String(doneEv.text);
-                    showEvaReply(cleanDone);
-                    sess.awaitingAssistantReply = true;
-                    sess.awaitingReplySinceMs = Date.now();
-                    touchWallLiveActivity();
-                    dc.send(JSON.stringify({
-                      type: 'session.context.append',
-                      channel: 'commentary',
-                      content: [{ type: 'input_text', text: `Spreek exact uit: ${cleanDone}` }]
-                    }));
-                    dc.send(JSON.stringify({
-                      type: 'session.context.append',
-                      channel: 'speakable',
-                      content: [{ type: 'input_text', text: cleanDone }]
-                    }));
-                  }
-                  return;
-                }
-              }
-            } catch (_e) {}
-            if (wallLiveSession === sess && sess.delegationRunning && Date.now() - startedAt < 45000) {
-              sess.delegationPoller = setTimeout(pollDelegation, 1500);
-            } else if (wallLiveSession === sess) {
-              sess.delegationRunning = false;
-              sess.hadDelegation = false;
+            if (wallLiveSession === sess && sess.delegationRunning) {
+              stopWallLiveCall('Geen bevestiging ontvangen. De microfoon is gesloten.');
             }
-          };
-          sess.delegationPoller = setTimeout(pollDelegation, 1500);
+          }, 65000);
           return;
         }
         if (t === 'turn.done') {
@@ -2266,7 +2210,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             sess.inFlightAssistantTurn = false;
             sess.awaitingAssistantReply = false;
             sess.hasAssistantSpoken = true;
-            if (sess.hadDelegation && !sess.delegationRunning) {
+            if (sess.hadDelegation) {
+              if (sess.delegationPoller) clearTimeout(sess.delegationPoller);
+              sess.delegationPoller = null;
+              sess.delegationRunning = false;
               sess.hadDelegation = false;
               fetchSnapshot(true).catch(() => {});
             }
@@ -2294,9 +2241,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       // OpenAI Realtime WebRTC protocol
       if (t === 'input_audio_buffer.speech_started') {
         sess.userSpeaking = true;
+        sess.userBuf = '';
         sess.awaitingAssistantReply = false;
         touchWallLiveActivity();
         $('eva-voice-status').textContent = '🟢 Eva hoort je…';
+      } else if (t === 'conversation.item.input_audio_transcription.completed') {
+        sess.userBuf = String(ev.transcript || '').trim();
       } else if (t === 'input_audio_buffer.speech_stopped') {
         if (sess.speakerMon) sess.speakerMon.flush();
         sess.userSpeaking = false; sess.awaitingAssistantReply = true; sess.awaitingReplySinceMs = Date.now();
@@ -2350,9 +2300,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             if (paneel === '3d' || paneel === 'podium') openStageOverlay();
             outputObj = { ok: true, geopend: paneel };
           } else {
-            const verzoek = String(
-              args.verzoek || args.vraag || (fnName === 'zet_visite_modus' ? (args.aan ? 'zet visite modus aan' : 'zet visite modus uit') : '')
-            ).trim() || 'Voer gevraagde actie uit';
+            const shield = fnName === 'zet_visite_modus';
+            if (shield && (args.actief !== true ||
+                !/\\b(visite(?:modus)?|gast(?:en|modus)?|bezoek|priv[eé]schild)\\b/i.test(sess.userBuf || ''))) {
+              throw new Error('Unconfirmed guest mode request');
+            }
+            const verzoek = shield ? 'zet visite modus aan'
+              : String(args.verzoek || args.vraag || '').trim();
+            if (!verzoek) throw new Error('Empty request');
             const r = await fetch('/internal/v1/appliance/living/turn', {
               method: 'POST',
               credentials: 'same-origin',
@@ -2364,7 +2319,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
               setTimeout(() => { location.assign(String(d.navigate_url)); }, 1100);
             }
             const reply = typeof d?.reply_text === 'string' ? d.reply_text.trim() : '';
-            if (r.ok && reply) outputObj = { resultaat: reply };
+            if (r.ok && d?.ok !== false && reply) outputObj = { resultaat: reply };
           }
           fetchSnapshot(true).catch(() => {});
         } catch (_e) {

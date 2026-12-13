@@ -153,7 +153,7 @@ def stream_voice_turn(*, runtime, payload: VoiceRequest, turn: ConversationTurn,
         active_work=tuple((message_id(item.message_id), item.text) for item in payload.active_work),
         stop=stop, event=event,
         known_results=tuple((message_id(item.message_id), item.text) for item in payload.work_results),
-        allow_interim_speech=False)
+        allow_interim_speech=False, literal_speech=not payload.stream_deltas)
     def current_private_effect() -> None:
         if stream_closed.is_set() or delivery_closed or check_private_effect is None:
             raise ValueError("Private voice stream ended")

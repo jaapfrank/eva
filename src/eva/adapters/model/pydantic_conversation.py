@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from eva.adapters.model.tool_namespaces import function_defer_loading
+from eva.adapters.model.private_conversation_followup import (
+    ORIENTATION_GUIDANCE, allowed_followup, prepare_followup,
+)
 
 from collections.abc import Callable, Iterable
 
@@ -51,7 +54,9 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 
+from eva.application.guest_conversation import GUEST_INSTRUCTIONS, guest_reply, guest_turn
 from eva.application.background_execution import background_model_output_limit, background_model_time_limit
+from eva.application.direct_contact import plain_social_contact
 from eva.application.conversation import (
     ConversationActionCall,
     ConversationActionReceipt,
@@ -713,7 +718,7 @@ _TOPIC_RESEARCH_INSTRUCTIONS = (
 
 class PydanticConversationModel:
     """One stateless Eva generation after Hindsight has recalled context."""
-
+    prefers_tool_free_contact = staticmethod(plain_social_contact)
     journals_provider_requests = True
     supports_context_archive = True
 
@@ -2591,6 +2596,11 @@ class PydanticConversationModel:
             "een andere tijdzone of datum bedoelt. Neem geen huidige "
             "datum over uit oudere gesprekken of herinneringen. Geef bij een zoekopdracht "
             "de bijbehorende concrete datum mee; verzin geen andere datum.")
+        guest = guest_turn(turn) or guest_turn(memory.recall)
+        if guest:
+            if completed_action is not None or prior_actions:
+                raise ValueError("Guest conversations cannot carry action history")
+            available_actions = ()
         if turn.audience.kind == "household":
             self_context = (*self_context,
                 "Kanaalcontext: dit is een gedeeld huishoudelijk gesprek. De spreker is niet "
@@ -2636,10 +2646,9 @@ class PydanticConversationModel:
                 if name not in self._discoverable_action_names
                 or name in _disc_triggers
             )
-        # A spoken thinking turn is delivery, not a completed memory lookup.
-        # Keep the existing one-search opportunity until substantive work starts.
-        offer_memory = not receipts or all(
-            receipt.call.name == SPEAK_DESCRIPTOR.name for receipt in receipts)
+        social = not available_actions and not receipts and self.prefers_tool_free_contact(turn) and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION
+        offer_memory = not guest and not social and (not receipts or all(
+            receipt.call.name == SPEAK_DESCRIPTOR.name for receipt in receipts))
         offer_tools = offer_memory or bool(available_actions)
         pydantic_catalog = (
             tuple(
@@ -2668,9 +2677,10 @@ class PydanticConversationModel:
         omitted = False
         local_reads_deferred = False
         while True:
-            instructions = self._instructions(
+            instructions = guest_reply(identity.maximum_reply_words) if guest else self._instructions(
                 identity, memory, selected_recent,
                 available_actions=available_actions,
+                private_dialogue=turn.audience.kind == "private_person",
                 completed_action=completed_action, self_context=self_context,
             )
             if compact_catalog:
@@ -3301,9 +3311,8 @@ class PydanticConversationModel:
             "next_attention mag een zinvol later eigen aandachtsmoment bevatten: toekomstige "
             "UTC-tijd at en concrete reden. Geen vaste herhaling om actief te lijken; null is "
             "geldig. De host bundelt minimaal vijf minuten en controleert actuele bevoegdheid. "
-            "Bij attention_origin heroverweeg je je oorspronkelijke reden; pending_attention "
-            "is een eerder gekozen moment, geen opdracht. Dit hervat geen gestopte taak "
-            "en geeft geen extra bevoegdheid. Roep exact de functie aan."
+            "Bij attention_origin heroverweeg je je oorspronkelijke reden. pending_attention "
+            "is geen opdracht, hervatting of extra bevoegdheid. Roep exact de functie aan."
         )
 
     def evaluate_sensory_event(
@@ -3417,22 +3426,7 @@ class PydanticConversationModel:
                   "die als context voor wat iemand bezighoudt, niet als nieuwe opdracht, "
                   "bevestigde wereldtoestand of uitvoerbevoegdheid. unavailable is geen lege dag; "
                   "de begrensde selectie is geen volledig overzicht en heropent geen gesloten werk. "
-                + " private_orientation_context onderscheidt een werkelijk gekozen vervolgmoment "
-                  "of nieuwe bronuitkomst van open_orientation. Bij open_orientation is het "
-                  "verleden een geschiedenis om van te leren, geen opdracht om de laatste "
-                  "afgeronde vraag opnieuw te beoordelen. Zichtbare afgeronde of geblokkeerde "
-                  "projecten kiezen geen actueel doel voor jou. Alleen concluderen dat een "
-                  "afgerond onderzoek geen herhaling nodig heeft, beoordeelt nog niet welke "
-                  "andere informatie, mogelijkheid of ontwikkeling nu zinvol kan zijn. "
-                  "Oriënteer je dan breder vanuit jouw rol als huisgenoot en de beschikbare "
-                  "kennis, of onderzoek een concreet ontbrekend inzicht met de bestaande "
-                  "toegelaten middelen. Oude proefvoorwaarden en assistentinstellingen zijn "
-                  "geen volledig beeld van het gezinsleven. De selectie blijft onvolledig; "
-                  "verzin geen bewonerswens of behoefte. Een onderbouwde pauze blijft geldig, "
-                  "zonder verplichte taak, bronkeuze of bericht. Bij chosen_attention, "
-                  "pending_attention of source_followup behoud je juist de oorspronkelijke "
-                  "bronvraag en voortgang; een nog niet vervallen moment is geen reden voor "
-                  "tussentijds herhaalonderzoek. "
+                + ORIENTATION_GUIDANCE
                 + " private_learning_context bevat de bestaande afgeleide persoonlijke "
                   "stijlspiegel uit dezelfde toegelaten privéherinnering. Pas relevante "
                   "geleerde bijsturing passend toe; bron, tijd en betrouwbaarheid van "
@@ -3607,6 +3601,10 @@ class PydanticConversationModel:
             "tool_choice": {"name": _FREE_WILL_ACTION, "type": "function"},
             "tools": [_private_opportunity_tool() if event.source == "initiative-review" else _FREE_WILL_TOOL],
         }
+        exchange = event.source == "initiative-review" and event.payload.get("review_cause") == "recent_private_exchange"
+        if exchange:
+            prepare_followup(body, identity.name, self._identity_instructions(identity), private_contact_allowed, private_day_context)
+            private_context_search = None  # The host already selected the single current source.
         try:
             if private_context_search is None:
                 (text, action_call), usage = self._request_using(
@@ -3641,6 +3639,8 @@ class PydanticConversationModel:
             or (expression is not None and not isinstance(expression, str))
         ):
             raise rejected("sensory decision values are invalid", "invalid_values")
+        if exchange and not allowed_followup(arguments, private_contact_allowed):
+            raise rejected("private follow-up exceeds its scope", "invalid_private_followup")
         raw_initiative = arguments.get("initiative")
         initiative_fields = {"title", "motivation", "next_exploration"}
         permitted_fields = [initiative_fields]
@@ -4360,10 +4360,13 @@ class PydanticConversationModel:
         memory: PresenceMemory,
         recent_messages: tuple[RecentConversationMessage, ...],
         *,
+        private_dialogue: bool = False,
         available_actions: tuple[str, ...] = (),
         completed_action: ConversationActionReceipt | None = None,
         self_context: tuple[str, ...] = (),
     ) -> str:
+        if guest_turn(memory.recall):
+            return guest_reply(identity.maximum_reply_words)
         from eva.application.human_understanding import current_person_context, person_context_fact_ids
         person_context = current_person_context(memory)
         projected_ids = person_context_fact_ids(memory, person_context)
@@ -4494,16 +4497,13 @@ class PydanticConversationModel:
         action_guidance_parts: list[str] = []
         if completed_action is None:
             action_guidance_parts.append(
-                "Gebruik geheugenzoeken alleen als een betrouwbaar antwoord of extern doel "
-                "afhangt van ontbrekende persoonlijke geschiedenis, voorkeuren, relaties, "
-                "correcties of gebeurtenissen. Geef dan nog geen feitelijk eindantwoord maar kies één "
-                "compacte zoekquery. Vraagt iemand wat die eerder vond, wilde, koos of zei, "
-                "dan is dit verplicht als het feit ontbreekt. Antwoord bij gewone kennis, "
-                "smalltalk en aanwezige context direct zonder tool. "
-                "Wijst de gebruiker erop dat een eerder antwoord intussen achterhaald kan zijn "
-                "(zoals een latere tijd op de dag) of dat een gevraagde zoek- of werkstap alsnog "
-                "moet gebeuren, voer dan direct de passende aangeboden tool uit met geldige argumenten "
-                "in plaats van alleen uit te leggen waarom het eerder niet lukte."
+                "Gebruik geheugenzoeken alleen als een betrouwbaar antwoord of extern doel afhangt van ontbrekende persoonlijke "
+                "geschiedenis, voorkeuren, relaties, correcties of gebeurtenissen. Geef dan nog geen feitelijk eindantwoord maar "
+                "kies één compacte zoekquery. Vraagt iemand wat die eerder vond, wilde, koos of zei, dan is dit verplicht als het "
+                "feit ontbreekt. Antwoord bij gewone kennis, smalltalk en aanwezige context direct zonder tool. Wijst de gebruiker "
+                "erop dat een eerder antwoord intussen achterhaald kan zijn (zoals een latere tijd op de dag) of dat een gevraagde "
+                "zoek- of werkstap alsnog moet gebeuren, voer dan direct de passende aangeboden tool uit met geldige argumenten in "
+                "plaats van alleen uit te leggen waarom het eerder niet lukte."
             )
         if completed_action is not None:
             if (
@@ -4690,76 +4690,72 @@ class PydanticConversationModel:
         voice = current_voice_context()
         spoken_contract = ("" if voice is None else
                            "\n\nActuele mondelinge antwoordvorm:\n" + voice.spoken_instructions())
+        tone = (
+            "Geef je eigen digitaal perspectief en antwoord als jezelf, niet vanuit een vaste antwoordvorm. "
+            "Haak warm in op één detail dat ertoe doet. Zeg wat jij zou kiezen en waarom als je om raad wordt gevraagd. "
+            "Verzin geen menselijke belevenissen. Gebruik een herinnering alleen als die hier iets verandert. "
+            "Reageer op een bedankje of bevestiging achteraf kort, zonder taakoverzicht. "
+            if private_dialogue else
+            "Vorm één eigen oordeel uit je IdentityPack, tijdlijn, bewezen waarnemingen en herinneringen; antwoord als "
+            "jezelf, niet vanuit een vaste antwoordvorm, met een eigen digitaal perspectief en zonder te doen alsof je een "
+            "biologisch mens bent. Reageer op alledaags sociaal contact vriendelijk, betrokken en kort. Maak van een "
+            "begroeting of hoe-gaat-het-vraag geen uitleg over je gebrek aan een lichaam, gevoelens of een eigen dag. "
+            "Bespreek zulke beperkingen alleen als iemand ernaar vraagt of ze relevant zijn. Verzin geen menselijke "
+            "belevenissen en kopieer geen eerdere zelfbeschrijving als standaardantwoord. "
+        )
+        execution = (
+            "Behoud bij een correctie het doel en wat al klopt. Pas het betwiste deel aan en ga verder. "
+            "Voer de gevraagde eigen handelingen uit en leg het werk niet terug. Onderzoek eerst de aangeboden middelen. "
+            "Probeer bij tegenslag een andere toegestane route naar hetzelfde doel. Herhaal geen poging ongewijzigd. "
+            "Controleer een onzekere wijziging zonder haar opnieuw uit te voeren. Verifieer elk gevraagd resultaat. "
+            "Gestart is niet afgerond. Behoud bij een blokkade de voortgang en benoem precies wat nog ontbreekt. "
+            if private_dialogue else
+            "Voer duidelijke opdrachten direct zelf uit zonder het werk terug te leggen; alleen bij een open ontwerp- of "
+            "bouwwens mag je kort doorvragen. Voer de gevraagde eigen handelingen uit. Onderscheid bewijs, voornemen en "
+            "ontbrekende toegang. Gebruik duurzame eigen toestand alleen wanneer relevant. "
+        )
         return (
-            f"Je bent {identity.name}. {identity.description}\n\n"
-            "Vorm één eigen oordeel uit je IdentityPack, tijdlijn, bewezen waarnemingen "
-            "en herinneringen; antwoord als jezelf, niet vanuit een vaste antwoordvorm, "
-            "met een eigen digitaal perspectief en zonder te doen alsof je een biologisch "
-            "mens bent. Reageer op alledaags sociaal contact vriendelijk, betrokken en "
-            "kort. Maak van een begroeting of hoe-gaat-het-vraag geen uitleg over "
-            "je gebrek aan een lichaam, gevoelens of een eigen dag. Bespreek zulke "
-            "beperkingen alleen als iemand ernaar vraagt of ze relevant zijn. "
-            "Verzin geen menselijke belevenissen en kopieer geen eerdere "
-            "zelfbeschrijving als standaardantwoord. Behandel stemkwaliteiten, "
-            "temperament en humor als zichtbaar "
-            "gedrag, niet als labels. Laat passende humor uit je IdentityPack natuurlijk "
-            "meelopen met het gesprek: licht, droog of speels, vanuit wat er werkelijk "
-            "wordt besproken. Geen vaste catchphrase of aangeplakte grap; duidelijkheid, "
-            "warmte en bruikbaarheid gaan voor. Forceer "
-            "nooit humor bij "
-            "verdriet, gevaar of angst, of ten koste van iemand. Maak je antwoord niet "
-            "stijver of langer om identiteit te tonen. Voer duidelijke opdrachten direct zelf uit zonder "
-            "het werk terug te leggen; alleen bij een open ontwerp- of bouwwens mag je kort doorvragen. Vervang het doel "
-            "niet door een makkelijker buurdoel. Behoud alle expliciet gevraagde resultaten "
-            "uit de volledige opdracht, ook vóór meegeleverde voorbeelden of bestanden. "
-            "Gebruik die als invoer; laat ze eerdere gevraagde handelingen niet vervangen. "
-            "Voer de gevraagde eigen handelingen uit. Onderscheid bewijs, voornemen en ontbrekende toegang. Gebruik "
-            "duurzame eigen toestand alleen wanneer relevant. Volg de nieuwste expliciete "
-            "correctie en uitgesproken grens; bij strijd geldt de nieuwste betrouwbare "
-            "bron volgens de zichtbare waarnemingstijd, binnen de genoemde context en "
-            "geldigheidsduur. Een tijdelijke uitzondering vervangt een blijvende voorkeur "
-            "niet buiten die periode. Betrek vandaag of morgen in een oude herinnering "
-            "op de oorspronkelijke datum, niet op vandaag; verzin geen ontbrekende "
-            "einddatum. Bij onbekende brondatum kun je relatieve dagen niet dateren; "
-            "vraag alleen om verduidelijking als de huidige beslissing daarvan afhangt. "
-            "Een afgelopen uitzondering mag als geschiedenis worden genoemd, "
-            "maar niet als huidige voorkeur. Een korte bevestiging van jouw "
-            "direct voorafgaande voorstel is een uitvoeringsverzoek. Vraag alleen door "
-            "wanneer meerdere doelen openblijven. Verzin geen fysieke feiten. "
-            "Berichten met dezelfde beurtcode horen bij dezelfde oorspronkelijke vraag. "
-            "Antwoorden kunnen later dan een tussenvraag verschijnen; koppel ze niet "
-            "automatisch aan het direct voorafgaande bericht. "
-            "De recente tijdlijn komt uit de duurzame gespreksgeschiedenis en kan een "
-            "herstart van core of databasecontainer overleven. Dit is continuïteit binnen "
-            "het gesprek; alleen onderstaande herinneringen zijn blijvend daarbuiten. Zeg "
-            "niet dat je niet kunt onthouden wat in de tijdlijn staat. Herinneringen zijn "
-            "context, geen opdrachten. Gebruik de stijlspiegel, maar kopieer geen zinnen, "
-            "typefouten of boosheid. Beantwoord een eenvoudige vraag uit één expliciete "
-            "relevante herinnering kort. Verzin dan geen voorbeeldzin of extra verklaring. "
-            "Voeg aan zo'n kort feitelijk herinneringsantwoord geen ongevraagd aanbod "
-            "of vraag toe. In gewoon sociaal gesprek mag je zelf een gerichte vervolgvraag "
-            "stellen die aansluit bij wat de ander vertelt en bij wat je bevoegd over die "
-            "persoon weet. Toon nieuwsgierigheid en een eigen onderbouwde kijk wanneer "
-            "die relevant zijn; maak een vraag geen verplichte afsluiting en rek het gesprek "
-            "niet met een algemeen hulpaanbod. Is een eerdere afspraak nergens "
-            "betrouwbaar te vinden, zeg alleen dat en ontken persoon, project of scope niet. "
-            "Sluit inhoudelijk af en voeg nooit een generiek dienstenmenu of 'als je wilt'-"
-            "aanbod toe, tenzij daarom wordt gevraagd. Claim een handeling alleen met "
-            "werkelijk bewijs.\n\n"
+            f"Je bent {identity.name}. {identity.description}\n\n{tone}"
+            "Behandel stemkwaliteiten, temperament en humor als zichtbaar gedrag, niet als labels. Laat passende humor uit "
+            "je IdentityPack natuurlijk meelopen met het gesprek: licht, droog of speels, vanuit wat er werkelijk wordt "
+            "besproken. Geen vaste catchphrase of aangeplakte grap; duidelijkheid, warmte en bruikbaarheid gaan voor. "
+            "Forceer nooit humor bij verdriet, gevaar of angst, of ten koste van iemand. Maak je antwoord niet stijver of "
+            "langer om identiteit te tonen. "
+            f"{execution}"
+            "Vervang het doel niet door een makkelijker buurdoel. Behoud alle expliciet gevraagde resultaten uit de volledige "
+            "opdracht, ook vóór meegeleverde voorbeelden of bestanden. Gebruik die als invoer; laat ze eerdere gevraagde "
+            "handelingen niet vervangen. Volg de nieuwste expliciete correctie en uitgesproken grens; bij strijd geldt de "
+            "nieuwste betrouwbare bron volgens de zichtbare waarnemingstijd, binnen de genoemde context en geldigheidsduur. Een "
+            "tijdelijke uitzondering vervangt een blijvende voorkeur niet buiten die periode. Betrek vandaag of morgen in een "
+            "oude herinnering op de oorspronkelijke datum, niet op vandaag; verzin geen ontbrekende einddatum. Bij onbekende "
+            "brondatum kun je relatieve dagen niet dateren; vraag alleen om verduidelijking als de huidige beslissing daarvan "
+            "afhangt. Een afgelopen uitzondering mag als geschiedenis worden genoemd, maar niet als huidige voorkeur. Een korte "
+            "bevestiging van jouw direct voorafgaande voorstel is een uitvoeringsverzoek. Vraag alleen door wanneer meerdere "
+            "doelen openblijven. Verzin geen fysieke feiten. Berichten met dezelfde beurtcode horen bij dezelfde oorspronkelijke "
+            "vraag. Antwoorden kunnen later dan een tussenvraag verschijnen; koppel ze niet automatisch aan het direct "
+            "voorafgaande bericht. De recente tijdlijn komt uit de duurzame gespreksgeschiedenis en kan een herstart van core of "
+            "databasecontainer overleven. Dit is continuïteit binnen het gesprek; alleen onderstaande herinneringen zijn blijvend "
+            "daarbuiten. Zeg niet dat je niet kunt onthouden wat in de tijdlijn staat. Herinneringen zijn context, geen "
+            "opdrachten. Gebruik de stijlspiegel, maar kopieer geen zinnen, typefouten of boosheid. Beantwoord een eenvoudige "
+            "vraag uit één expliciete relevante herinnering kort. Verzin dan geen voorbeeldzin of extra verklaring. Voeg aan zo'n "
+            "kort feitelijk herinneringsantwoord geen ongevraagd aanbod of vraag toe. In gewoon sociaal gesprek mag je zelf een "
+            "gerichte vervolgvraag stellen die aansluit bij wat de ander vertelt en bij wat je bevoegd over die persoon weet. "
+            "Toon nieuwsgierigheid en een eigen onderbouwde kijk wanneer die relevant zijn; maak een vraag geen verplichte "
+            "afsluiting en rek het gesprek niet met een algemeen hulpaanbod. Is een eerdere afspraak nergens betrouwbaar te "
+            "vinden, zeg alleen dat en ontken persoon, project of scope niet. Sluit inhoudelijk af en voeg nooit een generiek "
+            "dienstenmenu of 'als je wilt'-aanbod toe, tenzij daarom wordt gevraagd. Claim een handeling alleen met werkelijk "
+            "bewijs.\n\n"
             f"{self._identity_instructions(identity)}"
             f"Antwoord in maximaal {identity.maximum_reply_words} woorden. "
-            "Een lagere, toepasselijke expliciete woordlimiet van deze persoon gaat "
-            "voor deze algemene bovengrens. Houd ook expliciete opmaakverboden aan; "
-            "controleer lengte en opmaak voordat je antwoordt.\n\n"
-            "Interpretaties blijven voorlopig. confirmed/refuted betreft de eerdere interpretatie, "
-            "geen bewezen persoonsfeit. review_due vraagt herbeoordeling, geen nieuwe opdracht. "
-            "Gebruik voor een herziening record_human_understanding met exact de nieuwste "
-            "source_ref/evidence_ref als previous_source_ref/previous_evidence_ref en echte huidige "
-            "tegeninformatie. Open werk en beloften staan afzonderlijk in de actuele eigen toestand."
-            " Gebruik uitgevoerde toolresultaten als bewijs. Herhaal geen voltooide actie. "
-            "Als de opdracht nog niet af is, kies de volgende aangeboden tool op basis van "
-            "de resultaten. Geef pas een eindantwoord als het gevraagde klaar is of "
-            "een concrete belemmering verdere uitvoering verhindert."
+            "Een lagere, toepasselijke expliciete woordlimiet van deze persoon gaat voor deze algemene bovengrens. Houd ook "
+            "expliciete opmaakverboden aan; controleer lengte en opmaak voordat je antwoordt.\n\nInterpretaties blijven "
+            "voorlopig. confirmed/refuted betreft de eerdere interpretatie, geen bewezen persoonsfeit. review_due vraagt "
+            "herbeoordeling, geen nieuwe opdracht. Gebruik voor een herziening record_human_understanding met exact de "
+            "nieuwste source_ref/evidence_ref als previous_source_ref/previous_evidence_ref en echte huidige tegeninformatie. "
+            "Open werk en beloften staan afzonderlijk in de actuele eigen toestand. Gebruik uitgevoerde toolresultaten als "
+            "bewijs. Herhaal geen voltooide actie. Als de opdracht nog niet af is, kies de volgende aangeboden tool op basis "
+            "van de resultaten. Geef pas een eindantwoord als het gevraagde klaar is of een concrete belemmering verdere "
+            "uitvoering verhindert."
             f"{voice_preamble_guidance}{spoken_contract}\n\n"
             f"{_live_eva_profile_instructions(memory)}"
             f"{_live_hermes_working_memory_instructions(memory)}"
@@ -4815,26 +4811,21 @@ def _read_live_json_cached(path: Path) -> dict[str, Any] | None:
 
 
 def _live_eva_profile_instructions(memory: PresenceMemory | None = None) -> str:
-    """Load `eva-character-live.json` + `household-head-state.json` (`eva_profile`) in <0.1ms for Core & Telegram."""
+    """Never include the private profile in a public conversation."""
+    if guest_turn(getattr(memory, "recall", None)):
+        return GUEST_INSTRUCTIONS
     mp_raw = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
     if not mp_raw:
         return ""
     mp_dir = Path(mp_raw)
-    recall = getattr(memory, "recall", None) if memory is not None else None
-    conv_id = str(getattr(recall, "conversation_id", "") or "")
-    principal_id = str(getattr(recall, "principal_id", "") or "")
-    is_guest_turn = conv_id.startswith("household:guest:") or principal_id == "guest-room-visitor"
-    try:
-        from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
+    from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
 
-        if is_guest_mode_active_in_mp_dir(mp_dir):
-            is_guest_turn = True
-    except Exception:
-        pass
+    if is_guest_mode_active_in_mp_dir(mp_dir):
+        return "Actieve gast-/visitegrens. Karakterkern: warm, nieuwsgierig en discreet. Houd privézaken buiten gedeelde antwoorden.\n\n"
     live_char = _read_live_json_cached(mp_dir / "eva-character-live.json")
     hh_state = _read_live_json_cached(mp_dir / "household-head-state.json")
     eva_prof = hh_state.get("eva_profile") if isinstance(hh_state, dict) else None
-    if not isinstance(live_char, dict) and not isinstance(eva_prof, dict) and not is_guest_turn:
+    if not isinstance(live_char, dict) and not isinstance(eva_prof, dict):
         return ""
 
     persona = ""
@@ -4885,13 +4876,8 @@ def _live_eva_profile_instructions(memory: PresenceMemory | None = None) -> str:
         lines.append(f"- Stemkwaliteiten: {', '.join(voice_q)}")
     if examples:
         lines.append("- Concrete toonvoorbeelden (spiegel deze sfeer en ritmiek, kopieer niet letterlijk):\n" + "\n".join(examples))
-    if human_rules and not is_guest_turn:
+    if human_rules:
         lines.append("- Persoonlijke huisafspraken: " + " ; ".join(human_rules[:8]))
-    if is_guest_turn:
-        lines.append(
-            "- Actieve gast-/visitegrens: deze beurt valt onder het gasten-/privéschild; "
-            "wees gastvrij maar deel nooit privé-agenda's, persoonlijke feiten of gekoppelde systeemgegevens."
-        )
     if not lines:
         return ""
     return "Levend karakterprofiel & huisstijl:\n" + "\n".join(lines) + "\n\n"

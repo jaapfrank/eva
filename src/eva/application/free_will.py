@@ -426,6 +426,11 @@ class SensoryDecisionWorker:
         event = claim.event
         household_review = event.source == "household-initiative"
         context_review = event.source in {"initiative-review", "household-initiative"}
+        exchange_review = (event.source == "initiative-review"
+            and event.payload.get("review_cause") == "recent_private_exchange")
+        # A stale source after dispatch must be rejected with measured usage.
+        # It can no longer be retired as an undispatched observation.
+        measured_source = exchange_review or event.payload.get("feedback_source") is not None
         model_entered = False
         model_returned = False
         model_call_error = None
@@ -524,6 +529,21 @@ class SensoryDecisionWorker:
                         "Er is geen expliciet gedeelde context voor een nuttige huisbijdrage.",
                         0, "eva:household-context-empty"), now=self._current_time(now))
                     return "silence"
+            elif exchange_review:
+                # Only this pair is in scope. No semantic lookup, initiative
+                # history, additional private context search or capabilities.
+                from eva.contracts.canonical_json import canonical_sha256
+                from eva.contracts.memory import MemoryRecall
+                stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+                memory = PresenceMemory(MemoryRecall(
+                    schema_version=1, contract="MemoryRecall/v1",
+                    recall_id=f"free-will:{event.source_event_id}", query_purpose="private_opportunity_review",
+                    tenant_id=self._tenant_id, principal_id=self._principal_id,
+                    conversation_id="sensory:initiative-review", project_id=None, requested_valid_at=stamp,
+                    admitted_fact_ids_sha256=canonical_sha256([]), selected=[], excluded_reasons={},
+                    projection_version="private-exchange-only-v1", created_at=stamp,
+                    scope_sha256=canonical_sha256(event.payload["private_exchange_source"])), ())
+                history, capability_reader, capabilities = (), None, ()
             else:
                 # Resolve the trusted owner alias afresh so revocation takes effect
                 # without rewriting existing private memories or widening their audience.
@@ -578,6 +598,13 @@ class SensoryDecisionWorker:
                     # caused this private review or displace its verified pages.
                     source_outcomes = tuple(value for value in source_outcomes
                         if all(value.get(key) == expected for key, expected in trigger.items()))
+                    if getattr(self._store, "private_followups_only", False) is True and not any(
+                            item.get("work_outcome", {}).get("state") in {"succeeded", "verified"}
+                            and item.get("result_sha256") for item in source_outcomes):
+                        self._store.complete(claim, FreeWillDecision(
+                            "silence", "De aanleiding voor deze terugkoppeling is niet meer beschikbaar.",
+                            0, "eva:private-result-unavailable"), now=self._current_time(now))
+                        return "silence"
                     if not source_outcomes:
                         source_outcomes = ({"work_id": trigger.get("work_id"), "status": "unavailable",
                             "reason": "original_native_outcome_no_longer_available", "verified_reads": []},)
@@ -625,8 +652,8 @@ class SensoryDecisionWorker:
             search_context = None
             search_used = False
             private_context_search = None
-            if (context_review and not household_review and event.source == "initiative-review"
-                    and event.event_type == "private_opportunity_review"
+            if (context_review and not household_review and not exchange_review
+                    and event.source == "initiative-review" and event.event_type == "private_opportunity_review"
                     and getattr(self._model, "supports_private_context_search", False) is True):
                 def revalidate_search():
                     at = self._current_time(now)
@@ -635,7 +662,7 @@ class SensoryDecisionWorker:
                                  else self._memory_principal_resolver())
                     if principal != private_query.principal_id:
                         raise RuntimeError("private memory search owner binding changed")
-                    if (not (model_entered and event.payload.get("feedback_source") is not None)
+                    if (not (model_entered and measured_source)
                             and callable(cancel_attention) and cancel_attention(claim, now=at)):
                         raise RuntimeError("private memory search attention was cancelled")
                     if not self._store.context_review_claim_is_current(claim, now=at):
@@ -660,10 +687,18 @@ class SensoryDecisionWorker:
                     search_context = _bounded_private_memory_search_context(expanded, query_text)
                     return deepcopy(search_context)
 
-            day_context = None
+            day_context: dict[str, Any] | None = None
             if (context_review and not household_review and event.source == "initiative-review"
-                    and self._private_day_context_reader is not None):
-                day_context = self._private_day_context_reader(now=self._current_time(now))
+                    and (exchange_review or self._private_day_context_reader is not None)):
+                if exchange_review:
+                    reader: Callable[..., dict | None] | None = getattr(self._store, "private_exchange_context", None)
+                    day_context = None if not callable(reader) else reader(event, now=self._current_time(now))
+                    if day_context is None or self._private_day_context_revalidator is None:
+                        if callable(cancel_attention) and cancel_attention(claim, now=self._current_time(now)):
+                            return "cancelled"
+                        raise RuntimeError("private exchange unavailable before dispatch")
+                elif self._private_day_context_reader is not None:
+                    day_context = self._private_day_context_reader(now=self._current_time(now))
                 self._context_review_authorizer()
                 if callable(cancel_attention) and cancel_attention(claim, now=self._current_time(now)):
                     return "cancelled"
@@ -766,7 +801,7 @@ class SensoryDecisionWorker:
                 from eva.contracts.canonical_json import canonical_sha256
                 try:
                     self._context_review_authorizer()
-                    if ((event.payload.get("feedback_source") is None and callable(cancel_attention) and cancel_attention(claim, now=self._current_time(now)))
+                    if ((not measured_source and callable(cancel_attention) and cancel_attention(claim, now=self._current_time(now)))
                             or not self._store.context_review_claim_is_current(claim, now=self._current_time(now))
                             or not self._private_day_context_revalidator(deepcopy(day_context), now=self._current_time(now))):
                         raise RuntimeError("private day source changed before commit")
@@ -780,8 +815,9 @@ class SensoryDecisionWorker:
                 recorded_context["private_day_context"] = {
                     "context_sha256": canonical_sha256(day_context),
                     "as_of": day_context["as_of"], "source_count": len(day_context["sources"]),
-                    "sources_sha256": canonical_sha256([{key: value for key, value in item.items()
-                        if key not in {"text", "truncated", "retention_state"}} for item in day_context["sources"]]),
+                    "sources_sha256": canonical_sha256([{key: item[key] for key in (
+                        "document_id", "principal_id", "source_ref", "evidence_ref", "occurred_at",
+                        "content_sha256") if key in item} for item in day_context["sources"]]),
                     "is_execution_permission": False}
             if (review_input is not None and search_context is None
                     and decision.disposition == "silence" and decision.urgency == 0
