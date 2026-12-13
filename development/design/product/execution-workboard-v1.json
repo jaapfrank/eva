@@ -1221,9 +1221,9 @@
           "tested": "partial",
           "live": "partial",
           "accepted": "partial",
-          "gap": "Een overal bereikbaar realtime gesprek: gewone spraakonderbreking, mobiel gebruik en toegelaten personen.",
+          "gap": "Een overal bereikbaar realtime gesprek: gewone spraakonderbreking, mobiel gebruik en toegelaten personen. Bij #353 blijven tijd tot eerste geluid, stembeleving en echte uitvoering per apparaat open.",
           "detail": "Eén digitale huisgenote, bereikbaar in spraak en chat via telefoon en laptop en vrij aanspreekbaar via bestaande thuisapparaten. De auto gebruikt als uitgangspunt de telefoonroute. Home Assistant is een mogelijke aansluiting, geen transportvereiste. Eva begrijpt ook ongeziene vragen en opdrachten, kiest passende informatie en tools, handelt binnen herbruikbare rechten en controleert het resultaat. Gesprek en advies, privégegevens raadplegen en acties uitvoeren zijn afzonderlijke bevoegdheden; voorbeelden als aanwezigheid en deurstatus zijn geen uitputtende featurelijst. Eigenaar, dochter en eventueel toegelaten vrienden houden eigen context en persoonsgeheugen. Onbekende identiteit of toegang geeft geen privégegevens. Eerste oplevering: eigenaar mobiel spraak/chat; daarna andere toegelaten personen en expliciet gedeelde huisinformatie. Gewenste stemervaring: natuurlijk Nederlands, doorlopende sessie, gewone spraakonderbreking en nieuwe inbreng verwerken, context/geheugen behouden, tekst of artifact zichtbaar terwijl gesprek en lang werk doorgaan, duidelijk beëindigen en herstellen bij verbindingsverlies. Huisapparaten en telefoonverbinding zijn nog niet op compatibiliteit gecontroleerd; geen CarPlay/Android Auto-claim. Acceptatie: live demonstratie, gemeten antwoord- en onderbrekingsvertraging, Jaaps oordeel, ongeziene vragen en toegestane én geweigerde combinatietaken. SP-01 en SP-02 bewijzen alleen hun beperkte uitkomst. Geen uitnodigingen, publieke ontsluiting, apparaten- of rechtenwijzigingen binnen deze dashboardopdracht.",
-          "evidence": "VB-001 · SP-01 en SP-02 geaccepteerd · SP-03 gebouwd als kandidaat, nog niet live",
+          "evidence": "VB-001 · SP-01 en SP-02 geaccepteerd · SP-03 gebouwd als kandidaat, nog niet live · #353 gespreks- en opdrachtproeven met gesimuleerde spraak",
           "outcomes": [
             {
               "id": "voice-audio",
@@ -10874,6 +10874,18 @@
             "ownerConfirmation": "Hij wordt blauw en reageert",
             "freshPhysicalScope": "device_used_by_owner_only",
             "softwareFaultProven": false
+          },
+          "conversationAndAction353": {
+            "issue": "https://github.com/jaapfrank/eva/issues/353",
+            "goal": "Eva reageert vlot en herkenbaar. Gewoon praten blijft een gesprek. Een gevraagd effect vereist een bevestigde uitkomst.",
+            "status": "candidate",
+            "checks": [
+              "development/tests/operations/test_voice_character.py",
+              "development/tests/operations/test_codex_live_voice_delegation.py",
+              "development/tests/operations/test_voice_turn_delivery.py",
+              "development/tests/model/test_tool_free_contact.py"
+            ],
+            "remaining": "Tijd tot hoorbaar antwoord, stembeleving en praktijkbewijs voor uitvoering per apparaat."
           }
         },
         "upstreamReusePlan": {
@@ -18238,6 +18250,18 @@
           "ownerConfirmation": "Hij wordt blauw en reageert",
           "freshPhysicalScope": "device_used_by_owner_only",
           "softwareFaultProven": false
+        },
+        "conversationAndAction353": {
+          "issue": "https://github.com/jaapfrank/eva/issues/353",
+          "goal": "Eva reageert vlot en herkenbaar. Gewoon praten blijft een gesprek. Een gevraagd effect vereist een bevestigde uitkomst.",
+          "status": "candidate",
+          "checks": [
+            "development/tests/operations/test_voice_character.py",
+            "development/tests/operations/test_codex_live_voice_delegation.py",
+            "development/tests/operations/test_voice_turn_delivery.py",
+            "development/tests/model/test_tool_free_contact.py"
+          ],
+          "remaining": "Tijd tot hoorbaar antwoord, stembeleving en praktijkbewijs voor uitvoering per apparaat."
         }
       },
       "upstreamReusePlan": {

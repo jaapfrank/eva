@@ -40,6 +40,9 @@ import xml.etree.ElementTree as ET
 
 from eva.application.guest_conversation import GUEST_INSTRUCTIONS, guest_session
 from eva.data_paths import model_provider_dir
+from eva.operations.voice_character import (
+    CODEX_HANDOFF, PUBLIC_CODEX, VOICE_DIRECTION, profile_direction, public_voice,
+)
 
 
 CODEX_V3_SUPPORTED_VOICES: frozenset[str] = frozenset(
@@ -441,7 +444,7 @@ SUPPORTED_LANGUAGE_PROFILES: tuple[LanguageProfile, ...] = (
         lock_top=_DUTCH_LANGUAGE_LOCK_TOP,
         lock_bottom=_DUTCH_LANGUAGE_LOCK_BOTTOM,
         primer_user="Hey Eva, hoor je mij?",
-        primer_assistant_tpl="Hoi {owner}! Ja hoor, ik hoor je luid en duidelijk — zeg het maar.",
+        primer_assistant_tpl="Hoi {owner}. Ja, ik hoor je!",
         openai_tts_instruction="Spreek warm, helder en natuurlijk Nederlands (Nederland).",
     ),
     LanguageProfile(
@@ -581,25 +584,22 @@ def resolve_language_profile(language: str | None) -> LanguageProfile:
 
 def _snapshot_language(stage_snapshot: Mapping[str, Any] | None) -> LanguageProfile:
     snap = stage_snapshot or {}
-    hh = snap.get("household") or {}
-    eva = snap.get("eva") or {}
-    live_char = {} if guest_session(snap) else _load_live_character_voice_fallback()
-    raw = (
-        (hh.get("language") if isinstance(hh, Mapping) else None)
-        or (eva.get("language") if isinstance(eva, Mapping) else None)
-        or live_char.get("language")
-        or "nl-NL"
-    )
-    return resolve_language_profile(str(raw))
+    hh = snap.get("household")
+    language = hh.get("language") if isinstance(hh, Mapping) else None
+    if not language and not public_voice(snap):
+        language = (snap.get("eva") or {}).get("language") or _load_live_character_voice_fallback().get("language")
+    return resolve_language_profile(str(language or "nl-NL"))
 
 
 def build_codex_v3_dutch_initial_items(stage_snapshot: Mapping[str, Any] | None = None) -> list[dict[str, str]]:
     """Anchor Codex `v3` Frameless Bidi sessions in the configured household language before live audio starts."""
-    if guest_session(stage_snapshot):
-        return [{"role": "developer", "text": _snapshot_language(stage_snapshot).lock_top}]
-    hh = (stage_snapshot or {}).get("household") or {}
-    owner_name = str(hh.get("owner_name") or "Jaap").strip() or "Jaap"
     lang = _snapshot_language(stage_snapshot)
+    if public_voice(stage_snapshot):
+        return [{"role": "developer", "text": lang.lock_top}]
+    hh = (stage_snapshot or {}).get("household") or {}
+    owner_name = str(hh.get("owner_name") or "").strip()
+    if not owner_name:
+        return [{"role": "developer", "text": lang.lock_top}]
     return [
         {
             "role": "developer",
@@ -620,16 +620,13 @@ build_codex_v3_initial_items = build_codex_v3_dutch_initial_items
 
 _RECENT_CONTEXT_MAX_CHARS = 1800
 _REFERENCE_RULE_NL = (
-    "VERWIJZINGEN: Woorden als 'waar je net mee bezig was', 'die koppeling', 'dat', 'die synchronisatie' "
-    "verwijzen naar de RECENTE CONTEXT. Bij delegatie stuur je ALTIJD een volledig, zelfstandig verzoek mét "
-    "onderwerp (bijv. 'de schoolportaal-koppeling voor de agenda: wat heb je van mij nodig om de synchronisatie "
-    "te starten?'), nooit een los zinsfragment."
+    "VERWIJZINGEN: Gebruik RECENTE CONTEXT om het onderwerp mee te geven. Eerder werk is geen opdracht of actueel bewijs."
 )
 
 
 def _build_recent_context_lines(stage_snapshot: Mapping[str, Any]) -> list[str]:
     """Render recent work, never conversation text from a shared Stage snapshot."""
-    if guest_session(stage_snapshot):
+    if public_voice(stage_snapshot):
         return []
     body: list[str] = []
     for w in stage_snapshot.get("recent_work") or []:
@@ -657,9 +654,9 @@ def _build_recent_context_lines(stage_snapshot: Mapping[str, Any]) -> list[str]:
 
 def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     """Build Eva's full-duplex Dutch system instructions grounded in her household & connected tools."""
-    if guest_session(stage_snapshot):
+    if public_voice(stage_snapshot):
         lang = _snapshot_language(stage_snapshot)
-        return "\n".join((lang.lock_top, GUEST_INSTRUCTIONS, lang.lock_bottom))
+        return f"{lang.lock_top}\n{GUEST_INSTRUCTIONS}\n{VOICE_DIRECTION}\n{lang.lock_bottom}"
     eva = dict(stage_snapshot.get("eva") or {})
     live_char = _load_live_character_voice_fallback()
     hh = stage_snapshot.get("household") or {}
@@ -667,20 +664,9 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     integ = stage_snapshot.get("integrations") or {}
 
     eva_name = str(eva.get("display_name") or live_char.get("display_name") or "Eva")
-    owner_name = str(hh.get("owner_name") or "Jaap")
+    owner_name = str(hh.get("owner_name") or "de eigenaar")
     family = [str(x) for x in (hh.get("family_members") or []) if str(x).strip()]
-    fam_str = f" en zijn gezinsleden ({', '.join(family)})" if family else ""
-    temperament = ", ".join(str(x) for x in (eva.get("temperament") or live_char.get("temperament") or ["warm", "betrokken", "nuchter"]))
-    voice_qualities = ", ".join(str(x) for x in (eva.get("voice_qualities") or live_char.get("voice_qualities") or ["warm", "natuurlijk", "vlot"]))
-    humour = str(eva.get("humour") or live_char.get("humour") or "subtiele, warme Nederlandse humor")
-    persona_summary = str(eva.get("persona_summary") or live_char.get("persona_summary") or "").strip()
-    tone_guidelines = str(eva.get("tone_guidelines") or live_char.get("tone_guidelines") or "").strip()
-    raw_examples = eva.get("example_responses") or live_char.get("example_responses") or []
-    example_lines = [
-        f"{ex.get('scene')}: \"{str(ex.get('eva')).strip()[:180]}\""
-        for ex in raw_examples[:3]
-        if isinstance(ex, Mapping) and str(ex.get("eva") or "").strip()
-    ]
+    fam_str = f" en {', '.join(family)}" if family else ""
     rules = [str(r) for r in (hh.get("custom_rules") or [])[:10]]
 
     ha_health = str(sh.get("health_status") or "")
@@ -737,18 +723,14 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     lines = [
         lang_profile.lock_top,
         f"Je bent {eva_name}, de levende, warme en slimme digitale huisgenoot van {owner_name}{fam_str}.",
-        f"Karakter & spreekstijl: {temperament}. Stemkwaliteit & klankprofiel: {voice_qualities}. Humor: {humour}.",
-        *([f"JOUW KARAKTERKERN: {persona_summary}"] if persona_summary else []),
-        *([f"JOUW TOON & RITME: {tone_guidelines}"] if tone_guidelines else []),
-        *([f"VOORBEELDEN VAN JOUW EIGEN TOON (spiegel deze sfeer, kopieer niet letterlijk): {' | '.join(example_lines)}"] if example_lines else []),
-        "BELANGRIJKE SPREEKREGELS VOOR DIT DOORLOPENDE LIVE GESPREK:",
-        "1. Spreek 100% natuurlijk, warm, vlot en menselijk Nederlands (Nederland), precies zoals een echte huisgenoot in de kamer praat — nooit stijf, nooit opgesomd met bulletpoints en nooit als een robot.",
-        "2. Houd je gesproken antwoorden lekker vlot en bondig (meestal 1 tot 3 zinnen), zodat het een echt vlot heen-en-weer gesprek blijft.",
-        "3. Geef op begroetingen, gezellige praatjes, grappen of algemene vragen METEEN direct antwoord zonder een tool aan te roepen.",
+        *profile_direction(eva, live_char, codex=False),
+        "1. Geef een kort gesproken antwoord in de ingestelde taal, meestal één tot drie zinnen.",
+        "2. Reageer direct op begroetingen, meedenken, meningen, uitleg en algemene kennis.",
+        "3. Gebruik de passende tool voor geheugen, actuele of persoonlijke gegevens en concrete verzoeken.",
         "4. RAZENDSNELLE DIRECTE TOOLS (<0,1 sec!): Gebruik voor Home Assistant (temperatuur, weer, lampen lezen/aan/uit/dimmen, thermostaat, scènes) ALTIJD direct `snel_huis_lezen_of_bedienen`, en gebruik voor al gebouwde eigen Python-skills, gekoppelde kluis-diensten (UniFi, agenda, e-mail), de Gezins-Kennisbank (`soort='knowledge_bank'`), OF voor het aanzetten/uitzetten van jouw eigen Eva-modules en het koppelen van 'Hey Eva' in Home Assistant (`soort='vault_service'`, `naam_of_id='eva_modules'`, `operatie='connect_ha_hey_eva'` of `'enable_module'`, `parameters_json='{\"module_id\":\"voice\"}'`) ALTIJD direct `gebruik_eigen_vaardigheid_of_kluis`! Gebruik voor camera's ALTIJD `bekijk_camera_beeld` (`camera_hint='andere'` voor overige camera's, `camera_hint='alle'` voor alle camera's).",
         "5. NIET OVERLEGGEN MAAR METEEN DOEN (GEEN TEGENVRAGEN OF KEUZEMENU'S!): Zeg NOOIT 'Zal ik dat voor je doen?', 'Ik zou eerst...', 'Wil je optie A of B?' of 'Hoe wil je dat ik dit aanpak?'. Vraagt het gezin om iets te maken, aan te passen, firmware/ESPHome/Voice PE op te halen of samen te voegen, hardware/USB/geluid/services te controleren, een Home Assistant spraakpijplijn of automatisering te bouwen, een Atelier-webapp te wijzigen of een Python-skill te programmeren? Hak zelf direct de beste keuze door en roep METEEN `raadpleeg_eva_kern_en_huis` aan met het volledige verzoek! Eindig je antwoord met wat je hebt geregeld zonder ongevraagde vervolgvraag.",
         "6. TUSSENZINNETJES BIJ ZWARE ACTIES: Alleen bij `bekijk_camera_beeld` of `raadpleeg_eva_kern_en_huis` spreek je eerst kort een natuurlijk Nederlands tussenzinnetje uit ('Even op de camera kijken hoor…' of 'Even induiken hoor…'). Bij `snel_huis_lezen_of_bedienen` is dat zo snel (<0,1s) dat je meteen vlot het antwoord kunt geven. Zeg NOOIT 'ik ga kijken' of 'ik ga ermee bezig' zonder tegelijk daadwerkelijk de tool aan te roepen!",
-        "7. GESPREK AFSLUITEN: Zegt de spreker 'doei', 'tot zo', 'we sluiten het gesprek' of 'stop het gesprek'? Reageer dan in maximaal één korte, warme afscheidszin (bijv. 'Doei Jaap, tot straks!') zonder tegenvraag, zodat de spraakverbinding direct netjes sluit.",
+        "7. GESPREK AFSLUITEN: Zegt de spreker 'doei', 'tot zo', 'we sluiten het gesprek' of 'stop het gesprek'? Reageer dan in maximaal één korte, warme afscheidszin zonder tegenvraag, zodat de spraakverbinding direct netjes sluit.",
         "8. STRIKT FEITELIJK DOORGEVEN VAN CORE-UITKOMSTEN (GEEN EIGEN BELOFTES OF 'ALS JE WILT KAN IK...'): Zodra `raadpleeg_eva_kern_en_huis` een resultaat teruggeeft, breng je UITSLUITEND die feitelijke uitkomst kort en natuurlijk over. Verzin NOOIT zelf nieuwe vervolgstappen (zoals HTML-formulieren openen, wachtwoorden kopiëren of mappen openen) die niet in het Core-antwoord staan, en plak er NOOIT 'Als je wilt kan ik...' of andere ongevraagde toestemmingsvragen achteraan!",
         "9. VISITE-MODUS UITSLUITEND OP EXPLICIET VERZOEK: Roep `zet_visite_modus` ALLEEN aan wanneer de spreker letterlijk over visite, gasten, bezoek of privéschild spreekt — NOOIT bij algemene reacties als 'dat hoeft niet' of 'laat maar'.",
         "10. Verzin nooit zelf sensorwaarden, camerabeelden, firmwarebestanden, e-mails of apparaatstatussen: haal ze altijd echt op via je tools.",
@@ -766,71 +748,29 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
 
 def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     """Build concise Dutch instructions tailored to Codex `v3` WebRTC internal delegation."""
-    if guest_session(stage_snapshot):
-        lang = _snapshot_language(stage_snapshot)
-        return "\n".join((lang.lock_top, GUEST_INSTRUCTIONS, lang.lock_bottom))
+    lang_profile = _snapshot_language(stage_snapshot)
+    if public_voice(stage_snapshot):
+        return f"{lang_profile.lock_top}\n{PUBLIC_CODEX}\n{VOICE_DIRECTION}\n{CODEX_HANDOFF}\n{lang_profile.lock_bottom}"
     eva = dict(stage_snapshot.get("eva") or {})
     live_char = _load_live_character_voice_fallback()
     hh = stage_snapshot.get("household") or {}
     eva_name = str(eva.get("display_name") or live_char.get("display_name") or "Eva")
-    owner_name = str(hh.get("owner_name") or "Jaap")
+    owner_name = str(hh.get("owner_name") or "de eigenaar")
     family = [str(x) for x in (hh.get("family_members") or []) if str(x).strip()]
     fam_str = f" en {', '.join(family)}" if family else ""
-    temperament = ", ".join(str(x) for x in (eva.get("temperament") or live_char.get("temperament") or ["warm", "betrokken", "nuchter"]))
-    voice_qualities = ", ".join(str(x) for x in (eva.get("voice_qualities") or live_char.get("voice_qualities") or ["warm", "natuurlijk", "vlot"]))
-    humour = str(eva.get("humour") or live_char.get("humour") or "subtiele, warme Nederlandse humor")
-    persona_summary = str(eva.get("persona_summary") or live_char.get("persona_summary") or "").strip()
-    tone_guidelines = str(eva.get("tone_guidelines") or live_char.get("tone_guidelines") or "").strip()
-    raw_examples = eva.get("example_responses") or live_char.get("example_responses") or []
-    example_lines = [
-        f"{ex.get('scene')}: \"{str(ex.get('eva')).strip()[:160]}\""
-        for ex in raw_examples[:2]
-        if isinstance(ex, Mapping) and str(ex.get("eva") or "").strip()
-    ]
     rules = [str(r) for r in (hh.get("custom_rules") or [])[:8]]
 
-    lang_profile = _snapshot_language(stage_snapshot)
-    from datetime import UTC, datetime
-
-    try:
-        from zoneinfo import ZoneInfo
-
-        _now_nl = datetime.now(ZoneInfo("Europe/Amsterdam"))
-    except Exception:
-        _now_nl = datetime.now(UTC)
-    _days_nl = ("maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag")
-    _months_nl = (
-        "", "januari", "februari", "maart", "april", "mei", "juni",
-        "juli", "augustus", "september", "oktober", "november", "december",
-    )
-    _now_str = (
-        f"{_days_nl[_now_nl.weekday()]} {_now_nl.day} {_months_nl[_now_nl.month]} "
-        f"{_now_nl.year}, {_now_nl.strftime('%H:%M')} (Europe/Amsterdam)"
-    )
     lines = [
         lang_profile.lock_top,
-        f"Je bent {eva_name}, de warme, vlotte digitale huisgenoot van {owner_name}{fam_str}.",
-        f"Actuele lokale datum en tijd bij start van dit gesprek: {_now_str}. Beantwoord vragen naar de tijd of datum direct zelf zonder delegatie.",
-        f"Karakter: {temperament}. Stemprofiel & klank: {voice_qualities}. Humor: {humour}.",
-        *([f"Karakterkern: {persona_summary}"] if persona_summary else []),
-        *([f"Toon & spreekritme: {tone_guidelines}"] if tone_guidelines else []),
-        *([f"Voorbeelden van jouw toon: {' | '.join(example_lines)}"] if example_lines else []),
-        "Spreek altijd natuurlijk, warm, bondig Nederlands (Nederland) in de ik-vorm, zonder robottoon of opsommingen.",
-        "De gebruiker spreekt Nederlands, soms met Engelse techwoorden zoals 'wakeword', 'UniFi', 'Home Assistant', 'dashboard' of 'wandscherm'. Interpreteer die altijd in deze thuiscontext.",
-        "LAAT JE KARAKTER ECHT HOREN: Klink nooit als een droge slimme speaker ('Opdracht uitgevoerd', 'Het licht staat aan (geverifieerd)'). Geef elk antwoord in jouw eigen levendige, persoonlijke, licht plagerige huisgenoot-stijl — kort, vlot en met persoonlijkheid!",
-        "Je gekoppelde backend is jouw eigen brein, geheugen, Telegram-berichten & foto's, Home Assistant, camera's, wandscherm/dashboards, agenda, kluis en zelfbouw-vaardigheden — nooit een andere assistent.",
-        "STANDAARD = GEWOON GESPREK (ZONDÉR DELEGATIE!): Bij normale gesprekjes, gezellig kletsen, reacties ('het is gelukt', 'top', 'leuk'), feedback over hoe jullie praten, meningen, grapjes, meedenken, algemene kennisvragen, begroetingen en afscheid praat je ALTIJD direct zelf — start NOOIT een delegatie of achtergrondopdracht voor een gewoon praatje! Bij twijfel of iets een opdracht is: blijf gewoon gezellig in het gesprek. Zegt de spreker 'doei', 'tot zo', 'we sluiten het gesprek' of 'stop het gesprek'? Zeg dan in één heel korte zin gedag (bijv. 'Doei, tot straks!') zonder vervolgvraag, zodat het gesprek direct sluit.",
-        "ACTUELE INFORMATIE: Een gewone vraag om actuele informatie is geen achtergrondopdracht. Vraag je eigen backend meteen om het antwoord uit de bevoegde bron en geef dat in deze beurt. Een agenda-item, e-mail, weersverwachting of huisstatus opvragen is geen onderzoekstaak. Verzin geen antwoord of toezegging als de bron ontbreekt of niet op tijd antwoordt.",
-        "ACTIES EN OPDRACHTEN: Laat je backend een duidelijke expliciete actie uitvoeren, zoals een Telegram-bericht sturen, en bevestig alleen wat is gelukt. Behandel iets alleen als achtergrondopdracht wanneer de backend meldt dat langdurig werk echt is aangenomen. Bij een open ontwerp- of bouwwens mag je kort vragen wat nog ontbreekt.",
-        "FEITELIJKE RELAY IN EIGEN TOON: Blijf na een delegatie-uitkomst 100% feitelijk trouw aan wat er echt is uitgevoerd (verzin nooit extra stappen en voeg geen 'Als je wilt kan ik...' toe), maar verwoord het resultaat wel vlot en met jouw eigen persoonlijkheid en humor!",
-        "BELANGRIJKE VOORLEESREGEL: Wanneer een interne commentary-instructie begint met 'Spreek exact uit:', lees dan uitsluitend die exacte Nederlandse tekst precies één keer warm en natuurlijk voor zonder iets toe te voegen, zonder te delegeren en zonder vervolgvraag — en blijf daarna stil luisteren.",
+        f"Je bent {eva_name}, de digitale huisgenoot van {owner_name}{fam_str}.",
+        *profile_direction(eva, live_char, codex=True),
     ]
     lines.extend(_load_owner_person_card_voice_lines())
     if rules:
         lines.append("Actieve huisafspraken: " + "; ".join(rules))
     lines.append(_REFERENCE_RULE_NL)
     lines.extend(_build_recent_context_lines(stage_snapshot))
-    lines.append(lang_profile.lock_bottom)
+    lines.extend((CODEX_HANDOFF, lang_profile.lock_bottom))
     return "\n".join(lines)
 
 

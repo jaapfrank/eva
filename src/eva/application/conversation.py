@@ -1121,12 +1121,19 @@ class LivingConversation:
                     raise ConversationConflict("conversation replay has duplicate call IDs")
                 receipts.append(recovered)
                 completed = recovered
+        from eva.application.voice_context import (
+            current_voice_context, STOP_VOICE_WORK, SPEAK_AND_CONTINUE, VERIFY_VOICE,
+        )
+        voice = current_voice_context()
+        preference = getattr(contact_model, "prefers_tool_free_contact", None)
+        direct_contact = (not receipts and completed is None and voice is None
+                          and callable(preference) and preference(turn) is True)
         # Optional modules may reuse a retained interpretation. Pending work
         # always wins; the module still owns fresh resolution, durable dispatch
         # and independent proof. No lexical/provider routing lives here.
         reuse = getattr(self._actions, "reuse_verified_action", None)
         from eva.application.cancellation import check_cancellation
-        if (_SILENT_COMPLETION_SUPPORTED.get() and not receipts and callable(reuse)
+        if (_SILENT_COMPLETION_SUPPORTED.get() and not receipts and not direct_contact and callable(reuse)
                 and initiative is None and total_usage().measurement == "unmeasured"):
             checkpoint()
             check_cancellation()
@@ -1140,8 +1147,7 @@ class LivingConversation:
                     raise ConversationConflict("reused action returned an invalid receipt")
                 receipts.append(reused)
                 completed = reused
-                from eva.application.voice_context import current_voice_context
-                cached_voice = current_voice_context()
+                cached_voice = voice
                 if cached_voice is not None:
                     cached_voice.event({"type": "action_finished", "name": reused.call.name,
                                         "status": reused.output.get("status", "unknown")})
@@ -1166,7 +1172,7 @@ class LivingConversation:
             turn.conversation_id.startswith("household:guest:")
             or turn.principal_id == "guest-room-visitor"
         )
-        if self._actions is not None and not is_ephemeral_guest:
+        if self._actions is not None and not is_ephemeral_guest and not direct_contact:
             if completed is None:
                 action_selector = getattr(self._actions, "available_action_names", None)
                 available_names = (
@@ -1175,11 +1181,9 @@ class LivingConversation:
                     else self._actions.action_names
                 )
             else:
+                if not isinstance(completed, ConversationActionReceipt):
+                    raise ConversationConflict("invalid pending action receipt")
                 available_names = continuation_names(completed)
-        from eva.application.voice_context import (
-            current_voice_context, STOP_VOICE_WORK, SPEAK_AND_CONTINUE, VERIFY_VOICE,
-        )
-        voice = current_voice_context()
 
         def initial_memory():
             memory_started_at = monotonic()
@@ -1222,7 +1226,7 @@ class LivingConversation:
                 excluded_reasons={}, projection_version=DEFERRED_MEMORY_PROJECTION,
                 scope_sha256=canonical_sha256(query.scope), created_at=turn.occurred_at,
             ), (), style_mirror)
-            if callable(contact_reader) and self._actions is not None:
+            if callable(contact_reader) and self._actions is not None and not direct_contact:
                 with ThreadPoolExecutor(max_workers=1, thread_name_prefix="eva-context") as preparation:
                     context_fut = preparation.submit(copy_context().run, self._actions.active_context, turn)
                     current: PresenceMemory = contact_reader(query)  # type: ignore[assignment]
@@ -1238,7 +1242,7 @@ class LivingConversation:
                     memory = replace(current_seq, recall=current_seq.recall.model_copy(update={
                         "projection_version": DEFERRED_MEMORY_PROJECTION,
                     }))
-                self_context = (() if self._actions is None
+                self_context = (() if self._actions is None or direct_contact
                                 else self._actions.active_context(turn))
         elif self._actions is None:
             self_context = ()
@@ -1255,11 +1259,16 @@ class LivingConversation:
         }, separators=(",", ":")))
         from eva.application.cancellation import check_cancellation
         check_cancellation()
-        if contact_model is not None:
+        if direct_contact:
+            self_context = (*self_context, "Respond naturally in character. No work updates or offers of help.")
+        elif contact_model is not None:
             self_context = (*self_context,
-                "Answer simple questions warmly and briefly, using an offered short public "
-                "lookup when sources are needed. Delegate extensive research, "
-                "substantial analysis, creation and Eva improvements. start_delegated_work is "
+                "Conversation first. Opinions, advice, feedback and hypothetical questions need a direct "
+                "answer, not a new job. Do not revive old tasks or turn a complaint into an assignment. "
+                "When asked to act, use the relevant authorized tool now. Before declaring a capability "
+                "unavailable, check the relevant source or authorized alternative. Never repeat an uncertain "
+                "write. Use short public lookup for current facts. Delegate only requested substantial "
+                "multi-step work that needs a worker. start_delegated_work is "
                 "for tool-free thinking/writing, not current sources or external actions. "
                 "Confirm only durable admission, using a short acceptance_message, never completion. "
                 "Keep work_id; do not wait or poll. New work does not stop old work. Use the stop "
@@ -1306,9 +1315,9 @@ class LivingConversation:
                 "For ordinary work without follow-up planning, keep the immediate acceptance.")
         if "start_background_research" in available_names:
             self_context = (*self_context,
-                "Use start_background_research for extensive public-source research, with only "
-                "the public question, never private context or recalled memories. Confirm durable "
-                "admission, remain available, and use existing task controls for status/stop/resume.")
+                "Gebruik start_background_research alleen voor gevraagd uitgebreid openbaar onderzoek. "
+                "Stuur geen privégegevens of herinneringen mee. Bevestig alleen een opgeslagen taak. "
+                "Blijf beschikbaar en gebruik de bestaande bediening voor status, stoppen en hervatten.")
         if available_names:
             self_context = (*self_context,
                 "For a request for the current state of a changing source, resolve the intent with "
@@ -1323,7 +1332,7 @@ class LivingConversation:
                 "calendar, inbox or household state, is not background work. Answer from the "
                 "result, ask for a missing detail or name the access problem in this turn.")
         provider_instructions = getattr(self._actions, "conversation_instructions", None)
-        if callable(provider_instructions):
+        if callable(provider_instructions) and not direct_contact:
             self_context = (*self_context, *provider_instructions(turn, available_names))
         if "search_public_info" in available_names:
             self_context = (*self_context,
@@ -1533,7 +1542,7 @@ class LivingConversation:
                 raise ConversationConflict("conversation model reused a completed call ID")
             seen_call_ids.add(call.call_id)
             if call.name == MEMORY_SEARCH_ACTION:
-                if memory_searched or any(item.call.name != SPEAK_AND_CONTINUE for item in receipts):
+                if direct_contact or memory_searched or any(item.call.name != SPEAK_AND_CONTINUE for item in receipts):
                     raise RuntimeError("conversation memory search is unavailable")
                 arguments = call.arguments
                 query_text = arguments.get("query_text")

@@ -1,0 +1,41 @@
+"""Measure the actual SDK request with the transport replaced locally."""
+from dataclasses import replace
+from typing import Any
+import json
+
+import pytest
+
+from eva.application.conversation import LivingConversation
+from eva.application.direct_contact import plain_social_contact
+from tests.application.test_contact_model import Actions, IDENTITY, turn
+from tests.application.test_conversation import _Memory
+from tests.model.test_pydantic_conversation_model import TOOL, _phase_transport_adapter
+
+
+@pytest.mark.parametrize("text", ["Goedemorgen, Eva!", "Bedankt!", "Hoe gaat het met je?", "Tot straks"])
+def test_plain_contact_is_a_whole_standalone_turn(text):
+    assert plain_social_contact(turn(text=text))
+    assert not plain_social_contact(replace(turn(text=text), project_id="bound"))
+
+
+@pytest.mark.parametrize("text", ["Hoi, doe die lamp uit", "Ja", "Doe maar", "Stop", "Nog eens",
+                                  "Dank je. En nu?", "Hoe gaat het met de verbouwing?", "Dagplanning"])
+def test_even_short_requests_keep_their_tools(text):
+    assert not plain_social_contact(turn(text=text))
+
+
+def test_one_tool_free_request_keeps_character_and_next_command(tmp_path, monkeypatch):
+    adapter, _, requests, _ = _phase_transport_adapter(
+        tmp_path, monkeypatch, [("final_answer", ("Hoi!",))])
+    actions: Any = Actions()
+    actions.action_names = (TOOL.name,)
+    monkeypatch.setattr(actions, "active_context", lambda _: pytest.fail("unnecessary work context"))
+    conversation = LivingConversation(_Memory(), adapter, IDENTITY, actions=actions, contact_model=adapter)
+    conversation.respond(turn(text="Hallo, Eva!"))
+    assert len(requests) == 1
+    assert not requests[0].get("tools")
+    assert "Huisgenoot." in json.dumps(requests[0])
+    monkeypatch.setattr(actions, "active_context", lambda _: ())
+    conversation.respond(turn(message="two", text="Hallo, Eva! Zet de woonkamer warmer."))
+    assert len(requests) == 2 and TOOL.name in json.dumps(requests[1]["tools"])
+    print("Serialized fixture bytes:", [len(json.dumps(row).encode()) for row in requests])

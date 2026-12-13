@@ -53,6 +53,7 @@ from pydantic_ai.usage import UsageLimits
 
 from eva.application.guest_conversation import GUEST_INSTRUCTIONS, guest_reply, guest_turn
 from eva.application.background_execution import background_model_output_limit, background_model_time_limit
+from eva.application.direct_contact import plain_social_contact
 from eva.application.conversation import (
     ConversationActionCall,
     ConversationActionReceipt,
@@ -714,7 +715,7 @@ _TOPIC_RESEARCH_INSTRUCTIONS = (
 
 class PydanticConversationModel:
     """One stateless Eva generation after Hindsight has recalled context."""
-
+    prefers_tool_free_contact = staticmethod(plain_social_contact)
     journals_provider_requests = True
     supports_context_archive = True
 
@@ -2642,9 +2643,8 @@ class PydanticConversationModel:
                 if name not in self._discoverable_action_names
                 or name in _disc_triggers
             )
-        # A spoken thinking turn is delivery, not a completed memory lookup.
-        # Keep the existing one-search opportunity until substantive work starts.
-        offer_memory = not guest and (not receipts or all(
+        social = not available_actions and not receipts and self.prefers_tool_free_contact(turn) and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION
+        offer_memory = not guest and not social and (not receipts or all(
             receipt.call.name == SPEAK_DESCRIPTOR.name for receipt in receipts))
         offer_tools = offer_memory or bool(available_actions)
         pydantic_catalog = (

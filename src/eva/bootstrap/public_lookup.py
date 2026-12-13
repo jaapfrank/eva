@@ -229,14 +229,20 @@ class PublicLookupActions:
                 or result.get("content_sha256") != hashlib.sha256(text.encode()).hexdigest()):
             return None
         self._authorize(turn)
-        # Strip inline markdown URL citations so spoken voice replies never read raw URLs aloud.
+        # Streaming clients display the answer and strip URLs at synthesis.
+        # Literal clients speak the committed text verbatim.
+        from eva.application.voice_context import current_voice_context
+        voice = current_voice_context()
         spoken = re.sub(r"\(\s*\[[^\]]+\]\(https?://[^)]+\)\s*\)", "", text)
         spoken = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", spoken)
         spoken = re.sub(r"\(\s*https?://[^\s)]+\s*\)", "", spoken)
-        spoken = re.sub(r"https?://\S+", "", spoken)
+        citations = {row["url"] for row in result["sources"]
+                     if isinstance(row, dict) and isinstance(row.get("url"), str)}
+        show_links = voice is not None and not voice.literal_speech
+        spoken = re.sub(r"https?://\S+", lambda m: m[0] if show_links and m[0] in citations else "", spoken)
         spoken = re.sub(r"\s+([.,!?;:])", r"\1", spoken)
         spoken = re.sub(r"\s+", " ", spoken).strip()
-        return spoken or text.strip()
+        return spoken or None
 
     def reply_guard(self, turn, receipts):
         def guard(text):
