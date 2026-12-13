@@ -39,3 +39,21 @@ def test_one_tool_free_request_keeps_character_and_next_command(tmp_path, monkey
     conversation.respond(turn(message="two", text="Hallo, Eva! Zet de woonkamer warmer."))
     assert len(requests) == 2 and TOOL.name in json.dumps(requests[1]["tools"])
     print("Serialized fixture bytes:", [len(json.dumps(row).encode()) for row in requests])
+
+
+@pytest.mark.parametrize("text", [
+    "Dankjewel! 😊", "Hé Eva, hoe is het ermee?", "Hey Eva! Alles goed?", "Hoe gaat ’t met je?",
+    "Eindelijk gelukt!", "Ik heb gewonnen!", "Ik wil gewoon even m’n verhaal kwijt.",
+    "Ik ben echt teleurgesteld.", "Ik wil even kletsen.", "Eva, bedankt!",
+])
+def test_everyday_contact_needs_no_work_catalog(text):
+    assert plain_social_contact(turn(text=text))
+
+
+@pytest.mark.parametrize("text", [
+    "Hé Eva, hoe is het met de bestelling?", "Eindelijk gelukt?", "Gelukt?", "Ik wil even ventileren",
+    "Ik ben moe, doe het licht uit", "Ik heb gewonnen! Vertel dat aan Sam", "Wat vind jij ervan?",
+    "Hé Eva, weet je nog hoe het ging?", "Ik wil even praten over mijn afspraken", "Ga verder.",
+])
+def test_combined_request_or_status_keeps_authorized_actions(text):
+    assert not plain_social_contact(turn(text=text))

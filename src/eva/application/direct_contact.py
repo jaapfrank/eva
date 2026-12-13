@@ -16,12 +16,27 @@ def current_utterance(text: str) -> str:
 
 # A full utterance only. Assent, corrections, status and references to prior
 # work need the ordinary catalog, however short the utterance.
+_HELLO = r"(?:hoi+|hallo|hey|h[eé]+|hai|goedemorgen|goeiemorgen|goedemiddag|goedenavond|goedenacht)"
+_NAME = r"(?:,? eva)?"
 _SOCIAL = re.compile(
-    r"(?:hoi|hallo|hey|h[eé]|goedemorgen|goedemiddag|goedenavond|goedenacht|"
+    rf"{_HELLO}{_NAME}[.!?,…]*"
+    rf"|(?:(?:{_HELLO}{_NAME}|eva)[,.!?]* )?(?:"
     r"bedankt|dank(?: je(?: wel)?|jewel| jullie wel)|hartelijk dank|"
     r"doei+|doeg|tot (?:ziens|straks|later|morgen)|welterusten|slaap lekker|"
-    r"hoe (?:gaat het|is het)(?: met (?:je|jou))?)(?:,? eva)?[.!?,…]*"
+    r"hoe (?:gaat (?:het|[’']t)|is (?:het|[’']t))(?: ermee| met (?:je|jou))?|alles goed(?: met (?:je|jou))?|"
+    r"ik wil (?:gewoon )?(?:even )?(?:(?:mijn|m[’']?n) verhaal kwijt|mopperen|praten)|"
+    r"(?:ik wil )?(?:alleen )?even (?:kletsen|praten)|"
+    r"ik ben (?:echt |zo |best |heel )?(?:blij|trots|verdrietig|moe|gesloopt|teleurgesteld)|"
+    rf"wat een (?:dag|opluchting|ellende)){_NAME}[.!?,…]*"
 )
+# A question about completion still needs its receipts.
+_PERSONAL_NEWS = re.compile(
+    r"(?:het is me (?:eindelijk |toch )?gelukt|eindelijk gelukt|ik ben geslaagd|ik heb gewonnen)[.!,…]*"
+)
+
+
+def contact_text(text: str) -> str:
+    return " ".join(current_utterance(text).casefold().split()).rstrip(" 😊🙂😄🥳😅😔😢")
 
 
 def plain_social_contact(turn: "ConversationTurn") -> bool:
@@ -29,4 +44,5 @@ def plain_social_contact(turn: "ConversationTurn") -> bool:
         turn.media_context, turn.reply_context, turn.project_id, turn.observation_binding,
     )):
         return False
-    return bool(_SOCIAL.fullmatch(" ".join(current_utterance(turn.text).casefold().split())))
+    text = contact_text(turn.text)
+    return bool(_SOCIAL.fullmatch(text) or _PERSONAL_NEWS.fullmatch(text))

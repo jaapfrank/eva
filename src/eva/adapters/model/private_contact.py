@@ -1,9 +1,11 @@
 """Instructions for the existing private contact path. Never select tools here."""
 
 import json
+import re
 from typing import Any
 
-from eva.application.conversation import IdentityProfile
+from eva.application.conversation import IdentityProfile, RecentConversationMessage
+from eva.application.direct_contact import contact_text
 
 DIRECT_REPLY = (
     "Ga in op wat de ander nú bedoelt. Bij een losse gedachte, advies of uitleg is je antwoord het resultaat. "
@@ -68,3 +70,85 @@ def social_reply(
         f"Houd eerdere stijl- en lengteafspraken aan, maximaal {identity.maximum_reply_words} woorden.\n"
         + "\n".join((*self_context, *context, "Recente gesprekstijdlijn:", recent))
     )
+
+
+# These cues only guide phrasing. They never select a tool, grant a capability,
+# infer a lasting preference or add facts to memory.
+def moment(text: str) -> str:
+    words = contact_text(text)
+    if re.search(r"\b(?:geen (?:tips|oplossing|advies)|alleen (?:maar )?luisteren|verhaal kwijt|"
+                 r"even mopperen|overleden|zit erdoorheen|ik baal|wat een ellende)\b", words) or re.search(
+            r"\bik (?:ben|voel me) (?:(?:echt|heel|zo|best|wel) )*(?:verdrietig|teleurgesteld|gesloopt|moe|ziek|bang)\b", words):
+        return "listen"
+    if re.search(r"\b(?:zo bedoel(?:de)? ik het niet|bedoelde ik niet|dat klopt niet|"
+                 r"je (?:begrijpt|snapt) (?:me|het) (?:nog steeds )?niet|dat heb ik al gezegd|"
+                 r"voor de zoveelste keer|ik zei toch|luister je wel)\b", words):
+        return "repair"
+    if re.search(r"\b(?:wat (?:zou|vind|denk|kies) jij|jouw mening|jouw voorkeur|"
+                 r"wat raad je|zou jij (?:zelf|kiezen|gaan voor)|welke (?:kies|zou) jij)\b", words):
+        return "opinion"
+    if not re.search(r"[?]|\b(?:niet|geen|nooit|mislukt|helaas|maar)\b", words) and re.search(
+            r"\b(?:eindelijk gelukt|het is me (?:toch )?gelukt|ik (?:ben geslaagd|heb gewonnen)|"
+            r"ik ben (?:echt |zo |heel )?(?:trots|blij)|wat een opluchting)\b", words):
+        return "news"
+    if re.search(r"\b(?:hoe (?:is|gaat) (?:het|[’']t)|alles goed)(?: ermee| met (?:je|jou))?(?:,? eva)?[!?.…]*$", words):
+        return "personal"
+    return ""
+
+
+def response_cue(scene: str, recent: tuple[RecentConversationMessage, ...], *, social: bool) -> str:
+    """Only point to authorized history already inside the admitted request."""
+    cue = {
+        "personal": "Antwoord vanuit jezelf over wat je hier bezighoudt. Een echte aanleiding uit dit gesprek "
+                    "is genoeg. Verzin geen dag en geef geen uitleg over je bestaan.",
+        "listen": "Laat ruimte. Blijf even bij het detail dat de ander zelf benoemt. "
+                  "Laat grapjes, adviezen en stappenplannen achterwege tenzij de ander erom vraagt.",
+        "repair": "Laat in je volgende zin merken wat je nu anders begrijpt. Herstel je eigen misser direct. "
+                  "Sla verdediging, grapjes en een nieuwe algemene belofte over.",
+        "opinion": "Kies zelf als je genoeg weet. Begin met je keuze en wat voor jou de doorslag geeft. "
+                   "Blijf bij je oordeel als de ander twijfelt, tenzij een nieuw argument het verandert.",
+        "news": "Vier het met de ander. Haal één concreet detail terug als duidelijk is wat eraan voorafging. "
+                "Laat het succes bij de ander. Begin alleen werk als dat ook gevraagd is.",
+    }.get(scene, "")
+    if not cue and social:
+        cue = "Volg de sfeer van dit moment. Houd een bedankje of afscheid klein."
+    if not cue and not recent:
+        return ""
+    previous = [m.text.casefold().split()[:2] for m in recent if m.role.casefold() in {"assistant", "eva"}]
+    if len(previous) >= 2 and len(previous[-1]) == 2 and previous[-1] == previous[-2]:
+        cue += " Je laatste twee reacties begonnen hetzelfde. Kies nu een ander begin."
+    return "\n\n" + cue.strip() if cue else ""
+
+
+def tone_examples(examples: object, scene: str) -> list[str]:
+    if not isinstance(examples, list) or scene in {"repair", "news", "personal", "contact", "ordinary"}:
+        return []
+    chosen = {"listen": "Even serieus luisteren", "opinion": "Eigen mening geven"}
+    lines = []
+    for ex in examples[:3]:
+        if not isinstance(ex, dict) or not isinstance(ex.get("eva"), str) or not ex["eva"].strip():
+            continue
+        label = str(ex.get("scene") or "Voorbeeld").strip()[:40]
+        if scene in chosen and label != chosen[scene]:
+            continue
+        user = ex.get("user")
+        pair = f"‘{user.strip()[:120]}’ → " if isinstance(user, str) and user.strip() else ""
+        lines.append(f"  * {label} · {pair}‘{ex['eva'].strip()[:200]}’")
+    return lines
+
+
+def personal_style(profile: dict[str, Any], scene: str) -> str:
+    """Apply the saved choices without expanding a style preference into authority."""
+    axes = profile.get("personality_axes")
+    if not scene or not isinstance(axes, dict):
+        return ""
+    if scene == "opinion" and axes.get("opinion") == "eigenwijs_eerlijk":
+        return "Geef vriendelijk tegengas als je het anders ziet. Zeg welke afweging de ander misschien over het hoofd ziet."
+    if scene not in {"news", "personal", "contact"}:
+        return ""
+    if axes.get("humour_style") == "droog_gevat":
+        return ("Als het luchtig is, benoem iets geks in één nuchtere zin en laat de grap daar. "
+                "Grijp alleen terug op een gedeeld grapje als het echt in de tijdlijn staat.")
+    if axes.get("humour_style") == "speels_plagerig":
+        return "Speel mee met een woordgrap van de ander als de sfeer ernaar is. Houd het bij de situatie."
+    return ""

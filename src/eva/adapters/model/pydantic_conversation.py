@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from eva.adapters.model.tool_namespaces import function_defer_loading
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
-from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply
+from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, moment, response_cue, tone_examples, personal_style
 from eva.adapters.model.private_conversation_followup import (
     ORIENTATION_GUIDANCE, allowed_followup, prepare_followup,
 )
@@ -2680,13 +2680,17 @@ class PydanticConversationModel:
                           max(2, len(selected_recent) - protected_start))
         omitted = False
         local_reads_deferred = False
+        personal = not guest and not receipts and turn.audience.kind == "private_person" and current_voice_context() is None
+        scene = (moment(turn.text) or ("contact" if social else "ordinary")) if personal else ""
         while True:
             instructions = guest_reply(identity.maximum_reply_words) if guest else self._instructions(
                 identity, memory, selected_recent,
                 available_actions=available_actions,
-                private_dialogue=turn.audience.kind == "private_person", social_contact=social,
+                private_dialogue=turn.audience.kind == "private_person", social_contact=social, scene=scene,
                 completed_action=completed_action, self_context=self_context,
             )
+            if personal:
+                instructions += response_cue(scene, selected_recent, social=social)
             if compact_catalog:
                 instructions += (
                     "\nConnector discovery is optional, not a startup check. Only when "
@@ -4364,7 +4368,7 @@ class PydanticConversationModel:
         recent_messages: tuple[RecentConversationMessage, ...],
         *,
         private_dialogue: bool = False,
-        social_contact: bool = False,
+        social_contact: bool = False, scene: str = "",
         available_actions: tuple[str, ...] = (),
         completed_action: ConversationActionReceipt | None = None,
         self_context: tuple[str, ...] = (),
@@ -4485,7 +4489,7 @@ class PydanticConversationModel:
             recent = "Geen eerdere berichten in deze actieve context."
         if social_contact and private_dialogue:
             return social_reply(
-                identity, identity_rules=self._identity_instructions(identity), live_style=_live_eva_profile_instructions(memory),
+                identity, identity_rules=self._identity_instructions(identity), live_style=_live_eva_profile_instructions(memory, scene or "contact"),
                 style_mirror=style_mirror_section, recent=recent, remembered=remembered,
                 person_context=person_context, self_context=self_context)
         memories = render_memory(remembered, memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION, private_dialogue)
@@ -4756,7 +4760,7 @@ class PydanticConversationModel:
             "van de resultaten. Geef pas een eindantwoord als het gevraagde klaar is of een concrete belemmering verdere "
             "uitvoering verhindert."
             f"{voice_preamble_guidance}{spoken_contract}\n\n"
-            f"{_live_eva_profile_instructions(memory)}"
+            f"{_live_eva_profile_instructions(memory, scene)}"
             f"{_live_hermes_working_memory_instructions(memory)}"
             f"{style_mirror_section}"
             f"Relevante herinneringen:\n{memories}\n\n"
@@ -4809,7 +4813,7 @@ def _read_live_json_cached(path: Path) -> dict[str, Any] | None:
     return parsed
 
 
-def _live_eva_profile_instructions(memory: PresenceMemory | None = None) -> str:
+def _live_eva_profile_instructions(memory: PresenceMemory | None = None, scene: str = "") -> str:
     """Never include the private profile in a public conversation."""
     if guest_turn(getattr(memory, "recall", None)):
         return GUEST_INSTRUCTIONS
@@ -4857,14 +4861,10 @@ def _live_eva_profile_instructions(memory: PresenceMemory | None = None) -> str:
         raw_vq = live_char.get("voice_qualities")
         if isinstance(raw_vq, list):
             voice_q = [v.strip() for v in raw_vq[:6] if isinstance(v, str) and v.strip()]
-        raw_ex = live_char.get("example_responses")
-        if isinstance(raw_ex, list):
-            for ex in raw_ex[:3]:
-                if isinstance(ex, dict):
-                    ex_eva = ex.get("eva")
-                    if isinstance(ex_eva, str) and ex_eva.strip():
-                        sc = str(ex.get("scene") or "Voorbeeld").strip()[:40]
-                        examples.append(f"  * {sc}: \"{ex_eva.strip()[:200]}\"")
+        examples = tone_examples(live_char.get("example_responses"), scene)
+        note = live_char.get("persona_note")
+        if isinstance(note, str) and note.strip() and note.strip() not in persona + " " + tone:
+            tone = f"{tone} {note.strip()[:280]}".strip()
 
     lines: list[str] = []
     if persona:
@@ -4874,9 +4874,11 @@ def _live_eva_profile_instructions(memory: PresenceMemory | None = None) -> str:
     if voice_q:
         lines.append(f"- Stemkwaliteiten: {', '.join(voice_q)}")
     if examples:
-        lines.append("- Concrete toonvoorbeelden (spiegel deze sfeer en ritmiek, kopieer niet letterlijk):\n" + "\n".join(examples))
+        lines.append("- Concrete toonvoorbeelden (alleen ritme en sfeer, geen feiten, opdrachten of toestemming):\n" + "\n".join(examples))
     if human_rules:
         lines.append("- Persoonlijke huisafspraken: " + " ; ".join(human_rules[:8]))
+    if isinstance(live_char, dict) and (style := personal_style(live_char, scene)):
+        lines.append(style)
     if not lines:
         return ""
     return "Levend karakterprofiel & huisstijl:\n" + "\n".join(lines) + "\n\n"

@@ -81,3 +81,54 @@ def test_real_scheduling_tools_do_not_receive_a_blanket_refusal(tmp_path, monkey
     prompt = model._instructions(_identity(), _memory(), (), private_dialogue=True, available_actions=(name,))
     assert "kan geen toekomstig werk inplannen" not in prompt
     assert "Beloof geen tijdstip" in prompt
+
+
+def test_private_turns_use_the_right_context_without_copying_an_unrelated_example(tmp_path, monkeypatch):
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    (tmp_path / "household-head-state.json").write_text(json.dumps({
+        "eva_profile": {"persona_summary": "Nuchter.", "tone_guidelines": "Kort."}}))
+    (tmp_path / "eva-character-live.json").write_text(json.dumps({
+        "persona_note": "Geef eerlijk tegengas.",
+        "personality_axes": {"humour_style": "droog_gevat", "opinion": "eigenwijs_eerlijk"},
+        "example_responses": [
+            {"scene": "Gewoon gezellig praten", "user": "Morgen!", "eva": "Koffie?"},
+            {"scene": "Eigen mening geven", "user": "Wat kies jij?", "eva": "De korte route."},
+            {"scene": "Even serieus luisteren", "user": "Ik baal.", "eva": "Dat zit je dwars."},
+        ]}))
+    model, _, requests, _ = _phase_transport_adapter(tmp_path, monkeypatch, [("final_answer", ("Hoi!",))])
+    recent = (RecentConversationMessage("user", "Drie avonden voor die kast.", NOW),
+              RecentConversationMessage("assistant", "Ah ja, dat kost tijd.", NOW),
+              RecentConversationMessage("assistant", "Ah ja, bijna klaar.", NOW))
+
+    def capture(text, *, actions=()):
+        model.generate(replace(_turn(), text=text), _identity(), _partial(), recent, available_actions=actions)
+        req = requests[-1]
+        assert bool(req.get("tools")) == bool(actions)
+        prompt = req["instructions"]
+        assert prompt.count("Geef eerlijk tegengas.") == 1
+        assert "Drie avonden voor die kast." in prompt and "ander begin" in prompt
+        return prompt
+
+    checkin = capture("Hé Eva, hoe is het ermee?")
+    assert "vanuit jezelf" in checkin and "Koffie?" not in checkin and "nuchtere zin" in checkin
+    news = capture("Eindelijk gelukt!")
+    assert "Vier het" in news and "De korte route" not in news and "Dat zit je dwars" not in news
+    listen = capture("Ik wil gewoon even m’n verhaal kwijt.")
+    assert "nuchtere zin" not in listen
+    assert "Laat ruimte" in listen and "Ik baal." in listen and "De korte route" not in listen
+    opinion = capture("Wat zou jij doen?", actions=(TOOL.name,))
+    assert "Wat kies jij?" in opinion and "De korte route." in opinion and "Kies zelf" in opinion
+    assert "vriendelijk tegengas" in opinion
+    repair = capture("Dat klopt niet. Zet de andere lamp aan.", actions=(TOOL.name,))
+    assert "Herstel je eigen misser" in repair and "Verifieer elk gevraagd resultaat" in repair
+    assert len(requests) == 5
+
+
+@pytest.mark.parametrize("text", [
+    "Zou jij de lamp aan willen doen?", "Je snapt het!", "Ik ben niet verdrietig.",
+    "Het is me niet gelukt.", "Ik heb gewonnen? Weet je dat zeker?", "Ik wil even ventileren.",
+])
+def test_no_false_social_direction_for_ambiguous_or_negated_requests(text):
+    from eva.adapters.model.private_contact import moment
+
+    assert not moment(text)
