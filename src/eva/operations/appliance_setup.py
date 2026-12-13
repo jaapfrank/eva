@@ -9139,7 +9139,8 @@ class ApplianceSetupService:
         return bool(self._wall_dashboard_store().load().get("wall_as_default_kiosk", False))
 
     def wall_dashboard_snapshot(self, *, board_slug: str | None = None) -> dict[str, Any]:
-        from eva.operations.wall_dashboard import build_wall_dashboard_snapshot
+        from eva.operations.wall_dashboard import build_wall_dashboard_snapshot, wall_guest
+        from eva.operations.wall_light_rooms import room_registry
         from eva.operations.wall_dashboard_boards import WallBoardsRegistry
 
         reg = WallBoardsRegistry(self._model_providers_dir())
@@ -9147,7 +9148,9 @@ class ApplianceSetupService:
         state = self._load_state()
         ha_url = str(state["modules"]["smart_home"].get("url") or "").strip().rstrip("/")
         tok_path = self._secrets_dir() / "home-assistant-token"
-        ha_requester = None
+        guest_on = wall_guest(self, state)
+        ha_cfg = state["modules"]["smart_home"]
+        ha_requester = lighting = None
         if ha_url and tok_path.is_file() and not self.dry_run_apply:
             token = tok_path.read_text(encoding="utf-8").strip()
             if token and self._probe_ha_health_cached() == "ok":
@@ -9156,9 +9159,11 @@ class ApplianceSetupService:
                     return st_c, raw_b
 
                 ha_requester = _ha_req
+                if not guest_on and ha_cfg.get("enabled") is True:
+                    lighting = lambda: room_registry(ha_url, token)
 
         installation_name = str(state["profile"].get("installation_name") or "Eva thuis")
-        snap = build_wall_dashboard_snapshot(store=store, loaded_config=loaded_config, family_board=self._integration_hub().get_family_board(), ha_requester=ha_requester, installation_name=installation_name, family_calendar_entity=state["modules"]["smart_home"].get("family_calendar_entity") or "")
+        snap = build_wall_dashboard_snapshot(lighting_registry=lighting, allow_effects=ha_cfg.get("allow_effects") is True, store=store, loaded_config=loaded_config, family_board=self._integration_hub().get_family_board(), ha_requester=ha_requester, installation_name=installation_name, family_calendar_entity=state["modules"]["smart_home"].get("family_calendar_entity") or "")
         snap["active_board"] = eff_slug
         snap["boards"] = boards_list
         snap["server_boot_id"] = self._server_boot_id
@@ -9171,8 +9176,6 @@ class ApplianceSetupService:
         from eva.operations.doorbell_tts_ring import read_wall_proactive_alerts
 
         hub = self._integration_hub()
-        from eva.bootstrap.calm_escalation_runtime import is_guest_mode_active
-        guest_on = bool(state.get("guest_mode_active", False)) or is_guest_mode_active(self._model_providers_dir(), self.runtime_root)
         if guest_on:
             snap["events"], snap["family_board"], snap["automations"], snap["pending_connection"] = [], {}, [], None
             if isinstance(snap.get("home_assistant"), dict):
@@ -9202,22 +9205,9 @@ class ApplianceSetupService:
         return res
 
     def toggle_wall_ha_entity(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        entity_id = str(payload.get("entity_id") or "").strip().lower()
-        bslug = str(payload.get("board") or "").strip() or None
-        if not re.match(r"^(light|switch|scene)\.[a-z0-9_]+$", entity_id):
-            raise ApplianceSetupError("Alleen light.*, switch.* of scene.* zijn toegestaan op het wandscherm.", status_code=400)
-        state = self._load_state()
-        ha_url = str(state["modules"]["smart_home"].get("url") or "").strip().rstrip("/")
-        tok_path = self._secrets_dir() / "home-assistant-token"
-        if not ha_url or not tok_path.is_file():
-            raise ApplianceSetupError("Home Assistant is nog niet gekoppeld.", status_code=400)
-        domain = entity_id.split(".", 1)[0]
-        service_name = "turn_on" if domain == "scene" else "toggle"
-        token = tok_path.read_text(encoding="utf-8").strip()
-        st_code, _, _ = ha_http_request(ha_url, token, "POST", f"/api/services/{domain}/{service_name}", body={"entity_id": entity_id}, timeout=3.5)
-        if st_code not in {200, 201}:
-            raise ApplianceSetupError(f"Home Assistant reageerde met status {st_code}.", status_code=502)
-        return {"ok": True, "entity_id": entity_id, "snapshot": self.wall_dashboard_snapshot(board_slug=bslug)}
+        from eva.operations.wall_dashboard import change_wall_control
+
+        return change_wall_control(self, payload, ha_http_request, ApplianceSetupError)
 
     def decide_stage_jarvis_action(
         self, action_id: str, payload: Mapping[str, Any], *, base_origin: str | None = None

@@ -361,6 +361,25 @@ class PostgresConversationActions:
                     return receipt
         return None
 
+    def explicit_action(self, turn, available):
+        """One registered provider may resolve a complete current-turn command."""
+        choice = None
+        seen = set()
+        for name in available:
+            provider = self._external_tool_by_action.get(name)
+            selector = getattr(provider, "explicit_action", None)
+            if not callable(selector) or id(provider) in seen:
+                continue
+            seen.add(id(provider))
+            call = selector(turn)
+            if call is None:
+                continue
+            if (choice is not None or not isinstance(call, ConversationActionCall)
+                    or call.name not in available or self._external_tool_by_action.get(call.name) is not provider):
+                return None
+            choice = call
+        return choice
+
     def direct_voice_reply(self, turn, receipts):
         if len(receipts) != 1:
             return None

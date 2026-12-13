@@ -1167,7 +1167,7 @@
           "accepted": "no",
           "gap": "Niet iedere toekomstige dienst/account of familieopdracht bewezen; werkverbruik blijft hoog.",
           "detail": "De algemene route gebruikt nu werkelijk Home Assistant en documenten samen: zelf ontdekken, actueel lezen, één notitie opslaan en apart teruglezen. Geïnstalleerd en onafhankelijk bestandsbewijs.",
-          "evidence": "TL-001, TL-002 en AU-001 · vierstapsopdracht live bewezen 9 september; gezinsacceptatie open · #355 lokale proeven voor alternatieve leesroute, controle van iedere gevraagde lamp en terugmelding · #342 bevoegdheden bij herstel en actuele controle per apparaat",
+          "evidence": "TL-001, TL-002 en AU-001 · vierstapsopdracht live bewezen 9 september; gezinsacceptatie open · #355 lokale proeven voor alternatieve leesroute, controle van iedere gevraagde lamp en terugmelding · #342 bevoegdheden bij herstel en actuele controle per apparaat · #342 gecontroleerde lampen per geregistreerde kamer op het gezinsbord en in gesprek",
           "outcomes": [
             {
               "id": "documents",
@@ -1223,7 +1223,7 @@
           "accepted": "partial",
           "gap": "Een overal bereikbaar realtime gesprek: gewone spraakonderbreking, mobiel gebruik en toegelaten personen. Bij #353 blijven tijd tot eerste geluid, stembeleving en echte uitvoering per apparaat open.",
           "detail": "Eén digitale huisgenote, bereikbaar in spraak en chat via telefoon en laptop en vrij aanspreekbaar via bestaande thuisapparaten. De auto gebruikt als uitgangspunt de telefoonroute. Home Assistant is een mogelijke aansluiting, geen transportvereiste. Eva begrijpt ook ongeziene vragen en opdrachten, kiest passende informatie en tools, handelt binnen herbruikbare rechten en controleert het resultaat. Gesprek en advies, privégegevens raadplegen en acties uitvoeren zijn afzonderlijke bevoegdheden; voorbeelden als aanwezigheid en deurstatus zijn geen uitputtende featurelijst. Eigenaar, dochter en eventueel toegelaten vrienden houden eigen context en persoonsgeheugen. Onbekende identiteit of toegang geeft geen privégegevens. Eerste oplevering: eigenaar mobiel spraak/chat; daarna andere toegelaten personen en expliciet gedeelde huisinformatie. Gewenste stemervaring: natuurlijk Nederlands, doorlopende sessie, gewone spraakonderbreking en nieuwe inbreng verwerken, context/geheugen behouden, tekst of artifact zichtbaar terwijl gesprek en lang werk doorgaan, duidelijk beëindigen en herstellen bij verbindingsverlies. Huisapparaten en telefoonverbinding zijn nog niet op compatibiliteit gecontroleerd; geen CarPlay/Android Auto-claim. Acceptatie: live demonstratie, gemeten antwoord- en onderbrekingsvertraging, Jaaps oordeel, ongeziene vragen en toegestane én geweigerde combinatietaken. SP-01 en SP-02 bewijzen alleen hun beperkte uitkomst. Geen uitnodigingen, publieke ontsluiting, apparaten- of rechtenwijzigingen binnen deze dashboardopdracht.",
-          "evidence": "VB-001 · SP-01 en SP-02 geaccepteerd · SP-03 gebouwd als kandidaat, nog niet live · #353 gespreks- en opdrachtproeven met gesimuleerde spraak · #355 lokale proeven voor controle van sprekerwissels, tweede invoer en afgebroken antwoord",
+          "evidence": "VB-001 · SP-01 en SP-02 geaccepteerd · SP-03 gebouwd als kandidaat, nog niet live · #353 gespreks- en opdrachtproeven met gesimuleerde spraak · #355 lokale proeven voor controle van sprekerwissels, tweede invoer en afgebroken antwoord · #353 één hoorbare bron, begrensde pieken en directe bevestiging bij duidelijke lichtopdrachten",
           "outcomes": [
             {
               "id": "voice-audio",
@@ -10919,7 +10919,11 @@
               "development/tests/operations/test_sleep_acceptance.py",
               "development/tests/postgres/test_feedback_completion_delivery.py",
               "development/tests/postgres/test_private_initiative_contact.py",
-              "development/tests/postgres/test_next_attention.py"
+              "development/tests/postgres/test_next_attention.py",
+              "development/tests/application/test_spoken_house_lights.py",
+              "development/tests/application/test_action_rejection.py",
+              "development/tests/operations/test_speech_playout.py",
+              "development/tests/operations/test_wall_light_rooms.py"
             ],
             "review": "Sprekerwissel tijdens verwerking, leesfout gevolgd door catalogus, afwijkende lampstand, geldigheid van timerclaims en bezorgbewijs.",
             "remaining": "Eerste hoorbare reactie, karakter en uitvoering in echt gebruik. Het scherm toont alleen eigen schermactiviteit. Geen acceptatie op basis van simulaties.",
@@ -10930,6 +10934,12 @@
               "planning": "#341 Een afgewezen, volledige eenmalige werkopdracht kan in dezelfde beurt naar de werkplanner. Bevestig het eindresultaat pas na uitvoering en aflevering.",
               "initiative": "#352 Controleer eigendom, herstel en eenmalige aflevering op een tijdelijke database. Toets nachtelijk gebruik alleen op opeenvolgende, gedocumenteerde dagen van dezelfde versie.",
               "open": "Meet afgeronde doelen en aflevering in werkelijk gebruik apart. Ontbrekende toegang, onzekere uitkomst en een bewuste stop blijven zichtbaar."
+            },
+            "spokenRequests": {
+              "scope": "#342 #353 Een beleefd bedankje en een vervolgopdracht in één uiting horen bij de huidige vraag. Controleer de huidige bevoegdheid en de juiste lampen via dezelfde registratie als het gezinsbord. Behandel een andere mislukte actie nooit als onderzoeksaanvraag.",
+              "result": "De gespreksproef voert een volledige, expliciete lichtopdracht uit zonder modelronde. Controleer na uitvoering iedere gevraagde stand. Onderscheid onbereikbare lampen en tegenstrijdige waarnemingen. Het gezinsbord toont geregistreerde kamers.",
+              "audio": "Eén hoorbare bron per verbinding en begrenzing van pieken. Controleer de hoorbare kwaliteit en tijd tot het eerste woord ook op het gezinsapparaat.",
+              "open": "De oorspronkelijke achtergrondtaak is niet als geslaagd geteld. De codewijziging voor de kamerindeling is apart geleverd. Echte gesprekservaring en live bediening blijven praktijkproeven."
             }
           }
         },
@@ -18340,7 +18350,11 @@
             "development/tests/operations/test_sleep_acceptance.py",
             "development/tests/postgres/test_feedback_completion_delivery.py",
             "development/tests/postgres/test_private_initiative_contact.py",
-            "development/tests/postgres/test_next_attention.py"
+            "development/tests/postgres/test_next_attention.py",
+            "development/tests/application/test_spoken_house_lights.py",
+            "development/tests/application/test_action_rejection.py",
+            "development/tests/operations/test_speech_playout.py",
+            "development/tests/operations/test_wall_light_rooms.py"
           ],
           "review": "Sprekerwissel tijdens verwerking, leesfout gevolgd door catalogus, afwijkende lampstand, geldigheid van timerclaims en bezorgbewijs.",
           "remaining": "Eerste hoorbare reactie, karakter en uitvoering in echt gebruik. Het scherm toont alleen eigen schermactiviteit. Geen acceptatie op basis van simulaties.",
@@ -18351,6 +18365,12 @@
             "planning": "#341 Een afgewezen, volledige eenmalige werkopdracht kan in dezelfde beurt naar de werkplanner. Bevestig het eindresultaat pas na uitvoering en aflevering.",
             "initiative": "#352 Controleer eigendom, herstel en eenmalige aflevering op een tijdelijke database. Toets nachtelijk gebruik alleen op opeenvolgende, gedocumenteerde dagen van dezelfde versie.",
             "open": "Meet afgeronde doelen en aflevering in werkelijk gebruik apart. Ontbrekende toegang, onzekere uitkomst en een bewuste stop blijven zichtbaar."
+          },
+          "spokenRequests": {
+            "scope": "#342 #353 Een beleefd bedankje en een vervolgopdracht in één uiting horen bij de huidige vraag. Controleer de huidige bevoegdheid en de juiste lampen via dezelfde registratie als het gezinsbord. Behandel een andere mislukte actie nooit als onderzoeksaanvraag.",
+            "result": "De gespreksproef voert een volledige, expliciete lichtopdracht uit zonder modelronde. Controleer na uitvoering iedere gevraagde stand. Onderscheid onbereikbare lampen en tegenstrijdige waarnemingen. Het gezinsbord toont geregistreerde kamers.",
+            "audio": "Eén hoorbare bron per verbinding en begrenzing van pieken. Controleer de hoorbare kwaliteit en tijd tot het eerste woord ook op het gezinsapparaat.",
+            "open": "De oorspronkelijke achtergrondtaak is niet als geslaagd geteld. De codewijziging voor de kamerindeling is apart geleverd. Echte gesprekservaring en live bediening blijven praktijkproeven."
           }
         }
       },

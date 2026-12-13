@@ -126,24 +126,20 @@ class ConversationActionInputRejected(ConversationClarificationRequired):
     """A tool input failed validation before admission or side effects."""
 
     def __init__(self, fields: tuple[str, ...], *, prompt: str =
-                 "Het onderzoek is nog niet gestart: de onderzoeksopdracht kon niet correct worden verwerkt.") -> None:
+                 "Deze stap is nog niet gestart. Controleer de gemarkeerde velden en corrigeer de invoer.") -> None:
         self.fields = fields
         super().__init__(prompt)
 
 
-_INTERNAL_REJECTION_MARKERS = re.compile(
-    r"(?:\b[a-z]+_[a-z0-9_]+\b|\b(?:Herschrijf|Gebruik een zoekterm|Laat|laat|omit|Pass|Provide|Supply)\b)"
-)
+def _human_input_rejection_text(
+    call: ConversationActionCall,
+    fields: object,
+    prompt: str,
+    receipts: list[ConversationActionReceipt],
+) -> str:
+    from eva.application.action_rejection import human_rejection
 
-
-def _human_input_rejection_text(prompt: str) -> str:
-    """Keep developer schema/field repair instructions out of human-facing replies."""
-    if _INTERNAL_REJECTION_MARKERS.search(prompt):
-        return (
-            "Die stap is nog niet gestart omdat mijn eigen zoek- of toolopdracht intern niet goed was "
-            "opgebouwd. Zal ik het meteen opnieuw voor je uitvoeren?"
-        )
-    return prompt
+    return human_rejection(call, fields, prompt, receipts)
 
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -1513,7 +1509,15 @@ class LivingConversation:
                 check_cancellation()
             from eva.application.turn_recovery import next_action, rejected_timer, timer_question
             alternative = next_action(turn, completed, receipts, available_names)
-            if alternative is not None:
+            selector = getattr(self._actions, "explicit_action", None)
+            explicit = (selector(turn, available_names)
+                        if alternative is None and not receipts and completed is None and not memory_searched
+                        and not direct_contact and not is_ephemeral_guest and initiative is None
+                        and callable(selector) and callable(direct_reader) and callable(guard_factory)
+                        else None)
+            if isinstance(explicit, ConversationActionCall):
+                generated = ConversationModelResult(None, "eva:direct-command", explicit)
+            elif alternative is not None:
                 generated = ConversationModelResult(None, "eva:authorized-alternative", alternative)
             elif completed is not None and rejected_timer(completed):
                 generated = ConversationModelResult(timer_question(completed, available_names), "eva:work-planning")
@@ -1564,10 +1568,12 @@ class LivingConversation:
                 timings.append(generated.timing)
             call = generated.action_call
             if call is None:
-                if repairing_input:
+                if repairing_input and completed is not None:
                     generated = replace(
                         generated,
-                        text=_human_input_rejection_text(input_rejection_prompt),
+                        text=_human_input_rejection_text(
+                            completed.call, completed.output.get("invalid_fields"), input_rejection_prompt, receipts
+                        ),
                     )
                 break
             checkpoint()
@@ -1667,13 +1673,13 @@ class LivingConversation:
                         "status": "invalid_input", "action_admitted": False,
                         "invalid_fields": list(clarification.fields), "reason": clarification.prompt,
                         "instruction": f"Call {call.name} again right now with corrected arguments matching reason and its schema. "
-                            "Do not reply with plain text without calling the corrected tool; no work has started.",
+                            "Do not reply with plain text. This step did not start. Do not repeat earlier effects.",
                     })
                     continue
                 return GroundedReply(
                     conversation_id=turn.conversation_id,
                     message_id=turn.message_id,
-                    text=(_human_input_rejection_text(clarification.prompt)
+                    text=(_human_input_rejection_text(call, clarification.fields, clarification.prompt, receipts)
                           if isinstance(clarification, ConversationActionInputRejected) else clarification.prompt),
                     evidence_memory_ids=tuple(item.fact_id for item in memory.recall.selected),
                     generated_at=turn.occurred_at,
@@ -1690,13 +1696,25 @@ class LivingConversation:
             _INITIAL_MEMORY_TIMING_LOG.info("conversation_action_completion %s", json.dumps({
                 "message_id_sha256": hashlib.sha256(turn.message_id.encode()).hexdigest(),
                 "action": call.name, "status": completed.output.get("status", "unknown"),
-                "phase_index": len(timings) - 1,
+                "phase_index": max(0, len(timings) - 1),
                 "elapsed_ms": max(0, round((monotonic() - action_started_at) * 1000)),
                 "received_at": datetime.now(UTC).isoformat(),
             }, separators=(",", ":")))
             if voice is not None:
                 voice.event({"type": "action_finished", "name": call.name,
                              "status": completed.output.get("status", "unknown")})
+            if isinstance(explicit, ConversationActionCall) and callable(direct_reader) and callable(guard_factory):
+                checkpoint()
+                check_cancellation()
+                direct = direct_reader(turn, (completed,))
+                direct_guard = guard_factory(turn, (completed,))
+                if isinstance(direct, str) and direct.strip() and callable(direct_guard):
+                    reply_guard = direct_guard
+                    generated = ConversationModelResult(direct, "eva:direct-command")
+                    if not usages:
+                        usages.append(ConversationModelUsage.measured(
+                            model_attempts=0, tool_calls=0, input_tokens=0, output_tokens=0))
+                    break
             acceptance = completed.output.get("acceptance_message")
             if (call.name in {"start_delegated_work", "start_background_research", "start_digital_work"}
                     and completed.output.get("status") == "verified"
@@ -1718,7 +1736,12 @@ class LivingConversation:
             raise RuntimeError("conversation model returned an empty reply")
         text = _bounded_reply_text(text, self._identity.maximum_reply_words)
         if reply_guard is not None:
-            text = reply_guard(text)
+            if not callable(reply_guard):
+                raise ConversationConflict("invalid final action guard")
+            checked_text = reply_guard(text)
+            if not isinstance(checked_text, str) or not checked_text.strip():
+                raise ConversationConflict("invalid final action confirmation")
+            text = checked_text
         return GroundedReply(
             conversation_id=turn.conversation_id,
             message_id=turn.message_id,

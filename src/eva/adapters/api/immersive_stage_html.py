@@ -1774,8 +1774,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           const remoteStream = ev.streams[0] || new MediaStream([ev.track]);
           const audioEl = $('rt-remote-audio');
           if (audioEl) {
-            audioEl.srcObject = remoteStream;
-            if (window.setEvaSpeechMuted) window.setEvaSpeechMuted(audioEl, !audioEnabled || wire.mutedByStop); else audioEl.muted = !audioEnabled || wire.mutedByStop; if (window.applyEvaSpeechVolume) window.applyEvaSpeechVolume(audioEl, 'webrtc');
+            audioEl.muted = !audioEnabled || wire.mutedByStop;
+            if (window.prepareEvaSpeechAudio) window.applyEvaSpeechVolume(audioEl, 'webrtc', remoteStream, ctx); else audioEl.srcObject = remoteStream;
             audioEl.play().then(() => {
               userUnlockedAudio = true;
               $('first-voice-unlock').hidden = true;
@@ -1784,9 +1784,9 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             });
           }
           try {
-            const remSrc = ctx.createMediaStreamSource(remoteStream);
-            wire.remoteSrc = remSrc;
-            remSrc.connect(activeAnalyser);
+            wire.remoteSrc?.disconnect();
+            wire.remoteSrc = ctx.createMediaStreamSource(remoteStream);
+            wire.remoteSrc.connect(activeAnalyser);
           } catch (_e) {}
         };
 
@@ -3853,7 +3853,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           const src = ctx.createBufferSource();
           src.buffer = audioBuf;
           src.connect(activeAnalyser);
-          activeAnalyser.connect(ctx.destination);
+          src.connect(ctx.destination);
           const startAt = Math.max(ctx.currentTime + 0.02, nextPlayTime);
           nextPlayTime = startAt + audioBuf.duration;
           ttsSpeaking = true;

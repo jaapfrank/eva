@@ -207,6 +207,11 @@ jobs:
           PYTHONPATH: src:development:.
         run: |
           .venv-ci/bin/python -m pytest -q \
+            development/tests/operations/test_speech_playout.py \
+            development/tests/operations/test_wall_light_rooms.py \
+            development/tests/model/test_tool_free_contact.py \
+            development/tests/application/test_spoken_house_lights.py \
+            development/tests/application/test_action_rejection.py \
             development/tests/application/test_foreground_read_alternatives.py \
             development/tests/application/test_delegated_read_alternatives.py \
             development/tests/application/test_delegated_read_recovery.py \

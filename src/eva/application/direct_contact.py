@@ -6,6 +6,14 @@ if TYPE_CHECKING:
     from eva.application.conversation import ConversationTurn
 
 
+# This prefix is presentation metadata, never a source of authority.
+_SPEAKER = re.compile(r"^\[Stemherkenning: geverifieerde spreker is [^\[\]\n]{1,120} \(\d{1,3}% stemmatch\)\]\s*")
+
+
+def current_utterance(text: str) -> str:
+    return _SPEAKER.sub("", text.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0].strip())
+
+
 # A full utterance only. Assent, corrections, status and references to prior
 # work need the ordinary catalog, however short the utterance.
 _SOCIAL = re.compile(
@@ -21,4 +29,4 @@ def plain_social_contact(turn: "ConversationTurn") -> bool:
         turn.media_context, turn.reply_context, turn.project_id, turn.observation_binding,
     )):
         return False
-    return bool(_SOCIAL.fullmatch(" ".join(turn.text.casefold().split())))
+    return bool(_SOCIAL.fullmatch(" ".join(current_utterance(turn.text).casefold().split())))

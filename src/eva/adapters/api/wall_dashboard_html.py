@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from eva.adapters.api.wall_light_rooms import WALL_LIGHT_ROOMS_JS
+
 WALL_DASHBOARD_HTML = """<!doctype html>
 <html lang="nl">
 <head>
@@ -1520,46 +1522,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (list) renderTimersListInto(list);
   }
 
-  function renderHomeStatusWidget(card, wItem, icon) {
-    const ha = snapshot.home_assistant || {};
-    const controls = ha.controls || [];
-    card.innerHTML = `<div class="widget-head"><div class="widget-title">${icon} ${escapeHtml(wItem.title)}</div></div>`;
-    if (!ha.connected) {
-      const empty = document.createElement('div');
-      empty.className = 'cal-empty';
-      empty.textContent = 'Home Assistant is nog niet gekoppeld — zodra gekoppeld verschijnen je lampen en schakelaars hier.';
-      card.appendChild(empty);
-      return;
-    }
-    const grid = document.createElement('div');
-    grid.className = 'ha-grid';
-    controls.forEach((c) => {
-      const isOn = String(c.state || '').toLowerCase() === 'on';
-      const tile = document.createElement('button');
-      tile.type = 'button';
-      tile.className = 'ha-tile' + (isOn ? ' is-on' : '');
-      tile.innerHTML = `<span class="ha-tile-name">${isOn ? '💡' : '○'} ${escapeHtml(c.label)}</span><span class="ha-tile-state">${isOn ? 'Aan' : (c.domain === 'scene' ? 'Scène' : 'Uit')}</span>`;
-      tile.onclick = async () => {
-        tile.disabled = true;
-        try {
-          const res = await fetch('/internal/v1/appliance/wall-dashboard/ha-toggle', {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ entity_id: c.entity_id, board: activeBoardQuery || (snapshot && snapshot.active_board) || 'gezin' })
-          });
-          if (res.ok) {
-            const d = await res.json();
-            if (d.snapshot) { snapshot = d.snapshot; renderAll(); }
-          }
-        } finally {
-          tile.disabled = false;
-        }
-      };
-      grid.appendChild(tile);
-    });
-    card.appendChild(grid);
-  }
+  /* EVA_WALL_LIGHT_ROOMS */
 
   function renderMusicWidget(card, wItem, icon) {
     const mps = snapshot.home_assistant?.media_players || [];
@@ -1997,7 +1960,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
 
     const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-    const dc = pc.createDataChannel('oai-events');
+    const dc = pc.createDataChannel('oai-events'); window.prepareEvaSpeechAudio?.();
     const sess = {
       pc, dc, stream, sessionId: null, protocol: 'codex_v3', connected: false, ready: false,
       inFlightAssistantTurn: false, userSpeaking: false, awaitingAssistantReply: false, awaitingReplySinceMs: 0,
@@ -2044,8 +2007,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (wallLiveSession !== sess) return;
       const audioEl = $('wall-rt-audio');
       if (audioEl && ev.track.kind === 'audio') {
-        audioEl.srcObject = ev.streams[0] || new MediaStream([ev.track]); if (window.setEvaSpeechMuted) window.setEvaSpeechMuted(audioEl, false); else audioEl.muted = false;
-        if (window.applyEvaSpeechVolume) window.applyEvaSpeechVolume(audioEl, 'webrtc');
+        const remote = ev.streams[0] || new MediaStream([ev.track]); audioEl.muted = false;
+        if (window.prepareEvaSpeechAudio) window.applyEvaSpeechVolume(audioEl, 'webrtc', remote); else audioEl.srcObject = remote;
         audioEl.play().catch(() => {
           $('eva-voice-status').textContent = '🔇 Tik eenmaal op het scherm voor Eva-geluid';
           const unlock = () => {
@@ -2872,4 +2835,4 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 </script>
 </body>
 </html>
-""".replace("/* EVA_WALL_FAMILY_BOARD */", Path(__file__).with_name("wall_family_board.js").read_text(encoding="utf-8"))
+""".replace("/* EVA_WALL_LIGHT_ROOMS */", WALL_LIGHT_ROOMS_JS).replace("/* EVA_WALL_FAMILY_BOARD */", Path(__file__).with_name("wall_family_board.js").read_text(encoding="utf-8"))

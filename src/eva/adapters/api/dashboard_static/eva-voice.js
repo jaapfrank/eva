@@ -523,12 +523,37 @@
     }
   };
 
-  // Keep speech loudness uniform and clear across /wand, 3D Stage, TTS and WebRTC.
-  // OpenAI Realtime WebRTC PCM is mastered ~6-8 dB quieter than neural TTS; route the incoming
-  // WebRTC stream through a soft-limited Web Audio chain into a MediaStreamDestination assigned
-  // back to audioEl.srcObject so native audioEl.muted / audioEl.volume / play() stay 100% authoritative.
-  const WEBRTC_VOCAL_BOOST_GAIN = 2.35; // +7.4 dB clean vocal presence boost matching neural TTS loudness
+  // Keep native playback and mute authoritative. Prepare the wall's audio clock
+  // during negotiation, or reuse the Stage clock already driving its analyser.
+  const WEBRTC_VOCAL_BOOST_GAIN = 2.35;
   let sharedWebRtcBoostCtx = null;
+  let peakCurve = null;
+
+  window.prepareEvaSpeechAudio = function prepareEvaSpeechAudio() {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!sharedWebRtcBoostCtx || sharedWebRtcBoostCtx.state === 'closed') {
+        if (typeof AC !== 'function') return null;
+        sharedWebRtcBoostCtx = new AC({ latencyHint: 'interactive' });
+      }
+      const ctx = sharedWebRtcBoostCtx;
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      return ctx;
+    } catch (_e) { return null; }
+  };
+
+  function speechPeakCurve() {
+    if (!peakCurve) {
+      // The compressor can pass short transients above full scale. Keep speech
+      // below the knee linear, with a smooth slope to zero at +/- 0.95.
+      peakCurve = Float32Array.from({ length: 2049 }, (_, i) => {
+        const sample = i / 1024 - 1;
+        const excess = Math.max(0, Math.abs(sample) - 0.85);
+        return sample - Math.sign(sample) * excess ** 3 / (3 * 0.15 ** 2);
+      });
+    }
+    return peakCurve;
+  }
 
   function cleanupEvaBoostGraph(audioEl) {
     const g = audioEl && audioEl._evaBoostGraph;
@@ -543,6 +568,7 @@
     try { if (g.src) g.src.disconnect(); } catch (_e) {}
     try { if (g.gain) g.gain.disconnect(); } catch (_e) {}
     try { if (g.comp) g.comp.disconnect(); } catch (_e) {}
+    try { if (g.limiter) g.limiter.disconnect(); } catch (_e) {}
     try { if (g.dest && g.dest.stream && g.dest.stream.getTracks) g.dest.stream.getTracks().forEach((t) => t.stop()); } catch (_e) {}
     try {
       if (g.sinkEl) {
@@ -557,109 +583,83 @@
     try { audioEl.muted = Boolean(muted); } catch (_e) {}
   };
 
-  window.applyEvaSpeechVolume = function applyEvaSpeechVolume(audioEl, mode) {
+  window.applyEvaSpeechVolume = function applyEvaSpeechVolume(audioEl, mode, stream, stageCtx) {
     if (!audioEl) return;
-    try {
-      audioEl.volume = 1.0;
-    } catch (_e) {}
+    try { audioEl.volume = 1.0; } catch (_e) {}
     if (mode !== 'webrtc') {
       cleanupEvaBoostGraph(audioEl);
       return;
     }
-    const rawStream = audioEl.srcObject;
-    const tracks = rawStream && typeof rawStream.getAudioTracks === 'function' ? rawStream.getAudioTracks() : [];
-    if (!rawStream || !tracks.length) {
-      cleanupEvaBoostGraph(audioEl);
-      return;
-    }
+    const rawStream = stream || audioEl.srcObject;
     const existing = audioEl._evaBoostGraph;
-    if (existing && (existing.rawStream === rawStream || existing.outStream === rawStream)) {
-      if (sharedWebRtcBoostCtx && sharedWebRtcBoostCtx.state === 'suspended' && typeof sharedWebRtcBoostCtx.resume === 'function') {
-        sharedWebRtcBoostCtx.resume().catch(() => {});
-      }
+    if (existing && (existing.rawStream === rawStream || existing.outStream === rawStream)
+        && audioEl.srcObject === existing.outStream) return;
+    cleanupEvaBoostGraph(audioEl);
+
+    function useRaw() {
+      if (audioEl.srcObject !== rawStream) audioEl.srcObject = rawStream;
+    }
+    const track = rawStream?.getAudioTracks?.()[0];
+    const ctx = track && (stageCtx || window.prepareEvaSpeechAudio());
+    if (!ctx || !ctx.createMediaStreamSource || !ctx.createMediaStreamDestination
+        || !ctx.createGain || (!ctx.createDynamicsCompressor && !ctx.createWaveShaper)) {
+      useRaw();
       return;
     }
-    cleanupEvaBoostGraph(audioEl);
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (typeof AC !== 'function') return;
+
+    // One attachment and one play() by the caller. Never switch sinks in
+    // mid-sentence after an autoplay restriction or delayed context resume.
+    const graph = { rawStream, outStream: rawStream, track };
+    audioEl._evaBoostGraph = graph;
+    graph.onEnded = () => {
+      if (audioEl._evaBoostGraph === graph) cleanupEvaBoostGraph(audioEl);
+    };
     try {
-      if (!sharedWebRtcBoostCtx || sharedWebRtcBoostCtx.state === 'closed') {
-        sharedWebRtcBoostCtx = new AC();
-      }
-      const ctx = sharedWebRtcBoostCtx;
-      if (
-        typeof ctx.createMediaStreamSource !== 'function'
-        || typeof ctx.createGain !== 'function'
-        || typeof ctx.createMediaStreamDestination !== 'function'
-      ) {
+      track.addEventListener?.('ended', graph.onEnded, { once: true });
+      if (ctx.state !== 'running') {
+        useRaw();
+        graph.unlock = () => {
+          graph.unlock = null;
+          if (audioEl._evaBoostGraph === graph && ctx.state === 'suspended') ctx.resume().catch(() => {});
+        };
+        document.addEventListener('pointerdown', graph.unlock, { once: true });
         return;
       }
-      const src = ctx.createMediaStreamSource(rawStream);
-      const gain = ctx.createGain();
-      gain.gain.value = WEBRTC_VOCAL_BOOST_GAIN;
-      const dest = ctx.createMediaStreamDestination();
-      let lastNode = gain;
-      src.connect(gain);
-      let comp = null;
-      if (typeof ctx.createDynamicsCompressor === 'function') {
-        comp = ctx.createDynamicsCompressor();
+      graph.src = ctx.createMediaStreamSource(rawStream);
+      graph.dest = ctx.createMediaStreamDestination();
+      graph.gain = ctx.createGain();
+      graph.gain.gain.value = WEBRTC_VOCAL_BOOST_GAIN;
+      graph.src.connect(graph.gain);
+      let tail = graph.gain;
+      if (ctx.createDynamicsCompressor) {
+        const comp = graph.comp = ctx.createDynamicsCompressor();
         comp.threshold.value = -8;
         comp.knee.value = 8;
         comp.ratio.value = 12;
         comp.attack.value = 0.003;
         comp.release.value = 0.1;
-        gain.connect(comp);
-        lastNode = comp;
+        tail.connect(comp);
+        tail = comp;
       }
-      lastNode.connect(dest);
-      const outStream = dest.stream;
-      const track = tracks[0];
-      const onEnded = () => {
-        if (audioEl._evaBoostGraph && audioEl._evaBoostGraph.rawStream === rawStream) cleanupEvaBoostGraph(audioEl);
-      };
-      try { if (track && typeof track.addEventListener === 'function') track.addEventListener('ended', onEnded, { once: true }); } catch (_e) {}
-      const graph = { rawStream, outStream, src, gain, comp, dest, sinkEl: null, track, onEnded, unlock: null };
-      audioEl._evaBoostGraph = graph;
-
-      const swapToBoosted = () => {
-        if (audioEl._evaBoostGraph !== graph || ctx.state !== 'running') return;
-        if (audioEl.srcObject !== rawStream && audioEl.srcObject !== outStream) return;
-        // Hidden muted sink forces Chromium to keep pumping remote WebRTC packets into MediaStreamAudioSourceNode (crbug/933677).
-        if (!graph.sinkEl && typeof document !== 'undefined' && typeof document.createElement === 'function') {
-          try {
-            const sink = document.createElement('audio');
-            sink.muted = true;
-            sink.autoplay = true;
-            sink.playsInline = true;
-            sink.srcObject = rawStream;
-            if (typeof sink.play === 'function') sink.play().catch(() => {});
-            graph.sinkEl = sink;
-          } catch (_s) {}
-        }
-        if (audioEl.srcObject !== outStream) {
-          audioEl.srcObject = outStream;
-          if (typeof audioEl.play === 'function') audioEl.play().catch(() => {});
-        }
-      };
-
-      if (ctx.state === 'running') {
-        swapToBoosted();
-      } else if (typeof ctx.resume === 'function') {
-        ctx.resume().then(swapToBoosted).catch(() => {});
-        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-          const unlock = () => {
-            graph.unlock = null;
-            if (audioEl._evaBoostGraph !== graph) return;
-            if (ctx.state !== 'running') ctx.resume().then(swapToBoosted).catch(() => {});
-            else swapToBoosted();
-          };
-          graph.unlock = unlock;
-          document.addEventListener('pointerdown', unlock, { once: true });
-        }
+      if (ctx.createWaveShaper) {
+        graph.limiter = ctx.createWaveShaper();
+        graph.limiter.curve = speechPeakCurve();
+        tail.connect(graph.limiter);
+        tail = graph.limiter;
       }
+      tail.connect(graph.dest);
+      // A muted input element keeps Chromium pumping the remote track.
+      const sink = graph.sinkEl = document.createElement('audio');
+      sink.muted = true;
+      sink.autoplay = true;
+      sink.playsInline = true;
+      sink.srcObject = rawStream;
+      sink.play().catch(() => {});
+      graph.outStream = graph.dest.stream;
+      audioEl.srcObject = graph.outStream;
     } catch (_e) {
       cleanupEvaBoostGraph(audioEl);
-      try { audioEl.volume = 1.0; } catch (_v) {}
+      useRaw();
     }
   };
 

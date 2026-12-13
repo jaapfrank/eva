@@ -1886,6 +1886,12 @@ class ApplianceFastPathEngine:
                     "latency_ms": round((time.monotonic() - t0) * 1000),
                 }
 
+        # Whole-house commands need the same current registry and principal
+        # as Core. Never broaden them to every light.* in the raw state list.
+        from eva.providers.house_lights import light_request
+        request = light_request(text)
+        if request is not None and not request.room:
+            return None
         parsed = self._parse_natural_light_command(low) if allow_effects else None
         if not parsed:
             return None
