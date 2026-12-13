@@ -571,6 +571,33 @@ class BackgroundConnectorActions:
         self._preserved_steps = {step["id"]: step for step in progress["steps"]}
         return True
 
+    def _require_new_evidence(self, call):
+        """A renamed step or a second note cannot resolve a recorded blocker."""
+        from eva.application.conversation import ConversationActionInputRejected
+        terminal = {s["id"] for s in call.arguments.get("steps", ())
+                    if s.get("state") in {"done", "skipped"}}
+        if not terminal:
+            return
+        # Multiple passes replay the same journal slots. Preserve first-seen
+        # order so replaying an old result cannot make it new evidence.
+        ordered = {r.call.call_id: r for r in self.receipts}
+        evidence = []
+        for receipt in reversed(ordered.values()):
+            if receipt.call.name == "save_work_progress":
+                blocked = {s["id"] for s in receipt.call.arguments.get("steps", ())
+                           if s.get("state") == "blocked"}
+                if blocked & terminal:
+                    if not _has_completed_tool_evidence(list(reversed(evidence))):
+                        raise ConversationActionInputRejected(("steps",), prompt=(
+                            "Voor die geblokkeerde stap ontbreekt nog een nieuwe controle. "
+                            "Controleer eerst het resultaat via een toegestane bron of behoud de blokkade."))
+                    terminal.difference_update(blocked)
+                    if not terminal:
+                        return
+            elif receipt.call.name not in {"discover_tools", "discover_connector_tools",
+                                            "list_reusable_procedures", "manage_connected_services"}:
+                evidence.append(receipt)
+
     def _check_partial_progress(self, call):
         # A read cannot prove that a blocked operation has finished. Keep the
         # blocker and all earlier outcomes intact, even if a model claims success.
@@ -704,6 +731,8 @@ class BackgroundConnectorActions:
             if self._final_checks is not None:
                 raise _BlockedWorkPlan("final check cannot dispatch this action")
             raise ConversationConflict("background action was not admitted")
+        if call.name == "save_work_progress":
+            self._require_new_evidence(call)
         if self._final_checks is not None:
             if call.name == "save_work_progress":
                 self._check_partial_progress(call)

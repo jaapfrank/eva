@@ -2552,3 +2552,27 @@ def test_saved_blocker_can_be_resolved_inside_existing_attempt(monkeypatch):
     assert outcome.status == "succeeded", outcome
     assert [item[1] for item in tools.calls] == ["save_work_progress", "use_connector_tool", "save_work_progress"]
     assert plan["steps"][0]["state"] == "done"
+
+
+@pytest.mark.parametrize("terminal", ["done", "skipped"])
+def test_progress_note_cannot_clear_a_blocker_with_only_older_evidence(terminal):
+    from eva.application.conversation import ConversationActionInputRejected
+    from eva.bootstrap.delegated_digital_runner import BackgroundConnectorActions
+
+    source, _, _, tools, _, _, _ = fixture()
+    tools.action_names = (*tools.action_names, "save_work_progress")
+    actions = BackgroundConnectorActions([tools], tools.action_names, lambda _: None, 6)
+    tools.release.set()
+    def note(state):
+        return ConversationActionCall(state, "save_work_progress", {"steps": [{"id": "check", "state": state}]})
+
+    actions.execute_step(source, ConversationActionCall("old", "use_connector_tool", {}), step_index=0)
+    actions.execute_step(source, note("blocked"), step_index=1)
+    actions.execute_step(source, note("working"), step_index=2)
+    actions.execute_step(source, ConversationActionCall("catalog", "discover_connector_tools", {}), step_index=3)
+    with pytest.raises(ConversationActionInputRejected, match="nieuwe controle"):
+        actions.execute_step(source, note(terminal), step_index=4)
+    assert len(tools.calls) == 4
+    actions.execute_step(source, ConversationActionCall("new", "use_connector_tool", {}), step_index=4)
+    actions.execute_step(source, note(terminal), step_index=5)
+    assert len(tools.calls) == 6
