@@ -427,7 +427,7 @@ class SensoryDecisionWorker:
         household_review = event.source == "household-initiative"
         context_review = event.source in {"initiative-review", "household-initiative"}
         exchange_review = (event.source == "initiative-review"
-            and event.payload.get("review_cause") == "recent_private_exchange")
+            and event.payload.get("review_cause") in ("recent_private_exchange", "private_family_moment"))
         # A stale source after dispatch must be rejected with measured usage.
         # It can no longer be retired as an undispatched observation.
         measured_source = exchange_review or event.payload.get("feedback_source") is not None
@@ -530,7 +530,7 @@ class SensoryDecisionWorker:
                         0, "eva:household-context-empty"), now=self._current_time(now))
                     return "silence"
             elif exchange_review:
-                # Only this pair is in scope. No semantic lookup, initiative
+                # Only this source is in scope. No semantic lookup, initiative
                 # history, additional private context search or capabilities.
                 from eva.contracts.canonical_json import canonical_sha256
                 from eva.contracts.memory import MemoryRecall
@@ -542,7 +542,8 @@ class SensoryDecisionWorker:
                     conversation_id="sensory:initiative-review", project_id=None, requested_valid_at=stamp,
                     admitted_fact_ids_sha256=canonical_sha256([]), selected=[], excluded_reasons={},
                     projection_version="private-exchange-only-v1", created_at=stamp,
-                    scope_sha256=canonical_sha256(event.payload["private_exchange_source"])), ())
+                    scope_sha256=canonical_sha256(event.payload.get("private_family_source")
+                                                  or event.payload["private_exchange_source"])), ())
                 history, capability_reader, capabilities = (), None, ()
             else:
                 # Resolve the trusted owner alias afresh so revocation takes effect

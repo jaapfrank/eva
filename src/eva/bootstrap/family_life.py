@@ -1,0 +1,249 @@
+"""Private, person-bound context for the existing conversation and initiative paths."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, UTC
+import json
+import logging
+import os
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from eva.application.conversation import RecentConversationMessage
+from eva.application.household_head_settings import HouseholdHeadSettings
+from eva.bootstrap.private_continuity import private_initiative_day_context, private_day_exchange_reply
+from eva.contracts.canonical_json import canonical_sha256, canonical_json_bytes
+from eva.contracts.timestamps import parse_utc_timestamp
+
+_LOG = logging.getLogger(__name__)
+_ROLE = "Gezinscontext"
+_SENT = "Eva via privé-Telegram"
+
+
+def _local(now):
+    return now.astimezone(ZoneInfo(os.environ.get("EVA_TIMEZONE") or "Europe/Amsterdam"))
+
+
+def _member(runtime, principal, now, turn=None):
+    """Match the current chat, binding and household record. Never route by display name."""
+    root = Path(os.environ["EVA_MODEL_PROVIDER_DIRECTORY"])
+    reader = runtime.private_person_memory_sources(principal)
+    if turn is not None and not reader._private_channels(turn):
+        return None
+    owner = str(reader._owner)
+    alias = reader._bindings.private_bridge_principal(principal_id=owner, principal_binding_id=reader._binding)
+    if not alias or principal not in (owner, alias):
+        return None
+    rows = HouseholdHeadSettings(root).status(now=now)["members"]
+    matches = [m for m in rows if m.get("status") == "active" and m.get("role") in ("gezin", "gezinshoofd")
+               and m.get("principal_id") == owner and m.get("principal_binding_id") == str(reader._binding)
+               and "telegram:" + str(m.get("telegram_user_id")) == alias]
+    if len(matches) != 1:
+        return None
+    reader.owner_identity(now=now)
+    member = matches[0]
+    name = member["display_name"].strip()
+    if not name or sum(m.get("display_name", "").strip().casefold() == name.casefold() for m in rows) != 1:
+        return None
+    return root, owner, name, alias, str(reader._binding)
+
+
+def board_for(board, name):
+    """Only explicit family entries or entries addressed to this verified member."""
+    if board.get("contract") != "EvaFamilyBoard/v1":
+        return {}
+    result = {}
+    # Groceries have separate provider authority. Never project a stale local copy.
+    for key in ("focus_items", "pinned_note"):
+        rows = [board.get(key)] if key == "pinned_note" else board.get(key, [])
+        items = []
+        for row in rows:
+            if not isinstance(row, dict) or row.get("done", False) is not False:
+                continue
+            who = str(row.get("for_whom") or "").strip().casefold()
+            if who not in {"gezin", name.casefold()}:
+                continue
+            label = str(row.get("text" if key == "pinned_note" else "label") or "").strip()
+            if label:
+                detail = str(row.get("detail") or "").strip() if key == "focus_items" else ""
+                items.append({"text": label[:200], "detail": detail[:140],
+                    "for": "family" if who == "gezin" else "self",
+                    "updated": str(row.get("updated_at", ""))[:25]})
+            if len(items) >= 5:
+                break
+        if items:
+            result[key] = items
+    return result
+
+
+def _facts(member, now):
+    root, owner, name, alias, binding = member
+    path = root / "family-board.json"
+    board = board_for(json.loads(path.read_bytes()), name) if path.is_file() else {}
+    prefs = {}
+    config = os.environ.get("EVA_FAMILY_LIFE_FILE")
+    if config:
+        profile = json.loads(Path(config).read_bytes())
+        if profile.get("principal") == owner and profile.get("binding") == binding:
+            prefs = profile
+    facts = {"person": name, "board": board, "date": _local(now).date().isoformat()}
+    if prefs.get("interests"):
+        facts["interests"] = prefs["interests"][:5]
+    return facts, prefs.get("openings", [])
+
+
+def _source_ids(sources):
+    return [canonical_sha256([s["principal_id"], s["document_id"], s["content_sha256"]]) for s in sources]
+
+
+def _previous(runtime, member, now, turn, facts, openings):
+    owner = member[1]
+    store = getattr(runtime, "_private_followup_store", None)
+    if store is None:
+        return None
+    prior = store.delivered_contact(owner, now=now)
+    if not prior:
+        return None
+    at, text, payload = prior
+    if at > parse_utc_timestamp(turn.occurred_at):
+        return None
+    day = private_initiative_day_context(runtime, now=now)
+    if not day.get("available"):
+        return None
+    if "private_family_source" in payload:
+        ref = payload["private_family_source"]
+        if (not any(ref["scope"] == canonical_sha256([member[3], member[4], option]) for option in openings)
+                or ref["facts"] != canonical_sha256({k: v for k, v in facts.items() if k != "date"})
+                or not set(ref["sources"]) <= set(_source_ids(day["sources"]))):
+            return None
+    else:
+        source = payload["private_exchange_source"]
+        for item in day["sources"]:
+            reply = private_day_exchange_reply(runtime, item, now=now)
+            if reply and exchange_hash(item, reply) == source["source_sha256"]:
+                break
+        else:
+            return None
+    return RecentConversationMessage(_SENT, text, at.strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+
+def exchange_hash(item, reply):
+    identity = {key: item[key] for key in ("document_id", "principal_id", "source_ref",
+                                          "evidence_ref", "occurred_at", "content_sha256")}
+    return canonical_sha256({**identity, "reply_at": reply.generated_at, "reply_sha256": reply.text_sha256})
+
+
+def with_family_context(runtime, turn, recent):
+    """No network reads on the reply path. Only an authenticated personal channel."""
+    recent = tuple(m for m in recent if m.role not in (_ROLE, _SENT))
+    if (turn.audience.kind != "private_person" or turn.project_id is not None
+            or not turn.conversation_id.startswith(("dashboard:", "telegram:"))):
+        return recent
+    try:
+        now = datetime.now(UTC).replace(microsecond=0)
+        from eva.bootstrap.private_followup import guest_present
+        if guest_present():
+            return recent
+        member = _member(runtime, turn.principal_id, now, turn)
+        if not member:
+            return recent
+        facts, openings = _facts(member, now)
+        prior = _previous(runtime, member, now, turn, facts, openings)
+        if prior and not any(m.text == prior.text and m.occurred_at == prior.occurred_at for m in recent):
+            recent = tuple(sorted((*recent, prior), key=lambda m: m.occurred_at))
+        facts["local_now"] = _local(now).isoformat()
+        facts["first_in_recent_today"] = not any(
+            _local(parse_utc_timestamp(m.occurred_at)).date() == _local(now).date() for m in recent)
+        if facts["first_in_recent_today"] and _local(now).hour < 12 and _local(now).hour >= 5:
+            # The journal may be empty after a channel change. Reuse the
+            # person's own authorized 24h view, including the previous evening.
+            reader = runtime.private_person_memory_sources(turn.principal_id)
+            before = parse_utc_timestamp(turn.occurred_at)
+            fragments = []
+            for doc, _ in reader.recent_private_exchanges(now=now, limit=3):
+                when = parse_utc_timestamp(doc.occurred_at)
+                if (when < before and _local(when).date() < _local(now).date()
+                        and not any(m.occurred_at == doc.occurred_at for m in recent)):
+                    fragments.append({"at": _local(when).isoformat(), "text": doc.content[:300],
+                                      "partial": len(doc.content) > 300})
+            if fragments:
+                facts["earlier_private"] = fragments
+        context = RecentConversationMessage(_ROLE, json.dumps(facts, ensure_ascii=False, separators=(",", ":")),
+                                            turn.occurred_at)
+        return (context, *recent[-11:])
+    except Exception as exc:
+        _LOG.debug("Family context unavailable: %s", type(exc).__name__)
+        return recent
+
+
+def _read(runtime, owner, now) -> tuple:
+    member = _member(runtime, owner, now)
+    if not member or owner != member[1]:
+        return ()
+    facts, openings = _facts(member, now)
+    local = _local(now)
+    active = [o for o in openings if o["from"] <= local.strftime("%H:%M") < o["until"]]
+    if not active:
+        return ()
+    day = private_initiative_day_context(runtime, now=now)
+    if not day.get("available"):
+        return ()
+    sources = day["sources"]
+    if sources and now - parse_utc_timestamp(sources[0]["occurred_at"]) < timedelta(minutes=20):
+        return ()
+    previous = runtime._private_followup_store.delivered_contact(owner, now=now)
+    unanswered = bool(previous and (not sources or previous[0] >= parse_utc_timestamp(sources[0]["occurred_at"])))
+    result = []
+    for option in active:
+        topic = option["topic"]
+        if option.get("needs_exchange") and not sources:
+            continue
+        if unanswered and previous and previous[2].get("private_family_source", {}).get("topic") == canonical_sha256(topic):
+            continue
+        moment = {"facts": {**facts, "board": dict(facts["board"])}, "interest": topic,
+                  "previous_opening_unanswered": unanswered}
+        context = {**day, "sources": list(sources), "family_moment": moment}
+        while len(canonical_json_bytes(context)) > 4096:
+            context["truncated"] = True
+            if len(context["sources"]) > 1:
+                context["sources"].pop()
+            elif moment["facts"]["board"]:
+                moment["facts"]["board"].popitem()
+            else:
+                break
+        if len(canonical_json_bytes(context)) > 4096:
+            continue
+        refs = _source_ids(context["sources"])
+        proof = canonical_sha256({k: v for k, v in facts.items() if k != "date"})
+        scope = canonical_sha256([member[3], member[4], option])
+        # New evidence can lead to contact again. A clock tick, a restart or
+        # crossing midnight cannot on its own keep reviving an old idea.
+        key = {"episode": canonical_sha256([owner, scope, proof, refs[0] if refs else ""]), "sources": refs,
+               "facts": proof, "scope": scope, "topic": canonical_sha256(topic)}
+        result.append((key, context))
+    return tuple(result)
+
+
+class FamilyMoments:
+    """No new timer. The existing private heartbeat owns admission and budget."""
+    def __init__(self, owner, runtime, *, read=_read):
+        self._owner, self._runtime, self._read = owner, runtime, read
+        self._snapshot = None
+
+    def refresh(self, now):
+        try:
+            self._snapshot = (now, self._read(self._runtime(), self._owner, now))
+        except Exception as exc:
+            self._snapshot = None
+            _LOG.warning("Family review unavailable: %s", type(exc).__name__)
+
+    def bindings(self, now) -> tuple:
+        if not self._snapshot or not timedelta() <= now - self._snapshot[0] < timedelta(minutes=5):
+            return ()
+        return tuple(key for key, _ in self._snapshot[1])
+
+    def context(self, binding, now, *, live=False):
+        if live or not self._snapshot:
+            self.refresh(now)
+        if not self._snapshot or binding not in self.bindings(now):
+            return None
+        return next((data for key, data in self._snapshot[1] if key == binding), None)

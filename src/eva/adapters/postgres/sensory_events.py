@@ -106,6 +106,7 @@ class PostgresSensoryEventStore:
         context_reviews_only: bool = False,
         private_followups_only: bool = False,
         private_exchange_reader=None,
+        private_family_reader=None,
         household_binding=None,
         private_work_context_reader=None,
         private_review_profile: str | None = None,
@@ -161,6 +162,9 @@ class PostgresSensoryEventStore:
             raise ValueError("private follow-ups require the private owner review store")
         if private_exchange_reader is not None and not private_followups_only:
             raise ValueError("private exchanges require the private follow-up store")
+        if private_family_reader is not None and not private_followups_only:
+            raise ValueError("family moments require private contact authority")
+        self._family_reader = private_family_reader
         self._private_exchange_reader = private_exchange_reader
         self.private_followups_only = private_followups_only
         self._household_binding = household_binding
@@ -206,6 +210,57 @@ class PostgresSensoryEventStore:
             self._decision_prefix = "sensory:" + household_binding.event(
                 datetime.fromtimestamp(0, tz=UTC)
             ).source_event_id.rsplit(":", 1)[0] + ":"
+
+    def delivered_contact(self, principal, *, now):
+        """Only acknowledged Telegram text for the original authorized person."""
+        if principal != self._initiative_principal_id or not self.private_contact_allowed():
+            return None
+        e = operational_events.c
+        scope = self._timeline._scope_value
+        with self._timeline._engine.connect() as conn:
+            self._timeline._scope(conn)
+            thread = conn.scalar(sa.select(e.thread_id).where(
+                e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
+                e.thread_id.startswith(self._decision_prefix),
+                e.event_type == "PROACTIVE_EXPRESSION_DELIVERED",
+                e.occurred_at.between(now - timedelta(hours=24), now),
+            ).order_by(e.occurred_at.desc()).limit(1))
+        if not thread:
+            return None
+        events = self._timeline.events(thread)
+        receipt = events[-1]
+        data = receipt.payload["data"]
+        if not isinstance(data, dict):
+            return None
+        prepared = self._prepared_expression_data(events)
+        source = self._event_from_thread(thread)
+        _, digest = self._private_contact_authority()
+        if (receipt.event_type != "PROACTIVE_EXPRESSION_DELIVERED" or receipt.occurred_at > now
+                or data.get("channel") != "telegram" or not data.get("provider_message_id")
+                or data["source_event_id"] != prepared["source_event_id"]
+                or data["source_event_id"] != source.source_event_id
+                or prepared.get("private_contact") != {"owner_principal_id": principal,
+                    "mandate_sha256": digest, "source_sha256": self._private_expression_source_sha256(source)}
+                or source.payload.get("review_cause") not in ("private_family_moment", "recent_private_exchange")):
+            return None
+        return receipt.occurred_at, prepared["expression"], source.payload
+
+    def _next_family_moment(self, connection, scope, now):
+        reader = self._family_reader
+        if reader is not None:
+            c = operational_checkpoints.c
+            for binding in reader.bindings(now):
+                suffix = str(int(canonical_sha256({"family_episode": binding["episode"]}), 16))
+                if connection.scalar(sa.select(c.phase).where(
+                        c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
+                        c.thread_id == self._decision_prefix + suffix)) is None:
+                    return suffix, binding
+        return None, None
+
+    def refresh_private_family(self, now):
+        # Never hold a PostgreSQL lock while waiting for the household provider.
+        if self._family_reader is not None and self.private_contact_allowed():
+            self._family_reader.refresh(now)
 
     def _exchange_opportunity(self, connection, scope, source, now):
         """One decision per exact exchange, with a possible model-selected revisit.
@@ -396,25 +451,41 @@ class PostgresSensoryEventStore:
             # Keep eligibility under the existing advisory lock. Neither first
             # boot, a clock tick nor a configuration change is a follow-up.
             exchange_source = None
+            family = revisit = False
             if (self.private_followups_only and not attention_due
                     and completion_source is None and feedback_source is None):
                 reader = self._private_exchange_reader
-                if reader is None:
+                if reader is None or not self.private_contact_allowed():
                     return "idle"
                 today = reader.local_date(now)
-                if today is None or not self.private_contact_allowed():
-                    return "idle"
-                selected = reader.current(now)
-                if selected is None or selected[0]["local_date"] != today:
-                    return "idle"
-                exchange_source = selected[0]
-                exchange_id, revisit = self._exchange_opportunity(
-                    connection, scope, exchange_source, now)
-                # Previously assessed exchanges (including old day-keyed decisions)
-                # do not become new occasions on upgrade or calendar rollover.
-                if exchange_id is None or (not revisit and latest is not None and
-                        parse_utc_timestamp(selected[1]["sources"][0]["occurred_at"]) <= reviewed_at):
-                    return "idle"
+                selected = reader.current(now) if today is not None else None
+                if selected is not None and selected[0]["local_date"] == today:
+                    exchange_id, revisit = self._exchange_opportunity(
+                        connection, scope, selected[0], now)
+                    # A family-only decision never saw this exchange. Keep the
+                    # existing attention/ordinary review fence independent of it.
+                    cutoff = reviewed_at if latest is not None else None
+                    if exchange_id is not None and latest is not None and not revisit:
+                        cutoff = connection.scalar(sa.select(sa.func.max(c.updated_at))
+                            .join(operational_events, sa.and_(e.tenant_id == c.tenant_id,
+                                e.installation_id == c.installation_id, e.thread_id == c.thread_id))
+                            .where(c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
+                                c.thread_id.startswith(schedule_prefix), e.sequence == 1,
+                                e.payload["data"]["payload"]["review_cause"].astext.is_distinct_from(
+                                    "private_family_moment")))
+                    if exchange_id is not None and (revisit or cutoff is None or
+                            parse_utc_timestamp(selected[1]["sources"][0]["occurred_at"]) > cutoff):
+                        exchange_source = selected[0]
+                if exchange_source is None:
+                    # Independent of the latest chat. The broader scheduled-work
+                    # context, execution capabilities and memory stay out of scope.
+                    if latest is not None and latest.phase == "expression_delivered" and (
+                            now - latest.updated_at <= timedelta(minutes=5)):
+                        return "idle"
+                    exchange_id, exchange_source = self._next_family_moment(connection, scope, now)
+                    if exchange_source is None:
+                        return "idle"
+                    family = True
             if exchanges_only and exchange_source is None and not attention_due:
                 return "idle"
             private_capability_context = None
@@ -460,8 +531,8 @@ class PostgresSensoryEventStore:
                 payload["review_profile_base"] = self._private_review_profile
                 payload["private_capability_context"] = private_capability_context
             if exchange_source is not None:
-                payload["review_cause"] = "recent_private_exchange"
-                payload["private_exchange_source"] = exchange_source
+                payload["review_cause"] = "private_family_moment" if family else "recent_private_exchange"
+                payload["private_family_source" if family else "private_exchange_source"] = exchange_source
                 if revisit:
                     payload["exchange_revisit"] = True
             elif profile_source is not None and not attention_due and completion_source is None:
@@ -895,8 +966,12 @@ class PostgresSensoryEventStore:
             raise ValueError("attention original source differs")
         return original.payload.get("native_completion_source")
 
-    def private_exchange_context(self, event, *, now):
-        """Resolve the exact current exchange, never substitute newer text."""
+    def private_exchange_context(self, event, *, now, live=False):
+        """Resolve just the selected source. No channel or evidence substitution."""
+        if event.payload.get("review_cause") == "private_family_moment":
+            if self._family_reader is None or not self.private_contact_allowed():
+                return None
+            return self._family_reader.context(event.payload.get("private_family_source"), now, live=live)
         if (self._private_exchange_reader is None or event.source != "initiative-review"
                 or event.payload.get("review_cause") != "recent_private_exchange"
                 or not self.private_contact_allowed()):
@@ -914,7 +989,7 @@ class PostgresSensoryEventStore:
             if claim.event.payload.get("review_cause") == "component_source_changed" else None)
         # Retire pre-upgrade clock-only observations without a model call.
         # Do not skip them in claim_next: an unclaimed head blocks newer work.
-        exchange = claim.event.payload.get("review_cause") == "recent_private_exchange"
+        exchange = claim.event.payload.get("review_cause") in ("recent_private_exchange", "private_family_moment")
         unsupported = (self.private_followups_only and not exchange and reference is None
             and feedback_source is None and claim.event.payload.get("native_completion_source") is None)
         if not unsupported and not exchange and reference is None and feedback_source is None and maintenance_source is None:
@@ -1135,7 +1210,7 @@ class PostgresSensoryEventStore:
                     return False
         if check_carried_maintenance and self._event_from_thread(claim.thread_id) != claim.event:
             return False
-        if (claim.event.payload.get("review_cause") == "recent_private_exchange"
+        if (claim.event.payload.get("review_cause") in ("recent_private_exchange", "private_family_moment")
                 and self.private_exchange_context(claim.event, now=now) is None):
             return False
         source = claim.event.payload.get("feedback_source")
@@ -1175,7 +1250,7 @@ class PostgresSensoryEventStore:
             "source_event_id": event.source_event_id, "event_type": event.event_type,
             "occurred_at": event.occurred_at.isoformat(), "payload": event.payload})
 
-    def _validate_private_expression(self, thread_id, prepared, *, now):
+    def _validate_private_expression(self, thread_id, prepared, *, now, live=False):
         _, digest = self._private_contact_authority()
         event = self._event_from_thread(thread_id)
         if (not thread_id.startswith(self._decision_prefix)
@@ -1183,8 +1258,8 @@ class PostgresSensoryEventStore:
                 or event.source != "initiative-review"
                 or event.event_type != "private_opportunity_review"
                 or not timedelta(0) <= now - event.occurred_at <= timedelta(minutes=15)
-                or (event.payload.get("review_cause") == "recent_private_exchange"
-                    and self.private_exchange_context(event, now=now) is None)
+                or (event.payload.get("review_cause") in ("recent_private_exchange", "private_family_moment")
+                    and self.private_exchange_context(event, now=now, live=live) is None)
                 or prepared.get("source_event_id") != event.source_event_id
                 or prepared.get("private_contact") != {
                     "owner_principal_id": self._initiative_principal_id,
@@ -1195,7 +1270,13 @@ class PostgresSensoryEventStore:
     def authorize_private_expression(self, claim, *, now):
         """Recheck the immutable private claim and live owner policy before transport."""
         prepared = self._prepared_expression(claim.thread_id)
-        self._validate_private_expression(claim.thread_id, prepared, now=now)
+        from time import monotonic
+        started = monotonic()
+        self._validate_private_expression(claim.thread_id, prepared, now=now, live=True)
+        event = self._event_from_thread(claim.thread_id)
+        if event.payload.get("review_cause") == "private_family_moment":
+            now += timedelta(seconds=monotonic() - started)
+            self._validate_private_expression(claim.thread_id, prepared, now=now)
         state = self._timeline.load(claim.thread_id)
         if (state.phase != "expression_claimed" or state.status != "active"
                 or state.revision != claim.revision or state.retry_count != claim.retry_count
@@ -1798,12 +1879,13 @@ class PostgresSensoryEventStore:
         from eva.adapters.postgres.initiative_attention import attention_fields
         attention = (attention_fields(decision.next_attention, now=now) if self._context_reviews_only
                      else {})
-        if claim.event.payload.get("review_cause") == "recent_private_exchange":
+        if claim.event.payload.get("review_cause") in ("recent_private_exchange", "private_family_moment"):
             # Never grant an exchange the broader attention/work route. Keep only
             # the timestamp, not model prose, and never schedule from a delivery.
             choice = decision.next_attention
             attention = {}
-            if (choice is not None and choice.at > now and choice.source_event_id is None
+            if (claim.event.payload.get("review_cause") == "recent_private_exchange"
+                    and choice is not None and choice.at > now and choice.source_event_id is None
                     and decision.disposition == "silence" and not claim.event.payload.get("exchange_revisit")):
                 attention = {"exchange_revisit_at": choice.to_payload()["at"]}
         lineage = decision.household_procedure_lineage
@@ -2111,7 +2193,7 @@ class PostgresSensoryEventStore:
     def _adopt_initiative(self, connection, claim, decision, *, now):
         proposal = decision.initiative
         principal = self._initiative_principal_id
-        if claim.event.payload.get("review_cause") == "recent_private_exchange":
+        if claim.event.payload.get("review_cause") in ("recent_private_exchange", "private_family_moment"):
             return {"status": "not_admitted", "reason": "private_exchange_review_only"}
         if proposal is None or principal is None:
             return {"status": "not_admitted", "reason": "owner_scope_unavailable"}

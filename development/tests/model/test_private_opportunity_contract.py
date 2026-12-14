@@ -291,3 +291,36 @@ def test_private_timing_respects_local_quiet_hours_and_one_revisit(monkeypatch):
     assert not allowed_followup(decision, True, context=context, revisit=True)
     decision["next_attention"]["at"] = "2026-12-14T21:30:00Z"
     assert not allowed_followup(decision, True, context=context)
+
+
+@pytest.mark.parametrize("forbidden", [False, True])
+def test_family_moment_has_no_private_history_or_work_access(monkeypatch, tmp_path, forbidden):
+    from dataclasses import replace
+    from eva.adapters.model.contracts import ConversationModelError
+    model = PydanticConversationModel(auth_file=tmp_path / "unused")
+    calls = []
+    values = {**DECISION, "disposition": "respond", "urgency": 1, "expression": "Zullen we samen oefenen?"}
+    if forbidden:
+        values["next_attention"] = {"at": "2026-10-19T13:40:00Z", "reason": "later"}
+
+    def request(body, *args, **kwargs):
+        calls.append(deepcopy(body))
+        return ("", ConversationActionCall("final", "submit_sensory_decision", values)), USAGE
+
+    monkeypatch.setattr(model, "_request_using", request)
+    context = {"contract": "EvaPrivateDayContext/v1", "available": True, "sources": [],
+        "as_of": "2026-10-19T13:00:00Z", "is_execution_permission": False,
+        "family_moment": {"kind": "day", "facts": {"plan": "Proefwerk"}}}
+
+    def run():
+        return model.evaluate_sensory_event(
+            replace(event(), payload={"review_cause": "private_family_moment"}), IDENTITY, _memory(),
+            private_contact_allowed=True, private_day_context=context, initiative_history=({"other": "unrelated"},))
+
+    if forbidden:
+        with pytest.raises(ConversationModelError, match="exceeds its scope"):
+            run()
+    else:
+        assert run().disposition == "respond"
+    assert len(calls) == 1 and len(calls[0]["tools"]) == 1
+    assert "unrelated" not in repr(calls[0]) and "Proefwerk" in repr(calls[0]["input"])

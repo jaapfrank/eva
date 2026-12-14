@@ -158,6 +158,7 @@ class PostgresHindsightMemoryRuntime:
         household_provision_runtime=None,
     ) -> None:
         self._engine = engine
+        self._private_followup_store: PostgresSensoryEventStore | None = None
         self._memory = memory
         if type(conversation_maximum_requests) is not int or conversation_maximum_requests < 1:
             raise ValueError("conversation request limit must be a positive integer")
@@ -881,6 +882,8 @@ class PostgresHindsightMemoryRuntime:
                       else tuple((*recent_messages, *durable_recent)[-12:]))
             from eva.bootstrap.private_continuity import with_private_continuity
             recent = with_private_continuity(self, turn, recent)
+            from eva.bootstrap.family_life import with_family_context
+            recent = with_family_context(self, turn, recent)
             from eva.bootstrap.household_continuity import with_household_continuity
             recent = with_household_continuity(self, turn, recent)
             latest_usage = ConversationModelUsage.unmeasured()
@@ -1589,6 +1592,7 @@ def create_runtime_app() -> FastAPI:
         from eva.bootstrap.private_followup import (
             PrivateExchangeSource, build_private_followup, private_window_open,
         )
+        from eva.bootstrap.family_life import FamilyMoments
         context_review_store = (
             None if settings.background_principal_id is None else PostgresSensoryEventStore(
                 engine, tenant_id=settings.background_tenant_id,
@@ -1599,6 +1603,7 @@ def create_runtime_app() -> FastAPI:
                     runtime._initiative_authority(), intent_id, now=now),
                 context_reviews_only=True, private_followups_only=True, decision_lease_seconds=300,
                 private_exchange_reader=PrivateExchangeSource(lambda: runtime),
+                private_family_reader=FamilyMoments(settings.background_principal_id, lambda: runtime),
                 private_review_profile=getattr(model, "private_opportunity_profile", None),
                 private_capability_context_reader=(private_capability_context
                     if callable(getattr(model, "private_action_descriptors", None)) else None),
@@ -1779,6 +1784,7 @@ def create_runtime_app() -> FastAPI:
         delegated_work_store._initiative_authority_loader = runtime._initiative_authority
     runtime._work_memory = None if delegated_work_service is None else work_memory
     runtime.heartbeat = heartbeat_bundle.engine
+    runtime._private_followup_store = locals().get("context_review_store")
     from eva.bootstrap.self_repair import compose_self_repair
     runtime._self_repair = compose_self_repair(runtime)
     from eva.bootstrap.component_maintenance import compose_component_maintenance

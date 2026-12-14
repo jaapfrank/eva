@@ -16,7 +16,7 @@ from eva.bootstrap.private_continuity import (
     private_initiative_day_context,
     private_initiative_day_context_current,
 )
-from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
+from eva.contracts.canonical_json import canonical_json_bytes
 from eva.contracts.timestamps import parse_utc_timestamp
 from eva.data_paths import core_model_provider_dir
 
@@ -80,11 +80,14 @@ class PrivateExchangeSource:
                     "truncated": view["truncated"] or len(view["sources"]) > 1}
         if len(canonical_json_bytes(selected)) > 4096:
             return None
-        identity = {key: item[key] for key in ("document_id", "principal_id", "source_ref",
-                                               "evidence_ref", "occurred_at", "content_sha256")}
-        binding = {"local_date": today, "source_sha256": canonical_sha256({
-            **identity, "reply_at": reply.generated_at, "reply_sha256": reply.text_sha256})}
+        from eva.bootstrap.family_life import exchange_hash
+        binding = {"local_date": today, "source_sha256": exchange_hash(item, reply)}
         return binding, selected
+
+
+def guest_present():
+    directory = core_model_provider_dir()
+    return is_guest_mode_active(directory, directory.parent.parent)
 
 
 def private_window_open(now: datetime) -> bool:
@@ -95,8 +98,7 @@ def private_window_open(now: datetime) -> bool:
         local = now.astimezone(ZoneInfo(timezone)).time()
         if _inside_quiet_hours(local, policy.quiet_start, policy.quiet_end):
             return False
-        directory = core_model_provider_dir()
-        return not is_guest_mode_active(directory, directory.parent.parent)
+        return not guest_present()
     except (OSError, ValueError, KeyError):
         return False
 
@@ -151,6 +153,9 @@ def build_private_followup(*, tick, runtime, store, settings, model, memory, ide
         try:
             authority().policy()
         except InitiativeMandateDenied:
+            return "idle"
+        store.refresh_private_family(now)
+        if not ready():
             return "idle"
         # A previous thought must not throttle an unrelated personal exchange.
         # Keep the host interval for other autonomous sources.

@@ -609,3 +609,119 @@ def test_later_general_attention_does_not_consume_a_private_return(opening):
     state.tick()
     assert state.run() == "idle"
     assert state.model.evaluate_sensory_event.call_count == 3
+
+
+def fixture_family(state):
+    from eva.bootstrap.family_life import FamilyMoments
+    from eva.contracts.canonical_json import canonical_sha256
+    state.topic = "Practice"
+    state.enabled = True
+    state.reads = 0
+
+    def observe(runtime, owner, now):
+        state.reads += 1
+        if not state.enabled:
+            return ()
+        return (({"episode": canonical_sha256(state.topic)}, {
+            "contract": "EvaPrivateDayContext/v1", "available": True, "sources": [],
+            "as_of": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "is_execution_permission": False,
+            "family_moment": {"kind": "study", "facts": {"plan": state.topic}}}),)
+
+    state.store._family_reader = FamilyMoments(state.old.principal_id, lambda: state.runtime, read=observe)
+
+
+@pytest.mark.parametrize("change", ["deliver", "corrected", "disabled", "revoked", "during", "restart"])
+def test_family_moment_without_chat_rechecks_before_delivery(opening, change):
+    state = opening
+    fixture_family(state)
+    state.model.evaluate_sensory_event.return_value = FreeWillDecision(
+        "respond", "Useful", 1, "test", expression="Private note")
+    state.tick()
+    assert state.run() == "respond"
+    call = state.model.evaluate_sensory_event.call_args
+    event = call.args[0]
+    assert event.payload["review_cause"] == "private_family_moment"
+    assert "private_exchange_source" not in event.payload and "Practice" not in str(event.payload)
+    assert call.kwargs["private_day_context"]["family_moment"]["kind"] == "study"
+    assert call.kwargs["private_contact_allowed"] is True
+    assert "private_context_search" not in call.kwargs
+    state.memory.recall_for_presence.assert_not_called()
+    if change == "restart":
+        state.store._family_reader._snapshot = None
+    claim = state.store.claim_next_expression(now=NOW)
+    assert claim is not None
+    if change == "during":
+        observe = state.store._family_reader._read
+        def revoke(runtime, owner, now):
+            state.auth.revoke()
+            return observe(runtime, owner, now)
+        state.store._family_reader._read = revoke
+    if change == "corrected":
+        state.topic = "corrected"
+    if change == "disabled":
+        state.enabled = False
+    if change == "revoked":
+        state.auth.revoke()
+    if change not in ("deliver", "restart"):
+        with pytest.raises((ValueError, initiative_execution.InitiativeMandateDenied)):
+            state.store.authorize_private_expression(claim, now=NOW)
+        return
+    state.store.authorize_private_expression(claim, now=NOW)
+    state.store.acknowledge_expression(claim, channel="telegram",
+        provider_message_id="telegram:fixture:1", now=NOW)
+    assert state.store.delivered_contact("another", now=NOW) is None
+    assert state.store.delivered_contact(state.old.principal_id, now=NOW)[:2] == (NOW, "Private note")
+    state.now = NOW + timedelta(hours=2)
+    state.tick()
+    assert state.run() == "idle"
+    restarted = followups(state.auth, state.old,
+        private_exchange_reader=private_followup.PrivateExchangeSource(lambda: state.runtime),
+        private_family_reader=state.store._family_reader)
+    assert restarted.schedule_context_review(now=state.now) == "idle"
+    state.model.evaluate_sensory_event.assert_called_once()
+
+
+@pytest.mark.parametrize("reason", ["guest", "quiet", "foreground", "no_contact", "blocked", "no_change"])
+def test_family_source_requires_contact_and_idle_authority(opening, reason):
+    state = opening
+    fixture_family(state)
+    if reason == "guest":
+        state.guest = True
+    elif reason == "quiet":
+        state.now = NOW.replace(hour=21)
+    elif reason == "foreground":
+        state.runtime._cold_path.foreground_active = True
+    elif reason == "no_contact":
+        del state.old.policy["private_contact"]
+    elif reason == "blocked":
+        state.model.autonomous_admission_blocker.return_value = "unverified_model_cost"
+    elif reason == "no_change":
+        state.enabled = False
+    state.tick()
+    assert state.run() == "idle"
+    assert state.reads == int(reason == "no_change")
+    state.model.evaluate_sensory_event.assert_not_called()
+
+
+def test_family_review_cannot_consume_a_recent_exchange(opening):
+    state = opening
+    fixture_family(state)
+    seed(state.case, "conversation", seconds=300)
+    state.tick()
+    assert state.run() == "silence"
+    assert state.model.evaluate_sensory_event.call_args.args[0].payload["review_cause"] == "private_family_moment"
+    state.now += timedelta(minutes=21)
+    state.tick()
+    assert state.run() == "silence"
+    assert state.model.evaluate_sensory_event.call_args.args[0].payload["review_cause"] == "recent_private_exchange"
+
+
+def test_family_same_opening_does_not_repeat(opening):
+    state = opening
+    fixture_family(state)
+    state.tick()
+    assert state.run() == "silence"
+    state.now += timedelta(days=1)
+    state.tick()
+    assert state.run() == "idle"
+    state.model.evaluate_sensory_event.assert_called_once()

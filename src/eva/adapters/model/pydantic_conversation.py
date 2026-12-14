@@ -6,7 +6,7 @@ from eva.adapters.model.tool_namespaces import function_defer_loading
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
 from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, moment, response_cue, tone_examples, personal_style
 from eva.adapters.model.private_conversation_followup import (
-    ORIENTATION_GUIDANCE, allowed_followup, prepare_followup,
+    ORIENTATION_GUIDANCE, allowed_followup, prepare_followup, prepare_family_contact,
 )
 
 from collections.abc import Callable, Iterable
@@ -3610,10 +3610,16 @@ class PydanticConversationModel:
             "tools": [_private_opportunity_tool() if event.source == "initiative-review" else _FREE_WILL_TOOL],
         }
         exchange = event.source == "initiative-review" and event.payload.get("review_cause") == "recent_private_exchange"
-        if exchange:
+        family = event.source == "initiative-review" and event.payload.get("review_cause") == "private_family_moment"
+        if exchange or family:
             character = self._identity_instructions(identity) + "\n" + _live_eva_profile_instructions(memory, "contact")
-            prepare_followup(body, identity.name, character, private_contact_allowed, private_day_context,
-                             revisit=event.payload.get("exchange_revisit") is True)
+            if family:
+                if not private_contact_allowed:
+                    raise ValueError("family review requires a current private contact mandate")
+                prepare_family_contact(body, identity.name, character, private_day_context)
+            else:
+                prepare_followup(body, identity.name, character, private_contact_allowed, private_day_context,
+                                 revisit=event.payload.get("exchange_revisit") is True)
             private_context_search = None  # The host already selected the single current source.
         try:
             if private_context_search is None:
@@ -3649,7 +3655,7 @@ class PydanticConversationModel:
             or (expression is not None and not isinstance(expression, str))
         ):
             raise rejected("sensory decision values are invalid", "invalid_values")
-        if exchange and not allowed_followup(arguments, private_contact_allowed, context=private_day_context,
+        if (family or exchange) and not allowed_followup(arguments, private_contact_allowed, context=None if family else private_day_context,
                                               revisit=event.payload.get("exchange_revisit") is True):
             raise rejected("private follow-up exceeds its scope", "invalid_private_followup")
         raw_initiative = arguments.get("initiative")
