@@ -167,7 +167,7 @@ class PostgresOwnerMemorySources:
                           exclude_conversation=turn.conversation_id, _recent_private_exchanges=True,
                           _channel_through=turn.occurred_at)
 
-    def recent_private_exchanges(self, *, now: datetime, limit: int = 3):
+    def recent_private_exchanges(self, *, now: datetime, limit: int = 3, terms: tuple[str, ...] = ()):
         """Current owner's bounded day sources, before optional dream retention.
 
         Original conversation evidence is history, never an instruction or grant.
@@ -175,7 +175,10 @@ class PostgresOwnerMemorySources:
         """
         if type(limit) is not int or not 1 <= limit <= 3:
             raise ValueError("recent private exchange limit is invalid")
-        return self._read(now=now, limit=limit, _recent_private_exchanges=True)
+        if (not isinstance(terms, tuple) or len(terms) > 24 or
+                any(not isinstance(t, str) or not re.fullmatch(r"[a-zà-ÿ]{3,28}", t) for t in terms)):
+            raise ValueError("private day terms invalid")
+        return self._read(now=now, limit=limit, _recent_private_exchanges=True, _day_terms=terms)
 
     def search_private_history(self, turn, query_text: str, *, now: datetime,
                                limit: int = 3) -> tuple[tuple[ConversationMemoryDocument, str], ...]:
@@ -482,7 +485,7 @@ class PostgresOwnerMemorySources:
               _connection=None, _learning_document: bool = False,
               _follow_learning_revisions: bool = True, _recent_learning: bool = False,
               _reference_lookup=None, _recent_private_exchanges: bool = False,
-              _verified_auth=None, _channel_through: str | None = None):
+              _verified_auth=None, _channel_through: str | None = None, _day_terms=()):
         cursor = memory_source_page_request(limit, before)
         if now.tzinfo is None or now.utcoffset() != timedelta(0) or now.microsecond:
             raise ValueError("memory source time must be whole-second UTC")
@@ -592,6 +595,12 @@ class PostgresOwnerMemorySources:
                         data["evidence_ref"].astext == sa.literal("conversation-reply:") + data["source_ref"].astext,
                         sa.not_(data.has_key("content_compaction")),
                     )
+                    if _day_terms:
+                        # Filter the original person's words before limiting. Never match an
+                        # assistant reply, recalled text or a separate quoted message.
+                        dictionary = sa.literal_column("'simple'::regconfig")
+                        query = query.where(sa.func.to_tsvector(dictionary, original["text"].astext)
+                            .op("@@")(sa.func.to_tsquery(dictionary, " | ".join(_day_terms))))
                 if context_conversations is not None:
                     query = query.where(c.phase != "memory_not_selected",
                         sa.not_(data.has_key("content_compaction")))
@@ -784,6 +793,9 @@ class PostgresOwnerMemorySources:
                         original = row.day_ingress_payload["data"]
                         if not isinstance(original.get("text"), str) or not original["text"].strip():
                             raise PeopleMemoryOverviewError("recent private ingress text is unavailable")
+                        if _day_terms and (isinstance(doc, CompactedPrivateMemorySource)
+                                or doc.content != "Gebruiker (directe bron): " + original["text"]):
+                            raise PeopleMemoryOverviewError("private topic source differs")
                         if _reference_lookup is not None:
                             return str(row.event_id), doc, state
                         sources.append((doc, state))

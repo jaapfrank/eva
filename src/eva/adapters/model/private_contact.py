@@ -122,6 +122,8 @@ def response_cue(scene: str, recent: tuple[RecentConversationMessage, ...], *, s
             "is geen bewijs van een deadline, deelname, aflevering of afgerond werk. Een agenda kan onvolledig zijn. "
             "Lees board_dates als afspraken en planned_reminders als herinneringen. Volg wat de ander nu bedoelt. Alleen als first_in_recent_today "
             "waar is mag je bij een begroeting op één echt plan uit het eigen gesprek of gezinsbord terugkomen. "
+            "earlier_on_topic is een eerdere uitspraak van deze persoon. Lees vandaag of morgen vanaf "
+            "de datum bij die uitspraak. Volg latere correcties. "
             "Een afspraak onthouden is geen automatisering. Zeg alleen dat een vaste actie actief is "
             "als een opgeslagen, uitvoerbare regel is bevestigd. "
             "Houd rekening met de datum en latere correcties. Vraag geen dingen die je al weet. "

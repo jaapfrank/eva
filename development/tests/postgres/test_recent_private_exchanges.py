@@ -187,3 +187,30 @@ def test_evening_reply_reaches_morning_initiative_after_dream(selected_private_c
     f.outbox.erase_content(principal_sha256=hashlib.sha256(principal.encode()).hexdigest(),
         document_id=doc.document_id, operation_sha256="cd"*32, erased_at=NOW)
     assert not private_initiative_day_context_current(runtime, view, now=NOW)
+
+
+def test_topic_terms_match_only_verified_private_user_text_before_limit(selected_private_case):
+    case = selected_private_case
+    seed(case, "oude groep", seconds=90, conversation="telegram:-101",
+         ingress_changes={"text": "Ik eet mee"})
+    correct = seed(case, "correctie", seconds=80, content="Gebruiker (directe bron): Ik eet toch thuis.",
+                   ingress_changes={"text": "Ik eet toch thuis."})
+    seed(case, "uitgesloten", seconds=70, project="geen", ingress_changes={"text": "samen eten"})
+    for n in range(5):
+        seed(case, "ander" + str(n), seconds=10 + n)
+    result = case.reader.recent_private_exchanges(now=NOW, limit=1, terms=("eten", "eet"))
+    assert [doc.document_id for doc, state in result] == [correct.document_id]
+    assert not case.reader.recent_private_exchanges(now=NOW, terms=("mee",))
+    with pytest.raises(ValueError):
+        case.reader.recent_private_exchanges(now=NOW, terms=("eet | project",))
+    from types import SimpleNamespace
+    from eva.bootstrap.family_life import _related
+    runtime = SimpleNamespace(private_person_memory_sources=lambda p: case.reader)
+    meal = {"terms": ["eet", "eten", "in"]}
+    match = _related(runtime, NOW, meal, str(case.owner))
+    assert match and match["text"] == "Gebruiker (directe bron): Ik eet toch thuis."
+    long = "Ik eet vanavond mee. " + "En verder. " * 56 + "Ik eet toch niet mee."
+    seed(case, "lang", seconds=3, content="Gebruiker (directe bron): " + long, ingress_changes={"text": long})
+    assert _related(runtime, NOW, meal, str(case.owner)) is None
+    seed(case, "verschil", seconds=2, ingress_changes={"text": "Wij eten thuis."})
+    assert _related(runtime, NOW, meal, str(case.owner)) is None

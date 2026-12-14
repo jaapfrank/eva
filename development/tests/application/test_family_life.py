@@ -235,3 +235,110 @@ def test_later_forbids_immediate_contact_and_has_a_stable_review(family_day):
         "next_attention": {"at": "2026-12-14T15:00:00Z", "reason": "Later", "source_event_id": None}}
     assert allowed_followup(choice, True, context=ctx)
     assert not allowed_followup(choice, True, context=ctx, revisit=True)
+
+
+def test_meal_after_other_chats_rechecks_private_statement_and_reply(family_day, monkeypatch):
+    from dataclasses import replace
+    state = family_day
+    path = state.root / "preferences.json"
+    cfg = json.loads(path.read_bytes())
+    cfg["openings"][0]["terms"] = ["eten", "eet"]
+    path.write_text(json.dumps(cfg))
+    state.sources = [{"principal_id": "B", "document_id": str(i), "content_sha256": str(i),
+        "occurred_at": f"2026-12-14T1{3-i}:00:00Z", "text": "Ander onderwerp", "truncated": False,
+        "source_ref": str(i), "evidence_ref": "reply"} for i in range(3)]
+    meal = dict(state.sources[-1], text="Ik eet alleen", document_id="4",
+                occurred_at="2026-12-14T08:00:00Z", content_sha256="meal")
+    matched = [meal]
+    reply = SimpleNamespace(text="Dan voor één", generated_at="2026-12-14T08:01:00Z", text_sha256="original")
+
+    def read(r, now, terms=(), principal=None):
+        if terms:
+            assert terms == ("eten", "eet") and principal == "B"
+        return {"available": True, "sources": matched if terms else state.sources,
+                "is_execution_permission": False}
+
+    monkeypatch.setattr(family, "private_initiative_day_context", read)
+    monkeypatch.setattr(family, "private_day_exchange_reply",
+                        lambda r, item, now: reply if item == meal else None)
+    reader = family.FamilyMoments("B", lambda: state)
+    reader.refresh(NOW)
+    key, = reader.bindings(NOW)
+    ctx = reader.context(key, NOW, live=True)
+    assert ctx and not ctx["is_execution_permission"]
+    assert [s["document_id"] for s in ctx["sources"]] == ["0", "1", "4"]
+    assert ctx["sources"][-1]["reply_text"] == reply.text and "alleen" not in str(key)
+    state.delivery = NOW, "Pasta?", {"private_family_source": key}
+    assert "Pasta?" in str(family.with_family_context(state, chat(), ()))
+    question = replace(chat(), text="Wat eten we?")
+    assert "Ik eet alleen" in str(family.with_family_context(state, question, ()))
+    assert "Ik eet alleen" not in str(family.with_family_context(state, replace(chat("A"), text=question.text), ()))
+    assert "Ik eet alleen" not in str(family.with_family_context(state, chat(), ()))
+    reply.text_sha256 = "edited"
+    assert "Pasta?" not in str(family.with_family_context(state, chat(), ()))
+    state.delivery = None
+    assert reader.context(key, NOW, live=True) is None
+    reply.text_sha256 = "original"
+    matched[:] = [dict(meal, text="We eten samen", content_sha256="corrected")]
+    assert "We eten samen" in str(family.with_family_context(state, question, ()))
+    assert reader.context(key, NOW, live=True) is None
+    matched.clear()
+    assert reader.context(key, NOW, live=True) is None
+    assert "Ik eet alleen" not in str(family.with_family_context(state, question, ()))
+
+
+def test_morning_topic_shares_three_source_budget(family_day, monkeypatch):
+    from dataclasses import replace
+    state = family_day
+    path = state.root / "preferences.json"
+    cfg = json.loads(path.read_bytes())
+    cfg["openings"][0]["terms"] = ["eten"]
+    path.write_text(json.dumps(cfg))
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.replace(hour=7)
+
+    monkeypatch.setattr(family, "datetime", Clock)
+    docs = [SimpleNamespace(document_id=str(n), occurred_at=f"2026-12-13T{21-n}:00:00Z",
+                           content=f"Bron {n}") for n in range(4)]
+    state.private_person_memory_sources = lambda p: SimpleNamespace(
+        recent_private_exchanges=lambda **kw: [(d, None) for d in docs[:3]])
+    question = replace(chat(), text="Wat eten we?", occurred_at="2026-12-14T07:00:00Z")
+    for doc in (docs[0], docs[-1]):
+        match = dict(text=doc.content, truncated=False, occurred_at=doc.occurred_at, document_id=doc.document_id)
+        monkeypatch.setattr(family, "_related", lambda *args: match)
+        text = family.with_family_context(state, question, ())[0].text
+        assert text.count(doc.content) == 1 and text.count("Bron ") == 3
+    monkeypatch.setattr(family, "_related", lambda *args: None)
+    docs[0].content = "Ik eet mee " * 60 + "Toch niet"
+    assert "Ik eet mee" not in family.with_family_context(state, question, ())[0].text
+    state.sources = [dict(match, principal_id="B", content_sha256="long",
+                          truncated=True, text=docs[0].content[:512])]
+    monkeypatch.setattr(family, "private_day_exchange_reply", lambda *args, **kw: None)
+    (_, ctx), = family._read(state, "B", NOW)
+    assert ctx["sources"][0]["truncated"] and "Ik eet mee" not in str(ctx)
+
+
+def test_later_keeps_valid_older_topic_after_other_chats(family_day, monkeypatch):
+    state = family_day
+    path = state.root / "preferences.json"
+    cfg = json.loads(path.read_bytes())
+    cfg["openings"][0].update(terms=["eten"], needs_exchange=True)
+    path.write_text(json.dumps(cfg))
+    state.sources = [{"principal_id": "B", "document_id": str(i), "content_sha256": str(i),
+        "occurred_at": f"2026-12-13T{21-i}:00:00Z", "text": "Bron", "truncated": False} for i in range(3)]
+    meal = dict(state.sources[-1], text="Eten", document_id="4", occurred_at="2026-12-13T18:00:00Z")
+    monkeypatch.setattr(family, "_related", lambda *args: meal)
+    monkeypatch.setattr(family, "private_day_exchange_reply", lambda *args, **kw: None)
+    (key, _), = family._read(state, "B", NOW)
+    state._private_followup_store.family_responses = lambda owner, alias, topics, now: {
+        topics[0]: (NOW, "later", key, "a"*64)}
+    state.sources = [dict(state.sources[0], document_id="later", text="later",
+                          occurred_at="2026-12-14T11:00:00Z"), *state.sources[:2]]
+    (followup, _), = family._read(state, "B", NOW)
+    assert followup["deferred"] and followup["sources"] != key["sources"]
+    assert followup["sources"][-1] == key["sources"][-1]
+    monkeypatch.setattr(family, "_related", lambda *args: None)
+    assert not family._read(state, "B", NOW)

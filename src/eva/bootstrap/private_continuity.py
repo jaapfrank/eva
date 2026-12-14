@@ -146,12 +146,14 @@ def _exchange_content(runtime, doc, *, before=None, before_exclusive=False, maxi
     return user + label + _fragment(reply.text, maximum-len(user)-len(label))
 
 
-def private_initiative_day_context(runtime, *, now):
+def private_initiative_day_context(runtime, *, now, terms=(), principal=None):
     """Reuse current authorized day sources before dream consolidation, no retain."""
     from hashlib import sha256
     from eva.contracts.canonical_json import canonical_json_bytes
     try:
-        found = runtime._owner_memory_sources().recent_private_exchanges(now=now, limit=3)
+        reader = runtime.private_person_memory_sources(principal) if principal else runtime._owner_memory_sources()
+        found = (reader.recent_private_exchanges(now=now, limit=1, terms=terms) if terms
+                 else reader.recent_private_exchanges(now=now, limit=3))
         sources = []
         for doc, state in found:
             raw = doc.content.encode("utf-8")

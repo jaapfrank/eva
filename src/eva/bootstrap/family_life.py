@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, UTC
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -113,6 +114,38 @@ def _source_ids(sources):
     return [canonical_sha256([s["principal_id"], s["document_id"], s["content_sha256"]]) for s in sources]
 
 
+def _related(runtime, now, option, owner):
+    configured = option.get("terms")
+    if not isinstance(configured, list):
+        return None
+    terms = tuple(t for t in configured if isinstance(t, str) and re.fullmatch(r"[a-zà-ÿ]{3,28}", t))[:24]
+    if not terms:
+        return None
+    scoped = private_initiative_day_context(runtime, now=now, terms=terms, principal=owner)
+    if not scoped.get("available"):
+        return None
+    match = next(iter(scoped["sources"]), None)
+    # A trailing correction can reverse the meaning of a long message.
+    return match if match and not match["truncated"] else None
+
+
+def _with_related(runtime, now, match, sources):
+    """Keep the latest exchange first. A relevant older statement survives size trimming."""
+    if not match or not sources:
+        return sources
+    key = _source_ids([match])[0]
+    ids = _source_ids(sources)
+    if ids[0] == key:
+        return sources
+    if key in ids:
+        match = sources[ids.index(key)]
+    else:
+        match = _pair(runtime, match, now)
+        if match is None:
+            return None
+    return [sources[0], match, *(s for s, i in zip(sources[1:], ids[1:], strict=True) if i != key)][:3]
+
+
 def _previous(runtime, member, now, turn, facts, openings):
     owner = member[1]
     store = getattr(runtime, "_private_followup_store", None)
@@ -129,12 +162,17 @@ def _previous(runtime, member, now, turn, facts, openings):
         return None
     if "private_family_source" in payload:
         ref = payload["private_family_source"]
-        if (not any(ref["scope"] == canonical_sha256([member[3], member[4], option]) for option in openings)
-                or ref["facts"] != _proof(facts, ref.get("project", False))
-                or not set(ref["sources"]) <= set(_source_ids(day["sources"]))):
+        option = next((o for o in openings if ref["scope"] == canonical_sha256([member[3], member[4], o])), None)
+        if not option or ref["facts"] != _proof(facts, ref.get("project", False)):
             return None
+        docs = dict(zip(_source_ids(day["sources"]), day["sources"], strict=True))
+        if not set(ref["sources"]) <= docs.keys():
+            related = _related(runtime, now, option, owner)
+            if related:
+                docs[_source_ids([related])[0]] = related
+            if not set(ref["sources"]) <= docs.keys():
+                return None
         if "answers" in ref:
-            docs = dict(zip(_source_ids(day["sources"]), day["sources"], strict=True))
             for key, expected in zip(ref["sources"], ref["answers"], strict=True):
                 if expected is not None:
                     reply = private_day_exchange_reply(runtime, docs[key], now=now)
@@ -180,6 +218,18 @@ def with_family_context(runtime, turn, recent):
         if prior and not any(m.text == prior.text and m.occurred_at == prior.occurred_at for m in recent):
             recent = tuple(sorted((*recent, prior), key=lambda m: m.occurred_at))
         recent = add_personal_day(runtime, member, turn, recent, facts, _local(now))
+        topic_doc = None
+        words = set(re.findall(r"[a-zà-ÿ]+", turn.text.casefold()))
+        for option in openings:
+            if not words.intersection(option.get("terms") or ()):
+                continue
+            related = _related(runtime, now, option, member[1])
+            if (related and related["occurred_at"] < turn.occurred_at
+                    and not any(m.occurred_at == related["occurred_at"] for m in recent)):
+                topic_doc = related["document_id"]
+                facts["earlier_on_topic"] = {"at": _local(parse_utc_timestamp(related["occurred_at"])).isoformat(),
+                    "text": related["text"], "partial": related["truncated"]}
+            break
         facts["local_now"] = _local(now).isoformat()
         facts["first_in_recent_today"] = not any(
             _local(parse_utc_timestamp(m.occurred_at)).date() == _local(now).date() for m in recent)
@@ -190,19 +240,35 @@ def with_family_context(runtime, turn, recent):
             before = parse_utc_timestamp(turn.occurred_at)
             fragments = []
             for doc, _ in reader.recent_private_exchanges(now=now, limit=3):
+                if topic_doc and doc.document_id == topic_doc:
+                    continue
                 when = parse_utc_timestamp(doc.occurred_at)
-                if (when < before and _local(when).date() < _local(now).date()
+                if (len(doc.content) <= 300 and when < before and _local(when).date() < _local(now).date()
                         and not any(m.occurred_at == doc.occurred_at for m in recent)):
-                    fragments.append({"at": _local(when).isoformat(), "text": doc.content[:300],
-                                      "partial": len(doc.content) > 300})
+                    fragments.append({"at": _local(when).isoformat(), "text": doc.content, "partial": False})
             if fragments:
-                facts["earlier_private"] = fragments
+                facts["earlier_private"] = fragments[:2] if topic_doc else fragments
         context = RecentConversationMessage(_ROLE, json.dumps(facts, ensure_ascii=False, separators=(",", ":")),
                                             turn.occurred_at)
         return (context, *recent[-11:])
     except Exception as exc:
         _LOG.debug("Family context unavailable: %s", type(exc).__name__)
         return recent
+
+
+def _pair(runtime, item, now):
+    if item.get("truncated"):
+        # Preserve timing, source hash and the quiet period, never a partial assertion.
+        item = {**item, "text": ""}
+    reply = private_day_exchange_reply(runtime, item, now=now)
+    if reply is not None:
+        completed = parse_utc_timestamp(reply.generated_at)
+        if completed > now - timedelta(minutes=20):
+            return None
+        if not item.get("truncated") and completed >= parse_utc_timestamp(item["occurred_at"]):
+            return {**item, "reply_text": reply.text[:280], "reply_partial": len(reply.text) > 280,
+                    "exchange_hash": exchange_hash(item, reply)}
+    return item
 
 
 def _read(runtime, owner, now) -> tuple:
@@ -224,14 +290,9 @@ def _read(runtime, owner, now) -> tuple:
     # the latest chat. Missing replies are never filled in by inference.
     paired = []
     for item in sources:
-        reply = private_day_exchange_reply(runtime, item, now=now)
-        if reply is not None:
-            completed = parse_utc_timestamp(reply.generated_at)
-            if completed > now - timedelta(minutes=20):
-                return ()
-            if completed >= parse_utc_timestamp(item["occurred_at"]):
-                item = {**item, "reply_text": reply.text[:280], "reply_partial": len(reply.text) > 280,
-                        "exchange_hash": exchange_hash(item, reply)}
+        item = _pair(runtime, item, now)
+        if item is None:
+            return ()
         paired.append(item)
     store = runtime._private_followup_store
     previous = store.delivered_contact(owner, now=now)
@@ -259,10 +320,7 @@ def _read(runtime, owner, now) -> tuple:
         if option.get("needs_exchange"):
             # A conversation already has its own first review and possible
             # revisit. Reopen only when it has crossed a local night.
-            if deferred and feedback:
-                if not set(feedback[2]["sources"]) <= set(_source_ids(sources)):
-                    continue
-            elif not sources or _local(parse_utc_timestamp(sources[0]["occurred_at"])).date() == local.date():
+            if not deferred and (not sources or _local(parse_utc_timestamp(sources[0]["occurred_at"])).date() == local.date()):
                 continue
         if (unanswered and previous and (not feedback or feedback[0] < previous[0])
                 and previous[2].get("private_family_source", {}).get("topic") == canonical_sha256(topic)):
@@ -279,20 +337,36 @@ def _read(runtime, owner, now) -> tuple:
             moment["facts"].pop("board_dates", None)
         else:
             moment["facts"].pop("project", None)
-        context = {**day, "sources": list(paired), "family_moment": moment}
+        match = _related(runtime, now, option, owner)
+        selected = _with_related(runtime, now, match, paired)
+        if selected is None:
+            continue
+        context = {**day, "sources": list(selected), "family_moment": moment}
         while len(canonical_json_bytes(context)) > 4096:
             context["truncated"] = True
-            if len(context["sources"]) > 1:
+            if len(context["sources"]) > (2 if selected is not paired else 1):
                 context["sources"].pop()
             elif len(moment["facts"].get("board_dates", ())) > 1:
                 moment["facts"]["board_dates"] = moment["facts"]["board_dates"][:-1]
             elif moment["facts"].get("board"):
                 moment["facts"]["board"].popitem()
+            elif len(context["sources"]) > 1:
+                context["sources"].pop()
             else:
                 break
         if len(canonical_json_bytes(context)) > 4096:
             continue
+        context["sources"].sort(key=lambda s: s["occurred_at"], reverse=True)
         refs = _source_ids(context["sources"])
+        if option.get("needs_exchange") and deferred and feedback:
+            # A later reply may displace incidental exchanges. Require the exact
+            # topic source to remain present in both independently checked views.
+            prior_ids = set(feedback[2]["sources"])
+            if option.get("terms"):
+                if not match or _source_ids([match])[0] not in prior_ids.intersection(refs):
+                    continue
+            elif not prior_ids <= set(refs):
+                continue
         # New evidence can lead to contact again. A clock tick, a restart or
         # crossing midnight cannot on its own keep reviving an old idea.
         trigger = refs[0] if refs and not project else ""
