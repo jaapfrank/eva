@@ -24,7 +24,7 @@ def school(tmp_path, monkeypatch):
     monkeypatch.setattr(family_life, "_member", lambda *args: member)
     data = {"sections": ["work", "grades", "lessons"],
             "lessons": [{"when": "morgen 09.30", "subject": "Frans"}],
-            "work": [{"subject": "Engels", "kind": "Toets", "detail": "Unit 1", "when": "14 december"}],
+            "work": [{"subject": "Engels", "kind": "Toets", "detail": "Unit 1", "when": "vandaag"}],
             "grades": [{"subject": "Rekenen", "result": "7,3", "weight": "2", "average": "7,9"}]}
     now = datetime.now(UTC).replace(microsecond=0)
     source.publish(tmp_path, cfg, data, now)
@@ -229,3 +229,100 @@ def test_results_all_pages_complete_and_separate_subjects(school):
     assert len(command) < 32 and " " not in command and "taal" not in command
     for cmd in (command.replace(command.split("_")[1], str(n), 1) for n in (0, 99)):
         assert "pagina bestaat niet" in school_day.overview(doc, cmd)
+
+
+def test_private_school_day_prioritizes_upcoming_and_keeps_raw_report(school):
+    cfg, data, member, _ = school
+    now = datetime(2026, 12, 14, 8, 10, tzinfo=UTC)
+    data["lessons"] = [
+        {"subject": "Al geweest", "when": "14 december 08:15 - 09:00"},
+        {"subject": "Later", "when": "morgen 09:00"},
+        {"subject": "Nog onduidelijk", "when": "week 50"},
+        {"subject": "Straks", "when": "ma 14 dec. 09.30"}]
+    data["work"] = [dict(data["work"][0], kind="Huiswerk", detail=f"Opdracht {i}") for i in range(12)]
+    data["work"] += [dict(data["work"][0], when="16-12-2026", kind="Toets", detail="Werkwoorden"),
+                     dict(data["work"][0], when="13-12-2026", kind="Toets", detail="Eerdere toets")]
+    source.publish(member[0], cfg, data, now)
+    facts = school_day.day_facts(member, now)
+    assert facts and [r["subject"] for r in facts["lessons"]] == ["Straks", "Later", "Nog onduidelijk"]
+    assert facts["lessons"][-1]["date_unverified"]
+    assert len(facts["work"]) == 8 and facts["work"][-1]["detail"] == "Werkwoorden"
+    assert "Eerdere toets" not in str(facts) and "7,3" not in str(facts)
+    doc = school_day.snapshot(member, now)
+    summary = school_day.overview(doc, "/school", now=now)
+    assert "Werkwoorden" in summary and "week 50 (?)" in summary
+    assert "Al geweest" not in summary and "Eerdere toets" not in summary
+    assert "Al geweest" in school_day.overview(doc, "/rooster", now=now)
+    assert "Eerdere toets" in school_day.overview(doc, "/huiswerk", now=now)
+
+
+def test_school_dates_use_local_check_day_even_after_midnight(school):
+    cfg, data, member, _ = school
+    checked = datetime(2026, 12, 31, 22, 30, tzinfo=UTC)
+    later = checked + timedelta(hours=1)
+    data["lessons"] = [{"when": when, "subject": when} for when in [
+        "vandaag", "morgen 08:30", "1 januari 08:15", "2027-01-02", "31 december", "ma 1 jan 2027",
+        "31 februari", "12 maart"]]
+    source.publish(member[0], cfg, data, checked)
+    facts = school_day.day_facts(member, later)
+    assert facts and [r["when"] for r in facts["lessons"][:3]] == ["1 januari 08:15", "morgen 08:30", "2027-01-02"]
+    assert all(r["date_unverified"] for r in facts["lessons"][3:]) and len(facts["lessons"]) == 6
+    assert "vandaag" not in str(facts) and "31 december" not in str(facts)
+    for command in ("/school", "/rooster"):
+        out = school_day.overview(school_day.snapshot(member, later), command, now=later)
+        assert "01-01-2027 08:30" in out and "morgen 08:30  ·" not in out
+
+
+def test_reopen_after_login_refreshes_on_next_tick_even_between_two_ticks(school, monkeypatch):
+    from eva.application.household_head_settings import HouseholdHeadSettings
+    from types import SimpleNamespace
+    import os
+    cfg, data, member, now = school
+    root = member[0]
+    rows = [{"status": "active", "role": "gezin", "principal_id": member[1],
+             "principal_binding_id": member[4], "display_name": member[2]}]
+    monkeypatch.setattr(HouseholdHeadSettings, "status", lambda *a, **k: {"members": rows})
+    calls = []
+    monkeypatch.setattr(school_day, "_run_reader", calls.append)
+    monkeypatch.setattr("threading.Thread", lambda target, args, **kw: SimpleNamespace(start=lambda: target(*args)))
+    tick = school_day.school_hook(root)
+    noon = now.replace(hour=12)
+    tick(noon)
+    lock = root / "profile" / "SingletonLock"
+    lock.symlink_to("busy")
+    tick(noon + timedelta(minutes=1))
+    assert calls == [cfg] and school_day.snapshot(member, now) == {}
+    lock.unlink()
+    tick(noon + timedelta(minutes=2))
+    assert calls == [cfg, cfg]
+    marker = root / "login-started"
+    marker.touch()
+    stamp = (root / "school.json").stat().st_mtime_ns + 1000000000
+    os.utime(marker, ns=(stamp, stamp))
+    assert school_day.snapshot(member, now) == {}
+    # A previous read finishing after a new login must not reactivate the old snapshot.
+    source.publish(root, cfg, data, now)
+    assert school_day.snapshot(member, now) == {}
+    source.publish(root, {**cfg, "login": source.login_generation(root)}, data, now)
+    assert school_day.snapshot(member, now)
+    guest = True
+    monkeypatch.setattr("eva.bootstrap.private_followup.guest_present", lambda: guest)
+    # The hook captured its dependency at setup. Rebuild to emulate restarting during login.
+    tick = school_day.school_hook(root)
+    tick(noon + timedelta(minutes=3))
+    assert calls == [cfg, cfg]
+    guest = False
+    import fcntl
+    with (root / "reader.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        tick(noon + timedelta(minutes=4))
+        assert calls == [cfg, cfg]
+    tick(noon + timedelta(minutes=5))
+    tick(noon + timedelta(minutes=6))
+    assert calls == [cfg, cfg, cfg]
+    marker.touch()
+    tick(noon + timedelta(minutes=7))
+    assert len(calls) == 4
+    rows.clear()
+    tick(noon + timedelta(minutes=55))
+    assert len(calls) == 4 and b"Rekenen" not in (root / "school.json").read_bytes()

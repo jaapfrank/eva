@@ -36,12 +36,22 @@ def valid_snapshot(doc):
     return True
 
 
+def login_generation(directory):
+    marker = directory / "login-started"
+    if marker.is_symlink():
+        raise ValueError("invalid login marker")
+    if marker.exists():
+        stat = marker.stat()
+        return f"{stat.st_ino}-{stat.st_mtime_ns}"
+    return None
+
+
 def publish(directory, cfg, result, now):
     """Replace even on failure. Never carry a grade or deadline into an unchecked snapshot."""
     data = {"source": "Somtoday", "checked_at": now.astimezone(UTC).isoformat(),
             **{k: cfg[k] for k in ("principal", "binding", "student")}}
     if valid_snapshot(result):
-        data.update(status="ok", sections=result["sections"])
+        data.update(status="ok", sections=result["sections"], login=cfg.get("login"))
         data.update({name: result[name] for name in result["sections"]})
     else:
         data["status"] = "unavailable"
@@ -169,6 +179,7 @@ def refresh(cfg):
     sync_playwright = import_module("playwright.sync_api").sync_playwright
 
     root = Path(cfg["directory"])
+    cfg = {**cfg, "login": login_generation(root)}
     profile = root / "profile"
     if not profile.is_dir() or profile.is_symlink() or (profile / "SingletonLock").is_symlink():
         publish(root, cfg, {}, datetime.now(UTC))

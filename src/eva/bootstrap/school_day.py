@@ -38,7 +38,10 @@ def snapshot(member, now):
         path = root / "school.json"
         if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077 or path.stat().st_size > 131072:
             return {}
+        from eva.adapters.connectors.somtoday import login_generation
         doc = json.loads(path.read_bytes())
+        if doc.get("login") != login_generation(root):
+            return {}
         if (doc.get("source") != "Somtoday" or doc.get("status") != "ok"
                 or any(doc.get(k) != cfg[k] for k in ("principal", "binding", "student"))):
             return {}
@@ -51,15 +54,85 @@ def snapshot(member, now):
         return None
 
 
+_ZONE = ZoneInfo("Europe/Amsterdam")
+_MONTHS = "januari februari maart april mei juni juli augustus september oktober november december".split()
+_DAYS = "maandag dinsdag woensdag donderdag vrijdag zaterdag zondag".split()
+
+
+def _school_time(raw, checked):
+    """Sort only recognizable portal dates. Never rewrite a displayed date."""
+    day = checked.date()
+    text = " ".join(raw.casefold().split())
+    hour = minute = None
+    clock = re.search(r"\s([01]?[0-9]|2[0-3])[:.]([0-5][0-9])(?:\s*[-–]\s*(?:[01]?[0-9]|2[0-3])[:.][0-5][0-9])?$", text)
+    if clock:
+        text = text[:clock.start()]
+        hour, minute = map(int, clock.groups())
+    weekday, _, rest = text.partition(" ")
+    label = weekday.rstrip(".,")
+    expected = next((i for i, d in enumerate(_DAYS) if label in (d, d[:2])), None)
+    if expected is not None:
+        text = rest
+    try:
+        if text in ("vandaag", "morgen", "overmorgen"):
+            date = day + timedelta(days=("vandaag", "morgen", "overmorgen").index(text))
+        elif re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+            date = datetime.strptime(text, "%Y-%m-%d").date()
+        else:
+            match = re.fullmatch(r"([0-9]{1,2})[-/ ]([a-z]+\.?|[0-9]{1,2})(?:[-/ ]([0-9]{4}))?", text)
+            if not match:
+                return None
+            dd, mm, yyyy = match.groups()
+            month = int(mm) if mm.isdigit() else next(
+                (i for i, m in enumerate(_MONTHS, 1) if mm.rstrip(".") in (m, m[:3])), 0)
+            year = int(yyyy) if yyyy else day.year + (day.month == 12 and month == 1) - (day.month == 1 and month == 12)
+            date = day.replace(year=year, month=month, day=int(dd))
+            if not yyyy and abs((date - day).days) > 31:
+                return None
+        if expected is not None and date.weekday() != expected:
+            return None
+        return date, None if hour is None or minute is None else hour * 60 + minute
+    except (ValueError, OverflowError):
+        return None
+
+
+def _upcoming(rows, checked, now, limit, *, tests=False):
+    """Prioritize known upcoming entries. Unknown dates remain available in the full report."""
+    dated, unknown = [], []
+    for row in rows:
+        parsed = _school_time(row["when"], checked)
+        if not parsed:
+            unknown.append({**row, "date_unverified": True})
+            continue
+        day, start = parsed
+        if day < now.date() or (day == now.date() and start is not None and start < now.hour * 60 + now.minute):
+            continue
+        key = (day, start if start is not None else 1440)
+        dated.append((key, row))
+    dated.sort(key=lambda pair: pair[0])
+    selected = [row for _, row in dated[:limit]]
+    if tests and len(dated) > limit:
+        def is_test(row):
+            return bool(re.search(r"\b(toets|proefwerk|overhoring|so|pw|tentamen|examen)\b", row["kind"], re.I))
+        if not any(map(is_test, selected)):
+            test = next((row for _, row in dated[limit:] if is_test(row)), None)
+            if test:
+                selected[-1] = test
+    return (selected + unknown)[:limit]
+
+
 def day_facts(member, now):
     doc = snapshot(member, now)
     if doc is None:
         return None
     if not doc:
         return {"source": "Somtoday", "current": False}
-    return {"source": "Somtoday", "current": True, "at": doc["checked_at"],
-            "sections": doc["sections"], "lessons": doc.get("lessons", [])[:6],
-            "work": doc.get("work", [])[:8], "private_overview": "/school",
+    checked = datetime.fromisoformat(doc["checked_at"]).astimezone(_ZONE)
+    local = now.astimezone(_ZONE)
+    return {"source": "Somtoday", "current": True, "at": checked.isoformat(),
+            "sections": doc["sections"], "lessons": _upcoming(doc.get("lessons", []), checked, local, 6),
+            "work": _upcoming(doc.get("work", []), checked, local, 8, tests=True),
+            "private_overview": "/school",
             "personal_results": "/cijfers"}
 
 
@@ -148,7 +221,19 @@ def _results(doc, heading, page, subject, stamp, index):
     return "\n".join(lines)
 
 
-def overview(doc, command):
+def _visible_date(row, checked, local):
+    raw = row["when"]
+    if row.get("date_unverified"):
+        return raw + " (?)"
+    if local.date() != checked.date() and re.search(r"\b(vandaag|morgen|overmorgen)\b", raw, re.I):
+        parsed = _school_time(raw, checked)
+        if not parsed:
+            return raw + " (?)"
+        return re.sub(r"\b(vandaag|morgen|overmorgen)\b", parsed[0].strftime("%d-%m-%Y"), raw, flags=re.I)
+    return raw
+
+
+def overview(doc, command, *, now=None):
     """Dates, weights and official results belong to the source. Never invent a mean."""
     if not doc:
         return ("Ik heb nu geen actueel schooloverzicht. Controleer of de aparte Somtoday-sessie "
@@ -158,29 +243,38 @@ def overview(doc, command):
     request = _grade_request(command)
     if request:
         return _results(doc, lines[0], *request)
+    local = now.astimezone(_ZONE) if now is not None else when
     partial = False
     if command in {"/school", "/rooster"}:
         lines += ["", "ROOSTER"]
         lessons = doc.get("lessons", [])
         limit = 20 if command == "/rooster" else 6
         partial |= len(lessons) > limit
-        for row in lessons[:limit]:
-            lines.append("  ·  ".join(x for x in (row["when"], row["subject"], row.get("room")) if x))
+        shown = _upcoming(lessons, when, local, limit) if command == "/school" else lessons[:limit]
+        for row in shown:
+            date = _visible_date(row, when, local)
+            lines.append("  ·  ".join(x for x in (date, row["subject"], row.get("room")) if x))
         if "lessons" not in doc["sections"]:
             lines.append("Het rooster is niet beschikbaar.")
         elif not lessons:
             lines.append("Geen lessen zichtbaar in de opgehaalde periode.")
+        elif not shown:
+            lines.append("Geen komende lessen gevonden. Bekijk /rooster voor de gelezen regels.")
     if command in {"/school", "/huiswerk"}:
         lines += ["", "TOETSEN EN HUISWERK"]
         work = doc.get("work", [])
         limit = 16 if command == "/huiswerk" else 5
         partial |= len(work) > limit
-        for row in work[:limit]:
-            lines.append(f'{row["when"]}  ·  {row["subject"]}  ·  {row["kind"]}\n{row["detail"]}')
+        shown = _upcoming(work, when, local, limit, tests=True) if command == "/school" else work[:limit]
+        for row in shown:
+            date = _visible_date(row, when, local)
+            lines.append(f'{date}  ·  {row["subject"]}  ·  {row["kind"]}\n{row["detail"]}')
         if "work" not in doc["sections"]:
             lines.append("Ik kon het schoolwerk niet controleren.")
         elif not work:
             lines.append("Geen opdrachten zichtbaar in de opgehaalde periode.")
+        elif not shown:
+            lines.append("Ik zie alleen eerdere data. Kijk bij /huiswerk wat er nog openstaat.")
     if command == "/school":
         lines += ["", "RESULTATEN PER VAK"]
         grades = doc.get("grades", [])
@@ -199,7 +293,7 @@ def overview(doc, command):
             lines.append("Ik kon de cijfers niet controleren.")
         elif not grades:
             lines.append("Geen resultaten zichtbaar bij de laatste controle.")
-    while len("\n".join(lines)) > 3600:
+    while len("\n".join(lines).encode("utf-16-le")) > 7200:
         lines.pop()
         partial = True
     if partial:
@@ -229,7 +323,7 @@ def private_report(runtime, turn):
                     if (request and "cijfers" not in command
                             and not any(r["subject"].casefold() == request[1] for r in doc.get("grades", []))):
                         return None
-                    return overview(doc, command)
+                    return overview(doc, command, now=now)
     except (ArithmeticError, KeyError, AttributeError, ValueError, TypeError, OSError):
         pass
     if not command.startswith("/") and "cijfers" not in command:
@@ -256,12 +350,13 @@ def school_hook(settings_dir):
     from threading import Lock, Thread
     from eva.application.household_head_settings import HouseholdHeadSettings
     from eva.bootstrap.private_followup import guest_present
-    from eva.adapters.connectors.somtoday import publish
+    from eva.adapters.connectors.somtoday import login_generation, publish
 
     lock = Lock()
-    due = None
+    due = last_login = None
 
     def work(cfg, now):
+        nonlocal due
         try:
             rows = HouseholdHeadSettings(settings_dir).status(now=now)["members"]
             def matches(m):
@@ -271,8 +366,24 @@ def school_hook(settings_dir):
                         and m.get("display_name", "").strip().casefold() == cfg["student"].casefold())
             if sum(matches(m) for m in rows) != 1:
                 publish(Path(cfg["directory"]), cfg, {}, now)
-            elif not guest_present():
-                _run_reader(cfg)
+            elif guest_present():
+                due = None
+            else:
+                import fcntl
+                root = Path(cfg["directory"])
+                fd = os.open(root / "reader.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "r+") as handle:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        due = None
+                        return
+                    if ((root / "profile" / "SingletonLock").is_symlink()
+                            or last_login != login_generation(root) or school_config() != cfg):
+                        due = None
+                        return
+                    _run_reader(cfg)
+                    due = now + timedelta(minutes=45)
         except Exception:
             try:
                 publish(Path(cfg["directory"]), cfg, {}, now)
@@ -282,20 +393,31 @@ def school_hook(settings_dir):
             lock.release()
 
     def tick(now):
-        nonlocal due
-        if due is not None and now < due:
-            return
-        due = now + timedelta(minutes=5)
+        nonlocal due, last_login
         try:
             cfg = school_config()
             if not cfg or cfg.get("sync") is not True:
                 return
             local = now.astimezone(ZoneInfo("Europe/Amsterdam"))
-            if not 6 <= local.hour < 22 or not lock.acquire(blocking=False):
+            if not 6 <= local.hour < 22 or lock.locked():
+                return
+            root = Path(cfg["directory"])
+            if not root.is_absolute() or root.is_symlink() or root.stat().st_mode & 0o077:
+                return
+            login = login_generation(root)
+            if (root / "profile" / "SingletonLock").is_symlink():
+                # An interactive login owns the profile. Do not start a browser
+                # or count this as a completed 45 minute refresh.
+                due = None
+                return
+            if due is not None and now < due and login == last_login:
+                return
+            if not lock.acquire(blocking=False):
                 return
             try:
+                last_login = login
+                due = now + timedelta(minutes=5)
                 Thread(target=work, args=(cfg, now), daemon=True, name="eva-school").start()
-                due = now + timedelta(minutes=45)
             except Exception:
                 lock.release()
                 raise

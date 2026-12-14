@@ -39,7 +39,18 @@ momentopname staat in `school.json` met modus 0600 buiten Git. Bij een mislukte
 lezing vervangt een onbeschikbaarheidsmelding de gegevens.
 
 De bestaande heartbeat controleert overdag tussen 06.00 en 22.00 uur in Nederland
-eens per 45 minuten. Een open profiel, gastenmodus, ontbrekende identiteit,
+eens per 45 minuten. De lokale login maakt de vorige weergave meteen ongeldig.
+Sluit na het inloggen het aparte venster. Een open venster verbruikt geen
+verversbeurt. De eerstvolgende huiscontrole na het sluiten kan overdag
+opnieuw lezen. De toegang tot de school bepaalt hoelang de sessie geldig blijft.
+
+Het korte overzicht geeft komende lessen en werk voorrang. Een komende toets
+blijft waar mogelijk zichtbaar, ook bij een lange lijst opdrachten. Een vraagteken
+achter een datum betekent dat Eva die niet kon plaatsen. De volgorde in
+`/rooster` en `/huiswerk` blijft die van de bron. Een verstreken datum zegt niets
+over de voltooiing van een opdracht.
+
+Een open profiel, gastenmodus, ontbrekende identiteit,
 verlopen momentopname of onduidelijke leerlingselectie blokkeert de weergave.
 De lezer gebruikt zichtbare, gelabelde tabellen en vereist één exacte
 leerlingselectie. De echte school moet deze weergave aanbieden. Een geslaagde
