@@ -605,3 +605,57 @@ test('cancellation and rejected STT authorization cannot forward any audio', asy
     assert.deepEqual(io.swaps,[]);
   }
 });
+
+// The UniFi WebView uses ScriptProcessor at the hardware rate, not the worklet.
+function displayFixture(rate = 48000, display = true) {
+  const submitted = [], window = display ? {EvaDisplayNative:{}} : {};
+  vm.runInNewContext(sentinel, {window, btoa: data => Buffer.from(data, 'binary').toString('base64')});
+  const ctx = {sampleRate:rate, createMediaStreamSource:graphNode, createBiquadFilter:graphNode,
+    createGain:graphNode, createScriptProcessor:graphNode};
+  let paused = false;
+  return window.createEvaWakeSentinel({
+    ctx, stream:{}, legacyProcessor:true, isPaused: () => paused,
+    onPrefix: () => submitted.push('prefix'),
+    onUtterance: (b64, sr) => {
+      assert.equal(sr, 16000);
+      submitted.push(Buffer.from(b64, 'base64'));
+    },
+  }).then(({proc}) => ({
+    submitted,
+    pause(value) { paused = value; },
+    feed(count, level) {
+      const pcm = synth(rate, count / 50, level);
+      for (let i=0; i<pcm.length; i+=2048)
+        proc.onaudioprocess({inputBuffer:{getChannelData: () => pcm.subarray(i, i + 2048)}});
+    }
+  }));
+}
+
+for (const rate of [16000, 48000]) {
+  test('quiet display passes two soft syllables with original pre-roll at ' + rate, async () => {
+    const {feed, submitted} = await displayFixture(rate);
+    feed(200,.001); feed(10,.014); feed(2,.003); feed(10,.013); feed(26,0);
+    assert.equal(submitted.length,1);
+    assert.equal(submitted[0].length,(20+22+24)*640);
+    const samples = new Int16Array(submitted[0].buffer,submitted[0].byteOffset,submitted[0].length/2);
+    assert.ok(Math.max(...samples.subarray(6400,9600)) > 320);
+  });
+}
+
+test('steady fan, transient, isolated soft plateau and higher room floor do not reach verifier', async () => {
+  const {feed, submitted} = await displayFixture();
+  feed(200,.001); feed(1,.007); feed(1,.011); feed(280,.007); feed(60,0);
+  feed(200,.001); feed(10,.014); feed(30,0);
+  feed(200,.006); feed(12,.014); feed(5,.006); feed(12,.014); feed(25,0);
+  assert.deepEqual(submitted,[]);
+});
+
+test('a pause separates soft syllables and ordinary browser wake keeps its threshold', async () => {
+  for (const display of [true,false]) {
+    const {feed,pause,submitted} = await displayFixture(48000,display);
+    feed(200,.001); feed(10,.014);
+    pause(display); feed(4,.003); pause(false);
+    feed(12,.013); feed(26,0);
+    assert.deepEqual(submitted,[]);
+  }
+});

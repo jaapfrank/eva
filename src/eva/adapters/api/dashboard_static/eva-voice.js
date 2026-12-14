@@ -42,9 +42,7 @@
     const zeroGain = ctx.createGain();
     zeroGain.gain.value = 0;
 
-    // 20 ms frames @ 16 kHz (320 samples/frame):
-    // - 300 ms end-of-speech cutoff (~15 silent frames; fast wake without splitting "Hey Eva")
-    // - 2.5s max pre-roll ring buffer (keep last 400 ms pre-speech on utterance start, max 5s utterance)
+    // 20 ms frames. Keep 400 ms before onset and at most 5 s per local check.
     const PCM_RATE = 16000;
     const FRAME_MS = 20;
     const display = Boolean(window.EvaDisplayNative);
@@ -55,10 +53,8 @@
 
     let inSpeech = false;
     let speechChunks = [], leadFrames = 0, prefixChecked = false;
-    let speechSamples = 0;
-    let speechActiveMs = 0;
-    let silenceMs = 0;
-    let noiseFloor = 0.008;
+    let speechSamples = 0, speechActiveMs = 0, silenceMs = 0;
+    let noiseFloor = 0.008, softStart = false, firstPeak = 0, trough = 0, varied = false;
     const ring = [];
     let ringSamples = 0;
 
@@ -87,56 +83,64 @@
       ringSamples = 0;
     }
 
-    function discardPausedAudio() {
-      inSpeech = false;
+    function resetCandidate() {
+      inSpeech = softStart = varied = false;
       speechChunks = [];
-      speechSamples = 0;
-      speechActiveMs = 0;
-      silenceMs = 0;
+      speechSamples = speechActiveMs = silenceMs = 0;
       clearRing();
     }
 
     function handleFrame(pcm16, rms, frameMs) {
       if (isPaused() || opts.onFrame?.(pcm16, rms)) {
-        discardPausedAudio();
+        resetCandidate();
         return;
       }
-      if (!inSpeech) {
-        // Track steady room hum slowly so fan/AC never false-triggers
-        noiseFloor = noiseFloor * 0.985 + Math.min(rms, 0.06) * 0.015;
-      }
-      // Android sometimes attenuates the second syllable. Keep the start
-      // threshold for ambient noise, then follow softer speech already in progress.
+      if (!inSpeech) noiseFloor = noiseFloor * 0.985 + Math.min(rms, 0.06) * 0.015;
+      // In a quiet room the display can hear a soft opening. Require a second
+      // rise after a dip before sending it to the local keyword detector.
+      const normal = Math.max(0.015, noiseFloor * 2.8);
+      const start = display ? Math.min(normal, Math.max(0.006, noiseFloor * 3)) : normal;
       const threshold = display && inSpeech
-        ? Math.max(0.009, noiseFloor * 1.65) : Math.max(0.015, noiseFloor * 2.8);
+        ? Math.max(softStart ? 0.004 : 0.009, noiseFloor * 1.65) : start;
+      if (inSpeech && softStart && !varied) {
+        firstPeak = Math.max(firstPeak, rms);
+        if (rms < firstPeak * 0.65) trough = Math.min(trough, rms);
+        varied = rms > normal || (rms > start && rms > trough * 1.4);
+        if (!varied && speechActiveMs >= 480 && !silenceMs && rms > threshold) {
+          noiseFloor = Math.max(noiseFloor, rms);
+          resetCandidate();
+          onSpeechState('idle');
+          return;
+        }
+      }
       if (rms > threshold) {
         if (!inSpeech) {
           inSpeech = true;
+          softStart = display && rms <= normal;
+          firstPeak = rms;
+          trough = Infinity;
+          varied = !softStart;
           const pre = takeRecentPreRoll(6400); // 400 ms lead-in so first syllable never clips
           clearRing(); // A lead-in belongs to exactly one contiguous utterance.
           prefixChecked = false;
           leadFrames = pre.chunks.length;
           speechChunks = pre.chunks;
           speechSamples = pre.total;
-          speechActiveMs = 0;
-          silenceMs = 0;
           onSpeechState('speech');
         }
         silenceMs = 0;
         speechActiveMs += frameMs;
-        speechChunks.push(pcm16);
-        speechSamples += pcm16.length;
       } else if (inSpeech) {
         silenceMs += frameMs;
-        speechChunks.push(pcm16);
-        speechSamples += pcm16.length;
       } else {
-        pushRing(pcm16);
+        return pushRing(pcm16);
       }
+      speechChunks.push(pcm16);
+      speechSamples += pcm16.length;
 
       // Verify a prefix while the speaker continues. Keep the whole utterance
       // for a normal second pass if the prefix was ambiguous or too short.
-      if (display && opts.onPrefix && inSpeech && !prefixChecked && !silenceMs &&
+      if (display && opts.onPrefix && !prefixChecked && varied && !silenceMs &&
           speechChunks.length - leadFrames >= 52 && speechActiveMs >= 380) {
         prefixChecked = true;
         opts.onPrefix(pcm16ChunksToBase64(speechChunks, speechSamples), PCM_RATE,
@@ -146,16 +150,12 @@
       // A brief hesitation between the name and the question should not
       // send two independently decoded clips. Keep the normal cutoff for long phrases.
       const endSilence = display && speechSamples - silenceMs * 16 <= 20800 ? 480 : SILENCE_CUTOFF_MS;
-      if (inSpeech && (silenceMs >= endSilence || speechSamples >= MAX_UTTERANCE_SAMPLES)) {
+      if (silenceMs >= endSilence || speechSamples >= MAX_UTTERANCE_SAMPLES) {
         const captured = speechChunks, lastSpeech = captured.length - silenceMs / FRAME_MS;
         const total = speechSamples;
-        const activeMs = speechActiveMs;
-        inSpeech = false;
-        speechChunks = [];
-        speechSamples = 0;
-        speechActiveMs = 0;
-        silenceMs = 0;
-        if (total >= MIN_UTTERANCE_SAMPLES && activeMs >= 160) {
+        const check = varied && total >= MIN_UTTERANCE_SAMPLES && speechActiveMs >= 160;
+        resetCandidate();
+        if (check) {
           onSpeechState('checking');
           onUtterance(pcm16ChunksToBase64(captured, total), PCM_RATE, captured.slice(leadFrames, lastSpeech));
         } else {
@@ -187,7 +187,7 @@
       let windowLeft = sourceRate, weighted = 0;
       sp.onaudioprocess = (ev) => {
         if (isPaused()) {
-          discardPausedAudio();
+          resetCandidate();
           count = 0;
           sumSq = 0;
           windowLeft = sourceRate;

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const source = fs.readFileSync(path.resolve(__dirname, '../../src/eva/adapters/api/dashboard_voice_client.py'), 'utf8').split('r"""')[1].split('"""')[0];
+const source = fs.readFileSync(path.resolve(__dirname, '../../../src/eva/adapters/api/dashboard_voice_client.py'), 'utf8').split('r"""')[1].split('"""')[0];
 const sandbox = {URL};
 vm.runInNewContext(source, sandbox);
 const Client = sandbox.EvaVoiceClient;
@@ -150,7 +150,7 @@ test('real Chromium AudioWorklet and authenticated Uvicorn voice roundtrip', {
   bytes.writeUInt16LE(16,34);bytes.write('data',36);bytes.writeUInt32LE(samples*2,40);
   for(let i=0;i<rate;i++)bytes.writeInt16LE(Math.round(Math.sin(i*2*Math.PI*440/rate)*8000),44+i*2);
   fs.writeFileSync(wav,bytes);
-  const root=path.resolve(__dirname,'../..');
+  const root=path.resolve(__dirname,'../../..');
   const python=process.env.EVA_VOICE_TEST_PYTHON;
   assert.ok(python && path.isAbsolute(python));
   const fixture=`import ast,runpy,socket,sys
@@ -163,7 +163,7 @@ from eva.adapters.api.dashboard_conversation import DASHBOARD_CONVERSATION_HTML
 from eva.adapters.connectors.home_assistant_voice import SpeechAudioChunk
 sock=socket.socket();sock.bind(('127.0.0.1',0));sock.listen()
 port=sock.getsockname()[1]
-mod=runpy.run_path('tests/api/test_dashboard_voice.py')
+mod=runpy.run_path('development/tests/api/test_dashboard_voice.py')
 mod['setup'].__globals__['ORIGIN']=f'http://127.0.0.1:{port}'
 audio=Path(sys.argv[1]).read_bytes()
 async def synthesize(self,text):
