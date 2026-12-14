@@ -207,33 +207,44 @@ class PostgresSensoryEventStore:
                 datetime.fromtimestamp(0, tz=UTC)
             ).source_event_id.rsplit(":", 1)[0] + ":"
 
-    def _next_exchange_id(self, connection, scope, today: str, now: datetime) -> str | None:
-        """Under the owner advisory lock, allow one message and at most three looks."""
-        c, e = operational_checkpoints.c, operational_events.c
-        for slot in range(3):
-            key: dict[str, JsonValue] = {"private_exchange_day": today}
-            if slot:
-                key["after_silence"] = str(slot)
-            suffix = str(int(canonical_sha256(key), 16))
-            thread = self._decision_prefix + suffix
-            row = connection.execute(sa.select(c.phase, c.updated_at).where(
-                c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
-                c.thread_id == thread)).first()
-            if row is None:
-                return suffix
-            if row.phase != "will_decided" or now - row.updated_at < timedelta(hours=3):
-                return None
-            quiet = connection.execute(sa.select(e.thread_id).where(
-                e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
-                e.thread_id == thread, e.event_type == "WILL_DECIDED",
-                e.payload["data"]["disposition"].astext == "silence",
-                e.payload["data"]["expression"].astext.is_(None))).first()
-            if quiet is None:
-                return None
-        return None
+    def _exchange_opportunity(self, connection, scope, source, now):
+        """One decision per exact exchange, with a possible model-selected revisit.
 
-    def schedule_context_review(self, *, now: datetime, source_outcomes: tuple[dict, ...] = ()) -> str:
-        """Hourly opportunity or one new retained native completion; never catch up."""
+        Identity survives restarts. A revisit belongs to this exchange only, never
+        to a different source, the general initiative queue or the next local day.
+        """
+        from eva.contracts.timestamps import parse_utc_timestamp
+        key = str(int(canonical_sha256({"private_exchange": source}), 16))
+        thread = self._decision_prefix + key
+        c, e = operational_checkpoints.c, operational_events.c
+        phase = connection.scalar(sa.select(c.phase).where(
+            c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id, c.thread_id == thread))
+        if phase is None:
+            return key, False
+        if phase != "will_decided":
+            return None, False
+        decision = connection.execute(sa.select(e.payload, e.payload_sha256).where(
+            e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
+            e.thread_id == thread, e.event_type == "WILL_DECIDED"
+        ).order_by(e.sequence.desc()).limit(1)).first()
+        if decision is None:
+            return None, False
+        if canonical_sha256(decision.payload) != bytes(decision.payload_sha256).hex():
+            raise ValueError("private decision hash differs")
+        data = decision.payload["data"]
+        when = data.get("exchange_revisit_at")
+        if not when or data.get("disposition") != "silence" or now < parse_utc_timestamp(when):
+            return None, False
+        revisit_id = str(int(canonical_sha256({"private_revisit": source}), 16))
+        if connection.scalar(sa.select(c.phase).where(
+                c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
+                c.thread_id == self._decision_prefix + revisit_id)) is not None:
+            return None, False
+        return revisit_id, True
+
+    def schedule_context_review(self, *, now: datetime, source_outcomes: tuple[dict, ...] = (),
+                                exchanges_only: bool = False) -> str:
+        """Serialize fresh occasions and scheduled attention for this audience."""
         if not self._context_reviews_only:
             raise ValueError("context review scheduler requires its private source")
         try:
@@ -375,8 +386,12 @@ class PostgresSensoryEventStore:
                 ).limit(1)).first()
                 if pending is not None:
                     return "idle"
+            # A distant general review keeps its own time. Only coalesce a
+            # conversation if the scheduled review falls in its delivery window.
             if (latest is not None and completion_source is None and not attention_due
-                    and attention is not None and feedback_source is None and maintenance_source is None):
+                    and attention is not None and feedback_source is None and maintenance_source is None
+                    and (not self.private_followups_only
+                         or parse_utc_timestamp(attention["effective_at"]) <= now + timedelta(minutes=15))):
                 return "idle"
             # Keep eligibility under the existing advisory lock. Neither first
             # boot, a clock tick nor a configuration change is a follow-up.
@@ -387,25 +402,21 @@ class PostgresSensoryEventStore:
                 if reader is None:
                     return "idle"
                 today = reader.local_date(now)
-                if (today is None or attention is not None
-                        or latest is not None and now - reviewed_at < timedelta(hours=1)):
-                    return "idle"
-                # Keep the original day key across upgrades. Reconsider only
-                # after a recorded silence, never after a send or uncertain result.
-                exchange_id = self._next_exchange_id(connection, scope, today, now)
-                if exchange_id is None:
-                    return "idle"
-                if not self.private_contact_allowed():
+                if today is None or not self.private_contact_allowed():
                     return "idle"
                 selected = reader.current(now)
                 if selected is None or selected[0]["local_date"] != today:
                     return "idle"
-                # An earlier review (e.g. scheduled attention) already had the
-                # same day context available. Wait for a genuinely new exchange.
-                if (latest is not None and
+                exchange_source = selected[0]
+                exchange_id, revisit = self._exchange_opportunity(
+                    connection, scope, exchange_source, now)
+                # Previously assessed exchanges (including old day-keyed decisions)
+                # do not become new occasions on upgrade or calendar rollover.
+                if exchange_id is None or (not revisit and latest is not None and
                         parse_utc_timestamp(selected[1]["sources"][0]["occurred_at"]) <= reviewed_at):
                     return "idle"
-                exchange_source = selected[0]
+            if exchanges_only and exchange_source is None and not attention_due:
+                return "idle"
             private_capability_context = None
             review_profile = self._private_review_profile if exchange_source is None else None
             if exchange_source is None and self._private_capability_context_reader is not None:
@@ -451,6 +462,8 @@ class PostgresSensoryEventStore:
             if exchange_source is not None:
                 payload["review_cause"] = "recent_private_exchange"
                 payload["private_exchange_source"] = exchange_source
+                if revisit:
+                    payload["exchange_revisit"] = True
             elif profile_source is not None and not attention_due and completion_source is None:
                 payload["review_cause"] = "installed_profile_change"
             if attention_due:
@@ -459,7 +472,7 @@ class PostgresSensoryEventStore:
                     payload["attention_source"] = source_attention["source"]
                     if source_changed:
                         payload["attention_source_change"] = source_attention["change"]
-            elif attention is not None:
+            elif attention is not None and exchange_source is None:
                 payload["pending_attention"] = attention
             if completion_source is not None and not attention_due:
                 payload["native_completion_source"] = completion_source
@@ -1785,6 +1798,14 @@ class PostgresSensoryEventStore:
         from eva.adapters.postgres.initiative_attention import attention_fields
         attention = (attention_fields(decision.next_attention, now=now) if self._context_reviews_only
                      else {})
+        if claim.event.payload.get("review_cause") == "recent_private_exchange":
+            # Never grant an exchange the broader attention/work route. Keep only
+            # the timestamp, not model prose, and never schedule from a delivery.
+            choice = decision.next_attention
+            attention = {}
+            if (choice is not None and choice.at > now and choice.source_event_id is None
+                    and decision.disposition == "silence" and not claim.event.payload.get("exchange_revisit")):
+                attention = {"exchange_revisit_at": choice.to_payload()["at"]}
         lineage = decision.household_procedure_lineage
         if lineage is not None:
             from eva.contracts.canonical_json import canonical_sha256

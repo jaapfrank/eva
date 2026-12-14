@@ -324,7 +324,7 @@ def test_no_admission_no_recall_no_model(lane, monkeypatch):
     lane.model.evaluate_sensory_event.assert_not_called()
 
 
-def test_first_exchange_only_once_per_local_day_across_restarts(opening):
+def test_same_exchange_only_once_across_restarts(opening):
     state = opening
     seed(state.case, "preactivation", seconds=8*3600)
     doc = seed(state.case, "completed", seconds=1200)
@@ -348,7 +348,6 @@ def test_first_exchange_only_once_per_local_day_across_restarts(opening):
     assert doc.content not in recorded and doc.document_id not in recorded
     assert "Synthetic answer" not in recorded and "reply_text" not in recorded
     assert "life_context" not in event.payload
-    seed(state.case, "another", seconds=-1800)
     state.now += timedelta(hours=2)
     state.runtime._owner_memory_sources.reset_mock()
     restarted = followups(state.auth, state.old,
@@ -356,7 +355,6 @@ def test_first_exchange_only_once_per_local_day_across_restarts(opening):
     assert restarted.schedule_context_review(now=state.now) == "idle"
     state.tick()
     assert state.run() == "idle"
-    state.runtime._owner_memory_sources.assert_not_called()
     state.model.evaluate_sensory_event.assert_called_once()
     state.now = NOW + timedelta(days=1)
     assert restarted.schedule_context_review(now=state.now) == "idle"
@@ -469,7 +467,6 @@ def test_exchange_erased_by_model_return_records_usage_without_effect_or_retry(o
     assert data["usage"]["model_attempts"] == 1
     assert state.store.claim_next_expression(now=state.now) is None
     state.now += timedelta(hours=2)
-    seed(state.case, "another", seconds=-1800)
     state.tick()
     assert state.run() == "idle"
     state.model.evaluate_sensory_event.assert_called_once()
@@ -507,7 +504,7 @@ def test_first_exchange_local_day_crossing_utc_midnight(opening, monkeypatch):
     event = state.model.evaluate_sensory_event.call_args.args[0]
     assert event.payload["private_exchange_source"]["local_date"] == "2026-08-27"
 
-def test_new_exchange_after_silence_gets_a_bounded_new_opportunity(opening):
+def test_new_exchange_after_silence_gets_a_new_opportunity(opening):
     state = opening
     seed(state.case, "early", seconds=1200)
     state.tick()
@@ -526,4 +523,89 @@ def test_new_exchange_after_silence_gets_a_bounded_new_opportunity(opening):
     seed(state.case, "evening", seconds=1200-6*3600)
     state.tick()
     assert state.run() == "silence"
+    assert state.model.evaluate_sensory_event.call_count == 3
+
+
+def test_many_delivered_messages_on_one_day_are_chosen_by_eva(opening):
+    state = opening
+    for i in range(6):
+        state.now = NOW + timedelta(minutes=26*i)
+        seed(state.case, f"source-{i}", seconds=1200-26*60*i)
+        state.model.evaluate_sensory_event.return_value = FreeWillDecision(
+            "respond", "Useful", 1, "test", expression=f"New thought {i}")
+        state.tick()
+        assert state.run() == "respond"
+        claim = state.store.claim_next_expression(now=state.now)
+        assert claim is not None and claim.text == f"New thought {i}"
+        state.store.authorize_private_expression(claim, now=state.now)
+        state.store.acknowledge_expression(claim, channel="telegram",
+            provider_message_id=f"telegram:fixture:{i}", now=state.now)
+        state.now += timedelta(minutes=2)
+        state.tick()
+        assert state.run() == "idle"
+        assert state.store.claim_next_expression(now=state.now) is None
+    assert state.model.evaluate_sensory_event.call_count == 6
+
+
+@pytest.mark.parametrize("change", ["due", "erased", "newer", "revoked"])
+def test_chosen_return_is_scoped_to_the_same_exchange(opening, change):
+    state = opening
+    doc = seed(state.case, "waiting", seconds=1800)
+    state.model.evaluate_sensory_event.return_value = FreeWillDecision(
+        "silence", "Wait", 0, "test", next_attention=NextAttention(NOW + timedelta(minutes=12), "Later"))
+    state.tick()
+    assert state.run() == "silence"
+    state.now += timedelta(minutes=10)
+    state.tick()
+    assert state.run() == "idle"
+    if change == "erased":
+        erase(state, doc)
+    elif change == "newer":
+        seed(state.case, "new", seconds=-300)
+    elif change == "revoked":
+        state.auth.revoke()
+    state.now += timedelta(minutes=2)
+    state.tick()
+    if change != "due":
+        assert state.run() == "idle"
+        state.model.evaluate_sensory_event.assert_called_once()
+        return
+    state.model.evaluate_sensory_event.return_value = FreeWillDecision(
+        "respond", "Now", 1, "test", expression="How did it go?")
+    assert state.run() == "respond"
+    call = state.model.evaluate_sensory_event.call_args
+    assert call.args[0].payload["exchange_revisit"] is True
+    assert "attention_origin" not in call.args[0].payload
+    assert call.kwargs["private_day_context"]["sources"][0]["text"] == doc.content
+    assert state.store.claim_next_expression(now=state.now).text == "How did it go?"
+    state.memory.recall_for_presence.assert_not_called()
+
+
+def test_later_general_attention_does_not_consume_a_private_return(opening):
+    state = opening
+    general = reviews(state.auth, state.old)
+    before = NOW - timedelta(hours=2)
+    assert general.schedule_context_review(now=before) == "scheduled"
+    finish(general, before, choice=NextAttention(NOW + timedelta(minutes=25), "General"))
+    seed(state.case, "meeting", seconds=1200)
+    state.model.evaluate_sensory_event.return_value = FreeWillDecision(
+        "silence", "Later", 0, "test", next_attention=NextAttention(NOW + timedelta(minutes=40), "Later"))
+    state.tick()
+    assert state.run() == "silence"
+    first = state.model.evaluate_sensory_event.call_args.args[0]
+    assert "private_exchange_source" in first.payload and "pending_attention" not in first.payload
+    state.model.evaluate_sensory_event.return_value = FreeWillDecision("silence", "Quiet", 0, "test")
+    state.now = NOW + timedelta(minutes=25)
+    state.tick()
+    assert state.run() == "silence"
+    assert "attention_origin" in state.model.evaluate_sensory_event.call_args.args[0].payload
+    state.now = NOW + timedelta(minutes=40)
+    state.tick()
+    assert state.run() == "silence"
+    final = state.model.evaluate_sensory_event.call_args.args[0]
+    assert final.payload["exchange_revisit"] is True
+    assert final.payload["private_exchange_source"] == first.payload["private_exchange_source"]
+    state.now += timedelta(minutes=2)
+    state.tick()
+    assert state.run() == "idle"
     assert state.model.evaluate_sensory_event.call_count == 3

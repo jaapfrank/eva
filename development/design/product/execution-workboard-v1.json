@@ -7067,7 +7067,7 @@
                 "beyondExistingScope": "E1.4 technisch vervolg blijft gesloten; hier gaat het om een echte terugkerende gezinsverantwoordelijkheid, gewijzigde omstandigheden en minder menselijke aansturing.",
                 "assignment": "Geregistreerd op eigenaarsverzoek; nog niet gebouwd, geïnstalleerd of door het gezin geaccepteerd.",
                 "effort": "Eén gebruikersuitkomst via bestaande keten; werkelijke tijd en model/toolgebruik apart meten, credits onbekend tot gemeten.",
-                "progress": "14 december · #343. De afgesproken controle gebruikt de bestaande agenda en een lokale beeldvergelijking. De gekoppelde proef bereikte de bezorgstap zonder een bericht te versturen. Werkelijke bezorging en gebruik over meerdere dagen blijven open. Na stilte kan een nieuw privégesprek later dezelfde dag aanleiding zijn voor contact.",
+                "progress": "14 december · #343. WSL gebruikt geen dagquotum voor privécontact. Eva kan per nieuwe uitwisseling stil blijven, schrijven of een later moment kiezen. Simulaties met meerdere afleveringen en een tussentijdse andere beslissing zijn geslaagd. De afgesproken controle gebruikt de bestaande agenda en een lokale beeldvergelijking. De gekoppelde proef bereikte de bezorgstap zonder een bericht te versturen. Werkelijke bezorging en gebruik over meerdere dagen blijven open.",
                 "nextAction": "Gebruik Household Artifact-lifecycle voor een expliciet afgesproken terugkerende verantwoordelijkheid.",
                 "livingHousemateAcceptance": {
                   "specification": "development/design/product/living-housemate-task-scope-20261022.json",
@@ -14499,7 +14499,7 @@
               "beyondExistingScope": "E1.4 technisch vervolg blijft gesloten; hier gaat het om een echte terugkerende gezinsverantwoordelijkheid, gewijzigde omstandigheden en minder menselijke aansturing.",
               "assignment": "Geregistreerd op eigenaarsverzoek; nog niet gebouwd, geïnstalleerd of door het gezin geaccepteerd.",
               "effort": "Eén gebruikersuitkomst via bestaande keten; werkelijke tijd en model/toolgebruik apart meten, credits onbekend tot gemeten.",
-              "progress": "14 december · #343. De afgesproken controle gebruikt de bestaande agenda en een lokale beeldvergelijking. De gekoppelde proef bereikte de bezorgstap zonder een bericht te versturen. Werkelijke bezorging en gebruik over meerdere dagen blijven open. Na stilte kan een nieuw privégesprek later dezelfde dag aanleiding zijn voor contact.",
+              "progress": "14 december · #343. WSL gebruikt geen dagquotum voor privécontact. Eva kan per nieuwe uitwisseling stil blijven, schrijven of een later moment kiezen. Simulaties met meerdere afleveringen en een tussentijdse andere beslissing zijn geslaagd. De afgesproken controle gebruikt de bestaande agenda en een lokale beeldvergelijking. De gekoppelde proef bereikte de bezorgstap zonder een bericht te versturen. Werkelijke bezorging en gebruik over meerdere dagen blijven open.",
               "nextAction": "Gebruik Household Artifact-lifecycle voor een expliciet afgesproken terugkerende verantwoordelijkheid.",
               "livingHousemateAcceptance": {
                 "specification": "development/design/product/living-housemate-task-scope-20261022.json",

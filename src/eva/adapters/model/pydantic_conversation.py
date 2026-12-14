@@ -3611,7 +3611,9 @@ class PydanticConversationModel:
         }
         exchange = event.source == "initiative-review" and event.payload.get("review_cause") == "recent_private_exchange"
         if exchange:
-            prepare_followup(body, identity.name, self._identity_instructions(identity), private_contact_allowed, private_day_context)
+            character = self._identity_instructions(identity) + "\n" + _live_eva_profile_instructions(memory, "contact")
+            prepare_followup(body, identity.name, character, private_contact_allowed, private_day_context,
+                             revisit=event.payload.get("exchange_revisit") is True)
             private_context_search = None  # The host already selected the single current source.
         try:
             if private_context_search is None:
@@ -3647,7 +3649,8 @@ class PydanticConversationModel:
             or (expression is not None and not isinstance(expression, str))
         ):
             raise rejected("sensory decision values are invalid", "invalid_values")
-        if exchange and not allowed_followup(arguments, private_contact_allowed):
+        if exchange and not allowed_followup(arguments, private_contact_allowed, context=private_day_context,
+                                              revisit=event.payload.get("exchange_revisit") is True):
             raise rejected("private follow-up exceeds its scope", "invalid_private_followup")
         raw_initiative = arguments.get("initiative")
         initiative_fields = {"title", "motivation", "next_exploration"}

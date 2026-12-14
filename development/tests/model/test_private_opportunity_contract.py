@@ -239,6 +239,10 @@ def test_private_missing_context_uses_existing_search_without_forcing_activity(m
     (False, {}, False),
     (True, {"urgency": 3}, False),
     (True, {"next_attention": {"at": "2030-01-01T10:00:00Z", "reason": "again"}}, False),
+    (True, {"disposition": "silence", "expression": None, "urgency": 0,
+            "next_attention": {"at": "2026-10-19T13:45:00Z", "reason": "Later", "source_event_id": None}}, True),
+    (True, {"disposition": "silence", "expression": None, "urgency": 0,
+            "next_attention": {"at": "2026-10-19T13:45:00Z", "reason": "Other", "source_event_id": "id"}}, False),
     (True, {"initiative": {"title": "New automatic work"}}, False),
 ])
 def test_one_private_thought_never_grants_new_work(monkeypatch, tmp_path, permitted, changes, accepted):
@@ -275,3 +279,15 @@ def test_one_private_thought_never_grants_new_work(monkeypatch, tmp_path, permit
     assert "HiddenIdentifier" not in repr(body) and "UnrelatedHistory" not in repr(body)
     assert "Kies stilte" in body["instructions"]
     assert len(body["tools"]) == 1
+
+
+def test_private_timing_respects_local_quiet_hours_and_one_revisit(monkeypatch):
+    from eva.adapters.model.private_conversation_followup import allowed_followup
+    monkeypatch.setenv("EVA_TIMEZONE", "Europe/Amsterdam")
+    context = {"as_of": "2026-12-14T19:30:00Z", "sources": [{"occurred_at": "2026-12-14T19:00:00Z"}]}
+    decision = {"disposition": "silence", "expression": None, "urgency": 0,
+                "next_attention": {"at": "2026-12-14T21:15:00Z", "reason": "Later"}}
+    assert allowed_followup(decision, True, context=context)
+    assert not allowed_followup(decision, True, context=context, revisit=True)
+    decision["next_attention"]["at"] = "2026-12-14T21:30:00Z"
+    assert not allowed_followup(decision, True, context=context)

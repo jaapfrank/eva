@@ -143,7 +143,6 @@ def build_private_followup(*, tick, runtime, store, settings, model, memory, ide
         now = clock()
         interval = float(os.environ.get("EVA_WILL_MIN_INTERVAL_SECONDS", "2700"))
         if (not math.isfinite(interval) or interval < 0
-                or last_decision is not None and (now - last_decision).total_seconds() < interval
                 or not ready() or model.autonomous_admission_blocker() is not None
                 or model.credential_status().ready is not True):
             return "idle"
@@ -153,7 +152,11 @@ def build_private_followup(*, tick, runtime, store, settings, model, memory, ide
             authority().policy()
         except InitiativeMandateDenied:
             return "idle"
-        result = store.schedule_context_review(now=now, source_outcomes=outcomes(now))
+        # A previous thought must not throttle an unrelated personal exchange.
+        # Keep the host interval for other autonomous sources.
+        personal_only = last_decision is not None and (now - last_decision).total_seconds() < interval
+        result = store.schedule_context_review(now=now, source_outcomes=outcomes(now),
+                                               exchanges_only=personal_only)
         if result == "mandate_unavailable" or not ready():
             return "idle"
         # 'idle' can mean a previously deferred claim still owns this source.
