@@ -29,6 +29,8 @@ def _history(cfg: dict[str, Any]) -> list[dict[str, Any]]:
 def spent_once(trigger: HouseholdTrigger) -> bool:
     history = _history(trigger.match_config)
     if history:
+        if trigger.match_config.get("_postponed_after") == history[-1]["token"] and trigger.fire_at:
+            return False
         return bool(history[-1]["single"])
     return bool(trigger.fire_count and (
         trigger.trigger_kind == "one_shot"

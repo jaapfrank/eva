@@ -298,6 +298,9 @@ def build_eva_heartbeat_bundle(
         private = trigger.trigger_kind in ("one_shot", "cron", "calendar")
         fires = trigger.match_config.get("_fires", [])
         req = EscalationRequest(
+            requested_timer_return=(len(fires) >= 2 and trigger.trigger_kind == "one_shot"
+                and fires[-2]["state"] == "delivered"
+                and fires[-2]["token"] == trigger.match_config.get("_postponed_after")),
             principal_id=trigger.principal_id,
             topic_key=topic_key,
             title=trigger.name,
@@ -308,6 +311,7 @@ def build_eva_heartbeat_bundle(
             time_sensitive=bool(payload.get("time_sensitive") or trigger.trigger_kind in ("arrival", "calendar")),
             wait_until_greeted=bool(payload.get("wait_until_greeted")),
             action_payload={**payload, "private_reminder": private,
+                            "personal_timer": trigger.trigger_kind == "one_shot" and trigger.execution_mode == "deterministic",
                             "private_fire": fires[-1]["token"] if private and fires else None},
         )
         decision, sent = dispatcher.dispatch(req)

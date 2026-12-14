@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, UTC
-import hashlib
 import json
 import logging
 
 from eva.adapters.postgres.heartbeat_claim import latest_outcome
+from eva.adapters.postgres.private_postponement import delivery_key
 from eva.application.conversation import RecentConversationMessage
 from eva.contracts.timestamps import parse_utc_timestamp
 
@@ -60,11 +60,6 @@ def local_plans(root, name, local):
     return sorted(result, key=lambda x: (x["date"], x["time"]))[:5]
 
 
-def delivery_key(token, chat_id):
-    """Opaque Telegram callback and receipt key for this exact fire and destination."""
-    return "pf_" + hashlib.sha256(f"{token}:{chat_id}".encode()).hexdigest()[:32]
-
-
 def _receipt(feedback, rows, principal, alias, before, now):
     if feedback is None:
         return None
@@ -76,6 +71,9 @@ def _receipt(feedback, rows, principal, alias, before, now):
                 and fires and latest_outcome(row, now) == "delivered"):
             key = delivery_key(fires[-1]["token"], alias.removeprefix("telegram:"))
             authorized.add((row.tenant_id, row.installation_id, key))
+            if row.trigger_kind == "one_shot":
+                key = delivery_key(fires[-1]["token"], alias.removeprefix("telegram:"), timer=True)
+                authorized.add((row.tenant_id, row.installation_id, key))
     if not authorized:
         return None
     for note in feedback.list_recent(principal_id=principal, limit=8):
@@ -121,3 +119,30 @@ def add_personal_day(runtime, member, turn, recent, facts, local):
     except Exception as exc:
         _LOG.debug("Personal reminders unavailable: %s", type(exc).__name__)
     return recent
+
+def postpone_telegram(engine, scope, principal, message, notification_id):
+    """Only invoked after the Telegram worker authenticated the sender and chat."""
+    from zoneinfo import ZoneInfo
+    import os
+    from eva.application.calm_escalation import default_attention_policy
+    from eva.application.resident_attention import _inside_quiet_hours
+    from eva.adapters.postgres.private_postponement import postpone_timer
+    from eva.bootstrap.calm_escalation_runtime import resolve_active_member_telegram_chat_id
+    from eva.data_paths import core_model_provider_dir
+
+    clock = datetime.now(UTC)
+    zone = ZoneInfo(os.environ.get("EVA_TIMEZONE") or "Europe/Amsterdam")
+    policy = default_attention_policy(zone.key)
+    active, chat = resolve_active_member_telegram_chat_id(principal,
+        settings_dir=core_model_provider_dir(), telegram_bindings_file=os.environ.get("EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE"))
+    if (not active or not chat or chat != str(message.sender_id) or chat != str(message.chat_id)):
+        return "Niet toegestaan voor dit gesprek."
+    local = (clock + timedelta(minutes=15)).astimezone(zone)
+    if _inside_quiet_hours(local.time(), policy.quiet_start, policy.quiet_end):
+        day = local.date() + timedelta(days=int(local.time() >= policy.quiet_start))
+        local = datetime.combine(day, policy.quiet_end, tzinfo=zone)
+    due = postpone_timer(engine, scope, principal, chat, notification_id, now=clock, due=local.astimezone(UTC))
+    if due is None:
+        return "Herinnering niet gevonden of al afgehandeld. Net ontvangen? Tik dan nog eens."
+    day_label = "morgen " if local.date() != clock.astimezone(zone).date() else ""
+    return f"Je herinnering staat op {day_label}{local:%H.%M}."

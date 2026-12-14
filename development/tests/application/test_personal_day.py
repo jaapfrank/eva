@@ -58,10 +58,11 @@ def test_member_can_continue_the_reminder_privately(tmp_path, monkeypatch, kind,
     pid = member["principal_id"]
     store = InMemoryHouseholdTriggerStore()
     feedback = InMemoryProactiveFeedbackStore(tenant_id=store.scope.tenant_id, installation_id=store.scope.installation_id)
-    sent, wall, reads = [], [], []
+    sent, wall, reads, buttons = [], [], [], []
 
     def send(chat_id, text, **kwargs):
         sent.append((chat_id, text))
+        buttons.extend(kwargs["buttons"][0])
         return "telegram:55004:8" if outcome == "wrong_chat" else "telegram:55003:8"
 
     delivery = SimpleNamespace(_api=SimpleNamespace(send_inline_message=send))
@@ -105,6 +106,10 @@ def test_member_can_continue_the_reminder_privately(tmp_path, monkeypatch, kind,
     assert sent == ([] if outcome == "binding_gone" else [("55003", "Woordenlijst\nToets Frans. Samen oefenen?")])
     assert not bundle.engine.tick(NOW + timedelta(seconds=1)).fired
     assert len(reads) == int(kind == "calendar")
+    if sent:
+        assert all(b["text"] != "Uitvoeren" for b in buttons)
+        assert any(b["text"] == "Over 15 min" and b["callback_data"].startswith("pf:snooze:pft_")
+                   for b in buttons) == (kind == "one_shot")
     if outcome == "removed":
         store.remove_trigger(row.trigger_id)
     class Clock(datetime):
@@ -146,3 +151,41 @@ def test_strict_calendar_does_not_inherit_other_members_or_dst_gap(tmp_path, mon
     assert svc.collect_member_events(owner, now_local=datetime(2026, 3, 28, 12, tzinfo=ZONE),
                                      personal_only=True, days=2) == []
     assert seen == ["calendar.family"]
+
+
+def test_moved_private_timer_reuses_admission_only_after_quiet_hours():
+    from eva.application.calm_escalation import (
+        EscalationRequest, EnvironmentAttentionContext, ChannelAvailability,
+    )
+    from dataclasses import replace
+    router = CalmEscalationRouter(InMemoryProactiveFeedbackStore())
+    prompt = EscalationRequest(principal_id=str(uuid4()), topic_key="trigger:one_shot:practice",
+        title="Oefenen", body="Samen leren?", action_payload={"personal_timer": True, "private_reminder": True})
+    env = EnvironmentAttentionContext(now=NOW, notifications_delivered_today=100,
+        channels=ChannelAvailability(has_telegram=True, has_web_dashboard=False))
+    moved = replace(prompt, requested_timer_return=True)
+    assert router.route(prompt, env).suppressed
+    assert router.route(moved, env).channels == ("telegram",)
+    assert router.route(moved, replace(env, now=NOW.replace(hour=22))).suppressed
+    assert router.route(replace(moved, action_payload={}), env).suppressed
+
+
+def test_postponement_at_bedtime_gives_the_exact_next_local_time(monkeypatch):
+    from eva.bootstrap import personal_day, calm_escalation_runtime
+    from eva.adapters.postgres import private_postponement
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.replace(hour=21, minute=20, microsecond=827)
+    monkeypatch.setattr(personal_day, "datetime", Clock)
+    monkeypatch.setenv("EVA_TIMEZONE", "Europe/Amsterdam")
+    monkeypatch.setattr(calm_escalation_runtime, "resolve_active_member_telegram_chat_id",
+                        lambda whom, **kw: (True, "12345"))
+    def move(*args, now, due):
+        assert now.microsecond == 827
+        assert due == NOW.replace(day=15, hour=6, minute=30)
+        return due
+    monkeypatch.setattr(private_postponement, "postpone_timer", move)
+    ack = personal_day.postpone_telegram(None, None, "test",
+        SimpleNamespace(sender_id=12345, chat_id="12345"), "pft_fixture")
+    assert "morgen 07.30" in ack

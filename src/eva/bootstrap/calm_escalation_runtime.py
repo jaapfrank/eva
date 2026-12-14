@@ -265,8 +265,8 @@ class CalmEscalationDispatcher:
         if not active_member or not chat_id:
             return False
         if fire:
-            from eva.bootstrap.personal_day import delivery_key
-            if decision.notification_id != delivery_key(fire, chat_id):
+            from eva.adapters.postgres.private_postponement import delivery_key
+            if decision.notification_id != delivery_key(fire, chat_id, timer=decision.notification_id.startswith("pft_")):
                 return False
         text = f"{title}\n{body}".strip() if title and title.lower() not in body.lower() else body
         buttons = [[{"text": a["label"], "callback_data": a["callback_data"]} for a in decision.actions]] if decision.actions else []
@@ -308,7 +308,7 @@ class CalmEscalationDispatcher:
         wall_written = False
         if request.action_payload.get("private_reminder") is True:
             from eva.application.calm_escalation import format_callback_data
-            from eva.bootstrap.personal_day import delivery_key
+            from eva.adapters.postgres.private_postponement import delivery_key
             token = request.action_payload.get("private_fire")
             if decision.channels != ("telegram",) or not token:
                 return decision, False
@@ -317,9 +317,16 @@ class CalmEscalationDispatcher:
                 telegram_bindings_file=self._telegram_bindings_file)
             if not active or not chat_id:
                 return decision, False
-            key = delivery_key(token, chat_id)
+            timer = request.action_payload.get("personal_timer") is True
+            key = delivery_key(token, chat_id, timer=timer)
+            buttons = [("dismiss", "Sluiten")]
+            if timer:
+                buttons.insert(0, ("snooze", "Over 15 min"))
+            else:
+                buttons.append(("mute", "Niet meer melden"))
             decision = replace(decision, notification_id=key, actions=tuple(
-                {**a, "callback_data": format_callback_data(a["action"], key)} for a in decision.actions))
+                {"action": action, "label": label, "callback_data": format_callback_data(action, key)}
+                for action, label in buttons))
         for channel in decision.channels:
             if channel in ("wall_card", "web_card"):
                 if not wall_written:

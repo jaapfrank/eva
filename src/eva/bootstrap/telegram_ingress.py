@@ -439,6 +439,11 @@ def _proactive_callback_handler(
     from eva.bootstrap.calm_escalation_runtime import get_active_escalation_dispatcher
 
     def _handle(principal_id: str, message: Any) -> str:
+        parsed = parse_callback_data(getattr(message, "callback_data", None))
+        if parsed and parsed[0] == "snooze" and parsed[1].startswith("pft_"):
+            from eva.bootstrap.personal_day import postpone_telegram
+            return postpone_telegram(engine, FeedbackScope(tenant_id=tenant_id, installation_id=installation_id),
+                                     principal_id, message, parsed[1])
         active = get_active_escalation_dispatcher()
         if active is not None:
             return active.make_telegram_callback_handler()(principal_id, message)
