@@ -1,4 +1,4 @@
-"""Read the latest checked school snapshot only for the enrolled person's private chat."""
+"""Read the latest checked school snapshot for the enrolled person and explicitly enabled wall display."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, UTC
@@ -121,6 +121,21 @@ def _upcoming(rows, checked, now, limit, *, tests=False):
     return (selected + unknown)[:limit]
 
 
+def active_student(rows, cfg):
+    def matches(m):
+        return (m.get("status") == "active" and m.get("role") == "gezin"
+                and m.get("principal_id") == cfg["principal"]
+                and str(m.get("principal_binding_id")) == cfg["binding"]
+                and m.get("display_name", "").strip().casefold() == cfg["student"].casefold())
+    return sum(matches(m) for m in rows) == 1
+
+
+def visible_grades(cfg, doc, now):
+    from eva.adapters.connectors.somtoday import fresh_grade_indices
+    fresh = set(fresh_grade_indices(Path(cfg["directory"]), cfg, doc, now))
+    return [dict(row, new=True) if i in fresh else row for i, row in enumerate(doc.get("grades", []))]
+
+
 def day_facts(member, now):
     doc = snapshot(member, now)
     if doc is None:
@@ -129,11 +144,22 @@ def day_facts(member, now):
         return {"source": "Somtoday", "current": False}
     checked = datetime.fromisoformat(doc["checked_at"]).astimezone(_ZONE)
     local = now.astimezone(_ZONE)
-    return {"source": "Somtoday", "current": True, "at": checked.isoformat(),
+    facts = {"source": "Somtoday", "current": True, "at": checked.isoformat(),
             "sections": doc["sections"], "lessons": _upcoming(doc.get("lessons", []), checked, local, 6),
             "work": [_preview(r) for r in _upcoming(doc.get("work", []), checked, local, 8, tests=True)],
             "private_overview": "/school",
             "personal_results": "/cijfers"}
+    cfg = school_config()
+    if (cfg and cfg.get("share_with_eva") is True and "grades" in doc["sections"]
+            and all(doc.get(k) == cfg[k] for k in ("principal", "binding", "student"))):
+        rows = visible_grades(cfg, doc, now)
+        facts["averages"] = {r["subject"]: r["average"] for r in rows if "average" in r}
+        results = sorted((r for r in rows if "result" in r), key=lambda r: not r.get("new"))
+        facts["grades"] = [{k: v for k, v in row.items() if k != "average"} for row in results[:25]]
+        view = cfg.get("family_view")
+        if isinstance(view, str) and view.strip():
+            facts["family_view"] = view.strip()[:200]
+    return facts
 
 
 def _grade_request(text):
@@ -407,12 +433,7 @@ def school_hook(settings_dir):
         nonlocal due
         try:
             rows = HouseholdHeadSettings(settings_dir).status(now=now)["members"]
-            def matches(m):
-                return (m.get("status") == "active" and m.get("role") == "gezin"
-                        and m.get("principal_id") == cfg["principal"]
-                        and str(m.get("principal_binding_id")) == cfg["binding"]
-                        and m.get("display_name", "").strip().casefold() == cfg["student"].casefold())
-            if sum(matches(m) for m in rows) != 1:
+            if not active_student(rows, cfg):
                 publish(Path(cfg["directory"]), cfg, {}, now)
             elif guest_present():
                 due = None

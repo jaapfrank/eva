@@ -2338,12 +2338,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
                 !/\\b(visite(?:modus)?|gast(?:en|modus)?|bezoek|priv[eé]schild)\\b/i.test(sess.userBuf || ''))) {
               throw new Error('Unconfirmed guest mode request');
             }
+            if (shield) window.dispatchEvent(new Event('school:locked'));
             const verzoek = shield ? 'zet visite modus aan'
               : String(args.verzoek || args.vraag || '').trim();
             if (!verzoek) throw new Error('Empty request');
             const r = await fetch('/internal/v1/appliance/living/turn', {
-              method: 'POST',
-              credentials: 'same-origin',
+              method: 'POST', credentials: 'same-origin',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ text: verzoek, channel: '🖥️ Wandscherm', client_id: wallClientId })
             });

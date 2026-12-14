@@ -399,6 +399,7 @@ class _TelegramMagicLinkSession:
 
 
 _PAIRED_OWNER_FORMS = frozenset({"owner_pocket", "owner_browser"})
+_SESSION_FORMS = _PAIRED_OWNER_FORMS | {"main_display"}
 _PAIRED_SESSION_GRANT = re.compile(r"aps_[0-9a-f]{32}")
 
 
@@ -634,7 +635,7 @@ class ApplianceSetupService:
                 grant_id, label, mode = (entry.get(k) for k in ("grant_id", "label", "form_factor"))
                 if (isinstance(grant_id, str) and _PAIRED_SESSION_GRANT.fullmatch(grant_id)
                         and grant_id not in seen_ids and isinstance(label, str) and 0 < len(label) <= 80
-                        and isinstance(mode, str) and mode in _PAIRED_OWNER_FORMS):
+                        and isinstance(mode, str) and mode in _SESSION_FORMS):
                     self._paired_devices[tok_sha] = _ApplianceDevice(grant_id, label, mode)
                     seen_ids.add(grant_id)
 
@@ -3193,7 +3194,7 @@ class ApplianceSetupService:
             session_id = ""
             if rec.get("issue_owner_session"):
                 mode = rec.get("owner_form")
-                form = (str(rec["label"]), mode) if isinstance(mode, str) and mode in _PAIRED_OWNER_FORMS else None
+                form = (str(rec["label"]), mode) if isinstance(mode, str) and mode in _SESSION_FORMS else None
                 session_id = self._issue_session_unlocked(
                     now_c, ttl_seconds=int(rec.get("cookie_ttl_s") or 30 * 86400), device=form,
                 )
@@ -8593,17 +8594,16 @@ class ApplianceSetupService:
             md["wake_entity_id"] = str(payload.get("wake_entity_id") or "").strip()[:120]
         state["main_display"] = md
         self._save_state(state)
-
         alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         code = "EVA-DISP-" + "".join(secrets.choice(alphabet) for _ in range(12))
         with self._lock:
-            self._device_invites[code] = _ApplianceInvite(self._clock() + 86400.0)
-
+            label = str(md.get("label") or "Hoofdscherm")[:80]
+            self._device_invites[code] = _ApplianceInvite(self._clock() + 86400.0, (label, "main_display"))
         status = self._main_display_status(state, base_origin=base_origin)
         kiosk_https_url = f"{status['https_origin']}/pair?kiosk=1#{code}"
         short_code = self._issue_short_pair_code(
             redirect_path="/?kiosk=1",
-            label=str(status.get("label") or "Hoofdscherm"),
+            label=label, owner_form="main_display",
             issue_owner_session=True,
             cookie_ttl_s=365 * 86400,
         )

@@ -382,3 +382,32 @@ def test_long_parent_week_has_every_row_with_no_partial_task_on_following_pages(
             assert len(matching) == 1 and row.get("detail", "") in matching[0]
         changed = {**doc, "checked_at": (now + timedelta(minutes=5)).isoformat()}
         assert "opnieuw" in school_day.overview(changed, cmd)
+
+
+def test_model_sees_facts_and_personal_view_without_a_programmed_response(school, monkeypatch):
+    from dataclasses import replace
+    from tests.model.test_private_contact_payload import _partial
+    from tests.model.test_pydantic_conversation_model import NOW, _identity, _phase_transport_adapter, _turn
+    from eva.application.conversation import RecentConversationMessage
+
+    cfg, data, member, now = school
+    root = member[0]
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(root))
+    data["grades"] = [{"subject": "Latijn", "when": "2026-03-12", "result": "5,2"},
+                      {"subject": "Engels", "when": "2026-03-11", "result": "8,6"},
+                      *data["grades"]]
+    now += timedelta(minutes=2)
+    source.publish(root, cfg, data, now)
+    assert "grades" not in school_day.day_facts(member, now)
+    cfg.update(share_with_eva=True, family_view="Een persoonlijke voorkeur")
+    (root / "family.json").write_text(json.dumps({"school": cfg}))
+    facts = school_day.day_facts(member, now)
+    assert facts["averages"] == {"Rekenen": "7,9"}
+    assert [g.get("new", False) for g in facts["grades"]] == [True, True, False]
+    assert school_day.day_facts((*member[:-1], "another"), now) is None
+    model, _, requests, _ = _phase_transport_adapter(root, monkeypatch, [("final_answer", ("Hoi!",))])
+    model.generate(replace(_turn(), text="Hoi, Eva!"), _identity(), _partial(),
+                   (RecentConversationMessage("Gezinscontext", json.dumps({"school": facts}), NOW),))
+    prompt = requests[0]["instructions"]
+    assert all(v in prompt for v in ("8,6", "5,2", "7,9", "Een persoonlijke voorkeur", "officiële gemiddelden"))
+    assert "legacy_displays" not in prompt and "feliciteer" not in prompt.casefold()

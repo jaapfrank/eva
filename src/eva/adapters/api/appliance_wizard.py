@@ -1427,7 +1427,6 @@ def create_appliance_wizard_app(
     """Create the FastAPI application for the 1-click Eva appliance & character wizard."""
     app = FastAPI(title="Eva Appliance Wizard", docs_url=None, redoc_url=None, openapi_url=None)
     install_runtime_source_route(app, __file__)
-
     def _client_host(request: Request) -> str | None:
         return request.client.host if request.client else None
 
@@ -1439,7 +1438,6 @@ def create_appliance_wizard_app(
                 detail="alleen toegankelijk vanaf dit apparaat of je eigen thuisnetwerk",
             )
         return host or "unknown"
-
     def _require_same_origin(request: Request) -> None:
         origin = request.headers.get("origin")
         host_header = request.headers.get("host")
@@ -1451,6 +1449,8 @@ def create_appliance_wizard_app(
         if not service.is_paired_session(request.cookies.get(_SESSION_COOKIE)):
             raise HTTPException(status_code=401, detail="koppeling vereist")
 
+    from eva.adapters.api.wall_school import install_wall_school
+    school_page = install_wall_school(app, service, _require_session, _require_same_origin, _SESSION_COOKIE, _DASHBOARD_STATIC_DIR)
     async def _read_json(request: Request, *, max_bytes: int = 32_768) -> dict[str, Any]:
         raw = await request.body()
         if len(raw) > max_bytes:
@@ -1536,15 +1536,15 @@ def create_appliance_wizard_app(
             and request.query_params.get("stage") != "1"
             and service.wall_as_default_kiosk()
         ):
-            return HTMLResponse(WALL_DASHBOARD_HTML, headers=_STAGE_SECURITY_HEADERS)
-        return HTMLResponse(IMMERSIVE_STAGE_HTML, headers=_STAGE_SECURITY_HEADERS)
+            return HTMLResponse(school_page(request, WALL_DASHBOARD_HTML), headers=_STAGE_SECURITY_HEADERS)
+        return HTMLResponse(school_page(request, IMMERSIVE_STAGE_HTML), headers=_STAGE_SECURITY_HEADERS)
 
     @app.get("/wand", response_class=HTMLResponse)
     def wall_dashboard_page(request: Request) -> HTMLResponse:
         _require_lan(request)
         if not service.is_paired_session(request.cookies.get(_SESSION_COOKIE)):
             return HTMLResponse(_PAIR_HTML, status_code=401, headers=_SECURITY_HEADERS)
-        return HTMLResponse(WALL_DASHBOARD_HTML, headers=_STAGE_SECURITY_HEADERS)
+        return HTMLResponse(school_page(request, WALL_DASHBOARD_HTML), headers=_STAGE_SECURITY_HEADERS)
 
     @app.get("/herstel", response_class=HTMLResponse)
     def recovery_page(request: Request) -> Response:
