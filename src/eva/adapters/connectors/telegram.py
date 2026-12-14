@@ -39,6 +39,7 @@ from eva.application.memory_audience import (
     memory_audience_to_wire,
 )
 from eva.application.conversation_reply import ConversationReplyContext
+from eva.adapters.connectors.printed_photo import MAX_BYTES, RETRY, printed_text, private_print
 from eva.application.telegram_ingress import (
     safe_quotation,
     TELEGRAM_MAXIMUM_TEXT_CHARACTERS,
@@ -197,11 +198,13 @@ class _EvaAiogramSession(AiohttpSession):
         session = await self.create_session()
         url = self.api.file_url(token=bot.token, path=file_path)
         try:
-            async with session.get(url, timeout=ClientTimeout(total=timeout_seconds)) as resp:
+            async with session.get(url, timeout=ClientTimeout(total=timeout_seconds), allow_redirects=False) as resp:
                 if resp.status != 200:
                     raise RuntimeError("Telegram document readback failed")
-                raw = await resp.content.read(maximum_bytes + 1)
-        except (TimeoutError, ClientError) as exc:
+                raw = await resp.content.readexactly(maximum_bytes)
+                if await resp.content.read(1):
+                    raise RuntimeError("Telegram stored document size differs")
+        except (TimeoutError, ClientError, asyncio.IncompleteReadError) as exc:
             raise RuntimeError("Telegram document readback failed") from exc
         if len(raw) != maximum_bytes:
             raise RuntimeError("Telegram stored document size differs")
@@ -729,6 +732,18 @@ class TelegramBotApiAdapter:
     def download_document(self, file_id: str, *, maximum_bytes: int) -> bytes:
         if not 1 <= maximum_bytes <= 65_536:
             raise ValueError("Telegram document readback bound is invalid")
+        return self._download_exact(file_id, maximum_bytes)
+
+    def read_print(self, message: TelegramInboundMessage) -> str:
+        ref = message.print_photo
+        if not ref or not ref[0] or not 1 <= ref[1] <= MAX_BYTES or message.chat_id != str(message.sender_id):
+            return RETRY
+        try:
+            return printed_text(self._download_exact(*ref))
+        except Exception:
+            return RETRY
+
+    def _download_exact(self, file_id: str, maximum_bytes: int) -> bytes:
         metadata = self._call("getFile", {"file_id": file_id}, maximum_response_bytes=8192)
         path = metadata.get("file_path") if isinstance(metadata, dict) else None
         if (
@@ -908,7 +923,8 @@ class TelegramBotApiAdapter:
                 or occurred_at < 0
             ):
                 raise RuntimeError("Telegram message envelope is invalid")
-            text = message.get("text")
+            ref = private_print(message)
+            text = message["caption"].strip() if ref else message.get("text")
             updates.append(
                 TelegramInboundMessage(
                     update_id,
@@ -917,7 +933,7 @@ class TelegramBotApiAdapter:
                     sender["id"],
                     datetime.fromtimestamp(occurred_at, tz=UTC),
                     text if isinstance(text, str) else None,
-                    reply_context=_private_quotation(message, bot_id),
+                    reply_context=_private_quotation(message, bot_id), print_photo=ref,
                 )
             )
         return tuple(updates)
@@ -934,6 +950,7 @@ class TelegramBotApiAdapter:
                     "allow_sending_without_reply": False,
                 },
                 "text": text,
+                **({"link_preview_options": {"is_disabled": True}} if message.print_photo else {}),
             },
         )
         if not isinstance(result, dict):

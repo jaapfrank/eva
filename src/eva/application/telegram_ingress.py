@@ -68,6 +68,7 @@ class TelegramInboundMessage:
     callback_query_id: str | None = None
     callback_data: str | None = None
     reply_context: ConversationReplyContext | None = field(default=None, repr=False)
+    print_photo: tuple[str, int] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.update_id < 0 or self.message_id < 1 or self.sender_id < 1:
@@ -89,6 +90,11 @@ class TelegramInboundMessage:
             raise ValueError("Telegram ingress text is invalid")
         if self.callback_data is not None and len(self.callback_data) > 256:
             raise ValueError("Telegram callback data is invalid")
+        if self.print_photo is not None and (
+            self.chat_id != str(self.sender_id) or self.callback_query_id is not None
+            or self.reply_context is not None or not self.text or self.text.startswith("/")
+        ):
+            raise ValueError("Photo reading requires an independent private request")
         quote = self.reply_context
         if quote is not None and (
             self.chat_id != str(self.sender_id) or self.callback_query_id is not None
@@ -583,7 +589,12 @@ class TelegramIngressWorker:
             outgoing_text: str | None = None
             if job.reply is None:
                 try:
-                    if confirmation is not None:
+                    if message.print_photo is not None:
+                        # Keep OCR out of commands, tools and memory until the person replies.
+                        read = getattr(self._provider, "read_print", None)
+                        reply = self._local_reply(message, str(read(message)) if callable(read) else
+                                                  "Plak de tekst van de foto hier, dan kijk ik mee.")
+                    elif confirmation is not None:
                         reply = self._pocket_confirmation_reply(confirmation, principal_id)
                     if reply is None and message.chat_id.startswith("-"):
                         consent_ref = (
@@ -661,6 +672,9 @@ class TelegramIngressWorker:
                     "vlt_[REDACTED]",
                     _INVITE_TOKEN_INLINE.sub("inv_[REDACTED]", reply.text),
                 )
+                if message.print_photo is not None:
+                    # Only the current live delivery gets the unconfirmed text.
+                    stored_text = "De tekst van je foto is na de herstart weg. Stuur de uitsnede nog eens."
                 stored_reply = (
                     reply
                     if stored_text == reply.text
