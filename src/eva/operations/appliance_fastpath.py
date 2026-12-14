@@ -55,16 +55,24 @@ def _wake_prompt_echo(text: str) -> bool:
     return any(part in folded for part in _WAKE_ECHO_NL)
 
 
+_WAKE_CONFLICT = re.compile(r"\b(?:even|geven|leven|zeven|emma|evert|heet|zei|zeg|zei[dt]|zeggen|roep|noem)\b"
+                 r"|.+\b(?:hey|hé|hee|hoi|hallo|hej|he|hei)\s+eva\b", re.I)
+
+
 def _wake_retry_audio(pcm: bytes, text: str, reason: str, pair: bool) -> str:
     """Remove only a quiet lead-in. Never fish for a name later in a sentence."""
-    if len(pcm) < 32000 or len(pcm) > 160000:
+    if len(pcm) < 32000 or len(pcm) > (160000 if pair else 96000):
+        return ""
+    if _WAKE_CONFLICT.search(text):
         return ""
     if reason == "greeting-miss":
-        if not pair or not re.match(r"^(?:hier|wie)[ ,.-]+eva\b", text, re.I):
+        # The lead-in itself can obscure both the first syllable and the
+        # independent phonetic match. Require corroboration after the retry.
+        if not re.match(r"^(?:(?:hier|wie)[ ,.-]+)?(?:eva|ewa|hee?va|heyeva|héva)\b", text, re.I):
             return ""
     elif reason == "name-miss":
         # No retry for a different name, a quote or 'even'.
-        if not re.fullmatch(r"(?:h[eéè]+y?|hei|hoi|hallo|hai|hij|hi|ey)[\s,.:;!?-]+(?:[eé]+|ef|ev|e-v)?[\s,.:;!?-]*", text, re.I):
+        if not re.fullmatch(r"(?:h[eéè]+y?|hei|hoi|hallo|hai|hij|hi|ey)[\s,.:;!?-]+(?:[eé]+|ef|ev|e-v|éva|efa|eeva)?[\s,.:;!?-]*", text, re.I):
             return ""
     else:
         return ""
@@ -92,10 +100,11 @@ def _dutch_opening(text: str, acoustic_pair: bool) -> tuple[bool, str, str]:
         return True, name.group(1).strip(), "confirmed"
     if acoustic_pair:
         # Constrained recognition alone can turn unrelated names into Eva.
+        regional = re.match(r"^(?:hej|hèj|héj|ei)[\s,.:;!?-]+(?:eva|ewa)\b[\s,!.:?-]*(.*)$", text, re.I)
         phonetic = re.match(r"^(?:efa|efer|eeva|ava|iva|éva)\b[\s,!.:?-]*(.*)$", rest, re.I)
         fused = re.match(r"^(?:heyeva|heva|heeva|heyva|héva)\b[\s,!.:?-]*(.*)$", text, re.I)
         clipped = re.match(r"^(?:eva|ewa|éva)\b[\s,!.:?-]*(.*)$", text, re.I)
-        if hit := phonetic or fused or clipped:
+        if hit := regional or phonetic or fused or clipped:
             return True, hit.group(1).strip(), "corroborated"
     return False, "", "empty" if not text else "name-miss" if start else "greeting-miss"
 
@@ -191,13 +200,16 @@ def acoustic_pair(pcm):
     if pair_model is None:
         return False
     try:
-        grammar = ["he eva", "hee eva", "hey eva", "hoi eva", "hallo eva",
-                   "hey emma", "ik heet eva", "even wachten", "geven", "leven", "zeven", "[unk]"]
-        pair = KaldiRecognizer(pair_model, 16000, json.dumps(grammar))
+        greetings = ("he", "hee", "hey", "hoi", "hallo", "hé", "hè", "hei", "hi", "ey")
+        grammar = [word + " eva" for word in greetings] + [
+            "hey emma", "ik heet eva", "even wachten", "geven", "leven", "zeven", "[unk]",
+            "hey evert", "hey ever", "hey even", "zei eva", "zeg eva",
+        ]
+        pair = KaldiRecognizer(pair_model, 16000, json.dumps(grammar, ensure_ascii=False))
         pair.SetWords(True)
         pair.AcceptWaveform(pcm[:72000])
         words = json.loads(pair.FinalResult()).get("result") or []
-        return (len(words) >= 2 and words[0]["word"] in ("he","hee","hey","hoi","hallo")
+        return (len(words) >= 2 and words[0]["word"] in greetings
                 and words[1]["word"] == "eva" and words[1]["conf"] >= 0.8
                 and words[0]["start"] < 0.85 and words[1]["end"] <= 2.0)
     except Exception:
@@ -756,9 +768,7 @@ class LocalDutchWakeWordDaemon:
                 # even if free-form transcription omitted the greeting. A quoted
                 # wake, another name, sleep or an explicit near miss never qualifies.
                 literal = res.get("keyword_id") in {"hey_eva", "he_eva", "hoi_eva", "hallo_eva"}
-                conflict = re.search(
-                    r"\b(?:even|geven|leven|zeven|emma|heet|zei|zeg|zei[dt]|zeggen|roep|noem)\b"
-                    r"|.+\b(?:hey|hé|hee|hoi|hallo)\s+eva\b", text, re.I)
+                conflict = _WAKE_CONFLICT.search(text)
                 if (dutch_gpu and not prefix and not found and detected and (pair or literal)
                         and reason in {"empty", "greeting-miss"} and not conflict):
                     found, words, reason = True, "", "corroborated"
@@ -2200,6 +2210,23 @@ class ApplianceFastPathEngine:
                 return {}
             chosen.update(found)
         return chosen
+
+
+def ha_daily_forecast(url: str, token: str, entity: str) -> dict[str, Any] | None:
+    """Read the selected weather station without allowing arbitrary service calls."""
+    if not re.fullmatch(r"weather\.[a-z0-9_]+", entity):
+        return None
+    status, _, raw = ha_http_request(
+        url, token, "POST", "/api/services/weather/get_forecasts?return_response",
+        body={"entity_id": entity, "type": "daily"}, timeout=0.8, max_bytes=128*1024,
+    )
+    if status != 200:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def ha_list_all_states(base_url: str, token: str, *, timeout: float = 4.0) -> list[dict[str, Any]]:

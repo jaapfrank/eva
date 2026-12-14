@@ -1335,11 +1335,14 @@ class _LoopbackEvaVoiceBridge:
         if raw.startswith("<realtime_delegation>"):
             try:
                 root = ET.fromstring(raw)
-                inner = (root.findtext("input") or "").strip()
-                if inner:
-                    raw = inner
+                if root.findtext("source", "").strip() == "transcript_tail_flush":
+                    # The transport is flushing earlier words, not requesting a
+                    # new action. Complete this stream without a spoken fallback.
+                    from eva.operations.spoken_continuation import Superseded
+                    return Superseded()
+                raw = (root.findtext("input") or "").strip()
             except ET.ParseError:
-                pass
+                return ""
         # Preserve preceding spoken turns from this live voice call so requests like
         # "zet dit / een samenvatting op mijn Telegram" have full conversation context!
         prior_lines: list[str] = []
@@ -1489,10 +1492,12 @@ class _LoopbackEvaVoiceBridge:
                         self.wfile.flush()
                     except OSError:
                         return
-                    if not user_text:
+                    from eva.operations.spoken_continuation import DISCONNECTED, Superseded
+                    if isinstance(user_text, Superseded):
+                        reply = ""
+                    elif not user_text:
                         reply = "Sorry, ik verstond je net niet helemaal. Kun je dat nog eens zeggen?"
                     else:
-                        from eva.operations.spoken_continuation import DISCONNECTED, Superseded
                         out_box: list[str] = []
                         done_ev, closed = threading.Event(), threading.Event()
                         def _run_delegation() -> None:

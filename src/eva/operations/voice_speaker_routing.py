@@ -9,7 +9,6 @@ import re
 import threading
 import time
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
 
@@ -418,28 +417,11 @@ def run_deduped_voice_core_turn(
             wait_ev.set()
 
 
-_CLOCK_REQUEST = re.compile(
-    r"(?:(?:hé |hey |hoi )?eva[ ,]+)?(?:(?:en|maar|nou) )?"
-    r"(?:(?:kun|kan|wil) je (?:me |mij )?(?:even )?(?:vertellen |zeggen )?)?"
-    r"(?:hoe ?laat (?:is het|is 't|het is)|wat is (?:nu )?de (?:huidige |lokale |actuele )?tijd"
-    r"|welke tijd is het|geef (?:me )?de (?:huidige |lokale |actuele )?tijd)"
-    r"(?: (?:nu|nou|precies|hier|op dit moment|dan|al|eigenlijk)){0,3}[?.! ]*",
-    re.IGNORECASE,
-)
-
-
 def local_clock_reply(service: Any, text: str, *, instant: datetime | None = None) -> str | None:
-    """Answer only a standalone local clock question. A date, other zone or action stays with Core."""
-    fresh = text.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0].strip()
-    if not _CLOCK_REQUEST.fullmatch(" ".join(fresh.split())):
-        return None
-    try:
-        profile = service._load_state().get("profile") or {}
-        zone = ZoneInfo(profile.get("time_zone") or "Europe/Amsterdam")
-    except (OSError, ValueError, ZoneInfoNotFoundError, TypeError, AttributeError):
-        return None
-    local = datetime.now(zone) if instant is None else instant.astimezone(zone)
-    return f"Het is nu {local:%H:%M}."
+    """Standalone clock lookup, using the same recognition and clock as the live call."""
+    from eva.operations.spoken_facts import public_fact_reply
+
+    return public_fact_reply(service, None, text, instant=instant, clock_only=True)
 
 
 def live_codex_reply(service, call, clean, prepare, *, timeout):
@@ -456,9 +438,12 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
         clean = clean.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0].strip()
         if len(clean) > 1800 or len(clean.encode("utf-8")) > 4096:
             return too_long
-    clock_reply = local_clock_reply(service, clean)
-    if clock_reply is not None:
-        return clock_reply
+    from eva.operations.spoken_facts import public_fact_reply
+    answer = public_fact_reply(service, call, clean)
+    if answer is not None:
+        # Even public data must not be delivered to a terminated or replaced call.
+        require_live_microphone(service, call)
+        return answer
     if service.private_pocket_handoff is not None:
         try:
             with service.private_pocket_handoff.issue(call, clean) as ticket:

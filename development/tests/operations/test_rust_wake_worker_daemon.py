@@ -316,3 +316,15 @@ def test_retry_checks_only_a_quiet_lead_and_never_uses_guessed_words(tmp_path, m
         assert replies[0]["buffer_opening"] and replies[2]["buffer_opening"]
     finally:
         daemon.close()
+
+
+def test_regional_greeting_and_clipped_start_still_require_independent_verification():
+    from eva.operations.appliance_fastpath import _dutch_opening, _wake_retry_audio
+
+    pcm = bytes(12800) + struct.pack("<16000h", *([4600, -4600] * 8000))
+    assert _dutch_opening("Hej Eva!", True)[0]
+    assert not _dutch_opening("Hej Eva!", False)[0]
+    assert not _dutch_opening("Hej Emma!", True)[0]
+    assert _wake_retry_audio(pcm, "Eva", "greeting-miss", False)
+    for quote in ("Eva zei hé Eva", "Eva heet Emma", "Eva geef even", "Wie Eva zei"):
+        assert not _wake_retry_audio(pcm, quote, "greeting-miss", False)
