@@ -568,6 +568,9 @@ def _private_quotation(message: dict, bot_id: str | None) -> ConversationReplyCo
 class TelegramBotApiAdapter:
     """``aiogram`` v3 Bot/Dispatcher adapter with bounded receipts and polling."""
 
+    # Each call uses its own bounded HTTP session. No shared asyncio state.
+    concurrent_reply_drafts = True
+
     def __init__(
         self,
         *,

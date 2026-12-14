@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from threading import Event, Lock
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -745,68 +746,73 @@ class TelegramIngressWorker:
             return self._core.respond(
                 message, principal_id=principal_id, audience=audience
             )
-        try:
-            self._reply_drafts.send_reply_draft(message, "")
-        except TelegramProviderRateLimited as error:
-            self._next_draft_at = max(
-                draft_now + _DRAFT_MINIMUM_INTERVAL_SECONDS,
-                self._draft_clock() + error.retry_after_seconds,
-            )
-            return self._core.respond(
-                message, principal_id=principal_id, audience=audience
-            )
-        except Exception:
-            self._next_draft_at = draft_now + _DRAFT_MINIMUM_INTERVAL_SECONDS
-            return self._core.respond(
-                message, principal_id=principal_id, audience=audience
-            )
-        self._next_draft_at = draft_now + _DRAFT_MINIMUM_INTERVAL_SECONDS
+        drafts = self._reply_drafts
+        concurrent = getattr(drafts, "concurrent_reply_drafts", False) is True
+        lane = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="eva-telegram-draft")
+                if concurrent else nullcontext())
+        # Only the ephemeral draft runs off-thread. The core stays on its
+        # original thread with its identity, cancellation and streaming scopes.
+        with lane as worker:
+            pending: Future[None] | None = None
+            disabled = False
+            accumulated = ""
+            last_draft_length = 0
 
-        accumulated = ""
-        last_draft_length = 0
-        drafts_available = True
+            def settle(*, wait=False) -> bool:
+                nonlocal pending, disabled
+                if pending is None:
+                    return not disabled
+                if not wait and not pending.done():
+                    return False
+                try:
+                    pending.result()
+                except TelegramProviderRateLimited as error:
+                    self._next_draft_at = max(self._next_draft_at, self._draft_clock() + error.retry_after_seconds)
+                    disabled = True
+                except Exception:
+                    disabled = True
+                pending = None
+                return not disabled
 
-        def publish(delta: str) -> None:
-            nonlocal accumulated, drafts_available, last_draft_length
-            accumulated += delta
-            if (
-                not drafts_available
-                or len(accumulated) > TELEGRAM_MAXIMUM_TEXT_CHARACTERS
-                or not accumulated.strip()
-                or (
-                    last_draft_length
-                    and len(accumulated) - last_draft_length
-                    < _DRAFT_CHUNK_CHARACTERS
-                )
-            ):
-                return
-            draft_now = self._draft_clock()
-            if draft_now < self._next_draft_at:
-                return
+            def submit(text: str, now: float) -> bool:
+                nonlocal pending
+                self._next_draft_at = now + _DRAFT_MINIMUM_INTERVAL_SECONDS
+                try:
+                    if worker is not None:
+                        pending = worker.submit(drafts.send_reply_draft, message, text)
+                    else:
+                        drafts.send_reply_draft(message, text)
+                    return True
+                except TelegramProviderRateLimited as error:
+                    self._next_draft_at = max(self._next_draft_at, self._draft_clock() + error.retry_after_seconds)
+                except Exception:
+                    pass
+                return False
+
+            def publish(delta: str) -> None:
+                nonlocal accumulated, disabled, last_draft_length
+                accumulated += delta
+                if (disabled or len(accumulated) > TELEGRAM_MAXIMUM_TEXT_CHARACTERS
+                        or not accumulated.strip() or (last_draft_length
+                        and len(accumulated) - last_draft_length < _DRAFT_CHUNK_CHARACTERS)):
+                    return
+                current = self._draft_clock()
+                if current < self._next_draft_at or not settle():
+                    return
+                if submit(accumulated, current):
+                    last_draft_length = len(accumulated)
+                else:
+                    disabled = True
+
+            if not submit("", draft_now):
+                return self._core.respond(message, principal_id=principal_id, audience=audience)
             try:
-                self._reply_drafts.send_reply_draft(message, accumulated)
-            except TelegramProviderRateLimited as error:
-                drafts_available = False
-                self._next_draft_at = max(
-                    self._next_draft_at,
-                    self._draft_clock() + error.retry_after_seconds,
-                )
-            except Exception:
-                drafts_available = False
+                return self._streaming_core.respond_stream(
+                    message, principal_id=principal_id, audience=audience, on_delta=publish)
             finally:
-                self._next_draft_at = max(
-                    self._next_draft_at,
-                    draft_now + _DRAFT_MINIMUM_INTERVAL_SECONDS,
-                )
-            if drafts_available:
-                last_draft_length = len(accumulated)
-
-        return self._streaming_core.respond_stream(
-            message,
-            principal_id=principal_id,
-            audience=audience,
-            on_delta=publish,
-        )
+                # A slow draft must never arrive after the final answer. A
+                # late rate limit applies to the next turn, never a core retry.
+                settle(wait=True)
 
     def _delegated_work_reply(
         self,

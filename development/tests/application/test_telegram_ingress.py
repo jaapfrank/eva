@@ -940,3 +940,86 @@ def test_native_stop_http_adapter_requires_an_exact_target_receipt(monkeypatch):
     wrong = True
     with pytest.raises(RuntimeError, match="not confirmed"):
         adapter.stop_pending(message, stop_message=_message(2, 101, "/stop"), principal_id="owner", audience=MemoryAudience.private_person(principal_id="owner"))
+
+
+@pytest.mark.parametrize("outcome", ["slow", "rate", "broken", "core_error"])
+def test_real_adapter_drafts_overlap_work_but_never_outlive_final_delivery(outcome, monkeypatch):
+    from threading import Event
+    from unittest.mock import Mock
+    from eva.application.memory_audience import MemoryAudience
+    from eva.adapters.connectors.telegram import TelegramBotApiAdapter
+
+    bot = TelegramBotApiAdapter(bot_token="123456:fixture")
+    started, release, settled = Event(), Event(), Event()
+    calls = []
+    tick = [1.0]
+    resp = TelegramCoreReply("telegram:101", "telegram:101:102", "Klaar", hashlib.sha256(b"Klaar").hexdigest())
+
+    def network(method, payload, **kw):
+        assert method == "sendMessageDraft"
+        calls.append(payload["text"])
+        started.set()
+        try:
+            if not release.wait(2):
+                calls.append("blocked the core")
+            if outcome == "rate":
+                raise TelegramProviderRateLimited(30)
+            if outcome == "broken":
+                raise OSError()
+            return True
+        finally:
+            settled.set()
+
+    def stream(message, *, principal_id, audience, on_delta):
+        assert started.wait(1)
+        assert not settled.is_set()
+        tick[0] += 2
+        on_delta("Klaar")
+        assert not settled.is_set()
+        release.set()
+        if outcome == "core_error":
+            raise ValueError("core failure")
+        return resp
+
+    monkeypatch.setattr(bot, "_call", network)
+    core = Mock()
+    core.respond_stream.side_effect = stream
+    core.respond.return_value = resp
+    worker = TelegramIngressWorker(bot, core, Mock(), TelegramPrincipalBindings((
+        TelegramPrincipalBinding(101, "person:p", ("101",)),)),
+        reply_drafts=bot, streaming_core=core, draft_clock=lambda: tick[0])
+
+    def invoke():
+        return worker._respond_core(_message(2, 101), principal_id="person:p",
+            audience=MemoryAudience.private_person(principal_id="person:p"))
+
+    if outcome == "core_error":
+        with pytest.raises(ValueError, match="core failure"):
+            invoke()
+    else:
+        assert invoke() is resp
+    assert settled.is_set() and calls == [""]
+    core.respond.assert_not_called()
+    if outcome == "rate":
+        tick[0] += 20
+        assert invoke() is resp
+        core.respond.assert_called_once()
+    core.respond_stream.assert_called_once()
+
+
+def test_draft_worker_failure_still_answers_once(monkeypatch):
+    from unittest.mock import Mock
+    from eva.application.memory_audience import MemoryAudience
+    from eva.application import telegram_ingress as ingress
+
+    def exhausted(*args, **kwargs):
+        raise RuntimeError("no draft thread available")
+
+    monkeypatch.setattr(ingress.ThreadPoolExecutor, "submit", exhausted)
+    core, bot = Mock(), Mock(concurrent_reply_drafts=True)
+    worker = TelegramIngressWorker(bot, core, Mock(), TelegramPrincipalBindings((
+        TelegramPrincipalBinding(101, "person:p", ("101",)),)), reply_drafts=bot, streaming_core=core)
+    assert worker._respond_core(_message(2, 101), principal_id="person:p",
+        audience=MemoryAudience.private_person(principal_id="person:p")) is core.respond.return_value
+    core.respond.assert_called_once()
+    core.respond_stream.assert_not_called()
