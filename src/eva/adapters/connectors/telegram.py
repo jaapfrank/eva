@@ -38,7 +38,9 @@ from eva.application.memory_audience import (
     MemoryAudience,
     memory_audience_to_wire,
 )
+from eva.application.conversation_reply import ConversationReplyContext
 from eva.application.telegram_ingress import (
+    safe_quotation,
     TELEGRAM_MAXIMUM_TEXT_CHARACTERS,
     TelegramCoreReply,
     TelegramInboundMessage,
@@ -525,6 +527,44 @@ class TelegramProactiveDelivery:
         return f"telegram:{chat_id}:{message_id}:sha256:{hashlib.sha256(stored).hexdigest()}"
 
 
+def _private_quotation(message: dict, bot_id: str | None) -> ConversationReplyContext | None:
+    """Read plain, same-dialogue replies only. A quote never provides an identity."""
+    source = message.get("reply_to_message")
+    if not isinstance(source, dict) or not isinstance(message.get("text"), str):
+        return None
+    chat = message["chat"]
+    original = source.get("chat")
+    author = source.get("from")
+    sender = message["from"]["id"]
+    number, date, text = source.get("message_id"), source.get("date"), source.get("text")
+    if (chat.get("type") != "private" or chat["id"] != sender or sender <= 0
+            or not isinstance(original, dict) or original.get("type") != "private"
+            or type(original.get("id")) is not int or original["id"] != sender
+            or not isinstance(author, dict) or type(author.get("id")) is not int
+            or not ((author.get("is_bot") is True and str(author["id"]) == bot_id)
+                    or (author.get("is_bot") is False and author["id"] == sender))
+            or type(number) is not int or not 0 < number < message["message_id"]
+            or type(date) is not int or not 0 < date <= message["date"]
+            or source.get("forward_origin") or source.get("sender_chat") or source.get("via_bot")
+            or message.get("external_reply") or message.get("forward_origin")
+            or not isinstance(text, str) or not text.strip() or len(text) > 4096 or not safe_quotation(text)):
+        return None
+    quote = message.get("quote")
+    if quote is not None and (not isinstance(quote, dict) or not isinstance(quote.get("text"), str)
+                              or not quote["text"].strip() or quote["text"] not in text):
+        return None
+    try:
+        # A manually selected passage is the only content requested.
+        selected = quote["text"] if quote else None
+        if selected and not safe_quotation(selected):
+            return None
+        return ConversationReplyContext(f"telegram:{sender}:{number}", selected or text,
+            datetime.fromtimestamp(date, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            selection=selected)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 class TelegramBotApiAdapter:
     """``aiogram`` v3 Bot/Dispatcher adapter with bounded receipts and polling."""
 
@@ -801,10 +841,10 @@ class TelegramBotApiAdapter:
             },
             timeout_seconds=wait_seconds + 2,
         )
-        return self._parse_updates(result)
+        return self._parse_updates(result, bot_id=self._bot_token.partition(":")[0])
 
     @staticmethod
-    def _parse_updates(result: object) -> tuple[TelegramInboundMessage, ...]:
+    def _parse_updates(result: object, *, bot_id: str | None = None) -> tuple[TelegramInboundMessage, ...]:
         if not isinstance(result, list) or len(result) > 32:
             raise RuntimeError("Telegram getUpdates result is invalid")
         updates: list[TelegramInboundMessage] = []
@@ -874,6 +914,7 @@ class TelegramBotApiAdapter:
                     sender["id"],
                     datetime.fromtimestamp(occurred_at, tz=UTC),
                     text if isinstance(text, str) else None,
+                    reply_context=_private_quotation(message, bot_id),
                 )
             )
         return tuple(updates)
@@ -1138,6 +1179,7 @@ class LivingCoreTurnHttpAdapter:
                 "principal_id": principal_id,
                 "tenant_id": self._tenant_id,
                 "text": message.text,
+                **({"reply_context": message.reply_context.to_wire()} if message.reply_context else {}),
             },
             ensure_ascii=False,
             allow_nan=False,

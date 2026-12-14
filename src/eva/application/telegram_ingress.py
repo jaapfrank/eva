@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 import hashlib
 import re
@@ -14,6 +14,7 @@ from typing import Any, Callable, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
 from eva.application.conversation import ConversationTurn, GroundedReply
+from eva.application.conversation_reply import ConversationReplyContext
 from eva.application.telegram_group_consent import TelegramGroupConsentResponder
 from eva.application.telegram_pairing import (
     TelegramDynamicBindingResolverPort,
@@ -65,6 +66,7 @@ class TelegramInboundMessage:
     text: str | None
     callback_query_id: str | None = None
     callback_data: str | None = None
+    reply_context: ConversationReplyContext | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.update_id < 0 or self.message_id < 1 or self.sender_id < 1:
@@ -86,6 +88,32 @@ class TelegramInboundMessage:
             raise ValueError("Telegram ingress text is invalid")
         if self.callback_data is not None and len(self.callback_data) > 256:
             raise ValueError("Telegram callback data is invalid")
+        quote = self.reply_context
+        if quote is not None and (
+            self.chat_id != str(self.sender_id) or self.callback_query_id is not None
+            or self.callback_data is not None or not self.text
+            or not isinstance(quote, ConversationReplyContext)
+            or not re.fullmatch(rf"telegram:{self.chat_id}:[1-9][0-9]*", quote.source_ref)
+            or int(quote.source_ref.rsplit(":", 1)[1]) >= self.message_id
+            or quote.occurred_at > self.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+            or not safe_quotation(quote.text)
+        ):
+            raise ValueError("Telegram reply context is invalid")
+
+
+_SENSITIVE_QUOTE = re.compile(
+    r"(?im)^\s*/(?:kluis|wachtwoord|link|start|pocket)\b|\b(?:stem|pocket)\s+(?:ja|nee)\b"
+    r"|\bEVA-[A-Z2-9]{12}\b|-----BEGIN [^\n]*PRIVATE KEY-----"
+    r"|\b(?:wachtwoord|password|passphrase|api[ _-]?key|token|secret|pincode|inlogcode|koppelcode)\b"
+    r"|\b(?:Bearer|Basic)\s+\S+|\b(?:gh[pousr]_|github_pat_|sk-|AIza)[a-z0-9_-]{16,}"
+    r"|\b[0-9]{5,}:[a-z0-9_-]{24,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+"
+)
+
+
+def safe_quotation(text: str) -> bool:
+    """Never reintroduce a pairing, confirmation or vault command from another turn."""
+    return not (text.lstrip().startswith("/") or _SENSITIVE_QUOTE.search(text)
+                or _INVITE_TOKEN_INLINE.search(text) or _VAULT_FILL_TOKEN_INLINE.search(text))
 
 
 @dataclass(frozen=True, slots=True)

@@ -99,6 +99,7 @@ class InProcessLivingCoreTurnAdapter:
             text=message.text or "",
             occurred_at=message.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
             audience=audience,
+            reply_context=message.reply_context,
         )
 
     def _finish_reply(

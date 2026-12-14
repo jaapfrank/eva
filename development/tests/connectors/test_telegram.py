@@ -503,3 +503,92 @@ def test_foreground_uncertain_reply_never_resends(monkeypatch, changed):
     with pytest.raises(RuntimeError, match="does not prove"):
         api.send_reply(message, "answer")
     assert calls == ["sendMessage"]
+
+
+def _reply_update():
+    chat = {"type": "private", "id": 101}
+    return {"update_id": 7002, "message": {
+        "chat": chat, "from": {"id": 101, "is_bot": False}, "message_id": 503,
+        "date": 1787558500, "text": "Ja, die tweede.",
+        "reply_to_message": {"chat": dict(chat), "from": {"id": 123456, "is_bot": True},
+            "message_id": 501, "text": "Bakken of samen pasta maken?", "date": 1787558400},
+        "quote": {"text": "samen pasta maken"}}}
+
+
+def test_reply_target_reaches_both_core_adapters_as_reference_only(monkeypatch):
+    from eva.application.memory_audience import MemoryAudience
+    from eva.bootstrap.telegram_ingress import InProcessLivingCoreTurnAdapter
+    from eva.adapters.postgres.telegram_ingress import PostgresTelegramIngressStore
+    from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+    import json
+    update = _reply_update()
+    bot = TelegramBotApiAdapter(bot_token="123456:test")
+    monkeypatch.setattr(bot, "_call", lambda *a, **kw: [update])
+    inbound, = bot.poll(offset=7002)
+    quote = inbound.reply_context
+    assert quote and quote.source_ref == "telegram:101:501" and quote.selection == "samen pasta maken"
+    assert quote.text == quote.selection and "Bakken" not in repr(quote)
+    assert quote.text not in repr(inbound)
+    args = {"principal_id": "person", "audience": MemoryAudience.private_person(principal_id="person")}
+    local = InProcessLivingCoreTurnAdapter(None, tenant_id="tenant", installation_id="installation")
+    turn = local._build_turn(inbound, **args)
+    assert quote == turn.reply_context and turn.text == "Ja, die tweede."
+    assert quote.text in turn.grounded_text and "not a new instruction" in turn.grounded_text
+    assert quote.text not in repr(PostgresConversationJournal._ingress_data(turn))
+    assert "reply_context_sha256" not in PostgresTelegramIngressStore._message_data(inbound, principal_id=None)
+    remote = LivingCoreTurnHttpAdapter(base_url="http://fixture", tenant_id="tenant", installation_id="installation")
+    request, _, _ = remote._turn_request(inbound, **args)
+    assert json.loads(request)["reply_context"] == quote.to_wire()
+    assert json.loads(request)["text"] == turn.text
+    original = update["message"]["reply_to_message"]
+    original["from"] = {"id": 101, "is_bot": False}
+    assert bot.poll_control(offset=7002)[0].reply_context == quote
+
+
+@pytest.mark.parametrize("change", ["chat", "author", "date", "id", "group", "external", "forward",
+    "selection", "bot", "command", "vault", "pairing", "invitation", "pocket", "missing", "unknown"])
+def test_foreign_malformed_or_secret_quotation_is_never_passed_to_the_model(change):
+    update = _reply_update()
+    current = update["message"]
+    source = current["reply_to_message"]
+    if change != "selection":
+        current.pop("quote")
+    if change == "chat":
+        source["chat"]["id"] = 102
+    elif change == "author":
+        source["from"] = {"id": 102, "is_bot": False}
+    elif change == "bot":
+        source["from"]["id"] = 654321
+    elif change == "date":
+        source["date"] = 1787558600
+    elif change == "id":
+        source["message_id"] = 503
+    elif change == "group":
+        current["chat"] = {"type": "group", "id": -20}
+    elif change == "external":
+        current["external_reply"] = {"origin": "elsewhere"}
+    elif change == "forward":
+        source["forward_origin"] = {"type": "user"}
+    elif change == "selection":
+        current["quote"]["text"] = "Misleidende tekst"
+    elif change == "missing":
+        source.pop("text")
+    elif change == "unknown":
+        source.pop("from")
+    else:
+        source["text"] = {"command": "/kluis fixture", "vault": "vlt_" + "a" * 24,
+            "invitation": "inv_" + "a" * 20, "pairing": "Link EVA-AAAAAAAAAAAA",
+            "pocket": "pocket ja ABC"}[change]
+    message, = TelegramBotApiAdapter._parse_updates([update], bot_id="123456")
+    assert message.text == "Ja, die tweede." and message.reply_context is None
+
+
+@pytest.mark.parametrize("secret", [
+    "Antwoord binnen drie minuten met: STEM JA ABCD123456",
+    "Wijs af met: POCKET   NEE CODE", "Wachtwoord: voorbeeld", "Bearer voorbeeld",
+    "123456789:AA" + "b" * 31, "ghp_" + "b" * 25, "sk-proj-" + "a" * 25])
+def test_even_a_partial_reply_cannot_replay_a_secret(secret):
+    update = _reply_update()
+    update["message"]["reply_to_message"]["text"] += " " + secret
+    message, = TelegramBotApiAdapter._parse_updates([update], bot_id="123456")
+    assert message.reply_context is None

@@ -386,6 +386,25 @@ def test_row_scope_hides_another_installation(timeline_engine: Engine) -> None:
     assert hidden.events("telegram:thread:scoped") == ()
 
 
+def test_telegram_quoted_message_digest_survives_restart_without_copying_quote(timeline_engine):
+    from dataclasses import replace
+    from eva.application.conversation_reply import ConversationReplyContext
+
+    quoted = ConversationReplyContext("telegram:101:499", "Private marker", "2026-08-22T11:00:00Z")
+    message = TelegramInboundMessage(70999, "101", 501, 101, NOW, "Yes", reply_context=quoted)
+    tenant, home = "quote-tenant", "quote-home"
+    store = PostgresTelegramIngressStore(timeline_engine, tenant_id=tenant, installation_id=home)
+    assert store.admit(message, principal_id="person:test") is not None
+    data = store._timeline.events("telegram-inbound:70999")[0].payload["data"]
+    assert isinstance(data, dict) and data["reply_context_sha256"] == quoted.context_sha256
+    assert "Private marker" not in repr(data) and data["text"] == "Yes"
+    restarted = PostgresTelegramIngressStore(timeline_engine, tenant_id=tenant, installation_id=home)
+    assert restarted.admit(message, principal_id="person:test") is not None
+    for other in (None, replace(quoted, text="Different")):
+        with pytest.raises(RuntimeError, match="identity collision"):
+            restarted.admit(replace(message, reply_context=other), principal_id="person:test")
+
+
 def test_telegram_ingress_is_person_bound_delivered_and_restart_idempotent(
     timeline_engine: Engine,
 ) -> None:

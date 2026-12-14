@@ -67,6 +67,8 @@ class PostgresTelegramIngressStore:
                 else hashlib.sha256(message.text.encode()).hexdigest()
             ),
             "update_id": message.update_id,
+            **({"reply_context_sha256": message.reply_context.context_sha256}
+               if principal_id is not None and message.reply_context is not None else {}),
         }
 
     def next_offset(self) -> int:
