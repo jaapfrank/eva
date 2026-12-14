@@ -107,7 +107,10 @@ class HomeAssistantProviderFactory:
     execution_sources = (
         "providers/home_assistant.py", "providers/home_assistant_policy.py",
         "providers/home_assistant_capabilities.py",
-        "providers/home_assistant_command_cache.py",
+        "providers/home_assistant_command_cache.py", "providers/learned_controls.py",
+        "providers/control_intent.py", "providers/reading_intent.py", "providers/local_fact_route.py",
+        "operations/spoken_fact_request.py", "operations/spoken_facts.py", "operations/spoken_numbers.py",
+        "operations/appliance_fastpath.py",
         "adapters/connectors/home_assistant_context.py",
         "adapters/connectors/home_assistant_mcp.py",
         "providers/home_assistant_receipts.py", "providers/receipt_policies.py",

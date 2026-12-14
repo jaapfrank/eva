@@ -54,7 +54,7 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
         "properties": {
             "operation": {
                 "type": "string",
-                "enum": ["read_climate", "set_climate", "read_status", "read_presence", "read_family_calendar", "read_calendars", "control_lights", "activate_scene", "control_media", "list_or_toggle_automation"],
+                "enum": ["read_local_fact", "read_climate", "set_climate", "read_status", "read_presence", "read_family_calendar", "read_calendars", "control_lights", "activate_scene", "control_media", "list_or_toggle_automation"],
             },
             "target": {"type": ["string", "null"], "maxLength": 120},
             "calendar_date": {"type": ["string", "null"], "maxLength": 10},
@@ -260,14 +260,27 @@ class SmartHomeFastActions:
     def available_for(self, turn: Any) -> bool:
         return self._is_authorized(turn, write_effect=False)
 
+    def _may_reuse(self, turn, call):
+        if self._ha is None or not self._ha.api_enabled or not self._principal_in_allowlist(turn):
+            return False
+        return self._is_authorized(turn, write_effect=not learned_controls.is_read(call))
+
     def explicit_action(self, turn):
-        if self._ha is None or not self._ha.api_enabled or not self._is_authorized(turn, write_effect=True):
+        if (self._ha is None or not self._ha.api_enabled or not self._principal_in_allowlist(turn)
+                or not self.available_for(turn)):
             return None
-        return (house_lights.light_call(turn, SMART_HOME_LIVE.name)
+        call = (house_lights.light_call(turn, SMART_HOME_LIVE.name)
                 or learned_controls.lookup(turn, self._ha.endpoint_url, SMART_HOME_LIVE.name))
+        return call if call is not None and self._may_reuse(turn, call) else None
 
     def explicit_command_result(self, turn, receipt):
-        if receipt.output.get("action_admitted") is False or self.explicit_action(turn) != receipt.call:
+        if receipt.output.get("action_admitted") is False:
+            return None
+        if not receipt.call.call_id.startswith(("eva_saved_", "eva_lights_")):
+            if self._may_reuse(turn, receipt.call):
+                return learned_controls.first_read_result(turn, receipt, SMART_HOME_LIVE.name)
+            return None
+        if self.explicit_action(turn) != receipt.call:
             return None
         if receipt.call.call_id.startswith("eva_saved_"):
             return learned_controls.result(receipt)
@@ -297,11 +310,17 @@ class SmartHomeFastActions:
             "Kies uit actuele Home Assistant-acties op basis van de betekenis van de vraag. "
             "Gebruik control_or_read_smart_home direct bij huisstatus: read_climate voor temperatuur, "
             "read_status met optioneel domain (zoals light, weather of sensor) en state (on/off) voor status, "
-            "en read_presence voor de geaggregeerde thuisindicatie. Target selecteert een genoemde kamer of entiteit; "
-            "gebruik geen effect voor een vraag die alleen leest. Gebruik geen inventaris of achtergrondtaak als "
-            "de aangeboden actie de vraag rechtstreeks kan beantwoorden. Als het om een voorspelling op de "
-            "locatie van de installatie gaat, gebruik indien beschikbaar de Home Assistant API-response-service "
-            "weather/get_forecasts; gebruik geen actuele stand als voorspelling. Een expliciet genoemde andere "
+            "en read_presence voor de geaggregeerde thuisindicatie. Target selecteert een genoemde kamer of entiteit. "
+            "Kies voor één actuele meting de exacte bron zodra je die kent. Een gecontroleerde uitlezing "
+            "kan bij een volgende zelfstandige vraag naar diezelfde meting automatisch worden hergebruikt. "
+            "Gebruik geen effect voor een vraag die alleen leest. Gebruik geen inventaris of achtergrondtaak als "
+            "de aangeboden actie de vraag rechtstreeks kan beantwoorden. Kies voor één zelfstandige vraag naar "
+            "het plaatselijke weer, de tijd of de kalenderdag eerst operation=read_local_fact, met als target "
+            "alleen de passende code uit clock, date, weekday, week, weather, temperature, rain, wind, chance, "
+            "amount. Laat ALLE overige velden bij read_local_fact leeg, ook domain en calendar_date. "
+            "Eva bepaalt de gevraagde dag uit de actuele vraag en onthoudt de bewezen keuze. "
+            "Bij een ontbrekende voorspelling kun je de API-service weather/get_forecasts proberen. "
+            "Gebruik geen actuele stand als voorspelling. Een expliciet genoemde andere "
             f"plaats hoort bij een publieke bron, niet bij het weer van thuis. {cal_guidance}"
             "Kies calendar_date als lokale YYYY-MM-DD wanneer om een kalenderdag "
             "wordt gevraagd; laat leeg voor aankomende afspraken.",
@@ -329,7 +348,9 @@ class SmartHomeFastActions:
             if not self.available_for(turn):
                 raise ConversationConflict("Smart home authority is unavailable")
             if len(receipts) == 1 and receipts[0].call.call_id.startswith("eva_saved_"):
-                if not self._is_authorized(turn, write_effect=True):
+                if receipts[0].output.get("action_admitted") is False:
+                    return text
+                if not self._may_reuse(turn, receipts[0].call):
                     raise ConversationConflict("Device authority changed")
                 return learned_controls.result(receipts[0]) or "Ik heb nog geen bevestiging van het apparaat."
             if len(receipts) == 1 and receipts[0].call.call_id.startswith("eva_lights_"):
@@ -339,7 +360,7 @@ class SmartHomeFastActions:
             if any(r.call.name == SMART_HOME_LIVE.name and r.output.get("status") == "effect_unconfirmed"
                    for r in receipts):
                 return "Ik heb de stand opnieuw gecontroleerd. De gevraagde wijziging is nog niet bevestigd."
-            if self._ha is not None and self._is_authorized(turn, write_effect=True) and self._ha.api_enabled:
+            if self._ha is not None and self._may_reuse(turn, receipts[-1].call):
                 learned_controls.learn(turn, self._ha.endpoint_url, receipts, SMART_HOME_LIVE.name)
             return text
 
@@ -395,7 +416,7 @@ class SmartHomeFastActions:
             raise ConversationActionInputRejected(("operation",))
 
         op = str(args.get("operation") or "")
-        if op not in {"read_climate", "set_climate", "read_status", "read_presence", "read_family_calendar",
+        if op not in {"read_local_fact", "read_climate", "set_climate", "read_status", "read_presence", "read_family_calendar",
                       "read_calendars", "control_lights", "activate_scene", "control_media", "list_or_toggle_automation"}:
             raise ConversationActionInputRejected(("operation",))
         if op == "control_media" and (
@@ -428,6 +449,16 @@ class SmartHomeFastActions:
             raise ConversationConflict("General Home Assistant API is required for this smart-home domain write")
 
         try:
+            if op == "read_local_fact":
+                from eva.providers.local_fact_route import read_fact
+                saved = call.call_id.startswith("eva_saved_")
+                if saved and self.explicit_action(turn) != call:
+                    return learned_controls.missed(call)
+                receipt = read_fact(self, turn, call)
+                if saved and self._ha is not None and not learned_controls.result(receipt):
+                    learned_controls.invalidate(turn, self._ha.endpoint_url, call)
+                    return learned_controls.missed(call)
+                return receipt
             if (op == "control_lights" and (call.call_id.startswith("eva_lights_")
                     or str(args.get("target") or "").casefold().strip() in {
                         "alle lampen", "alle lichten", "alle verlichting", "alle", "alles", "overal", "all"})):
@@ -465,7 +496,11 @@ class SmartHomeFastActions:
                     return learned_controls.missed(call)
                 if not rows or self.explicit_action(turn) != call:
                     return learned_controls.missed(call)
-                return self._dispatch(call, args, op=op, current=rows)
+                receipt = self._dispatch(call, args, op=op, current=rows)
+                if learned_controls.is_read(call) and not learned_controls.result(receipt):
+                    learned_controls.invalidate(turn, self._ha.endpoint_url, call)
+                    return learned_controls.missed(call)
+                return receipt
             return self._dispatch(call, args, op=op)
         except (ConversationActionInputRejected, ConversationConflict, WorkInterrupted):
             raise
@@ -634,7 +669,8 @@ class SmartHomeFastActions:
     def _dispatch(self, call: Any, args: dict[str, Any], *, op: str, current=None) -> ConversationActionReceipt:
         raw_needle, tokens = _normalize_tokens(args.get("target"))
         states = self._fetch_states() if current is None else current
-        if op in {"control_lights", "set_climate", "activate_scene", "control_media", "list_or_toggle_automation"} and re.fullmatch(r"[a-z_]+\.[a-z0-9_]+", raw_needle):
+        if op in {"read_status", "read_climate", "control_lights", "set_climate", "activate_scene",
+                  "control_media", "list_or_toggle_automation"} and re.fullmatch(r"[a-z_]+\.[a-z0-9_]+", raw_needle):
             states = [r for r in states if r["entity_id"] == raw_needle]
 
         if op == "read_climate":

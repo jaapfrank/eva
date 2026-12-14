@@ -1702,14 +1702,17 @@ class LivingConversation:
             if voice is not None:
                 voice.event({"type": "action_finished", "name": call.name,
                              "status": completed.output.get("status", "unknown")})
-            if isinstance(explicit, ConversationActionCall) and callable(command_result) and callable(guard_factory):
+            # A provider may also prove the entire first model-selected read.
+            # No shortcut after a prior step, memory lookup or autonomous turn.
+            if (len(receipts) == 1 and not memory_searched and not is_ephemeral_guest and initiative is None
+                    and callable(command_result) and callable(guard_factory)):
                 checkpoint()
                 check_cancellation()
                 direct = command_result(turn, completed)
-                direct_guard = guard_factory(turn, (completed,))
+                direct_guard = guard_factory(turn, (completed,)) if direct else None
                 if isinstance(direct, str) and direct.strip() and callable(direct_guard):
                     reply_guard = direct_guard
-                    generated = ConversationModelResult(direct, "eva:direct-command")
+                    generated = ConversationModelResult(direct, "eva:direct-command" if explicit else generated.provider)
                     if not usages:
                         usages.append(ConversationModelUsage.measured(
                             model_attempts=0, tool_calls=0, input_tokens=0, output_tokens=0))
