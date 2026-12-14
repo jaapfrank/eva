@@ -158,3 +158,37 @@ def test_project_progress_uses_only_two_local_subjects_on_selected_ref(tmp_path)
     assert project_progress(source, now + timedelta(days=15)) is None
     assert project_progress(dict(source, branch="--all"), now) is None
     assert project_progress(dict(source, branch="missing"), now) is None
+
+
+def test_private_initiative_checks_both_sides_and_plans_before_contact(family_day, monkeypatch):
+    from eva.adapters.model.private_conversation_followup import prepare_family_contact
+    state = family_day
+    state.sources = [{"principal_id": "B", "document_id": "one", "content_sha256": "a",
+        "occurred_at": "2026-12-14T11:00:00Z", "text": "Ik eet later.", "truncated": False,
+        "source_ref": "x", "evidence_ref": "y"}]
+    reply = SimpleNamespace(text="Ik bewaar een portie.", text_sha256="b", generated_at="2026-12-14T11:01:00Z")
+    monkeypatch.setattr(family, "private_day_exchange_reply", lambda *a, **kw: reply)
+    path = state.root / "wall-dashboard-config.json"
+    path.write_text(json.dumps({"members": [{"id": "p", "name": "B"}, {"id": "q", "name": "A"}],
+        "custom_events": [{"member_id": "q", "date": "2026-12-14", "title": "PRIVATE"},
+                          {"member_id": "p", "date": "2026-12-14", "title": "Avondles"}]}))
+    reader = family.FamilyMoments("B", lambda: state)
+    reader.refresh(NOW)
+    key, = reader.bindings(NOW)
+    assert "portie" not in repr(key) and "Avondles" not in repr(key)
+    body = {}
+    prepare_family_contact(body, "Eva", "", reader.context(key, NOW))
+    assert "Avondles" in repr(body) and "PRIVATE" not in repr(body)
+    assert "portie" in repr(body) and "Ik eet later" in repr(body)
+    assert "2026-12-14T17:00:00Z" in repr(body)
+    state.delivery = NOW, "Reken op mij.", {"private_family_source": key}
+    assert "Reken op mij" in str(family.with_family_context(state, chat(), ()))
+    reply.text_sha256 = "corrected"
+    assert "Reken op mij" not in str(family.with_family_context(state, chat(), ()))
+    state.delivery = None
+    assert reader.context(key, NOW, live=True) is None
+    reply.text_sha256 = "b"
+    path.unlink()
+    assert reader.context(key, NOW, live=True) is None
+    reply.generated_at = "2026-12-14T13:59:00Z"
+    assert not family._read(state, "B", NOW)

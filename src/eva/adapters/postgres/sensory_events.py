@@ -246,30 +246,23 @@ class PostgresSensoryEventStore:
         return receipt.occurred_at, prepared["expression"], source.payload
 
     def _next_family_moment(self, connection, scope, now):
-        reader = self._family_reader
-        if reader is not None:
-            c = operational_checkpoints.c
-            for binding in reader.bindings(now):
-                suffix = str(int(canonical_sha256({"family_episode": binding["episode"]}), 16))
-                if connection.scalar(sa.select(c.phase).where(
-                        c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
-                        c.thread_id == self._decision_prefix + suffix)) is None:
-                    return suffix, binding
-        return None, None
+        if self._family_reader is not None:
+            for binding in self._family_reader.bindings(now):
+                suffix, revisit = self._exchange_opportunity(connection, scope, binding, now, family=True)
+                if suffix is not None:
+                    return suffix, binding, revisit
+        return None, None, False
 
     def refresh_private_family(self, now):
         # Never hold a PostgreSQL lock while waiting for the household provider.
         if self._family_reader is not None and self.private_contact_allowed():
             self._family_reader.refresh(now)
 
-    def _exchange_opportunity(self, connection, scope, source, now):
-        """One decision per exact exchange, with a possible model-selected revisit.
-
-        Identity survives restarts. A revisit belongs to this exchange only, never
-        to a different source, the general initiative queue or the next local day.
-        """
+    def _exchange_opportunity(self, connection, scope, source, now, *, family=False):
+        """One decision and an optional revisit bound to the exact original evidence."""
         from eva.contracts.timestamps import parse_utc_timestamp
-        key = str(int(canonical_sha256({"private_exchange": source}), 16))
+        identity = {"family_episode": source["episode"]} if family else {"private_exchange": source}
+        key = str(int(canonical_sha256(identity), 16))
         thread = self._decision_prefix + key
         c, e = operational_checkpoints.c, operational_events.c
         phase = connection.scalar(sa.select(c.phase).where(
@@ -289,6 +282,9 @@ class PostgresSensoryEventStore:
         data = decision.payload["data"]
         when = data.get("exchange_revisit_at")
         if not when or data.get("disposition") != "silence" or now < parse_utc_timestamp(when):
+            return None, False
+        if family and (data.get("family_revisit_sha256") != canonical_sha256(source)
+                       or now >= parse_utc_timestamp(source["until"])):
             return None, False
         revisit_id = str(int(canonical_sha256({"private_revisit": source}), 16))
         if connection.scalar(sa.select(c.phase).where(
@@ -482,7 +478,7 @@ class PostgresSensoryEventStore:
                     if latest is not None and latest.phase == "expression_delivered" and (
                             now - latest.updated_at <= timedelta(minutes=5)):
                         return "idle"
-                    exchange_id, exchange_source = self._next_family_moment(connection, scope, now)
+                    exchange_id, exchange_source, revisit = self._next_family_moment(connection, scope, now)
                     if exchange_source is None:
                         return "idle"
                     family = True
@@ -1884,13 +1880,15 @@ class PostgresSensoryEventStore:
             # the timestamp, not model prose, and never schedule from a delivery.
             choice = decision.next_attention
             attention = {}
-            if (claim.event.payload.get("review_cause") == "recent_private_exchange"
-                    and choice is not None and choice.at > now and choice.source_event_id is None
+            if (choice is not None and choice.at > now and choice.source_event_id is None
                     and decision.disposition == "silence" and not claim.event.payload.get("exchange_revisit")):
-                attention = {"exchange_revisit_at": choice.to_payload()["at"]}
+                family = claim.event.payload.get("private_family_source")
+                if family is None:
+                    attention = {"exchange_revisit_at": choice.to_payload()["at"]}
+                elif isinstance(family, dict) and (until := family.get("until")) and isinstance(until, str) and choice.to_payload()["at"] < until:
+                    attention = {"exchange_revisit_at": choice.to_payload()["at"], "family_revisit_sha256": canonical_sha256(family)}
         lineage = decision.household_procedure_lineage
         if lineage is not None:
-            from eva.contracts.canonical_json import canonical_sha256
             retained = lineage.payload()
             context, configuration = retained['context'], retained['configuration']
             if (self._household_binding is None or not self._matches_household_event(claim.event)

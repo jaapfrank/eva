@@ -3616,7 +3616,7 @@ class PydanticConversationModel:
             if family:
                 if not private_contact_allowed:
                     raise ValueError("family review requires a current private contact mandate")
-                prepare_family_contact(body, identity.name, character, private_day_context)
+                prepare_family_contact(body, identity.name, character, private_day_context, revisit=event.payload.get("exchange_revisit") is True)
             else:
                 prepare_followup(body, identity.name, character, private_contact_allowed, private_day_context,
                                  revisit=event.payload.get("exchange_revisit") is True)
@@ -3655,7 +3655,7 @@ class PydanticConversationModel:
             or (expression is not None and not isinstance(expression, str))
         ):
             raise rejected("sensory decision values are invalid", "invalid_values")
-        if (family or exchange) and not allowed_followup(arguments, private_contact_allowed, context=None if family else private_day_context,
+        if (family or exchange) and not allowed_followup(arguments, private_contact_allowed, context=private_day_context,
                                               revisit=event.payload.get("exchange_revisit") is True):
             raise rejected("private follow-up exceeds its scope", "invalid_private_followup")
         raw_initiative = arguments.get("initiative")

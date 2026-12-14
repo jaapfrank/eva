@@ -689,11 +689,12 @@ class SensoryDecisionWorker:
                     return deepcopy(search_context)
 
             day_context: dict[str, Any] | None = None
+            reader: Callable[..., dict | None] | None = None
             if (context_review and not household_review and event.source == "initiative-review"
                     and (exchange_review or self._private_day_context_reader is not None)):
                 if exchange_review:
-                    reader: Callable[..., dict | None] | None = getattr(self._store, "private_exchange_context", None)
-                    day_context = None if not callable(reader) else reader(event, now=self._current_time(now))
+                    reader = getattr(self._store, "private_exchange_context", None)
+                    day_context = None if not callable(reader) else reader(event, now=self._current_time(now), live=True)
                     if day_context is None or self._private_day_context_revalidator is None:
                         if callable(cancel_attention) and cancel_attention(claim, now=self._current_time(now)):
                             return "cancelled"
@@ -804,6 +805,8 @@ class SensoryDecisionWorker:
                     self._context_review_authorizer()
                     if ((not measured_source and callable(cancel_attention) and cancel_attention(claim, now=self._current_time(now)))
                             or not self._store.context_review_claim_is_current(claim, now=self._current_time(now))
+                            or (reader is not None and event.payload.get("review_cause") == "private_family_moment"
+                                and reader(event, now=self._current_time(now), live=True) is None)
                             or not self._private_day_context_revalidator(deepcopy(day_context), now=self._current_time(now))):
                         raise RuntimeError("private day source changed before commit")
                 except Exception as error:

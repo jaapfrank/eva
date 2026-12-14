@@ -14,7 +14,7 @@ from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.bootstrap.private_continuity import private_initiative_day_context, private_day_exchange_reply
 from eva.contracts.canonical_json import canonical_sha256, canonical_json_bytes
 from eva.contracts.timestamps import parse_utc_timestamp
-from eva.bootstrap.personal_day import REMINDER_ROLE, add_personal_day
+from eva.bootstrap.personal_day import REMINDER_ROLE, add_personal_day, local_plans
 
 _LOG = logging.getLogger(__name__)
 _ROLE = "Gezinscontext"
@@ -88,6 +88,13 @@ def _facts(member, now):
         if profile.get("principal") == owner and profile.get("binding") == binding:
             prefs = profile
     facts = {"person": name, "board": board, "date": _local(now).date().isoformat()}
+    local = _local(now)
+    try:
+        plans = local_plans(root, name, local)
+        if plans:
+            facts["board_dates"] = plans
+    except Exception as exc:
+        _LOG.debug("Local agenda unavailable: %s", type(exc).__name__)
     if prefs.get("interests"):
         facts["interests"] = prefs["interests"][:5]
     project = project_progress(prefs.get("project"), now)
@@ -98,7 +105,7 @@ def _facts(member, now):
 
 def _proof(facts, project):
     if project:
-        return canonical_sha256({k: v for k, v in facts.items() if k not in ("date", "board")})
+        return canonical_sha256({k: v for k, v in facts.items() if k not in ("date", "board", "board_dates")})
     return canonical_sha256({k: v for k, v in facts.items() if k not in ("date", "project")})
 
 
@@ -126,6 +133,13 @@ def _previous(runtime, member, now, turn, facts, openings):
                 or ref["facts"] != _proof(facts, ref.get("project", False))
                 or not set(ref["sources"]) <= set(_source_ids(day["sources"]))):
             return None
+        if "answers" in ref:
+            docs = dict(zip(_source_ids(day["sources"]), day["sources"], strict=True))
+            for key, expected in zip(ref["sources"], ref["answers"], strict=True):
+                if expected is not None:
+                    reply = private_day_exchange_reply(runtime, docs[key], now=now)
+                    if reply is None or exchange_hash(docs[key], reply) != expected:
+                        return None
     else:
         source = payload["private_exchange_source"]
         for item in day["sources"]:
@@ -202,6 +216,19 @@ def _read(runtime, owner, now) -> tuple:
     sources = day["sources"]
     if sources and now - parse_utc_timestamp(sources[0]["occurred_at"]) < timedelta(minutes=20):
         return ()
+    # Carry the actual answer, even when the next occasion is unrelated to
+    # the latest chat. Missing replies are never filled in by inference.
+    paired = []
+    for item in sources:
+        reply = private_day_exchange_reply(runtime, item, now=now)
+        if reply is not None:
+            completed = parse_utc_timestamp(reply.generated_at)
+            if completed > now - timedelta(minutes=20):
+                return ()
+            if completed >= parse_utc_timestamp(item["occurred_at"]):
+                item = {**item, "reply_text": reply.text[:280], "reply_partial": len(reply.text) > 280,
+                        "exchange_hash": exchange_hash(item, reply)}
+        paired.append(item)
     previous = runtime._private_followup_store.delivered_contact(owner, now=now)
     unanswered = bool(previous and (not sources or previous[0] >= parse_utc_timestamp(sources[0]["occurred_at"])))
     result = []
@@ -217,17 +244,23 @@ def _read(runtime, owner, now) -> tuple:
                 continue
         if unanswered and previous and previous[2].get("private_family_source", {}).get("topic") == canonical_sha256(topic):
             continue
-        moment = {"facts": {**facts, "board": dict(facts["board"])}, "interest": topic,
+        hour, minute = map(int, option["until"].split(":"))
+        end = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        until = end.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        moment = {"review_until": until, "facts": {**facts, "board": dict(facts["board"])}, "interest": topic,
                   "previous_opening_unanswered": unanswered}
         if project:
             moment["facts"].pop("board", None)
+            moment["facts"].pop("board_dates", None)
         else:
             moment["facts"].pop("project", None)
-        context = {**day, "sources": list(sources), "family_moment": moment}
+        context = {**day, "sources": list(paired), "family_moment": moment}
         while len(canonical_json_bytes(context)) > 4096:
             context["truncated"] = True
             if len(context["sources"]) > 1:
                 context["sources"].pop()
+            elif len(moment["facts"].get("board_dates", ())) > 1:
+                moment["facts"]["board_dates"] = moment["facts"]["board_dates"][:-1]
             elif moment["facts"].get("board"):
                 moment["facts"]["board"].popitem()
             else:
@@ -240,9 +273,11 @@ def _read(runtime, owner, now) -> tuple:
         # New evidence can lead to contact again. A clock tick, a restart or
         # crossing midnight cannot on its own keep reviving an old idea.
         trigger = refs[0] if refs and not project else ""
-        revision = facts["project"]["recent_local_commits"][0]["revision"] if project else proof
+        revision = facts["project"]["recent_local_commits"][0]["revision"] if project else _proof(moment["facts"], False)
         key = {"episode": canonical_sha256([owner, scope, revision, trigger]), "sources": refs, "project": project,
                "facts": proof, "scope": scope, "topic": canonical_sha256(topic)}
+        key["until"] = until
+        key["answers"] = [s.get("exchange_hash") for s in context["sources"]]
         result.append((key, context))
     return tuple(result)
 
@@ -263,7 +298,8 @@ class FamilyMoments:
     def bindings(self, now) -> tuple:
         if not self._snapshot or not timedelta() <= now - self._snapshot[0] < timedelta(minutes=5):
             return ()
-        return tuple(key for key, _ in self._snapshot[1])
+        return tuple(key for key, _ in self._snapshot[1]
+                     if "until" not in key or now < parse_utc_timestamp(key["until"]))
 
     def context(self, binding, now, *, live=False):
         if live or not self._snapshot:

@@ -622,7 +622,8 @@ def fixture_family(state):
         state.reads += 1
         if not state.enabled:
             return ()
-        return (({"episode": canonical_sha256(state.topic)}, {
+        return (({"episode": canonical_sha256(state.topic), "answers": getattr(state, "answers", []),
+                  "until": "2026-08-26T13:00:00Z"}, {
             "contract": "EvaPrivateDayContext/v1", "available": True, "sources": [],
             "as_of": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "is_execution_permission": False,
             "family_moment": {"kind": "study", "facts": {"plan": state.topic}}}),)
@@ -725,3 +726,71 @@ def test_family_same_opening_does_not_repeat(opening):
     state.tick()
     assert state.run() == "idle"
     state.model.evaluate_sensory_event.assert_called_once()
+
+
+@pytest.mark.parametrize("change", ["due", "answers", "revoked", "closed", "guest", "loop"])
+def test_family_return_uses_evidence_and_never_grants_new_work(opening, change):
+    state = opening
+    fixture_family(state)
+    state.model.evaluate_sensory_event.return_value = FreeWillDecision(
+        "silence", "Wait", 0, "test", next_attention=NextAttention(NOW + timedelta(minutes=12), "Later"))
+    state.tick()
+    assert state.run() == "silence"
+    state.now += timedelta(minutes=10)
+    state.tick()
+    assert state.run() == "idle"
+    state.store._family_reader._snapshot = None
+    state.now += timedelta(minutes=2)
+    if change == "answers":
+        state.answers = ["changed"]
+    if change == "revoked":
+        state.auth.revoke()
+    if change == "closed":
+        state.now = NOW + timedelta(hours=1)
+    if change == "guest":
+        state.guest = True
+    state.tick()
+    if change not in ("due", "loop"):
+        assert state.run() == "idle"
+        state.model.evaluate_sensory_event.assert_called_once()
+        return
+    if change == "due":
+        state.model.evaluate_sensory_event.return_value = FreeWillDecision(
+            "respond", "Useful", 1, "test", expression="Private note")
+        assert state.run() == "respond"
+        assert state.store.claim_next_expression(now=state.now).text == "Private note"
+    else:
+        state.model.evaluate_sensory_event.return_value = FreeWillDecision(
+            "silence", "Wait", 0, "test", next_attention=NextAttention(state.now + timedelta(minutes=5), "Later"))
+        assert state.run() == "silence"
+        state.now += timedelta(minutes=6)
+        state.tick()
+        assert state.run() == "idle"
+    call = state.model.evaluate_sensory_event.call_args
+    event = call.args[0]
+    assert event.payload["exchange_revisit"] is True and "attention_origin" not in event.payload
+    assert "private_context_search" not in call.kwargs
+    state.memory.recall_for_presence.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["admission", "model"])
+def test_removed_family_context_is_rechecked_before_and_after_thinking(opening, monkeypatch, stage):
+    state = opening
+    fixture_family(state)
+    if stage == "admission":
+        admit = private_followup.admit_initiative_review
+
+        def remove(*args, **kwargs):
+            result = admit(*args, **kwargs)
+            state.enabled = False
+            return result
+        monkeypatch.setattr(private_followup, "admit_initiative_review", remove)
+    else:
+        def change(*args, **kwargs):
+            state.enabled = False
+            return FreeWillDecision("respond", "Useful", 1, "test", expression="Private note")
+        state.model.evaluate_sensory_event.side_effect = change
+    state.tick()
+    assert state.run() == ("cancelled" if stage == "admission" else "failed")
+    assert state.model.evaluate_sensory_event.call_count == int(stage == "model")
+    assert state.store.claim_next_expression(now=NOW) is None

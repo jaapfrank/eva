@@ -90,13 +90,7 @@ def _receipt(feedback, rows, principal, alias, before, now):
 
 def add_personal_day(runtime, member, turn, recent, facts, local):
     """No provider polling, no scheduling, no transfer of one member's chats to another."""
-    root, principal, name, alias, _ = member
-    try:
-        plans = local_plans(root, name, local)
-        if plans:
-            facts["board_dates"] = plans
-    except Exception as exc:
-        _LOG.debug("Local agenda unavailable: %s", type(exc).__name__)
+    _, principal, _, alias, _ = member
     clock = getattr(runtime, "heartbeat", None)
     if clock is None:
         return recent
