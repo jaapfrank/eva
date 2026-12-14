@@ -1,0 +1,188 @@
+"""Private, read-only replay on Eva's existing house clock, outside the conversation path."""
+from datetime import datetime, UTC, timedelta
+import logging
+import threading
+import time
+
+import sqlalchemy as sa
+
+from eva.adapters.postgres.operational_timeline import operational_events
+from eva.application.outcome_learning import Case, REVISIT, service_case
+from eva.bootstrap.dashboard_learning import _data, _principals
+from eva.bootstrap.dashboard_work_context import owner_turn
+from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
+from eva.operations.aide2_decisions import scope_key, update
+from eva.operations.aide2_engine import Aide2SelfEvolutionEngine
+
+
+_LOG = logging.getLogger(__name__)
+_LOCK = threading.Lock()
+_NEXT = 0.0
+
+
+def _private_sources(conn, owner, principals, now):
+    """Match the retained private audience, not just the sender of a group turn."""
+    from eva.contracts.timestamps import format_required_utc_timestamp
+    from eva.adapters.postgres.operational_timeline import operational_checkpoints
+    m, c = operational_events.alias("retained"), operational_checkpoints.alias("retention")
+    doc = m.c.payload["data"]
+    identity = doc["principal_id"].astext
+    channel = doc["conversation_id"].astext
+    aliases = principals - {str(owner._owner)}
+    personal = sa.and_(identity == str(owner._owner), sa.or_(
+        channel == f"dashboard:{owner._binding}", channel.startswith("voice:"), channel.in_(aliases)))
+    statement = sa.select(identity, channel, doc["source_ref"].astext).select_from(m.join(c, sa.and_(
+        m.c.tenant_id == c.c.tenant_id, m.c.installation_id == c.c.installation_id,
+        m.c.thread_id == c.c.thread_id))).where(
+        m.c.tenant_id == owner._scope.tenant_id, m.c.installation_id == owner._scope.installation_id,
+        m.c.event_type == "MEMORY_RETAIN_QUEUED", m.c.sequence == 1, m.c.occurred_at.between(now - timedelta(days=14), now),
+        m.c.thread_id.startswith("memory-retain:"), sa.not_(doc.has_key("content_erasure")),
+        c.c.phase.in_(("memory_queued", "memory_retaining", "memory_retry", "memory_retained",
+                       "memory_needs_help", "memory_not_selected")),
+        doc["audience"]["kind"].astext == "private_person", doc["audience"]["principal_id"].astext == identity,
+        doc["tenant_id"].astext == owner._tenant_id, doc["installation_id"].astext == owner._installation_id,
+        sa.or_(personal, sa.and_(identity.in_(aliases), channel == identity)),
+        sa.not_(channel.startswith("telegram:-")),
+        sa.or_(doc["retention_until"].astext.is_(None),
+               doc["retention_until"].astext > format_required_utc_timestamp(now.replace(microsecond=0))))
+    return set(conn.execute(statement.order_by(m.c.occurred_at.desc()).limit(1024)).tuples())
+
+
+def _private_source(data, private):
+    return sa.tuple_(data["principal_id"].astext, data["conversation_id"].astext,
+                     data["message_id"].astext).in_(private)
+
+
+def _observations(conn, owner, principals, now, private):
+    # Join retained owner ingress to the exact admitted step. Never read conversation text.
+    a, b, i = (operational_events.alias(k) for k in ("admission", "verification", "ingress"))
+    admitted, ingress = a.c.payload["data"], i.c.payload["data"]
+    stmt = sa.select(b.c.payload, b.c.payload_sha256).select_from(a.join(b, sa.and_(
+        a.c.thread_id == b.c.thread_id, b.c.tenant_id == a.c.tenant_id,
+        b.c.installation_id == a.c.installation_id, b.c.sequence > a.c.sequence
+    )).join(i, sa.and_(
+        i.c.tenant_id == a.c.tenant_id, i.c.installation_id == a.c.installation_id,
+        i.c.thread_id == sa.literal("conversation:") + admitted["source_message_id"].astext,
+        ingress["message_id"].astext == admitted["source_message_id"].astext,
+        ingress["conversation_id"].astext == admitted["conversation_id"].astext,
+        ingress["principal_id"].astext == admitted["principal_id"].astext,
+    ))).where(a.c.tenant_id == owner._scope.tenant_id, a.c.installation_id == owner._scope.installation_id,
+        a.c.event_type == "TOOL_REQUEST_ADMITTED", b.c.event_type == "STATE_VERIFIED",
+        i.c.event_type == "INGRESS_COMMITTED", _private_source(ingress, private), ingress["kind"].astext == "conversation_ingress",
+        ingress["project_id"].astext.is_(None), ingress["observation_binding"].astext.is_(None),
+        ingress["origin"].astext.is_(None), sa.not_(ingress.has_key("content_erasure")),
+        sa.not_(ingress.has_key("content_compaction")), admitted["principal_id"].astext.in_(principals),
+        b.c.occurred_at <= now, a.c.occurred_at >= now - timedelta(days=14),
+        b.c.payload["data"]["proof"]["evidence"]["source"].astext.in_(
+            ("home_assistant_api_response", "mcp_gateway_invocation_response", "mcp_gateway_read"))
+    ).order_by(b.c.occurred_at.desc(), b.c.event_id.desc()).limit(384)
+    cases = []
+    for row in conn.execute(stmt):
+        observed = _data(row)["proof"]["evidence"]["observation"]
+        case = service_case(observed)
+        if case is not None:
+            cases.append(case)
+    return cases
+
+
+def _clarifications(conn, owner, principals, now, private):
+    # Project flags inside PostgreSQL. No conversation text is exported.
+    i, r = operational_events.alias("question"), operational_events.alias("answer")
+    d, previous = i.c.payload["data"], r.c.payload["data"]
+    prior = sa.exists(sa.select(1).select_from(r).where(
+        r.c.tenant_id == i.c.tenant_id, r.c.installation_id == i.c.installation_id,
+        r.c.event_type == "REPLY_COMMITTED", r.c.occurred_at < i.c.occurred_at,
+        r.c.occurred_at >= i.c.occurred_at - timedelta(minutes=15),
+        previous["principal_id"].astext == d["principal_id"].astext,
+        previous["conversation_id"].astext == d["conversation_id"].astext,
+        previous["message_id"].astext != d["message_id"].astext,
+        _private_source(previous, private), previous["project_id"].astext.is_(None), previous["kind"].astext == "conversation_reply"))
+    label = sa.case(*[(sa.func.btrim(d["text"].astext).op("~*")(pattern), name)
+                      for name, pattern in REVISIT.items()], else_=None)
+    flags = conn.execute(sa.select(label).where(
+        i.c.tenant_id == owner._scope.tenant_id, i.c.installation_id == owner._scope.installation_id,
+        i.c.event_type == "INGRESS_COMMITTED", _private_source(d, private), i.c.occurred_at.between(now - timedelta(days=14), now),
+        d["kind"].astext == "conversation_ingress", d["principal_id"].astext.in_(principals),
+        d["origin"].astext.is_(None), d["project_id"].astext.is_(None),
+        d["observation_binding"].astext.is_(None), sa.not_(d.has_key("content_erasure")),
+        sa.not_(d.has_key("content_compaction")), label.is_not(None), prior
+    ).order_by(i.c.occurred_at.desc(), i.c.event_id.desc()).limit(64)).scalars()
+    return [Case("clarification", True, (flag,)) for flag in flags if flag in REVISIT]
+
+
+def collect(runtime, now):
+    service, turn = owner_turn(runtime)
+    owner = runtime._owner_initiatives()
+    principals = _principals(service)
+    if str(owner._owner) != str(service.owner_principal_id):
+        raise ValueError("learning owner differs")
+    scopes = [scope_key(turn.tenant_id, turn.installation_id, p) for p in principals]
+    with owner._engine.begin() as conn:
+        owner._authorize(conn, now)
+        private = _private_sources(conn, owner, principals, now)
+        cases = _observations(conn, owner, principals, now, private)
+        cases.extend(_clarifications(conn, owner, principals, now, private))
+    retained = service.store.list_owned(**service._owner, limit=65)
+    from eva.adapters.postgres.work_corrections import _thread
+    threads = set()
+    for item in retained:
+        spec = item.spec
+        if (type(spec) is not DelegatedDigitalWorkSpec or spec.audience != "private"
+                or item.retention_until <= now
+                or item.completed_at is None or item.completed_at < now - timedelta(days=14)
+                or item.completed_at > now):
+            continue
+        threads.add(_thread(spec))
+        if item.stop_requested_at is not None or item.state not in {"failed", "succeeded", "verified"}:
+            continue
+        if item.state == "failed" and item.error_code not in {"incomplete_work", "budget_exceeded"}:
+            continue
+        used = getattr(item.usage, "tool_calls", None)
+        ceiling = spec.grant.maximum_tool_calls
+        if type(used) is int and 0 <= used <= ceiling:
+            cases.append(Case("work", item.state == "failed", calls=used, limit=ceiling))
+    # Count instructions only for an authorized retained execution. Do not copy their text.
+    e = operational_events.c
+    service.validate_authority(turn)
+    with owner._engine.begin() as conn:
+        owner._authorize(conn, datetime.now(UTC))
+        corrections = conn.scalar(sa.select(sa.func.count()).select_from(operational_events).where(
+            e.tenant_id == owner._scope.tenant_id, e.installation_id == owner._scope.installation_id,
+            e.event_type == "OWNER_WORK_CORRECTION_RECORDED", e.thread_id.in_(threads),
+            e.occurred_at.between(now - timedelta(days=14), now))) if threads else 0
+    if principals != _principals(service):
+        raise RuntimeError("owner aliases changed")
+    return scopes, cases, corrections
+
+
+def run(runtime, root):
+    now = datetime.now(UTC)
+    scopes, cases, corrections = collect(runtime, now)
+    engine = Aide2SelfEvolutionEngine(runtime_root=root)
+    result = update(engine, engine.mp_dir, scopes, cases, corrections, now)
+    _LOG.info("AIDE2 core replay cases=%s before=%s after=%s rules=%s",
+              result["cases"], result["before"], result["after"], result["rules"])
+    return result
+
+
+def schedule(runtime_loader, root):
+    global _NEXT
+    if time.monotonic() < _NEXT or not _LOCK.acquire(blocking=False):
+        return
+
+    def work():
+        global _NEXT
+        try:
+            run(runtime_loader(), root)
+            _NEXT = time.monotonic() + 300
+        except Exception as exc:
+            _NEXT = time.monotonic() + 60
+            _LOG.warning("AIDE2 core replay unavailable type=%s", type(exc).__name__)
+        finally:
+            _LOCK.release()
+
+    try:
+        threading.Thread(target=work, daemon=True, name="eva-outcome-replay").start()
+    except Exception:
+        _LOCK.release()
+        raise

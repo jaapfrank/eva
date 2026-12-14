@@ -1,8 +1,7 @@
 """Execute admitted private digital work with Eva's existing conversation loop."""
 from __future__ import annotations
 
-from eva.application.skill_guidance import SKILL_GUIDANCE
-
+from eva.application.skill_guidance import background_guidance
 from dataclasses import replace
 
 import asyncio
@@ -300,8 +299,7 @@ class _TaskModel:
                 "hier gemelde resterende pogingbudget; een eerdere budgetblokkade bewijst geen "
                 "uitgeput budget in deze poging. Werk de bestaande voortgang bij zodra je verdergaat "
                 "of een actuele blokkade vaststelt. Herhaal geen bevestigde externe handelingen.",)
-        # Keep static task instructions before per-step budget/availability so the
-        # >1024-token prefix stays identical across worker steps for prompt caching.
+        # Keep the static prefix before per-step budget and availability for caching.
         return self.model.generate(*args, self_context=(*self_context, *self.owner_corrections, *attempt_scope,
             "Je voert nu deze aangenomen achtergrondopdracht uit: " + self.task,
             "Maak deze opdracht af met de aangeboden tools, controleer de uitkomst en geef "
@@ -336,7 +334,7 @@ class _TaskModel:
             "Bij een aangetoonde voorbereiding van een verbetering van je eigen code: lees de echte component met "
             "read_own_component_source, onderzoek de oorzaak en relevante bestaande oplossingen, "
             "en maak alleen bij een concrete tekortkoming een wijziging.",
-            SKILL_GUIDANCE,
+            background_guidance(kwargs.get("available_actions") or ()),
             "Controleer bij nieuwe huis-, scherm- of triggerwensen altijd eerst of de persistente extensielaag "
             "(`beheer_eva_extensies`, `beheer_wandscherm(actie='toon_live_camera')`, `build_and_run_capability`) "
             "het direct veilig kan bouwen, in dry-run testen en blijvend activeren zonder kernwijziging. "
@@ -423,8 +421,7 @@ def _recorded_action_slots(engine, spec, source, *, connection=None):
     if "save_private_draft" in spec.grant.capability_ids:
         from eva.adapters.postgres.private_work_draft import _thread as draft_thread
         local_actions[draft_thread(spec)] = ("save_private_draft", "PRIVATE_WORK_DRAFT_SAVED")
-    # Every admitted generation has the same preserved grant. Main action slots
-    # cannot outnumber those calls; tool-program subcalls use a disjoint range.
+    # Tool-program subcalls use a disjoint range from the main granted slots.
     bound = (spec.generation + 1) * spec.grant.maximum_tool_calls
     opaque = {}
     for step in range(bound):
@@ -551,8 +548,8 @@ class _WorkerTaskLedgerBridge:
 class BackgroundConnectorActions:
     """Route existing connector tools, without exposing recursive delegation."""
     def __init__(self, tools, allowed_names, authorize, maximum_calls, *, recorded_action_slots=None, activity_observer=None):
-        self._tools = tuple(tools)
-        self._allowed = frozenset(allowed_names)
+        self._tools, self._allowed = tuple(tools), frozenset(allowed_names)
+        self.outcome_advisor: Any = None
         self._final_checks = None
         self._authorize = authorize
         self._maximum_calls = maximum_calls
@@ -1036,6 +1033,9 @@ class DelegatedDigitalRunner:
                                         response_input_tokens=self.profile.maximum_response_input_tokens,
                                         remaining_wall_seconds=max(0, int((deadline - self.clock()).total_seconds())),
                                         observed_at=self.clock()))
+            from eva.operations.aide2_decisions import decision_for
+            actions.outcome_advisor = None if native_guard is not None else lambda turn, receipt, recent: decision_for(
+                turn, receipt, calls=actions.calls, limit=spec.grant.maximum_tool_calls)
             conversation = LivingConversation(task_memory, task_model, self.identity, actions)
 
             def execute():

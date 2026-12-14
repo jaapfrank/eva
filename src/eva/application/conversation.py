@@ -923,11 +923,7 @@ def complete_current_model_request(
 
 
 class LivingConversation:
-    """Recall memory, then let Eva's own model formulate one answer.
-
-    Hindsight is deliberately limited to retrieval on this hot path.  Its
-    agentic reflection belongs to a separate idle/background worker.
-    """
+    """Recall memory on demand. Leave reflection to the background clock."""
 
     def __init__(
         self,
@@ -938,15 +934,15 @@ class LivingConversation:
         *,
         before_step: Callable[[ConversationTurn, ConversationModelUsage], None] | None = None,
         contact_model: ConversationModelPort | None = None,
+        outcome_advisor: Callable | None = None,
         history_search: Callable[[ConversationTurn, str], tuple[RecentConversationMessage, ...]] | None = None,
     ) -> None:
-        self._memory = memory
-        self._model = model
-        self._identity = identity
-        self._actions = actions
+        self._memory, self._model = memory, model
+        self._identity, self._actions = identity, actions
         self._before_step = before_step
         self._contact_model = contact_model
         self._history_search = history_search
+        self._outcome_advisor = outcome_advisor or getattr(actions, "outcome_advisor", None)
 
     def respond(
         self,
@@ -1306,6 +1302,9 @@ class LivingConversation:
                 "Tell the user you cannot initiate the send here; this does not establish that "
                 "their Telegram bot is disconnected. If request_private_voice_session is offered, "
                 "use it only within its stated identity-confirmation rules.")
+        if "use_vault_service" in available_names:
+            from eva.application.skill_guidance import PUBLIC_CONNECTION_GUIDANCE
+            self_context = (*self_context, PUBLIC_CONNECTION_GUIDANCE)
         if "build_and_run_capability" in available_names:
             from eva.application.skill_guidance import SKILL_GUIDANCE
             self_context = (*self_context, SKILL_GUIDANCE)
@@ -1484,9 +1483,7 @@ class LivingConversation:
             }
             provider_contact_reply = getattr(self._actions, "contact_reply_allowed", None)
             def contact_receipt(receipt):
-                # Reading already captured bytes adds no external operation.
-                # Keep the original model only while the ENTIRE history remains
-                # ordinary contact/read work; a real work action still escalates.
+                # Contact stays eligible only while the entire history is ordinary contact or reads.
                 return receipt.call.name in contact_receipts or (
                     receipt.call.name == "use_connector_tool"
                     and isinstance(receipt.call.arguments.get("tool_id"), str)
@@ -1497,7 +1494,9 @@ class LivingConversation:
                     callable(provider_contact_reply)
                     and provider_contact_reply(turn, receipt) is True)
 
-            use_contact_model = (contact_model is not None
+            advice, applied = (self._outcome_advisor(turn, completed, recent_messages)
+                               if self._outcome_advisor and (completed is not None or recent_messages) else ((), None))
+            use_contact_model = (not advice and contact_model is not None
                 and contact_sufficient(contact_model, turn, completed, prior_actions)
                 and (completed is None or contact_receipt(completed))
                 and all(contact_receipt(item) for item in receipts))
@@ -1537,8 +1536,7 @@ class LivingConversation:
                 reply_guard = (guard_factory(turn, tuple(
                     item for item in receipts if item.call.name not in {STOP_VOICE_WORK, SPEAK_AND_CONTINUE, VERIFY_VOICE}
                 )) if callable(guard_factory) else None)
-                # A durable action may change while its acknowledgement is being
-                # generated. Do not publish provisional claims before its guard.
+                # Never publish provisional claims before the durable guard.
                 with observe_model_requests(turn, model_journal if individual_requests else None,
                                             style_mirror_sha256=style_digest), (
                     stream_conversation_text(lambda _delta: None)
@@ -1552,9 +1550,11 @@ class LivingConversation:
                         recent_messages,
                         available_actions=available_names,
                         completed_action=completed,
-                        self_context=self_context,
+                        self_context=(*self_context, *advice),
                         **history,
                     )
+                if applied is not None:
+                    applied()
                 _INITIAL_MEMORY_TIMING_LOG.info("conversation_model_phase_timing %s", json.dumps({
                     "message_id_sha256": hashlib.sha256(turn.message_id.encode()).hexdigest(),
                     "phase_index": len(timings), "receipt_count": len(receipts),
@@ -1705,10 +1705,10 @@ class LivingConversation:
             if voice is not None:
                 voice.event({"type": "action_finished", "name": call.name,
                              "status": completed.output.get("status", "unknown")})
-            # A provider may also prove the entire first model-selected read.
-            # No shortcut after a prior step, memory lookup or autonomous turn.
+            from eva.application.outcome_learning import receipt_failures
             if (len(receipts) == 1 and not memory_searched and not is_ephemeral_guest and initiative is None
-                    and callable(command_result) and callable(guard_factory)):
+                    and callable(command_result) and callable(guard_factory)
+                    and not needs_read_grant(completed) and not receipt_failures(completed)):
                 checkpoint()
                 check_cancellation()
                 direct = command_result(turn, completed)

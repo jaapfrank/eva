@@ -1,4 +1,4 @@
-"""Vault service registry, connection cards & service execution router (< 220 LOC)."""
+"""Vault service registry, connection cards and service execution."""
 
 from __future__ import annotations
 
@@ -12,13 +12,9 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from eva.operations.mcp_plugins.common import (
-    SERVICE_ID_RE,
-    detect_local_unifi_console,
-    read_private_json,
-    slugify_id,
-    utc_now_iso,
-    write_private_json,
+    SERVICE_ID_RE, detect_local_unifi_console, read_private_json, slugify_id, utc_now_iso, write_private_json,
 )
+from eva.operations.mcp_plugins.vault_public import public_service
 
 
 class VaultServicesMixin:
@@ -38,9 +34,8 @@ class VaultServicesMixin:
     _exec_smb_service: Any
     _exec_ssh_service: Any
 
-    def _sanitize_services_unlocked(
-        self, services: dict[str, Any], *, preferred_sid: str = "", vault_keys: Collection[str] | None = None,
-    ) -> tuple[dict[str, Any], bool]:
+    def _sanitize_services_unlocked(self, services: dict[str, Any], *, preferred_sid: str = "",
+                                    vault_keys: Collection[str] | None = None) -> tuple[dict[str, Any], bool]:
         changed = False
         cleaned: dict[str, dict[str, Any]] = {}
         for sid, cfg in services.items():
@@ -61,7 +56,7 @@ class VaultServicesMixin:
         by_ep: dict[tuple[str, str], list[str]] = {}
         for sid, item in cleaned.items():
             u_norm = str(item.get("base_url") or "").strip().lower().rstrip("/")
-            if u_norm:
+            if u_norm and item.get("auth_mode") != "public_get":
                 by_ep.setdefault((str(item.get("service_kind") or ""), u_norm), []).append(sid)
         if vault_keys is None:
             try:
@@ -96,6 +91,8 @@ class VaultServicesMixin:
                 "has_username": bool(vmeta.get(sid) and vmeta[sid].get("has_username")),
                 "verified": bool(cfg.get("verified", False)), "last_summary": str(cfg.get("last_summary") or ""),
                 "updated_at": str(cfg.get("updated_at") or ""),
+                **({k: cfg.get(k, []) for k in ("public_query_keys", "expect_keys")}
+                   if cfg.get("auth_mode") == "public_get" else {}),
             }
             for sid, cfg in sorted(services.items()) if isinstance(cfg, dict)
         ]
@@ -260,6 +257,9 @@ class VaultServicesMixin:
 
     def execute_service(self, service_id: str, operation: str, params: dict[str, Any]) -> dict[str, Any]:
         sid, op_low = slugify_id(service_id), str(operation or "").strip().lower()
+        if (op_low in {"connect_public", "list_public"}
+                or sid.startswith("public_") and (self._load_service_cfg(sid) or {}).get("auth_mode") == "public_get"):
+            return public_service(self, service_id, op_low, params)
         if op_low in {"ha_discover", "discover_flows", "ontdek_apparaten", "ha_pair", "ha_flow_step", "koppel_apparaat", "pair_device"}:
             from eva.operations.ha_headless_pairing import HeadlessHaPairingService
 

@@ -218,6 +218,8 @@ def completed_tool_evidence(receipts):
                 break
         if not saved:
             return False
+    from eva.application.outcome_learning import receipt_failures, only_discovery
+    failed_service = False
     completed = False
     last_home_assistant_success = None
     last_procedure_success = None
@@ -289,6 +291,8 @@ def completed_tool_evidence(receipts):
             if not isinstance(result, dict) or type(result.get("success")) is not bool:
                 return False
             last_home_assistant_success = result["success"]
+            if last_home_assistant_success:
+                failed_service = False
             completed = completed or last_home_assistant_success
             target = _automation_config_target(receipt.call.arguments)
             if target is not None and last_home_assistant_success:
@@ -329,9 +333,14 @@ def completed_tool_evidence(receipts):
                     "start_process", "interact_with_process", "list_sessions", "list_processes"}:
                 completed = True
         elif output.get("status") == "verified":
-            completed = True
+            if receipt_failures(receipt):
+                failed_service = True
+                completed = False
+            elif not (failed_service and only_discovery(receipt)):
+                completed = True
+                failed_service = False
         else:
             return False
-    return (completed and last_home_assistant_success is not False
+    return (completed and not failed_service and last_home_assistant_success is not False
             and last_procedure_success is not False and not pending_automation_readbacks)
 

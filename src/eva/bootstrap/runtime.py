@@ -1355,10 +1355,9 @@ def create_runtime_app() -> FastAPI:
     discoverable_names = discoverable_contact_actions(settings.external_provider)
     proactive_delivery = _build_proactive_delivery(settings, engine)
     from eva.bootstrap.eva_heartbeat_runtime import build_eva_heartbeat_bundle
-
     heartbeat_bundle = build_eva_heartbeat_bundle(
         engine=engine,
-        maintenance_model=lambda: model,
+        maintenance_model=lambda: model, runtime_loader=lambda: runtime,
         tenant_id=settings.background_tenant_id,
         installation_id=settings.background_installation_id,
         proactive_delivery=proactive_delivery,
@@ -1462,8 +1461,9 @@ def create_runtime_app() -> FastAPI:
             conversation_tools=conversation_tools,
         ))
     from eva.bootstrap.private_continuity import search_private_history
+    from eva.operations.aide2_decisions import decision_for
     conversation = LivingConversation(
-        memory, model, identity, conversation_actions, contact_model=contact_model,
+        memory, model, identity, conversation_actions, contact_model=contact_model, outcome_advisor=decision_for,
         history_search=lambda turn, query: search_private_history(runtime, turn, query),
     )
     sensory_store = (

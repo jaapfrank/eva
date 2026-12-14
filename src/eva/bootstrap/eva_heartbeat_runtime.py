@@ -244,6 +244,7 @@ def build_eva_heartbeat_bundle(
     settings_dir: Path | None = None,
     runtime_root: Path | None = None,
     maintenance_model: Callable[[], Any] | None = None,
+    runtime_loader: Callable[[], Any] | None = None,
     agent_fn: Callable[[HouseholdTrigger, str, int, dict[str, Any]], str] | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> EvaHeartbeatBundle:
@@ -337,6 +338,9 @@ def build_eva_heartbeat_bundle(
             try:
                 from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
                 from eva.operations.mcp_plugins.skill_maintenance import schedule_check, proposal_for
+                if runtime_loader is not None:
+                    from eva.bootstrap.outcome_replay import schedule
+                    schedule(runtime_loader, rt_root)
                 schedule_check(UniversalIntegrationHub(rt_root), now, proposer=proposal_for(
                     maintenance_model(), tenant_id, installation_id))
             except Exception as exc:

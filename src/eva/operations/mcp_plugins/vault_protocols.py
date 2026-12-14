@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import re
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 from uuid import uuid4
 
 
@@ -176,14 +176,18 @@ class VaultProtocolsMixin:
 
     def _exec_rest_api(self, sid: str, cfg: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
         base_url, auth_mode, vtls = str(cfg["base_url"]).rstrip("/"), str(cfg.get("auth_mode") or "api_key"), bool(cfg.get("verify_tls", False))
+        method, path = str(params.get("method") or "GET").upper(), str(params.get("path") or "/")
+        target = path if path.startswith(("http://", "https://")) else urljoin(base_url + "/", path.lstrip("/"))
+        base, requested = urlsplit(base_url), urlsplit(target)
+        if (auth_mode == "public_get" or requested.scheme != base.scheme or requested.netloc != base.netloc
+                or requested.username is not None or not (requested.path + "/").startswith(base.path + "/")
+                or ".." in unquote(requested.path).split("/") or "\\" in unquote(requested.path)):
+            raise PermissionError("Pad buiten goedgekeurd basisadres")
         hdrs: dict[str, str] = {"Accept": "application/json"}
         if sid in self.vault.list_metadata():
             u, s = self._get_credentials(sid)
             ch = str(cfg.get("header_name") or "").strip()
             hdrs[ch or ("X-API-Key" if auth_mode == "api_key" else "Authorization")] = s if (ch or auth_mode == "api_key") else (f"Basic {base64.b64encode(f'{u}:{s}'.encode()).decode('ascii')}" if auth_mode == "basic_auth" and u else f"Bearer {s}")
-        method, path = str(params.get("method") or "GET").upper(), str(params.get("path") or "/")
-        if path.startswith(("http://", "https://")) and not path.startswith(base_url):
-            raise PermissionError("Pad buiten goedgekeurd basisadres")
         b_raw = json.dumps(params["body"]).encode("utf-8") if params.get("body") is not None else None
         st, _, raw = self._http_request(base_url, method, path, headers={**hdrs, **({"Content-Type": "application/json"} if b_raw else {})}, body_bytes=b_raw, verify_tls=vtls)
         txt = raw.decode("utf-8", errors="replace")[:32_000]
