@@ -11,9 +11,9 @@ from eva.adapters.postgres.household_triggers import PostgresHouseholdTriggerSto
 from eva.adapters.postgres.proactive_feedback import FeedbackScope, PostgresProactiveFeedbackStore
 
 
-def delivery_key(token, chat_id, *, timer=False):
+def delivery_key(token, chat_id, *, timer=False, requested=False):
     """Opaque Telegram callback and receipt key for this exact fire and destination."""
-    prefix = "pft_" if timer else "pf_"
+    prefix = ("pft_s_" if requested else "pft_") if timer else "pf_"
     return prefix + hashlib.sha256(f"{token}:{chat_id}".encode()).hexdigest()[:32]
 
 
@@ -42,7 +42,8 @@ def postpone_timer(engine, scope: FeedbackScope, principal, chat_id, notificatio
         for row in candidates:
             history = row.match_config.get("_fires", [])
             if (not history or history[-1].get("state") != "delivered"
-                    or delivery_key(history[-1]["token"], chat_id, timer=True) != notification_id):
+                    or delivery_key(history[-1]["token"], chat_id, timer=True,
+                                    requested=notification_id.startswith("pft_s_")) != notification_id):
                 continue
             # Keep the existing audit history. Pausing and resuming this future
             # occurrence should not be mistaken for replay of a spent timer.

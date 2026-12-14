@@ -65,6 +65,10 @@ def next_action(turn, completed, receipts, available):
 
 
 def timer_question(receipt: ConversationActionReceipt, available: tuple[str, ...]) -> str:
+    answer = receipt.output.get("answer")
+    if (rejected_timer(receipt) and receipt.output.get("time_conflict") in ("past", "quiet")
+            and isinstance(answer, str) and 0 < len(answer) <= 180):
+        return answer
     args = receipt.call.arguments
     if args.get("target_member"):
         return "De werkplanning hoort bij je eigen account. Voor wie is de opdracht bedoeld?"

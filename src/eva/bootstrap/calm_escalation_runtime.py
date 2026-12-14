@@ -266,7 +266,8 @@ class CalmEscalationDispatcher:
             return False
         if fire:
             from eva.adapters.postgres.private_postponement import delivery_key
-            if decision.notification_id != delivery_key(fire, chat_id, timer=decision.notification_id.startswith("pft_")):
+            if decision.notification_id != delivery_key(fire, chat_id, timer=decision.notification_id.startswith("pft_"),
+                    requested=decision.notification_id.startswith("pft_s_")):
                 return False
         text = f"{title}\n{body}".strip() if title and title.lower() not in body.lower() else body
         buttons = [[{"text": a["label"], "callback_data": a["callback_data"]} for a in decision.actions]] if decision.actions else []
@@ -318,7 +319,8 @@ class CalmEscalationDispatcher:
             if not active or not chat_id:
                 return decision, False
             timer = request.action_payload.get("personal_timer") is True
-            key = delivery_key(token, chat_id, timer=timer)
+            key = delivery_key(token, chat_id, timer=timer,
+                               requested=request.requested_by_recipient or request.requested_timer_return)
             buttons = [("dismiss", "Sluiten")]
             if timer:
                 buttons.insert(0, ("snooze", "Over 15 min"))

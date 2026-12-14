@@ -327,6 +327,7 @@ class PostgresProactiveFeedbackStore:
                 sa.select(sa.func.count()).select_from(t).where(
                     self._scope_where(), t.c.principal_id == UUID(clean_pid),
                     t.c.tier >= 1, t.c.created_at >= since,
+                    ~t.c.notification_id.startswith("pft_s_", autoescape=True),
                 )
             ).scalar_one()
             return int(count or 0)
@@ -426,7 +427,8 @@ class InMemoryProactiveFeedbackStore:
         clean_pid = _clean_uuid(principal_id, "principal_id")
         since = _as_utc(since_utc) or datetime.now(timezone.utc)
         with self._lock:
-            return sum(1 for r in self._rows.values() if r.principal_id == clean_pid and r.tier >= 1 and r.created_at >= since)
+            return sum(1 for r in self._rows.values() if r.principal_id == clean_pid
+                       and r.tier >= 1 and r.created_at >= since and not r.notification_id.startswith("pft_s_"))
 
     def list_recent(self, *, principal_id: str | None = None, limit: int = 50) -> list[ProactiveFeedbackRecord]:
         with self._lock:

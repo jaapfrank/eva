@@ -298,6 +298,8 @@ def build_eva_heartbeat_bundle(
         private = trigger.trigger_kind in ("one_shot", "cron", "calendar")
         fires = trigger.match_config.get("_fires", [])
         req = EscalationRequest(
+            requested_by_recipient=(trigger.trigger_kind == "one_shot" and trigger.execution_mode == "deterministic"
+                and trigger.match_config.get("_requested_by_recipient") == trigger.principal_id),
             requested_timer_return=(len(fires) >= 2 and trigger.trigger_kind == "one_shot"
                 and fires[-2]["state"] == "delivered"
                 and fires[-2]["token"] == trigger.match_config.get("_postponed_after")),
@@ -347,6 +349,7 @@ def build_eva_heartbeat_bundle(
     register_active_heartbeat(hb)
     tool_handler = CronjobManageConversation(
         store,
+        attention_policy=getattr(getattr(dispatcher, "router", None), "policy", None),
         settings_dir=s_dir,
         agent_available=agent_fn is not None,
         agentmail_owner_principal_id=mail_owner_pid,

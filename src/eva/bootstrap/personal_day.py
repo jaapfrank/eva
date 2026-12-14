@@ -72,8 +72,10 @@ def _receipt(feedback, rows, principal, alias, before, now):
             key = delivery_key(fires[-1]["token"], alias.removeprefix("telegram:"))
             authorized.add((row.tenant_id, row.installation_id, key))
             if row.trigger_kind == "one_shot":
-                key = delivery_key(fires[-1]["token"], alias.removeprefix("telegram:"), timer=True)
-                authorized.add((row.tenant_id, row.installation_id, key))
+                for requested in (True, False):
+                    key = delivery_key(fires[-1]["token"], alias.removeprefix("telegram:"), timer=True,
+                                       requested=requested)
+                    authorized.add((row.tenant_id, row.installation_id, key))
     if not authorized:
         return None
     for note in feedback.list_recent(principal_id=principal, limit=8):

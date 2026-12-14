@@ -9,12 +9,14 @@ the verified AgentMail owner principal.
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from typing import Any, cast
 
 from eva.contracts.base import JsonValue
+from eva.application.initiative_execution import current_initiative
+from eva.application.resident_attention import ResidentAttentionPolicy, _inside_quiet_hours
 
 from eva.adapters.postgres.heartbeat_claim import latest_outcome, spent_once
 from eva.adapters.postgres.household_triggers import (
@@ -120,9 +122,14 @@ def _parse_iso_utc(raw: str, tz_name: str) -> datetime:
     cleaned = raw.strip()
     if cleaned.endswith("Z"):
         cleaned = cleaned[:-1] + "+00:00"
+    if "T" not in cleaned and " " not in cleaned:
+        raise ValueError("Geef ook de kloktijd op")
     dt = datetime.fromisoformat(cleaned)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=resolve_timezone(tz_name))
+        if (dt.utcoffset() != dt.replace(fold=1).utcoffset()
+                or dt.astimezone(timezone.utc).astimezone(dt.tzinfo) != dt):
+            raise ValueError("De lokale kloktijd bestaat niet of komt dubbel voor. Controleer de UTC-offset.")
     return dt.astimezone(timezone.utc)
 
 
@@ -162,12 +169,32 @@ class CronjobManageConversation:
         agentmail_owner_principal_id: str | None = None,
         clock: Any = None,
         agent_available: bool = False,
+        attention_policy: ResidentAttentionPolicy | None = None,
     ) -> None:
         self.store = store
         self._agent_available = agent_available
+        self._attention_policy = attention_policy
         self._settings_dir = settings_dir
         self._agentmail_owner_principal_id = (agentmail_owner_principal_id or "").strip() or None
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+
+    def _timer_conflict(self, call, when: datetime, now: datetime) -> ConversationActionReceipt | None:
+        def declined(reason, answer):
+            return ConversationActionReceipt(call, {"status": "invalid_input", "action_admitted": False,
+                "time_conflict": reason, "answer": answer})
+
+        if when < now - timedelta(seconds=60):
+            return declined("past", "Dat tijdstip is al voorbij. Wanneer zal ik je eraan herinneren?")
+        policy = self._attention_policy
+        if policy is None:
+            return None
+        local = when.astimezone(resolve_timezone(policy.timezone_name))
+        if _inside_quiet_hours(local.time(), policy.quiet_start, policy.quiet_end):
+            day = local.date() + timedelta(days=int(local.time() >= policy.quiet_start))
+            alternative = datetime.combine(day, policy.quiet_end, tzinfo=local.tzinfo)
+            return declined("quiet", f"Om {local:%H.%M} valt de herinnering in de nachtrust. "
+                            f"Zal ik de herinnering op {alternative:%d-%m om %H.%M} zetten?")
+        return None
 
     def _load_members(self) -> list[dict[str, Any]]:
         if self._settings_dir is None:
@@ -297,6 +324,10 @@ class CronjobManageConversation:
                         raise ConversationConflict(str(exc)) from None
                 else:
                     new_fire = existing.fire_at
+                    if existing.trigger_kind == "one_shot" and new_fire and existing.execution_mode == "deterministic":
+                        issue = self._timer_conflict(call, new_fire, now)
+                        if issue:
+                            return issue
                 updated = self.store.set_status(
                     tid, "active", principal_id=scope_pid, now=now, fire_at=new_fire, update_fire_at=(existing.trigger_kind == "cron")
                 )
@@ -356,6 +387,16 @@ class CronjobManageConversation:
                     raise ConversationConflict(f"Ongeldig fire_at tijdstip: {exc}") from None
 
             match_cfg = _validate_match_config(args.get("match_config"))
+            if kind == "one_shot" and mode == "deterministic" and fire_at is not None:
+                issue = self._timer_conflict(call, fire_at, now)
+                if issue:
+                    return issue
+                if (target_pid == caller_pid and turn.audience.kind == "private_person"
+                        and turn.project_id is None and current_initiative() is None
+                        and turn.conversation_id.startswith(("dashboard:", "telegram:"))
+                        and not turn.conversation_id.startswith("telegram:-")):
+                    # Only the host stamps a self-request. Model input cannot set private match fields.
+                    match_cfg["_requested_by_recipient"] = caller_pid
             if kind == "arrival" and args.get("target_member") and "person_name" not in match_cfg:
                 match_cfg["person_name"] = str(args["target_member"]).strip()
             raw_tok_in = args.get("max_tokens", MAX_AGENT_TOKENS)

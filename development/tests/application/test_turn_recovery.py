@@ -94,3 +94,14 @@ def test_revoked_authority_and_stop_win_before_work_admission():
     with pytest.raises(ConversationStopped):
         flow.respond(turn(), before_step=stop_after_timer)
     assert not actions.jobs
+
+
+def test_quiet_timer_reaches_the_conversation_even_for_another_recipient():
+    class Quiet(Timers):
+        def execute(self, t, call):
+            return Receipt(call, {"status": "invalid_input", "action_admitted": False,
+                "time_conflict": "quiet", "answer": "Zal ik de herinnering op 15-12 om 07.30 zetten?"})
+    actions = Quiet()
+    flow, model = _conversation(actions, {"action": "add", "target_member": "B", "fire_at": "2026-12-15T05:30:00Z"})
+    assert flow.respond(turn()).text == "Zal ik de herinnering op 15-12 om 07.30 zetten?"
+    assert not actions.jobs and len(model.calls) == 1

@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 from threading import Barrier
 from uuid import uuid4
 
+import pytest
+
 from eva.adapters.postgres.heartbeat_claim import latest_outcome
 from eva.adapters.postgres.household_triggers import PostgresHouseholdTriggerStore, TriggerScope
 from eva.application.eva_heartbeat import EvaHeartbeatEngine
@@ -112,7 +114,8 @@ def test_private_reminder_after_restart_binds_exact_delivery(postgres_engine):
     assert earlier is not None and earlier.text == "Study\nFrans"
 
 
-def test_telegram_postponement_reuses_one_timer_and_fences_old_clicks(postgres_engine, monkeypatch):
+@pytest.mark.parametrize("requested", [False, True])
+def test_telegram_postponement_reuses_one_timer_and_fences_old_clicks(postgres_engine, monkeypatch, requested):
     from types import SimpleNamespace
     from eva.adapters.postgres.proactive_feedback import FeedbackScope, PostgresProactiveFeedbackStore
     from eva.bootstrap import calm_escalation_runtime, personal_day, telegram_ingress
@@ -128,13 +131,14 @@ def test_telegram_postponement_reuses_one_timer_and_fences_old_clicks(postgres_e
         action_payload={"message": "Frans"}, fire_at=now, now=now)
     sent = []
     def send(row, text, ctx):
-        note = personal_day.delivery_key(row.match_config["_fires"][-1]["token"], "12345", timer=True)
+        note = personal_day.delivery_key(row.match_config["_fires"][-1]["token"], "12345", timer=True, requested=requested)
         sent.append(note)
         feedback.record_delivery(principal_id=pid, notification_id=note, topic_key="trigger:one_shot:toets",
             channel="telegram", tier=2, title=row.name, body=text, now=row.last_fired_at,
             expires_at=row.last_fired_at + timedelta(hours=1))
         return True
     assert EvaHeartbeatEngine(store, deliver_fn=send).tick(now).fired[0].delivered
+    assert feedback.count_delivered_today(principal_id=pid, since_utc=now) == int(not requested)
     old_button = SimpleNamespace(sender_id=12345, chat_id="12345",
         callback_data=format_callback_data("snooze", sent[0]))
     class Clock(datetime):

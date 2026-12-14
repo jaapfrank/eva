@@ -100,6 +100,9 @@ def test_member_can_continue_the_reminder_privately(tmp_path, monkeypatch, kind,
     receipt = bundle.tool_handler.execute(turn, ConversationActionCall("id", "cronjob_manage", args))
     assert receipt.output["status"] == "created"
     row, = store.list_triggers()
+    if kind == "one_shot":
+        monkeypatch.setattr(feedback, "count_delivered_today", lambda **kwargs: 99)
+        assert row.match_config["_requested_by_recipient"] == pid
     report = bundle.engine.tick()
     assert len(report.fired) == 1 and not wall
     assert report.fired[0].delivered == (outcome in ("delivered", "removed"))
@@ -189,3 +192,62 @@ def test_postponement_at_bedtime_gives_the_exact_next_local_time(monkeypatch):
     ack = personal_day.postpone_telegram(None, None, "test",
         SimpleNamespace(sender_id=12345, chat_id="12345"), "pft_fixture")
     assert "morgen 07.30" in ack
+
+
+def test_self_timer_honors_quiet_hours_and_mute_but_not_implicit_silence(monkeypatch):
+    from dataclasses import replace
+    from eva.application.calm_escalation import EscalationRequest, EnvironmentAttentionContext, ChannelAvailability
+    feedback = InMemoryProactiveFeedbackStore()
+    router = CalmEscalationRouter(feedback)
+    req = EscalationRequest(principal_id=str(uuid4()), topic_key="trigger:one_shot:practice",
+        title="Oefenen", body="Samen leren?", requested_by_recipient=True,
+        action_payload={"personal_timer": True, "private_reminder": True})
+    env = EnvironmentAttentionContext(now=NOW, notifications_delivered_today=99,
+        channels=ChannelAvailability(has_telegram=True, has_web_dashboard=False))
+    state = feedback.evaluate_bandit(principal_id=req.principal_id, topic_key=req.topic_key, now=NOW)
+    backoff = replace(state, tier_penalty=3, backoff_until=NOW + timedelta(days=1))
+    monkeypatch.setattr(feedback, "evaluate_bandit", lambda **kwargs: backoff)
+    assert router.route(req, env).channels == ("telegram",)
+    assert router.route(replace(req, requested_by_recipient=False), env).suppressed
+    assert router.route(req, replace(env, now=NOW.replace(hour=22))).reason == "quiet_hours"
+    monkeypatch.setattr(feedback, "evaluate_bandit", lambda **kwargs: replace(backoff, muted=True))
+    assert router.route(req, env).reason == "topic_muted"
+
+
+def test_invalid_or_quiet_time_is_not_promised_and_parent_cannot_claim_self_priority(monkeypatch):
+    from eva.providers.cronjob_manage import CronjobManageConversation, _parse_iso_utc
+    from eva.application.calm_escalation import default_attention_policy
+    store = InMemoryHouseholdTriggerStore()
+    owner, child = str(uuid4()), str(uuid4())
+    tool = CronjobManageConversation(store, clock=lambda: NOW, attention_policy=default_attention_policy())
+    monkeypatch.setattr(tool, "_load_members", lambda: [
+        {"principal_id": owner, "display_name": "A", "role": "gezinshoofd", "status": "active"},
+        {"principal_id": child, "display_name": "B", "role": "gezin", "status": "active"}])
+    turn = ConversationTurn.private(store.scope.tenant_id, store.scope.installation_id,
+        owner, "telegram:123", "telegram:123:4", "Oefenen", "2026-12-14T14:00:00Z")
+
+    def plan(at):
+        return tool.execute(turn, ConversationActionCall("id", "cronjob_manage", {
+            "action": "add", "name": "Oefenen", "target_member": "B", "fire_at": at,
+            "match_config": {"_requested_by_recipient": child}}))
+
+    for when in ("2026-12-14T13:00:00Z", "2026-12-14T21:30:00Z", "2026-12-15T06:29:00Z"):
+        receipt = plan(when)
+        assert not receipt.output["action_admitted"] and tool.can_continue_after(turn, receipt)
+        assert not store.list_triggers()
+    from eva.application.turn_recovery import timer_question
+    quiet = plan("2026-12-15T06:00:00Z")
+    assert "15-12 om 07.30" in timer_question(quiet, ())
+    assert plan("2026-12-15T06:30:00Z").output["status"] == "created"
+    row, = store.list_triggers()
+    assert row.principal_id == child and "_requested_by_recipient" not in row.match_config
+    for invalid in ("2026-03-29T02:30", "2026-10-25T02:30", "2026-12-14"):
+        with pytest.raises(ValueError):
+            _parse_iso_utc(invalid, "Europe/Amsterdam")
+    tool._clock = lambda: NOW + timedelta(days=1)
+    assert tool.execute(turn, ConversationActionCall("pause", "cronjob_manage",
+        {"action": "pause", "trigger_id": row.trigger_id})).output["status"] == "paused"
+    resume = tool.execute(turn, ConversationActionCall("resume", "cronjob_manage",
+        {"action": "resume", "trigger_id": row.trigger_id}))
+    assert "voorbij" in timer_question(resume, ())
+    assert store.list_triggers()[0].status == "paused"
