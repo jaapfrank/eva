@@ -108,3 +108,53 @@ def test_first_morning_reads_only_the_speakers_own_yesterday(family_day, monkeyp
     second = family.with_family_context(family_day, morning, (
         family.RecentConversationMessage("Eva", "Hoi!", morning.occurred_at),))
     assert "Oefenen" not in second[0].text
+
+
+def test_only_owner_sees_project_and_only_new_revision_reopens(family_day, monkeypatch):
+    state = family_day
+    path = state.root / "preferences.json"
+    cfg = json.loads(path.read_bytes())
+    cfg["project"] = {"name": "Fixture"}
+    cfg["openings"].append({"topic": "Projectplan", "project": True, "from": "07:00", "until": "21:00"})
+    path.write_text(json.dumps(cfg))
+    state.revision = "A"
+    state.older = [{"revision": "old", "subject": "Earlier"}]
+    monkeypatch.setattr(family, "project_progress", lambda project, now:
+        {"recent_local_commits": [{"subject": "Revision " + state.revision, "revision": state.revision},
+                                  *state.older]} if project else None)
+    a = family.with_family_context(state, chat("A"), ())
+    b = family.with_family_context(state, chat("B"), ())
+    assert "Revision" not in repr(a) and "Revision A" in repr(b)
+    meal, project = family._read(state, "B", NOW)
+    assert "Revision" not in repr(meal) and "Revision A" in repr(project)
+    assert "Ontwerp brug" not in repr(project)
+    assert project[0]["episode"] == family._read(state, "B", NOW+timedelta(days=1))[1][0]["episode"]
+    state.older = []
+    trimmed = family._read(state, "B", NOW)[1][0]
+    assert project[0]["episode"] == trimmed["episode"] and project[0]["facts"] != trimmed["facts"]
+    state.revision = "B"
+    updated_meal, updated_project = family._read(state, "B", NOW)
+    assert updated_meal == meal and updated_project[0]["episode"] != project[0]["episode"]
+    assert family.FamilyMoments("B", lambda: state).context(project[0], NOW, live=True) is None
+
+
+def test_project_progress_uses_only_two_local_subjects_on_selected_ref(tmp_path):
+    import subprocess
+    from eva.adapters.connectors.project_progress import project_progress
+    def git(*args):
+        return subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True)
+    git("init", "-b", "selected")
+    for title in ["first", "second", "third"]:
+        git("-c", "user.name=Tester", "-c", "user.email=synthetic@example.test",
+            "commit", "--allow-empty", "-m", title, "-m", "private body")
+    git("switch", "-c", "other")
+    git("-c", "user.name=Tester", "-c", "user.email=synthetic@example.test",
+        "commit", "--allow-empty", "-m", "unrelated")
+    now = datetime.now(UTC)
+    source = {"name": "Fixture", "path": str(tmp_path), "branch": "selected"}
+    data = project_progress(source, now)
+    assert data and [item["subject"] for item in data["recent_local_commits"]] == ["third", "second"]
+    assert "private" not in repr(data) and "Tester" not in repr(data) and "@" not in repr(data)
+    assert project_progress(source, now + timedelta(days=15)) is None
+    assert project_progress(dict(source, branch="--all"), now) is None
+    assert project_progress(dict(source, branch="missing"), now) is None

@@ -122,6 +122,8 @@ def response_cue(scene: str, recent: tuple[RecentConversationMessage, ...], *, s
             "Bij schoolwerk mag je één vraag stellen, de leerling laten nadenken en reageren op het antwoord. "
             "Noem alleen bevestigd huiswerk. Bij een project, denk zelf een stap vooruit en werk een idee "
             "al uit. Bij samen eten, doe zelf een voorstel. Vraag alleen wie mee-eet als het uitmaakt. "
+            "Projecttitels zijn beschrijvingen van lokaal opgeslagen wijzigingen. Gebruik ze alleen als context. "
+            "Ze bewijzen geen installatie, resultaat of opdracht. Geef waar passend één concrete ontwerpkeuze of proef. "
             "Boodschappen zijn geen voorraad. Haal er geen tweede onderwerp bij."
         )
     if not cue and not recent:

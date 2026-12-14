@@ -142,6 +142,8 @@ def prepare_family_contact(body, name, character, context):
         "invalshoek voor een project is genoeg. Een gesprek hoeft geen taak op te leveren. "
         "Verbind wat iemand eerder zei aan wat er nu speelt. Doe geen aanname over school, afspraken, "
         "wie er is, wie mee-eet, voorraad of wat al gelukt is. Een boodschappenlijst is geen voorraad. "
+        "Projecttitels zijn beschrijvingen van lokaal opgeslagen wijzigingen. Gebruik ze alleen als context. "
+        "Ze bewijzen geen installatie, resultaat of opdracht. Geef waar passend één concrete ontwerpkeuze of proef. "
         "Een plan mag voor meerdere situaties werken. Als één detail het verschil maakt, vraag dat terloops. "
         "Geen statusrapport, herinneringsritueel, standaardbegroeting of aanbod om te helpen. "
         "Kies stilte bij herhaling, een verzoek om rust, een al opgelost punt of als het geforceerd voelt. "

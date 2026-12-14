@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from eva.adapters.connectors.project_progress import project_progress
 from eva.application.conversation import RecentConversationMessage
 from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.bootstrap.private_continuity import private_initiative_day_context, private_day_exchange_reply
@@ -88,7 +89,16 @@ def _facts(member, now):
     facts = {"person": name, "board": board, "date": _local(now).date().isoformat()}
     if prefs.get("interests"):
         facts["interests"] = prefs["interests"][:5]
+    project = project_progress(prefs.get("project"), now)
+    if project:
+        facts["project"] = project
     return facts, prefs.get("openings", [])
+
+
+def _proof(facts, project):
+    if project:
+        return canonical_sha256({k: v for k, v in facts.items() if k not in ("date", "board")})
+    return canonical_sha256({k: v for k, v in facts.items() if k not in ("date", "project")})
 
 
 def _source_ids(sources):
@@ -112,7 +122,7 @@ def _previous(runtime, member, now, turn, facts, openings):
     if "private_family_source" in payload:
         ref = payload["private_family_source"]
         if (not any(ref["scope"] == canonical_sha256([member[3], member[4], option]) for option in openings)
-                or ref["facts"] != canonical_sha256({k: v for k, v in facts.items() if k != "date"})
+                or ref["facts"] != _proof(facts, ref.get("project", False))
                 or not set(ref["sources"]) <= set(_source_ids(day["sources"]))):
             return None
     else:
@@ -195,29 +205,41 @@ def _read(runtime, owner, now) -> tuple:
     result = []
     for option in active:
         topic = option["topic"]
-        if option.get("needs_exchange") and not sources:
+        project = option.get("project") is True
+        if project and not facts.get("project"):
             continue
+        if option.get("needs_exchange"):
+            # A conversation already has its own first review and possible
+            # revisit. Reopen only when it has crossed a local night.
+            if not sources or _local(parse_utc_timestamp(sources[0]["occurred_at"])).date() == local.date():
+                continue
         if unanswered and previous and previous[2].get("private_family_source", {}).get("topic") == canonical_sha256(topic):
             continue
         moment = {"facts": {**facts, "board": dict(facts["board"])}, "interest": topic,
                   "previous_opening_unanswered": unanswered}
+        if project:
+            moment["facts"].pop("board", None)
+        else:
+            moment["facts"].pop("project", None)
         context = {**day, "sources": list(sources), "family_moment": moment}
         while len(canonical_json_bytes(context)) > 4096:
             context["truncated"] = True
             if len(context["sources"]) > 1:
                 context["sources"].pop()
-            elif moment["facts"]["board"]:
+            elif moment["facts"].get("board"):
                 moment["facts"]["board"].popitem()
             else:
                 break
         if len(canonical_json_bytes(context)) > 4096:
             continue
         refs = _source_ids(context["sources"])
-        proof = canonical_sha256({k: v for k, v in facts.items() if k != "date"})
+        proof = _proof(facts, project)
         scope = canonical_sha256([member[3], member[4], option])
         # New evidence can lead to contact again. A clock tick, a restart or
         # crossing midnight cannot on its own keep reviving an old idea.
-        key = {"episode": canonical_sha256([owner, scope, proof, refs[0] if refs else ""]), "sources": refs,
+        trigger = refs[0] if refs and not project else ""
+        revision = facts["project"]["recent_local_commits"][0]["revision"] if project else proof
+        key = {"episode": canonical_sha256([owner, scope, revision, trigger]), "sources": refs, "project": project,
                "facts": proof, "scope": scope, "topic": canonical_sha256(topic)}
         result.append((key, context))
     return tuple(result)
