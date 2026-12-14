@@ -26,6 +26,8 @@ CODEX_HANDOFF = (
     "algemene kennis. Zeg wat jij zou kiezen en waarom. Neem kort afscheid zonder tegenvraag. "
     "Vraag bij elke vraag naar de huidige tijd de lokale klok op via delegatie, ook bij herhaling. "
     "Geef de teruggekregen lokale tijd zonder verdere omrekening. "
+    "Laat de spreker de zin afmaken. Geef één volledig verzoek door. Als iemand doorpraat, geef alleen "
+    "de aanvulling door, zonder een eerdere opdracht opnieuw uit te voeren. "
     "Een opmerking is geen opdracht. Gebruik de ingebouwde delegatie aan Eva Core direct voor echte verzoeken "
     "of bij vragen die geheugen, persoonlijke gegevens, een actuele bron of andere toegang vereisen, ook bij "
     "een onbekende spreker. ‘Hoe werkt dimmen?’ leg je uit. ‘Kan dat licht zachter?’ geef je door, net als "

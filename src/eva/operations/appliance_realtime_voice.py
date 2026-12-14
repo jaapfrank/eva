@@ -1049,7 +1049,7 @@ class CodexVoiceCall:
 
     session_id: str
     _check_live: Callable[[], None] = field(repr=False)
-
+    extensions: dict = field(default_factory=dict, repr=False, compare=False)
     def check_live(self) -> None:
         self._check_live()
 
@@ -1384,7 +1384,7 @@ class _LoopbackEvaVoiceBridge:
             "id": f"resp_{req_id}",
             "object": "response",
             "status": "completed",
-            "output": [msg],
+            "output": [msg] if reply_text else [],
             "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
         }
         events = [
@@ -1414,7 +1414,7 @@ class _LoopbackEvaVoiceBridge:
             {"type": "response.completed", "response": resp_obj},
         ]
         chunks: list[bytes] = []
-        for offset, ev in enumerate(events):
+        for offset, ev in enumerate(events if reply_text else events[-1:]):
             ev["sequence_number"] = start_seq + offset
             chunks.append(f"event: {ev['type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8"))
         return b"".join(chunks)
@@ -1489,20 +1489,20 @@ class _LoopbackEvaVoiceBridge:
                         self.wfile.flush()
                     except OSError:
                         return
-
                     if not user_text:
                         reply = "Sorry, ik verstond je net niet helemaal. Kun je dat nog eens zeggen?"
                     else:
+                        from eva.operations.spoken_continuation import DISCONNECTED, Superseded
                         out_box: list[str] = []
-                        done_ev = threading.Event()
-
+                        done_ev, closed = threading.Event(), threading.Event()
                         def _run_delegation() -> None:
+                            DISCONNECTED.set(closed)  # This thread handles just one request.
                             token = _CURRENT_CODEX_VOICE_CALL.set(call)
                             try:
                                 call.check_live()
                                 text = bridge._handler_fn(user_text)
                                 call.check_live()
-                                out_box.append(str(text or "").strip() or "Ik heb nog geen resultaat.")
+                                out_box.append("" if isinstance(text, Superseded) else str(text or "").strip() or "Ik heb nog geen resultaat.")
                             except Exception:
                                 out_box.append(
                                     "Ik kan niet bevestigen wat er met de opdracht is gebeurd."
@@ -1517,9 +1517,9 @@ class _LoopbackEvaVoiceBridge:
                                 self.wfile.write(b": keepalive\n\n")
                                 self.wfile.flush()
                             except OSError:
+                                closed.set()
                                 return
                         reply = out_box[0] if out_box else "Ik heb nog geen resultaat."
-
                     try:
                         self.wfile.write(bridge._build_sse_completion_chunks(reply, req_id, start_seq=1))
                         self.wfile.flush()

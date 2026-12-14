@@ -477,6 +477,8 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
     # The outer SSE transport sends keepalives while Core is working. Its
     # caller may disconnect, so never enqueue or broadcast a late result.
     done = threading.Event()
+    from eva.operations.spoken_continuation import DISCONNECTED, Superseded, deliver_once
+    closed = DISCONNECTED.get()
     deadline = time.monotonic() + timeout
     expired = "Ik kreeg niet op tijd antwoord. Ik kan niet bevestigen wat er is gelukt."
     result = expired
@@ -491,13 +493,19 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                 result = too_long if prompt else "Ik verstond je vraag niet. Kun je die herhalen?"
                 return
             require_live_microphone(service, call)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            def verify():
+                require_live_microphone(service, call)
+                if prepare(service, clean, session_id=sid)[1:] != (audience, member):
+                    raise RuntimeError("Speaker changed during continuation")
+                require_live_microphone(service, call)
+                if closed is not None and closed.is_set():
+                    raise RuntimeError("Continuation was disconnected")
+            heard = clean.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0].strip()
+            reply, error = deliver_once(service, call, prompt, audience, member, heard, deadline,
+                                        verify, run_deduped_voice_core_turn)
+            if isinstance(reply, Superseded):
+                result = reply
                 return
-            reply, error = run_deduped_voice_core_turn(service, prompt,
-                audience_mode=audience, member_id=member, session_id=sid,
-                utterance=clean.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0],
-                wait_seconds=remaining)
             require_live_microphone(service, call)
             if audience != "guest" and prepare(service, clean, session_id=sid)[1:] != (audience, member):
                 result = "Ik kan het antwoord hier niet meer veilig delen. Controleer de uitkomst privé."
