@@ -212,5 +212,26 @@ def test_topic_terms_match_only_verified_private_user_text_before_limit(selected
     long = "Ik eet vanavond mee. " + "En verder. " * 56 + "Ik eet toch niet mee."
     seed(case, "lang", seconds=3, content="Gebruiker (directe bron): " + long, ingress_changes={"text": long})
     assert _related(runtime, NOW, meal, str(case.owner)) is None
+    assert _related(runtime, NOW, meal, str(case.owner), through=NOW - timedelta(seconds=5)) == match
     seed(case, "verschil", seconds=2, ingress_changes={"text": "Wij eten thuis."})
     assert _related(runtime, NOW, meal, str(case.owner)) is None
+
+
+def test_delivery_cutoff_precedes_limit_but_keeps_current_erasure_and_expiry(selected_private_case):
+    case = selected_private_case
+    delivered = NOW - timedelta(seconds=40)
+    source = seed(case, "original", seconds=40)
+    seed(case, "expired", seconds=60,
+         retention_until=(NOW - timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    seed(case, "overday", seconds=86401)
+    for n in range(3):
+        seed(case, f"later{n}", seconds=20 + n)
+    assert source.document_id not in {doc.document_id for doc, _ in case.reader.recent_private_exchanges(now=NOW)}
+    before = case.reader.recent_private_exchanges(now=NOW, through=delivered)
+    assert [doc.document_id for doc, _ in before] == [source.document_id]
+    case.outbox.erase_content(principal_sha256=hashlib.sha256(str(case.owner).encode()).hexdigest(),
+        document_id=source.document_id, operation_sha256="ab"*32, erased_at=NOW)
+    assert not case.reader.recent_private_exchanges(now=NOW, through=delivered)
+    for invalid in (NOW + timedelta(seconds=1), NOW.replace(tzinfo=None)):
+        with pytest.raises(ValueError, match="cutoff"):
+            case.reader.recent_private_exchanges(now=NOW, through=invalid)

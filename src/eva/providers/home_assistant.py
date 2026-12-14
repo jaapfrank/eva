@@ -113,7 +113,7 @@ class HomeAssistantProviderFactory:
         "providers/home_assistant_receipts.py", "providers/receipt_policies.py",
         "adapters/connectors/home_assistant_completion.py",
         "adapters/connectors/home_assistant.py",
-        "adapters/connectors/home_assistant_api.py",
+        "adapters/connectors/home_assistant_api.py", "operations/local_arcface_onnx.py",
         "adapters/connectors/home_assistant_rooms.py",
         "adapters/connectors/home_assistant_service_query.py",
         "adapters/connectors/home_assistant_admin.py",
@@ -380,7 +380,9 @@ class HomeAssistantProviderFactory:
                 from eva.adapters.connectors.local_face_identity import LocalFaceIdentityHttpAnalyzer
                 faces = LocalFaceIdentityHttpAnalyzer(endpoint=settings.face_endpoint,
                     token=settings.face_credential, revision=settings.face_revision)
+            from eva.operations.local_arcface_onnx import count_visible_faces
             api = HomeAssistantApiTool(base_url=settings.endpoint_url, token=settings.credential,
+                event_face_counter=count_visible_faces,
                 vision=vision, faces=faces, capability_profile=capability_profile)
             api_configuration = home_assistant_read_configuration_sha256(settings.endpoint_url)
             if settings.vision_endpoint:

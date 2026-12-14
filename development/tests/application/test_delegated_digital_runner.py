@@ -2587,3 +2587,32 @@ def test_progress_note_cannot_clear_a_blocker_with_only_older_evidence(terminal,
     actions.execute_step(source, ConversationActionCall("new", "use_connector_tool", {}), step_index=4)
     actions.execute_step(source, note(terminal), step_index=5)
     assert len(tools.calls) == 6
+
+
+def test_worker_budgets_for_proof_and_progress_before_the_final_turn():
+    from eva.bootstrap.delegated_digital_runner import _remaining_budget_context
+    _, spec, *_ = fixture()
+    grant = spec.grant.model_copy(update={"maximum_model_runs":32, "maximum_completed_model_responses":32,
+                                         "maximum_tool_calls":31})
+    def status(*states):
+        call = ConversationActionCall("id", "save_work_progress",
+            {"steps":[{"state":s, "evidence":"PRIVATE"} for s in states]})
+        return ConversationActionReceipt(call, {"status":"verified"})
+    progress = [status("working", "blocked", "done"), status("done","working","blocked","pending")]
+    def current(n):
+        actual = ConversationModelUsage.measured(model_attempts=n, tool_calls=n-1, input_tokens=100, output_tokens=10)
+        value = _remaining_budget_context(grant, actual, calls=n-1, dispatches=n, receipts=progress, observed_at=NOW)
+        assert "PRIVATE" not in value
+        return _budget_snapshot((value,))["completion"], value
+    snapshot, message = current(26)
+    assert snapshot == dict(action_turns_before_reply=5, open_steps=3, blocked_steps=1,
+                            progress_update_needed=True, spare_turns_after_check_and_progress=3)
+    assert "Reserveer één actie" in message
+    assert current(29)[0]["spare_turns_after_check_and_progress"] == 0
+    assert current(31)[0]["action_turns_before_reply"] == 0
+    assert "geen ruimte meer" in current(31)[1]
+    progress.append(status("done","skipped","done","done"))
+    assert not current(30)[0]["progress_update_needed"]
+    assert "Reserveer één actie" not in current(30)[1]
+    grant = grant.model_copy(update={"maximum_completed_model_responses":28})
+    assert current(26)[0]["action_turns_before_reply"] == 1

@@ -109,6 +109,15 @@ def _facts(member, now, prefs=None):
     return facts, prefs.get("openings", [])
 
 
+def _plan_facts(facts, member, now):
+    board = {k: v for k, v in facts["board"].items() if k == "focus_items"}
+    view = {k:v for k,v in facts.items() if k != "board_dates"}
+    dates = local_plans(member[0], member[2], _local(now), upcoming=True)
+    if dates:
+        view["board_dates"] = dates
+    return {**view, "board": board}
+
+
 def _proof(facts, project, selection=None):
     if project:
         data = {k: v for k, v in facts.items() if k not in ("date", "board", "board_dates")}
@@ -122,14 +131,14 @@ def _source_ids(sources):
     return [canonical_sha256([s["principal_id"], s["document_id"], s["content_sha256"]]) for s in sources]
 
 
-def _related(runtime, now, option, owner):
+def _related(runtime, now, option, owner, *, through=None):
     configured = option.get("terms")
     if not isinstance(configured, list):
         return None
     terms = tuple(t for t in configured if isinstance(t, str) and re.fullmatch(r"[a-zà-ÿ]{3,28}", t))[:24]
     if not terms:
         return None
-    scoped = private_initiative_day_context(runtime, now=now, terms=terms, principal=owner)
+    scoped = private_initiative_day_context(runtime, now=now, terms=terms, principal=owner, through=through)
     if not scoped.get("available"):
         return None
     match = next(iter(scoped["sources"]), None)
@@ -160,7 +169,7 @@ def _delivered_facts_match(member, option, facts, ref, now, delivered_at):
     if project != ref.get("project", False):
         return False
     if not project:
-        return ref["facts"] == _proof(facts, False)
+        return ref["facts"] == _proof(_plan_facts(facts, member, now) if option.get("needs_plan") else facts, False)
     prefs = _preferences(member)
     selection = prefs.get("project")
     if not selection or option not in prefs.get("openings", []) or not facts.get("project"):
@@ -193,7 +202,7 @@ def _previous(runtime, member, now, turn, facts, openings):
     at, text, payload = prior
     if at > parse_utc_timestamp(turn.occurred_at):
         return None
-    day = private_initiative_day_context(runtime, now=now)
+    day = private_initiative_day_context(runtime, now=now, through=at)
     if not day.get("available"):
         return None
     if "private_family_source" in payload:
@@ -203,7 +212,7 @@ def _previous(runtime, member, now, turn, facts, openings):
             return None
         docs = dict(zip(_source_ids(day["sources"]), day["sources"], strict=True))
         if not set(ref["sources"]) <= docs.keys():
-            related = _related(runtime, now, option, owner)
+            related = _related(runtime, now, option, owner, through=at)
             if related:
                 docs[_source_ids([related])[0]] = related
             if not set(ref["sources"]) <= docs.keys():
@@ -344,7 +353,12 @@ def _read(runtime, owner, now) -> tuple:
         scope = canonical_sha256([member[3], member[4], option])
         topic = option["topic"]
         project = option.get("project") is True
-        proof = _proof(facts, project, prefs.get("project"))
+        planning = option.get("needs_plan") is True
+        try:
+            view = _plan_facts(facts, member, now) if planning else facts
+        except (ValueError, KeyError, TypeError, OSError):
+            continue
+        proof = _proof(view, project, prefs.get("project"))
         feedback = responses.get(topic_binding)
         deferred = False
         if feedback:
@@ -353,6 +367,8 @@ def _read(runtime, owner, now) -> tuple:
                 continue
             deferred = kind == "later" and _local(when).date() == local.date()
         if project and not facts.get("project"):
+            continue
+        if planning and (project or not (view.get("board_dates") or view["board"])):
             continue
         if option.get("needs_exchange"):
             # A conversation already has its own first review and possible
@@ -365,8 +381,10 @@ def _read(runtime, owner, now) -> tuple:
         hour, minute = map(int, option["until"].split(":"))
         end = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
         until = end.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        moment = {"review_until": until, "facts": {**facts, "board": dict(facts["board"])}, "interest": topic,
+        moment = {"review_until": until, "facts": {**view, "board": dict(view["board"])}, "interest": topic,
                   "previous_opening_unanswered": unanswered}
+        if planning:
+            moment["prepare"] = True
         if deferred:
             moment["asked_later"] = True
         if project:
@@ -385,7 +403,9 @@ def _read(runtime, owner, now) -> tuple:
                 context["sources"].pop()
             elif len(moment["facts"].get("board_dates", ())) > 1:
                 moment["facts"]["board_dates"] = moment["facts"]["board_dates"][:-1]
-            elif moment["facts"].get("board"):
+            elif planning and len(moment["facts"]["board"].get("focus_items", [])) > 1:
+                moment["facts"]["board"]["focus_items"] = moment["facts"]["board"]["focus_items"][:-1]
+            elif not planning and moment["facts"].get("board"):
                 moment["facts"]["board"].popitem()
             elif len(context["sources"]) > 1:
                 context["sources"].pop()
@@ -406,12 +426,15 @@ def _read(runtime, owner, now) -> tuple:
                 continue
         # New evidence can lead to contact again. A clock tick, a restart or
         # crossing midnight cannot on its own keep reviving an old idea.
-        trigger = refs[0] if refs and not project else ""
+        trigger = refs[0] if refs and not (project or planning) else ""
         revision = facts["project"]["recent_local_commits"][0]["revision"] if project else _proof(moment["facts"], False)
+        if planning:
+            # A new chat or date alone cannot keep reopening the same work.
+            revision = canonical_sha256([view.get("board_dates", []), view["board"].get("focus_items", [])])
         if feedback and feedback[1] == "dismiss" and feedback[2].get("revision") == revision:
             continue
         if feedback and (deferred or feedback[1] == "resume"):
-            trigger = feedback[3] if deferred or project else trigger
+            trigger = feedback[3] if deferred or project or planning else trigger
         key = {"episode": canonical_sha256([owner, scope, revision, trigger]), "sources": refs, "project": project,
                "facts": proof, "scope": scope, "topic": canonical_sha256(topic)}
         if feedback:

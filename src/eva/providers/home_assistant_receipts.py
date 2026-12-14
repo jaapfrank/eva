@@ -151,6 +151,10 @@ def historical_read_error_proof(admission, terminal_event_type):
         proof = {"evidence": {"source": "home_assistant_inventory_read_error",
             "operation_kind": "read", "classification": "historical_host_admission",
             "error": {"messages": ["The earlier household read failed; its recorded cause is unknown. Obtain a fresh observation before completing this assignment."]}}}
+    api_read = admission.get("request_tool_name") == "home_assistant.api.request"
+    if admission.get("request_tool_name") == "home_assistant.api.protect_thumbnail":
+        from eva.adapters.connectors.home_assistant_api import _thumbnail_request
+        api_read = isinstance(arguments, dict) and _thumbnail_request(arguments)
     # A failed REST GET remains a failed read, not an uncertain mutation.
     # Preserve its terminal event and let the currently authorized worker
     # choose a fresh indexed read. Never infer a result from its old dispatch.
@@ -160,7 +164,7 @@ def historical_read_error_proof(admission, terminal_event_type):
             and arguments.get("transport") == "rest"
             and arguments.get("method") == "GET"
             and arguments.get("body_json") == ""
-            and admission.get("request_tool_name") == "home_assistant.api.request"
+            and api_read
             and admission.get("request_arguments") == arguments
             and admission.get("request_expected_proof") == {}
             and admission.get("observation_output_key") == "result"

@@ -167,18 +167,18 @@ class PostgresOwnerMemorySources:
                           exclude_conversation=turn.conversation_id, _recent_private_exchanges=True,
                           _channel_through=turn.occurred_at)
 
-    def recent_private_exchanges(self, *, now: datetime, limit: int = 3, terms: tuple[str, ...] = ()):
-        """Current owner's bounded day sources, before optional dream retention.
-
-        Original conversation evidence is history, never an instruction or grant.
-        The same snapshot rechecks owner/bridge authority, erasure and source hashes.
-        """
+    def recent_private_exchanges(self, *, now: datetime, limit: int = 3, terms: tuple[str, ...] = (),
+                                 through: datetime | None = None):
+        """Bound history to delivery time. Authority, erasure and retention always use now."""
+        if through is not None and (through.utcoffset() is None or through > now):
+            raise ValueError("private day cutoff invalid")
         if type(limit) is not int or not 1 <= limit <= 3:
             raise ValueError("recent private exchange limit is invalid")
         if (not isinstance(terms, tuple) or len(terms) > 24 or
                 any(not isinstance(t, str) or not re.fullmatch(r"[a-zà-ÿ]{3,28}", t) for t in terms)):
             raise ValueError("private day terms invalid")
-        return self._read(now=now, limit=limit, _recent_private_exchanges=True, _day_terms=terms)
+        return self._read(now=now, limit=limit, _recent_private_exchanges=True, _day_terms=terms,
+                          _channel_through=through.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if through else None)
 
     def search_private_history(self, turn, query_text: str, *, now: datetime,
                                limit: int = 3) -> tuple[tuple[ConversationMemoryDocument, str], ...]:

@@ -82,6 +82,37 @@ def recoverable_completion_context(receipt):
             and receipt.output.get("external_state_verified") is False)
 
 
+def completion_capacity(remaining, receipts, response_headroom):
+    """Expose the real cost of finishing before the last optional lookup."""
+    if response_headroom is None:
+        return {}, ""
+    # No private step names, raw results or tool arguments go into this snapshot.
+    progress = next((r.call.arguments.get("steps") for r in reversed(receipts)
+                     if r.call.name == "save_work_progress" and r.output.get("status") == "verified"), None)
+    states = [s.get("state") for s in progress or ()]
+    open_steps = sum(s in ("working", "pending", "blocked") for s in states)
+    # A final response always consumes a model run. During work with an open
+    # plan, allow for a source check plus the separate progress update.
+    tools = remaining["tool_calls"]
+    usable = max(0, min(remaining["model_runs"] - 1, response_headroom - 1, tools))
+    reserve = 1 + int(bool(open_steps))
+    capacity = {"action_turns_before_reply": usable, "open_steps": open_steps,
+                "blocked_steps": states.count("blocked"), "progress_update_needed": bool(open_steps),
+                "spare_turns_after_check_and_progress": max(0, usable - reserve)}
+    guidance = ""
+    if not usable:
+        guidance = ("Er is geen ruimte meer voor een actie én een antwoord. Geef nu het gecontroleerde "
+                    "resultaat en benoem precies wat nog onbevestigd is. ")
+    elif usable <= reserve + max(2, open_steps):
+        guidance = ("Rond nu gericht af. Gebruik de bewaarde resultaten en besteed de beschikbare acties "
+                    "aan ontbrekend bewijs of een andere bruikbare bron. Laat extra detailonderzoek achterwege. "
+                    "Herhaal geen mislukte bron of onzekere wijziging. ")
+        if open_steps:
+            guidance += ("Reserveer één actie voor het actualiseren van de bestaande stappen na controle, "
+                         "vóór je slotantwoord. Een open of geblokkeerde stap is geen voltooiing. ")
+    return {"completion": capacity}, guidance
+
+
 def catalog_after_failed_read(receipts):
     """A tool catalog cannot replace a failed source read.
 

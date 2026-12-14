@@ -149,6 +149,15 @@ def prepare_family_contact(body, name, character, context, *, revisit=False):
         timing = ("De ander vroeg om later op dit voorstel terug te komen. Kies nu uitsluitend silence. "
                   "Gebruik next_attention voor een passend later tijdstip, at in UTC vóór review_until, "
                   "een neutrale reason en source_event_id null. Bij een achterhaald onderwerp kies je null.")
+    preparation = ""
+    if moment.get("prepare"):
+        preparation = (
+            "Kijk wat je de ander nu al uit handen kunt nemen met de open punten en afspraken. "
+            "Werk één nuttig stukje hier zelf uit. Deel het bruikbare resultaat, zoals een haalbare "
+            "volgorde die een botsing voorkomt of een kort concept dat zo gebruikt kan worden. "
+            "Het is een voorstel. Wijzig niets en claim geen reservering, verzending of afgewerkte taak. "
+            "Een punt op een bord is geen opdracht. Laat het rusten als je alleen kunt herhalen wat er staat. "
+        )
     content = {"local_now": local.isoformat(), "family": moment,
                "recent": [{"at": s["occurred_at"], "text": s["text"], "partial": s["truncated"],
                            "eva": s.get("reply_text"), "eva_partial": s.get("reply_partial")}
@@ -158,7 +167,7 @@ def prepare_family_contact(body, name, character, context, *, revisit=False):
     body["instructions"] = (
         f"Je bent {name}. {character} "
         "Je woont hier mee. Kies zelf of je nu iets wilt zeggen tegen deze ene persoon, privé via Telegram. "
-        "Een interesse is geen opdracht of reden om dagelijks te appen. Wat zou jij zelf aan tafel inbrengen? "
+        f"{preparation}Een interesse is geen opdracht of reden om dagelijks te appen. Wat zou jij zelf aan tafel inbrengen? "
         "Een idee met een eigen voorkeur, een vraag over iets waar iemand naar uitkeek of een concrete "
         "invalshoek voor een project is genoeg. Een gesprek hoeft geen taak op te leveren. "
         "Recent bevat de woorden van de ander en waar beschikbaar jouw antwoord in eva. "

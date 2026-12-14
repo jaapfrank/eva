@@ -37,7 +37,7 @@ def event_start(row, zone):
         return None
 
 
-def local_plans(root, name, local):
+def local_plans(root, name, local, *, upcoming=False):
     """Read only explicitly shared or unambiguously assigned board dates."""
     path = root / "wall-dashboard-config.json"
     if not path.is_file() or path.is_symlink():
@@ -52,10 +52,14 @@ def local_plans(root, name, local):
         who = item.get("member_id")
         if not who or who not in ("gezin", target) or item.get("date") not in days:
             continue
+        start = "" if item.get("all_day") else str(item.get("start_time") or "")[:5]
+        if upcoming and start:
+            at = event_start({"start_iso": item["date"] + "T" + start}, local.tzinfo)
+            if at is None or at <= local.astimezone(UTC):
+                continue
         label = str(item.get("title") or "").strip()[:100]
         if label:
-            result.append({"date": item["date"], "time": "" if item.get("all_day") else
-                           str(item.get("start_time") or "")[:5], "title": label,
+            result.append({"date": item["date"], "time": start, "title": label,
                            "for": "family" if who == "gezin" else "self"})
     return sorted(result, key=lambda x: (x["date"], x["time"]))[:5]
 

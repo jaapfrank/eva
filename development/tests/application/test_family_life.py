@@ -34,7 +34,7 @@ def family_day(monkeypatch, tmp_path):
         state.delivery if owner == "B" else None)
     monkeypatch.setattr("eva.bootstrap.private_followup.guest_present", lambda: state.guest)
     monkeypatch.setattr(family, "_member", lambda r, p, n, turn=None: (tmp_path, p, p, state.alias, "bound"))
-    monkeypatch.setattr(family, "private_initiative_day_context", lambda r, now: {
+    monkeypatch.setattr(family, "private_initiative_day_context", lambda r, now, through=None: {
         "available": True, "sources": state.sources, "contract": "EvaPrivateDayContext/v1",
         "as_of": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "is_execution_permission": False})
     return state
@@ -252,7 +252,7 @@ def test_meal_after_other_chats_rechecks_private_statement_and_reply(family_day,
     matched = [meal]
     reply = SimpleNamespace(text="Dan voor één", generated_at="2026-12-14T08:01:00Z", text_sha256="original")
 
-    def read(r, now, terms=(), principal=None):
+    def read(r, now, terms=(), principal=None, through=None):
         if terms:
             assert terms == ("eten", "eet") and principal == "B"
         return {"available": True, "sources": matched if terms else state.sources,
@@ -409,3 +409,116 @@ def test_delivered_project_context_survives_new_commits_but_not_removed_history(
     commit("Independent work")
     git("branch", "-f", "selected", "new-root")
     assert "Idee voor de brug" not in str(family.with_family_context(state, question, ()))
+
+
+@pytest.mark.parametrize("kind", ["private_family_source", "private_exchange_source"])
+def test_acceptance_rechecks_original_sources_after_new_messages(family_day, monkeypatch, kind):
+    from eva.bootstrap.private_continuity import private_initiative_day_context
+
+    state = family_day
+    docs = [SimpleNamespace(document_id=str(i), principal_id="B", source_ref=f"source:{i}",
+        evidence_ref=f"reply:{i}", occurred_at=f"2026-12-14T1{3-i}:00:00Z", content=f"Keuze {i}")
+        for i in range(3)]
+    selections = []
+
+    def read(*, now, limit, through=None):
+        selections.append((now, through))
+        return [(doc, "day_context") for doc in docs
+                if family.parse_utc_timestamp(doc.occurred_at) <= (through or now)][:limit]
+
+    state._owner_memory_sources = lambda: SimpleNamespace(recent_private_exchanges=read)
+    monkeypatch.setattr(family, "private_initiative_day_context", private_initiative_day_context)
+    reply = SimpleNamespace(text="Pasta?", generated_at="2026-12-14T11:05:00Z", text_sha256="ab" * 32)
+    monkeypatch.setattr(family, "private_day_exchange_reply",
+                        lambda r, item, now: reply if item["document_id"] == "2" else None)
+    (ref, _), = family._read(state, "B", NOW)
+    assert len(ref["sources"]) == 3 and ref["answers"][-1]
+    receipt = ref if kind == "private_family_source" else {"source_sha256": ref["answers"][-1]}
+    state.delivery = NOW, "Pasta maken?", {kind: receipt}
+    docs.insert(0, SimpleNamespace(**{**vars(docs[0]), "document_id": "later",
+                                    "occurred_at": "2026-12-14T14:01:00Z"}))
+    now = NOW + timedelta(minutes=10)
+    member = family._member(state, "B", now)
+    facts, openings = family._facts(member, now)
+
+    def prior():
+        return family._previous(state, member, now, chat(), facts, openings)
+
+    assert prior().text == "Pasta maken?"
+    assert selections == [(NOW, None), (now, NOW)]
+    reply.text_sha256 = "cd" * 32
+    assert prior() is None
+    reply.text_sha256 = "ab" * 32
+    docs[-1].content = "Nieuwe keuze"
+    assert prior() is None
+    docs.pop()
+    assert prior() is None
+
+
+def planning_profile(state):
+    config = state.root / "preferences.json"
+    cfg = json.loads(config.read_bytes())
+    cfg["openings"] = [{"from": "07:30", "until": "22:30", "topic": "Samen voorbereiden", "needs_plan": True}]
+    config.write_text(json.dumps(cfg))
+
+
+def test_prepare_useful_plan_from_current_shared_work_only(family_day):
+    from eva.adapters.model.private_conversation_followup import allowed_followup, prepare_family_contact
+    state = family_day
+    planning_profile(state)
+    reader = family.FamilyMoments("B", lambda: state)
+    reader.refresh(NOW)
+    key, = reader.bindings(NOW)
+    ctx = reader.context(key, NOW)
+    body = {}
+    prepare_family_contact(body, "Eva", "", ctx)
+    assert "Werk één nuttig stukje" in body["instructions"]
+    assert "Ontwerp brug" in str(body["input"]) and "Samen koken" in str(body["input"])
+    assert "PRIVATE" not in str(body) and "Frans" not in str(body)
+    assert not allowed_followup(dict(disposition="respond", expression="OK", urgency=1, initiative={"run":True}),
+                                True, context=ctx)
+    state.sources = [dict(principal_id="B", document_id="other", content_sha256="hash",
+        occurred_at="2026-12-14T11:00:00Z", text="Andere vraag", truncated=False)]
+    assert family._read(state, "B", NOW)[0][0]["episode"] == key["episode"]
+    assert reader.context(key, NOW, live=True) is None
+    state.sources = []
+    for item in state.board["focus_items"]:
+        if item["for_whom"] in ("Gezin", "B"):
+            item["done"] = True
+    state.board["pinned_note"] = {"for_whom":"Gezin", "text":"Oude notitie"}
+    (state.root/"family-board.json").write_text(json.dumps(state.board))
+    assert not family._read(state, "B", NOW)
+    assert reader.context(key, NOW, live=True) is None
+
+
+def test_upcoming_board_date_triggers_preparation_then_disappears(family_day):
+    state = family_day
+    planning_profile(state)
+    (state.root/"family-board.json").unlink()
+    assert not family._read(state, "B", NOW)
+    event = {"member_id": "gezin", "date": "2026-12-15", "start_time": "17:15", "title": "Training"}
+    path = state.root / "wall-dashboard-config.json"
+    path.write_text(json.dumps({"custom_events":[event, dict(event, member_id="x", title="PRIVATE")]}))
+    (key, ctx), = family._read(state, "B", NOW)
+    assert "Training" in str(ctx) and "PRIVATE" not in str(ctx)
+    assert key["episode"] == family._read(state, "B", NOW+timedelta(days=1))[0][0]["episode"]
+    assert not family._read(state, "B", NOW+timedelta(days=2))
+    path.write_text(json.dumps({"custom_events":[dict(event, start_time="17:45")]}))
+    assert key["episode"] != family._read(state, "B", NOW)[0][0]["episode"]
+
+
+def test_plan_ignores_expired_dates_before_limiting_and_does_not_depend_on_pinned_note(family_day):
+    state = family_day
+    planning_profile(state)
+    old = {"date":"2026-12-14","time":"","start_time":"09:00","title":"Afgelopen","member_id":"gezin"}
+    path = state.root / "wall-dashboard-config.json"
+    path.write_text(json.dumps({"custom_events":[old]*5+[dict(old, start_time="16:00", title="Straks")]}))
+    (key, ctx), = family._read(state, "B", NOW)
+    assert "Straks" in str(ctx) and "Afgelopen" not in str(ctx)
+    state.board["pinned_note"] = {"for_whom":"Gezin", "text":"Losse notitie"}
+    (state.root/"family-board.json").write_text(json.dumps(state.board))
+    assert family._read(state, "B", NOW)[0][0] == key
+    opts = json.loads((state.root / "preferences.json").read_bytes())["openings"]
+    member = family._member(state, "B", NOW)
+    facts, _ = family._facts(member, NOW)
+    assert family._delivered_facts_match(member, opts[0], facts, key, NOW, NOW)
