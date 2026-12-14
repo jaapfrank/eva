@@ -23,6 +23,7 @@ _SOCIAL = re.compile(
     rf"|(?:(?:{_HELLO}{_NAME}|eva)[,.!?]* )?(?:"
     r"bedankt|dank(?: je(?: wel)?|jewel| jullie wel)|hartelijk dank|"
     r"doei+|doeg|tot (?:ziens|straks|later|morgen)|welterusten|slaap lekker|"
+    r"(?:(?:welterusten|trusten|truste)(?: eva)?[,.!]? )?(?:ik ga|we gaan|wij gaan) (?:nu )?(?:naar bed|slapen)|"
     r"hoe (?:gaat (?:het|[’']t)|is (?:het|[’']t))(?: ermee| met (?:je|jou))?|alles goed(?: met (?:je|jou))?|"
     r"ik wil (?:gewoon )?(?:even )?(?:(?:mijn|m[’']?n) verhaal kwijt|mopperen|praten)|"
     r"(?:ik wil )?(?:alleen )?even (?:kletsen|praten)|"

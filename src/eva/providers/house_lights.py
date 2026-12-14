@@ -34,6 +34,12 @@ _COMMAND = re.compile(
 _GOODNIGHT = re.compile(r" (?:want |omdat )?(?:(?:ik|we|wij) (?:ga|gaan)(?: nu)? (?:slapen|naar bed)|"
                         r"(?:ik|we|wij) (?:naar bed|slapen) (?:ga|gaan)|welterusten|slaap lekker)$")
 
+_BEDTIME_OPENING = re.compile(
+    r"(?:(?:welterusten|slaap lekker|truste|trusten)(?: eva)? (?:en )?)?"
+    r"(?P<plan>(?:ik ga|we gaan|wij gaan) (?:nu )?(?:slapen|naar bed) (?:en )?)?"
+    r"(?=(?:wil|wilt|kun|kan|zou|zet|doe|schakel) )"
+)
+
 
 class LightRequest(NamedTuple):
     state: str
@@ -60,6 +66,13 @@ def light_request(text: str) -> LightRequest | None:
         words.pop(0)
     clause = " ".join(words)
     clause = re.sub(r" (?:alsjeblieft|alstublieft|graag|bedankt|dank je(?: wel)?|wat rustiger|rustig aan)$", "", clause)
+    opening = _BEDTIME_OPENING.match(clause)
+    if opening and opening.end():
+        clause = clause[opening.end():]
+        # "Ik ga naar bed en schakel alles uit" can describe the speaker's own plan.
+        if (opening["plan"] and clause.startswith(("zet ", "doe ", "schakel "))
+                and not re.search(r"[.!]\s*(?:zet|doe|schakel)\s", fresh, re.I)):
+            return None
     bedtime = _GOODNIGHT.search(clause)
     if bedtime:
         clause = clause[:bedtime.start()]
@@ -73,7 +86,7 @@ def light_request(text: str) -> LightRequest | None:
     if not match or ("?" in fresh and not match["modal"]):
         return None
     direction = match["imperative"] or match["modal"] or match["brief"]
-    return LightRequest("off" if direction == "uit" else "on", bool(bedtime), room)
+    return LightRequest("off" if direction == "uit" else "on", bool(bedtime or (opening and opening.end())), room)
 
 
 def light_call(turn, name: str) -> ConversationActionCall | None:

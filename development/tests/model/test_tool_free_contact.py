@@ -24,14 +24,16 @@ def test_even_short_requests_keep_their_tools(text):
     assert not plain_social_contact(turn(text=text))
 
 
-def test_one_tool_free_request_keeps_character_and_next_command(tmp_path, monkeypatch):
+@pytest.mark.parametrize("opening", ["Hallo, Eva!", "Welterusten!", "Ik ga slapen.",
+                                     "Welterusten Eva, ik ga nu naar bed."])
+def test_one_tool_free_request_keeps_character_and_next_command(tmp_path, monkeypatch, opening):
     adapter, _, requests, _ = _phase_transport_adapter(
         tmp_path, monkeypatch, [("final_answer", ("Hoi!",))])
     actions: Any = Actions()
     actions.action_names = (TOOL.name,)
     monkeypatch.setattr(actions, "active_context", lambda _: pytest.fail("unnecessary work context"))
     conversation = LivingConversation(_Memory(), adapter, IDENTITY, actions=actions, contact_model=adapter)
-    conversation.respond(turn(text="Hallo, Eva!"))
+    conversation.respond(turn(text=opening))
     assert len(requests) == 1
     assert not requests[0].get("tools")
     assert "Huisgenoot." in json.dumps(requests[0])

@@ -199,3 +199,35 @@ def test_legacy_parser_leaves_registered_scope_to_core(tmp_path, monkeypatch):
                  "Doe alle lampen in de keuken uit.", "Kun je de lampen in de keuken aanzetten?",
                  "Zet de lichten bij huis aan.", "Doe alle lampen in huis uit.", "Wil je alle lampen uit doen want we gaan slapen?"):
         assert engine._try_fast_home_assistant_turn(text, text.lower(), owner_name="test") is None
+
+
+@pytest.mark.parametrize("text", [
+    "Welterusten Eva, ik ga slapen. Wil je alle lichten uit doen?",
+    "Wij gaan nu naar bed. Kun je alle lampen uitzetten?",
+    "Slaap lekker. Doe alle lampen uit.", "Welterusten Eva, doe alle lampen uit.", "Slaap lekker zet alle lampen uit",
+    "Ik ga naar bed. Schakel alle verlichting uit.",
+])
+def test_explicit_lights_after_bedtime_opening(monkeypatch, text):
+    flow, _, posts, reads, model = scenario(monkeypatch)
+    result = flow.respond(turn(text=text, principal="tester"))
+    assert not model.calls and len(posts) == 1 and len(reads) == 2
+    assert result.text == "Alle lampen zijn uit. Slaap lekker."
+
+
+@pytest.mark.parametrize("text", [
+    "Ik ga naar bed en schakel alle verlichting uit.",
+    "Ik ga slapen", "Welterusten", "Welterusten, alle lampen uit?",
+    "Als ik zeg welterusten, wil je alle lichten uit doen?",
+    "Je zei welterusten, ik ga slapen. Zet alle lampen uit.",
+    "Ik ga nu niet slapen. Zet alle lampen uit.", "Ik ga slapen. Zet de lampen niet uit.",
+    "Ik ga naar bed. Wil je alle lampen uitdoen behalve in de keuken?",
+    "Ik ga slapen. Wil je alle lampen uitdoen? Toch niet.",
+])
+def test_bedtime_is_not_a_command(monkeypatch, text):
+    assert house_lights.light_request(text) is None
+
+
+def test_private_rules_and_unknown_guest_cause_are_not_invented():
+    from eva.application.guest_conversation import guest_reply
+    instructions = guest_reply(40)
+    assert "gekoppelde privégesprek" in instructions and "Visite-modus (Privéschild) staat aan" not in instructions
