@@ -1879,6 +1879,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     evaSpeaking = false;
     $('eva-orb-btn').classList.remove('active');
     if (sess) {
+      const health = sess.health?.finish(opts?.reason || (opts?.useKeepalive ? 'page' : 'manual'));
       clearTimeout(sess.connectTimer);
       clearTimeout(sess.disconnectTimer);
       sess.connectAbort.abort();
@@ -1890,9 +1891,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       try { if (sess.stream) sess.stream.getTracks().forEach((t) => t.stop()); } catch (_e) {}
       if (sess.sharedWake && (!wakeEnabled || opts?.useKeepalive || !wakeStream?.active)) stopWakeWordSentinel();
       else if (sess.sharedWake && !window.EvaDisplayNative) startWallWebSpeechEngine();
-      if (sess.sessionId && window.evaStopRealtimeSession) {
-        window.evaStopRealtimeSession(sess.sessionId, Boolean(opts && opts.useKeepalive));
-      }
+      if (sess.sessionId) window.evaStopRealtimeSession?.(sess.sessionId, Boolean(opts?.useKeepalive), undefined, health);
     }
     const audioEl = $('wall-rt-audio');
     if (audioEl) { try { audioEl.pause(); audioEl.srcObject = null; window.applyEvaSpeechVolume?.(audioEl, 'off'); } catch (_e) {} }
@@ -2024,6 +2023,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (sess.speakerMon) stream.getAudioTracks()[0].enabled = false;
       else { wakeTail.abort(); sess.postWakeCap = null; }
     }
+    if (displayCall) sess.health = window.evaWatchWallCall?.(sess);
     wallLiveSession = sess;
     if (displayCall && sess.postWakeCap) {
       sess.postWakeCap.prepare(wallClientId, sess.connectAbort.signal, Boolean(sess.postWakeCap.prefix));
@@ -2064,11 +2064,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         if (!sess.disconnectTimer) sess.disconnectTimer = setTimeout(() => {
           sess.disconnectTimer = null;
           if (wallLiveSession === sess && pc.connectionState === 'disconnected') {
-            stopWallLiveCall('De verbinding viel weg. Je opdracht is niet opnieuw verstuurd.');
+            stopWallLiveCall('De verbinding viel weg. Je opdracht is niet opnieuw verstuurd.', {reason:'disconnected'});
           }
         }, 4500);
       } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        stopWallLiveCall('Verbinding met ChatGPT Live verbroken.');
+        stopWallLiveCall('Verbinding met ChatGPT Live verbroken.', {reason:'peer'});
       }
     };
 
@@ -2076,14 +2076,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (sess.initialSent || wallLiveSession !== sess || dc.readyState !== 'open') return;
       if (sess.protocol === 'codex_v3' && !sess.providerStarted) return;
       sess.initialSent = true;
-      if (sess.connectTimer) { clearTimeout(sess.connectTimer); sess.connectTimer = null; }
+      clearTimeout(sess.connectTimer);
       sess.connected = true;
       touchWallLiveActivity();
       if (sess.postWakeCap) {
         $('eva-voice-status').textContent = '🎙️ Ik luister…';
         sess.connectTimer = setTimeout(() => {
-          if (wallLiveSession === sess) stopWallLiveCall('Ik miste een deel van je zin. Zeg je het nog eens?');
-        }, 15500);
+          if (wallLiveSession === sess) stopWallLiveCall('Ik miste een deel van je zin. Zeg je het nog eens?', {reason:'opening_timeout'});
+        }, displayCall ? 45000 : 15500);
         try {
           if (sess.audioOpening && sess.postWakeCap.forward) {
             const mic = stream.getAudioTracks()[0];
@@ -2102,10 +2102,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           } : null;
           const tail = await sess.postWakeCap.finish(wallClientId, sess.connectAbort.signal, backup);
           if (wallLiveSession !== sess || dc.readyState !== 'open') return;
-          sess.initialPrompt = tail === null ? '' : [sess.initialPrompt, tail].filter(Boolean).join(' ');
+          if (tail?.discarded) showEvaReply('Ik miste het begin. Ik luister nog, zeg je vraag nog eens.');
+          sess.initialPrompt = tail === null || tail?.discarded ? '' : [sess.initialPrompt, tail].filter(Boolean).join(' ');
           sess.userBuf = sess.initialPrompt;
         } catch (_err) {
-          if (wallLiveSession === sess) stopWallLiveCall('Ik miste een deel van je zin. Zeg je het nog eens?');
+          if (wallLiveSession === sess) stopWallLiveCall('Ik miste een deel van je zin. Zeg je het nog eens?', {reason:'opening_failed'});
           return;
         } finally {
           clearTimeout(sess.connectTimer);
@@ -2152,7 +2153,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     };
 
     dc.onclose = () => {
-      if (wallLiveSession === sess) stopWallLiveCall('Het gesprek is afgesloten. Je opdracht is niet opnieuw verstuurd.');
+      if (wallLiveSession === sess) stopWallLiveCall('Het gesprek is afgesloten. Je opdracht is niet opnieuw verstuurd.', {reason:'channel'});
     };
     dc.onopen = () => {
       if (wallLiveSession !== sess) return;
@@ -2173,6 +2174,13 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           sess.providerStarted = true;
           sendInitialPromptOnce();
           return;
+        }
+        // A marker alone can never acknowledge buffered speech. Only a
+        // live, unmuted input with actual words can replace a lost start.
+        if (!sess.initialSent && !sess.postWakeCap && dc.readyState === 'open' &&
+            t === 'input_transcript.added' && String(ev.transcript || ev.delta || ev.text || '').trim()) {
+          clearTimeout(sess.connectTimer);
+          sess.providerStarted = sess.initialSent = sess.ready = true;
         }
         if (t === 'turn.created') {
           const role = (ev.turn && ev.turn.role) || '';
@@ -2225,7 +2233,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           sess.delegationPoller = setTimeout(() => {
             sess.delegationPoller = null;
             if (wallLiveSession === sess && sess.delegationRunning) {
-              stopWallLiveCall('Geen bevestiging ontvangen. De microfoon is gesloten.');
+              stopWallLiveCall('Geen bevestiging ontvangen. De microfoon is gesloten.', {reason:'delegation'});
             }
           }, 65000);
           return;
@@ -2371,7 +2379,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     };
 
     sess.connectTimer = setTimeout(() => {
-      if (wallLiveSession === sess) stopWallLiveCall('ChatGPT Live verbinding duurde te lang — tik op 🎙️ om opnieuw te proberen.');
+      if (wallLiveSession === sess) stopWallLiveCall('ChatGPT Live verbinding duurde te lang — tik op 🎙️ om opnieuw te proberen.', {reason:'dial'});
     }, 10500);
     try {
       const rtCfg = (snapshot && snapshot.realtime_voice) || {};
@@ -2409,32 +2417,22 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (wallLiveSession !== sess) return;
       wallLiveIdleTimer = setInterval(() => {
         if (wallLiveSession !== sess) return;
-        const stillWaitingReply = Boolean(
-          sess.awaitingAssistantReply && (Date.now() - (sess.awaitingReplySinceMs || 0)) < WALL_LIVE_THINKING_MAX_MS
-        );
-        if (
-          !sess.ready ||
-          evaSpeaking ||
-          sess.userSpeaking ||
-          sess.inFlightAssistantTurn ||
-          stillWaitingReply ||
-          sess.hadDelegation ||
-          sess.delegationRunning
-        ) {
+        sess.health?.sample();
+        const stillWaitingReply = sess.awaitingAssistantReply &&
+          (Date.now() - (sess.awaitingReplySinceMs || 0)) < WALL_LIVE_THINKING_MAX_MS;
+        if (!sess.ready || evaSpeaking || sess.userSpeaking || sess.inFlightAssistantTurn ||
+            stillWaitingReply || sess.hadDelegation || sess.delegationRunning) {
           wallLiveLastActivityMs = Date.now();
           return;
         }
         const idleLimitMs = sess.hasAssistantSpoken ? WALL_LIVE_IDLE_MS : WALL_LIVE_INITIAL_LISTEN_MS;
         if (Date.now() - wallLiveLastActivityMs >= idleLimitMs) {
-          stopWallLiveCall(
-            wakeEnabled
-              ? '💤 Na 30s stilte gestopt — zeg "Hé Eva" of tik op 🎙️'
-              : '💤 Na 30s stilte gestopt — tik op 🎙️ om weer te praten'
-          );
+          const again = wakeEnabled ? 'zeg "Hé Eva" of tik op 🎙️' : 'tik op 🎙️ om weer te praten';
+          stopWallLiveCall(`💤 Na ${idleLimitMs / 1000}s stilte gestopt — ${again}`, {reason:'idle'});
         }
       }, 500);
     } catch (err) {
-      if (wallLiveSession === sess) stopWallLiveCall('ChatGPT Live fout: ' + ((err && err.message) || 'verbinding mislukt'));
+      if (wallLiveSession === sess) stopWallLiveCall('ChatGPT Live fout: ' + ((err && err.message) || 'verbinding mislukt'), {reason:'setup'});
     }
   }
 

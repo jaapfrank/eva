@@ -55,6 +55,32 @@ def _wake_prompt_echo(text: str) -> bool:
     return any(part in folded for part in _WAKE_ECHO_NL)
 
 
+def _wake_retry_audio(pcm: bytes, text: str, reason: str, pair: bool) -> str:
+    """Remove only a quiet lead-in. Never fish for a name later in a sentence."""
+    if len(pcm) < 32000 or len(pcm) > 160000:
+        return ""
+    if reason == "greeting-miss":
+        if not pair or not re.match(r"^(?:hier|wie)[ ,.-]+eva\b", text, re.I):
+            return ""
+    elif reason == "name-miss":
+        # No retry for a different name, a quote or 'even'.
+        if not re.fullmatch(r"(?:h[eéè]+y?|hei|hoi|hallo|hai|hij|hi|ey)[\s,.:;!?-]+(?:[eé]+|ef|ev|e-v)?[\s,.:;!?-]*", text, re.I):
+            return ""
+    else:
+        return ""
+    import array
+    samples = array.array("h", pcm[:len(pcm) & ~1])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    # UniFi retains 400 ms before onset. Keep a 10 ms margin and recheck
+    # the complete utterance, never a partial command.
+    lead = 390 * 16
+    peak = max(map(abs, samples[lead:]))
+    if peak < 900 or max(map(abs, samples[:lead])) * 4 > peak:
+        return ""
+    return base64.b64encode(pcm[lead * 2:] + bytes(9600)).decode("ascii")
+
+
 def _dutch_opening(text: str, acoustic_pair: bool) -> tuple[bool, str, str]:
     """Only a sentence-initial greeting. Never add a guessed device command."""
     if _SLEEP_RE.search(text):
@@ -66,7 +92,7 @@ def _dutch_opening(text: str, acoustic_pair: bool) -> tuple[bool, str, str]:
         return True, name.group(1).strip(), "confirmed"
     if acoustic_pair:
         # Constrained recognition alone can turn unrelated names into Eva.
-        phonetic = re.match(r"^(?:efa|efer|ever|eeva|ava|iva|éva)\b[\s,!.:?-]*(.*)$", rest, re.I)
+        phonetic = re.match(r"^(?:efa|efer|eeva|ava|iva|éva)\b[\s,!.:?-]*(.*)$", rest, re.I)
         fused = re.match(r"^(?:heyeva|heva|heeva|heyva|héva)\b[\s,!.:?-]*(.*)$", text, re.I)
         clipped = re.match(r"^(?:eva|ewa|éva)\b[\s,!.:?-]*(.*)$", text, re.I)
         if hit := phonetic or fused or clipped:
@@ -214,7 +240,11 @@ for raw_line in sys.stdin:
         pcm, raw_peak = _normalize_far_field_pcm16(base64.b64decode(req.get("pcm_b64") or ""))
         if whisper_model is not None and np_mod is not None:
             # Guard against Whisper prompt-echo hallucinations on pure silence/hum
-            if raw_peak < 900:
+            # Only a neutral wake probe following Rust speech detection may
+            # use normalized quiet audio. Never relax normal transcription.
+            quiet_wake = (req.get("check_pair") is True and engine_name == "faster-whisper-cuda"
+                          and raw_peak >= 320)
+            if raw_peak < 900 and not quiet_wake:
                 sys.stdout.write(
                     json.dumps(
                         {"ok": True, "engine": engine_name, "grammar_text": "", "eva_conf": 0.0, "full_text": ""}
@@ -262,6 +292,7 @@ for raw_line in sys.stdin:
                         "grammar_text": "",
                         "eva_conf": 0.95 if has_eva else 0.0,
                         "acoustic_pair": bool(req.get("check_pair")) and acoustic_pair(pcm),
+                        "quiet_wake": quiet_wake and raw_peak < 900,
                         "full_text": full_text,
                     }
                 )
@@ -713,6 +744,14 @@ class LocalDutchWakeWordDaemon:
                 text = str(probe.get("transcript") or "").strip()
                 pair = bool(probe.get("acoustic_pair"))
                 found, words, reason = _dutch_opening(text, pair or detected)
+                if dutch_gpu and not prefix and not found and probe.get("ok"):
+                    retry = _wake_retry_audio(raw_pcm, text, reason, pair)
+                    if retry:
+                        second = self.transcribe_pcm16_b64(retry, neutral=True)
+                        exact, _, _ = _dutch_opening(str(second.get("transcript") or ""), False)
+                        if exact and second.get("ok") and (pair or second.get("acoustic_pair")):
+                            # Only the activation is confirmed. Never act on a retry transcript.
+                            found, words, reason, buffer_opening = True, "", "corroborated", True
                 # Keep the original keyword hit when a second acoustic check agrees,
                 # even if free-form transcription omitted the greeting. A quoted
                 # wake, another name, sleep or an explicit near miss never qualifies.
@@ -726,6 +765,8 @@ class LocalDutchWakeWordDaemon:
                     buffer_opening = True
                 # The English spotter also fires on "even" or a quoted greeting.
                 # A full Dutch decode can veto those without triggering a turn.
+                if probe.get("quiet_wake") and not (pair or (detected and literal)):
+                    found, reason = False, "quiet-unconfirmed"
                 if dutch_gpu:
                     detected, remainder = False, ""
                 backend = "gpu" if dutch_gpu else "local"
@@ -833,7 +874,7 @@ class LocalDutchWakeWordDaemon:
             raw_pcm = base64.b64decode(clean_b64, validate=False)
         except Exception:
             return {"ok": False, "transcript": "", "latency_ms": 0}
-        if len(raw_pcm) < 3200 or len(raw_pcm) > 512_000:
+        if len(raw_pcm) < 3200 or len(raw_pcm) > 640_000:
             return {"ok": True, "transcript": "", "latency_ms": 0}
 
         with self._lock:
@@ -872,7 +913,8 @@ class LocalDutchWakeWordDaemon:
         return {
             "ok": bool(res.get("ok", True)),
             "transcript": transcript,
-            **({"acoustic_pair": bool(res.get("acoustic_pair"))} if neutral else {}),
+            **({"acoustic_pair": bool(res.get("acoustic_pair")),
+                "quiet_wake": res.get("quiet_wake") is True} if neutral else {}),
             "text": transcript,
             "latency_ms": round((time.monotonic() - t0) * 1000),
         }

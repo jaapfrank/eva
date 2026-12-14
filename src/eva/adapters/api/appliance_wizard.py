@@ -1415,6 +1415,25 @@ _APP_HTML = """<!doctype html>
 </html>"""
 
 
+def _wall_call_health(value: object) -> str:
+    """Only allow bounded counters and protocol states. Never log client strings."""
+    reasons = ("manual", "page", "disconnected", "peer", "channel", "opening_timeout",
+               "opening_failed", "delegation", "dial", "setup", "idle")
+    if not isinstance(value, dict) or value.get("reason") not in reasons:
+        return ""
+    fields = [f"reason={value['reason']}"]
+    if value.get("peer") in ("new", "connecting", "connected", "disconnected", "failed", "closed"):
+        fields.append(f"peer={value['peer']}")
+    for key in ("ready", "provider", "opening", "input", "waiting", "answer"):
+        if type(value.get(key)) is bool:
+            fields.append(f"{key}={int(value[key])}")
+    for key in ("duration_ms", "received", "sent", "lost", "up_lost", "concealed", "jitter_ms"):
+        number = value.get(key)
+        if type(number) is int and 0 <= number <= 120_000_000:
+            fields.append(f"{key}={number}")
+    return " ".join(fields)
+
+
 def _asset_not_modified(request: Request, etag: str) -> bool:
     return any(value.strip() == "*" or etag in {
         tag.strip().removeprefix("W/") for tag in value.split(",")
@@ -2685,7 +2704,12 @@ def create_appliance_wizard_app(
     async def post_living_realtime_stop(request: Request) -> JSONResponse:
         _require_session(request)
         _require_same_origin(request)
-        return await _acall(service.stop_realtime_voice_session, await _read_json(request))
+        body = await _read_json(request)
+        health = _wall_call_health(body.pop("wall_health", None))
+        result = await _acall(service.stop_realtime_voice_session, body)
+        if health:
+            print(f"Eva wall call closed {health}", flush=True)
+        return result
 
     @app.post("/internal/v1/appliance/living/wake-check")
     async def post_living_wake_check(request: Request) -> JSONResponse:

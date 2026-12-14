@@ -659,3 +659,121 @@ test('a pause separates soft syllables and ordinary browser wake keeps its thres
     assert.deepEqual(submitted,[]);
   }
 });
+
+test('wall excludes pre-roll from the pause between a slow name and the question', async () => {
+  const {feed, submitted} = await displayFixture(16000);
+  feed(80,0); feed(48,.09); feed(19,0); feed(35,.08); feed(25,0);
+  const completed = submitted.filter(Buffer.isBuffer);
+  assert.equal(completed.length,1);
+  assert.equal(completed[0].length,(20+48+19+35+15)*640);
+});
+
+test('a slow prefix check never evicts the complete wake before the following question', async () => {
+  const window={EvaDisplayNative:{}}, requests=[];
+  let release, active;
+  vm.runInNewContext(sentinel, {
+    window, AbortController, setTimeout, clearTimeout,
+    fetch: async (url, opts) => {
+      const {audio_pcm_b64: clip} = JSON.parse(opts.body);
+      requests.push(clip);
+      if (clip==='prefix') await new Promise(resolve=>{release=resolve;});
+      return {ok:true,json:async()=>({detected:clip==='wake'})};
+    }
+  });
+  const verifier=window.createEvaWakeVerifier({
+    current:()=>true, generation:()=>1, session:()=>active, blocked:()=>false, idle(){},
+    trigger(_,cap){active={postWakeCap:cap};}
+  });
+  verifier.onPrefix('prefix',16000,[]);
+  verifier.onUtterance('wake',16000,[]);
+  verifier.onUtterance('question',16000,[]);
+  release();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(requests,['prefix','wake']);
+  assert.ok(active);
+});
+
+test('wall keeps a 14 second first question intact through connection setup', async () => {
+  const signal=new AbortController().signal;
+  const calls=[];
+  const cap=wakeTail(async (_,opts)=>{
+    calls.push(Buffer.from(JSON.parse(opts.body).audio_pcm_b64,'base64').length);
+    return {ok:true,json:async()=>({ok:true,transcript:'hele vraag'})};
+  });
+  cap.prepare('wall',signal,false);
+  pushFrames(cap,100,3300);
+  const result=cap.finish('wall',signal);
+  pushFrames(cap,600,3300);pushFrames(cap,15,0);
+  assert.equal(await result,'hele vraag');
+  assert.deepEqual(calls,[(700+15)*640]);
+});
+
+test('a click during an already transmitted opening must not close a live session', async () => {
+  const io=openingAudio(true), ctrl=new AbortController();
+  const cap=wakeTail(async()=>({ok:true,json:async()=>({ok:true,transcript:''})}));
+  cap.prepare('wall',ctrl.signal,false);
+  pushFrames(cap,100,3300);pushFrames(cap,15,0);
+  const pending=cap.finish('wall',ctrl.signal,io);
+  await new Promise(resolve=>setImmediate(resolve));
+  pushFrames(cap,3,2000);pushFrames(cap,18,0);
+  io.finish();
+  assert.equal(await pending,null);
+  assert.deepEqual(io.swaps,[io.tx,io.mic]);
+  assert.equal(io.buffers.length,1);
+});
+
+test('wall retains a soft correction that follows the wake and invalidates the first decode', async () => {
+  const calls=[], signal=new AbortController().signal;
+  const cap=wakeTail(async (_,opts)=>{
+    calls.push(Buffer.from(JSON.parse(opts.body).audio_pcm_b64,'base64').length);
+    return {ok:true,json:async()=>({ok:true,transcript:calls.length===1?'ja':'ja nee'})};
+  });
+  cap.prepare('wall',signal,false);
+  pushFrames(cap,30,3300);pushFrames(cap,15,0);
+  for(let i=0;i<15;i++)cap.push(new Int16Array(320).fill(270),0.008,0.003);
+  pushFrames(cap,15,0);
+  assert.equal(await cap.finish('wall',signal),'ja nee');
+  assert.deepEqual(calls,[45*640,75*640]);
+});
+
+test('wall health contains no transcript, server addresses or raw RTC records', async () => {
+  const window={};
+  let now=0;
+  vm.runInNewContext(sentinel, {window,Date:{now:()=>now}});
+  const pc={connectionState:'connected',getStats:async()=>[
+    {type:'inbound-rtp',kind:'audio',packetsReceived:40,packetsLost:3,jitter:.021,concealedSamples:400,ssrc:17},
+    {type:'local-candidate',address:'private'},
+  ]};
+  const watch=window.evaWatchWallCall({pc,ready:true,providerStarted:true,userBuf:'private'});
+  now=4200;
+  await watch.sample();
+  const stats=watch.finish('channel');
+  assert.equal(stats.duration_ms,4200);
+  assert.equal(stats.lost,3);
+  assert.equal(stats.jitter_ms,21);
+  assert.doesNotMatch(JSON.stringify(stats),/private|ssrc/);
+});
+
+test('display overflow waits for a pause and never submits a prefix or suffix', async () => {
+  const cap=wakeTail(assert.fail), ctrl=new AbortController();
+  cap.prepare('wall',ctrl.signal,false);
+  pushFrames(cap,40,3300);
+  let done=false;
+  const result=cap.finish('wall',ctrl.signal).then(data=>{done=true;return data;});
+  pushFrames(cap,1050,3300);pushFrames(cap,14,0);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(done,false);
+  pushFrames(cap,1,0);
+  assert.equal((await result).discarded,true);
+});
+
+test('a late stop during display overflow never releases the microphone', async () => {
+  const cap=wakeTail(assert.fail), ctrl=new AbortController();
+  cap.prepare('wall',ctrl.signal,false);
+  pushFrames(cap,40,3300);
+  const result=cap.finish('wall',ctrl.signal);
+  pushFrames(cap,1050,3300);
+  ctrl.abort();
+  cap.abort();
+  await assert.rejects(result);
+});

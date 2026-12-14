@@ -10,7 +10,7 @@ const start = source.indexOf('  async function startWallLiveCall(');
 const end = source.indexOf('  function handleWallWakeTrigger(', start);
 assert.ok(start >= 0 && end > start);
 
-async function fixture({ codex = true, status = 200, result = {}, launch = true,
+async function fixture({ codex = true, status = 200, result = {}, launch = true, buffered = false,
   microphone = async () => ({ getAudioTracks: () => [] }) } = {}) {
   const timers = new Map(), sent = [], actions = [], stopped = [], chimes = [];
   let timer = 0, microphoneRequests = 0, offers = 0;
@@ -23,7 +23,10 @@ async function fixture({ codex = true, status = 200, result = {}, launch = true,
     $: key => key === 'eva-orb-btn' ? button : key === 'wall-rt-audio' ? audio : statusEl,
     AbortController,
     MediaStream: class { constructor(tracks) { this.tracks = tracks; } },
-    window: {},
+    window: buffered ? {
+      EvaDisplayNative: {}, createEvaLiveSpeakerMonitor: () => ({}),
+      createEvaWakeTail: () => ({prepare(){}, abort(){assert.fail('premature abort');}, async finish(){return 'volledige vraag';}})
+    } : {},
     RTCPeerConnection: class {
       constructor() { peer = this; }
       createDataChannel() { return dc; }
@@ -190,4 +193,39 @@ test('wall retains the same call across a transient disconnect and never replays
   f.elapse(4600);
   assert.equal(f.stopped.length, 1);
   assert.equal(f.offers, 1);
+});
+
+test('a real provider turn without the start marker survives the dial timeout', async () => {
+  const f=await fixture();
+  f.open();
+  await f.message({type:'turn.created',turn:{role:'user'}});
+  await f.message({type:'input_transcript.added',delta:'test'});
+  f.elapse(11000);
+  assert.deepEqual(f.stopped,[]);
+  await f.message({type:'session.started'});
+  assert.deepEqual(f.sent,[]); // Already live, never replay the opening.
+});
+
+test('a muted display does not lose its opening to premature input events', async () => {
+  const track={enabled:true};
+  const f=await fixture({launch:false,buffered:true,microphone:async()=>({getAudioTracks:()=>[track]})});
+  await f.start('');
+  f.open();
+  await f.message({type:'turn.created',turn:{role:'user'}});
+  await f.message({type:'input_transcript.added',delta:'test'});
+  assert.equal(track.enabled,false);
+  assert.deepEqual(f.sent,[]);
+  await f.message({type:'session.started'});
+  await f.message({type:'session.started'});
+  assert.deepEqual(f.sent.filter(m=>m.channel==='speakable').map(m=>m.content[0].text),['volledige vraag']);
+  assert.equal(track.enabled,true);
+});
+
+test('a lone user marker cannot keep an unconfirmed channel open indefinitely', async () => {
+  const f=await fixture();
+  f.open();
+  await f.message({type:'turn.created',turn:{role:'user'}});
+  f.elapse(11000);
+  assert.equal(f.stopped.length,1);
+  assert.deepEqual(f.sent,[]);
 });

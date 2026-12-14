@@ -262,3 +262,57 @@ def test_wake_handles_clipped_dutch_greeting_without_guessing_an_action(tmp_path
         assert replies[2]["buffer_opening"] and not replies[2]["remainder_nl"]
     finally:
         daemon.close()
+
+
+def test_quiet_display_needs_an_independent_name_check(tmp_path, monkeypatch):
+    daemon = LocalDutchWakeWordDaemon(tmp_path)
+    clip = base64.b64encode(struct.pack("<24000h", *([580, -580] * 12000))).decode()
+    miss = {"ok": True, "detected": False, "vad": True}
+    monkeypatch.setattr(daemon, "_proc", _FakeRustWorkerProc([
+        miss, miss, dict(miss, detected=True, keyword_id="hey_eva")
+    ]))
+    daemon._proc_is_rust = True
+    worker = _FakeRustWorkerProc([
+        {"ok": True, "full_text": "Hey Eva", "quiet_wake": True, "acoustic_pair": pair}
+        for pair in (False, True, False)
+    ])
+    monkeypatch.setattr(daemon, "_stt_proc", worker)
+    daemon._stt_engine = "faster-whisper-cuda"
+    try:
+        assert daemon.check_pcm16_b64(clip)["detected"] is False
+        assert daemon.check_pcm16_b64(clip)["detected"] is True
+        assert daemon.check_pcm16_b64(clip)["detected"] is True  # Literal Rust keyword survives reset.
+    finally:
+        daemon.close()
+
+
+def test_retry_checks_only_a_quiet_lead_and_never_uses_guessed_words(tmp_path, monkeypatch):
+    from eva.operations.appliance_fastpath import _wake_retry_audio, _dutch_opening
+
+    daemon = LocalDutchWakeWordDaemon(tmp_path)
+    pcm = bytes(12800) + struct.pack("<16000h", *([4600, -4600] * 8000))
+    assert not _wake_retry_audio(pcm, "Hey Emma", "name-miss", True)
+    assert not _wake_retry_audio(pcm, "Hé even wachten", "name-miss", True)
+    assert not _wake_retry_audio(pcm, "Ze zei hé Eva", "greeting-miss", True)
+    assert not _wake_retry_audio(pcm[12800:], "Hier Eva", "greeting-miss", True)
+    assert not _dutch_opening("Hé Ever, is dat klaar?", True)[0]
+    miss = {"ok": True, "detected": False, "vad": True}
+    monkeypatch.setattr(daemon, "_proc", _FakeRustWorkerProc([miss]*3))
+    daemon._proc_is_rust = True
+    worker = _FakeRustWorkerProc([
+        {"ok": True, "full_text": "Hier Eva", "acoustic_pair": True},
+        {"ok": True, "full_text": "Hé Eva, lamp aan"},
+        {"ok": True, "full_text": "Hé, e..."},
+        {"ok": True, "full_text": "Hé Eva, lamp aan"},
+        {"ok": True, "full_text": "Hé, e..."},
+        {"ok": True, "full_text": "Hé Eva", "acoustic_pair": True},
+    ])
+    monkeypatch.setattr(daemon, "_stt_proc", worker)
+    daemon._stt_engine = "faster-whisper-cuda"
+    try:
+        replies = [daemon.check_pcm16_b64(base64.b64encode(pcm).decode()) for _ in range(3)]
+        assert [x["detected"] for x in replies] == [True, False, True]
+        assert all(not x["remainder_nl"] for x in replies)
+        assert replies[0]["buffer_opening"] and replies[2]["buffer_opening"]
+    finally:
+        daemon.close()

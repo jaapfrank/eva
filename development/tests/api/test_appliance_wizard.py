@@ -4377,3 +4377,16 @@ def test_display_discovery_reuses_only_an_existing_kiosk_session(tmp_path: Path)
         client.cookies.clear()
         assert client.get("/pair?kiosk=1", follow_redirects=False).status_code == 200
         assert client.get("/?kiosk=1").status_code == 401
+
+
+def test_wall_health_allows_only_fixed_codes_and_bounded_counters() -> None:
+    from eva.adapters.api.appliance_wizard import _wall_call_health
+
+    for value in (None, "manual", {}, {"reason": "manual\nforged"}, {"reason": ["idle"]}):
+        assert not _wall_call_health(value)
+    health = {"reason": "channel", "peer": "failed", "provider": True, "ready": False,
+              "lost": 3, "jitter_ms": 41, "concealed": -1, "input": "text", "received": True,
+              "duration_ms": 11111, "sent": 10**12, "session_id": "private", "transcript": "private"}
+    assert _wall_call_health(health) == (
+        "reason=channel peer=failed ready=0 provider=1 duration_ms=11111 lost=3 jitter_ms=41"
+    )

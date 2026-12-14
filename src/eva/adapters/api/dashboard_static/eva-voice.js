@@ -91,7 +91,10 @@
     }
 
     function handleFrame(pcm16, rms, frameMs) {
-      if (isPaused() || opts.onFrame?.(pcm16, rms)) {
+      // Use the same room estimate through handover. Never let a quiet
+      // correction disappear behind the original fixed 0.016 RMS gate.
+      const tailFloor = display ? Math.min(0.016, Math.max(0.003, noiseFloor * 2.2)) : 0.016;
+      if (isPaused() || opts.onFrame?.(pcm16, rms, tailFloor)) {
         resetCandidate();
         return;
       }
@@ -99,9 +102,9 @@
       // In a quiet room the display can hear a soft opening. Require a second
       // rise after a dip before sending it to the local keyword detector.
       const normal = Math.max(0.015, noiseFloor * 2.8);
-      const start = display ? Math.min(normal, Math.max(0.006, noiseFloor * 3)) : normal;
+      const start = display ? Math.min(normal, Math.max(0.0045, noiseFloor * 3)) : normal;
       const threshold = display && inSpeech
-        ? Math.max(softStart ? 0.004 : 0.009, noiseFloor * 1.65) : start;
+        ? Math.max(softStart ? 0.003 : 0.009, noiseFloor * 1.65) : start;
       if (inSpeech && softStart && !varied) {
         firstPeak = Math.max(firstPeak, rms);
         if (rms < firstPeak * 0.65) trough = Math.min(trough, rms);
@@ -149,7 +152,7 @@
 
       // A brief hesitation between the name and the question should not
       // send two independently decoded clips. Keep the normal cutoff for long phrases.
-      const endSilence = display && speechSamples - silenceMs * 16 <= 20800 ? 480 : SILENCE_CUTOFF_MS;
+      const endSilence = display && speechSamples - leadFrames * 320 - silenceMs * 16 <= 20800 ? 480 : SILENCE_CUTOFF_MS;
       if (silenceMs >= endSilence || speechSamples >= MAX_UTTERANCE_SAMPLES) {
         const captured = speechChunks, lastSpeech = captured.length - silenceMs / FRAME_MS;
         const total = speechSamples;
@@ -260,7 +263,7 @@
   // Check one clip at a time. Audio following each candidate stays private
   // until its own verified wake transfers the buffer to the live session.
   window.createEvaWakeVerifier = function (opts) {
-    let checking = null, pending = null, prefixEnabled = true;
+    let checking = null, pending = null, following = null, prefixEnabled = true;
     const blocked = () => !opts.current() || opts.blocked() || Boolean(opts.session());
     const valid = clip => !tap && !blocked() && !clip.cancelled && clip.generation === opts.generation();
     async function runCheck(clip) {
@@ -296,10 +299,14 @@
         clearTimeout(deadline);
         if (opts.session()?.postWakeCap !== clip.tail) clip.tail.abort();
         const next = pending;
-        checking = pending = null;
+        checking = null;
+        pending = following;
+        following = null;
         if (next && valid(next)) runCheck(next);
         else {
           next?.tail.abort();
+          pending?.tail.abort();
+          pending = null;
           if (opts.current()) opts.idle();
         }
       }
@@ -310,19 +317,21 @@
         if (!blocked()) return false;
         if (checking) { checking.cancelled = true; checking.tail.abort(); }
         pending?.tail.abort();
-        pending = null;
+        following?.tail.abort();
+        pending = following = null;
         return true;
       },
-      onFrame(frame, rms) {
+      onFrame(frame, rms, tailFloor) {
         const session = opts.session();
         if (session) {
-          session.postWakeCap?.push(frame, rms);
+          session.postWakeCap?.push(frame, rms, tailFloor);
           session.speakerMon?.feed?.(frame, rms);
           return true;
         }
-        if (tap) { tap.push(frame, rms); return true; }
-        checking?.tail.push(frame, rms);
-        pending?.tail.push(frame, rms);
+        if (tap) { tap.push(frame, rms, tailFloor); return true; }
+        checking?.tail.push(frame, rms, tailFloor);
+        pending?.tail.push(frame, rms, tailFloor);
+        following?.tail.push(frame, rms, tailFloor);
         return false;
       },
       onPrefix(b64, sr, speech) {
@@ -331,8 +340,11 @@
       },
       onUtterance(b64, sr, speech) {
         const clip = { b64, sr, speech, generation: opts.generation(), tail: window.createEvaWakeTail() };
-        if (checking) { pending?.tail.abort(); pending = clip; }
-        else runCheck(clip);
+        // A slow speculative check must still be followed by its full clip.
+        // Keep only one more candidate in case the next phrase is a new wake.
+        if (!checking) runCheck(clip);
+        else if (checking.prefix && pending) { following?.tail.abort(); following = clip; }
+        else { pending?.tail.abort(); pending = clip; }
       }
     };
   };
@@ -343,7 +355,18 @@
     const chunks = [];
     let opening = [];
     let voiced = 0, quiet = 0, stopped = false, finishing = false;
-    let resolveEnd, timer, direct, pending;
+    let resolveEnd, timer, direct, pending, overflow = false, forwarding = false;
+    // The local endpoint accepts 900 kB, including base64. Cap display
+    // openings at 20 seconds inclusive of the prefix (854 kB on the wire).
+    const limit = () => direct ? 1000 : 600;
+    function waitForPause() {
+      return new Promise(resolve => {
+        resolveEnd = resolve;
+        // A live display has its own setup watchdog. A long utterance must
+        // reach a pause before we can release the mic without sending a suffix.
+        if (!direct || forwarding) timer = setTimeout(abort, (limit() - chunks.length) * 20);
+      });
+    }
     function decode(clientId, signal) {
       if (pending?.version === voiced) return pending.result;
       const clip = opening.concat(chunks.slice(0, chunks.length - Math.max(0, quiet - 15)));
@@ -375,13 +398,24 @@
         direct = {clientId, signal, prefix, original:opening};
         if (!prefix) opening = []; // Full wake-check already returned the spoken request.
         if (prefix && opening.length) voiced += opening.length;
-        if (voiced >= 5 && quiet >= 15) decode(clientId, signal);
+        if (!overflow && voiced >= 5 && quiet >= 15) decode(clientId, signal);
       },
-      push(frame, rms) {
+      push(frame, rms, tailFloor = 0.016) {
         if (stopped) return;
-        if (chunks.length >= 600) return abort(); // 12 seconds at 20 ms per frame
+        if (overflow || chunks.length + (direct ? opening.length : 0) >= limit()) {
+          if (!direct || forwarding) return abort();
+          // Silence while waiting for a decode need not grow the buffer.
+          if (!overflow && quiet >= 15 && rms <= tailFloor) return;
+          overflow = true;
+          chunks.length = 0;
+          opening = [];
+          pending = null;
+          quiet = rms > tailFloor ? 0 : quiet + 1;
+          if (quiet >= 15) settle();
+          return;
+        }
         chunks.push(frame);
-        if (rms > 0.016) { voiced++; quiet = 0; }
+        if (rms > tailFloor) { voiced++; quiet = 0; }
         else quiet++;
         if (resolveEnd && quiet >= 15) settle();
         else if (direct && !finishing && quiet === 15 && voiced >= 5)
@@ -391,6 +425,7 @@
       async forward(sender, mic, ctx, signal) {
         if (finishing || stopped || signal.aborted) throw new Error('cancelled');
         finishing = true;
+        forwarding = true;
         let dest;
         try {
           if (!opening.length && !voiced) return false;
@@ -403,12 +438,12 @@
           // Keep capturing corrections while the buffered question catches up.
           let sent = 0;
           while (!stopped && !signal.aborted) {
-            if (voiced && quiet < 15) await new Promise(resolve => {
-              resolveEnd = resolve;
-              timer = setTimeout(abort, 12000 - chunks.length * 20);
-            });
-            if (stopped || signal.aborted || (voiced && voiced < 5)) break;
-            const frames = opening.concat(chunks.slice(0, chunks.length - quiet));
+            if (voiced && quiet < 15) await waitForPause();
+            if (stopped || signal.aborted) break;
+            // A sub-100ms spike after the complete opening has crossed RTP
+            // cannot be a new command. Hand the original track back once.
+            if (voiced && voiced < 5 && (!sent || !direct)) break;
+            const frames = voiced && voiced < 5 ? [] : opening.concat(chunks.slice(0, chunks.length - quiet));
             if (!frames.length) {
               await sender.replaceTrack(mic);
               return sent > 0;
@@ -416,7 +451,7 @@
             opening = [];
             chunks.length = voiced = quiet = 0;
             sent += frames.length;
-            if (sent > 600) break;
+            if (sent > limit()) break;
             await playOpening(ctx, dest, frames, signal);
           }
           throw new Error('incomplete');
@@ -430,20 +465,21 @@
         finishing = true;
         try {
           while (!stopped && !signal.aborted) {
-            if (voiced && quiet < 15) await new Promise(resolve => {
-              resolveEnd = resolve;
-              timer = setTimeout(abort, 12000 - chunks.length * 20);
-            });
+            if ((voiced || overflow) && quiet < 15) await waitForPause();
             if (stopped || signal.aborted) break;
+            if (overflow) return {discarded:true};
             if (!voiced) return '';
             // A short correction must not silently turn into permission for the prefix.
-            if (voiced < 5) break;
+            if (voiced < 5) {
+              if (direct) return {discarded:true};
+              break;
+            }
             const submitted = voiced;
             const result = await decode(clientId, signal);
             if (stopped || signal.aborted) break;
             // Keep the uplink muted during recognition. A correction invalidates
             // the older transcript and is decoded together with the original.
-            if (voiced !== submitted) continue;
+            if (overflow || voiced !== submitted) continue;
             const text = String(result?.transcript || result?.text || '').trim();
             if (!result || result.ok === false) break;
             if (!text) {
@@ -971,9 +1007,44 @@
     return { ok: Boolean(res.ok && data && data.answer_sdp), status: res.status, data };
   };
 
-  window.evaStopRealtimeSession = function evaStopRealtimeSession(sessionId, useBeacon, fetchImpl) {
+  // Only counters and fixed status codes leave the device, on the existing stop request.
+  window.evaWatchWallCall = function (sess) {
+    const started = Date.now(), pc = sess.pc;
+    let sampling = false, finished = false, last = started, metrics = {};
+    return {
+      async sample() {
+        if (finished || sampling || !pc.getStats || Date.now() - last < 4000) return;
+        last = Date.now();
+        sampling = true;
+        try {
+          const report = await pc.getStats();
+          report.forEach(item => {
+            if ((item.kind || item.mediaType) !== 'audio') return;
+            if (item.type === 'inbound-rtp') {
+              metrics.received = item.packetsReceived;
+              metrics.lost = item.packetsLost;
+              metrics.concealed = item.concealedSamples;
+              if (Number.isFinite(item.jitter)) metrics.jitter_ms = Math.round(item.jitter * 1000);
+            } else if (item.type === 'remote-inbound-rtp') metrics.up_lost = item.packetsLost;
+            else if (item.type === 'outbound-rtp') metrics.sent = item.packetsSent;
+          });
+        } catch (_ignored) {
+          // A WebView without RTC stats still has a close reason.
+        } finally { sampling = false; }
+      },
+      finish(reason) {
+        finished = true;
+        return {...metrics, reason, duration_ms:Date.now()-started, ready:Boolean(sess.ready),
+          provider:Boolean(sess.providerStarted), opening:Boolean(sess.postWakeCap),
+          input:Boolean(sess.userSpeaking), waiting:Boolean(sess.awaitingAssistantReply),
+          answer:Boolean(sess.hasAssistantSpoken), peer:pc.connectionState};
+      }
+    };
+  };
+
+  window.evaStopRealtimeSession = function evaStopRealtimeSession(sessionId, useBeacon, fetchImpl, health) {
     if (!sessionId) return;
-    const body = JSON.stringify({ session_id: sessionId });
+    const body = JSON.stringify({ session_id: sessionId, wall_health: health });
     if (useBeacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
       try {
         if (navigator.sendBeacon(
