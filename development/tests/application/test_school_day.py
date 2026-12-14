@@ -326,3 +326,59 @@ def test_reopen_after_login_refreshes_on_next_tick_even_between_two_ticks(school
     rows.clear()
     tick(noon + timedelta(minutes=55))
     assert len(calls) == 4 and b"Rekenen" not in (root / "school.json").read_bytes()
+
+
+def test_parent_view_validates_date_and_start_time():
+    day = datetime(2026, 12, 14).date()
+    assert source._same_date("maandag 14 december", day)
+    assert source._same_date("ma 14 dec. 2026", day)
+    assert not source._same_date("dinsdag 14 december", day)
+    assert not source._same_date("maandag 14 december 2025", day)
+    assert not source._same_date("maandag 15 december", day)
+    rows = source._lessons([[("A", "1e 8:30–09:20", "L1", True),
+                              ("B", "24:00", None, True),
+                              ("C", "Toets 10:30", "L2", True)]], day)
+    assert [r["when"] for r in rows] == ["2026-12-14 08:30", "2026-12-14 10:30"]
+
+
+def test_parent_view_binds_portal_name_and_separates_average_only_subjects(school):
+    cfg, data, member, now = school
+    data["grades"].append({"subject": "Frans", "average": "6,9"})
+    source.publish(member[0], cfg, data, now)
+    doc = school_day.snapshot(member, now)
+    result = school_day.overview(doc, "/cijfers")
+    assert "1 zichtbaar resultaat" in result and "Frans  ·  gemiddelde school 6,9" in result
+    assert "Alleen het vakgemiddelde" in school_day.overview(doc, "/cijfers Frans")
+    assert "gemiddelde school 6,9" in school_day.overview(doc, "/school")
+    assert "6,9" not in str(school_day.day_facts(member, now))
+    cfg["portal_name"] = "Sam Two"
+    (member[0] / "family.json").write_text(json.dumps({"school": cfg}))
+    assert school_day.snapshot(member, now) == {}
+
+
+def test_long_parent_week_has_every_row_with_no_partial_task_on_following_pages(school):
+    cfg, data, member, now = school
+    data["lessons"] = [dict(subject=f"Les {i:02d}", when="morgen 09:00", room="Zaal " * 9 + "B") for i in range(70)]
+    data["work"] = [dict(subject=f"Vak {i:02d}", detail="Taak " * 202 + f"einde {i:02d}", kind="Toets",
+                         when="morgen") for i in range(12)]
+    source.publish(member[0], cfg, data, now)
+    doc = school_day.snapshot(member, now)
+    facts = school_day.day_facts(member, now)
+    assert facts and len(facts["work"][0]["detail"]) == 220
+    assert facts["work"][0]["detail"].endswith("…")
+    for cmd, rows in (("/rooster", data["lessons"]), ("/huiswerk", data["work"])):
+        pages = []
+        for _ in range(20):
+            page = school_day.overview(doc, cmd)
+            pages.append(page)
+            assert len(page.encode("utf-16-le")) <= 8192
+            assert "7,3" not in page
+            if "Verder met " not in page:
+                break
+            cmd = page.split("Verder met ")[1].splitlines()[0]
+        assert len(pages) > 1
+        for row in rows:
+            matching = [page for page in pages if row["subject"] in page]
+            assert len(matching) == 1 and row.get("detail", "") in matching[0]
+        changed = {**doc, "checked_at": (now + timedelta(minutes=5)).isoformat()}
+        assert "opnieuw" in school_day.overview(changed, cmd)

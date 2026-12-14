@@ -38,9 +38,9 @@ def snapshot(member, now):
         path = root / "school.json"
         if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077 or path.stat().st_size > 131072:
             return {}
-        from eva.adapters.connectors.somtoday import login_generation
+        from eva.adapters.connectors.somtoday import login_generation, selection_digest
         doc = json.loads(path.read_bytes())
-        if doc.get("login") != login_generation(root):
+        if doc.get("login") != login_generation(root) or doc.get("selection") != selection_digest(cfg):
             return {}
         if (doc.get("source") != "Somtoday" or doc.get("status") != "ok"
                 or any(doc.get(k) != cfg[k] for k in ("principal", "binding", "student"))):
@@ -131,7 +131,7 @@ def day_facts(member, now):
     local = now.astimezone(_ZONE)
     return {"source": "Somtoday", "current": True, "at": checked.isoformat(),
             "sections": doc["sections"], "lessons": _upcoming(doc.get("lessons", []), checked, local, 6),
-            "work": _upcoming(doc.get("work", []), checked, local, 8, tests=True),
+            "work": [_preview(r) for r in _upcoming(doc.get("work", []), checked, local, 8, tests=True)],
             "private_overview": "/school",
             "personal_results": "/cijfers"}
 
@@ -139,7 +139,7 @@ def day_facts(member, now):
 def _grade_request(text):
     """Direct student report, without sending a grade request to a model."""
     text = " ".join(text.casefold().split())
-    more = re.fullmatch(r"/cijfers_([0-9]{1,2})_([0-9]{10})_([0-9]{1,2})", text)
+    more = re.fullmatch(r"/cijfers_([0-9]{1,2})_([0-9]{10})_([0-9]{1,3})", text)
     if more:
         return int(more[1]), "", more[2], int(more[3])
     if text == "/cijfers" or text.startswith("/cijfers "):
@@ -167,14 +167,14 @@ def _grade_pages(rows):
         if shared:
             title += f"  ·  gemiddelde school {shared}"
         for index, row in enumerate(group):
-            parts = [row["result"]]
+            parts = [row["result"]] if "result" in row else []
             if row.get("weight"):
                 parts.append(f'weging {row["weight"]}')
             if row.get("average") and not shared:
                 parts.append(f'gemiddelde school {row["average"]}')
             if row.get("when"):
                 parts.append(row["when"])
-            entry = "\n    " + "  ·  ".join(parts)
+            entry = "\n    " + "  ·  ".join(parts) if parts else ""
             chunk = ("\n\n" + title if index == 0 else "") + entry
             if len((pages[-1] + chunk).encode("utf-16-le")) > 6000:
                 pages.append(title + entry)
@@ -209,8 +209,9 @@ def _results(doc, heading, page, subject, stamp, index):
     pages = _grade_pages(rows)
     if not 1 <= page <= len(pages):
         return "\n".join([*lines, "Die pagina bestaat niet. Begin bij /cijfers."])
-    count = len(rows)
-    lines += ["1 zichtbaar resultaat" if count == 1 else f"{count} zichtbare resultaten", "", pages[page-1]]
+    count = sum("result" in row for row in rows)
+    summary = "1 zichtbaar resultaat" if count == 1 else f"{count} zichtbare resultaten"
+    lines += [summary if count else "Alleen het vakgemiddelde is zichtbaar", "", pages[page-1]]
     if len(pages) > 1:
         lines[3] += f"  ·  pagina {page} van {len(pages)}"
     if page < len(pages):
@@ -233,6 +234,46 @@ def _visible_date(row, checked, local):
     return raw
 
 
+def _schedule_page(doc, command, heading, checked, local):
+    match = re.fullmatch(r"/(rooster|huiswerk)(?:_(\d{1,2})_(\d{10}))?", command)
+    if not match:
+        return None
+    work = match[1] == "huiswerk"
+    key = "work" if work else "lessons"
+    stamp = str(int(checked.timestamp()))
+    if match[3] and stamp != match[3]:
+        return f"{heading}\nSomtoday is intussen bijgewerkt. Begin opnieuw bij /{match[1]}."
+    rows = doc.get(key, [])
+    if not rows:
+        return None
+    pages = [[]]
+    for row in rows:
+        date = _visible_date(row, checked, local)
+        if work:
+            line = f'{date}  ·  {row["subject"]}  ·  {row["kind"]}\n{row["detail"]}'
+        else:
+            line = "  ·  ".join(x for x in (date, row["subject"], row.get("room")) if x)
+        if len("\n".join([*pages[-1], line]).encode("utf-16-le")) > 6800:
+            pages.append([])
+        pages[-1].append(line)
+    number = int(match[2] or 1)
+    if not 1 <= number <= len(pages):
+        return f"{heading}\nDie pagina bestaat niet. Begin opnieuw bij /{match[1]}."
+    title = "TOETSEN EN HUISWERK" if work else "ROOSTER"
+    lines = [heading, "", title, *pages[number-1]]
+    if number < len(pages):
+        lines.append(f"\nEen deel past op de volgende pagina. Verder met /{match[1]}_{number+1}_{stamp}")
+    lines.append("\n/school   /rooster   /huiswerk   /cijfers")
+    if work:
+        lines.append("Selecteer één opdracht en tik op Beantwoorden om samen te oefenen.")
+    return "\n".join(lines)
+
+
+def _preview(row):
+    detail = row["detail"]
+    return row if len(detail) <= 220 else {**row, "detail": detail[:219].rstrip() + "…"}
+
+
 def overview(doc, command, *, now=None):
     """Dates, weights and official results belong to the source. Never invent a mean."""
     if not doc:
@@ -244,13 +285,17 @@ def overview(doc, command, *, now=None):
     if request:
         return _results(doc, lines[0], *request)
     local = now.astimezone(_ZONE) if now is not None else when
+    schedule = _schedule_page(doc, command, lines[0], when, local)
+    if schedule:
+        return schedule
+    command = command.partition("_")[0]
     partial = False
     if command in {"/school", "/rooster"}:
         lines += ["", "ROOSTER"]
         lessons = doc.get("lessons", [])
-        limit = 20 if command == "/rooster" else 6
+        limit = 6
         partial |= len(lessons) > limit
-        shown = _upcoming(lessons, when, local, limit) if command == "/school" else lessons[:limit]
+        shown = _upcoming(lessons, when, local, limit)
         for row in shown:
             date = _visible_date(row, when, local)
             lines.append("  ·  ".join(x for x in (date, row["subject"], row.get("room")) if x))
@@ -263,12 +308,12 @@ def overview(doc, command, *, now=None):
     if command in {"/school", "/huiswerk"}:
         lines += ["", "TOETSEN EN HUISWERK"]
         work = doc.get("work", [])
-        limit = 16 if command == "/huiswerk" else 5
+        limit = 5
         partial |= len(work) > limit
-        shown = _upcoming(work, when, local, limit, tests=True) if command == "/school" else work[:limit]
+        shown = _upcoming(work, when, local, limit, tests=True)
         for row in shown:
             date = _visible_date(row, when, local)
-            lines.append(f'{date}  ·  {row["subject"]}  ·  {row["kind"]}\n{row["detail"]}')
+            lines.append(f'{date}  ·  {row["subject"]}  ·  {row["kind"]}\n{_preview(row)["detail"]}')
         if "work" not in doc["sections"]:
             lines.append("Ik kon het schoolwerk niet controleren.")
         elif not work:
@@ -281,7 +326,9 @@ def overview(doc, command, *, now=None):
         limit = 6
         partial |= len(grades) > limit
         for row in grades[:limit]:
-            parts = [row["subject"], row["result"]]
+            parts = [row["subject"]]
+            if "result" in row:
+                parts.append(row["result"])
             if row.get("weight"):
                 parts.append(f'weging {row["weight"]}')
             if row.get("average"):
@@ -309,7 +356,8 @@ def private_report(runtime, turn):
         return None
     command = turn.text.strip().casefold()
     request = _grade_request(command)
-    if request is None and command not in {"/school", "/huiswerk", "/rooster"}:
+    if request is None and command != "/school" and not re.fullmatch(
+            r"/(?:rooster|huiswerk)(?:_(?:[0-9]{1,2})_[0-9]{10})?", command):
         return None
     from eva.bootstrap.family_life import _member
     from eva.bootstrap.private_followup import guest_present

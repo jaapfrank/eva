@@ -52,10 +52,22 @@ over de voltooiing van een opdracht.
 
 Een open profiel, gastenmodus, ontbrekende identiteit,
 verlopen momentopname of onduidelijke leerlingselectie blokkeert de weergave.
-De lezer gebruikt zichtbare, gelabelde tabellen en vereist één exacte
-leerlingselectie. De echte school moet deze weergave aanbieden. Een geslaagde
-proef met de afgeschermde browser in
-`development/tests/connectors/somtoday_browser_contract.py` bewijst alleen de
-overdracht met fictieve velden. Controleer per onderdeel de werkelijke ouderpagina.
+Eva controleert de exacte leerlingnaam vóór en na elke weergave.
+Het ouderportaal toont de huidige week. Eva koppelt roosterblokken aan de
+zichtbare dagkolommen, opent taken die nog niet zijn afgevinkt en vergelijkt
+de datum en het vak in het detailvenster met de gekozen taak. Deze lezer
+wijzigt geen taakstatus. De compacte weergave toont maximaal 220 tekens per
+opdracht, `/huiswerk` maximaal 1200. Een weglating wordt met … aangegeven.
+Langere lijsten kunnen via het vervolgcommando worden doorgebladerd.
+
+`/cijfers` combineert de zichtbare laatste cijfers en de afzonderlijke
+vakgemiddelden. Een vak met alleen een gemiddelde telt niet mee als extra
+resultaat. Historische rapporten en latere roosterweken vallen buiten deze
+weergave. Bij andere portaalversies ondersteunt de lezer ook gelabelde tabellen.
+De afgeschermde browserproef in
+`development/tests/connectors/somtoday_browser_contract.py` controleert beide
+varianten, wisseling van leerling, verborgen resultaten en een onjuiste week.
+Verifieer daarnaast de werkelijke ouderpagina en de ontvanger zonder privétekst te loggen.
+
 De [standaard agendakoppeling](https://somtoday-servicedesk.zendesk.com/hc/nl/articles/6925153339025-iCalendar-token-kopi%C3%ABren-vanuit-Somtoday)
 levert alleen roosterafspraken.
