@@ -342,3 +342,70 @@ def test_later_keeps_valid_older_topic_after_other_chats(family_day, monkeypatch
     assert followup["sources"][-1] == key["sources"][-1]
     monkeypatch.setattr(family, "_related", lambda *args: None)
     assert not family._read(state, "B", NOW)
+
+
+def test_delivered_project_context_survives_new_commits_but_not_removed_history(family_day, monkeypatch):
+    import subprocess
+    from dataclasses import replace
+    state = family_day
+    repo = state.root / "fixture"
+    repo.mkdir()
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-14T06:00:00Z")
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-12-14T06:00:00Z")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+    monkeypatch.setattr(family, "datetime", Clock)
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), "-c", "user.name=Tester",
+                               "-c", "user.email=synthetic@example.test", *args],
+                              check=True, capture_output=True)
+
+    def commit(title):
+        git("commit", "--allow-empty", "-m", title, "-m", "unshared body")
+
+    git("init", "-b", "selected")
+    commit("Earlier title")
+    commit("Original title")
+    path = state.root / "preferences.json"
+    cfg = json.loads(path.read_bytes())
+    cfg["project"] = {"name": "Fixture", "branch": "selected", "path": str(repo)}
+    cfg["openings"][0]["project"] = True
+    path.write_text(json.dumps(cfg))
+    (key, _), = family._read(state, "B", NOW)
+    question = replace(chat(), text="Vertel eens verder.")
+    state.delivery = NOW, "Idee voor de brug", {"private_family_source": key}
+    assert "Idee voor de brug" in str(family.with_family_context(state, question, ()))
+    for title in ("New title", "Current title"):
+        commit(title)
+        context = str(family.with_family_context(state, question, ()))
+        assert "Idee voor de brug" in context and title in context
+        assert "Earlier title" not in context and "unshared body" not in context
+        assert not family._read(state, "B", NOW)
+    assert "Original title" not in context
+    assert "Idee voor de brug" not in str(family.with_family_context(state, chat("A"), ()))
+    assert not family.project_progress(cfg["project"], NOW, historical="--all")
+    assert not family.project_progress(cfg["project"], NOW + timedelta(days=15), historical=key["revision"])
+    old = state.delivery
+    state.delivery = None
+    assert family.FamilyMoments("B", lambda: state).context(key, NOW, live=True) is None
+    state.delivery = old
+    cfg["interests"] = ["Changed"]
+    path.write_text(json.dumps(cfg))
+    assert "Idee voor de brug" not in str(family.with_family_context(state, question, ()))
+    cfg["interests"] = ["Project"]
+    path.write_text(json.dumps(cfg))
+    git("branch", "same-history")
+    cfg["project"]["branch"] = "same-history"
+    path.write_text(json.dumps(cfg))
+    assert "Idee voor de brug" not in str(family.with_family_context(state, question, ()))
+    cfg["project"]["branch"] = "selected"
+    path.write_text(json.dumps(cfg))
+    assert "Idee voor de brug" in str(family.with_family_context(state, question, ()))
+    git("switch", "--orphan", "new-root")
+    commit("Independent work")
+    git("branch", "-f", "selected", "new-root")
+    assert "Idee voor de brug" not in str(family.with_family_context(state, question, ()))

@@ -78,16 +78,21 @@ def board_for(board, name):
     return result
 
 
-def _facts(member, now):
-    root, owner, name, alias, binding = member
-    path = root / "family-board.json"
-    board = board_for(json.loads(path.read_bytes()), name) if path.is_file() else {}
-    prefs = {}
+def _preferences(member):
     config = os.environ.get("EVA_FAMILY_LIFE_FILE")
     if config:
         profile = json.loads(Path(config).read_bytes())
-        if profile.get("principal") == owner and profile.get("binding") == binding:
-            prefs = profile
+        if profile.get("principal") == member[1] and profile.get("binding") == member[4]:
+            return profile
+    return {}
+
+
+def _facts(member, now, prefs=None):
+    root, owner, name, alias, binding = member
+    path = root / "family-board.json"
+    board = board_for(json.loads(path.read_bytes()), name) if path.is_file() else {}
+    if prefs is None:
+        prefs = _preferences(member)
     facts = {"person": name, "board": board, "date": _local(now).date().isoformat()}
     local = _local(now)
     try:
@@ -104,9 +109,12 @@ def _facts(member, now):
     return facts, prefs.get("openings", [])
 
 
-def _proof(facts, project):
+def _proof(facts, project, selection=None):
     if project:
-        return canonical_sha256({k: v for k, v in facts.items() if k not in ("date", "board", "board_dates")})
+        data = {k: v for k, v in facts.items() if k not in ("date", "board", "board_dates")}
+        if selection:
+            data["selection"] = [selection.get("path"), selection.get("branch")]
+        return canonical_sha256(data)
     return canonical_sha256({k: v for k, v in facts.items() if k not in ("date", "project")})
 
 
@@ -146,6 +154,34 @@ def _with_related(runtime, now, match, sources):
     return [sources[0], match, *(s for s, i in zip(sources[1:], ids[1:], strict=True) if i != key)][:3]
 
 
+def _delivered_facts_match(member, option, facts, ref, now, delivered_at):
+    """For reply context only. A new review must always match the current revision."""
+    project = option.get("project") is True
+    if project != ref.get("project", False):
+        return False
+    if not project:
+        return ref["facts"] == _proof(facts, False)
+    prefs = _preferences(member)
+    selection = prefs.get("project")
+    if not selection or option not in prefs.get("openings", []) or not facts.get("project"):
+        return False
+
+    def matches(view):
+        if ref["facts"] == _proof(view, True, selection):
+            return True
+        # Older receipts expire after 24 h. They predate the checkout binding
+        # and are usable only if the local selection predates delivery.
+        return (ref["facts"] == _proof(view, True)
+                and Path(os.environ["EVA_FAMILY_LIFE_FILE"]).stat().st_mtime < delivered_at.timestamp())
+
+    if matches(facts):
+        return True
+    if not ref.get("revision"):
+        return False
+    previous = project_progress(selection, now, historical=ref["revision"])
+    return bool(previous and matches({**facts, "project": previous}))
+
+
 def _previous(runtime, member, now, turn, facts, openings):
     owner = member[1]
     store = getattr(runtime, "_private_followup_store", None)
@@ -163,7 +199,7 @@ def _previous(runtime, member, now, turn, facts, openings):
     if "private_family_source" in payload:
         ref = payload["private_family_source"]
         option = next((o for o in openings if ref["scope"] == canonical_sha256([member[3], member[4], o])), None)
-        if not option or ref["facts"] != _proof(facts, ref.get("project", False)):
+        if not option or not _delivered_facts_match(member, option, facts, ref, now, at):
             return None
         docs = dict(zip(_source_ids(day["sources"]), day["sources"], strict=True))
         if not set(ref["sources"]) <= docs.keys():
@@ -275,7 +311,8 @@ def _read(runtime, owner, now) -> tuple:
     member = _member(runtime, owner, now)
     if not member or owner != member[1]:
         return ()
-    facts, openings = _facts(member, now)
+    prefs = _preferences(member)
+    facts, openings = _facts(member, now, prefs)
     local = _local(now)
     active = [o for o in openings if o["from"] <= local.strftime("%H:%M") < o["until"]]
     if not active:
@@ -307,7 +344,7 @@ def _read(runtime, owner, now) -> tuple:
         scope = canonical_sha256([member[3], member[4], option])
         topic = option["topic"]
         project = option.get("project") is True
-        proof = _proof(facts, project)
+        proof = _proof(facts, project, prefs.get("project"))
         feedback = responses.get(topic_binding)
         deferred = False
         if feedback:
