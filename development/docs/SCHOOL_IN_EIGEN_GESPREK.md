@@ -7,6 +7,13 @@ selecteren bij Beantwoorden geeft de opdracht mee aan het gesprek. Het overzicht
 met resultaten blijft buiten de automatische gesprekscontext. Een open chat op
 een ander account heeft geen toegang. De leerling kan zelf een oefenmoment vragen.
 
+Met `/cijfers` staan de zichtbare resultaten per vak bij elkaar. Vraag bijvoorbeeld
+‘Wat zijn mijn cijfers voor wiskunde?’ of gebruik `/cijfers Wiskunde`. Bij een
+lange lijst staat het vervolgcommando onderaan. Iedere pagina controleert de
+persoon en de actualiteit opnieuw. De volgorde binnen een vak, weging en eventuele
+gemiddelden komen uit het portaal. Eva rekent geen eigen rapportcijfer uit.
+Het bericht blijft in de privéchat van de leerling bij Telegram staan.
+
 Een losse foto met als bijschrift `schoolwerk` of `Somtoday` werkt ook zonder
 ouderprofiel. Stuur alleen de relevante uitsnede. Eva leest de foto met Pillow
 en Tesseract (nld en eng) en geeft de herkende tekst in dezelfde privéchat terug.

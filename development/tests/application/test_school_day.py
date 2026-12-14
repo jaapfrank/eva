@@ -51,7 +51,10 @@ def test_private_school_source_bound_and_fresh(school):
 
 @pytest.mark.parametrize("command,expected,hidden", [
     ("/school", "gemiddelde school 7,9", "niets te doen"), ("/rooster", "Frans", "Engels"),
-    ("/huiswerk", "Unit 1", "7,3"), ("/cijfers", "weging 2", "Unit 1")])
+    ("/huiswerk", "Unit 1", "7,3"), ("/cijfers", "weging 2", "Unit 1"),
+    ("/cijfers Rekenen", "gemiddelde school 7,9", "Unit 1"),
+    ("Eva, wat zijn mijn cijfers voor rekenen?", "7,3", "Unit 1"),
+    ("Laat me mijn cijfers zien", "7,3", "Unit 1")])
 @pytest.mark.parametrize("stream", [True, False])
 def test_private_school_embedded(school, command, expected, hidden, stream, monkeypatch):
     cfg, data, member, now = school
@@ -162,3 +165,67 @@ def test_refresh_is_bounded_and_only_for_a_current_student(school, monkeypatch):
     assert read.wait(2)
     tick(noon + timedelta(minutes=10))
     assert calls == [cfg]
+
+
+def test_private_grades_in_ordinary_dutch_and_no_inferred_mean(school, monkeypatch):
+    cfg, data, member, now = school
+    data["grades"] += [
+        {"subject": "Frans", "result": "V", "when": "8 december"},
+        {"subject": "Rekenen", "result": "8,5", "average": "7,9"},
+        {"subject": "Frans", "result": "8,1", "when": "9 december"}]
+    source.publish(member[0], cfg, data, now)
+    from eva.application.conversation import ConversationTurn
+
+    def request(text):
+        turn = ConversationTurn.private("tenant", "installation", member[1], member[3], "q", text,
+                                        now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        return school_day.private_report(Mock(), turn)
+
+    all_grades = request("Wat zijn mijn cijfers?")
+    assert all_grades and all_grades.count("gemiddelde school 7,9") == 1
+    assert all_grades.index("8 december") < all_grades.index("9 december") < all_grades.index("7,3")
+    result = request("Hoe sta ik voor Frans?")
+    assert result and "V  ·  8 december" in result and "8,1" in result
+    assert "gemiddelde" not in result and "Rekenen" not in result
+    assert request("Hoe sta ik voor de klas?") is None
+    assert request("Ik wil cijfers leren") is None
+    unknown = request("/cijfers Engels")
+    assert unknown and "Dat vak" in unknown and "7,3" not in unknown
+    source.publish(member[0], cfg, {}, now)
+    assert request("Hoe sta ik voor de klas?") is None
+    data["grades"][0]["subject"] = "Ned."
+    source.publish(member[0], cfg, data, now)
+    assert "7,3" in (request("/cijfers Ned.") or "")
+    monkeypatch.setattr(private_followup, "guest_present", lambda: True)
+    denied = request(f"/cijfers_2_{int(now.timestamp())}_1")
+    assert denied and "geen persoonlijk" in denied and "7,3" not in denied
+
+
+def test_results_all_pages_complete_and_separate_subjects(school):
+    _, data, _, now = school
+    rows = [{"subject": "Taal en cultuur", "result": f"score-{i:02d}", "weight": "🎶"*56,
+             "when": "8 december", "average": "7,1" if i % 2 else "7,9"} for i in range(80)]
+    rows[-1] = dict(rows[-1], subject="Zang", result="Buiten selectie")
+    doc = {**data, "grades": rows, "checked_at": now.isoformat()}
+    assert source.valid_snapshot(doc)
+    output = []
+    command = "/cijfers taal en cultuur"
+    for _ in range(80):
+        result = school_day.overview(doc, command)
+        assert len(result.encode("utf-16-le")) <= 2 * 4096
+        assert "Taal en cultuur" in result and "RESULTATEN PER VAK" in result
+        output.append(result)
+        if "Verder met " not in result:
+            break
+        command = result.split("Verder met ")[1].splitlines()[0]
+    assert 1 < len(output) < 80
+    updated = {**doc, "checked_at": (now + timedelta(minutes=45)).isoformat()}
+    assert "opnieuw" in school_day.overview(updated, command)
+    combined = "".join(output)
+    assert all(combined.count(r["result"]) == 1 for r in rows[:-1])
+    assert "Buiten selectie" not in combined
+    assert combined.count("gemiddelde school 7,9") == 40
+    assert combined.count("gemiddelde school 7,1") == 39
+    assert len(command) < 32 and " " not in command and "taal" not in command
+    for cmd in (command.replace(command.split("_")[1], str(n), 1) for n in (0, 99)):
+        assert "pagina bestaat niet" in school_day.overview(doc, cmd)

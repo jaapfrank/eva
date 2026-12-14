@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, UTC
 import json
 import os
+import re
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -62,6 +63,91 @@ def day_facts(member, now):
             "personal_results": "/cijfers"}
 
 
+def _grade_request(text):
+    """Direct student report, without sending a grade request to a model."""
+    text = " ".join(text.casefold().split())
+    more = re.fullmatch(r"/cijfers_([0-9]{1,2})_([0-9]{10})_([0-9]{1,2})", text)
+    if more:
+        return int(more[1]), "", more[2], int(more[3])
+    if text == "/cijfers" or text.startswith("/cijfers "):
+        return 1, text[8:].strip(), "", 0
+    text = text.rstrip("?!")
+    match = re.fullmatch(
+        r"(?:eva,? )?(?:(?:wat zijn mijn cijfers|laat (?:me )?mijn cijfers zien|mijn cijfers)"
+        r"(?: voor (.+))?|(?:hoe sta ik|wat sta ik|welke cijfers heb ik) voor (.+))", text)
+    if match:
+        return 1, match[1] or match[2] or "", "", 0
+    return None
+
+
+def _grade_pages(rows):
+    """Keep the original order within each subject, and each grade on one page."""
+    subjects = {}
+    for row in rows:
+        subjects.setdefault(row["subject"].casefold(), []).append(row)
+    pages = [""]
+    for key in sorted(subjects):
+        group = subjects[key]
+        title = group[0]["subject"]
+        averages = {r.get("average") for r in group}
+        shared = group[0].get("average") if len(averages) == 1 else None
+        if shared:
+            title += f"  ·  gemiddelde school {shared}"
+        for index, row in enumerate(group):
+            parts = [row["result"]]
+            if row.get("weight"):
+                parts.append(f'weging {row["weight"]}')
+            if row.get("average") and not shared:
+                parts.append(f'gemiddelde school {row["average"]}')
+            if row.get("when"):
+                parts.append(row["when"])
+            entry = "\n    " + "  ·  ".join(parts)
+            chunk = ("\n\n" + title if index == 0 else "") + entry
+            if len((pages[-1] + chunk).encode("utf-16-le")) > 6000:
+                pages.append(title + entry)
+            else:
+                pages[-1] += chunk
+    return [page.strip() for page in pages]
+
+
+def _results(doc, heading, page, subject, stamp, index):
+    rows = doc.get("grades", [])
+    lines = [heading, "", "RESULTATEN PER VAK"]
+    current = str(int(datetime.fromisoformat(doc["checked_at"]).timestamp()))
+    if stamp and stamp != current:
+        return "\n".join([*lines, "Somtoday is intussen bijgewerkt. Begin opnieuw bij /cijfers."])
+    if "grades" not in doc["sections"]:
+        return "\n".join([*lines, "Ik kon de cijfers niet controleren."])
+    if not rows:
+        return "\n".join([*lines, "Geen resultaten zichtbaar bij de laatste controle."])
+    names = sorted({row["subject"].casefold() for row in rows})
+    if index:
+        if index > len(names):
+            return "\n".join([*lines, "Kies opnieuw een vak uit /cijfers."])
+        subject = names[index-1]
+    if subject:
+        matching = [r for r in rows if r["subject"].casefold() == subject]
+        if not matching:
+            choices = ", ".join(sorted({r["subject"] for r in rows}, key=str.casefold))
+            return "\n".join([*lines, "Dat vak zie ik hier niet. Kies een vak uit /cijfers.",
+                               "Bijvoorbeeld /cijfers " + rows[0]["subject"], choices[:680]])
+        rows = matching
+        index = names.index(subject) + 1
+    pages = _grade_pages(rows)
+    if not 1 <= page <= len(pages):
+        return "\n".join([*lines, "Die pagina bestaat niet. Begin bij /cijfers."])
+    count = len(rows)
+    lines += ["1 zichtbaar resultaat" if count == 1 else f"{count} zichtbare resultaten", "", pages[page-1]]
+    if len(pages) > 1:
+        lines[3] += f"  ·  pagina {page} van {len(pages)}"
+    if page < len(pages):
+        lines.append(f"\nVerder met /cijfers_{page+1}_{current}_{index}")
+    if not subject and len(names) > 1:
+        lines.append("\nEén vak bekijken? Typ /cijfers " + rows[0]["subject"])
+    lines.append("\n/school   /huiswerk   /rooster")
+    return "\n".join(lines)
+
+
 def overview(doc, command):
     """Dates, weights and official results belong to the source. Never invent a mean."""
     if not doc:
@@ -69,6 +155,9 @@ def overview(doc, command):
                 "nog is ingelogd. Je kunt ook een uitsnede sturen met als bijschrift ‘schoolwerk’.")
     when = datetime.fromisoformat(doc["checked_at"]).astimezone(ZoneInfo("Europe/Amsterdam"))
     lines = [f"Somtoday  ·  {when:%d-%m om %H.%M}"]
+    request = _grade_request(command)
+    if request:
+        return _results(doc, lines[0], *request)
     partial = False
     if command in {"/school", "/rooster"}:
         lines += ["", "ROOSTER"]
@@ -92,10 +181,10 @@ def overview(doc, command):
             lines.append("Ik kon het schoolwerk niet controleren.")
         elif not work:
             lines.append("Geen opdrachten zichtbaar in de opgehaalde periode.")
-    if command in {"/school", "/cijfers"}:
+    if command == "/school":
         lines += ["", "RESULTATEN PER VAK"]
         grades = doc.get("grades", [])
-        limit = 30 if command == "/cijfers" else 6
+        limit = 6
         partial |= len(grades) > limit
         for row in grades[:limit]:
             parts = [row["subject"], row["result"]]
@@ -122,8 +211,11 @@ def overview(doc, command):
 
 
 def private_report(runtime, turn):
-    if (turn.audience.kind != "private_person" or not turn.conversation_id.startswith("telegram:")
-            or turn.text.strip().casefold() not in {"/school", "/huiswerk", "/cijfers", "/rooster"}):
+    if turn.audience.kind != "private_person" or not turn.conversation_id.startswith("telegram:"):
+        return None
+    command = turn.text.strip().casefold()
+    request = _grade_request(command)
+    if request is None and command not in {"/school", "/huiswerk", "/rooster"}:
         return None
     from eva.bootstrap.family_life import _member
     from eva.bootstrap.private_followup import guest_present
@@ -134,9 +226,14 @@ def private_report(runtime, turn):
             if member and member[3] == turn.conversation_id:
                 doc = snapshot(member, now)
                 if doc is not None:
-                    return overview(doc, turn.text.strip().casefold())
+                    if (request and "cijfers" not in command
+                            and not any(r["subject"].casefold() == request[1] for r in doc.get("grades", []))):
+                        return None
+                    return overview(doc, command)
     except (ArithmeticError, KeyError, AttributeError, ValueError, TypeError, OSError):
         pass
+    if not command.startswith("/") and "cijfers" not in command:
+        return None
     return "Er is voor dit gesprek geen persoonlijk schooloverzicht beschikbaar."
 
 
