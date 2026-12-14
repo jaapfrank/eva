@@ -649,6 +649,7 @@ class SensoryDecisionWorker:
                 return "deferred"
             contact_reader = getattr(self._store, "private_contact_allowed", None)
             private_contact = (context_review and not household_review
+                and event.payload.get("review_cause") != "private_draft_opportunity"
                 and callable(contact_reader) and contact_reader())
             search_context = None
             search_used = False
@@ -701,6 +702,9 @@ class SensoryDecisionWorker:
                         raise RuntimeError("private exchange unavailable before dispatch")
                 elif self._private_day_context_reader is not None:
                     day_context = self._private_day_context_reader(now=self._current_time(now))
+                    if event.payload.get("review_cause") == "private_draft_opportunity":
+                        draft_context = getattr(self._store, "draft_day_context")
+                        day_context = draft_context(claim, day_context, now=self._current_time(now))
                 self._context_review_authorizer()
                 if callable(cancel_attention) and cancel_attention(claim, now=self._current_time(now)):
                     return "cancelled"
@@ -947,7 +951,14 @@ def private_orientation_context(event: SensoryEvent, history: tuple[dict, ...]) 
         counts[phase] = counts.get(phase, 0) + 1
         if phase not in non_pending:
             pending.append({key: item.get(key) for key in ("intent_id", "title", "phase")})
+    draft = event.payload.get("review_cause") == "private_draft_opportunity"
     return {"mode": mode, "visible_project_phase_counts": counts,
+            **({"private_draft_scope": (
+                "Kies zelf een bruikbare voorbereiding die je nu in één privéconcept kunt afmaken. "
+                "Geef bij initiative de concrete context mee in next_exploration. Laat een ander "
+                "geen werk opnieuw uitleggen. Herhaal geen eerder werk en hervat geen geblokkeerde "
+                "opdracht. Bewaar alleen een eigen voorstel zonder externe acties. "
+                "Kies stilte zonder nieuw initiatief als er niets zinvols ligt.")} if draft else {}),
             "visible_pending_projects": pending, "phase_counts_do_not_prove_goal_completion": True,
             "coverage": "supplied_bounded_history_not_all_goals_or_family_knowledge",
             "history_selects_no_current_goal": True, "is_execution_permission": False}

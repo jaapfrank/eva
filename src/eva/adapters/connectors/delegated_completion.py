@@ -259,6 +259,12 @@ def completed_tool_evidence(receipts):
         if receipt.call.name in {"save_work_progress", "get_delegated_work", PROGRAMMING_LIST}:
             # Planning and reading a predecessor are context, not new completed work.
             continue
+        if receipt.call.name == "save_private_draft":
+            from eva.adapters.postgres.private_work_draft import draft_output
+            if draft_output(receipt) is None:
+                return False
+            completed = True
+            continue
         if receipt.call.name == "run_tool_program":
             # Pure output is never service success; each actual subreceipt is
             # rehydrated by the action adapter and judged normally above/below.

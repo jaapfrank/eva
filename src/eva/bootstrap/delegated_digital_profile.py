@@ -144,13 +144,15 @@ class DelegatedDigitalProfile:
             if requested != candidate.to_payload():
                 continue
             payload = candidate.to_payload()
-            profiles = [payload]
+            profiles: list[dict] = [payload]
+            if "save_private_draft" in self.capability_ids and "save_private_draft" not in grant.capability_ids:
+                profiles.append({**payload, "capability_ids": [
+                    name for name in candidate.capability_ids if name != "save_private_draft"]})
             # Read-only compatibility with the exact pre-research profile.
             # Execution still requires the current release and original grant.
-            if "research_current_options" in payload["capability_ids"]:
-                profiles.append({**payload, "capability_ids": [
-                    name for name in payload["capability_ids"]
-                    if name != "research_current_options"]})
+            profiles += [{**value, "capability_ids": [
+                name for name in value["capability_ids"] if name != "research_current_options"]}
+                for value in tuple(profiles) if "research_current_options" in value["capability_ids"]]
             # Retained reads may use the exact pre-program capability profile.
             # This never grants a new call or changes an admitted envelope.
             profiles += [{**value, "capability_ids": [
@@ -187,6 +189,11 @@ class DelegatedDigitalProfile:
                 raise ValueError("digital work timestamps require aware whole seconds")
             return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         selected_grant = self.grant() if grant is None else grant
+        # Only the native authority can supply an explicit draft-only grant.
+        if grant is None and "save_private_draft" in selected_grant.capability_ids:
+            selected_grant = DelegatedDigitalWorkGrant.model_validate({
+                **selected_grant.to_payload(), "capability_ids": [
+                    name for name in selected_grant.capability_ids if name != "save_private_draft"]})
         if origin is not None and initiative_origin is not None:
             raise ValueError("digital work cannot combine initiative and household origins")
         if origin is not None and grant is None:

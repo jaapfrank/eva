@@ -11,6 +11,7 @@ from eva.bootstrap.delegated_work_result_reader import DelegatedWorkResultReader
 from eva.bootstrap.background_browser_context import configured_browser_client, BackgroundBrowserContext
 from eva.contracts.canonical_json import canonical_sha256
 from eva.adapters.postgres.background_work_progress import progress_descriptor
+from eva.adapters.postgres.private_work_draft import draft_descriptor
 from eva.adapters.postgres.component_improvement_actions import component_descriptors
 from eva.adapters.postgres.programming_actions import programming_descriptors
 from eva.adapters.connectors.programming_workspace import configured_programming_workspace
@@ -54,7 +55,7 @@ _EXECUTION_SOURCES = (
     "bootstrap/background_browser_context.py",
     "adapters/connectors/browser_session.py",
     "adapters/connectors/browser_autostart.py",
-    "adapters/postgres/background_work_progress.py",
+    "adapters/postgres/background_work_progress.py", "adapters/postgres/private_work_draft.py",
     "adapters/postgres/work_corrections.py",
     "adapters/postgres/component_improvement_actions.py",
     "adapters/postgres/programming_actions.py",
@@ -143,7 +144,7 @@ def digital_tools(bundle):
     if not names or names != {name for tool in routes for name in tool.action_names if name in admitted}:
         raise ValueError("digital connector descriptions and routes differ")
     return (*descriptors, *DelegatedWorkResultReader.conversation_tools(),
-            progress_descriptor(), *component_descriptors(), *programming_descriptors(),
+            progress_descriptor(), draft_descriptor(), *component_descriptors(), *programming_descriptors(),
             *program_descriptors()), routes
 
 

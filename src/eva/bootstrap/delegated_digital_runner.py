@@ -416,6 +416,10 @@ def _recorded_action_slots(engine, spec, source, *, connection=None):
                 "source_ingress_sha256": spec.source_ingress_sha256}
     namespace = BackgroundExecutionScope(source, spec.execution_id).namespace
     progress_thread = "work-progress:" + canonical_sha256(identity)
+    local_actions = {progress_thread: ("save_work_progress", "WORK_PROGRESS_SAVED")}
+    if "save_private_draft" in spec.grant.capability_ids:
+        from eva.adapters.postgres.private_work_draft import _thread as draft_thread
+        local_actions[draft_thread(spec)] = ("save_private_draft", "PRIVATE_WORK_DRAFT_SAVED")
     # Every admitted generation has the same preserved grant. Main action slots
     # cannot outnumber those calls; tool-program subcalls use a disjoint range.
     bound = (spec.generation + 1) * spec.grant.maximum_tool_calls
@@ -449,7 +453,7 @@ def _recorded_action_slots(engine, spec, source, *, connection=None):
             c.thread_id == e.thread_id,
         )).where(
             e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
-            sa.or_(e.thread_id == progress_thread, sa.and_(e.sequence == 1, sa.or_(
+            sa.or_(e.thread_id.in_(tuple(local_actions)), sa.and_(e.sequence == 1, sa.or_(
                 e.thread_id.in_(tuple(opaque)),
                 sa.and_(e.event_type.in_(("TOOL_REQUEST_ADMITTED", "CONNECTOR_SELECTION_ADMITTED",
                                         "PERSONAL_INTENT_ADOPTED")),
@@ -464,10 +468,11 @@ def _recorded_action_slots(engine, spec, source, *, connection=None):
         if canonical_sha256(payload) != bytes(row["payload_sha256"]).hex():
             raise ConversationConflict("background recovery journal hash differs")
         value = payload["data"]
-        if row["thread_id"] == progress_thread:
-            if value.get("identity") != identity:
+        if row["thread_id"] in local_actions:
+            name, event_type = local_actions[row["thread_id"]]
+            if value.get("identity") != identity or row["event_type"] != event_type:
                 raise ConversationConflict("background recovery progress identity differs")
-            name, call_id = "save_work_progress", value.get("call_id")
+            call_id = value.get("call_id")
             step = value.get("step_index")
             order = row["occurred_at"]
         else:
@@ -964,6 +969,13 @@ class DelegatedDigitalRunner:
             participating_tools = ((progress, improvements, programming) if is_repair else
                                    (*connector_tools, progress, improvements, programming, program))
             allowed_names = spec.grant.capability_ids
+            draft_only = "save_private_draft" in allowed_names
+            if draft_only:
+                from eva.adapters.postgres.private_work_draft import PrivateWorkDraft
+                if native_guard is None or is_repair:
+                    raise ConversationConflict("private draft requires its admitted native guard")
+                draft = PrivateWorkDraft(self.store._engine, spec, source, authorize, dispatch_guard, self.clock)
+                participating_tools = (progress, draft)
             if is_repair:
                 # Repair deliberately excludes household/connector tools. Project
                 # its catalog from the original grant without changing that grant
@@ -994,7 +1006,7 @@ class DelegatedDigitalRunner:
             prior_timing = (_prior_model_timing_context(self.store._engine, source)
                             if native_guard is None else ())
             authorize(source)
-            task_model = _TaskModel(scoped_model, spec.task, None if is_repair else self.browser_context,
+            task_model = _TaskModel(scoped_model, spec.task, None if is_repair or draft_only else self.browser_context,
                                     corrections=corrections,
                                     prior_timing=prior_timing,
                                     repair_context=(() if native_guard is None or native_guard._repair_incident_id is None else (
@@ -1203,9 +1215,17 @@ class DelegatedDigitalRunner:
                 raise _UnfinishedWorkPlan("background task ended with internal tool rejection text")
             if actual.measurement != "measured":
                 raise ConversationConflict("background model token usage is incomplete")
+            output = reply.text
+            if draft_only:
+                from eva.adapters.postgres.private_work_draft import draft_output
+                receipt = next((r for r in reversed(actions.receipts) if r.call.name == "save_private_draft"), None)
+                content = draft_output(receipt) if receipt is not None else None
+                if not content:
+                    raise _UnfinishedWorkPlan("no verified private draft")
+                output = content  # Return the exact persisted work, never a later paraphrase.
             result = DelegatedDigitalWorkResult(contract="DelegatedDigitalWorkResult/v4", schema_version=4,
-                work_id=spec.work_id, call_id=call_id, output=reply.text,
-                output_sha256=hashlib.sha256(reply.text.encode()).hexdigest(), spec_sha256=spec.sha256,
+                work_id=spec.work_id, call_id=call_id, output=output,
+                output_sha256=hashlib.sha256(output.encode()).hexdigest(), spec_sha256=spec.sha256,
                 usage=usage.to_payload(), completed_at=self.clock().strftime("%Y-%m-%dT%H:%M:%SZ"))
             outcome = ToolFreeChildOutcome("succeeded", result, usage, False, None)
         except Exception as error:

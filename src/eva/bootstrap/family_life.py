@@ -202,6 +202,10 @@ def _previous(runtime, member, now, turn, facts, openings):
     at, text, payload = prior
     if at > parse_utc_timestamp(turn.occurred_at):
         return None
+    if "native_completion_source" in payload:
+        from eva.bootstrap.native_contact import native_contact_text
+        text = native_contact_text(runtime, member, turn, delivery=prior, now=now)
+        return RecentConversationMessage(_SENT, text, at.strftime("%Y-%m-%dT%H:%M:%SZ")) if text else None
     day = private_initiative_day_context(runtime, now=now, through=at)
     if not day.get("available"):
         return None
@@ -467,6 +471,39 @@ class FamilyMoments:
             return ()
         return tuple(key for key, _ in self._snapshot[1]
                      if "until" not in key or now < parse_utc_timestamp(key["until"]))
+
+    def draft_signal(self, now, *, live=False):
+        """One current, dated owner-selected change. No chat, reminder or pinned note."""
+        if live:
+            self.refresh(now)
+        signals = []
+        for binding in self.bindings(now):
+            if binding.get("deferred"):
+                continue
+            data = self.context(binding, now)
+            if not data:
+                continue
+            moment = data["family_moment"]
+            facts = moment["facts"]
+            if binding.get("project"):
+                rows = facts.get("project", {}).get("recent_local_commits", [])[:1]
+                kind, timestamp = "project", "at"
+            elif moment.get("prepare"):
+                rows = facts.get("board", {}).get("focus_items", [])
+                kind, timestamp = "focus", "updated"
+            else:
+                continue
+            for row in rows:
+                try:
+                    at = datetime.fromisoformat(row[timestamp])
+                    if at.tzinfo is None or not timedelta(0) <= now - at <= timedelta(days=3):
+                        continue
+                except (KeyError, ValueError, TypeError, OverflowError):
+                    continue
+                item = {"source": kind, "item": dict(row), "is_execution_permission": False}
+                proof = canonical_sha256([binding["scope"], item])
+                signals.append((at.astimezone(UTC).isoformat(), proof, item))
+        return max(signals, key=lambda x: (x[0], x[1]), default=None)
 
     def context(self, binding, now, *, live=False):
         if live or not self._snapshot:
