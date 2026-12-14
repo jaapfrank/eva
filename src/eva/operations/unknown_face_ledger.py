@@ -96,15 +96,15 @@ def unknown_scene_marker(camera_label: str) -> str:
     """Scene text stored with the snapshot so the owner's later answer can be linked via `enroll_face`."""
     return (
         f"Onbekend gezicht bij {clean_camera_label(camera_label)}, nog niet benoemd. "
-        "Vraag de eigenaar wie dit is en registreer het daarna met enroll_face op dit snapshot_id."
+        "Gebruik enroll_face alleen bij een expliciet verzoek met een geverifieerde bron."
     )
 
 
 def who_is_this_text(camera_label: str, snapshot_id: str) -> str:
     return (
-        f"👀 Ik zie iemand bij {clean_camera_label(camera_label)} die ik nog niet ken. Wie is dit? "
-        "Antwoord met de naam (en of het gezin, familie of een bekende is); dan onthoud ik dit gezicht "
-        f"alleen lokaal en herken ik de persoon de volgende keer. (foto {snapshot_id})"
+        f"👀 Ik herken het gezicht bij {clean_camera_label(camera_label)} niet goed. Wie is dit? "
+        "Kies ‘Beantwoorden’ op deze foto en geef de naam of zeg ‘dat ben ik’. "
+        f"Dan kan ik het juiste profiel lokaal bijwerken. (foto {snapshot_id})"
     )
 
 

@@ -30,6 +30,7 @@ from eva.operations.doorbell_tts_ring import (
     stage_doorbell_tts_clip,
 )
 from eva.operations.local_face_enrollment import LocalFaceEnrollmentStore
+from eva.operations.camera_identity import confirmed
 from eva.operations.unknown_face_ledger import (
     UnknownFaceLedger,
     clean_camera_label,
@@ -242,6 +243,7 @@ class DoorbellReflexController:
         recognized_face: dict[str, Any] | None,
         unknown_cands: list[tuple[tuple[float, ...], dict[str, Any]]],
         source_kind: str,
+        ask: bool = True,
     ) -> None:
         """Store the snapshot; when an unnamed face is sharp enough, ask the owner "Wie is dit?" once."""
         try:
@@ -255,7 +257,7 @@ class DoorbellReflexController:
                 snap_obj, area_id=area_id, camera_label=cam_label, scene_description=desc, source_kind=source_kind
             )
             snapshot_id = str((entry or {}).get("snapshot_id") or "")
-            if len(unknown_cands) != 1 or not snapshot_id:
+            if not ask or len(unknown_cands) != 1 or not snapshot_id:
                 return
             asks = self.unknown_faces.observe(unknown_cands, snapshot_id=snapshot_id, camera_label=cam_label)
             if not asks:
@@ -274,6 +276,7 @@ class DoorbellReflexController:
         return notify_household_telegram(
             bot_token=self.telegram_bot_token,
             household_status=self.hh.status(),
+            photo_root=self.mp_dir / 'camera-snapshots',
             text=text,
             image_bytes=image_bytes,
             roles=frozenset({"gezinshoofd"}) if owner_only else frozenset({"gezinshoofd", "gezin"}),
@@ -374,19 +377,18 @@ class DoorbellReflexController:
 
         recognized_face: dict[str, Any] | None = None
         unknown_cands: list[tuple[tuple[float, ...], dict[str, Any]]] = []
+        faces: list[dict[str, Any]] = []
         if snap_bytes:
             try:
                 faces, unknown_cands = self._analyze_faces(snap_bytes)
-                known = sorted([f for f in faces if f.get("status") == "known_candidate"], key=lambda x: int(x.get("similarity_ppm") or 0), reverse=True)
-                if known:
-                    recognized_face = known[0]
+                recognized_face = confirmed(faces)
                 # Outdoor doorbell camera sightings must NOT activate the indoor bystander privacy shield
                 # for couriers, passersby, or visitors; only forward verified active household members.
                 hh_faces: list[Any] = [
                     {str(k): v for k, v in f.items() if k not in {"role", "member_id"}}
                     for f in faces
                     if isinstance(f, dict)
-                    and f.get("status") == "known_candidate"
+                    and f is recognized_face
                     and f.get("role") in {"gezinshoofd", "gezin"}
                 ]
                 if hh_faces:
@@ -397,6 +399,7 @@ class DoorbellReflexController:
             self._record_snapshot_and_ask(
                 snap_obj, snap_bytes, area_id="voordeur", cam_label=cam_label, recognized_face=recognized_face,
                 unknown_cands=unknown_cands, source_kind="doorbell_reflex",
+                ask=trigger_kind == "person" and someone_home and len(faces) == 1,
             )
 
         if recognized_face is not None and recognized_face.get("role") in {"gezinshoofd", "gezin"}:
@@ -416,12 +419,8 @@ class DoorbellReflexController:
 
         if recognized_face is not None:
             name = str(recognized_face.get("person_label") or "Bekende")
-            spoken = (
-                f"Hoi {name}! Gezellig dat je er bent, ik heb binnen doorgegeven dat je voor de deur staat!"
-                if someone_home
-                else f"Hoi {name}! Er is even niemand thuis, maar ik geef meteen door dat je langs bent geweest!"
-            )
-            alert = f"🔔 {name} staat bij de voordeur!" if someone_home else f"🔔 {name} stond bij de voordeur (niemand thuis)."
+            spoken = "Hoi! Ik geef even door dat er iemand voor de deur staat."
+            alert = f"🔔 Volgens mij staat {name} bij de voordeur."
             tg_sent = self._dispatch_parallel(
                 speaker_id=speaker_id, spoken=spoken, tts_id=tts_id,
                 wall_title="Bekende aan de deur", wall_text=alert, tg_text=alert, snap_bytes=snap_bytes,
@@ -458,9 +457,9 @@ class DoorbellReflexController:
 
         if is_courier or trigger_kind in {"ring", "package"}:
             spoken = (
-                "Hoi! Er is even niemand thuis. Wil je het pakketje achter in de schuur leggen?"
+                "Hoi! Wil je het pakketje achter in de schuur leggen?"
                 if is_courier or trigger_kind == "package"
-                else "Hoi! Er is even niemand thuis. Heb je een pakketje bij je? Dan mag je het achter in de schuur leggen!"
+                else "Hoi! Heb je een pakketje bij je? Dan mag je het achter in de schuur leggen!"
             )
             alert = f"📦 Voordeur (niemand thuis): {scene_desc + ' — ' if scene_desc else ''}Ik heb via de deurbelspeaker gevraagd om het pakketje achter in de schuur te leggen."
             if lcd_id:
@@ -596,39 +595,27 @@ class DoorbellReflexController:
         unknown_cands: list[tuple[tuple[float, ...], dict[str, Any]]] = []
         try:
             faces, unknown_cands = self._analyze_faces(snap_bytes)
-            known = sorted(
-                [f for f in faces if f.get("status") == "known_candidate"],
-                key=lambda x: int(x.get("similarity_ppm") or 0),
-                reverse=True,
-            )
-            if known:
-                recognized_face = known[0]
-            elif used_hr and followup_retry_delay_s > 0.0:
-                # Motion onset often captures an oblique/walking frame; grab 1 follow-up high-res frame.
+            recognized_face = confirmed(faces)
+            if not recognized_face and used_hr and followup_retry_delay_s > 0.0:
+                # A second frame can support a candidate. Cached bytes are not a second sighting.
                 cancelled = stop_event.wait(followup_retry_delay_s) if stop_event is not None else (time.sleep(followup_retry_delay_s) or False)
                 if not cancelled:
                     retry_bytes, retry_obj, retry_lbl, _ = _grab_once(allow_ha_fallback=False)
-                    if retry_bytes:
+                    if retry_bytes and retry_bytes != snap_bytes and retry_lbl == cam_label:
                         retry_faces, retry_unknown = self._analyze_faces(retry_bytes)
-                        retry_known = sorted(
-                            [f for f in retry_faces if f.get("status") == "known_candidate"],
-                            key=lambda x: int(x.get("similarity_ppm") or 0),
-                            reverse=True,
-                        )
+                        retry_known = confirmed(retry_faces, faces) if len(faces) <= 1 else None
                         if retry_known or (retry_faces and not faces):
                             snap_bytes, snap_obj, cam_label = retry_bytes, retry_obj, retry_lbl
                             w_px, h_px = image_dimensions(snap_bytes)
-                            faces = retry_faces
-                            unknown_cands = retry_unknown
-                            if retry_known:
-                                recognized_face = retry_known[0]
+                            faces, unknown_cands = retry_faces, retry_unknown
+                            recognized_face = retry_known
             # Outdoor camera sightings must NOT activate the indoor bystander privacy shield
             # for passersby or visitors; only forward verified active household members.
             hh_faces: list[Any] = [
                 {str(k): v for k, v in f.items() if k not in {"role", "member_id"}}
                 for f in faces
                 if isinstance(f, dict)
-                and f.get("status") == "known_candidate"
+                and f is recognized_face
                 and f.get("role") in {"gezinshoofd", "gezin"}
             ]
             if hh_faces:
@@ -640,6 +627,7 @@ class DoorbellReflexController:
             self._record_snapshot_and_ask(
                 snap_obj, snap_bytes, area_id=cam_label, cam_label=cam_label, recognized_face=recognized_face,
                 unknown_cands=unknown_cands, source_kind="camera_person_reflex",
+                ask=someone_home and len(faces) == 1,
             )
 
         if recognized_face is not None and recognized_face.get("role") in {"gezinshoofd", "gezin"}:
@@ -662,13 +650,13 @@ class DoorbellReflexController:
                 if last_w > 0.0 and (now_m - last_w) < _RESIDENT_WELCOME_COOLDOWN_S:
                     return {"status": "visitor_cooldown", "person": name, "camera": cam_label}
                 self._last_welcome_by_member[mid] = now_m
-            alert = f"👋 {name} gezien bij {cam_label}."
+            alert = f"👋 Ik denk dat ik {name} zag bij {clean_camera_label(cam_label)}. Het gezinshoofd kan de naam corrigeren via ‘Beantwoorden’ op deze foto."
             _append_wall_proactive_alert(self.mp_dir, title=f"Bekende bij {cam_label}", text=alert, kind="camera_known_visitor")
             tg_sent = self._notify_household_telegram(alert, image_bytes=snap_bytes)
             return {"status": "camera_known_visitor_recognized", "person": name, "camera": cam_label, "telegram_sent": tg_sent}
 
         if not someone_home:
-            alert = f"👀 Onbekende persoon gezien bij {cam_label} (niemand thuis)."
+            alert = f"👀 De camera bij {clean_camera_label(cam_label)} meldde een persoon. Ik kon niet goed zien wie."
             _append_wall_proactive_alert(self.mp_dir, title=f"Melding {cam_label}", text=alert, kind="camera_away_person")
             tg_sent = self._notify_household_telegram(alert, image_bytes=snap_bytes)
             return {"status": "camera_away_person_notified", "camera": cam_label, "telegram_sent": tg_sent}

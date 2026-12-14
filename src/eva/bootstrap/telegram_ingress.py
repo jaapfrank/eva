@@ -104,7 +104,8 @@ class InProcessLivingCoreTurnAdapter:
 
     def _local_report(self, turn: ConversationTurn) -> TelegramCoreReply | None:
         from eva.bootstrap.school_day import private_report
-        report = private_report(self._runtime, turn)
+        from eva.bootstrap.camera_correction import correction
+        report = private_report(self._runtime, turn) or correction(self._runtime, turn)
         if report is not None:
             fitted = _fit_text(report)
             return TelegramCoreReply(turn.conversation_id, turn.message_id, fitted,
@@ -127,12 +128,11 @@ class InProcessLivingCoreTurnAdapter:
                 claimed = claim_telegram_outbound_photo(turn.message_id)
                 if claimed is not None and claimed.get("image_base64"):
                     raw_img = base64.b64decode(str(claimed["image_base64"]))
-                    self._photo_sender.send_photo_bytes(
-                        message.chat_id,
-                        filename=str(claimed.get("filename") or "camera.jpg"),
-                        raw_bytes=raw_img,
-                        reply_to_message_id=message.message_id,
-                    )
+                    from eva.operations.camera_photo_receipts import outbound_callback
+                    callback = outbound_callback(message.chat_id, raw_img, getattr(self._photo_sender, "bot_id", None))
+                    self._photo_sender.send_photo_bytes(message.chat_id, filename=str(claimed.get("filename") or "camera.jpg"),
+                        raw_bytes=raw_img, reply_to_message_id=message.message_id,
+                        **({"on_receipt": callback} if callback else {}))
             except Exception:
                 pass
         if run_after:
@@ -198,8 +198,7 @@ class InProcessLivingCoreTurnAdapter:
                 )
                 if d_reply is not None:
                     return self._finish_reply(turn, d_reply, run_after=False)
-        raw_visible = ""
-        visible = ""
+        raw_visible = visible = ""
 
         def _emit(chunk: str) -> None:
             nonlocal raw_visible, visible

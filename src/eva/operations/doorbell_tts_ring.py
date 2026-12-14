@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Any
 
 from eva.adapters.connectors.telegram import TelegramBotApiAdapter
 from eva.data_paths import model_provider_dir
+from eva.operations.camera_photo_receipts import record_camera_photo, resident_id
 
 _MAX_TTS_CLIPS = 8
 _TTS_CLIP_TTL_S = 90.0
@@ -236,6 +238,7 @@ def notify_household_telegram(
     household_status: dict[str, Any],
     text: str,
     image_bytes: bytes | None = None,
+    photo_root: Path | None = None,
     roles: frozenset[str] = frozenset({"gezinshoofd", "gezin"}),
 ) -> int:
     """Deliver doorbell/camera alert + optional snapshot photo to active residents on Telegram."""
@@ -265,7 +268,11 @@ def notify_household_telegram(
     for cid in chat_ids:
         try:
             if image_bytes and len(image_bytes) >= 256:
-                adapter.send_photo_bytes(cid, filename="voordeur.jpg", raw_bytes=image_bytes, caption=text)
+                member = resident_id(household_status, cid) if photo_root else None
+                receipt = (partial(record_camera_photo, photo_root, member, cid, bot_token.partition(":")[0],
+                                   raw_bytes=image_bytes) if photo_root and member else None)
+                adapter.send_photo_bytes(cid, filename="voordeur.jpg", raw_bytes=image_bytes, caption=text,
+                                         on_receipt=receipt)
             else:
                 adapter.call_envelope("sendMessage", {"chat_id": cid, "text": text[:4000]})
             sent += 1

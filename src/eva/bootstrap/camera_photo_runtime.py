@@ -75,9 +75,8 @@ SEND_CAMERA_PHOTO = ConversationToolDescriptor(
         "Use operation='send_photo' when the owner asks to send/attach a photo, operation='enroll_face' when the owner "
         "asks to remember/register someone's face via a camera (e.g. 'Onthoud mijn gezicht via de voordeurcamera'), "
         "and operation='list_snapshots' to list available cameras and recent camera observations. "
-        "When the owner answers a 'Wie is dit?' question with a name (the newest snapshot whose scene_description says "
-        "'Onbekend gezicht ... nog niet benoemd'), use operation='list_snapshots' if the snapshot id is unknown and then "
-        "operation='enroll_face' with that snapshot_id_or_sha256, person_name and person_role (gezin, familie_extern or bekende)."
+        "Never guess which photo a correction refers to. A reply to a photo requires the verified original "
+        "snapshot. Never use the latest image or a live camera as a replacement."
     ),
     input_schema={
         "type": "object",
@@ -102,9 +101,8 @@ SEND_CAMERA_PHOTO = ConversationToolDescriptor(
     },
     completion_guidance=(
         "Describe naturally and warmly in Dutch what you observed on each inspected camera (naming the camera clearly). "
-        "CRITICAL: `recognized_people` and `face_matches` are the authoritative local ArcFace biometric face-recognition results "
-        "computed on-device. When `recognized_people` contains a known person (e.g. a household member or known visitor), ALWAYS state clearly that you recognize "
-        "them by name (never let a generic visual scene summary contradict `recognized_people`). When `recognized_people` is empty "
+        "Local recognition is fallible. Never infer identity from appearance, place or clothing. A similarity "
+        "score is not a probability. When `recognized_people` is empty "
         "and `faces_detected` is 0 or `unknown_faces` > 0, explain honestly based on `image_width_px`x`image_height_px` and `faces_detected`. "
         "If operation='send_photo' returned status='telegram_photo_queued', mention that the photo is attached AND "
         "briefly share `vision_summary_nl` when present so the owner immediately knows what is visible on the photo. "
@@ -288,8 +286,9 @@ class CameraPhotoConversationActions:
             faces = list(f_res.get("faces") or [])
             faces_detected = len(faces)
             seen_people: set[str] = set()
+            from eva.operations.camera_identity import clear_match
             for f in faces:
-                if f.get("status") == "known_candidate" and f.get("person_label"):
+                if clear_match(f):
                     plbl = str(f["person_label"])
                     ppm = int(f.get("similarity_ppm") or 0)
                     pct = max(0, min(100, round(ppm / 10_000)))
@@ -716,7 +715,14 @@ class CameraPhotoConversationActions:
             person_nm = str(args.get("person_name") or "").strip()
             if not person_nm:
                 raise ConversationActionInputRejected(("person_name",))
-            all_cams = self._discover_all_cameras()
+            telegram = str(getattr(turn, "conversation_id", "")).startswith("telegram:")
+            explicit = re.search(r"\b(?:registreer|registreren|onthoud|onthouden|opslaan|sla|leer|toevoegen|koppel|inschrijven)\b",
+                                 str(getattr(turn, "text", "")), re.I)
+            negated = re.search(r"\b(?:niet|geen|nooit)\b", str(getattr(turn, "text", "")), re.I)
+            if getattr(turn, "reply_context", None) is not None or (telegram and (not explicit or negated)):
+                return ConversationActionReceipt(call, {"status": "unavailable",
+                    "reason": "Antwoord op de oorspronkelijke camerafoto met de juiste naam. Er is niets opgeslagen."})
+            all_cams = [] if ident else self._discover_all_cameras()
             snap_bytes = b""
             area_lbl = hint or cam_id or ""
             resolved_cam_id = cam_id or ""
@@ -731,6 +737,9 @@ class CameraPhotoConversationActions:
                         meta_s, snap_bytes = stored
                         area_lbl = str(meta_s.get("camera_label") or meta_s.get("area_id") or area_lbl)
                         resolved_cam_id = str(meta_s.get("camera_entity_id") or resolved_cam_id)
+                if ident and not snap_bytes:
+                    return ConversationActionReceipt(call, {"status": "unavailable",
+                        "reason": "De gekozen foto is niet meer beschikbaar. Ik heb geen ander beeld gebruikt."})
                 if not snap_bytes:
                     if not all_cams:
                         return ConversationActionReceipt(

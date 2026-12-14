@@ -535,10 +535,8 @@ def _private_quotation(message: dict, bot_id: str | None) -> ConversationReplyCo
     source = message.get("reply_to_message")
     if not isinstance(source, dict) or not isinstance(message.get("text"), str):
         return None
-    chat = message["chat"]
-    original = source.get("chat")
-    author = source.get("from")
-    sender = message["from"]["id"]
+    chat, sender = message["chat"], message["from"]["id"]
+    original, author = source.get("chat"), source.get("from")
     number, date, text = source.get("message_id"), source.get("date"), source.get("text")
     if (chat.get("type") != "private" or chat["id"] != sender or sender <= 0
             or not isinstance(original, dict) or original.get("type") != "private"
@@ -548,9 +546,15 @@ def _private_quotation(message: dict, bot_id: str | None) -> ConversationReplyCo
                     or (author.get("is_bot") is False and author["id"] == sender))
             or type(number) is not int or not 0 < number < message["message_id"]
             or type(date) is not int or not 0 < date <= message["date"]
-            or source.get("forward_origin") or source.get("sender_chat") or source.get("via_bot")
-            or message.get("external_reply") or message.get("forward_origin")
-            or not isinstance(text, str) or not text.strip() or len(text) > 4096 or not safe_quotation(text)):
+            or any(m.get(k) for m in (source, message) for k in (
+                "forward_origin", "forward_from", "forward_date", "sender_chat", "via_bot", "external_reply"))):
+        return None
+    if source.get("photo"):
+        if not author["is_bot"] or not bot_id or not isinstance(source["photo"], list) or message.get("quote"):
+            return None
+        from eva.operations.camera_photo_receipts import photo_reference
+        text = photo_reference(source, bot_id)
+    if not isinstance(text, str) or not text.strip() or len(text) > 4096 or not safe_quotation(text):
         return None
     quote = message.get("quote")
     if quote is not None and (not isinstance(quote, dict) or not isinstance(quote.get("text"), str)
@@ -576,7 +580,6 @@ def _private_quotation(message: dict, bot_id: str | None) -> ConversationReplyCo
 class TelegramBotApiAdapter:
     """``aiogram`` v3 Bot/Dispatcher adapter with bounded receipts and polling."""
 
-    # Each call uses its own bounded HTTP session. No shared asyncio state.
     concurrent_reply_drafts = True
 
     def __init__(
@@ -598,8 +601,11 @@ class TelegramBotApiAdapter:
         self._base_url = f"{self._api_base_url}/bot{bot_token}"
         self._timeout = timeout_seconds
         self._allow_callbacks = bool(allow_callbacks)
-        # Validate token eagerly via aiogram.Bot so invalid tokens fail fast
         self._dispatcher = Dispatcher()
+
+    @property
+    def bot_id(self) -> str:
+        return self._bot_token.partition(":")[0]
 
     @property
     def dispatcher(self) -> Dispatcher:
@@ -683,6 +689,7 @@ class TelegramBotApiAdapter:
         raw_bytes: bytes,
         caption: str | None = None,
         reply_to_message_id: int | None = None,
+        on_receipt: Callable[[dict[str, Any]], None] | None = None,
     ) -> str:
         clean_chat = str(chat_id or "").strip()
         if not clean_chat or clean_chat.startswith("-") or not clean_chat.isdigit():
@@ -691,10 +698,7 @@ class TelegramBotApiAdapter:
         if caption and caption.strip():
             payload["caption"] = caption.strip()[:1024]
         if isinstance(reply_to_message_id, int) and reply_to_message_id >= 1:
-            payload["reply_parameters"] = {
-                "message_id": reply_to_message_id,
-                "allow_sending_without_reply": True,
-            }
+            payload["reply_parameters"] = {"message_id": reply_to_message_id, "allow_sending_without_reply": True}
         result = self._call(
             "sendPhoto",
             payload,
@@ -704,15 +708,11 @@ class TelegramBotApiAdapter:
         )
         if not isinstance(result, dict):
             raise RuntimeError("Telegram sendPhoto receipt is invalid")
-        msg_id = result.get("message_id")
-        chat = result.get("chat")
-        if (
-            type(msg_id) is not int
-            or msg_id < 1
-            or not isinstance(chat, dict)
-            or str(chat.get("id")) != clean_chat
-        ):
+        msg_id, chat = result.get("message_id"), result.get("chat")
+        if type(msg_id) is not int or msg_id < 1 or not isinstance(chat, dict) or str(chat.get("id")) != clean_chat:
             raise RuntimeError("Telegram sendPhoto receipt does not match recipient")
+        if on_receipt:
+            on_receipt(result)
         return f"telegram:{clean_chat}:{msg_id}"
 
     def call_envelope(
@@ -864,7 +864,7 @@ class TelegramBotApiAdapter:
             },
             timeout_seconds=wait_seconds + 2,
         )
-        return self._parse_updates(result, bot_id=self._bot_token.partition(":")[0])
+        return self._parse_updates(result, bot_id=self.bot_id)
 
     @staticmethod
     def _parse_updates(result: object, *, bot_id: str | None = None) -> tuple[TelegramInboundMessage, ...]:
