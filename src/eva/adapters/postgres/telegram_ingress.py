@@ -17,6 +17,7 @@ from eva.application.telegram_ingress import (
     TelegramCoreReply,
     TelegramInboundMessage,
     TelegramIngressJob,
+    private_response_kind,
 )
 from eva.contracts.base import JsonValue
 
@@ -53,7 +54,13 @@ class PostgresTelegramIngressStore:
     def _message_data(
         message: TelegramInboundMessage, *, principal_id: str | None
     ) -> dict[str, JsonValue]:
+        response = {}
+        if principal_id is not None and message.reply_context and message.text:
+            kind = private_response_kind(message.text)
+            if kind:
+                response = {"private_response": {"source_ref": message.reply_context.source_ref, "kind": kind}}
         return {
+            **response,
             "chat_id": message.chat_id,
             "kind": "telegram_inbound_message",
             "message_id": message.message_id,
@@ -148,7 +155,9 @@ class PostgresTelegramIngressStore:
             if (
                 not events
                 or events[0].event_type != "TELEGRAM_INGRESS_ADMITTED"
-                or durable != data
+                # Older ingresses already bound the exact quotation, before
+                # classifying feedback. Never retroactively apply a preference.
+                or (durable != data and durable != {k: v for k, v in data.items() if k != "private_response"})
             ):
                 raise RuntimeError("Telegram update identity collision") from None
             state = self._timeline.load(thread_id)

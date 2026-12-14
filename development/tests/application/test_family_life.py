@@ -192,3 +192,46 @@ def test_private_initiative_checks_both_sides_and_plans_before_contact(family_da
     assert reader.context(key, NOW, live=True) is None
     reply.generated_at = "2026-12-14T13:59:00Z"
     assert not family._read(state, "B", NOW)
+
+
+def test_feedback_survives_other_conversations_but_dismissal_is_not_a_topic_ban(family_day):
+    state = family_day
+    (prior, _), = family._read(state, "B", NOW)
+    state.sources = [{"principal_id": "B", "document_id": "later", "content_sha256": "a",
+        "occurred_at": "2026-12-14T11:00:00Z", "text": "Ander gesprek.", "truncated": False}]
+    state.kind = "dismiss"
+    state._private_followup_store.family_responses = lambda *a, **kw: {
+        prior["topic_binding"]: (NOW - timedelta(hours=4), state.kind, prior, "checked")}
+    assert not family._read(state, "B", NOW)
+    state.board["focus_items"][1]["done"] = True
+    (state.root / "family-board.json").write_text(json.dumps(state.board))
+    assert family._read(state, "B", NOW)
+    state.kind = "mute"
+    prefs = state.root / "preferences.json"
+    cfg = json.loads(prefs.read_bytes())
+    cfg["openings"][0]["until"] = "19:00"
+    prefs.write_text(json.dumps(cfg))
+    assert not family._read(state, "B", NOW)
+    state.kind = "resume"
+    assert family._read(state, "B", NOW)
+
+
+def test_later_forbids_immediate_contact_and_has_a_stable_review(family_day):
+    from eva.adapters.model.private_conversation_followup import allowed_followup, prepare_family_contact
+    state = family_day
+    (prior, _), = family._read(state, "B", NOW)
+    state._private_followup_store.family_responses = lambda *a, **kw: {
+        prior["topic_binding"]: (NOW - timedelta(hours=1), "later", prior, "checked")}
+    (key, ctx), = family._read(state, "B", NOW)
+    body = {}
+    prepare_family_contact(body, "Eva", "", ctx)
+    assert "uitsluitend silence" in body["instructions"]
+    assert key["episode"] != prior["episode"]
+    assert family._read(state, "B", NOW+timedelta(minutes=1))[0][0] == key
+    values = {"disposition": "respond", "urgency": 1, "expression": "Nu?"}
+    assert not allowed_followup(values, True, context=ctx)
+    assert allowed_followup(values, True, context=ctx, revisit=True)
+    choice = {"disposition": "silence", "urgency": 0, "expression": None,
+        "next_attention": {"at": "2026-12-14T15:00:00Z", "reason": "Later", "source_event_id": None}}
+    assert allowed_followup(choice, True, context=ctx)
+    assert not allowed_followup(choice, True, context=ctx, revisit=True)

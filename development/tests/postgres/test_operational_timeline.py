@@ -405,6 +405,21 @@ def test_telegram_quoted_message_digest_survives_restart_without_copying_quote(t
             restarted.admit(replace(message, reply_context=other), principal_id="person:test")
 
 
+def test_admitted_telegram_reply_survives_addition_of_feedback_classification(timeline_engine, monkeypatch):
+    from dataclasses import replace
+    from eva.application.conversation_reply import ConversationReplyContext
+
+    quoted = ConversationReplyContext("telegram:101:499", "Private marker", "2026-08-22T11:00:00Z")
+    message = TelegramInboundMessage(70998, "101", 501, 101, NOW, "Later", reply_context=quoted)
+    store = PostgresTelegramIngressStore(timeline_engine, tenant_id="old-quote", installation_id="old-home")
+    with monkeypatch.context() as old:
+        old.setattr("eva.adapters.postgres.telegram_ingress.private_response_kind", lambda text: None)
+        assert store.admit(message, principal_id="person:test") is not None
+    assert store.admit(message, principal_id="person:test") is not None
+    with pytest.raises(RuntimeError, match="identity collision"):
+        store.admit(replace(message, text="Nu niet"), principal_id="person:test")
+
+
 def test_telegram_ingress_is_person_bound_delivered_and_restart_idempotent(
     timeline_engine: Engine,
 ) -> None:

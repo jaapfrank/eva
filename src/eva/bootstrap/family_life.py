@@ -229,26 +229,47 @@ def _read(runtime, owner, now) -> tuple:
                 item = {**item, "reply_text": reply.text[:280], "reply_partial": len(reply.text) > 280,
                         "exchange_hash": exchange_hash(item, reply)}
         paired.append(item)
-    previous = runtime._private_followup_store.delivered_contact(owner, now=now)
+    store = runtime._private_followup_store
+    previous = store.delivered_contact(owner, now=now)
+    topics = [canonical_sha256([member[3], member[4], o["topic"], o.get("project") is True]) for o in active]
+    response_reader = getattr(store, "family_responses", None)
+    responses = response_reader(owner, member[3], topics, now=now) if callable(response_reader) else {}
+    if not isinstance(responses, dict):
+        return ()
     unanswered = bool(previous and (not sources or previous[0] >= parse_utc_timestamp(sources[0]["occurred_at"])))
     result = []
-    for option in active:
+    for option, topic_binding in zip(active, topics, strict=True):
+        scope = canonical_sha256([member[3], member[4], option])
         topic = option["topic"]
         project = option.get("project") is True
+        proof = _proof(facts, project)
+        feedback = responses.get(topic_binding)
+        deferred = False
+        if feedback:
+            when, kind, prior, _ = feedback
+            if kind == "mute":
+                continue
+            deferred = kind == "later" and _local(when).date() == local.date()
         if project and not facts.get("project"):
             continue
         if option.get("needs_exchange"):
             # A conversation already has its own first review and possible
             # revisit. Reopen only when it has crossed a local night.
-            if not sources or _local(parse_utc_timestamp(sources[0]["occurred_at"])).date() == local.date():
+            if deferred and feedback:
+                if not set(feedback[2]["sources"]) <= set(_source_ids(sources)):
+                    continue
+            elif not sources or _local(parse_utc_timestamp(sources[0]["occurred_at"])).date() == local.date():
                 continue
-        if unanswered and previous and previous[2].get("private_family_source", {}).get("topic") == canonical_sha256(topic):
+        if (unanswered and previous and (not feedback or feedback[0] < previous[0])
+                and previous[2].get("private_family_source", {}).get("topic") == canonical_sha256(topic)):
             continue
         hour, minute = map(int, option["until"].split(":"))
         end = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
         until = end.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         moment = {"review_until": until, "facts": {**facts, "board": dict(facts["board"])}, "interest": topic,
                   "previous_opening_unanswered": unanswered}
+        if deferred:
+            moment["asked_later"] = True
         if project:
             moment["facts"].pop("board", None)
             moment["facts"].pop("board_dates", None)
@@ -268,14 +289,22 @@ def _read(runtime, owner, now) -> tuple:
         if len(canonical_json_bytes(context)) > 4096:
             continue
         refs = _source_ids(context["sources"])
-        proof = _proof(facts, project)
-        scope = canonical_sha256([member[3], member[4], option])
         # New evidence can lead to contact again. A clock tick, a restart or
         # crossing midnight cannot on its own keep reviving an old idea.
         trigger = refs[0] if refs and not project else ""
         revision = facts["project"]["recent_local_commits"][0]["revision"] if project else _proof(moment["facts"], False)
+        if feedback and feedback[1] == "dismiss" and feedback[2].get("revision") == revision:
+            continue
+        if feedback and (deferred or feedback[1] == "resume"):
+            trigger = feedback[3] if deferred or project else trigger
         key = {"episode": canonical_sha256([owner, scope, revision, trigger]), "sources": refs, "project": project,
                "facts": proof, "scope": scope, "topic": canonical_sha256(topic)}
+        if feedback:
+            key["response"] = feedback[3]
+        key["revision"] = revision
+        key["topic_binding"] = topic_binding
+        if deferred:
+            key["deferred"] = True
         key["until"] = until
         key["answers"] = [s.get("exchange_hash") for s in context["sources"]]
         result.append((key, context))

@@ -65,6 +65,9 @@ class PrivateExchangeSource:
                 return None
         except (TypeError, ValueError, KeyError):
             return None
+        from eva.application.telegram_ingress import private_response_kind
+        if not item.get("truncated") and private_response_kind(item["text"]):
+            return None
         reply = private_day_exchange_reply(runtime, item, now=now)
         if reply is None:
             return None

@@ -623,6 +623,8 @@ def fixture_family(state):
         if not state.enabled:
             return ()
         return (({"episode": canonical_sha256(state.topic), "answers": getattr(state, "answers", []),
+                  "topic_binding": canonical_sha256("binding"), "facts": canonical_sha256("facts"),
+                  **({"response": "explicit", "deferred": True} if getattr(state, "deferred", False) else {}),
                   "until": "2026-08-26T13:00:00Z"}, {
             "contract": "EvaPrivateDayContext/v1", "available": True, "sources": [],
             "as_of": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "is_execution_permission": False,
@@ -794,3 +796,75 @@ def test_removed_family_context_is_rechecked_before_and_after_thinking(opening, 
     assert state.run() == ("cancelled" if stage == "admission" else "failed")
     assert state.model.evaluate_sensory_event.call_count == int(stage == "model")
     assert state.store.claim_next_expression(now=NOW) is None
+
+
+def test_contact_control_requires_receipt_owner_scope_and_current_mandate(opening):
+    from eva.application.conversation_reply import ConversationReplyContext
+    from eva.application.telegram_ingress import TelegramInboundMessage
+    from eva.adapters.postgres.telegram_ingress import PostgresTelegramIngressStore
+    from eva.contracts.canonical_json import canonical_sha256
+    state = opening
+    fixture_family(state)
+    state.model.evaluate_sensory_event.return_value = FreeWillDecision(
+        "respond", "Useful", 1, "test", expression="Private note")
+    state.tick()
+    assert state.run() == "respond"
+    claim = state.store.claim_next_expression(now=NOW)
+    owner = state.old.principal_id
+    target = canonical_sha256("binding")
+    inbox = PostgresTelegramIngressStore(state.control._engine, tenant_id=state.old.tenant_id,
+        installation_id=state.old.installation_id)
+
+    def send(number, source, answer, principal=owner):
+        quote = ConversationReplyContext("telegram:101:" + str(source), "Private note",
+                                         "2026-08-26T12:00:00Z")
+        message = TelegramInboundMessage(71000+number, "101", 500+number, 101,
+            NOW+timedelta(seconds=number), answer, reply_context=quote)
+        assert inbox.admit(message, principal_id=principal) is not None
+
+    def responses(who=owner, alias="telegram:101", scopes=(target,)):
+        return state.store.family_responses(who, alias, scopes, now=NOW+timedelta(minutes=1))
+
+    send(1, 200, "Hoeft niet meer")
+    assert not responses()
+    state.store.authorize_private_expression(claim, now=NOW)
+    state.store.acknowledge_expression(claim, channel="telegram",
+        provider_message_id="telegram:101:201", now=NOW)
+    send(2, 201, "Hoeft niet meer", "other")
+    send(3, 201, "Later wil ik je wat vragen")
+    assert not responses()
+    send(4, 201, "Hoeft niet meer.")
+    assert responses()[target][1] == "dismiss"
+    assert not responses(who="other") and not responses(alias="telegram:102") and not responses(scopes=("different",))
+    send(5, 201, "Begin hier niet meer over!")
+    send(6, 201, "Nu niet")
+    assert responses()[target][1] == "mute"
+    send(7, 201, "Je mag hier weer over beginnen")
+    assert responses()[target][1] == "resume"
+    send(8, 201, "Liever later")
+    assert responses()[target][1] == "later"
+    state.auth.revoke()
+    assert not responses()
+
+
+def test_direct_later_keeps_time_across_chat_without_reusing_old_text_or_looping(opening):
+    state = opening
+    fixture_family(state)
+    state.deferred = True
+    state.model.evaluate_sensory_event.return_value = FreeWillDecision(
+        "silence", "Wait", 0, "test", next_attention=NextAttention(NOW + timedelta(minutes=12), "Later"))
+    state.tick()
+    assert state.run() == "silence"
+    state.answers = ["newer conversation"]
+    state.now += timedelta(minutes=12)
+    state.model.evaluate_sensory_event.return_value = FreeWillDecision("silence", "Done", 0, "test")
+    state.tick()
+    assert state.run() == "silence"
+    payload = state.model.evaluate_sensory_event.call_args.args[0].payload
+    assert payload["exchange_revisit"] is True
+    assert payload["private_family_source"]["answers"] == state.answers
+    state.answers = ["another conversation"]
+    state.now += timedelta(minutes=10)
+    state.tick()
+    assert state.run() == "idle"
+    assert state.model.evaluate_sensory_event.call_count == 2

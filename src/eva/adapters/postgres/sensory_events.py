@@ -227,6 +227,9 @@ class PostgresSensoryEventStore:
             ).order_by(e.occurred_at.desc()).limit(1))
         if not thread:
             return None
+        return self._verified_contact(thread, principal, now)
+
+    def _verified_contact(self, thread, principal, now):
         events = self._timeline.events(thread)
         receipt = events[-1]
         data = receipt.payload["data"]
@@ -244,6 +247,68 @@ class PostgresSensoryEventStore:
                 or source.payload.get("review_cause") not in ("private_family_moment", "recent_private_exchange")):
             return None
         return receipt.occurred_at, prepared["expression"], source.payload
+
+    def family_responses(self, principal, alias, topics, *, now):
+        """Read only preferences tied to an acknowledged proposal under the current mandate."""
+        if (principal != self._initiative_principal_id or not self.private_contact_allowed()
+                or not topics or not alias.startswith("telegram:") or not alias[9:].isdigit()):
+            return {}
+        from eva.application.telegram_ingress import private_response_kind
+        scope = self._timeline._scope_value
+        reply, sent, event = (operational_events.alias(name).c for name in ("response", "sent", "origin"))
+        data = reply.payload["data"]
+        target = data["private_response"]
+        ref = event.payload["data"]["payload"]["private_family_source"]
+        preference = target["kind"].astext.in_(("mute", "resume"))
+        query = sa.select(reply.payload, reply.payload_sha256, reply.occurred_at, sent.thread_id,
+            sa.func.row_number().over(partition_by=(ref["topic_binding"].astext, preference),
+                order_by=(reply.occurred_at.desc(), reply.sequence.desc(),
+                          data["message_id"].as_integer().desc())).label("rank")).where(
+            reply.tenant_id == scope.tenant_id, reply.installation_id == scope.installation_id,
+            reply.thread_id.startswith("telegram-inbound:"), reply.event_type == "TELEGRAM_INGRESS_ADMITTED",
+            data["principal_id"].astext.in_((principal, alias)), data["chat_id"].astext == alias[9:],
+            data["sender_id"].astext == alias[9:], data["reply_context_sha256"].astext.is_not(None),
+            reply.occurred_at <= now, reply.occurred_at >= sent.occurred_at,
+            sent.tenant_id == scope.tenant_id, sent.installation_id == scope.installation_id,
+            sent.thread_id.startswith(self._decision_prefix), sent.event_type == "PROACTIVE_EXPRESSION_DELIVERED",
+            sent.payload["data"]["provider_message_id"].astext == target["source_ref"].astext,
+            event.tenant_id == scope.tenant_id, event.installation_id == scope.installation_id,
+            event.thread_id == sent.thread_id, event.sequence == 1, ref["topic_binding"].astext.in_(topics),
+        ).subquery()
+        with self._timeline._engine.connect() as conn:
+            self._timeline._scope(conn)
+            rows = conn.execute(sa.select(query).where(query.c.rank == 1)).all()
+        result: dict[str, tuple] = {}
+        for row in rows:
+            if canonical_sha256(row.payload) != bytes(row.payload_sha256).hex():
+                raise ValueError("private response hash differs")
+            feedback = row.payload["data"]
+            control = feedback["private_response"]
+            kind = control["kind"]
+            if (not control["source_ref"].startswith(alias + ":")
+                    or private_response_kind(feedback.get("text") or "") != kind):
+                continue
+            prior = self._verified_contact(row.thread_id, principal, now)
+            if not prior:
+                continue
+            binding = prior[2].get("private_family_source")
+            if not isinstance(binding, dict) or binding.get("topic_binding") not in topics:
+                continue
+            key = binding["topic_binding"]
+            if not isinstance(key, str):
+                continue
+            existing = result.get(key)
+            if not existing or (kind == "mute", row.occurred_at) > (existing[1] == "mute", existing[0]):
+                result[key] = (row.occurred_at, kind, binding, bytes(row.payload_sha256).hex())
+        return result
+
+    @staticmethod
+    def _family_timing_key(source):
+        # Only an explicit "later" on an acknowledged proposal transfers a time
+        # to a fresh review. Never carry the previous text or a send permission.
+        if source.get("deferred") and source.get("response"):
+            return canonical_sha256({k: v for k, v in source.items() if k not in ("sources", "answers")})
+        return canonical_sha256(source)
 
     def _next_family_moment(self, connection, scope, now):
         if self._family_reader is not None:
@@ -283,10 +348,11 @@ class PostgresSensoryEventStore:
         when = data.get("exchange_revisit_at")
         if not when or data.get("disposition") != "silence" or now < parse_utc_timestamp(when):
             return None, False
-        if family and (data.get("family_revisit_sha256") != canonical_sha256(source)
+        if family and (data.get("family_revisit_sha256") != self._family_timing_key(source)
                        or now >= parse_utc_timestamp(source["until"])):
             return None, False
-        revisit_id = str(int(canonical_sha256({"private_revisit": source}), 16))
+        reference = self._family_timing_key(source) if family and source.get("deferred") else source
+        revisit_id = str(int(canonical_sha256({"private_revisit": reference}), 16))
         if connection.scalar(sa.select(c.phase).where(
                 c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
                 c.thread_id == self._decision_prefix + revisit_id)) is not None:
@@ -1886,7 +1952,7 @@ class PostgresSensoryEventStore:
                 if family is None:
                     attention = {"exchange_revisit_at": choice.to_payload()["at"]}
                 elif isinstance(family, dict) and (until := family.get("until")) and isinstance(until, str) and choice.to_payload()["at"] < until:
-                    attention = {"exchange_revisit_at": choice.to_payload()["at"], "family_revisit_sha256": canonical_sha256(family)}
+                    attention = {"exchange_revisit_at": choice.to_payload()["at"], "family_revisit_sha256": self._family_timing_key(family)}
         lineage = decision.household_procedure_lineage
         if lineage is not None:
             retained = lineage.payload()

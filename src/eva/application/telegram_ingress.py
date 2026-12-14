@@ -116,6 +116,21 @@ def safe_quotation(text: str) -> bool:
                 or _INVITE_TOKEN_INLINE.search(text) or _VAULT_FILL_TOKEN_INLINE.search(text))
 
 
+def private_response_kind(text: str) -> str | None:
+    """Only unambiguous standalone responses. Never interpret new work or a bare yes."""
+    words = " ".join(text.casefold().split()).strip(" .!,…")
+    if words in {"begin hier niet meer over", "kom hier niet meer op terug", "dit wil ik niet meer horen"}:
+        return "mute"
+    if words in {"je mag hier weer over beginnen", "je mag hier weer op terugkomen"}:
+        return "resume"
+    if words in {"hoeft niet meer", "dat hoeft niet meer", "is al geregeld", "al geregeld", "is al klaar",
+                 "is al gelukt", "al gedaan", "laat maar", "laat maar zitten"}:
+        return "dismiss"
+    if words in {"nu niet", "later", "liever later", "vraag het later nog eens", "straks", "nu even niet"}:
+        return "later"
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class TelegramPrincipalBinding:
     telegram_user_id: int

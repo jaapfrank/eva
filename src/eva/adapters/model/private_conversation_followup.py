@@ -87,6 +87,9 @@ def _clock_context(context):
 def allowed_followup(arguments: dict[str, Any], contact_allowed: bool, *, context=None, revisit=False) -> bool:
     if any(arguments.get(k) is not None for k in ("initiative", "feedback_application")):
         return False
+    if (context and context.get("family_moment", {}).get("asked_later") is True
+            and not revisit and arguments["disposition"] != "silence"):
+        return False
     choice = arguments.get("next_attention")
     if choice is not None:
         if (not contact_allowed or revisit or not context or arguments["disposition"] != "silence"
@@ -142,6 +145,10 @@ def prepare_family_contact(body, name, character, context, *, revisit=False):
         timing = ("Past een concreet plan later vandaag beter, kies dan bij silence via next_attention een "
                   "moment at in UTC vóór review_until, een korte neutrale reason en source_event_id null. "
                   "Gebruik anders null voor next_attention, ook bij rust, herhaling of respond.")
+    if moment.get("asked_later") and not revisit:
+        timing = ("De ander vroeg om later op dit voorstel terug te komen. Kies nu uitsluitend silence. "
+                  "Gebruik next_attention voor een passend later tijdstip, at in UTC vóór review_until, "
+                  "een neutrale reason en source_event_id null. Bij een achterhaald onderwerp kies je null.")
     content = {"local_now": local.isoformat(), "family": moment,
                "recent": [{"at": s["occurred_at"], "text": s["text"], "partial": s["truncated"],
                            "eva": s.get("reply_text"), "eva_partial": s.get("reply_partial")}
