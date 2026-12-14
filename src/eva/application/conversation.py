@@ -1306,11 +1306,14 @@ class LivingConversation:
                 "Tell the user you cannot initiate the send here; this does not establish that "
                 "their Telegram bot is disconnected. If request_private_voice_session is offered, "
                 "use it only within its stated identity-confirmation rules.")
+        if "build_and_run_capability" in available_names:
+            from eva.application.skill_guidance import SKILL_GUIDANCE
+            self_context = (*self_context, SKILL_GUIDANCE)
         if "start_digital_work" in available_names:
             self_context = (*self_context,
                 "Use start_digital_work BEFORE discovery or partial execution for multi-step "
                 "external connector projects: complex multi-system comparison, saving files, deep configuration "
-                "analysis, learning new integrations and skill reuse. DO NOT use start_digital_work for "
+                "analysis and learning new integrations. DO NOT use start_digital_work for "
                 "live smart-home reads/controls (temperatures, thermostats, sensors, weather, lights, scenes, "
                 "media players, toggling automations via control_or_read_smart_home), creating a single state "
                 "automation, Chromecast/HoloStage control (manage_holostage), wall/Atelier dashboards & webapps "

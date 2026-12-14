@@ -127,7 +127,10 @@ def initiative_history(runtime):
     with owner._engine.begin() as conn:owner._authorize(conn,datetime.now(UTC))
     service.validate_authority(turn)
     if _principals(service)!=principals:raise RuntimeError("private alias changed during history read")
-    return {**page,"contract":"EvaOwnerInitiativeHistory/v1","learning":{"reflections":reflections,
+    from eva.data_paths import core_model_provider_dir
+    from eva.operations.mcp_plugins.skill_maintenance import owner_report
+    return {**page,"contract":"EvaOwnerInitiativeHistory/v1","learning":{
+        "aide2":owner_report(core_model_provider_dir()),"reflections":reflections,
         "reflections_truncated":reflection_truncated,"current_styles":mirrors,"components":components,
         "components_truncated":component_truncated,"meaning":"Echte opgeslagen registraties; een reflectie of voorstel is geen bewezen verbetering. Geen modelproef gestart door deze pagina."}}
 

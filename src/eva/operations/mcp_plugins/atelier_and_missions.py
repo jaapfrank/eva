@@ -20,6 +20,7 @@ import time
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
+from eva.operations.mcp_plugins.skill_runner import _ISOLATED_CAPABILITY_RUNNER
 from eva.operations.mcp_plugins.common import (
     CAPABILITY_ID_RE,
     atomic_write_private_blob,
@@ -33,42 +34,6 @@ from eva.operations.mcp_plugins.common import (
 _SAFE_IMPORTS = frozenset({"json", "math", "re", "base64", "binascii", "hashlib", "hmac", "datetime", "csv", "io", "statistics", "struct", "decimal", "collections", "itertools", "urllib.parse", "xml.etree.ElementTree", "zipfile", "zlib"})
 _FORBIDDEN_NAMES = frozenset({"eval", "exec", "compile", "open", "__import__", "input", "breakpoint", "globals", "locals", "vars", "dir", "getattr", "setattr", "delattr", "hasattr", "memoryview", "type", "object", "super", "classmethod", "staticmethod", "property"})
 _FORBIDDEN_ATTRS = frozenset({"format", "format_map", "gi_frame", "gi_code", "cr_frame", "cr_code", "ag_frame", "ag_code", "tb_frame", "tb_next", "f_globals", "f_locals", "f_back", "f_builtins", "f_code", "subclasses", "mro", "os", "sys", "builtins"})
-
-_ISOLATED_CAPABILITY_RUNNER = """
-import builtins, importlib, json, sys
-try:
-    import resource
-    resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
-    resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
-except Exception:
-    pass
-_ALLOWED = {"json","math","re","base64","binascii","hashlib","hmac","datetime","csv","io","statistics","struct","decimal","collections","itertools","urllib.parse","xml.etree.ElementTree","zipfile","zlib"}
-def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-    if level != 0 or (name not in _ALLOWED and name.split(".")[0] not in _ALLOWED):
-        raise ImportError(f"Import niet toegestaan: {name}")
-    return importlib.import_module(name)
-class _Ctx:
-    def _rpc(self, p):
-        sys.stdout.write(json.dumps(p, allow_nan=False) + "\\n"); sys.stdout.flush()
-        r = json.loads(sys.stdin.readline())
-        if "error" in r: raise RuntimeError(r["error"])
-        return r.get("data")
-    def get_state(self): return self._rpc({"rpc": "get_state"}) or {}
-    def set_state(self, s): return self._rpc({"rpc": "set_state", "data": s})
-    def http_json(self, method="GET", path="/", body=None, headers=None):
-        return self._rpc({"rpc": "http_json", "method": str(method), "path": str(path), "body": body, "headers": headers or {}})
-init = json.loads(sys.stdin.readline())
-safe_b = {k: getattr(builtins, k) for k in ("abs","all","any","ascii","bin","bool","bytes","bytearray","callable","chr","complex","dict","divmod","enumerate","Exception","filter","float","frozenset","hex","int","isinstance","issubclass","iter","KeyError","len","list","map","max","min","next","oct","ord","pow","range","repr","reversed","round","RuntimeError","set","slice","sorted","str","sum","tuple","ValueError","zip") if hasattr(builtins, k)}
-safe_b["__import__"] = _safe_import
-ns = {"__builtins__": safe_b}
-exec(compile(init["source_code"], "<eva_capability>", "exec"), ns, ns)
-fn = ns.get("run_capability")
-if not callable(fn): raise ValueError("Definieer `def run_capability(ctx, params):`")
-res = fn(_Ctx(), init.get("params") or {})
-if not isinstance(res, dict): raise ValueError("run_capability moet een dict teruggeven")
-sys.stdout.write(json.dumps({"rpc": "result", "data": res}, allow_nan=False) + "\\n"); sys.stdout.flush()
-"""
-
 
 def validate_capability_python_ast(source_code: str) -> None:
     if not source_code or len(source_code) > 32_000:
@@ -114,8 +79,33 @@ class AtelierMissionsMixin:
                     out.append({"capability_id": str(d["capability_id"]), "title": str(d.get("title") or d["capability_id"]), "description": str(d.get("description") or ""), "service_id": str(d.get("service_id") or ""), "code_sha256": str(d.get("code_sha256") or ""), "verified": bool(d.get("verified", False)), "last_run_at": d.get("last_run_at"), "updated_at": str(d.get("updated_at") or "")})
         return out
 
-    def _run_isolated_capability(self, *, capability_id: str, service_id: str, source_code: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _run_isolated_capability(self, *, capability_id: str, service_id: str, source_code: str, params: dict[str, Any],
+                                 evaluation_only: bool = False) -> dict[str, Any]:
         validate_capability_python_ast(source_code)
+        if evaluation_only:
+            from eva.adapters.connectors.procedure_execution import configured_procedure_executor
+            from eva.operations.mcp_plugins.skill_evaluation import _pure
+            if service_id or not _pure(source_code):
+                raise ValueError("Offline test requires a pure capability")
+            client = configured_procedure_executor()
+            if client is not None:
+                from eva.application.cancellation import WorkInterrupted
+                try:
+                    report = client.execute(_ISOLATED_CAPABILITY_RUNNER, {"source_code": source_code, "params": params})
+                except WorkInterrupted:
+                    raise
+                except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+                    raise OSError("Offline uitvoerder niet beschikbaar") from error
+                result = report["result"]
+                if result.get("exit_code") in (125, 126, 127) or result.get("timed_out") or result.get("cancelled"):
+                    raise OSError("Offline uitvoerder onderbroken")
+                if result.get("exit_code") != 0 or any(result.get(key) for key in
+                        ("timed_out", "cancelled", "stdout_truncated", "stderr_truncated")):
+                    raise RuntimeError("Offline vaardigheid niet voltooid")
+                reply = json.loads(result["stdout"])
+                if reply.get("rpc") != "result" or not isinstance(reply.get("data"), dict):
+                    raise ValueError("Ongeldig testresultaat")
+                return reply["data"]
         state_path = self.capability_state_dir / f"{capability_id}.json"
         proc = subprocess.Popen([sys.executable, "-I", "-c", _ISOLATED_CAPABILITY_RUNNER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env={})  # noqa: S603
         deadline, buf = time.monotonic() + 12.0, bytearray()
@@ -142,6 +132,8 @@ class AtelierMissionsMixin:
                     if not isinstance(msg.get("data"), dict):
                         raise ValueError("Resultaat moet een JSON-object zijn")
                     return msg["data"]
+                if evaluation_only:
+                    raise PermissionError("Test heeft geen toegang tot externe diensten of status")
                 if rpc == "get_state":
                     reply = {"data": read_private_json(state_path, {})}
                 elif rpc == "set_state":
@@ -182,10 +174,17 @@ class AtelierMissionsMixin:
                     s.close()
 
     def handle_capability_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+        from eva.operations.mcp_plugins.common import private_file_lock
+        cid = slugify_id(str(args.get("capability_id") or ""), fallback="eigen_vaardigheid")
+        with private_file_lock(self.capabilities_dir / (cid + ".workflow")):
+            return self._capability_action(args)
+
+    def _capability_action(self, args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action") or "list")
         if action == "list":
             caps = self.list_capabilities()
-            return {"ok": True, "count": len(caps), "capabilities": caps}
+            return {"ok": True, "count": len(caps), "capabilities": caps,
+                    "aide2": self.aide2.summary().get("skill_check", {})}
         cid = slugify_id(str(args.get("capability_id") or ""), fallback="eigen_vaardigheid")
         if not CAPABILITY_ID_RE.fullmatch(cid):
             return {"ok": False, "message_nl": "Ongeldige capability_id"}
@@ -205,18 +204,27 @@ class AtelierMissionsMixin:
         if action == "create_or_update":
             code = str(args.get("python_code") or "")
             sid = slugify_id(str(args.get("service_id") or "")) if str(args.get("service_id") or "").strip() else ""
+            previous = read_private_json(cap_file, {})
+            checks = params.pop("_checks", None)
+            if checks is not None or previous:
+                from eva.operations.mcp_plugins.skill_maintenance import verified_build
+                return verified_build(self, cid, args, params, checks, previous)
             t0 = time.monotonic()
             try:
-                test_out = self._run_isolated_capability(capability_id=cid, service_id=sid, source_code=code, params=params)
+                from eva.operations.mcp_plugins.skill_evaluation import _pure, _matches
+                test_out = self._run_isolated_capability(capability_id=cid, service_id=sid, source_code=code,
+                                                         params=params, evaluation_only=not sid and _pure(code))
+                if not _matches(test_out, {}):
+                    raise ValueError("De proef leverde geen bruikbaar resultaat op")
             except Exception as exc:
-                self.aide2.record_incident(source=f"capability:{cid}", error_text=str(exc))
+                self.aide2.record_incident(source=f"capability:{cid}", error_text=type(exc).__name__)
                 return {"ok": False, "status": "verification_failed", "capability_id": cid, "message_nl": f"Test mislukt: {exc}"}
             code_sha, now_iso = hashlib.sha256(code.encode("utf-8")).hexdigest(), utc_now_iso()
             rec = {"contract": "EvaCustomCapability/v1", "capability_id": cid, "title": str(args.get("title") or cid)[:100], "description": str(args.get("description") or "")[:500], "service_id": sid, "python_code": code, "code_sha256": code_sha, "verified": True, "last_run_at": now_iso, "updated_at": now_iso}
             write_private_json(cap_file, rec)
             self._sync_unified_skills_index()
             self.aide2.mark_incident_resolved(f"capability:{cid}", "Geverifieerd")
-            node = self.aide2.record_aide2_node(tree_id=f"cap_{cid}", goal=rec["title"], target_kind="capability", stage="draft", hypothesis=rec["description"], passed=True, score=0.95, candidate_sha256=code_sha, metrics={"latency_ms": round((time.monotonic() - t0) * 1000)})
+            node = self.aide2.record_aide2_node(tree_id=f"cap_{cid}", goal=rec["title"], target_kind="capability", stage="draft", hypothesis=rec["description"], passed=True, score=0.0, candidate_sha256=code_sha, metrics={"smoke_only": True, "latency_ms": round((time.monotonic() - t0) * 1000)})
             return {"ok": True, "status": "created_and_verified", "capability_id": cid, "code_sha256": code_sha, "test_output": test_out, "aide2_node": node}
         if action == "run":
             rec = read_private_json(cap_file, {})
@@ -225,10 +233,8 @@ class AtelierMissionsMixin:
             code = str(rec["python_code"])
             if hashlib.sha256(code.encode("utf-8")).hexdigest() != rec.get("code_sha256"):
                 return {"ok": False, "message_nl": "SHA-256 controle gefaald"}
-            out = self._run_isolated_capability(capability_id=cid, service_id=str(rec.get("service_id") or ""), source_code=code, params=params)
-            rec["last_run_at"] = utc_now_iso()
-            write_private_json(cap_file, rec)
-            return {"ok": True, "capability_id": cid, "output": out}
+            from eva.operations.mcp_plugins.skill_maintenance import run_saved
+            return run_saved(self, cid, rec, params)
         return {"ok": False, "message_nl": f"Onbekende actie: {action}"}
 
     def list_creations(self, *, include_hidden: bool = False) -> list[dict[str, Any]]:

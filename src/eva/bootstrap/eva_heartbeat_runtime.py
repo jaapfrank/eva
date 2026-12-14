@@ -243,6 +243,7 @@ def build_eva_heartbeat_bundle(
     telegram_bindings_file: str | None = None,
     settings_dir: Path | None = None,
     runtime_root: Path | None = None,
+    maintenance_model: Callable[[], Any] | None = None,
     agent_fn: Callable[[HouseholdTrigger, str, int, dict[str, Any]], str] | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> EvaHeartbeatBundle:
@@ -332,6 +333,15 @@ def build_eva_heartbeat_bundle(
 
     def _on_house_tick(now: datetime) -> None:
         private_followup_tick.set()
+        if maintenance_model is not None and rt_root is not None:
+            try:
+                from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
+                from eva.operations.mcp_plugins.skill_maintenance import schedule_check, proposal_for
+                schedule_check(UniversalIntegrationHub(rt_root), now, proposer=proposal_for(
+                    maintenance_model(), tenant_id, installation_id))
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning("AIDE2 scheduling failed type=%s", type(exc).__name__)
         school_check(now)
         if scene_check is not None:
             scene_check(now)

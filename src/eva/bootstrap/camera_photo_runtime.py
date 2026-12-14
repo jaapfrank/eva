@@ -531,15 +531,8 @@ class CameraPhotoConversationActions:
         try:
             caps_dir = mp_dir / "custom-capabilities"
             if caps_dir.is_dir():
-                cap_summaries: list[str] = []
-                for cap_path in sorted(caps_dir.glob("*.json"))[:12]:
-                    rec = _read_json_mtime_cached(cap_path)
-                    if not isinstance(rec, dict) or not rec.get("capability_id") or not rec.get("verified"):
-                        continue
-                    cid = str(rec["capability_id"]).strip()
-                    title = str(rec.get("title") or cid).strip()[:60]
-                    desc = str(rec.get("description") or "").strip()[:90]
-                    cap_summaries.append(f"{cid} ({title}{': ' + desc if desc else ''})")
+                from eva.operations.mcp_plugins.skill_maintenance import relevant_skills
+                cap_summaries = relevant_skills(caps_dir, str(getattr(turn, "text", "") or ""))
                 if cap_summaries:
                     lines.append(
                         "Eigen opgeslagen Python-vaardigheden (direct uitvoerbaar via "

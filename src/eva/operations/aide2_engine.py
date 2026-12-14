@@ -147,15 +147,60 @@ class Aide2SelfEvolutionEngine:
         doc["updated_at"] = _utc_now_iso()
         _atomic_write_json(self.state_file, doc)
 
+    def queue_skill_check(self, cid, digest, cases):
+        """Keep a failed synthetic example separate from the installed skill."""
+        with self._LOCK:
+            doc = self._load_state_unlocked()
+            pending = doc.setdefault("pending_skill_checks", {})
+            pending[cid] = {"sha256": digest, "cases": cases, "at": _utc_now_iso()}
+            if len(pending) > 64:
+                oldest = min((k for k in pending if k != cid), key=lambda k: pending[k]["at"])
+                del pending[oldest]
+            self._save_state_unlocked(doc)
+
+    def pending_skill_checks(self):
+        with self._LOCK:
+            return self._load_state_unlocked().get("pending_skill_checks", {})
+
+    def clear_skill_check(self, cid, digest):
+        with self._LOCK:
+            doc = self._load_state_unlocked()
+            pending = doc.get("pending_skill_checks", {})
+            if pending.get(cid, {}).get("sha256") == digest:
+                del pending[cid]
+                self._save_state_unlocked(doc)
+
+    def select_tested_skill(self, result, digest):
+        """Record the selected version only after the installed file was read back."""
+        with self._LOCK:
+            doc = self._load_state_unlocked()
+            tree = doc.get("trees", {}).get(result["tree_id"])
+            if not tree:
+                return
+            node = next((item for item in tree["nodes"] if item["node_id"] == result["node"]["node_id"]), None)
+            if not node or not node["passed"] or node["candidate_sha256"] != digest:
+                return
+            # A perfect score on an older suite is not a comparable reference.
+            tree.update(best_node_id=node["node_id"], best_score=node["score"])
+            self._save_state_unlocked(doc)
+            result.update(promoted_as_best=True, best_node_id=node["node_id"], best_score=node["score"])
+
+    def record_skill_check(self, report: Mapping[str, Any]) -> None:
+        """Publish aggregate measurements only. Never copy inputs, results or source."""
+        with self._LOCK:
+            doc = self._load_state_unlocked()
+            doc["skill_check"] = dict(report)
+            self._save_state_unlocked(doc)
+
     def summary(self) -> dict[str, Any]:
         """Compact summary for Eva's 3D Stage, Living Cortex, and MCP status."""
         with self._LOCK:
             doc = self._load_state_unlocked()
         incidents = [i for i in (doc.get("incidents") or []) if isinstance(i, dict)]
         open_inc = [i for i in incidents if i.get("status") != "resolved"]
-        trees = doc.get("trees") if isinstance(doc.get("trees"), dict) else {}
+        trees = doc["trees"] if isinstance(doc.get("trees"), dict) else {}
         tree_summaries = []
-        for tid, t in list(trees.items())[-8:]:
+        for tid, t in sorted(trees.items(), key=lambda pair: str(pair[1].get("updated_at", "")) if isinstance(pair[1], dict) else "")[-8:]:
             if not isinstance(t, dict):
                 continue
             nodes = t.get("nodes") if isinstance(t.get("nodes"), list) else []
@@ -176,6 +221,7 @@ class Aide2SelfEvolutionEngine:
             "open_incidents_count": len(open_inc),
             "open_incidents": open_inc[-6:],
             "trees_count": len(trees),
+            "skill_check": doc.get("skill_check") or {},
             "trees": list(reversed(tree_summaries)),
             "installed_updates": updates[-6:],
             "recent_self_heals": heals[-6:],
@@ -244,7 +290,8 @@ class Aide2SelfEvolutionEngine:
                 if (
                     str(item.get("incident_id") or "").lower() == needle
                     or str(item.get("fingerprint") or "").lower() == needle
-                    or needle in str(item.get("source") or "").lower()
+                    or (str(item.get("source") or "").lower() == needle if needle.startswith("capability:")
+                        else needle in str(item.get("source") or "").lower())
                 ):
                     item["status"] = "resolved"
                     item["resolved_at"] = now_iso
@@ -690,7 +737,7 @@ class Aide2SelfEvolutionEngine:
                 tree["goal"] = str(goal)[:200]
 
             promoted_as_best = False
-            if passed and bounded_score >= float(tree.get("best_score", -1.0)):
+            if passed and not node["metrics"].get("suite_sha256") and bounded_score > float(tree.get("best_score", -1.0)):
                 tree["best_node_id"] = node_id
                 tree["best_score"] = bounded_score
                 promoted_as_best = True

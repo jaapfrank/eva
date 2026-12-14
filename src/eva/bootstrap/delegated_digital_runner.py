@@ -1,6 +1,8 @@
 """Execute admitted private digital work with Eva's existing conversation loop."""
 from __future__ import annotations
 
+from eva.application.skill_guidance import SKILL_GUIDANCE
+
 from dataclasses import replace
 
 import asyncio
@@ -333,7 +335,8 @@ class _TaskModel:
             "Als nog geen verbetering aantoonbaar is, geef de bruikbare diagnose en vervolgactie.",
             "Bij een aangetoonde voorbereiding van een verbetering van je eigen code: lees de echte component met "
             "read_own_component_source, onderzoek de oorzaak en relevante bestaande oplossingen, "
-            "en maak alleen bij een concrete tekortkoming een wijziging. "
+            "en maak alleen bij een concrete tekortkoming een wijziging.",
+            SKILL_GUIDANCE,
             "Controleer bij nieuwe huis-, scherm- of triggerwensen altijd eerst of de persistente extensielaag "
             "(`beheer_eva_extensies`, `beheer_wandscherm(actie='toon_live_camera')`, `build_and_run_capability`) "
             "het direct veilig kan bouwen, in dry-run testen en blijvend activeren zonder kernwijziging. "

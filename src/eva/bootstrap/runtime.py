@@ -1358,6 +1358,7 @@ def create_runtime_app() -> FastAPI:
 
     heartbeat_bundle = build_eva_heartbeat_bundle(
         engine=engine,
+        maintenance_model=lambda: model,
         tenant_id=settings.background_tenant_id,
         installation_id=settings.background_installation_id,
         proactive_delivery=proactive_delivery,

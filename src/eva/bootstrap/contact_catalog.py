@@ -4,11 +4,11 @@
 _ALWAYS_VISIBLE_APPLIANCE_TOOLS = frozenset(
     {
         "discover_tools",
+        "build_and_run_capability",
         "read_personal_source",
         "use_vault_service",
         "beheer_gezinsbord",
         "beheer_wandscherm",
-        "maak_en_publiceer_creatie",
         "beheer_gezins_kennisbank",
     }
 )
@@ -38,8 +38,6 @@ def discoverable_contact_actions(provider_settings):
         return ()
     names = tuple(spec.descriptor.name for spec in gateway.specs)
     visible = _ALWAYS_VISIBLE_APPLIANCE_TOOLS
-    if "read_personal_source" not in names:
-        visible = visible | {"build_and_run_capability"}
     deferred = [name for name in names if name not in visible]
     if "home_assistant" in providers or "procedure_references" in providers:
         deferred.extend(_DEFERRED_SECONDARY_HA_AND_PROC_TOOLS)
