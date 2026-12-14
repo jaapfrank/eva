@@ -173,6 +173,10 @@ def with_family_context(runtime, turn, recent):
             return recent
         facts, openings = _facts(member, now)
         prior = _previous(runtime, member, now, turn, facts, openings)
+        from eva.bootstrap.school_day import day_facts
+        school = day_facts(member, now)
+        if school:
+            facts["school"] = school
         if prior and not any(m.text == prior.text and m.occurred_at == prior.occurred_at for m in recent):
             recent = tuple(sorted((*recent, prior), key=lambda m: m.occurred_at))
         recent = add_personal_day(runtime, member, turn, recent, facts, _local(now))

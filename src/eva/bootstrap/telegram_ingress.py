@@ -102,6 +102,15 @@ class InProcessLivingCoreTurnAdapter:
             reply_context=message.reply_context,
         )
 
+    def _local_report(self, turn: ConversationTurn) -> TelegramCoreReply | None:
+        from eva.bootstrap.school_day import private_report
+        report = private_report(self._runtime, turn)
+        if report is not None:
+            fitted = _fit_text(report)
+            return TelegramCoreReply(turn.conversation_id, turn.message_id, fitted,
+                                     hashlib.sha256(fitted.encode()).hexdigest(), ephemeral=True)
+        return None
+
     def _finish_reply(
         self,
         turn: ConversationTurn,
@@ -150,6 +159,9 @@ class InProcessLivingCoreTurnAdapter:
     ) -> TelegramCoreReply:
         turn = self._build_turn(message, principal_id=principal_id, audience=audience)
         self._runtime.admit_turn_audience(turn)
+        report = self._local_report(turn)
+        if report is not None:
+            return report
         if message.chat_id.isdigit() and int(message.chat_id) > 0:
             delegated = getattr(self._runtime, "respond_telegram_delegated_work", None)
             if callable(delegated):
@@ -173,6 +185,9 @@ class InProcessLivingCoreTurnAdapter:
     ) -> TelegramCoreReply:
         turn = self._build_turn(message, principal_id=principal_id, audience=audience)
         self._runtime.admit_turn_audience(turn)
+        report = self._local_report(turn)
+        if report is not None:
+            return report
         if message.chat_id.isdigit() and int(message.chat_id) > 0:
             delegated = getattr(self._runtime, "respond_telegram_delegated_work", None)
             if callable(delegated):

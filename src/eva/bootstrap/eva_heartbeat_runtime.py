@@ -325,11 +325,14 @@ def build_eva_heartbeat_bundle(
     # credentials and model work, never the serial transport/service thread.
     private_followup_tick = Event()
     from eva.bootstrap.scene_confirmation import scene_hook
+    from eva.bootstrap.school_day import school_hook
+    school_check = school_hook(s_dir)
     scene_check = scene_hook()
     house_hooks = _build_house_hooks(rt_root)
 
     def _on_house_tick(now: datetime) -> None:
         private_followup_tick.set()
+        school_check(now)
         if scene_check is not None:
             scene_check(now)
         if house_hooks is not None:

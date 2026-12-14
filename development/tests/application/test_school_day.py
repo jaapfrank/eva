@@ -1,0 +1,164 @@
+from datetime import datetime, timedelta, UTC
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from eva.adapters.connectors import somtoday as source
+from eva.application.memory_audience import MemoryAudience
+from eva.application.telegram_ingress import TelegramInboundMessage
+from eva.bootstrap import family_life, private_followup, school_day
+from eva.bootstrap.telegram_ingress import InProcessLivingCoreTurnAdapter
+
+
+@pytest.fixture
+def school(tmp_path, monkeypatch):
+    (tmp_path / "profile").mkdir(mode=0o700)
+    cfg = {"enabled": True, "sync": True, "student": "Sam", "principal": "person:student",
+           "binding": "bound", "directory": str(tmp_path)}
+    file = tmp_path / "family.json"
+    file.write_text(json.dumps({"school": cfg}))
+    monkeypatch.setenv("EVA_FAMILY_LIFE_FILE", str(file))
+    monkeypatch.setattr(private_followup, "guest_present", lambda: False)
+    member = tmp_path, "person:student", "Sam", "telegram:888", "bound"
+    monkeypatch.setattr(family_life, "_member", lambda *args: member)
+    data = {"sections": ["work", "grades", "lessons"],
+            "lessons": [{"when": "morgen 09.30", "subject": "Frans"}],
+            "work": [{"subject": "Engels", "kind": "Toets", "detail": "Unit 1", "when": "14 december"}],
+            "grades": [{"subject": "Rekenen", "result": "7,3", "weight": "2", "average": "7,9"}]}
+    now = datetime.now(UTC).replace(microsecond=0)
+    source.publish(tmp_path, cfg, data, now)
+    return cfg, data, member, now
+
+
+def test_private_school_source_bound_and_fresh(school):
+    cfg, data, member, now = school
+    file = member[0] / "school.json"
+    assert file.stat().st_mode & 0o777 == 0o600
+    facts = school_day.day_facts(member, now)
+    assert facts is not None
+    assert facts["current"] and "Engels" in str(facts)
+    assert "7,3" not in str(facts) and "Rekenen" not in str(facts)
+    for index in (1, 2, 4):
+        other = list(member)
+        other[index] = "other"
+        assert school_day.snapshot(other, now) is None
+    for minutes in (-1, 91):
+        assert school_day.snapshot(member, now + timedelta(minutes=minutes)) == {}
+    source.publish(member[0], cfg, {}, now)
+    assert school_day.snapshot(member, now) == {} and b"Rekenen" not in file.read_bytes()
+
+
+@pytest.mark.parametrize("command,expected,hidden", [
+    ("/school", "gemiddelde school 7,9", "niets te doen"), ("/rooster", "Frans", "Engels"),
+    ("/huiswerk", "Unit 1", "7,3"), ("/cijfers", "weging 2", "Unit 1")])
+@pytest.mark.parametrize("stream", [True, False])
+def test_private_school_embedded(school, command, expected, hidden, stream, monkeypatch):
+    cfg, data, member, now = school
+    runtime = Mock()
+    api = InProcessLivingCoreTurnAdapter(runtime, tenant_id="test", installation_id="install")
+    def reply(sender):
+        msg = TelegramInboundMessage(1, str(sender), 11, sender, now, command)
+        method = api.respond_stream if stream else api.respond
+        return method(msg, principal_id=member[1],
+                      audience=MemoryAudience.private_person(principal_id=member[1]),
+                      **({"on_delta": lambda s: None} if stream else {}))
+    report = reply(888)
+    assert report.ephemeral and expected in report.text and hidden not in report.text
+    assert "geen persoonlijk" in reply(889).text
+    monkeypatch.setattr(private_followup, "guest_present", lambda: True)
+    assert "geen persoonlijk" in reply(888).text
+    runtime.respond.assert_not_called()
+    runtime.after_response.assert_not_called()
+    assert runtime.admit_turn_audience.call_count == 3
+
+
+@pytest.mark.parametrize("bad", [{"notes": "private"}, {"detail": "https://example.net"},
+                                   {"when": "woensdag\nrest"}, {"subject": 5}])
+def test_school_bad_record(school, bad):
+    cfg, data, member, now = school
+    data["work"][0].update(bad)
+    assert not source.valid_snapshot(data)
+    source.publish(member[0], cfg, data, now)
+    assert school_day.snapshot(member, now) == {}
+
+
+def test_school_partial_and_wrong_origin(school):
+    cfg, data, member, now = school
+    source.publish(member[0], cfg, {"sections": ["work"], "work": []}, now)
+    out = school_day.overview(school_day.snapshot(member, now), "/school")
+    assert "Geen opdrachten zichtbaar" in out and "cijfers niet controleren" in out
+    assert source.portal("https://leerling.somtoday.nl/")
+    for link in ("https://somtoday.nl.example.org", "https://somtoday.nl@site.nl", "http://somtoday.nl"):
+        assert not source.portal(link)
+
+
+def test_school_replies_exclude_results_and_require_explicit_selection(school):
+    from eva.adapters.connectors.telegram import TelegramBotApiAdapter
+    _, _, member, now = school
+    report = school_day.overview(school_day.snapshot(member, now), "/school")
+    chat = {"type": "private", "id": 888}
+    def quote(selected):
+        msg = {"chat": chat, "from": {"id": 888, "is_bot": False}, "text": "Overhoor me",
+               "date": 222, "message_id": 45, "reply_to_message": {
+                   "chat": chat, "from": {"id": 555, "is_bot": True}, "text": report,
+                   "date": 221, "message_id": 44}}
+        if selected:
+            msg["quote"] = {"text": selected}
+        return TelegramBotApiAdapter._parse_updates([{"update_id": 1, "message": msg}],
+                                                   bot_id="555")[0].reply_context
+    assert quote(None) is None and quote("7,3") is None
+    item = quote("Unit 1")
+    assert item is not None and item.text == "Unit 1"
+
+
+def test_school_does_not_use_locked_removed_or_disabled_profile(school):
+    cfg, data, member, now = school
+    profile = member[0] / "profile"
+    lock = profile / "SingletonLock"
+    lock.symlink_to("busy")
+    assert school_day.snapshot(member, now) == {}
+    lock.unlink()
+    assert school_day.snapshot(member, now)
+    cfg.update(sync=False)
+    (member[0] / "family.json").write_text(json.dumps({"school": cfg}))
+    assert school_day.snapshot(member, now) == {}
+    profile.rmdir()
+    assert school_day.snapshot(member, now) == {}
+
+
+def test_only_selected_student(school):
+    page = Mock(url="https://leerling.somtoday.nl/")
+    for labels, expected in ((["Sam"], True), (["Sam Else"], False), (["Sam", "Else"], False), ([], False)):
+        page.locator.return_value.all_inner_texts.return_value = labels
+        assert source.student_visible(page, "Sam") is expected
+
+
+def test_long_overview_never_splits_a_result(school):
+    _, data, member, now = school
+    data["work"][0]["detail"] = "taak " * 43 + "eind"
+    data["work"] *= 20
+    out = school_day.overview({**data, "checked_at": now.isoformat()}, "/huiswerk")
+    assert len(out) < 4000 and "deel past" in out and out.count("eind") == out.count("Engels")
+
+
+def test_refresh_is_bounded_and_only_for_a_current_student(school, monkeypatch):
+    from threading import Event
+    from eva.application.household_head_settings import HouseholdHeadSettings
+    cfg, _, member, now = school
+    cfg["sync"] = True
+    (member[0] / "family.json").write_text(json.dumps({"school": cfg}))
+    rows = [{"status": "active", "role": "gezin", "principal_id": member[1],
+             "principal_binding_id": member[4], "display_name": member[2]}]
+    monkeypatch.setattr(HouseholdHeadSettings, "status", lambda *a, **k: {"members": rows})
+    read = Event()
+    calls = []
+    monkeypatch.setattr(school_day, "_run_reader", lambda c: (calls.append(c), read.set()))
+    tick = school_day.school_hook(member[0])
+    noon = now.replace(hour=12)
+    tick(noon.replace(hour=1))
+    assert not calls
+    tick(noon)
+    assert read.wait(2)
+    tick(noon + timedelta(minutes=10))
+    assert calls == [cfg]

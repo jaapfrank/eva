@@ -1,0 +1,207 @@
+"""Read the latest checked school snapshot only for the enrolled person's private chat."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, UTC
+import json
+import os
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+
+def school_config():
+    file = os.environ.get("EVA_FAMILY_LIFE_FILE")
+    if not file:
+        return None
+    target = json.loads(Path(file).read_bytes()).get("school")
+    if not target or target.get("enabled") is not True:
+        return None
+    if not all(isinstance(target.get(k), str) and target[k].strip()
+               for k in ("principal", "binding", "directory", "student")):
+        return None
+    return target
+
+
+def snapshot(member, now):
+    """No browser on the reply path. Failure, switched profiles and stale imports fail closed."""
+    try:
+        cfg = school_config()
+        if not cfg or (cfg["principal"], cfg["binding"], cfg["student"].casefold()) != (
+                member[1], member[4], member[2].casefold()):
+            return None
+        root = Path(cfg["directory"])
+        profile = root / "profile"
+        if (cfg.get("sync") is not True or not root.is_absolute() or root.is_symlink()
+                or root.stat().st_mode & 0o077 or not profile.is_dir() or profile.is_symlink()
+                or (profile / "SingletonLock").is_symlink()):
+            return {}
+        path = root / "school.json"
+        if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077 or path.stat().st_size > 131072:
+            return {}
+        doc = json.loads(path.read_bytes())
+        if (doc.get("source") != "Somtoday" or doc.get("status") != "ok"
+                or any(doc.get(k) != cfg[k] for k in ("principal", "binding", "student"))):
+            return {}
+        when = datetime.fromisoformat(doc["checked_at"])
+        if not timedelta() <= now.astimezone(UTC) - when <= timedelta(minutes=90):
+            return {}
+        from eva.adapters.connectors.somtoday import valid_snapshot
+        return doc if valid_snapshot(doc) else {}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return None
+
+
+def day_facts(member, now):
+    doc = snapshot(member, now)
+    if doc is None:
+        return None
+    if not doc:
+        return {"source": "Somtoday", "current": False}
+    return {"source": "Somtoday", "current": True, "at": doc["checked_at"],
+            "sections": doc["sections"], "lessons": doc.get("lessons", [])[:6],
+            "work": doc.get("work", [])[:8], "private_overview": "/school",
+            "personal_results": "/cijfers"}
+
+
+def overview(doc, command):
+    """Dates, weights and official results belong to the source. Never invent a mean."""
+    if not doc:
+        return ("Ik heb nu geen actueel schooloverzicht. Controleer of de aparte Somtoday-sessie "
+                "nog is ingelogd. Je kunt ook een uitsnede sturen met als bijschrift ‘schoolwerk’.")
+    when = datetime.fromisoformat(doc["checked_at"]).astimezone(ZoneInfo("Europe/Amsterdam"))
+    lines = [f"Somtoday  ·  {when:%d-%m om %H.%M}"]
+    partial = False
+    if command in {"/school", "/rooster"}:
+        lines += ["", "ROOSTER"]
+        lessons = doc.get("lessons", [])
+        limit = 20 if command == "/rooster" else 6
+        partial |= len(lessons) > limit
+        for row in lessons[:limit]:
+            lines.append("  ·  ".join(x for x in (row["when"], row["subject"], row.get("room")) if x))
+        if "lessons" not in doc["sections"]:
+            lines.append("Het rooster is niet beschikbaar.")
+        elif not lessons:
+            lines.append("Geen lessen zichtbaar in de opgehaalde periode.")
+    if command in {"/school", "/huiswerk"}:
+        lines += ["", "TOETSEN EN HUISWERK"]
+        work = doc.get("work", [])
+        limit = 16 if command == "/huiswerk" else 5
+        partial |= len(work) > limit
+        for row in work[:limit]:
+            lines.append(f'{row["when"]}  ·  {row["subject"]}  ·  {row["kind"]}\n{row["detail"]}')
+        if "work" not in doc["sections"]:
+            lines.append("Ik kon het schoolwerk niet controleren.")
+        elif not work:
+            lines.append("Geen opdrachten zichtbaar in de opgehaalde periode.")
+    if command in {"/school", "/cijfers"}:
+        lines += ["", "RESULTATEN PER VAK"]
+        grades = doc.get("grades", [])
+        limit = 30 if command == "/cijfers" else 6
+        partial |= len(grades) > limit
+        for row in grades[:limit]:
+            parts = [row["subject"], row["result"]]
+            if row.get("weight"):
+                parts.append(f'weging {row["weight"]}')
+            if row.get("average"):
+                parts.append(f'gemiddelde school {row["average"]}')
+            if row.get("when"):
+                parts.append(row["when"])
+            lines.append("  ·  ".join(parts))
+        if "grades" not in doc["sections"]:
+            lines.append("Ik kon de cijfers niet controleren.")
+        elif not grades:
+            lines.append("Geen resultaten zichtbaar bij de laatste controle.")
+    while len("\n".join(lines)) > 3600:
+        lines.pop()
+        partial = True
+    if partial:
+        lines.append("\nEen deel past hier niet. Bekijk de overige regels in Somtoday.")
+    lines.append("\n/rooster   /huiswerk   /cijfers")
+    if command in {"/school", "/huiswerk"} and doc.get("work"):
+        lines.append("Selecteer één opdracht en tik op Beantwoorden om samen te oefenen.")
+    return "\n".join(lines)
+
+
+def private_report(runtime, turn):
+    if (turn.audience.kind != "private_person" or not turn.conversation_id.startswith("telegram:")
+            or turn.text.strip().casefold() not in {"/school", "/huiswerk", "/cijfers", "/rooster"}):
+        return None
+    from eva.bootstrap.family_life import _member
+    from eva.bootstrap.private_followup import guest_present
+    try:
+        now = datetime.now(UTC)
+        if not guest_present():
+            member = _member(runtime, turn.principal_id, now, turn)
+            if member and member[3] == turn.conversation_id:
+                doc = snapshot(member, now)
+                if doc is not None:
+                    return overview(doc, turn.text.strip().casefold())
+    except (ArithmeticError, KeyError, AttributeError, ValueError, TypeError, OSError):
+        pass
+    return "Er is voor dit gesprek geen persoonlijk schooloverzicht beschikbaar."
+
+
+def _run_reader(cfg):
+    """Run the same installed connector with the optional browser dependency in isolation."""
+    import subprocess
+    from eva.adapters.connectors import somtoday
+
+    directory = Path(cfg["directory"])
+    if not directory.is_absolute() or directory.is_symlink() or directory.stat().st_mode & 0o077:
+        return
+    child = {k: os.environ[k] for k in ("HOME", "LANG", "USER", "PATH") if k in os.environ}
+    subprocess.run([str(directory / "env/bin/python"), "-I", "-B", str(somtoday.__file__)],
+                   input=json.dumps(cfg).encode(), cwd=directory, env=child,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=75, check=True)
+
+
+def school_hook(settings_dir):
+    """A bounded refresh on Eva's existing house tick. Never wait for a portal during chat."""
+    from threading import Lock, Thread
+    from eva.application.household_head_settings import HouseholdHeadSettings
+    from eva.bootstrap.private_followup import guest_present
+    from eva.adapters.connectors.somtoday import publish
+
+    lock = Lock()
+    due = None
+
+    def work(cfg, now):
+        try:
+            rows = HouseholdHeadSettings(settings_dir).status(now=now)["members"]
+            def matches(m):
+                return (m.get("status") == "active" and m.get("role") == "gezin"
+                        and m.get("principal_id") == cfg["principal"]
+                        and str(m.get("principal_binding_id")) == cfg["binding"]
+                        and m.get("display_name", "").strip().casefold() == cfg["student"].casefold())
+            if sum(matches(m) for m in rows) != 1:
+                publish(Path(cfg["directory"]), cfg, {}, now)
+            elif not guest_present():
+                _run_reader(cfg)
+        except Exception:
+            try:
+                publish(Path(cfg["directory"]), cfg, {}, now)
+            except Exception:
+                pass
+        finally:
+            lock.release()
+
+    def tick(now):
+        nonlocal due
+        if due is not None and now < due:
+            return
+        due = now + timedelta(minutes=5)
+        try:
+            cfg = school_config()
+            if not cfg or cfg.get("sync") is not True:
+                return
+            local = now.astimezone(ZoneInfo("Europe/Amsterdam"))
+            if not 6 <= local.hour < 22 or not lock.acquire(blocking=False):
+                return
+            try:
+                Thread(target=work, args=(cfg, now), daemon=True, name="eva-school").start()
+                due = now + timedelta(minutes=45)
+            except Exception:
+                lock.release()
+                raise
+        except Exception:
+            return
+    return tick

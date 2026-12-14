@@ -1,0 +1,43 @@
+# School in het eigen gesprek
+
+De gekoppelde leerling kan in de privéchat van de ingebouwde Telegram-ontvanger
+`/school`, `/rooster`, `/huiswerk` en `/cijfers` gebruiken. De laatste controle staat
+bovenaan. Een niet gelezen onderdeel blijft als zodanig herkenbaar. Een regel
+selecteren bij Beantwoorden geeft de opdracht mee aan het gesprek. Het overzicht
+met resultaten blijft buiten de automatische gesprekscontext. Een open chat op
+een ander account heeft geen toegang. De leerling kan zelf een oefenmoment vragen.
+
+Een losse foto met als bijschrift `schoolwerk` of `Somtoday` werkt ook zonder
+ouderprofiel. Stuur alleen de relevante uitsnede. Eva leest de foto met Pillow
+en Tesseract (nld en eng) en geeft de herkende tekst in dezelfde privéchat terug.
+Controleer datum en nummers. Alleen door op de tekst te antwoorden wordt die
+tekst als citaat aan Eva's gesprek aangeboden. De foto blijft wel bij Telegram.
+
+## Lokale ouderkoppeling
+
+Het gezinshoofd kiest de leerling. Gebruik voor de lokale installatie een
+afzonderlijke map met modus 0700, standaard `~/.local/share/eva-school`, met
+een eigen `env` met Playwright voor Python en bijpassende Chromium, en een
+privémap `profile`. De geteste combinatie gebruikt Playwright 1.65.2. Open
+`src/tools/eva-school-login.sh` of de geïnstalleerde ingang **Eva - Somtoday**.
+Log zelf in, kies de leerling en sluit het venster. Plak geen cookies, codes,
+persoonlijke agendakoppelingen of wachtwoorden in de chat.
+
+Alleen het lokale beheerbestand `EVA_FAMILY_LIFE_FILE` van de kern bevat
+`school` met de velden `enabled`, `sync`, `directory`, `principal`, `binding`
+en `student`. De laatste drie komen uit dezelfde actieve persoonskoppeling.
+Gebruik indien nodig `portal_name` voor de volledige zichtbare leerlingnaam.
+Bij uitschakelen van `sync` vervalt ook de leesroute. De laatste gecontroleerde
+momentopname staat in `school.json` met modus 0600 buiten Git. Bij een mislukte
+lezing vervangt een onbeschikbaarheidsmelding de gegevens.
+
+De bestaande heartbeat controleert overdag tussen 06.00 en 22.00 uur in Nederland
+eens per 45 minuten. Een open profiel, gastenmodus, ontbrekende identiteit,
+verlopen momentopname of onduidelijke leerlingselectie blokkeert de weergave.
+De lezer gebruikt zichtbare, gelabelde tabellen en vereist één exacte
+leerlingselectie. De echte school moet deze weergave aanbieden. Een geslaagde
+proef met de afgeschermde browser in
+`development/tests/connectors/somtoday_browser_contract.py` bewijst alleen de
+overdracht met fictieve velden. Controleer per onderdeel de werkelijke ouderpagina.
+De [standaard agendakoppeling](https://somtoday-servicedesk.zendesk.com/hc/nl/articles/6925153339025-iCalendar-token-kopi%C3%ABren-vanuit-Somtoday)
+levert alleen roosterafspraken.

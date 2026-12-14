@@ -228,6 +228,7 @@ class TelegramCoreReply:
     message_id: str
     text: str
     text_sha256: str
+    ephemeral: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -675,6 +676,8 @@ class TelegramIngressWorker:
                 if message.print_photo is not None:
                     # Only the current live delivery gets the unconfirmed text.
                     stored_text = "De tekst van je foto is na de herstart weg. Stuur de uitsnede nog eens."
+                elif reply.ephemeral:
+                    stored_text = "Vraag je privéoverzicht na de herstart nog eens op."
                 stored_reply = (
                     reply
                     if stored_text == reply.text

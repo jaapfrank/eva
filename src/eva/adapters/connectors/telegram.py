@@ -559,6 +559,11 @@ def _private_quotation(message: dict, bot_id: str | None) -> ConversationReplyCo
     try:
         # A manually selected passage is the only content requested.
         selected = quote["text"] if quote else None
+        if author["is_bot"] and text.startswith("Somtoday  ·  "):
+            # A normal reply never forwards a full school report. Only a
+            # deliberate quotation from the non-results section is eligible.
+            if not selected or selected not in text.partition("RESULTATEN PER VAK")[0]:
+                return None
         if selected and not safe_quotation(selected):
             return None
         return ConversationReplyContext(f"telegram:{sender}:{number}", selected or text,
