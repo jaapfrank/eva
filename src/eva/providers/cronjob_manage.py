@@ -44,7 +44,11 @@ _MAX_MATCH_CONFIG_BYTES = 2048
 CRONJOB_MANAGE_DESCRIPTOR = ConversationToolDescriptor(
     CRONJOB_MANAGE_ACTION,
     "Beheer timers, terugkerende cron-taken, e-mail/agenda-triggers en optionele "
-    "thuiskomst- of smart-home-herinneringen via EvaHeartbeat (per persoon).",
+    "thuiskomst- of smart-home-herinneringen via EvaHeartbeat (per persoon). "
+    "Gebruik one_shot voor een afgesproken oefenmoment of huiswerkherinnering. Geef in message het "
+    "vak, het concrete doel en zo nodig een eerste oefenvraag. Voor calendar filtert match_config.keyword "
+    "de afspraak en bepaalt lead_minutes de voorsprong. Gebruik {summary} in message voor het onderwerp. "
+    "Verzin geen toetsdatum. Een herinnering plannen is geen bewijs van aflevering.",
     cast(
         dict[str, JsonValue],
         {
@@ -90,7 +94,7 @@ def cronjob_descriptor(agent_available: bool) -> ConversationToolDescriptor:
     schema["properties"] = properties
     return replace(
         CRONJOB_MANAGE_DESCRIPTOR, input_schema=schema,
-        description="Beheer persoonlijke timers en terugkerende meldingen. " + _WORK_GUIDANCE,
+        description=CRONJOB_MANAGE_DESCRIPTOR.description + " " + _WORK_GUIDANCE,
         completion_guidance="Bevestig alleen de planning. Alleen last_outcome=delivered bevestigt aflevering.",
     )
 
@@ -207,6 +211,7 @@ class CronjobManageConversation:
         if caller_role != "gezinshoofd":
             raise ConversationConflict("Alleen het gezinshoofd mag triggers voor een ander gezinslid instellen")
         needle = target_member.strip().lower()
+        candidates = []
         for member in self._load_members():
             if str(member.get("status") or "") != "active":
                 continue
@@ -216,7 +221,11 @@ class CronjobManageConversation:
                 str(member.get("principal_id") or "").strip().lower(),
             }
             if needle in names and member.get("principal_id"):
-                return str(member["principal_id"]).strip()
+                candidates.append(str(member["principal_id"]).strip())
+        if len(candidates) == 1:
+            return candidates[0]
+        if candidates:
+            raise ConversationConflict("Meer dan één actief gezinslid heeft deze naam")
         raise ConversationConflict(f"Onbekend actief gezinslid voor trigger: {target_member}")
 
     def available_for(self, turn: ConversationTurn) -> bool:

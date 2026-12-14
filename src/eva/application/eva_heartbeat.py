@@ -136,6 +136,7 @@ class EvaHeartbeatEngine:
         house_hook_interval_seconds: float = 60.0,
     ) -> None:
         self.store = store
+        self.private_feedback: Any = None
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._deliver_fn = deliver_fn
         self._agent_fn = agent_fn

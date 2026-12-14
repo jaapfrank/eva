@@ -108,6 +108,8 @@ def _build_calendar_reader(
         return None
     tz_name = os.environ.get("EVA_TIMEZONE", "Europe/Amsterdam").strip() or "Europe/Amsterdam"
 
+    last_poll: dict[str, datetime] = {}
+
     def _read_events(principal_id: str, now: datetime) -> list[dict[str, Any]]:
         try:
             from eva.application.household_head_settings import HouseholdHeadSettings
@@ -130,25 +132,35 @@ def _build_calendar_reader(
             )
             if member is None:
                 return []
+            # The service loop may tick multiple times per second. Never replay
+            # a cached appointment after a change, removal or loss of access.
+            last = last_poll.get(principal_id)
+            if last is not None and 0 <= (now - last).total_seconds() < 30:
+                return []
+            last_poll[principal_id] = now
             hub = UniversalIntegrationHub(runtime_root)
             svc = PersonalBriefingService(runtime_root, hub=hub)
             try:
                 now_local = now.astimezone(ZoneInfo(tz_name))
             except Exception:
                 now_local = now.astimezone(timezone.utc)
-            raw_events = svc.collect_member_events(member, now_local=now_local, days=2) or []
+            from eva.bootstrap.personal_day import event_start
+            names = [str(m.get("display_name", "")).strip().casefold() for m in members if isinstance(m, dict)]
+            display = str(member.get("display_name", "")).strip().casefold()
+            raw_events = svc.collect_member_events(member, now_local=now_local, days=2,
+                personal_only=True, unique_display=bool(display and names.count(display) == 1)) or []
             out: list[dict[str, Any]] = []
             for ev in raw_events:
                 if not isinstance(ev, dict):
                     continue
-                start = ev.get("start") or ev.get("start_utc") or ev.get("dtstart")
-                if not start:
+                start = event_start(ev, now_local.tzinfo)
+                if start is None:
                     continue
                 out.append(
                     {
                         "uid": str(ev.get("uid") or ev.get("id") or ev.get("summary") or ""),
                         "summary": str(ev.get("summary") or ev.get("title") or ""),
-                        "start": start,
+                        "start": start.isoformat(),
                     }
                 )
             return out
@@ -283,6 +295,8 @@ def build_eva_heartbeat_bundle(
             req_tier = 2
         topic_key = str(payload.get("topic_key") or f"trigger:{trigger.trigger_kind}:{trigger.name}").strip()[:120]
         device_class = str(context.get("device_class") or payload.get("device_class") or "").strip() or None
+        private = trigger.trigger_kind in ("one_shot", "cron", "calendar")
+        fires = trigger.match_config.get("_fires", [])
         req = EscalationRequest(
             principal_id=trigger.principal_id,
             topic_key=topic_key,
@@ -293,7 +307,8 @@ def build_eva_heartbeat_bundle(
             device_class=device_class,
             time_sensitive=bool(payload.get("time_sensitive") or trigger.trigger_kind in ("arrival", "calendar")),
             wait_until_greeted=bool(payload.get("wait_until_greeted")),
-            action_payload=dict(payload),
+            action_payload={**payload, "private_reminder": private,
+                            "private_fire": fires[-1]["token"] if private and fires else None},
         )
         decision, sent = dispatcher.dispatch(req)
         if decision.suppressed or decision.effective_tier == 0:
@@ -324,6 +339,7 @@ def build_eva_heartbeat_bundle(
         calendar_reader=_build_calendar_reader(rt_root, s_dir),
         house_hooks=_on_house_tick,
     )
+    hb.private_feedback = getattr(getattr(dispatcher, "router", None), "store", None)
     register_active_heartbeat(hb)
     tool_handler = CronjobManageConversation(
         store,

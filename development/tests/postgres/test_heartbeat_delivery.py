@@ -74,3 +74,39 @@ def test_open_minute_cron_does_not_hide_other_due_timers(postgres_engine):
     assert not engine.tick(restarted).fired
     recovered = store.get_trigger(old.trigger_id)
     assert recovered is not None and recovered.fire_count == 1
+
+
+def test_private_reminder_after_restart_binds_exact_delivery(postgres_engine):
+    from eva.adapters.postgres.proactive_feedback import FeedbackScope, PostgresProactiveFeedbackStore
+    from eva.bootstrap.personal_day import _receipt, delivery_key
+    now = datetime(2026, 8, 24, 11, 0, tzinfo=timezone.utc)
+    pid = str(uuid4())
+    scope = TriggerScope(str(uuid4()), str(uuid4()))
+    feedback_scope = FeedbackScope(tenant_id=scope.tenant_id, installation_id=scope.installation_id)
+    store = PostgresHouseholdTriggerStore(postgres_engine, scope)
+    feedback = PostgresProactiveFeedbackStore(postgres_engine, scope=feedback_scope)
+
+    def send(row, text, ctx):
+        feedback.record_delivery(principal_id=pid,
+            notification_id=delivery_key(row.match_config["_fires"][-1]["token"], "12345"),
+            topic_key="trigger:one_shot:study", channel="telegram", tier=2,
+            title=row.name, body=text, now=row.last_fired_at)
+        return True
+
+    for offset, topic in enumerate(("Frans", "Engels")):
+        at = now + timedelta(seconds=offset)
+        scheduled = store.add_trigger(principal_id=pid, name="Study", trigger_kind="one_shot",
+            fire_at=at, action_payload={"message": topic}, now=now)
+        assert EvaHeartbeatEngine(store, deliver_fn=send).tick(at).fired[0].delivered
+
+    later = now + timedelta(minutes=5)
+    restarted = PostgresHouseholdTriggerStore(postgres_engine, scope)
+    receipts = PostgresProactiveFeedbackStore(postgres_engine, scope=feedback_scope)
+    def read(chat):
+        return _receipt(receipts, restarted.list_triggers(principal_id=pid), pid, chat, later, later)
+    latest = read("telegram:12345")
+    assert latest is not None and latest.text == "Study\nEngels"
+    assert read("telegram:54321") is None
+    assert restarted.remove_trigger(scheduled.trigger_id, principal_id=pid)
+    earlier = read("telegram:12345")
+    assert earlier is not None and earlier.text == "Study\nFrans"

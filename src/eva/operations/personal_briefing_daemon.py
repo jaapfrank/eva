@@ -241,13 +241,15 @@ class PersonalBriefingService:
             return zone_home_fallback
         return ""
 
-    def collect_member_events(self, member: Mapping[str, Any], *, now_local: datetime, days: int = 7, ha_states: list[dict[str, Any]] | None = None, include_shared_unassigned: bool = True) -> list[dict[str, Any]]:
+    def collect_member_events(self, member: Mapping[str, Any], *, now_local: datetime, days: int = 7, ha_states: list[dict[str, Any]] | None = None, include_shared_unassigned: bool = True, personal_only: bool = False, unique_display: bool = True) -> list[dict[str, Any]]:
         """Collect strictly authorized calendar events for `member` without cross-person leakage."""
         role = str(member.get("role") or "gast")
         if role not in _ALLOWED_BRIEFING_ROLES:
             return []
         mid, pid = str(member.get("member_id") or "").strip(), str(member.get("principal_id") or "").strip()
         disp = str(member.get("display_name") or "").strip().casefold()
+        if personal_only and not unique_display:
+            disp = ""
         hub = self._get_hub()
         events: list[dict[str, Any]] = []
         seen_keys: set[str] = set()
@@ -268,7 +270,7 @@ class PersonalBriefingService:
             if not isinstance(cfg, Mapping) or cfg.get("service_kind") != "calendar":
                 continue
             svc_owner = str(cfg.get("member_id") or cfg.get("principal_id") or cfg.get("for_person") or "").strip()
-            if (svc_owner and svc_owner.casefold() not in {mid.casefold(), pid.casefold(), disp}) or (not svc_owner and role != "gezinshoofd"):
+            if (svc_owner and svc_owner.casefold() not in {mid.casefold(), pid.casefold(), disp}) or (not svc_owner and (personal_only or role != "gezinshoofd")):
                 continue
             try:
                 res = hub.execute_service(str(sid), "upcoming", {"days": days})
@@ -282,17 +284,38 @@ class PersonalBriefingService:
             wall_cfg = hub.wall_dashboard.load()
             min_d, max_d = now_local.strftime("%Y-%m-%d"), (now_local + timedelta(days=days)).strftime("%Y-%m-%d")
             wall_mids = ({mid.casefold()} if mid else set()) | ({disp} if disp else set()) | ({"gezin"} if (include_shared_unassigned or role == "gezinshoofd") else set())
-            for w_mem in wall_cfg.get("members") or []:
+            wall_members = [m for m in wall_cfg.get("members", []) if isinstance(m, Mapping)]
+            if personal_only:
+                wall_mids.discard(disp)
+                if sum(str(m.get("name", "")).strip().casefold() == disp for m in wall_members) > 1:
+                    disp = ""
+                if mid:
+                    wall_mids.add(mid.casefold())
+                if include_shared_unassigned:
+                    wall_mids.add("gezin")
+            for w_mem in wall_members:
                 if isinstance(w_mem, Mapping) and disp and str(w_mem.get("name") or "").strip().casefold() == disp:
-                    wall_mids.add(str(w_mem.get("id") or "").casefold())
-            tz_off = f"{now_local.strftime('%z')[:3]}:{now_local.strftime('%z')[3:]}"
+                    mapped_id = str(w_mem.get("id") or "").casefold()
+                    if mapped_id and sum(str(m.get("id", "")).casefold() == mapped_id for m in wall_members) == 1:
+                        wall_mids.add(mapped_id)
             for cev in wall_cfg.get("custom_events") or []:
                 if not isinstance(cev, Mapping):
+                    continue
+                if personal_only and not cev.get("member_id"):
                     continue
                 ev_d, ev_m = str(cev.get("date") or ""), str(cev.get("member_id") or "gezin").casefold()
                 if min_d <= ev_d <= max_d and ev_m in wall_mids:
                     st_t = str(cev.get("start_time") or "")
-                    _add({"uid": cev.get("id"), "summary": cev.get("title"), "location": cev.get("note") or cev.get("location") or "", "start_iso": f"{ev_d}T{st_t}:00{tz_off}" if st_t else ev_d, "date": ev_d, "start_time": st_t, "end_time": cev.get("end_time") or "", "all_day": bool(cev.get("all_day", not st_t))}, "wall")
+                    start_iso = ev_d
+                    if st_t:
+                        try:
+                            wall_time = datetime.fromisoformat(f"{ev_d}T{st_t}").replace(tzinfo=now_local.tzinfo)
+                            if wall_time.utcoffset() != wall_time.replace(fold=1).utcoffset():
+                                continue
+                            start_iso = wall_time.isoformat()
+                        except ValueError:
+                            continue
+                    _add({"uid": cev.get("id"), "summary": cev.get("title"), "location": cev.get("note") or cev.get("location") or "", "start_iso": start_iso, "date": ev_d, "start_time": st_t, "end_time": cev.get("end_time") or "", "all_day": bool(cev.get("all_day", not st_t))}, "wall")
 
             ha_req = self._ha_calendar_req()
             if ha_req is not None:
@@ -303,7 +326,7 @@ class PersonalBriefingService:
                 for w_mem in wall_cfg.get("members") or []:
                     if isinstance(w_mem, Mapping):
                         ce, w_name = str(w_mem.get("calendar_entity") or "").strip().lower(), str(w_mem.get("name") or "").strip().casefold()
-                        if ce and (w_name in ({disp} if disp else set()) | {"gezin", "familie"} or role == "gezinshoofd") and ce not in cal_entities:
+                        if ce and (w_name in ({disp} if disp else set()) | {"gezin", "familie"} or (role == "gezinshoofd" and not personal_only)) and ce not in cal_entities:
                             cal_entities.append(ce)
                 if not cal_entities and ha_states:
                     cal_keys = tuple(k for k in (disp, "gezin", "family") if k)

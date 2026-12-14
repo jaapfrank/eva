@@ -14,6 +14,7 @@ from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.bootstrap.private_continuity import private_initiative_day_context, private_day_exchange_reply
 from eva.contracts.canonical_json import canonical_sha256, canonical_json_bytes
 from eva.contracts.timestamps import parse_utc_timestamp
+from eva.bootstrap.personal_day import REMINDER_ROLE, add_personal_day
 
 _LOG = logging.getLogger(__name__)
 _ROLE = "Gezinscontext"
@@ -144,7 +145,7 @@ def exchange_hash(item, reply):
 
 def with_family_context(runtime, turn, recent):
     """No network reads on the reply path. Only an authenticated personal channel."""
-    recent = tuple(m for m in recent if m.role not in (_ROLE, _SENT))
+    recent = tuple(m for m in recent if m.role not in (_ROLE, _SENT, REMINDER_ROLE))
     if (turn.audience.kind != "private_person" or turn.project_id is not None
             or not turn.conversation_id.startswith(("dashboard:", "telegram:"))):
         return recent
@@ -160,6 +161,7 @@ def with_family_context(runtime, turn, recent):
         prior = _previous(runtime, member, now, turn, facts, openings)
         if prior and not any(m.text == prior.text and m.occurred_at == prior.occurred_at for m in recent):
             recent = tuple(sorted((*recent, prior), key=lambda m: m.occurred_at))
+        recent = add_personal_day(runtime, member, turn, recent, facts, _local(now))
         facts["local_now"] = _local(now).isoformat()
         facts["first_in_recent_today"] = not any(
             _local(parse_utc_timestamp(m.occurred_at)).date() == _local(now).date() for m in recent)

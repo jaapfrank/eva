@@ -9,6 +9,7 @@ Connects `CalmEscalationRouter` + `PostgresProactiveFeedbackStore` to:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import logging
@@ -136,13 +137,20 @@ def resolve_active_member_telegram_chat_id(
         try:
             from eva.adapters.credentials.telegram_bindings import load_principal_bindings
 
-            for b in load_principal_bindings(telegram_bindings_file).bindings:
-                if b.principal_id == clean_pid and b.allowed_chat_ids:
-                    for cid in b.allowed_chat_ids:
-                        if _is_private_chat_id(cid):
-                            return True, str(cid).strip()
+            uid = member_row.get("telegram_user_id")
+            if type(uid) is not int or uid <= 0:
+                return False, None
+            matches = [b for b in load_principal_bindings(telegram_bindings_file).bindings
+                       if b.principal_id == clean_pid]
+            if (len(matches) != 1 or matches[0].telegram_user_id != uid
+                    or not matches[0].principal_binding_id
+                    or matches[0].principal_binding_id != member_row.get("principal_binding_id")
+                    or str(uid) not in matches[0].allowed_chat_ids):
+                return False, None
+            return True, str(uid)
         except Exception:
-            pass
+            # Never revive an old destination after removal or revocation.
+            return False, None
     uid = member_row.get("telegram_user_id")
     if isinstance(uid, int) and not isinstance(uid, bool) and uid > 0:
         return True, str(uid)
@@ -248,7 +256,7 @@ class CalmEscalationDispatcher:
             ),
         )
 
-    def _send_telegram(self, principal_id: str, title: str, body: str, decision: EscalationDecision) -> bool:
+    def _send_telegram(self, principal_id: str, title: str, body: str, decision: EscalationDecision, *, fire=None) -> bool:
         if self._proactive_delivery is None:
             return False
         active_member, chat_id = resolve_active_member_telegram_chat_id(
@@ -256,6 +264,10 @@ class CalmEscalationDispatcher:
         )
         if not active_member or not chat_id:
             return False
+        if fire:
+            from eva.bootstrap.personal_day import delivery_key
+            if decision.notification_id != delivery_key(fire, chat_id):
+                return False
         text = f"{title}\n{body}".strip() if title and title.lower() not in body.lower() else body
         buttons = [[{"text": a["label"], "callback_data": a["callback_data"]} for a in decision.actions]] if decision.actions else []
         return send_private_telegram(
@@ -285,11 +297,29 @@ class CalmEscalationDispatcher:
     ) -> tuple[EscalationDecision, bool]:
         now = env_override.now if env_override is not None else self._clock()
         env = env_override if env_override is not None else self.build_environment(request.principal_id, now)
+        if request.action_payload.get("private_reminder") is True:
+            # A member's reminders must never fall back to a shared card or speaker.
+            env = replace(env, channels=ChannelAvailability(has_telegram=env.channels.has_telegram,
+                                                            has_web_dashboard=False))
         decision = self.router.route(request, env)
         if decision.suppressed or decision.effective_tier == 0:
             return decision, False
         any_sent = False
         wall_written = False
+        if request.action_payload.get("private_reminder") is True:
+            from eva.application.calm_escalation import format_callback_data
+            from eva.bootstrap.personal_day import delivery_key
+            token = request.action_payload.get("private_fire")
+            if decision.channels != ("telegram",) or not token:
+                return decision, False
+            active, chat_id = resolve_active_member_telegram_chat_id(
+                request.principal_id, settings_dir=self._settings_dir,
+                telegram_bindings_file=self._telegram_bindings_file)
+            if not active or not chat_id:
+                return decision, False
+            key = delivery_key(token, chat_id)
+            decision = replace(decision, notification_id=key, actions=tuple(
+                {**a, "callback_data": format_callback_data(a["action"], key)} for a in decision.actions))
         for channel in decision.channels:
             if channel in ("wall_card", "web_card"):
                 if not wall_written:
@@ -297,7 +327,8 @@ class CalmEscalationDispatcher:
                     wall_written = sent_wall
                     any_sent = sent_wall or any_sent
             elif channel == "telegram":
-                any_sent = self._send_telegram(request.principal_id, request.title, request.body, decision) or any_sent
+                any_sent = self._send_telegram(request.principal_id, request.title, request.body, decision,
+                                               fire=request.action_payload.get("private_fire")) or any_sent
             elif channel == "pocket_push" and self._web_push_sender is not None:
                 try:
                     any_sent = bool(self._web_push_sender(request.principal_id, request.title, request.body, decision.notification_id)) or any_sent
