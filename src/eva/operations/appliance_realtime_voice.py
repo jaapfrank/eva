@@ -40,6 +40,7 @@ import xml.etree.ElementTree as ET
 
 from eva.application.guest_conversation import GUEST_INSTRUCTIONS, guest_session
 from eva.data_paths import model_provider_dir
+from eva.operations.realtime_dial import Dial, remaining, retire, send
 from eva.operations.voice_character import (
     CODEX_HANDOFF, PUBLIC_CODEX, VOICE_DIRECTION, profile_direction, public_voice,
 )
@@ -1233,6 +1234,8 @@ class _WarmCodexWorker:
     def wait_for_rpc_id(self, target_id: int, timeout_s: float = 10.0) -> dict[str, Any]:
         from queue import Empty
 
+        early_answer = None
+        terminal = False
         deadline = time.monotonic() + timeout_s
         while True:
             rem = deadline - time.monotonic()
@@ -1246,10 +1249,19 @@ class _WarmCodexWorker:
                 continue
             if msg is None:
                 raise RuntimeError("Codex realtime proces onverwacht gestopt")
+            if self.thread_id and (msg.get("params") or {}).get("threadId") == self.thread_id:
+                if msg.get("method") in ("thread/realtime/error", "thread/realtime/closed"):
+                    terminal = True
+                elif msg.get("method") == "thread/realtime/sdp":
+                    early_answer = msg
             if msg.get("id") == target_id:
+                if terminal:
+                    raise RuntimeError("ChatGPT Live sloot de verbinding tijdens het openen.")
                 if "error" in msg:
                     err_msg = (msg["error"] or {}).get("message") or "Realtime fout"
                     raise RuntimeError(str(err_msg))
+                if early_answer is not None:
+                    self.inbox.put(early_answer)
                 return dict(msg.get("result") or {})
 
     def is_usable(self, expected_token_sha: str) -> bool:
@@ -1652,7 +1664,7 @@ class RealtimeVoiceHub:
         return re.sub(r"[^a-zA-Z0-9_.-]+", "", str(raw or "").strip())[:64]
 
     def _register_codex_session(
-        self, session_id: str, worker: _WarmCodexWorker, *, client_id: str | None = None
+        self, session_id: str, worker: _WarmCodexWorker, *, client_id: str | None = None, defer_close: bool = False
     ) -> None:
         clean_cid = self._clean_client_id(client_id)
         retired: list[_CodexWebrtcProcessSession] = []
@@ -1694,7 +1706,10 @@ class RealtimeVoiceHub:
         finally:
             # Process exit can block; other calls must still be able to stop.
             for session in retired:
-                session.close()
+                if defer_close:
+                    retire(session)
+                else:
+                    session.close()
 
     def close_all(self) -> None:
         sessions_to_close: list[_CodexWebrtcProcessSession] = []
@@ -1751,6 +1766,7 @@ class RealtimeVoiceHub:
         *,
         codex_lease_path: Path,
         codex_fallback_auth_path: Path | None = None,
+        deadline: float | None = None,
     ) -> _WarmCodexWorker:
         codex_bin = shutil.which("codex") or "/usr/local/bin/codex"
         if not Path(codex_bin).is_file():
@@ -1816,9 +1832,10 @@ class RealtimeVoiceHub:
                 self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)[1] or account_id,
             ),
         )
+        deadline = deadline or time.monotonic() + 20.
         try:
             worker.seq += 1
-            worker.send_obj(
+            send(worker, deadline,
                 {
                     "id": worker.seq,
                     "method": "initialize",
@@ -1828,11 +1845,11 @@ class RealtimeVoiceHub:
                     },
                 }
             )
-            worker.wait_for_rpc_id(worker.seq, timeout_s=20.0)
-            worker.send_obj({"method": "initialized"})
+            worker.wait_for_rpc_id(worker.seq, timeout_s=remaining(deadline))
+            send(worker, deadline, {"method": "initialized"})
 
             worker.seq += 1
-            worker.send_obj(
+            send(worker, deadline,
                 {
                     "id": worker.seq,
                     "method": "account/login/start",
@@ -1843,7 +1860,7 @@ class RealtimeVoiceHub:
                     },
                 }
             )
-            worker.wait_for_rpc_id(worker.seq, timeout_s=20.0)
+            worker.wait_for_rpc_id(worker.seq, timeout_s=remaining(deadline))
 
             thread_params: dict[str, Any] = {
                 "ephemeral": True,
@@ -1861,14 +1878,14 @@ class RealtimeVoiceHub:
                 )
 
             worker.seq += 1
-            worker.send_obj(
+            send(worker, deadline,
                 {
                     "id": worker.seq,
                     "method": "thread/start",
                     "params": thread_params,
                 }
             )
-            th_res = worker.wait_for_rpc_id(worker.seq, timeout_s=20.0)
+            th_res = worker.wait_for_rpc_id(worker.seq, timeout_s=remaining(deadline))
             thread_id = str((th_res.get("thread") or {}).get("id") or "")
             if not thread_id:
                 raise RuntimeError("Kon geen realtime spraaksessie-thread openen")
@@ -2058,17 +2075,23 @@ class RealtimeVoiceHub:
             v3_instructions = build_codex_v3_eva_instructions(stage_snapshot)
             v3_voice = normalize_codex_v3_voice(safe_voice)
             v3_initial_items = build_codex_v3_dutch_initial_items(stage_snapshot)
-            return self._negotiate_codex_oauth_webrtc(
-                offer_sdp=offer_sdp,
-                requested_model=target_model,
-                voice=v3_voice,
-                instructions=v3_instructions,
-                initial_items=v3_initial_items,
-                session_update_payload=None,
-                codex_lease_path=codex_lease_path,
-                codex_fallback_auth_path=codex_fallback_auth_path,
-                client_id=client_id,
-            )
+            dial = Dial()
+            dial.start_lookup()
+            try:
+                return self._negotiate_codex_oauth_webrtc(
+                    dial=dial, offer_sdp=offer_sdp,
+                    requested_model=target_model,
+                    voice=v3_voice,
+                    instructions=v3_instructions,
+                    initial_items=v3_initial_items,
+                    session_update_payload=None,
+                    codex_lease_path=codex_lease_path,
+                    codex_fallback_auth_path=codex_fallback_auth_path,
+                    client_id=client_id,
+                )
+            except Exception:
+                dial.log()
+                raise
 
         raise RuntimeError(
             "Log eerst in met je ChatGPT-account (Stap 1) of zet een OpenAI API-sleutel in Eva's Kluis voor GPT Realtime 2.1."
@@ -2120,6 +2143,7 @@ class RealtimeVoiceHub:
     def _negotiate_codex_oauth_webrtc(
         self,
         *,
+        dial: Dial | None = None,
         offer_sdp: str,
         requested_model: str,
         voice: str,
@@ -2137,12 +2161,13 @@ class RealtimeVoiceHub:
 
         tok_sha = hashlib.sha256(f"{account_id}:{access_token}".encode("utf-8")).hexdigest()[:24]
 
-        t_start = time.monotonic()
+        dial = dial or Dial()
+        t_start = dial.started
         # Claim a pre-warmed standby worker immediately (~0.0s boot!), or wait briefly if one is already mid-boot
         worker: _WarmCodexWorker | None = None
         stale_workers: list[_WarmCodexWorker] = []
         with self._warm_cond:
-            wait_deadline = time.monotonic() + 7.5
+            wait_deadline = t_start + 0.35
             while True:
                 while self._standby_pool:
                     cand = self._standby_pool.pop(0)
@@ -2157,16 +2182,15 @@ class RealtimeVoiceHub:
                     break
                 self._warm_cond.wait(timeout=rem)
         for sw in stale_workers:
-            sw.close()
+            retire(sw)
 
         warm_hit = worker is not None
         if worker is None:
+            remaining(dial.deadline)
             worker = self._spawn_warm_codex_worker(
-                codex_lease_path=codex_lease_path,
+                codex_lease_path=codex_lease_path, deadline=dial.deadline,
                 codex_fallback_auth_path=codex_fallback_auth_path,
             )
-
-        from queue import Empty
 
         thread_id = worker.thread_id
         worker.set_capturing(True)
@@ -2175,6 +2199,7 @@ class RealtimeVoiceHub:
         session_id = f"rt_cdx_{secrets.token_hex(16)}"
 
         try:
+            dial.ready()
             # Try requested model (gpt-realtime-2.1 / gpt-realtime-2.1-mini) first, then ChatGPT's gpt-live-1-codex alias
             model_candidates = [requested_model]
             if "gpt-live-1-codex" not in model_candidates:
@@ -2183,7 +2208,6 @@ class RealtimeVoiceHub:
             answer_sdp = ""
             resolved_model = requested_model
             for cand_model in model_candidates:
-                worker.seq += 1
                 rt_start_params: dict[str, Any] = {
                     "threadId": thread_id,
                     "outputModality": "audio",
@@ -2199,55 +2223,21 @@ class RealtimeVoiceHub:
                 }
                 if initial_items:
                     rt_start_params["initialItems"] = initial_items
-                worker.send_obj(
-                    {
-                        "id": worker.seq,
-                        "method": "thread/realtime/start",
-                        "params": rt_start_params,
-                    }
-                )
-                try:
-                    worker.wait_for_rpc_id(worker.seq, timeout_s=8.0)
-                except RuntimeError:
-                    continue
-
-                deadline = time.monotonic() + 10.0
-                got_error = False
-                while time.monotonic() < deadline:
-                    rem = max(0.05, min(1.0, deadline - time.monotonic()))
-                    try:
-                        ev = worker.inbox.get(timeout=rem)
-                    except Empty:
-                        if worker.proc.poll() is not None:
-                            got_error = True
-                            break
-                        continue
-                    if ev is None:
-                        got_error = True
-                        break
-                    method = ev.get("method")
-                    params = ev.get("params") or {}
-                    if params.get("threadId") != thread_id:
-                        continue
-                    if method in {"thread/realtime/error", "thread/realtime/closed"}:
-                        got_error = True
-                        break
-                    if method == "thread/realtime/sdp" and isinstance(params.get("sdp"), str):
-                        answer_sdp = params["sdp"]
-                        resolved_model = cand_model
-                        break
-                if answer_sdp and not got_error:
+                answer_sdp = dial.answer(worker, rt_start_params)
+                if answer_sdp:
+                    resolved_model = cand_model
                     break
 
             if not answer_sdp:
                 raise RuntimeError(
-                    "ChatGPT Live WebRTC gaf geen SDP-antwoord. Zet eventueel in Koppelingen & Kluis een directe OpenAI of Gemini Live sleutel."
+                    "ChatGPT Live gaf geen verbindingsantwoord. Probeer het opnieuw zodra de verbinding terug is."
                 )
 
-            # Switch back to drain-only mode (worker's _reader_loop keeps answering auth refresh during the call!)
+            dial.phase = "admission"
+            remaining(dial.deadline)
             worker.set_capturing(False)
 
-            self._register_codex_session(session_id, worker, client_id=client_id)
+            self._register_codex_session(session_id, worker, client_id=client_id, defer_close=True)
 
             # Replenish at most 1 warm standby worker AFTER SDP answer is ready (avoids CPU contention during handshake)
             self.warm_standby_async(
@@ -2256,6 +2246,7 @@ class RealtimeVoiceHub:
                 target_count=self._ACTIVE_STANDBY_TARGET,
             )
 
+            remaining(dial.deadline)
             elapsed_ms = int((time.monotonic() - t_start) * 1000)
             print(
                 f"Eva realtime codex_v3 started model={resolved_model} voice={v3_voice} "
@@ -2276,6 +2267,10 @@ class RealtimeVoiceHub:
                 "session_update": session_update_payload,
             }
         except Exception:
+            with self._lock:
+                failed = self._codex_sessions.pop(session_id, None)
+                if failed is not None:
+                    failed.revoke_delegation()
             worker.close()
             raise
 

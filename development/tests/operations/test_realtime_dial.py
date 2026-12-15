@@ -1,0 +1,131 @@
+"""Exercise call admission with a fake Codex queue, without microphone or network."""
+from queue import SimpleQueue
+import socket
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from eva.operations import appliance_realtime_voice as voice, realtime_dial as net
+
+
+class Worker:
+    thread_id = "fixture"
+    seq = 0
+    bridge_lease = None
+    proc = SimpleNamespace(poll=lambda: None)
+    temp_dir = SimpleNamespace(cleanup=lambda: None)
+    wait_for_rpc_id = voice._WarmCodexWorker.wait_for_rpc_id
+
+    def __init__(self, events=()):
+        self.inbox = SimpleQueue()
+        self.events = events
+        self.closed = False
+
+    def set_capturing(self, _enable):
+        pass
+
+    def send_obj(self, call):
+        for event in self.events:
+            if event == "ack":
+                self.inbox.put({"id": call["id"], "result": {}})
+            else:
+                self.inbox.put({"method": "thread/realtime/" + event,
+                                "params": {"threadId": self.thread_id, "sdp": "v=0"}})
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.mark.parametrize("order", [("ack", "sdp"), ("sdp", "ack")])
+def test_early_answer_is_preserved_in_both_orders(order):
+    assert net.Dial().answer(Worker(order), {}) == "v=0"
+
+
+@pytest.mark.parametrize("event", ["closed", "error"])
+def test_terminal_before_ack_invalidates_early_answer(event):
+    assert not net.Dial().answer(Worker(["sdp", event, "ack"]), {})
+
+
+def test_temporary_dns_interruption_does_not_repeat_the_offer(monkeypatch):
+    lookups = []
+
+    def resolve(host, port, **_):
+        lookups.append((host, port))
+        if len(lookups) == 1:
+            raise socket.gaierror(socket.EAI_AGAIN, "temporary")
+        return [True]
+
+    monkeypatch.setattr(net.socket, "getaddrinfo", resolve)
+    dial = net.Dial()
+    dial.start_lookup()
+    dial.ready()
+    worker = Worker(["ack", "sdp"])
+    assert dial.answer(worker, {}) == "v=0"
+    assert lookups == [("chatgpt.com", 443)] * 2 and worker.seq == 1
+
+
+@pytest.fixture
+def call(tmp_path, monkeypatch):
+    hub = voice.RealtimeVoiceHub(tmp_path)
+    worker = Worker(["ack", "sdp"])
+    monkeypatch.setattr(hub, "_read_codex_tokens", lambda *_: ("fixture", "fixture"))
+    monkeypatch.setattr(hub, "_spawn_warm_codex_worker", lambda **_: worker)
+    monkeypatch.setattr(hub, "_ensure_reaper_unlocked", lambda: None)
+    monkeypatch.setattr(hub, "warm_standby_async", lambda *_, **kw: None)
+
+    def start():
+        return hub.negotiate_openai_or_codex_webrtc(
+            offer_sdp="v=0", model="gpt-realtime-2.1", voice="juniper", stage_snapshot={},
+            codex_lease_path=tmp_path / "synthetic", openai_api_key=None)
+
+    yield hub, worker, start
+    hub.close_all()
+
+
+def test_stalled_resolver_cannot_outlive_call_or_start_later(call, monkeypatch):
+    hub, worker, start = call
+    release = threading.Event()
+    monkeypatch.setattr(net, "DNS_SECONDS", .14)
+    monkeypatch.setattr(net.socket, "getaddrinfo", lambda *a, **k: [release.wait(3)])
+    then = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="internetadres"):
+            start()
+        assert time.monotonic() - then < 1
+        assert worker.seq == 0 and worker.closed and not hub._codex_sessions
+    finally:
+        release.set()
+
+
+def test_rejected_late_admission_cleans_up_just_this_session(call, monkeypatch):
+    hub, worker, start = call
+    monkeypatch.setattr(net.socket, "getaddrinfo", lambda *a, **k: [True])
+    def fail(*a, **k):
+        raise RuntimeError("standby unavailable")
+    monkeypatch.setattr(hub, "warm_standby_async", fail)
+    with pytest.raises(RuntimeError, match="standby unavailable"):
+        start()
+    assert not hub._codex_sessions and worker.closed
+
+
+def test_one_budget_for_start_and_answer(call, monkeypatch):
+    hub, worker, start = call
+    monkeypatch.setattr(net.socket, "getaddrinfo", lambda *a, **k: [True])
+    monkeypatch.setattr(net, "DIAL_SECONDS", .16)
+    worker.events = ["ack"]
+    then = time.monotonic()
+    with pytest.raises(TimeoutError):
+        start()
+    assert time.monotonic() - then < 1
+    assert worker.seq == 1 and worker.closed and not hub._codex_sessions
+
+
+def test_blocked_pipe_releases_on_deadline():
+    closed = threading.Event()
+    worker = SimpleNamespace(close=closed.set, send_obj=lambda _: closed.wait(3))
+    then = time.monotonic()
+    with pytest.raises(TimeoutError):
+        net.send(worker, then + .15, {})
+    assert closed.is_set() and time.monotonic() - then < 1
