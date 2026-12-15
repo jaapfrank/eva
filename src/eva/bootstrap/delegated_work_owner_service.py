@@ -443,14 +443,20 @@ class DelegatedWorkOwnerService:
                     self.validate_authority(turn)
                     if self.store.load(work_id, **self._owner) != previous:
                         raise DelegatedWorkConflict('work changed during host rejection reconciliation')
+            if (operation == "resume" and previous.state == "stopped"
+                    and admission_time is None and not corrected_stop_resume):
+                from eva.bootstrap.verified_read_resume import reconcile_stopped_reads
+                reconciliation = reconcile_stopped_reads(self, previous)
+                if reconciliation is not None:
+                    self.validate_authority(turn)
+                    if self.store.load(work_id, **self._owner) != previous:
+                        raise DelegatedWorkConflict("work changed during read verification")
             if reconciliation is None:
                 return {**response, "status": "not_resumable", "created": False,
                         "prior_outcome_unknown": True, "previous": self._view(previous, turn=turn),
                         "work": None if existing is None else self._view(existing, turn=turn),
-                        "guidance": ("De eerdere uitvoering heeft een onzekere uitkomst. "
-                            "Controleer eerst wat werkelijk is gebeurd; dit verzoek start "
-                            "geen nieuwe poging. Een eerdere hervatting is beschikbaar in "
-                            "het werkoverzicht." if existing is not None else
+                        "guidance": ("Er is al een hervatting. Bekijk de voortgang van die opdracht. "
+                            "De eerdere uitvoering heeft een onzekere uitkomst. Er is geen extra poging gestart." if existing is not None else
                             "De eerdere uitvoering heeft een onzekere uitkomst. Controleer "
                             "eerst wat werkelijk is gebeurd; dit verzoek start geen nieuwe poging.")}
         from eva.bootstrap.scheduled_admission import scheduled_creation_time
@@ -508,7 +514,11 @@ class DelegatedWorkOwnerService:
                     or (previous.state == "stopped" and previous.call_id is not None
                         and (corrected_stop or previous.usage is None or previous.usage.measurement != "measured"
                              or previous.usage.completed_model_responses != 1)))),
-                "guidance": "Een nieuwe begrensde poging; de eerdere call en het eerdere verbruik blijven bewaard."}
+                "guidance": ("Gebruik de voortgang van de bestaande hervatting. Er is geen extra poging gestart."
+                             if admission.disposition == "already_present" else
+                             "Ga verder met de gecontroleerde leesresultaten van vóór de stop. Controleer of ze nog actueel zijn."
+                             if reconciliation and reconciliation.get("kind") == "verified_reads_before_stop" else
+                             "Een nieuwe begrensde poging. De eerdere uitvoering en het verbruik blijven bewaard.")}
 
     def _initiative_store(self, turn: ConversationTurn):
         from eva.adapters.postgres.owner_initiatives import PostgresOwnerInitiatives

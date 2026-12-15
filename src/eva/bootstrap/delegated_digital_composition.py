@@ -38,7 +38,7 @@ _EXECUTION_SOURCES = (
     "bootstrap/household_digital_work.py",
     "bootstrap/household_work.py",
     "bootstrap/delegated_work_result_reader.py",
-    "bootstrap/delegated_work_owner_service.py",
+    "bootstrap/delegated_work_owner_service.py", "bootstrap/verified_read_resume.py",
     "adapters/postgres/delegated_work_actions.py",
     "bootstrap/delegated_digital_runner.py", "bootstrap/native_initiative_work.py",
     "adapters/model/programming_history.py",
