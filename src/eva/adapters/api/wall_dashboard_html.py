@@ -1077,7 +1077,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (passive) passiveSnapshotPending = true;
     try {
       const snapQs = activeBoardQuery ? `?bord=${encodeURIComponent(activeBoardQuery)}` : '';
-      const res = await fetch('/internal/v1/appliance/wall-dashboard/snapshot' + snapQs, { credentials: 'same-origin' });
+      const res = await fetch('/internal/v1/appliance/wall-dashboard/snapshot' + snapQs, { credentials: 'same-origin', headers: wakeNodes?.wakeHeaders?.() });
       if (res.status === 401) {
         location.replace('/pair?kiosk=1');
         return;

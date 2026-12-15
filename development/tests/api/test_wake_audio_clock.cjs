@@ -785,7 +785,7 @@ test('a late stop during display overflow never releases the microphone', async 
 
 // Wall firmware runs one WebView microphone. Exercise real PCM transfers (including
 // detachment) with a controllable recognizer so scheduling is deterministic in CI.
-async function wallDetector() {
+async function wallDetector(sampleRate = 16000) {
   const window = {EvaDisplayNative:{}};
   const calls = [], queue = [], status = [], openings = [];
   let worker, session, generation = 1, accept = true, stopped = false;
@@ -818,15 +818,15 @@ async function wallDetector() {
       cap.prepare('display_fixture', signal.signal, cap.prefix);
     }
   });
-  const ctx = {sampleRate:16000,createGain:graphNode,createMediaStreamSource:graphNode,
+  const ctx = {sampleRate,state:"running",createGain:graphNode,createMediaStreamSource:graphNode,
     createBiquadFilter:graphNode,createScriptProcessor:graphNode};
   const graph = await window.createEvaWakeSentinel({ctx, stream:{},legacyProcessor:true,...verifier});
+  const block = pcm => graph.proc.onaudioprocess({inputBuffer:{getChannelData:()=>pcm}});
   return {
-    calls,queue,status,openings,signal,
+    calls,queue,status,openings,signal,block,ctx,headers:graph.wakeHeaders,
     ready() { worker.onmessage({data:{ready:true}}); },
     feed(count, level) {
-      const pcm = new Float32Array(count*320).fill(level);
-      graph.proc.onaudioprocess({inputBuffer:{getChannelData:()=>pcm}});
+      block(new Float32Array(count*320).fill(level));
     },
     async answer(detected) {
       const {id} = queue.shift();
@@ -839,6 +839,55 @@ async function wallDetector() {
   };
 }
 
+test('local readiness needs a working detector, running clock and fresh microphone frame', async () => {
+  const f = await wallDetector();
+  const header = () => f.headers()['X-Eva-Wall-Wake'];
+  f.ready();
+  assert.equal(header(), undefined);
+  f.feed(2, 0);
+  assert.equal(header(), 'onset-v2');
+  f.ctx.state = 'suspended';
+  assert.equal(header(), undefined);
+  f.ctx.state = 'running';
+  f.close();
+  assert.equal(header(), undefined);
+  assert.equal(f.calls.length, 0);
+});
+
+for (const rate of [16000, 44100, 48000]) {
+  test('soft greeting stays local before the normal 80 ms lead at ' + rate, async t => {
+    for (const phase of [0, 7, 19]) {
+      const f = await wallDetector(rate), io = openingAudio();
+      t.after(f.close);
+      f.ready();
+      const ms = n => Math.round(n * rate / 1000);
+      const input = new Float32Array(Math.ceil(ms(2800) / 2048) * 2048);
+      // A quiet onset below the gate, a louder name and a distinct 240 ms question.
+      input.fill(.008, ms(1000 + phase), ms(1060 + phase));
+      input.fill(.009, ms(1060 + phase), ms(1180 + phase));
+      input.fill(.04, ms(1180 + phase), ms(2200));
+      input.fill(.08, ms(2200), ms(2440));
+      for (let i = 0; i < input.length; i += 2048) f.block(input.subarray(i, i + 2048));
+
+      const {pcm, offset} = f.queue[0];
+      assert.ok(offset > 0 && pcm.subarray(0, offset).includes(262), 'missing quiet onset');
+      assert.equal(pcm[offset], 294);
+      assert.equal(f.calls.length, 0);
+      await f.answer(true);
+      assert.deepEqual(f.calls.map(c => c.url.split('/').pop()), ['local-wake']);
+      assert.deepEqual(f.calls[0].bytes, Buffer.from(pcm.slice(offset).buffer));
+      assert.ok(await f.openings[0].forward(io.sender, io.mic, io.ctx, f.signal.signal));
+      assert.equal(io.buffers.length, 1);
+      const sent = Int16Array.from(io.buffers[0], x => x * 32768);
+      assert.deepEqual(sent.slice(0, pcm.length - offset), pcm.subarray(offset));
+      // Fractional 44.1 kHz boundaries can mix one sample at the .009/.04 transition.
+      assert.ok(Math.abs(sent.filter(x => x === 1310).length - (1020 - phase) * 16) <= 1);
+      assert.equal(sent.filter(x => x === 2621).length, 12 * 320);
+      assert.equal(f.calls.length, 1);
+    }
+  });
+}
+
 for (const early of [true,false]) {
   test('local wall wake keeps all samples through loading, delayed inference and setup, early='+early, async () => {
     const f = await wallDetector();
@@ -849,6 +898,7 @@ for (const early of [true,false]) {
     assert.equal(f.queue.length,0);
     f.ready();
     assert.equal(f.queue.length,1);
+    const {offset} = f.queue[0];
     assert.equal(f.queue[0].pcm[4*320],3276);
     f.feed(21,.20);
     assert.equal(f.calls.length,0);
@@ -868,6 +918,7 @@ for (const early of [true,false]) {
     const data=f.calls[1].bytes;
     assert.ok(data.subarray(0,f.calls[0].bytes.length).equals(f.calls[0].bytes));
     const samples=new Int16Array(data.buffer,data.byteOffset,data.length/2);
+    assert.equal(offset,0);
     assert.equal(samples.filter(n=>n>0).length,95*320);
     assert.deepEqual([4,50,71].map(n=>samples[n*320]),[3276,6553,4915]);
     assert.deepEqual(f.status,['ready']);

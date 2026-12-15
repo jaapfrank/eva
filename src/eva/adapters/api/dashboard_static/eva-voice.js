@@ -53,6 +53,7 @@
 
     let inSpeech = false, localComplete = false;
     let speechChunks = [], leadFrames = 0, prefixChecked = false;
+    let quiet, lastFrame = 0;
     let speechSamples = 0, speechActiveMs = 0, silenceMs = 0;
     let noiseFloor = 0.008, softStart = false, firstPeak = 0, trough = 0, varied = false;
     const ring = [];
@@ -86,8 +87,29 @@
     function resetCandidate() {
       inSpeech = softStart = varied = false;
       speechChunks = [];
+      quiet = undefined;
       speechSamples = speechActiveMs = silenceMs = 0;
       clearRing();
+    }
+
+    // A soft "hé" may precede the louder syllable that opens the gate.
+    // Keep an earlier onset only for a local retry, never for the sender.
+    function quietLead() {
+      const first = leadFrames - 4;
+      if (first < 2) return;
+      const floor = Math.max(0.0015, noiseFloor * 1.5) * 32768;
+      let start = leadFrames, gap = 0, voiced = 0;
+      for (let i = leadFrames - 1; i >= Math.max(0, leadFrames - 12); i--) {
+        let sum = 0;
+        for (const sample of speechChunks[i]) sum += sample * sample;
+        if (sum > floor * floor * speechChunks[i].length) {
+          gap = 0;
+          voiced++;
+          start = i;
+        } else if (++gap > 3) break;
+      }
+      if (voiced >= 3 && start < first)
+        return speechChunks.slice(Math.max(0, start - 2), first);
     }
 
     function handleFrame(pcm16, rms, frameMs) {
@@ -98,6 +120,7 @@
         resetCandidate();
         return;
       }
+      if (opts.localDisplay) lastFrame = Date.now();
       if (!inSpeech) noiseFloor = noiseFloor * 0.985 + Math.min(rms, 0.06) * 0.015;
       // In a quiet room the display can hear a soft opening. Require a second
       // rise after a dip before sending it to the local keyword detector.
@@ -128,6 +151,7 @@
           prefixChecked = localComplete = false;
           leadFrames = pre.chunks.length;
           speechChunks = pre.chunks;
+          if (opts.localDisplay) quiet = quietLead();
           speechSamples = pre.total;
           onSpeechState('speech');
         }
@@ -152,8 +176,8 @@
           prefixChecked = true;
           localComplete = count >= 65;
           const speech = speechChunks.slice(Math.max(0, leadFrames - 4));
-          if (localComplete) opts.onUtterance('', PCM_RATE, speech);
-          else opts.onPrefix('', PCM_RATE, speech);
+          if (localComplete) opts.onUtterance('', PCM_RATE, speech, quiet);
+          else opts.onPrefix('', PCM_RATE, speech, quiet);
         }
       } else if (display && opts.onPrefix && !prefixChecked && varied && !silenceMs &&
           speechChunks.length - leadFrames >= 52 && speechActiveMs >= 380) {
@@ -169,14 +193,14 @@
       const endSilence = opts.localDisplay ? (speechActiveMs < 160 ? 160 : 240)
         : display && speechSamples - leadFrames * 320 - silenceMs * 16 <= 20800 ? 480 : SILENCE_CUTOFF_MS;
       if (silenceMs >= endSilence || speechSamples >= MAX_UTTERANCE_SAMPLES) {
-        const captured = speechChunks, lastSpeech = captured.length - silenceMs / FRAME_MS;
+        const captured = speechChunks, quietLeadIn = quiet, lastSpeech = captured.length - silenceMs / FRAME_MS;
         const total = speechSamples;
         const check = varied && total >= MIN_UTTERANCE_SAMPLES && speechActiveMs >= 160;
         resetCandidate();
         if (opts.localDisplay) {
           if (check && !localComplete) {
             onSpeechState('checking');
-            onUtterance('', PCM_RATE, captured.slice(Math.max(0, leadFrames - 4)));
+            onUtterance('', PCM_RATE, captured.slice(Math.max(0, leadFrames - 4)), quietLeadIn);
           } else onSpeechState('idle');
         } else if (check) {
           onSpeechState('checking');
@@ -247,7 +271,16 @@
     procNode.connect(zeroGain);
     zeroGain.connect(ctx.destination);
     opts.startDetector?.();
-    return { src, filter, proc: procNode, zeroGain, closeDetector: opts.closeDetector };
+    return {
+      src, filter, proc: procNode, zeroGain, closeDetector: opts.closeDetector,
+      // Piggyback on the paired dashboard refresh. No audio, levels or
+      // device identifier. A loaded worker alone does not prove a running mic.
+      wakeHeaders() {
+        if (!opts.detectorReady?.() || ctx.state !== 'running' ||
+            !lastFrame || Date.now() - lastFrame > 2500) return {};
+        return {'X-Eva-Wall-Wake': 'onset-v2'};
+      }
+    };
   };
 
   window.evaOpenWallMicrophone = async function () {
@@ -306,8 +339,8 @@
     }
     function send() {
       if (!ready || !request) return;
-      const {id, pcm} = request;
-      try { worker.postMessage({id, pcm}, [pcm.buffer]); }
+      const {id, pcm, offset} = request;
+      try { worker.postMessage({id, pcm, offset}, [pcm.buffer]); }
       catch (_) { offline(); }
     }
     function start() {
@@ -331,16 +364,19 @@
     return {
       start,
       close() { closed = true; stop(); },
-      check(frames) {
+      ready: () => ready && !closed,
+      check(frames, quiet) {
         if (!worker || request) return Promise.resolve(false);
         // Transfer a private copy. The original, including every sample following
         // the name, belongs to the opening buffer until the connection is ready.
-        const pcm = new Int16Array(Math.min(20560, frames.length * 320));
+        const offset = (quiet?.length || 0) * 320;
+        const pcm = new Int16Array(offset + Math.min(20560, frames.length * 320));
+        if (offset) frames = quiet.concat(frames);
         for (let i = 0; i * 320 < pcm.length; i++) {
           pcm.set(frames[i].subarray(0, pcm.length - i * 320), i * 320);
         }
         return new Promise(resolve => {
-          request = {id: ++serial, pcm, resolve, deadline:setTimeout(offline, ready ? 1500 : 5000)};
+          request = {id: ++serial, pcm, offset, resolve, deadline:setTimeout(offline, ready ? 1500 : 5000)};
           send();
         });
       }
@@ -377,7 +413,7 @@
       const deadline = setTimeout(() => controller.abort(), 6500);
       try {
         if (local) {
-          if (await local.check(clip.speech) && !controller.signal.aborted && valid(clip)) {
+          if (await local.check(clip.speech, clip.quiet) && !controller.signal.aborted && valid(clip)) {
             clip.tail.localWake = true;
             clip.tail.prefix = true;
             clip.tail.prepend(clip.speech);
@@ -431,6 +467,7 @@
     return {
       localDisplay: Boolean(local),
       startDetector: local?.start,
+      detectorReady: local?.ready,
       closeDetector: () => local?.close(),
       isPaused() {
         if (opts.current() && (opts.session()?.postWakeCap || opts.session()?.speakerMon?.feed)) return false;
@@ -454,12 +491,12 @@
         following?.tail.push(frame, rms, tailFloor);
         return false;
       },
-      onPrefix(b64, sr, speech) {
+      onPrefix(b64, sr, speech, quiet) {
         if (!prefixEnabled || checking || pending || blocked() || tap) return;
-        runCheck({ b64, sr, speech, prefix:true, generation:opts.generation(), tail:window.createEvaWakeTail() });
+        runCheck({ b64, sr, speech, quiet, prefix:true, generation:opts.generation(), tail:window.createEvaWakeTail() });
       },
-      onUtterance(b64, sr, speech) {
-        const clip = { b64, sr, speech, generation: opts.generation(), tail: window.createEvaWakeTail() };
+      onUtterance(b64, sr, speech, quiet) {
+        const clip = { b64, sr, speech, quiet, generation: opts.generation(), tail: window.createEvaWakeTail() };
         // A slow speculative check must still be followed by its full clip.
         // Keep only one more candidate in case the next phrase is a new wake.
         if (!checking) runCheck(clip);

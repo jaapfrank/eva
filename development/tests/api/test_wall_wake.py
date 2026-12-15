@@ -138,3 +138,20 @@ def test_wall_local_handoff_status_only_accepts_boolean_flags():
     status = {"reason": "idle", "local_wake": True, "opening_sent": False}
     assert _wall_call_health(status) == "reason=idle local_wake=1 opening_sent=0"
     assert _wall_call_health(dict(status, opening_sent="private", local_wake=1)) == "reason=idle"
+
+
+def test_paired_snapshot_reports_local_detector_once_without_client_data(display, capsys):
+    client, service = display
+    service.wall_dashboard_snapshot = Mock(return_value={})
+    path = "/internal/v1/appliance/wall-dashboard/snapshot"
+    flag = {"X-Eva-Wall-Wake": "onset-v2"}
+    agent = {"User-Agent": "EvaUnifiDisplay/2.3.1 example-private"}
+    marker = "Eva UniFi local wake onset-v2 ready with input"
+    assert client.get(path, headers=flag).status_code == 200
+    assert client.get(path, headers=agent).status_code == 200
+    assert marker not in capsys.readouterr().out
+    for _ in range(2):
+        assert client.get(path, headers={**agent, **flag}).status_code == 200
+    report = capsys.readouterr().out
+    assert report.count(marker) == 1
+    assert "example-private" not in report

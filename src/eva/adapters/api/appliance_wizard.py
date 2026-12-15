@@ -30,7 +30,7 @@ from eva.adapters.api.immersive_stage_html import (
     MEMBER_WELCOME_HTML,
 )
 from eva.adapters.api.wall_dashboard_html import WALL_DASHBOARD_HTML
-from eva.adapters.api.wall_wake import install_wall_wake
+from eva.adapters.api.wall_wake import install_wall_wake, notice_local_wake
 from eva.application.appliance_setup import DASHBOARD_DOCUMENT_PATHS, ApplianceSetupPort
 from eva.application.pocket_browser import PocketBrowserPort, PocketBrowserRejected
 
@@ -2443,6 +2443,7 @@ def create_appliance_wizard_app(
     @app.get("/internal/v1/appliance/wall-dashboard/snapshot")
     async def get_wall_dashboard_snapshot(request: Request) -> JSONResponse:
         _require_session(request)
+        notice_local_wake(request)
         bord = request.query_params.get("bord")
         return await _acall(service.wall_dashboard_snapshot, **({"board_slug": bord} if bord else {}))
 

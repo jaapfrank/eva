@@ -14,6 +14,17 @@ _MAX_PCM_BYTES = 64_000
 _MAX_BODY = 4 * ((_MAX_PCM_BYTES + 2) // 3) + 256
 
 
+def notice_local_wake(request: Request) -> None:
+    """One bounded diagnostic per app boot, after pairing. Never used for access."""
+    if request.headers.get("x-eva-wall-wake") != "onset-v2":
+        return
+    if "EvaUnifiDisplay/" not in request.headers.get("user-agent", ""):
+        return
+    if not getattr(request.app.state, "local_wake_seen", False):
+        request.app.state.local_wake_seen = True
+        print("Eva UniFi local wake onset-v2 ready with input", flush=True)
+
+
 async def _read_local_wake(request: Request) -> tuple[str, str]:
     if not request.headers.get("origin") or request.headers.get("sec-fetch-site", "same-origin") != "same-origin":
         raise HTTPException(403, "herkomst geweigerd")
