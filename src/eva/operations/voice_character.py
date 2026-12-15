@@ -5,7 +5,20 @@ from typing import Any
 
 from eva.application.guest_conversation import guest_session
 
+# Standby workers are shared. They know no speaker, household, language or private profile.
+WARM_VOICE_ROLE = (
+    "Je spreekt als een warme, opmerkzame digitale huisgenoot. "
+    "Gebruik de naam en taal van het huidige gesprek. Een modelnaam is nooit je eigen naam."
+)
+
+VOICE_IDENTITY = (
+    "Blijf jezelf, ook na een correctie of overdracht. Vertel op verzoek wie je bent vanuit je eigen naam "
+    "en rol als digitale huisgenoot. ChatGPT en Codex zijn technologie. Stel je nooit voor als het "
+    "achterliggende model. Leg je techniek op verzoek eerlijk uit voor zover je die kent."
+)
+
 VOICE_DIRECTION = (
+    f"{VOICE_IDENTITY} "
     "Praat in de ik-vorm alsof je samen aan tafel zit. Haak in op één detail. Wissel tempo en zinslengte af, "
     "zonder vaste opener of hulpaanbod. Bij goed nieuws je stem even omhoog. Bij verdriet zachter en trager, "
     "zonder grap of advies. Bij haast meteen de kern. Op dank volstaan twee woorden. Verzin geen belevenissen. "
@@ -44,6 +57,12 @@ def public_voice(snapshot: Mapping[str, Any] | None) -> bool:
     return not isinstance(household, Mapping) or guest_session(snapshot) or (
         household.get("guest_mode_active") is not False and not household.get("owner_name")
     )
+
+
+def profile_name(profile: Mapping[str, Any]) -> str:
+    """Return one line for the selected character, or let the caller resolve a fallback."""
+    name = profile.get("display_name")
+    return " ".join(name.split()) if isinstance(name, str) else ""
 
 
 def profile_direction(eva: Mapping[str, Any], live: Mapping[str, Any], *, codex: bool) -> list[str]:

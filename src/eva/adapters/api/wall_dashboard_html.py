@@ -1898,8 +1898,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if ($('eva-speaker-pill')) { $('eva-speaker-pill').hidden = true; $('eva-speaker-pill').textContent = ''; }
     $('eva-voice-status').textContent = statusText || (
       wakeEnabled
-        ? '👂 Lokale "Hé Eva" waker actief · tik op 🎙️ voor ChatGPT Live'
-        : 'Tik op 🎙️ voor direct ChatGPT Live gesprek'
+        ? '👂 Zeg “Hé Eva” of tik op 🎙️ om te praten'
+        : 'Tik op 🎙️ om met Eva te praten'
     );
     if (voiceBridge) voiceBridge.pushState();
     if (wakeEnabled && !wakeCtx && !wakeStarting) {
@@ -1937,7 +1937,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (sharedWake) wakeGeneration++;
     else stopWakeWordSentinel();
     $('eva-orb-btn').classList.add('active');
-    $('eva-voice-status').textContent = '🟢 Verbinden met ChatGPT Live…';
+    $('eva-voice-status').textContent = '🟢 Verbinden met Eva…';
     if (wakeTail) $('eva-voice-status').textContent = '🎙️ Ik luister…';
     else if (wokenByVoice) playWakeChime('wake');
 
@@ -2068,7 +2068,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           }
         }, 4500);
       } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        stopWallLiveCall('Verbinding met ChatGPT Live verbroken.', {reason:'peer'});
+        stopWallLiveCall('Verbinding met Eva verbroken.', {reason:'peer'});
       }
     };
 
@@ -2269,7 +2269,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
                 evaSpeaking = false;
                 touchWallLiveActivity();
                 if (!sess.delegationRunning) {
-                  $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt 30s na stilte)';
+                  $('eva-voice-status').textContent = '🟢 Eva luistert · stopt na 30 seconden stilte';
                 }
               }
             }, 1400);
@@ -2313,7 +2313,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         sess.inFlightAssistantTurn = false; sess.awaitingAssistantReply = false; sess.hasAssistantSpoken = true;
         sess.speakerPauseUntilMs = Date.now() + 900; evaSpeaking = false;
         touchWallLiveActivity();
-        $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt 30s na stilte)';
+        $('eva-voice-status').textContent = '🟢 Eva luistert · stopt na 30 seconden stilte';
       } else if (t === 'response.function_call_arguments.done') {
         if (!sess.ready) return;
         const callId = ev.call_id || '';
@@ -2379,7 +2379,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     };
 
     sess.connectTimer = setTimeout(() => {
-      if (wallLiveSession === sess) stopWallLiveCall('ChatGPT Live verbinding duurde te lang — tik op 🎙️ om opnieuw te proberen.', {reason:'dial'});
+      if (wallLiveSession === sess) stopWallLiveCall('Verbinden met Eva duurde te lang. Tik op 🎙️ om opnieuw te proberen.', {reason:'dial'});
     }, 10500);
     try {
       const rtCfg = (snapshot && snapshot.realtime_voice) || {};
@@ -2406,7 +2406,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         return;
       }
       if (!neg.ok) {
-        stopWallLiveCall('Kon ChatGPT Live niet openen: ' + (data.detail || neg.status));
+        stopWallLiveCall('Geen verbinding met Eva. ' + (data.detail || neg.status));
         return;
       }
       sess.sessionId = data.session_id || null;
@@ -2432,7 +2432,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }
       }, 500);
     } catch (err) {
-      if (wallLiveSession === sess) stopWallLiveCall('ChatGPT Live fout: ' + ((err && err.message) || 'verbinding mislukt'), {reason:'setup'});
+      if (wallLiveSession === sess) stopWallLiveCall('Het gesprek met Eva is onderbroken. ' + ((err && err.message) || 'verbinding mislukt'), {reason:'setup'});
     }
   }
 

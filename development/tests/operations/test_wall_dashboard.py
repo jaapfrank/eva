@@ -265,6 +265,12 @@ def test_wall_dashboard_api_routes_and_kiosk_default_toggle(tmp_path: Path) -> N
     assert len(mcp_res["wandscherm"]["custom_events"]) == 1
 
 
+def test_wall_status_identifies_the_conversation_partner() -> None:
+    assert "Verbinden met Eva" in WALL_DASHBOARD_HTML
+    assert "Eva luistert" in WALL_DASHBOARD_HTML
+    assert "ChatGPT Live luistert" not in WALL_DASHBOARD_HTML
+
+
 def test_wall_dashboard_html_has_balanced_script_and_no_private_data() -> None:
     assert "<script>" in WALL_DASHBOARD_HTML and "</script>" in WALL_DASHBOARD_HTML
     assert "10.0.20." not in WALL_DASHBOARD_HTML

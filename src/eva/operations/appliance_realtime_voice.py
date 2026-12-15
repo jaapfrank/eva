@@ -42,7 +42,8 @@ from eva.application.guest_conversation import GUEST_INSTRUCTIONS, guest_session
 from eva.data_paths import model_provider_dir
 from eva.operations.realtime_dial import Dial, remaining, retire, send
 from eva.operations.voice_character import (
-    CODEX_HANDOFF, PUBLIC_CODEX, VOICE_DIRECTION, profile_direction, public_voice,
+    CODEX_HANDOFF, PUBLIC_CODEX, VOICE_DIRECTION, VOICE_IDENTITY, WARM_VOICE_ROLE,
+    profile_direction, profile_name, public_voice,
 )
 
 
@@ -561,25 +562,22 @@ def _snapshot_language(stage_snapshot: Mapping[str, Any] | None) -> LanguageProf
 def build_codex_v3_dutch_initial_items(stage_snapshot: Mapping[str, Any] | None = None) -> list[dict[str, str]]:
     """Anchor Codex `v3` Frameless Bidi sessions in the configured household language before live audio starts."""
     lang = _snapshot_language(stage_snapshot)
-    if public_voice(stage_snapshot):
-        return [{"role": "developer", "text": lang.lock_top}]
-    hh = (stage_snapshot or {}).get("household") or {}
-    owner_name = str(hh.get("owner_name") or "").strip()
+    snap = stage_snapshot or {}
+    name, owner_name = "Eva", ""
+    if not public_voice(snap):
+        name = profile_name(snap.get("eva") or {}) or profile_name(_load_live_character_voice_fallback()) or "Eva"
+        owner_name = str((snap.get("household") or {}).get("owner_name") or "").strip()
+    developer = {
+        "role": "developer",
+        "text": (f"{lang.lock_top}\nJe bent {name}, een warme, opmerkzame digitale huisgenoot. "
+                 f"Spreek in de ik-vorm en haak in op wat de ander vertelt. {VOICE_IDENTITY}"),
+    }
     if not owner_name:
-        return [{"role": "developer", "text": lang.lock_top}]
+        return [developer]
     return [
-        {
-            "role": "developer",
-            "text": lang.lock_top,
-        },
-        {
-            "role": "user",
-            "text": lang.primer_user,
-        },
-        {
-            "role": "assistant",
-            "text": lang.primer_assistant_tpl.format(owner=owner_name),
-        },
+        developer,
+        {"role": "user", "text": lang.primer_user.replace("Eva", name, 1)},
+        {"role": "assistant", "text": lang.primer_assistant_tpl.format(owner=owner_name)},
     ]
 
 
@@ -630,7 +628,7 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     sh = (stage_snapshot.get("channels") or {}).get("smart_home") or {}
     integ = stage_snapshot.get("integrations") or {}
 
-    eva_name = str(eva.get("display_name") or live_char.get("display_name") or "Eva")
+    eva_name = profile_name(eva) or profile_name(live_char) or "Eva"
     owner_name = str(hh.get("owner_name") or "de eigenaar")
     family = [str(x) for x in (hh.get("family_members") or []) if str(x).strip()]
     fam_str = f" en {', '.join(family)}" if family else ""
@@ -721,7 +719,7 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     eva = dict(stage_snapshot.get("eva") or {})
     live_char = _load_live_character_voice_fallback()
     hh = stage_snapshot.get("household") or {}
-    eva_name = str(eva.get("display_name") or live_char.get("display_name") or "Eva")
+    eva_name = profile_name(eva) or profile_name(live_char) or "Eva"
     owner_name = str(hh.get("owner_name") or "de eigenaar")
     family = [str(x) for x in (hh.get("family_members") or []) if str(x).strip()]
     fam_str = f" en {', '.join(family)}" if family else ""
@@ -1869,12 +1867,13 @@ class RealtimeVoiceHub:
                 "sandbox": "read-only",
                 "environments": [],
                 "dynamicTools": [],
+                "baseInstructions": WARM_VOICE_ROLE,
             }
             if self._delegation_bridge is not None:
                 thread_params["model"] = "gpt-6.1-sol"
                 thread_params["modelProvider"] = "eva_voice"
-                thread_params["baseInstructions"] = (
-                    "Eva voert alle redenering en acties uit via de lokale Nederlandse provider. Gebruik geen ingebouwde tools."
+                thread_params["baseInstructions"] += (
+                    " Laat alle redenering en acties via de lokale Nederlandse provider lopen. Gebruik geen ingebouwde tools."
                 )
 
             worker.seq += 1

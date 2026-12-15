@@ -84,6 +84,35 @@ def call(tmp_path, monkeypatch):
     hub.close_all()
 
 
+@pytest.mark.parametrize("warm", [False, True])
+def test_actual_codex_start_sends_public_identity_in_both_channels(call, monkeypatch, warm):
+    hub, worker, start = call
+    sent = []
+    send = worker.send_obj
+
+    def capture(message):
+        sent.append(message)
+        send(message)
+
+    monkeypatch.setattr(worker, "send_obj", capture)
+    monkeypatch.setattr(net.socket, "getaddrinfo", lambda *_, **kw: [True])
+    if warm:
+        monkeypatch.setattr(worker, "is_usable", lambda _: True, raising=False)
+        hub._standby_pool.append(worker)
+        monkeypatch.setattr(hub, "_spawn_warm_codex_worker", lambda **_: pytest.fail("lost warm worker"))
+    assert start()["protocol"] == "codex_v3"
+    assert [message["method"] for message in sent] == ["thread/realtime/start"]
+    params = sent[0]["params"]
+    assert params["includeStartupContext"] is False
+    assert [item["role"] for item in params["initialItems"]] == ["developer"]
+    for text in (params["initialItems"][0]["text"], params["prompt"]):
+        assert text.startswith("HARD VERPLICHTE TAALREGEL:")
+        assert "Je bent Eva" in text and "digitale huisgenoot" in text
+        assert "ik-vorm" in text and "ChatGPT en Codex zijn technologie" in text
+        assert "Stel je nooit voor als het achterliggende model" in text
+        assert "eerlijk" in text and "techniek" in text
+
+
 def test_stalled_resolver_cannot_outlive_call_or_start_later(call, monkeypatch):
     hub, worker, start = call
     release = threading.Event()

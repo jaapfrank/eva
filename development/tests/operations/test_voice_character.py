@@ -87,6 +87,52 @@ def test_known_speaker_uses_selected_voice_with_the_same_core_boundary(tmp_path,
     assert "Neem je tijd" in quiet and "Durf van mening te verschillen" not in quiet
 
 
+@pytest.mark.parametrize("selected,expected", [("  Mira  ", "Mira"), (" ", "Nova")])
+def test_private_voice_name_is_consistent_across_primers_and_provider_prompts(monkeypatch, selected, expected):
+    monkeypatch.setattr(voice, "_load_live_character_voice_fallback", lambda: {"display_name": "Nova"})
+    monkeypatch.setattr(voice, "_load_owner_person_card_voice_lines", list)
+    snap = {"household": {"owner_name": "Alex", "language": "en-GB"},
+            "eva": {"display_name": selected, "tone_guidelines": "PrivateTone"}}
+    dev, user, assistant = voice.build_codex_v3_dutch_initial_items(snap)
+    assert dev["text"].startswith("STRICT LANGUAGE RULE:")
+    assert "Alex" not in dev["text"]
+    assert user["text"].startswith(f"Hey {expected},")
+    assert "Hi Alex!" in assistant["text"]
+    for prompt in (dev["text"], voice.build_codex_v3_eva_instructions(snap),
+                   voice.build_realtime_eva_instructions(snap)):
+        assert f"Je bent {expected}," in prompt and "Je bent Eva" not in prompt
+        assert "en-GB" in prompt and "digitale huisgenoot" in prompt
+    snap["household"]["guest_mode_active"] = True
+    dev, = voice.build_codex_v3_dutch_initial_items(snap)
+    for prompt in (dev["text"], voice.build_codex_v3_eva_instructions(snap),
+                   voice.build_realtime_eva_instructions(snap)):
+        assert "Je bent Eva" in prompt and "en-GB" in prompt
+        assert all(name not in prompt for name in ("Alex", "Mira", "Nova", "PrivateTone"))
+
+
+def test_standby_thread_has_only_a_neutral_role_and_delegation_boundary(tmp_path, monkeypatch):
+    hub = voice.RealtimeVoiceHub(tmp_path)
+    monkeypatch.setattr(hub, "_read_codex_tokens", lambda *_: ("synthetic", "account"))
+    monkeypatch.setattr(hub, "_delegation_bridge", SimpleNamespace(
+        new_worker=object, config_toml_text=lambda _: ""))
+    monkeypatch.setattr(voice.shutil, "which", lambda _: voice.sys.executable)
+    monkeypatch.setattr(voice.subprocess, "Popen", lambda *_, **kw: object())
+    monkeypatch.setattr(voice, "_load_live_character_voice_fallback", lambda: pytest.fail("no profile in standby"))
+    monkeypatch.setattr(voice, "_load_owner_person_card_voice_lines", lambda: pytest.fail("no owner in standby"))
+    messages = []
+    monkeypatch.setattr(voice, "send", lambda worker, deadline, msg: messages.append(msg))
+    monkeypatch.setattr(voice, "_WarmCodexWorker", lambda **kw: SimpleNamespace(
+        seq=0, temp_dir=kw["temp_dir"], set_capturing=lambda active: None,
+        wait_for_rpc_id=lambda *a, **k: {"thread": {"id": "test"}}))
+    worker = hub._spawn_warm_codex_worker(codex_lease_path=tmp_path / "synthetic")
+    worker.temp_dir.cleanup()
+    thread, = [msg["params"] for msg in messages if msg["method"] == "thread/start"]
+    assert "digitale huisgenoot" in thread["baseInstructions"]
+    assert "Gebruik geen ingebouwde tools" in thread["baseInstructions"]
+    assert thread["sandbox"] == "read-only" and thread["dynamicTools"] == []
+    assert "initialItems" not in thread and "prompt" not in thread
+
+
 def test_household_clock_refreshes_and_preserves_other_requests() -> None:
     from datetime import UTC, datetime
 
