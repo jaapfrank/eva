@@ -1,6 +1,5 @@
 name: Nieuw idee of functie
 description: Stel een nieuwe mogelijkheid, verbetering of gezinsfunctie voor Eva2 voor.
-title: "[Idee] "
 labels: ["enhancement"]
 body:
   - type: markdown
@@ -19,9 +18,9 @@ body:
     id: acceptance
     attributes:
       label: Wanneer is het klaar?
-      description: Hoe kan de gebruiker testen dat het werkt?
+      description: Welke concrete proef toont aan dat dit werkt? Geef ook aan wanneer Eva stil moet blijven of moet stoppen.
     validations:
-      required: false
+      required: true
   - type: textarea
     id: notes
     attributes:

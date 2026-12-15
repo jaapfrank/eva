@@ -1,39 +1,28 @@
-# Eva 1-Klik Karakter-, Contact- & Appliance Installer
+# Eva installeren en beheren
 
-Deze map bevat de complete out-of-the-box installatie-, kluis- en 3D-contactomgeving voor Eva:
-1. **Immersieve 3D "Eerste Ontwaking" & 6-Staps Kennismakings-Wizard (`GET /` op `:8765`)**:
-   - **Automatische Lokale Koppeling:** open je `http://127.0.0.1:8765/pair` rechtstreeks op de laptop zelf, dan herkent Eva de lokale pc automatisch zonder dat je een koppelcode hoeft over te typen (apparaten op wifi gebruiken wel de veilige `EVA-XXXX`-koppelcode of QR-scan).
-   - **6-Staps Begeleide Wizard + Fullscreen 3D `eva.glb`:** loop stap voor stap door **1. AI-Brein** (1-klik ChatGPT/Codex of 14 andere modellen), **2. Jij & Gezin** (`Jaap` & `Lola`), **3. Lokale 64-D Stemherkenning** (met live stemtest!), **4. Karakter & Huisafspraken** (met directe `[↩ Ongedaan maken]`-knop), **5. Koppelingen, AES-256 Kluis & Lola QR** (Home Assistant, UniFi Netwerk + UniFi Protect in 1 klik, Agenda, E-mail en eigen API's) en **6. Klaar voor Levend Contact**.
-   - **Zelfbouwende Vaardigheden (`build_and_run_capability`):** vraag je Eva iets waar nog geen standaardkoppeling voor bestaat, dan zoekt ze zelf documentatie op en schrijft, controleert (AST + sandbox) en bewaart ze een nieuwe Python-vaardigheid.
-   - **Persoonlijke 1-Scan Welkomstkaart voor Lola & Gasten (`GET /welkom/{token}`):** genereer een eigen QR-code voor Lola (`gezin`) of bezoek (`gast`). Op haar telefoon begroet 3D Eva haar bij naam, leert haar stem & wensen kennen en opent haar eigen `Eva Pocket`.
-2. **Volledige 6-Tab Systeemconfigurator onder `GET /beheer` ("⚙ Motorkap")**:
-   - Voor geavanceerd beheer: Telegram `@BotFather` 1-scan koppeling zonder gebruikers-ID's, maandplafond en geheimvrije `.json`-profielexport/-import.
+Gebruik de volledige projectmap van `main`. Voor een bestaande installatie in `/opt/eva2` gebruik je de updater of lokaal herstel. Houd koppelcodes en uitnodigingslinks privé.
 
----
+## A. Nieuwe installatie
 
-## A. Maandag: Installeren & Onboarden op je Nieuwe Laptop
+### Windows 11 met WSL2
 
-### Optie 1 — Nieuwe laptop draait Windows 11 (aanbevolen 1-klik)
-1. Zet deze `eva`-map op je nieuwe laptop (via `git clone -b main https://github.com/jaapfrank/eva.git` of door de map te kopiëren).
-2. Dubbelklik op **[`Installeer-Eva-Op-Nieuwe-Laptop.cmd`](../../Installeer-Eva-Op-Nieuwe-Laptop.cmd)**.
-   - Staat WSL2 + Ubuntu 24.04 nog niet aan op de nieuwe laptop? Dan zet het script dit automatisch aan (herstart eenmalig als Windows daarom vraagt en dubbelklik nog één keer).
-   - Op Windows 11 activeert het script automatisch `networkingMode=mirrored` zodat Lola's welkomst-QR en Eva Pocket direct vanaf je telefoon op jullie thuis-wifi werken.
-   - De eerste installatie gebruikt de gecommitte lokale Git-branch `main` (of de inhoud van de uitgepakte export). De Windows-bronmap blijft onaangeroerd. Staat Eva al in `/opt/eva2`, gebruik dan de gewone updater of lokaal herstel: de nieuwe installatie overschrijft die map niet. Zijn de Ubuntu-pakketbronnen niet bereikbaar, dan maakt de installer de Eva-map nog niet aan en kun je opnieuw beginnen zodra het netwerk werkt.
-   - Zodra de installatie klaar is, springt je browser vanzelf open in de **3D Kennismakings-Wizard** (`http://127.0.0.1:8765/pair` → `/`)!
-   - Is de eerste installatie vanuit Git onderbroken nadat de Eva-map is klaargezet? Na herstel kun je `deploy/appliance/install-eva-wsl.ps1 -Resume` gebruiken. Dat werkt alleen voor dezelfde ongewijzigde, nog niet actieve installatie die de installer zelf heeft vastgelegd, zolang de bestanden nog niet zijn overgedragen aan de Eva-gebruiker. Bij een al draaiende Wizard gebruik je de normale start- of herstelroute.
-3. Dagelijks openen na installatie: dubbelklik op **[`Start-Eva-Installer.cmd`](../../Start-Eva-Installer.cmd)**.
+1. Open [Installeer-Eva-Op-Nieuwe-Laptop.cmd](../../Installeer-Eva-Op-Nieuwe-Laptop.cmd). De installer gebruikt een geschikte WSL-distributie of richt Ubuntu 24.04 in.
+2. Vraagt Windows om een herstart, open hetzelfde script daarna opnieuw. De Windows-bronmap blijft behouden. WSL-netwerkopties hangen af van de Windows-versie.
+3. Volg de instructies in de browser. De lokale koppelpagina is doorgaans `http://127.0.0.1:8765/pair`. Volg bij een ander adres de uitvoer van de installer. Gebruik [Start-Eva-Installer.cmd](../../Start-Eva-Installer.cmd) om de omgeving later opnieuw te openen.
 
-### Optie 2 — Nieuwe laptop of mini-pc draait rechtstreeks Ubuntu 24.04 LTS
-Voer in de terminal één commando uit:
+### Ubuntu 24.04 LTS met systemd
+
+Bekijk eerst het [installatiescript](firstboot-install-eva.sh). Het richt onder meer een systeemgebruiker, Docker en de installatiewizard in. Voer dit vanuit de hoofdmap van de repository uit op een voor Eva bestemd systeem.
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jaapfrank/eva/feat/immersive-eva-onboarding/deploy/appliance/firstboot-install-eva.sh | sudo bash
+sudo bash deploy/appliance/firstboot-install-eva.sh
 ```
-Open daarna `http://127.0.0.1:8765/pair` in je browser.
 
-### Optioneel: Je huidige karakter & gezinsinstellingen meenemen (`.json`)
-- Open op deze laptop `http://127.0.0.1:8765/beheer` → tabblad **5. Activeren** → klik op **Exporteer profiel (.json)** en klik op de nieuwe laptop op **Importeer profiel (.json)** (of doorloop op maandag lekker vers de 6-staps 3D Wizard!).
+Open daarna het adres met `/pair` dat de installer toont.
 
----
+### Instellen
+
+Kies een modelverbinding, stel je profiel en huisafspraken in en koppel de gewenste diensten. In `/beheer` kun je de instellingen aanpassen. Controleer een gesprek en probeer daarna één toegestane leesopdracht. Test een gastaccount apart van een persoonlijk profiel.
 
 ## B. Headless USB / Hybride ISO voor een losse HP Pro Mini 400 G9
 Genereer de hybride UEFI+GPT autoinstall-ISO (let op: deze optie wist de doel-pc volledig voor gebruik als dedicated mini-server):

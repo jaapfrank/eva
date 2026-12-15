@@ -1,6 +1,5 @@
 name: Bug of storing melden
 description: Meld een concrete fout, crash of onverwacht gedrag in Eva2.
-title: "[Bug] "
 labels: ["bug"]
 body:
   - type: markdown
@@ -23,6 +22,13 @@ body:
       label: Waargenomen probleem
       description: Wat gebeurde er en op welke commit/versie?
       placeholder: Beschrijf kort wat er misging...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Hoe is de fout te herhalen?
+      description: Gebruik een fictief voorbeeld. Vermeld het kanaal en de laatst bevestigde stap.
     validations:
       required: true
   - type: textarea

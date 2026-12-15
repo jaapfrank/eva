@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Eva2 · Werkbord (Kanban)
+  - name: Ontwikkelplan van Eva
+    url: https://github.com/jaapfrank/eva/issues/194
+    about: Bekijk de open taken per onderwerp en voorkom dubbel werk.
+  - name: Werkbord voor het projectteam
     url: https://github.com/users/jaapfrank/projects/1
-    about: Bekijk alle open taken, prioriteiten en voortgang van beide chats op het Kanban-bord.
+    about: Volg de planning en de actieve werkzaamheden met toegang tot het project.
