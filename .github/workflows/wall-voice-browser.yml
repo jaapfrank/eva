@@ -6,6 +6,9 @@ on:
     paths:
       - '.github/workflows/wall-voice-browser.yml'
       - 'development/tools/test_wall_voice_browser.py'
+      - 'development/tools/wall_local_wake_fixture.py'
+      - 'src/eva/adapters/api/wall_wake.py'
+      - 'native/eva-wake-wall/**'
       - 'development/tools/test_wall_source_voice_browser.py'
       - 'development/tools/test_wizard_contact_browser.py'
       - 'src/eva/adapters/api/appliance_wizard.py'
@@ -17,6 +20,9 @@ on:
       - 'development/tools/test_stage_poll_browser.py'
       - 'src/eva/adapters/api/immersive_stage_html.py'
       - 'src/eva/adapters/api/dashboard_static/eva-voice.js'
+      - 'src/eva/adapters/api/dashboard_static/eva-wake-local.*'
+      - 'src/eva/adapters/api/wall_wake.py'
+      - 'native/eva-wake-wall/**'
       - 'src/eva/adapters/api/dashboard_static/vad-worklet.js'
       - 'development/tests/api/test_wall_voice_opening.cjs'
       - 'src/eva/adapters/api/wall_dashboard_html.py'
@@ -45,6 +51,7 @@ jobs:
       - name: Play synthetic speech without opening a second microphone
         run: |
           export EVA_FIXTURE_CHROMIUM="$(command -v google-chrome)"
+          export EVA_FIXTURE_WAKE_PCM=native/eva-wake-wall/synthetic-hey-eva.pcm
           test -x "$EVA_FIXTURE_CHROMIUM"
           "$EVA_FIXTURE_CHROMIUM" --version
           # The composed wall imports the API package and its room widget.

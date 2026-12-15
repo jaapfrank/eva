@@ -45,13 +45,13 @@
     // 20 ms frames. Keep 400 ms before onset and at most 5 s per local check.
     const PCM_RATE = 16000;
     const FRAME_MS = 20;
-    const display = Boolean(window.EvaDisplayNative);
+    const display = opts.localDisplay || Boolean(window.EvaDisplayNative);
     const SILENCE_CUTOFF_MS = 300;
     const MAX_UTTERANCE_SAMPLES = 80000; // 5.0 s @ 16 kHz
     const MIN_UTTERANCE_SAMPLES = 4800;  // 0.30 s @ 16 kHz
     const PRE_ROLL_MAX_SAMPLES = 40000;  // 2.5 s circular ring buffer
 
-    let inSpeech = false;
+    let inSpeech = false, localComplete = false;
     let speechChunks = [], leadFrames = 0, prefixChecked = false;
     let speechSamples = 0, speechActiveMs = 0, silenceMs = 0;
     let noiseFloor = 0.008, softStart = false, firstPeak = 0, trough = 0, varied = false;
@@ -125,7 +125,7 @@
           varied = !softStart;
           const pre = takeRecentPreRoll(6400); // 400 ms lead-in so first syllable never clips
           clearRing(); // A lead-in belongs to exactly one contiguous utterance.
-          prefixChecked = false;
+          prefixChecked = localComplete = false;
           leadFrames = pre.chunks.length;
           speechChunks = pre.chunks;
           speechSamples = pre.total;
@@ -143,7 +143,19 @@
 
       // Verify a prefix while the speaker continues. Keep the whole utterance
       // for a normal second pass if the prefix was ambiguous or too short.
-      if (display && opts.onPrefix && !prefixChecked && varied && !silenceMs &&
+      if (opts.localDisplay) {
+        // Preserve 80 ms before the rise. The detector sees at most 1.285 s.
+        // Try early, then once with the complete window, even in a long sentence.
+        const count = speechChunks.length - leadFrames;
+        if (varied && speechActiveMs >= 160 && !localComplete &&
+            ((!prefixChecked && count >= 46) || count >= 65)) {
+          prefixChecked = true;
+          localComplete = count >= 65;
+          const speech = speechChunks.slice(Math.max(0, leadFrames - 4));
+          if (localComplete) opts.onUtterance('', PCM_RATE, speech);
+          else opts.onPrefix('', PCM_RATE, speech);
+        }
+      } else if (display && opts.onPrefix && !prefixChecked && varied && !silenceMs &&
           speechChunks.length - leadFrames >= 52 && speechActiveMs >= 380) {
         prefixChecked = true;
         opts.onPrefix(pcm16ChunksToBase64(speechChunks, speechSamples), PCM_RATE,
@@ -152,13 +164,21 @@
 
       // A brief hesitation between the name and the question should not
       // send two independently decoded clips. Keep the normal cutoff for long phrases.
-      const endSilence = display && speechSamples - leadFrames * 320 - silenceMs * 16 <= 20800 ? 480 : SILENCE_CUTOFF_MS;
+      // A knock or a chair moving before the greeting must not own the
+      // next wake window. An accepted tail keeps collecting across this gap.
+      const endSilence = opts.localDisplay ? (speechActiveMs < 160 ? 160 : 240)
+        : display && speechSamples - leadFrames * 320 - silenceMs * 16 <= 20800 ? 480 : SILENCE_CUTOFF_MS;
       if (silenceMs >= endSilence || speechSamples >= MAX_UTTERANCE_SAMPLES) {
         const captured = speechChunks, lastSpeech = captured.length - silenceMs / FRAME_MS;
         const total = speechSamples;
         const check = varied && total >= MIN_UTTERANCE_SAMPLES && speechActiveMs >= 160;
         resetCandidate();
-        if (check) {
+        if (opts.localDisplay) {
+          if (check && !localComplete) {
+            onSpeechState('checking');
+            onUtterance('', PCM_RATE, captured.slice(Math.max(0, leadFrames - 4)));
+          } else onSpeechState('idle');
+        } else if (check) {
           onSpeechState('checking');
           onUtterance(pcm16ChunksToBase64(captured, total), PCM_RATE, captured.slice(leadFrames, lastSpeech));
         } else {
@@ -226,7 +246,8 @@
     filter.connect(procNode);
     procNode.connect(zeroGain);
     zeroGain.connect(ctx.destination);
-    return { src, filter, proc: procNode, zeroGain };
+    opts.startDetector?.();
+    return { src, filter, proc: procNode, zeroGain, closeDetector: opts.closeDetector };
   };
 
   window.evaOpenWallMicrophone = async function () {
@@ -260,9 +281,93 @@
     window.addEventListener('pagehide', cancel);
   };
 
+  // One worker per microphone graph. A failed worker must never silently upload
+  // room audio. A tap remains available and retries load only the static assets.
+  function createWallDetector(opts) {
+    let worker, request, timeout, retry, serial = 0, ready = false, closed = false;
+    function finish(detected) {
+      const current = request;
+      request = null;
+      if (current) { clearTimeout(current.deadline); current.resolve(detected); }
+    }
+    function stop() {
+      clearTimeout(timeout);
+      clearTimeout(retry);
+      worker?.terminate();
+      worker = null;
+      ready = false;
+      finish(false);
+    }
+    function offline() {
+      stop();
+      if (closed || !opts.current()) return;
+      opts.localStatus?.('offline');
+      retry = setTimeout(start, 15000);
+    }
+    function send() {
+      if (!ready || !request) return;
+      const {id, pcm} = request;
+      try { worker.postMessage({id, pcm}, [pcm.buffer]); }
+      catch (_) { offline(); }
+    }
+    function start() {
+      if (closed || !opts.current()) return;
+      try {
+        const owner = worker = new Worker('/internal/v1/appliance/static/eva-wake-local.js');
+        timeout = setTimeout(offline, 5000);
+        worker.onerror = worker.onmessageerror = () => { if (worker === owner) offline(); };
+        worker.onmessage = ({data}) => {
+          if (worker !== owner) return;
+          if (!ready) {
+            if (data?.ready !== true) return offline();
+            clearTimeout(timeout);
+            ready = true;
+            opts.localStatus?.('ready');
+            send();
+          } else if (request && data?.id === request.id) finish(data.detected === true);
+        };
+      } catch (_) { offline(); }
+    }
+    return {
+      start,
+      close() { closed = true; stop(); },
+      check(frames) {
+        if (!worker || request) return Promise.resolve(false);
+        // Transfer a private copy. The original, including every sample following
+        // the name, belongs to the opening buffer until the connection is ready.
+        const pcm = new Int16Array(Math.min(20560, frames.length * 320));
+        for (let i = 0; i * 320 < pcm.length; i++) {
+          pcm.set(frames[i].subarray(0, pcm.length - i * 320), i * 320);
+        }
+        return new Promise(resolve => {
+          request = {id: ++serial, pcm, resolve, deadline:setTimeout(offline, ready ? 1500 : 5000)};
+          send();
+        });
+      }
+    };
+  }
+
+  function identifyAfterWake(clientId, speech, signal) {
+    if (signal?.aborted) return;
+    const frames = speech.slice(0, 100);
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    signal?.addEventListener('abort', cancel, {once:true});
+    const timeout = setTimeout(cancel, 3500);
+    fetch('/internal/v1/appliance/living/local-wake', {
+      method:'POST', credentials:'same-origin', signal:controller.signal,
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({client_id:clientId, audio_pcm_b64:pcm16ChunksToBase64(frames, frames.length * 320)})
+    }).catch(() => {}).finally(() => {
+      clearTimeout(timeout);
+      signal?.removeEventListener('abort', cancel);
+    });
+  }
+
   // Check one clip at a time. Audio following each candidate stays private
   // until its own verified wake transfers the buffer to the live session.
   window.createEvaWakeVerifier = function (opts) {
+    const local = opts.localDisplay ? createWallDetector(opts) : null;
     let checking = null, pending = null, following = null, prefixEnabled = true;
     const blocked = () => !opts.current() || opts.blocked() || Boolean(opts.session());
     const valid = clip => !tap && !blocked() && !clip.cancelled && clip.generation === opts.generation();
@@ -271,6 +376,17 @@
       const controller = new AbortController();
       const deadline = setTimeout(() => controller.abort(), 6500);
       try {
+        if (local) {
+          if (await local.check(clip.speech) && !controller.signal.aborted && valid(clip)) {
+            clip.tail.prefix = true;
+            clip.tail.prepend(clip.speech);
+            opts.trigger('', clip.tail);
+            const accepted = opts.session();
+            if (accepted?.postWakeCap === clip.tail)
+              identifyAfterWake(opts.clientId, clip.speech, accepted.connectAbort?.signal);
+          }
+          return;
+        }
         const res = await fetch('/internal/v1/appliance/living/wake-check', {
           method: 'POST', credentials: 'same-origin', signal: controller.signal,
           headers: { 'Content-Type': 'application/json' },
@@ -312,6 +428,9 @@
       }
     }
     return {
+      localDisplay: Boolean(local),
+      startDetector: local?.start,
+      closeDetector: () => local?.close(),
       isPaused() {
         if (opts.current() && (opts.session()?.postWakeCap || opts.session()?.speakerMon?.feed)) return false;
         if (!blocked()) return false;

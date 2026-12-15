@@ -30,6 +30,7 @@ from eva.adapters.api.immersive_stage_html import (
     MEMBER_WELCOME_HTML,
 )
 from eva.adapters.api.wall_dashboard_html import WALL_DASHBOARD_HTML
+from eva.adapters.api.wall_wake import install_wall_wake
 from eva.application.appliance_setup import DASHBOARD_DOCUMENT_PATHS, ApplianceSetupPort
 from eva.application.pocket_browser import PocketBrowserPort, PocketBrowserRejected
 
@@ -38,7 +39,10 @@ _SESSION_COOKIE = "eva_appliance_session"
 _WELCOME_COOKIE = "eva_welcome_stage"
 _CORTEX_STATIC_DIR = Path(__file__).resolve().parent / "cortex_static"
 _DASHBOARD_STATIC_DIR = Path(__file__).resolve().parent / "dashboard_static"
-_ALLOWED_DASHBOARD_STATIC = {"eva-voice.js", "vad-worklet.js", "eva-wall-overlay.js"}
+_ALLOWED_DASHBOARD_STATIC = {
+    "eva-voice.js", "vad-worklet.js", "eva-wall-overlay.js",
+    "eva-wake-local.js", "eva-wake-local.wasm", "eva-wake-local.bin",
+}
 _STAGE_ASSETS: dict[str, str] = {
     "eva.glb": "model/gltf-binary",
     "three.module.min.js": "application/javascript",
@@ -2164,7 +2168,11 @@ def create_appliance_wizard_app(
         headers = {"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", "ETag": etag}
         if _asset_not_modified(request, etag):
             return Response(status_code=304, headers=headers)
-        return Response(content, media_type="application/javascript; charset=utf-8", headers=headers)
+        media_type = {
+            ".wasm": "application/wasm",
+            ".bin": "application/octet-stream",
+        }.get(asset_path.suffix, "application/javascript; charset=utf-8")
+        return Response(content, media_type=media_type, headers=headers)
 
     @app.get("/internal/v1/appliance/reality-check")
     def get_appliance_reality_check(request: Request) -> JSONResponse:
@@ -2711,12 +2719,7 @@ def create_appliance_wizard_app(
             print(f"Eva wall call closed {health}", flush=True)
         return result
 
-    @app.post("/internal/v1/appliance/living/wake-check")
-    async def post_living_wake_check(request: Request) -> JSONResponse:
-        _require_session(request)
-        _require_same_origin(request)
-        body = await _read_json(request, max_bytes=360_000)
-        return await _acall(service.check_wake_audio, body)
+    install_wall_wake(app, service, _require_session, _require_same_origin, _read_json, _acall)
 
     @app.post("/internal/v1/appliance/living/stt")
     async def post_living_stt(request: Request) -> JSONResponse:

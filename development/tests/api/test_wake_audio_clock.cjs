@@ -777,3 +777,117 @@ test('a late stop during display overflow never releases the microphone', async 
   cap.abort();
   await assert.rejects(result);
 });
+
+// Wall firmware runs one WebView microphone. Exercise real PCM transfers (including
+// detachment) with a controllable recognizer so scheduling is deterministic in CI.
+async function wallDetector() {
+  const window = {EvaDisplayNative:{}};
+  const calls = [], queue = [], status = [], openings = [];
+  let worker, session, generation = 1, accept = true, stopped = false;
+  const signal = new AbortController();
+  vm.runInNewContext(sentinel, {
+    window, AbortController, setTimeout, clearTimeout, Int16Array,
+    btoa: binary => Buffer.from(binary,'binary').toString('base64'),
+    Worker: class {
+      constructor(url) {
+        assert.equal(url, '/internal/v1/appliance/static/eva-wake-local.js');
+        worker = this;
+      }
+      postMessage(data, transfer) { queue.push(structuredClone(data,{transfer})); }
+      terminate() { stopped = true; }
+    },
+    fetch: async (url, opts) => {
+      const body = JSON.parse(opts.body);
+      calls.push({url, body, bytes:Buffer.from(body.audio_pcm_b64,'base64'), signal:opts.signal});
+      return {ok:true, json:async()=>({ok:true, transcript:'Hé Eva, hoe laat is het?'})};
+    }
+  });
+  const verifier = window.createEvaWakeVerifier({
+    current:()=>true, localDisplay:true, clientId:'display_fixture', generation:()=>generation,
+    session:()=>session, blocked:()=>false, idle(){}, localStatus:s=>status.push(s),
+    trigger(text, cap) {
+      assert.equal(text, '');
+      if (!accept) return;
+      session = {postWakeCap:cap,connectAbort:signal};
+      openings.push(cap);
+      cap.prepare('display_fixture', signal.signal, cap.prefix);
+    }
+  });
+  const ctx = {sampleRate:16000,createGain:graphNode,createMediaStreamSource:graphNode,
+    createBiquadFilter:graphNode,createScriptProcessor:graphNode};
+  const graph = await window.createEvaWakeSentinel({ctx, stream:{},legacyProcessor:true,...verifier});
+  return {
+    calls,queue,status,openings,signal,
+    ready() { worker.onmessage({data:{ready:true}}); },
+    feed(count, level) {
+      const pcm = new Float32Array(count*320).fill(level);
+      graph.proc.onaudioprocess({inputBuffer:{getChannelData:()=>pcm}});
+    },
+    async answer(detected) {
+      const {id} = queue.shift();
+      worker.onmessage({data:{id,detected}});
+      await new Promise(resolve=>setImmediate(resolve));
+    },
+    refuse() { accept = false; },
+    reset() { generation++; },
+    close() { graph.closeDetector(); assert.ok(stopped); }
+  };
+}
+
+for (const early of [true,false]) {
+  test('local wall wake keeps all samples through loading, delayed inference and setup, early='+early, async () => {
+    const f = await wallDetector();
+    f.feed(50,0);
+    f.feed(5,.12); // short click, then a short pause before the real greeting
+    f.feed(10,0);
+    f.feed(46,.10);
+    assert.equal(f.queue.length,0);
+    f.ready();
+    assert.equal(f.queue.length,1);
+    assert.equal(f.queue[0].pcm[4*320],3276);
+    f.feed(21,.20);
+    assert.equal(f.calls.length,0);
+    await f.answer(early);
+    if (!early) {
+      assert.equal(f.queue.length,1);
+      assert.equal(f.queue[0].pcm.length,20560);
+      assert.equal(f.calls.length,0);
+      await f.answer(true);
+    }
+    assert.equal(f.openings.length,1);
+    f.feed(28,.15);
+    f.feed(20,0);
+    assert.equal(await f.openings[0].finish('display_fixture',f.signal.signal),'hoe laat is het?');
+    assert.deepEqual(f.calls.map(c=>c.url.split('/').pop()),['local-wake','stt']);
+    assert.equal(f.calls[0].body.client_id,'display_fixture');
+    const data=f.calls[1].bytes;
+    assert.ok(data.subarray(0,f.calls[0].bytes.length).equals(f.calls[0].bytes));
+    const samples=new Int16Array(data.buffer,data.byteOffset,data.length/2);
+    assert.equal(samples.filter(n=>n>0).length,95*320);
+    assert.deepEqual([4,50,71].map(n=>samples[n*320]),[3276,6553,4915]);
+    assert.deepEqual(f.status,['ready']);
+    f.close();
+  });
+}
+
+for (const mode of ['negative','stale','rejected','closed']) {
+  test('no display audio leaves the device for a '+mode+' local check', async () => {
+    const f=await wallDetector();
+    f.ready();
+    f.feed(50,0);
+    f.feed(46,.09);
+    if (mode==='stale') f.reset();
+    if (mode==='rejected') f.refuse();
+    if (mode==='closed') f.close();
+    await f.answer(mode!=='negative');
+    if (mode==='negative') {
+      f.feed(30,.09);
+      await f.answer(false);
+      f.feed(30,0);
+      assert.equal(f.queue.length,0);
+    }
+    assert.equal(f.calls.length,0);
+    assert.equal(f.openings.length,0);
+    if (mode!=='closed') f.close();
+  });
+}

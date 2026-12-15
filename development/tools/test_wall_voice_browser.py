@@ -2,6 +2,8 @@
 
 Replays a checked-in synthetic utterance across real peer connections. No
 household routes, model credentials, external peers or physical input are used.
+Set EVA_FIXTURE_WAKE_PCM to a synthetic "Hé Eva, hoe laat is het?" utterance
+(raw 16 kHz mono signed PCM16 LE) to exercise the actual display worker too.
 """
 
 from __future__ import annotations
@@ -149,6 +151,9 @@ window.monitorReply = (maxWaitMs=9000) => {
 if __name__ == '__main__':
     with sync_playwright() as pw:
         with pw.chromium.launch(executable_path=os.environ.get('EVA_FIXTURE_CHROMIUM'), args=['--no-sandbox','--disable-dev-shm-usage','--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--autoplay-policy=no-user-gesture-required']) as b:
+            from wall_local_wake_fixture import verify_display_wake
+            wake_pcm = os.environ.get("EVA_FIXTURE_WAKE_PCM")
+            verify_display_wake(b, Path(wake_pcm) if wake_pcm else None, clip_bytes, injection)
             def local(route):
                 path=route.request.url.split('127.0.0.1:8765',1)[-1]
                 if path=='/wand':
@@ -238,7 +243,8 @@ if __name__ == '__main__':
             page.on("pageerror", lambda e: errors.append(str(e)))
             encoded = json.dumps(base64.b64encode(clip_bytes).decode("ascii"))
             page.add_init_script(f'window.fixtureSpeech = {encoded};\n' + injection + r"""
-              window.EvaDisplayNative = { getAppVersion: () => '2.0.0' };
+              // The ordinary browser still uses server approval and a partial request.
+              window.SpeechRecognition = window.webkitSpeechRecognition = undefined;
               const previousFetch = window.fetch;
               const ctx = new AudioContext({sampleRate:48000}), output = ctx.createMediaStreamDestination();
               const tone = ctx.createOscillator(), level = ctx.createGain();
@@ -288,6 +294,16 @@ if __name__ == '__main__':
                 name=route.request.url.rsplit('/',1)[-1]
                 if name in ('eva-voice.js','vad-worklet.js'):
                     route.fulfill(path=p.parent/'dashboard_static'/name,content_type='application/javascript')
+                elif name == 'eva-wake-local.js':
+                    # The separate real-worker test rejects this tone. Use a deterministic
+                    # decision here to isolate opening, replay and microphone reuse.
+                    route.fulfill(content_type='application/javascript', body="""
+                      onmessage = ({data:{id,pcm}}) => {
+                        if (!(pcm instanceof Int16Array)) throw Error('expected PCM16');
+                        postMessage({id, detected:pcm.some(x=>Math.abs(x)>1000)});
+                      };
+                      postMessage({ready:true});
+                    """)
                 elif name.endswith('snapshot'):
                     route.fulfill(json={'config':{'wake_word_enabled':True},'language':'nl-NL'})
                 else:
@@ -347,9 +363,10 @@ if __name__ == '__main__':
               };
               fake.burst = (seconds) => {
                 const osc=ctx.createOscillator(); osc.connect(output);
+                fake.ended=false; osc.onended=()=>{fake.ended=true;};
                 osc.start(); osc.stop(ctx.currentTime+seconds);
               };
-              fake.blocks=[]; fake.processors=0; fake.other=0;
+              fake.blocks=[]; fake.processors=0; fake.other=0; fake.handoffs=0;
               const create=AudioContext.prototype.createScriptProcessor;
               AudioContext.prototype.createScriptProcessor=function(...args){
                 fake.processors++; return create.apply(this,args);
@@ -363,9 +380,10 @@ if __name__ == '__main__':
               window.WebSocket=class {constructor(){fake.other++;throw Error("unexpected socket");}};
               const oldFetch = window.fetch;
               window.fetch = async (url, opts) => {
-                if (String(url).endsWith('/wake-check')) {
-                  fake.prefix = JSON.parse(opts.body).prefix;
-                  return Response.json({detected:true,engine:'rust-prefix',remainder_nl:'mei'});
+                if (String(url).endsWith('/wake-check')) {fake.other++; throw Error('unexpected remote check');}
+                if (String(url).endsWith('/local-wake')) {
+                  fake.handoffs++; fake.prefix = !fake.ended;
+                  return Response.json({ok:true});
                 }
                 if (String(url).endsWith('/stt')) {
                   fake.blocks.push(atob(JSON.parse(opts.body).audio_pcm_b64).length);
@@ -387,8 +405,8 @@ if __name__ == '__main__':
             page.evaluate("fake.burst(0.65)")
             page.wait_for_function("fake.prompts.length === 2", timeout=6000)
             page.evaluate('wallFixture.stop()')
-            result=page.evaluate("[fake.mics,fake.offers,fake.processors,fake.other,fake.prefix,fake.prompts,fake.blocks]")
-            assert result[:5]==[1,2,1,0,True] and not errors,(result,errors)
+            result=page.evaluate("[fake.mics,fake.offers,fake.processors,fake.other,fake.prefix,fake.prompts,fake.blocks,fake.handoffs]")
+            assert result[:5]==[1,2,1,0,True] and result[7]==1 and not errors,(result,errors)
             assert result[5]==['zet de lichten in de woonkamer uit','hoe laat is het'],result
             assert len(result[6])==2 and 72500<result[6][0]<83500 and result[6][1]>23000,result
             print('UniFi direct wake and tap',result,flush=True)
@@ -396,8 +414,8 @@ if __name__ == '__main__':
             page.evaluate("fake.emptyTranscript=true;fake.swaps=0;fake.voicedTicks=0;fake.burst(2.38)")
             page.wait_for_function("fake.swaps===2 && fake.lastTrack.enabled",timeout=9000)
             page.wait_for_timeout(250)
-            result=page.evaluate("[fake.mics,fake.offers,fake.processors,fake.other,fake.prompts.length,fake.voicedTicks]")
-            assert result[:5]==[1,3,1,0,2] and 75<result[5]<145 and not errors,(result,errors)
+            result=page.evaluate("[fake.mics,fake.offers,fake.processors,fake.other,fake.prompts.length,fake.voicedTicks,fake.handoffs]")
+            assert result[:5]==[1,3,1,0,2] and 75<result[5]<145 and result[6]==2 and not errors,(result,errors)
             print('UniFi empty transcript, one verified audio opening and live mic',result,flush=True)
             page.evaluate('clearInterval(fake.meter);wallFixture.stop()')
             page.close()

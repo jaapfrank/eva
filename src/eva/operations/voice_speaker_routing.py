@@ -216,10 +216,9 @@ def start_async_speaker_probe(
             if isinstance(match, dict) and record_live_speaker_match(
                 service, match, started_at=probe_started, client_id=client_id
             ):
-                safe_name = sanitize_speaker_display_name(match.get("display_name"))
                 pct = _safe_similarity_pct(match)
                 print(
-                    f"Eva wake-speaker status={match.get('status')} name={safe_name} pct={pct}",
+                    f"Eva wake-speaker status={match.get('status')} pct={pct}",
                     flush=True,
                 )
         except Exception:

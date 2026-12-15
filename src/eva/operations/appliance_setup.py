@@ -8137,17 +8137,17 @@ class ApplianceSetupService:
                 flush=True,
             )
         if res.get("detected"):
-            self._record_active_voice_client(payload.get("client_id"))
-            if not self.dry_run_apply:
-                start_async_speaker_probe(self, pcm_b64, client_id=payload.get("client_id"))
-                lease_p = self.runtime_root / "model-lease" / "auth.json"
-                if lease_p.is_file() or self.codex_auth_file.is_file():
-                    self._realtime_hub.warm_standby_async(
-                        lease_p,
-                        self.codex_auth_file,
-                        target_count=1,
-                    )
+            self.start_wake_handoff(pcm_b64, client_id=payload.get("client_id"))
         return res
+
+    def start_wake_handoff(self, pcm_b64: str, *, client_id: Any) -> dict[str, bool]:
+        self._record_active_voice_client(client_id)
+        if not self.dry_run_apply:
+            start_async_speaker_probe(self, pcm_b64, client_id=client_id)
+            lease = self.runtime_root / "model-lease" / "auth.json"
+            if lease.is_file() or self.codex_auth_file.is_file():
+                self._realtime_hub.warm_standby_async(lease, self.codex_auth_file, target_count=1)
+        return {"ok": True}
 
     def transcribe_speech_audio(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Transcribe a short Dutch speech utterance offline via local Vosk NL (`0` cloud tokens)."""

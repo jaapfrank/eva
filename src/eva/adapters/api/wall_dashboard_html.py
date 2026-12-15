@@ -2546,12 +2546,17 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (ctx.state === 'suspended') {
         ctx.resume().catch(() => {});
       }
+      let localState = 'loading';
       const updateWakeStatusLine = () => {
         if (wallLiveSession || wallLiveOpening || evaBusy || captureMode === 'command') return;
         if (!wakeEnabled) {
           $('eva-voice-status').textContent = '"Hé Eva" waker gepauzeerd · tik op 🎙️ om te praten';
         } else if (ctx.state === 'suspended') {
           $('eva-voice-status').textContent = '👂 Tik 1× op het scherm om "Hé Eva" te activeren';
+        } else if (display) {
+          $('eva-voice-status').textContent = localState === 'ready' ? '👂 “Hé Eva” luistert op dit scherm'
+            : localState === 'offline' ? 'Tik op 🎙️ om te praten · lokaal wekwoord niet beschikbaar'
+            : '“Hé Eva” wordt op dit scherm geladen…';
         } else {
           $('eva-voice-status').textContent = '👂 Lokale "Hé Eva" waker actief (0 cloudverbruik in rust)';
         }
@@ -2566,6 +2571,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         ctx, stream, legacyProcessor: display,
         workletUrl: '/internal/v1/appliance/static/vad-worklet.js',
         ...window.createEvaWakeVerifier({
+          localDisplay: display,
+          localStatus: state => {
+            localState = state;
+            if (wakeCtx === ctx) updateWakeStatusLine();
+          },
           clientId: wallClientId,
           current: () => wakeCtx === ctx,
           generation: () => wakeGeneration,
@@ -2581,6 +2591,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         },
       });
       if (wakeCtx !== ctx) {
+        graph.closeDetector?.();
         for (const node of [graph.proc, graph.filter, graph.src, graph.zeroGain]) node?.disconnect();
         return;
       }
@@ -2609,6 +2620,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       wallWebSpeechHealthy = false;
     }
     if (wakeNodes) {
+      wakeNodes.closeDetector?.();
       if (wakeNodes.proc) wakeNodes.proc.onaudioprocess = null;
       try { if (wakeNodes.proc && wakeNodes.proc.port) wakeNodes.proc.port.onmessage = null; } catch (_e) {}
       try { wakeNodes.proc.disconnect(); } catch (_e) {}
