@@ -1,7 +1,8 @@
 """Execute admitted private digital work with Eva's existing conversation loop."""
 from __future__ import annotations
 
-from eva.application.skill_guidance import background_guidance
+from eva.application.skill_guidance import background_guidance, recovery_guidance
+from eva.application.skill_evidence import skill_followup_allowed, skill_gap
 from eva.application.tool_discovery import (
     DISCOVERY_GUIDANCE, DISCOVERY_INCOMPLETE, INVENTORY_MARKER,
     archive_receipt, catalog_receipt, discovery_only, inventory_answer,
@@ -568,7 +569,8 @@ class BackgroundConnectorActions:
         self.recovered_call_ids = set()
         self._failed_reads = set()
         self.connector_repair: tuple[int, McpArgumentFieldsRejected] | None = None
-        self._connector_repair_used = False
+        self._connector_repair_used: set[int] = set()
+        self.recovering_skill = False
         self.duplicate_read_declined = False
         self.calls = 0
         self.dispatches = 0
@@ -763,6 +765,8 @@ class BackgroundConnectorActions:
             from eva.application.conversation import ConversationReadAlreadyFailed
             self.duplicate_read_declined = True
             raise ConversationReadAlreadyFailed("Ik kon de informatie niet uitlezen en heb dezelfde stap niet herhaald.")
+        if not skill_followup_allowed(self.receipts, call, recovering=self.recovering_skill):
+            raise _BlockedWorkPlan("skill recovery cannot repeat or substitute this action")
         if call.name == "save_work_progress":
             self._require_new_evidence(call)
         if self._final_checks is not None:
@@ -785,11 +789,11 @@ class BackgroundConnectorActions:
             if (self.dispatches != dispatched or call.name != "use_connector_tool"
                     or call.arguments.get("tool_id") != rejected.tool_id):
                 raise
-            if self._connector_repair_used:
+            if step_index in self._connector_repair_used:
                 raise _BlockedWorkPlan("connector arguments still invalid after correction") from None
             if self.calls >= self._maximum_calls or dispatched >= self._maximum_calls:
                 raise _DigitalBudgetExceeded("no remaining calls for connector correction") from None
-            self._connector_repair_used = True
+            self._connector_repair_used.add(step_index)
             self.connector_repair = (step_index, rejected.with_traceback(None))
             raise ConversationActionInputRejected(rejected.fields, prompt=rejected.prompt) from None
         self.connector_repair = None
@@ -1103,6 +1107,10 @@ class DelegatedDigitalRunner:
                                 "een interne foutmelding over een niet-gestarte toolopdracht.",
                             )
                             continue
+                        gap = skill_gap(actions.receipts)
+                        if gap and (not gap.retry_safe or actions.recovering_skill):
+                            raise _BlockedWorkPlan("no further verified local skill repair is available")
+                        actions.recovering_skill = False
                         pending_packages = {}
                         for receipt in actions.receipts:
                             value = receipt.output.get('operation_result', {})
@@ -1183,6 +1191,13 @@ class DelegatedDigitalRunner:
                                 or actions.dispatches >= spec.grant.maximum_tool_calls):
                             raise _DigitalBudgetExceeded("remaining attempt budget cannot continue the plan")
                         prompted_states.add(state_key)
+                        if gap:
+                            if ("skill_recovery",) in prompted_states:
+                                raise _BlockedWorkPlan("skill recovery already used")
+                            prompted_states.add(("skill_recovery",))
+                            actions.recovering_skill = True
+                            task_model.continuation_feedback = (recovery_guidance(gap.reason),)
+                            continue
                         task_model.continuation_feedback = ((
                             "Je uitvoerplan is afgerond, maar de resultaten van deze opdracht "
                             "onderbouwen de afsluiting nog niet. Doe alleen "
@@ -1324,6 +1339,8 @@ class DelegatedDigitalRunner:
                 report = DISCOVERY_INCOMPLETE
             elif report and INVENTORY_MARKER in report:
                 report = "Ik heb nog geen betrouwbare bevestiging van het gevraagde resultaat."
+            if status in {"incomplete_work", "budget_exceeded"} and actions is not None and skill_gap(actions.receipts):
+                report = "Ik heb nog geen gecontroleerd resultaat van de berekening met de gevraagde invoer."
             if status == "budget_exceeded" and isinstance(error, ConversationModelInputBudgetExceeded):
                 report = ("input_budget_exceeded: De behouden taakcontext past niet binnen "
                           "de invoergrens. De opdracht is niet afgerond.")

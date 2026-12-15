@@ -40,6 +40,14 @@ Open-source agent-frameworks zoals **Hermes Agent (`NousResearch/hermes-agent`)*
 
 ---
 
+### Hoe Eva een ontbrekende vaardigheid leert
+
+In een privégesprek en tijdens toegestaan achtergrondwerk kan Eva een terugkerende berekening of gegevensbewerking zelf als tool maken. Ze zoekt eerst op doel en invoervelden. Als een passende tool ontbreekt, schrijft het model een kleine functie. De lokale uitvoerder draait die zonder netwerk, bestanden of toegang tot accounts.
+
+AIDE² vergelijkt een voorstel met de bestaande versie. Voor een nieuwe autonome vaardigheid zijn minstens twee verschillende fictieve invoeren met een exact verwacht antwoord nodig. Eva controleert vervolgens de uitvoering op de actuele invoer en leest de opgeslagen versie terug. Een bekende tegenproef blijft meetellen bij een reparatie. De volgende opdracht gebruikt nieuwe gegevens. Voor toegang tot diensten blijven de bestaande connectoren en hun rechten gelden.
+
+De [praktijkproeven met fictieve gegevens](development/tests/application/test_skill_lifecycle.py) laten zien hoe een verkeerde berekening wordt gecorrigeerd en hoe Eva dezelfde tool na een herstart combineert met een bijgewerkte openbare bron. De proeven sturen de modelkeuzes aan. Ze testen de uitvoering en de controles, en geven geen slaagpercentage voor vrije gesprekken.
+
 ## Snelstart & Installatie
 
 ### Windows 10 / Windows 11 (1-Klik Installer)

@@ -96,6 +96,36 @@ def _equivalent(actual, expected):
     return actual == expected
 
 
+def exact_checks(cases):
+    """Two distinct synthetic inputs with full expectations, never two copies of one test."""
+    if not _valid_cases(cases) or any("_expect" not in case for case in cases):
+        return False
+    seen = []
+    for case in cases:
+        params = {k: v for k, v in case.items() if k != "_expect"}
+        if not any(_equivalent(params, prior) for prior in seen):
+            seen.append(params)
+    return len(seen) >= 2
+
+
+def pending_cases(hub, cid, record):
+    pending = hub.aide2.pending_skill_checks()
+    proposal = pending.get(cid) if isinstance(pending, dict) else None
+    if isinstance(proposal, dict) and proposal.get("sha256") == record.get("code_sha256"):
+        return proposal.get("cases")
+    return []
+
+
+def merged_cases(*groups):
+    """Never shrink a suite to fit the limit or discard an unresolved counterexample."""
+    if any(group != [] and not _valid_cases(group) for group in groups):
+        raise ValueError("Invalid skill checks")
+    cases = list({_json(case): case for group in groups for case in group}.values())
+    if not _valid_cases(cases):
+        raise ValueError("Invalid skill suite")
+    return cases
+
+
 def _matches(output, case):
     if (not isinstance(output, dict) or not output or output.get("error") or output.get("errors")
             or ("fout" in output and "fout" not in case.get("_expect", {}))
@@ -120,7 +150,7 @@ def _pure(code):
     return not any(isinstance(n, ast.Name) and n.id == context for n in ast.walk(entry[0]))
 
 
-def _check(hub, cid, code, cases):
+def _check(hub, cid, code, cases, *, actual=None, cache=None):
     errors, samples, passed = [], [], 0
     mismatches = 0
     interrupted = False
@@ -138,6 +168,8 @@ def _check(hub, cid, code, cases):
                     errors.append(f"Proef {i} voldoet niet aan de verwachting.")
                 else:
                     passed += 1
+                    if cache is not None and _json(actual) == _json(params):
+                        cache[code] = result
                     if len(samples) < 3:
                         samples.append(result)
             except WorkInterrupted:
@@ -177,11 +209,44 @@ def _candidates(code, hypothesis):
         yield source, str(item.get("hypothesis") or hypothesis) if isinstance(item, dict) else hypothesis
 
 
-def evaluate_skill(hub, *, cid, hypothesis, code, tests, apply_live):
+def _interrupted(cid):
+    return {"ok": False, "status": "executor_unavailable", "capability_id": cid,
+            "interrupted": True, "retry_safe": False,
+            "message_nl": "De rekenomgeving is onderbroken. Wijzig de code niet op basis van deze onderbreking."}
+
+
+def execute_once(hub, cid, code, params, *, sid="", cached=None):
+    offline = not sid and _pure(code)
+    check_cancellation()
+    try:
+        out = cached if cached is not None else hub._run_isolated_capability(
+            capability_id=cid, service_id=sid, source_code=code, params=params, evaluation_only=offline)
+    except WorkInterrupted:
+        raise
+    except OSError:
+        return _interrupted(cid)
+    except Exception as exc:
+        # Do not keep values from exception strings, service responses or user input.
+        hub.aide2.record_incident(source=f"capability:{cid}", error_text=type(exc).__name__)
+        return {"ok": False, "status": "execution_failed", "capability_id": cid,
+                "retry_safe": offline, "message_nl": "Uitvoering mislukt. Controleer invoer en bron. "
+                "Herstel met een synthetische proef. Herhaal geen onzekere externe actie."}
+    check_cancellation()
+    if not _matches(out, {}):
+        return {"ok": False, "status": "invalid_result", "capability_id": cid, "retry_safe": offline}
+    return {"ok": True, "capability_id": cid, "output": out, "code_sha256": _sha(code)}
+
+
+def evaluate_skill(hub, *, cid, hypothesis, code, tests, apply_live, autonomous=False,
+                   run_params=None, title=""):
+    """Run the selected pure implementation on current inputs before any installation."""
     path = hub.capabilities_dir / f"{cid}.json"
     prev = read_private_json(path, {})
     original = prev.get("python_code")
     failure = {"ok": False, "installed": False, "promoted": False, "capability_id": cid}
+    if autonomous and apply_live and not prev and run_params is None:
+        return {**failure, "status": "checks_required", "message_nl":
+                "Maak nieuwe vaardigheden via build_and_run_capability met actuele invoer en _checks."}
     if (not cid or path.is_symlink() or prev.get("service_id") or (path.exists() and (
             prev.get("capability_id") != cid or not isinstance(original, str)
             or prev.get("code_sha256") != _sha(original) or not _pure(original)))):
@@ -193,23 +258,30 @@ def evaluate_skill(hub, *, cid, hypothesis, code, tests, apply_live):
         tests = json.loads(tests, object_pairs_hook=_unique)
         cases = tests if isinstance(tests, list) else [tests]
         smoke = not prev and _valid_cases(cases, smoke=True)
+        pending = pending_cases(hub, cid, prev) if prev else []
         if not smoke:
-            old = prev.get("regression_cases", [])
-            if not _valid_cases(cases) or not isinstance(old, list) or (old and not _valid_cases(old)):
-                raise ValueError
-            cases = list({_json(c): c for c in [*old, *cases]}.values())
             if not _valid_cases(cases):
                 raise ValueError
+            cases = merged_cases(prev.get("regression_cases", []), pending, cases)
+        proven = not smoke and exact_checks([c for c in cases if "_expect" in c])
+        if autonomous and not proven:
+            return {**failure, "status": "checks_required", "message_nl":
+                    "Geef minstens twee verschillende fictieve invoeren met elk een volledig _expect-object."}
     except (ValueError, TypeError, RecursionError):
         return {**failure, "message_nl": "Geef geldige kandidaten en kleine synthetische proeven met "
                 "een niet-leeg _expect-object of _expect_keys-lijst. Gebruik geen privégegevens."}
 
-    previous = _check(hub, cid, original, cases) if prev else None
+    # This cache never leaves the call. A real input equal to a test is not run twice.
+    cache = {} if run_params is not None else None
+    previous = _check(hub, cid, original, cases, actual=run_params, cache=cache) if prev else None
     if previous and previous["interrupted"]:
-        return {**failure, "message_nl": "De meting van de bestaande versie is onderbroken."}
+        return {**failure, **_interrupted(cid)}
     attempts = []
     for index, (source, goal) in enumerate(proposed):
-        result = _check(hub, cid, source, cases)
+        result = (previous if previous and original == source else
+                  _check(hub, cid, source, cases, actual=run_params, cache=cache))
+        if result["interrupted"]:
+            return {**failure, **_interrupted(cid)}
         digest = _sha(source)
         metrics = {k: result[k] for k in ("suite_sha256", "passed_cases", "total_cases")}
         node = hub.aide2.record_aide2_node(
@@ -221,40 +293,67 @@ def evaluate_skill(hub, *, cid, hypothesis, code, tests, apply_live):
     best = max(attempts, key=lambda a: a["passed_cases"])
     improved = previous is None or best["passed_cases"] > previous["passed_cases"]
     promoted = bool(apply_live and best["ok"] and improved and best["code_sha"] != prev.get("code_sha256"))
-    if (apply_live and previous and not promoted and not previous["ok"]
-            and all("_expect" in case for case in cases)
-            and previous["mismatches"] == len(previous["errors"])
-            and read_private_json(path, {}) == prev):
-        hub.aide2.queue_skill_check(cid, prev["code_sha256"], cases)
-    if (apply_live and previous and previous["ok"] and best["ok"]
-            and all("_expect" in c for c in cases) and prev.get("regression_cases") != cases):
-        # Keep new evidence even when a rewrite would give the same answer.
-        with private_file_lock(path):
-            if not path.is_symlink() and json.loads(path.read_bytes()) == prev:
-                check_cancellation()
-                atomic_write_private_blob(path, _json({**prev, "regression_cases": cases}).encode())
-    if promoted:
+
+    def keep_counterexamples():
+        if (apply_live and previous and not previous["ok"] and not previous["interrupted"]
+                and all("_expect" in case for case in cases) and read_private_json(path, {}) == prev
+                and pending_cases(hub, cid, prev) == pending):
+            hub.aide2.queue_skill_check(cid, prev["code_sha256"], cases)
+
+    if not promoted:
+        keep_counterexamples()
+    reuse = bool(previous and previous["ok"] and apply_live and run_params is not None)
+    current = {}
+    if promoted or reuse:
+        source = original if reuse else proposed[best["attempt"] - 1][0]
+        if run_params is not None:
+            current = execute_once(hub, cid, source, run_params, cached=(cache or {}).get(source))
+            if not current["ok"]:
+                if not current.get("interrupted"):
+                    keep_counterexamples()
+                return {**failure, **current, "passed_cases": len(cases), "total_cases": len(cases),
+                        "suite_sha256": best["suite_sha256"]}
+    extend = (apply_live and previous and previous["ok"] and best["ok"]
+              and all("_expect" in c for c in cases) and prev.get("regression_cases") != cases)
+    if promoted or reuse or extend:
         now = utc_now_iso()
-        record = {"contract": "EvaCustomCapability/v1", "capability_id": cid, "service_id": "", "title": cid,
-                  "description": best["hypothesis"][:500], "last_run_at": now, **prev,
-                  "python_code": proposed[best["attempt"] - 1][0], "code_sha256": best["code_sha"],
-                  "aide2_score": best["score"], "verified": True, "updated_at": now,
-                  "regression_cases": [] if smoke else cases}
+        record = dict(prev)
+        if promoted:
+            record = {"contract": "EvaCustomCapability/v1", "capability_id": cid, "service_id": "",
+                      "title": cid, "description": best["hypothesis"][:500], "last_run_at": now, **prev,
+                      "python_code": proposed[best["attempt"] - 1][0], "code_sha256": best["code_sha"],
+                      "aide2_score": best["score"], "verified": True, "updated_at": now}
+            if title:
+                record.update(title=title[:100], description=best["hypothesis"][:500])
+        if current:
+            record["last_run_at"] = now
+        if reuse:
+            record["successful_uses"] = int(record.get("successful_uses", 0)) + 1
+        if promoted or current:
+            record.pop("recheck_sha256", None)
+        record.update(regression_cases=[] if smoke else cases, autonomous_verified=proven)
         with private_file_lock(path):
             try:
-                current = json.loads(path.read_text()) if path.is_file() and not path.is_symlink() else None
+                stored = json.loads(path.read_text()) if path.is_file() and not path.is_symlink() else None
             except (OSError, ValueError):
-                current = None
-            if path.is_symlink() or current != (prev or None) or (current is None and path.exists()):
+                stored = None
+            if (path.is_symlink() or stored != (prev or None) or (stored is None and path.exists())
+                    or (prev and pending_cases(hub, cid, prev) != pending)):
                 return {**failure, "message_nl": "De vaardigheid is tijdens de proef gewijzigd. Test de actuele versie."}
             check_cancellation()
             atomic_write_private_blob(path, _json(record).encode())
         if read_private_json(path, {}) != record:
-            return {**failure, "message_nl": "Opslag van de gekozen vaardigheid kon niet worden bevestigd."}
-        hub.aide2.select_tested_skill(best["aide2_tree"], best["code_sha"])
-        if prev:
+            return {**failure, "status": "readback_failed",
+                    "message_nl": "Opslag van de gekozen vaardigheid kon niet worden bevestigd."}
+        if promoted:
+            hub.aide2.select_tested_skill(best["aide2_tree"], best["code_sha"])
+        if pending:
             hub.aide2.clear_skill_check(cid, prev["code_sha256"])
         hub._sync_unified_skills_index()
         hub.aide2.mark_incident_resolved(f"capability:{cid}", "AIDE²-proeven geslaagd")
+    if current:
+        return {**current, "status": "reused_existing" if reuse else "created_and_verified",
+                "verified": proven, "test_output": current["output"], "suite_sha256": best["suite_sha256"],
+                "passed_cases": len(cases), "total_cases": len(cases)}
     return {**best, "capability_id": cid, "previous_score": None if previous is None else previous["score"],
             "smoke_only": smoke, "installed": promoted, "promoted": promoted, "attempts": attempts}

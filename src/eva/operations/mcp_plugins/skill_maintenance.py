@@ -13,7 +13,7 @@ from eva.operations.mcp_plugins.common import (
     CAPABILITY_ID_RE, private_file_lock, read_private_json, utc_now_iso, write_private_json,
 )
 from eva.operations.mcp_plugins.skill_evaluation import (
-    _matches, _pure, _valid_cases, check_regressions, evaluate_skill,
+    _pure, _valid_cases, check_regressions, evaluate_skill, exact_checks, execute_once, merged_cases, pending_cases,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -30,67 +30,56 @@ def _valid(rec, cid):
             and rec.get("code_sha256") == _sha(code))
 
 
-def run_saved(hub, cid, rec, params, *, reuse=True):
+def _proven(rec):
+    cases = rec.get("regression_cases")
+    return (rec.get("autonomous_verified") is not False and _valid_cases(cases)
+            and exact_checks([c for c in cases if "_expect" in c]))
+
+
+def run_saved(hub, cid, rec, params, *, reuse=True, autonomous=False):
     if not _valid(rec, cid):
         return {"ok": False, "status": "invalid_source", "capability_id": cid}
     code = rec["python_code"]
     sid = str(rec.get("service_id") or "")
-    offline = not sid and _pure(code)
-    try:
-        out = hub._run_isolated_capability(capability_id=cid, service_id=sid, source_code=code,
-                                           params=params, evaluation_only=offline)
-    except WorkInterrupted:
-        raise
-    except Exception as exc:
-        # Do not keep values from exception strings, service responses or user input.
-        hub.aide2.record_incident(source=f"capability:{cid}", error_text=type(exc).__name__)
-        return {"ok": False, "status": "execution_failed", "capability_id": cid,
-                "retry_safe": offline, "message_nl": "Uitvoering mislukt. Controleer invoer en bron. "
-                "Herstel met een synthetische proef. Herhaal geen onzekere externe actie."}
-    if not _matches(out, {}):
-        return {"ok": False, "status": "invalid_result", "capability_id": cid, "output": out}
+    if autonomous and (sid or not _pure(code) or not _proven(rec)):
+        return {"ok": False, "status": "checks_required", "capability_id": cid,
+                "message_nl": "Gebruik eerst twee exacte, fictieve proeven voor deze berekening."}
+    if pending_cases(hub, cid, rec) != [] or rec.get("recheck_sha256") == rec["code_sha256"]:
+        return {"ok": False, "status": "pending_checks", "capability_id": cid,
+                "retry_safe": not sid and _pure(code),
+                "message_nl": "Los eerst de openstaande tegenproef op met verbeterde code en exacte tests."}
+    answer = execute_once(hub, cid, code, params, sid=sid)
+    if not answer["ok"]:
+        if answer.get("retry_safe") and not answer.get("interrupted"):
+            rec["recheck_sha256"] = rec["code_sha256"]
+            write_private_json(hub.capabilities_dir / f"{cid}.json", rec)
+        return answer
     rec["last_run_at"] = utc_now_iso()
     if reuse:
         rec["successful_uses"] = int(rec.get("successful_uses", 0)) + 1
     write_private_json(hub.capabilities_dir / f"{cid}.json", rec)
-    return {"ok": True, "capability_id": cid, "output": out, "code_sha256": rec["code_sha256"]}
+    return answer
 
 
-def verified_build(hub, cid, args, params, checks, previous):
-    """The ordinary build tool and AIDE² share one comparison and promotion gate."""
+def verified_build(hub, cid, args, params, checks, previous, *, autonomous=True):
+    """Ordinary creation and AIDE² use the same test and readback boundary."""
     code = str(args.get("python_code") or "")
     if previous and (previous.get("service_id") or not _pure(previous.get("python_code", ""))):
         return {"ok": False, "status": "external_action_requires_review"}
-    if previous and previous.get("python_code") == code and checks is None and not args.get("service_id"):
-        return run_saved(hub, cid, previous, params)
-    if (str(args.get("service_id") or "").strip() or not _pure(code) or not _valid_cases(checks)):
-        return {"ok": False, "status": "checks_required", "message_nl":
-                "Gebruik voor deze proef alleen pure code. Geef in params_json een _checks-lijst met "
-                "kleine fictieve invoerobjecten met _expect per geval. Houd echte gegevens erbuiten."}
+    if (str(args.get("service_id") or "").strip() or not _pure(code)
+            or not (exact_checks(checks) if autonomous else _valid_cases(checks))):
+        return {"ok": False, "status": "checks_required", "capability_id": cid, "message_nl":
+                "Gebruik zuivere code en minimaal twee verschillende fictieve invoerobjecten "
+                "in params_json._checks met elk een volledig _expect-object."}
     result = evaluate_skill(hub, cid=cid, hypothesis=str(args.get("description") or cid),
-                            code=code, tests=json.dumps(checks), apply_live=True)
-    if previous and result.get("ok") and result.get("previous_score") == 1:
-        current = read_private_json(hub.capabilities_dir / f"{cid}.json", {})
-        answer = run_saved(hub, cid, current, params)
-        return {**answer, "status": "reused_existing" if answer["ok"] else answer["status"]}
-    if not result.get("installed"):
-        return {"ok": False, "status": "retained" if result.get("ok") else "verification_failed",
-                "capability_id": cid, "passed_cases": result.get("passed_cases", 0),
-                "errors": result.get("errors", []), "message_nl": result.get("message_nl") or
-                "Controleer de proeven. De bestaande versie blijft bij gelijke of mindere uitkomst."}
-    path = hub.capabilities_dir / f"{cid}.json"
-    rec = read_private_json(path, {})
-    if not _valid(rec, cid) or rec["code_sha256"] != _sha(code):
-        return {"ok": False, "status": "readback_failed"}
-    rec["title"] = str(args.get("title") or rec["title"])[:100]
-    rec["description"] = str(args.get("description") or rec["description"])[:500]
-    write_private_json(path, rec)
-    hub._sync_unified_skills_index()
-    answer = run_saved(hub, cid, rec, params, reuse=False)
-    if not answer["ok"]:
-        return answer
-    return {**answer, "status": "created_and_verified", "test_output": answer["output"],
-            "passed_cases": result["passed_cases"], "total_cases": result["total_cases"]}
+                            code=code, tests=json.dumps(checks), apply_live=True, autonomous=autonomous,
+                            run_params=params, title=str(args.get("title") or cid))
+    if "status" in result:
+        return result
+    return {"ok": False, "status": "verification_failed", "capability_id": cid,
+            "passed_cases": result.get("passed_cases", 0), "total_cases": result.get("total_cases", 0),
+            "errors": result.get("errors", []), "message_nl": result.get("message_nl") or
+            "Verbeter de berekening en controleer de proeven. De vorige versie blijft behouden."}
 
 
 def owner_report(directory: Path):
@@ -172,8 +161,8 @@ def check_skills(hub, *, proposer=None):
             stats["uses"] += int(rec.get("successful_uses", 0))
             cases = rec.get("regression_cases")
             proposal = pending.get(cid, {})
-            if proposal.get("sha256") == rec["code_sha256"] and _valid_cases(proposal.get("cases")):
-                cases = proposal["cases"]
+            if proposal.get("sha256") == rec["code_sha256"]:
+                cases = merged_cases(cases or [], proposal.get("cases"))
             if not cases or rec.get("service_id") or not _pure(rec["python_code"]):
                 stats["untested"] += 1
                 continue
@@ -187,6 +176,10 @@ def check_skills(hub, *, proposer=None):
             # Execution/transport failure is not evidence that the program is wrong.
             incorrect = (bool(report["errors"]) and not report.get("interrupted")
                          and report.get("mismatches") == len(report["errors"]))
+            if incorrect:
+                with private_file_lock(hub.capabilities_dir / (cid + ".workflow")):
+                    if read_private_json(path, {}) == rec and pending_cases(hub, cid, rec) == []:
+                        hub.aide2.queue_skill_check(cid, rec["code_sha256"], cases)
             if incorrect and _repair(hub, cid, rec, cases, proposer, stats):
                 stats["repaired"] += 1
                 stats["passed"] += report["total_cases"] - report["passed_cases"]
@@ -252,17 +245,34 @@ def proposal_for(model, tenant_id, installation_id):
     return propose
 
 
-def search_skills(directory, text):
+def eligible_for_reuse(rec, cid, pending):
+    """Match the same proof and outstanding checks as an autonomous run."""
+    return (_valid(rec, cid) and not rec.get("service_id") and _proven(rec) and _pure(rec["python_code"])
+            and rec.get("recheck_sha256") != rec["code_sha256"]
+            and pending.get(cid, {}).get("sha256") != rec["code_sha256"])
+
+
+def search_skills(directory, text, *, include_manual=False, require_proof=False):
     """Match full metadata. Offer only verified, independent calculations for reuse."""
     from eva.operations.mcp_plugins.discovery import Search, input_fields
 
     search = Search(text)
+    state = read_private_json(directory.parent / "aide2-state.json", {})
+    pending = state.get("pending_skill_checks", {})
     scored = []
     for path in directory.glob("*.json"):
         if path.is_symlink() or not CAPABILITY_ID_RE.fullmatch(path.stem):
             continue
         rec = read_private_json(path, {})
         if rec.get("service_id") or not _valid(rec, path.stem):
+            continue
+        if (rec.get("recheck_sha256") == rec["code_sha256"]
+                or pending.get(path.stem, {}).get("sha256") == rec["code_sha256"]):
+            continue
+        # Older imported catalogs carry verification metadata but no native record.
+        proven = _proven(rec) or (not require_proof and "contract" not in rec
+                                  and "regression_cases" not in rec and "autonomous_verified" not in rec)
+        if not proven and not include_manual:
             continue
         title = " ".join(str(rec.get("title") or "").split())[:100]
         desc = " ".join(str(rec.get("description") or "").split())[:500]
@@ -274,11 +284,12 @@ def search_skills(directory, text):
             # Search literal input keys only. Never return the source, values or fixtures.
             score = search.score(path.stem, title, input_fields(code))
         if score and _pure(code):
-            scored.append((score, str(rec.get("last_run_at") or ""), path.stem, title, desc))
-    return [{"capability_id": cid, "title": title, "description": desc, "verified": True}
-            for _, _, cid, title, desc in sorted(scored, reverse=True)[:8]]
+            scored.append((proven, score, str(rec.get("last_run_at") or ""), path.stem, title, desc))
+    return [{"capability_id": cid, "title": title, "description": desc, "verified": verified}
+            for verified, _, _, cid, title, desc in sorted(scored, reverse=True)[:8]]
 
 
 def relevant_skills(directory, text):
     return [f"{row['capability_id']} ({row['title'][:60]} · {row['description'][:140]})"
-            for row in search_skills(directory, text)]
+            + ("" if row["verified"] else " (alleen handmatige proef, eerst testen vóór gebruik)")
+            for row in search_skills(directory, text, include_manual=True)]

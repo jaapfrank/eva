@@ -167,3 +167,57 @@ def test_json_numbers_respect_roundoff_but_not_booleans_or_real_mistakes():
     assert not _matches({"rows": [True, {"litres": 0.3}]}, case)
     assert not _matches({"rows": [1, {"litres": 0.30001}]}, case)
     assert not _matches({"rows": [1, {"litres": 0.3, "other": 1}]}, case)
+
+
+@pytest.mark.parametrize("checks", [
+    [], [CASE], [CASE, CASE], [CASE, {**CASE, "x": 1.0}],
+    [CASE, {"x": 2, "_expect_keys": ["v"]}],
+    [CASE, {"x": 2, "_expect": {"v": 2}, "private": "abc"}],
+])
+def test_autonomous_build_requires_two_distinct_exact_synthetic_inputs(tmp_path, checks):
+    hub = FixtureHub(tmp_path)
+    hub._run_isolated_capability = Mock()
+    result = hub.handle_capability_tool({"action": "create_or_update", "capability_id": CID,
+        "params_json": json.dumps({"x": 125, "_checks": checks}), "python_code": BASE}, autonomous=True)
+    assert result["status"] == "checks_required" and not result["ok"]
+    hub._run_isolated_capability.assert_not_called()
+    assert not hub.path.exists()
+
+
+@pytest.mark.parametrize("actual,expected_calls", [(1, 2), (125, 3)])
+def test_autonomous_execution_uses_current_input_once_and_does_not_store_it(tmp_path, actual, expected_calls):
+    hub = FixtureHub(tmp_path)
+    calls = []
+
+    def calculate(**kwargs):
+        assert kwargs["evaluation_only"] and not kwargs["service_id"]
+        calls.append(kwargs["params"])
+        return {"v": kwargs["params"]["x"]}
+
+    hub._run_isolated_capability = Mock(side_effect=calculate)
+    checks = [CASE, {"x": 2, "_expect": {"v": 2}}]
+    result = hub.handle_capability_tool({"action": "create_or_update", "capability_id": CID,
+        "params_json": json.dumps({"x": actual, "_checks": checks}), "python_code": BASE}, autonomous=True)
+    assert result["verified"] and result["output"] == {"v": actual}
+    assert result["passed_cases"] == result["total_cases"] == 2
+    assert len(result["suite_sha256"]) == len(result["code_sha256"]) == 64
+    assert len(calls) == expected_calls and calls.count({"x": actual}) == 1
+    assert read_private_json(hub.path, {})["regression_cases"] == checks
+    assert '"x":125' not in hub.path.read_text()
+
+
+def test_stale_pending_set_never_overwrites_a_new_counterexample(tmp_path):
+    hub = FixtureHub(tmp_path)
+    hub.aide2.pending_skill_checks.return_value = {}
+    assert hub.run(BASE, CASE)["installed"]
+    stored = read_private_json(hub.path, {})
+
+    def update(**kwargs):
+        hub.aide2.pending_skill_checks.return_value = {
+            CID: {"sha256": stored["code_sha256"], "cases": [{"x": -5, "_expect": {"v": 5}}]}}
+        return {"v": abs(kwargs["params"]["x"]) if "abs" in kwargs["source_code"] else kwargs["params"]["x"]}
+
+    hub._run_isolated_capability = Mock(side_effect=update)
+    result = hub.run(BASE.replace("params['x']", "abs(params['x'])"), {"x": -2, "_expect": {"v": 2}})
+    assert not result["installed"] and read_private_json(hub.path, {}) == stored
+    hub.aide2.clear_skill_check.assert_not_called()

@@ -2588,7 +2588,7 @@ class PydanticConversationModel:
                 and turn.observation_binding is None and not guest_turn(turn) and not guest_turn(memory.recall)
                 and background_execution_namespace(turn) is None):
             preferred = direct_candidates(turn.text, self._conversation_tool_descriptors, available_actions,
-                                          completed_action, prior_actions)
+                                          completed_action, prior_actions, conversation_id=turn.conversation_id)
         with direct_tool_hints(preferred or frozenset()):
             return self._generate_with_catalog(turn, identity, memory, recent_messages, available_actions,
                 completed_action, prior_actions, self_context, context_archive, preferred)

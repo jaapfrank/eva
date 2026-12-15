@@ -46,7 +46,7 @@ class OpsSandboxMixin:
         matched = search_tools(query or "")
         return {"ok": True, "query": query, "count": len(matched), "tools": matched}
 
-    def handle_aide2_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
+    def handle_aide2_tool(self, args: Mapping[str, Any], *, autonomous: bool = False) -> dict[str, Any]:
         actie = str(args.get("actie") or "status_en_diagnose").strip().lower()
         target, hypothesis = str(args.get("doel_pad_of_id") or "").strip(), str(args.get("hypothese_of_doel") or "").strip()
         code_or_json, tests_raw = str(args.get("nieuwe_code_of_json") or ""), str(args.get("test_cases_of_pytest") or "").strip()
@@ -80,7 +80,7 @@ class OpsSandboxMixin:
             cid = slugify_id(target, fallback="aide2_skill") if target else ""
             with private_file_lock(self.capabilities_dir / (cid + ".workflow")):
                 return evaluate_skill(self, cid=cid, hypothesis=hypothesis, code=code_or_json, tests=tests_raw,
-                                      apply_live=args.get("pas_direct_toe") is True)
+                                      apply_live=args.get("pas_direct_toe") is True, autonomous=autonomous)
         if actie == "zelf_update_broncode":
             cand_files: dict[str, str] = {}
             if code_or_json.strip().startswith("{"):

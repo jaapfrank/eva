@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 
@@ -14,13 +15,17 @@ from eva.application.tool_discovery import (
     inventory_answer,
 )
 
+if TYPE_CHECKING:
+    from eva.application.skill_evidence import SkillGap
+
 # This detects a draft about Eva's own access. It never interprets a user
 # command, selects an effect or grants access to a service.
 _DENIAL = re.compile(
     r"^(?:(?:sorry|helaas|nee)[,!. ]+)?(?:ik heb (?:hier |nu |nog |zelf |momenteel )*geen "
-    r"(?:directe? )?(?:toegang|koppeling|tool|verbinding)|"
+    r"(?:directe? |passende |geschikte )?(?:toegang|koppeling|tool|verbinding|vaardigheid|hulpmiddel)|"
+    r"(?:(?:dat|dit) kan ik|ik kan (?:dit|dat)) (?:hier |nog |zelf |nu )*niet(?=[.!]|$| (?:uitvoeren|berekenen|maken)\b)|"
     r"ik kan (?:hier |nu |zelf |momenteel )*niet (?:bij|inloggen|verbinden|zien|uitlezen|ophalen)|"
-    r"ik kan [^?.!\n]{1,90} niet (?:openen|bereiken|ophalen|uitlezen|raadplegen|bekijken|uitvoeren)|"
+    r"ik kan [^?.!\n]{1,90} niet (?:openen|bereiken|ophalen|uitlezen|raadplegen|bekijken|uitvoeren|berekenen)|"
     r"i (?:do not|don['’]t) have (?:direct )?access|i (?:cannot|can['’]t) access)\b", re.IGNORECASE)
 _EXPLAIN = re.compile(
     r"\b(?:alleen (?:maar )?(?:uitleg(?:gen)?|beschrijven|vertellen|een voorbeeld)|"
@@ -30,7 +35,7 @@ _EXPLAIN = re.compile(
     r"just explain|do (?:nothing|not (?:start|run|execute)))\b", re.IGNORECASE)
 _QUESTION = re.compile(r"(?:welk[e]?|waar(?:mee|voor|van|op|in)?|wie|wat|wanneer|hoeveel|"
                        r"which|what|whose|when)\s+[^!?\n.;,]{1,214}\?", re.IGNORECASE)
-_LEADS = ("ik kan ", "ik heb ", "sorry", "helaas", "nee", "i can", "i don", "i do ")
+_LEADS = ("ik kan ", "ik heb ", "dat kan ik ", "dit kan ik ", "sorry", "helaas", "nee", "i can", "i don", "i do ")
 
 
 @contextmanager
@@ -90,6 +95,10 @@ class ToolReview:
     denied: bool = False
     checked: bool = False
     listing: bool = False
+    gap: SkillGap | None = None
+    reconsidered: bool = False
+    empty_lookup: bool = False
+    reconsider_lookup: bool = False
 
     @classmethod
     def for_turn(cls, turn, *, private):
@@ -105,6 +114,8 @@ class ToolReview:
     def authorized(self, names: tuple[str, ...]) -> tuple[str, ...]:
         if self.explain:
             return tuple(name for name in names if name in {"discover_tools", "find_codex_sessions"})
+        if self.reconsider_lookup and self.empty_lookup:
+            return tuple(name for name in names if name == "build_and_run_capability")
         return names
 
     def stream(self, sink_var, parts_var, completed, names):
@@ -113,7 +124,53 @@ class ToolReview:
             return _hold_draft(sink_var, parts_var)
         return nullcontext()
 
+    def _after_lookup(self, completed, receipts):
+        # A skill lookup is a valid reply to an inventory request. For a real
+        # task, an empty result is a reason to consider a local implementation.
+        if (completed.call.name != "build_and_run_capability"
+                or completed.call.arguments.get("action") != "list"
+                or completed.output.get("status") != "verified"
+                or (len(receipts) > 1 and not discovery_only(receipts[:-1]))):
+            return False
+        result = completed.output.get("result")
+        return (isinstance(result, dict) and result.get("ok") is True
+                and result.get("capabilities") == [] and result.get("count") == 0)
+
+    def allows(self, receipts, call) -> bool:
+        if self.reconsider_lookup and self.empty_lookup:
+            return (call.name == "build_and_run_capability"
+                    and call.arguments.get("action") in ("create_or_update", "run")
+                    and not call.arguments.get("service_id"))
+        if self.gap is None:
+            return True
+        from eva.application.skill_evidence import skill_followup_allowed
+        return skill_followup_allowed(receipts, call, recovering=self.reconsidered)
+
+    def unconfirmed(self, draft):
+        if self.gap is not None and self.gap.retry_safe:
+            text = ("De berekening heeft de controle voor je opdracht nog niet doorstaan. "
+                    "Ik heb geen betrouwbare uitkomst voor deze invoer.")
+        else:
+            text = ("Ik heb geen bevestiging van de uitvoering. "
+                    "Ik heb de handeling niet opnieuw gestart.")
+        return replace(draft, text=text, action_call=None, text_phase=None)
+
     def instructions(self, completed, receipts) -> tuple[str, ...]:
+        self.gap = None
+        self.empty_lookup = False
+        if self.enabled and not self.explain and receipts and completed is receipts[-1]:
+            from eva.application.skill_evidence import skill_gap
+            from eva.application.skill_guidance import recovery_guidance
+            self.gap = skill_gap(receipts)
+            self.empty_lookup = self._after_lookup(completed, receipts)
+            if self.empty_lookup:
+                self.listing = False
+                return ("Er is geen passende opgeslagen vaardigheid gevonden. Bij een gevraagde herbruikbare "
+                        "berekening kun je die nu zelf maken, testen en toepassen via create_or_update. "
+                        "Een inventaris, uitleg of bezwaar is geen toestemming om iets uit te voeren.",)
+            if self.gap is not None:
+                self.listing = False
+                return (recovery_guidance(self.gap.reason),)
         self.listing = bool(self.enabled and receipts and completed is receipts[-1]
                             and discovery_only(receipts))
         if self.listing and self.explain:
@@ -133,6 +190,20 @@ class ToolReview:
                 and "discover_tools" in available and _DENIAL.match(text[:200])):
             self.denied = True
             return None
+        if (self.empty_lookup and not self.reconsider_lookup and not published
+                and "build_and_run_capability" in available and _DENIAL.match(text[:200])):
+            self.reconsider_lookup = True
+            return None
+        if self.gap is not None:
+            if _QUESTION.fullmatch(text) and INVENTORY_MARKER not in text:
+                return draft
+            if (self.gap.retry_safe and not self.reconsidered and not published
+                    and {"build_and_run_capability", "use_connector_tool"}.intersection(available)):
+                # One reconsideration of a premature final answer. The model
+                # must choose the correction. Never dispatch an old call here.
+                self.reconsidered = True
+                return None
+            return self.unconfirmed(draft)
         if not self.listing:
             if self.enabled and INVENTORY_MARKER in text:
                 return replace(draft, text=text.replace(INVENTORY_MARKER, "").strip()

@@ -226,6 +226,11 @@ jobs:
             development/tests/application/test_action_rejection.py \
             development/tests/application/test_tool_discovery.py \
             development/tests/application/test_tool_followthrough.py \
+            development/tests/application/test_skill_lifecycle.py \
+            development/tests/application/test_skill_evidence.py \
+            development/tests/application/test_skill_package_improvements.py \
+            development/tests/application/test_skill_evaluation.py \
+            development/tests/application/test_skill_maintenance.py \
             development/tests/model/test_tool_relevance.py \
             development/tests/bootstrap/test_background_skill_hints.py \
             development/tests/application/test_foreground_read_alternatives.py \

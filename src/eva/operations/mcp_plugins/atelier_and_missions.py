@@ -70,13 +70,25 @@ class AtelierMissionsMixin:
     _http_request: Any
     _sync_unified_skills_index: Any
 
-    def list_capabilities(self) -> list[dict[str, Any]]:
+    def list_capabilities(self, *, autonomous=False) -> list[dict[str, Any]]:
+        from eva.operations.mcp_plugins.skill_maintenance import eligible_for_reuse
+
         out: list[dict[str, Any]] = []
-        for p in sorted(self.capabilities_dir.glob("*.json")):
-            if not p.is_symlink():
-                d = read_private_json(p, {})
-                if d.get("capability_id"):
-                    out.append({"capability_id": str(d["capability_id"]), "title": str(d.get("title") or d["capability_id"]), "description": str(d.get("description") or ""), "service_id": str(d.get("service_id") or ""), "code_sha256": str(d.get("code_sha256") or ""), "verified": bool(d.get("verified", False)), "last_run_at": d.get("last_run_at"), "updated_at": str(d.get("updated_at") or "")})
+        pending = self.aide2.pending_skill_checks() if autonomous else {}
+        for path in sorted(self.capabilities_dir.glob("*.json")):
+            if path.is_symlink():
+                continue
+            rec = read_private_json(path, {})
+            if rec.get("capability_id"):
+                verified = (eligible_for_reuse(rec, path.stem, pending) if autonomous
+                            else bool(rec.get("verified", False)))
+                out.append({"capability_id": str(rec["capability_id"]),
+                            "title": str(rec.get("title") or rec["capability_id"]),
+                            "description": str(rec.get("description") or ""),
+                            "service_id": str(rec.get("service_id") or ""),
+                            "code_sha256": str(rec.get("code_sha256") or ""),
+                            "verified": verified, "last_run_at": rec.get("last_run_at"),
+                            "updated_at": str(rec.get("updated_at") or "")})
         return out
 
     def _run_isolated_capability(self, *, capability_id: str, service_id: str, source_code: str, params: dict[str, Any],
@@ -173,13 +185,13 @@ class AtelierMissionsMixin:
                 if s:
                     s.close()
 
-    def handle_capability_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+    def handle_capability_tool(self, args: dict[str, Any], *, autonomous: bool = False) -> dict[str, Any]:
         from eva.operations.mcp_plugins.common import private_file_lock
         cid = slugify_id(str(args.get("capability_id") or ""), fallback="eigen_vaardigheid")
         with private_file_lock(self.capabilities_dir / (cid + ".workflow")):
-            return self._capability_action(args)
+            return self._capability_action(args, autonomous=autonomous)
 
-    def _capability_action(self, args: dict[str, Any]) -> dict[str, Any]:
+    def _capability_action(self, args: dict[str, Any], *, autonomous: bool) -> dict[str, Any]:
         action = str(args.get("action") or "list")
         if action == "list":
             from eva.operations.mcp_plugins.skill_maintenance import search_skills
@@ -190,7 +202,8 @@ class AtelierMissionsMixin:
             query = options.get("query", "") if isinstance(options, dict) else ""
             if not isinstance(query, str):
                 return {"ok": False, "message_nl": "Gebruik tekst als zoekopdracht."}
-            caps = search_skills(self.capabilities_dir, query) if query.strip() else self.list_capabilities()
+            caps = (search_skills(self.capabilities_dir, query, require_proof=autonomous) if query.strip()
+                    else self.list_capabilities(autonomous=autonomous))
             return {"ok": True, "count": len(caps), "capabilities": caps,
                     "aide2": self.aide2.summary().get("skill_check", {})}
         cid = slugify_id(str(args.get("capability_id") or ""), fallback="eigen_vaardigheid")
@@ -205,18 +218,21 @@ class AtelierMissionsMixin:
             self._sync_unified_skills_index()
             return {"ok": True, "deleted": cid}
         try:
-            params = json.loads(str(args.get("params_json") or "{}") or "{}")
-            params = params if isinstance(params, dict) else {}
-        except ValueError as exc:
-            return {"ok": False, "message_nl": f"Ongeldige params_json: {exc}"}
+            from eva.operations.mcp_plugins.skill_evaluation import _json, _unique
+            params = json.loads(str(args.get("params_json") or "{}"), object_pairs_hook=_unique)
+            if not isinstance(params, dict):
+                raise ValueError
+            _json(params)  # Reject non-finite numbers before a test or execution starts.
+        except (ValueError, RecursionError):
+            return {"ok": False, "status": "invalid_input", "message_nl": "Gebruik een geldig JSON-object voor params_json."}
         if action == "create_or_update":
             code = str(args.get("python_code") or "")
             sid = slugify_id(str(args.get("service_id") or "")) if str(args.get("service_id") or "").strip() else ""
             previous = read_private_json(cap_file, {})
             checks = params.pop("_checks", None)
-            if checks is not None or previous:
+            if autonomous or checks is not None or previous:
                 from eva.operations.mcp_plugins.skill_maintenance import verified_build
-                return verified_build(self, cid, args, params, checks, previous)
+                return verified_build(self, cid, args, params, checks, previous, autonomous=autonomous)
             t0 = time.monotonic()
             try:
                 from eva.operations.mcp_plugins.skill_evaluation import _pure, _matches
@@ -228,7 +244,7 @@ class AtelierMissionsMixin:
                 self.aide2.record_incident(source=f"capability:{cid}", error_text=type(exc).__name__)
                 return {"ok": False, "status": "verification_failed", "capability_id": cid, "message_nl": f"Test mislukt: {exc}"}
             code_sha, now_iso = hashlib.sha256(code.encode("utf-8")).hexdigest(), utc_now_iso()
-            rec = {"contract": "EvaCustomCapability/v1", "capability_id": cid, "title": str(args.get("title") or cid)[:100], "description": str(args.get("description") or "")[:500], "service_id": sid, "python_code": code, "code_sha256": code_sha, "verified": True, "last_run_at": now_iso, "updated_at": now_iso}
+            rec = {"contract": "EvaCustomCapability/v1", "capability_id": cid, "title": str(args.get("title") or cid)[:100], "description": str(args.get("description") or "")[:500], "service_id": sid, "python_code": code, "code_sha256": code_sha, "verified": True, "autonomous_verified": False, "last_run_at": now_iso, "updated_at": now_iso}
             write_private_json(cap_file, rec)
             self._sync_unified_skills_index()
             self.aide2.mark_incident_resolved(f"capability:{cid}", "Geverifieerd")
@@ -242,7 +258,7 @@ class AtelierMissionsMixin:
             if hashlib.sha256(code.encode("utf-8")).hexdigest() != rec.get("code_sha256"):
                 return {"ok": False, "message_nl": "SHA-256 controle gefaald"}
             from eva.operations.mcp_plugins.skill_maintenance import run_saved
-            return run_saved(self, cid, rec, params)
+            return run_saved(self, cid, rec, params, autonomous=autonomous)
         return {"ok": False, "message_nl": f"Onbekende actie: {action}"}
 
     def list_creations(self, *, include_hidden: bool = False) -> list[dict[str, Any]]:

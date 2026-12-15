@@ -5,6 +5,7 @@ result; it does not interpret provider resources, protocol payloads or readbacks
 """
 import json
 from eva.application.tool_discovery import archive_receipt, catalog_receipt
+from eva.application.skill_evidence import skill_gap
 from eva.application.read_alternative import failed_inventory_target, failed_state_target, state_read_target
 from eva.adapters.connectors.home_assistant_completion import (
     _automation_config_target, _full_automation_readback, _automation_batch_readbacks,
@@ -184,7 +185,7 @@ def _state_known(value):
 
 def completed_tool_evidence(receipts):
     """Discovery after a read failure is context, not a recovered task result."""
-    if catalog_after_failed_read(receipts) or unresolved_state_read(receipts):
+    if catalog_after_failed_read(receipts) or unresolved_state_read(receipts) or skill_gap(receipts) is not None:
         return False
     component_positions = [index for index, receipt in enumerate(receipts)
                            if receipt.call.name in {DRAFT, EVALUATE, PREPARE, COMPARE}]

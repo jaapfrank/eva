@@ -1312,8 +1312,8 @@ class LivingConversation:
             from eva.application.skill_guidance import PUBLIC_CONNECTION_GUIDANCE
             self_context = (*self_context, PUBLIC_CONNECTION_GUIDANCE)
         if "build_and_run_capability" in available_names:
-            from eva.application.skill_guidance import SKILL_GUIDANCE
-            self_context = (*self_context, SKILL_GUIDANCE)
+            from eva.application.skill_guidance import DEVELOPMENT_GUIDANCE, SKILL_GUIDANCE
+            self_context = (*self_context, SKILL_GUIDANCE if voice is not None else DEVELOPMENT_GUIDANCE)
         if "start_digital_work" in available_names:
             from eva.application.independent_work import DIGITAL_WORK_GUIDANCE, group_guidance
             extra = group_guidance(turn) if voice is None and not receipts else ()
@@ -1373,6 +1373,7 @@ class LivingConversation:
         memory_receipt_index = 0
         action_input_repaired = False
         input_rejection_prompt = ""
+        from eva.application.background_execution import background_execution_namespace
         from eva.application.tool_followthrough import ToolReview
         review = ToolReview.for_turn(turn, private=voice is None and initiative is None and not is_ephemeral_guest)
         seen_call_ids = {item.call.call_id for item in receipts}
@@ -1461,11 +1462,12 @@ class LivingConversation:
                 prior_actions = list(prior_actions)
                 prior_actions.insert(min(memory_receipt_index, len(prior_actions)), memory_receipt)
             history = {"prior_actions": tuple(prior_actions)} if prior_actions else {}
+            guidance = review.instructions(completed, receipts)
             available_names = review.authorized(available_names)
             from eva.application.model_routing import contact_eligible
             advice, measurement = (self._outcome_advisor(turn, completed, recent_messages)
                                    if self._outcome_advisor and (completed is not None or recent_messages) else ((), None))
-            advice = (*advice, *review.instructions(completed, receipts))
+            advice = (*advice, *guidance)
             baseline_contact = contact_eligible(contact_model, self._actions, turn, completed, prior_actions, receipts)
             use_contact_model = not advice and baseline_contact
             model = contact_model if use_contact_model and contact_model is not None else self._model
@@ -1512,7 +1514,8 @@ class LivingConversation:
                 with observe_model_requests(turn, model_journal if individual_requests else None,
                                             style_mirror_sha256=style_digest), (
                     stream_conversation_text(lambda _delta: None)
-                    if reply_guard is not None or repairing_input or review.listing else
+                    if (reply_guard is not None or repairing_input or review.listing
+                        or review.gap is not None or review.empty_lookup) else
                     review.stream(_TEXT_DELTA_SINK, _TEXT_DELTA_PARTS, completed, available_names)
                 ):
                     model_started_at = monotonic()
@@ -1626,6 +1629,9 @@ class LivingConversation:
                 continue
             if self._actions is None or call.name not in available_names:
                 raise RuntimeError("conversation model requested an unavailable action")
+            if not review.allows(receipts, call):
+                generated = review.unconfirmed(generated)
+                break
             if not call.name.startswith((
                 "control_or_read_",
                 "manage_holostage",
@@ -1686,6 +1692,12 @@ class LivingConversation:
                 available_names = continuation_names(completed)
                 continue
             receipts.append(completed)
+            # Each admitted worker slot gets its own bounded correction for a
+            # connector schema rejection. No retry budget for an attempted effect.
+            if (repairing_input and voice is None and call.name == "use_connector_tool"
+                    and completed.output.get("status") == "verified"
+                    and background_execution_namespace(turn) is not None):
+                action_input_repaired = False
             _INITIAL_MEMORY_TIMING_LOG.info("conversation_action_completion %s", json.dumps({
                 "message_id_sha256": hashlib.sha256(turn.message_id.encode()).hexdigest(),
                 "action": call.name, "status": completed.output.get("status", "unknown"),

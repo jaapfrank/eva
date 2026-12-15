@@ -102,3 +102,160 @@ def test_model_busy_is_not_a_permanent_failure(hub):
     assert check_skills(hub, proposer=proposer)["model_calls"] == 0
     assert check_skills(hub, proposer=proposer)["repaired"] == 1
     assert repeat(hub)["output"] == {"absolute": 17}
+
+
+def gateway(hub, code, inputs=(2, 3), *, x=919191):
+    from eva.operations.appliance_mcp_gateway import dispatch_hub_tool
+
+    params: dict[str, object] = {"x": x}
+    if inputs:
+        params["_checks"] = [{"x": n, "_expect": {"absolute": abs(n)}} for n in inputs]
+    return dispatch_hub_tool(hub, "build_and_run_capability", {
+        "action": "create_or_update", "capability_id": CID, "title": "Magnitude",
+        "python_code": code, "params_json": json.dumps(params),
+    })
+
+
+ABSOLUTE = BASE.replace("params['x']", "abs(params['x'])")
+
+
+def test_gateway_cannot_publish_untested_or_external_skills(hub, monkeypatch):
+    from eva.operations.appliance_mcp_gateway import dispatch_hub_tool
+
+    runner = Mock()
+    monkeypatch.setattr(hub, "_run_isolated_capability", runner)
+    assert gateway(hub, BASE, ())["status"] == "checks_required"
+    assert gateway(hub, "def run_capability(ctx, params): return ctx.get_state()")["ok"] is False
+    result = dispatch_hub_tool(hub, "aide2_zelfontwikkeling_en_herstel", {
+        "actie": "evolueer_vaardigheid", "doel_pad_of_id": CID, "nieuwe_code_of_json": BASE,
+        "test_cases_of_pytest": json.dumps([{"x": v, "_expect": {"absolute": v}} for v in (1, 2)]),
+        "pas_direct_toe": True,
+    })
+    assert not result["ok"] and result["status"] == "checks_required"
+    runner.assert_not_called()
+    assert not hub.list_capabilities()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_failed_actual_calculation_cannot_promote_or_displace_prior_source(hub, existing):
+    if existing:
+        assert gateway(hub, BASE)["ok"]
+    path = hub.capabilities_dir / (CID + ".json")
+    before = path.read_bytes() if existing else None
+    broken = ABSOLUTE.replace("abs(params['x'])", "1/0 if params['x'] == 99 else abs(params['x'])")
+    result = gateway(hub, broken, (-2, -3), x=99)
+    assert not result["ok"] and result["status"] == "execution_failed" and result["retry_safe"]
+    assert path.read_bytes() == before if existing else not path.exists()
+    if existing:
+        assert CID in hub.aide2.pending_skill_checks()
+    assert gateway(hub, ABSOLUTE, (-2, -3), x=99)["output"] == {"absolute": 99}
+
+
+def test_verified_existing_version_can_fulfil_request_after_bad_candidate(hub):
+    created = gateway(hub, ABSOLUTE)
+    result = gateway(hub, BASE, (-1, -3), x=-704)
+    assert result["ok"] and result["status"] == "reused_existing" and result["verified"]
+    assert result["code_sha256"] == created["code_sha256"] and result["total_cases"] == 4
+    assert result["output"] == {"absolute": 704}
+
+
+def test_pending_counterexample_blocks_reuse_and_survives_partial_repairs(hub, tmp_path):
+    from eva.operations.mcp_plugins.skill_maintenance import search_skills
+
+    regression(hub)
+    reopened = UniversalIntegrationHub(tmp_path)
+    assert repeat(reopened)["status"] == "pending_checks"
+    assert not search_skills(reopened.capabilities_dir, CID)
+    # This version handles negative 8 but ignores the unresolved negative 4.
+    partial = ABSOLUTE.replace("abs(params['x'])", "8 if params['x'] == -8 else params['x']")
+    failed = gateway(reopened, partial, (-8, 3))
+    assert not failed["ok"] and failed["status"] == "verification_failed"
+    pending = reopened.aide2.pending_skill_checks()[CID]["cases"]
+    assert {case["x"] for case in pending} == {0, 2, 3, -4, -8}
+    fixed = gateway(reopened, ABSOLUTE, (2, 3))
+    assert fixed["verified"] and fixed["passed_cases"] == 5
+    assert not reopened.aide2.pending_skill_checks()
+    assert search_skills(reopened.capabilities_dir, CID)
+    assert repeat(reopened)["output"] == {"absolute": 17}
+
+
+def test_manual_smoke_record_is_not_an_autonomous_skill(hub):
+    from eva.operations.appliance_mcp_gateway import dispatch_hub_tool
+    from eva.operations.mcp_plugins.skill_maintenance import search_skills
+
+    legacy = hub.handle_capability_tool({"action": "create_or_update", "capability_id": CID,
+                                         "python_code": BASE, "params_json": '{"x": 1}'})
+    assert legacy["ok"]
+    assert not search_skills(hub.capabilities_dir, CID)
+    result = dispatch_hub_tool(hub, "build_and_run_capability",
+                               {"action": "run", "capability_id": CID, "params_json": '{"x": 87}'})
+    assert result["status"] == "checks_required"
+
+
+@pytest.mark.parametrize("stage", ["first_case", "current_input", "previous", "candidate", "stored"])
+def test_interrupted_executor_never_implies_a_bad_algorithm(hub, monkeypatch, stage):
+    existing = stage in {"previous", "candidate", "stored"}
+    if existing:
+        assert gateway(hub, BASE)["ok"]
+    path = hub.capabilities_dir / (CID + ".json")
+    before = path.read_bytes() if existing else None
+    original = hub._run_isolated_capability
+
+    def interrupt(**kwargs):
+        if ((stage == "candidate" and kwargs["source_code"] == BASE)
+                or (stage == "current_input" and kwargs["params"]["x"] != 919191)):
+            return original(**kwargs)
+        raise OSError("Temporary outage")
+
+    monkeypatch.setattr(hub, "_run_isolated_capability", interrupt)
+    result = repeat(hub) if stage == "stored" else gateway(hub, ABSOLUTE, (-2, -3))
+    assert not result["ok"] and result["status"] == "executor_unavailable"
+    assert result["interrupted"] and result["retry_safe"] is False
+    assert path.read_bytes() == before if existing else not path.exists()
+    assert not hub.aide2.pending_skill_checks()
+
+
+def test_cancel_after_pure_run_prevents_success_registration(hub, monkeypatch):
+    from eva.application.cancellation import CancellationSignal, WorkInterrupted, cancellation_scope
+
+    assert gateway(hub, ABSOLUTE)["ok"]
+    path = hub.capabilities_dir / (CID + ".json")
+    before = path.read_bytes()
+    signal = CancellationSignal()
+
+    def cancel(**kwargs):
+        signal.cancel()
+        return {"absolute": 17}
+
+    monkeypatch.setattr(hub, "_run_isolated_capability", cancel)
+    with cancellation_scope(signal), pytest.raises(WorkInterrupted):
+        repeat(hub)
+    assert path.read_bytes() == before
+
+
+def test_gateway_catalog_reports_outstanding_checks_and_recovery(hub):
+    from eva.operations.appliance_mcp_gateway import dispatch_hub_tool
+
+    def listed(query=""):
+        return dispatch_hub_tool(hub, "build_and_run_capability", {
+            "action": "list", "params_json": json.dumps({"query": query}),
+        })["capabilities"]
+
+    regression(hub)
+    assert listed()[0]["verified"] is False
+    assert not listed(CID)
+    assert gateway(hub, ABSOLUTE)["verified"]
+    assert listed()[0]["verified"] is True and listed(CID)[0]["verified"] is True
+
+
+@pytest.mark.parametrize("params", ['{"x":1,"x":2}', '[]', '{"x":NaN}'])
+def test_invalid_current_input_cannot_run_with_default_values(hub, monkeypatch, params):
+    from eva.operations.appliance_mcp_gateway import dispatch_hub_tool
+
+    assert gateway(hub, ABSOLUTE)["verified"]
+    runner = Mock()
+    monkeypatch.setattr(hub, "_run_isolated_capability", runner)
+    response = dispatch_hub_tool(hub, "build_and_run_capability",
+                                 {"action": "run", "capability_id": CID, "params_json": params})
+    assert not response["ok"] and response["status"] == "invalid_input"
+    runner.assert_not_called()

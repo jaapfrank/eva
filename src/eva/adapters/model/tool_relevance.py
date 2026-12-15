@@ -109,12 +109,18 @@ def _fresh(text, catalog, completed):
     return _rank(text, catalog)
 
 
-def direct_candidates(text, descriptors, available, completed, prior=()):
+def direct_candidates(text, descriptors, available, completed, prior=(), *, conversation_id=""):
     """Keep useful schemas visible only in this turn. Never schedule or replay a call."""
     catalog = {name: descriptors[name] for name in available
                if name in descriptors and name != "discover_tools"}
     if not catalog:
         return frozenset()
+    # Dynamic skills are not separate provider functions. Keep their authorized
+    # entry point visible for lookup, testing and correction, including on resume.
+    builder = "build_and_run_capability"
+    private_chat = (conversation_id.startswith(("dashboard:", "telegram:"))
+                    and not conversation_id.startswith("telegram:-"))
+    pinned = (builder,) if private_chat and catalog.pop(builder, None) is not None else ()
     recent = []
     # The latest receipt wins. A failure supersedes earlier success even if
     # the original request would independently rank that same function highly.
@@ -124,7 +130,7 @@ def direct_candidates(text, descriptors, available, completed, prior=()):
     fresh = _fresh(text, catalog, completed) if catalog else []
     # Reserve room for a different remaining goal while retaining verified tools.
     keep = recent[:_MAX_DIRECT - bool(fresh)]
-    return frozenset((keep + fresh)[:_MAX_DIRECT])
+    return frozenset((*pinned, *(keep + fresh)[:_MAX_DIRECT]))
 
 
 def compact_catalog(available_actions, discoverable, receipts, preferred):
