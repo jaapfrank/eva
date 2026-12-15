@@ -531,6 +531,22 @@ class TelegramProactiveDelivery:
         return f"telegram:{chat_id}:{message_id}:sha256:{hashlib.sha256(stored).hexdigest()}"
 
 
+def _direct_codex_source(message: dict) -> bool:
+    """Check the raw Telegram envelope before forwarding and quotation details are discarded."""
+    sender, chat = message["from"], message["chat"]
+    if (chat.get("type") != "private" or sender.get("is_bot") is not False
+            or sender["id"] <= 0 or chat["id"] != sender["id"]):
+        return False
+    # Only ordinary text metadata. Even a malformed or deliberately redacted
+    # reply, a forwarded message, a bot, or media must never confer authority.
+    if message.keys() - {"message_id", "date", "from", "chat", "text", "entities",
+                         "message_thread_id", "is_topic_message", "has_protected_content",
+                         "link_preview_options"}:
+        return False
+    entities = message.get("entities", [])
+    return entities == [] or entities == [{"type": "bot_command", "offset": 0, "length": 6}]
+
+
 def _private_quotation(message: dict, bot_id: str | None) -> ConversationReplyContext | None:
     """Read plain, same-dialogue replies only. A quote never provides an identity."""
     source = message.get("reply_to_message")
@@ -931,7 +947,13 @@ class TelegramBotApiAdapter:
                 raise RuntimeError("Telegram message envelope is invalid")
             ref = private_print(message)
             text = message["caption"].strip() if ref else message.get("text")
-            quote = _private_quotation(message, bot_id)
+            if (isinstance(text, str) and re.match(r"^\s*/codex(?:\s|@|$)", text, re.I)
+                    and not _direct_codex_source(message)):
+                # Keep only the reserved verb for the existing refusal. Dropping
+                # the quote alone could turn the remaining text into a new task.
+                text, quote = "/codex", None
+            else:
+                quote = _private_quotation(message, bot_id)
             # If privacy checks removed the quote, remember only that this
             # control had a target. It must not turn into a general stop.
             unresolved_stop = (quote is None and isinstance(text, str)

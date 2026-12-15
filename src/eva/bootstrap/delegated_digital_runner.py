@@ -962,6 +962,12 @@ class DelegatedDigitalRunner:
             participating_tools = ((progress, improvements, programming) if is_repair else
                                    (*connector_tools, progress, improvements, programming, program))
             allowed_names = spec.grant.capability_ids
+            from eva.contracts.delegated_digital_work import CODEX_SESSION
+            from eva.bootstrap.codex_handoff import CodexHandoff
+            codex = None
+            if CODEX_SESSION in allowed_names:
+                codex = CodexHandoff(self.source_loader, source, spec, authorize)
+                participating_tools = (codex,)
             draft_only = "save_private_draft" in allowed_names
             if draft_only:
                 from eva.adapters.postgres.private_work_draft import PrivateWorkDraft
@@ -999,7 +1005,7 @@ class DelegatedDigitalRunner:
             prior_timing = (_prior_model_timing_context(self.store._engine, source)
                             if native_guard is None else ())
             authorize(source)
-            task_model = _TaskModel(scoped_model, spec.task, None if is_repair or draft_only else self.browser_context,
+            task_model = _TaskModel(scoped_model, spec.task, None if is_repair or draft_only or codex else self.browser_context,
                                     corrections=corrections,
                                     prior_timing=prior_timing,
                                     repair_context=(() if native_guard is None or native_guard._repair_incident_id is None else (
@@ -1047,6 +1053,8 @@ class DelegatedDigitalRunner:
                         if callable(getattr(self.source_loader, "validate_current", None))
                         and type(spec) is DelegatedDigitalWorkSpec else None)), (initiative_execution(native_guard)
                         if native_guard is not None else nullcontext()):
+                    if codex is not None:
+                        codex.start()
                     while True:
                         reply = conversation.respond(source, before_step=checkpoint, model_journal=journal)
                         authorize(source)

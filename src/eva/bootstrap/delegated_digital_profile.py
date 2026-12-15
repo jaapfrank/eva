@@ -9,7 +9,7 @@ from eva.adapters.postgres.delegated_work import DelegatedWorkReleaseSelector
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.delegated_digital_work import (
     DelegatedDigitalWorkGrant, DelegatedDigitalWorkSpec, DelegatedHouseholdDigitalWorkSpec,
-    HOUSEHOLD_DIGITAL_CAPABILITIES,
+    HOUSEHOLD_DIGITAL_CAPABILITIES, CODEX_SESSION,
 )
 
 
@@ -22,7 +22,8 @@ _ROOT = Path(__file__).resolve().parents[1]
 _SOURCES = (
     "contracts/delegated_work.py", "contracts/delegated_digital_work.py",
     "bootstrap/delegated_digital_profile.py", "bootstrap/household_work_corrections.py",
-    "bootstrap/background_research.py",
+    "bootstrap/background_research.py", "bootstrap/codex_projects.py", "bootstrap/codex_work.py",
+    "bootstrap/codex_handoff.py", "adapters/connectors/codex_session.py",
     "adapters/postgres/scheduled_work.py", "adapters/postgres/work_corrections.py",
     "application/background_execution.py", "application/independent_work.py", "application/initiative_execution.py",
     "application/free_will.py", "adapters/postgres/initiative_adoption.py",
@@ -92,7 +93,8 @@ class DelegatedDigitalProfile:
     def grant(self):
         return DelegatedDigitalWorkGrant(
             contract="DelegatedDigitalWorkGrant/v4", schema_version=4,
-            context_refs=[], capability_ids=list(self.capability_ids), workspace_ref=None,
+            # The private handoff is never part of a general or initiative mandate.
+            context_refs=[], capability_ids=[n for n in self.capability_ids if n != CODEX_SESSION], workspace_ref=None,
             child_network_access=False, delegation_depth=1, maximum_claims_before_call_start=2,
             maximum_model_runs=self.maximum_model_runs,
             maximum_completed_model_responses=self.maximum_completed_model_responses,
@@ -125,6 +127,8 @@ class DelegatedDigitalProfile:
             return False
         requested = grant.to_payload()
         capabilities = requested.pop("capability_ids")
+        if not isinstance(capabilities, list) or (CODEX_SESSION in capabilities and capabilities != [CODEX_SESSION]):
+            return False
         if not set(capabilities).issubset(self.capability_ids):
             return False
         for candidate in self.compatible_grants():
@@ -137,7 +141,7 @@ class DelegatedDigitalProfile:
     def accepts_prior_profile(self, grant, profile_release):
         """Bind historical household reads to both the old release and its budget."""
         requested = grant.to_payload()
-        requested["capability_ids"] = list(self.capability_ids)
+        requested["capability_ids"] = self.grant().capability_ids
         if not self.accepts_grant(grant):
             return False
         for candidate in self.compatible_grants():
@@ -176,6 +180,9 @@ class DelegatedDigitalProfile:
             if actual != expected:
                 raise ValueError("digital execution source differs from host release")
             sources[name] = actual
+        # Workers without Desktop support cannot claim an owner's session.
+        if CODEX_SESSION in self.capability_ids:
+            sources["codex_session_enabled"] = canonical_sha256(CODEX_SESSION)
         return DelegatedWorkReleaseSelector(
             canonical_sha256({"profile": DIGITAL_PROFILE_ID, "grant": self.grant().to_payload()}),
             self.configuration_sha256,

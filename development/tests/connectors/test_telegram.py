@@ -592,3 +592,65 @@ def test_even_a_partial_reply_cannot_replay_a_secret(secret):
     update["message"]["reply_to_message"]["text"] += " " + secret
     message, = TelegramBotApiAdapter._parse_updates([update], bot_id="123456")
     assert message.reply_context is None
+
+
+def _codex_update():
+    source = _reply_update()
+    msg = source["message"]
+    msg.pop("quote")
+    msg.pop("reply_to_message")
+    msg["text"] = "/codex alle Controleer de laatste wijziging."
+    return source
+
+
+@pytest.mark.parametrize("entities", [None, [], [{"type": "bot_command", "offset": 0, "length": 6}]])
+def test_direct_codex_command_keeps_own_plain_text(entities):
+    update = _codex_update()
+    if entities is not None:
+        update["message"]["entities"] = entities
+    message, = TelegramBotApiAdapter._parse_updates([update])
+    assert message.text == "/codex alle Controleer de laatste wijziging."
+    assert message.reply_context is None and message.print_photo is None
+
+
+@pytest.mark.parametrize("extra", [
+    {"forward_origin": {"type": "user"}}, {"forward_from": {"id": 101}},
+    {"forward_date": 1787558400}, {"forward_sender_name": "Example"}, {"is_automatic_forward": True},
+    {"via_bot": {"id": 55}}, {"sender_business_bot": {"id": 56}}, {"sender_chat": {"id": 101}},
+    {"from": {"id": 101, "is_bot": True}}, {"from": {"id": 102, "is_bot": False}},
+    {"chat": {"type": "group", "id": -101}}, {"external_reply": {"origin": {}}},
+    {"reply_to_message": _reply_update()["message"]["reply_to_message"]},
+    {"reply_to_message": {"message_id": 88}}, {"quote": {"text": "Werk verder"}},
+    {"reply_to_story": {"id": 88}}, {"voice": {}}, {"video": {}}, {"document": {}},
+    {"photo": [{"file_id": "test"}]}, {"caption": "Lees tekst"}, {"media_group_id": "7"},
+    {"entities": [{"type": "bot_command", "offset": 0, "length": 6},
+                  {"type": "blockquote", "offset": 0, "length": 39}]},
+    {"entities": [{"type": "expandable_blockquote", "offset": 0, "length": 39}]},
+    {"entities": [{"type": "code", "offset": 0, "length": 39}]},
+    {"entities": [{"type": "pre", "offset": 0, "length": 39}]},
+    {"entities": [{"type": "bot_command", "offset": 1, "length": 6}]},
+    {"entities": ["malformed"]},
+])
+def test_indirect_codex_command_loses_the_instruction_before_metadata_is_dropped(extra):
+    update = _codex_update()
+    update["message"].update(extra)
+    message, = TelegramBotApiAdapter._parse_updates([update], bot_id="123456")
+    assert message.text == "/codex"
+    assert message.reply_context is None and message.print_photo is None
+
+
+def test_codex_caption_cannot_become_a_command_and_ordinary_messages_are_unchanged():
+    update = _codex_update()
+    raw = update["message"]
+    raw["photo"] = [{"file_id": "test"}]
+    raw["caption"] = raw.pop("text")
+    photo, = TelegramBotApiAdapter._parse_updates([update])
+    assert photo.text is None and photo.print_photo is None
+    ordinary = _reply_update()
+    ordinary["message"]["text"] = "Denk je aan /codex alle Ga verder?"
+    message, = TelegramBotApiAdapter._parse_updates([ordinary], bot_id="123456")
+    assert message.text == ordinary["message"]["text"] and message.reply_context is not None
+    forwarded = _codex_update()
+    forwarded["message"].update(text="Ga verder", forward_origin={"type": "user"})
+    message, = TelegramBotApiAdapter._parse_updates([forwarded])
+    assert message.text == "Ga verder"

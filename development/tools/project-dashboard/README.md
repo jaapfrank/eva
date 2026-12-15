@@ -185,6 +185,45 @@ For a service on the owner computer, set worker variables
 The response's `active_lanes` counts running worker loops, including idle ones.
 Use the separate work overview to see the number of open tasks.
 
+## Existing Codex sessions
+
+Pairing is optional and local to the owner. It creates no job. The owner
+dashboard shows paired projects in **Mijn opdrachten → Mijn projecten**.
+Each existing chat must have its own session ID and working directory.
+An additional conversation in the same folder is never selected by recency.
+
+For the WSL setup, point `EVA_CODEX_BINDINGS_FILE` on both core and worker at
+the same owner-only configuration as `EVA_FAMILY_LIFE_FILE` on the core.
+The profile contains a `codex_sessions` object keyed by every selected project
+ID. Each value has exactly three fields. `thread_id` is the canonical UUID of
+the existing local Codex thread. `cwd` is its absolute Windows working directory.
+`source_path` is an exact copy of the selected project source path in WSL.
+Keep these values out of the repository. Removing the mapping revokes future
+dispatch. Do not copy one project's mapping to another.
+
+A direct owner message in a private dashboard conversation or private Telegram
+chat is required for every handoff. Replace the placeholder in
+`/codex <project-id> <opdracht>` with a concrete single-line instruction.
+`/codex alle <opdracht>` gives the same instruction independently to all paired
+projects (two to six). The placeholders themselves, forwarded commands, replies,
+guest mode, model proposals and voice cannot dispatch. The ordinary initiative
+mandate excludes this capability. Use a fresh direct command for another turn.
+
+Each project gets its own durable work ID. The Windows app server checks the
+unarchived thread and working directory, and submits once via the native queue.
+An open Desktop writer retains control. A released thread can be resumed by
+the local client. Existing queued work blocks a fresh handoff. A matching
+client message ID, completed turn and final response are required before Eva
+reports the result. Codex may still report that a task needs human input.
+No approval is granted by the bridge. Eva's work budget and usage measure
+her own reporting. Codex runs under the existing account and its own limits.
+
+A stop withdraws a still-queued message or requests interruption of the matching
+turn in a client owned by Eva. A turn already executing in Desktop can continue
+after Eva stops waiting. Stop that turn in Desktop. After an uncertain handoff,
+inspect the original session before issuing a new command. Automatic replay,
+scheduled resume and revision are disabled for this work.
+
 ## Reproduce the product build
 
 Run from the repository root with the existing locked development dependencies:

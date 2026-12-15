@@ -2,16 +2,16 @@
   "contract": "EvaDashboardAssets/v1",
   "entry": "index.html",
   "files": {
-    "assets/index-BzNfjwaC.js": {
-      "sha256": "0f8e7112d03fd04ecc8b3319d7b98522620c2d78c6aad351e5bab021f21c54ac",
-      "size": 964320
+    "assets/index-B4-moEle.css": {
+      "sha256": "1f710ce256aac6eb4a2e562aa740259f7bb3d58efae9cabf4ab1b304f3afac2c",
+      "size": 65802
     },
-    "assets/index-JzTBuHpA.css": {
-      "sha256": "5a19e84f6d01212287f317428ac31ec00b540a4a58a059de3340a946af91361c",
-      "size": 65573
+    "assets/index-Cq7MtsfA.js": {
+      "sha256": "3feb2e1ba0c9ce3cbf5289242462840c1fae6212f9a03c2630a01c643d9e6176",
+      "size": 964826
     },
     "index.html": {
-      "sha256": "728a60c1b7749733c6b613808192970ece356d7b31777d7361d0822cca515e42",
+      "sha256": "9e32da0cf119484c5f2d44f5d754b6a7781d80d5d62926e92096cb9f425c1e24",
       "size": 435
     }
   },

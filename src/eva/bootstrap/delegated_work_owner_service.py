@@ -121,7 +121,8 @@ class DelegatedWorkOwnerService:
                  revision: dict | None = None, prior_work_id: str | None = None,
                  corrected_stop_resume: bool = False) -> dict:
         isolated_digital = operation == "independent_digital"
-        if isolated_digital:
+        codex = operation == "bound_codex"
+        if isolated_digital or codex:
             operation = "digital"
         if not self.available_for(turn):
             raise DelegatedWorkConflict("delegated work requires its private owner scope")
@@ -146,6 +147,15 @@ class DelegatedWorkOwnerService:
                            for key in ("tenant_id", "installation_id", "principal_id", "conversation_id"))):
                 raise ValueError("package follow-up requires retained work in the same private conversation")
         from eva.adapters.postgres.scheduled_work import ScheduledOwnerWork
+        from eva.contracts.delegated_digital_work import CODEX_SESSION
+        if operation in {"revise_digital", "schedule_resume"}:
+            payload = revision if operation == "revise_digital" else schedule
+            if isinstance(payload, dict) and isinstance(payload.get("work_id"), str):
+                self.validate_authority(turn)
+                target = self.store.load(payload["work_id"], **self._owner)
+                if CODEX_SESSION in target.spec.grant.capability_ids:
+                    return {"status": "not_resumable", "work": self._view(target, turn=turn),
+                            "guidance": "Geef voor een volgende beurt een nieuwe privéopdracht met /codex."}
         if operation == "revise_digital":
             if (any(value is not None for value in (task, work_id, research, intent_id, feedback, schedule, schedule_id, search))
                     or not isinstance(revision, dict) or set(revision) != {"work_id", "instruction"}
@@ -356,6 +366,12 @@ class DelegatedWorkOwnerService:
                 "audience": {"kind": "private_person", "principal_id": turn.principal_id}},
                 "source_ingress_sha256": canonical_sha256(PostgresConversationJournal._ingress_data(turn))}
                 if operation == "digital" else {})
+            if codex:
+                if (self.digital_profile is None or prior_work_id is not None
+                        or CODEX_SESSION not in self.digital_profile.capability_ids):
+                    raise ValueError("Codex handoff is not configured")
+                digital_source["grant"] = self.digital_profile.grant().model_copy(
+                    update={"capability_ids": [CODEX_SESSION]})
             if isolated_digital:
                 from eva.application.independent_work import ISOLATED
                 if self.digital_profile is None or prior_work_id is not None:
@@ -377,6 +393,8 @@ class DelegatedWorkOwnerService:
                     seconds=self.digital_profile.timeout_seconds if operation == "digital" else 300),
             )
             title = " ".join((public.title if operation == "research" else task).split())[:120]
+            if codex:
+                title = task.splitlines()[0][:120]
             try:
                 previous = self.store.load(spec.work_id, **self._owner)
             except DelegatedWorkNotFound:
@@ -406,6 +424,9 @@ class DelegatedWorkOwnerService:
         previous = self.store.load(work_id, **self._owner)
         if operation in {"get", "result"}:
             return {**response, "work": self._view(previous, turn=turn)}
+        if CODEX_SESSION in previous.spec.grant.capability_ids:
+            return {**response, "status": "not_resumable", "work": self._view(previous, turn=turn),
+                    "guidance": "Geef voor een volgende beurt een nieuwe privéopdracht met /codex."}
         next_id = "work:eva-resume:" + str(uuid5(
             self.store.scope.installation_id,
             f"{previous.spec.work_id}:{previous.spec.generation + 1}",

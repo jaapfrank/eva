@@ -205,7 +205,8 @@ jobs:
             development/tests/postgres/test_scheduled_tool_nullability.py \
             development/tests/postgres/test_work_interleaving.py \
             development/tests/postgres/test_parallel_background_work.py \
-            development/tests/postgres/test_independent_work.py
+            development/tests/postgres/test_independent_work.py \
+            development/tests/postgres/test_codex_projects_work.py
 
       - name: Local conversation, work and recovery regressions
         env:
@@ -240,6 +241,9 @@ jobs:
             development/tests/bootstrap/test_delegated_research_composition.py \
             development/tests/bootstrap/test_delegated_work_commands.py \
             development/tests/bootstrap/test_owner_active_metadata.py \
+            development/tests/bootstrap/test_codex_projects.py \
+            development/tests/operations/test_codex_session.py \
+            development/tests/connectors/test_telegram.py \
             development/tests/bootstrap/test_independent_initiative_context.py \
             development/tests/bootstrap/test_parallel_worker_slots.py \
             development/tests/bootstrap/test_delegated_work_service.py \

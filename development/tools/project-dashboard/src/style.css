@@ -41,6 +41,9 @@ article h3 { text-transform: capitalize; }
 .project-activity article { display:flex; flex-direction:column; gap:.3rem; padding:1rem; border:1px solid #c8d8ce; background:#f7faf8; border-radius:.6rem; overflow-wrap:anywhere; }
 .project-activity strong { color:#183d2c; font-size:1.1rem; }
 .project-activity small { color:#496558; }
+.project-codex { display:grid; gap:.2rem; margin-top:.4rem; border-top:1px solid #d9e4dd; padding-top:.5rem; }
+.project-activity code { color:#183d2c; user-select:all; }
+.project-activity > p { font-size:.9rem; color:#496558; }
 .project-activity article p { margin:.25rem 0; }
 .owner-work .project-activity button { align-self:flex-start; margin:.6rem 0 0; max-width:100%; }
 .project-activity article > :nth-last-child(2) { margin-bottom:auto; }

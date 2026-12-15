@@ -2,6 +2,7 @@
 from dataclasses import asdict, is_dataclass, replace
 from copy import deepcopy
 import hashlib
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
@@ -201,10 +202,12 @@ def build_digital_profile(settings, provider_bundle):
                    "budget": settings.hindsight_recall_budget, "tokens": settings.hindsight_recall_max_tokens,
                    "nodes": settings.hindsight_recall_node_budget},
     })
+    from eva.contracts.delegated_digital_work import CODEX_SESSION
+    handoff = (CODEX_SESSION,) if os.environ.get("EVA_CODEX_BINDINGS_FILE") else ()
     historical = DelegatedDigitalProfile(
         model_profile_id="model:conversation:" + settings.conversation_model,
         configuration_sha256=fingerprint, engine_release_sha256=ENGINE_RELEASE_SHA256,
-        capability_ids=(*tuple(tool.name for tool in descriptors), "research_current_options"),
+        capability_ids=(*tuple(tool.name for tool in descriptors), "research_current_options", *handoff),
         execution_source_sha256=tuple((name, hashlib.sha256((_ROOT / name).read_bytes()).hexdigest())
                                       for name in execution_sources(settings)),
         maximum_input_tokens=budget.max_input_tokens * min(settings.conversation_maximum_requests, 8),
@@ -255,6 +258,10 @@ def build_digital_runner(settings, store, *, provider_bundle=None, household_aut
         provider_bundle or build_external_provider_bundle(selected_providers, engine))
     profile = build_digital_profile(settings, bundle)
     descriptors, routes = digital_tools(bundle)
+    from eva.contracts.delegated_digital_work import CODEX_SESSION
+    if CODEX_SESSION in profile.capability_ids:
+        from eva.bootstrap.codex_handoff import receipt_descriptor
+        descriptors = (*descriptors, receipt_descriptor())
     owner, binding = UUID(settings.background_principal_id), UUID(settings.dashboard_principal_binding_id)
     def bridge_principal():
         return load_principal_bindings(settings.telegram_principal_bindings_file).private_bridge_principal(

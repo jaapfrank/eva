@@ -71,6 +71,9 @@ class HouseholdWorkSource(BaseModel):
         return self
 
 
+CODEX_SESSION = "continue_codex_session"
+
+
 class DelegatedDigitalWorkGrant(DelegatedWorkGrant):
     contract: Literal["DelegatedDigitalWorkGrant/v4"]
     schema_version: Literal[4]
@@ -92,7 +95,7 @@ class DelegatedDigitalWorkGrant(DelegatedWorkGrant):
             raise ValueError("digital work uses host tools, not ambient child access")
         # These are host connector meta-actions; discovered tools remain subject
         # to the existing connector mandate and current dispatch authorization.
-        allowed = {"research_current_options", "get_delegated_work", "connect_service", "discover_connector_tools", "manage_connected_services", "use_connector_tool",
+        allowed = {CODEX_SESSION, "research_current_options", "get_delegated_work", "connect_service", "discover_connector_tools", "manage_connected_services", "use_connector_tool",
                    "list_reusable_procedures", "resolve_reusable_procedure",
                    "designate_reusable_procedure", "save_workspace_document", "save_work_progress", "save_private_draft",
                    "register_own_contribution",
@@ -122,6 +125,10 @@ class DelegatedDigitalWorkSpec(DelegatedWorkSpec):
 
     @model_validator(mode="after")
     def _initial_execution_identity(self):
+        if CODEX_SESSION in self.grant.capability_ids and (
+                type(self) is not DelegatedDigitalWorkSpec or self.grant.capability_ids != [CODEX_SESSION]
+                or self.generation != 1):
+            raise ValueError("Codex handoff requires a dedicated first private attempt")
         if "save_private_draft" in self.grant.capability_ids and (
                 not isinstance(self, DelegatedInitiativeDigitalWorkSpec)
                 or set(self.grant.capability_ids) - {"save_private_draft", "save_work_progress"}):

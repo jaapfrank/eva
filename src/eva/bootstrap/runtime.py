@@ -864,9 +864,9 @@ class PostgresHindsightMemoryRuntime:
             voice = current_voice_context()
             if voice is None:
                 from eva.bootstrap.conversation_stop import stop_command
-                stopped = stop_command(self, journal, turn)
-                if stopped is not None:
-                    return stopped
+                from eva.bootstrap.codex_work import codex_command
+                reply = stop_command(self, journal, turn) or codex_command(self, journal, turn)
+                if reply is not None: return reply
             durable_recent = journal.recent(turn, exclude_message_id=turn.message_id)
             recent = (voice.recent if voice is not None
                       else tuple((*recent_messages, *durable_recent)[-12:]))
