@@ -65,7 +65,9 @@ def correction(runtime, turn):
         chat = alias.split(":")[1]
         status = HouseholdHeadSettings(root).status(now=now)
         mid = resident_id(status, chat)
-        sender = next((p for p in status["members"] if mid and p.get("member_id") == mid
+        if mid is None:
+            return _EXPIRED if quote else None
+        sender = next((p for p in status["members"] if p.get("member_id") == mid
                        and p.get("principal_id") == principal and str(p.get("principal_binding_id")) == binding), None)
         if not sender:
             return _EXPIRED if quote else None

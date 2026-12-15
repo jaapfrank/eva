@@ -37,6 +37,7 @@ def test_second_shutter_does_not_wait_for_model():
 
     best, named = capture_person(capture, analyze, (.01, .02), None)
     assert overlap == [True]
+    assert best is not None
     assert best.snapshot == 3 and named is best.faces[0] and best.data == bytes([3])
 
 
@@ -44,6 +45,7 @@ def test_failure_cached_frame_and_camera_change_are_not_confirmation():
     capture = Mock(side_effect=[TimeoutError(), (b'a', 2, "A"), (b'a', 3, "A"), (b'b', 4, "B")])
     analyze = Mock(return_value=([face()], []))
     best, named = capture_person(capture, analyze, (0, 0, 0), None)
+    assert best is not None
     assert best.snapshot == 2 and named is None
     analyze.assert_called_once_with(b'a')
 
@@ -64,6 +66,7 @@ def test_conflicting_people_cannot_produce_a_name_or_question(other):
     unknown = frame(2, face(status="unknown", sharpness=1))
     unknown.unknown = [object()]
     selected, named = choose([first, unknown, frame(3, *other)])
+    assert selected is not None
     assert named is None and not selected.unknown
 
 
@@ -76,8 +79,9 @@ def test_keep_best_unknown_even_without_match():
 
 @pytest.mark.parametrize("faces", [[], [face(frontal_pose=.15)], [face(det_score=.55)], [face(sharpness=.2)]])
 def test_bad_capture_never_delivered_or_archived(tmp_path, faces):
+    biometrics = Mock()
     ctrl = reflex.DoorbellReflexController(ha_url="unused", ha_token="unused", mp_dir=tmp_path,
-        face_store=Mock(), biometrics=Mock(), highres_capturer=Mock(return_value=(b'\xff\xd8\xffabc', 'image/jpeg', 'Test')))
+        face_store=Mock(), biometrics=biometrics, highres_capturer=Mock(return_value=(b'\xff\xd8\xffabc', 'image/jpeg', 'Test')))
     ctrl._analyze_faces = Mock(return_value=(faces, []))
     ctrl._record_snapshot_and_ask = Mock()
     ctrl._notify_household_telegram = Mock(return_value=0)
@@ -86,7 +90,7 @@ def test_bad_capture_never_delivered_or_archived(tmp_path, faces):
     assert result["status"] == "camera_away_person_notified"
     assert ctrl._notify_household_telegram.call_args.kwargs["image_bytes"] is None
     ctrl._record_snapshot_and_ask.assert_not_called()
-    ctrl.biometrics.observe_camera_frame.assert_not_called()
+    biometrics.observe_camera_frame.assert_not_called()
 
 
 def test_bell_supersedes_motion_and_uses_one_shot_even_without_faces(tmp_path):

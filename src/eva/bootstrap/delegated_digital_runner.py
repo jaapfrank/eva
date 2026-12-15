@@ -77,8 +77,9 @@ def _remaining_budget_context(grant, actual, *, calls, dispatches, response_outp
     if observed_at is not None:
         if observed_at.tzinfo is None or observed_at.utcoffset() is None:
             raise ValueError("execution observation requires an aware host clock")
-        clock_context.update({"execution_observed_at_utc": observed_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                         "source_message_timestamp_is_historical": True})
+        clock_context = {**clock_context,
+            "execution_observed_at_utc": observed_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "source_message_timestamp_is_historical": True}
     return ("Resterend budget van deze poging (null = onbekend; gemelde deelmetingen zijn geen volledige meting): "
             + json.dumps({"measurement": actual.measurement, "limits": limits,
                           "used": used, "remaining": remaining, **clock_context}, separators=(",", ":"))

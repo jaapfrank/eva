@@ -1075,11 +1075,8 @@ class LivingConversation:
         def needs_read_grant(receipt: ConversationActionReceipt) -> bool:
             if getattr(self._actions, "requires_bound_read", False) is not True:
                 return False
-            # A verified HTTP exchange can still contain a downstream failure.
-            result = receipt.output.get("result")
-            return (receipt.output.get("recoverable_read_error") is True
-                    or (receipt.call.name == "home_assistant_request"
-                        and isinstance(result, dict) and result.get("success") is False))
+            from eva.application.read_alternative import requires_read_grant
+            return requires_read_grant(receipt)
 
         def continuation_names(receipt: ConversationActionReceipt) -> tuple[str, ...]:
             selector = getattr(self._actions, "continuation_action_names", None)

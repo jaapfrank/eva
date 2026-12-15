@@ -398,10 +398,12 @@ def test_model_sees_facts_and_personal_view_without_a_programmed_response(school
                       *data["grades"]]
     now += timedelta(minutes=2)
     source.publish(root, cfg, data, now)
-    assert "grades" not in school_day.day_facts(member, now)
+    before_consent = school_day.day_facts(member, now)
+    assert before_consent is not None and "grades" not in before_consent
     cfg.update(share_with_eva=True, family_view="Een persoonlijke voorkeur")
     (root / "family.json").write_text(json.dumps({"school": cfg}))
     facts = school_day.day_facts(member, now)
+    assert facts is not None
     assert facts["averages"] == {"Rekenen": "7,9"}
     assert [g.get("new", False) for g in facts["grades"]] == [True, True, False]
     assert school_day.day_facts((*member[:-1], "another"), now) is None

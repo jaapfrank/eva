@@ -9,9 +9,17 @@ from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_sha256
 from eva.providers.receipt_policies import receipt_policy
 
+_API = "home_assistant_request"
 _INVENTORY = "read_home_assistant_inventory"
 _STATE = "read_home_assistant_state"
 _ENTITY = re.compile(r"(light|switch|climate|sensor)\.[a-z0-9_]{1,140}")
+
+
+def requires_read_grant(receipt: ConversationActionReceipt) -> bool:
+    """Even a verified HTTP exchange can fail. The gate grants no alternative itself."""
+    result = receipt.output.get("result")
+    return (receipt.output.get("recoverable_read_error") is True
+            or (receipt.call.name == _API and isinstance(result, dict) and result.get("success") is False))
 
 
 def _failed_read(receipt: ConversationActionReceipt, source: str) -> bool:
@@ -26,7 +34,7 @@ def _failed_read(receipt: ConversationActionReceipt, source: str) -> bool:
 
 
 def state_read_target(receipt: ConversationActionReceipt) -> str | None:
-    if receipt.call.name != "home_assistant_request":
+    if receipt.call.name != _API:
         return None
     policy = receipt_policy(receipt.call.name)
     return policy.state_read_target(receipt.call.arguments) if policy is not None else None
@@ -36,7 +44,7 @@ def failed_state_target(receipt: ConversationActionReceipt) -> str | None:
     """Only GETs of one entity's current state. Do not retry a refusal or a write."""
     args = receipt.call.arguments
     required = {"transport", "method", "body_json", "path", "response_pointer", "offset", "limit"}
-    if (receipt.call.name != "home_assistant_request" or not required <= args.keys() <= required | {"target_query"}
+    if (receipt.call.name != _API or not required <= args.keys() <= required | {"target_query"}
             or args["transport"] != "rest" or args["method"] != "GET" or args["body_json"] != ""
             or args.get("target_query", "") != "" or args["response_pointer"] not in ("", "/state")
             or type(args["offset"]) is not int or args["offset"] != 0
@@ -100,7 +108,7 @@ def alternative_read(receipts: Sequence[ConversationActionReceipt],
             arguments = {"target": target, "entity_kind": domain}
         else:
             # The worker may have only the inventory and the scoped REST route.
-            name = "home_assistant_request"
+            name = _API
             policy = receipt_policy(name)
             if policy is None:
                 return None
@@ -120,7 +128,7 @@ def alternative_read(receipts: Sequence[ConversationActionReceipt],
     if name not in available_actions:
         return None
     call_id = "eva_alt_" + canonical_sha256([receipt.call.call_id, name, arguments])[:32]
-    if name == "home_assistant_request" and any(state_read_target(r) == target for r in receipts):
+    if name == _API and any(state_read_target(r) == target for r in receipts):
         return None
     if any(r.call.call_id.startswith("eva_alt_") or r.call.name == name and r.call.arguments == arguments
            for r in receipts):

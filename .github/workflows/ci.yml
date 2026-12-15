@@ -178,7 +178,8 @@ jobs:
           deps = (
               list(data["project"]["dependencies"])
               + list(data["project"]["optional-dependencies"].get("optional-models", []))
-              + ["pytest", "httpx"]
+              # Exercise the native image and wake preprocessing paths in CI.
+              + ["pytest", "httpx", "pillow==13.0.0", "numpy==2.5.4"]
           )
           pathlib.Path("/tmp/ci-reqs.txt").write_text("\n".join(deps) + "\n", encoding="utf-8")
           PY
@@ -207,6 +208,11 @@ jobs:
           PYTHONPATH: src:development:.
         run: |
           .venv-ci/bin/python -m pytest -q \
+            development/tests/operations/test_rust_wake_worker_daemon.py \
+            development/tests/operations/test_wake_cpu.py \
+            development/tests/bootstrap/test_digital_home_assistant_composition.py \
+            development/tests/bootstrap/test_delegated_digital_composition.py \
+            development/tests/application/test_preference_policy.py \
             development/tests/operations/test_speech_playout.py \
             development/tests/operations/test_wall_light_rooms.py \
             development/tests/model/test_tool_free_contact.py \

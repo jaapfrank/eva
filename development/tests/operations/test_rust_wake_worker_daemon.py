@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import struct
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from unittest import mock
 
@@ -14,7 +15,7 @@ from tools import check_live_eva_reality
 
 
 class _FakeRustWorkerProc:
-    def __init__(self, responses: list[dict[str, object]]) -> None:
+    def __init__(self, responses: Iterable[Mapping[str, object]]) -> None:
         self._responses = list(responses)
         self.stdin = io.StringIO()
         self.stdout = self

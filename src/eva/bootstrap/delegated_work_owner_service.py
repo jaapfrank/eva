@@ -6,7 +6,7 @@ from eva.adapters.postgres.work_source_retention import WorkSourceUnavailable
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import NAMESPACE_URL, UUID, uuid5
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
     from eva.application.delegated_work_delivery import PrivateWorkDestination
@@ -26,6 +26,11 @@ from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.delegated_work import DelegatedResearchSpec, PublicResearchRequest
 from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec, DelegatedInitiativeDigitalWorkSpec
 from eva.contracts.timestamps import parse_utc_timestamp
+
+
+class _OwnerBinding(TypedDict):
+    owner_principal_id: UUID
+    principal_binding_id: UUID
 
 
 class DelegatedWorkOwnerService:
@@ -82,7 +87,7 @@ class DelegatedWorkOwnerService:
         return value.astimezone(UTC)
 
     @property
-    def _owner(self):
+    def _owner(self) -> _OwnerBinding:
         return {"owner_principal_id": self.owner_principal_id,
                 "principal_binding_id": self.principal_binding_id}
 

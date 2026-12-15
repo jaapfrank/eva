@@ -37,17 +37,22 @@ def local():
     return adapter
 
 
+def configuration_digest(value: object) -> str:
+    assert isinstance(value, dict)
+    return canonical_sha256(value)
+
+
 def test_transport_enters_shared_profile_without_credentials_or_runtime_objects(config):
     value = _configuration_value(local())
     assert value == CONFIG
-    assert canonical_sha256(value) == canonical_sha256(CONFIG)
+    assert configuration_digest(value) == canonical_sha256(CONFIG)
     descriptors = program_descriptors()
     assert len(descriptors) == 1
     descriptor = descriptors[0]
     assert descriptor.name == "run_tool_program"
     assert "16384" in descriptor.description
     config.write_text(json.dumps(dict(CONFIG, image_id="sha256:" + "2"*64)))
-    assert canonical_sha256(_configuration_value(local())) != canonical_sha256(value)
+    assert configuration_digest(_configuration_value(local())) != configuration_digest(value)
 
 
 @pytest.mark.parametrize("change", [

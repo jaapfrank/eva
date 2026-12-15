@@ -14,7 +14,7 @@ from eva.application.conversation import (
     ConversationActionCall as Call, ConversationActionReceipt as Receipt,
     ConversationClarificationRequired, ConversationModelResult, ConversationModelUsage,
 )
-from eva.application.read_alternative import alternative_read
+from eva.application.read_alternative import alternative_read, requires_read_grant
 from eva.bootstrap.delegated_digital_runner import BackgroundConnectorActions
 from tests.application.test_delegated_digital_runner import (
     Model as FixtureModel, Tools, controlled_persistence, fixture,
@@ -79,6 +79,7 @@ def test_no_mutating_unrelated_or_broader_alternative(change):
 def test_no_access_or_rate_limit_bypass(status):
     denied = Receipt(Call("first", API, GET), {"status": "verified", "result": {
         "http_status": status, "success": False}})
+    assert requires_read_grant(denied)
     assert alternative_read([denied], (INVENTORY,)) is None
 
 

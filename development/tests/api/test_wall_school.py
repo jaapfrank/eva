@@ -3,6 +3,7 @@ from datetime import datetime, UTC, timedelta
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 import json
 
 import pytest
@@ -10,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from eva.adapters.api.appliance_wizard import create_appliance_wizard_app
 from eva.adapters.connectors.somtoday import publish
+from eva.application.appliance_setup import ApplianceSetupPort
 from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.bootstrap import school_day
 
@@ -27,7 +29,8 @@ def display(tmp_path, monkeypatch):
     row = dict(status="active", role="gezin", principal_id="p", principal_binding_id="b", display_name="Sam")
     monkeypatch.setattr(HouseholdHeadSettings, "status", lambda *a, **k: {"members": [row]})
     monkeypatch.setattr("eva.operations.wall_dashboard.wall_guest", lambda s, state: s.guest)
-    service = SimpleNamespace(guest=False, _model_providers_dir=lambda: tmp_path, _load_state=dict,
+    service = create_autospec(ApplianceSetupPort, instance=True)
+    service.configure_mock(guest=False, _model_providers_dir=lambda: tmp_path, _load_state=dict,
         client_permitted=lambda host: True, is_paired_session=lambda k: k in ("wall", "old", "phone", "laptop"),
         wall_as_default_kiosk=lambda: True, _session_key_sha256=lambda k: k, _lock=Lock(),
         _paired_devices={"wall": SimpleNamespace(form_factor="main_display", grant_id="approved"),
