@@ -61,6 +61,7 @@ _EXECUTION_SOURCES = (
     "adapters/postgres/programming_actions.py",
     "adapters/postgres/tool_program_actions.py",
     "application/tool_program.py", "application/skill_guidance.py",
+    "application/guest_conversation.py", "application/model_routing.py",
     "application/outcome_learning.py", "operations/aide2_decisions.py",
     "adapters/connectors/programming_workspace.py",
     "application/component_improvements.py",

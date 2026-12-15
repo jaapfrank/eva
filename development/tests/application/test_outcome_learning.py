@@ -66,6 +66,12 @@ def test_provider_prose_cannot_set_policy():
     assert receipt_failures(r) == ("ok",)
 
 
+def validated_cases():
+    # Earlier failures build the rules. Separate later failures must confirm each.
+    return ([Case("service", True, ("ok",))] * 2 + [Case("clarification", True, ("rephrase",))] * 2
+            + [Case("work", True, calls=n, limit=31) for n in (23, 26)] + cases())
+
+
 @pytest.fixture
 def learned(tmp_path, monkeypatch):
     monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
@@ -73,9 +79,11 @@ def learned(tmp_path, monkeypatch):
     scope = scope_key(current.tenant_id, current.installation_id, current.principal_id)
     engine = Mock()
     now = datetime.now(UTC)
+    examples = validated_cases()
     for _ in range(2):
-        report = update(engine, tmp_path, [scope], cases(), 1, now)
-        assert report["before"] == 3 and report["after"] == 9
+        report = update(engine, tmp_path, [scope], examples, 1, now)
+        assert report["before"] == 3 and report["after"] == 15
+        assert (report["holdout_count"], report["holdout_before"], report["holdout_after"]) == (6, 0, 6)
     engine.record_aide2_node.assert_called_once()
     return tmp_path
 
@@ -117,7 +125,7 @@ def test_corrupt_or_expired_program_is_inert(learned):
     d["program"]["fields"] = ["other"]
     path.write_text(json.dumps(d))
     assert not decision_for(turn(), receipt({"ok": False}))[0]
-    update(Mock(), learned, d["scopes"], cases(), 0, datetime.now(UTC) - timedelta(hours=2))
+    update(Mock(), learned, d["scopes"], validated_cases(), 0, datetime.now(UTC) - timedelta(hours=2))
     assert not decision_for(turn(), receipt({"ok": False}))[0]
 
 

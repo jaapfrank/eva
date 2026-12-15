@@ -73,6 +73,8 @@ class Case:
     fields: tuple[str, ...] = ()
     calls: int = 0
     limit: int = 0
+    # Local replay ordinal only. Keep all receipts of one request on the same side.
+    group: int | None = None
 
 
 def service_case(data):
@@ -107,33 +109,42 @@ def valid(policy):
                     and 4 <= pair[1] < pair[0] <= 4096 for pair in pressure))
 
 
-def evolve(cases, reference) -> tuple[dict, int, int]:
-    """Compare on identical evidence. Require repeated examples and no new mistakes."""
+def _requests(rows):
+    # Several service calls or resumed attempts can belong to a single request.
+    return len({c.group if c.group is not None else -1 - i for i, c in enumerate(rows)})
+
+
+def _supported(cases, reference):
     if not valid(reference):
         raise ValueError("invalid reference")
-    # Retain coverage on the entire current window, including successful work.
-    def correct(candidate):
-        return {i for i, case in enumerate(cases) if predict(case, candidate) == case.negative}
-
     # Drop support when the underlying private evidence expires or is erased.
     # A previous pressure rule must still spare all known successes.
     def supported(rule):
         limit, threshold = rule
         rows = [c for c in cases if c.kind == "work" and c.limit == limit]
-        return (sum(not c.negative for c in rows) >= 2
+        return (_requests(c for c in rows if not c.negative) >= 2
                 and all(c.negative or c.calls < threshold for c in rows)
-                and sum(c.negative and c.calls >= threshold for c in rows) >= 2)
+                and _requests(c for c in rows if c.negative and c.calls >= threshold) >= 2)
 
-    reference = {"fields": [k for k in reference["fields"]
-                            if sum(k in c.fields and c.negative for c in cases) >= 2],
-                 "pressure": [rule for rule in reference["pressure"] if supported(rule)]}
-    initial = correct(reference)
+    return {"fields": [k for k in reference["fields"]
+                       if _requests(c for c in cases if k in c.fields and c.negative) >= 2],
+            "pressure": [rule for rule in reference["pressure"] if supported(rule)]}
+
+
+def _correct(cases, policy):
+    return {i for i, case in enumerate(cases) if predict(case, policy) == case.negative}
+
+
+def evolve(cases, reference) -> tuple[dict, int, int]:
+    """Compare on identical evidence. Require repeated examples and no new mistakes."""
+    reference = _supported(cases, reference)
+    initial = _correct(cases, reference)
     best, covered = reference, initial
     for key in FAILURE_FIELDS:
-        if key in best["fields"] or sum(key in c.fields and c.negative for c in cases) < 2:
+        if key in best["fields"] or _requests(c for c in cases if key in c.fields and c.negative) < 2:
             continue
         candidate = {**best, "fields": sorted([*best["fields"], key])}
-        passed = correct(candidate)
+        passed = _correct(cases, candidate)
         if passed > covered:
             best, covered = candidate, passed
 
@@ -141,14 +152,64 @@ def evolve(cases, reference) -> tuple[dict, int, int]:
     # This never extends the grant or cuts off a task.
     for ceiling in sorted({c.limit for c in cases if c.kind == "work"}):
         rows = [c for c in cases if c.kind == "work" and c.limit == ceiling]
-        successes = [c.calls for c in rows if not c.negative]
-        if len(successes) < 2:
+        successes = [c for c in rows if not c.negative]
+        if _requests(successes) < 2:
             continue
-        threshold = max(4, max(successes) + 1)
-        if sum(c.negative and c.calls >= threshold for c in rows) < 2:
+        threshold = max(4, max(c.calls for c in successes) + 1)
+        if _requests(c for c in rows if c.negative and c.calls >= threshold) < 2:
             continue
         rules = [r for r in best["pressure"] if r[0] != ceiling]
         candidate = {**best, "pressure": [*rules, [ceiling, threshold]]}
-        if valid(candidate) and (passed := correct(candidate)) > covered:
+        if valid(candidate) and (passed := _correct(cases, candidate)) > covered:
             best, covered = candidate, passed
     return best, len(initial), len(covered)
+
+
+def _partition(cases):
+    """Reserve the newest quarter (at least two requests) per independent rule family."""
+    buckets = {}
+    for i, case in enumerate(cases):
+        key = (case.kind, case.limit)
+        group = case.group if case.group is not None else -1 - i
+        buckets.setdefault(key, {}).setdefault(group, []).append(case)
+    training, holdout = [], []
+    for groups in buckets.values():
+        count = max(2, (len(groups) + 3) // 4)
+        for i, rows in enumerate(groups.values()):
+            (holdout if i < count else training).extend(rows)
+    return training, holdout
+
+
+def validated_evolution(cases, reference):
+    """Learn only on older requests. Test each addition separately on unseen requests.
+
+    Discarding expired evidence always takes precedence over retaining a reference.
+    Report the selected version or, if nothing passed, the rejected proposal.
+    """
+    retained = _supported(cases, reference)
+    training, holdout = _partition(cases)
+    proposal, _, _ = evolve(training, retained)
+    selected = candidate = retained
+
+    def add(policy, rule):
+        if isinstance(rule, str):
+            return {**policy, "fields": sorted([*policy["fields"], rule])}
+        others = [r for r in policy["pressure"] if r[0] != rule[0]]
+        return {**policy, "pressure": [*others, rule]}
+
+    for kind in ("fields", "pressure"):
+        for rule in proposal[kind]:
+            if rule in retained[kind]:
+                continue
+            candidate = add(candidate, rule)
+            trial = add(selected, rule)
+            if not valid(trial):
+                continue
+            before, after = _correct(holdout, selected), _correct(holdout, trial)
+            if (after > before and _requests(holdout[i] for i in after - before) >= 2
+                    and _correct(training, trial) > _correct(training, selected)):
+                selected = trial
+
+    assessed = selected if selected != retained else candidate
+    return (selected, len(_correct(cases, retained)), len(_correct(cases, selected)),
+            len(holdout), len(_correct(holdout, retained)), len(_correct(holdout, assessed)))

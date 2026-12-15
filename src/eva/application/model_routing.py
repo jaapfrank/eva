@@ -47,3 +47,40 @@ def for_request(model, turn, completed, prior):
     scoped = copy(model)
     scoped._reasoning_effort = effort
     return scoped
+
+
+def contact_eligible(model, actions, turn, completed, prior, receipts):
+    """The actual routing reference, shared by ordinary and advised turns."""
+    if model is None or not contact_sufficient(model, turn, completed, prior):
+        return False
+    from eva.application.conversation import MEMORY_SEARCH_ACTION
+    from eva.application.voice_context import STOP_VOICE_WORK, VERIFY_VOICE, SPEAK_AND_CONTINUE
+
+    contact_receipts = {
+        MEMORY_SEARCH_ACTION, STOP_VOICE_WORK, VERIFY_VOICE, SPEAK_AND_CONTINUE,
+        "read_recent_activity",
+        "search_public_info",
+        "manage_holostage",
+        "list_reusable_procedures", "resolve_reusable_procedure",
+        "start_delegated_work", "start_background_research", "start_digital_work", "list_delegated_work", "get_delegated_work", "get_related_work", "search_delegated_work", "revise_digital_work",
+        "stop_delegated_work", "stop_related_work", "resume_delegated_work",
+        "set_household_work_destination",
+        "list_own_initiatives", "get_own_initiative_result",
+        "stop_own_initiative", "give_initiative_feedback",
+        "schedule_digital_work", "schedule_work_resume", "list_scheduled_work", "cancel_scheduled_work", "cancel_work_chain",
+    }
+    provider_contact_reply = getattr(actions, "contact_reply_allowed", None)
+    def contact_receipt(receipt):
+        # Contact stays eligible only while the entire history is ordinary contact or reads.
+        return receipt.call.name in contact_receipts or (
+            receipt.call.name == "use_connector_tool"
+            and isinstance(receipt.call.arguments.get("tool_id"), str)
+            and receipt.call.arguments["tool_id"].startswith("eva-stored-result:")
+            and receipt.output.get("source") == "stored_connector_result"
+            and receipt.output.get("external_state_verified") is False
+            and receipt.output.get("status") in {"verified", "selection_invalid"}) or (
+            callable(provider_contact_reply)
+            and provider_contact_reply(turn, receipt) is True)
+
+    return ((completed is None or contact_receipt(completed))
+            and all(contact_receipt(item) for item in receipts))

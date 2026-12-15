@@ -3,13 +3,77 @@ const stages = { candidate: 'Kandidaat voorgesteld', evaluation: 'Vergelijking u
 const states = { reference_retained: 'Referentie behouden', tie_reference_retained: 'Gelijkspel · referentie behouden', baseline_retained: 'Referentie behouden', candidate_selected: 'Kandidaat geselecteerd', completed: 'Proces afgerond', queued: 'Ingepland', waiting: 'Wacht op vervolg', rejected: 'Afgewezen', unconfirmed: 'Niet bevestigd' };
 const date = value => value ? new Date(value).toLocaleString('nl-NL') : 'Niet vastgelegd';
 
+function validCounts(report, counts) {
+  return counts.every(key => Number.isSafeInteger(report?.[key]) && report[key] >= 0);
+}
+
 function validReport(report, counts) {
   return typeof report?.checked_at === 'string' && Number.isFinite(Date.parse(report.checked_at))
-    && counts.every(key => Number.isSafeInteger(report[key]) && report[key] >= 0);
+    && validCounts(report, counts);
 }
 
 function CheckedAt({ at }) {
   return <small>Laatste controle op <time dateTime={new Date(at).toISOString()}>{date(at)}</time></small>;
+}
+
+function Holdout({ report }) {
+  const { holdout_count: total, holdout_before: before, holdout_after: after } = report;
+  if (!validCounts(report, ['holdout_count', 'holdout_before', 'holdout_after'])
+      || before > total || after > total || total > report.cases) {
+    return <small>Geen onafhankelijke meting beschikbaar.</small>;
+  }
+  if (!total) return <small>Nog geen aparte testgevallen.</small>;
+  return <small>Op {total} apart gehouden {total === 1 ? 'geval' : 'gevallen'} had de vorige versie {before} goed en het voorstel {after}.</small>;
+}
+
+function validImpact(row) {
+  return typeof row?.version === 'string' && /^[a-f0-9]{64}$/.test(row.version)
+    && typeof row.started_at === 'string' && typeof row.ended_at === 'string'
+    && Date.parse(row.started_at) <= Date.parse(row.ended_at)
+    && validCounts(row, ['opportunities', 'advised', 'bypassed', 'changed', 'unchanged', 'verified', 'failed', 'pending'])
+    && row.opportunities === row.advised + row.bypassed + row.pending
+    && row.advised === row.changed + row.unchanged && row.verified + row.failed <= row.changed
+    && ((row.unchanged_verified === undefined && row.unchanged_failed === undefined)
+        || (validCounts(row, ['unchanged_verified', 'unchanged_failed'])
+            && row.unchanged_verified + row.unchanged_failed <= row.unchanged));
+}
+
+function NextAction({ total, verified, failed, children }) {
+  if (!total) return <p>0 keer {children}</p>;
+  return <p>{total} keer {children}
+    {verified !== undefined && <><br /><small>Eerstvolgende actie<br />
+      {verified} gelukt · {failed} mislukt · {total - verified - failed} onbekend</small></>}
+  </p>;
+}
+
+function DecisionWindow({ row }) {
+  return <article className="card">
+    <strong>Versie {row.version.slice(0, 12)}</strong><br />
+    <small><time dateTime={row.started_at}>{date(row.started_at)}</time> tot <time dateTime={row.ended_at}>{date(row.ended_at)}</time></small>
+    {row.opportunities === 0 ? <p>Geen passende beslismomenten in deze periode.</p> : <>
+      <p>{row.opportunities} keer van toepassing<br />
+        {row.advised} keer advies meegegeven<br />
+        {row.bypassed} keer overgeslagen bij directe actie<br />
+        {row.pending} keer nog geen terugmelding</p>
+      <NextAction total={row.changed} verified={row.verified} failed={row.failed}>
+        door advies van gespreksmodel naar werkmodel gewisseld
+      </NextAction>
+      <NextAction total={row.unchanged} verified={row.unchanged_verified} failed={row.unchanged_failed}>
+        advies zonder aantoonbare modelwissel
+      </NextAction>
+    </>}
+  </article>;
+}
+
+function DecisionImpact({ windows }) {
+  if (!Array.isArray(windows) || !windows.length || windows.length > 4 || !windows.every(validImpact)) {
+    return <p>Geen praktijkmeting per versie beschikbaar.</p>;
+  }
+  return <>
+    <div className="component-health">{windows.map(row =>
+      <DecisionWindow key={row.version + row.started_at} row={row} />)}</div>
+    {windows.some(row => row.advised > 0) && <small>De controle geldt voor één actie. Of het advies hielp om de hele opdracht af te ronden, blijft onbekend.</small>}
+  </>;
 }
 
 function CoreLearning({ report }) {
@@ -18,8 +82,12 @@ function CoreLearning({ report }) {
       || report.before > report.cases || report.after > report.cases) {
     return <p>Er zijn nog geen leerresultaten voor de kern beschikbaar.</p>;
   }
+  // The core stops using advice 30 minutes after its last valid review.
+  const age = Date.now() - Date.parse(report.checked_at);
+  const stale = age < 0 || age >= 30 * 60 * 1000;
   return <>
     <CheckedAt at={report.checked_at} />
+    {stale && <p>Deze controle is niet meer actueel. De getoonde cijfers gelden voor de laatste meting.</p>}
     <div className="component-health">
       <article className="card">
         <strong>Resultaten van diensten</strong>
@@ -36,15 +104,17 @@ function CoreLearning({ report }) {
         <strong>Juiste inschattingen</strong>
         {report.cases ? <>
           <p>Vóór de selectie {report.before} van {report.cases}<br />Na de selectie {report.after} van {report.cases}</p>
-          <small>Eva test beide versies op dezelfde eerdere uitkomsten.</small>
         </> : <p>Nog geen eerdere uitkomsten vergeleken.</p>}
+        <Holdout report={report} />
       </article>
       <article className="card">
-        <strong>{report.rules} {report.rules === 1 ? 'actieve regel' : 'actieve regels'}</strong>
-        <p>Advies later {report.uses} keer toegepast</p>
-        <small>Of de opdracht slaagde, blijkt hier niet uit.</small>
+        <strong>{report.rules} {report.rules === 1 ? 'regel' : 'regels'} bij de laatste controle</strong>
+        <p>In totaal {report.uses} keer advies meegegeven</p>
+        <small>Deze teller zegt niet of Eva haar keuze heeft veranderd.</small>
       </article>
     </div>
+    <h3>AIDE² · Beslissingen in de praktijk</h3>
+    <DecisionImpact windows={report.impact} />
   </>;
 }
 

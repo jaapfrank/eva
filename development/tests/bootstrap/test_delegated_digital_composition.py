@@ -173,7 +173,7 @@ def test_procedure_learning_and_verified_writer_share_the_pinned_profile():
         LoadedProvider("procedure_references", None, ("mandate-a", ProviderSettings()))))
     profile = build_digital_profile(settings, bundle)
     assert set(profile.capability_ids) == {"research_current_options", "use_connector_tool", "get_delegated_work",
-        "save_work_progress", "read_own_component_source", "draft_own_component_improvement", *names}
+        "save_work_progress", "save_private_draft", "read_own_component_source", "draft_own_component_improvement", *names}
     assert "providers/procedure_reference_actions.py" in dict(profile.execution_source_sha256)
     assert "adapters/postgres/procedure_reference_host.py" in dict(profile.execution_source_sha256)
     settings.external_provider = ExternalProviderSettings((settings.external_provider.providers[0],

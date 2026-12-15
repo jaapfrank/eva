@@ -83,3 +83,22 @@ def test_component_request_is_not_application_and_no_raw_patch_is_exposed(contex
     assert 'PRIVATE RAW PATCH' not in json.dumps(result)
     other, _, _, _=prepared(context_engine, 'learning-component-other', monkeypatch)
     assert initiative_history(other)['learning']['components']==[]
+
+
+def test_decision_measurements_are_owner_scoped_after_restart(context_engine, monkeypatch, tmp_path):
+    from unittest.mock import Mock
+    from eva.application.outcome_learning import Case
+    from eva.bootstrap.dashboard_learning import _principals
+    from eva.operations.aide2_decisions import scope_key, update
+
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    runtime, service, source, _ = prepared(context_engine, "decision-scope", monkeypatch)
+    assert not initiative_history(runtime)["learning"]["core_learning"]
+    scopes = [scope_key(source.tenant_id, source.installation_id, who) for who in _principals(service)]
+    cases = [Case("service", True, ("ok",), group=n) for n in range(4)]
+    update(Mock(), tmp_path, scopes, cases, 0, NOW)
+    report = initiative_history(runtime)["learning"]["core_learning"]
+    assert report["holdout_after"] == 2 and report["impact"][0]["opportunities"] == 0
+    assert "scopes" not in report and "program" not in report
+    other, _, _, _ = prepared(context_engine, "decision-other", monkeypatch)
+    assert not initiative_history(other)["learning"]["core_learning"]

@@ -1,4 +1,5 @@
 """Private, read-only replay on Eva's existing house clock, outside the conversation path."""
+from dataclasses import replace
 from datetime import datetime, UTC, timedelta
 import logging
 import threading
@@ -57,7 +58,8 @@ def _observations(conn, owner, principals, now, private):
     # Join retained owner ingress to the exact admitted step. Never read conversation text.
     a, b, i = (operational_events.alias(k) for k in ("admission", "verification", "ingress"))
     admitted, ingress = a.c.payload["data"], i.c.payload["data"]
-    stmt = sa.select(b.c.payload, b.c.payload_sha256).select_from(a.join(b, sa.and_(
+    stmt = sa.select(b.c.payload, b.c.payload_sha256,
+                     admitted["source_message_id"].astext.label("source_message")).select_from(a.join(b, sa.and_(
         a.c.thread_id == b.c.thread_id, b.c.tenant_id == a.c.tenant_id,
         b.c.installation_id == a.c.installation_id, b.c.sequence > a.c.sequence
     )).join(i, sa.and_(
@@ -76,12 +78,14 @@ def _observations(conn, owner, principals, now, private):
         b.c.payload["data"]["proof"]["evidence"]["source"].astext.in_(
             ("home_assistant_api_response", "mcp_gateway_invocation_response", "mcp_gateway_read"))
     ).order_by(b.c.occurred_at.desc(), b.c.event_id.desc()).limit(384)
-    cases = []
+    cases, groups = [], {}
     for row in conn.execute(stmt):
         observed = _data(row)["proof"]["evidence"]["observation"]
         case = service_case(observed)
         if case is not None:
-            cases.append(case)
+            # Never persist an identifier. A turn with many calls is one independent request.
+            group = groups.setdefault(row.source_message, len(groups))
+            cases.append(replace(case, group=group))
     return cases
 
 
@@ -125,7 +129,9 @@ def collect(runtime, now):
     retained = service.store.list_owned(**service._owner, limit=65)
     from eva.adapters.postgres.work_corrections import _thread
     threads = set()
-    for item in retained:
+    executions = {}
+    # list_owned orders by creation. A later completion must stay out of training.
+    for item in sorted(retained, key=lambda row: row.completed_at or now, reverse=True):
         spec = item.spec
         if (type(spec) is not DelegatedDigitalWorkSpec or spec.audience != "private"
                 or item.retention_until <= now
@@ -140,7 +146,9 @@ def collect(runtime, now):
         used = getattr(item.usage, "tool_calls", None)
         ceiling = spec.grant.maximum_tool_calls
         if type(used) is int and 0 <= used <= ceiling:
-            cases.append(Case("work", item.state == "failed", calls=used, limit=ceiling))
+            # A resume gets a new work_id, but retains the original execution.
+            group = executions.setdefault(spec.execution_id, len(executions))
+            cases.append(Case("work", item.state == "failed", calls=used, limit=ceiling, group=group))
     # Count instructions only for an authorized retained execution. Do not copy their text.
     e = operational_events.c
     service.validate_authority(turn)

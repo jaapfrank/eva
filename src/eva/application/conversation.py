@@ -1467,39 +1467,11 @@ class LivingConversation:
                 prior_actions = list(prior_actions)
                 prior_actions.insert(min(memory_receipt_index, len(prior_actions)), memory_receipt)
             history = {"prior_actions": tuple(prior_actions)} if prior_actions else {}
-            from eva.application.model_routing import contact_sufficient
-            contact_receipts = {
-                MEMORY_SEARCH_ACTION, STOP_VOICE_WORK, VERIFY_VOICE, SPEAK_AND_CONTINUE,
-                "read_recent_activity",
-                "search_public_info",
-                "manage_holostage",
-                "list_reusable_procedures", "resolve_reusable_procedure",
-                "start_delegated_work", "start_background_research", "start_digital_work", "list_delegated_work", "get_delegated_work", "get_related_work", "search_delegated_work", "revise_digital_work",
-                "stop_delegated_work", "stop_related_work", "resume_delegated_work",
-                "set_household_work_destination",
-                "list_own_initiatives", "get_own_initiative_result",
-                "stop_own_initiative", "give_initiative_feedback",
-                "schedule_digital_work", "schedule_work_resume", "list_scheduled_work", "cancel_scheduled_work", "cancel_work_chain",
-            }
-            provider_contact_reply = getattr(self._actions, "contact_reply_allowed", None)
-            def contact_receipt(receipt):
-                # Contact stays eligible only while the entire history is ordinary contact or reads.
-                return receipt.call.name in contact_receipts or (
-                    receipt.call.name == "use_connector_tool"
-                    and isinstance(receipt.call.arguments.get("tool_id"), str)
-                    and receipt.call.arguments["tool_id"].startswith("eva-stored-result:")
-                    and receipt.output.get("source") == "stored_connector_result"
-                    and receipt.output.get("external_state_verified") is False
-                    and receipt.output.get("status") in {"verified", "selection_invalid"}) or (
-                    callable(provider_contact_reply)
-                    and provider_contact_reply(turn, receipt) is True)
-
-            advice, applied = (self._outcome_advisor(turn, completed, recent_messages)
-                               if self._outcome_advisor and (completed is not None or recent_messages) else ((), None))
-            use_contact_model = (not advice and contact_model is not None
-                and contact_sufficient(contact_model, turn, completed, prior_actions)
-                and (completed is None or contact_receipt(completed))
-                and all(contact_receipt(item) for item in receipts))
+            from eva.application.model_routing import contact_eligible
+            advice, measurement = (self._outcome_advisor(turn, completed, recent_messages)
+                                   if self._outcome_advisor and (completed is not None or recent_messages) else ((), None))
+            baseline_contact = contact_eligible(contact_model, self._actions, turn, completed, prior_actions, receipts)
+            use_contact_model = not advice and baseline_contact
             model = contact_model if use_contact_model and contact_model is not None else self._model
             if not use_contact_model and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION:
                 # A real work continuation still receives the existing memory
@@ -1516,6 +1488,10 @@ class LivingConversation:
                         and not direct_contact and not is_ephemeral_guest and initiative is None
                         and callable(selector) and callable(command_result) and callable(guard_factory)
                         else None)
+            if measurement is not None and (isinstance(explicit, ConversationActionCall)
+                                             or alternative is not None
+                                             or (completed is not None and rejected_timer(completed))):
+                measurement.bypass()
             if isinstance(explicit, ConversationActionCall):
                 generated = ConversationModelResult(None, "eva:direct-command", explicit)
             elif alternative is not None:
@@ -1553,8 +1529,8 @@ class LivingConversation:
                         self_context=(*self_context, *advice),
                         **history,
                     )
-                if applied is not None:
-                    applied()
+                if measurement is not None:
+                    measurement.advised(changed=baseline_contact and model is not contact_model)
                 _INITIAL_MEMORY_TIMING_LOG.info("conversation_model_phase_timing %s", json.dumps({
                     "message_id_sha256": hashlib.sha256(turn.message_id.encode()).hexdigest(),
                     "phase_index": len(timings), "receipt_count": len(receipts),
@@ -1689,6 +1665,8 @@ class LivingConversation:
                     model_usage=total_usage(),
                     model_timing=ConversationModelTiming.aggregate(tuple(timings)),
                 )
+            if measurement is not None:
+                measurement.result(call, completed)
             # A refused timer has no journal slot. Its replacement must occupy the
             # original slot so restart recovery finds the durable schedule first.
             if rejected_timer(completed):
