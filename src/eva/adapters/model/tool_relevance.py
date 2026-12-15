@@ -6,6 +6,7 @@ import re
 import unicodedata
 
 from eva.application.outcome_learning import negative_fields, receipt_failures
+from eva.application.tool_vocabulary import TOOL_PURPOSES
 
 # These describe the request itself more often than its subject. A generic
 # instruction such as "bekijk" must not surface a tool solely by coincidence.
@@ -14,7 +15,9 @@ _GENERIC = frozenset("""
     geef geven graag gaat gedaan gebruik gebruiken geen hebben helpen het hier iets informatie kan kijken
     komen kunt kunnen laat laten lees lezen maken meer mijn moet morgen naar niet nieuwe over precies
     public request resultaat staan status taak taken tool tools toon van vandaag veel verder voor vraag
-    wanneer welke werk werken willen worden zelf zien zoek zoeken
+    wanneer welke werk werken willen worden zelf zien zoek zoeken actuele eerst automatisch bestaande
+    bepaalde controleer gebruik geven gekoppelde invoer kies lijst manier nodig passende terug
+    relevante enkele beheer zonder beperkte eigen eerder
     about action check could current data from help list make please read show task that this what when
     where which with work would your
 """.split())
@@ -32,6 +35,10 @@ def _words(text):
     return {t for t in tokens if len(t) >= 4 and not t.isdecimal()} - _GENERIC
 
 
+# Keep only static help text here. No user request or connector data is cached.
+_PURPOSE_WORDS = {name: _words(purpose) for name, purpose in TOOL_PURPOSES.items()}
+
+
 def _rank(text, catalog):
     """Prefer exact identifiers, then distinctive matches in trusted names and descriptions."""
     identifiers = set(re.findall(r"[\w-]+", text.casefold()))
@@ -45,19 +52,26 @@ def _rank(text, catalog):
     frequency = Counter()
     for name, tool in catalog.items():
         title = query & _words(name)
-        terms = title | (query & _words(tool.description))
+        purpose = query.intersection(_PURPOSE_WORDS.get(name, ()))
+        terms = title | purpose | (query & _words(tool.description))
         if terms:
-            matches[name] = (title, terms)
+            matches[name] = (title, terms, purpose)
             frequency.update(terms)
     scores = {}
-    for name, (title, terms) in matches.items():
+    for name, (title, terms, purpose) in matches.items():
         # A single common word should not cause an arbitrary alphabetical choice.
-        if len(terms) == 1 and not any(frequency[t] == 1 and (t in title or len(t) >= 5) for t in terms):
+        if len(terms) == 1 and not any(frequency[t] == 1 and (t in title or t in purpose or len(t) >= 5) for t in terms):
             continue
         scores[name] = (len(terms), len(title), -sum(frequency[t] for t in terms))
     best = max(scores.values(), default=None)
     winners = [name for name, score in scores.items() if score == best]
-    return winners if len(winners) <= _MAX_DIRECT else []
+    if len(winners) > _MAX_DIRECT:
+        return []
+    # Keep independent goals in view, even when one has more matching words.
+    covered = set().union(*(matches[name][1] for name in winners))
+    independent = [name for name in scores if name not in winners and
+                   any(frequency[t] == 1 for t in matches[name][1] - covered)]
+    return winners + independent if len(winners) + len(independent) <= _MAX_DIRECT else winners
 
 
 def _verified(receipt):

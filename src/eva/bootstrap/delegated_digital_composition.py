@@ -86,6 +86,7 @@ _EXECUTION_SOURCES = (
     "application/direct_contact.py",
     "application/action_rejection.py", "application/conversation.py", "adapters/model/tool_namespaces.py",
     "application/read_alternative.py", "application/turn_recovery.py",
+    "application/tool_vocabulary.py",
     "application/tool_followthrough.py", "application/tool_discovery.py", "adapters/model/tool_relevance.py",
     "bootstrap/background_skill_hints.py", "operations/mcp_plugins/skill_maintenance.py",
     "operations/mcp_plugins/skill_evaluation.py", "operations/mcp_plugins/discovery.py",

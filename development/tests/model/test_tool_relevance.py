@@ -155,3 +155,21 @@ def test_revoked_tool_does_not_return_via_verified_prior_receipt(tmp_path, monke
     tools = phase(tmp_path, monkeypatch, "Meet het debiet van de filtratiepomp.", prior=(measured(),),
                   completed=measured(GITHUB.name), retained=(GITHUB.name,), allowed=allowed)
     assert METER.name not in repr(tools)
+
+
+@pytest.mark.parametrize("text,expected", (
+    ("Bekijk het netwerk", {"discover_network_and_vault"}),
+    ("Welke afspraken staan er in mijn agenda?", {"read_personal_source"}),
+    ("Wat staat er op mijn boodschappenlijst?", {"beheer_gezinsbord"}),
+    ("Welke mailtjes zijn binnengekomen?", {"read_personal_source"}),
+    ("Zoek de handleiding in de kennisbank en kijk in mijn agenda",
+     {"beheer_gezins_kennisbank", "read_personal_source"}),
+    ("Tot hoe laat moet ik morgen werken?", set()),
+))
+def test_offered_gateway_uses_same_documented_purposes_as_search(text, expected):
+    from eva.adapters.model.tool_relevance import direct_candidates
+    from eva.operations.mcp_plugins.catalog import BUILTIN_TOOL_DEFINITIONS
+
+    descriptors = {row["name"]: descriptor(row["name"], row["description"]) for row in BUILTIN_TOOL_DEFINITIONS}
+    assert direct_candidates(text, descriptors, tuple(descriptors), None) == expected
+    assert not direct_candidates(text, descriptors, (), None)

@@ -5,43 +5,14 @@ import ast
 import re
 import unicodedata
 
+from eva.application.tool_vocabulary import TOOL_PURPOSES
 from eva.operations.hermes_working_memory import _STOPWORDS_NL
 from eva.operations.mcp_plugins.catalog import BUILTIN_TOOL_DEFINITIONS, TOOL_GUIDES_NL
 
 _WORDS = re.compile(r"[^\W_]+")
 _SKIP = _STOPWORDS_NL | set(
-    "de en op om te is in je ik er nu of als bij uit aan me mij al welk welke wanneer the for and with".split()
+    "de en op om te is in je ik er nu of als bij uit aan me mij al welk welke wanneer bekijk tot moet morgen werken the for and with".split()
 )
-
-# Describe purposes, never user utterances. Terms in guides, widget themes and
-# schema examples are secondary. Leave the bound provider descriptions intact.
-_PURPOSE_NL = {
-    "read_personal_source": (
-        "Lees afspraken in de persoonlijke agenda of kalender (calendar) en recente mail in de inbox "
-        "(email). Een afspraak, vergadering of e-mail kan buiten de beperkte selectie e-mails of "
-        "agendapunten vallen."
-    ),
-    "use_vault_service": (
-        "Gekoppelde diensten voor bestanden, mappen, apparaten en actuele huisgegevens zoals het weer, "
-        "regen, wind, temperatuur (warm of koud), sensoren, lampen en lichten. Gebruik voor "
-        "huisgegevens eerst de aangeboden directe bron. Lees bij informatievragen alleen de status."
-    ),
-    "beheer_dagelijkse_automatiseringen": (
-        "Plan dagelijks terugkerende taken en briefings. Verstuur een weerbericht of dagoverzicht "
-        "alleen op verzoek."
-    ),
-    "beheer_gezinsbord": "Beheer de boodschappenlijst, weekfocus en gezinsnotities.",
-    "beheer_gezins_kennisbank": "Zoek een opgeslagen recept, handleiding of serienummer voor het gezin.",
-    "build_and_run_capability": (
-        "Zoek en hergebruik eigen rekenvaardigheden en andere vaardigheden voor berekeningen en omzettingen. "
-        "Gebruik action=list met enkele vaktermen in het query-veld van params_json."
-    ),
-    "maak_en_publiceer_creatie": "Maak of publiceer een dashboard, rapport of webapp.",
-    "lees_webpagina_diep": "Lees de inhoud van een openbare pagina of website met een bekende URL.",
-    "beheer_werkgeheugen_en_skills": "Laad of bewaar een herbruikbaar stappenplan in Markdown.",
-}
-
-
 
 def _fold(text):
     return "".join(c for c in unicodedata.normalize("NFKD", text.casefold()) if not unicodedata.combining(c))
@@ -107,7 +78,7 @@ def search_tools(query):
         values = [value for field in fields.values() for value in field.get("enum", ())]
         operations = [value for key in ("actie", "action", "operation")
                       for value in fields.get(key, {}).get("enum", ())]
-        purpose = _PURPOSE_NL.get(name, "")
+        purpose = TOOL_PURPOSES.get(name, "")
         details = " ".join((tool["description"], guide, tool["completion_guidance"], *schema["required"], *values))
         score = (search.score(name, purpose or tool["description"], details, operations=operations, substring=True)
                  if search.text else (0, 0, 0))

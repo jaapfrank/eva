@@ -11,6 +11,7 @@ from dataclasses import replace
 import asyncio
 from contextlib import suppress, nullcontext
 from datetime import UTC, datetime, timedelta
+from functools import partial
 import hashlib
 import json
 from typing import Any
@@ -1002,7 +1003,7 @@ class DelegatedDigitalRunner:
                 recorded_action_slots=(lambda: _recorded_action_slots(self.store._engine, spec, source))
                     if self.store._engine is not None else None,
                 activity_observer=ledger.heartbeat,
-                skill_hints=None if self.skill_hints is None else lambda turn, names: self.skill_hints(spec, turn, names))
+                skill_hints=partial(self.skill_hints, spec) if self.skill_hints is not None else None)
             from eva.adapters.postgres.work_corrections import work_corrections
             corrections = tuple(work_corrections(self.store._engine, spec))
             stage_memory = self.memory
