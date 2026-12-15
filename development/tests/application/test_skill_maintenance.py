@@ -259,3 +259,36 @@ def test_invalid_current_input_cannot_run_with_default_values(hub, monkeypatch, 
                                  {"action": "run", "capability_id": CID, "params_json": params})
     assert not response["ok"] and response["status"] == "invalid_input"
     runner.assert_not_called()
+
+
+
+def test_manual_state_counter_runs_only_as_an_existing_local_tool(hub, monkeypatch):
+    from eva.operations.appliance_mcp_gateway import dispatch_hub_tool
+    from eva.operations.mcp_plugins.skill_contract import local_state_only
+
+    code = ("def run_capability(ctx, params):\n"
+            "    n = ctx.get_state().get('n', 0) + 1\n"
+            "    ctx.set_state({'n': n})\n"
+            "    return {'value': n / params['divisor']}")
+    task = {"action": "create_or_update", "capability_id": CID, "service_id": "",
+            "python_code": code, "params_json": '{"divisor": 1}'}
+    assert not dispatch_hub_tool(hub, "build_and_run_capability", task)["ok"]
+    assert hub.handle_capability_tool(task)["test_output"] == {"value": 1}
+    assert hub.list_capabilities(autonomous=True)[0]["verified"] is False
+    run = {**task, "action": "run", "python_code": ""}
+    result = dispatch_hub_tool(hub, "build_and_run_capability", run)
+    assert result["output"] == {"value": 2}
+    failed = dispatch_hub_tool(hub, "build_and_run_capability", {**run, "params_json": '{"divisor": 0}'})
+    assert not failed["ok"] and failed["retry_safe"] is False
+    record = json.loads((hub.capabilities_dir / (CID + ".json")).read_text())
+    assert record["successful_uses"] == 1 and local_state_only(record)
+    assert not local_state_only({**record, "service_id": "unrelated"})
+    assert not local_state_only({**record, "python_code": code.replace("ctx.get_state()", "other(ctx)")})
+    outbound = code.replace("ctx.get_state()", "ctx.http_json(path='https://invalid.example.org/')")
+    assert not local_state_only({**record, "python_code": outbound})
+    network = Mock(side_effect=AssertionError("unexpected network"))
+    monkeypatch.setattr(hub, "_http_request", network)
+    with pytest.raises(PermissionError):
+        hub._run_isolated_capability(capability_id=CID, service_id="", source_code=outbound,
+                                     params={"divisor": 1}, state_only=True)
+    network.assert_not_called()

@@ -12,6 +12,7 @@ from eva.application.cancellation import WorkInterrupted
 from eva.operations.mcp_plugins.common import (
     CAPABILITY_ID_RE, private_file_lock, read_private_json, utc_now_iso, write_private_json,
 )
+from eva.operations.mcp_plugins.skill_contract import local_state_only
 from eva.operations.mcp_plugins.skill_evaluation import (
     _pure, _valid_cases, check_regressions, evaluate_skill, exact_checks, execute_once, merged_cases, pending_cases,
 )
@@ -41,14 +42,15 @@ def run_saved(hub, cid, rec, params, *, reuse=True, autonomous=False):
         return {"ok": False, "status": "invalid_source", "capability_id": cid}
     code = rec["python_code"]
     sid = str(rec.get("service_id") or "")
-    if autonomous and (sid or not _pure(code) or not _proven(rec)):
+    state_only = autonomous and local_state_only(rec)
+    if autonomous and not state_only and (sid or not _pure(code) or not _proven(rec)):
         return {"ok": False, "status": "checks_required", "capability_id": cid,
                 "message_nl": "Gebruik eerst twee exacte, fictieve proeven voor deze berekening."}
     if pending_cases(hub, cid, rec) != [] or rec.get("recheck_sha256") == rec["code_sha256"]:
         return {"ok": False, "status": "pending_checks", "capability_id": cid,
                 "retry_safe": not sid and _pure(code),
                 "message_nl": "Los eerst de openstaande tegenproef op met verbeterde code en exacte tests."}
-    answer = execute_once(hub, cid, code, params, sid=sid)
+    answer = execute_once(hub, cid, code, params, sid=sid, state_only=state_only)
     if not answer["ok"]:
         if answer.get("retry_safe") and not answer.get("interrupted"):
             rec["recheck_sha256"] = rec["code_sha256"]

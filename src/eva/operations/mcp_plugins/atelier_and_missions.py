@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 from datetime import UTC, datetime
 import hashlib
 import html
@@ -20,6 +19,7 @@ import time
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
+from eva.operations.mcp_plugins.skill_contract import validate_capability_python_ast
 from eva.operations.mcp_plugins.skill_runner import _ISOLATED_CAPABILITY_RUNNER
 from eva.operations.mcp_plugins.common import (
     CAPABILITY_ID_RE,
@@ -30,33 +30,6 @@ from eva.operations.mcp_plugins.common import (
     utc_now_iso,
     write_private_json,
 )
-
-_SAFE_IMPORTS = frozenset({"json", "math", "re", "base64", "binascii", "hashlib", "hmac", "datetime", "csv", "io", "statistics", "struct", "decimal", "collections", "itertools", "urllib.parse", "xml.etree.ElementTree", "zipfile", "zlib"})
-_FORBIDDEN_NAMES = frozenset({"eval", "exec", "compile", "open", "__import__", "input", "breakpoint", "globals", "locals", "vars", "dir", "getattr", "setattr", "delattr", "hasattr", "memoryview", "type", "object", "super", "classmethod", "staticmethod", "property"})
-_FORBIDDEN_ATTRS = frozenset({"format", "format_map", "gi_frame", "gi_code", "cr_frame", "cr_code", "ag_frame", "ag_code", "tb_frame", "tb_next", "f_globals", "f_locals", "f_back", "f_builtins", "f_code", "subclasses", "mro", "os", "sys", "builtins"})
-
-def validate_capability_python_ast(source_code: str) -> None:
-    if not source_code or len(source_code) > 32_000:
-        raise ValueError("Python-code mag niet leeg zijn of groter dan 32 KB")
-    tree = ast.parse(source_code, filename="<eva_capability>")
-    has_entry = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "run_capability":
-            has_entry = True
-        elif isinstance(node, ast.Import):
-            for al in node.names:
-                if al.name not in _SAFE_IMPORTS:
-                    raise ValueError(f"Module '{al.name}' niet toegestaan in sandbox")
-        elif isinstance(node, ast.ImportFrom):
-            if node.level != 0 or (node.module or "") not in _SAFE_IMPORTS:
-                raise ValueError(f"Import uit '{node.module}' niet toegestaan in sandbox")
-        elif isinstance(node, ast.Name) and (node.id.startswith("__") or node.id in _FORBIDDEN_NAMES):
-            raise ValueError(f"Naam '{node.id}' niet toegestaan in sandbox")
-        elif isinstance(node, ast.Attribute) and (node.attr.startswith("__") or node.attr in _FORBIDDEN_ATTRS):
-            raise ValueError(f"Attribuut '{node.attr}' niet toegestaan in sandbox")
-    if not has_entry:
-        raise ValueError("Vaardigheid moet `def run_capability(ctx, params):` bevatten")
-
 
 class AtelierMissionsMixin:
     capabilities_dir: Path
@@ -92,7 +65,7 @@ class AtelierMissionsMixin:
         return out
 
     def _run_isolated_capability(self, *, capability_id: str, service_id: str, source_code: str, params: dict[str, Any],
-                                 evaluation_only: bool = False) -> dict[str, Any]:
+                                 evaluation_only: bool = False, state_only: bool = False) -> dict[str, Any]:
         validate_capability_python_ast(source_code)
         if evaluation_only:
             from eva.adapters.connectors.procedure_execution import configured_procedure_executor
@@ -146,6 +119,8 @@ class AtelierMissionsMixin:
                     return msg["data"]
                 if evaluation_only:
                     raise PermissionError("Test heeft geen toegang tot externe diensten of status")
+                if state_only and rpc not in ("get_state", "set_state"):
+                    raise PermissionError("Deze bestaande vaardigheid heeft alleen toegang tot de eigen status")
                 if rpc == "get_state":
                     reply = {"data": read_private_json(state_path, {})}
                 elif rpc == "set_state":
