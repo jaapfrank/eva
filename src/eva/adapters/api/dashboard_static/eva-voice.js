@@ -278,7 +278,7 @@
       wakeHeaders() {
         if (!opts.detectorReady?.() || ctx.state !== 'running' ||
             !lastFrame || Date.now() - lastFrame > 2500) return {};
-        return {'X-Eva-Wall-Wake': 'onset-v2'};
+        return {'X-Eva-Wall-Wake': ctx.sinkId?.type === 'none' ? 'capture-silent' : 'capture-default'};
       }
     };
   };
@@ -511,7 +511,8 @@
   window.createEvaWakeTail = function () {
     const chunks = [];
     let opening = [];
-    let voiced = 0, quiet = 0, stopped = false, finishing = false;
+    let voiced = 0, quiet = 0, low = 0, stopped = false, finishing = false;
+    let minimum = Infinity, peak = 0;
     let resolveEnd, timer, direct, pending, overflow = false, forwarding = false;
     // The local endpoint accepts 900 kB, including base64. Cap display
     // openings at 20 seconds inclusive of the prefix (854 kB on the wire).
@@ -574,6 +575,11 @@
           return;
         }
         chunks.push(frame);
+        // The room gate decides when to listen. Once the name was heard,
+        // quieter speech is still part of the question, even before prepare().
+        low = rms <= Math.min(0.0025, tailFloor) ? low + 1 : 0;
+        minimum = Math.min(minimum, rms);
+        peak = Math.max(peak, rms);
         if (rms > tailFloor) { voiced++; quiet = 0; }
         else quiet++;
         if (resolveEnd && quiet >= 15) settle();
@@ -597,7 +603,7 @@
           await sender.replaceTrack(dest.stream.getAudioTracks()[0]);
           // One RTP path. Never play to the local speaker or also send a text command.
           // Keep capturing corrections while the buffered question catches up.
-          let sent = 0;
+          let sent = 0, steadyLevel = 0;
           while (!stopped && !signal.aborted) {
             // Once the peer is ready, start the actual question even if the
             // speaker is still talking. Keep recording while the buffer drains.
@@ -605,21 +611,31 @@
             if (stopped || signal.aborted) break;
             // A sub-100ms spike after the complete opening has crossed RTP
             // cannot be a new command. Hand the original track back once.
-            if (voiced && voiced < 5 && (!sent || !direct)) break;
+            if (!localWake && voiced && voiced < 5 && (!sent || !direct)) break;
             // Keep a short release after the last voiced frame. Dropping every
             // below-threshold frame can cut the final consonant off the question.
-            const trim = localWake ? Math.max(0, quiet - 8) : quiet;
-            const frames = (sent && !voiced) || (voiced && voiced < 5 && !localWake)
+            // Keep a soft question across any number of replays. Yield on two
+            // consecutive, nearly constant windows at the same level (e.g. fan).
+            // Even fluctuating noise must return control to the live microphone.
+            const steady = localWake && sent && chunks.length >= 25 && peak <= minimum * 1.5;
+            const room = steady && steadyLevel && Math.max(peak, steadyLevel) <= Math.min(peak, steadyLevel) * 1.5;
+            steadyLevel = steady ? peak : 0;
+            const softCatchup = localWake && chunks.length - low >= 2;
+            const done = localWake && (room || sent >= limit());
+            const trim = localWake ? Math.max(0, low - 8) : quiet;
+            const frames = done || (sent && !voiced && !softCatchup) || (voiced && voiced < 5 && !localWake)
               ? [] : opening.concat(chunks.slice(0, chunks.length - trim));
             if (!frames.length) {
               await sender.replaceTrack(mic);
               return sent > 0;
             }
             opening = [];
-            chunks.length = voiced = quiet = 0;
+            chunks.length = voiced = quiet = low = peak = 0;
+            minimum = Infinity;
+            const first = !sent;
             sent += frames.length;
             if (!localWake && sent > limit()) break;
-            await playOpening(ctx, dest, frames, signal);
+            await playOpening(ctx, dest, frames, signal, first && localWake);
           }
           throw new Error('incomplete');
         } finally {
@@ -670,7 +686,7 @@
     };
   };
 
-  function playOpening(ctx, dest, frames, signal) {
+  function playOpening(ctx, dest, frames, signal, prime) {
     const buffer = ctx.createBuffer(1, frames.length * 320, 16000);
     const samples = buffer.getChannelData(0);
     let offset = 0;
@@ -694,7 +710,10 @@
       source.onended = () => { cleanup(); resolve(); };
       signal.addEventListener('abort', cancel, {once:true});
       if (signal.aborted) return cancel();
-      try { source.start(); } catch (error) { cleanup(); reject(error); }
+      // Give a newly replaced track a few silent packets before the first
+      // syllable. The ongoing microphone and later chunks have no such delay.
+      try { source.start(prime && Number.isFinite(ctx.currentTime) ? ctx.currentTime + 0.12 : 0); }
+      catch (error) { cleanup(); reject(error); }
     });
   }
 
@@ -1206,6 +1225,7 @@
           provider:Boolean(sess.providerStarted), opening:Boolean(sess.postWakeCap),
           input:Boolean(sess.userSpeaking), waiting:Boolean(sess.awaitingAssistantReply),
           local_wake:localWake, opening_sent:Boolean(sess.openingSent),
+          user_turn:Boolean(sess.sawUserTurn), early_reply:Boolean(sess.earlyReply),
           answer:Boolean(sess.hasAssistantSpoken), peer:pc.connectionState};
       }
     };

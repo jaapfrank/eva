@@ -450,7 +450,7 @@ test('UniFi keeps a soft syllable and a 400 ms pause in the same opening', async
 });
 
 function openingAudio(hold = false) {
-  const buffers = [], swaps = [];
+  const buffers = [], swaps = [], starts = [];
   let stopped = 0, release;
   const mic = {enabled:false}, tx = {stop() { stopped++; }};
   const sender = {async replaceTrack(track) { swaps.push(track); }};
@@ -465,10 +465,10 @@ function openingAudio(hold = false) {
     },
     createBufferSource() { return {
       connect(out) { assert.equal(out,dest); }, disconnect() {}, stop() {},
-      start() { release=()=>this.onended?.(); if (!hold) release(); },
+      start(at) { starts.push(at); release=()=>this.onended?.(); if (!hold) release(); },
     }; },
   };
-  return {sender,mic,tx,ctx,buffers,swaps,get stopped() {return stopped;},finish:()=>release()};
+  return {sender,mic,tx,ctx,buffers,swaps,starts,get stopped() {return stopped;},finish:()=>release()};
 }
 
 test('verified opening excludes pre-roll and uses the muted RTP sender exactly once', async () => {
@@ -748,12 +748,16 @@ test('wall health contains no transcript, server addresses or raw RTC records', 
   const watch=window.evaWatchWallCall(session);
   session.postWakeCap=null;
   session.openingSent=true;
+  session.sawUserTurn=true;
+  session.earlyReply=false;
   now=4200;
   await watch.sample();
   const stats=watch.finish('channel');
   assert.equal(stats.duration_ms,4200);
   assert.equal(stats.local_wake,true);
   assert.equal(stats.opening_sent,true);
+  assert.equal(stats.user_turn,true);
+  assert.equal(stats.early_reply,false);
   assert.equal(stats.lost,3);
   assert.equal(stats.jitter_ms,21);
   assert.doesNotMatch(JSON.stringify(stats),/private|ssrc/);
@@ -845,7 +849,9 @@ test('local readiness needs a working detector, running clock and fresh micropho
   f.ready();
   assert.equal(header(), undefined);
   f.feed(2, 0);
-  assert.equal(header(), 'onset-v2');
+  assert.equal(header(), 'capture-default');
+  f.ctx.sinkId = {type:'none'};
+  assert.equal(header(), 'capture-silent');
   f.ctx.state = 'suspended';
   assert.equal(header(), undefined);
   f.ctx.state = 'running';
@@ -999,4 +1005,74 @@ test('local wake suppresses speculative STT through a slow dial and rejects an o
   assert.equal(io.buffers.length,0);
   assert.equal(f.calls.length,1);
   f.close();
+});
+
+// A question can be below the room-adaptive gate after a clearly audible name.
+for (const duringReplay of [false,true]) {
+  test('local opening preserves soft question below the gate, duringReplay='+duringReplay, async () => {
+    const cap=wakeTail(assert.fail), io=openingAudio(true), signal=new AbortController().signal;
+    cap.localWake=true;
+    cap.prepend(Array.from({length:50},()=>new Int16Array(320).fill(3300)));
+    cap.prepare('display_fixture',signal,true);
+    const question=()=>{
+      for(let i=0;i<38;i++) cap.push(new Int16Array(320).fill(185),.00565,.010);
+      for(let i=0;i<16;i++) cap.push(new Int16Array(320),0,.010);
+    };
+    if(!duringReplay) question();
+    const delivery=cap.forward(io.sender,io.mic,io.ctx,signal);
+    await new Promise(resolve=>setImmediate(resolve));
+    if(duringReplay) question();
+    io.finish();
+    await new Promise(resolve=>setImmediate(resolve));
+    if(io.buffers.length===2) io.finish();
+    assert.equal(await delivery,true);
+    const sent=io.buffers.flatMap(b=>Array.from(b,v=>v*32768));
+    assert.equal(sent.filter(v=>v===185).length,38*320);
+    assert.deepEqual(io.swaps,[io.tx,io.mic]);
+  });
+}
+
+async function streamLocalOpening(blocks) {
+  const cap=wakeTail(assert.fail), io=openingAudio(true), signal=new AbortController().signal;
+  io.ctx.currentTime=2;
+  cap.localWake=true;
+  cap.prepend(Array.from({length:50},()=>new Int16Array(320).fill(3300)));
+  cap.prepare('display_fixture',signal,true);
+  const delivery=cap.forward(io.sender,io.mic,io.ctx,signal);
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  await flush();
+  for(const block of blocks) {
+    if(io.swaps.length===2) break;
+    for(const level of block) cap.push(new Int16Array(320).fill(level),level/32768,.010);
+    io.finish();
+    await flush();
+  }
+  assert.deepEqual(io.swaps,[io.tx,io.mic]);
+  assert.equal(await delivery,true);
+  assert.equal(io.stopped,1);
+  assert.equal(io.starts[0],2.12);
+  assert.ok(io.starts.slice(1).every(at=>at===0));
+  return io.buffers;
+}
+
+test('entire soft question spans three replays and ends below the room gate', async () => {
+  const begin=Array(56).fill(185), middle=Array.from({length:56},(_,i)=>i%8<3?102:240);
+  const end=Array(38).fill(195);
+  const buffers=await streamLocalOpening([begin,middle,end.concat(Array(18).fill(0)),[]]);
+  const sent=buffers.flatMap(b=>Array.from({length:b.length/320},(_,i)=>b[i*320]*32768));
+  assert.deepEqual(sent,Array(50).fill(3300).concat(begin,middle,end,Array(8).fill(0)));
+});
+
+for(const level of [185,600]) {
+  test('steady room sound yields the live microphone, level='+level, async () => {
+    const buffers=await streamLocalOpening(Array(5).fill(Array(56).fill(level)));
+    assert.ok(buffers.length<=3);
+  });
+}
+
+test('an unbroken variable signal cannot hold the opening past its total budget', async () => {
+  const blocks=Array(25).fill(Array.from({length:56},(_,i)=>i%7===0?215:710));
+  const buffers=await streamLocalOpening(blocks);
+  assert.ok(buffers.length>3);
+  assert.ok(buffers.length<25);
 });

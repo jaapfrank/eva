@@ -23,9 +23,28 @@ precedes the normal 80 ms lead, a local retry can see at most another 200 ms
 from the ring. Only the worker gets that extra copy. It clears the transferred
 PCM and its WebAssembly input after each check.
 
+## Handoff on a paired UniFi display
+
+The adaptive room gate decides when to listen. After a match the local
+opening uses a separate 0.0025 RMS release threshold, retaining another
+160 ms for quiet consonants. It preserves speech recorded during replay.
+The first buffer starts 120 ms after replacing the track. Later buffers
+start immediately. Two consecutive near-constant windows of at least
+500 ms at similar levels release the live microphone. The same handback
+happens after a total 20 s of replay at the next buffer boundary. A
+continuous sound at that boundary can lose the last buffered interval.
+An oversized original opening is still rejected before sending anything.
+
+The capture graph requests a silent output. The live receiver keeps the
+speaker. A WebView that ignores this option still uses the default output.
+A surface crash on an audio output thread motivated this change. A successful
+browser test cannot establish that the device crash has been fixed.
+With the wall selected as the default kiosk, an old top-level 3D kiosk URL
+redirects to the wall on recovery. The 3D button uses the embedded stage.
+
 An existing paired dashboard refresh includes a fixed readiness flag when the
 worker is ready, the audio clock is running and a frame arrived within 2.5 s.
-The service logs that flag once per boot for the UniFi user agent. This
+The service logs the reported sink mode once per boot for the UniFi user agent. This
 diagnostic says nothing about speech content, successful detections, speaker
 identity or permission to act.
 

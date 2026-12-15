@@ -1995,7 +1995,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         sharedFrames: displayCall && sharedWake,
         hasPcmConsumer: () => !sharedWake && Boolean(sess.postWakeCap),
         onPcm16Chunk: (frame, rms) => sess.postWakeCap?.push(frame, rms),
-        ctx: sharedWake ? wakeCtx : null, clientId: wallClientId, cloneTrack: !sharedWake, isPaused: () => wallLiveSession !== sess || evaSpeaking || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
+        ctx: sharedWake ? wakeCtx : null, clientId: wallClientId, cloneTrack: !sharedWake, isPaused: () => wallLiveSession !== sess || sess.postWakeCap?.localWake || evaSpeaking || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
         onMatch: (sp) => {
           if (wallLiveSession !== sess || !sp) return;
           const safeNm = String(sp.display_name || '').replace(/[^\\p{L}\\p{N}\\s_-]/gu, '').replace(/\\s+/g, ' ').trim().slice(0, 40);
@@ -2187,13 +2187,13 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           const role = (ev.turn && ev.turn.role) || '';
           touchWallLiveActivity();
           if (role === 'user') {
-            sess.userSpeaking = true;
+            sess.sawUserTurn = sess.userSpeaking = true;
             sess.awaitingAssistantReply = false;
             sess.userBuf = '';
             sess.evaBuf = '';
             $('eva-voice-status').textContent = '🟢 Eva hoort je…';
           } else if (role === 'assistant') {
-            sess.userSpeaking = false;
+            sess.earlyReply ||= !sess.sawUserTurn; sess.userSpeaking = false;
             sess.awaitingAssistantReply = false;
             sess.inFlightAssistantTurn = true;
             evaSpeaking = true;
@@ -2203,7 +2203,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }
         if (t === 'input_transcript.added') {
           touchWallLiveActivity();
-          sess.userSpeaking = true;
+          sess.sawUserTurn = sess.userSpeaking = true;
           const txt = String(ev.transcript || ev.delta || ev.text || '').trim();
           if (txt) {
             sess.userBuf = sess.userBuf ? `${sess.userBuf} ${txt}`.trim() : txt;
@@ -2534,11 +2534,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       }
       wakeStream = stream;
       const Ctx = window.AudioContext || window.webkitAudioContext;
-      // Keep the display on its hardware clock. Resample once in the existing PCM processor.
+      // The display uses this graph for capture. Only the live receiver needs the hardware output.
       const display = Boolean(window.EvaDisplayNative) || /EvaUnifiDisplay/i.test(navigator.userAgent || '');
       let ctx;
       try {
-        ctx = display ? new Ctx() : new Ctx({ sampleRate: 16000 });
+        ctx = display ? new Ctx({ sinkId: {type:'none'} }) : new Ctx({ sampleRate: 16000 });
       } catch (_srErr) {
         ctx = new Ctx();
       }
@@ -2676,7 +2676,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   window.addEventListener('pagehide', window.pauseEvaWallAudio);
   window.addEventListener('pageshow', event => { if (event.persisted) window.resumeEvaWallAudio(); });
   $('btn-open-3d-stage').onclick = (ev) => {
-    if (wallLiveSession) {
+    if (wallLiveSession || window.EvaDisplayNative || /EvaUnifiDisplay/i.test(navigator.userAgent || '')) {
       ev.preventDefault();
       const ov = $('stage-live-overlay');
       const ifr = $('stage-live-iframe');

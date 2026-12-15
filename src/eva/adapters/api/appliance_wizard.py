@@ -1428,7 +1428,7 @@ def _wall_call_health(value: object) -> str:
     fields = [f"reason={value['reason']}"]
     if value.get("peer") in ("new", "connecting", "connected", "disconnected", "failed", "closed"):
         fields.append(f"peer={value['peer']}")
-    for key in ("ready", "provider", "opening", "input", "waiting", "answer", "local_wake", "opening_sent"):
+    for key in ("ready", "provider", "opening", "input", "waiting", "answer", "local_wake", "opening_sent", "user_turn", "early_reply"):
         if type(value.get(key)) is bool:
             fields.append(f"{key}={int(value[key])}")
     for key in ("duration_ms", "received", "sent", "lost", "up_lost", "concealed", "jitter_ms"):
@@ -1550,17 +1550,17 @@ def create_appliance_wizard_app(
         return HTMLResponse(_PAIR_HTML, headers=_SECURITY_HEADERS)
 
     @app.get("/", response_class=HTMLResponse)
-    def root_page(request: Request) -> HTMLResponse:
+    def root_page(request: Request) -> Response:
         _require_lan(request)
         if not service.is_paired_session(request.cookies.get(_SESSION_COOKIE)):
             return HTMLResponse(_PAIR_HTML, status_code=401, headers=_SECURITY_HEADERS)
-        if (
-            request.query_params.get("kiosk") == "1"
-            and request.query_params.get("stage") != "1"
-            and service.wall_as_default_kiosk()
-        ):
-            return HTMLResponse(school_page(request, WALL_DASHBOARD_HTML), headers=_STAGE_SECURITY_HEADERS)
-        return HTMLResponse(school_page(request, IMMERSIVE_STAGE_HTML), headers=_STAGE_SECURITY_HEADERS)
+        q = request.query_params
+        wall = q.get("kiosk") == "1" and q.get("pocket") != "1" and service.wall_as_default_kiosk()
+        if wall and q.get("embedded") != "1" and "EvaUnifiDisplay/" in request.headers.get("user-agent", ""):
+            from urllib.parse import urlencode
+            return RedirectResponse("/wand?" + urlencode({k: q[k] for k in ("kiosk", "bord") if k in q}), 303, _SECURITY_HEADERS)
+        page = WALL_DASHBOARD_HTML if wall and q.get("stage") != "1" else IMMERSIVE_STAGE_HTML
+        return HTMLResponse(school_page(request, page), headers=_STAGE_SECURITY_HEADERS)
 
     @app.get("/wand", response_class=HTMLResponse)
     def wall_dashboard_page(request: Request) -> HTMLResponse:
