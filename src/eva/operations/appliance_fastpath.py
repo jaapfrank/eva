@@ -131,21 +131,26 @@ vosk_model_path = sys.argv[1] if len(sys.argv) > 1 else ""
 whisper_dir = sys.argv[2] if len(sys.argv) > 2 else ""
 
 
-def _normalize_far_field_pcm16(raw_pcm: bytes) -> tuple[bytes, int]:
+def _normalize_far_field_pcm16(raw_pcm: bytes, *, wake_numpy=None) -> tuple[bytes, int]:
     # Boost quiet far-field wall/room speech (peak 320..18000) cleanly up to ~21000 without amplifying silence
     n_bytes = len(raw_pcm) - (len(raw_pcm) % 2)
     if n_bytes < 4:
         return raw_pcm, 0
-    samples = _pcm_array("h")
-    samples.frombytes(raw_pcm[:n_bytes])
-    if not samples:
-        return raw_pcm, 0
-    peak = max(abs(min(samples)), abs(max(samples)))
+    if wake_numpy is not None:
+        samples = wake_numpy.frombuffer(raw_pcm, dtype="<i2", count=n_bytes // 2)
+        peak = max(abs(int(samples.min())), abs(int(samples.max())))
+    else:
+        samples = _pcm_array("h")
+        samples.frombytes(raw_pcm[:n_bytes])
+        peak = max(abs(min(samples)), abs(max(samples)))
     if peak < 320 or peak >= 18000:
         return raw_pcm, peak
     gain = min(6.0, 21000.0 / float(peak))
     if gain <= 1.15:
         return raw_pcm, peak
+    if wake_numpy is not None:
+        # Match Python float and int truncation. The gain caps every sample at 21000.
+        return (samples.astype(wake_numpy.float64) * gain).astype("<i2").tobytes(), peak
     out = _pcm_array("h", (max(-32768, min(32767, int(s * gain))) for s in samples))
     return out.tobytes(), peak
 
@@ -249,7 +254,10 @@ for raw_line in sys.stdin:
         continue
     try:
         req = json.loads(line)
-        pcm, raw_peak = _normalize_far_field_pcm16(base64.b64decode(req.get("pcm_b64") or ""))
+        pcm, raw_peak = _normalize_far_field_pcm16(
+            base64.b64decode(req.get("pcm_b64") or ""),
+            wake_numpy=np_mod if req.get("check_pair") is True else None,
+        )
         if whisper_model is not None and np_mod is not None:
             # Guard against Whisper prompt-echo hallucinations on pure silence/hum
             # Only a neutral wake probe following Rust speech detection may
@@ -543,6 +551,9 @@ class LocalDutchWakeWordDaemon:
         try:
             proc = subprocess.Popen(  # noqa: S603 - pinned interpreter running inline offline recognizer
                 [sys.executable, "-c", _VOSK_WORKER_SCRIPT, str(self.model_dir), str(whisper_dir)],
+                # Short mel-filter products otherwise wake a spinning BLAS pool
+                # per clip, even on CUDA. Scope this to the offline child only.
+                env={**os.environ, "OPENBLAS_NUM_THREADS": "1"},
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
