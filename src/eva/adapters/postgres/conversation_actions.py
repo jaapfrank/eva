@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 import hashlib
 import re
@@ -74,6 +76,20 @@ from eva.application.repository_improvements import (
     RepositoryImprovementResult,
     RepositorySnapshot,
 )
+
+
+_TOOL_SCOPE: ContextVar[frozenset[str] | None] = ContextVar("conversation_tool_scope", default=None)
+
+
+@contextmanager
+def isolated_conversation_tools(*names: str):
+    """Narrow this turn to registered providers, without granting any new permissions."""
+    parent = _TOOL_SCOPE.get()
+    token = _TOOL_SCOPE.set(frozenset(names) if parent is None else parent.intersection(names))
+    try:
+        yield
+    finally:
+        _TOOL_SCOPE.reset(token)
 
 
 _ACTION = "adopt_personal_interest"
@@ -254,8 +270,14 @@ class PostgresConversationActions:
         if turn.audience.kind == "telegram_group":
             return ()
         household = turn.audience.kind == "household"
-        actions = list(self._external_tool_by_action if household else self.action_names)
-        for provider in self._external_tools:
+        scope = _TOOL_SCOPE.get()
+        if scope is None:
+            providers = self._external_tools
+            actions = list(self._external_tool_by_action if household else self.action_names)
+        else:
+            providers = self._step_tools(turn)
+            actions = [name for provider in providers for name in provider.action_names]
+        for provider in providers:
             selector = getattr(provider, "available_action_names", None)
             available = getattr(provider, "available_for", None)
             if callable(selector):
@@ -264,7 +286,7 @@ class PostgresConversationActions:
             elif (callable(available) and not available(turn)) or (household and not callable(available)):
                 blocked = set(provider.action_names)
                 actions = [name for name in actions if name not in blocked]
-        if turn.observation_binding is not None:
+        if scope is None and turn.observation_binding is not None:
             actions.append(_OBSERVATION_IDENTITY_CORRECTION_ACTION)
         from eva.application.initiative_execution import require_initiative_context
         guard = require_initiative_context(turn)
@@ -273,6 +295,9 @@ class PostgresConversationActions:
     def _step_tools(self, turn: ConversationTurn):
         if turn.audience.kind == "telegram_group":
             return ()
+        scope = _TOOL_SCOPE.get()
+        if scope is not None:
+            return tuple(p for p in self._external_tools if p.action_names and scope.issuperset(p.action_names))
         if turn.audience.kind == "household":
             allowed = set(self.available_action_names(turn))
             return tuple(provider for provider in self._external_tools
@@ -298,7 +323,8 @@ class PostgresConversationActions:
 
     def conversation_instructions(self, turn, available_names):
         values = []
-        providers = self._external_tools if turn.audience.kind == "private_person" else self._step_tools(turn)
+        providers = (self._external_tools if turn.audience.kind == "private_person" and _TOOL_SCOPE.get() is None
+                     else self._step_tools(turn))
         for provider in providers:
             guidance = getattr(provider, "conversation_instructions", None)
             if callable(guidance):
@@ -347,6 +373,8 @@ class PostgresConversationActions:
         return callable(eligible) and eligible(turn, receipts) is True
 
     def reuse_verified_action(self, turn):
+        if _TOOL_SCOPE.get() is not None:
+            return None
         seen = set()
         providers = (self._external_tool_by_action.values() if turn.audience.kind == "private_person"
                      else self._step_tools(turn))
@@ -448,7 +476,7 @@ class PostgresConversationActions:
         return ()
 
     def pending(self, turn: ConversationTurn) -> ConversationActionReceipt | None:
-        if turn.audience.kind != "private_person":
+        if turn.audience.kind != "private_person" or _TOOL_SCOPE.get() is not None:
             for provider in self._step_tools(turn):
                 receipt = provider.pending(turn)
                 if receipt is not None:
@@ -536,7 +564,7 @@ class PostgresConversationActions:
         from eva.application.initiative_execution import require_initiative_context
         from eva.application.provider_context import collect_provider_context
 
-        if turn.audience.kind == "telegram_group":
+        if turn.audience.kind == "telegram_group" or _TOOL_SCOPE.get() is not None:
             return ()
         if turn.audience.kind == "household":
             return (*collect_provider_context(self._step_tools(turn), turn),
@@ -729,7 +757,7 @@ class PostgresConversationActions:
     def execute(
         self, turn: ConversationTurn, call: ConversationActionCall
     ) -> ConversationActionReceipt:
-        if (turn.audience.kind != "private_person"
+        if ((turn.audience.kind != "private_person" or _TOOL_SCOPE.get() is not None)
                 and call.name not in self.available_action_names(turn)):
             raise ConversationConflict("conversation action is unavailable for this audience")
         from eva.application.initiative_execution import authorize_initiative_action

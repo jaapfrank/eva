@@ -639,6 +639,18 @@ def test_indirect_codex_command_loses_the_instruction_before_metadata_is_dropped
     assert message.reply_context is None and message.print_photo is None
 
 
+@pytest.mark.parametrize("extra", [{"forward_origin": {"type": "user"}}, {"via_bot": {"id": 55}},
+    {"reply_to_message": {"message_id": 88}}, {"entities": [{"type": "blockquote", "offset": 0, "length": 9}]}])
+def test_natural_codex_requests_require_a_direct_message(extra):
+    update = _codex_update()
+    update["message"].update(text="Ga in Codex verder met Studio.", entities=[])
+    message, = TelegramBotApiAdapter._parse_updates([update])
+    assert message.text == "Ga in Codex verder met Studio."
+    update["message"].update(extra)
+    message, = TelegramBotApiAdapter._parse_updates([update])
+    assert message.text == "/codex"
+
+
 def test_codex_caption_cannot_become_a_command_and_ordinary_messages_are_unchanged():
     update = _codex_update()
     raw = update["message"]

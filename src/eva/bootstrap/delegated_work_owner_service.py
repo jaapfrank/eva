@@ -155,7 +155,7 @@ class DelegatedWorkOwnerService:
                 target = self.store.load(payload["work_id"], **self._owner)
                 if CODEX_SESSION in target.spec.grant.capability_ids:
                     return {"status": "not_resumable", "work": self._view(target, turn=turn),
-                            "guidance": "Geef voor een volgende beurt een nieuwe privéopdracht met /codex."}
+                            "guidance": "Vraag me privé in welk Codex-gesprek ik verder moet werken."}
         if operation == "revise_digital":
             if (any(value is not None for value in (task, work_id, research, intent_id, feedback, schedule, schedule_id, search))
                     or not isinstance(revision, dict) or set(revision) != {"work_id", "instruction"}
@@ -426,7 +426,7 @@ class DelegatedWorkOwnerService:
             return {**response, "work": self._view(previous, turn=turn)}
         if CODEX_SESSION in previous.spec.grant.capability_ids:
             return {**response, "status": "not_resumable", "work": self._view(previous, turn=turn),
-                    "guidance": "Geef voor een volgende beurt een nieuwe privéopdracht met /codex."}
+                    "guidance": "Vraag me privé in welk Codex-gesprek ik verder moet werken."}
         next_id = "work:eva-resume:" + str(uuid5(
             self.store.scope.installation_id,
             f"{previous.spec.work_id}:{previous.spec.generation + 1}",

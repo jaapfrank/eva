@@ -54,9 +54,10 @@ const list = (operation, jobs) => ({ contract: 'EvaDelegatedWorkOwnerResult/v1',
       assert.deepEqual(payload, {});
       res.end(JSON.stringify({ contract: 'EvaOwnerProjects/v1', projects: [
         { project_id: 'orchard', name: 'Archiefzoekterm', kind: 'git', status: 'recent', branch: 'main',
+          // A stale response from an earlier release must never advertise a linked chat.
           codex_session: 'linked',
           latest: { subject: 'Keuze <img src="https://external.invalid/leak">', at, revision: '1a2b3c4d5e6f' } },
-        { project_id: 'demo', name: 'Schets', codex_session: 'linked', kind: 'outputs', output_count: 5, last_change: at, status: 'recent' },
+        { project_id: 'demo', name: 'Schets', kind: 'outputs', output_count: 5, last_change: at, status: 'recent' },
         { project_id: 'more', name: 'Tweede', kind: 'git', branch: 'next', status: 'unknown' },
       ] })); return;
     }
@@ -84,16 +85,10 @@ const list = (operation, jobs) => ({ contract: 'EvaDelegatedWorkOwnerResult/v1',
     await projects.getByText('Bron nu niet bereikbaar').waitFor();
     await projects.getByText('1a2b3c4d').waitFor();
     assert.equal(await projects.locator('img').count(), 0);
-    const cards = projects.getByRole('article');
+    assert.equal(await projects.getByRole('article').count(), 3);
     assert.equal(await projects.getByRole('button').count(), 3);
-    assert.equal(await projects.getByText('Codex gekoppeld', { exact: true }).count(), 2);
-    for (const [name, id] of [['Archiefzoekterm', 'orchard'], ['Schets', 'demo']]) {
-      const card = cards.filter({ has: page.getByText(name, { exact: true }) });
-      assert.equal(await card.getByText(`/codex ${id} <opdracht>`, { exact: true }).count(), 1);
-    }
-    assert.doesNotMatch(await cards.filter({ hasText: 'Tweede' }).innerText(), /codex/i);
-    assert.equal(await projects.getByText('/codex alle <opdracht>', { exact: true }).count(), 1);
-    assert.match(await projects.innerText(), /alleen als jij mij privé een opdracht stuurt/);
+    assert.equal(await projects.getByRole('button', { name: /^Zoek opdrachten met / }).count(), 3);
+    assert.doesNotMatch(await projects.innerText(), /codex|gekoppelde projecten/i);
     const counting = page.getByRole('status', { name: 'Actuele werktelling' });
     await counting.getByText('0 open opdrachten', { exact: true }).waitFor();
     assert.match(await counting.innerText(), /25 afgesloten pogingen/);
@@ -134,7 +129,6 @@ const list = (operation, jobs) => ({ contract: 'EvaDelegatedWorkOwnerResult/v1',
     await page.waitForFunction(() => !document.querySelector('.work-detail'));
     assert.equal(await page.getByText('Bewaarde mislukte taak', { exact: true }).count(), 0);
     assert.equal(await projects.count(), 0);
-    assert.equal(await page.getByText(/^\/codex /).count(), 0);
     assert.equal(await page.getByRole('searchbox', { name: 'Zoek opdracht' }).inputValue(), '');
     denied = true;
     await page.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, value: false }); document.dispatchEvent(new Event('visibilitychange')); });
@@ -143,7 +137,7 @@ const list = (operation, jobs) => ({ contract: 'EvaDelegatedWorkOwnerResult/v1',
     assert.deepEqual(errors, []); assert.deepEqual(external, []);
     assert.deepEqual(requests.filter(item => /stop|resume|schedule_cancel|revise|codex/.test(item.resource)), []);
     console.log(JSON.stringify({ contract: 'EvaOwnerWorkOverviewBrowserProof/v1', status: 'passed',
-      privateProjects: true, codexHintsReadOnly: true, projectSearch: true, currentZeroOpenCount: true, historyExplicit: true, failedAndUncertainClosed: true,
+      privateProjects: true, noSessionBindings: true, projectSearch: true, currentZeroOpenCount: true, historyExplicit: true, failedAndUncertainClosed: true,
       actualLinkedPlanningState: true, waitingPlanningVisible: true, historicalSearch: true,
       exactSourceAndFullResultPreserved: true, hiddenRevocationCleared: true, mobileWidth: 390,
       javascriptErrors: 0, externalRequests: 0, modelCalls: 0, liveWrites: 0 }));

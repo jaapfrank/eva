@@ -104,6 +104,22 @@ def test_select_before_io_and_resolve_followup_after_interruption(portfolio, mon
     assert calls == ["red"]
 
 
+def test_codex_session_questions_do_not_read_configured_checkouts(portfolio, monkeypatch):
+    def unexpected(*args):
+        pytest.fail("A Git checkout cannot identify a Codex session")
+
+    monkeypatch.setattr(family, "project_progress", unexpected)
+    for question in ("Welke projecten heb ik in Codex?", "Welke CODEX-sessie gaat over Ruby?",
+                     "Wat is de voortgang van het Codexproject Ocean?"):
+        assert not requested_projects(portfolio.cfg, question, ())
+        assert "recent_local_commits" not in repr(ask(portfolio, question))
+    recent = (family.RecentConversationMessage("Gebruiker", "Hoe loopt Ruby?", "2026-12-14T13:00:00Z"),
+              family.RecentConversationMessage("Gebruiker", "Welke Codexsessies gaan over Ocean?",
+                                               "2026-12-14T13:01:00Z"))
+    assert not requested_projects(portfolio.cfg, "Ga verder", recent)
+    assert requested_projects(portfolio.cfg, "Hoe loopt Ruby?", recent) == {"red"}
+
+
 def test_overview_keeps_unavailable_and_stale_sources_separate(portfolio, monkeypatch):
     state = portfolio
     monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-10-13T06:00:00Z")

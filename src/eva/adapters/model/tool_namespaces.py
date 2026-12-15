@@ -45,7 +45,7 @@ def function_defer_loading(name):
     """Expose common authorized household/public tools without a discovery round."""
     _, direct = _presentation()
     return name not in (
-        direct | {"discover_tools", "speak_and_continue", "search_public_info", "set_household_work_destination", "manage_holostage"}
+        direct | {"find_codex_sessions", "continue_codex_sessions", "discover_tools", "speak_and_continue", "search_public_info", "set_household_work_destination", "manage_holostage"}
     )
 
 

@@ -243,6 +243,8 @@ jobs:
             development/tests/bootstrap/test_owner_active_metadata.py \
             development/tests/bootstrap/test_codex_projects.py \
             development/tests/operations/test_codex_session.py \
+            development/tests/operations/test_codex_catalog.py \
+            development/tests/application/test_codex_discovery.py \
             development/tests/connectors/test_telegram.py \
             development/tests/bootstrap/test_independent_initiative_context.py \
             development/tests/bootstrap/test_parallel_worker_slots.py \

@@ -1,130 +1,257 @@
-"""Synthetic configuration only. No project, shell process or Codex session is opened."""
-from dataclasses import replace
+"""Resolve requests from synthetic, per-turn index snapshots. No real accounts or processes."""
+from __future__ import annotations
+
 import re
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 
+from eva.adapters.connectors.codex_catalog import Catalog, Session
 from eva.application.conversation import (
-    ConversationMediaContext, ConversationObservationBinding, ConversationReplyContext, ConversationTurn,
+    ConversationActionCall,
+    ConversationConflict,
+    ConversationMediaContext,
+    ConversationObservationBinding,
+    ConversationReplyContext,
+    ConversationTurn,
 )
 from eva.application.voice_context import VoiceContext, voice_context
-from eva.bootstrap.codex_projects import linked_projects, selection, task_for
-
+from eva.bootstrap import codex_work
+from eva.bootstrap.codex_projects import candidates, direct, execution_text, task_for
+from eva.bootstrap.codex_work import FIND, CodexSessionActions, codex_scope
+from eva.contracts.delegated_digital_work import CODEX_SESSION
 
 OWNER, BINDING = str(uuid4()), str(uuid4())
 DASHBOARD = "dashboard:" + BINDING
-TEXT = "Werk verder aan de openstaande taken."
-COMMAND = "/codex alle " + TEXT
+TEXT = "Ga in Codex verder met Sketch."
+CHAT = "telegram:123"
 
 
-@pytest.fixture
-def prefs():
-    main = dict(project_id="base", name="Core", path="/srv/core", branch="main")
-    app = dict(project_id="tools", name="Build tools", path="/mnt/d/Tools", branch="next")
-    art = dict(project_id="art", name="Art", path="/mnt/c/Draw/out", kind="outputs")
-    sessions = {p["project_id"]: dict(thread_id=str(uuid4()), source_path=p["path"], cwd=cwd)
-                for p, cwd in ((art, r"C:\Draw"), (app, r"D:\Tools"), (main, r"C:\My Projects\Core"))}
-    return dict(principal=OWNER, binding=BINDING, project=main, projects=[app, art], codex_sessions=sessions)
-
-
-def turn(text=COMMAND, *, owner=OWNER, channel=DASHBOARD):
+def turn(text=TEXT, *, owner=OWNER, channel=DASHBOARD):
     return ConversationTurn.private("tenant", "installation", owner, channel,
                                     channel + ":44", text, "2026-01-01T10:00:00Z")
 
 
-def test_group_and_single_commands_use_configured_order_and_exact_ids(prefs):
-    links = linked_projects(prefs)
-    assert list(links) == ["base", "tools", "art"]
-    assert links["art"].source_path == "/mnt/c/Draw/out" and links["art"].cwd == r"C:\Draw"
-    expected = tuple((item, TEXT) for item in links.values())
-    assert selection(turn(), prefs) == expected
-    for principal in (OWNER, "telegram:123"):
-        msg = turn("/codex art " + TEXT, channel="telegram:123", owner=principal)
-        assert selection(msg, prefs) == ((links["art"], TEXT),)
-    prefs.pop("projects")
-    prefs["codex_sessions"] = {"base": prefs["codex_sessions"]["base"]}
-    assert not selection(turn(), prefs)
-    assert selection(turn("/codex base Hervat"), prefs) == ((links["base"], "Hervat"),)
+def session(folder="Sketch", title="Teken de tuin", *, project=None):
+    return Session(str(uuid4()), rf"C:\SyntheticPrivate\{folder}", title,
+                   str(uuid4()) if project else None, project)
 
 
-def test_seven_projects_do_not_partially_match_group(prefs):
-    for i in range(4):
-        key = f"more{i}"
-        prefs["projects"].append(dict(project_id=key, name=key, path=f"/srv/{key}", branch="main"))
-        prefs["codex_sessions"][key] = dict(thread_id=str(uuid4()), source_path=f"/srv/{key}", cwd=rf"C:\{key}")
-        assert len(selection(turn(), prefs)) == (4 + i if i < 3 else 0)
+def selected(message, *sessions):
+    _, choices = candidates(message, Catalog(sessions, truncated=False))
+    return {entry.thread_id for entry in choices.values()}
 
 
-def test_marker_covers_entire_binding_and_instruction_without_revealing_local_mapping(prefs):
-    item = linked_projects(prefs)["base"]
-    task = task_for(item, TEXT)
-    assert re.fullmatch(r"Codex · base · " + re.escape(TEXT) + r"\n\[[0-9a-f]{64}\]", task)
-    assert all(v not in task for v in (item.name, item.thread_id, item.source_path, item.cwd))
-    assert all(v not in repr(item) for v in (item.thread_id, item.source_path, item.cwd))
-    assert task_for(item, TEXT) == task
-    fields = dict(project_id="other", name="Renamed", cwd=r"D:\Core", source_path="/srv/b", thread_id=str(uuid4()))
-    digests = {task_for(replace(item, **{k: v}), TEXT).splitlines()[-1] for k, v in fields.items()}
-    digests.update([task.splitlines()[-1], task_for(item, TEXT + " Nu.").splitlines()[-1]])
-    assert len(digests) == 7
+@pytest.mark.parametrize("target", ["Prentenkabinet", "Tekening", "Kies de kleuren"])
+def test_new_project_is_found_by_current_name_folder_or_title(target):
+    request = turn(f"Ga in Codex verder met {target}.")
+    old = session()
+    assert not selected(request, old)
+    added = session("Tekening", "Kies de kleuren", project="Prentenkabinet")
+    rows, choices = candidates(request, Catalog((old, added), False))
+    assert rows[0]["project"] == "Prentenkabinet"
+    assert rows[0]["title"] == "Kies de kleuren" and rows[0]["folder"] == "Tekening"
+    assert list(choices) == [rows[0]["ref"]]
+    binding, = choices.values()
+    assert binding.thread_id == added.thread_id and binding.cwd == added.cwd
+    assert "SyntheticPrivate" not in repr(rows) and added.thread_id not in repr(rows)
+    assert added.project_id is not None and added.project_id not in repr(rows)
+    assert execution_text(request) == request.text
+    assert not selected(request, old)
 
 
-@pytest.mark.parametrize("change", [
-    lambda p: p.pop("principal"), lambda p: p.pop("binding"), lambda p: p.pop("codex_sessions"),
-    lambda p: p.update(binding=""), lambda p: p.update(principal="not-uuid"),
-    lambda p: p.update(projects="bad"), lambda p: p["projects"].append(None),
-    lambda p: p["projects"][0].update(name=" CORE "), lambda p: p["projects"][0].update(project_id="base"),
-    lambda p: p["projects"][1].update(path="/mnt/c/new"), lambda p: p["projects"][0].update(branch="--all"),
-    lambda p: p["codex_sessions"].pop("art"), lambda p: p["codex_sessions"].update(other={}),
-    lambda p: p["codex_sessions"]["art"].pop("thread_id"), lambda p: p["codex_sessions"]["art"].pop("source_path"),
-    lambda p: p["codex_sessions"]["base"].update(thread_id="0123456789abcdef" * 2),
-    lambda p: p["codex_sessions"]["art"].update(thread_id="ABABABAB-ABAB-4BAB-AABA-ABABABABABAB"),
-    lambda p: p["codex_sessions"]["art"].update(thread_id=p["codex_sessions"]["tools"]["thread_id"]),
-    lambda p: p["codex_sessions"]["art"].update(cwd="d:/TOOLS"),
-    lambda p: p["codex_sessions"]["art"].update(command="extra"),
-])
-def test_one_missing_invalid_or_drifting_member_invalidates_the_whole_selection(prefs, change):
-    change(prefs)
-    assert not linked_projects(prefs)
-    assert not selection(turn("/codex base Werk door"), prefs)
-    assert not selection(turn(), prefs)
+def test_same_project_requires_a_title_or_a_freshly_resolved_reference():
+    first = session()
+    second = session(title="Teken het terras")
+    shared = turn()
+    rows, choices = candidates(shared, Catalog((first, second), False))
+    assert not choices and len(rows) == 2
+    assert not selected(shared, second, first)
+    assert selected(turn("Hervat de Codexsessie van Sketch Teken het terras."), first, second) == {second.thread_id}
+    ref, = (r["ref"] for r in rows if r["title"] == second.title)
+    request = turn(f"Ga in Codex verder met {ref}.")
+    assert selected(request, second, first) == {second.thread_id}
+    assert not selected(request, first)
+    assert not selected(request, replace(second, cwd=r"C:\SyntheticPrivate\Renamed"))
+    assert not selected(request, replace(second, thread_id=str(uuid4())))
+    assert not selected(request, replace(second, project_id=str(uuid4())))
+    assert not selected(turn(request.text, owner=str(uuid4())), second)
 
 
-@pytest.mark.parametrize("cwd", [
-    None, "", "folder", r"C:relative", "/mnt/c/Base", "C:\\", r"C:\a\..\b", r"C:\a\.\b",
-    r"C:\work\NUL.ext", r"C:\folder.\work", r"C:\item:stream", r"\\?\C:\work", r"\\server\share\repo",
-])
-def test_only_unambiguous_absolute_windows_working_directories(prefs, cwd):
-    prefs["codex_sessions"]["base"]["cwd"] = cwd
-    assert not linked_projects(prefs)
+def test_conflicting_titles_or_project_names_cannot_be_chosen_by_order():
+    first = session("Art", "Kleuren", project="Palet")
+    second = session("Draw", "Kleuren", project="Palet")
+    for name in ("Kleuren", "Palet"):
+        query = turn(f"Ga in Codex verder met {name}.")
+        assert not selected(query, first, second)
+        assert not selected(query, second, first)
+
+
+def test_shorter_name_inside_a_longer_one_never_adds_an_extra_project():
+    short = session("Ink", "Pen")
+    long = session("Ink Pro", "Penseel")
+    assert short.thread_id not in selected(turn("Ga in Codex verder met Ink Pro."), short, long)
+    assert not selected(turn("Ga in Codex verder met Inkpot."), short, long)
+
+
+def test_parallel_selection_requires_distinct_explicit_targets_and_separate_directories():
+    labels = ("Sketch", "Eiland", "Water", "Zeilen", "Haven", "Toren", "Vissers")
+    sessions = tuple(session(name, f"Ontwerp nummer {i}") for i, name in enumerate(labels))
+    for count in (1, 3, 6):
+        request = turn("Ga in Codex verder met " + " en ".join(labels[:count]) + ".")
+        assert selected(request, *sessions) == {row.thread_id for row in sessions[:count]}
+    assert not selected(turn("Ga in Codex verder met " + " en ".join(labels) + "."), *sessions)
+    assert not selected(turn("Ga in Codex verder met Ontwerp nummer 0 en Ontwerp nummer 1."),
+                        sessions[0], replace(sessions[1], cwd=sessions[0].cwd.lower()))
+
+
+def test_a_truncated_or_duplicate_index_never_authorizes_a_turn():
+    item = session()
+    rows, choices = candidates(turn(), Catalog((item,), True))
+    assert rows and not choices
+    assert not selected(turn(), item, item)
+    assert not selected(turn())
+    assert not selected(turn("Ga verder in Codex."), item)
+
+
+def test_ranking_promotes_relevant_chats_outside_the_visible_page_without_guessing_from_keywords():
+    rows = tuple(session(f"Map{i}", f"Sessie {i}") for i in range(25))
+    last = session()
+    found, choices = candidates(turn(), Catalog((*rows, last), False))
+    assert len(found) <= 20
+    assert found[0]["title"] == last.title and found[0]["ref"] in choices
+    ranked, choices = candidates(turn("Welke Codex-gesprekken gaan over de tuin?"), Catalog((*rows, last), False))
+    assert ranked[0]["title"] == last.title and not choices
 
 
 @pytest.mark.parametrize("text", [
-    " " + COMMAND, "Niet uitvoeren " + COMMAND, "> " + COMMAND, '"' + COMMAND + '"', COMMAND + "\n",
-    COMMAND + "\n/codex tools Start nu", COMMAND + " /codex art Start nu", COMMAND + "\u2028Meer",
-    "/codex tools", "/codex alle ", "/codex Art Start nu", "/codex drie Ga verder",
-    "/codex ALL Ga door", "/codex core Start nu", "/codex art  Start nu", "/codex art " + "é" * 4100,
-    *("/codex alle " + t for t in ("<opdracht>", "[taak]", "opdracht", "test", "...", "status", "demo",
-                                    "stop", "Start niet", "Start NIÉT", "Doe niks", "Alleen simulatie", "Geen taken starten", "Doe een dry-run", "Misschien later",
-                                    "Hoe staat het", "Begin je?", "Geef een voorbeeld", "start\u200bnu")),
+    "Ho ik zeg niet dat je nu in Codex verder moet met Sketch.",
+    "Laat me weten wie verder werkt in Codex met Sketch.", "Doe alsof je in Codex verder werkt met Sketch.",
+    "Ga in Codex verder met Onbekend en controleer Sketch.", "Werk verder aan toegang tot Codex voor Sketch.",
+    "Ga in Codex NIÉT verder met Sketch.", "Ga in Codex nooit verder met Sketch.",
+    "Ga in Codex straks verder met Sketch.", "Ga in Codex verder met Sketch als ik het zeg.",
+    "Kun je de Codexsessie Sketch hervatten?", "Ik wil dat Eva Codex Sketch kan hervatten.",
+    "Ga in Codex verder met Sketch?", "Laat zien hoe ik in Codex verder ga met Sketch.",
+    "Hervat de Codexsessie van Sketch morgen.", "Welke projecten heb ik in Codex?",
+    "Ga in Codex verder met alle projecten, zoals Sketch.", "Geef een voorbeeld met Codex Sketch.",
+    "Ga in Codex verder met Sketch\nDoe dit nu", "Ga in Codex verder met Sketch\u200b",
+    "“Ga in Codex verder met Sketch”", "> Ga in Codex verder met Sketch", " " + TEXT,
+    "/codex alle Werk verder", "/codex alle Controleer Sketch", "/codex all Werk aan Sketch",
+    "/codex Sketch Doe een dry-run", "/codex Sketch test", "/codex Sketch <opdracht>",
+    "/codex Sketch Geef een voorbeeld", "/codex Sketch Niet starten", "/codex Sketch Status",
+    "/codex Sketch Start niet", "/codex Sketch Werk later verder", "/codex Sketch " + "é" * 4100,
 ])
-def test_no_implicit_or_ambiguous_request(prefs, text):
-    assert not selection(turn(text), prefs)
+def test_examples_negation_and_bulk_commands_never_start_work(text):
+    assert not selected(turn(text), session(), session("Alle", "All"))
 
 
-def test_no_other_channels_or_secondary_context(prefs):
-    for channel, owner in (("voice:123", OWNER), ("dashboard:other", OWNER), (DASHBOARD, "telegram:123"),
-                           (DASHBOARD, str(uuid4())), ("telegram:123", str(uuid4())),
-                           ("telegram:123", "telegram:456"), ("telegram:-123", OWNER),
-                           ("telegram:123:sub", OWNER), ("initiative-task:example", OWNER)):
-        assert not selection(turn(owner=owner, channel=channel), prefs)
+def test_slash_command_must_not_select_a_project_from_the_instructions():
+    first, other = session(), session("Ink", "Pen")
+    assert not selected(turn("/codex onbekend Analyseer Sketch"), first, other)
+    assert other.thread_id not in selected(turn("/codex Sketch Vergelijk Ink"), first, other)
+
+
+def test_task_proof_tracks_the_selected_session_without_leaking_its_identifier_or_parent_folder():
+    row = session()
+    _, choices = candidates(turn(), Catalog((row,), False))
+    item, = choices.values()
+    task = task_for(item, TEXT)
+    assert re.fullmatch(r"Codex · Sketch · " + re.escape(TEXT) + r"\n\[[0-9a-f]{64}\]", task)
+    assert all(v not in task and v not in repr(item) for v in (item.thread_id, item.cwd))
+    assert task_for(item, TEXT) == task
+    fields = {"project_id": "other", "name": "Renamed", "cwd": r"D:\Other", "thread_id": str(uuid4())}
+    digests = {task_for(replace(item, **{k: v}), TEXT).splitlines()[-1] for k, v in fields.items()}
+    digests.update([task.splitlines()[-1], task_for(item, TEXT + " Nu.").splitlines()[-1]])
+    assert len(digests) == 6
+
+
+def test_no_voice_reply_secondary_context_or_implicit_request():
     source = turn()
     media = ConversationMediaContext(source.message_id, "a" * 64, "image/png", "photo")
     binding = ConversationObservationBinding("photo", "a" * 64, "b" * 64, "image/png", source.message_id)
     reply = ConversationReplyContext(DASHBOARD + ":43", "earlier", source.occurred_at)
-    for msg in (replace(source, project_id="art"), replace(source, media_context=media),
+    for msg in (turn("Ga verder met Sketch."), turn("/codex"), turn(channel="initiative-task:example"),
+                turn(channel="voice:123"), replace(source, project_id="art"), replace(source, media_context=media),
                 replace(source, media_context_sha256=media.context_sha256), replace(source, reply_context=reply),
                 replace(source, reply_context_sha256=reply.context_sha256), replace(source, observation_binding=binding)):
-        assert not selection(msg, prefs)
+        assert not direct(msg)
+        assert candidates(msg, Catalog((session(),), False)) == ([], {})
     with voice_context(VoiceContext((), (), lambda _: None, lambda _: None)):
-        assert not selection(source, prefs)
+        assert not direct(source)
+        assert candidates(source, Catalog((session(),), False)) == ([], {})
+
+
+@pytest.mark.parametrize("channel,principal,allowed", [
+    (DASHBOARD, OWNER, True), (CHAT, CHAT, True), (CHAT, OWNER, True),
+    (DASHBOARD, str(uuid4()), False), (DASHBOARD, CHAT, False),
+    ("dashboard:other", OWNER, False), ("telegram:777", OWNER, False),
+    ("telegram:777", "telegram:777", False), (CHAT, "telegram:777", False),
+    ("telegram:-123", OWNER, False), ("telegram:123:sub", OWNER, False),
+])
+def test_scope_and_current_owner_permissions_are_required_before_catalog_access(monkeypatch, channel, principal, allowed):
+    source = turn(channel=channel, owner=principal)
+    service = Mock(owner_principal_id=OWNER, principal_binding_id=BINDING, available_for=lambda _: True,
+                   digital_profile=SimpleNamespace(capability_ids=(CODEX_SESSION,)))
+    runtime = SimpleNamespace(_delegated_work_owner_service=service)
+    member = (None, OWNER, "Owner", CHAT, BINDING)
+    read = Mock(side_effect=AssertionError("unexpected discovery"))
+    monkeypatch.setattr(codex_work, "_member", lambda *args: member)
+    monkeypatch.setattr(codex_work, "guest_present", lambda: False)
+    monkeypatch.setattr(codex_work, "read_catalog", read)
+    provider = CodexSessionActions(lambda: runtime)
+    assert not provider.available_action_names(source)
+    with codex_scope(source):
+        assert provider.available_action_names(source) == ((FIND,) if allowed else ())
+        service.digital_profile = SimpleNamespace(capability_ids=())
+        with pytest.raises(ConversationConflict):
+            provider.execute(source, ConversationActionCall("lookup", FIND, {}))
+    read.assert_not_called()
+    service.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("title", [r"Logboek C:\Private\Ontwerp", "Werkmap token=abc"])
+def test_sensitive_title_is_hidden_and_cannot_be_used_as_a_selector(title):
+    item = session(title=title)
+    query = turn(f"Ga in Codex verder met {title}.")
+    rows, choices = candidates(query, Catalog((item,), False))
+    assert not choices
+    row, = rows
+    assert row["title"] == "" and title not in repr(rows)
+    assert selected(turn(f"Ga in Codex verder met {row['ref']}."), item) == {item.thread_id}
+
+
+def test_unknown_reference_cannot_fall_back_to_a_name_found_in_the_instructions():
+    assert not selected(turn("Ga in Codex verder met c0000000000 en controleer Sketch."), session())
+
+
+@pytest.mark.parametrize("change", ["revoked", "rebound", "guest"])
+def test_discovery_does_not_authorize_later_work_if_access_changed(monkeypatch, change):
+    source = turn()
+    service = Mock(owner_principal_id=OWNER, principal_binding_id=BINDING, available_for=lambda _: True,
+                   digital_profile=SimpleNamespace(capability_ids=(CODEX_SESSION,)))
+    runtime = SimpleNamespace(_delegated_work_owner_service=service)
+    member = (None, OWNER, "Owner", CHAT, BINDING)
+    read = Mock(return_value=Catalog((session(),), False))
+    monkeypatch.setattr(codex_work, "_member", lambda *args: member)
+    monkeypatch.setattr(codex_work, "guest_present", lambda: False)
+    monkeypatch.setattr(codex_work, "read_catalog", read)
+    provider = CodexSessionActions(lambda: runtime)
+    with codex_scope(source):
+        result = provider.execute(source, ConversationActionCall("lookup", FIND, {}))
+        refs = result.output["eligible_refs"]
+        assert isinstance(refs, list) and len(refs) == 1 and result.output["work_started"] is False
+        assert provider.available_action_names(source) == (codex_work.CONTINUE,)
+        if change == "revoked":
+            service.digital_profile = SimpleNamespace(capability_ids=())
+        elif change == "rebound":
+            member = (*member[:4], str(uuid4()))
+        else:
+            monkeypatch.setattr(codex_work, "guest_present", lambda: True)
+        assert not provider.available_action_names(source)
+        with pytest.raises(ConversationConflict):
+            provider.execute(source, ConversationActionCall("resume", codex_work.CONTINUE, {"refs": refs}), step_index=1)
+    read.assert_called_once_with()
+    service.execute.assert_not_called()

@@ -947,13 +947,14 @@ class TelegramBotApiAdapter:
                 raise RuntimeError("Telegram message envelope is invalid")
             ref = private_print(message)
             text = message["caption"].strip() if ref else message.get("text")
-            if (isinstance(text, str) and re.match(r"^\s*/codex(?:\s|@|$)", text, re.I)
-                    and not _direct_codex_source(message)):
-                # Keep only the reserved verb for the existing refusal. Dropping
-                # the quote alone could turn the remaining text into a new task.
+            quote = _private_quotation(message, bot_id)
+            if (isinstance(text, str) and not _direct_codex_source(message)
+                    and (re.match(r"^\s*/codex(?:\s|@|$)", text, re.I) or
+                         (quote is None and re.search(
+                             r"\bcodex(?:sessies?|gesprek(?:ken)?|chats?|project(?:en)?)?\b", text, re.I)))):
+                # Metadata lost on a forward must never turn it into a new owner instruction.
+                # A retained quotation disqualifies a conversational turn at the tool boundary.
                 text, quote = "/codex", None
-            else:
-                quote = _private_quotation(message, bot_id)
             # If privacy checks removed the quote, remember only that this
             # control had a target. It must not turn into a general stop.
             unresolved_stop = (quote is None and isinstance(text, str)

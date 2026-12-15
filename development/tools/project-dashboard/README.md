@@ -187,42 +187,38 @@ Use the separate work overview to see the number of open tasks.
 
 ## Existing Codex sessions
 
-Pairing is optional and local to the owner. It creates no job. The owner
-dashboard shows paired projects in **Mijn opdrachten → Mijn projecten**.
-Each existing chat must have its own session ID and working directory.
-An additional conversation in the same folder is never selected by recency.
+Eva can look up existing local Codex sessions on the Windows host of a WSL
+installation. Set `EVA_CODEX_LOCAL_SESSIONS=1` on both core and worker when
+the signed-in local Codex app-server is available to the runtime. No project
+mapping, saved thread list, or family profile edit is needed. A project activity
+card is an independent, read-only view of its Git source.
 
-For the WSL setup, point `EVA_CODEX_BINDINGS_FILE` on both core and worker at
-the same owner-only configuration as `EVA_FAMILY_LIFE_FILE` on the core.
-The profile contains a `codex_sessions` object keyed by every selected project
-ID. Each value has exactly three fields. `thread_id` is the canonical UUID of
-the existing local Codex thread. `cwd` is its absolute Windows working directory.
-`source_path` is an exact copy of the selected project source path in WSL.
-Keep these values out of the repository. Removing the mapping revokes future
-dispatch. Do not copy one project's mapping to another.
+In the owner's private dashboard or Telegram conversation, ask e.g.
+“Welke gesprekken heb ik in Codex?” Eva can use `find_codex_sessions`
+to read the current account's thread index, including new projects. This
+does not resume sessions or retrieve their messages. The model sees at most
+20 relevant labels, folder names, titles and short references. No path,
+thread ID or transcript is needed for selection. A lookup is scoped to the
+turn. An incomplete index, duplicate matches or several choices in one
+folder cannot authorize an automatic pick.
 
-A direct owner message in a private dashboard conversation or private Telegram
-chat is required for every handoff. Replace the placeholder in
-`/codex <project-id> <opdracht>` with a concrete single-line instruction.
-`/codex alle <opdracht>` gives the same instruction independently to all paired
-projects (two to six). The placeholders themselves, forwarded commands, replies,
-guest mode, model proposals and voice cannot dispatch. The ordinary initiative
-mandate excludes this capability. Use a fresh direct command for another turn.
+For an explicit instruction like “Ga in Codex verder met Tuinplan en Atlas”,
+`continue_codex_sessions` is available only after lookup. The owner's
+original text and the selected targets must agree. When a project has
+several chats, specify the conversation title or a short reference in a new
+instruction. A reference is checked against the current account each time.
+Only a direct, unquoted owner message can authorize work. Guest presence,
+a forwarded request, a capability question, or a request to resume every
+session cannot start a Codex task.
 
-Each project gets its own durable work ID. The Windows app server checks the
-unarchived thread and working directory, and submits once via the native queue.
-An open Desktop writer retains control. A released thread can be resumed by
-the local client. Existing queued work blocks a fresh handoff. A matching
-client message ID, completed turn and final response are required before Eva
-reports the result. Codex may still report that a task needs human input.
-No approval is granted by the bridge. Eva's work budget and usage measure
-her own reporting. Codex runs under the existing account and its own limits.
-
-A stop withdraws a still-queued message or requests interruption of the matching
-turn in a client owned by Eva. A turn already executing in Desktop can continue
-after Eva stops waiting. Stop that turn in Desktop. After an uncertain handoff,
-inspect the original session before issuing a new command. Automatic replay,
-scheduled resume and revision are disabled for this work.
+Each requested conversation gets an independent background task. Up to
+six distinct folders can be selected in a single request. Before dispatch
+the worker revalidates the owner, the local index and the task's selection
+digest. It uses Codex's own turn queue and does not take over a busy writer.
+Eva never grants additional approvals. A completed turn is evidence of a
+reply, not evidence that the whole project is done. Stopping Eva's wait
+does not guarantee an already-running turn in another Codex client has
+stopped. Check that client for work already accepted there.
 
 ## Reproduce the product build
 

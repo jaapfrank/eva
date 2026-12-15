@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import re
 
 from eva.adapters.connectors.project_progress import project_progress, valid_branch
+from eva.bootstrap.codex_projects import mentions_codex
 from eva.contracts.canonical_json import canonical_sha256
 
 _ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
@@ -84,6 +85,9 @@ def attach_projects(facts, prefs, now, read, ids=None):
 
 def requested_projects(prefs, text, recent):
     """Choose from trusted settings before opening any repositories or output folders."""
+    # A configured checkout is no evidence about the user's current Codex sessions.
+    if mentions_codex(text):
+        return set()
     selected = _selections(prefs)
     if not selected:
         return set()
@@ -129,6 +133,8 @@ def requested_projects(prefs, text, recent):
                     # The continuity projection may also include the model's reply.
                     # Only the person's own portion may select a project.
                     content = content.partition("geen nieuwe opdracht: ")[2].partition("\nEerdere reactie van ")[0]
+                if mentions_codex(content):
+                    return set()
                 prior = matches(content.casefold(), names)
                 if prior:
                     return prior if len(prior) == 1 else set()

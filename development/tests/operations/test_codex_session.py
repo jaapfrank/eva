@@ -11,7 +11,7 @@ from eva.adapters.connectors.codex_session import Client, HandoffError, WriterBu
 from eva.bootstrap.codex_projects import Binding
 
 
-PROJECT = Binding("docs", "01908e73-2c56-7000-8000-0123456789ab", r"C:\Test Docs", "Docs", "/srv/docs")
+PROJECT = Binding("docs", "01908e73-2c56-7000-8000-0123456789ab", r"C:\Test Docs", "Docs")
 THREAD = PROJECT.thread_id
 ROW = {"id": THREAD, "cwd": PROJECT.cwd, "ephemeral": False, "parentThreadId": None}
 TASK = "Controleer de gewijzigde handleiding."
@@ -49,6 +49,7 @@ class Session:
         if method == "thread/list":
             assert params["includedThreadIds"] == [THREAD] and params["archived"] is False
             assert params["cwd"] == PROJECT.cwd
+            assert params["currentAccountOnly"] is True and params["useStateDbOnly"] is True
             return {"data": self.rows.pop(0)}
         assert params["threadId"] == THREAD
         if method == "thread/turns/list":

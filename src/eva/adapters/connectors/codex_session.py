@@ -126,6 +126,7 @@ def _verify(row, binding):
 def verify_binding(client, binding):
     """Metadata only. Never resume to find out whether a session exists."""
     rows = client.call("thread/list", includedThreadIds=[binding.thread_id], archived=False,
+                       currentAccountOnly=True, useStateDbOnly=True, includeAttachedThreads=False,
                        cwd=binding.cwd, limit=2, sourceKinds=["appServer", "vscode", "cli", "exec", "unknown"])["data"]
     if len(rows) != 1:
         raise HandoffError("expected one unarchived local project thread")
@@ -175,8 +176,8 @@ def continue_session(client, binding, instruction, execution_id, check, dispatch
     prompt = ("Via Eva. Werk uitsluitend verder in dit bestaande project. Respecteer de lopende "
               "werkafspraken en de wijzigingen van de gebruiker. Controleer je resultaat. "
               "Neem geen andere sessies over. Rapporteer wat gelukt is en wat nog openstaat.\n\n"
-              "Gekoppelde projectbron in WSL (projectmap of resultaatmap)\n" + binding.source_path
-              + "\nOpdracht van de eigenaar voor dit project\n" + instruction)
+              "Als er andere projecten genoemd zijn, werk alleen aan het deel voor dit gesprek.\n"
+              "Opdracht van de eigenaar voor dit project\n" + instruction)
     if _own_turn(client, thread, identifier) or client.refused:
         raise HandoffError("already submitted or interactive approval required")
     dispatch()

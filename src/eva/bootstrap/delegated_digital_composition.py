@@ -203,7 +203,7 @@ def build_digital_profile(settings, provider_bundle):
                    "nodes": settings.hindsight_recall_node_budget},
     })
     from eva.contracts.delegated_digital_work import CODEX_SESSION
-    handoff = (CODEX_SESSION,) if os.environ.get("EVA_CODEX_BINDINGS_FILE") else ()
+    handoff = (CODEX_SESSION,) if os.environ.get("EVA_CODEX_LOCAL_SESSIONS") == "1" else ()
     historical = DelegatedDigitalProfile(
         model_profile_id="model:conversation:" + settings.conversation_model,
         configuration_sha256=fingerprint, engine_release_sha256=ENGINE_RELEASE_SHA256,

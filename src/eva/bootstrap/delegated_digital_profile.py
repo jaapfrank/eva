@@ -23,7 +23,7 @@ _SOURCES = (
     "contracts/delegated_work.py", "contracts/delegated_digital_work.py",
     "bootstrap/delegated_digital_profile.py", "bootstrap/household_work_corrections.py",
     "bootstrap/background_research.py", "bootstrap/codex_projects.py", "bootstrap/codex_work.py",
-    "bootstrap/codex_handoff.py", "adapters/connectors/codex_session.py",
+    "bootstrap/codex_handoff.py", "adapters/connectors/codex_session.py", "adapters/connectors/codex_catalog.py",
     "adapters/postgres/scheduled_work.py", "adapters/postgres/work_corrections.py",
     "application/background_execution.py", "application/independent_work.py", "application/initiative_execution.py",
     "application/free_will.py", "adapters/postgres/initiative_adoption.py",

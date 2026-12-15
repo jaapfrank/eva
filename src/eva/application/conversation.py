@@ -1084,6 +1084,11 @@ class LivingConversation:
 
         def continuation_names(receipt: ConversationActionReceipt) -> tuple[str, ...]:
             selector = getattr(self._actions, "continuation_action_names", None)
+            if receipt.call.name in {"find_codex_sessions", "continue_codex_sessions"}:
+                if (receipt.call.name == "find_codex_sessions" and receipt.output.get("status") == "verified"
+                        and callable(selector) and selector(turn) == ("continue_codex_sessions",)):
+                    return ("continue_codex_sessions",)
+                return ()
             admitted_work = any(item.call.name in {
                 "start_background_research", "start_digital_work",
                 "start_delegated_work", "resume_delegated_work",

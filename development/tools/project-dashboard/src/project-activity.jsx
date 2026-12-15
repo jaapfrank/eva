@@ -35,9 +35,6 @@ function LastChange({ project }) {
   return <><p>{subject}</p><small>{moment(at)} · <code>{revision.slice(0, 8)}</code></small></>;
 }
 
-const linked = project => project.codex_session === 'linked' && project.project_id !== 'alle'
-  && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(project.project_id);
-
 export default function ProjectActivity({ projects, busy, onSearch }) {
   if (projects === null) return <p>Projectbronnen tijdelijk niet beschikbaar.</p>;
   if (!projects?.length) return null;
@@ -47,15 +44,7 @@ export default function ProjectActivity({ projects, busy, onSearch }) {
       <strong>{project.name}</strong>
       <small>{project.kind === 'outputs' ? 'Resultaatmap' : 'Git · ' + project.branch}</small>
       <LastChange project={project} />
-      {linked(project) && <small className="project-codex">
-        <span>Codex gekoppeld</span>
-        <code>/codex {project.project_id} &lt;opdracht&gt;</code>
-      </small>}
       <button disabled={busy} onClick={() => onSearch(project.name)}>Zoek opdrachten met “{project.name}”</button>
     </article>)}</div>
-    {projects.some(linked) && <p>
-      Ik hervat een sessie alleen als jij mij privé een opdracht stuurt. Voor alle gekoppelde projecten gebruik je{' '}
-      <code>/codex alle &lt;opdracht&gt;</code>.
-    </p>}
   </section>;
 }

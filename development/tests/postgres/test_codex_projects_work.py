@@ -1,4 +1,4 @@
-"""Owner admission and execution, with a temporary PostgreSQL store and fictional project bindings."""
+"""Owner admission and execution, with a temporary PostgreSQL store and an ephemeral Codex index."""
 import hashlib
 from pathlib import Path
 import subprocess
@@ -10,8 +10,9 @@ import pytest
 from eva.adapters.model.pydantic_conversation import PydanticConversationModel
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
 from eva.adapters.postgres.delegated_work import PostgresDelegatedWorkStore
-from eva.application.conversation import ConversationTurn, GroundedReply
+from eva.application.conversation import ConversationTurn, ConversationActionCall, ConversationConflict
 from eva.bootstrap import codex_work
+from eva.adapters.connectors.codex_catalog import Catalog, Session
 from eva.bootstrap.delegated_digital_profile import DelegatedDigitalProfile
 from eva.bootstrap.delegated_work_owner_service import DelegatedWorkOwnerService
 from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
@@ -21,7 +22,7 @@ from tests.postgres.test_scheduled_failure_return import database as database
 
 
 PROJECTS = ("garden", "maps", "sketch")
-INSTRUCTION = "Controleer de laatste wijziging en draai de bijbehorende tests."
+INSTRUCTION = "Werk in Codex verder aan garden, maps en sketch."
 CAPABILITY = "continue_codex_session"
 
 
@@ -41,15 +42,11 @@ def owner(database, monkeypatch):
         principal_binding_id=binding, private_bridge_principal_loader=lambda: "telegram:101",
         clock=lambda: NOW, digital_profile=profile)
     runtime = SimpleNamespace(_delegated_work_owner_service=service)
-    sources = [{"project_id": key, "name": key.title(), "path": f"/fixtures/{key}", "branch": "main"}
-               for key in PROJECTS]
-    sessions = {key: {"thread_id": str(_id(label, key)), "cwd": f"C:\\Fixtures\\{key}",
-                      "source_path": f"/fixtures/{key}"} for key in PROJECTS}
-    prefs = {"principal": str(principal), "binding": str(binding),
-             "project": sources[0], "projects": sources[1:], "codex_sessions": sessions}
+    sessions = {key: Session(str(_id(label, key)), "C:\\Fixtures\\" + key, "Plan " + key, None)
+                for key in PROJECTS}
+    monkeypatch.setattr(codex_work, "read_catalog", lambda: Catalog(tuple(sessions.values()), False))
     member = (None, str(principal), "Owner", "telegram:101", str(binding))
     monkeypatch.setattr(codex_work, "_member", lambda runtime, principal, now, turn: member)
-    monkeypatch.setattr(codex_work, "_preferences", lambda member: prefs)
     monkeypatch.setattr(codex_work, "guest_present", lambda: False)
 
     def unexpected(*args, **kwargs):
@@ -64,20 +61,29 @@ def owner(database, monkeypatch):
         journal.admit(turn)
         return turn
 
-    return SimpleNamespace(service=service, runtime=runtime, prefs=prefs, sessions=sessions,
+    return SimpleNamespace(service=service, runtime=runtime, sessions=sessions,
         member=member, journal=journal, admit=admit, rows=lambda: store.list_owned(**service._owner))
 
 
-@pytest.mark.parametrize("target", ("alle", "sketch"))
-def test_private_command_limits_each_task_to_one_session_and_replays_once(owner, target):
-    channel = "telegram:101" if target == "alle" else "dashboard:" + owner.prefs["binding"]
-    turn = owner.admit(f"/codex {target} {INSTRUCTION}", channel)
-    reply = codex_work.codex_command(owner.runtime, owner.journal, turn)
-    assert isinstance(reply, GroundedReply)
-    assert owner.journal.committed_reply(turn) == reply
-    expected = PROJECTS if target == "alle" else (target,)
+def run_command(owner, turn):
+    actions = codex_work.CodexSessionActions(lambda: owner.runtime)
+    with codex_work.codex_scope(turn):
+        result = actions.execute(turn, ConversationActionCall("read", codex_work.FIND, {}))
+        refs = result.output["eligible_refs"]
+        if not refs:
+            return result
+        return actions.execute(turn, ConversationActionCall("start", codex_work.CONTINUE, {"refs": refs}), step_index=1)
+
+
+@pytest.mark.parametrize("single", (False, True))
+def test_private_turn_is_idempotent_even_when_index_reorders(owner, single):
+    channel = "dashboard:" + owner.member[4] if single else "telegram:101"
+    turn = owner.admit("Ga in Codex door met sketch." if single else INSTRUCTION, channel)
+    reply = run_command(owner, turn)
+    expected = ("sketch",) if single else PROJECTS
     rows = owner.rows()
     ids = {row.spec.work_id for row in rows}
+    assert reply.output["status"] == "admitted"
     assert len(rows) == len(ids) == len(expected)
     for project in expected:
         (row,) = [row for row in rows if row.spec.task.startswith(f"Codex · {project} · ")]
@@ -87,18 +93,18 @@ def test_private_command_limits_each_task_to_one_session_and_replays_once(owner,
         assert spec.execution_id == spec.work_id
         assert spec.source.message_id == turn.message_id
         assert spec.grant.capability_ids == [CAPABILITY]
-        assert INSTRUCTION in spec.task
-        for binding in owner.sessions.values():
-            assert all(value not in reply.text and value not in spec.task for value in binding.values())
+        assert turn.text in spec.task
+        for session in owner.sessions.values():
+            assert all(value not in repr(reply.output) and value not in spec.task
+                       for value in (session.thread_id, session.cwd))
+    owner.sessions["maps"] = owner.sessions.pop("maps")
     owner.journal.admit(turn)
-    assert codex_work.codex_command(owner.runtime, owner.journal, turn) == reply
+    assert run_command(owner, turn).output == reply.output
     assert {row.spec.work_id for row in owner.rows()} == ids
 
 
 def test_ordinary_digital_work_does_not_inherit_the_project_capability(owner):
     turn = owner.admit("Bekijk de recente projectwijzigingen.")
-    assert codex_work.codex_command(owner.runtime, owner.journal, turn) is None
-    assert owner.journal.committed_reply(turn) is None and not owner.rows()
     owner.service.execute("digital", turn, request_key=turn.message_id, task=turn.text)
     (row,) = owner.rows()
     assert set(row.spec.grant.capability_ids) == {"save_work_progress", "read_own_component_source"}
@@ -111,18 +117,22 @@ def test_invalid_context_cannot_schedule_even_part_of_the_request(owner, monkeyp
     elif reason == "binding":
         monkeypatch.setattr(codex_work, "_member", lambda *args: (*owner.member[:4], str(uuid4())))
     elif reason == "duplicate_thread":
-        owner.sessions["sketch"]["thread_id"] = owner.sessions["maps"]["thread_id"]
+        owner.sessions["sketch"] = owner.sessions["maps"]
     elif reason == "stale_source":
-        owner.sessions["sketch"]["source_path"] = "/fixtures/elsewhere"
-    text = "/codex alle " + ("<opdracht>" if reason == "template" else INSTRUCTION)
+        monkeypatch.setattr(codex_work, "read_catalog", lambda: Catalog(tuple(owner.sessions.values()), True))
+    text = "/codex alle <opdracht>" if reason == "template" else INSTRUCTION
     turn = owner.admit(text, "telegram:102" if reason == "channel" else "telegram:101")
-    reply = codex_work.codex_command(owner.runtime, owner.journal, turn)
-    assert isinstance(reply, GroundedReply) and owner.journal.committed_reply(turn) == reply
+    if reason in ("guest", "binding", "channel"):
+        with pytest.raises(ConversationConflict):
+            run_command(owner, turn)
+    else:
+        assert run_command(owner, turn).output["status"] == "choices"
     assert not owner.rows()
 
+
 def test_owner_cannot_accidentally_repeat_a_session(owner):
-    turn = owner.admit("/codex maps " + INSTRUCTION)
-    codex_work.codex_command(owner.runtime, owner.journal, turn)
+    turn = owner.admit("Ga verder in Codex met maps.")
+    run_command(owner, turn)
     work_id = owner.rows()[0].spec.work_id
     revised = owner.service.execute("revise_digital", turn, request_key="revision",
         revision={"work_id": work_id, "instruction": "Bekijk de volgende wijziging."})
@@ -140,10 +150,8 @@ def test_owner_cannot_accidentally_repeat_a_session(owner):
 @pytest.mark.parametrize("changed", [False, True])
 def test_three_private_worker_dispatches_do_not_mix_or_rebind(owner, monkeypatch, tmp_path, changed):
     import asyncio
-    import json
     from contextlib import nullcontext
     import threading
-    from eva.application.conversation import ConversationConflict
     from eva.bootstrap import codex_handoff
     from eva.adapters.postgres.work_source_retention import TaskSourceLoader
     from eva.bootstrap.delegated_digital_runner import DelegatedDigitalRunner
@@ -153,16 +161,16 @@ def test_three_private_worker_dispatches_do_not_mix_or_rebind(owner, monkeypatch
 
     monkeypatch.delenv("EVA_MODEL_PROVIDER_DIRECTORY", raising=False)
     monkeypatch.delenv("EVA_DELEGATED_WORKER_ID", raising=False)
-    turn = owner.admit("/codex alle " + INSTRUCTION)
-    codex_work.codex_command(owner.runtime, owner.journal, turn)
+    turn = owner.admit(INSTRUCTION)
+    run_command(owner, turn)
     service, calls, errors = owner.service, {}, []
     profile = service.digital_profile
     assert len(owner.rows()) == 3
     if changed:
-        owner.sessions["garden"]["thread_id"] = str(uuid4())
-    path = tmp_path / "synthetic.json"
-    path.write_text(json.dumps(owner.prefs))
-    monkeypatch.setenv("EVA_CODEX_BINDINGS_FILE", str(path))
+        from dataclasses import replace
+        owner.sessions["garden"] = replace(owner.sessions["garden"], thread_id=str(uuid4()))
+    monkeypatch.setenv("EVA_CODEX_LOCAL_SESSIONS", "1")
+    monkeypatch.setattr(codex_handoff, "discover", lambda client: codex_work.read_catalog())
     monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
     monkeypatch.setattr(codex_handoff, "guest_present", lambda: False)
     monkeypatch.setattr(codex_handoff, "HouseholdHeadSettings", lambda root: SimpleNamespace(
@@ -173,12 +181,12 @@ def test_three_private_worker_dispatches_do_not_mix_or_rebind(owner, monkeypatch
     def transfer(client, project, instruction, execution_id, check, dispatch):
         check()
         assert instruction == INSTRUCTION
-        assert project.project_id not in calls
+        assert project.name not in calls
         dispatch()
-        calls[project.project_id] = execution_id
+        calls[project.name] = execution_id
         ready.wait()
         check()
-        return "Klaar in " + project.project_id
+        return "Klaar in " + project.name
 
     monkeypatch.setattr(codex_handoff, "local_client", nullcontext)
     monkeypatch.setattr(codex_handoff, "continue_session", transfer)
@@ -190,7 +198,7 @@ def test_three_private_worker_dispatches_do_not_mix_or_rebind(owner, monkeypatch
         assert CAPABILITY not in request["available_actions"]
         data = receipt.output["operation_result"]
         assert data["turn_completed"] is True and not data["project_completion_verified"]
-        assert data["final_message"] == "Klaar in " + receipt.call.arguments["project"]
+        assert data["final_message"] == "Klaar in " + data["project"]
         return data["final_message"]
 
     async def exercise():
