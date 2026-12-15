@@ -7,7 +7,6 @@ import logging
 import os
 import re
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from eva.adapters.connectors.project_progress import project_progress
 from eva.application.conversation import RecentConversationMessage
@@ -15,15 +14,12 @@ from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.bootstrap.private_continuity import private_initiative_day_context, private_day_exchange_reply
 from eva.contracts.canonical_json import canonical_sha256, canonical_json_bytes
 from eva.contracts.timestamps import parse_utc_timestamp
-from eva.bootstrap.personal_day import REMINDER_ROLE, add_personal_day, local_plans
+from eva.bootstrap.family_board_context import board_facts, board_for as board_for, facts_proof, local_time, plan_facts
+from eva.bootstrap.personal_day import REMINDER_ROLE, add_personal_day
 
 _LOG = logging.getLogger(__name__)
 _ROLE = "Gezinscontext"
 _SENT = "Eva via privé-Telegram"
-
-
-def _local(now):
-    return now.astimezone(ZoneInfo(os.environ.get("EVA_TIMEZONE") or "Europe/Amsterdam"))
 
 
 def _member(runtime, principal, now, turn=None):
@@ -50,34 +46,6 @@ def _member(runtime, principal, now, turn=None):
     return root, owner, name, alias, str(reader._binding)
 
 
-def board_for(board, name):
-    """Only explicit family entries or entries addressed to this verified member."""
-    if board.get("contract") != "EvaFamilyBoard/v1":
-        return {}
-    result = {}
-    # Groceries have separate provider authority. Never project a stale local copy.
-    for key in ("focus_items", "pinned_note"):
-        rows = [board.get(key)] if key == "pinned_note" else board.get(key, [])
-        items = []
-        for row in rows:
-            if not isinstance(row, dict) or row.get("done", False) is not False:
-                continue
-            who = str(row.get("for_whom") or "").strip().casefold()
-            if who not in {"gezin", name.casefold()}:
-                continue
-            label = str(row.get("text" if key == "pinned_note" else "label") or "").strip()
-            if label:
-                detail = str(row.get("detail") or "").strip() if key == "focus_items" else ""
-                items.append({"text": label[:200], "detail": detail[:140],
-                    "for": "family" if who == "gezin" else "self",
-                    "updated": str(row.get("updated_at", ""))[:25]})
-            if len(items) >= 5:
-                break
-        if items:
-            result[key] = items
-    return result
-
-
 def _preferences(member):
     config = os.environ.get("EVA_FAMILY_LIFE_FILE")
     if config:
@@ -88,43 +56,16 @@ def _preferences(member):
 
 
 def _facts(member, now, prefs=None):
-    root, owner, name, alias, binding = member
-    path = root / "family-board.json"
-    board = board_for(json.loads(path.read_bytes()), name) if path.is_file() else {}
+    root, _, name, _, _ = member
+    facts = board_facts(root, name, now)
     if prefs is None:
         prefs = _preferences(member)
-    facts = {"person": name, "board": board, "date": _local(now).date().isoformat()}
-    local = _local(now)
-    try:
-        plans = local_plans(root, name, local)
-        if plans:
-            facts["board_dates"] = plans
-    except Exception as exc:
-        _LOG.debug("Local agenda unavailable: %s", type(exc).__name__)
     if prefs.get("interests"):
         facts["interests"] = prefs["interests"][:5]
     project = project_progress(prefs.get("project"), now)
     if project:
         facts["project"] = project
     return facts, prefs.get("openings", [])
-
-
-def _plan_facts(facts, member, now):
-    board = {k: v for k, v in facts["board"].items() if k == "focus_items"}
-    view = {k:v for k,v in facts.items() if k != "board_dates"}
-    dates = local_plans(member[0], member[2], _local(now), upcoming=True)
-    if dates:
-        view["board_dates"] = dates
-    return {**view, "board": board}
-
-
-def _proof(facts, project, selection=None):
-    if project:
-        data = {k: v for k, v in facts.items() if k not in ("date", "board", "board_dates")}
-        if selection:
-            data["selection"] = [selection.get("path"), selection.get("branch")]
-        return canonical_sha256(data)
-    return canonical_sha256({k: v for k, v in facts.items() if k not in ("date", "project")})
 
 
 def _source_ids(sources):
@@ -169,18 +110,18 @@ def _delivered_facts_match(member, option, facts, ref, now, delivered_at):
     if project != ref.get("project", False):
         return False
     if not project:
-        return ref["facts"] == _proof(_plan_facts(facts, member, now) if option.get("needs_plan") else facts, False)
+        return ref["facts"] == facts_proof(plan_facts(facts, member, now) if option.get("needs_plan") else facts, False)
     prefs = _preferences(member)
     selection = prefs.get("project")
     if not selection or option not in prefs.get("openings", []) or not facts.get("project"):
         return False
 
     def matches(view):
-        if ref["facts"] == _proof(view, True, selection):
+        if ref["facts"] == facts_proof(view, True, selection):
             return True
         # Older receipts expire after 24 h. They predate the checkout binding
         # and are usable only if the local selection predates delivery.
-        return (ref["facts"] == _proof(view, True)
+        return (ref["facts"] == facts_proof(view, True)
                 and Path(os.environ["EVA_FAMILY_LIFE_FILE"]).stat().st_mtime < delivered_at.timestamp())
 
     if matches(facts):
@@ -266,7 +207,7 @@ def with_family_context(runtime, turn, recent):
             facts["school"] = school
         if prior and not any(m.text == prior.text and m.occurred_at == prior.occurred_at for m in recent):
             recent = tuple(sorted((*recent, prior), key=lambda m: m.occurred_at))
-        recent = add_personal_day(runtime, member, turn, recent, facts, _local(now))
+        recent = add_personal_day(runtime, member, turn, recent, facts, local_time(now))
         topic_doc = None
         words = set(re.findall(r"[a-zà-ÿ]+", turn.text.casefold()))
         for option in openings:
@@ -276,13 +217,13 @@ def with_family_context(runtime, turn, recent):
             if (related and related["occurred_at"] < turn.occurred_at
                     and not any(m.occurred_at == related["occurred_at"] for m in recent)):
                 topic_doc = related["document_id"]
-                facts["earlier_on_topic"] = {"at": _local(parse_utc_timestamp(related["occurred_at"])).isoformat(),
+                facts["earlier_on_topic"] = {"at": local_time(parse_utc_timestamp(related["occurred_at"])).isoformat(),
                     "text": related["text"], "partial": related["truncated"]}
             break
-        facts["local_now"] = _local(now).isoformat()
+        facts["local_now"] = local_time(now).isoformat()
         facts["first_in_recent_today"] = not any(
-            _local(parse_utc_timestamp(m.occurred_at)).date() == _local(now).date() for m in recent)
-        if facts["first_in_recent_today"] and _local(now).hour < 12 and _local(now).hour >= 5:
+            local_time(parse_utc_timestamp(m.occurred_at)).date() == local_time(now).date() for m in recent)
+        if facts["first_in_recent_today"] and local_time(now).hour < 12 and local_time(now).hour >= 5:
             # The journal may be empty after a channel change. Reuse the
             # person's own authorized 24h view, including the previous evening.
             reader = runtime.private_person_memory_sources(turn.principal_id)
@@ -292,9 +233,9 @@ def with_family_context(runtime, turn, recent):
                 if topic_doc and doc.document_id == topic_doc:
                     continue
                 when = parse_utc_timestamp(doc.occurred_at)
-                if (len(doc.content) <= 300 and when < before and _local(when).date() < _local(now).date()
+                if (len(doc.content) <= 300 and when < before and local_time(when).date() < local_time(now).date()
                         and not any(m.occurred_at == doc.occurred_at for m in recent)):
-                    fragments.append({"at": _local(when).isoformat(), "text": doc.content, "partial": False})
+                    fragments.append({"at": local_time(when).isoformat(), "text": doc.content, "partial": False})
             if fragments:
                 facts["earlier_private"] = fragments[:2] if topic_doc else fragments
         context = RecentConversationMessage(_ROLE, json.dumps(facts, ensure_ascii=False, separators=(",", ":")),
@@ -326,7 +267,7 @@ def _read(runtime, owner, now) -> tuple:
         return ()
     prefs = _preferences(member)
     facts, openings = _facts(member, now, prefs)
-    local = _local(now)
+    local = local_time(now)
     active = [o for o in openings if o["from"] <= local.strftime("%H:%M") < o["until"]]
     if not active:
         return ()
@@ -359,17 +300,17 @@ def _read(runtime, owner, now) -> tuple:
         project = option.get("project") is True
         planning = option.get("needs_plan") is True
         try:
-            view = _plan_facts(facts, member, now) if planning else facts
+            view = plan_facts(facts, member, now) if planning else facts
         except (ValueError, KeyError, TypeError, OSError):
             continue
-        proof = _proof(view, project, prefs.get("project"))
+        proof = facts_proof(view, project, prefs.get("project"))
         feedback = responses.get(topic_binding)
         deferred = False
         if feedback:
             when, kind, prior, _ = feedback
             if kind == "mute":
                 continue
-            deferred = kind == "later" and _local(when).date() == local.date()
+            deferred = kind == "later" and local_time(when).date() == local.date()
         if project and not facts.get("project"):
             continue
         if planning and (project or not (view.get("board_dates") or view["board"])):
@@ -377,7 +318,7 @@ def _read(runtime, owner, now) -> tuple:
         if option.get("needs_exchange"):
             # A conversation already has its own first review and possible
             # revisit. Reopen only when it has crossed a local night.
-            if not deferred and (not sources or _local(parse_utc_timestamp(sources[0]["occurred_at"])).date() == local.date()):
+            if not deferred and (not sources or local_time(parse_utc_timestamp(sources[0]["occurred_at"])).date() == local.date()):
                 continue
         if (unanswered and previous and (not feedback or feedback[0] < previous[0])
                 and previous[2].get("private_family_source", {}).get("topic") == canonical_sha256(topic)):
@@ -431,7 +372,7 @@ def _read(runtime, owner, now) -> tuple:
         # New evidence can lead to contact again. A clock tick, a restart or
         # crossing midnight cannot on its own keep reviving an old idea.
         trigger = refs[0] if refs and not (project or planning) else ""
-        revision = facts["project"]["recent_local_commits"][0]["revision"] if project else _proof(moment["facts"], False)
+        revision = facts["project"]["recent_local_commits"][0]["revision"] if project else facts_proof(moment["facts"], False)
         if planning:
             # A new chat or date alone cannot keep reopening the same work.
             revision = canonical_sha256([view.get("board_dates", []), view["board"].get("focus_items", [])])

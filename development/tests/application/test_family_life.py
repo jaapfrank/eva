@@ -162,6 +162,13 @@ def test_project_progress_uses_only_two_local_subjects_on_selected_ref(tmp_path)
 
 def test_private_initiative_checks_both_sides_and_plans_before_contact(family_day, monkeypatch):
     from eva.adapters.model.private_conversation_followup import prepare_family_contact
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    monkeypatch.setattr(family, "datetime", Clock)
     state = family_day
     state.sources = [{"principal_id": "B", "document_id": "one", "content_sha256": "a",
         "occurred_at": "2026-12-14T11:00:00Z", "text": "Ik eet later.", "truncated": False,
@@ -444,7 +451,8 @@ def test_acceptance_rechecks_original_sources_after_new_messages(family_day, mon
     def prior():
         return family._previous(state, member, now, chat(), facts, openings)
 
-    assert prior().text == "Pasta maken?"
+    previous = prior()
+    assert previous is not None and previous.text == "Pasta maken?"
     assert selections == [(NOW, None), (now, NOW)]
     reply.text_sha256 = "cd" * 32
     assert prior() is None
