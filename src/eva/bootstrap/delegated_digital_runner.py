@@ -571,20 +571,17 @@ class BackgroundConnectorActions:
 
     def start_final_checks(self, turn, progress):
         """Keep verified history intact. Only permit an independent check on an existing source."""
-        if self._final_checks is not None or not any(
-                step["state"] in {"working", "pending"} for step in progress["steps"]):
+        if not any(step["state"] in {"working", "pending"} for step in progress["steps"]):
             return False
         if any(r.output.get("status") != "verified" and not recoverable_completion_context(r)
                for r in self.receipts):
             return False
-        checks = {"read_home_assistant_inventory", "read_home_assistant_state", "read_home_assistant_history"}
-        # Never introduce an unrelated provider or start a fresh delegated search.
-        if not any(r.call.name in checks | {"home_assistant_request"} for r in self.receipts):
+        from eva.adapters.connectors.independent_checks import IndependentChecks
+        available = set(self._admitted_names(turn))
+        self._independent = IndependentChecks(self.receipts, available)
+        if "save_work_progress" not in available or not self._independent.names:
             return False
-        available = set(self.available_action_names(turn))
-        if "save_work_progress" not in available or not checks.intersection(available):
-            return False
-        self._final_checks = checks.intersection(available)
+        self._final_checks = self._independent.names
         self._preserved_steps = {step["id"]: step for step in progress["steps"]}
         return True
 
@@ -595,8 +592,7 @@ class BackgroundConnectorActions:
                     if s.get("state") in {"done", "skipped"}}
         if not terminal:
             return
-        # Multiple passes replay the same journal slots. Preserve first-seen
-        # order so replaying an old result cannot make it new evidence.
+        # Preserve the first-seen order across journal replays.
         ordered = {r.call.call_id: r for r in self.receipts}
         evidence = []
         for receipt in reversed(ordered.values()):
@@ -616,25 +612,23 @@ class BackgroundConnectorActions:
                 evidence.append(receipt)
 
     def _check_partial_progress(self, call):
-        # A read cannot prove that a blocked operation has finished. Keep the
-        # blocker and all earlier outcomes intact, even if a model claims success.
-        updated = {step["id"]: step for step in call.arguments["steps"]}
-        if updated.keys() != self._preserved_steps.keys():
-            raise _BlockedWorkPlan("final check cannot replace work steps")
-        for key, original in self._preserved_steps.items():
-            step = updated[key]
-            if original == step:
-                continue
-            if (original["state"] not in {"pending", "working"}
-                    or original.get("title") != step.get("title")
-                    or step["state"] not in {"done", "blocked"} or not step.get("evidence")):
-                raise _BlockedWorkPlan("final check must preserve blockers and prior results")
+        from eva.adapters.connectors.independent_checks import progress_advances
+        if not progress_advances(self._preserved_steps, call.arguments["steps"], self._independent.blocked_only):
+            raise _BlockedWorkPlan("final check must preserve blockers and prior results")
+
+    def require_advance(self, progress, work_id):
+        from eva.adapters.connectors.independent_checks import progress_advances
+        last = self.receipts[-1]
+        if (last.call.name != "save_work_progress" or last.output.get("status") != "verified"
+                or not progress or progress.get("work_id") != work_id or progress["steps"] != last.call.arguments["steps"]
+                or not progress_advances(self._preserved_steps, progress["steps"])):
+            raise _BlockedWorkPlan("no independently confirmed progress")
 
     @property
     def action_names(self):
         return tuple(name for name in self._by_name if name in self._allowed)
 
-    def available_action_names(self, turn):
+    def _admitted_names(self, turn):
         self._authorize(turn)
         available = set()
         for tool in self._tools:
@@ -643,9 +637,10 @@ class BackgroundConnectorActions:
             current_names = getattr(tool, "available_action_names", None)
             names = current_names(turn) if callable(current_names) else tool.action_names
             available.update(name for name in names if name in tool.action_names)
-        if self._final_checks is not None:
-            available.intersection_update(self._final_checks)
         return tuple(name for name in self.action_names if name in available)
+
+    def available_action_names(self, turn):
+        return tuple(n for n in self._admitted_names(turn) if self._final_checks is None or n in self._final_checks)
 
     continuation_action_names = available_action_names
 
@@ -763,7 +758,9 @@ class BackgroundConnectorActions:
         if self._final_checks is not None:
             if call.name == "save_work_progress":
                 self._check_partial_progress(call)
-            elif any(r.call.name == call.name and r.call.arguments == call.arguments for r in self.receipts):
+            elif not self._independent.permits(call):
+                raise _BlockedWorkPlan("final check must stay on an existing source")
+            elif self._independent.duplicate(call, self.receipts):
                 raise _BlockedWorkPlan("final check already present in the task journal")
         if self.calls >= self._maximum_calls:
             raise _DigitalBudgetExceeded("background connector call budget exhausted")
@@ -793,8 +790,7 @@ class BackgroundConnectorActions:
         if recoverable_read_error(receipt):
             self._failed_reads.add((call.name, canonical_sha256(call.arguments)))
         if self._final_checks is not None:
-            self._final_checks = ({"save_work_progress"} if call.name != "save_work_progress"
-                                  and _has_completed_tool_evidence([receipt]) else set())
+            self._final_checks = self._independent.after_check(receipt, _has_completed_tool_evidence)
         self._authorize(turn)
         return receipt
 
@@ -1054,8 +1050,9 @@ class DelegatedDigitalRunner:
                     while True:
                         reply = conversation.respond(source, before_step=checkpoint, model_journal=journal)
                         authorize(source)
-                        if final_check:
-                            raise _BlockedWorkPlan("task plan contains a recorded blocker")
+                        if final_check and _INTERNAL_TOOL_REJECTION_MARKER in (reply.text or ""):
+                            reply = None
+                            raise _BlockedWorkPlan("invalid final check")
                         if actions.connector_repair is not None:
                             reply = None
                             raise _BlockedWorkPlan("connector arguments were not corrected")
@@ -1091,6 +1088,8 @@ class DelegatedDigitalRunner:
                                 'waiting_for_configuration', 'application_requested'} for value in pending_packages.values()):
                             raise _BlockedWorkPlan('original task awaits its independently reviewed package handoff')
                         progress_state = load_work_progress(self.store._engine, spec)
+                        if final_check:
+                            actions.require_advance(progress_state, spec.work_id)
                         if not progress_state and _has_completed_tool_evidence(actions.receipts):
                             return reply
                         remaining = ([] if not progress_state else [
@@ -1118,13 +1117,13 @@ class DelegatedDigitalRunner:
                                 raise _BlockedWorkPlan("task plan contains a recorded blocker")
                             final_check = True
                             task_model.continuation_feedback = (
-                                "Eén laatste controle binnen dezelfde opdracht. Kijk welke open stap je "
+                                "Eén laatste controle voor deze stap binnen dezelfde opdracht. Kijk welke open stap je "
                                 "onafhankelijk kunt afronden of via een andere concrete bron kunt verifiëren. "
                                 "Gebruik alleen een relevante, nog niet uitgevoerde controle. Bewaar het bewijs "
-                                "per stap met save_work_progress. Behoud elke bestaande blokkade, stap-ID en titel. "
+                                "voor precies één open stap met save_work_progress. Behoud alle blokkades, stap-ID's en titels. "
                                 "Meld het resultaat van de controle en het precieze ontbrekende gegeven. "
                                 "Als de aangeboden controles niet helpen, stop dan direct met de concrete reden "
-                                "en het bruikbare deelresultaat. Herhaal geen handelingen.",)
+                                "en het bruikbare deelresultaat. Herhaal geen handelingen. " + actions._independent.guidance(),)
                             continue
                         actual = journal.model_usage(source)
                         checkpoint(source, actual)

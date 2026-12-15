@@ -1,11 +1,11 @@
 """Choose duplicate or specialized schemas that Eva can discover on demand (#76)."""
 
-# Keep common contact actions on Turn 1. Specialized tools stay 1-hop discoverable.
+# Baseline for gateways without a dedicated private-source reader.
 _ALWAYS_VISIBLE_APPLIANCE_TOOLS = frozenset(
     {
         "discover_tools",
         "build_and_run_capability",
-        "read_personal_source",
+        "maak_en_publiceer_creatie",
         "use_vault_service",
         "beheer_gezinsbord",
         "beheer_wandscherm",
@@ -37,7 +37,11 @@ def discoverable_contact_actions(provider_settings):
     if gateway is None or getattr(autonomy, "configured_catalog", None) != gateway:
         return ()
     names = tuple(spec.descriptor.name for spec in gateway.specs)
-    visible = _ALWAYS_VISIBLE_APPLIANCE_TOOLS
+    visible = _ALWAYS_VISIBLE_APPLIANCE_TOOLS | {"read_personal_source"}
+    # On a fully equipped appliance, prioritize daily family actions, private
+    # reads and creation. Screen administration stays one discovery call away.
+    if visible.issubset(names):
+        visible = visible - {"beheer_wandscherm"}
     deferred = [name for name in names if name not in visible]
     if "home_assistant" in providers or "procedure_references" in providers:
         deferred.extend(_DEFERRED_SECONDARY_HA_AND_PROC_TOOLS)

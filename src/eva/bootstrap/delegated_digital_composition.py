@@ -44,7 +44,7 @@ _EXECUTION_SOURCES = (
     "adapters/model/programming_history.py",
     "adapters/postgres/work_source_retention.py",
     "bootstrap/native_work_assets.py",
-    "adapters/connectors/delegated_completion.py",
+    "adapters/connectors/delegated_completion.py", "adapters/connectors/independent_checks.py",
     "contracts/tool_deadlines.py",
     "contracts/component_target.py",
     "adapters/postgres/initiative_execution.py", "application/initiative_execution.py",
