@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -1373,6 +1373,8 @@ class LivingConversation:
         memory_receipt_index = 0
         action_input_repaired = False
         input_rejection_prompt = ""
+        from eva.application.tool_followthrough import ToolReview
+        review = ToolReview.for_turn(turn, private=voice is None and initiative is None and not is_ephemeral_guest)
         seen_call_ids = {item.call.call_id for item in receipts}
         voice_bridge_offered = any(item.call.name == SPEAK_AND_CONTINUE for item in receipts)
 
@@ -1459,9 +1461,11 @@ class LivingConversation:
                 prior_actions = list(prior_actions)
                 prior_actions.insert(min(memory_receipt_index, len(prior_actions)), memory_receipt)
             history = {"prior_actions": tuple(prior_actions)} if prior_actions else {}
+            available_names = review.authorized(available_names)
             from eva.application.model_routing import contact_eligible
             advice, measurement = (self._outcome_advisor(turn, completed, recent_messages)
                                    if self._outcome_advisor and (completed is not None or recent_messages) else ((), None))
+            advice = (*advice, *review.instructions(completed, receipts))
             baseline_contact = contact_eligible(contact_model, self._actions, turn, completed, prior_actions, receipts)
             use_contact_model = not advice and baseline_contact
             model = contact_model if use_contact_model and contact_model is not None else self._model
@@ -1508,7 +1512,8 @@ class LivingConversation:
                 with observe_model_requests(turn, model_journal if individual_requests else None,
                                             style_mirror_sha256=style_digest), (
                     stream_conversation_text(lambda _delta: None)
-                    if reply_guard is not None or repairing_input else nullcontext()
+                    if reply_guard is not None or repairing_input or review.listing else
+                    review.stream(_TEXT_DELTA_SINK, _TEXT_DELTA_PARTS, completed, available_names)
                 ):
                     model_started_at = monotonic()
                     generated = model.generate(
@@ -1538,6 +1543,22 @@ class LivingConversation:
                 timings.append(generated.timing)
             call = generated.action_call
             if call is None:
+                assessed = review.assess(generated, completed, receipts, available_names,
+                                         published=published_conversation_text_count())
+                if assessed is None:
+                    checkpoint()
+                    check_cancellation()
+                    if completed is None:
+                        # Reconsidering a denial may only ask for the registered read-only catalog.
+                        select = getattr(self._actions, "available_action_names", None)
+                        current_tools = select(turn) if callable(select) else ()
+                        if not isinstance(current_tools, tuple) or "discover_tools" not in current_tools:
+                            break
+                        available_names = ("discover_tools",)
+                    else:
+                        available_names = continuation_names(completed)
+                    continue
+                generated = assessed
                 if repairing_input and completed is not None:
                     generated = replace(
                         generated,

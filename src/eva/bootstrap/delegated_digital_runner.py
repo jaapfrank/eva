@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 from eva.application.skill_guidance import background_guidance
+from eva.application.tool_discovery import (
+    DISCOVERY_GUIDANCE, DISCOVERY_INCOMPLETE, INVENTORY_MARKER,
+    archive_receipt, catalog_receipt, discovery_only, inventory_answer,
+)
 from dataclasses import replace
 
 import asyncio
@@ -287,6 +291,11 @@ class _TaskModel:
                 "verder kan, noem de concrete ontbrekende handeling en het bruikbare deelresultaat. "
                 "Stop bij ontbrekende toestemming. Herhaal geen uitgevoerde of onzekere handeling.",)
         availability = () if self.browser_context is None else self.browser_context()
+        if latest is not None:
+            if self.continuation_feedback == (DISCOVERY_GUIDANCE,):
+                self.continuation_feedback = ()
+            if discovery_only((*kwargs.get("prior_actions", ()), latest)):
+                availability = (*availability, DISCOVERY_GUIDANCE)
         budget = () if self.budget_context is None else (self.budget_context(),)
         attempt_scope = ()
         if self.attempt_work_id is not None:
@@ -544,7 +553,8 @@ class _WorkerTaskLedgerBridge:
 
 class BackgroundConnectorActions:
     """Route existing connector tools, without exposing recursive delegation."""
-    def __init__(self, tools, allowed_names, authorize, maximum_calls, *, recorded_action_slots=None, activity_observer=None):
+    def __init__(self, tools, allowed_names, authorize, maximum_calls, *, recorded_action_slots=None,
+                 activity_observer=None, skill_hints=None):
         self._tools, self._allowed = tuple(tools), frozenset(allowed_names)
         self.outcome_advisor: Any = None
         self._final_checks = None
@@ -552,6 +562,7 @@ class BackgroundConnectorActions:
         self._maximum_calls = maximum_calls
         self.recorded_action_slots = recorded_action_slots
         self._activity_observer = activity_observer
+        self._skill_hints = skill_hints
         self._recovered_slots = None
         self.recovered_call_ids = set()
         self._failed_reads = set()
@@ -590,9 +601,10 @@ class BackgroundConnectorActions:
         if not terminal:
             return
         # Preserve the first-seen order across journal replays.
-        ordered = {r.call.call_id: r for r in self.receipts}
+        ordered = list({r.call.call_id: r for r in self.receipts}.values())
         evidence = []
-        for receipt in reversed(ordered.values()):
+        for index in reversed(range(len(ordered))):
+            receipt = ordered[index]
             if receipt.call.name == "save_work_progress":
                 blocked = {s["id"] for s in receipt.call.arguments.get("steps", ())
                            if s.get("state") == "blocked"}
@@ -604,8 +616,8 @@ class BackgroundConnectorActions:
                     terminal.difference_update(blocked)
                     if not terminal:
                         return
-            elif receipt.call.name not in {"discover_tools", "discover_connector_tools",
-                                            "list_reusable_procedures", "manage_connected_services"}:
+            elif (receipt.call.name != "manage_connected_services" and not archive_receipt(receipt)
+                  and not catalog_receipt(receipt, ordered[:index])):
                 evidence.append(receipt)
 
     def _check_partial_progress(self, call):
@@ -660,7 +672,7 @@ class BackgroundConnectorActions:
     def conversation_instructions(self, turn, available_names):
         self._authorize(turn)
         names = tuple(name for name in available_names if name in self._allowed)
-        values = []
+        values = list(self._skill_hints(turn, names)) if self._skill_hints else []
         for provider in self._tools:
             guidance = getattr(provider, "conversation_instructions", None)
             if callable(guidance):
@@ -799,12 +811,14 @@ def _has_completed_tool_evidence(receipts):
 
 class DelegatedDigitalRunner:
     def __init__(self, store, profile, *, source_loader, memory, model, identity,
-                 connector_tools, journal_factory=None, clock=None, browser_context=None, failure_observer=None):
+                 connector_tools, journal_factory=None, clock=None, browser_context=None, failure_observer=None,
+                 skill_hints=None):
         self.store, self.profile = store, profile
         self.source_loader, self.memory, self.model, self.identity = source_loader, memory, model, identity
         self.connector_tools = tuple(connector_tools)
         self.browser_context = browser_context
         self.failure_observer = failure_observer
+        self.skill_hints = skill_hints
         self.clock = clock or (lambda: datetime.now(UTC).replace(microsecond=0))
         self.journal_factory = journal_factory or self._journal
 
@@ -987,7 +1001,8 @@ class DelegatedDigitalRunner:
                 authorize, spec.grant.maximum_tool_calls,
                 recorded_action_slots=(lambda: _recorded_action_slots(self.store._engine, spec, source))
                     if self.store._engine is not None else None,
-                activity_observer=ledger.heartbeat)
+                activity_observer=ledger.heartbeat,
+                skill_hints=None if self.skill_hints is None else lambda turn, names: self.skill_hints(spec, turn, names))
             from eva.adapters.postgres.work_corrections import work_corrections
             corrections = tuple(work_corrections(self.store._engine, spec))
             stage_memory = self.memory
@@ -1098,13 +1113,21 @@ class DelegatedDigitalRunner:
                         progress_state = load_work_progress(self.store._engine, spec)
                         if final_check:
                             actions.require_advance(progress_state, spec.work_id)
-                        if not progress_state and _has_completed_tool_evidence(actions.receipts):
-                            return reply
                         remaining = ([] if not progress_state else [
                             step for step in progress_state["steps"]
                             if step["state"] not in {"done", "skipped"}])
-                        if not remaining and _has_completed_tool_evidence(actions.receipts):
-                            return reply
+                        # A catalog completes an inventory only. Let the model identify that goal,
+                        # then render the verified names without forwarding any free-form claim.
+                        discovered = discovery_only(actions.receipts)
+                        if not remaining and (discovered or _has_completed_tool_evidence(actions.receipts)):
+                            if not discovered:
+                                if INVENTORY_MARKER in reply.text:
+                                    raise _BlockedWorkPlan("inventory requested after substantive action")
+                                return reply
+                            if reply.text.strip() == INVENTORY_MARKER:
+                                inventory = inventory_answer(actions.receipts)
+                                if inventory:
+                                    return replace(reply, text=inventory)
                         if (progress_state and progress_state.get("work_id") == spec.work_id
                                 and any(step["state"] == "blocked" for step in remaining)):
                             from eva.application.conversation import ConversationTurn
@@ -1142,12 +1165,12 @@ class DelegatedDigitalRunner:
                             raise _BlockedWorkPlan("the alternate source did not establish the requested state")
                         if actions.duplicate_read_declined:
                             raise _BlockedWorkPlan("no alternative to failed read")
-                        catalog_only = catalog_after_failed_read(actions.receipts)
+                        catalog_only = discovered or catalog_after_failed_read(actions.receipts)
                         # Repeated discovery does not earn another follow-up pass.
                         state_key = (("source_read",) if catalog_only else
                                      (None if not progress_state else progress_state["revision"], actions.calls))
                         if catalog_only and state_key in prompted_states:
-                            raise _BlockedWorkPlan("catalog cannot verify a failed source read")
+                            raise _BlockedWorkPlan("catalog cannot verify task execution")
                         if state_key in prompted_states:
                             raise _UnfinishedWorkPlan("task made no progress after continuation")
                         if actual.measurement != "measured":
@@ -1177,7 +1200,9 @@ class DelegatedDigitalRunner:
                             "Bij een echte blokkade: bewaar die met state blocked, de reden en een "
                             "bruikbare hervatnotitie; verzin geen succes en vergroot het mandaat niet."
                         ),)
-                        if catalog_only:
+                        if discovered and not remaining:
+                            task_model.continuation_feedback = (DISCOVERY_GUIDANCE,)
+                        elif catalog_only and not discovered:
                             task_model.continuation_feedback = (
                                 "De gevraagde uitlezing mislukte. Het overzicht van hulpmiddelen geeft "
                                 "nog geen antwoord. Controleer de ontbrekende informatie via een andere "
@@ -1219,7 +1244,10 @@ class DelegatedDigitalRunner:
             if not programming_idle:
                 raise _UnfinishedWorkPlan("programming processes are still running")
             authorize(source)
-            if not _has_completed_tool_evidence(actions.receipts):
+            # Recheck the exact host-rendered inventory. A list is never proof a
+            # program ran or a reusable procedure was executed.
+            if (not _has_completed_tool_evidence(actions.receipts)
+                    and inventory_answer(actions.receipts) != reply.text):
                 raise _UnfinishedWorkPlan("background task lacks verified completed tool results")
             if _INTERNAL_TOOL_REJECTION_MARKER in (reply.text or ""):
                 raise _UnfinishedWorkPlan("background task ended with internal tool rejection text")
@@ -1291,6 +1319,10 @@ class DelegatedDigitalRunner:
                           "hulpmiddelen bekeken, maar het antwoord nog niet kunnen controleren.")
             if status == "incomplete_work" and actions is not None and unresolved_state_read(actions.receipts):
                 report = "Ik kon de actuele stand van het gevraagde apparaat niet vaststellen."
+            if status in {"incomplete_work", "budget_exceeded"} and actions is not None and discovery_only(actions.receipts):
+                report = DISCOVERY_INCOMPLETE
+            elif report and INVENTORY_MARKER in report:
+                report = "Ik heb nog geen betrouwbare bevestiging van het gevraagde resultaat."
             if status == "budget_exceeded" and isinstance(error, ConversationModelInputBudgetExceeded):
                 report = ("input_budget_exceeded: De behouden taakcontext past niet binnen "
                           "de invoergrens. De opdracht is niet afgerond.")

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from eva.adapters.model.tool_namespaces import function_defer_loading
+from eva.adapters.model.tool_namespaces import direct_tool_hints, function_defer_loading
+from eva.adapters.model.tool_relevance import compact_catalog, direct_candidates
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
 from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, moment, response_cue, tone_examples, personal_style
 from eva.adapters.model.private_conversation_followup import (
@@ -108,12 +109,6 @@ from eva.adapters.model.openai_codex_provider import (
 )
 from eva.contracts.canonical_json import canonical_json_bytes
 from eva.contracts.runtime_budget import RuntimeResourceBudget
-
-
-_CONNECTOR_DISCOVERY_ACTIONS = frozenset({
-    "connect_service", "discover_connector_tools",
-    "manage_connected_services", "use_connector_tool",
-})
 
 
 _MAX_STREAM_BYTES = 8 * 1024 * 1024
@@ -2586,6 +2581,24 @@ class PydanticConversationModel:
         self_context: tuple[str, ...] = (),
         context_archive=None,
     ) -> ConversationModelResult:
+        from eva.application.background_execution import background_execution_namespace
+        from eva.application.voice_context import current_voice_context
+        preferred = None
+        if (turn.audience.kind == "private_person" and current_voice_context() is None
+                and turn.observation_binding is None and not guest_turn(turn) and not guest_turn(memory.recall)
+                and background_execution_namespace(turn) is None):
+            preferred = direct_candidates(turn.text, self._conversation_tool_descriptors, available_actions,
+                                          completed_action, prior_actions)
+        with direct_tool_hints(preferred or frozenset()):
+            return self._generate_with_catalog(turn, identity, memory, recent_messages, available_actions,
+                completed_action, prior_actions, self_context, context_archive, preferred)
+
+    def _generate_with_catalog(
+        self, turn: ConversationTurn, identity: IdentityProfile, memory: PresenceMemory,
+        recent_messages: tuple[RecentConversationMessage, ...], available_actions: tuple[str, ...],
+        completed_action: ConversationActionReceipt | None, prior_actions: tuple[ConversationActionReceipt, ...],
+        self_context: tuple[str, ...], context_archive, preferred: frozenset[str] | None,
+    ) -> ConversationModelResult:
         from eva.application.model_routing import for_request
         self = for_request(self, turn, completed_action, prior_actions)
         local_time = datetime.fromisoformat(turn.occurred_at.replace("Z", "+00:00")).astimezone(self._conversation_timezone)
@@ -2636,16 +2649,8 @@ class PydanticConversationModel:
             prior_actions = selected_receipts[:-1]
             self_context = (*self_context, read_overview)
         checkpoint_due = self._research_checkpoint_due(receipts, available_actions)
-        # The runtime identifies exact duplicate gateway descriptors that remain
-        # accessible through the authorized connector discovery route.
-        _disc_triggers = _CONNECTOR_DISCOVERY_ACTIONS | {"discover_tools"}
-        deferred_names = self._discoverable_action_names.intersection(available_actions) - _disc_triggers
-        compact_catalog = (
-            bool(deferred_names) and not any(r.call.name in _disc_triggers for r in receipts)
-            and ("discover_tools" in available_actions or _CONNECTOR_DISCOVERY_ACTIONS.issubset(available_actions))
-        )
-        if compact_catalog:
-            available_actions = tuple(name for name in available_actions if name not in deferred_names)
+        available_actions, discovery_guidance = compact_catalog(
+            available_actions, self._discoverable_action_names, receipts, preferred)
         social = not available_actions and not receipts and self.prefers_tool_free_contact(turn) and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION
         offer_memory = not guest and not social and (not receipts or all(
             receipt.call.name == SPEAK_DESCRIPTOR.name for receipt in receipts))
@@ -2687,26 +2692,7 @@ class PydanticConversationModel:
             )
             if personal:
                 instructions += response_cue(scene, selected_recent, social=social)
-            if compact_catalog:
-                if "discover_tools" in available_actions:
-                    instructions += (
-                        "\nUse a suitable offered tool directly. If its schema is hidden, call discover_tools "
-                        "with its exact name or a few task keywords. Then check the expanded tools, even "
-                        "if the search is empty. A match never grants permission. Only use offered actions. "
-                        "Deferred names include " + ", ".join(sorted(deferred_names)[:24]) + ". "
-                    )
-                if _CONNECTOR_DISCOVERY_ACTIONS.issubset(available_actions):
-                    instructions += (
-                        "\nConnector discovery is optional, not a startup check. For an unidentified MCP "
-                        "connector, use manage_connected_services status and "
-                        "discover_connector_tools, then use_connector_tool. Full MCP tool schemas are available "
-                        "through discovery. A missing MCP entry does not establish missing access. "
-                    )
-                instructions += (
-                    "Check relevant current provider sources before declaring access missing. An existing "
-                    "indirect connection may suffice. A remembered failure is not current evidence. "
-                    "For ordinary social conversation, answer directly without checking tools or resuming work."
-                )
+            instructions += discovery_guidance
             if checkpoint_due:
                 instructions += (
                     "\nJe hebt meerdere lokale bronselecties gelezen sinds je laatste "

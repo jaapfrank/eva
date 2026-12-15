@@ -224,6 +224,10 @@ jobs:
             development/tests/application/test_adaptive_controls.py \
             development/tests/application/test_spoken_house_lights.py \
             development/tests/application/test_action_rejection.py \
+            development/tests/application/test_tool_discovery.py \
+            development/tests/application/test_tool_followthrough.py \
+            development/tests/model/test_tool_relevance.py \
+            development/tests/bootstrap/test_background_skill_hints.py \
             development/tests/application/test_foreground_read_alternatives.py \
             development/tests/application/test_delegated_connector_repair.py \
             development/tests/connectors/test_mcp_discovery.py \

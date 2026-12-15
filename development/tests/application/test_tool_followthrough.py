@@ -1,0 +1,213 @@
+"""Private tool selection, continuation, cancellation and synthetic provider boundary."""
+from dataclasses import replace
+
+import pytest
+from tests.application.test_contact_model import IDENTITY, Actions, Model, turn
+from tests.application.test_conversation import _Memory
+from tests.support.scripted_pydantic_conversation import (
+    ScriptedCall,
+    ScriptedPhase,
+    ScriptedPydanticConversation,
+)
+
+from eva.adapters.model.pydantic_conversation import PydanticConversationModel
+from eva.application.conversation import (
+    ConversationActionCall as Call,
+)
+from eva.application.conversation import (
+    ConversationActionReceipt as Receipt,
+)
+from eva.application.conversation import (
+    ConversationConflict,
+    ConversationStopped,
+    ConversationToolDescriptor,
+    LivingConversation,
+    publish_conversation_text,
+    stream_conversation_text,
+)
+from eva.application.tool_discovery import INVENTORY_MARKER
+
+FIND, USE = "discover_tools", "zeta_meter"
+TASK = replace(turn(text="Wat is de actuele meting?"), conversation_id="dashboard:fixture")
+LOOKUP = Call("search", FIND, {"query": "debiet filtratiepomp"})
+MEASURE = Call("measure", USE, {})
+DENIAL = "Ik heb geen toegang tot die pomp."
+PREMATURE = "Ik heb de meting voltooid. Het is 44 liter per seconde."
+CORRECT = "Het debiet is 12 liter per seconde."
+
+
+class Meter(Actions):
+    action_names = (FIND, USE)
+    def __init__(self):
+        super().__init__()
+        self.rows = [{"name": USE}]
+
+    saved: Receipt | None = None
+    authorized = True
+
+    def memory_query_hints(self, turn):
+        return ()
+
+    def pending(self, turn):
+        return self.saved
+
+    def available_action_names(self, turn):
+        return self.action_names if self.authorized else ()
+
+    def execute(self, turn, call):
+        assert self.authorized and call.name in self.action_names
+        assert call.call_id not in self.jobs
+        self.jobs[call.call_id] = call.name
+        data = {"ok": True, "tools": self.rows} if call.name == FIND else {"ok": True, "flow": 12}
+        return Receipt(call, {"status": "verified", "operation_kind": "read", "result": data})
+
+    def execute_step(self, turn, call, *, step_index):
+        assert step_index >= 1
+        return self.execute(turn, call)
+
+
+def speak(actions, *phases, msg=TASK, check=None):
+    answers = iter(phases)
+
+    def choose(turn, context):
+        answer = next(answers)
+        if isinstance(answer, str):
+            publish_conversation_text(answer, tools_disabled=False, final_answer=True)
+        return answer
+
+    model = Model(choose)
+    result = LivingConversation(_Memory(), model, IDENTITY, actions, contact_model=model).respond(
+        msg, before_step=check)
+    assert next(answers, None) is None
+    return result, [kwargs for _, kwargs in model.calls]
+
+
+def test_empty_static_lookup_finds_current_descriptor_and_runs_it_once(tmp_path):
+    # The metric itself is not in the original text. The model must learn about
+    # the current tool through its own search. No production service or model.
+    actions = Meter()
+    actions.rows = []
+    descriptor = ConversationToolDescriptor(FIND, "Zoek beschikbare tools.", {
+        "type": "object", "properties": {"query": {"type": "string"}},
+        "required": ["query"], "additionalProperties": False})
+    meter = ConversationToolDescriptor(USE, "Meet het debiet van de filtratiepomp.", {
+        "type": "object", "properties": {}, "required": [], "additionalProperties": False})
+    script = ScriptedPydanticConversation((
+        ScriptedPhase.text(DENIAL),
+        ScriptedPhase.deferred(ScriptedCall("look", FIND, {**LOOKUP.arguments})),
+        ScriptedPhase.text(PREMATURE),
+        ScriptedPhase.deferred(ScriptedCall("real", USE, {})),
+        ScriptedPhase.text(CORRECT),
+    ))
+    model = PydanticConversationModel(auth_file=tmp_path / "absent", model_backend=script.model,
+                                     conversation_tools=(descriptor, meter), discoverable_action_names=(USE,))
+    answer = LivingConversation(_Memory(), model, IDENTITY, actions, contact_model=model).respond(TASK)
+    assert not script.remaining_phases
+    assert answer.text == CORRECT and list(actions.jobs.values()) == [FIND, USE]
+    assert script.captures[1].offered_tool_names == (FIND,)
+    assert USE in script.captures[2].offered_tool_names and USE in script.captures[3].offered_tool_names
+
+
+def test_catalog_is_not_evidence_and_unverified_draft_is_not_streamed():
+    actions = Meter()
+    stream = []
+    with stream_conversation_text(stream.append):
+        answer, requests = speak(actions, LOOKUP, PREMATURE, MEASURE, CORRECT)
+    assert stream == [CORRECT] and answer.text == CORRECT
+    assert len(requests) == 4 and answer.model_usage.input_tokens == 40
+    assert list(actions.jobs.values()) == [FIND, USE]
+    assert PREMATURE not in repr(requests)
+
+
+def test_discovery_only_claim_has_one_reconsideration_and_no_false_execution():
+    actions = Meter()
+    result, requests = speak(actions, LOOKUP, PREMATURE, PREMATURE)
+    assert list(actions.jobs.values()) == [FIND] and len(requests) == 3
+    assert "44" not in result.text and "niet bevestigd" in result.text
+
+
+def test_inventory_and_clarification_do_not_invoke_the_tool():
+    for text in (INVENTORY_MARKER, "Welke van de twee pompen bedoel je?"):
+        actions = Meter()
+        result, requests = speak(actions, LOOKUP, text)
+        assert list(actions.jobs.values()) == [FIND] and len(requests) == 2
+        assert INVENTORY_MARKER not in result.text
+        assert (USE in result.text if text == INVENTORY_MARKER else result.text == text)
+
+
+def test_stopped_or_revoked_while_considering_new_decision():
+    actions = Meter()
+
+    def stop_after_search(current, usage):
+        if usage.input_tokens == 20:
+            raise ConversationStopped
+
+    with pytest.raises(ConversationStopped):
+        speak(actions, LOOKUP, PREMATURE, check=stop_after_search)
+    assert list(actions.jobs.values()) == [FIND]
+
+    actions = Meter()
+
+    def revoke(current, usage):
+        actions.authorized = False
+
+    result, requests = speak(actions, DENIAL, check=revoke)
+    assert result.text == DENIAL and len(requests) == 1 and not actions.jobs
+
+
+def test_search_recovered_from_journal_can_continue_without_replaying_search():
+    actions = Meter()
+    actions.saved = actions.execute(TASK, LOOKUP)
+    result, requests = speak(actions, PREMATURE, MEASURE, CORRECT)
+    assert list(actions.jobs.values()) == [FIND, USE]
+    assert len(requests) == 3 and result.text == CORRECT
+
+
+@pytest.mark.parametrize("channel", ("voice:abc", "telegram:-234", "other"))
+def test_access_reconsideration_is_scoped(channel):
+    actions = Meter()
+    result, requests = speak(actions, DENIAL, msg=replace(TASK, conversation_id=channel))
+    assert result.text == DENIAL and len(requests) == 1 and not actions.jobs
+
+
+def test_initiative_without_authorization_cannot_trigger_discovery():
+    actions = Meter()
+    with pytest.raises(ConversationConflict):
+        speak(actions, DENIAL, msg=replace(TASK, conversation_id="initiative-task:one"))
+    assert not actions.jobs
+
+
+def test_no_retry_after_real_action_or_simple_conversation():
+    for phases in ((MEASURE, DENIAL), ("Dat klinkt goed.",)):
+        result, requests = speak(Meter(), *phases)
+        assert len(requests) == len(phases) and result.text == phases[-1]
+
+@pytest.mark.parametrize("channel", ("dashboard:fixture", "telegram:123"))
+def test_streamed_denial_stays_private_and_recovers(channel):
+    stream = []
+    actions = Meter()
+    with stream_conversation_text(stream.append):
+        result, requests = speak(actions, DENIAL, LOOKUP, MEASURE, CORRECT,
+                                 msg=replace(TASK, conversation_id=channel))
+    assert stream == [CORRECT] and result.text == CORRECT and len(requests) == 4
+    assert requests[1]["available_actions"] == (FIND,)
+    assert list(actions.jobs.values()) == [FIND, USE]
+
+
+def test_question_mark_does_not_make_an_unverified_claim_true():
+    bad = "Ik heb alle lampen uitgezet, kan ik verder?"
+    result, _ = speak(Meter(), LOOKUP, bad, bad)
+    assert "uitgezet" not in result.text
+
+
+def test_explanation_stays_read_only_even_during_reconsideration():
+    task = replace(TASK, text="Kan je de pomp bedienen? Niets doen, alleen uitleggen.")
+    actions = Meter()
+    result, requests = speak(actions, DENIAL, LOOKUP, INVENTORY_MARKER, msg=task)
+    assert list(actions.jobs.values()) == [FIND]
+    assert all(USE not in row["available_actions"] for row in requests)
+    assert INVENTORY_MARKER not in result.text
+    actions = Meter()
+    with pytest.raises(RuntimeError, match="unavailable action"):
+        speak(actions, DENIAL, LOOKUP, MEASURE, msg=task)
+    assert list(actions.jobs.values()) == [FIND]

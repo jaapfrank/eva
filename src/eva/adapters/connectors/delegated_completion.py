@@ -4,6 +4,7 @@ Stored receipts and wire formats stay unchanged. The generic worker consumes thi
 result; it does not interpret provider resources, protocol payloads or readbacks.
 """
 import json
+from eva.application.tool_discovery import archive_receipt, catalog_receipt
 from eva.application.read_alternative import failed_inventory_target, failed_state_target, state_read_target
 from eva.adapters.connectors.home_assistant_completion import (
     _automation_config_target, _full_automation_readback, _automation_batch_readbacks,
@@ -120,15 +121,14 @@ def catalog_after_failed_read(receipts):
     rules. A fresh substantive operation also keeps its own evidence checks.
     """
     catalog = False
-    for receipt in reversed(receipts):
+    for index in reversed(range(len(receipts))):
+        receipt = receipts[index]
         if receipt.output.get("status") != "verified" or failed_state_target(receipt):
             return catalog and recoverable_completion_context(receipt)
         name = receipt.call.name
         if name in {"save_work_progress", "get_delegated_work"}:
             continue
-        if (name in {"discover_tools", "discover_connector_tools",
-                     "list_reusable_procedures", PROGRAMMING_LIST}
-                or (name == "manage_connected_services" and receipt.call.arguments == {"action": "status"})):
+        if archive_receipt(receipt) or catalog_receipt(receipt, receipts[:index]):
             catalog = True
             continue
         return False
@@ -218,13 +218,13 @@ def completed_tool_evidence(receipts):
                 break
         if not saved:
             return False
-    from eva.application.outcome_learning import receipt_failures, only_discovery
+    from eva.application.outcome_learning import only_discovery, receipt_failures
     failed_service = False
     completed = False
     last_home_assistant_success = None
     last_procedure_success = None
     pending_automation_readbacks = set()
-    for receipt in receipts:
+    for index, receipt in enumerate(receipts):
         if undispatched_native_status_refusal(receipt):
             # Preserve earlier verified work; this refused lookup proves nothing new.
             continue
@@ -336,7 +336,8 @@ def completed_tool_evidence(receipts):
             if receipt_failures(receipt):
                 failed_service = True
                 completed = False
-            elif not (failed_service and only_discovery(receipt)):
+            elif not (failed_service and (only_discovery(receipt) or archive_receipt(receipt)
+                                           or catalog_receipt(receipt, receipts[:index]))):
                 completed = True
                 failed_service = False
         else:

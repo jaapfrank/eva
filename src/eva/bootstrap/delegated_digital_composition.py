@@ -86,6 +86,10 @@ _EXECUTION_SOURCES = (
     "application/direct_contact.py",
     "application/action_rejection.py", "application/conversation.py", "adapters/model/tool_namespaces.py",
     "application/read_alternative.py", "application/turn_recovery.py",
+    "application/tool_followthrough.py", "application/tool_discovery.py", "adapters/model/tool_relevance.py",
+    "bootstrap/background_skill_hints.py", "operations/mcp_plugins/skill_maintenance.py",
+    "operations/mcp_plugins/skill_evaluation.py", "operations/mcp_plugins/discovery.py",
+    "operations/mcp_plugins/common.py", "data_paths.py", "application/voice_context.py",
     "adapters/postgres/conversation_actions.py",
     "providers/procedure_reference_actions.py",
     "adapters/postgres/procedure_reference_host.py",
@@ -309,7 +313,9 @@ def build_digital_runner(settings, store, *, provider_bundle=None, household_aut
     from eva.bootstrap.self_repair import observe_failed_work
     from eva.adapters.postgres.work_source_retention import TaskSourceLoader
     source_loader = TaskSourceLoader(service, source_loader)
+    from eva.bootstrap.background_skill_hints import background_skill_hints
     return DelegatedDigitalRunner(store, profile, source_loader=source_loader,
+        skill_hints=background_skill_hints(service, selected_providers.providers),
         memory=memory, identity=identity, model=model, connector_tools=(*routes, DelegatedWorkResultReader(service)),
         browser_context=BackgroundBrowserContext(configured_browser_client()),
         failure_observer=lambda source,spec,error: observe_failed_work(

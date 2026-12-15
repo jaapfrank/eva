@@ -1,6 +1,23 @@
 """Presentation groups for already-authorized deferred functions, not routing rules."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+
+_DIRECT_HINTS: ContextVar[frozenset[str]] = ContextVar("direct_tool_hints", default=frozenset())
+
+
+@contextmanager
+def direct_tool_hints(names: frozenset[str]):
+    """Share one phase's presentation across admission, Pydantic and provider projection."""
+    token = _DIRECT_HINTS.set(names)
+    try:
+        yield
+    finally:
+        _DIRECT_HINTS.reset(token)
+
+
 # Keep groups small and stable across different authorized subsets. Unknown
 # extension functions retain their original individual namespace and description.
 _GROUPS = (
@@ -43,6 +60,8 @@ def _presentation():
 
 def function_defer_loading(name):
     """Expose common authorized household/public tools without a discovery round."""
+    if name in _DIRECT_HINTS.get():
+        return False
     _, direct = _presentation()
     return name not in (
         direct | {"find_codex_sessions", "continue_codex_sessions", "discover_tools", "speak_and_continue", "search_public_info", "set_household_work_destination", "manage_holostage"}
