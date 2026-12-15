@@ -9,7 +9,7 @@ import pytest
 
 from eva.application.conversation import (
     ConversationActionCall as Call, ConversationActionReceipt as Receipt,
-    LivingConversation, RecentConversationMessage,
+    LivingConversation,
 )
 from eva.application.outcome_learning import Case, empty, evolve, validated_evolution
 from eva.contracts.canonical_json import canonical_sha256
@@ -17,6 +17,7 @@ from eva.operations.aide2_decisions import decision_for, owner_report, scope_key
 from eva.operations.aide2_engine import Aide2SelfEvolutionEngine
 from tests.application.test_contact_model import Actions, IDENTITY, Model, turn, _Memory
 from tests.application.test_outcome_learning import validated_cases, receipt
+from tests.application.test_revisit_signal import pair
 
 
 class MeasuredActions(Actions):
@@ -42,8 +43,7 @@ def current(path):
 
 def matched():
     user = turn(text="Ik bedoelde de andere privébron.")
-    recent = (RecentConversationMessage("assistant", "Vorige keuze", user.occurred_at),)
-    return user, recent
+    return user, pair(user)
 
 
 def measure():

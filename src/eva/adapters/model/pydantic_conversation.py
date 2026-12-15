@@ -4388,7 +4388,7 @@ class PydanticConversationModel:
         person_context = current_person_context(memory)
         projected_ids = person_context_fact_ids(memory, person_context)
         person_context.pop("contract", None)  # Internal schema identity is not the configured speaker's name.
-        remembered: list[str] = []
+        remembered: list[str] = [memory.preference_hint] if memory.preference_hint else []
         for rank, fact in enumerate(memory.confirmed_facts, start=1):
             if fact.fact_id in projected_ids and not (
                 isinstance(fact.value, dict)

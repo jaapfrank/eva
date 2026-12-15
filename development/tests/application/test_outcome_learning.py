@@ -10,10 +10,11 @@ from eva.application.outcome_learning import (
 )
 from eva.application.conversation import (
     ConversationActionCall as Call, ConversationActionReceipt as Receipt,
-    LivingConversation, RecentConversationMessage,
+    LivingConversation,
 )
 from eva.adapters.connectors.delegated_completion import completed_tool_evidence
 from eva.operations.aide2_decisions import decision_for, owner_report, scope_key, update
+from tests.application.test_revisit_signal import pair
 from tests.application.test_contact_model import Actions, IDENTITY, Model, turn, _Memory
 
 
@@ -109,9 +110,9 @@ def test_later_application_reaches_real_model_context_and_counts_only_use(learne
 
 def test_feedback_is_scoped_recent_and_never_acts_as_permission(learned):
     current = turn(text="Ik bedoelde de andere.")
-    latest = RecentConversationMessage("assistant", "Welke?", current.occurred_at)
-    assert decision_for(current, None, (latest,))[0]
-    assert not decision_for(turn(text="Nee."), None, (latest,))[0]
+    latest = pair(current)
+    assert decision_for(current, None, latest)[0]
+    assert not decision_for(turn(text="Nee."), None, latest)[0]
     assert not decision_for(current, None, ())[0]
     assert not decision_for(turn(principal="else"), receipt({"ok": False}))[0]
     assert not decision_for(current, receipt({"ok": True}), calls=12, limit=31)[0]

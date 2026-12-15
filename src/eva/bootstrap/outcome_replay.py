@@ -90,27 +90,87 @@ def _observations(conn, owner, principals, now, private):
 
 
 def _clarifications(conn, owner, principals, now, private):
-    # Project flags inside PostgreSQL. No conversation text is exported.
-    i, r = operational_events.alias("question"), operational_events.alias("answer")
-    d, previous = i.c.payload["data"], r.c.payload["data"]
-    prior = sa.exists(sa.select(1).select_from(r).where(
-        r.c.tenant_id == i.c.tenant_id, r.c.installation_id == i.c.installation_id,
-        r.c.event_type == "REPLY_COMMITTED", r.c.occurred_at < i.c.occurred_at,
-        r.c.occurred_at >= i.c.occurred_at - timedelta(minutes=15),
-        previous["principal_id"].astext == d["principal_id"].astext,
-        previous["conversation_id"].astext == d["conversation_id"].astext,
-        previous["message_id"].astext != d["message_id"].astext,
-        _private_source(previous, private), previous["project_id"].astext.is_(None), previous["kind"].astext == "conversation_reply"))
-    label = sa.case(*[(sa.func.btrim(d["text"].astext).op("~*")(pattern), name)
-                      for name, pattern in REVISIT.items()], else_=None)
-    flags = conn.execute(sa.select(label).where(
-        i.c.tenant_id == owner._scope.tenant_id, i.c.installation_id == owner._scope.installation_id,
-        i.c.event_type == "INGRESS_COMMITTED", _private_source(d, private), i.c.occurred_at.between(now - timedelta(days=14), now),
-        d["kind"].astext == "conversation_ingress", d["principal_id"].astext.in_(principals),
-        d["origin"].astext.is_(None), d["project_id"].astext.is_(None),
-        d["observation_binding"].astext.is_(None), sa.not_(d.has_key("content_erasure")),
-        sa.not_(d.has_key("content_compaction")), label.is_not(None), prior
-    ).order_by(i.c.occurred_at.desc(), i.c.event_id.desc()).limit(64)).scalars()
+    """Classify only consecutive private question, reply and correction events.
+
+    Keep invalid rows in the window as gaps. Filtering first would attach a
+    correction to a different exchange after erasure, silence or interruption.
+    PostgreSQL returns only the closed signal name, never the source text.
+    """
+    from eva.adapters.postgres.operational_timeline import operational_checkpoints
+
+    if not private:
+        return []
+    e = operational_events.c
+    data = e.payload["data"]
+    actor, channel = data["principal_id"].astext, data["conversation_id"].astext
+    message, text = data["message_id"].astext, data["text"].astext
+
+    def digest(value):
+        return sa.func.encode(sa.func.sha256(sa.func.convert_to(value, "UTF8")), "hex")
+
+    # A retained model inference referencing this message cannot stand in for
+    # the user's own direct document. Require the exact exchange and its phase.
+    m, c = operational_events.alias("exchange"), operational_checkpoints.alias("retention")
+    doc = m.c.payload["data"]
+    document = channel + ":exchange:" + message
+    retained = sa.exists(sa.select(1).select_from(m.join(c, sa.and_(
+        m.c.tenant_id == c.c.tenant_id, m.c.installation_id == c.c.installation_id,
+        m.c.thread_id == c.c.thread_id))).where(
+        m.c.tenant_id == e.tenant_id, m.c.installation_id == e.installation_id,
+        m.c.thread_id == sa.literal("memory-retain:") + digest(document),
+        m.c.event_type == "MEMORY_RETAIN_QUEUED", m.c.sequence == 1, m.c.occurred_at == e.occurred_at,
+        c.c.phase.in_(("memory_queued", "memory_retaining", "memory_retry", "memory_retained",
+                       "memory_needs_help", "memory_not_selected")),
+        doc["kind"].astext == "hindsight_memory_document", doc["document_id"].astext == document,
+        doc["tenant_id"].astext == owner._tenant_id, doc["installation_id"].astext == owner._installation_id,
+        doc["principal_id"].astext == actor, doc["conversation_id"].astext == channel,
+        doc["audience"]["kind"].astext == "private_person", doc["audience"]["principal_id"].astext == actor,
+        doc["project_id"].astext.is_(None), doc["trust"].astext == "direct_user",
+        doc["privacy_class"].astext == "internal", doc["retention_mode"].astext == "dream",
+        doc["source_ref"].astext == message, doc["evidence_ref"].astext == sa.literal("conversation-reply:") + message,
+        doc["content"].astext == sa.literal("Gebruiker (directe bron): ") + text,
+        sa.not_(doc.has_key("content_erasure")), sa.not_(doc.has_key("content_compaction")),
+        sa.or_(doc["retention_until"].astext.is_(None),
+               doc["retention_until"].astext > now.strftime("%Y-%m-%dT%H:%M:%SZ"))))
+
+    intact = sa.and_(e.thread_id == sa.literal("conversation:") + message,
+        sa.not_(data.has_key("content_erasure")), sa.not_(data.has_key("content_compaction")),
+        data["project_id"].astext.is_(None), sa.func.btrim(text) != "")
+    question = sa.and_(intact, e.event_type == "INGRESS_COMMITTED", e.sequence == 1,
+        e.checkpoint_id == e.thread_id + ":ingress", data["kind"].astext == "conversation_ingress",
+        *(data[key].astext.is_(None) for key in ("origin", "observation_binding",
+                                                "reply_context_sha256", "media_context_sha256")),
+        _private_source(data, private), retained)
+    reply = sa.and_(intact, e.event_type == "REPLY_COMMITTED", e.sequence > 1,
+        e.checkpoint_id == e.thread_id + ":reply", data["kind"].astext == "conversation_reply",
+        sa.func.coalesce(data["response_mode"].astext, "reply") == "reply",
+        data["text_sha256"].astext == digest(text))
+    signal = sa.case(*[(sa.func.btrim(text).op("~*")(pattern), name)
+                       for name, pattern in REVISIT.items()], else_=None)
+    # A reply may share its own question's timestamp. Simultaneous distinct
+    # threads cannot be ordered by a random identifier.
+    stamp = (actor, channel, e.occurred_at)
+    certain = sa.func.min(e.thread_id).over(partition_by=stamp) == sa.func.max(e.thread_id).over(partition_by=stamp)
+    log = sa.select(actor.label("actor"), channel.label("channel"), e.occurred_at, e.thread_id, e.sequence,
+        certain.label("certain"), question.label("question"), reply.label("reply"),
+        sa.case((e.event_type == "INGRESS_COMMITTED", signal)).label("signal")).where(
+        e.tenant_id == owner._scope.tenant_id, e.installation_id == owner._scope.installation_id,
+        e.event_type.in_(("INGRESS_COMMITTED", "REPLY_COMMITTED")),
+        e.occurred_at.between(now - timedelta(days=14), now),
+        actor.in_(principals), actor != "guest-room-visitor",
+        *(sa.not_(channel.startswith(prefix)) for prefix in ("household:", "telegram:-", "initiative-task:"))
+    ).subquery().c
+    order = {"partition_by": (log.actor, log.channel),
+             "order_by": (log.occurred_at, log.thread_id, log.sequence)}
+    prior = sa.select(log.occurred_at, log.thread_id, log.signal, log.certain, log.question,
+        sa.func.lag(sa.case((log.certain & log.question, log.thread_id)), 2).over(**order).label("asked"),
+        sa.func.lag(sa.case((log.certain & log.reply, log.thread_id))).over(**order).label("answered"),
+        sa.func.lag(log.occurred_at).over(**order).label("answered_at")).subquery().c
+    flags = conn.execute(sa.select(prior.signal).where(
+        prior.signal.is_not(None), prior.certain, prior.question, prior.asked == prior.answered,
+        prior.asked != prior.thread_id, prior.answered_at < prior.occurred_at,
+        prior.answered_at >= prior.occurred_at - timedelta(minutes=15)
+    ).order_by(prior.occurred_at.desc(), prior.thread_id).limit(64)).scalars()
     return [Case("clarification", True, (flag,)) for flag in flags if flag in REVISIT]
 
 

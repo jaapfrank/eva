@@ -1184,10 +1184,8 @@ class LivingConversation:
                         provider="eva:verified-reuse", model_usage=ConversationModelUsage.measured(
                             model_attempts=0, tool_calls=0, input_tokens=0, output_tokens=0))
         available_names: tuple[str, ...] = ()
-        is_ephemeral_guest = (
-            turn.conversation_id.startswith("household:guest:")
-            or turn.principal_id == "guest-room-visitor"
-        )
+        from eva.application.guest_conversation import guest_turn
+        is_ephemeral_guest = guest_turn(turn)
         if self._actions is not None and not is_ephemeral_guest and not direct_contact:
             if completed is None:
                 action_selector = getattr(self._actions, "available_action_names", None)
@@ -1275,6 +1273,8 @@ class LivingConversation:
         }, separators=(",", ":")))
         from eva.application.cancellation import check_cancellation
         check_cancellation()
+        from eva.application.preference_feedback import current_cue
+        self_context = (*self_context, *current_cue(turn, recent_messages))
         if direct_contact:
             self_context = (*self_context, "Respond naturally in character. No work updates or offers of help.")
         elif contact_model is not None:

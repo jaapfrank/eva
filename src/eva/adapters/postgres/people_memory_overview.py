@@ -313,7 +313,7 @@ class PostgresOwnerMemorySources:
             first_step = False
             if found is None:
                 return None
-            document, original_digest, original_time = found
+            document, original_digest, original_time, source_text = found
             try:
                 record = parse_human_understanding_record(
                     document.content, evidence_ref=document.evidence_ref)
@@ -331,8 +331,11 @@ class PostgresOwnerMemorySources:
                     or (child is not None and (record["kind"] != child["kind"]
                         or record["recorded_at"] >= child["recorded_at"]))):
                 return None
-            records.append({"source_ref": source_ref, "evidence_ref": evidence_ref,
-                            "record": record})
+            from eva.application.preference_feedback import unavailable_preference
+            if (child is None and query.query_purpose not in ("human_understanding", "owner_memory_view")
+                    and unavailable_preference(source_text, record)):
+                return None
+            records.append({"source_ref": source_ref, "evidence_ref": evidence_ref, "record": record})
             child = record
             source_ref = record["previous_source_ref"]
             evidence_ref = record["previous_evidence_ref"]
@@ -869,7 +872,7 @@ class PostgresOwnerMemorySources:
                         if _learning_document:
                             digest = (learning_proof.ingress_text_sha256 if learning_proof else
                                       hashlib.sha256(text.encode("utf-8")).hexdigest())
-                            return doc, digest, source_time
+                            return doc, digest, source_time, text
                         truncated = text is not None and len(text) > 4096
                         if truncated:
                             suffix = "\n[Fragment; overige oorspronkelijke tekst niet opgenomen.]"
@@ -882,20 +885,15 @@ class PostgresOwnerMemorySources:
                                 content_sha256=learning_proof.ingress_text_sha256)
                         if is_human_understanding_reference(doc.evidence_ref):
                             raw_orig_text = original.get("text")
-                            digest = (
-                                learning_proof.ingress_text_sha256
-                                if learning_proof
-                                else hashlib.sha256(
-                                    (raw_orig_text if isinstance(raw_orig_text, str) else "").encode("utf-8")
-                                ).hexdigest()
-                            )
+                            digest = (learning_proof.ingress_text_sha256 if learning_proof else
+                                      hashlib.sha256((raw_orig_text or "").encode("utf-8")).hexdigest())
                             context = self._learning_context(conn, selected_query,
                                 principal_id=doc.principal_id, source_ref=doc.source_ref,
                                 evidence_ref=doc.evidence_ref, now=now,
                                 follow_revisions=_follow_learning_revisions,
                                 _verified_auth=_verified_auth,
                                 _learning_successor_map=learning_successor_map,
-                                _initial_doc=(doc, digest, source_time),
+                                _initial_doc=(doc, digest, source_time, raw_orig_text),
                                 _learning_doc_cache=learning_doc_cache)
                             if context is not None:
                                 source["learning_context"] = context

@@ -70,7 +70,7 @@ def _timestamp(value: object) -> str:
 def _record(payload: object) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.keys() != _RECORD_FIELDS:
         raise ValueError("learning record fields differ")
-    if type(payload["version"]) is not int or payload["version"] != 1:
+    if type(payload["version"]) is not int or payload["version"] not in (1, 2):
         raise ValueError("learning record version differs")
     if payload["kind"] not in ("person_hypothesis", "expectation", "personality_delta"):
         raise ValueError("learning kind differs")
@@ -128,15 +128,20 @@ def human_understanding_document_id(*, tenant_id: str, installation_id: str,
 
 
 def build_human_understanding_document(turn, arguments: dict[str, Any], *,
-                                      retention_until: str | None = None) -> ConversationMemoryDocument:
+                                      retention_until: str | None = None,
+                                      replay_version: int | None = None) -> ConversationMemoryDocument:
     """Bind model meaning to the current real private ingress and host-owned scope."""
     if (turn.audience.kind != "private_person"
             or turn.audience.principal_id != turn.principal_id
             or turn.observation_binding is not None
             or not isinstance(arguments, dict) or arguments.keys() != _ARGUMENT_FIELDS):
         raise ValueError("learning arguments or private source scope differ")
+    from eva.application.preference_feedback import local_preference
+    version = 2 if replay_version is None else replay_version
+    if version == 2 and local_preference(turn.text, arguments["kind"]):
+        raise ValueError("one-off adjustment is outside lasting person context")
     payload = _record({
-        **arguments, "version": 1, "recorded_at": _timestamp(turn.occurred_at),
+        **arguments, "version": version, "recorded_at": _timestamp(turn.occurred_at),
         "source_text_sha256": hashlib.sha256(turn.text.encode("utf-8")).hexdigest(),
     })
     evidence_ref = EVIDENCE_PREFIX + canonical_sha256(payload)
@@ -295,3 +300,27 @@ def person_context_fact_ids(memory, context: dict[str, Any]) -> set[str]:
             if isinstance(head, dict) and (fact.subject, head.get("source_ref"), head.get("evidence_ref")) in heads:
                 ids.add(fact.fact_id)
     return ids
+
+
+def current_learning_chain(reference, source):
+    """Match the selected source to a current revision before projecting its head."""
+    from eva.application.preference_feedback import unavailable_preference
+    if source is None:
+        raise ValueError("learning source missing")
+    context = validate_human_understanding_context(
+        source.get("learning_context"),
+        source_ref=reference[1], evidence_ref=reference[2])
+    selected = next(item["record"] for item in context["records"]
+                    if (item["source_ref"], item["evidence_ref"]) == reference[1:])
+    if selected["recorded_at"] != source["occurred_at"]:
+        raise ValueError("learning source time differs")
+    if (source.get("raw_state") == "compacted"
+            and selected["source_text_sha256"] != source["content_sha256"]):
+        raise ValueError("learning compacted source hash differs")
+    # Old entries can predate the storage guard. A refutation can itself
+    # contain an important revised interpretation, so inspect the head only.
+    text = source.get("text")
+    head = context["records"][0]
+    if head["source_ref"] == reference[1] and unavailable_preference(text, selected):
+        raise ValueError("local adjustment cannot become a persistent preference")
+    return context

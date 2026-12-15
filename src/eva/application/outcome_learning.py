@@ -2,6 +2,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
+import re
+
+from eva.application.guest_conversation import guest_turn
+from eva.contracts.canonical_json import canonical_sha256
 
 # Shared, fixed patterns for PostgreSQL and the current private turn. These
 # denote a request to revisit context, never consent, facts or a proven error.
@@ -9,19 +14,53 @@ REVISIT = {
     "rephrase": r"^(nee[, .!]+)?ik (zei|bedoel|bedoelde|vroeg)( |,|[.?!]|$)",
     "dispute": r"^(nee[, .!]+)?(dat |dit |het )?(klopt niet|is onjuist|is fout|is niet waar|werkt niet)( |,|[.?!]|$)",
     "misunderstanding": r"^(nee[, .!]+)?(je (begrijpt|snapt|hoort) me niet|verkeerd begrepen)( |,|[.?!]|$)",
+    "adjustment": (r"^(nee[, .!]+)?((dat|dit|het) is (me|mij) (toch )?te [a-z]+|"
+                   r"((nu|vandaag|vanavond|deze keer|dit keer) (toch )?liever |"
+                   r"(dat|dit|het) mag (wel )?)(wat|iets|een beetje) ([a-z]+er|anders))( |,|[.?!]|$)"),
 }
 FAILURE_FIELDS = ("ok", "success", "isError", "status", "returncode", *REVISIT)
 
 
+# Cross-channel excerpts, reminders and family context are interleaved by the
+# host. None can supply either side of the current private journal exchange.
+_INTERLEAVED = frozenset({"Gezinscontext", "Eerder privégesprek", "Eva via privé-Telegram",
+                          "Eva via persoonlijke herinnering"})
+
+
+def previous_exchange(turn, recent):
+    """Use only the last intact pair from the current, already scoped journal.
+
+    The journal checks tenant, person, channel and erasure. API-supplied context
+    has no journal digest. Never look past a newer question or an unbound reply.
+    """
+    if (not recent or guest_turn(turn) or turn.audience.kind != "private_person"
+            or turn.audience.principal_id != turn.principal_id
+            or turn.project_id is not None or turn.observation_binding is not None
+            or turn.reply_context is not None or turn.reply_context_sha256 is not None
+            or turn.media_context is not None or turn.media_context_sha256 is not None
+            or turn.conversation_id.startswith(("household:", "telegram:-", "initiative-task:"))
+            or (turn.principal_id.startswith("telegram:") and turn.principal_id != turn.conversation_id)):
+        return None
+    answer = recent[-1]
+    if (answer.role != "Eva" or not answer.source_turn_sha256
+            or answer.playback_status not in (None, "completed")):
+        return None
+    question = next((item for item in reversed(recent[:-1])
+                     if item.role not in _INTERLEAVED or item.source_turn_sha256 is not None), None)
+    if (question is None or question.role != "Gebruiker" or question.playback_status is not None
+            or question.source_turn_sha256 != answer.source_turn_sha256
+            or question.occurred_at > answer.occurred_at
+            or answer.source_turn_sha256 == canonical_sha256({
+                "conversation_id": turn.conversation_id, "message_id": turn.message_id})):
+        return None
+    age = datetime.fromisoformat(turn.occurred_at) - datetime.fromisoformat(answer.occurred_at)
+    return (question, answer) if 0 <= age.total_seconds() <= 900 else None
+
+
 def revisit(turn, recent):
-    import re
-    from datetime import datetime
-    if not recent or recent[-1].role != "assistant":
-        return None
-    age = datetime.fromisoformat(turn.occurred_at) - datetime.fromisoformat(recent[-1].occurred_at)
-    if not 0 <= age.total_seconds() <= 900:
-        return None
-    return next((k for k, expr in REVISIT.items() if re.search(expr, turn.text.strip(), re.I)), None)
+    signal = next((key for key, pattern in REVISIT.items()
+                   if re.search(pattern, turn.text.strip(" "), re.I)), None)
+    return signal if signal and previous_exchange(turn, recent) else None
 
 
 BAD_STATUS = frozenset({"failed", "error", "failure", "unavailable", "verification_failed",
