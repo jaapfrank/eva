@@ -252,20 +252,33 @@ def proposal_for(model, tenant_id, installation_id):
     return propose
 
 
-def relevant_skills(directory, text):
-    """Prefer a relevant verified skill over the first eight alphabetic files."""
-    import re
-    query = set(re.findall(r"[^\W_]{4,}", text.casefold()))
+def search_skills(directory, text):
+    """Match full metadata. Offer only verified, independent calculations for reuse."""
+    from eva.operations.mcp_plugins.discovery import Search, input_fields
+
+    search = Search(text)
     scored = []
     for path in directory.glob("*.json"):
         if path.is_symlink() or not CAPABILITY_ID_RE.fullmatch(path.stem):
             continue
         rec = read_private_json(path, {})
-        if not _valid(rec, path.stem):
+        if rec.get("service_id") or not _valid(rec, path.stem):
             continue
-        title = " ".join(str(rec.get("title") or "").split())[:60]
-        desc = " ".join(str(rec.get("description") or "").split())[:140]
-        display = f"{path.stem} ({title} · {desc})"
-        words = set(re.findall(r"[^\W_]{4,}", display.casefold()))
-        scored.append((len(query & words), str(rec.get("last_run_at") or ""), display))
-    return [s[2] for s in sorted(scored, reverse=True)[:8]]
+        title = " ".join(str(rec.get("title") or "").split())[:100]
+        desc = " ".join(str(rec.get("description") or "").split())[:500]
+        code = rec["python_code"]
+        if len(code) > 32_000:
+            continue
+        score = search.score(path.stem, title, desc)
+        if not score and search.terms:
+            # Search literal input keys only. Never return the source, values or fixtures.
+            score = search.score(path.stem, title, input_fields(code))
+        if score and _pure(code):
+            scored.append((score, str(rec.get("last_run_at") or ""), path.stem, title, desc))
+    return [{"capability_id": cid, "title": title, "description": desc, "verified": True}
+            for _, _, cid, title, desc in sorted(scored, reverse=True)[:8]]
+
+
+def relevant_skills(directory, text):
+    return [f"{row['capability_id']} ({row['title'][:60]} · {row['description'][:140]})"
+            for row in search_skills(directory, text)]

@@ -1601,14 +1601,15 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
 
     def list_owned(
         self, *, owner_principal_id: UUID, principal_binding_id: UUID,
-        limit: int = 21, active_first: bool = False,
+        limit: int = 21, active_first: bool = False, research_only: bool = False,
+        retained_at: datetime | None = None,
         query: str | None = None, before_work_id: str | None = None, parent_ids: tuple[str, ...] | None = None,
     ) -> tuple[StoredDelegatedWork, ...]:
         """Return bounded private job identifiers/results from this exact binding."""
         if type(limit) is not int or not 1 <= limit <= 65:
             raise ValueError("delegated work listing limit is invalid")
-        if type(active_first) is not bool:
-            raise ValueError("delegated work active-first flag must be boolean")
+        if type(active_first) is not bool or type(research_only) is not bool:
+            raise ValueError("delegated work listing flags must be boolean")
         if query is not None and (not isinstance(query, str) or not 1 <= len(query.strip()) <= 200):
             raise ValueError("work search requires 1..200 characters")
         if before_work_id is not None and (
@@ -1637,6 +1638,12 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                     delegated_work_runs.c.owner_principal_id == owner_principal_id,
                     delegated_work_runs.c.principal_binding_id == principal_binding_id,
                 )
+                if retained_at is not None:
+                    selection = selection.where(delegated_work_runs.c.retention_until > retained_at,
+                                                delegated_work_runs.c.created_at <= retained_at)
+                if research_only:
+                    selection = selection.where(delegated_work_runs.c.spec_payload["contract"].astext.in_(
+                        ("DelegatedWork/v1", "DelegatedResearchWork/v2")))
                 if parent_ids is not None:
                     selection = selection.where(delegated_work_runs.c.parent_task_id.in_(parent_ids))
                 if before_work_id is not None:

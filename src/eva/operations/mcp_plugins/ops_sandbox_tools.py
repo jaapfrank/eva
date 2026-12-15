@@ -12,7 +12,7 @@ from typing import Any, Mapping
 
 from eva.adapters.connectors.mcp_registration import canonical_mcp_endpoint
 from eva.application.home_proprioception import HomeProprioceptionManager
-from eva.operations.mcp_plugins.catalog import BUILTIN_TOOL_DEFINITIONS, TOOL_GUIDES_NL
+from eva.operations.mcp_plugins.discovery import search_tools
 from eva.operations.mcp_plugins.common import (
     detect_local_unifi_console,
     read_private_json,
@@ -43,18 +43,7 @@ class OpsSandboxMixin:
     list_knowledge_bank_items: Any
 
     def discover_tools_catalog(self, query: str = "") -> dict[str, Any]:
-        q = (query or "").strip().lower()
-        matched = [
-            {
-                "name": t["name"],
-                "operation_kind": t["operation_kind"],
-                "description": t["description"],
-                "required_params": t["input_schema"]["required"],
-                "guide_nl": TOOL_GUIDES_NL.get(t["name"], t["completion_guidance"]),
-            }
-            for t in BUILTIN_TOOL_DEFINITIONS
-            if not q or q in t["name"].lower() or q in t["description"].lower() or q in TOOL_GUIDES_NL.get(t["name"], "").lower()
-        ]
+        matched = search_tools(query or "")
         return {"ok": True, "query": query, "count": len(matched), "tools": matched}
 
     def handle_aide2_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:

@@ -411,6 +411,7 @@ class PostgresConversationJournal(PostgresScopedRole):
 
     def request_conversation_stop(
         self, *, principal_id: str, conversation_id: str, request_message_id: str | None = None,
+        target_message_id: str | None = None,
     ) -> int:
         """Snapshot unfinished turns owned by this principal in this conversation.
 
@@ -433,6 +434,8 @@ class PostgresConversationJournal(PostgresScopedRole):
                     or any(not isinstance(item, str) or not item for item in data["targets"])):
                 raise ConversationConflict("conversation stop snapshot differs")
             targets = data["targets"]
+            if target_message_id is not None and any(item != target_message_id for item in targets):
+                raise ConversationConflict("conversation stop target differs from the quoted message")
         else:
             with self._engine.begin() as connection:
                 self._scope(connection)
@@ -451,6 +454,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                     data["principal_id"].astext == principal_id,
                     data["conversation_id"].astext == conversation_id,
                     operational_checkpoints.c.status == "active",
+                    *(() if target_message_id is None else (data["message_id"].astext == target_message_id,)),
                     *( () if request_message_id is None else
                        (data["message_id"].astext != request_message_id,) ),
                 )).all()

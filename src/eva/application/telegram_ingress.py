@@ -45,6 +45,7 @@ _LINK_CONFIRM = re.compile(r"^/link\s+(EVA-[A-Z2-9]{12})$")
 _DRAFT_CHUNK_CHARACTERS = 256
 _DRAFT_MINIMUM_INTERVAL_SECONDS = 1.0
 TELEGRAM_MAXIMUM_TEXT_CHARACTERS = 4096
+STOP_COMMANDS = frozenset({"/stop", "stop deze opdracht", "stop deze opdracht."})
 
 
 class TelegramProviderRateLimited(RuntimeError):
@@ -69,6 +70,7 @@ class TelegramInboundMessage:
     callback_data: str | None = None
     reply_context: ConversationReplyContext | None = field(default=None, repr=False)
     print_photo: tuple[str, int] | None = field(default=None, repr=False)
+    unresolved_stop_target: bool = False
 
     def __post_init__(self) -> None:
         if self.update_id < 0 or self.message_id < 1 or self.sender_id < 1:
@@ -411,8 +413,10 @@ class TelegramIngressWorker:
         for message in sorted(updates, key=lambda item: item.update_id):
             if (message.update_id <= current.update_id
                     or message.sender_id != current.sender_id or message.chat_id != current.chat_id
-                    or message.text is None or message.text.strip().casefold() not in
-                    {"/stop", "stop deze opdracht", "stop deze opdracht."}):
+                    or (message.reply_context is not None and message.reply_context.source_ref
+                        != f"telegram:{current.chat_id}:{current.message_id}")
+                    or message.unresolved_stop_target
+                    or message.text is None or message.text.strip().casefold() not in STOP_COMMANDS):
                 continue
             resolved, conflict = self._resolve_principal(message)
             if conflict or resolved != principal_id:
@@ -619,6 +623,9 @@ class TelegramIngressWorker:
                             group_chat_id=message.chat_id,
                             consent_ref=consent_ref,
                         )
+                    if reply is None and message.unresolved_stop_target:
+                        reply = self._local_reply(message,
+                            "Welke opdracht wil je stoppen? Ik kan dit bericht niet aan één taak koppelen.")
                     reply = (
                         reply
                         if reply is not None
@@ -854,6 +861,7 @@ class TelegramIngressWorker:
                 conversation_id=f"telegram:{message.chat_id}",
                 message_id=f"telegram:{message.chat_id}:{message.message_id}",
                 text=message.text,
+                reply_context=message.reply_context,
                 occurred_at=message.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
             ),
             principal_binding_id=self._bindings.resolve_binding_id(

@@ -1,4 +1,5 @@
 import React from 'react';
+import ProjectActivity, { readProjects } from './project-activity';
 
 const endpoint = '/internal/v1/dashboard/work';
 const labels = { admitted: 'Ingepland', call_started: 'Bezig', stopped: 'Gestopt',
@@ -125,6 +126,7 @@ export default function OwnerWork({ initialWorkId = null }) {
   const [filter, setFilter] = React.useState('');
   const [correction, setCorrection] = React.useState('');
   const detailRef = React.useRef(null);
+  const [projects, setProjects] = React.useState();
   const [page, setPage] = React.useState(null);
   const [detail, setDetail] = React.useState(null);
   const [related, setRelated] = React.useState(null);
@@ -139,13 +141,15 @@ export default function OwnerWork({ initialWorkId = null }) {
   React.useEffect(() => {
     let mounted = true, running = false, halted = false, pending = null;
     let selected = null, currentDetail = null, revision = 0, timer, relatedRoot = null;
-    let searchQuery = '', searchBefore;
+    let searchQuery = '', searchBefore, projectsDue = 0;
     const controller = new AbortController();
     const fingerprint = work => JSON.stringify([work.work_id, work.state,
       work.generation, work.stop_requested, work.result_available,
       work.delivery?.state, work.delivery?.description, work.usage]);
     function clearPrivate() {
       selected = null; currentDetail = null; pending = null;
+      searchQuery = ''; searchBefore = undefined; projectsDue = 0;
+      setFilter(''); setProjects(undefined);
       setPage(null); setDetail(null); setNotice(''); setRelated(null); setShowHistory(false); relatedRoot = null;
     }
     function schedule() {
@@ -170,6 +174,13 @@ export default function OwnerWork({ initialWorkId = null }) {
           if (version !== revision) continue;
           if (['list', 'search'].includes(operation)) {
             setPage(data);
+            if (data.overview && (Date.now() >= projectsDue || (foreground && operation === 'list'))) {
+              const snapshot = await readProjects(endpoint, controller.signal);
+              if (!mounted) return;
+              if (version !== revision) continue;
+              setProjects(snapshot);
+              projectsDue = Date.now() + 60000;
+            }
             if (relatedRoot) {
               const family = await request('related', relatedRoot, controller.signal);
               if (!mounted) return;
@@ -287,7 +298,7 @@ export default function OwnerWork({ initialWorkId = null }) {
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
   }, [initialWorkId]);
-  const refresh = () => commands.current('list', undefined, true);
+  const refresh = () => { setFilter(''); commands.current('list', undefined, true); };
   const act = (operation, workId) => commands.current(operation, workId, true);
   const searching = page?.operation === 'search';
   const openJobs = page?.open_jobs || (page?.jobs || []).filter(job => ['admitted', 'call_started'].includes(job.state));
@@ -304,6 +315,9 @@ export default function OwnerWork({ initialWorkId = null }) {
   return <section className="owner-work" aria-label="Mijn hulpopdrachten">
     <h2>Mijn opdrachten</h2>
     <p>Onderzoek, digitale taken en hulpwerk van Eva. De opgeslagen toestand wordt elke vijf seconden bijgewerkt.</p>
+    {page && <ProjectActivity projects={projects} busy={busy} onSearch={name => {
+      setFilter(name); act('search', name);
+    }} />}
     <div className="work-toolbar"><a href="/internal/v1/dashboard/conversation">Nieuwe opdracht aan Eva →</a><label>Zoek opdracht <input value={filter} onChange={event => setFilter(event.target.value)} type="search" maxLength={200} /></label>
       <button disabled={busy || !filter.trim()} onClick={() => act('search', filter)}>Zoek ook in oudere opdrachten</button></div>
     <button disabled={busy} onClick={() => refresh()}>Recente opdrachten</button>

@@ -61,6 +61,7 @@ class PostgresTelegramIngressStore:
                 response = {"private_response": {"source_ref": message.reply_context.source_ref, "kind": kind}}
         return {
             **response,
+            **({"unresolved_stop_target": True} if message.unresolved_stop_target else {}),
             "chat_id": message.chat_id,
             "kind": "telegram_inbound_message",
             "message_id": message.message_id,

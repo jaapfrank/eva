@@ -79,6 +79,20 @@ def install_dashboard_work(app, *, access, runtime):
         except Exception: raise HTTPException(503, "work context unavailable") from None
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
+    @app.post("/internal/v1/dashboard/work/projects")
+    def projects(request: Request, payload: dict):
+        access.require_local_work(request)
+        if request.query_params or payload:
+            raise HTTPException(422, "project selection is server-bound")
+        if request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}:
+            raise HTTPException(403, "project context origin differs")
+        from eva.bootstrap.dashboard_projects import project_overview
+        try:
+            result = project_overview(runtime)
+        except Exception:
+            raise HTTPException(503, "project overview unavailable") from None
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
     @app.get("/internal/v1/dashboard/work")
     def jobs(request: Request):
         access.require_local_work(request)

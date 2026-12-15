@@ -200,8 +200,10 @@ jobs:
           # The channel fixture owns its migration cycle. The first pytest
           # process must finish its session downgrade before this one starts.
           .venv-ci/bin/python -m pytest -q development/tests/postgres/test_private_channel_continuity.py
-          # The scheduler fixture creates and drops its own isolated database.
-          EVA2_IN002_TEST_ADMIN_DSN="$EVA2_TEST_POSTGRES_DSN" .venv-ci/bin/python -m pytest -q development/tests/postgres/test_scheduled_tool_nullability.py
+          # Each module uses its own disposable database for this migration cycle.
+          EVA2_IN002_TEST_ADMIN_DSN="$EVA2_TEST_POSTGRES_DSN" .venv-ci/bin/python -m pytest -q \
+            development/tests/postgres/test_scheduled_tool_nullability.py \
+            development/tests/postgres/test_work_interleaving.py
 
       - name: Local conversation, work and recovery regressions
         env:
@@ -235,6 +237,13 @@ jobs:
             development/tests/application/test_turn_recovery.py \
             development/tests/bootstrap/test_delegated_research_composition.py \
             development/tests/bootstrap/test_delegated_work_commands.py \
+            development/tests/bootstrap/test_owner_active_metadata.py \
+            development/tests/application/test_telegram_targeted_stop.py \
+            development/tests/application/test_family_projects.py \
+            development/tests/application/test_family_life.py \
+            development/tests/application/test_project_outputs.py \
+            development/tests/api/test_dashboard_projects.py \
+            development/tests/operations/test_local_discovery.py \
             development/tests/bootstrap/test_delegated_work_provider.py \
             development/tests/bootstrap/test_native_work_delivery_fairness.py \
             development/tests/model/test_prompt_cache_prefix.py \

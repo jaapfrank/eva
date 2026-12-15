@@ -182,7 +182,15 @@ class AtelierMissionsMixin:
     def _capability_action(self, args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action") or "list")
         if action == "list":
-            caps = self.list_capabilities()
+            from eva.operations.mcp_plugins.skill_maintenance import search_skills
+            try:
+                options = json.loads(str(args.get("params_json") or "{}"))
+            except (ValueError, RecursionError):
+                return {"ok": False, "message_nl": "Gebruik een JSON-object voor params_json."}
+            query = options.get("query", "") if isinstance(options, dict) else ""
+            if not isinstance(query, str):
+                return {"ok": False, "message_nl": "Gebruik tekst als zoekopdracht."}
+            caps = search_skills(self.capabilities_dir, query) if query.strip() else self.list_capabilities()
             return {"ok": True, "count": len(caps), "capabilities": caps,
                     "aide2": self.aide2.summary().get("skill_check", {})}
         cid = slugify_id(str(args.get("capability_id") or ""), fallback="eigen_vaardigheid")

@@ -120,6 +120,41 @@ privacy clearing and390px layout. It takes `EVA_CONVERSATION_FIXTURE` with the
 exported current conversation HTML. Installed mode uses `EVA_DASHBOARD_ORIGIN`
 and only reads existing own work; it never starts, stops or resumes household work.
 
+## Personal projects in the owner work view
+
+The **Mijn projecten** section uses the same local selection as a private
+project question. The owner profile in `EVA_FAMILY_LIFE_FILE` already contains
+the person and current binding. Merge these example fields into that local
+profile, preserving the other settings. Keep the actual profile outside Git.
+
+```json
+{
+  "project": {
+    "project_id": "garden", "name": "Moestuin",
+    "path": "/srv/example/garden", "branch": "main"
+  },
+  "projects": [
+    {"project_id": "maps", "name": "Kaarten", "path": "/srv/example/maps", "branch": "dev"},
+    {"project_id": "prints", "name": "Prenten", "kind": "outputs", "path": "/srv/example/prints/outputs"}
+  ]
+}
+```
+
+Choose up to six additional sources with unique, stable lowercase identifiers.
+Use a checkout with a real local `.git` directory and the exact local branch.
+Git reads use local history only. A result directory reports the count and
+latest modification of visible, nonempty regular files. It excludes symlinks,
+subdirectories and file contents. A directory with more than 128 entries
+reports an unknown state. Changes to a source do not authorize actions or
+establish completion. A search by project name searches retained text and
+can include unrelated matches.
+
+The host owner proxy signs `POST /internal/v1/dashboard/work/projects` with
+an empty JSON object. The view refreshes project data once per minute while
+open and clears private data when hidden. The endpoint accepts no path, ref
+or person from a browser. The bound owner and guest mode are checked again
+after the read. The project cards are private to the local owner dashboard.
+
 ## Reproduce the product build
 
 Run from the repository root with the existing locked development dependencies:

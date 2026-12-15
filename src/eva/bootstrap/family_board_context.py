@@ -69,8 +69,8 @@ def plan_facts(facts, member, now):
 
 def facts_proof(facts, project, selection=None):
     if project:
-        data = {k: v for k, v in facts.items() if k not in ("date", "board", "board_dates")}
+        data = {k: v for k, v in facts.items() if k not in ("date", "board", "board_dates", "projects")}
         if selection:
             data["selection"] = [selection.get("path"), selection.get("branch")]
         return canonical_sha256(data)
-    return canonical_sha256({k: v for k, v in facts.items() if k not in ("date", "project")})
+    return canonical_sha256({k: v for k, v in facts.items() if k not in ("date", "project", "projects")})

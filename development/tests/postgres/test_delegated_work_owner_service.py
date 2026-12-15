@@ -8,7 +8,8 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from eva.adapters.postgres.delegated_work import DelegatedWorkConflict, PostgresDelegatedWorkStore
-from eva.application.conversation import ConversationTurn
+from eva.adapters.postgres.delegated_work_actions import PostgresDelegatedWorkActions
+from eva.application.conversation import ConversationActionCall, ConversationConflict, ConversationTurn
 from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands
 from eva.bootstrap.delegated_work_owner_service import DelegatedWorkOwnerService
 from eva.contracts.delegated_work import DelegatedWorkResult, DelegatedWorkUsage
@@ -22,8 +23,7 @@ NOW = datetime(2026, 8, 26, 12, 0, tzinfo=UTC)
 def test_contact_turns_continue_during_durable_call_and_stop_only_target(delegated_engine: Engine):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
-    from eva.adapters.postgres.delegated_work_actions import PostgresDelegatedWorkActions
-    from eva.application.conversation import ConversationActionCall, LivingConversation
+    from eva.application.conversation import LivingConversation
     from tests.application.test_contact_model import IDENTITY, Model
     from tests.application.test_conversation import _Memory
 
@@ -126,9 +126,17 @@ def test_owner_commands_and_tools_share_durable_resume_result_and_revocation(del
     assert service.execute("resume", turn, work_id=work_id, request_key="early")["status"] == "not_resumable"
     assert service.execute("get", turn, work_id="work:absent", request_key="missing")["status"] == "not_found"
     at[0] = NOW + timedelta(seconds=1)
-    stopped_reply = commands.handle(_turn(label, owner, 1, "Stop mijn onderzoek"), principal_binding_id=binding)
-    assert "voordat een modelcall begon" in stopped_reply.text
+    stop_turn = _turn(label, owner, 1, "Stop mijn onderzoek")
+    # The phrase now goes through the shared model action, never an implicit latest-job stop.
+    assert commands.handle(stop_turn, principal_binding_id=binding) is None
+    actions = PostgresDelegatedWorkActions(delegated_engine, service)
+    receipt = actions.execute(stop_turn, ConversationActionCall(
+        "controlled-stop", "stop_delegated_work", {"work_id": work_id}))
+    stopped = receipt.output["operation_result"]["work"]
+    assert receipt.output["status"] == "verified" and stopped["work_id"] == work_id
+    assert stopped["state"] == "stopped" and stopped["call_id"] is None
     old = store.load(work_id, owner_principal_id=owner, principal_binding_id=binding)
+    assert old.state == "stopped" and old.call_id is None
     resumed = service.execute("resume", _turn(label, owner, 2), work_id=work_id, request_key="resume")
     replay = service.execute("resume", _turn(label, owner, 3), work_id=work_id, request_key="another-message")
     assert resumed["created"] is True and replay["created"] is False
@@ -189,6 +197,8 @@ def test_owner_commands_and_tools_share_durable_resume_result_and_revocation(del
     with pytest.raises(DelegatedWorkConflict, match="binding is not current"):
         service.validate_authority(turn)
     with pytest.raises(DelegatedWorkConflict, match="binding is not current"):
+        actions.pending(stop_turn)
+    with pytest.raises(DelegatedWorkConflict, match="binding is not current"):
         service.execute("result", turn, work_id=current_id, request_key="revoked-result")
     with pytest.raises(DelegatedWorkConflict, match="binding is not current"):
         service.execute("start", turn, task="een korte vriendelijke begroeting schrijven",
@@ -229,15 +239,30 @@ def test_legacy_stop_keeps_its_first_target_when_delivery_is_replayed(delegated_
                                        principal_binding_id=binding, clock=lambda: NOW + timedelta(seconds=10))
     commands = DelegatedWorkConversationCommands(service=service)
     no_work_turn = _turn(label, owner, 0, "Stop mijn onderzoek")
-    no_work = commands.handle(no_work_turn, principal_binding_id=binding)
+    assert commands.handle(no_work_turn, principal_binding_id=binding) is None
+    assert service.latest_work_id(no_work_turn, stoppable=True) is None
     first = service.execute("start", _turn(label, owner, 1), task="Eerste opdracht", request_key="first")["work"]
-    assert commands.handle(no_work_turn, principal_binding_id=binding) == no_work
+    assert service.latest_work_id(no_work_turn, stoppable=True) is None
     stop_turn = _turn(label, owner, 2, "Stop mijn onderzoek")
-    # Simulate interruption after resolving the target, before the stop itself.
-    assert service.latest_work_id(stop_turn, stoppable=True) == first["work_id"]
+    # Interrupt the real journal after binding the selected id but before the stop.
+    target = service.latest_work_id(stop_turn, stoppable=True)
+    assert target == first["work_id"]
+    actions = PostgresDelegatedWorkActions(delegated_engine, service)
+    call = ConversationActionCall("controlled-stop", "stop_delegated_work", {"work_id": target})
+    thread = actions._thread_id(stop_turn, 0)
+    actions._timeline(stop_turn).create_thread(thread_id=thread, checkpoint_id=thread + ":prepared",
+        occurred_at=NOW + timedelta(seconds=2), event_type="DELEGATED_ACTION_PREPARED",
+        data={"call_id": call.call_id, "name": call.name, "arguments": call.arguments})
     second = service.execute("start", _turn(label, owner, 3), task="Tweede opdracht", request_key="second")["work"]
-    stopped = commands.handle(stop_turn, principal_binding_id=binding)
-    assert commands.handle(stop_turn, principal_binding_id=binding) == stopped
+    assert service.latest_work_id(stop_turn, stoppable=True) == target
+    assert commands.handle(stop_turn, principal_binding_id=binding) is None
+    restarted = PostgresDelegatedWorkActions(delegated_engine, service)
+    stopped = restarted.pending(stop_turn)
+    assert stopped.call == call and stopped.output["operation_result"]["work"]["state"] == "stopped"
+    assert restarted.execute(stop_turn, call) == stopped
+    with pytest.raises(ConversationConflict, match="changed after admission"):
+        restarted.execute(stop_turn, ConversationActionCall(
+            call.call_id, call.name, {"work_id": second["work_id"]}))
     assert store.load(first["work_id"], owner_principal_id=owner, principal_binding_id=binding).state == "stopped"
     assert store.load(second["work_id"], owner_principal_id=owner, principal_binding_id=binding).state == "admitted"
     # Resume belongs to the ordinary conversation journal, which binds its exact work_id.

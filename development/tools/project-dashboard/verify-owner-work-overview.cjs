@@ -49,6 +49,16 @@ const list = (operation, jobs) => ({ contract: 'EvaDelegatedWorkOwnerResult/v1',
       display_name: 'Eva', identity_id: 'synthetic', language: 'nl', pack_sha256: '0'.repeat(64), pack_version: 1,
       state: 'current', temperament: ['warm'], voice_style: { maximum_paragraphs: 3, name: 'warm', qualities: ['helder'] },
     } })); return; }
+    if (resource === 'work/projects') {
+      assert.equal(req.method, 'POST');
+      assert.deepEqual(payload, {});
+      res.end(JSON.stringify({ contract: 'EvaOwnerProjects/v1', projects: [
+        { project_id: 'orchard', name: 'Archiefzoekterm', kind: 'git', status: 'recent', branch: 'main',
+          latest: { subject: 'Keuze <img src="https://external.invalid/leak">', at, revision: '1a2b3c4d5e6f' } },
+        { project_id: 'demo', name: 'Schets', kind: 'outputs', output_count: 5, last_change: at, status: 'recent' },
+        { project_id: 'more', name: 'Tweede', kind: 'git', branch: 'next', status: 'unknown' },
+      ] })); return;
+    }
     if (resource === 'work') { res.end(JSON.stringify(list('list', ['work:done', 'work:failed', 'work:uncertain'].map(id => work(id))))); return; }
     if (resource === 'work/search') { assert.deepEqual(payload, { query: 'Archiefzoekterm' }); res.end(JSON.stringify(list('search', [work('work:older')]))); return; }
     if (resource === 'work/get') { res.end(JSON.stringify({ contract: 'EvaDelegatedWorkOwnerResult/v1', operation: 'get', work: work(payload.work_id, true) })); return; }
@@ -68,6 +78,11 @@ const list = (operation, jobs) => ({ contract: 'EvaDelegatedWorkOwnerResult/v1',
     });
     const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message)); page.setDefaultTimeout(15000);
     await page.goto(origin + base + '#/?section=work');
+    const projects = page.getByRole('region', { name: 'Mijn projecten' });
+    await projects.getByText('5 bestanden in de resultaatmap').waitFor();
+    await projects.getByText('Bron nu niet bereikbaar').waitFor();
+    await projects.getByText('1a2b3c4d').waitFor();
+    assert.equal(await projects.locator('img').count(), 0);
     const counting = page.getByRole('status', { name: 'Actuele werktelling' });
     await counting.getByText('0 open opdrachten', { exact: true }).waitFor();
     assert.match(await counting.innerText(), /25 afgesloten pogingen/);
@@ -94,7 +109,12 @@ const list = (operation, jobs) => ({ contract: 'EvaDelegatedWorkOwnerResult/v1',
     await page.getByRole('button', { name: 'Zoek ook in oudere opdrachten', exact: true }).click();
     await page.getByText('Archiefzoekterm oudere opdracht', { exact: true }).waitFor();
     assert.equal(requests.filter(item => item.resource === 'work/search').length, 1);
-    await page.getByRole('searchbox', { name: 'Zoek opdracht' }).fill('');
+    await Promise.all([
+      page.waitForResponse(response => response.url().endsWith('/work/search')),
+      projects.getByRole('button', { name: 'Zoek opdrachten met “Archiefzoekterm”' }).click(),
+    ]);
+    assert.equal(requests.filter(item => item.resource === 'work/search').length, 2);
+    assert.equal(requests.filter(item => item.resource === 'work/projects').length, 1);
     await page.getByRole('button', { name: 'Recente opdrachten', exact: true }).click();
     await page.getByText('Bewaarde mislukte taak', { exact: true }).waitFor();
     await page.setViewportSize({ width: 390, height: 844 });
@@ -102,6 +122,8 @@ const list = (operation, jobs) => ({ contract: 'EvaDelegatedWorkOwnerResult/v1',
     await page.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, value: true }); document.dispatchEvent(new Event('visibilitychange')); });
     await page.waitForFunction(() => !document.querySelector('.work-detail'));
     assert.equal(await page.getByText('Bewaarde mislukte taak', { exact: true }).count(), 0);
+    assert.equal(await projects.count(), 0);
+    assert.equal(await page.getByRole('searchbox', { name: 'Zoek opdracht' }).inputValue(), '');
     denied = true;
     await page.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, value: false }); document.dispatchEvent(new Event('visibilitychange')); });
     await page.getByRole('alert').waitFor();
@@ -109,7 +131,7 @@ const list = (operation, jobs) => ({ contract: 'EvaDelegatedWorkOwnerResult/v1',
     assert.deepEqual(errors, []); assert.deepEqual(external, []);
     assert.deepEqual(requests.filter(item => /stop|resume|schedule_cancel|revise/.test(item.resource)), []);
     console.log(JSON.stringify({ contract: 'EvaOwnerWorkOverviewBrowserProof/v1', status: 'passed',
-      currentZeroOpenCount: true, historyExplicit: true, failedAndUncertainClosed: true,
+      privateProjects: true, projectSearch: true, currentZeroOpenCount: true, historyExplicit: true, failedAndUncertainClosed: true,
       actualLinkedPlanningState: true, waitingPlanningVisible: true, historicalSearch: true,
       exactSourceAndFullResultPreserved: true, hiddenRevocationCleared: true, mobileWidth: 390,
       javascriptErrors: 0, externalRequests: 0, modelCalls: 0, liveWrites: 0 }));

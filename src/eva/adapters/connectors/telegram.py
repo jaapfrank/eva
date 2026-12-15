@@ -42,6 +42,7 @@ from eva.application.conversation_reply import ConversationReplyContext
 from eva.adapters.connectors.printed_photo import MAX_BYTES, RETRY, printed_text, private_print
 from eva.application.telegram_ingress import (
     safe_quotation,
+    STOP_COMMANDS,
     TELEGRAM_MAXIMUM_TEXT_CHARACTERS,
     TelegramCoreReply,
     TelegramInboundMessage,
@@ -930,6 +931,12 @@ class TelegramBotApiAdapter:
                 raise RuntimeError("Telegram message envelope is invalid")
             ref = private_print(message)
             text = message["caption"].strip() if ref else message.get("text")
+            quote = _private_quotation(message, bot_id)
+            # If privacy checks removed the quote, remember only that this
+            # control had a target. It must not turn into a general stop.
+            unresolved_stop = (quote is None and isinstance(text, str)
+                and text.strip().casefold() in STOP_COMMANDS
+                and any(message.get(key) is not None for key in ("reply_to_message", "external_reply", "quote")))
             updates.append(
                 TelegramInboundMessage(
                     update_id,
@@ -938,7 +945,7 @@ class TelegramBotApiAdapter:
                     sender["id"],
                     datetime.fromtimestamp(occurred_at, tz=UTC),
                     text if isinstance(text, str) else None,
-                    reply_context=_private_quotation(message, bot_id), print_photo=ref,
+                    reply_context=quote, print_photo=ref, unresolved_stop_target=unresolved_stop,
                 )
             )
         return tuple(updates)

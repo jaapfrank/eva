@@ -2639,17 +2639,13 @@ class PydanticConversationModel:
         # The runtime identifies exact duplicate gateway descriptors that remain
         # accessible through the authorized connector discovery route.
         _disc_triggers = _CONNECTOR_DISCOVERY_ACTIONS | {"discover_tools"}
+        deferred_names = self._discoverable_action_names.intersection(available_actions) - _disc_triggers
         compact_catalog = (
-            not any(r.call.name in _disc_triggers for r in receipts)
+            bool(deferred_names) and not any(r.call.name in _disc_triggers for r in receipts)
             and ("discover_tools" in available_actions or _CONNECTOR_DISCOVERY_ACTIONS.issubset(available_actions))
-            and bool(self._discoverable_action_names.intersection(available_actions))
         )
         if compact_catalog:
-            available_actions = tuple(
-                name for name in available_actions
-                if name not in self._discoverable_action_names
-                or name in _disc_triggers
-            )
+            available_actions = tuple(name for name in available_actions if name not in deferred_names)
         social = not available_actions and not receipts and self.prefers_tool_free_contact(turn) and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION
         offer_memory = not guest and not social and (not receipts or all(
             receipt.call.name == SPEAK_DESCRIPTOR.name for receipt in receipts))
@@ -2692,24 +2688,24 @@ class PydanticConversationModel:
             if personal:
                 instructions += response_cue(scene, selected_recent, social=social)
             if compact_catalog:
+                if "discover_tools" in available_actions:
+                    instructions += (
+                        "\nUse a suitable offered tool directly. If its schema is hidden, call discover_tools "
+                        "with its exact name or a few task keywords. Then check the expanded tools, even "
+                        "if the search is empty. A match never grants permission. Only use offered actions. "
+                        "Deferred names include " + ", ".join(sorted(deferred_names)[:24]) + ". "
+                    )
+                if _CONNECTOR_DISCOVERY_ACTIONS.issubset(available_actions):
+                    instructions += (
+                        "\nConnector discovery is optional, not a startup check. For an unidentified MCP "
+                        "connector, use manage_connected_services status and "
+                        "discover_connector_tools, then use_connector_tool. Full MCP tool schemas are available "
+                        "through discovery. A missing MCP entry does not establish missing access. "
+                    )
                 instructions += (
-                    "\nConnector discovery is optional, not a startup check. Only when "
-                    "the current request requires an unidentified MCP connector, use "
-                    "manage_connected_services status and discover_connector_tools, then "
-                    "use_connector_tool. This registry covers MCP connections, not every "
-                    "configured provider or the services reachable through it. Before declaring "
-                    "a connection, address or other information missing, investigate relevant "
-                    "already offered provider sources and their actual coverage. A missing MCP "
-                    "entry does not establish missing access. For a current connection/access "
-                    "question, inspect relevant offered current sources before answering; "
-                    "a remembered failed attempt is not current evidence of unavailable access. "
-                    "An existing indirect connection "
-                    "may already fulfil the user's goal; distinguish that from a direct API "
-                    "connection without demanding a new installation. Full MCP tool schemas "
-                    "are available through discovery. "
-                    "For a greeting or ordinary social conversation, answer directly without "
-                    "checking connections, tools, or work status. Do not resume earlier work "
-                    "merely because the person greets you; wait for an actual continuation request."
+                    "Check relevant current provider sources before declaring access missing. An existing "
+                    "indirect connection may suffice. A remembered failure is not current evidence. "
+                    "For ordinary social conversation, answer directly without checking tools or resuming work."
                 )
             if checkpoint_due:
                 instructions += (

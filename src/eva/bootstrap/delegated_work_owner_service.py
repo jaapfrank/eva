@@ -622,7 +622,15 @@ class DelegatedWorkOwnerService:
         # owner binding and restricts results to private work in this scope.
         rows = self.store.list_owned(**self._owner, limit=21, active_first=True)
         from eva.application.work_context import work_context_metadata
-        return work_context_metadata(rows, self.now())
+        now = self.now()
+        retained = tuple(row for row in rows if row.retention_until > now)
+        context = work_context_metadata(retained, now)
+        context["truncated"] = len(rows) > 20
+        if turn.reply_context is not None:
+            referenced = self.replied_work(turn)
+            if len(referenced) == 1:
+                context["reply_work_id"] = referenced[0].spec.work_id
+        return context
 
     def private_return(self, turn, operation, **kwargs):
         from eva.adapters.postgres.private_work_return import PrivateWorkReturnStore
@@ -635,6 +643,26 @@ class DelegatedWorkOwnerService:
         # authority lookup must not silently admit work without its return route.
         self.validate_authority(turn)
         return {"delivery_destination": self._delivery_destination_loader(turn)}
+
+    def replied_work(self, turn: ConversationTurn) -> tuple:
+        from eva.adapters.postgres.work_reply import replied_work
+        return replied_work(self, turn)
+
+    def list_research(self, turn: ConversationTurn) -> tuple[dict, ...]:
+        self.validate_authority(turn)
+        rows = self.store.list_owned(**self._owner, research_only=True, retained_at=self.now(), limit=20)
+        return tuple(self._view(row, include_result=False, turn=turn) for row in rows)
+
+    def research_id(self, turn: ConversationTurn) -> str | None:
+        """Filter before limiting so an intervening digital task cannot hide research."""
+        self.validate_authority(turn)
+        if turn.reply_context is not None:
+            rows = self.replied_work(turn)
+            if len(rows) != 1 or rows[0].spec.contract not in {"DelegatedWork/v1", "DelegatedResearchWork/v2"}:
+                return None
+        else:
+            rows = self.store.list_owned(**self._owner, research_only=True, retained_at=self.now(), limit=1)
+        return rows[0].spec.work_id if rows else None
 
     def latest_work_id(self, turn: ConversationTurn, *, stoppable=False) -> str | None:
         if not self.available_for(turn):

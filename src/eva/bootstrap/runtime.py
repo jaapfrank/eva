@@ -862,21 +862,11 @@ class PostgresHindsightMemoryRuntime:
                 return committed
             from eva.application.voice_context import current_voice_context
             voice = current_voice_context()
-            if voice is None and turn.text.strip().casefold() in {"/stop", "stop deze opdracht", "stop deze opdracht."}:
-                count = journal.request_conversation_stop(
-                    principal_id=turn.principal_id, conversation_id=turn.conversation_id,
-                    request_message_id=turn.message_id,
-                )
-                if count:
-                    return journal.commit_reply(turn, GroundedReply(
-                        conversation_id=turn.conversation_id, message_id=turn.message_id,
-                        text="Ik start geen verdere stappen voor de lopende opdracht. Een stap die al in behandeling is, kan nog afronden.",
-                        evidence_memory_ids=(), generated_at=turn.occurred_at,
-                        provider="runtime:conversation-stop-command",
-                    ))
-                # Accepted background work outlives its completed admission turn.
-                # Let the shared conversation use its existing task context and
-                # stop tools rather than falsely claiming there is no active work.
+            if voice is None:
+                from eva.bootstrap.conversation_stop import stop_command
+                stopped = stop_command(self, journal, turn)
+                if stopped is not None:
+                    return stopped
             durable_recent = journal.recent(turn, exclude_message_id=turn.message_id)
             recent = (voice.recent if voice is not None
                       else tuple((*recent_messages, *durable_recent)[-12:]))
