@@ -155,6 +155,36 @@ open and clears private data when hidden. The endpoint accepts no path, ref
 or person from a browser. The bound owner and guest mode are checked again
 after the read. The project cards are private to the local owner dashboard.
 
+## Concurrent background work
+
+The service accepts `EVA_DELEGATED_WORK_CONCURRENCY` from 1 through 8.
+A missing setting retains the single-worker default. Choose a value that the
+provider and database can support. Waiting tasks stay in PostgreSQL. One idle
+worker checks for work, then hands off the queue check as soon as it has a claim.
+Every execution has its own identity, budget, cancellation watcher and result.
+A successful admission means queued. It does not establish a successful action.
+
+Independent requests can overlap. A private dashboard or Telegram message
+can also contain two to six separate research tasks. Eva can choose to split
+a clear numbered list such as the following.
+
+```text
+1. Onderzoek de levensduur van kurk.
+2. Vergelijk de isolatiewaarden van wol en glaswol.
+```
+
+The model must select the whole group. The service records one admission per
+item and validates it before admitting the next one. This route excludes shared
+writes and dependent steps. Select an individual job in **Mijn opdrachten**
+to stop or resume just that item.
+
+For a service on the owner computer, set worker variables
+`EVA_DELEGATED_WORK_HEALTH_HOST=127.0.0.1` and
+`EVA_DELEGATED_WORK_HEALTH_PORT` to an available local port. Point the core's
+`EVA_DELEGATED_WORK_HEALTH_URL` at that port with path `/health`.
+The response's `active_lanes` counts running worker loops, including idle ones.
+Use the separate work overview to see the number of open tasks.
+
 ## Reproduce the product build
 
 Run from the repository root with the existing locked development dependencies:

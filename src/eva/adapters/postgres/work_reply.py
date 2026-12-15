@@ -31,8 +31,10 @@ def _original_message(service, turn):
     history = timeline.events(threads[0])
     if not history or history[0].event_type != "TELEGRAM_INGRESS_ADMITTED":
         return None
-    message = history[0].payload["data"]
-    delivered = history[-1].payload["data"]
+    message = history[0].payload.get("data")
+    delivered = history[-1].payload.get("data")
+    if not isinstance(message, dict) or not isinstance(delivered, dict):
+        return None
     number, sender = message.get("message_id"), message.get("sender_id")
     if (history[-1].event_type != "TELEGRAM_REPLY_DELIVERED"
             or delivered.get("provider_message_id") != reference

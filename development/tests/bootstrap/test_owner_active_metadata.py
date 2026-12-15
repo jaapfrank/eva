@@ -1,11 +1,12 @@
 """Task context reads only bounded owner metadata, not delivery presentation."""
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace as NS
+from unittest.mock import create_autospec
 from uuid import uuid4
 
 import pytest
 
-from eva.adapters.postgres.delegated_work import DelegatedWorkConflict
+from eva.adapters.postgres.delegated_work import DelegatedWorkConflict, PostgresDelegatedWorkStore
 from eva.adapters.postgres.operational_timeline import external_timeline_scope
 from eva.application.conversation import ConversationTurn
 from eva.bootstrap.delegated_work_owner_service import DelegatedWorkOwnerService
@@ -27,7 +28,9 @@ def setup(jobs):
     def list_owned(**kwargs):
         reads.append(kwargs)
         return jobs[:kwargs["limit"]]
-    service.store = NS(list_owned=list_owned)
+    store = create_autospec(PostgresDelegatedWorkStore, instance=True)
+    store.list_owned.side_effect = list_owned
+    service.store = store
     service._delivery_status_loader = lambda _: pytest.fail("metadata must not load delivery status")
     service._view = lambda *a, **kw: pytest.fail("metadata must not build full task views")
     return service, turn, reads

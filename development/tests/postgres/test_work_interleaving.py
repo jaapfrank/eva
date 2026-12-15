@@ -57,7 +57,9 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
                 quote.message_id, quote.text, quote.occurred_at)))
 
     def command(turn):
-        return commands.handle(turn, principal_binding_id=binding).text
+        answer = commands.handle(turn, principal_binding_id=binding)
+        assert answer is not None
+        return answer.text
 
     def start_digital(turn):
         journal.admit(turn)
@@ -73,17 +75,21 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
         incoming = TelegramInboundMessage(update_id, chat, number, int(chat), NOW + timedelta(seconds=number),
                                           source.text)
         job = telegram.admit(incoming, principal_id=source.principal_id)
+        assert job is not None
         reply = TelegramCoreReply(source.conversation_id, source.message_id, acknowledgement.text,
                                   hashlib.sha256(acknowledgement.text.encode()).hexdigest())
         prepared = telegram.prepare_reply(job, reply, now=clock[0])
         claimed = telegram.claim_delivery(prepared, now=clock[0])
+        assert claimed is not None
         telegram.acknowledge_delivery(claimed, acknowledgement.message_id, now=clock[0])
 
     first = message(1, "Laat een onderzoeker de tuinkalender vergelijken")
     command(first)
     research = store.list_owned(**service._owner)[0].spec
     claim = store.claim_next(worker_id="worker:isolated", release=_release(research), now=NOW + timedelta(seconds=2))
+    assert claim is not None
     call = store.start_call(claim, now=NOW + timedelta(seconds=3))
+    assert call is not None
     assert runtime.respond(message(4, "Hoeveel is twee plus twee?")).text == "Vier."
     document = message(5, "Vergelijk de documenten")
     task = start_digital(document)
@@ -91,10 +97,10 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
     assert running.state == "call_started" and not running.stop_requested_at
     output = "De tuinkalender is bijgewerkt."
     finished = NOW + timedelta(seconds=6)
-    result = DelegatedWorkResult(contract="DelegatedWorkResult/v1", schema_version=1,
+    result = DelegatedWorkResult.model_validate(dict(contract="DelegatedWorkResult/v1", schema_version=1,
         work_id=research.work_id, call_id=call.call_id, output=output,
         output_sha256=hashlib.sha256(output.encode()).hexdigest(), spec_sha256=research.sha256,
-        usage=_usage().to_payload(), completed_at=finished.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        usage=_usage().to_payload(), completed_at=finished.strftime("%Y-%m-%dT%H:%M:%SZ")))
     store.record_success(call, result, now=finished)
     assert output in command(message(7, "Toon het resultaat van mijn onderzoek"))
     assert research.work_id in command(message(8, "Hoe staat mijn onderzoek ervoor?"))
@@ -138,6 +144,7 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
     context = PostgresDelegatedWorkActions(delegated_engine, service).active_context(followup)
     assert other in context[0] and sibling not in context[0]
     assert "reply_work_id" not in service.active_work_metadata(message(19, "Wat is het weer?"))
+    assert followup.reply_context is not None
     reverse = replace(followup, conversation_id="telegram:202", message_id="telegram:202:18",
                       reply_context=replace(followup.reply_context, source_ref="telegram:202:17"))
     assert service.active_work_metadata(reverse)["reply_work_id"] == sibling

@@ -73,6 +73,7 @@ def test_compact_first_request_offers_local_search_and_then_authorized_schema(hu
     turn = replace(_turn(), text="Geef me het overzicht van de openstaande GitHub issues van test/example.")
     call = model.generate(turn, _identity(), _memory(), (), available_actions=actions).action_call
     request = scripted.captures[0]
+    assert call is not None and request.instructions is not None
     assert discovery in request.offered_tool_names and discovery in request.instructions
     assert deferred in request.instructions and hidden not in request.instructions
     assert "manage_connected_services status" not in request.instructions
@@ -80,7 +81,7 @@ def test_compact_first_request_offers_local_search_and_then_authorized_schema(hu
     assert result["tools"][0]["name"] == deferred
     next_call = model.generate(turn, _identity(), _memory(), (), available_actions=actions,
                                completed_action=ConversationActionReceipt(call, result)).action_call
-    assert next_call.name == deferred  # A scripted call only, no GitHub connection.
+    assert next_call is not None and next_call.name == deferred  # A scripted call only, no GitHub connection.
 
 
 def _record(hub, cid, **overrides):

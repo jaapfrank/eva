@@ -1,12 +1,15 @@
 """Lookahead for the active turn must respect an explicit reply target."""
 from dataclasses import replace
-from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import pytest
 
 from eva.application.conversation import ConversationReplyContext
 from eva.application.memory_audience import MemoryAudience
-from eva.application.telegram_ingress import TelegramIngressWorker, TelegramPrincipalBinding, TelegramPrincipalBindings
+from eva.application.telegram_ingress import (
+    TelegramCorePort, TelegramIngressStorePort, TelegramIngressWorker, TelegramPrincipalBinding,
+    TelegramPrincipalBindings, TelegramProviderPort,
+)
 from tests.application.test_telegram_ingress import _message
 
 
@@ -18,10 +21,13 @@ def test_stop_while_the_owner_is_asking_something_else(target, expected):
         quote = ConversationReplyContext(f"telegram:101:{target}", "Oud bericht", "2026-08-24T11:00:00Z")
         stop = replace(stop, reply_context=quote)
     stopped = []
-    worker = TelegramIngressWorker(
-        SimpleNamespace(poll=lambda **kw: (stop,)),
-        SimpleNamespace(stop_pending=lambda message, **kw: stopped.append(message.message_id)),
-        SimpleNamespace(next_offset=lambda: 2),
+    provider = create_autospec(TelegramProviderPort, instance=True)
+    provider.poll.return_value = (stop,)
+    core = create_autospec(TelegramCorePort, instance=True)
+    core.stop_pending.side_effect = lambda message, **kw: stopped.append(message.message_id)
+    store = create_autospec(TelegramIngressStorePort, instance=True)
+    store.next_offset.return_value = 2
+    worker = TelegramIngressWorker(provider, core, store,
         TelegramPrincipalBindings((TelegramPrincipalBinding(101, "owner", ("101",)),)))
     worker._active_reply = current, "owner", MemoryAudience.private_person(principal_id="owner")
     worker._poll_pending_stop()
@@ -55,14 +61,18 @@ def test_hidden_quote_is_never_an_unqualified_stop(redaction):
         sent.append(text)
         return "telegram:101:504"
 
-    worker = TelegramIngressWorker(
-        SimpleNamespace(poll=lambda **kw: (message,), send_reply=send_reply),
-        SimpleNamespace(stop_pending=lambda *a, **kw: stopped.append(True),
-                        respond=lambda *a, **kw: pytest.fail("no untargeted stop")),
-        SimpleNamespace(next_offset=lambda: 1,
-            admit=lambda msg, **kw: TelegramIngressJob(msg, "owner", "admitted", 1),
-            prepare_reply=lambda job, reply, **kw: replace(job, reply=reply),
-            claim_delivery=lambda job, **kw: job, acknowledge_delivery=lambda *a, **kw: None),
+    provider = create_autospec(TelegramProviderPort, instance=True)
+    provider.poll.return_value = (message,)
+    provider.send_reply.side_effect = send_reply
+    core = create_autospec(TelegramCorePort, instance=True)
+    core.stop_pending.side_effect = lambda *a, **kw: stopped.append(True)
+    core.respond.side_effect = lambda *a, **kw: pytest.fail("no untargeted stop")
+    store = create_autospec(TelegramIngressStorePort, instance=True)
+    store.next_offset.return_value = 1
+    store.admit.side_effect = lambda msg, **kw: TelegramIngressJob(msg, "owner", "admitted", 1)
+    store.prepare_reply.side_effect = lambda job, reply, **kw: replace(job, reply=reply)
+    store.claim_delivery.side_effect = lambda job, **kw: job
+    worker = TelegramIngressWorker(provider, core, store,
         TelegramPrincipalBindings((TelegramPrincipalBinding(101, "owner", ("101",)),)))
     worker._active_reply = _message(2, 101), "owner", MemoryAudience.private_person(principal_id="owner")
     worker._poll_pending_stop()

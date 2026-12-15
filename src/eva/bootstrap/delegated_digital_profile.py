@@ -24,7 +24,7 @@ _SOURCES = (
     "bootstrap/delegated_digital_profile.py", "bootstrap/household_work_corrections.py",
     "bootstrap/background_research.py",
     "adapters/postgres/scheduled_work.py", "adapters/postgres/work_corrections.py",
-    "application/background_execution.py", "application/initiative_execution.py",
+    "application/background_execution.py", "application/independent_work.py", "application/initiative_execution.py",
     "application/free_will.py", "adapters/postgres/initiative_adoption.py",
     "adapters/postgres/initiative_execution.py", "bootstrap/native_initiative_work.py",
     "bootstrap/native_work_assets.py",

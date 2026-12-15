@@ -120,6 +120,9 @@ class DelegatedWorkOwnerService:
                  admission_time: datetime | None = None, search: dict | None = None,
                  revision: dict | None = None, prior_work_id: str | None = None,
                  corrected_stop_resume: bool = False) -> dict:
+        isolated_digital = operation == "independent_digital"
+        if isolated_digital:
+            operation = "digital"
         if not self.available_for(turn):
             raise DelegatedWorkConflict("delegated work requires its private owner scope")
         prior_research = None
@@ -353,6 +356,13 @@ class DelegatedWorkOwnerService:
                 "audience": {"kind": "private_person", "principal_id": turn.principal_id}},
                 "source_ingress_sha256": canonical_sha256(PostgresConversationJournal._ingress_data(turn))}
                 if operation == "digital" else {})
+            if isolated_digital:
+                from eva.application.independent_work import ISOLATED
+                if self.digital_profile is None or prior_work_id is not None:
+                    raise ValueError("independent work requires an active profile and no predecessor")
+                grant = self.digital_profile.grant()
+                digital_source["grant"] = grant.model_copy(update={
+                    "capability_ids": [name for name in grant.capability_ids if name in ISOLATED]})
             spec = builder(
                 **({"research": public.to_payload()} if operation == "research" else {}),
                 **digital_source,
@@ -576,26 +586,30 @@ class DelegatedWorkOwnerService:
                 continue
             if not ((source.principal_id == owner and (source.conversation_id == dashboard
                     or source.conversation_id.startswith("voice:"))) or
-                    (alias is not None and source.principal_id == alias and source.conversation_id == alias)):
+                    (alias is not None and source.principal_id in {owner, alias} and source.conversation_id == alias)):
                 continue
             if (parse_utc_timestamp(work.spec.created_at) <= now and work.updated_at <= now
                     and work.retention_until > now):
                 selected.append(work)
-        # Several resumes can describe the same original request. Prefer its latest
-        # generation while keeping older uncertain attempts visible as uncertainty.
+        # Sibling tasks share an ingress. Only resumes share an execution.
+        # Older work without an execution id keeps its original ingress grouping.
+        def lineage(work):
+            return work.spec.source_ingress_sha256, getattr(work.spec, "execution_id", None)
+
         grouped = {}
         for work in selected:
-            grouped.setdefault(work.spec.source_ingress_sha256, []).append(work)
-        selected = [max(group, key=lambda w: (w.spec.created_at, w.updated_at, w.spec.work_id))
+            grouped.setdefault(lineage(work), []).append(work)
+        selected = [max(group, key=lambda w: (getattr(w.spec, "generation", 1),
+                                             w.spec.created_at, w.updated_at, w.spec.work_id))
                     for group in grouped.values()]
         # Keep old unresolved/uncertain work, but do not turn an old completed
         # request into a standing demand at every hourly initiative review.
         selected = [w for w in selected if w.state not in {"succeeded", "verified", "stopped"}
                     or w.updated_at >= now - timedelta(hours=24)
                     or any(previous is not w and previous.state in {"call_started", "ambiguous"}
-                           for previous in grouped[w.spec.source_ingress_sha256])]
+                           for previous in grouped[lineage(w)])]
         selected.sort(key=lambda w: (w.state in {"admitted", "call_started"} and w.stop_requested_at is None,
-                                    alias is not None and w.spec.source.principal_id == alias,
+                                    alias is not None and w.spec.source.conversation_id == alias,
                                     w.spec.created_at, w.updated_at), reverse=True)
         from eva.application.work_context import work_context_metadata
         context = work_context_metadata(selected[:3], now)
@@ -603,8 +617,8 @@ class DelegatedWorkOwnerService:
             item.update(title=item["title"][:160], spec_sha256=work.spec.sha256,
                 source_ingress_sha256=work.spec.source_ingress_sha256,
                 source_conversation_kind=work.spec.source.conversation_id.split(":", 1)[0],
-                earlier_attempts=len(grouped[work.spec.source_ingress_sha256]) - 1,
-                earlier_uncertain_attempts=sum(1 for previous in grouped[work.spec.source_ingress_sha256]
+                earlier_attempts=len(grouped[lineage(work)]) - 1,
+                earlier_uncertain_attempts=sum(1 for previous in grouped[lineage(work)]
                     if previous is not work and previous.state in {"call_started", "ambiguous"}))
         self.store.validate_admission_authority(**self._owner)
         if self._private_bridge_principal_loader is not None and self._private_bridge_principal_loader() != alias:

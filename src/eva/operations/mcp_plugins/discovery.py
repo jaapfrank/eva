@@ -101,7 +101,7 @@ def search_tools(query):
     matches = []
     for tool in BUILTIN_TOOL_DEFINITIONS:
         name = tool["name"]
-        guide = TOOL_GUIDES_NL.get(name, tool["completion_guidance"])
+        guide = TOOL_GUIDES_NL.get(name) or str(tool["completion_guidance"])
         schema = tool["input_schema"]
         fields = schema["properties"]
         values = [value for field in fields.values() for value in field.get("enum", ())]

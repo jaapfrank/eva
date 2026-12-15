@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import UTC, datetime, timedelta
+from unittest.mock import create_autospec
 
 import pytest
 import sqlalchemy as sa
@@ -38,6 +39,8 @@ def test_contact_turns_continue_during_durable_call_and_stop_only_target(delegat
     class Actions(PostgresDelegatedWorkActions):
         def active_context(self, turn):
             return ()
+        def memory_query_hints(self, turn):
+            return ()
         def available_action_names(self, turn):
             return self.action_names if self.available_for(turn) else ()
         def continuation_action_names(self, turn):
@@ -72,8 +75,9 @@ def test_contact_turns_continue_during_durable_call_and_stop_only_target(delegat
     entered, release = Event(), Event()
     def worker():
         claim = store.claim_next(worker_id="worker:contact", release=_release(first.spec), now=NOW + timedelta(seconds=1))
-        assert claim.work_id == ids[0]
+        assert claim is not None and claim.work_id == ids[0]
         call = store.start_call(claim, now=NOW + timedelta(seconds=2))
+        assert call is not None
         entered.set()
         assert release.wait(15)
         return store.record_stopped(call, usage=_usage(), now=NOW + timedelta(seconds=8))
@@ -132,7 +136,10 @@ def test_owner_commands_and_tools_share_durable_resume_result_and_revocation(del
     actions = PostgresDelegatedWorkActions(delegated_engine, service)
     receipt = actions.execute(stop_turn, ConversationActionCall(
         "controlled-stop", "stop_delegated_work", {"work_id": work_id}))
-    stopped = receipt.output["operation_result"]["work"]
+    operation = receipt.output["operation_result"]
+    assert isinstance(operation, dict)
+    stopped = operation["work"]
+    assert isinstance(stopped, dict)
     assert receipt.output["status"] == "verified" and stopped["work_id"] == work_id
     assert stopped["state"] == "stopped" and stopped["call_id"] is None
     old = store.load(work_id, owner_principal_id=owner, principal_binding_id=binding)
@@ -147,8 +154,9 @@ def test_owner_commands_and_tools_share_durable_resume_result_and_revocation(del
     successor = store.load(successor_id, owner_principal_id=owner, principal_binding_id=binding)
     assert successor.spec.grant == old.spec.grant
     claim = store.claim_next(worker_id="worker:test", release=_release(successor.spec), now=NOW + timedelta(seconds=4))
-    assert claim.work_id == successor_id
+    assert claim is not None and claim.work_id == successor_id
     call = store.start_call(claim, now=NOW + timedelta(seconds=5))
+    assert call is not None
     at[0] = NOW + timedelta(seconds=6)
     stopping = service.execute("stop", _turn(label, owner, 6), work_id=successor_id, request_key="stop")
     assert stopping["work"]["state"] == "call_started" and stopping["work"]["stop_requested"]
@@ -168,15 +176,16 @@ def test_owner_commands_and_tools_share_durable_resume_result_and_revocation(del
     current_id = resumed_again["work"]["work_id"]
     current = store.load(current_id, owner_principal_id=owner, principal_binding_id=binding)
     claim = store.claim_next(worker_id="worker:restarted", release=_release(current.spec), now=NOW + timedelta(seconds=9))
-    assert claim.work_id == current_id
+    assert claim is not None and claim.work_id == current_id
     completed_call = store.start_call(claim, now=NOW + timedelta(seconds=10))
+    assert completed_call is not None
     output = "Goedemorgen, fijn dat je er bent."
-    result = DelegatedWorkResult(
+    result = DelegatedWorkResult.model_validate(dict(
         contract="DelegatedWorkResult/v1", schema_version=1, work_id=current_id,
         call_id=completed_call.call_id, output=output,
         output_sha256=hashlib.sha256(output.encode()).hexdigest(), spec_sha256=current.spec.sha256,
         usage=_usage().to_payload(), completed_at="2026-08-26T12:00:11Z",
-    )
+    ))
     store.record_success(completed_call, result, now=NOW + timedelta(seconds=11))
     fetched = service.execute("result", _turn(label, owner, 12), work_id=current_id, request_key="result")["work"]
     assert fetched["result"]["output"] == output
@@ -216,7 +225,9 @@ def test_expired_uncertain_attempt_is_retained_and_only_explicit_successor_can_r
     work_id = started["work"]["work_id"]
     work = store.load(work_id, owner_principal_id=owner, principal_binding_id=binding)
     claim = store.claim_next(worker_id="worker:lost", release=_release(work.spec), now=NOW + timedelta(seconds=1))
+    assert claim is not None
     call = store.start_call(claim, now=NOW + timedelta(seconds=2))
+    assert call is not None
     service.execute("stop", _turn(label, owner, 3), work_id=work_id, request_key="stop")
     old = store.load(work_id, owner_principal_id=owner, principal_binding_id=binding)
     assert old.state == "call_started" and old.usage is None and old.call_id == call.call_id
@@ -224,7 +235,7 @@ def test_expired_uncertain_attempt_is_retained_and_only_explicit_successor_can_r
     assert resumed["created"] and resumed["prior_outcome_unknown"]
     assert store.load(work_id, owner_principal_id=owner, principal_binding_id=binding) == old
     claim = store.claim_next(worker_id="worker:new", release=_release(work.spec), now=NOW + timedelta(seconds=302))
-    assert claim.work_id == resumed["work"]["work_id"] and claim.work_id != work_id
+    assert claim is not None and claim.work_id == resumed["work"]["work_id"] and claim.work_id != work_id
     assert store.claim_next(worker_id="worker:another", release=_release(work.spec), now=NOW + timedelta(seconds=303)) is None
     repeat = service.execute("resume", _turn(label, owner, 303), work_id=work_id, request_key="repeat")
     assert not repeat["created"] and repeat["work"]["work_id"] == claim.work_id
@@ -258,7 +269,11 @@ def test_legacy_stop_keeps_its_first_target_when_delivery_is_replayed(delegated_
     assert commands.handle(stop_turn, principal_binding_id=binding) is None
     restarted = PostgresDelegatedWorkActions(delegated_engine, service)
     stopped = restarted.pending(stop_turn)
-    assert stopped.call == call and stopped.output["operation_result"]["work"]["state"] == "stopped"
+    assert stopped is not None and stopped.call == call
+    operation = stopped.output["operation_result"]
+    assert isinstance(operation, dict)
+    selected = operation["work"]
+    assert isinstance(selected, dict) and selected["state"] == "stopped"
     assert restarted.execute(stop_turn, call) == stopped
     with pytest.raises(ConversationConflict, match="changed after admission"):
         restarted.execute(stop_turn, ConversationActionCall(
@@ -296,7 +311,7 @@ def test_configured_conversation_scope_can_differ_from_storage_authority(delegat
     worker_store = PostgresDelegatedWorkStore(delegated_engine, settings.scope)
     claim = worker_store.claim_next(worker_id=settings.worker_id, release=_release(stored.spec),
                                    now=NOW + timedelta(seconds=1))
-    assert claim.work_id == work["work_id"]
+    assert claim is not None and claim.work_id == work["work_id"]
     assert not service.available_for(_turn(label, owner, 1))
     assert not service.available_for(_turn("other-runtime", owner, 1))
     assert not service.available_for(_turn("runtime-namespace", _id(label, "stranger"), 1))
@@ -343,7 +358,12 @@ def test_trusted_private_bridge_alias_keeps_identity_and_rechecks_revocation(del
     assert not service.available_for(group)
     call = ConversationActionCall("alias-start", "start_delegated_work", {"task": "Bedenk drie ideeën"})
     receipt = actions.execute(turn, call)
-    work_id = receipt.output["operation_result"]["work"]["work_id"]
+    operation = receipt.output["operation_result"]
+    assert isinstance(operation, dict)
+    selected = operation["work"]
+    assert isinstance(selected, dict)
+    work_id = selected["work_id"]
+    assert isinstance(work_id, str)
     work = service.store.load(work_id, owner_principal_id=owner, principal_binding_id=binding)
     assert work.spec.owner_principal_id == str(owner)
     assert turn.principal_id == turn.audience.principal_id == "telegram:42"
@@ -353,7 +373,7 @@ def test_trusted_private_bridge_alias_keeps_identity_and_rechecks_revocation(del
     listed = service.execute("list", website_turn, request_key="website-list")
     assert [job["work_id"] for job in listed["jobs"]] == [work_id]
     website_status = service.execute("get", website_turn, work_id=work_id, request_key="website-get")
-    assert website_status["work"] == receipt.output["operation_result"]["work"]
+    assert website_status["work"] == selected
     stopped = service.execute("stop", website_turn, work_id=work_id, request_key="website-stop")
     assert stopped["work"]["state"] == "stopped"
     # Resuming from Telegram preserves its real ingress and creates one successor.
@@ -392,14 +412,15 @@ def test_trusted_private_bridge_alias_keeps_identity_and_rechecks_revocation(del
 
 
 def test_unreadable_bridge_binding_never_grants_alias_access():
-    from types import SimpleNamespace
     from eva.adapters.postgres.operational_timeline import external_timeline_scope
     owner = _id("unreadable", "principal")
     scope = external_timeline_scope("tenant:unreadable", "installation:unreadable", "scope")
     def unavailable():
         raise OSError("unavailable")
+    store = create_autospec(PostgresDelegatedWorkStore, instance=True)
+    store.scope = scope
     service = DelegatedWorkOwnerService(
-        SimpleNamespace(scope=scope, validate_admission_authority=lambda **_: None),
+        store,
         owner_principal_id=owner, principal_binding_id=_id("unreadable", "binding"),
         private_bridge_principal_loader=unavailable,
     )

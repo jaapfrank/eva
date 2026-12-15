@@ -203,7 +203,9 @@ jobs:
           # Each module uses its own disposable database for this migration cycle.
           EVA2_IN002_TEST_ADMIN_DSN="$EVA2_TEST_POSTGRES_DSN" .venv-ci/bin/python -m pytest -q \
             development/tests/postgres/test_scheduled_tool_nullability.py \
-            development/tests/postgres/test_work_interleaving.py
+            development/tests/postgres/test_work_interleaving.py \
+            development/tests/postgres/test_parallel_background_work.py \
+            development/tests/postgres/test_independent_work.py
 
       - name: Local conversation, work and recovery regressions
         env:
@@ -238,6 +240,12 @@ jobs:
             development/tests/bootstrap/test_delegated_research_composition.py \
             development/tests/bootstrap/test_delegated_work_commands.py \
             development/tests/bootstrap/test_owner_active_metadata.py \
+            development/tests/bootstrap/test_independent_initiative_context.py \
+            development/tests/bootstrap/test_parallel_worker_slots.py \
+            development/tests/bootstrap/test_delegated_work_service.py \
+            development/tests/bootstrap/test_worker_liveness.py \
+            development/tests/bootstrap/test_component_observations.py \
+            development/tests/application/test_background_execution.py \
             development/tests/application/test_telegram_targeted_stop.py \
             development/tests/application/test_family_projects.py \
             development/tests/application/test_family_life.py \

@@ -238,7 +238,11 @@ class PostgresDelegatedWorkActions:
         listing = (metadata(turn) if callable(metadata) else
                    self._service.execute("list", turn, request_key="active-context:" +
                        hashlib.sha256(turn.message_id.encode("utf-8")).hexdigest()))
+        if not isinstance(listing, dict):
+            raise ConversationConflict("delegated work metadata is malformed")
         reply_work_id = listing.get("reply_work_id")
+        if reply_work_id is not None and not isinstance(reply_work_id, str):
+            raise ConversationConflict("referenced work identity is malformed")
         active = [job for job in listing.get("jobs", ())
                   if job.get("state") in {"admitted", "call_started"}
                   and not job.get("stop_requested", False)]
@@ -530,6 +534,21 @@ class PostgresDelegatedWorkActions:
                     prompt="Het onderzoek is nog niet gestart. Herschrijf de openbare zoekvraag zonder privécontext, "
                            "sleutels, interne adressen of tijdstippen; schrijf datums met de maandnaam.",
                 ) from error
+        slot = None
+        from eva.application.independent_work import MARKER, ISOLATED, admitted, group_slot, independent_items
+        if operation == "digital" and str(call.arguments["task"]).strip().startswith(MARKER):
+            from eva.application.voice_context import current_voice_context
+            from eva.application.conversation import ConversationActionInputRejected
+            slot = group_slot(turn, call, step_index)
+            profile = getattr(self._service, "digital_profile", None)
+            if (current_voice_context() is not None or slot is None
+                    or not (ISOLATED - {"save_work_progress"}).intersection(getattr(profile, "capability_ids", ()))):
+                raise ConversationActionInputRejected(("task",), prompt="Controleer de volledige onafhankelijke lijst.")
+            if step_index:
+                previous = self.pending(turn, step_index=step_index - 1)
+                if (not previous or not admitted(previous)
+                        or previous.output.get("independent_slot") != {**slot, "index": step_index - 1}):
+                    raise ConversationConflict("independent work requires its preceding admission")
         thread_id = self._thread_id(turn, step_index)
         request = {"call_id": call.call_id, "name": call.name, "arguments": call.arguments}
         events = timeline.events(thread_id)
@@ -556,6 +575,8 @@ class PostgresDelegatedWorkActions:
         if events[-1].event_type == "DELEGATED_ACTION_COMPLETED":
             return ConversationActionReceipt(call, events[-1].payload["data"]["output"])
         service_argument = None if key is None else call.arguments[key]
+        if slot is not None:
+            service_argument = independent_items(turn)[step_index]
         if operation == "schedule_digital" and isinstance(service_argument, dict):
             # Strict tools encode unused optional fields as null. Preserve the
             # original durable call; normalize only the scheduler's input.
@@ -563,7 +584,7 @@ class PostgresDelegatedWorkActions:
                                 if value is not None or name not in {
                                     "run_at", "after_work_id", "after_schedule_id"}}
         result = search_result if search_result is not None else self._service.execute(
-            operation, turn, request_key=thread_id,
+            "independent_digital" if slot is not None else operation, turn, request_key=thread_id,
             **({} if key is None else {key: service_argument}),
             **({"feedback": call.arguments["feedback"]} if operation == "initiative_feedback" else {}),
             **({"prior_work_id": call.arguments["prior_work_id"]} if call.arguments.get("prior_work_id") is not None else {}),
@@ -572,6 +593,8 @@ class PostgresDelegatedWorkActions:
         if operation == "list":
             result = _model_work_overview(result)
         output = {"status": "verified", "operation_result": result}
+        if slot is not None:
+            output["independent_slot"] = slot
         work = result.get("work")
         # Expose model-written contact only after durable, still-active admission.
         # The publication guard rechecks current authority and concurrent stops.

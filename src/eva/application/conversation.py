@@ -583,6 +583,10 @@ class ConversationTurn:
 
     @property
     def grounded_text(self) -> str:
+        from eva.application.background_execution import independent_task
+        task = independent_task(self)
+        if task is not None:
+            return task
         context = []
         if self.observation_binding is not None:
             context.append(self.observation_binding.model_context)
@@ -1306,32 +1310,9 @@ class LivingConversation:
             from eva.application.skill_guidance import SKILL_GUIDANCE
             self_context = (*self_context, SKILL_GUIDANCE)
         if "start_digital_work" in available_names:
-            self_context = (*self_context,
-                "Use start_digital_work BEFORE discovery or partial execution for multi-step "
-                "external connector projects: complex multi-system comparison, saving files, deep configuration "
-                "analysis and learning new integrations. DO NOT use start_digital_work for "
-                "live smart-home reads/controls (temperatures, thermostats, sensors, weather, lights, scenes, "
-                "media players, toggling automations via control_or_read_smart_home), creating a single state "
-                "automation, Chromecast/HoloStage control (manage_holostage), wall/Atelier dashboards & webapps "
-                "(beheer_wandscherm, maak_en_publiceer_creatie), isolated Python skills & AIDE² self-evolution "
-                "(build_and_run_capability, beheer_eva_extensies, aide2_zelfontwikkeling_en_herstel), personal routes/briefings "
-                "(beheer_dagelijkse_automatiseringen), or factual public lookups "
-                "(search_public_info) — always run those foreground tools directly in this turn! For an open-ended "
-                "dashboard or app request where layout/focus is still unspecified (e.g. 'maak een nieuw dashboard'), "
-                "first ask 1-2 short design questions; once clear, build and publish it immediately. The worker has "
-                "its own authorized tools; do not infer "
-                "missing capability from the foreground catalog. Let it check access within the "
-                "existing mandate. Pass the full task and relevant authorized context; for learning "
-                "include the goal, application and retaining the method. For reuse, have it fetch "
-                "and apply the stored method rather than asking for it again. Text alone cannot "
-                "fulfil an explicit request to read sources, save or act. Confirm admission only; "
-                "remain available and use work_id for status/stop. If admission fails, state the "
-                "blocker without claiming execution. If the request combines work now with "
-                "a later dependent step, delegate only the current step and set acceptance_message to null. "
-                "Then use schedule_digital_work with the returned work_id as after_work_id and "
-                "the requested time. Keep scheduling in this conversation; workers cannot schedule "
-                "their own continuation. Confirm a future step only from its stored schedule receipt. "
-                "For ordinary work without follow-up planning, keep the immediate acceptance.")
+            from eva.application.independent_work import DIGITAL_WORK_GUIDANCE, group_guidance
+            extra = group_guidance(turn) if voice is None and not receipts else ()
+            self_context = (*self_context, *extra, DIGITAL_WORK_GUIDANCE)
         if "start_background_research" in available_names:
             self_context = (*self_context,
                 "Gebruik start_background_research alleen voor gevraagd uitgebreid openbaar onderzoek. "
@@ -1431,6 +1412,15 @@ class LivingConversation:
             # handles durable receipt replay, and never skips final authority.
             direct_reader = getattr(self._actions, "direct_voice_reply", None)
             guard_factory = getattr(self._actions, "reply_guard", None)
+            if (voice is None and receipts and receipts[0].call.name == "start_digital_work"
+                    and "independent_slot" in receipts[0].output):
+                from eva.application.independent_work import continue_group
+                text = continue_group(turn, receipts, self._actions, checkpoint)
+                reply_guard = guard_factory(turn, tuple(receipts)) if callable(guard_factory) else None
+                if reply_guard is None:
+                    raise ConversationConflict("independent admissions require a publication guard")
+                generated = ConversationModelResult(text, "eva:independent-admissions")
+                break
             if voice is not None and callable(direct_reader) and callable(guard_factory):
                 checkpoint()
                 direct = direct_reader(turn, tuple(receipts))

@@ -206,6 +206,7 @@ def test_draft_signal_is_bound_to_one_named_source(portfolio):
 
     red = signal(proposals[2])
     blue = signal(proposals[3])
+    assert red is not None and blue is not None
     assert red[1] != blue[1] and red[0] == blue[0]
     assert red[2]["item"] == blue[2]["item"] and not red[2]["is_execution_permission"]
     assert red[2]["project"]["project_id"] == "red" and blue[2]["project"]["project_id"] == "blue"

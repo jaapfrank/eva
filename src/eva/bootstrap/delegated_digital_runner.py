@@ -16,10 +16,7 @@ from eva.adapters.connectors.delegated_completion import (
     catalog_after_failed_read, completed_tool_evidence, recoverable_completion_context, recoverable_read_error,
     unresolved_state_read,
 )
-from eva.adapters.connectors.mcp_gateway import (
-    McpGatewayToolUnreachable,
-    McpGatewayUnavailable,
-)
+from eva.adapters.connectors.mcp_gateway import McpGatewayToolUnreachable, McpGatewayUnavailable
 from eva.adapters.model.contracts import (ConversationModelDeadlineExceeded, ConversationModelRateLimited,
     ConversationModelUsageError, ConversationModelUnavailable, ConversationModelInputBudgetExceeded)
 from eva.adapters.postgres.background_model_journal import BackgroundModelJournal
@@ -31,7 +28,7 @@ from eva.adapters.postgres.conversation_journal import PostgresConversationJourn
 from eva.adapters.postgres.delegated_work import DelegatedWorkCall, DelegatedWorkReleaseSelector
 from eva.adapters.postgres.operational_timeline import external_timeline_scope
 from eva.adapters.subagents.tool_free_child import ToolFreeChildOutcome
-from eva.application.background_execution import BackgroundExecutionScope, background_execution
+from eva.application.background_execution import BackgroundExecutionScope, background_execution, independent_task
 from eva.application.initiative_execution import initiative_execution
 from eva.application.cancellation import CancellationSignal, cancellation_scope
 from eva.application.conversation import ConversationActionReceipt, ConversationConflict, ConversationExecutionLimitReached, ConversationModelUsage, LivingConversation
@@ -128,7 +125,8 @@ class _TaskMemory:
                 or query.scope != self._scope
                 or query.query_purpose != "conversation_reply"):
             raise ConversationConflict("background memory query differs from its source")
-        text = query.query_text + "\nGebonden achtergrondopdracht: " + self._task
+        text = query.query_text.replace(source.text, independent_task(source) or source.text)
+        text += "\nGebonden achtergrondopdracht: " + self._task
         if self._latest_correction:
             text += "\nMeest recente bijsturing van de eigenaar: " + self._latest_correction
         return replace(query, query_text=text)
@@ -138,9 +136,7 @@ class _TaskMemory:
 
     def recall_for_presence_fast(self, query):
         recall = getattr(self._memory, "recall_for_presence_fast", None)
-        if not callable(recall):
-            recall = self._memory.recall_for_presence
-        return recall(self._query(query))
+        return (recall if callable(recall) else self._memory.recall_for_presence)(self._query(query))
 
 
 def _prior_model_timing_context(engine, source) -> tuple[str, ...]:
@@ -1041,9 +1037,12 @@ class DelegatedDigitalRunner:
                 # budgets. Never admit another task or retry an uncertain effect.
                 prompted_states = set()
                 final_check = False
+                from eva.application.independent_work import ISOLATED, independent_items
+                isolated = (type(spec) is DelegatedDigitalWorkSpec
+                            and set(spec.grant.capability_ids) <= ISOLATED and spec.task in independent_items(source))
                 with cancellation_scope(signal), background_execution(BackgroundExecutionScope(
                     source, spec.execution_id, dispatch_guard, remaining_model_output,
-                    remaining_model_time, validate_source=(
+                    remaining_model_time, independent_task=spec.task if isolated else None, validate_source=(
                         lambda current: self.source_loader.validate_current(spec, current))
                         if callable(getattr(self.source_loader, "validate_current", None))
                         and type(spec) is DelegatedDigitalWorkSpec else None)), (initiative_execution(native_guard)
