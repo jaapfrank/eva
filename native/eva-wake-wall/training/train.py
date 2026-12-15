@@ -4,8 +4,9 @@ import random
 from multiprocessing import Pool
 from pathlib import Path
 
-import numpy as np
-from scipy import fft, signal
+# Optional training packages belong to the separate offline environment in README.md.
+import numpy as np  # pyright: ignore[reportMissingImports]
+from scipy import fft, signal  # pyright: ignore[reportMissingImports]
 
 
 def filters():
@@ -55,14 +56,18 @@ def augment(task):
                     x[delay:] += (
                         dry[:-delay] * rng.uniform(-0.48, 0.48) * np.exp(-delay / 1500)
                     )
-                x = signal.lfilter(
-                    [1, rng.uniform(-0.75, 0.65)], [1, rng.uniform(-0.7, 0.3)], x
+                x = np.asarray(
+                    signal.lfilter(
+                        [1, rng.uniform(-0.75, 0.65)], [1, rng.uniform(-0.7, 0.3)], x
+                    )
                 )
                 x *= 0.15 / max(0.001, np.std(x))
                 if rng.random() < 0.28:
                     x = np.clip(x, -0.35, 0.35)
-                noise = signal.lfilter(
-                    [1], [1, -rng.uniform(0.1, 0.98)], rng.standard_normal(N)
+                noise = np.asarray(
+                    signal.lfilter(
+                        [1], [1, -rng.uniform(0.1, 0.98)], rng.standard_normal(N)
+                    )
                 )
                 x += noise * (10 ** rng.uniform(-3.7, -1.23) / np.std(noise))
                 # Early look while the speaker continues, or the complete wake.
@@ -78,7 +83,7 @@ def augment(task):
             )[:, ::320]
             * WINDOW
         )
-        lm = np.log(np.maximum(1e-10, (abs(fft.rfft(w, n=512)) ** 2) @ MEL))
+        lm = np.log(np.maximum(1e-10, (abs(np.asarray(fft.rfft(w, n=512))) ** 2) @ MEL))
         f = np.maximum(-2, (lm - lm.max(axis=(1, 2), keepdims=True)) / 5 + 1)
         feats.append(f.transpose(0, 2, 1))
     np.savez(
@@ -90,8 +95,8 @@ def augment(task):
 
 
 def train():
-    import torch
-    from torch import nn
+    import torch  # pyright: ignore[reportMissingImports]
+    from torch import nn  # pyright: ignore[reportMissingImports]
 
     torch.set_num_threads(4)
     torch.manual_seed(97)
@@ -164,11 +169,19 @@ def train():
                 best = score
                 pars = []
                 for i in (0, 4, 8, 12):
-                    conv = torch.nn.utils.fusion.fuse_conv_bn_eval(
-                        model[i], model[i + 1]
+                    layer, norm = model[i], model[i + 1]
+                    assert isinstance(layer, nn.Conv1d) and isinstance(
+                        norm, nn.BatchNorm1d
                     )
+                    conv = torch.nn.utils.fusion.fuse_conv_bn_eval(layer, norm)
+                    assert conv.bias is not None
                     pars.extend([conv.weight.numpy(), conv.bias.numpy()])
-                pars.extend([model[-1].weight.numpy(), model[-1].bias.numpy()])
+                output_layer = model[-1]
+                assert (
+                    isinstance(output_layer, nn.Linear)
+                    and output_layer.bias is not None
+                )
+                pars.extend([output_layer.weight.numpy(), output_layer.bias.numpy()])
                 packed = np.concatenate([p.ravel() for p in pars])
                 assert len(packed) == 25713 and np.all(np.isfinite(packed))
                 packed.astype("<f4").tofile("eva-wake-local.bin")

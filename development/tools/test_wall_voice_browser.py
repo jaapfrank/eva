@@ -2,8 +2,8 @@
 
 Replays a checked-in synthetic utterance across real peer connections. No
 household routes, model credentials, external peers or physical input are used.
-Set EVA_FIXTURE_WAKE_PCM to a synthetic "Hé Eva, hoe laat is het?" utterance
-(raw 16 kHz mono signed PCM16 LE) to exercise the actual display worker too.
+The local display test uses the synthetic "Hé Eva, hoe laat is het?" fixture.
+EVA_FIXTURE_WAKE_PCM may override it with synthetic 16 kHz mono signed PCM16 LE.
 """
 
 from __future__ import annotations
@@ -56,6 +56,7 @@ window.fetch=async (input,params)=>{
     const {offer_sdp}=JSON.parse(params.body), pc=new Original({iceServers:[]}), ctx=new AudioContext(), out=ctx.createMediaStreamDestination();
     const bytes=Uint8Array.from(atob(window.fixtureSpeech), byte=>byte.charCodeAt(0));
     const reply=await ctx.decodeAudioData(bytes.buffer);
+    if (fake.receiveOpening) fake.receiveOpening(pc,ctx,out,reply);
     if (fake.emptyTranscript) {
       pc.ontrack=({track})=>{
         const src=ctx.createMediaStreamSource(new MediaStream([track]));
@@ -103,7 +104,7 @@ window.fetch=async (input,params)=>{
     if(pc.iceGatheringState!=='complete'){
       await new Promise(resolve=>{pc.addEventListener('icegatheringstatechange',()=>{if(pc.iceGatheringState==='complete')resolve()});});
     }
-    return new Response(JSON.stringify({answer_sdp:pc.localDescription.sdp,backend:window.EvaDisplayNative?'chatgpt_codex_webrtc':'fixture',protocol:'codex_v3',session_id:'fixture-'+n}),{status:200});
+    return new Response(JSON.stringify({answer_sdp:pc.localDescription.sdp,backend:fake.backend || (window.EvaDisplayNative?'chatgpt_codex_webrtc':'fixture'),protocol:'codex_v3',session_id:'fixture-'+n}),{status:200});
   }
   return originalFetch(input,params);
 };
@@ -152,8 +153,8 @@ if __name__ == '__main__':
     with sync_playwright() as pw:
         with pw.chromium.launch(executable_path=os.environ.get('EVA_FIXTURE_CHROMIUM'), args=['--no-sandbox','--disable-dev-shm-usage','--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--autoplay-policy=no-user-gesture-required']) as b:
             from wall_local_wake_fixture import verify_display_wake
-            wake_pcm = os.environ.get("EVA_FIXTURE_WAKE_PCM")
-            verify_display_wake(b, Path(wake_pcm) if wake_pcm else None, clip_bytes, injection)
+            wake_pcm = os.environ.get("EVA_FIXTURE_WAKE_PCM") or repo / "native/eva-wake-wall/synthetic-hey-eva.pcm"
+            verify_display_wake(b, Path(wake_pcm), clip_bytes, injection)
             def local(route):
                 path=route.request.url.split('127.0.0.1:8765',1)[-1]
                 if path=='/wand':
@@ -351,7 +352,7 @@ if __name__ == '__main__':
                 assert data[0]==1+int(cold) and len(data[1])==1 and data[1][0]>7500
                 assert data[2]==['hoe laat is het'] and not errors
 
-            # UniFi must keep one input open, with no audio replay or secondary peer.
+            # A non-Codex backend still receives its opening as text and reuses the same microphone.
             page=b.new_page()
             errors=[]
             page.on("pageerror", lambda e: errors.append(str(e)))
@@ -366,6 +367,7 @@ if __name__ == '__main__':
                 fake.ended=false; osc.onended=()=>{fake.ended=true;};
                 osc.start(); osc.stop(ctx.currentTime+seconds);
               };
+              fake.backend='fixture';
               fake.blocks=[]; fake.processors=0; fake.other=0; fake.handoffs=0;
               const create=AudioContext.prototype.createScriptProcessor;
               AudioContext.prototype.createScriptProcessor=function(...args){
@@ -409,13 +411,15 @@ if __name__ == '__main__':
             assert result[:5]==[1,2,1,0,True] and result[7]==1 and not errors,(result,errors)
             assert result[5]==['zet de lichten in de woonkamer uit','hoe laat is het'],result
             assert len(result[6])==2 and 72500<result[6][0]<83500 and result[6][1]>23000,result
-            print('UniFi direct wake and tap',result,flush=True)
-            # Reproduce an accepted wake followed by a 2.68 s clip and an empty STT reply.
-            page.evaluate("fake.emptyTranscript=true;fake.swaps=0;fake.voicedTicks=0;fake.burst(2.38)")
+            print('UniFi text fallback wake and tap',result,flush=True)
+            # A tap with empty STT must retain the existing single RTP fallback.
+            page.evaluate("fake.backend=null;fake.emptyTranscript=true;fake.swaps=0;fake.voicedTicks=0")
+            page.locator('#eva-orb-btn').click()
+            page.evaluate("fake.burst(2.38)")
             page.wait_for_function("fake.swaps===2 && fake.lastTrack.enabled",timeout=9000)
             page.wait_for_timeout(250)
-            result=page.evaluate("[fake.mics,fake.offers,fake.processors,fake.other,fake.prompts.length,fake.voicedTicks,fake.handoffs]")
-            assert result[:5]==[1,3,1,0,2] and 75<result[5]<145 and result[6]==2 and not errors,(result,errors)
+            result=page.evaluate("[fake.mics,fake.offers,fake.processors,fake.other,fake.prompts.length,fake.voicedTicks,fake.handoffs,fake.blocks.length]")
+            assert result[:5]==[1,3,1,0,2] and 75<result[5]<145 and result[6:]==[1,3] and not errors,(result,errors)
             print('UniFi empty transcript, one verified audio opening and live mic',result,flush=True)
             page.evaluate('clearInterval(fake.meter);wallFixture.stop()')
             page.close()

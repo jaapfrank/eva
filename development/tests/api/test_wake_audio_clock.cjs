@@ -744,11 +744,16 @@ test('wall health contains no transcript, server addresses or raw RTC records', 
     {type:'inbound-rtp',kind:'audio',packetsReceived:40,packetsLost:3,jitter:.021,concealedSamples:400,ssrc:17},
     {type:'local-candidate',address:'private'},
   ]};
-  const watch=window.evaWatchWallCall({pc,ready:true,providerStarted:true,userBuf:'private'});
+  const session={pc,ready:true,providerStarted:true,userBuf:'private',postWakeCap:{localWake:true}};
+  const watch=window.evaWatchWallCall(session);
+  session.postWakeCap=null;
+  session.openingSent=true;
   now=4200;
   await watch.sample();
   const stats=watch.finish('channel');
   assert.equal(stats.duration_ms,4200);
+  assert.equal(stats.local_wake,true);
+  assert.equal(stats.opening_sent,true);
   assert.equal(stats.lost,3);
   assert.equal(stats.jitter_ms,21);
   assert.doesNotMatch(JSON.stringify(stats),/private|ssrc/);
@@ -891,3 +896,56 @@ for (const mode of ['negative','stale','rejected','closed']) {
     if (mode!=='closed') f.close();
   });
 }
+
+test('local display streams once at peer readiness and keeps the end without posting a transcript', async () => {
+  const f=await wallDetector(), io=openingAudio(true);
+  f.ready();
+  f.feed(50,0);
+  f.feed(46,.10);
+  await f.answer(true);
+  assert.equal(f.openings.length,1);
+  const cap=f.openings[0];
+  assert.equal(cap.localWake,true);
+  f.feed(14,.20);
+  const flushed=()=>new Promise(resolve=>setImmediate(resolve));
+  const result=cap.forward(io.sender,io.mic,io.ctx,f.signal.signal);
+  await flushed();
+  assert.equal(io.buffers.length,1,'must not wait for a pause before forwarding');
+  assert.equal(io.buffers[0].length,(4+46+14)*320);
+  assert.equal(io.buffers[0][4*320],3276/32768);
+  assert.equal(io.buffers[0][50*320],6553/32768);
+  f.feed(20,.15);
+  f.feed(5,.002);
+  f.feed(15,0);
+  io.finish();
+  await flushed();
+  assert.equal(io.buffers[1].length,28*320);
+  assert.equal(io.buffers[1][0],4915/32768);
+  assert.equal(io.buffers[1][24*320],65/32768);
+  f.feed(12,0);
+  io.finish();
+  assert.equal(await result,true);
+  assert.deepEqual(io.swaps,[io.tx,io.mic]);
+  assert.equal(io.stopped,1);
+  assert.deepEqual(f.calls.map(c=>c.url.split('/').pop()),['local-wake']);
+  f.close();
+});
+
+test('local wake suppresses speculative STT through a slow dial and rejects an overlong buffer', async () => {
+  const f=await wallDetector(), io=openingAudio();
+  f.ready();
+  f.feed(50,0);
+  f.feed(46,.10);
+  f.feed(16,0);
+  await f.answer(true);
+  f.feed(12,.1);
+  f.feed(16,0);
+  assert.equal(f.calls.length,1);
+  f.feed(1000,.10);
+  f.feed(20,0);
+  await assert.rejects(f.openings[0].forward(io.sender,io.mic,io.ctx,f.signal.signal), /incomplete/);
+  assert.deepEqual(io.swaps,[]);
+  assert.equal(io.buffers.length,0);
+  assert.equal(f.calls.length,1);
+  f.close();
+});

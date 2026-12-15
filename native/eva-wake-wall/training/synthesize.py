@@ -5,10 +5,11 @@ import random
 from multiprocessing import Pool
 from pathlib import Path
 
-import numpy as np
-import onnxruntime as ort
-from piper_tts import PiperConfig, PiperVoice, SynthesisConfig
-from scipy.signal import resample_poly
+# Optional training packages belong to the separate offline environment in README.md.
+import numpy as np  # pyright: ignore[reportMissingImports]
+import onnxruntime as ort  # pyright: ignore[reportMissingImports]
+from piper_tts import PiperConfig, PiperVoice, SynthesisConfig  # pyright: ignore[reportMissingImports]
+from scipy.signal import resample_poly  # pyright: ignore[reportMissingImports]
 
 VOICES = (
     "nl_NL-pim",

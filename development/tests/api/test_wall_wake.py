@@ -130,3 +130,11 @@ def test_dry_run_does_not_read_biometrics_or_warm_workers(display):
     assert client.post(LOCAL, json=_clip(6400)).json() == {"ok": True}
     service._observe_speaker_pcm_if_valid.assert_not_called()
     assert not service._realtime_hub.mock_calls
+
+
+def test_wall_local_handoff_status_only_accepts_boolean_flags():
+    from eva.adapters.api.appliance_wizard import _wall_call_health
+
+    status = {"reason": "idle", "local_wake": True, "opening_sent": False}
+    assert _wall_call_health(status) == "reason=idle local_wake=1 opening_sent=0"
+    assert _wall_call_health(dict(status, opening_sent="private", local_wake=1)) == "reason=idle"

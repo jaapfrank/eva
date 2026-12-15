@@ -2090,6 +2090,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             const sent = await sess.postWakeCap.forward(sess.sender, mic,
               sharedWake ? wakeCtx : sess.speakerMon?.captureContext, sess.connectAbort.signal);
             if (wallLiveSession !== sess || dc.readyState !== 'open') return;
+            sess.openingSent = sent;
             mic.enabled = true;
             sess.ready = true;
             sess.initialPrompt = '';
@@ -2410,7 +2411,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         return;
       }
       sess.sessionId = data.session_id || null;
-      sess.audioOpening = !displayCall && data.backend === 'chatgpt_codex_webrtc';
+      sess.audioOpening = data.backend === 'chatgpt_codex_webrtc' &&
+        (!displayCall || (wokenByVoice && sess.postWakeCap?.localWake === true));
       sess.protocol = (data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc') ? 'codex_v3' : 'openai_realtime';
       sess.sessionUpdate = data.session_update || null;
       await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });

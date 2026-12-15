@@ -26,14 +26,14 @@ def _opening_fit(expected: bytes, received: bytes) -> float:
     norm = math.hypot(*a) * math.hypot(*b)
     assert norm > 0, "Empty synthetic speech or silent opening"
 
-    def audible_span(envelope):
+    def active(envelope):
         threshold = max(envelope) * 0.04
         voiced = [i for i, x in enumerate(envelope) if x >= threshold]
-        return voiced[-1] - voiced[0]
+        return envelope[voiced[0] : voiced[-1] + 1]
 
-    assert abs(audible_span(a) - audible_span(b)) <= 8, (
-        "Opening trimmed or extended by over 80 ms"
-    )
+    # The remote peer hears a muted track while signaling completes.
+    a, b = active(a), active(b)
+    assert abs(len(a) - len(b)) <= 8, "Opening trimmed or extended by over 80 ms"
     return max(
         sum(x * y for x, y in zip(a[max(0, -d) :], b[max(0, d) :])) / norm
         for d in range(-50, 51)
@@ -52,7 +52,42 @@ navigator.mediaDevices.getUserMedia = async () => {
 const send = window.fetch;
 window.fetch = (url, opts) => {
     if (String(url).endsWith('/local-wake')) fake.wakeMs = Math.round(performance.now()-fake.startMs);
+    if (String(url).endsWith('/webrtc')) fake.offerClient = JSON.parse(opts.body).client_id;
     return send(url, opts);
+};
+// Inspect what a second, real WebRTC peer decodes, independently of the sender.
+fake.capture = (peer, ctx, out, reply) => {
+    fake.reply = () => {
+        const source = ctx.createBufferSource();
+        source.buffer = reply;
+        source.connect(out);
+        fake.replies.push(performance.now());
+        source.start();
+    };
+    peer.ontrack = async ({track}) => {
+        const input = new AudioContext({sampleRate:16000});
+        const mic = input.createMediaStreamSource(new MediaStream([track]));
+        const meter = input.createScriptProcessor(512, 1, 1);
+        const chunks = [];
+        meter.onaudioprocess = ({inputBuffer}) => {
+            const pcm = Int16Array.from(inputBuffer.getChannelData(0), x => Math.max(-32768, Math.min(32767, x * 32768)));
+            if (fake.firstUplinkMs === undefined && pcm.some(x=>Math.abs(x)>600)) {
+                fake.firstUplinkMs = Math.round(performance.now()-fake.startMs);
+            }
+            chunks.push(String.fromCharCode(...new Uint8Array(pcm.buffer)));
+        };
+        fake.drain = () => btoa(chunks.splice(0).join(''));
+        mic.connect(meter);
+        meter.connect(input.destination);
+        await input.resume();
+    };
+};
+const replaceTrack = RTCRtpSender.prototype.replaceTrack;
+fake.swaps = [];
+RTCRtpSender.prototype.replaceTrack = async function(track) {
+    fake.original ??= this.track;
+    fake.swaps.push({restored:track===fake.original, muted:!fake.original.enabled});
+    return replaceTrack.call(this,track);
 };
 fake.play = async b64 => {
     await fixtureCtx.resume();
@@ -77,16 +112,14 @@ fake.play = async b64 => {
 """
 
 
-def verify_display_wake(
-    browser, pcm_path: Path | None, reply: bytes, loopback: str
-) -> None:
+def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) -> None:
     origin = "http://127.0.0.1:8765"
     assets = {
         "/internal/v1/appliance/static/eva-wake-local.js": "application/javascript",
         "/internal/v1/appliance/static/eva-wake-local.wasm": "application/wasm",
         "/internal/v1/appliance/static/eva-wake-local.bin": "application/octet-stream",
     }
-    served, calls, openings, handoffs, errors = [], [], [], [], []
+    served, calls, handoffs, errors = [], [], [], []
     with TemporaryDirectory() as tmp, _paired_client(_service(Path(tmp))) as wizard:
         tapping = False
 
@@ -138,11 +171,14 @@ def verify_display_wake(
                 return route.fulfill(status=response.status_code, json=response.json())
             if path.endswith("/stt"):
                 calls.append("stt")
-                openings.append(request.post_data_json)
-                transcript = (
-                    "Hé Eva, hoe laat is het?" if handoffs else "hoe laat is het?"
+                if not tapping:
+                    errors.append(
+                        "Local wake must not invoke a second speech recognizer"
+                    )
+                    return route.abort()
+                return route.fulfill(
+                    json={"ok": True, "transcript": "hoe laat is het?"}
                 )
-                return route.fulfill(json={"ok": True, "transcript": transcript})
             if path.endswith("/voice-check") and (tapping or handoffs):
                 return route.fulfill(json={"ok": True, "known": False})
             if b"audio_pcm_b64" in (request.post_data_buffer or b""):
@@ -185,7 +221,6 @@ def verify_display_wake(
         page.close()
         tapping = False
         calls.clear()
-        openings.clear()
 
         page = open_wall()
         page.wait_for_function(
@@ -205,37 +240,74 @@ def verify_display_wake(
             "UniFi local worker, no idle upload and manual fallback verified",
             flush=True,
         )
-        if pcm_path is None:
-            page.close()
-            return
         pcm = pcm_path.read_bytes()
         assert len(pcm) % 2 == 0 and 16000 <= len(pcm) <= 160000
-        result = page.evaluate(
-            """async pcm => {
-            const heard = monitorReply(11000);
+        # Exercise both a ready peer while the question is ongoing, and a delayed
+        # session.started that must not trigger speculative STT before signaling ends.
+        for delay in (0, 1600):
+            if delay:
+                page = open_wall()
+                page.wait_for_function(
+                    "() => document.getElementById('eva-voice-status').textContent.includes('luistert op dit scherm')",
+                    timeout=7000,
+                )
+            _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors)
+            page.close()
+            calls.clear()
+            handoffs.clear()
+
+
+def _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors):
+    page.evaluate(
+        """async ({pcm, delay}) => {
+            fake.delay = delay;
+            fake.receiveOpening = fake.capture;
             await fake.play(pcm);
-            const audio = await heard;
-            return {audio, wakeMs:fake.wakeMs, prompts:fake.prompts, offers:fake.offers, mics:fake.mics};
         }""",
-            base64.b64encode(pcm).decode("ascii"),
-        )
-        page.close()
-        assert calls == ["handoff", "stt"] and not errors, (calls, errors)
-        assert (
-            result["prompts"] == ["hoe laat is het?"]
-            and result["offers"] == result["mics"] == 1
-        ), result
-        assert handoffs[0]["client_id"] == openings[0]["client_id"]
-        opening = base64.b64decode(openings[0]["audio_pcm_b64"], validate=True)
-        assert opening.startswith(
-            base64.b64decode(handoffs[0]["audio_pcm_b64"], validate=True)
-        )
-        fit = _opening_fit(pcm, opening)
-        assert fit >= 0.9, ("Opening lost or duplicated speech", fit)
-        print(
-            "UniFi local wake and uninterrupted opening",
-            result,
-            "envelope fit",
-            round(fit, 3),
-            flush=True,
-        )
+        {"pcm": base64.b64encode(pcm).decode("ascii"), "delay": delay},
+    )
+    page.wait_for_function(
+        "() => fake.swaps.length === 2 && fake.original.enabled && fake.drain",
+        timeout=9000,
+    )
+    # Wait until the remote side has the final consonants, including WebRTC jitter.
+    page.wait_for_timeout(450)
+    opening = base64.b64decode(page.evaluate("fake.drain()"), validate=True)
+    fit = _opening_fit(pcm, opening)
+    assert fit >= 0.9, ("Opening lost or duplicated over RTP", fit)
+    assert calls == ["handoff"] and not errors, (calls, errors)
+    assert handoffs[0]["client_id"] == page.evaluate("fake.offerClient")
+    # The fixture peer answers only after receiving the complete question.
+    audio = page.evaluate("""async () => {
+        const heard = monitorReply();
+        fake.reply();
+        return await heard;
+    }""")
+    # A different second sound must cross the original live track without another offer.
+    page.evaluate("fake.play(null)")
+    page.wait_for_timeout(350)
+    live = base64.b64decode(page.evaluate("fake.drain()"), validate=True)
+    assert sum(x > 300 for x in _envelope(live)) >= 80, (
+        "Restored live microphone was silent"
+    )
+    result = page.evaluate("""() => ({
+        wakeMs:fake.wakeMs, firstUplinkMs:fake.firstUplinkMs, prompts:fake.prompts, swaps:fake.swaps,
+        offers:fake.offers, mics:fake.mics, sameTrack:fake.original.readyState==='live'
+    })""")
+    assert calls == ["handoff"] and not errors, (calls, errors)
+    assert result["swaps"] == [
+        {"restored": False, "muted": True},
+        {"restored": True, "muted": True},
+    ], result
+    assert result["sameTrack"] and result["prompts"] == [], result
+    assert result["offers"] == result["mics"] == 1, result
+    assert (result["firstUplinkMs"] < len(pcm) / 32) == (delay == 0), result
+    print(
+        f"UniFi local wake and uninterrupted RTP, peer delay {delay} ms",
+        result,
+        "envelope fit",
+        round(fit, 3),
+        "reply",
+        audio,
+        flush=True,
+    )

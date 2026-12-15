@@ -1428,7 +1428,7 @@ def _wall_call_health(value: object) -> str:
     fields = [f"reason={value['reason']}"]
     if value.get("peer") in ("new", "connecting", "connected", "disconnected", "failed", "closed"):
         fields.append(f"peer={value['peer']}")
-    for key in ("ready", "provider", "opening", "input", "waiting", "answer"):
+    for key in ("ready", "provider", "opening", "input", "waiting", "answer", "local_wake", "opening_sent"):
         if type(value.get(key)) is bool:
             fields.append(f"{key}={int(value[key])}")
     for key in ("duration_ms", "received", "sent", "lost", "up_lost", "concealed", "jitter_ms"):

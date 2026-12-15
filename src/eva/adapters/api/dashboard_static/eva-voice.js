@@ -378,6 +378,7 @@
       try {
         if (local) {
           if (await local.check(clip.speech) && !controller.signal.aborted && valid(clip)) {
+            clip.tail.localWake = true;
             clip.tail.prefix = true;
             clip.tail.prepend(clip.speech);
             opts.trigger('', clip.tail);
@@ -514,10 +515,12 @@
         if (!stopped && !finishing) opening = frames;
       },
       prepare(clientId, signal, prefix) {
-        direct = {clientId, signal, prefix, original:opening};
+        // The local wake is an audio turn. Never race it with a speculative transcript.
+        // A non-audio backend can still request text explicitly via finish().
+        direct = {clientId, signal, prefix, original:opening, localWake:this.localWake === true};
         if (!prefix) opening = []; // Full wake-check already returned the spoken request.
         if (prefix && opening.length) voiced += opening.length;
-        if (!overflow && voiced >= 5 && quiet >= 15) decode(clientId, signal);
+        if (!direct.localWake && !overflow && voiced >= 5 && quiet >= 15) decode(clientId, signal);
       },
       push(frame, rms, tailFloor = 0.016) {
         if (stopped) return;
@@ -537,7 +540,7 @@
         if (rms > tailFloor) { voiced++; quiet = 0; }
         else quiet++;
         if (resolveEnd && quiet >= 15) settle();
-        else if (direct && !finishing && quiet === 15 && voiced >= 5)
+        else if (direct && !direct.localWake && !finishing && quiet === 15 && voiced >= 5)
           decode(direct.clientId, direct.signal);
       },
       abort,
@@ -545,8 +548,10 @@
         if (finishing || stopped || signal.aborted) throw new Error('cancelled');
         finishing = true;
         forwarding = true;
+        const localWake = Boolean(direct?.localWake);
         let dest;
         try {
+          if (overflow) throw new Error('incomplete');
           if (!opening.length && !voiced) return false;
           if (!ctx || !sender?.replaceTrack || mic.enabled) throw new Error('no muted sender');
           if (ctx.state === 'suspended') await ctx.resume();
@@ -557,12 +562,18 @@
           // Keep capturing corrections while the buffered question catches up.
           let sent = 0;
           while (!stopped && !signal.aborted) {
-            if (voiced && quiet < 15) await waitForPause();
+            // Once the peer is ready, start the actual question even if the
+            // speaker is still talking. Keep recording while the buffer drains.
+            if (!localWake && voiced && quiet < 15) await waitForPause();
             if (stopped || signal.aborted) break;
             // A sub-100ms spike after the complete opening has crossed RTP
             // cannot be a new command. Hand the original track back once.
             if (voiced && voiced < 5 && (!sent || !direct)) break;
-            const frames = voiced && voiced < 5 ? [] : opening.concat(chunks.slice(0, chunks.length - quiet));
+            // Keep a short release after the last voiced frame. Dropping every
+            // below-threshold frame can cut the final consonant off the question.
+            const trim = localWake ? Math.max(0, quiet - 8) : quiet;
+            const frames = (sent && !voiced) || (voiced && voiced < 5 && !localWake)
+              ? [] : opening.concat(chunks.slice(0, chunks.length - trim));
             if (!frames.length) {
               await sender.replaceTrack(mic);
               return sent > 0;
@@ -570,7 +581,7 @@
             opening = [];
             chunks.length = voiced = quiet = 0;
             sent += frames.length;
-            if (sent > limit()) break;
+            if (!localWake && sent > limit()) break;
             await playOpening(ctx, dest, frames, signal);
           }
           throw new Error('incomplete');
@@ -1129,6 +1140,7 @@
   // Only counters and fixed status codes leave the device, on the existing stop request.
   window.evaWatchWallCall = function (sess) {
     const started = Date.now(), pc = sess.pc;
+    const localWake = sess.postWakeCap?.localWake === true;
     let sampling = false, finished = false, last = started, metrics = {};
     return {
       async sample() {
@@ -1156,6 +1168,7 @@
         return {...metrics, reason, duration_ms:Date.now()-started, ready:Boolean(sess.ready),
           provider:Boolean(sess.providerStarted), opening:Boolean(sess.postWakeCap),
           input:Boolean(sess.userSpeaking), waiting:Boolean(sess.awaitingAssistantReply),
+          local_wake:localWake, opening_sent:Boolean(sess.openingSent),
           answer:Boolean(sess.hasAssistantSpoken), peer:pc.connectionState};
       }
     };

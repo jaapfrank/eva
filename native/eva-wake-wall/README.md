@@ -3,8 +3,12 @@
 The UniFi WebView runs the Rust classifier in one dedicated worker. It shares the
 wall microphone's 16 kHz clock. The worker downloads two same-origin assets at
 startup, then scores speech windows in memory. It has no WebAssembly imports.
-Only an accepted start hands the original opening to the paired service. The
-speaker check does not authorize actions. A stopped worker leaves tap-to-talk
+Only an accepted start sends a bounded clip to the paired speaker check.
+A local wake on the Codex WebRTC route forwards the original question on
+the existing muted sender as soon as the peer is ready. It bypasses speculative
+transcription and speakable text. The microphone takes over when the buffer
+drains. Only state flags and counters enter the closing diagnostic.
+The speaker check does not authorize actions. A stopped worker leaves tap-to-talk
 available and retries loading after 15 seconds. The usual live session and
 transcription still need the existing service and connectivity.
 
@@ -78,10 +82,11 @@ is restricted to “Hé Eva”. Other forms of address counted as outside the ta
 | Ordinary speech starts | 0/280 | 0/280 |
 | Audio requests for wake recognition | 1,014 | 0 |
 
-All 85 recognized openings contained the first 400 ms from the aligned question
-start, including all 76 recognized continuous requests. The two voices scored
+At the handover boundary, all 85 accepted buffers contained the first 400 ms
+from the aligned question start, including all 76 continuous requests. The two voices scored
 35/50 and 50/50. The 15 missed openings remain a limitation. Five other names
 triggered the local classifier. A separate Chromium test checks Web Audio,
-worker loading, one microphone, a simulated transcript and a loopback WebRTC
-peer. Neither test measures the physical device, real voices, long-term false
+worker loading, one microphone and an isolated receiving WebRTC peer. It checks
+the actual received waveform at 0 and 1,600 ms setup delay, verifies that no
+transcript or text prompt was sent, then tests the restored live microphone. Neither test measures the physical device, real voices, long-term false
 starts, or actual answer latency.
