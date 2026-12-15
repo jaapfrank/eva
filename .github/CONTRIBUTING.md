@@ -1,27 +1,17 @@
-# Samenwerken aan Eva2 met GitHub Issues, Branches & CI
+# Samenwerken aan Eva
 
-Deze werkafspraak zorgt ervoor dat **meerdere chats / laptops** veilig tegelijk problemen kunnen oplossen zonder dubbel werk of elkaars wijzigingen te overschrijven. Ze sluit direct aan op [AGENTS.md](../AGENTS.md).
+Begin bij [het ontwikkelplan](https://github.com/jaapfrank/eva/issues/194) en de [open issues](https://github.com/jaapfrank/eva/issues?q=is%3Aissue%20is%3Aopen). Deelnemers met toegang gebruiken ook [Project 1](https://github.com/users/jaapfrank/projects/1). Houd de afspraken in [AGENTS.md](../AGENTS.md) aan. Het [productwerkbord](../development/design/product/execution-workboard-v1.json) bewaart de oorspronkelijke doelen en acceptatiecriteria.
 
-## 1. Eén bron voor open taken en ideeën
-- **Issues:** https://github.com/jaapfrank/eva/issues
-- **Milestones:** https://github.com/jaapfrank/eva/milestones
-- **Kanban-bord (`Eva2 · Werkbord`):** https://github.com/users/jaapfrank/projects/1
+## Een taak oppakken
 
-## 2. Spelregels vóór je code aanpast
-1. **Haal eerst de laatste stand op:** `git fetch origin` en bekijk open issues + open PR's (`gh issue list`, `gh pr list`).
-2. **Claim een issue vóór je begint:**
-   - Voeg het label `in-progress` + jouw chatlabel (`agent-laptop-jaap` of `agent-dev-chat`) toe aan het issue **én** zet de kolom op het Kanban-bord (`Eva2 · Werkbord`, Project `#1`) direct op **`In Progress`** (en na merge/sluiten op **`Done`**, of bij heropenen terug naar **`Todo`**/`In Progress`).
-   - Plaats een korte comment met welke bestanden je verwacht te raken.
-   - Pak nooit een issue op dat al `in-progress` heeft of waarvan de bestanden overlappen met een andere actieve PR.
-3. **Werk altijd op een eigen branch** vanaf `origin/main`, bijv.:
-   - `fix/issue-6-will-shadow-burn`
-   - `feat/issue-4-wyoming-stt`
-4. **Open een Pull Request naar `main`:**
-   - Zet `Fixes #<nummer>` in de PR-beschrijving zodat GitHub het issue automatisch sluit na merge.
-   - Vervang het label `in-progress` door `klaar-voor-review` zodra de PR staat.
-   - Wacht tot **Eva2 CI** groen is (syntax, kritieke Ruff-check op gewijzigde bestanden, secret-guard en snelle unit/API-tests).
-5. **Live installeren op WSL (`/opt/eva2`) — één tegelijk:**
-   - Pas ná merge naar `main` (en na controle dat er geen actieve beoordeling/taak loopt) wordt de live installatie bijgewerkt en geverifieerd.
+1. Zoek de gebruikersvraag in open issues en PR’s. Vul een bestaande taak aan als dezelfde uitkomst al is beschreven.
+2. Beschrijf één waarneembare uitkomst per issue. Kies één prioriteit en vermeld de relevante koppeling of functie. Een fout krijgt `bug`, een uitbreiding `enhancement`.
+3. Stem de geraakte bestanden af en werk vanaf de actuele `main` op een eigen branch. Zet een actieve taak op `In Progress` en gebruik `in-progress` met het passende teamlabel (`agent-laptop-jaap` of `agent-dev-chat`). Laat een taak zonder actieve uitvoering op `Todo`.
+4. Open een concept-PR en verwijs met `#nummer` naar het issue. Gebruik `Fixes #nummer` alleen als alle criteria zijn gehaald en samenvoegen het werk werkelijk afrondt. Houd openstaande praktijkproeven zichtbaar.
+5. Voeg verwacht en werkelijk resultaat toe, inclusief een foutgeval. Controleer de [CI](workflows/ci.yml) en gebruik `klaar-voor-review` zodra de wijziging beoordeeld kan worden. Sluit een taak met het bewijs en zet de kaart op `Done`.
 
-## 3. Privacy (altijd verplicht)
-Nooit geheimen, API-keys, wachtwoorden, privégesprekken, familienamen, Telegram-ID's of privé-LAN-IP's plaatsen in issues, PR's, commits of documentatie.
+## Publiceren en installeren
+
+Gebruik fictieve invoer. Houd sleutels, koppelcodes, beelden van personen, privégesprekken, namen en netwerkadressen buiten GitHub.
+
+Een geslaagde test, installatie en beoordeling door de gebruiker zijn aparte stappen. Volg bij installatie de afspraken voor de gedeelde kern in [AGENTS.md](../AGENTS.md). Controleer eerst of er nog gesprekken, beoordelingen of taken lopen.

@@ -1,44 +1,66 @@
-# Eva2 — Belichaamde, Privacy-Eerste Open-Source AI voor Thuis, Gezin & Dagelijks Werk
+# Eva | Een digitale huisgenoot op je eigen server
 
-**Eva2** is een zelfgehost, meerpersoons AI-platform dat verder gaat dan een losse chat- of CLI-agent. Waar klassieke open-source agents ontworpen zijn als één tekstbot voor één individuele gebruiker, combineert Eva2 **echte tweerichtingsspraak, een interactieve 3D Stage, een scherm-onafhankelijk Gezins- & Wandbord (`/wand`), Telegram (`aiogram` v3) en een eigen live e-mailinbox (`AgentMail`)** met **strikte meerpersoons-privacy, een pre-LLM AES-256-GCM kluis (`/kluis`), ultrasnelle Rust edge-bewakers (`2 MB` RAM) en een formeel in Lean 4 bewezen beleidskern**.
+**Eva kan een gesprek onthouden, een opdracht uitvoeren en later met het resultaat terugkomen.** Je praat met haar via de browser, een wandscherm of Telegram. Dezelfde installatie kan een privégesprek voeren en een gedeeld gezinsbord tonen. Wie er meedoet bepaalt welke informatie Eva mag gebruiken.
 
-Eva2 draait op eigen beheer (Windows 10/11 via een 1-klik WSL2-installer, Linux of Docker), werkt met **elk type scherm** (telefoon, laptop, willekeurige tablet/monitor of helemaal zonder scherm), laat je in de Instellingen vrij kiezen uit **15+ cloud- én lokale AI-providers (waaronder Ollama)**, en koppelt modulair met externe systemen via het **Model Context Protocol (FastMCP)**.
+[Installeren](#installeren) · [Architectuur](#architectuur) · [Zelfverbetering](#hoe-eva-verbeteringen-test) · [Ontwikkelplan](https://github.com/jaapfrank/eva/issues/194) · [Tests en builds](https://github.com/jaapfrank/eva/actions/workflows/ci.yml)
 
----
+## Wat gebeurt er na ‘Eva, doe de lampen in de woonkamer uit’?
 
-## Waarin onderscheidt Eva2 zich? (Vergelijking met Hermes Agent & OpenClaw)
+Stel dat Home Assistant drie lampen in de woonkamer kent. Twee gaan uit. De derde reageert niet. Wat kan Eva dan met zekerheid vertellen?
 
-Open-source agent-frameworks zoals **Hermes Agent (`NousResearch/hermes-agent`)** en **OpenClaw** zijn sterke single-user CLI- en chat-agents. Eva2 deelt dezelfde open-source filosofie (zelfgehost, model-onafhankelijk, MCP-tools en zelflerende `SKILL.md`-vaardigheden), maar lost zes fundamentele beperkingen van tekst-only single-user agents op:
+1. **Wie vraagt het?** De gesprekskern bepaalt voor wie de beurt bedoeld is en welke handelingen voor die persoon en dit scherm zijn toegestaan. Een gedeeld scherm heeft andere toegang dan een privégesprek.
+2. **Welke lampen?** De [Home Assistant-koppeling](src/eva/adapters/connectors/home_assistant.py) koppelt het verzoek aan concrete apparaten. Voor de groep legt Eva de gekozen apparaten en de verwachte toestand `off` vast.
+3. **Is het gelukt?** Na de opdracht leest de koppeling de toestand van de lampen parallel terug. Als één lamp nog `on` meldt, krijgt de groep de uitkomst `conflict`. De waargenomen toestand per lamp blijft beschikbaar.
+4. **Wat als de verbinding wegvalt?** De [uitvoeringslogica](src/eva/application/orchestration.py) bewaart voorbereiding, aanroep en controle als aparte stappen. Bij herstel kan Eva eerst de actuele toestand opvragen. Dat verkleint de kans dat ze een al uitgevoerde handeling herhaalt.
 
-| Dimensie | Hermes Agent (`NousResearch`) | OpenClaw | **Eva2** |
-| :--- | :--- | :--- | :--- |
-| **Meerpersoons & Gezinsprivacy** | ❌ 1 gebruiker, 1 plat geheugen (`MEMORY.md`) | ❌ 1 gebruiker per agent-instantie | ✅ **Gescheiden rollen & `MemoryAudience`** (`eigenaar`, `gezinslid`, `huishouden`, `gast`), 1-scan cryptografische QR-uitnodiging (`/welkom/{token}`), bronherkomst + 1-klik **vergeet/corrigeer-recht** en actief **visite-schild (`guest_mode`)** |
-| **Eigen Beeld, Wandscherm & Live Spraak** | ❌ Geen eigen scherm of realtime spraak-UI (leunt op externe chat-apps) | ⚠️ Web-control UI + externe chat-apps, geen wandscherm/avatar | ✅ **Eva Pocket PWA (`/`), 3D Stage, aanpasbaar Gezinsbord (`/wand`) voor élk tablet/scherm**, wake-word (`"Hey Eva"`), full-duplex WebRTC-spraak & lokale Wyoming/satelliet-speakers |
-| **Geheimen & Wachtwoordbeveiliging** | ⚠️ API-keys in `.env` / `~/.hermes/config.yaml` | ⚠️ Lokale config / host-credentials | ✅ **Pre-LLM AES-256-GCM Kluis (`/kluis`)** — wachtwoorden voor gekoppelde diensten (SSH, SMB, IMAP/SMTP, API's) blijven versleuteld **buiten het taalmodel om** |
-| **Formele Veiligheids- & Kostengrenzen** | ❌ Python runtime-checks & prompt-instructies | ❌ Runtime-checks zonder formeel bewijs | ✅ **Wiskundig bewezen Lean 4-beleidskern** (`eva-policy-lean`, `0` `sorry`/`axiom`) + **native Rust edge-daemons** (`eva-edge-rs`, `~2 MB` RSS) voor eigenaar-toegang en token-leasing |
-| **Idempotente Acties (Geen Dubbele Effecten)** | ⚠️ Tool-retries bij timeout kunnen acties dubbel uitvoeren | ⚠️ Standaard retry-gedrag | ✅ **Cryptografische PostgreSQL Claims & Receipts** — een externe actie wordt vóór uitvoering geclaimd en bij onzekere netwerkstatus nooit blind herhaald |
-| **Geheugen & Taalbegrip** | Platte Markdown + FTS sessie-zoekfunctie | Sessie-geheugen + workspace-bestanden | ✅ **PostgreSQL event-journals + open-source Hindsight geheugenbank** op meertalige Nederlandse embeddings (`intfloat/multilingual-e5-small`), droomconsolidatie & `SKILL.md`-procedures |
-| **Kanalen Zonder Telefoonnummer-Gedoe** | 20+ chat-connectors (nodig als UI) | WhatsApp / Discord / Slack / Telegram | ✅ **Eigen Web/Mobiele PWA, `/wand`-kiosk, Telegram (`aiogram` v3) én eigen live e-mailadres via `AgentMail`** — direct klaar zonder extra SIM-kaart |
-| **Model- & Systeemvrijheid** | ✅ OpenRouter, Claude, OpenAI, lokaal | ✅ Claude, Gemini, OpenAI, Ollama | ✅ **15+ providers in Instellingen** (Claude, Gemini, OpenAI, OpenRouter, Mistral, DeepSeek, Groq én sleutelvrij lokaal via **Ollama / LM Studio**); smart home en schermen zijn **100% optioneel** |
+De [uitvoeringstests](development/tests/application/test_orchestration.py) laten zien wat er gebeurt bij vertraagd bewijs, een afwijkende toestand en een herstart tussen twee stappen. De lampen zijn één voorbeeld. Dezelfde manier van controleren is bruikbaar voor andere diensten met een terugleesbare uitkomst.
 
-> **Transparante ontwikkelstatus:** Alle bovenstaande onderdelen zitten daadwerkelijk in deze repository en worden bij elke wijziging getoetst door GitHub Actions CI (`pyright`, `ruff`, `pytest`, Rust `cargo test` en Lean 4 `lake build`). Actieve vervolgstappen — zoals 1-klik import van externe community `mcp.json`-servers en `agentskills.io`-pakketten (`#106`), het doorvoeren van de modelkeuze uit Instellingen naar alle achtergrondtaken (`#105`), verdere consolidatie van het setup- en kernvlak (`#100`) en de geünificeerde proactieve `EvaHeartbeat` (`#101`–`#102`) — worden live bijgehouden in **[GitHub Issues](https://github.com/jaapfrank/eva/issues)**.
+## Architectuur
 
----
+```mermaid
+flowchart TD
+    A["Eva Pocket · gezinsbord · Telegram"] --> B["Identiteit, publiek en rechten"]
+    B --> C["Living Core · gesprek en taakverdeling"]
+    C <--> D["Taalmodel"]
+    C <--> E["Hindsight · herinneringen"]
+    C --> F["Directe actie of achtergrondtaak"]
+    F <--> G["MCP en dienstkoppelingen"]
+    F --> H["Controle van het resultaat"]
+    C <--> I[("PostgreSQL")]
+    H --> I
+    H --> C
+```
 
-## Kernmogelijkheden van Eva2
+[Living Core](src/eva/bootstrap/runtime.py) brengt de onderdelen samen. De [Python-kern](pyproject.toml) gebruikt **FastAPI** voor de API, **PydanticAI** voor de modelintegratie en **SQLAlchemy** met **Alembic** voor PostgreSQL. De database bewaart de geschiedenis van gesprekken en handelingen. Het gekozen taalmodel helpt de vraag te begrijpen en een volgende stap te kiezen. De uitvoerder controleert welke acties beschikbaar zijn.
 
-1. **Out-of-the-Box Kennismaking in 3 Stappen**
-   Na installatie open je Eva in de browser en stel je zonder handmatig configureren van YAML-bestanden of gebruikers-ID's haar **stem en persoonlijkheid**, je **gewenste AI-model** (cloud of lokaal) en optionele koppelingen (zoals Telegram, `AgentMail` of een smart-home-systeem) in.
-2. **Meerpersoons Huishouden, Stemherkenning & Visite-Schild**
-   Elk gezins- of teamlid krijgt via een eenmalige, tijdgebonden QR-/uitnodigingslink een eigen afgeschermde identiteit. Eva herkent sprekers lokaal aan hun stemprofiel, houdt privégesprekken (`private_person`) strikt gescheiden van gedeelde kamerschermen (`household`), en schermt bij gasten of `guest_mode` automatisch persoonlijke informatie af.
-3. **Één Eva op Elk Scherm (óf Zonder Scherm)**
-   - **Eva Pocket & 3D Stage (`/`):** Installeerbare mobiele en desktop Progressive Web App voor handsfree praten, chatten en beheer.
-   - **Aanpasbaar Gezinsbord (`/wand`):** Responsieve kiosk-weergave (agenda, taken, boodschappen, notities, timers, weer en optionele huisbediening) voor élke iPad, Android-tablet, touchscreen-monitor of wanddisplay — live aanpasbaar via aanraking én met je stem (*"Eva, zet de boodschappenlijst links"*).
-   - **Telegram & `AgentMail`:** Volledig asynchroon bereikbaar onderweg via `aiogram` v3 (met strikte allowlist/koppelcode; vreemden kosten `0` tokens) en een eigen `@agentmail.to`-inbox.
-4. **Veilige Automatisering, MCP-Plugins & Gecontroleerde Zelfverbetering (`AIDE²`)**
-   Eva beschikt over een ingebouwde **FastMCP (`mcp 2.3.0`)** integratiehub voor o.a. web-onderzoek, headless browser-acties, documentverwerking, gezinsbordbeheer en versleutelde `/kluis`-protocollen. Nieuwe of verbeterde code-onderdelen mogen nooit zichzelf ongecontroleerd rechten geven: `AIDE²` vereist geïsoleerde kandidaat-toetsing en automatische healthcheck-verificatie.
+### Eén huishouden, verschillende gesprekken
 
----
+Met Eva Pocket kun je op je telefoon een privégesprek voeren. Op het [gezinsbord](src/eva/adapters/api/wall_family_board.js) deel je bijvoorbeeld een kalender of boodschappenlijst. Een privéafspraak heeft een eigen publiek. [MemoryAudience](src/eva/application/memory_audience.py) beschrijft voor wie informatie bestemd is. De [persoonskoppeling](src/eva/bootstrap/person_directory_bridge.py) verbindt iemands identiteit met de gebruikte kanalen.
+
+Eva bewaart twee soorten informatie die elk een andere vraag beantwoorden.
+
+| Vraag | Waar Eva kijkt |
+| --- | --- |
+| ‘Waar hadden we het vorige week over?’ | [Hindsight](src/eva/adapters/projection/hindsight.py) haalt relevante herinneringen op uit de daarvoor beschikbare gesprekken. De koppeling houdt rekening met de bron en het toegestane publiek. |
+| ‘Heb je die opdracht uitgevoerd?’ | [PostgreSQL](src/eva/adapters/postgres/operational_timeline.py) bewaart per stap gebeurtenissen, controlepunten en uitkomsten. De [voortgang van achtergrondwerk](src/eva/adapters/postgres/background_work_progress.py) en [privéterugmelding](src/eva/adapters/postgres/private_work_return.py) hebben een eigen registratie. |
+
+### Wanneer Eva zelf iets oppakt
+
+Een aanleiding kan een eerder gesprek, een openstaand doel of een verandering in huis zijn. De [initiatiefmodule](src/eva/application/free_will.py) weegt de context en kan ook kiezen om stil te blijven. Voor [zelfstandig achtergrondwerk](src/eva/bootstrap/native_initiative_work.py) bepaalt het ingestelde mandaat wat Eva mag doen. Voor aflevering tellen onder andere ontvanger en rustige uren mee. [Bekijk de proeven met uitgestelde bezorging](development/tests/bootstrap/test_initiative_quiet_delivery.py).
+
+### Spraak en lokale verwerking
+
+De [3D-browserinterface](src/eva/adapters/api/immersive_stage_html.py) gebruikt WebRTC voor live audio. Op een ander apparaat heb je een geschikte browser, microfoontoegang en een beveiligde verbinding nodig. De gekozen spraakdienst bepaalt waar de audio verder wordt verwerkt.
+
+- **Rust** verzorgt onder andere [wekwoordverwerking en Wyoming-audio voor satellieten](native/eva-edge-rs/src) en [signaalbewerking](native/eva-native-rs/src/lib.rs). De bibliotheek normaliseert 16 kHz mono-audio, berekent een spectrum en vergelijkt kenmerken van stemmen.
+- **ONNX** maakt [lokale gezichtsvergelijking op de CPU](src/eva/operations/local_arcface_onnx.py) mogelijk bij een ingestelde camera en passende modellen. Herkenning blijft afhankelijk van onder meer beeldkwaliteit en beschikbare profielen.
+- **Lean 4** bevat [formele bewijzen voor afzonderlijke beleidsregels](native/eva-policy-lean/EvaPolicy.lean), bijvoorbeeld over gasttoegang, gescheiden privégeheugen, achtergrondbudget en de overstap naar een betaalde aanbieder. Voor de aansluiting van die regels op de draaiende software zijn ook integratietests nodig.
+
+### Een nieuwe dienst of vaardigheid aansluiten
+
+Met het **Model Context Protocol (MCP)** kan Eva de functies van een [geregistreerde dienst](src/eva/providers/mcp_registration.py) opvragen. Je kunt toegang pauzeren of intrekken. Voor specifieke diensten bestaan ook eigen koppelingen, zoals [AgentMail](src/eva/providers/agentmail.py) en [Home Assistant](src/eva/providers/home_assistant.py). Voor aanmeldgegevens is er een [met AES-256-GCM versleutelde kluis](src/eva/application/home_proprioception.py). Gebruik de daarvoor bestemde invoer buiten het gesprek.
+
+Een [`SKILL.md`-pakket](src/eva/application/skill_packages.py) beschrijft een herbruikbare werkwijze. Eva controleert het pakket en geeft het door aan de [bestaande uitvoerder](src/eva/application/skill_package_execution.py). De rechten van de opdracht blijven gelden.
 
 ### Hoe Eva een ontbrekende vaardigheid leert
 
@@ -48,37 +70,39 @@ AIDE² vergelijkt een voorstel met de bestaande versie. Voor een nieuwe autonome
 
 De [praktijkproeven met fictieve gegevens](development/tests/application/test_skill_lifecycle.py) laten zien hoe een verkeerde berekening wordt gecorrigeerd en hoe Eva dezelfde tool na een herstart combineert met een bijgewerkte openbare bron. De proeven sturen de modelkeuzes aan. Ze testen de uitvoering en de controles, en geven geen slaagpercentage voor vrije gesprekken.
 
-## Snelstart & Installatie
+## Hoe Eva verbeteringen test
 
-### Windows 10 / Windows 11 (1-Klik Installer)
-Dubbelklik in de hoofdmap op **`Installeer-Eva-Op-Nieuwe-Laptop.cmd`**. Het script (`deploy/appliance/install-eva-wsl.ps1`) regelt automatisch:
-- Inrichten van **WSL2 + Ubuntu 24.04** met `vmIdleTimeout=-1` en `mirrored` thuisnetwerk-bereikbaarheid,
-- Installeren van Docker, PostgreSQL, de Hindsight geheugenservice (`multilingual-e5-small`), Python 3.12 en de native Rust edge-services,
-- Openen van de lokale onboarding in je browser.
+Met [AIDE²](src/eva/operations/aide2_engine.py) kan Eva een incident koppelen aan een hypothese, verschillende oplossingen bijhouden en de uitslagen van proeven vergelijken. In de zoekboom legt Eva per kandidaat de hypothese, de voorgaande poging en de gemeten score vast. Zo kun je nagaan waarom een volgende versie is geprobeerd.
 
-Handige hulpcommando's in de hoofdmap:
-- `Update-Eva.cmd` — haalt de nieuwste versie op en draait de live gezondheidscontrole (`check_live_eva_reality.py`),
-- `Zoek-Eva.cmd` — vindt direct het actuele adres van Eva op het lokale netwerk,
-- `Stop-Eva.cmd` — stopt de achtergrondomgeving netjes.
+Voor een [voorstel om de kerncode te wijzigen](src/eva/operations/aide2_pr_proposal.py) gebruikt Eva een aparte Git-werkmap. Daar controleert ze onder meer de geraakte bestanden, Python-syntaxis, gevoelige gegevens en tests. Het resultaat kan lokaal ter beoordeling worden opgeslagen of als concept-PR worden aangeboden.
 
-### Linux (Ubuntu / Debian)
-```bash
-sudo bash deploy/appliance/firstboot-install-eva.sh
-```
+**De volgende stap is aantonen wat daarvan in het dagelijks gebruik terechtkomt.** [Ontwikkelversie #356](https://github.com/jaapfrank/eva/pull/356) bevat onder andere het opnieuw beoordelen van eerdere uitkomsten, onderhoud van vaardigheden en verdergaan na een gecontroleerde leesactie. De [open taken](https://github.com/jaapfrank/eva/issues?q=is%3Aissue%20is%3Aopen) houden bij wat nog in de praktijk moet worden bewezen.
 
----
+## Installeren
 
-## De bestaande modelprovider aan Docker koppelen
+Kies één route. Voor gesprekken heb je naast de installatie een werkende modelverbinding en geheugenservice nodig. De [modelinstellingen](src/eva/operations/model_provider_settings.py) bevatten opties voor lokale modellen via Ollama en externe aanbieders zoals OpenAI en Google Gemini. Ondersteuning verschilt per functie. Bij gebruik van een externe dienst kunnen gegevens de eigen server verlaten en kunnen kosten gelden.
+
+| Omgeving | Eerste stap |
+| --- | --- |
+| Windows 11 met WSL2 | Gebruik de volledige projectmap van `main` en start [Installeer-Eva-Op-Nieuwe-Laptop.cmd](Installeer-Eva-Op-Nieuwe-Laptop.cmd). Als Windows om een herstart vraagt, voer het script daarna opnieuw uit. |
+| Ubuntu 24.04 LTS met systemd | Bekijk het [installatiescript](deploy/appliance/firstboot-install-eva.sh) en voer in de hoofdmap van een nieuwe installatie `sudo bash deploy/appliance/firstboot-install-eva.sh` uit. Het script richt systeemdiensten in. |
+| Docker Compose v2 | Volg de [Compose-handleiding](deploy/appliance/README.md#docker-compose-naast-windowswsl-en-linux-100). Zorg voor een bereikbare Hindsight-service en afzonderlijke modeltoegang. |
+
+Open de koppelpagina die de installer toont. Op de lokale Windows-host is dat doorgaans `http://127.0.0.1:8765/pair`. Via `/beheer` stel je Eva in. Via `/wand` open je het gezinsbord. Test eerst een gesprek en daarna een leesopdracht bij een aangesloten dienst.
+
+<details>
+<summary>Docker Compose · modeltoegang, proefupdate en herstel</summary>
+
+### De bestaande modelprovider aan Docker koppelen
 
 Zonder provider blijft het installatiescherm beschikbaar, maar meldt Core terecht
 dat het nog niet gereed is. Stel voor Hindsight `EVA_COMPOSE_HINDSIGHT_URL` in
-op het adres dat vanuit de container bereikbaar is (`127.0.0.1` is de container
-zelf). Gebruik voor Core de bestaande, door Eva gepubliceerde Codex-modellease.
+op het adres dat vanuit de container bereikbaar is. Daar verwijst `127.0.0.1` naar de container zelf. Gebruik voor Core de bestaande, door Eva gepubliceerde Codex-modellease.
 
 De hieronder gekozen **aparte map** bevat alleen de actuele
 `EvaModelAccessLease/v1`-projectie `auth.json`. Koppel niet de hele
-`.codex`-map of een loginbestand met een refresh token. De map moet de
-Core-leesgroep (GID 65532) toegang geven; het leasebestand moet binnen
+`.codex`-map of een loginbestand met een vernieuwingstoken. De map moet de
+Core-leesgroep (GID 65532) toegang geven. Het leasebestand moet binnen
 de container UID 1000, GID 65532 en rechten `0640` hebben. De bestaande
 lease-uitgever blijft verantwoordelijk voor geldigheid en rotatie.
 
@@ -88,108 +112,48 @@ export EVA_COMPOSE_MODEL_LEASE_DIR='/absoluut/pad/naar/eva-model-lease'
 docker compose -f compose.yaml -f compose.model.yaml up -d
 ```
 
-Alleen Core krijgt een leesbare koppeling naar deze map; de Wizard krijgt het
+Alleen Core krijgt een leesbare koppeling naar deze map. De Wizard krijgt het
 modeltoken niet. Een mapkoppeling laat Core de vernieuwde lease na een atomaire
-vervanging zien. De optie koopt geen abonnement of API-credits. Controleer
-gereedheid én probeer een echt gesprek: gereedheid controleert de database,
-Hindsight en de geldigheid van de lease, niet of het model een antwoord levert.
+vervanging zien. De optie koopt geen abonnement of API-credits. De gereedheidscontrole toetst de database, Hindsight en de geldigheid van de lease. Probeer daarna een echt gesprek.
 
-## Een Docker-update oefenen vóór installatie
+### Een Docker-update oefenen vóór installatie
 
-Op een Docker-host met Compose v2 en twee vertrouwde, lokaal beschikbare Eva-images:
+Gebruik op een Docker-host met Compose v2 twee vertrouwde, lokaal beschikbare Eva-images. Stel `HUIDIG_IMAGE_ID` en `NIEUW_IMAGE_ID` in op hun volledige `sha256`-ID’s.
 
 ```bash
-python3 development/tools/rehearse_compose_update.py sha256:<huidig-image-id> sha256:<kandidaat-id>
+python3 development/tools/rehearse_compose_update.py "$HUIDIG_IMAGE_ID" "$NIEUW_IMAGE_ID"
 ```
 
-Gebruik de volledige image-ID's uit `docker image inspect`. De proef maakt een
-apart tijdelijk project zonder hostpoorten, productiedata of providerkoppelingen.
+De proef maakt een apart tijdelijk project zonder hostpoorten, productiedata of providerkoppelingen.
 Het start de referentie, beproeft de kandidaat met dezelfde proefdatabase en
 herstelt bij een fout de exacte referentie. Bij een gewijzigde schema- of
 inrichtingscode weigert deze runtimeproef. Exitcode 0 betekent geslaagde
-proef, 1 betekent geweigerde kandidaat met gecontroleerd herstel, 2 betekent
-geblokkeerde of niet-verifieerbare proef. Dit voert **geen live update of
-productierollback** uit. Ook een geslaagde proef bewijst niets over echte providers.
+proef. Code 1 betekent geweigerde kandidaat met gecontroleerd herstel en 2 betekent
+geblokkeerde of niet-verifieerbare proef. De proef laat de productie-installatie ongemoeid. Ook een geslaagde proef bewijst niets over echte providers.
 
-## Een bestaande Docker-installatie bijwerken met terugval
+### Een bestaande Docker-installatie bijwerken met terugval
 
-Voor een gezonde lokale installatie die draait met de standaard `compose.yaml`
-(zonder overrides), en twee vertrouwde, al lokaal beschikbare Eva-images:
+Gebruik deze stap alleen op een gezonde lokale installatie met de standaard `compose.yaml` zonder overrides. Stel `PROJECTNAAM` in op het bestaande Compose-project en gebruik de twee lokale image-ID’s uit de proef.
 
 ```bash
-python3 development/tools/update_compose_runtime.py --apply <projectnaam> sha256:<huidig-id> sha256:<kandidaat-id>
+python3 development/tools/update_compose_runtime.py --apply "$PROJECTNAAM" "$HUIDIG_IMAGE_ID" "$NIEUW_IMAGE_ID"
 ```
 
-Kies een onderhoudsmoment: Core en daarna Wizard worden zo nodig kort herstart.
+Kies een onderhoudsmoment. Core en daarna Wizard worden zo nodig kort herstart.
 Het hulpprogramma weigert een gewijzigde database- of opslaginrichting, een
 afwijkende configuratie of een onbetrouwbare uitgangssituatie. Het vervangt geen
 database, volumes of installatieservices. Bij een mislukte start of uitblijvende
 bevestiging van de imagewissel controleert het waar mogelijk de echte toestand en
-herstelt het vorige image. Exitcode `1` betekent dat het herstel is gecontroleerd;
-`2` betekent dat de wijziging is geblokkeerd of herstel niet bevestigd is.
+herstelt het vorige image. Exitcode `1` betekent dat het herstel is gecontroleerd.
+Code `2` betekent dat de wijziging is geblokkeerd of herstel niet bevestigd is.
 Voer tegelijk geen andere Compose-commando's uit. Een harde stop van de computer
 of een uitgevallen Docker-daemon is hiermee niet afgedekt. Dit is geen
 schema-upgrade, back-up of Windows/WSL-terugval.
 
-## Architectuur in één oogopslag
+</details>
 
-```mermaid
-flowchart TB
-    subgraph Kanalen["Gebruikerskanalen (Modulair & Scherm-Onafhankelijk)"]
-        PWA["Eva Pocket & 3D Stage (/)<br/>Mobiel & Desktop PWA"]
-        Wand["Gezinsbord (/wand)<br/>Elke Tablet / Monitor / Kiosk"]
-        Voice["Live Spraak<br/>WebRTC · Wake-Word · Wyoming Satellieten"]
-        Remote["Onderweg & Asynchroon<br/>Telegram (aiogram v3) · AgentMail"]
-    end
+## Verder kijken
 
-    subgraph Veiligheid["Edge, Identiteit & Formeel Beleid"]
-        EdgeRs["eva-edge-rs (Rust · ~2 MB RAM)<br/>Owner Proxy · Credential Lease · Lokale Audio"]
-        Lean["eva-policy-lean (Lean 4 Proofs)<br/>Bewezen Budget-, Stilte- & Toestemmingsregels"]
-        Vault["Pre-LLM Kluis (/kluis)<br/>AES-256-GCM Credentials buiten het LLM"]
-    end
-
-    subgraph Kern["Eva2 Living Core (Python 3.12 · FastAPI · PydanticAI)"]
-        Auth["Identiteit, Spreker-herkenning & MemoryAudience<br/>(eigenaar · gezinslid · huishouden · visite-schild)"]
-        Conv["Gespreksregie, Duurzame Taken & Aandacht-Beleid"]
-        MCP["Embedded FastMCP Hub & Optionele Connectors<br/>(Browser · Agenda · AgentMail · Home Assistant · Meer)"]
-        Models["15+ Configureerbare AI-Providers<br/>Claude · Gemini · OpenAI · OpenRouter · Mistral · Groq · Lokaal Ollama"]
-    end
-
-    subgraph Opslag["Duurzame Geheugen- & Bewijslaag"]
-        PG[("PostgreSQL (SQLAlchemy + Alembic)<br/>Journals · Claims · Cryptografische Receipts · Bronherkomst")]
-        Mem[("Hindsight OSS Geheugenengine<br/>NL multilingual-e5-small · Droomconsolidatie")]
-    end
-
-    PWA & Wand & Voice & Remote --> Auth
-    EdgeRs & Lean --> Auth
-    Auth --> Conv
-    Conv <--> Models
-    Conv <--> MCP
-    MCP <--> Vault
-    Conv <--> PG
-    Conv <--> Mem
-```
-
----
-
-## Technische Stack
-
-| Laag | Technologie |
-| :--- | :--- |
-| **Core & API** | Python `3.12`, FastAPI `0.162`, Uvicorn `0.54`, Pydantic `2.14`, PydanticAI (`pydantic-ai-slim 2.66`) |
-| **Modellen** | Vrij instelbaar: Anthropic Claude, Google Gemini, OpenAI, OpenRouter, xAI Grok, DeepSeek, Mistral, Groq, Cerebras, Together, Perplexity én lokaal **Ollama / LM Studio** |
-| **Geheugen & Opslag** | PostgreSQL (`psycopg 3.3`, SQLAlchemy `2.1`, Alembic `1.20`) + open-source **Hindsight** semantische geheugenbank (`intfloat/multilingual-e5-small`) |
-| **Tools & Integraties** | Model Context Protocol (`mcp 2.3` FastMCP), `aiogram 3.34` (Telegram), `AgentMail`, Playwright browser-automatisering, optioneel Home Assistant / camera's / lokale netwerkdiensten |
-| **Spraak & DSP** | Browser WebRTC (`AudioWorklet` + wake-word), Wyoming-protocol voor satelliet-speakers, lokale stembiometrie & native Rust DSP (`native/eva-native-rs`) |
-| **Veiligheid & Formele Kern** | Native Rust edge-services (`native/eva-edge-rs`), formeel geverifieerde **Lean 4**-theorema's (`native/eva-policy-lean`), `cryptography` AES-256-GCM & `PyNaCl` Ed25519-handtekeningen |
-| **Kwaliteitsborging (CI)** | GitHub Actions: `ruff`, diff-aware `pyright`, `pytest`, secret- & privacy-scan, `cargo test` (Rust) en `lake build` (Lean 4) |
-
----
-
-## Documentatie & Ontwikkeling
-
-- **[Architectuur & Veiligheidsgrenzen](development/docs/ARCHITECTUUR.md)** — gelaagdheid, rechten, claims/receipts en gezinsprivacy.
-- **[Projectdoel & Visie](development/docs/PROJECTDOEL.md)** — de vier kernuitkomsten en de gebruikerservaring.
-- **[Actuele Taken & Roadmap (GitHub Issues)](https://github.com/jaapfrank/eva/issues)** — live ontwikkelbord en prioriteiten.
-- **[Bijdragen & Privacyregels](.github/CONTRIBUTING.md)** — richtlijnen voor branches, tests en strikte dataminimalisatie (nul persoonsgegevens of geheimen in Git).
-- **[Richtlijnen voor AI- & Code-Agents](AGENTS.md)** — architectuurcontracten en verificatiestappen.
+- [Technische architectuur](development/docs/ARCHITECTUUR.md) en [installatiebeheer](deploy/appliance/README.md)
+- [Geheugentests](development/tests/projection/test_hindsight.py), [CI-configuratie](.github/workflows/ci.yml) en [meetprogramma voor het wekwoord](src/tools/measure_wake_resources.py)
+- [Bijdragen](.github/CONTRIBUTING.md) en [een probleem melden](https://github.com/jaapfrank/eva/issues/new/choose). Gebruik fictieve voorbeelden en laat persoonsgegevens, gespreksinhoud en toegangssleutels weg.
