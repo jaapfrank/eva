@@ -1083,6 +1083,16 @@ class DelegatedDigitalRunner:
                     while True:
                         reply = conversation.respond(source, before_step=checkpoint, model_journal=journal)
                         authorize(source)
+                        if website and "<!--" in reply.text:
+                            # A hidden comment must not count as a delivered observation.
+                            if ("invisible_website_answer",) in prompted_states:
+                                raise _UnfinishedWorkPlan("website result is not visible")
+                            prompted_states.add(("invisible_website_answer",))
+                            task_model.continuation_feedback = (
+                                "Lever het gecontroleerde antwoord nu als gewone zichtbare tekst op. "
+                                "Gebruik geen HTML-commentaar of verborgen notitie. De planner verwerkt "
+                                "stille controles zelf voordat deze antwoordtaak start.",)
+                            continue
                         if final_check and _INTERNAL_TOOL_REJECTION_MARKER in (reply.text or ""):
                             reply = None
                             raise _BlockedWorkPlan("invalid final check")

@@ -108,7 +108,8 @@ def probe(scheduler, row, request, baseline):
     from eva.adapters.postgres.scheduled_login import UNMEASURED
     initial = baseline == UNMEASURED
     try:
-        outcome = session.poll(work_id(scheduler, row, request), request["website"], initial, still_active)
+        outcome = session.poll(work_id(scheduler, row, request), request["website"], initial, still_active,
+                               None if initial else baseline)
         if outcome is None:
             return "waiting", None
         return "observed", outcome[0]

@@ -351,7 +351,11 @@ class ScheduledOwnerWork:
         if "login" in request:
             task += login.instructions(request)
         if "website" in request:
-            return task + "\nGebruik de gecontroleerde websitelezing bij deze opdracht. " + website.session.MARKER
+            # The first measurement was handled silently by _check_watch.
+            # Only a verified change can ever reach a recurring work item here.
+            phase = ("De beginstand is al opgeslagen. Meld nu het gevraagde resultaat van de wijziging."
+                     if "watch" in request else "Beantwoord nu de eenmalige vraag.")
+            return request["task"] + "\n" + phase + " " + website.session.MARKER
         if "watch" in request:
             task += watch.instructions(request["watch"], request["watch_pin"])
         if dependency["state"] != "ready":

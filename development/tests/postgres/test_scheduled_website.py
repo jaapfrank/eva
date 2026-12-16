@@ -289,6 +289,7 @@ def test_private_website_watch_silent_until_real_change(
         job = _start(c.svc, c.clock, _view(c.svc)["work_id"])
         assert TASK in job.spec.task and CONTENT not in job.spec.task
         snapshot = "".join(website_session.context(job.spec, c.turn))
+        assert "melding bij een wijziging" in snapshot and "beginstand is al opgeslagen" in job.spec.task
         assert f"{CONTENT} — Beschikbare pakketten: 73" in snapshot
         assert f"{CONTENT} — Beschikbare pakketten: 92" not in snapshot
         _succeed(c.svc, job, c.clock, "Er ontbreken 27 pakketten.")
@@ -322,8 +323,9 @@ def test_untrusted_or_ambiguous_destinations_cannot_open_a_browser(
         assert not c.calls and not _runs(c.svc)
 
 
+@pytest.mark.parametrize("hidden", [False, True])
 def test_website_runner_finishes_from_private_observation_without_another_tool(
-    database, tmp_path, monkeypatch
+    database, tmp_path, monkeypatch, hidden
 ):
     import asyncio
     import re
@@ -336,7 +338,7 @@ def test_website_runner_finishes_from_private_observation_without_another_tool(
     )
     from eva.bootstrap.delegated_digital_runner import DelegatedDigitalRunner
 
-    with _case(database, tmp_path, monkeypatch, "runner") as c:
+    with _case(database, tmp_path, monkeypatch, f"runner-{hidden}") as c:
         c.open_form()
         c.release.set()
         assert _settle(c.restart()) == "dispatched"
@@ -365,7 +367,8 @@ def test_website_runner_finishes_from_private_observation_without_another_tool(
                 )
                 observations.append(values)
                 return ConversationModelResult(
-                    f"Er ontbreken {100 - int(values[0])} pakketten.",
+                    "<!-- stil -->" if hidden and len(observations) == 1
+                    else f"Er ontbreken {100 - int(values[0])} pakketten.",
                     "controlled",
                     None,
                     usage=ConversationModelUsage.measured(
@@ -384,7 +387,7 @@ def test_website_runner_finishes_from_private_observation_without_another_tool(
             clock=lambda: c.clock[0],
         )
         outcome = asyncio.run(runner.run(work.spec, call_id=work.call_id))
-        assert observations == [["92"]]
+        assert observations == [["92"]] * (2 if hidden else 1)
         assert outcome.status == "succeeded" and outcome.result is not None, outcome
         assert outcome.usage.tool_calls == 0
         assert outcome.result.output == "Er ontbreken 8 pakketten."
