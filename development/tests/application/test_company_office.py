@@ -429,3 +429,40 @@ def test_idle_worker_checks_pending_analyses_once_without_copying_text(
     assert row["results"]["outcomes"][0]["advice_verified"] is True
     assert "model-text" not in repr(row)
     owner.service.execute.assert_not_called()
+
+
+def test_service_pass_while_conversation_active_is_not_blocked_by_first_company(owner):
+    from eva.bootstrap.company_pulse import business_service
+
+    runtime = owner.runtime
+    runtime._cold_path = SimpleNamespace(foreground_active=True)
+    policy = Mock()
+    runtime._initiative_authority = lambda: SimpleNamespace(policy=policy)
+    now = [NOW]
+    check = business_service(lambda: runtime, enabled=True, clock=lambda: now[0])
+    business_service(lambda: runtime, enabled=False, clock=lambda: NOW)()
+    policy.assert_not_called()
+    with owner.office.locked("atlas"):
+        assert check() == "idle"
+    assert not owner.office.read("atlas").get("history")
+    now[0] += timedelta(seconds=61)
+    assert check() == "idle"
+    assert owner.office.read("koraal")["last_service_check"] == now[0].isoformat()
+    now[0] += timedelta(seconds=61)
+    check()
+    assert owner.office.read("atlas")["last_service_check"] == now[0].isoformat()
+    owner.service.execute.assert_not_called()
+
+
+def test_revoked_authority_blocks_local_pass(owner):
+    from eva.bootstrap.company_pulse import business_service
+
+    runtime = owner.runtime
+    runtime._initiative_authority = lambda: SimpleNamespace(
+        policy=Mock(side_effect=PermissionError)
+    )
+    assert (
+        business_service(lambda: runtime, enabled=True, clock=lambda: NOW)() == "idle"
+    )
+    assert not owner.office.read("atlas")["history"]
+    owner.service.execute.assert_not_called()

@@ -138,8 +138,6 @@ def build_private_followup(*, tick, runtime, store, settings, model, memory, ide
             runtime(), context, now=now),
         dispatch_ready=ready, clock=clock,
     )
-    from eva.bootstrap.company_pulse import CompanyPulse
-    business = CompanyPulse()
     last_decision = None
 
     def consider():
@@ -148,8 +146,6 @@ def build_private_followup(*, tick, runtime, store, settings, model, memory, ide
             return "idle"
         tick.clear()
         now = clock()
-        if not runtime()._cold_path.foreground_active:
-            business.consider(runtime(), now, lambda: authority().policy())
         interval = float(os.environ.get("EVA_WILL_MIN_INTERVAL_SECONDS", "2700"))
         if (not math.isfinite(interval) or interval < 0
                 or not ready() or model.autonomous_admission_blocker() is not None

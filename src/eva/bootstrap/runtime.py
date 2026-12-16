@@ -1699,7 +1699,9 @@ def create_runtime_app() -> FastAPI:
             _next_native_refresh_mono = (now_mono + _native_refresh_cooldown_s) if outcome == "idle" else 0.0
             return outcome
 
-        service_tasks = (refresh_one_native_admission, scheduled_work.run_once, *service_tasks)
+        from eva.bootstrap.company_pulse import business_service
+        business = business_service(lambda: runtime, enabled=settings.background_work_enabled)
+        service_tasks = (refresh_one_native_admission, scheduled_work.run_once, *service_tasks, business)
     if household_work_server is not None and getattr(household_work_server.authority, "digital_profile", None) is not None:
         from eva.bootstrap.household_work_corrections import HouseholdScheduledWork
         household_schedules = HouseholdScheduledWork(household_work_server)

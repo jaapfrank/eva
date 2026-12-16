@@ -158,20 +158,26 @@ def summary(brief, jobs):
         + ("voorbereiding" if brief["stage"] == "prelaunch" else "bedrijfsvoering"),
         "Doel — " + brief["goal"],
         prepared["summary"],
-        first["reason"],
-        first["next_step"],
     ]
+    if first["kind"] == "blocker":
+        lines.append("Eerst oplossen — " + brief["blockers"][0].rstrip(".") + ".")
+    else:
+        lines.extend([first["reason"], first["next_step"]])
+    for item in prepared["findings"]:
+        if item["kind"] == "baseline" or (
+            item["kind"] == "goal" and brief.get("target_cents") is not None
+        ):
+            lines.append(item["text"])
+    if brief.get("experiments"):
+        lines.append("Voorbereide proeven")
+        lines.extend("• " + idea for idea in brief["experiments"][:3])
     if brief["metrics"]["as_of"]:
-        lines.append("Bronstand " + brief["metrics"]["as_of"])
-    lines.extend(
-        (
-            item["subject"] + " — "
-            if item["kind"] in {"request", "experiment", "channel"}
-            else ""
+        from zoneinfo import ZoneInfo
+
+        stamp = datetime.fromisoformat(brief["metrics"]["as_of"]).astimezone(
+            ZoneInfo("Europe/Amsterdam")
         )
-        + item["text"]
-        for item in prepared["findings"][:4]
-    )
+        lines.append(f"Bronstand {stamp:%d-%m-%Y om %H.%M} Nederlandse tijd")
     if jobs:
         lines.append("Afzonderlijke analyses")
         for job in jobs:

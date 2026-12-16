@@ -1,20 +1,35 @@
-"""Run one company's local checks on Eva's existing idle heartbeat, independently of model availability."""
+"""Run local operating checks on the existing service lane, independently of model availability."""
 
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+
+
+def business_service(
+    runtime, *, enabled, clock=lambda: datetime.now(UTC).replace(microsecond=0)
+):
+    """The ordinary service lane also runs during conversations and outstanding jobs."""
+    pulse = CompanyPulse()
+
+    def check():
+        if enabled:
+            pulse.consider(
+                runtime(), clock(), lambda: runtime()._initiative_authority().policy()
+            )
+        return "idle"
+
+    return check
 
 
 class CompanyPulse:
     def __init__(self):
         self._last = None
         self._cursor = ""
+        self._interval = timedelta(minutes=2)
 
     def consider(self, runtime, now, policy):
-        if self._last is not None and timedelta(0) <= now - self._last < timedelta(
-            minutes=2
-        ):
+        if self._last is not None and timedelta(0) <= now - self._last < self._interval:
             return
         self._last = now
         try:
@@ -37,7 +52,8 @@ class CompanyPulse:
             companies = sorted(office.companies())
             if not companies:
                 return
-            # One source per idle pass. A faulty feed cannot starve the next company.
+            # Keep each business moving without a second timer or blocking on a locked source.
+            self._interval = timedelta(seconds=max(6, 120 / len(companies)))
             self._cursor = next(
                 (k for k in companies if k > self._cursor), companies[0]
             )
@@ -52,6 +68,8 @@ class CompanyPulse:
                     authorize,
                 )
                 return brief["evidence_id"]
+        except BlockingIOError:
+            return None
         except Exception as exc:  # noqa: BLE001 - the private worker must survive one failed source
             logging.getLogger(__name__).warning(
                 "Company review deferred type=%s", type(exc).__name__

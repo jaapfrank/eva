@@ -144,7 +144,7 @@ class CompanyOffice:
         self.directory = Path(root) / ("business-" + self.scope)
 
     @contextmanager
-    def locked(self, key):
+    def locked(self, key, *, wait=True):
         import fcntl
 
         _key(key)
@@ -157,7 +157,7 @@ class CompanyOffice:
             0o600,
         )
         with os.fdopen(fd, "r+") as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX)
+            fcntl.flock(stream, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
             yield
 
     def _record(self, key):
@@ -301,7 +301,7 @@ class CompanyOffice:
         ]
         changed = {"refs": ref, "outcomes": outcomes}
         if changed != last:
-            with self.locked(key):
+            with self.locked(key, wait=False):
                 row = self.read(key)
                 if (
                     row["paused"]
@@ -344,7 +344,7 @@ class CompanyOffice:
             return True
 
     def review(self, key, now, authorize, *, periodic=False):
-        with self.locked(key):
+        with self.locked(key, wait=not periodic):
             row = self.read(key)
             if row["paused"]:
                 return None
@@ -396,7 +396,13 @@ class CompanyOffice:
             last = row.get("checked_at")
             due = not last or now - datetime.fromisoformat(last) >= timedelta(hours=1)
             authorize()
-            if previous != brief or periodic and due:
+            if (
+                previous != brief
+                or periodic
+                and (due or "last_service_check" not in row)
+            ):
+                if periodic:
+                    row["last_service_check"] = now.isoformat()
                 row["checked_at"] = now.isoformat()
                 _write(self._record(key), row)
             return brief
