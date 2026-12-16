@@ -245,6 +245,9 @@ jobs:
             development/tests/application/test_skill_maintenance.py \
             development/tests/application/test_recent_turn_correlation.py \
             development/tests/model/test_private_dialogue.py \
+            development/tests/model/test_private_work_reference.py \
+            development/tests/application/test_camera_correction.py \
+            development/tests/operations/test_camera_photo_receipts.py \
             development/tests/model/test_tool_relevance.py \
             development/tests/bootstrap/test_background_skill_hints.py \
             development/tests/application/test_foreground_read_alternatives.py \
@@ -303,6 +306,7 @@ jobs:
             development/tests/bootstrap/test_dashboard_work_bootstrap.py \
             development/tests/bootstrap/test_idle_capacity.py \
             development/tests/application/test_delegated_digital_runner.py \
+            development/tests/application/test_research_delivery.py \
             development/tests/api/test_appliance_stage_tasks.py \
             development/tests/api/test_runtime_source.py \
             development/tests/operations/test_appliance_data_paths.py \

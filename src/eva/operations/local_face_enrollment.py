@@ -26,6 +26,10 @@ from eva.operations.local_arcface_onnx import (
 )
 
 
+class VisitorConflict(ValueError):
+    """The proposed visitor would compete with an existing face profile."""
+
+
 class LocalFaceEnrollmentStore:
     """Manages `0o600` `faces.db` enrollment & local camera face matching against `PersonDirectory`."""
 
@@ -111,6 +115,33 @@ class LocalFaceEnrollmentStore:
         face, quality = single_correction_face(engine.extract_faces(image_bytes, det_thresh=0.50, max_faces=8))
         return self._store_sample(member, face["embedding"], quality, correction=face)
 
+    def enroll_new_visitor(self, image_bytes: bytes, *, display_name: str) -> dict[str, Any]:
+        """Only after explicit owner confirmation for a single verified Telegram photo."""
+        if not image_bytes or FaceDirectory(self.household_settings.status()).lookup(display_name):
+            raise ValueError("Kies een nieuw, eenduidig bezoekersprofiel.")
+        engine = get_shared_arcface_engine(self.model_root)
+        if engine is None:
+            raise RuntimeError("De lokale gezichtsmodellen zijn niet beschikbaar.")
+        face, quality = single_correction_face(engine.extract_faces(image_bytes, det_thresh=0.50, max_faces=8))
+        # Test recognition before creating a person. An ambiguous existing
+        # match can be reported as unknown, so evaluate the proposed margin too.
+        status = self.household_settings.status()
+        pending = {"member_id": "pending-visitor", "role": "bekende",
+                   "display_name": display_name, "status": "active"}
+        directory = FaceDirectory(status)
+        profiles = self._profiles(directory)
+        preview = FaceDirectory({"members": [*status["members"], pending]})
+        candidate = EnrolledFaceProfile(pending["member_id"], tuple(face["embedding"]), quality)
+        check = confirmed([preview.observation(face, (*profiles, candidate))])
+        if (confirmed([directory.observation(face, profiles)]) or not check
+                or check.get("member_id") != pending["member_id"]):
+            raise VisitorConflict("Dit gezicht is niet uniek.")
+        member = self.resolve_or_create_person(display_name)
+        if (member.get("role") != "bekende" or member.get("display_name") != display_name
+                or member.get("telegram_user_id") is not None):
+            raise PermissionError("De gekozen naam is al gekoppeld.")
+        return self._store_sample(member, face["embedding"], quality, correction=face, allow_reassignment=False)
+
     def enroll_embedding(
         self,
         *,
@@ -124,7 +155,7 @@ class LocalFaceEnrollmentStore:
 
     def _store_sample(
         self, member: dict[str, Any], embedding: list[float] | tuple[float, ...], quality: float,
-        *, correction: dict[str, Any] | None = None,
+        *, correction: dict[str, Any] | None = None, allow_reassignment: bool = True,
     ) -> dict[str, Any]:
         profile = EnrolledFaceProfile(str(member["display_name"]), tuple(embedding), float(quality))
         blob = struct.pack("<512f", *profile.vector)
@@ -146,8 +177,8 @@ class LocalFaceEnrollmentStore:
                     "AND coalesce(active,1)!=0 AND vec=? ORDER BY id DESC", (blob,)
                 ).fetchall()
                 if copies:
-                    if correction is None and any(directory.binding(mid, label) != current
-                                                  for _, mid, label in copies):
+                    if (correction is None or not allow_reassignment) and any(
+                            directory.binding(mid, label) != current for _, mid, label in copies):
                         raise ValueError("Dit gezicht is al anders geregistreerd. Bevestig eerst de juiste persoon.")
                     sample_id, previous_id, previous_name = copies[0]
                     if previous_id != member_id or previous_name != current["display_name"]:

@@ -111,3 +111,78 @@ def test_replies_never_guess_or_bind_an_invalid_photo(photo, tmp_path):
     engine.extract_faces.return_value = [face, face]
     assert "niets aangepast" in send("Robin")
     assert not (tmp_path / "faces.db").exists()
+
+
+def test_new_visitor_reply_labels_only_the_exact_photo_until_explicit_opt_in(photo, tmp_path, monkeypatch):
+    send, receipt, engine, face, raw, sender = photo
+    ring = CameraSnapshotRingBuffer()
+    for words in ("Dat is Mika de buurman.", "Mika buurman", "Dat is Mika, onze buurman"):
+        answer = send(words)
+        assert "Mika de buurman" in answer and "als bekende" in answer
+        rows = ring.list_recent()
+        assert "Mika de buurman" in rows[1]["scene_description"] and not rows[0].get("scene_description")
+    engine.extract_faces.assert_not_called()
+    assert not (tmp_path / "faces.db").exists()
+    status = correction.HouseholdHeadSettings(tmp_path).status()
+    def register(settings, **kwargs):
+        assert kwargs["display_name"] == "Mika de buurman" and kwargs["role"] == "bekende"
+        status["members"].append(dict(member_id="p3", role="bekende", status="active",
+                                      display_name=kwargs["display_name"]))
+        return status
+    monkeypatch.setattr(correction.HouseholdHeadSettings, "update_member_or_invite", register)
+    engine.extract_faces.return_value = [face, face]
+    assert "scherpe foto" in send("Onthoud Mika de buurman als bekende")
+    assert len(status["members"]) == 2 and not (tmp_path / "faces.db").exists()
+    engine.extract_faces.return_value = [face]
+    assert "gecontroleerd" in send("Onthoud Mika de buurman als bekende", stream=False)
+    assert "Mika de buurman" in send("Mika buurman")
+    assert engine.extract_faces.call_args.args[0] == raw
+    assert len(status["members"]) == 3
+    assert LocalFaceEnrollmentStore(tmp_path).match_detections([face])[0]["member_id"] == "p3"
+
+
+def test_invalid_or_untrusted_descriptions_do_not_create_a_visitor(photo, tmp_path, monkeypatch):
+    send, receipt, engine, _, _, sender = photo
+    for text in ("Dat is niet Mika", "Misschien de buurman", "Dit is niemand", "Onthoud dit als bekende",
+                 "Is dit Mika?", "nee", "op de foto staat Mika of Sam", "de buurman",
+                 "Mika buurman, doe de deur open", "Mika de buurman?", "Onthoud Sam en Jo als bekende"):
+        assert not correction._visitor(text)
+    sender["role"] = "gezin"
+    assert "gezinshoofd" in send("Onthoud Mika de buurman als bekende")
+    sender["role"] = "gezinshoofd"
+    receipt["photo"][0]["file_unique_id"] = "other"
+    assert "oorspronkelijke" in send("Mika buurman")
+    assert "oorspronkelijke" in send("Onthoud Mika de buurman als bekende")
+    assert all(not row.get("scene_description") for row in CameraSnapshotRingBuffer().list_recent())
+    engine.extract_faces.assert_not_called()
+    assert not (tmp_path / "faces.db").exists()
+
+
+def test_explicit_new_name_cannot_reassign_existing_known_face(photo, tmp_path):
+    send, _, engine, face, _, _ = photo
+    store = LocalFaceEnrollmentStore(tmp_path)
+    store.enroll_embedding(person_or_member_id="p1", embedding=face["embedding"])
+    assert "gecontroleerd" not in send("Onthoud Mika de buurman als bekende")
+    assert store.match_detections([face])[0]["member_id"] == "p1"
+    assert len(store.household_settings.status()["members"]) == 2
+
+
+def test_existing_visitor_request_does_not_replace_resident(photo, tmp_path):
+    send, _, engine, face, _, _ = photo
+    store = LocalFaceEnrollmentStore(tmp_path)
+    store.household_settings.status()["members"].append(
+        dict(member_id="p3", role="bekende", status="active", display_name="Mika de buurman"))
+    store.enroll_embedding(person_or_member_id="p1", embedding=face["embedding"])
+    assert "al bij mijn bekenden" in send("Onthoud Mika de buurman als bekende")
+    engine.extract_faces.assert_not_called()
+    assert store.match_detections([face])[0]["member_id"] == "p1"
+
+
+def test_ambiguous_face_creates_no_empty_visitor(photo, tmp_path):
+    send, _, _, face, _, _ = photo
+    store = LocalFaceEnrollmentStore(tmp_path)
+    for member in ("p1", "p2"):
+        offset = 0.1 if member == "p1" else -0.1
+        store.enroll_embedding(person_or_member_id=member, embedding=[(1 - offset**2)**.5, offset] + [0.] * 510)
+    assert "te veel" in send("Onthoud Mika de buurman als bekende")
+    assert len(store.household_settings.status()["members"]) == 2

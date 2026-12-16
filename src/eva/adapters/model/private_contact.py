@@ -23,14 +23,40 @@ FIRST_CHOICE = (
 )
 
 
+def _prior_work(turn, available) -> str:
+    """Guide a foreground lookup only when the owner-scoped task tools are offered."""
+    if ("get_delegated_work" not in available or "search_delegated_work" not in available
+            or turn.observation_binding is not None or turn.audience.principal_id != turn.principal_id
+            or not turn.conversation_id.startswith(("dashboard:", "telegram:"))
+            or turn.conversation_id.startswith("telegram:-")):
+        return ""
+    from eva.application.guest_conversation import guest_turn
+    from eva.application.voice_context import current_voice_context
+    if guest_turn(turn) or current_voice_context() is not None:
+        return ""
+    recent = (" Gebruik list_delegated_work voor de laatste opdracht en controleer onderwerp en datum."
+              if "list_delegated_work" in available else "")
+    return ("\nBij een verwijzing naar eerder werk geeft een antwoordkoppeling de bron aan. "
+            "Ontbreekt de taak, zoek vóór een wedervraag met search_delegated_work op de bedrijfsnaam "
+            "of een kenmerkend woord." + recent + " Lees de passende taak via get_delegated_work. "
+            "Controleer doel, status en resultaat. Kies nooit alleen op recentheid. Bij meerdere "
+            "plausibele taken vraag je gericht welke bedoeld is. Een terugblik start geen werk. "
+            "Een bedrijfsnaam geeft geen toestemming om een project of sessie te koppelen of te starten."
+            + (" Geef bij een expliciet gevraagd digitaal vervolg op een resultaat in task van "
+               "start_digital_work de echte work_id, het nieuwe doel en de geldende beperkingen mee. "
+               "Laat de werker het resultaat herlezen. Neem geen oude opdrachten of toestemming over."
+               if "start_digital_work" in available else ""))
+
+
 def reference_focus(turn, recent, available=()) -> str:
     """Distinguish a local exchange from interleaved reminders and cross-channel history."""
-    if (turn.audience.kind != "private_person" or turn.project_id is not None
-            or not turn.conversation_id.startswith(("dashboard:", "voice:"))):
+    if turn.audience.kind != "private_person" or turn.project_id is not None:
         return ""
-    work = ""
+    work = _prior_work(turn, available)
+    if not turn.conversation_id.startswith(("dashboard:", "voice:")):
+        return work
     if "start_digital_work" in available:
-        work = ("\nBij gecombineerd onderzoek en privéwerk zoals een project beoordelen of een rapport "
+        work += ("\nBij gecombineerd onderzoek en privéwerk zoals een project beoordelen of een rapport "
                 "mailen, kies één start_digital_work. Neem in task alle gevraagde resultaten, bronnen, "
                 "beperkingen en de gewenste bezorging op. Houd privégegevens buiten openbare zoekvragen. "
                 "Bij een mail naar de vrager zelf vermeld je in task expliciet dat de volledige uitkomst "

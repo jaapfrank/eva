@@ -1,6 +1,7 @@
 """Execute admitted private digital work with Eva's existing conversation loop."""
 from __future__ import annotations
 
+from eva.bootstrap import background_research
 from eva.application.skill_guidance import background_guidance, recovery_guidance
 from eva.application.skill_evidence import skill_followup_allowed, skill_gap
 from eva.application.tool_discovery import (
@@ -200,8 +201,8 @@ def _prior_model_timing_context(engine, source) -> tuple[str, ...]:
 
 
 class _TaskModel:
-    def __init__(self, model, task, browser_context=None, corrections=(), budget_context=None, attempt_work_id=None, prior_timing=(), repair_context=()):
-        self.repair_context = tuple(repair_context)
+    def __init__(self, model, task, browser_context=None, corrections=(), budget_context=None, attempt_work_id=None, prior_timing=(), repair_context=(), report_context=()):
+        self.repair_context, self.report_context = tuple(repair_context), tuple(report_context)
         self.model, self.task = model, task
         # Keep the last occurrence: A, B, A must still present B before A.
         # Durable correction records remain unchanged; only repeated instruction
@@ -269,12 +270,9 @@ class _TaskModel:
             "maken, opslaan, teruglezen en opleveren van het resultaat. Bij een echte blokkade "
             "bewaar je de stand en de concrete hervatactie. Bevoegdheden, vereiste controles "
             "en bestaande budgetten blijven gelden; verzin geen ontbrekende feiten of succes. "
-            "Reageer als Eva: standaard hooguit drie korte zinnen met het bruikbare resultaat, "
-            "relevante beperking en alleen een noodzakelijke vervolgstap. Geef detail alleen "
-            "op verzoek of in het gevraagde document. Geen werkverslag, taaknummers, "
-            "bewijsjargon, keuzemenu of herhaalde geruststelling. Benoem bij vastlopen de "
-            "concrete oorzaak en het gedane werk; laat de bewoner geen taakstatus opzoeken "
-            "of opnieuw vragen wat er misging. "
+            "Lever de gevraagde analyse, lijst of het rapport volledig op. Houd een gewone terugmelding "
+            "kort en bruikbaar, zonder taaknummers, bewijsjargon, keuzemenu of herhaalde geruststelling. "
+            "Benoem bij vastlopen de concrete oorzaak, het gedane werk en de noodzakelijke vervolgstap. "
             "Gebruik beschikbare directe systeem-, bron- of kluistools zonder onnodige omwegen; "
             "als een echte eigenaarshandeling nodig is (zoals zelf inloggen via een officiële link), "
             "markeer die stap als blocked met de directe link of concrete vervolgstap. ")
@@ -328,7 +326,7 @@ class _TaskModel:
             "om hun resultaat opnieuw te lezen. Als de vrager de uitkomst zelf per mail wil, "
             "lever hier de volledige, gecontroleerde inhoud op. De bezorging volgt apart vanuit "
             "de taakstatus. Start hiervoor geen eigen verzending en claim geen aflevering.",
-            self._work_strategy(),
+            self._work_strategy(), *self.report_context,
             "Bij eigenaarfeedback over vertraging of mislukking: vind eerst de route en het falende stadium "
             "via beschikbare geautoriseerde resultaten of begrensde, alleen-lezen metingen. Vermeld apart "
             "gemelde wachttijd, gemeten model-/tooltijd en totale tijd; verwissel die niet. Behandel "
@@ -970,8 +968,7 @@ class DelegatedDigitalRunner:
                 if "register_own_contribution" in tool.action_names else tool
                 for tool in connector_tools)
             if "research_current_options" in spec.grant.capability_ids:
-                from eva.bootstrap.background_research import task_research_tools
-                connector_tools = (*connector_tools, task_research_tools(
+                connector_tools = (*connector_tools, background_research.task_research_tools(
                     self.store._engine, self.model, turn=source, journal=journal,
                     authorize=authorize, grant=spec.grant, profile=self.profile))
             program = ToolProgramActions(self.store._engine, spec, source, authorize,
@@ -1012,6 +1009,7 @@ class DelegatedDigitalRunner:
                 skill_hints=partial(self.skill_hints, spec) if self.skill_hints is not None else None)
             from eva.adapters.postgres.work_corrections import work_corrections
             corrections = tuple(work_corrections(self.store._engine, spec))
+            report_context, include_sources = background_research.report_delivery(spec, corrections)
             stage_memory = self.memory
             if is_repair:
                 from eva.application.repair_assessment import RepairAssessmentMemory
@@ -1028,8 +1026,7 @@ class DelegatedDigitalRunner:
                             if native_guard is None else ())
             authorize(source)
             task_model = _TaskModel(scoped_model, spec.task, None if is_repair or draft_only or codex else self.browser_context,
-                                    corrections=corrections,
-                                    prior_timing=prior_timing,
+                                    corrections=corrections, prior_timing=prior_timing, report_context=report_context,
                                     repair_context=(() if native_guard is None or native_guard._repair_incident_id is None else (
                                         "Deze opdracht is één fase van automatisch herstel. Volg de specifieke "
                                         "faseopdracht boven de algemene componentinstructies. Een beoordelingsfase "
@@ -1271,7 +1268,7 @@ class DelegatedDigitalRunner:
                 raise _UnfinishedWorkPlan("background task ended with internal tool rejection text")
             if actual.measurement != "measured":
                 raise ConversationConflict("background model token usage is incomplete")
-            output = reply.text
+            output = background_research.retain_research_sources(reply.text, actions.receipts) if include_sources else reply.text
             if draft_only:
                 from eva.adapters.postgres.private_work_draft import draft_output
                 receipt = next((r for r in reversed(actions.receipts) if r.call.name == "save_private_draft"), None)
