@@ -3,6 +3,7 @@
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock
 
 import pytest
@@ -14,6 +15,7 @@ from eva.application.conversation import (
     ConversationActionCall,
     ConversationActionInputRejected,
     ConversationConflict,
+    ConversationExternalToolPort,
     ConversationTurn,
 )
 from eva.bootstrap.household_work import HouseholdWorkActions
@@ -426,3 +428,67 @@ def test_website_edits_only_on_private_text(bound, channel):
     with pytest.raises(ConversationConflict):
         route.execute(person, call(None, run_at=None, website_url=SITE, website_action=EDIT))
     assert not entries and not service.execute.called
+
+
+REVOKE = "revoke_website_permission"
+WITHDRAW = ConversationActionCall("id", REVOKE, {"website_url": SITE})
+
+
+@pytest.mark.parametrize(("channel", "status"), [("dashboard:demo", "revoked"), ("telegram:123", "not_granted")])
+def test_owner_can_revoke_directly_from_private_tools(bound, monkeypatch, channel, status):
+    from eva.adapters.model.tool_relevance import direct_candidates
+    from eva.adapters.postgres import scheduled_website
+    from eva.adapters.postgres.conversation_actions import PostgresConversationActions
+    from eva.adapters.postgres.scoped_delegated_work_actions import ScopedDelegatedWorkActions
+
+    route, service, entries = bound
+    scoped = ScopedDelegatedWorkActions(route, Mock())
+    catalog = PostgresConversationActions(Mock(), external_tools=(cast(ConversationExternalToolPort, scoped),))
+    person = replace(turn(channel), text=f"Trek de toestemming voor automatisch opslaan op {SITE} in.")
+    revoke = Mock(return_value={"status": status, "private": "do not leak"})
+    monkeypatch.setattr(scheduled_website, "revoke", revoke)
+    assert REVOKE not in {t.name for t in HouseholdWorkActions.conversation_tools()}
+    assert REVOKE not in {t.name for t in scoped.conversation_tools()}
+    tools = {t.name: t for t in scoped.conversation_tools(include_digital=True)}
+    names = catalog.available_action_names(person)
+    assert REVOKE in direct_candidates(person.text, tools, names, None, conversation_id=channel)
+    schema = OpenAIJsonSchemaTransformer(deepcopy(tools[REVOKE].input_schema), strict=True).walk()
+    assert schema["required"] == ["website_url"]
+    validate(WITHDRAW.arguments, schema)
+    receipt = catalog.execute(person, WITHDRAW)
+    assert receipt.output == {"status": "verified", "operation_result": {"status": status}}
+    assert catalog.execute(person, WITHDRAW) == scoped.pending(person) == receipt
+    service.available_for.return_value = False
+    with pytest.raises(ConversationConflict):
+        scoped.execute(person, WITHDRAW)
+    revoke.assert_called_once_with(service, person, SITE)
+    assert len(entries) == 2 and not service.execute.called
+
+
+@pytest.mark.parametrize("channel", ["voice:123", "telegram:-123", "dashboard:", "telegram:123"])
+def test_revocation_requires_exact_private_owner_url(bound, monkeypatch, channel):
+    from eva.adapters.postgres import scheduled_website
+
+    route, service, entries = bound
+    revoke = Mock()
+    monkeypatch.setattr(scheduled_website, "revoke", revoke)
+    if channel == "telegram:123":
+        for other in ("", SITE + "/other", SITE + "?token=private", "https://example.org/?url=" + SITE):
+            with pytest.raises(ConversationActionInputRejected):
+                route.execute(replace(turn(channel), text=f"Trek toestemming voor {other} in."), WITHDRAW)
+    else:
+        with pytest.raises(ConversationConflict):
+            route.execute(replace(turn(channel), text=f"Trek toestemming voor {SITE} in."), WITHDRAW)
+    assert not entries and not service.execute.called and not revoke.called
+
+
+def test_unverified_revocation_does_not_claim_success_or_schedule_work(bound, monkeypatch):
+    from eva.adapters.postgres import scheduled_website
+
+    route, service, _ = bound
+    revoke = Mock(side_effect=actions.WatchSourceUnavailable("private"))
+    monkeypatch.setattr(scheduled_website, "revoke", revoke)
+    person = replace(turn(), text=f"Trek de toestemming voor automatisch opslaan op {SITE} in.")
+    receipt = route.execute(person, WITHDRAW)
+    assert receipt.output == {"status": "unverified", "operation_result": {"status": "revocation_unverified"}}
+    assert not service.execute.called

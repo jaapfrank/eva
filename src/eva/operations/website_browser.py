@@ -249,8 +249,10 @@ def _oauth_redirect(request):
     return False
 
 
-def _read(context, url, deadline, *, anonymous, form=False, allow_expired=False):
+def _read(context, url, deadline, *, anonymous, form=False, dynamic=False, allow_expired=False, on_page=None):
     page = context.new_page()
+    if on_page:
+        on_page(page)
     if form:
         # Attach before the first navigation. Untrusted scripts, onload
         # handlers and autosave scripts cannot act in a form-edit tab.
@@ -259,7 +261,7 @@ def _read(context, url, deadline, *, anonymous, form=False, allow_expired=False)
     page.set_default_timeout(min(16000, _remaining(deadline)))
     response = page.goto(url, wait_until="domcontentloaded")
     _require(response is not None)
-    if form and allow_expired and not anonymous and response.status in (401, 403) and response.url == url:
+    if (form or dynamic) and allow_expired and not anonymous and response.status in (401, 403) and response.url == url:
         raise SessionExpired(_ERROR)
     if anonymous and response.status in (401, 403):
         _require(response.url == url)
@@ -272,7 +274,7 @@ def _read(context, url, deadline, *, anonymous, form=False, allow_expired=False)
         /verify you are human|bevestig dat u een mens bent/i.test(document.body.innerText.slice(0,1200))"""))
     current = _https(page.url)
     login = page.evaluate(_LOGIN)
-    if form and allow_expired and not anonymous and login:
+    if (form or dynamic) and allow_expired and not anonymous and login:
         raise SessionExpired(_ERROR)
     if anonymous:
         # A redirect alone, a site-wide sign-in link or a public HTTP 200
@@ -287,7 +289,7 @@ def _read(context, url, deadline, *, anonymous, form=False, allow_expired=False)
     ))
     _require(page.url == url and response.url == url and not response.request.redirected_from)
     _require(not re.search(r"(?i)(verify you are human|captcha|attention required)", page.title()))
-    if form:
+    if form or dynamic:
         return page
     text = _clean(page.evaluate(_TEXT))
     _require(page.url == url and not page.evaluate(_LOGIN))
@@ -341,12 +343,12 @@ def _clear(context):
 
 def _sibling(name):
     if __package__:
-        from eva.operations import website_action, website_forms
+        from eva.operations import website_action, website_dynamic, website_forms
 
-        return {"website_action": website_action, "website_forms": website_forms}[name]
+        return {"website_action": website_action, "website_forms": website_forms, "website_dynamic": website_dynamic}[name]
     # The worker is invoked as an isolated script. Do not put its working
     # directory, a Chromium profile, or the rest of the application on sys.path.
-    if name not in {"website_forms", "website_action"}:
+    if name not in {"website_forms", "website_action", "website_dynamic"}:
         raise ValueError(_ERROR)
     source = Path(__file__).with_name(name + ".py")
     spec = util.spec_from_file_location(name, source)
@@ -357,7 +359,11 @@ def _sibling(name):
     return module
 
 
-def _session(engine, profile, url, interactive, deadline, *, action=None, authorize=None):
+class _PreviewRequired(Exception):
+    """No effect has been authorized. The owner needs to see this page's new shape."""
+
+
+def _session(engine, profile, url, interactive, deadline, *, action=None, authorize=None, known=()):
     if action is not None:
         _sibling("website_action").validate_action(url, action)
     with _guard() as proxy:
@@ -371,7 +377,7 @@ def _session(engine, profile, url, interactive, deadline, *, action=None, author
             _start_profile(profile)
         else:
             options["args"].append("--restore-last-session")
-        with engine.chromium.launch_persistent_context(str(profile), headless=not interactive and action is None,
+        with engine.chromium.launch_persistent_context(str(profile), headless=not interactive and (action is None or bool(known)),
                 timeout=min(16000, _remaining(deadline)), **options) as context:
             _clear(context)
             if interactive:
@@ -386,17 +392,29 @@ def _session(engine, profile, url, interactive, deadline, *, action=None, author
             if action is None:
                 text = _read(context, url, deadline, anonymous=False)
             else:
-                text = _sibling("website_forms").apply(
-                    context, url, action, deadline, rules=_sibling("website_action"), validate_url=validate_url,
-                    click=_await_click, remaining=_remaining, open_page=_read, authorize=authorize,
-                )
+                forms = _sibling("website_forms")
+                context.route_web_socket("**/*", lambda ws: ws.close())
+                context.on("page", lambda p: p.close() if p.opener() is not None else None)
+
+                def restricted(route):
+                    req = route.request
+                    if req.method not in {"GET", "HEAD"} or urlsplit(req.url).netloc != urlsplit(url).netloc:
+                        route.abort()
+                    else:
+                        _route(route)
+
+                context.route("**/*", restricted)
+                text = forms.apply(context, url, action, deadline, rules=_sibling("website_action"),
+                                   validate_url=validate_url, click=_await_click, remaining=_remaining,
+                                   open_page=_read, authorize=authorize, known=known, preview=_PreviewRequired,
+                                   dynamic=_sibling("website_dynamic"), forms=forms)
             _clear(context)
             _remaining(deadline)
             return text
 
 
 def run_browser(profile: Path, url: str, *, interactive: bool, timeout: int,
-                action: dict | None = None, authorize=None) -> str:
+                action: dict | None = None, authorize=None, known=()) -> str:
     """Open one isolated site profile. The caller owns the lock and hard process deadline."""
     try:
         validate_url(url)
@@ -416,7 +434,12 @@ def run_browser(profile: Path, url: str, *, interactive: bool, timeout: int,
 
         deadline = time.monotonic() + timeout
         with import_module("playwright.sync_api").sync_playwright() as engine:
-            text = _session(engine, profile, url, interactive, deadline, action=action, authorize=authorize)
+            _require(not known or (action is not None and not interactive))
+            try:
+                text = _session(engine, profile, url, interactive, deadline, action=action, authorize=authorize, known=known)
+            except _PreviewRequired:
+                _require(known and not interactive)
+                text = _session(engine, profile, url, False, deadline, action=action, authorize=authorize)
             if isinstance(text, str) and text:
                 return text
             raise ValueError
@@ -426,10 +449,11 @@ def run_browser(profile: Path, url: str, *, interactive: bool, timeout: int,
         raise ValueError(_ERROR) from None
 
 
-def _permit(fd):
+def _permit(fd, mode="once", digest=""):
     with socket.socket(fileno=fd) as peer:
         peer.settimeout(8)
-        peer.sendall(b"?")
+        tag = {"once": b"?", "remember": b"S", "reuse": b"R"}[mode]
+        peer.sendall(tag + digest.encode("ascii"))
         return peer.recv(1) == b"+"
 
 
@@ -442,7 +466,8 @@ def _main():
             _require(type(req["approval_fd"]) is int and req["approval_fd"] > 2)
             os.set_inheritable(req["approval_fd"], False)
         text = run_browser(Path(req["profile"]), req["url"], interactive=req["interactive"], timeout=req["timeout"],
-                           action=action, authorize=lambda: _permit(req["approval_fd"]))
+                           action=action, known=req.get("known", ()),
+                           authorize=lambda *args: _permit(req["approval_fd"], *args))
         print(json.dumps({"ok": True, "text": text}))
     except SessionExpired:
         print('{"ok":false,"expired":true}')

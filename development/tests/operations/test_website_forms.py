@@ -102,13 +102,17 @@ class LocalForm:
 
 
 @pytest.fixture
-def local_form(tmp_path, monkeypatch):
+def local_form(tmp_path, monkeypatch, request):
     if os.environ.get("EVA_TEST_MANAGED_SITE_BROWSER") != "1":
         pytest.skip("optional Chromium")
     api = pytest.importorskip("playwright.sync_api")
     cert, key, fingerprint = _certificate(tmp_path)
     monkeypatch.setenv("NODE_EXTRA_CA_CERTS", str(cert))
-    web = LocalForm()
+    if getattr(request, "param", "") == "javascript":
+        from tests.operations.test_website_dynamic import DynamicForm
+        web = DynamicForm()
+    else:
+        web = LocalForm()
     original_options = site._options
     original_click = site._await_click
 
@@ -122,6 +126,8 @@ def local_form(tmp_path, monkeypatch):
     history, prompts = [], []
     lab = SimpleNamespace(web=web, history=history, prompts=prompts, allow=True, approve=True, before_save=None)
 
+    lab.remember, lab.decisions = False, []
+
     def click(page, address, deadline):
         label = page.locator("button").inner_text()
         if label == "Geef terug aan Eva":
@@ -131,6 +137,8 @@ def local_form(tmp_path, monkeypatch):
         if label == "Eenmalig opslaan":
             prompts.append(page.locator("dd").all_text_contents())
             history.append("confirmation")
+            if lab.remember:
+                page.locator("#remember").check(timeout=3500)
             if not lab.approve:
                 raise ValueError
             if lab.before_save is not None:
@@ -138,7 +146,8 @@ def local_form(tmp_path, monkeypatch):
         page.locator("button").click(timeout=5000)
         original_click(page, address, deadline)
 
-    def authorize():
+    def authorize(*decision):
+        lab.decisions.append(decision)
         history.append("permit")
         return lab.allow
 
@@ -164,9 +173,9 @@ def local_form(tmp_path, monkeypatch):
 
         engine = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=hidden))
 
-        def edit(action=ACTION, login=False):
+        def edit(action=ACTION, login=False, known=()):
             return site._session(engine, profile, URL, login, time.monotonic() + 40,
-                                 action=action, authorize=authorize)
+                                 action=action, authorize=authorize, known=known)
 
         lab.edit = edit
         try:
@@ -174,6 +183,28 @@ def local_form(tmp_path, monkeypatch):
         finally:
             server.shutdown()
             worker.join()
+
+
+@pytest.mark.parametrize("local_form", ["native", "javascript"], indirect=True)
+def test_one_confirmed_save_then_silent_reuse_in_production_browser_context(local_form):
+    lab = local_form
+    lab.remember = True
+    assert lab.edit(login=True).startswith("Opgeslagen en opnieuw gecontroleerd.")
+    mode, fingerprint = lab.decisions[0]
+    assert mode == "remember" and len(fingerprint) == 64
+    lab.approve = False
+    update = dict(ACTION, value="Wintertuin")
+    assert lab.edit(update, known=[fingerprint]).startswith("Opgeslagen en opnieuw gecontroleerd.")
+    assert lab.decisions[1] == ("reuse", fingerprint)
+    assert lab.web.fields["name"] == "Wintertuin"
+    assert lab.history == ["confirmation", "permit", "permit"]
+    with pytest.raises(site._PreviewRequired):
+        lab.edit(ACTION, known=["f" * 64])
+    assert len(lab.web.posts) == 2 and len(lab.prompts) == 1
+    # Without the server-owned grant the same task asks again. Refusal is final.
+    with pytest.raises(ValueError):
+        lab.edit(ACTION)
+    assert len(lab.web.posts) == 2 and len(lab.prompts) == 2
 
 
 def test_save_only_after_confirmation_and_independent_readback(local_form):

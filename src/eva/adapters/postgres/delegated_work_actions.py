@@ -67,6 +67,7 @@ _OPERATIONS = {
     "revise_digital_work": ("revise_digital", "revision"),
     "search_delegated_work": ("search", "search"),
     "schedule_digital_work": ("schedule_digital", "schedule"),
+    "revoke_website_permission": ("website_revoke", "website_url"),
     "schedule_work_resume": ("schedule_resume", "schedule"),
     "list_scheduled_work": ("schedule_list", None),
     "cancel_work_chain": ("schedule_cancel_chain", "schedule_id"),
@@ -88,12 +89,16 @@ _DESCRIPTIONS = {
     "related": "Bekijk de oorspronkelijke opdracht en de gekoppelde hervattingen en vervolgonderzoeken bij een work_id. Geeft maximaal 64 opgeslagen taken met status, resultatenbeschikbaarheid en open eindtaken. Truncated betekent onvolledig; aantallen zijn geen productpercentage. Open gewenste resultaten met get_delegated_work. Bij privéwerk staat gekoppelde planning in planning.schedules, met wachtstatus en eerdere stappen. Niet-gekoppelde planning staat in list_delegated_work.",
     "revise_digital": "Stuur een concrete digitale achtergrondopdracht bij op expliciet verzoek van de gebruiker binnen de aangeboden bevoegdheid. Geef work_id en instruction met de wijziging, maximaal 2000 tekens. Stopt de huidige poging, bewaart de correctie en plant één begrensde hervatting na het stoppen; oorspronkelijke taak, acties en voortgang blijven behouden. Gebruik bij newer_attempt_exists het teruggegeven work_id. Bij ander werk of een al afgeronde taak volg je de teruggegeven uitleg; beweer dan geen toegepaste correctie.",
     "search": "Zoek een oudere eigen opdracht op een woord of zinsdeel in bewaarde titels, opdrachten en resultaten, ook buiten de recente twintig (gebruik list_delegated_work eerst voor recente taken). Geef een korte query (1..200 tekens) en zet before_work_id op null bij de eerste pagina. Gebruik alleen next_before_work_id als before_work_id om verder te zoeken. Neem een kenmerkend onderwerpwoord, geen lange hele vraag. Open het gevonden work_id via get_delegated_work. Alleen nog bewaarde taken zijn vindbaar; geen zoekhit betekent niet dat iets nooit is besproken.",
+    "website_revoke": (
+        "Trek op uitdrukkelijk privéverzoek de toestemming voor opslaan zonder bevestiging op een website "
+        "direct in. Gebruik de exacte HTTPS-pagina uit dit bericht van de eigenaar. Plan geen werk."
+    ),
     "schedule_digital": (
-        "Website lezen, volgen of één veld wijzigen? Kies in privétekst task en website_url voor de beschermde "
-        "HTTPS-pagina zonder parameters of fragment. De eigenaar kan zelf inloggen op de site, ook via OAuth. "
-        "Voor een expliciet gevraagde wijziging voeg je website_action toe met veldnaam en waarde uit het "
-        "huidige bericht van de eigenaar. Alleen gewoon opslaan na lokale bevestiging. Laat alle overige "
-        "opties null. Geen accountbeheer, betaling, publicatie, verzending of verwijdering. "
+        "Website lezen, volgen of één veld wijzigen? Gebruik in privétekst task en website_url voor de "
+        "beschermde HTTPS-pagina zonder parameters of fragment. De eigenaar kan zelf inloggen, ook via OAuth. "
+        "Voor één gewone wijziging, ook in een JavaScript-formulier, geef je website_action met veldnaam en "
+        "waarde uit dit expliciete verzoek van de eigenaar. Laat overige opties null. De browser controleert "
+        "de toestemming. Geen accountbeheer, betaling, publicatie, verzending of verwijdering. "
         "Bij alleen lezen blijft website_action null. Voor bewaking voeg je alleen repeat_minutes "
         "en repeat_basis toe. Na de beginstand telt gewijzigde zichtbare tekst. "
         "Buiten websites blijven website_url en website_action null. "
@@ -134,6 +139,40 @@ _DESCRIPTIONS = {
     "stop": "Stop de genoemde hulpopdracht op verzoek van de eigenaar. De ontvangstbevestiging kan aangeven dat een reeds begonnen modelcall nog niet is beëindigd.",
     "resume": "Hervat een gestopte of mislukte hulpopdracht alleen op expliciet verzoek van de eigenaar. Maakt één gekoppelde nieuwe poging; bewaart vorige onzekerheid en verbruik. Een nog actieve call kan niet direct opnieuw gestart worden.",
 }
+
+
+def _check_private_text(turn: ConversationTurn) -> None:
+    from eva.application.guest_conversation import guest_turn
+    from eva.application.voice_context import current_voice_context
+
+    channel, _, identity = turn.conversation_id.partition(":")
+    if (turn.audience.kind != "private_person" or turn.audience.principal_id != turn.principal_id
+            or turn.project_id is not None or turn.observation_binding is not None
+            or turn.media_context is not None or turn.media_context_sha256 is not None
+            or guest_turn(turn) or current_voice_context() is not None
+            or not (channel == "dashboard" and identity or channel == "telegram"
+                    and identity.isascii() and identity.isdecimal() and not identity.startswith("0"))):
+        raise ConversationConflict("this action requires the private owner text channel")
+
+
+def _check_revocation(turn: ConversationTurn, url: str) -> None:
+    from eva.application.background_execution import background_execution_namespace
+    from eva.application.conversation import ConversationActionInputRejected
+    from eva.operations.website_action import requests_revocation
+    from eva.operations.website_browser import validate_url
+
+    _check_private_text(turn)
+    if background_execution_namespace(turn) is not None:
+        raise ConversationConflict("a background worker cannot change website permissions")
+    try:
+        validate_url(url)
+        if not requests_revocation(turn.text, url):
+            raise ValueError
+    except ValueError:
+        raise ConversationActionInputRejected(
+            ("website_url",), prompt="Trek alleen in op uitdrukkelijk verzoek. Gebruik het exacte HTTPS-adres uit dit bericht zonder inloggegevens, "
+            "parameters of fragment. Vraag bij twijfel om het adres van de pagina."
+        ) from None
 
 
 def _check_schedule(turn: ConversationTurn, operation: str, schedule) -> None:
@@ -202,18 +241,9 @@ def _check_schedule(turn: ConversationTurn, operation: str, schedule) -> None:
             or basis.strip() not in turn.text):
         raise ConversationConflict("repeating work requires the owner's own words from this turn")
 
-    from eva.application.guest_conversation import guest_turn
-    from eva.application.voice_context import current_voice_context
     from eva.contracts.timestamps import parse_utc_timestamp
 
-    channel, _, identity = turn.conversation_id.partition(":")
-    if (turn.audience.kind != "private_person" or turn.audience.principal_id != turn.principal_id
-            or turn.project_id is not None or turn.observation_binding is not None
-            or turn.media_context is not None or turn.media_context_sha256 is not None
-            or guest_turn(turn) or current_voice_context() is not None
-            or not (channel == "dashboard" and identity or channel == "telegram"
-                    and identity.isascii() and identity.isdecimal() and not identity.startswith("0"))):
-        raise ConversationConflict("this schedule requires the private owner text channel")
+    _check_private_text(turn)
     if interval is None:
         return
     task = schedule.get("task")
@@ -245,7 +275,8 @@ class PostgresDelegatedWorkActions:
     def action_names(self) -> tuple[str, ...]:
         return tuple(name for name in _OPERATIONS
                      if (name != "start_background_research" or getattr(self._service, "research_profile", None) is not None)
-                     and (name not in {"start_digital_work", "schedule_digital_work"} or getattr(self._service, "digital_profile", None) is not None))
+                     and (name not in {"start_digital_work", "schedule_digital_work", "revoke_website_permission"}
+                          or getattr(self._service, "digital_profile", None) is not None))
 
     @staticmethod
     def conversation_tools(*, include_research=False, include_digital=False) -> tuple[ConversationToolDescriptor, ...]:
@@ -323,7 +354,9 @@ class PostgresDelegatedWorkActions:
                         "required": ["work_id", "instruction"],
                         "properties": {"work_id": {"type": "string", "minLength": 1, "maxLength": 240},
                                        "instruction": {"type": "string", "minLength": 1, "maxLength": 2000}}
-                    } if operation == "revise_digital" else {"type":"string"}),
+                    } if operation == "revise_digital" else
+                        {"type": "string", "minLength": 1, "maxLength": 260} if operation == "website_revoke"
+                        else {"type": "string"}),
                         **({"prior_work_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 240,
                             "description": "Gebruik null bij een nieuwe onderzoeksopdracht zonder voorganger. Bij een gevraagde aanvulling of correctie: work_id van eerder onderzoek. Lees een beschikbaar resultaat eerst. Bij nog lopend onderzoek moet eerst stop_delegated_work een stopverzoek hebben vastgelegd. Formuleer in research de volledige zelfstandige gecorrigeerde openbare vraag. Geen automatische herhaling; eerdere resultaten blijven behouden."}}
                            if operation == "research" else {"prior_work_id": {"type": ["string", "null"],
@@ -356,11 +389,13 @@ class PostgresDelegatedWorkActions:
                  "een opgeslagen eindmoment indien aanwezig; lees de state voor succes of mislukking. "
                  "Een begrensde of afgekorte lijst bewijst niet dat er verder niets is gebeurd."
                  if operation == "list" else
-                 (("Bij website_login pending wacht de opdracht op controle. Zeg in je eigen woorden kort wat je "
-                   "nog van de ander nodig hebt. Het venster op Eva’s computer wijst de weg, sla de handleiding over. "
-                   "Inloggen op de site en ‘Geef terug aan Eva’ zijn alleen nodig als de sessie ontbreekt. "
-                   "Bij website_action controleert de eigenaar daar de wijziging en kiest ‘Eenmalig opslaan’. "
-                   "Daarna sla je zelf op en lees je het veld opnieuw. Meld geen succes vooraf. Vraag geen codes. "
+                 "Bij revoked is de toestemming ingetrokken. Bij not_granted gold er geen toestemming. "
+                 "Meld anders dat intrekken niet bevestigd is. Aanmelding en eerdere wijzigingen blijven behouden."
+                 if operation == "website_revoke" else
+                 (("Bij website_login pending loopt de controle. Vraag geen codes of bevestiging in de chat. "
+                   "Bij checking_permission neem je het kort in je eigen woorden op je. Vermijd een nieuwe "
+                   "handleiding. Alleen als nodig vraagt het venster op je computer om inloggen of toestemming. "
+                   "Bij geldige toestemming sla je zonder nieuwe klik op. Bevestig de wijziging pas na teruglezen. "
                    if operation == "schedule_digital" else "") +
                   "Noem een gepland tijdstip alleen indien van toepassing en in de lokale tijdzone van de gebruiker. "
                   "Noem interne ID's of hashes alleen op verzoek. Ingepland betekent nog niet uitgevoerd. "
@@ -379,7 +414,8 @@ class PostgresDelegatedWorkActions:
                 "Wacht niet in een poll-lus op hulpwerk; geef de eigenaar de taak en laat het gesprek doorgaan."),
             )
             for name, (operation, key) in _OPERATIONS.items()
-            if (operation != "research" or include_research) and (operation not in {"digital", "schedule_digital"} or include_digital)
+            if (operation != "research" or include_research)
+            and (operation not in {"digital", "schedule_digital", "website_revoke"} or include_digital)
         )
 
     def available_for(self, turn: ConversationTurn) -> bool:
@@ -649,15 +685,16 @@ class PostgresDelegatedWorkActions:
                 or not 1 <= len(call.arguments["prior_work_id"]) <= 240):
             raise ConversationConflict("work predecessor is invalid")
         acceptance = call.arguments.get("acceptance_message")
+        argument = None if key is None else call.arguments.get(key)
         if (not required <= set(call.arguments) <= required | optional
                 or ("acceptance_message" in call.arguments
                     and not (operation == "digital" and acceptance is None) and (
                     not isinstance(acceptance, str) or not acceptance.strip()
                     or len(acceptance) > 240))) or (
             key is not None and operation not in {"research", "schedule_digital", "schedule_resume", "search", "revise_digital", "household_destination"} and (
-                not isinstance(call.arguments[key], str)
-                or not call.arguments[key].strip()
-                or len(call.arguments[key].encode("utf-8")) > (8192 if key == "task" else 240)
+                not isinstance(argument, str)
+                or not argument.strip()
+                or len(argument.encode("utf-8")) > {"task": 8192, "website_url": 260}.get(key, 240)
             )
         ):
             if operation == "digital":
@@ -667,6 +704,8 @@ class PostgresDelegatedWorkActions:
                 raise ConversationActionInputRejected(("task", "acceptance_message"))
             raise ConversationConflict("delegated action arguments differ")
         timeline = self._timeline(turn)
+        if operation == "website_revoke":
+            _check_revocation(turn, str(argument))
         if operation in {"schedule_digital", "schedule_resume"}:
             _check_schedule(turn, operation, call.arguments["schedule"])
         if operation == "research":
@@ -736,7 +775,7 @@ class PostgresDelegatedWorkActions:
             raise ConversationConflict("delegated action changed after admission")
         if events[-1].event_type == "DELEGATED_ACTION_COMPLETED":
             return ConversationActionReceipt(call, events[-1].payload["data"]["output"])
-        service_argument = None if key is None else call.arguments[key]
+        service_argument = argument
         if slot is not None:
             service_argument = independent_items(turn)[step_index]
         if operation == "schedule_digital" and isinstance(service_argument, dict):
@@ -755,26 +794,38 @@ class PostgresDelegatedWorkActions:
             service_fields["prior_work_id"] = call.arguments["prior_work_id"]
         service_fields.update({name: call.arguments[name] for name in self.optional_arguments(operation) if name in call.arguments})
         try:
-            result = search_result if search_result is not None else self._service.execute(
-                "independent_digital" if slot is not None else operation, turn, request_key=thread_id, **service_fields,
-            )
+            if operation == "website_revoke":
+                from eva.adapters.postgres.scheduled_website import revoke
+
+                revoked = revoke(self._service, turn, str(service_argument))
+                if not isinstance(revoked, dict) or revoked.get("status") not in ("revoked", "not_granted"):
+                    raise WatchSourceUnavailable("website permission state unverified")
+                result = {"status": revoked["status"]}
+            else:
+                result = search_result if search_result is not None else self._service.execute(
+                    "independent_digital" if slot is not None else operation, turn, request_key=thread_id, **service_fields,
+                )
         except WatchSourceUnavailable as failure:
             from eva.adapters.postgres.scheduled_login import UnverifiedLogin
-            if operation != "schedule_digital":
+            if operation == "website_revoke":
+                result = {"status": "revocation_unverified"}
+                output = {"status": "unverified", "operation_result": result}
+            elif operation == "schedule_digital":
+                result = {"status": "unverified_source", "guidance": (
+                    "Geen bewaking gestart. Controleer de exacte naam van de leesactie en het veld in de "
+                    "uitkomst van deze beurt. Zoek en test eerst zelf een geschikte leesbron. Vraag alleen "
+                    "naar de ontbrekende bron. Laat watch niet weg om de controle te omzeilen.")}
+                if isinstance(failure, UnverifiedLogin):
+                    result = {"status": "unverified_login", "guidance": (
+                        "Geen nieuw vervolg ingepland. Controleer het koppelvak uit deze privébeurt, de exacte service_id "
+                        "en bestaande planning. Vraag nooit een sleutel in de chat. Omzeil het inloggen niet.")}
+                if isinstance(service_argument, dict) and service_argument.get("website_url") is not None:
+                    result = {"status": "unverified_website", "guidance": (
+                        "Geen nieuwe websiteopdracht ingepland. Controleer het doel en de beschikbaarheid van de "
+                        "lokale browser. Vraag geen wachtwoorden of codes en start geen alternatieve aanmelding.")}
+                output = {"status": "invalid_input", "action_admitted": False, "operation_result": result}
+            else:
                 raise
-            result = {"status": "unverified_source", "guidance": (
-                "Geen bewaking gestart. Controleer de exacte naam van de leesactie en het veld in de "
-                "uitkomst van deze beurt. Zoek en test eerst zelf een geschikte leesbron. Vraag alleen "
-                "naar de ontbrekende bron. Laat watch niet weg om de controle te omzeilen.")}
-            if isinstance(failure, UnverifiedLogin):
-                result = {"status": "unverified_login", "guidance": (
-                    "Geen nieuw vervolg ingepland. Controleer het koppelvak uit deze privébeurt, de exacte service_id "
-                    "en bestaande planning. Vraag nooit een sleutel in de chat. Omzeil het inloggen niet.")}
-            if isinstance(service_argument, dict) and service_argument.get("website_url") is not None:
-                result = {"status": "unverified_website", "guidance": (
-                    "Geen nieuwe websiteopdracht ingepland. Controleer het doel en de beschikbaarheid van de "
-                    "lokale browser. Vraag geen wachtwoorden of codes en start geen alternatieve aanmelding.")}
-            output = {"status": "invalid_input", "action_admitted": False, "operation_result": result}
         else:
             if operation == "list":
                 result = _model_work_overview(result)

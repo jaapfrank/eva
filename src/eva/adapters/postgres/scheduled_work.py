@@ -414,7 +414,8 @@ class ScheduledOwnerWork:
         if row.phase == "scheduled" and "website" in request and row.revision == 1:
             dependency = {"state": "waiting", "website_login": "pending"}
             if "website_action" in request:
-                dependency["website_action"] = "local_confirmation_required"
+                dependency["website_action"] = ("checking_permission" if request["website"].get("permission", {}).get("allowed")
+                                                else "local_confirmation_required")
         dependency.pop("result", None)
         block_reason = None
         if row.phase == "blocked":

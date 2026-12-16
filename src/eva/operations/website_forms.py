@@ -1,7 +1,8 @@
-"""One explicit native form change, confirmed locally, followed by independent readback."""
+"""Owner consent, native form changes and routing for script-driven saves."""
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import re
@@ -145,6 +146,7 @@ def _inspect(page, url, action, rules, validate_url):
         if field["target"]:
             old = current["display"]
         if field["type"] == "select-one":
+            field["options"] = current["choices"]
             matches = [o for o in current["choices"] if o["label"] == requested]
             _require(len(matches) == 1 and not matches[0]["blocked"])
             _require(not rules.risky_target(current["display"]) and not rules.risky_target(current["value"]))
@@ -154,6 +156,7 @@ def _inspect(page, url, action, rules, validate_url):
             _require(not rules.risky_target(selected) and not rules.risky_target(requested))
             expected[name] = selected
         elif field["type"] == "checkbox":
+            field["checkedValue"] = current["checkedValue"]
             _require(requested in {"true", "false"})
             if requested == "true":
                 _plain(current["checkedValue"])
@@ -183,12 +186,21 @@ def _approve(context, url, action, plan, deadline, click):
       border:0;border-radius:8px}}</style>
       <h1>Wijziging op {html.escape(urlsplit(url).hostname or '')}</h1>
       <dl>{details}</dl><p>Controleer het adres en beide waarden. Sluit dit tabblad om te stoppen.</p>
-      <button onclick="if(event.isTrusted){{this.disabled=true;document.body.dataset.ready='yes'}}">
+      <label style="display:block;border-top:1px solid #d5e0dc;padding:1em 0 .4em;font-weight:600">
+        <input type="checkbox" id="remember" style="width:1.15em;height:1.15em;accent-color:#075956"
+          onchange="document.querySelector('button').textContent=this.checked?'Opslaan en 30 dagen toestaan':'Eenmalig opslaan'">
+        Dit veld 30 dagen zonder nieuwe bevestiging laten aanpassen</label>
+      <p style="font-size:.92em;margin:0 0 1.2em">Alleen op jouw uitdrukkelijke verzoek in hetzelfde privégesprek,
+        op deze pagina en met dezelfde aanmelding. Je kunt dit intrekken door Eva in dat gesprek
+        te vragen de toestemming voor dit webadres in te trekken.</p>
+      <button onclick="if(event.isTrusted){{this.disabled=true;document.getElementById('remember').disabled=true;document.body.dataset.ready='yes'}}">
         Eenmalig opslaan</button>""")
     tab.bring_to_front()
     click(tab, address, deadline)
     _require(tab.url == address and tab.locator("button").is_disabled())
+    remember = tab.locator("#remember").is_checked()
     tab.close()
+    return remember
 
 
 def _matches(body, plan):
@@ -266,26 +278,78 @@ def _submit(page, url, action, plan, deadline, authorize, remaining):
     _require(success)
 
 
-def apply(context, url, action, deadline, *, rules, validate_url, click, remaining, open_page, authorize):
-    rules.validate_action(url, action)
+def _fingerprint(url, plan):
+    # The current value, future value and any changing login tokens must never be the grant.
+    payload = json.dumps([url, plan["shape"]], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
 
-    def fresh(*, allow_expired=False):
-        page = open_page(context, url, deadline, anonymous=False, form=True, allow_expired=allow_expired)
+
+def _scripted(page, action):
+    if not page.locator("script:not([type]),script[type=module],script[type*=javascript]").count():
+        return False
+    locator = _locator(page, action)
+    if not locator.count():
+        return True
+    if locator.count() != 1:
+        return False
+    return locator.evaluate(r"""el => {
+      const f=el.form;
+      const scripts=Array.from(document.scripts).filter(s=>!s.type || /module|javascript/i.test(s.type));
+      if (scripts.some(s=>s.src || /(?:addEventListener\s*\(|\bon(?:submit|click|change)\b|\.submit\s*\(|\bfetch\s*\(|XMLHttpRequest)/i.test(s.textContent))) return true;
+      return !f || f.method!=='post' || f.hasAttribute('onsubmit') || f.hasAttribute('data-ajax')
+        || !!f.querySelector('button[onclick],button[type=button],input[type=button]')
+        || !!f.closest('[data-reactroot],[ng-version],[data-v-app]');
+    }""")
+
+
+def apply(context, url, action, deadline, *, rules, validate_url, click, remaining, open_page,
+          authorize, known=(), preview=ValueError, dynamic=None, forms=None):
+    rules.validate_action(url, action)
+    decided: tuple[str, ...] | None = None
+
+    def approve(plan):
+        nonlocal decided
+        _require(decided is None)
+        signature = _fingerprint(url, plan)
+        if signature in known:
+            decided = ("reuse", signature)
+        elif known:
+            # Unseen form or changed operation. No write yet. Reopen visibly
+            # and compare the entire form again before the first local click.
+            raise preview()
+        elif _approve(context, url, action, plan, deadline, click):
+            decided = ("remember", signature)
+        else:
+            decided = ()
+        return True
+
+    def permit():
+        if decided is None or not callable(authorize):
+            raise ValueError(_UNAVAILABLE)
+        return authorize(*decided)
+
+    def fresh():
+        page = open_page(context, url, deadline, anonymous=False, form=True)
         return page, _inspect(page, url, action, rules, validate_url)
 
-    original, plan = fresh(allow_expired=True)
+    original = open_page(context, url, deadline, anonymous=False, form=True, allow_expired=True)
+    if dynamic is not None and _scripted(original, action):
+        original.close()
+        return dynamic.apply(context, url, action, deadline, rules=rules, validate_url=validate_url,
+                             remaining=remaining, open_page=open_page, authorize=permit, approve=approve, forms=forms)
+    plan = _inspect(original, url, action, rules, validate_url)
     original.close()
     proof = json.dumps(action, ensure_ascii=False)
     if plan["old"] == action["value"]:
         return "Stond al goed bij controle. " + proof
     _require(callable(authorize))
-    _approve(context, url, action, plan, deadline, click)
+    approve(plan)
     editor, current = fresh()
-    _require(plan == current and editor.url == url)
+    _require(plan == current and editor.url == url and not _scripted(editor, action))
     _change(editor, url, action, plan, rules, validate_url)
-    _submit(editor, url, action, plan, deadline, authorize, remaining)
+    _submit(editor, url, action, plan, deadline, permit, remaining)
     editor.close()
     check, result = fresh()
-    _require(result == {**plan, "old": action["value"]})
+    _require(result == {**plan, "old": action["value"]} and not _scripted(check, action))
     check.close()
     return "Opgeslagen en opnieuw gecontroleerd. " + proof

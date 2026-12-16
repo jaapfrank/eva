@@ -1,4 +1,4 @@
-"""Pure checks for one visible, owner-specified, locally confirmed form edit."""
+"""Checks for one owner-requested edit and eligibility to use prior local consent."""
 from __future__ import annotations
 
 import re
@@ -82,6 +82,42 @@ def _owner_request(text, url, field, value):
         r"(?:wijzigen|opslaan|veranderen|aanpassen|bewaren|aanvinken|uitvinken)|"
         r"(?:verander|wijzig|bewaar|pas)\s+(?:niets|niks|geen|niet)|sla\s+(?:het\s+)?(?:nog\s+)?niet\s+op|"
         r"read[ -]only|(?:do not|don't)\s+(?:change|edit|save|update))\b", body, re.IGNORECASE))
+
+
+def requests_revocation(text, url):
+    """A question about permissions is not itself a revocation request."""
+    if not mentions_url(text, url) or len(re.findall(r"https?://", text, re.I)) != 1:
+        return False
+    body = text.replace(url, " ").casefold()
+    if re.search(r"\b(?:hoe|wanneer|waarom|niet|geen|voorbeeld|als|how|why|not|example)\b", body):
+        return False
+    return bool(re.search(r"\b(?:toestemming|machtiging|automatisch|permission|consent)\b", body)
+                and re.search(r"\b(?:trek\b.*\bin|intrekken|herroep|verwijder|stop|schakel\b.*\buit|"
+                              r"vraag\b.*\bweer|revoke|withdraw|disable)\b", body))
+
+
+def direct_edit(text: str, url: str, action: dict) -> bool:
+    """Only reuse consent for a fresh, plainly affirmative edit in this private message.
+
+    Other requests retain the visible preview. Never let a quoted example, an
+    untrusted document, or words in the value provide the imperative.
+    """
+    validate_action(url, action, text)
+    if len(text) > 1200 or "\n" in text or len(re.findall(r"https?://", text, re.I)) != 1:
+        return False
+    body = text.replace(url, " ")
+    body = re.sub(r"(?<!\w)" + re.escape(action["field"]) + r"(?!\w)", " ", body, count=1, flags=re.I)
+    body = re.sub(r"(?<!\w)" + re.escape(action["value"]) + r"(?!\w)", " ", body, count=1)
+    if re.search(r"\b(?:niet|geen|nooit|zonder|voorbeeld|als|indien|alleen|toestemming|bevestig\w*|"
+                 r"controleer|lees|zou ik|moet ik|no|not|never|example|whether|if|read|only|ask|confirm)\b",
+                 body, re.I):
+        return False
+    body = re.sub(r"^\s*(?:hey?\s+|h[ée]\s+)?(?:eva[ ,]+)?(?:graag\s+|please\s+)?", "", body.strip(), flags=re.I)
+    if re.match(r"(?:kun|kan|wil|zou)\s+(?:je|jij)\b", body, re.I):
+        return bool(re.search(r"\b(?:wijzigen|veranderen|zetten|kiezen|aanpassen|invullen|opslaan|"
+                              r"instellen|selecteren|aanvinken|uitvinken)\b", body, re.I))
+    return bool(re.match(r"(?:wijzig|verander|zet|kies|pas|vul|maak|stel in|selecteer|"
+                         r"vink|sla|update|change|set|save|select|edit)\b", body, re.I))
 
 
 def validate_action(url: str, action: dict, text: str | None = None) -> dict:
