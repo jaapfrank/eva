@@ -144,7 +144,12 @@ PUBLIC_CONNECTION_GUIDANCE = (
 
 PRIVATE_LOGIN_GUIDANCE = (
     "Als toegang ontbreekt voor een concrete opdracht, zoek eerst zelf hoe je de dienst kunt aansluiten. "
-    "Gebruik voor een bekend beveiligd adres request_owner_connection met vaste service_id, diensttype, "
+    "Bij een gevraagde lezing achter het eigen inlogscherm van een website of OAuth via de website kies "
+    "je direct schedule_digital_work met website_url en task, ook als je daarna meer stappen moet doen. "
+    "Gebruik het betrouwbare HTTPS-doel achter de aanmelding. Vraag bij twijfel om dat adres zonder "
+    "inloggegevens, codes of parameters. Als opnieuw inloggen nodig is, doet de eigenaar dat in het lokale "
+    "browservenster op de computer van Eva. Gebruik hiervoor geen koppelvak of extra achtergrondopdracht. "
+    "Gebruik voor een beveiligde API, IMAPS of CalDAV request_owner_connection met vaste service_id, diensttype, "
     "auth_mode en default_url (exact HTTPS-adres van de beveiligde GET of imaps:// voor e-mail). "
     "Geheimen horen alleen in het beveiligde koppelvak. Open het maar één keer. Ga na het openen direct "
     "door met schedule_digital_work, after_login gelijk aan deze service_id, om het resterende werk veilig "

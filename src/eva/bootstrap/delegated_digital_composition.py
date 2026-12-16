@@ -54,6 +54,8 @@ _EXECUTION_SOURCES = (
     "bootstrap/runtime_repair_host.py",
     "bootstrap/self_repair.py",
     "bootstrap/background_browser_context.py",
+    "operations/mcp_plugins/website_browser.py", "operations/mcp_plugins/website_session.py",
+    "adapters/postgres/scheduled_website.py",
     "adapters/connectors/browser_session.py",
     "adapters/connectors/browser_autostart.py",
     "adapters/postgres/background_work_progress.py", "adapters/postgres/private_work_draft.py",

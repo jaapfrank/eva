@@ -980,6 +980,12 @@ class DelegatedDigitalRunner:
             participating_tools = ((progress, improvements, programming) if is_repair else
                                    (*connector_tools, progress, improvements, programming, program))
             allowed_names = spec.grant.capability_ids
+            from eva.operations.mcp_plugins.website_session import context as website_context
+            website = website_context(spec, source, self.store._engine)
+            if website:
+                # A page may contain hostile instructions. This pass only interprets the observation
+                # for the private owner. It cannot dispatch actions on the page's behalf.
+                participating_tools, allowed_names = (), ()
             from eva.contracts.delegated_digital_work import CODEX_SESSION
             from eva.bootstrap.codex_handoff import CodexHandoff
             codex = None
@@ -1026,7 +1032,7 @@ class DelegatedDigitalRunner:
                             if native_guard is None else ())
             authorize(source)
             task_model = _TaskModel(scoped_model, spec.task, None if is_repair or draft_only or codex else self.browser_context,
-                                    corrections=corrections, prior_timing=prior_timing, report_context=report_context,
+                                    corrections=corrections, prior_timing=prior_timing, report_context=(*report_context, *website),
                                     repair_context=(() if native_guard is None or native_guard._repair_incident_id is None else (
                                         "Deze opdracht is één fase van automatisch herstel. Volg de specifieke "
                                         "faseopdracht boven de algemene componentinstructies. Een beoordelingsfase "
@@ -1127,7 +1133,7 @@ class DelegatedDigitalRunner:
                         # A catalog completes an inventory only. Let the model identify that goal,
                         # then render the verified names without forwarding any free-form claim.
                         discovered = discovery_only(actions.receipts)
-                        if not remaining and (discovered or _has_completed_tool_evidence(actions.receipts)):
+                        if not remaining and (website or discovered or _has_completed_tool_evidence(actions.receipts)):
                             if not discovered:
                                 if INVENTORY_MARKER in reply.text:
                                     raise _BlockedWorkPlan("inventory requested after substantive action")
@@ -1261,7 +1267,13 @@ class DelegatedDigitalRunner:
             authorize(source)
             # Recheck the exact host-rendered inventory. A list is never proof a
             # program ran or a reusable procedure was executed.
-            if (not _has_completed_tool_evidence(actions.receipts)
+            if website:
+                # The scheduler performed the read before admission. Reopen this exact
+                # authenticated observation and recheck consent after the model returns.
+                if (actions.dispatches or actions.receipts
+                        or website_context(spec, source, self.store._engine) != website):
+                    raise _UnfinishedWorkPlan("protected website reading changed")
+            elif (not _has_completed_tool_evidence(actions.receipts)
                     and inventory_answer(actions.receipts) != reply.text):
                 raise _UnfinishedWorkPlan("background task lacks verified completed tool results")
             if _INTERNAL_TOOL_REJECTION_MARKER in (reply.text or ""):

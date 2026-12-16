@@ -11,6 +11,7 @@ from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer
 from eva.adapters.postgres import delegated_work_actions as actions
 from eva.application.conversation import (
     ConversationActionCall,
+    ConversationActionInputRejected,
     ConversationConflict,
     ConversationTurn,
 )
@@ -40,6 +41,7 @@ def call(interval, **overrides):
         "after_schedule_id": None,
         "watch": None,
         "after_login": None,
+        "website_url": None,
         "repeat_minutes": interval,
         "repeat_basis": "iedere ochtend" if interval is not None else None,
         **overrides,
@@ -197,6 +199,101 @@ def test_strict_watch_reaches_scheduler_with_its_original_selector(bound):
     route.execute(turn("telegram:123"), request)
     assert service.execute.call_args.kwargs["schedule"] == {
         "task": "Controleer de planning", "run_at": FIRST, "repeat_minutes": 15, "watch": selector}
+
+
+@pytest.mark.parametrize("channel", ["dashboard:sample", "telegram:123"])
+@pytest.mark.parametrize("interval", [None, 5])
+def test_private_website_request_is_preserved_once_without_a_second_login(bound, channel, interval):
+    route, service, entries = bound
+    website = "https://portal.example.org/work"
+    request = call(interval, run_at=None, website_url=website)
+    descriptor = next(t for t in route.conversation_tools(include_digital=True)
+                      if t.name == "schedule_digital_work")
+    schema = OpenAIJsonSchemaTransformer(deepcopy(descriptor.input_schema), strict=True).walk()
+    validate(request.arguments, schema)
+    person = turn(channel)
+    receipt = route.execute(person, request)
+    assert route.execute(person, request) == receipt
+    assert len(entries) == 2 and service.execute.call_count == 1
+    assert entries[0].payload["data"]["arguments"] == request.arguments
+    expected = {"task": "Controleer de planning", "website_url": website}
+    assert service.execute.call_args.kwargs["schedule"] == (
+        expected if interval is None else {**expected, "repeat_minutes": interval}
+    )
+
+
+@pytest.mark.parametrize("request_values", [
+    {"website_url": "https://user@example.org/path"},
+    {"website_url": "https://portal.example.org/oauth?code=private"},
+    {"website_url": "https://portal.example.org/#secret"},
+    {"website_url": "https://portal.example.org/" + "a" * 250},
+    {"website_url": "http://portal.example.org/"},
+    {"website_url": ""},
+    {"run_at": FIRST},
+    {"after_work_id": "work:1"},
+    {"after_schedule_id": "schedule:1"},
+    {"after_login": "my_service"},
+    {"watch": {"action_name": "read", "pointer": ""}},
+])
+def test_reject_website_credentials_or_mixed_sources_before_journal(bound, request_values):
+    route, service, entries = bound
+    spec = {"website_url": "https://portal.example.org/work", "run_at": None, **request_values}
+    with pytest.raises(ConversationActionInputRejected) as exc:
+        route.execute(turn(), call(5, **spec))
+    assert exc.value.fields == ("website_url",)
+    assert "private" not in str(exc.value)
+    assert not entries and not service.execute.called
+
+
+@pytest.mark.parametrize("channel", ["telegram:-123", "dashboard:", "voice:123"])
+def test_one_off_website_login_also_requires_private_owner_text(bound, channel):
+    route, service, entries = bound
+    with pytest.raises(ConversationConflict):
+        route.execute(turn(channel), call(None, run_at=None, website_url="https://portal.example.org/"))
+    assert not entries and not service.execute.called
+
+
+@pytest.mark.parametrize("flag", [
+    "eva.application.background_execution.background_execution_namespace",
+    "eva.application.voice_context.current_voice_context",
+    "eva.application.guest_conversation.guest_turn",
+])
+def test_one_off_website_refuses_non_owner_sessions_before_journal(bound, monkeypatch, flag):
+    route, service, entries = bound
+    monkeypatch.setattr(flag, lambda *args: True)
+    with pytest.raises(ConversationConflict):
+        route.execute(turn(), call(None, run_at=None, website_url="https://portal.example.org/"))
+    assert not entries and not service.execute.called
+
+
+def test_rejected_website_does_not_suggest_credentials_in_another_tool(bound):
+    route, service, _ = bound
+    service.execute.side_effect = actions.WatchSourceUnavailable("private source detail")
+    receipt = route.execute(turn(), call(None, run_at=None, website_url="https://portal.example.org/"))
+    assert receipt.output["status"] == "invalid_input"
+    assert receipt.output["action_admitted"] is False
+    assert receipt.output["operation_result"]["status"] == "unverified_website"
+    assert "private source detail" not in str(receipt.output)
+
+
+@pytest.mark.parametrize("text", [
+    "Lees de planning op de website met een eigen inlogscherm.",
+    "Controleer de website na aanmelden via OAuth.",
+    "Houd deze site in de gaten. Ik zal zelf inloggen.",
+])
+def test_private_login_surfaces_the_schedule_alongside_other_tools(text):
+    from eva.adapters.model.tool_relevance import direct_candidates
+
+    tools = actions.PostgresDelegatedWorkActions.conversation_tools(include_digital=True)
+    descriptors = {tool.name: tool for tool in tools}
+    result = direct_candidates(text, descriptors, tuple(descriptors), None, conversation_id="telegram:123")
+    assert "schedule_digital_work" in result
+
+
+def test_saved_website_summary_keeps_the_handoff_without_private_urls():
+    row = {"schedule_id": "s1", "website_login": "pending", "website_url": "https://portal.example.org/work"}
+    overview = actions._model_work_overview({"jobs": [], "planning": {"schedules": [row]}})
+    assert overview["planning"]["schedules"] == [{"schedule_id": "s1", "website_login": "pending"}]
 
 
 def test_overview_retains_next_start_interval_last_work_and_cancellation():
