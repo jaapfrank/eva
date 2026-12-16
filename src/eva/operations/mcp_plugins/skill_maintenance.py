@@ -254,7 +254,7 @@ def eligible_for_reuse(rec, cid, pending):
             and pending.get(cid, {}).get("sha256") != rec["code_sha256"])
 
 
-def search_skills(directory, text, *, include_manual=False, require_proof=False):
+def search_skills(directory, text, *, include_manual=False, require_proof=False, with_inputs=False):
     """Match full metadata. Offer only verified, independent calculations for reuse."""
     from eva.operations.mcp_plugins.discovery import Search, input_fields
 
@@ -286,9 +286,10 @@ def search_skills(directory, text, *, include_manual=False, require_proof=False)
             # Search literal input keys only. Never return the source, values or fixtures.
             score = search.score(path.stem, title, input_fields(code))
         if score and _pure(code):
-            scored.append((proven, score, str(rec.get("last_run_at") or ""), path.stem, title, desc))
-    return [{"capability_id": cid, "title": title, "description": desc, "verified": verified}
-            for verified, _, _, cid, title, desc in sorted(scored, reverse=True)[:8]]
+            cases = rec.get("regression_cases") if with_inputs and not scored else None
+            scored.append((proven, score, str(rec.get("last_run_at") or ""), path.stem, title, desc, cases))
+    from eva.operations.mcp_plugins.skill_hints import ranked_matches
+    return ranked_matches(scored, search=search, with_inputs=with_inputs)
 
 
 def relevant_skills(directory, text):

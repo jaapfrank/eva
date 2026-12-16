@@ -1311,9 +1311,9 @@ class LivingConversation:
         if "use_vault_service" in available_names:
             from eva.application.skill_guidance import PUBLIC_CONNECTION_GUIDANCE
             self_context = (*self_context, PUBLIC_CONNECTION_GUIDANCE)
-        if "build_and_run_capability" in available_names:
-            from eva.application.skill_guidance import DEVELOPMENT_GUIDANCE, SKILL_GUIDANCE
-            self_context = (*self_context, SKILL_GUIDANCE if voice is not None else DEVELOPMENT_GUIDANCE)
+        from eva.application.skill_guidance import skill_instructions
+        if voice is not None:
+            self_context = skill_instructions(self_context, available_names, voice=True)
         if "start_digital_work" in available_names:
             from eva.application.independent_work import DIGITAL_WORK_GUIDANCE, group_guidance
             extra = group_guidance(turn) if voice is None and not receipts else ()
@@ -1519,14 +1519,13 @@ class LivingConversation:
                     review.stream(_TEXT_DELTA_SINK, _TEXT_DELTA_PARTS, completed, available_names)
                 ):
                     model_started_at = monotonic()
+                    context_lines = (self_context if voice is not None else
+                                     skill_instructions(self_context, available_names, voice=False))
                     generated = model.generate(
-                        turn,
-                        self._identity,
-                        memory,
-                        recent_messages,
+                        turn, self._identity, memory, recent_messages,
                         available_actions=available_names,
                         completed_action=completed,
-                        self_context=(*self_context, *advice),
+                        self_context=(*context_lines, *advice),
                         **history,
                     )
                 if measurement is not None:
