@@ -199,6 +199,30 @@ def photo_reference(source: dict, bot_id: str) -> str:
         return UNLINKED_PHOTO
 
 
+def adjacent_camera_photo(message_ref: str, *, member_id: str, now: datetime, occurred_at: str):
+    """Match one exact private delivery immediately before this message, never a latest frame."""
+    from eva.application.conversation_reply import ConversationReplyContext
+    try:
+        match = _REF.fullmatch(message_ref)
+        if not member_id or not match or now.tzinfo is None or int(match[2]) < 2:
+            return None
+        chat = match[1]
+        previous = f"telegram:{chat}:{int(match[2]) - 1}"
+        ring = CameraSnapshotRingBuffer()
+        root = _root(ring)
+        if _current(root, chat) != member_id:
+            return None
+        when = int(now.timestamp())
+        rows = [r for r in _rows(root, when, 120) if r["recipient"] == _hash(chat, member_id)]
+        if (len(rows) != 1 or rows[0]["ref"] != _hash(previous)
+                or not _stamp(rows[0]["sent"]) <= occurred_at <= _stamp(when)
+                or not _snapshot(ring, rows[0], when)):
+            return None
+        return ConversationReplyContext(previous, _marker(previous, rows[0]["file"]), _stamp(rows[0]["sent"]))
+    except _INVALID:
+        return None
+
+
 def has_recent_camera_photo(chat_id: str, *, member_id: str, now: datetime) -> bool:
     """A clarification hint only. Never infer which frame a person intended."""
     try:

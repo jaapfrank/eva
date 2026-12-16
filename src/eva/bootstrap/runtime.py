@@ -871,6 +871,11 @@ class PostgresHindsightMemoryRuntime:
             recent = (voice.recent if voice is not None
                       else tuple((*recent_messages, *durable_recent)[-12:]))
             from eva.bootstrap.private_continuity import with_private_continuity
+            if (voice is None and recent_messages and turn.conversation_id.startswith("telegram:")
+                    and turn.audience.kind == "private_person"):
+                # The in-process Telegram adapter may supply a confirmed local
+                # answer that deliberately bypassed the ordinary journal.
+                recent = tuple(sorted((*durable_recent, *recent_messages), key=lambda m: m.occurred_at)[-12:])
             recent = with_private_continuity(self, turn, recent)
             from eva.bootstrap.family_life import with_family_context
             recent = with_family_context(self, turn, recent)
@@ -1289,6 +1294,8 @@ def create_runtime_app() -> FastAPI:
         if delegated_work_service is None:
             raise ValueError("digital work requires the configured private owner service")
         delegated_work_service.digital_profile = build_digital_profile(settings, provider_bundle)
+        from eva.bootstrap.work_watch import configured_watch_source
+        delegated_work_service.watch_source = configured_watch_source(engine, provider_bundle)
     if settings.household_work_config_file is not None:
         if (not settings.household_voice_session_enabled
                 or delegated_research_profile is None):

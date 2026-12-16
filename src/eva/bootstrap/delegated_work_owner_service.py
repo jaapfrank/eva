@@ -45,6 +45,7 @@ class DelegatedWorkOwnerService:
         self.store = store
         self.research_profile = research_profile
         self.digital_profile = digital_profile
+        self.watch_source: object | None = None
         # Runtime binds the conversation namespace separately from storage authority.
         self.conversation_scope = conversation_scope or store.scope
         self.owner_principal_id = owner_principal_id

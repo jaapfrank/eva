@@ -231,6 +231,8 @@ class TelegramCoreReply:
     text: str
     text_sha256: str
     ephemeral: bool = False
+    # In-memory continuation only. Never serialize a callback into a prepared reply.
+    on_delivered: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -592,6 +594,7 @@ class TelegramIngressWorker:
             if job is None:
                 continue
             outgoing_text: str | None = None
+            on_delivered = None
             if job.reply is None:
                 try:
                     if message.print_photo is not None:
@@ -684,10 +687,11 @@ class TelegramIngressWorker:
                     # Only the current live delivery gets the unconfirmed text.
                     stored_text = "De tekst van je foto is na de herstart weg. Stuur de uitsnede nog eens."
                 elif reply.ephemeral:
+                    on_delivered = reply.on_delivered
                     stored_text = "Vraag je privéoverzicht na de herstart nog eens op."
                 stored_reply = (
                     reply
-                    if stored_text == reply.text
+                    if stored_text == reply.text and reply.on_delivered is None
                     else TelegramCoreReply(
                         reply.conversation_id,
                         reply.message_id,
@@ -714,6 +718,12 @@ class TelegramIngressWorker:
             self._store.acknowledge_delivery(
                 claimed, provider_message_id, now=self._now()
             )
+            if on_delivered is not None:
+                try:
+                    on_delivered(provider_message_id)
+                except Exception:
+                    # Delivery is final. A missing local context must never resend a reply.
+                    pass
             with self._active_lock:
                 self._observed_stops.discard(message.update_id)
         return "processed"

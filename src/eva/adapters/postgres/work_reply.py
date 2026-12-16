@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime
 from uuid import NAMESPACE_URL, uuid5
 
 import sqlalchemy as sa
 
 from eva.adapters.postgres.current_catalog import delegated_work_runs as runs
-from eva.adapters.postgres.delegated_work_delivery import _read as read_destination
+from eva.adapters.postgres.delegated_work_delivery import PostgresDelegatedWorkDeliveryStore, _read as read_destination
+from eva.adapters.postgres.telegram_delivery_authority import TelegramDeliveryAuthority
 from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline, operational_events
 
 
@@ -45,6 +47,21 @@ def _original_message(service, turn):
             or message.get("chat_id") != str(sender) or f"telegram:{sender}" != turn.conversation_id):
         return None
     return f"{turn.conversation_id}:{number}"
+
+
+class _ReplyRoute:
+    """A read-only check of the owner's current unique private bridge, even with sending disabled."""
+
+    receipt_matches = staticmethod(TelegramDeliveryAuthority.receipt_matches)
+
+    def __init__(self, service, turn):
+        self.service, self.turn = service, turn
+
+    def validate(self, destination, *, now):
+        self.service.validate_authority(self.turn)
+        bridge = self.service._private_bridge_principal_loader
+        if not callable(bridge) or bridge() != destination.origin_conversation_id:
+            raise ValueError("the private Telegram route changed")
 
 
 def replied_work(service, turn):
@@ -93,5 +110,16 @@ def replied_work(service, turn):
                         getattr(destination, "origin_" + key) == getattr(origin, key) for key in keys):
                     continue
             found.append(work)
+    if original == turn.reply_context.source_ref and callable(service._private_bridge_principal_loader):
+        # A completion is a separate Telegram message. Its acknowledgement
+        # binds exactly one work ID even when siblings share the same ingress.
+        delivery = PostgresDelegatedWorkDeliveryStore(store, destination_authority=_ReplyRoute(service, turn),
+                                                      clock=service.now)
+        completed = delivery.acknowledged_work(**service._owner, conversation_id=turn.conversation_id,
+            receipt=original, turn=turn, before=datetime.fromisoformat(turn.occurred_at), now=now)
+        if completed:
+            if found:
+                return ()  # Never break a conflicting source identity tie by recency.
+            found.append(completed[0][0])
     service.validate_authority(turn)
     return tuple(found)

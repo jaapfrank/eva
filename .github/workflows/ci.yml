@@ -205,6 +205,10 @@ jobs:
           # Each module uses its own disposable database for this migration cycle.
           EVA2_IN002_TEST_ADMIN_DSN="$EVA2_TEST_POSTGRES_DSN" .venv-ci/bin/python -m pytest -q \
             development/tests/postgres/test_scheduled_tool_nullability.py \
+            development/tests/postgres/test_work_watch_source.py \
+            development/tests/postgres/test_scheduled_work_watch.py \
+            development/tests/postgres/test_telegram_work_history.py \
+            development/tests/postgres/test_delivered_work_conversation_context.py \
             development/tests/postgres/test_recurring_private_work.py \
             development/tests/postgres/test_work_interleaving.py \
             development/tests/postgres/test_parallel_background_work.py \
@@ -250,6 +254,8 @@ jobs:
             development/tests/application/test_recent_turn_correlation.py \
             development/tests/model/test_private_dialogue.py \
             development/tests/model/test_private_work_reference.py \
+            development/tests/model/test_telegram_reference_focus.py \
+            development/tests/application/test_telegram_ingress.py \
             development/tests/application/test_camera_correction.py \
             development/tests/operations/test_camera_photo_receipts.py \
             development/tests/model/test_tool_relevance.py \

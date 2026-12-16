@@ -50,6 +50,7 @@ from eva.application.telegram_pairing import TelegramPairingResponder
 from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands
 from eva.bootstrap.person_directory_bridge import PersonDirectoryTelegramBridge
 from eva.bootstrap.pocket_device_approval import PocketDeviceApproval
+from eva.bootstrap.telegram_local_context import LocalTelegramContext, PhotoOffer, recent_local
 
 
 def _fit_text(text: str) -> str:
@@ -74,6 +75,7 @@ class InProcessLivingCoreTurnAdapter:
         self._tenant_id = tenant_id
         self._installation_id = installation_id
         self._photo_sender = photo_sender
+        self._local_context = LocalTelegramContext()
 
     def _build_turn(
         self,
@@ -102,14 +104,30 @@ class InProcessLivingCoreTurnAdapter:
             reply_context=message.reply_context,
         )
 
-    def _local_report(self, turn: ConversationTurn) -> TelegramCoreReply | None:
+    def _local_report(self, turn: ConversationTurn, last=None) -> TelegramCoreReply | None:
         from eva.bootstrap.school_day import private_report
         from eva.bootstrap.camera_correction import correction
-        report = private_report(self._runtime, turn) or correction(self._runtime, turn)
+        report = private_report(self._runtime, turn)
+        topic = "Ik gaf een privéoverzicht over school. De gegevens zijn hier afgeschermd."
+        offers = []
+        if report is None:
+            topic = "Ik reageerde op een naam of correctie bij een camerafoto."
+            pending = last.offer if last is not None else None
+            answer = " ".join(turn.text.casefold().split()).strip(" .!,")
+            if pending and answer in {"nee", "nee bedankt", "liever niet"}:
+                report = "Prima, ik laat het bij de naam op die foto."
+            else:
+                approved = pending if answer in {"ja", "ja graag", "ja doe maar", "ja, doe maar"} else None
+                report = correction(self._runtime, turn, confirmation=approved,
+                                    offer=lambda *args: offers.append(PhotoOffer(*args)))
+            if offers:
+                topic = "Ik vroeg of ik iemand op een camerafoto lokaal als bekende mag leren herkennen."
         if report is not None:
             fitted = _fit_text(report)
             return TelegramCoreReply(turn.conversation_id, turn.message_id, fitted,
-                                     hashlib.sha256(fitted.encode()).hexdigest(), ephemeral=True)
+                                     hashlib.sha256(fitted.encode()).hexdigest(), ephemeral=True,
+                                     on_delivered=self._local_context.after_delivery(
+                                         turn, topic, offers[0] if offers else None))
         return None
 
     def _finish_reply(
@@ -159,7 +177,8 @@ class InProcessLivingCoreTurnAdapter:
     ) -> TelegramCoreReply:
         turn = self._build_turn(message, principal_id=principal_id, audience=audience)
         self._runtime.admit_turn_audience(turn)
-        report = self._local_report(turn)
+        last = self._local_context.take(turn)
+        report = self._local_report(turn, last)
         if report is not None:
             return report
         if message.chat_id.isdigit() and int(message.chat_id) > 0:
@@ -172,7 +191,7 @@ class InProcessLivingCoreTurnAdapter:
                 )
                 if d_reply is not None:
                     return self._finish_reply(turn, d_reply, run_after=False)
-        reply = self._runtime.respond(turn, ())
+        reply = self._runtime.respond(turn, recent_local(last))
         return self._finish_reply(turn, reply, run_after=True, message=message)
 
     def respond_stream(
@@ -185,7 +204,8 @@ class InProcessLivingCoreTurnAdapter:
     ) -> TelegramCoreReply:
         turn = self._build_turn(message, principal_id=principal_id, audience=audience)
         self._runtime.admit_turn_audience(turn)
-        report = self._local_report(turn)
+        last = self._local_context.take(turn)
+        report = self._local_report(turn, last)
         if report is not None:
             return report
         if message.chat_id.isdigit() and int(message.chat_id) > 0:
@@ -218,7 +238,7 @@ class InProcessLivingCoreTurnAdapter:
                     visible = tg_text
 
         with stream_conversation_text(_emit):
-            reply = self._runtime.respond(turn, ())
+            reply = self._runtime.respond(turn, recent_local(last))
         final_reply = self._finish_reply(turn, reply, run_after=True, message=message)
         if raw_visible and final_reply.text.startswith(visible):
             tail = final_reply.text[len(visible) :]

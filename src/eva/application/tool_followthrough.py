@@ -50,6 +50,21 @@ _PROMISE_LEADS = ("ik ga er", "ik ga hier", "ik ga daar", "ik ga nu ", "ik pak "
                   "ik ben er", "ik ben hier", "ik ben daar")
 
 
+_ELSE = re.compile(r"\b(?:anders|zo niet|otherwise)[,:\s]+$", re.I)
+_CONDITION = re.compile(r"\b(?:als|indien|zodra|wanneer|alleen bij|if|when)\b", re.I)
+
+
+def _explanation_only(text: str) -> bool:
+    """Do not turn the inactive branch of a condition into a global prohibition."""
+    for match in _EXPLAIN.finditer(text):
+        before = text[:match.start()]
+        if (match[0].casefold() in {"niets doen", "niks doen", "do nothing"}
+                and _ELSE.search(before) and _CONDITION.search(before)):
+            continue
+        return True
+    return False
+
+
 @contextmanager
 def _hold_draft(sink_var, parts_var, *, denials, promises):
     """Keep a possible access denial or bare work claim private until review."""
@@ -127,7 +142,7 @@ class ToolReview:
                         and turn.project_id is None and turn.media_context is None
                         and turn.observation_binding is None and turn.reply_context is None
                         and background_execution_namespace(turn) is None)
-        return cls(active, active and bool(_EXPLAIN.search(turn.text)))
+        return cls(active, active and _explanation_only(turn.text))
 
     def authorized(self, names: tuple[str, ...]) -> tuple[str, ...]:
         if self.explain:

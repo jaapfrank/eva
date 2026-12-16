@@ -200,6 +200,17 @@ def test_question_mark_does_not_make_an_unverified_claim_true():
     assert "uitgezet" not in result.text
 
 
+@pytest.mark.parametrize("channel", ["dashboard:fixture", "telegram:42"])
+def test_conditional_silence_preserves_available_tools_and_real_prohibitions(channel):
+    from eva.application.tool_followthrough import ToolReview
+    request = replace(TASK, conversation_id=channel,
+                      text="Controleer de bron. Alleen als de waarde verandert wil ik het horen. Anders niets doen.")
+    assert ToolReview.for_turn(request, private=True).authorized((FIND, USE)) == (FIND, USE)
+    for extra in ("Alleen uitleggen.", "Niets starten.", "Nog niets uitvoeren."):
+        explain = replace(request, text=request.text + " " + extra)
+        assert ToolReview.for_turn(explain, private=True).authorized((FIND, USE)) == (FIND,)
+
+
 def test_explanation_stays_read_only_even_during_reconsideration():
     task = replace(TASK, text="Kan je de pomp bedienen? Niets doen, alleen uitleggen.")
     actions = Meter()

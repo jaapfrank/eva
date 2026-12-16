@@ -80,6 +80,8 @@ def photo(tmp_path, monkeypatch):
         runtime.respond.assert_not_called()
         assert result.ephemeral
         return result.text
+    send.adapter = service
+    send.runtime = runtime
     return send, receipt, engine, face, raw, sender
 
 
@@ -176,6 +178,85 @@ def test_existing_visitor_request_does_not_replace_resident(photo, tmp_path):
     assert "al bij mijn bekenden" in send("Onthoud Mika de buurman als bekende")
     engine.extract_faces.assert_not_called()
     assert store.match_detections([face])[0]["member_id"] == "p1"
+
+
+def _private_message(receipt, number, words, *, quote=False):
+    return TelegramInboundMessage(number, "777", number, 777, datetime.now(UTC).replace(microsecond=0), words,
+        reply_context=_private_quotation({"message_id": number, "chat": receipt["chat"],
+             "date": receipt["date"], "from": {"id": 777, "is_bot": False},
+             "text": words, "reply_to_message": receipt}, "999") if quote else None)
+
+
+def test_adjacent_answer_and_yes_handle_exact_question_only_after_delivery(photo, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from eva.application.telegram_ingress import (
+        TelegramIngressJob, TelegramIngressWorker, TelegramPrincipalBinding, TelegramPrincipalBindings,
+    )
+    send, receipt, engine, _, raw, _ = photo
+    status = correction.HouseholdHeadSettings(tmp_path).status()
+
+    def register(settings, **kwargs):
+        status["members"].append(dict(member_id="p3", role="bekende", status="active",
+                                      display_name=kwargs["display_name"]))
+        return status
+
+    monkeypatch.setattr(correction.HouseholdHeadSettings, "update_member_or_invite", register)
+    messages = (_private_message(receipt, 21, "Mika buurman"), _private_message(receipt, 23, "Ja"))
+    provider, store = Mock(), Mock()
+    provider.poll.return_value = messages
+    provider.send_reply.side_effect = ("telegram:777:22", "telegram:777:24")
+    store.admit.side_effect = lambda msg, principal_id: TelegramIngressJob(msg, principal_id, "ingress_admitted", 1)
+    store.prepare_reply.side_effect = lambda job, reply, now: replace(job, reply=reply)
+    store.claim_delivery.side_effect = lambda job, now: job
+    worker = TelegramIngressWorker(provider, send.adapter, store,
+        TelegramPrincipalBindings((TelegramPrincipalBinding(777, "owner", ("777",)),)))
+    assert worker.run_once() == "processed"
+    assert "als bekende" in provider.send_reply.call_args_list[0].args[1]
+    assert "gecontroleerd" in provider.send_reply.call_args_list[1].args[1]
+    assert all(call.args[1].on_delivered is None and "Mika" not in call.args[1].text
+               for call in store.prepare_reply.call_args_list)
+    assert store.acknowledge_delivery.call_count == 2
+    assert engine.extract_faces.call_args.args[0] == raw
+    assert len(status["members"]) == 3
+    send.runtime.respond.assert_not_called()
+
+
+@pytest.mark.parametrize("condition", ["not_delivered", "gap", "expired", "different_chat", "negative", "other"])
+def test_short_confirmation_never_uses_an_unproven_or_stale_predecessor(photo, monkeypatch, condition):
+    send, receipt, engine, _, _, _ = photo
+    adapter = send.adapter
+    send.runtime.respond_telegram_delegated_work.return_value = None
+    send.runtime.respond.return_value.text = "Welke taak bedoel je?"
+    options = dict(principal_id="owner", audience=MemoryAudience.private_person(principal_id="owner"))
+    response = adapter.respond(_private_message(receipt, 22, "Mika buurman", quote=True), **options)
+    assert "als bekende" in response.text
+    if condition != "not_delivered":
+        response.on_delivered("telegram:778:23" if condition == "different_chat" else "telegram:777:23")
+    if condition == "expired":
+        monkeypatch.setattr("eva.bootstrap.telegram_local_context.monotonic", lambda: float("inf"))
+    answer = {"negative": "Nee", "other": "Hoe bedoel je?"}.get(condition, "Ja")
+    result = adapter.respond(_private_message(receipt, 25 if condition == "gap" else 24, answer), **options)
+    if condition == "negative":
+        assert "laat het bij" in result.text
+    else:
+        recent = send.runtime.respond.call_args.args[1]
+        if condition == "other":
+            assert len(recent) == 1 and "camerafoto" in recent[0].text
+        else:
+            assert not recent
+    engine.extract_faces.assert_not_called()
+
+
+def test_short_name_reuses_unique_existing_local_visitor(photo, tmp_path):
+    send, _, engine, _, _, _ = photo
+    status = correction.HouseholdHeadSettings(tmp_path).status()
+    status["members"].append(dict(member_id="p3", role="bekende", status="active", display_name="Mika de buurman"))
+    assert "Mika de buurman" in send("Dat is Mika")
+    engine.extract_faces.assert_called()
+    engine.extract_faces.reset_mock()
+    status["members"].append(dict(member_id="p4", role="bekende", status="active", display_name="Mika de collega"))
+    assert "meerdere" in send("Dat is Mika")
+    engine.extract_faces.assert_not_called()
 
 
 def test_ambiguous_face_creates_no_empty_visitor(photo, tmp_path):

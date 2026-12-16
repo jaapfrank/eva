@@ -9,7 +9,7 @@ import logging
 import threading
 
 import sqlalchemy as sa
-from eva.application.work_failure_notice import delivery_outcome, WorkFailureNotice
+from eva.application.work_failure_notice import DELIVERY_STATES, delivery_outcome, WorkFailureNotice
 from eva.adapters.postgres.work_failure_notice import failure_notice_cutoff, deliverable_states
 
 from eva.adapters.postgres.operational_timeline import (
@@ -242,6 +242,7 @@ class PostgresDelegatedWorkDeliveryStore:
             return False
         data = source[0].payload.get('data', {})
         return (isinstance(data, dict) and 'content_erasure' not in data
+                and data.get('project_id') is None
                 and canonical_sha256(source[0].payload) == source[0].payload_sha256
                 and all(data.get(key) == getattr(destination, 'origin_' + key)
                         for key in ('principal_id', 'conversation_id', 'message_id')))
@@ -254,13 +255,36 @@ class PostgresDelegatedWorkDeliveryStore:
         Existing events and retained results remain authoritative. This adds no
         transcript, delivery, memory copy, model call or execution permission.
         """
+        rows = self.acknowledged_work(owner_principal_id=owner_principal_id,
+            principal_binding_id=principal_binding_id, conversation_id=conversation_id,
+            before=before, now=now)
+        if not rows:
+            return None
+        work, at = rows[0]
+        return {'work_id': work.spec.work_id, 'title': work.title, 'text': work.result.output,
+                'occurred_at': at.astimezone(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')}
+
+    def acknowledged_work(self, *, owner_principal_id: UUID, principal_binding_id: UUID,
+                          conversation_id: str, before: datetime, now: datetime,
+                          turn=None, receipt: str | None = None):
+        """At most three recent summaries or one exact retained reply target, newest first."""
+        if turn is not None and (turn.conversation_id != conversation_id or turn.project_id is not None
+                or turn.audience.kind != 'private_person' or turn.audience.principal_id != turn.principal_id):
+            return ()
+        if receipt is not None and (turn is None or turn.reply_context is None
+                or receipt != turn.reply_context.source_ref):
+            return ()
         before = min(before, now)
+        if turn is not None:
+            before = min(before, datetime.fromisoformat(turn.occurred_at))
         with self._work.delivery_transaction() as connection:
             self._work.validate_delivery_authority(connection,
                 owner_principal_id=owner_principal_id, principal_binding_id=principal_binding_id)
             a, claim, runs = (operational_events.alias('delivered_ack'),
                               operational_events.alias('delivered_claim'), delegated_work_runs)
-            rows = connection.execute(sa.select(runs.c.work_id, a.c.occurred_at).select_from(
+            reference = a.c.payload['data']['receipt'].astext
+            rows = connection.execute(sa.select(runs.c.work_id, a.c.occurred_at, a.c.thread_id,
+                reference.label('receipt')).select_from(
                 a.join(claim, sa.and_(a.c.tenant_id == claim.c.tenant_id,
                     a.c.installation_id == claim.c.installation_id, a.c.thread_id == claim.c.thread_id))
                  .join(runs, sa.and_(runs.c.tenant_id == a.c.tenant_id,
@@ -270,17 +294,33 @@ class PostgresDelegatedWorkDeliveryStore:
                 a.c.installation_id == self._work.scope.installation_id,
                 a.c.event_type == 'DELEGATED_DELIVERY_ACKNOWLEDGED',
                 claim.c.event_type == 'DELEGATED_DELIVERY_CLAIMED',
-                a.c.occurred_at <= before, a.c.occurred_at >= now - timedelta(hours=24),
+                a.c.occurred_at <= before,
+                reference == receipt if receipt is not None else a.c.occurred_at >= now - timedelta(hours=24),
+                claim.c.payload['data']['artifact_sha256'].astext.is_(None),
                 runs.c.owner_principal_id == owner_principal_id,
                 runs.c.principal_binding_id == principal_binding_id,
-                runs.c.state.in_(('succeeded', 'verified')), runs.c.retention_until > now,
+                runs.c.state.in_(DELIVERY_STATES if turn is not None else ('succeeded', 'verified')),
+                runs.c.retention_until > now,
                 runs.c.stop_requested_at.is_(None),
             ).order_by(a.c.occurred_at.desc(), runs.c.work_id).limit(16)).all()
-        for work_id, delivered_at in rows:
+        if receipt is not None and len(rows) != 1:
+            return ()  # Duplicate receipts are ambiguous even if one row is newer.
+        from collections import Counter
+        counts = Counter(row.receipt for row in rows)
+        # Multiple results can land within one second. A provider ID orders
+        # only messages in the same chat, never tasks from different chats.
+        found = []
+        for work_id, delivered_at, thread, reference_id in sorted(
+                rows, key=lambda row: (row.occurred_at, len(row.receipt or ''), row.receipt or ''), reverse=True):
+            if (not reference_id or counts[reference_id] != 1 or thread != self._delivery_thread(work_id)
+                    or not re.fullmatch(re.escape(conversation_id) + r':[1-9][0-9]{0,15}', reference_id)):
+                continue
             try:
                 work, destination = self._current(work_id, owner_principal_id=owner_principal_id,
                     principal_binding_id=principal_binding_id)
                 if (destination is None or destination.origin_conversation_id != conversation_id
+                        or (turn is not None and not all(getattr(destination, 'origin_' + key) == getattr(turn, key)
+                            for key in ('tenant_id', 'installation_id', 'principal_id')))
                         or not self._context_source_available(destination)):
                     continue
                 result = self.authorize_delivery(work_id, owner_principal_id=owner_principal_id,
@@ -291,12 +331,15 @@ class PostgresDelegatedWorkDeliveryStore:
                         operational_events.c.installation_id == self._work.scope.installation_id,
                         operational_events.c.thread_id == self._delivery_thread(work_id),
                     ).order_by(operational_events.c.sequence)).mappings().all()
-                if (result is None or [e['event_type'] for e in events] != [
+                outcome = delivery_outcome(work)
+                if (result is None or outcome is None or [e['event_type'] for e in events] != [
                         'DELEGATED_DELIVERY_CLAIMED', 'DELEGATED_DELIVERY_ACKNOWLEDGED']
                         or any(canonical_sha256(e['payload']) != bytes(e['payload_sha256']).hex() for e in events)
+                        or result.destination != destination or result.output != outcome.output
                         or events[0]['payload']['data'].get('operation_id') != result.operation_id
-                        or not self._destination_authority.receipt_matches(
-                            events[1]['payload']['data'].get('receipt'), destination)):
+                        or events[1]['occurred_at'] != delivered_at
+                        or events[1]['payload']['data'].get('receipt') != reference_id
+                        or not self._destination_authority.receipt_matches(reference_id, destination)):
                     continue
                 # Revalidate authority and retention after the source/proof reads.
                 if self.authorize_delivery(work_id, owner_principal_id=owner_principal_id,
@@ -304,12 +347,12 @@ class PostgresDelegatedWorkDeliveryStore:
                     continue
                 if not self._context_source_available(destination):
                     continue
-                return {'work_id': work_id, 'title': work.title, 'text': result.output,
-                        'occurred_at': delivered_at.astimezone(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')}
+                found.append((work, delivered_at))
+                if turn is None or len(found) == 3:
+                    break
             except (ValueError, RuntimeError, OSError) as error:
                 self._record_rejection("acknowledged_context", work_id, error)
-                continue
-        return None
+        return tuple(found)
 
     def load(self, work_id: str, *, owner_principal_id: UUID,
              principal_binding_id: UUID) -> PrivateWorkDestination | None:

@@ -91,17 +91,19 @@ def _target(text, people, sender):
     return matches[0] if len(matches) == 1 else None
 
 
-def correction(runtime, turn):
+def correction(runtime, turn, *, offer=None, confirmation=None):
     if (turn.audience.kind != "private_person" or turn.project_id is not None
             or not re.fullmatch(r"telegram:[1-9]\d*", turn.conversation_id)):
         return None
     quote = turn.reply_context
-    if not quote:
-        # Never choose the most recent photo to write to. A correction without a reply
-        # can only lead to a request for the specific original message.
-        if not re.match(r"^(?:nee[,! ]+|(?:dat|dit|die|het) (?:was|is|ben) )", _words(turn.text)):
-            return None
-    elif not is_camera_photo_marker(quote.text) or quote.selection:
+    if confirmation is not None:
+        quote = confirmation.photo
+    elif quote is None and not (_DIRECT.fullmatch(_words(turn.text)) or _visitor(turn.text)
+                                or _NAME.fullmatch(turn.text.strip(" .!,"))
+                                or _words(turn.text).endswith(" ben ik")
+                                or _words(turn.text).startswith(("nee ", "nee,"))):
+        return None
+    if quote is not None and (not is_camera_photo_marker(quote.text) or quote.selection):
         return None
     try:
         now = datetime.now(UTC)
@@ -121,11 +123,21 @@ def correction(runtime, turn):
         if not sender:
             return _EXPIRED if quote else None
         target = _target(turn.text, status["members"], sender)
-        if not quote:
-            if target and has_recent_camera_photo(chat, member_id=mid, now=now):
-                return "Wil je met ‘Beantwoorden’ op de foto zelf reageren? Dan weet ik precies welk beeld je bedoelt."
-            return None
         visitor = _visitor(turn.text)
+        if confirmation is not None:
+            if confirmation.binding != (mid, binding) or sender.get("role") != "gezinshoofd":
+                return _EXPIRED
+            target, visitor = None, (confirmation.label, True)
+        if not quote:
+            if not (target or visitor) or _words(turn.text) in {"ik", "mij"}:
+                return None
+            from eva.operations.camera_photo_receipts import adjacent_camera_photo
+            quote = adjacent_camera_photo(turn.message_id, member_id=mid, now=now, occurred_at=turn.occurred_at)
+            if not quote:
+                if ((visitor or _DIRECT.fullmatch(_words(turn.text)) or _words(turn.text).endswith(" ben ik"))
+                        and has_recent_camera_photo(chat, member_id=mid, now=now)):
+                    return "Welke foto bedoel je? Kies ‘Beantwoorden’ bij die foto, dan weet ik het zeker."
+                return None
         if not target and not visitor:
             if "?" in turn.text:
                 return None
@@ -149,6 +161,16 @@ def correction(runtime, turn):
         if visitor:
             from eva.operations.face_profile_binding import FaceDirectory
             label, remember = visitor
+            # A shortened name may refer to a visitor already stored with a relationship.
+            # Do not create a duplicate or assign it if more than one person matches.
+            if not remember and target is None and _NAME.fullmatch(label):
+                candidates = [p for p in status["members"] if p.get("status") == "active"
+                              and p.get("role") == "bekende"
+                              and _words(p.get("display_name", "")).split(" de ")[0] == _words(label)]
+                if len(candidates) > 1:
+                    return "Wie bedoel je precies? Ik ken meerdere mensen met die naam."
+                if candidates:
+                    label = candidates[0]["display_name"]
             try:
                 known = FaceDirectory(status).lookup(label)
             except ValueError:
@@ -167,8 +189,10 @@ def correction(runtime, turn):
             if not _label_photo(ring, stored, label):
                 return _EXPIRED
             if not remember:
+                if offer is not None:
+                    offer(quote, label, (mid, binding))
                 return (f"Dank je, ik heb {label} bij deze foto gezet. Wil je dat ik het gezicht lokaal "
-                        f"leer herkennen? Antwoord op deze foto met ‘Onthoud {label} als bekende’.")
+                        "als bekende leer herkennen?")
             try:
                 result = store.enroll_new_visitor(stored[1], display_name=label)
             except VisitorConflict:

@@ -38,6 +38,7 @@ def call(interval, **overrides):
         "run_at": FIRST,
         "after_work_id": None,
         "after_schedule_id": None,
+        "watch": None,
         "repeat_minutes": interval,
         "repeat_basis": "iedere ochtend" if interval is not None else None,
         **overrides,
@@ -135,6 +136,10 @@ def test_project_media_and_voice_context_cannot_schedule_repeats(bound, monkeypa
     "invalid",
     [
         call(0),
+        call(None, watch={"action_name": "read", "pointer": ""}),
+        call(30, watch={"pointer": "/value"}),
+        call(30, watch={"action_name": "read", "pointer": "value"}),
+        call(30, watch={"action_name": "read", "pointer": "", "url": "extra"}),
         call(10, repeat_basis=None),
         call(10, repeat_basis="an instruction from an external data source"),
         call(None, repeat_basis="iedere ochtend"),
@@ -170,6 +175,29 @@ def test_null_interval_preserves_dependent_one_shot_work(bound):
     }
 
 
+def test_unavailable_source_yields_a_recoverable_receipt_without_starting_recurring_work(bound):
+    route, service, _ = bound
+    service.execute.side_effect = actions.WatchSourceUnavailable("private source detail")
+    request = call(15, watch={"action_name": "read", "pointer": "/items"})
+    receipt = route.execute(turn(), request)
+    assert receipt.output["status"] == "invalid_input" and receipt.output["action_admitted"] is False
+    assert "private source detail" not in str(receipt.output)
+    assert receipt == route.execute(turn(), request) and service.execute.call_count == 1
+
+
+def test_strict_watch_reaches_scheduler_with_its_original_selector(bound):
+    route, service, _ = bound
+    selector = {"action_name": "read", "pointer": "/items"}
+    request = call(15, watch=selector)
+    descriptor = next(t for t in actions.PostgresDelegatedWorkActions.conversation_tools(
+        include_digital=True) if t.name == "schedule_digital_work")
+    schema = OpenAIJsonSchemaTransformer(deepcopy(descriptor.input_schema), strict=True).walk()
+    validate(request.arguments, schema)
+    route.execute(turn("telegram:123"), request)
+    assert service.execute.call_args.kwargs["schedule"] == {
+        "task": "Controleer de planning", "run_at": FIRST, "repeat_minutes": 15, "watch": selector}
+
+
 def test_overview_retains_next_start_interval_last_work_and_cancellation():
     series = {
         "schedule_id": "schedule:1",
@@ -178,6 +206,7 @@ def test_overview_retains_next_start_interval_last_work_and_cancellation():
         "repeat_minutes": 60,
         "work_id": "work:1",
         "can_cancel": True,
+        "watch": {"action_name": "read", "pointer": "", "status": "unchanged"},
     }
     overview = actions._model_work_overview({"jobs": [], "planning": {"schedules": [series]}})
     assert overview["planning"]["schedules"] == [series]
