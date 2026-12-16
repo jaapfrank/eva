@@ -4,6 +4,10 @@
 # schema examples are secondary. Leave the bound provider descriptions intact.
 TOOL_PURPOSES = {
     "discover_network_and_vault": "Controleer het lokale netwerk, de kluis en beschikbare koppelingen.",
+    "prepare_eva_email": (
+        "Een e-mail opstellen en als concept klaarzetten voor beoordeling. Iets mailen, e-mailen of "
+        "doorsturen naar een mailadres. De eigenaar bevestigt de verzending apart."
+    ),
     "read_personal_source": (
         "Lees afspraken in de persoonlijke agenda of kalender (calendar) en recente mail en mailtjes in de inbox "
         "(email). Een afspraak, vergadering of e-mail kan buiten de beperkte selectie e-mails of "

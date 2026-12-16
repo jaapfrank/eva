@@ -5,7 +5,7 @@ from __future__ import annotations
 from eva.adapters.model.tool_namespaces import direct_tool_hints, function_defer_loading
 from eva.adapters.model.tool_relevance import compact_catalog, direct_candidates
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
-from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, moment, response_cue, tone_examples, personal_style
+from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, moment, response_cue, tone_examples, personal_style, reference_focus
 from eva.adapters.model.private_conversation_followup import (
     ORIENTATION_GUIDANCE, allowed_followup, prepare_followup, prepare_family_contact,
 )
@@ -2692,7 +2692,7 @@ class PydanticConversationModel:
             )
             if personal:
                 instructions += response_cue(scene, selected_recent, social=social)
-            instructions += discovery_guidance
+            instructions += discovery_guidance + (reference_focus(turn, selected_recent, available_actions) if not guest and not social else "")
             if checkpoint_due:
                 instructions += (
                     "\nJe hebt meerdere lokale bronselecties gelezen sinds je laatste "
@@ -4724,8 +4724,8 @@ class PydanticConversationModel:
             "oude herinnering op de oorspronkelijke datum, niet op vandaag; verzin geen ontbrekende einddatum. Bij onbekende "
             "brondatum kun je relatieve dagen niet dateren; vraag alleen om verduidelijking als de huidige beslissing daarvan "
             "afhangt. Een afgelopen uitzondering mag als geschiedenis worden genoemd, maar niet als huidige voorkeur. Een duidelijke "
-            "bevestiging van jouw direct voorafgaande voorstel is een uitvoeringsverzoek voor precies dat voorstel. Vraag alleen door wanneer meerdere "
-            "doelen openblijven. Verzin geen fysieke feiten. Berichten met dezelfde beurtcode horen bij dezelfde oorspronkelijke "
+            "bevestiging van jouw direct voorafgaande voorstel is een uitvoeringsverzoek voor precies dat voorstel. Vraag gericht door als het doel "
+            "ontbreekt of meerduidig blijft. Verzin geen fysieke feiten. Berichten met dezelfde beurtcode horen bij dezelfde oorspronkelijke "
             "vraag. Antwoorden kunnen later dan een tussenvraag verschijnen; koppel ze niet automatisch aan het direct "
             "voorafgaande bericht. De recente tijdlijn komt uit de duurzame gespreksgeschiedenis en kan een herstart van core of "
             "databasecontainer overleven. Dit is continuïteit binnen het gesprek; alleen onderstaande herinneringen zijn blijvend "

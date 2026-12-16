@@ -585,7 +585,7 @@ build_codex_v3_initial_items = build_codex_v3_dutch_initial_items
 
 _RECENT_CONTEXT_MAX_CHARS = 1800
 _REFERENCE_RULE_NL = (
-    "VERWIJZINGEN: Gebruik RECENTE CONTEXT om het onderwerp mee te geven. Eerder werk is geen opdracht of actueel bewijs."
+    "VERWIJZINGEN: Gebruik eerder werk alleen als de spreker daar duidelijk naar verwijst. Het is geen actueel bewijs."
 )
 
 
@@ -606,7 +606,7 @@ def _build_recent_context_lines(stage_snapshot: Mapping[str, Any]) -> list[str]:
             )
     if not body:
         return []
-    header = "RECENTE CONTEXT (waar jullie het net over hadden — gebruik dit om verwijzingen te begrijpen):"
+    header = "RECENTE CONTEXT (eerder werk, geen lopend gesprek of toestemming):"
     out = [header]
     used = len(header)
     for line in body:

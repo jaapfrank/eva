@@ -240,6 +240,8 @@ jobs:
             development/tests/application/test_skill_package_improvements.py \
             development/tests/application/test_skill_evaluation.py \
             development/tests/application/test_skill_maintenance.py \
+            development/tests/application/test_recent_turn_correlation.py \
+            development/tests/model/test_private_dialogue.py \
             development/tests/model/test_tool_relevance.py \
             development/tests/bootstrap/test_background_skill_hints.py \
             development/tests/application/test_foreground_read_alternatives.py \
@@ -349,6 +351,7 @@ jobs:
             development/tests/operations/test_knowledge_bank_read_budget.py \
             development/tests/operations/test_wyoming_voice_pe.py \
             development/tests/operations/test_voice_teardown_budget.py \
+            development/tests/operations/test_wall_task_handoff.py \
             development/tests/operations/test_voice_recent_context.py \
             development/tests/operations/test_codex_voice_bridge_scope.py \
             development/tests/operations/test_skill_prompt_snapshot.py \

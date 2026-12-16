@@ -66,3 +66,54 @@ def test_private_correction_keeps_progress_and_checks_uncertain_effects(tmp_path
     inputs = [item for item in request["input"] if item.get("call_id") == RECEIPT.call.call_id]
     assert [item["type"] for item in inputs] == ["function_call", "function_call_output"]
     assert json.loads(inputs[1]["output"]) == RECEIPT.output
+
+
+def test_wall_continuation_points_to_the_local_pair_even_after_a_lookup(tmp_path, monkeypatch):
+    monkeypatch.delenv("EVA_MODEL_PROVIDER_DIRECTORY", raising=False)
+    model, _, requests, _ = _phase_transport_adapter(
+        tmp_path, monkeypatch, [("final_answer", ("Waarover zal ik je mailen?",))],
+    )
+    recent = (
+        RecentConversationMessage("Eva via privé-Telegram", "Ik kan de oude printer testen.", NOW),
+        RecentConversationMessage("Gebruiker", "Even koffie.", NOW, source_turn_sha256="b" * 64),
+        RecentConversationMessage("Eva", "Koffietijd?", NOW, source_turn_sha256="b" * 64),
+    )
+    model.generate(
+        replace(_turn(), conversation_id="dashboard:fixture", text="Doe dat en mail het naar mij."),
+        _identity(), _memory(), recent, available_actions=(TOOL.name,), completed_action=RECEIPT,
+    )
+    prompt = requests[0]["instructions"]
+    assert "vorige lokale uitwisseling is beurt 1" in prompt
+    assert "zonder een ander onderwerp voor te stellen" in prompt
+    assert "b" * 64 not in prompt
+
+
+def test_a_clipped_or_unconfirmed_turn_never_becomes_a_verified_local_proposal():
+    from eva.adapters.model.private_contact import reference_focus
+
+    turn = replace(_turn(), conversation_id="dashboard:fixture", text="Ja, ga door.")
+    user = RecentConversationMessage("Gebruiker", "En de vergelijking?", NOW, source_turn_sha256="a" * 64)
+    answer = RecentConversationMessage("Eva", "Zal ik de twee offertes vergelijken?", NOW,
+                                       source_turn_sha256="a" * 64)
+    for context in [(answer,), (user, replace(answer, playback_status="interrupted")),
+                    (user, replace(answer, source_turn_sha256="b" * 64)),
+                    (user, replace(answer, occurred_at="2029-01-02T11:00:00Z")),
+                    (user, answer, replace(user, role="Eva via privé-Telegram", source_turn_sha256=None))]:
+        assert "onbevestigd" in reference_focus(turn, context)
+    assert "beurt 1" in reference_focus(turn, (user, answer))
+    assert "start_digital_work" not in reference_focus(turn, (user, answer))
+    focus = reference_focus(turn, (user, answer), ("start_digital_work", "start_background_research"))
+    assert "Kies één start_digital_work".lower() in focus.lower()
+    assert "gewenste bezorging" in focus
+    assert reference_focus(replace(turn, conversation_id="telegram:fixture"), (user, answer)) == ""
+
+
+def test_draft_is_discoverable_for_a_request_to_mail_without_expanding_access():
+    from eva.adapters.model.tool_relevance import direct_candidates
+    from eva.providers.agentmail_drafts import DRAFT_ACTION, DRAFT_DESCRIPTOR
+
+    text = "Wil je de inventarisatie naar mijn eigen e-mailadres mailen?"
+    tools = {DRAFT_ACTION: DRAFT_DESCRIPTOR}
+    assert DRAFT_ACTION in direct_candidates(text, tools, (DRAFT_ACTION,), None)
+    assert not direct_candidates(text, tools, (), None)
+    assert not direct_candidates("Welke mailtjes zijn binnengekomen?", tools, (DRAFT_ACTION,), None)
