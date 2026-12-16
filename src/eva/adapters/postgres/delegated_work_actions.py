@@ -146,7 +146,7 @@ def _check_schedule(turn: ConversationTurn, operation: str, schedule) -> None:
     if website is not None:
         from eva.application.background_execution import background_execution_namespace
         from eva.application.conversation import ConversationActionInputRejected
-        from eva.operations.mcp_plugins.website_browser import validate_url
+        from eva.operations.website_browser import validate_url
 
         if background_execution_namespace(turn) is not None:
             raise ConversationConflict("a background worker cannot request owner login")

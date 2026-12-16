@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from eva.operations.mcp_plugins import website_browser as site
+from eva.operations import website_browser as site
 
 
 @pytest.mark.parametrize("url", [

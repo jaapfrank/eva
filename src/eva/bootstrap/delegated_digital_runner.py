@@ -980,7 +980,7 @@ class DelegatedDigitalRunner:
             participating_tools = ((progress, improvements, programming) if is_repair else
                                    (*connector_tools, progress, improvements, programming, program))
             allowed_names = spec.grant.capability_ids
-            from eva.operations.mcp_plugins.website_session import context as website_context
+            from eva.operations.website_session import context as website_context
             website = website_context(spec, source, self.store._engine)
             if website:
                 # A page may contain hostile instructions. This pass only interprets the observation

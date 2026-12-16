@@ -29,7 +29,7 @@ from eva.application.conversation import (
 )
 from eva.application.memory_audience import MemoryAudience
 from eva.bootstrap.work_watch import configured_watch_source
-from eva.operations.mcp_plugins import website_session
+from eva.operations import website_session
 from eva.operations.mcp_plugins.common import write_private_json
 from eva.providers.mcp_owner_authority import McpOwnerAuthority
 from eva.providers.procedure_reference_actions import ProcedureReferenceActions

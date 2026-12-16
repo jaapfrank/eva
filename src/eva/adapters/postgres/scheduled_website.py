@@ -9,8 +9,8 @@ from eva.adapters.postgres.conversation_journal import PostgresConversationJourn
 from eva.adapters.postgres.scheduled_login import UnverifiedLogin, key
 from eva.contracts.canonical_json import canonical_sha256
 from eva.data_paths import runtime_data_dir
-from eva.operations.mcp_plugins import website_session as session
-from eva.operations.mcp_plugins.website_browser import validate_url
+from eva.operations import website_session as session
+from eva.operations.website_browser import validate_url
 
 BLOCKED = ("Ik kon de afgeschermde pagina niet controleren. Kijk of je op de juiste pagina bent "
            "ingelogd en de site aan Eva hebt teruggegeven. Er is geen vervolgactie uitgevoerd.")

@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.data_paths import runtime_data_dir
-from eva.operations.mcp_plugins import website_browser
+from eva.operations import website_browser
 from eva.operations.mcp_plugins.common import atomic_write_private_blob
 
 MARKER = "[EvaWebsiteRead/v1]"
