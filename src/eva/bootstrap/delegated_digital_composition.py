@@ -56,7 +56,7 @@ _EXECUTION_SOURCES = (
     "bootstrap/background_browser_context.py",
     "operations/website_browser.py", "operations/website_session.py",
     "operations/website_action.py", "operations/website_forms.py",
-    "operations/website_permission.py", "operations/website_dynamic.py",
+    "operations/website_permission.py", "operations/website_dynamic.py", "operations/website_wizard.py",
     "adapters/postgres/scheduled_website.py",
     "adapters/connectors/browser_session.py",
     "adapters/connectors/browser_autostart.py",

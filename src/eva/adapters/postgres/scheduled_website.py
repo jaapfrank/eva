@@ -16,7 +16,15 @@ BLOCKED = ("Ik kon de afgeschermde pagina niet controleren. Kijk of je op de jui
            "ingelogd en de site aan Eva hebt teruggegeven. Er is geen vervolgactie uitgevoerd.")
 
 
+def _grouped(request):
+    action = request.get("website_action")
+    return isinstance(action, dict) and "steps" in action
+
+
 def block_reason(request):
+    if _grouped(request):
+        return ("Ik heb niet alle gevraagde waarden kunnen controleren. Ik stuur dit formulier niet nog "
+                "eens op. Controleer welke wijzigingen de website heeft bewaard.")
     if "website_action" in request:
         return ("Ik heb geen bevestiging van de nieuwe waarde. Ik probeer het niet opnieuw, "
                 "zodat je geen dubbele wijziging krijgt. Controleer het veld op de website.")
@@ -25,6 +33,9 @@ def block_reason(request):
 
 def report_failure(request, reason):
     # Reached only after verification, when admission of the reporting job fails.
+    if _grouped(request):
+        return ("Ik heb alle gevraagde waarden teruggelezen. Het verslag kon ik niet afmaken. "
+                "Ik laat het formulier staan.")
     if "website_action" in request:
         return ("Ik heb de gewenste waarde op de website teruggelezen. Het verslag kon ik "
                 "niet afmaken. Ik laat de wijziging staan.")
@@ -32,6 +43,9 @@ def report_failure(request, reason):
 
 
 def instructions(request):
+    if _grouped(request):
+        return ("Geef één korte terugmelding van de gecontroleerde waarden van dit formulier. "
+                "Vermeld of je hebt opgeslagen. Herhaal de opdracht niet.")
     if "website_action" in request:
         return ("De websitecontrole is klaar. Meld wat er bij het opnieuw openen in het veld stond "
                 "en of je het hebt aangepast. Voer de wijziging niet opnieuw uit.")

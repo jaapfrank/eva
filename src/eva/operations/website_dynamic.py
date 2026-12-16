@@ -1,4 +1,4 @@
-"""Verify one JavaScript field edit by blocking a rehearsal and re-reading server state."""
+"""Verify a JavaScript save by blocking a rehearsal and re-reading server state."""
 
 from __future__ import annotations
 
@@ -33,16 +33,20 @@ def _digest(obj):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def _body(raw, media):
-    _check(isinstance(raw, bytes) and 0 < len(raw) <= 8192)
+def _payload(raw, media, count):
+    _check(1 <= count <= 8 and isinstance(raw, bytes) and 0 < len(raw) <= 8192 * count)
     if media == "application/json":
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
     else:
         _check(media == "application/x-www-form-urlencoded")
         data = _unique(parse_qsl(raw.decode("ascii"), keep_blank_values=True, strict_parsing=True,
-                                 errors="strict", max_num_fields=1))
-    _check(isinstance(data, dict) and len(data) == 1)
-    return next(iter(data.items()))
+                                 errors="strict", max_num_fields=count))
+    _check(isinstance(data, dict) and len(data) == count)
+    return data
+
+
+def _body(raw, media):
+    return next(iter(_payload(raw, media, 1).items()))
 
 
 def _destination(url, endpoint, rules, validate_url):
@@ -51,8 +55,8 @@ def _destination(url, endpoint, rules, validate_url):
     _check(target.netloc == urlsplit(url).netloc and not rules.risky_target(target.path))
 
 
-def _wire(request, url, field, expected, rules, validate_url):
-    """The site chooses its transport. It cannot change the approved field or add operations."""
+def _wire_fields(request, url, fields, rules, validate_url):
+    """Allow one same-origin request for exactly the selected keys and raw values."""
     _destination(url, request.url, rules, validate_url)
     _check(request.method in _ALLOWED and request.resource_type in {"fetch", "xhr"})
     _check(not request.redirected_from and not request.is_navigation_request())
@@ -65,26 +69,38 @@ def _wire(request, url, field, expected, rules, validate_url):
     mime = (headers.get("content-type") or "").lower()
     _check(re.fullmatch(r"(?:application/json|application/x-www-form-urlencoded)(?:;\s*charset=utf-8)?", mime))
     media = mime.split(";")[0]
-    key, value = _body(request.post_data_buffer, media)
-    _check(key == (field["name"] or field["id"]) and not rules.risky_target(key))
-    if type(value) is bool and field["type"] == "checkbox":
-        _check(value is (expected == "true"))
-    else:
-        _check(isinstance(value, str) and value == expected)
-    return {"method": request.method, "action": request.url, "media": media, "key": key,
-            "transport": request.resource_type, "encoding": type(value).__name__}
+    payload = _payload(request.post_data_buffer, media, len(fields))
+    encodings = {}
+    for field, expected in fields:
+        key = field["name"] or field["id"]
+        _check(key in payload and key not in encodings and not rules.risky_target(key))
+        value = payload[key]
+        if type(value) is bool and field["type"] == "checkbox":
+            _check(expected in {"true", "false"} and value is (expected == "true"))
+        else:
+            _check(isinstance(value, str) and value == expected)
+        encodings[key] = type(value).__name__
+    _check(len({key.casefold() for key in encodings}) == len(fields))
+    return {"method": request.method, "action": request.url, "media": media,
+            "transport": request.resource_type, "encodings": encodings}
+
+
+def _wire(request, url, field, expected, rules, validate_url):
+    wire = _wire_fields(request, url, [(field, expected)], rules, validate_url)
+    key, encoding = wire.pop("encodings").popitem()
+    return {**wire, "key": key, "encoding": encoding}
 
 
 # All information used for authorization is structural. Never include a field
 # value, script source, page instructions or credentials in the reusable shape.
-_META = r"""(el, button) => {
+_META = r"""(el, [button, allowDisabled]) => {
   const view = e => e.getClientRects().length > 0 &&
     e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) && !e.closest('[inert],[hidden],[aria-hidden=true]');
   if (!view(el) || !view(button) || el.form !== button.form || el.matches(':disabled')
-      || el.readOnly || button.matches(':disabled') || el.hasAttribute('form')
+      || el.readOnly || (!allowDisabled && button.matches(':disabled')) || el.hasAttribute('form')
       || button.hasAttribute('formaction') || button.hasAttribute('formtarget')
       || document.querySelector('base,meta[http-equiv="refresh" i]')) return null;
-  if (!['INPUT','TEXTAREA','SELECT'].includes(el.tagName) ||
+  if ((el!==button && !['INPUT','TEXTAREA','SELECT'].includes(el.tagName)) ||
       !['BUTTON','INPUT'].includes(button.tagName) ||
       !['button','submit'].includes(button.type)) return null;
   const labels = Array.from(el.labels || []).filter(view);
@@ -115,20 +131,11 @@ _CHOICES = """e => !e.options || e.options.length>120 ? null : Array.from(e.opti
     }))"""
 
 
-def _inspect(page, url, action, rules, validate_url, forms):
-    _check(page.url == url)
-    locator = forms._locator(page, action)
-    button = page.get_by_role("button", name=forms._SAVE)
-    _check(locator.count() == 1 and button.count() == 1)
-    _check(locator.is_visible() and locator.is_enabled() and button.is_visible() and button.is_enabled())
-    meta = locator.evaluate(_META, button.element_handle())
+def _header(locator, button, pattern, url, rules, validate_url, forms, *, allow_disabled=False):
+    meta = locator.evaluate(_META, [button.element_handle(), allow_disabled])
     _check(isinstance(meta, dict))
-    field = meta["fields"][0]
-    _check(field["label"] and field["label"].casefold() == action["field"].casefold())
-    _check(_KEY.fullmatch(field["name"] or field["id"]) and field["autocomplete"] in {"", "off"})
-    forms._safe_info(field, rules)
     forms._safe_info(meta["button"], rules)
-    _check(forms._SAVE.fullmatch(meta["button"]["label"]))
+    _check(pattern.fullmatch(meta["button"]["label"]))
     headings = meta.pop("headings")
     _check(len(headings) <= 64 and not any(rules.risky_target(h) for h in headings))
     # A shared editor URL and endpoint can show a different active project
@@ -138,6 +145,24 @@ def _inspect(page, url, action, rules, validate_url, forms):
         forms._safe_info(meta["form"], rules)
     if meta["actionHint"] is not None:
         _destination(url, meta["actionHint"], rules, validate_url)
+    for info in (meta["button"], meta["form"]):
+        if info:
+            info.pop("title", None)
+    return meta
+
+
+def _inspect(page, url, action, rules, validate_url, forms, *, navigation=None):
+    _check(page.url == url)
+    locator = forms._locator(page, action)
+    pattern = navigation or forms._SAVE
+    button = page.get_by_role("button", name=pattern)
+    _check(locator.count() == 1 and button.count() == 1)
+    _check(locator.is_visible() and locator.is_enabled() and button.is_visible())
+    meta = _header(locator, button, pattern, url, rules, validate_url, forms, allow_disabled=navigation is not None)
+    field = meta["fields"][0]
+    _check(field["label"] and field["label"].casefold() == action["field"].casefold())
+    _check(_KEY.fullmatch(field["name"] or field["id"]) and field["autocomplete"] in {"", "off"})
+    forms._safe_info(field, rules)
     kind, expected = field["type"], action["value"]
     _check(kind in {"text", "textarea", "checkbox", "select-one"})
     raw = str(locator.is_checked()).lower() if kind == "checkbox" else locator.input_value()
@@ -156,10 +181,8 @@ def _inspect(page, url, action, rules, validate_url, forms):
         _check(not any(rules.risky_target(s) for s in (old, expected, raw, action["value"])))
         field["choices_sha256"] = _digest(choices)
     forms._plain(old, optional=True)
-    for info in (field, meta["button"], meta["form"]):
-        if info:
-            info.pop("title", None)
-            info.pop("placeholder", None)
+    field.pop("title", None)
+    field.pop("placeholder", None)
     return meta, old, raw, expected, locator, button
 
 
@@ -304,7 +327,24 @@ class _Trial:
         self.blocked = True
         route.abort()
 
+    def seal(self, context):
+        self.sealed = True
+        context.route("**/*", self.reject)
+        context.set_offline(True)
+
+    def finish(self, context):
+        try:
+            self.close()
+        finally:
+            if self.sealed:
+                context.unroute("**/*", self.reject)
+                context.set_offline(False)
+
     def edit(self, locator, button, field, expected, deadline, remaining):
+        self.fill(locator, field, expected, deadline, remaining)
+        self.capture(button, deadline, remaining)
+
+    def fill(self, locator, field, expected, deadline, remaining):
         timeout = min(3000, remaining(deadline))
         if field["type"] == "select-one":
             locator.select_option(value=expected, timeout=timeout)
@@ -313,6 +353,9 @@ class _Trial:
         else:
             locator.fill(expected, timeout=timeout)
         _check(not self.blocked and locator.evaluate("e => e.checkValidity()"))
+
+    def capture(self, button, deadline, remaining):
+        _check(not self.blocked)
         self.armed = True
         button.click(timeout=min(3500, remaining(deadline)), no_wait_after=True)
         end = min(deadline, time.monotonic() + 3)
@@ -355,7 +398,6 @@ def apply(context, url, action, deadline, *, rules, validate_url, remaining, ope
     """Discover one candidate without network effects, repeat under consent and verify independently."""
     validate_url(url)
     rules.validate_action(url, action)
-    proof = json.dumps(action, ensure_ascii=False)
 
     def visit(*, initial=False, confirmed=None, verify=False):
         trial = _Trial()
@@ -391,9 +433,7 @@ def apply(context, url, action, deadline, *, rules, validate_url, remaining, ope
                 _check(old == confirmed["old"] and meta == confirmed["structure"])
             # Include workers and any other pages in the network pause. Only
             # this page's higher-priority interception may hold a candidate.
-            trial.sealed = True
-            context.route("**/*", trial.reject)
-            context.set_offline(True)
+            trial.seal(context)
             trial.edit(locator, button, field, expected, deadline, remaining)
             _check(page.url == url and trial.pending.frame == page.main_frame)
             wire = _wire(trial.pending, url, field, expected, rules, validate_url)
@@ -403,13 +443,14 @@ def apply(context, url, action, deadline, *, rules, validate_url, remaining, ope
                 return trial.dispatch(authorize, deadline, remaining)
             return plan
         finally:
-            try:
-                trial.close()
-            finally:
-                if trial.sealed:
-                    context.unroute("**/*", trial.reject)
-                    context.set_offline(False)
+            trial.finish(context)
 
+    return _complete(visit, action, authorize, approve)
+
+
+def _complete(visit, action, authorize, approve):
+    """Reuse the same preview, grant and fresh readback protocol for one or many controls."""
+    proof = json.dumps(action, ensure_ascii=False)
     candidate = visit(initial=True)
     if candidate is None:
         return "Stond al goed bij controle. " + proof

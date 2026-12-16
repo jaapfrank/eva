@@ -343,12 +343,13 @@ def _clear(context):
 
 def _sibling(name):
     if __package__:
-        from eva.operations import website_action, website_dynamic, website_forms
+        from eva.operations import website_action, website_dynamic, website_forms, website_wizard
 
-        return {"website_action": website_action, "website_forms": website_forms, "website_dynamic": website_dynamic}[name]
+        return {"website_action": website_action, "website_forms": website_forms, "website_dynamic": website_dynamic,
+                "website_wizard": website_wizard}[name]
     # The worker is invoked as an isolated script. Do not put its working
     # directory, a Chromium profile, or the rest of the application on sys.path.
-    if name not in {"website_forms", "website_action", "website_dynamic"}:
+    if name not in {"website_forms", "website_action", "website_dynamic", "website_wizard"}:
         raise ValueError(_ERROR)
     source = Path(__file__).with_name(name + ".py")
     spec = util.spec_from_file_location(name, source)
@@ -407,7 +408,8 @@ def _session(engine, profile, url, interactive, deadline, *, action=None, author
                 text = forms.apply(context, url, action, deadline, rules=_sibling("website_action"),
                                    validate_url=validate_url, click=_await_click, remaining=_remaining,
                                    open_page=_read, authorize=authorize, known=known, preview=_PreviewRequired,
-                                   dynamic=_sibling("website_dynamic"), forms=forms)
+                                   dynamic=_sibling("website_dynamic"), forms=forms,
+                                   wizard=_sibling("website_wizard") if "steps" in action else None)
             _clear(context)
             _remaining(deadline)
             return text
@@ -460,7 +462,9 @@ def _permit(fd, mode="once", digest=""):
 def _main():
     os.umask(0o077)
     try:
-        req = json.loads(sys.stdin.buffer.read(8192))
+        raw = sys.stdin.buffer.read(16385)
+        _require(len(raw) <= 16384)
+        req = json.loads(raw)
         action = req.get("action")
         if action is not None:
             _require(type(req["approval_fd"]) is int and req["approval_fd"] > 2)

@@ -23,9 +23,10 @@ def _require(ok):
 
 # JavaScript from the site is disabled in this tab before navigation. Never
 # collect hidden values or arbitrary page text. Only inspect the identified form.
-_SHAPE = r"""el => {
+_SHAPE = r"""(el, targets) => {
   const f = el.form;
-  if (!f || !f.contains(el) || f.method !== 'post' || f.enctype !== 'application/x-www-form-urlencoded'
+  if (!f || targets.some(t => t.form !== f || !f.contains(t))
+      || f.method !== 'post' || f.enctype !== 'application/x-www-form-urlencoded'
       || !['', '_self'].includes(f.target) || f.noValidate || f.hasAttribute('onsubmit')
       || document.querySelector('base,meta[http-equiv="refresh" i]') || f.elements.length > 16)
     return null;
@@ -51,11 +52,18 @@ _SHAPE = r"""el => {
     }
     if (!label || !['INPUT','TEXTAREA','SELECT'].includes(e.tagName)) return null;
     return {type:e.type, name:e.name, id:e.id, label, title:e.title, placeholder:e.placeholder||'',
-      autocomplete:e.autocomplete, target:e===el};
+      autocomplete:e.autocomplete, target:targets.includes(e)};
   });
-  return {action:new URL(f.getAttribute('action')||location.href,location.href).href,
+  // A shared editor can change its active record without changing its URL.
+  // Bind group consent to the visible editor context around the form as well.
+  const headings = targets.length===1 ? Array.from(f.querySelectorAll('h1,h2,h3,legend')) :
+    Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,legend,[role=heading]')).filter(h => {
+      const area=h.closest('form,fieldset,dialog,section,article,main,[role=dialog],[role=region]');
+      return f.contains(h) || !area || area.contains(f) || h.tagName==='H1';
+    });
+  return {targetNames:targets.map(t=>t.name), action:new URL(f.getAttribute('action')||location.href,location.href).href,
     id:f.id,title:f.title,label:f.getAttribute('aria-label')||'',name:f.name,
-    headings:Array.from(f.querySelectorAll("h1,h2,h3,legend")).filter(visible).map(h=>h.innerText),fields};
+    headings:headings.filter(visible).map(h=>h.innerText),fields};
 }"""
 
 _VALUES = """el => Array.from(el.form.elements).filter(e=> e.type!=='hidden' && e.type!=='submit').map(e => {
@@ -92,15 +100,18 @@ def _validate_shape(shape, url, field, rules, validate_url):
     validate_url(action)
     _require(urlsplit(action).hostname == urlsplit(url).hostname and not rules.risky_target(urlsplit(action).path))
     _safe_info(shape, rules)
-    _require(not any(rules.risky_target(heading) for heading in shape["headings"]))
-    submit = targets = 0
-    names = set()
+    _require(len(shape["headings"]) <= 64 and not any(rules.risky_target(h) for h in shape["headings"]))
+    labels = [field] if isinstance(field, str) else field
+    requested = {label.casefold() for label in labels}
+    _require(len(requested) == len(labels) and 1 <= len(labels) <= 8)
+    submit = 0
+    names, targets = set(), set()
     for control in shape["fields"]:
         _require(isinstance(control, dict))
         kind, name = control["type"], control["name"]
         if kind != "submit" or name:
-            _require(_NAME.fullmatch(name) and name not in names)
-            names.add(name)
+            _require(_NAME.fullmatch(name) and name.casefold() not in names)
+            names.add(name.casefold())
         if kind == "hidden":
             _require(_HIDDEN.fullmatch(name))
             continue
@@ -113,9 +124,20 @@ def _validate_shape(shape, url, field, rules, validate_url):
             continue
         _require(kind in {"text", "textarea", "checkbox", "select-one"})
         _require(control["autocomplete"] in {"", "off"})
-        _require(control["target"] == (control["label"].casefold() == field.casefold()))
-        targets += int(control["target"])
-    _require(targets == submit == 1)
+        label = control["label"].casefold()
+        _require(control["target"] == (label in requested))
+        if control["target"]:
+            _require(label not in targets)
+            targets.add(label)
+    _require(targets == requested and submit == 1)
+
+
+def _steps(action):
+    return action.get("steps", [action])
+
+
+def _desired(action):
+    return [step["value"] for step in action["steps"]] if "steps" in action else action["value"]
 
 
 def _locator(page, action):
@@ -124,12 +146,17 @@ def _locator(page, action):
 
 def _inspect(page, url, action, rules, validate_url):
     _require(page.url == url)
-    locator = _locator(page, action)
-    _require(locator.count() == 1 and locator.is_visible() and locator.is_enabled())
-    shape = locator.evaluate(_SHAPE)
-    _validate_shape(shape, url, action["field"], rules, validate_url)
-    values = iter(locator.evaluate(_VALUES))
-    old, names, expected = None, [], {}
+    steps = _steps(action)
+    controls = [_locator(page, step) for step in steps]
+    _require(all(c.count() == 1 and c.is_visible() and c.is_enabled() for c in controls))
+    shape = controls[0].evaluate(_SHAPE, [c.element_handle() for c in controls])
+    _validate_shape(shape, url, [s["field"] for s in steps], rules, validate_url)
+    # Bind every label to its actual control in this one form. Preserve the
+    # owner's order for the preview without making it part of the grant.
+    order = shape.pop("targetNames")
+    edits = dict(zip(order, steps, strict=True))
+    values = iter(controls[0].evaluate(_VALUES))
+    before, names, expected = {}, [], {}
     for field in shape["fields"]:
         name = field["name"]
         if field["type"] == "hidden":
@@ -142,9 +169,11 @@ def _inspect(page, url, action, rules, validate_url):
         current = next(values)
         _require(current is not None)
         _plain(current["display"], optional=True)
-        requested = action["value"] if field["target"] else current["display"]
+        requested = current["display"]
         if field["target"]:
-            old = current["display"]
+            _require(name in edits and field["label"].casefold() == edits[name]["field"].casefold())
+            before[name] = requested
+            requested = edits[name]["value"]
         if field["type"] == "select-one":
             field["options"] = current["choices"]
             matches = [o for o in current["choices"] if o["label"] == requested]
@@ -165,8 +194,13 @@ def _inspect(page, url, action, rules, validate_url):
         else:
             _require(field["type"] == "textarea" or "\n" not in requested)
             expected[name] = requested
-    _require(old is not None)
+    _require(len(before) == len(steps))
+    old = [before[name] for name in order] if "steps" in action else before[order[0]]
     return {"shape": shape, "old": old, "hidden": names, "expected": expected}
+
+
+def _targets(plan):
+    return {f["label"].casefold(): f for f in plan["shape"]["fields"] if f.get("target")}
 
 
 def _approve(context, url, action, plan, deadline, click):
@@ -174,22 +208,38 @@ def _approve(context, url, action, plan, deadline, click):
     tab = context.new_page()
     address = "about:blank#eva-" + secrets.token_hex(18)
     tab.goto(address)
-    actual_label = next(field["label"] for field in plan["shape"]["fields"] if field.get("target"))
-    rows = (("Pagina", url), ("Opslaan bij", plan["shape"]["action"]),
-            ("Veld", actual_label), ("Huidige waarde", plan["old"] or "(leeg)"),
-            ("Nieuwe waarde", action["value"]))
-    details = "".join(f"<dt>{key}</dt><dd><bdi>{html.escape(value)}</bdi></dd>" for key, value in rows)
+
+    def cell(title, value):
+        return f"<div><dt>{title}</dt><dd><bdi>{html.escape(value)}</bdi></dd></div>"
+
+    targets = _targets(plan)
+    steps = _steps(action)
+    previous = plan["old"] if "steps" in action else [plan["old"]]
+    _require(len(previous) == len(targets) == len(steps))
+    details = cell("Pagina", url) + cell("Opslaan bij", plan["shape"]["action"])
+    changes = []
+    for step, old in zip(steps, previous, strict=True):
+        label = targets[step["field"].casefold()]["label"]
+        cells = cell("Veld", label) + cell("Huidige waarde", old or "(leeg)") + cell("Nieuwe waarde", step["value"])
+        changes.append(f'<dl class="field">{cells}</dl>')
+    heading = f'{len(steps)} velden op' if "steps" in action else "Wijziging op"
+    scope = "Deze combinatie van velden" if "steps" in action else "Dit veld"
     tab.set_content(f"""<!doctype html><meta charset="utf-8"><title>Eva · wijziging controleren</title>
-      <style>body{{font:18px/1.45 system-ui;color:#113e38;margin:5vh auto;padding:1em;max-width:40em}}
-      dt{{font-weight:600}}dd{{margin:0 0 .75em;white-space:pre-wrap;overflow-wrap:anywhere}}
+      <style>body{{font:18px/1.45 system-ui;color:#113e38;margin:3vh auto;padding:1em;max-width:46em}}
+      h1{{font-size:1.55em;overflow-wrap:anywhere}}
+      dt{{font-size:.85em;font-weight:600;color:#416861}}dd{{margin:0 0 .6em;white-space:pre-wrap;overflow-wrap:anywhere}}
+      .field{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1em;padding:.7em 0 0;
+      margin:0;border-top:1px solid #d5e0dc}}.field>div:last-child dd{{font-weight:600}}
+      @media(max-width:620px){{.field{{display:block}}}}
       button{{font:inherit;cursor:pointer;background:#075956;color:white;padding:.6em 1em;
       border:0;border-radius:8px}}</style>
-      <h1>Wijziging op {html.escape(urlsplit(url).hostname or '')}</h1>
-      <dl>{details}</dl><p>Controleer het adres en beide waarden. Sluit dit tabblad om te stoppen.</p>
+      <h1>{heading} {html.escape(urlsplit(url).hostname or '')}</h1>
+      <dl>{details}</dl>{''.join(changes)}
+      <p>Controleer het adres en de waarden. Sluit dit tabblad om te stoppen.</p>
       <label style="display:block;border-top:1px solid #d5e0dc;padding:1em 0 .4em;font-weight:600">
         <input type="checkbox" id="remember" style="width:1.15em;height:1.15em;accent-color:#075956"
           onchange="document.querySelector('button').textContent=this.checked?'Opslaan en 30 dagen toestaan':'Eenmalig opslaan'">
-        Dit veld 30 dagen zonder nieuwe bevestiging laten aanpassen</label>
+        {scope} 30 dagen zonder nieuwe bevestiging laten aanpassen</label>
       <p style="font-size:.92em;margin:0 0 1.2em">Alleen op jouw uitdrukkelijke verzoek in hetzelfde privégesprek,
         op deze pagina en met dezelfde aanmelding. Je kunt dit intrekken door Eva in dat gesprek
         te vragen de toestemming voor dit webadres in te trekken.</p>
@@ -225,19 +275,20 @@ def _matches(body, plan):
 
 
 def _change(page, url, action, plan, rules, validate_url):
-    shape = plan["shape"]
-    field = next(item for item in shape["fields"] if item.get("target"))
-    locator = _locator(page, action)
-    value = action["value"]
-    if field["type"] == "select-one":
-        locator.select_option(value=plan["expected"][field["name"]])
-    elif field["type"] == "checkbox":
-        locator.set_checked(value == "true")
-    else:
-        locator.fill(value)
+    targets = _targets(plan)
+    steps = _steps(action)
+    for step in steps:
+        field = targets[step["field"].casefold()]
+        locator = _locator(page, step)
+        if field["type"] == "select-one":
+            locator.select_option(value=plan["expected"][field["name"]])
+        elif field["type"] == "checkbox":
+            locator.set_checked(step["value"] == "true")
+        else:
+            locator.fill(step["value"])
     actual = _inspect(page, url, action, rules, validate_url)
-    _require(actual == {**plan, "old": value})
-    _require(locator.evaluate("e => e.form.checkValidity()"))
+    _require(actual == {**plan, "old": _desired(action)})
+    _require(_locator(page, steps[0]).evaluate("e => e.form.checkValidity()"))
 
 
 def _submit(page, url, action, plan, deadline, authorize, remaining):
@@ -269,7 +320,7 @@ def _submit(page, url, action, plan, deadline, authorize, remaining):
     _require(remaining(deadline) > 4000)
     # No interpretation of page instructions, arbitrary event handlers or
     # free-form selectors. The unique native save control was checked above.
-    _locator(page, action).evaluate(
+    _locator(page, _steps(action)[0]).evaluate(
         "e => e.form.requestSubmit(Array.from(e.form.elements).find(c => c.type==='submit'))")
     limit = min(deadline, time.monotonic() + 15)
     while not finished:
@@ -280,14 +331,19 @@ def _submit(page, url, action, plan, deadline, authorize, remaining):
 
 def _fingerprint(url, plan):
     # The current value, future value and any changing login tokens must never be the grant.
-    payload = json.dumps([url, plan["shape"]], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    shape = plan["shape"]
+    if "wizard" in shape:
+        # Keep the actual screen sequence intact. Only the list for display
+        # follows the owner's wording and may change order between messages.
+        shape = dict(shape, fields=sorted(shape["fields"], key=lambda f: f["label"]))
+    payload = json.dumps([url, shape], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def _scripted(page, action):
     if not page.locator("script:not([type]),script[type=module],script[type*=javascript]").count():
         return False
-    locator = _locator(page, action)
+    locator = _locator(page, _steps(action)[0])
     if not locator.count():
         return True
     if locator.count() != 1:
@@ -303,7 +359,7 @@ def _scripted(page, action):
 
 
 def apply(context, url, action, deadline, *, rules, validate_url, click, remaining, open_page,
-          authorize, known=(), preview=ValueError, dynamic=None, forms=None):
+          authorize, known=(), preview=ValueError, dynamic=None, forms=None, wizard=None):
     rules.validate_action(url, action)
     decided: tuple[str, ...] | None = None
 
@@ -311,7 +367,12 @@ def apply(context, url, action, deadline, *, rules, validate_url, click, remaini
         nonlocal decided
         _require(decided is None)
         signature = _fingerprint(url, plan)
-        if signature in known:
+        # A spoken "ja" may become "true" for a checkbox. Never apply
+        # that translation to free text without showing the literal result.
+        fields = _targets(plan)
+        ambiguous = any(step["value"] in ("true", "false")
+                        and fields[step["field"].casefold()]["type"] != "checkbox" for step in _steps(action))
+        if signature in known and not ambiguous:
             decided = ("reuse", signature)
         elif known:
             # Unseen form or changed operation. No write yet. Reopen visibly
@@ -335,12 +396,18 @@ def apply(context, url, action, deadline, *, rules, validate_url, click, remaini
     original = open_page(context, url, deadline, anonymous=False, form=True, allow_expired=True)
     if dynamic is not None and _scripted(original, action):
         original.close()
+        if "steps" in action:
+            if wizard is None:
+                raise ValueError(_UNAVAILABLE)
+            return wizard.apply(context, url, action, deadline, rules=rules, validate_url=validate_url,
+                                remaining=remaining, open_page=open_page, authorize=permit, approve=approve,
+                                forms=forms, dynamic=dynamic)
         return dynamic.apply(context, url, action, deadline, rules=rules, validate_url=validate_url,
                              remaining=remaining, open_page=open_page, authorize=permit, approve=approve, forms=forms)
     plan = _inspect(original, url, action, rules, validate_url)
     original.close()
     proof = json.dumps(action, ensure_ascii=False)
-    if plan["old"] == action["value"]:
+    if plan["old"] == _desired(action):
         return "Stond al goed bij controle. " + proof
     _require(callable(authorize))
     approve(plan)
@@ -350,6 +417,6 @@ def apply(context, url, action, deadline, *, rules, validate_url, click, remaini
     _submit(editor, url, action, plan, deadline, permit, remaining)
     editor.close()
     check, result = fresh()
-    _require(result == {**plan, "old": action["value"]} and not _scripted(check, action))
+    _require(result == {**plan, "old": _desired(action)} and not _scripted(check, action))
     check.close()
     return "Opgeslagen en opnieuw gecontroleerd. " + proof

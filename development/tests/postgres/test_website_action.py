@@ -133,6 +133,43 @@ def test_action_across_process_boundary(database, tmp_path, monkeypatch, mode):
             assert not (tmp_path / "saves").exists()
 
 
+@pytest.mark.parametrize("mode", ["save", "unchanged", "partial", "crash", "cancel"])
+def test_one_complete_group_and_no_retry(database, tmp_path, monkeypatch, mode):
+    group = {"steps": [EDIT, {"field": "Kleur", "value": "Blauw"}]}
+    goal = f"Zet op {URL} de projectnaam op Zomertuin en de kleur op Blauw en sla op."
+    with _case(database, tmp_path, monkeypatch, "group-" + mode, goal=goal) as c:
+        _driver(tmp_path, monkeypatch, mode)
+        stub = _DRIVER.replace(json.dumps(EDIT), repr(group))
+        stub = stub.replace('if mode == "different":', 'if mode == "partial":\n    req["action"]["steps"].pop()\nif mode == "different":')
+        (tmp_path / "driver.py").write_text(stub)
+        params = dict(website_action=group, task=goal)
+        assert c.plan(**params)["status"] == "verified"
+        c.commit()
+        assert c.restart().run_once() == "idle"
+        _preview(tmp_path)
+        if mode == "cancel":
+            c.scheduler.cancel(_view(c.svc)["schedule_id"])
+        (tmp_path / "click").touch()
+        until = time.monotonic() + 8
+        while session._ACTIVE and time.monotonic() < until:
+            time.sleep(.025)
+        assert not session._ACTIVE
+        if mode in {"save", "unchanged"}:
+            assert _settle(c.restart()) == "dispatched"
+            work = _start(c.svc, c.clock, _view(c.svc)["work_id"])
+            evidence = " ".join(session.context(work.spec, c.turn, database))
+            assert all(x in evidence for x in ("Zomertuin", "Blauw", "alle 2"))
+            assert ("niets gewijzigd" in evidence) == (mode == "unchanged")
+        elif mode != "cancel":
+            assert _settle(c.restart()) == "blocked" and not _runs(c.svc)
+            assert "niet alle" in json.dumps(_view(c.svc))
+        assert c.restart().run_once() == "idle"
+        if mode in {"cancel", "unchanged"}:
+            assert not (tmp_path / "saves").exists()
+        else:
+            assert (tmp_path / "saves").read_text() == "1"
+
+
 def test_refuse_ungrounded_or_recurring_effect_even_at_scheduler(
     database, tmp_path, monkeypatch
 ):

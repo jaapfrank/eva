@@ -248,6 +248,7 @@ jobs:
             development/tests/application/test_tool_discovery.py \
             development/tests/application/test_tool_followthrough.py \
             development/tests/application/test_repeating_work_schema.py \
+            development/tests/application/test_website_workflow_schema.py \
             development/tests/application/test_skill_lifecycle.py \
             development/tests/application/test_skill_input_hints.py \
             development/tests/application/test_skill_evidence.py \
@@ -260,6 +261,7 @@ jobs:
             development/tests/operations/test_website_browser.py \
             development/tests/operations/test_website_forms.py \
             development/tests/operations/test_website_dynamic.py \
+            development/tests/operations/test_website_workflow.py \
             development/tests/operations/test_public_field_repair.py \
             development/tests/application/test_skill_package_improvements.py \
             development/tests/application/test_skill_evaluation.py \

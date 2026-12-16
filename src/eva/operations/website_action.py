@@ -1,6 +1,7 @@
 """Checks for one owner-requested edit and eligibility to use prior local consent."""
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from urllib.parse import unquote, urlsplit
@@ -59,6 +60,10 @@ def mentions_url(text, url) -> bool:
 def _owner_request(text, url, field, value):
     _require(mentions_url(text, url))
     body = re.sub(r"https?://\S+", " ", text, flags=re.IGNORECASE)
+    _assignment(body, field, value)
+
+
+def _assignment(body, field, value):
     name = re.search(r"(?<!\w)" + re.escape(field) + r"(?!\w)", body, flags=re.IGNORECASE)
     if name is None:
         raise ValueError(_ERROR)
@@ -75,6 +80,10 @@ def _owner_request(text, url, field, value):
         if literal is None:
             raise ValueError(_ERROR)
         body = body[: literal.start()] + " " + body[literal.end() :]
+    _writable(body)
+
+
+def _writable(body):
     # An explicit read-only restriction also applies when the user has mentioned
     # a proposed value. Never treat a completed form or page as user approval.
     _require(not re.search(
@@ -96,6 +105,55 @@ def requests_revocation(text, url):
                               r"vraag\b.*\bweer|revoke|withdraw|disable)\b", body))
 
 
+def _fields_in_text(body, steps):
+    """Match disjoint labelled clauses. A value from another control cannot authorize this one."""
+    names = {step["field"].casefold(): step for step in steps}
+    pattern = "|".join(re.escape(s["field"]) for s in sorted(steps, key=lambda x: -len(x["field"])))
+    found = list(re.finditer(r"(?<!\w)(?:" + pattern + r")(?!\w)", body, flags=re.I))
+    _require(len(found) == len(steps) and {m[0].casefold() for m in found} == set(names))
+    for i, match in enumerate(found):
+        end = found[i + 1].start() if i + 1 < len(found) else len(body)
+        yield match, body[match.end():end], names[match[0].casefold()]["value"]
+
+
+def _group_request(text, url, steps):
+    _require(mentions_url(text, url) and len(re.findall(r"https?://", text, re.I)) == 1)
+    body = text.replace(url, " ")
+    for match, clause, value in _fields_in_text(body, steps):
+        _assignment(match[0] + clause, match[0], value)
+    _writable(body)
+
+
+def _unambiguous_group(body, steps):
+    # Reuse needs an explicit assignment for each label. Keep extra prose, alternatives
+    # or partial matches out of automatic saves, even when every literal occurs.
+    for _, clause, value in _fields_in_text(body, steps):
+        if value == "true":
+            literal = r"true|ja|aan|aanzetten|aanvinken|aangevinkt|inschakelen|ingeschakeld|on|enable"
+        elif value == "false":
+            literal = r"false|nee|uit|uitzetten|uitvinken|uitgevinkt|uitschakelen|uitgeschakeld|off|disable"
+        else:
+            literal = re.escape(value)
+        if not re.fullmatch(
+            r"""\s*(?:(?:nu\s+)?(?:op|in|naar|tot|voor|is|wordt|to|=|:)\s*)?['"‘“]?(?:"""
+            + literal + r""")['"’”]?\s*"""
+            r"(?:(?:,|;|en|and|&|\+)\s*)?(?:(?:en|and)\s+)?"
+            r"(?:(?:zet|wijzig|kies|vink|verander|maak|stel)\s+)?(?:(?:de|het|bij)\s*)?"
+            r"(?:(?:sla(?:\s+(?:dit|het|alles|ze))?\s+op|bewaar|opslaan|save))?\s*[.!?]?\s*",
+            clause, re.I,
+        ):
+            return False
+    return True
+
+
+def _field(step):
+    _require(isinstance(step, dict) and set(step) == {"field", "value"})
+    for key, limit in (("field", 100), ("value", 400)):
+        item = step[key]
+        _require(isinstance(item, str) and 0 < len(item) <= limit and item.strip() == item and item.isprintable())
+    _require(not risky_target(step["field"]))
+
+
 def direct_edit(text: str, url: str, action: dict) -> bool:
     """Only reuse consent for a fresh, plainly affirmative edit in this private message.
 
@@ -106,12 +164,29 @@ def direct_edit(text: str, url: str, action: dict) -> bool:
     if len(text) > 1200 or "\n" in text or len(re.findall(r"https?://", text, re.I)) != 1:
         return False
     body = text.replace(url, " ")
-    body = re.sub(r"(?<!\w)" + re.escape(action["field"]) + r"(?!\w)", " ", body, count=1, flags=re.I)
-    body = re.sub(r"(?<!\w)" + re.escape(action["value"]) + r"(?!\w)", " ", body, count=1)
     if re.search(r"\b(?:niet|geen|nooit|zonder|voorbeeld|als|indien|alleen|toestemming|bevestig\w*|"
-                 r"controleer|lees|zou ik|moet ik|no|not|never|example|whether|if|read|only|ask|confirm)\b",
+                 r"akkoord|goedkeur\w*|toestaan|zodra|wanneer|eerst|overleg|wacht\w*|mits|voordat|"
+                 r"controleer|lees|zou ik|moet ik|no|not|never|example|whether|if|read|only|ask|confirm|"
+                 r"once|after|when|approv\w*|permission|consent)\b",
                  body, re.I):
         return False
+    if "steps" in action:
+        if not _unambiguous_group(body, action["steps"]):
+            return False
+        # The imperative must precede the first field.
+        first, _, _ = next(_fields_in_text(body, action["steps"]))
+        if re.search(r"\b(?:niet|geen|nooit|zonder|mits|voordat|alleen|als|indien|of|or|if|not)\b", body, re.I):
+            return False
+        body = body[:first.start()]
+        if not re.fullmatch(
+                r"\s*(?:(?:hey?|h[ée])\s+)?(?:eva[ ,]+)?(?:graag\s+|please\s+)?"
+                r"(?:(?:kun|kan|wil|zou)\s+(?:je|jij)\s+)?"
+                r"(?:wijzig|verander|zet|kies|pas|vul|maak|stel in|selecteer|vink|sla|update|change|set|save|select|edit)"
+                r"(?:\s+(?:op|bij|in|via|nu|de|het|voor|on|at|the))*\s*[:,]?\s*", body, re.I):
+            return False
+    else:
+        body = re.sub(r"(?<!\w)" + re.escape(action["field"]) + r"(?!\w)", " ", body, count=1, flags=re.I)
+        body = re.sub(r"(?<!\w)" + re.escape(action["value"]) + r"(?!\w)", " ", body, count=1)
     body = re.sub(r"^\s*(?:hey?\s+|h[ée]\s+)?(?:eva[ ,]+)?(?:graag\s+|please\s+)?", "", body.strip(), flags=re.I)
     if re.match(r"(?:kun|kan|wil|zou)\s+(?:je|jij)\b", body, re.I):
         return bool(re.search(r"\b(?:wijzigen|veranderen|zetten|kiezen|aanpassen|invullen|opslaan|"
@@ -121,17 +196,25 @@ def direct_edit(text: str, url: str, action: dict) -> bool:
 
 
 def validate_action(url: str, action: dict, text: str | None = None) -> dict:
-    """Ground a single change in the owner's words. The browser validates the network destination."""
+    """Ground every change in the owner's words. The browser validates the network destination."""
     _require(isinstance(url, str) and url.startswith("https://") and len(url) <= 260)
     _require(not re.search(r"[?#\\@\s]", url))
     parsed = urlsplit(url)
     _require(parsed.hostname and not risky_target(parsed.path))
-    _require(isinstance(action, dict) and set(action) == {"field", "value"})
-    for key, limit in (("field", 100), ("value", 400)):
-        item = action[key]
-        _require(isinstance(item, str) and 0 < len(item) <= limit and item.strip() == item and item.isprintable())
-    field, value = action["field"], action["value"]
-    _require(not risky_target(field))
+    _require(isinstance(action, dict))
+    if "steps" not in action:
+        _field(action)
+        if text is not None:
+            _owner_request(text, url, action["field"], action["value"])
+        return action
+    steps = action["steps"]
+    _require(set(action) == {"steps"} and isinstance(steps, list) and 2 <= len(steps) <= 8)
+    for step in steps:
+        _field(step)
+    labels = {" ".join(unicodedata.normalize("NFKC", step["field"]).casefold().split()) for step in steps}
+    _require(len(labels) == len(steps))
+    # Keep the complete readback proof within the private receipt limit before committing any change.
+    _require(len(json.dumps(action, ensure_ascii=False).encode()) <= 5800)
     if text is not None:
-        _owner_request(text, url, field, value)
+        _group_request(text, url, steps)
     return action

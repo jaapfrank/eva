@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Volg bij #342 of Eva in de praktijk na een wijziging de nieuwe waarde controleert en één keer terugmeldt, ook bij wegvallende verbinding of ingetrokken toestemming. Gebruik voor #367 een nieuwe, reproduceerbare interne fout met geldige bronbinding om de zelfstandige herstelcyclus te toetsen. Gezinsacceptatie en de volledige herstelcyclus blijven open.
+Volgende stap: Toets bij #342 en #184 of Eva bij werkelijk gebruik na meerdere formulierstappen alle waarden controleert en één resultaat aan de juiste persoon teruggeeft. Controleer intrekking, gewijzigde schermen en verbroken verbindingen. Voor #367 blijft de volledige herstelcyclus na een reproduceerbare fout open.
 
 ## Voortgang
 
