@@ -197,9 +197,10 @@ class _ResponseStream(httpx2.AsyncByteStream):
         yield b"data: [DONE]\n\n"
 
 
+@pytest.mark.parametrize(("task", "limit"), [("Noem één aandachtspunt.", 1000), ("Detail. " * 135, 500)])
 @pytest.mark.parametrize("mode", ["success", "invalid_usage", "budget_exceeded", "cancelled"])
 def test_each_child_gets_a_fresh_shared_provider_with_grant_and_cancellation(
-    monkeypatch: pytest.MonkeyPatch, mode: str,
+    monkeypatch: pytest.MonkeyPatch, mode: str, task: str, limit: int,
 ) -> None:
     sessions = []
     requests = []
@@ -213,7 +214,7 @@ def test_each_child_gets_a_fresh_shared_provider_with_grant_and_cancellation(
             await asyncio.Event().wait()
         return httpx2.Response(
             200, headers={"content-type": "text/event-stream"}, request=request,
-            stream=_ResponseStream(501 if mode == "budget_exceeded" else 7),
+            stream=_ResponseStream(limit + 1 if mode == "budget_exceeded" else 7),
         )
 
     @asynccontextmanager
@@ -250,9 +251,11 @@ def test_each_child_gets_a_fresh_shared_provider_with_grant_and_cancellation(
                     work_id=f"work:shared:{index}", episode_id="context:shared",
                     generation=1, parent_task_id="task:shared",
                     owner_principal_id="owner:shared", principal_binding_id="binding:shared",
-                    task="Noem één aandachtspunt.", created_at=created,
+                    task=task, created_at=created,
                     deadline=created + timedelta(minutes=5),
                 )
+                assert spec.grant.maximum_output_tokens == limit
+                assert spec.grant.maximum_input_tokens * 8 + limit * 40 <= spec.grant.maximum_cost_usd_micros == 65_000
                 outcome = await runner.run(
                     spec, call_id=f"call:shared:{index}", cancellation_event=cancellation,
                 )
@@ -271,7 +274,7 @@ def test_each_child_gets_a_fresh_shared_provider_with_grant_and_cancellation(
                     if mode == "invalid_usage":
                         assert outcome.usage.input_tokens == 17
                     if mode == "budget_exceeded":
-                        assert outcome.usage.output_tokens == 501
+                        assert outcome.usage.output_tokens == limit + 1
         assert len(sessions) == 2
         assert [session.model_requests for session in sessions] == [1, 1]
         assert len(requests) == 2

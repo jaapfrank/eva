@@ -205,11 +205,12 @@ jobs:
           # Each module uses its own disposable database for this migration cycle.
           EVA2_IN002_TEST_ADMIN_DSN="$EVA2_TEST_POSTGRES_DSN" .venv-ci/bin/python -m pytest -q \
             development/tests/postgres/test_scheduled_tool_nullability.py \
+            development/tests/postgres/test_recurring_private_work.py \
             development/tests/postgres/test_work_interleaving.py \
             development/tests/postgres/test_parallel_background_work.py \
             development/tests/postgres/test_owner_result_mail.py \
+            development/tests/postgres/test_private_work_budget.py \
             development/tests/postgres/test_private_report_history.py \
-            development/tests/postgres/test_company_management.py \
             development/tests/postgres/test_independent_work.py \
             development/tests/postgres/test_codex_projects_work.py
 
@@ -235,6 +236,7 @@ jobs:
             development/tests/application/test_action_rejection.py \
             development/tests/application/test_tool_discovery.py \
             development/tests/application/test_tool_followthrough.py \
+            development/tests/application/test_repeating_work_schema.py \
             development/tests/application/test_skill_lifecycle.py \
             development/tests/application/test_skill_input_hints.py \
             development/tests/application/test_skill_evidence.py \
@@ -309,7 +311,6 @@ jobs:
             development/tests/bootstrap/test_idle_capacity.py \
             development/tests/application/test_delegated_digital_runner.py \
             development/tests/application/test_research_delivery.py \
-            development/tests/application/test_company_*.py \
             development/tests/api/test_appliance_stage_tasks.py \
             development/tests/api/test_runtime_source.py \
             development/tests/operations/test_appliance_data_paths.py \

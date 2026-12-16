@@ -1551,10 +1551,10 @@ class LivingConversation:
                     checkpoint()
                     check_cancellation()
                     if completed is None:
-                        # Reconsidering a denial may only ask for the registered read-only catalog.
                         select = getattr(self._actions, "available_action_names", None)
                         current_tools = select(turn) if callable(select) else ()
                         if not isinstance(current_tools, tuple) or "discover_tools" not in current_tools:
+                            generated = review.unavailable(generated)
                             break
                         available_names = ("discover_tools",)
                     else:

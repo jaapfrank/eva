@@ -73,7 +73,9 @@ def timer_question(receipt: ConversationActionReceipt, available: tuple[str, ...
     if args.get("target_member"):
         return "De werkplanning hoort bij je eigen account. Voor wie is de opdracht bedoeld?"
     if args.get("trigger_kind", "one_shot") != "one_shot" or args.get("cron_expr"):
-        return "De werkplanning ondersteunt één uitvoering per afspraak. Wanneer wil je de eerste?"
+        if "schedule_digital_work" in available:
+            return "Wanneer moet ik de eerste keer beginnen en met welk vast interval moet ik dit herhalen?"
+        return "Voor deze herhaling is geen digitale opdracht ingepland."
     if "schedule_digital_work" not in available:
         return "Werk plannen is voor dit gesprek niet beschikbaar. Ik heb geen vervangende herinnering ingesteld."
     if not args.get("prompt") or args.get("execution_mode") != "agent" or args.get("message"):

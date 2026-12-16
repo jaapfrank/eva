@@ -38,9 +38,22 @@ _QUESTION = re.compile(r"(?:welk[e]?|waar(?:mee|voor|van|op|in)?|wie|wat|wanneer
 _LEADS = ("ik kan ", "ik heb ", "dat kan ik ", "dit kan ik ", "sorry", "helaas", "nee", "i can", "i don", "i do ")
 
 
+# Only whole, bare first-person drafts. No user request or domain is parsed.
+_PROMISE = re.compile(
+    r"(?:ik ga (?:nu )?(?:ermee|hiermee|daarmee|er nu mee) aan de slag|"
+    r"ik pak (?:dit|dat|het|de opdracht|de taak) (?:nu |meteen |direct )?op|"
+    r"ik heb (?:dit|dat|het|de opdracht|de taak|het werk) (?:nu |al )?"
+    r"(?:gestart|ingepland|uitgevoerd|afgerond|in gang gezet)|"
+    r"ik ben (?:ermee|hiermee|daarmee) bezig)"
+    r"(?: (?:en kom|en ik kom) (?:erop|er later op|hierop) terug)?[.!]?", re.IGNORECASE)
+_PROMISE_LEADS = ("ik ga er", "ik ga hier", "ik ga daar", "ik ga nu ", "ik pak ", "ik heb ",
+                  "ik ben er", "ik ben hier", "ik ben daar")
+
+
 @contextmanager
-def _hold_draft(sink_var, parts_var):
-    """Keep a possible access denial private. Ordinary prose streams immediately."""
+def _hold_draft(sink_var, parts_var, *, denials, promises):
+    """Keep a possible access denial or bare work claim private until review."""
+    leads = (_LEADS if denials else ()) + (_PROMISE_LEADS if promises else ())
     sink, parts = sink_var.get(), parts_var.get()
     buffered = []
     released = False
@@ -51,9 +64,9 @@ def _hold_draft(sink_var, parts_var):
             buffered.append(chunk)
             chunk = "".join(buffered)
             prefix = chunk.lstrip().casefold()
-            if len(prefix) < 200 and any(lead.startswith(prefix) or prefix.startswith(lead) for lead in _LEADS):
+            if len(prefix) < 200 and any(lead.startswith(prefix) or prefix.startswith(lead) for lead in leads):
                 return
-            if _DENIAL.match(prefix[:200]):
+            if denials and _DENIAL.match(prefix[:200]):
                 return
             released = True
             buffered.clear()
@@ -64,7 +77,8 @@ def _hold_draft(sink_var, parts_var):
     from eva.application.conversation import stream_conversation_text
     with stream_conversation_text(emit):
         yield
-    if buffered and not _DENIAL.match("".join(buffered).strip()[:200]):
+    text = "".join(buffered).strip()
+    if buffered and not (denials and _DENIAL.match(text[:200]) or promises and _PROMISE.fullmatch(text)):
         released = True
         emit("".join(buffered))
 
@@ -93,6 +107,7 @@ class ToolReview:
     enabled: bool
     explain: bool = False
     denied: bool = False
+    promised: bool = False
     checked: bool = False
     listing: bool = False
     gap: SkillGap | None = None
@@ -122,9 +137,9 @@ class ToolReview:
         return names
 
     def stream(self, sink_var, parts_var, completed, names):
-        if (self.enabled and not self.denied and completed is None and "discover_tools" in names
-                and sink_var.get() is not None):
-            return _hold_draft(sink_var, parts_var)
+        denials = not self.denied and not self.promised and "discover_tools" in names
+        if self.enabled and completed is None and (denials or not self.explain) and sink_var.get() is not None:
+            return _hold_draft(sink_var, parts_var, denials=denials, promises=not self.explain)
         return nullcontext()
 
     def _after_lookup(self, completed, receipts):
@@ -206,15 +221,29 @@ class ToolReview:
                     + INVENTORY_MARKER + ". Voer geen handelingen uit.",)
         if self.listing:
             return ((_CHECK,) if self.checked else ()) + (DISCOVERY_GUIDANCE + _DETAIL,)
+        if self.promised and completed is None:
+            return ("Er is nog geen taak gestart. Herlees de vraag. Geef een gevraagd antwoord direct. "
+                    "Zoek bij een expliciet gevraagde handeling met discover_tools een passende mogelijkheid "
+                    "zonder persoonsgegevens. Doe pas een toezegging na bevestigde toelating. Een concept, "
+                    "advies of hypothetische vraag geeft geen toestemming om werk te starten.",)
         if self.denied and completed is None:
             return (_RECHECK,)
         return ()
+
+    def unavailable(self, draft):
+        if not self.promised:
+            return draft
+        return replace(draft, text="Ik heb voor dit bericht geen opdracht gestart.")
 
     def assess(self, draft: ConversationModelResult, completed, receipts, available, *,
                published: int) -> ConversationModelResult | None:
         """Return None only for a bounded new decision, never to repeat an effect."""
         text = (draft.text or "").strip()
-        if (self.enabled and not self.denied and not published and not receipts and completed is None
+        if self.enabled and not self.explain and completed is None and not receipts and _PROMISE.fullmatch(text):
+            retry = not self.promised and not self.denied and not published and "discover_tools" in available
+            self.promised = True
+            return None if retry else self.unavailable(draft)
+        if (self.enabled and not self.denied and not self.promised and not published and not receipts and completed is None
                 and "discover_tools" in available and _DENIAL.match(text[:200])):
             self.denied = True
             return None

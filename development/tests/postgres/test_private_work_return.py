@@ -64,6 +64,25 @@ def test_late_result_preserves_bytes_claim_and_ack_without_duplicate(delegated_e
     assert service.execute('result', turn, work_id=spec.work_id, request_key='read')['work']['result']['output'] == saved.output
 
 
+def test_text_transfer_retries_once_at_deadline_without_restarting_work(delegated_engine):
+    service, turn, at = setup(delegated_engine, 'return-text-expiry', False)
+    spec = start(service, turn)
+    succeed(service.store, spec)
+    at[0] += timedelta(seconds=4)
+    first = service.private_return(turn, 'poll')['result']
+    assert first['work_id'] == spec.work_id
+    at[0] += timedelta(minutes=10, seconds=-1)
+    assert service.private_return(turn, 'poll')['result'] is None
+    at[0] += timedelta(seconds=1)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        replies = list(executor.map(lambda _: service.private_return(turn, 'poll'), range(2)))
+    assert [r['result'] for r in replies if r['result']] == [first]
+    identity = {k: first[k] for k in ('work_id', 'operation_id')}
+    assert service.private_return(turn, 'ack', **identity)['status'] == 'acknowledged'
+    at[0] += timedelta(minutes=10)
+    assert service.private_return(turn, 'poll')['result'] is None
+
+
 @pytest.mark.parametrize('ending', ['close', 'expiry', 'crash'])
 def test_session_loss_never_reopens_or_returns_to_another_session(delegated_engine, ending):
     service, turn, at = setup(delegated_engine, 'return-loss-'+ending)

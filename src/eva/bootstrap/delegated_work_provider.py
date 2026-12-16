@@ -58,7 +58,7 @@ WORKER_INSTRUCTIONS = (
     "bronnen. Scheid controleerbare bevindingen van aannames, blijf bij de gegeven "
     "taak en geef compact geldig JSON volgens het gevraagde schema. "
     "Houd samenvatting en bevindingen samen rond 120 woorden, ook als de opdracht "
-    "een ruimer maximum noemt. Je uitvoerbudget is 500 tokens inclusief JSON."
+    "een ruimer maximum noemt. Houd het zichtbare antwoord onder 500 tokens inclusief JSON."
 )
 
 MODEL_PROFILE_RELEASE_SHA256 = canonical_sha256(
@@ -186,6 +186,10 @@ def build_unadmitted_delegated_work_spec(
             raise ValueError("delegated work time must be aware whole seconds")
         return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    # Provider usage includes reasoning. Reserve more output for short
+    # inputs while keeping the same price ceiling and single-call grant.
+    compact = len(task.encode("utf-8")) <= 1_024
+    input_limit, output_limit = (3_000, 1_000) if compact else (4_000, 500)
     grant = DelegatedWorkGrant(
         contract="DelegatedWorkGrant/v1",
         schema_version=1,
@@ -195,9 +199,9 @@ def build_unadmitted_delegated_work_spec(
         child_network_access=False,
         maximum_model_runs=1,
         maximum_completed_model_responses=1,
-        maximum_input_tokens=4_000,
-        maximum_output_tokens=500,
-        maximum_total_tokens=4_500,
+        maximum_input_tokens=input_limit,
+        maximum_output_tokens=output_limit,
+        maximum_total_tokens=input_limit + output_limit,
         maximum_cost_usd_micros=65_000,
         timeout_seconds=MODEL_TIMEOUT_SECONDS,
         maximum_claims_before_call_start=2,

@@ -211,3 +211,88 @@ def test_explanation_stays_read_only_even_during_reconsideration():
     with pytest.raises(RuntimeError, match="unavailable action"):
         speak(actions, DENIAL, LOOKUP, MEASURE, msg=task)
     assert list(actions.jobs.values()) == [FIND]
+
+
+PROMISE = "Ik ga ermee aan de slag en kom erop terug."
+CLAIM = "Ik heb de opdracht ingepland."
+
+
+@pytest.mark.parametrize("channel", ("dashboard:fixture", "telegram:123"))
+def test_bare_commitment_reconsiders_only_the_catalog_then_admits_one_job(channel):
+    class Queue(Meter):
+        action_names = (FIND, "start_delegated_work")
+
+        def execute_step(self, turn, call, *, step_index):
+            assert step_index == 1 and call.name == "start_delegated_work"
+            self.jobs[turn.message_id] = "admitted"
+            return Receipt(call, {"status": "verified", "acceptance_message": PROMISE})
+
+        def reply_guard(self, turn, receipts):
+            if len(receipts) == 2:
+                return lambda text: text if self.jobs.get(turn.message_id) == "admitted" else "Gestopt."
+
+    actions = Queue()
+    actions.rows = [{"name": "start_delegated_work"}]
+    stream = []
+    task = replace(TASK, conversation_id=channel, text="Laat een analyse op de achtergrond uitvoeren.")
+    submit = Call("start", "start_delegated_work", {"task": "Vergelijk twee opties."})
+    with stream_conversation_text(stream.append):
+        answer, requests = speak(actions, PROMISE, LOOKUP, submit, msg=task)
+    assert not stream
+    assert len(requests) == 3 and requests[1]["available_actions"] == (FIND,)
+    assert PROMISE not in repr(requests)
+    assert list(actions.jobs.values()) == [FIND, "admitted"]
+    assert answer.text == PROMISE
+
+
+def test_repeated_unconfirmed_text_is_not_streamed_in_fragments_or_saved_as_success():
+    actions, stream = Meter(), []
+    phases = iter((PROMISE, CLAIM))
+
+    def choose(turn, context):
+        text = next(phases)
+        for part in text:
+            publish_conversation_text(part, tools_disabled=False, final_answer=True)
+        return text
+
+    model = Model(choose)
+    with stream_conversation_text(stream.append):
+        answer = LivingConversation(_Memory(), model, IDENTITY, actions, contact_model=model).respond(TASK)
+    assert len(model.calls) == 2 and not actions.jobs and not stream
+    assert "geen opdracht gestart" in answer.text
+
+
+def test_claim_not_published_if_catalog_disappears_or_was_absent():
+    for permitted in (True, False):
+        actions = Meter()
+        actions.authorized = permitted
+        stream = []
+
+        def revoke(current, usage):
+            if usage.input_tokens:
+                actions.authorized = False
+
+        with stream_conversation_text(stream.append):
+            answer, requests = speak(actions, CLAIM, check=revoke)
+        assert not actions.jobs and not stream and len(requests) == 1
+        assert "geen opdracht gestart" in answer.text
+
+
+@pytest.mark.parametrize(("draft", "task"), [
+    ("Ik heb het werk afgerond. Dit is mijn advies voor je tekst.", TASK),
+    ("Ik pak het anders op als je dat wilt.", TASK),
+    ("Ik ga ermee aan de slag.", replace(TASK, text="Alleen een voorbeeld, niets doen.")),
+    (CLAIM, replace(TASK, conversation_id="voice:test")),
+    (CLAIM, replace(TASK, conversation_id="telegram:-13")),
+])
+def test_ordinary_or_out_of_scope_prose_keeps_streaming(draft, task):
+    stream = []
+    with stream_conversation_text(stream.append):
+        answer, requests = speak(Meter(), draft, msg=task)
+    assert stream == [draft] and len(requests) == 1 and answer.text == draft
+
+
+def test_no_extra_work_after_a_real_receipt():
+    actions = Meter()
+    answer, requests = speak(actions, MEASURE, CLAIM)
+    assert answer.text == CLAIM and len(requests) == 2 and list(actions.jobs.values()) == [USE]

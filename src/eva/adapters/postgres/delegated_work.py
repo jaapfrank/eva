@@ -2290,8 +2290,9 @@ def _validate_usage(
         (usage.cost_usd_micros, grant.maximum_cost_usd_micros, "cost"),
     )
     for actual, maximum, label in limits:
-        if actual is not None and maximum is not None and actual > maximum and (
-                successful or not isinstance(spec, DelegatedResearchSpec) and not digital):
+        # A provider may report the overrun only after returning. Keep the
+        # measured failure terminal, without accepting an over-budget result.
+        if successful and actual is not None and maximum is not None and actual > maximum:
             raise DelegatedWorkConflict(f"delegated {label} budget exceeded")
 
 

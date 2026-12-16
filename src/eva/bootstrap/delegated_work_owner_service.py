@@ -81,6 +81,17 @@ class DelegatedWorkOwnerService:
             raise DelegatedWorkConflict("delegated work requires its private owner scope")
         self.store.validate_admission_authority(**self._owner)
 
+    def admission_identity(self, turn: ConversationTurn, request_key: str) -> UUID:
+        # Legacy chat keys already contain exact scope/owner/ingress identity.
+        # General action keys gain those same boundaries before deriving an ID.
+        legacy_key = self.command_key(turn)
+        key = legacy_key if request_key == legacy_key else canonical_sha256({
+            "tenant": turn.tenant_id, "installation": turn.installation_id,
+            "owner": turn.principal_id, "conversation": turn.conversation_id,
+            "message": turn.message_id, "request": request_key,
+        })
+        return uuid5(NAMESPACE_URL, key)
+
     def now(self) -> datetime:
         value = self._clock()
         if value.tzinfo is None or value.utcoffset() is None or value.microsecond:
@@ -120,7 +131,7 @@ class DelegatedWorkOwnerService:
                  schedule: dict | None = None, schedule_id: str | None = None,
                  admission_time: datetime | None = None, search: dict | None = None,
                  revision: dict | None = None, prior_work_id: str | None = None,
-                 corrected_stop_resume: bool = False) -> dict:
+                 corrected_stop_resume: bool = False, recurring: bool = False) -> dict:
         isolated_digital = operation == "independent_digital"
         codex = operation == "bound_codex"
         if isolated_digital or codex:
@@ -345,15 +356,7 @@ class DelegatedWorkOwnerService:
             task = task.strip()
             if len(task.encode("utf-8")) > 16384:
                 raise ValueError("delegated task exceeds its existing contract bound")
-            # Legacy chat keys already contain exact scope/owner/ingress identity.
-            # General action keys gain those same boundaries before deriving an ID.
-            legacy_key = self.command_key(turn)
-            key = legacy_key if request_key == legacy_key else canonical_sha256({
-                "tenant": turn.tenant_id, "installation": turn.installation_id,
-                "owner": turn.principal_id, "conversation": turn.conversation_id,
-                "message": turn.message_id, "request": request_key,
-            })
-            identity = uuid5(NAMESPACE_URL, key)
+            identity = self.admission_identity(turn, request_key)
             from eva.bootstrap.scheduled_admission import scheduled_creation_time
             created = scheduled_creation_time(admission_time, turn.occurred_at, self.now,
                 lambda: self.store.load("work:eva-chat:" + str(identity), **self._owner))
@@ -414,7 +417,7 @@ class DelegatedWorkOwnerService:
                     worker_role="Digitale taak" if operation == "digital" else "Onderzoek",
                     retention_policy_id="retention:delegated-work:v1",
                     retention_until=created + timedelta(days=7), occurred_at=created,
-                    **self._delivery_arguments(turn), **mail_options(self, spec, turn),
+                    **self._delivery_arguments(turn), **({} if recurring else mail_options(self, spec, turn)),
                 )
             return {**response, "created": admission.disposition == "inserted", "work": self._view(admission.work, turn=turn)}
         if task is not None or not isinstance(work_id, str) or not work_id:
