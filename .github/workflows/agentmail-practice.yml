@@ -83,4 +83,6 @@ jobs:
           PY
           .venv-practice/bin/python -m pytest -q \
             development/tests/operations/test_agentmail_outbound_transport.py \
+            development/tests/operations/test_agentmail_manual_review.py \
+            development/tests/operations/test_agentmail_reply_transport.py \
             development/tests/operations/test_agentmail_owner_browser.py

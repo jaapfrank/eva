@@ -35,7 +35,7 @@ def _model_work_overview(result):
         return result
     job_fields = ("work_id", "state", "title", "task_preview", "created_at",
                   "generation", "parent_work_id", "result_available", "error_code",
-                  "failure_description", "stop_requested", "scope")
+                  "failure_description", "stop_requested", "scope", "owner_mail")
     schedule_fields = ("schedule_id", "state", "run_at", "work_id", "can_cancel",
                        "after_work_id", "after_schedule_id", "resume_work_id", "dependency", "block_reason")
     jobs = [{k: row[k] for k in job_fields if k in row and row[k] is not None}

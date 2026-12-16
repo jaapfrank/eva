@@ -68,6 +68,7 @@ def install_dashboard_agentmail(app, *, access, runtime) -> None:
         except (ValueError, AttributeError, TypeError):
             raise HTTPException(422, "invalid mail review request") from None
         try:
+            binding = runtime._dashboard_principal_binding_id
             service = _current_owner_review(runtime)
             if service is None:
                 result = {"state": "unavailable"}
@@ -78,7 +79,15 @@ def install_dashboard_agentmail(app, *, access, runtime) -> None:
             elif action == "select":
                 result = service.select_recipient(draft_id, payload["recipient"])
             elif action == "approve" and review_id is not None:
-                result = service.approve(draft_id, review_id)
+                def still_authorized():
+                    # An original-message read can take time. Recheck the exact
+                    # active owner and loaded sender just before the atomic claim.
+                    current = _current_owner_review(runtime)
+                    return (current is not None and runtime._dashboard_principal_binding_id == binding
+                            and current.ledger.owner == service.ledger.owner
+                            and current.binding == service.binding)
+
+                result = service.approve(draft_id, review_id, still_authorized=still_authorized)
             else:
                 result = service.cancel(draft_id, review_id)
         except ValueError:

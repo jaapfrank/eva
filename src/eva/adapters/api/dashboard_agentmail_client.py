@@ -41,18 +41,38 @@ AGENTMAIL_REVIEW_CLIENT = r"""
       message('Nog geen bevestigde ontvangst door AgentMail. Eva verstuurt het bericht niet opnieuw.');
       button('Status opvragen', () => call('status', {draft_id: draft.draft_id})); return;
     }
+    if (draft.state === 'source_unverified') {
+      message('Het oorspronkelijke bericht kon niet opnieuw worden bevestigd. Er is niets verstuurd.');
+      button('Concept bekijken', () => call('status', {draft_id: draft.draft_id})); return;
+    }
     if (draft.state !== 'draft') {
       message(draft.state === 'cancelled' ? 'Concept geannuleerd.' : 'Geen beschikbaar e-mailconcept.');
       button('Opnieuw kijken', () => call('latest')); return;
     }
     message('Van: ' + draft.sender);
-    message('Onderwerp: ' + draft.subject);
+    if (draft.reply) {
+      message('Antwoord aan alleen ' + draft.reply.sender + ' op het bericht van ' + draft.reply.timestamp);
+      message('Oorspronkelijk onderwerp: ' + draft.subject);
+      message('Bericht-ID: ' + draft.reply.message_id);
+    } else {
+      message('Onderwerp: ' + draft.subject);
+    }
     const body = document.createElement('pre'); body.textContent = draft.text;
     body.style.whiteSpace = 'pre-wrap'; display.append(body);
+    for (const file of draft.attachments || []) {
+      message('Bijlage: ' + file.filename + ' (' + file.content_type + ', ' + file.size + ' bytes)');
+      const preview = document.createElement('pre'); preview.textContent = file.text;
+      preview.style.whiteSpace = 'pre-wrap'; preview.style.overflowWrap = 'anywhere'; display.append(preview);
+    }
     if (!draft.review_id) {
       const label = document.createElement('label');
       label.textContent = 'Aan (typ je exacte e-mailadres): ';
       const email = document.createElement('input'); email.type = 'email'; email.required = true;
+      if (draft.reply) {
+        label.textContent = 'Aan (alleen de oorspronkelijke afzender): ';
+        email.value = draft.reply.sender;
+        email.readOnly = true;
+      }
       label.append(email); display.append(label);
       button('Adres controleren', () => {
         if (email.reportValidity()) call('select', {draft_id: draft.draft_id, recipient: email.value});

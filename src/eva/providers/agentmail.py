@@ -73,18 +73,15 @@ class AgentMailProviderFactory:
         config = AgentMailConfig(inbox_id=settings.inbox_id, api_key=settings.credential)
         adapter = AgentMailReadAdapter(config)
         drafts = _drafts(engine, settings)
+        reads = PostgresExternalConversationTools(
+            engine, adapter.conversation_read_planner(), adapter,
+            authorize_turn=settings.authorize_turn,
+        )
         return ProviderContribution(
             provider_id=AgentMailProviderFactory.provider_id,
             conversation_tools=(*adapter.conversation_tools(), DRAFT_DESCRIPTOR),
-            external_tools=(
-                PostgresExternalConversationTools(
-                    engine,
-                    adapter.conversation_read_planner(),
-                    adapter,
-                    authorize_turn=settings.authorize_turn,
-                ),
-                AgentMailDraftConversation(drafts, config, settings.authorize_turn),
-            ),
+            external_tools=(reads, AgentMailDraftConversation(
+                drafts, config, settings.authorize_turn, read_receipt=reads.pending)),
         )
 
 

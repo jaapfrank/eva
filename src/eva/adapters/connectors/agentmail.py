@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import re
-from typing import Any
-from urllib import error, parse, request as urllib_request
+from dataclasses import asdict, dataclass, field
+from typing import Any, TypeGuard
+from urllib import error, parse
+from urllib import request as urllib_request
 
 from eva.application.conversation import (
     ConversationActionCall,
@@ -25,8 +26,25 @@ from eva.application.orchestration import (
 from eva.contracts.base import JsonValue, validate_json_value
 from eva.contracts.canonical_json import canonical_sha256
 
-
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9@._:+-]{3,240}$")
+_BRACKETED_ID = re.compile(r"<[A-Za-z0-9_.+=:-]+@[A-Za-z0-9][A-Za-z0-9.-]*>")
+
+
+def valid_message_id(value: object) -> TypeGuard[str]:
+    """Accept opaque inbox message keys and the bracketed Message-IDs AgentMail returns."""
+    return isinstance(value, str) and len(value) <= 512 and (
+        _IDENTIFIER.fullmatch(value) is not None or _BRACKETED_ID.fullmatch(value) is not None
+    )
+
+
+class _NoRedirect(urllib_request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def agentmail_opener() -> urllib_request.OpenerDirector:
+    """Never forward inbox credentials to a provider-selected redirect."""
+    return urllib_request.build_opener(_NoRedirect())
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,7 +220,7 @@ class AgentMailConversationReadPlanner:
             if set(call.arguments) != {"message_id"}:
                 raise ConversationConflict("e-mail read action has wrong fields")
             message_id = call.arguments.get("message_id")
-            if not isinstance(message_id, str) or _IDENTIFIER.fullmatch(message_id) is None:
+            if not valid_message_id(message_id):
                 raise ConversationConflict("e-mail message ID is invalid")
             return ConversationToolPreparation(
                 tool_name="agentmail.get_message",
@@ -224,6 +242,7 @@ class AgentMailConversationReadPlanner:
 class AgentMailReadAdapter:
     def __init__(self, config: AgentMailConfig) -> None:
         self._config = config
+        self._opener = agentmail_opener()
 
     @staticmethod
     def conversation_tools() -> tuple[ConversationToolDescriptor, ...]:
@@ -269,7 +288,7 @@ class AgentMailReadAdapter:
         return MailInboxPage(self._config.inbox_id, messages, next_page_token)
 
     async def get_message(self, message_id: str) -> MailMessage:
-        if _IDENTIFIER.fullmatch(message_id) is None:
+        if not valid_message_id(message_id):
             raise ValueError("AgentMail message ID is invalid")
         raw = await asyncio.to_thread(
             self._request_json,
@@ -296,18 +315,18 @@ class AgentMailReadAdapter:
             raise RuntimeError("AgentMail message content is invalid")
         return MailMessage(summary, text, extracted, len(attachments))
 
-    async def execute(self, command: ToolRequest) -> ToolDispatchResult:
-        if command.tool_name == "agentmail.list_messages":
-            if set(command.arguments) != {"limit"}:
+    async def execute(self, request: ToolRequest) -> ToolDispatchResult:
+        if request.tool_name == "agentmail.list_messages":
+            if set(request.arguments) != {"limit"}:
                 raise ValueError("e-mail list command has wrong fields")
-            limit = command.arguments.get("limit")
+            limit = request.arguments.get("limit")
             if isinstance(limit, bool) or not isinstance(limit, int):
                 raise ValueError("e-mail list command limit is invalid")
             observation = (await self.list_messages(limit=limit)).to_payload()
-        elif command.tool_name == "agentmail.get_message":
-            if set(command.arguments) != {"message_id"}:
+        elif request.tool_name == "agentmail.get_message":
+            if set(request.arguments) != {"message_id"}:
                 raise ValueError("e-mail read command has wrong fields")
-            message_id = command.arguments.get("message_id")
+            message_id = request.arguments.get("message_id")
             if not isinstance(message_id, str):
                 raise ValueError("e-mail read command message ID is invalid")
             observation = (await self.get_message(message_id)).to_payload()
@@ -322,7 +341,7 @@ class AgentMailReadAdapter:
 
     async def observe(
         self,
-        command: ToolRequest,
+        request: ToolRequest,
         dispatch: ToolDispatchResult | None,
     ) -> ToolProofObservation:
         observation = (
@@ -332,13 +351,13 @@ class AgentMailReadAdapter:
         )
         if not isinstance(observation, dict):
             raise RuntimeError("e-mail read lacks an observation")
-        expected = command.expected_proof
+        expected = request.expected_proof
         if expected.get("inbox_id_sha256") != hashlib.sha256(
             self._config.inbox_id.encode()
         ).hexdigest():
             raise RuntimeError("e-mail read is bound to another inbox")
         inbox_id = observation.get("inbox_id")
-        if command.tool_name == "agentmail.list_messages":
+        if request.tool_name == "agentmail.list_messages":
             valid = (
                 observation.get("contract") == "EvaMailInboxPage/v1"
                 and isinstance(inbox_id, str)
@@ -346,7 +365,7 @@ class AgentMailReadAdapter:
                 == expected.get("inbox_id_sha256")
                 and expected.get("operation") == "list_messages"
             )
-        elif command.tool_name == "agentmail.get_message":
+        elif request.tool_name == "agentmail.get_message":
             summary = observation.get("summary")
             valid = (
                 observation.get("contract") == "EvaMailMessage/v1"
@@ -378,7 +397,7 @@ class AgentMailReadAdapter:
             },
         )
         try:
-            with urllib_request.urlopen(
+            with self._opener.open(
                 request, timeout=self._config.request_timeout_seconds
             ) as response:
                 raw = response.read(1_048_577)
@@ -435,4 +454,6 @@ __all__ = [
     "MailInboxPage",
     "MailMessage",
     "MailMessageSummary",
+    "agentmail_opener",
+    "valid_message_id",
 ]

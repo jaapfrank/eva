@@ -98,7 +98,10 @@ def group_request(items: tuple[str, ...]) -> str:
 DIGITAL_WORK_GUIDANCE = (
     "Use start_digital_work BEFORE discovery or partial execution for multi-step "
     "external connector projects: complex multi-system comparison, saving files, deep configuration "
-    "analysis and learning new integrations. DO NOT use start_digital_work for "
+    "analysis and learning new integrations. For a private analysis with requested delivery to "
+    "the requester by email, keep it in one digital task, including the owner's email request. "
+    "When owner_mail is pending, delivery is already scheduled on successful completion. "
+    "Do not send separately. Only accepted confirms provider acceptance. DO NOT use start_digital_work for "
     "live smart-home reads/controls (temperatures, thermostats, sensors, weather, lights, scenes, "
     "media players, toggling automations via control_or_read_smart_home), creating a single state "
     "automation, Chromecast/HoloStage control (manage_holostage), wall/Atelier dashboards & webapps "

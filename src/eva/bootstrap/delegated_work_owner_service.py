@@ -25,6 +25,7 @@ from eva.bootstrap.delegated_work_provider import build_unadmitted_delegated_wor
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.delegated_work import DelegatedResearchSpec, PublicResearchRequest
 from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec, DelegatedInitiativeDigitalWorkSpec
+from eva.adapters.postgres.owner_result_mail import mail_options, mail_status
 from eva.contracts.timestamps import parse_utc_timestamp
 
 
@@ -413,7 +414,7 @@ class DelegatedWorkOwnerService:
                     worker_role="Digitale taak" if operation == "digital" else "Onderzoek",
                     retention_policy_id="retention:delegated-work:v1",
                     retention_until=created + timedelta(days=7), occurred_at=created,
-                    **self._delivery_arguments(turn),
+                    **self._delivery_arguments(turn), **mail_options(self, spec, turn),
                 )
             return {**response, "created": admission.disposition == "inserted", "work": self._view(admission.work, turn=turn)}
         if task is not None or not isinstance(work_id, str) or not work_id:
@@ -787,7 +788,7 @@ class DelegatedWorkOwnerService:
                     getattr(work, "failure_report", None) if include_result else None),
                 "failure_report_available": getattr(work, "failure_report", None) is not None,
                 "result_available": result is not None,
-                "delivery": self._private_delivery_view(work, turn),
+                "delivery": self._private_delivery_view(work, turn), **mail_status(self, work),
                 **({"result": result, "progress": progress, "corrections": corrections} if include_result else {}),
                 "scope": ("private_digital_worker" if isinstance(work.spec, DelegatedDigitalWorkSpec) else
                           "private_public_research_worker" if isinstance(work.spec, DelegatedResearchSpec)

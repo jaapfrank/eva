@@ -32,7 +32,11 @@ def reference_focus(turn, recent, available=()) -> str:
         work = ("\nBij gecombineerd onderzoek en privéwerk zoals een project beoordelen of een rapport "
                 "mailen, kies één start_digital_work. Neem in task alle gevraagde resultaten, bronnen, "
                 "beperkingen en de gewenste bezorging op. Houd privégegevens buiten openbare zoekvragen. "
-                "Een mailconcept wacht op bevestiging. Meld verzending alleen met verzendbewijs.")
+                "Bij een mail naar de vrager zelf vermeld je in task expliciet dat de volledige uitkomst "
+                "per e-mail naar de eigenaar moet. Controleer owner_mail in de taak. Bij pending verzorgt "
+                "Eva de bezorging na voltooiing. Maak dan geen tweede concept. Alleen accepted bevestigt "
+                "dat de maildienst de mail aannam. Bij uncertain nooit opnieuw verzenden. Zonder deze "
+                "route wacht een mailconcept op aparte bevestiging.")
         if "start_background_research" in available:
             work += " Gebruik start_background_research voor uitsluitend openbaar onderzoek."
     if turn.reply_context is not None:

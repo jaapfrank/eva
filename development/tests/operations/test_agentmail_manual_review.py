@@ -1,0 +1,265 @@
+"""Round-trip verified reads, cockpit approvals and a synthetic loopback mail server."""
+
+import asyncio
+from base64 import b64decode
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from threading import Thread
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+from eva.adapters.api import dashboard_agentmail
+from eva.adapters.connectors.agentmail import AgentMailConfig, AgentMailReadAdapter
+from eva.application.conversation import (
+    ConversationActionCall, ConversationActionReceipt, ConversationConflict, ConversationTurn,
+)
+from eva.application.orchestration import ToolRequest
+from eva.application.schema_validation import validate_schema_value
+from eva.providers.agentmail import AgentMailProviderSettings
+from eva.providers.agentmail_drafts import (
+    AgentMailDraftConversation, DRAFT_ACTION, DRAFT_DESCRIPTOR, OwnerAgentMailReview,
+)
+
+
+INBOX = "eva@example.test"
+SENDER = "sender@example.test"
+SOURCE = "<source@example.test>"
+REQUEST = "Beantwoord het bericht en stuur een tekstbestand als bijlage."
+TURN = ConversationTurn.private("tenant", "installation", "owner", "dashboard:test", "dashboard:one",
+                                REQUEST, "2026-07-12T12:00:00Z")
+FILES = [{"filename": "lijst.md", "text": "één <script>letterlijk</script>"}]
+ARGS = {"request_quote": REQUEST, "subject": "Model subject", "text": "Reactie",
+        "reply_to_read_message": True, "attachments": FILES}
+
+
+class Ledger:
+    """The test has no database, production owner, or credential."""
+    owner = "fixture"
+    row: dict[str, object] | None = None
+
+    def stage(self, **args):
+        if self.row is None:
+            self.row = dict(args, state="draft", recipient=None, review_id=None)
+        return self.row.copy()
+
+    def current(self, key):
+        return self.row.copy() if self.row and self.row["draft_id"] == key else None
+
+    def select_recipient(self, key, address, binding):
+        assert self.row is not None and self.row["draft_id"] == key
+        assert self.row["binding_sha256"] == binding
+        self.row.update(recipient=address, review_id=uuid4())
+        return self.row.copy()
+
+    def claim(self, key, review, binding):
+        if self.row is None or self.row["state"] != "draft" or self.row["review_id"] != review:
+            return None
+        assert self.row["draft_id"] == key and self.row["binding_sha256"] == binding
+        self.row["state"] = "submitting"
+        return self.row.copy()
+
+    def finish(self, key, identifier):
+        assert self.row is not None and self.row["draft_id"] == key and self.row["state"] == "submitting"
+        self.row.update(state="accepted" if identifier else "uncertain", provider_message_id=identifier,
+                        subject=None, recipient=None, body_text=None, review_id=None)
+
+
+@pytest.fixture
+def mail():
+    peer = SimpleNamespace(
+        source={"message_id": SOURCE, "thread_id": "thread1", "timestamp": "2026-07-11T12:00:00Z",
+                "from": f"Test <{SENDER}>", "to": [INBOX, "other@example.test"], "cc": ["copy@example.test"],
+                "subject": "Origineel", "preview": "Kort", "text": "Brontekst", "labels": ["received"]},
+        response={"message_id": "new-1", "thread_id": "thread1"}, posts=[], reads=[], ledger=Ledger())
+
+    class Handler(BaseHTTPRequestHandler):
+        def answer(self, data):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(data).encode())
+
+        def do_GET(self):
+            peer.reads.append(self.path)
+            self.answer(peer.source)
+
+        def do_POST(self):
+            peer.posts.append((self.path, self.headers["Idempotency-Key"],
+                               json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.answer(peer.response)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
+        thread.start()
+        config = AgentMailConfig(INBOX, "synthetic-token", f"http://127.0.0.1:{server.server_port}/v0")
+        peer.review = OwnerAgentMailReview(peer.ledger, config)
+        settings = AgentMailProviderSettings(INBOX, config.api_key, "tenant", "installation", "owner")
+
+        def prior(turn, *, step_index):
+            assert turn is TURN and step_index == 1
+            return peer.receipt
+
+        peer.tool = AgentMailDraftConversation(peer.ledger, config, settings.authorize_turn, read_receipt=prior)
+        peer.receipt = asyncio.run(read_receipt(config))
+        try:
+            yield peer
+        finally:
+            server.shutdown()
+            thread.join(2)
+
+
+async def read_receipt(config):
+    reader = AgentMailReadAdapter(config)
+    call = ConversationActionCall("read", "read_email_message", {"message_id": SOURCE})
+    plan = await reader.conversation_read_planner().prepare(TURN, call)
+    request = ToolRequest("thread", "operation", "checkpoint", plan.tool_name, plan.arguments, plan.expected_proof)
+    observation = await reader.observe(request=request, dispatch=await reader.execute(request=request))
+    return ConversationActionReceipt(call, {
+        "contract": "EvaConversationActionReceipt/v1", "durable": True, "status": observation.disposition,
+        **plan.receipt_output, "message": observation.evidence["observation"],
+        "proof": {"expected": plan.expected_proof, "observed": observation.observed,
+                  "evidence": observation.evidence},
+    })
+
+
+def prepare(mail, args=ARGS, turn=TURN, step=2):
+    call = ConversationActionCall("draft", DRAFT_ACTION, args)
+    receipt = mail.tool.execute(turn, call, step_index=step)
+    assert receipt.output["status"] == "draft_ready" and not receipt.output["sent"]
+    return UUID(receipt.output["review_path"].split("review-")[1])
+
+
+def test_reply_has_one_explicit_recipient_and_visible_literal_attachment(mail, monkeypatch):
+    validate_schema_value(ARGS, DRAFT_DESCRIPTOR.input_schema, "draft")
+    key = prepare(mail)
+    assert "Brontekst" not in mail.ledger.row["body_text"]
+    app = FastAPI()
+    dashboard_agentmail.install_dashboard_agentmail(
+        app, access=SimpleNamespace(require_local_work=lambda request: None),
+        runtime=SimpleNamespace(_dashboard_principal_binding_id="binding"))
+    monkeypatch.setattr(dashboard_agentmail, "_current_owner_review", lambda runtime: mail.review)
+
+    with TestClient(app) as client:
+        def review(operation, code=200, **args):
+            response = client.post("/internal/v1/dashboard/work/mail_review",
+                headers={"origin": "http://testserver", "sec-fetch-site": "same-origin"},
+                json={"operation": operation, "draft_id": str(key), **args})
+            assert response.status_code == code
+            return response.json()
+
+        preview = review("status")
+        assert preview["subject"] == "Origineel" and preview["reply"]["sender"] == SENDER
+        assert preview["attachments"] == [{**FILES[0], "size": len(FILES[0]["text"].encode()),
+                                           "content_type": "text/markdown"}]
+        review("select", 422, recipient="other@example.test")
+        selected = review("select", recipient=SENDER)
+        review("approve", 422, review_id=selected["review_id"], cc=["other@example.test"])
+        assert mail.posts == []
+        assert review("approve", review_id=selected["review_id"])["state"] == "accepted"
+        assert review("approve", review_id=selected["review_id"])["state"] == "accepted"
+    (path, token, body), = mail.posts
+    assert path == f"/v0/inboxes/{INBOX}/messages/%3Csource@example.test%3E/reply" and token == str(key)
+    assert mail.reads == [path.removesuffix("/reply")] * 2
+    attachment, = body.pop("attachments")
+    assert attachment["filename"] == "lijst.md" and b64decode(attachment["content"]).decode() == FILES[0]["text"]
+    assert body == {"to": [SENDER], "reply_all": False, "text": "Reactie"}
+
+
+@pytest.mark.parametrize("change", ["wrong_inbox", "digest", "missing", "not_read", "unverified", "id", "cc", "path"])
+def test_failed_or_unbound_read_and_model_selected_fields_never_create_a_draft(mail, change):
+    args = ARGS.copy()
+    if change == "wrong_inbox":
+        mail.receipt.output["proof"]["expected"]["inbox_id_sha256"] = "0" * 64
+    elif change == "digest":
+        mail.receipt.output["proof"]["evidence"]["observation_sha256"] = "0" * 64
+    elif change == "missing":
+        mail.receipt = None
+    elif change == "not_read":
+        mail.receipt = replace(mail.receipt, call=ConversationActionCall("list", "list_email_messages", {"limit": 1}))
+    elif change == "unverified":
+        mail.receipt.output["status"] = "failed"
+    elif change == "id":
+        args["reply_to_message_id"] = SOURCE
+    elif change == "cc":
+        args["cc"] = [SENDER]
+    elif change == "path":
+        args["attachments"] = [{"filename": "../x.txt", "text": "x"}]
+    with pytest.raises(ConversationConflict):
+        prepare(mail, args)
+    assert not mail.posts and mail.ledger.row is None
+
+
+@pytest.mark.parametrize("change", ["source", "message", "sender", "revoked", "thread", "bad_receipt"])
+def test_refuse_source_or_authority_changes_and_never_repeat_uncertain_submission(mail, change):
+    key = prepare(mail)
+    review = UUID(mail.review.select_recipient(key, SENDER)["review_id"])
+    if change == "thread":
+        mail.response.update(thread_id="another")
+    elif change == "bad_receipt":
+        mail.response.clear()
+    elif change != "revoked":
+        mail.source[{"sender": "from", "message": "message_id", "source": "text"}[change]] = "changed"
+    for _ in range(2):
+        result = mail.review.approve(key, review, still_authorized=lambda: change != "revoked")
+        expected = "uncertain" if change in {"thread", "bad_receipt"} else (
+            "unavailable" if change == "revoked" else "source_unverified")
+        assert result["state"] == expected
+        assert len(mail.posts) == int(expected == "uncertain")
+
+
+@pytest.mark.parametrize("request_text", [
+    "Mail het verslag.", "Mail het verslag zonder bijlage.",
+    "Lees de bijlage en mail mij je reactie.", "Mail alleen een samenvatting van de bijlage.",
+    'Mail de woorden "stuur een tekstbestand".', "Stuur het verslag niet als bijlage.",
+])
+def test_no_implicit_attachment(mail, request_text):
+    with pytest.raises(ConversationConflict):
+        prepare(mail, dict(ARGS, request_quote=request_text, reply_to_read_message=False),
+                replace(TURN, text=request_text), step=0)
+    assert mail.ledger.row is None
+
+
+def test_original_draft_prefix_stays_literal_and_mixed_replay_is_rejected(mail):
+    key = prepare(mail)
+    body = mail.ledger.row["body_text"]
+    mail.ledger.row = None
+    plain = {"text": body, "subject": "Onderwerp", "request_quote": REQUEST}
+    legacy = prepare(mail, plain, step=0)
+    assert key != legacy
+    assert mail.review.status(legacy)["text"] == body and not mail.review.status(legacy)["reply"]
+    with pytest.raises(ConversationConflict):
+        prepare(mail)
+    selected = mail.review.select_recipient(legacy, "chosen@example.test")
+    assert mail.review.approve(legacy, UUID(selected["review_id"]))["state"] == "accepted"
+    assert mail.posts[0][2] == {"subject": "Onderwerp", "text": body, "to": ["chosen@example.test"]}
+
+
+def test_standalone_attachment_and_no_silent_change_during_review(mail):
+    text = "Mail mij het overzicht met een bijlage."
+    key = prepare(mail, dict(ARGS, request_quote=text, reply_to_read_message=False),
+                  replace(TURN, text=text), step=0)
+    assert mail.review.status(key)["reply"] is None
+    review = UUID(mail.review.select_recipient(key, SENDER)["review_id"])
+    old = mail.ledger.row["body_text"]
+    mail.ledger.row["body_text"] = old.replace("lijst.md", "ander.md")
+    with pytest.raises(ValueError):
+        mail.review.approve(key, review)
+    assert not mail.posts
+    mail.ledger.row["body_text"] = old
+    assert mail.review.approve(key, review)["state"] == "accepted"
+    path, token, body = mail.posts[0]
+    assert path.endswith("/messages/send") and token == str(key)
+    assert body["to"] == [SENDER] and body["attachments"][0]["filename"] == "lijst.md"
+
+
+@pytest.mark.parametrize("sender", ["two@example.test, another@example.test", INBOX, "nobody"])
+def test_unusable_source_sender_is_not_a_reply_destination(mail, sender):
+    mail.source["from"] = sender
+    mail.receipt = asyncio.run(read_receipt(mail.review.config))
+    with pytest.raises(ConversationConflict):
+        prepare(mail)
+    assert not mail.posts and mail.ledger.row is None

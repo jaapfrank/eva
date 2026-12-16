@@ -2,24 +2,62 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from email.headerregistry import Address
 import http.client
 import json
 import re
+from base64 import b64encode
+from dataclasses import dataclass, field
+from email.errors import HeaderParseError
+from email.headerregistry import Address
 from urllib import error, parse, request
 from uuid import UUID
 
-from eva.adapters.connectors.agentmail import AgentMailConfig
+from eva.adapters.connectors.agentmail import (
+    AgentMailConfig,
+    agentmail_opener,
+    valid_message_id,
+)
+from eva.contracts.canonical_json import decode_json_bytes
 
 
 class AgentMailSubmissionUncertain(RuntimeError):
     """No trustworthy acceptance receipt; do not retry as a new submission."""
 
 
-class _NoRedirect(request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+# Reserve room for Base64, the approved body, and metadata in a 6 MB inline request.
+MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024
+MAX_ATTACHMENTS = 5
+_TEXT_TYPES = {"txt": "text/plain", "md": "text/markdown"}
+_FILENAME = re.compile(r"[\w][\w .()\-]*\.[A-Za-z]+")
+
+
+@dataclass(frozen=True, slots=True)
+class OutboundAttachment:
+    """One reviewed text document. Never resolve a path or a remote URL."""
+
+    filename: str
+    content_type: str
+    content: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.filename, str) or len(self.filename) > 120
+                or not _FILENAME.fullmatch(self.filename) or ".." in self.filename):
+            raise ValueError("Invalid attachment filename")
+        suffix = self.filename.rsplit(".", 1)[1].lower()
+        if suffix not in _TEXT_TYPES or self.content_type != _TEXT_TYPES[suffix]:
+            raise ValueError("Invalid attachment format")
+        if not isinstance(self.content, bytes) or not 1 <= len(self.content) <= MAX_ATTACHMENT_BYTES:
+            raise ValueError("Invalid attachment size")
+        try:
+            self.content.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("Invalid UTF-8 attachment") from None
+        if re.search(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", self.content):
+            raise ValueError("Invalid attachment text")
+
+    def as_payload(self) -> dict[str, str]:
+        return {"filename": self.filename, "content_type": self.content_type,
+                "content": b64encode(self.content).decode("ascii")}
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,13 +67,15 @@ class OutboundEmail:
     recipient: str
     subject: str
     text: str
+    reply_to_message_id: str | None = None
+    attachments: tuple[OutboundAttachment, ...] = ()
 
     def __post_init__(self) -> None:
         if not (1 <= len(self.recipient) <= 254 and self.recipient.isascii()):
             raise ValueError("Invalid recipient address")
         try:
             address = Address(addr_spec=self.recipient)
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, HeaderParseError) as exc:
             raise ValueError("Invalid recipient address") from exc
         if not address.domain or address.addr_spec != self.recipient:
             raise ValueError("Use one exact recipient address")
@@ -43,6 +83,13 @@ class OutboundEmail:
             raise ValueError("Invalid e-mail subject")
         if not self.text.strip() or len(self.text.encode("utf-8")) > 16_000:
             raise ValueError("Invalid e-mail text")
+        if self.reply_to_message_id is not None and not valid_message_id(self.reply_to_message_id):
+            raise ValueError("Invalid AgentMail reply message ID")
+        if (not isinstance(self.attachments, tuple) or len(self.attachments) > MAX_ATTACHMENTS
+                or any(not isinstance(item, OutboundAttachment) for item in self.attachments)
+                or len({item.filename.casefold() for item in self.attachments}) != len(self.attachments)
+                or sum(len(item.content) for item in self.attachments) > MAX_ATTACHMENT_BYTES):
+            raise ValueError("Invalid e-mail attachments")
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +107,7 @@ _MAX_RECEIPT = 8192
 class AgentMailSendAdapter:
     def __init__(self, config: AgentMailConfig):
         self._config = config
-        self._opener = request.build_opener(_NoRedirect())
+        self._opener = agentmail_opener()
 
     @property
     def inbox_id(self) -> str:
@@ -69,13 +116,19 @@ class AgentMailSendAdapter:
     def submit(self, mail: OutboundEmail, approval_id: UUID) -> AgentMailAcceptance:
         endpoint = (
             self._config.base_url.rstrip("/") + "/inboxes/"
-            + parse.quote(self.inbox_id, safe="@._+-") + "/messages/send"
+            + parse.quote(self.inbox_id, safe="@._+-") + "/messages/"
         )
-        payload = json.dumps(
-            {"to": [mail.recipient], "subject": mail.subject, "text": mail.text},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
+        body: dict[str, object] = {"to": [mail.recipient], "text": mail.text}
+        if mail.reply_to_message_id is None:
+            endpoint += "send"
+            body["subject"] = mail.subject
+        else:
+            # AgentMail derives the subject and threading headers from this exact message.
+            endpoint += parse.quote(mail.reply_to_message_id, safe="@._:+-") + "/reply"
+            body["reply_all"] = False
+        if mail.attachments:
+            body["attachments"] = [item.as_payload() for item in mail.attachments]
+        payload = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         outbound = request.Request(
             endpoint,
             data=payload,
@@ -92,18 +145,17 @@ class AgentMailSendAdapter:
                 raw = response.read(_MAX_RECEIPT + 1)
         except (error.URLError, OSError, http.client.HTTPException):
             raise AgentMailSubmissionUncertain("No confirmed AgentMail receipt") from None
-        if len(raw) > _MAX_RECEIPT:
-            raise AgentMailSubmissionUncertain("Invalid AgentMail receipt")
         try:
-            receipt = json.loads(raw)
+            # A duplicate key could otherwise mask a contradictory message or thread ID.
+            receipt = decode_json_bytes(raw, maximum_bytes=_MAX_RECEIPT)
         except (ValueError, RecursionError):
             raise AgentMailSubmissionUncertain("Invalid AgentMail receipt") from None
-        if not isinstance(receipt, dict):
-            raise AgentMailSubmissionUncertain("Invalid AgentMail receipt")
         message_id, thread_id = receipt.get("message_id"), receipt.get("thread_id")
         if (
-            not isinstance(message_id, str)
+            receipt.get("error") or receipt.get("ok", True) is not True
+            or not isinstance(message_id, str)
             or not isinstance(thread_id, str)
+            or message_id == mail.reply_to_message_id
             or not _RECEIPT_ID.fullmatch(message_id)
             or not _RECEIPT_ID.fullmatch(thread_id)
         ):

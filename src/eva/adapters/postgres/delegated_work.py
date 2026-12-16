@@ -484,7 +484,7 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
         retention_until: datetime,
         occurred_at: datetime,
         resumes_work_id: str | None = None,
-        delivery_destination: PrivateWorkDestination | None = None,
+        delivery_destination: PrivateWorkDestination | None = None, owner_mail: str | None = None,
         household_continuation_execution_id: str | None = None,
         household_request_origin=None,
         _connection=None,
@@ -776,6 +776,9 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                 loaded = self._load_locked(connection, spec.work_id)
             record_admission_destination(connection, self.scope, spec=spec,
                 destination=delivery_destination, occurred_at=occurred_at, existing=False)
+            if owner_mail is not None:
+                from eva.adapters.postgres.owner_result_mail import record_mail
+                record_mail(connection, self.scope, spec, owner_mail, occurred_at)
         return DelegatedWorkAdmission("inserted", loaded)
 
     def retire_one_unstarted_native(self, *, release, owner_principal_id,

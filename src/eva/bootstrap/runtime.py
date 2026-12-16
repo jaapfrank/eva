@@ -1489,7 +1489,8 @@ def create_runtime_app() -> FastAPI:
         )
     )
     idle_tasks = ()
-    service_tasks = ()
+    from eva.adapters.postgres.owner_result_mail import mail_tasks
+    service_tasks = mail_tasks(delegated_work_service)
     from eva.adapters.postgres.work_source_retention import WorkSourceRetention
     memory_outbox = PostgresMemoryOutbox(
         engine,

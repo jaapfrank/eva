@@ -206,6 +206,7 @@ jobs:
             development/tests/postgres/test_scheduled_tool_nullability.py \
             development/tests/postgres/test_work_interleaving.py \
             development/tests/postgres/test_parallel_background_work.py \
+            development/tests/postgres/test_owner_result_mail.py \
             development/tests/postgres/test_independent_work.py \
             development/tests/postgres/test_codex_projects_work.py
 
@@ -218,6 +219,7 @@ jobs:
             development/tests/operations/test_wake_cpu.py \
             development/tests/bootstrap/test_digital_home_assistant_composition.py \
             development/tests/bootstrap/test_delegated_digital_composition.py \
+            development/tests/application/test_owner_result_mail_policy.py \
             development/tests/application/test_preference_policy.py \
             development/tests/application/test_preference_feedback.py \
             development/tests/application/test_outcome_holdout.py \
