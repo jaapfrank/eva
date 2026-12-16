@@ -70,6 +70,8 @@ def test_reply_without_files_does_not_inherit_attachments_or_add_recipients(prov
 
 
 @pytest.mark.parametrize(("status", "body"), [
+    (403, b'{"name":"MessageRejectedError","code":"message_rejected","message_id":"unexpected"}'),
+    (403, b'not-json'), (403, b'{"code":"unknown"}'),
     (307, b""), (409, b'{"detail":"conflict"}'), (200, b'{"message_id":"missing-thread"}'),
     (200, json.dumps({"message_id": PARENT, "thread_id": "original-thread"}).encode()),
     (200, b'{"message_id":"first","message_id":"second","thread_id":"thread"}'),

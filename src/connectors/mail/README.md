@@ -31,4 +31,6 @@ Zet `enabled` op `false` om de toestemming in te trekken. Gebruik voor nieuwe to
 | `submitting` | Eén proces heeft de verzending opgepakt. |
 | `accepted` | AgentMail heeft het bericht aangenomen. Ontvangst in de inbox is daarmee nog niet bewezen. |
 | `blocked` | De voorwaarden voor verzending waren niet vervuld. |
+| `recipient_suppressed` | AgentMail blokkeert het ontvangstadres. Laat de blokkade door AgentMail beoordelen. |
+| `rejected` | AgentMail heeft het bericht geweigerd. Je kunt het resultaat in Eva opvragen. |
 | `uncertain` | De verzenduitkomst is onzeker. Controleer de verzonden berichten voordat je iets opnieuw verstuurt. |

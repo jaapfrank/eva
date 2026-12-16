@@ -146,10 +146,13 @@ class PostgresAgentMailDrafts:
                      recipient=None, review_id=None).returning(_drafts.c.draft_id)).scalar_one_or_none()
             return row is not None
 
-    def finish(self, draft_id: UUID, message_id: str | None) -> None:
+    def finish(self, draft_id: UUID, message_id: str | None, *, rejected: bool = False) -> None:
+        if rejected and message_id is not None:
+            raise ValueError("A rejected message cannot have an acceptance receipt")
+        state = "cancelled" if rejected else "accepted" if message_id else "uncertain"
         with self.engine.begin() as conn:
             self._apply(conn)
             conn.execute(_drafts.update().where(
                 self.where, _drafts.c.draft_id == draft_id, _drafts.c.state == "submitting",
-            ).values(state="accepted" if message_id else "uncertain", provider_message_id=message_id,
+            ).values(state=state, provider_message_id=message_id,
                      body_text=None, subject=None, recipient=None, review_id=None))

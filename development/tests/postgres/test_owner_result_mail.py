@@ -25,7 +25,7 @@ from eva.adapters.connectors.agentmail import AgentMailConfig
 from eva.adapters.connectors.agentmail_send import (
     AgentMailAcceptance,
     AgentMailSendAdapter,
-    AgentMailSubmissionUncertain,
+    AgentMailRejected, AgentMailSubmissionUncertain,
 )
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
 from eva.adapters.postgres.delegated_work import PostgresDelegatedWorkStore
@@ -264,6 +264,14 @@ def test_only_requested_owner_results_survive_restart_without_duplicate_mail(del
         _check_after_claim(delegated_engine, mailbox, submit, expired=False)
         _check_after_claim(delegated_engine, mailbox, submit, expired=True)
         _check_claim_crash(delegated_engine, submit)
+        submit.reset_mock()
+        work = _Work(delegated_engine, "mail-suppressed")
+        work.finish()
+        submit.side_effect = AgentMailRejected(suppressed=True)
+        assert OwnerResultMail(work.reopen()).run_once() == "recipient_suppressed"
+        assert OwnerResultMail(work.reopen()).status(work.work_id) == "recipient_suppressed"
+        assert OwnerResultMail(work.reopen()).run_once() == "idle"
+        submit.assert_called_once()
         submit.reset_mock()
         work = _Work(delegated_engine, "mail-ambiguous")
         work.finish()

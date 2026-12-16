@@ -24,6 +24,30 @@ class AgentMailSubmissionUncertain(RuntimeError):
     """No trustworthy acceptance receipt; do not retry as a new submission."""
 
 
+class AgentMailRejected(RuntimeError):
+    """Provider explicitly refused delivery. Keep its private response out of logs."""
+
+    def __init__(self, *, suppressed: bool):
+        self.reason = "recipient_suppressed" if suppressed else "rejected"
+        super().__init__(self.reason)
+
+
+def _classify_denial(exc: error.HTTPError) -> AgentMailRejected | None:
+    try:
+        if exc.code != 403:
+            return None
+        obj = decode_json_bytes(exc.read(_MAX_RECEIPT + 1), maximum_bytes=_MAX_RECEIPT)
+        if (obj.get("code") != "message_rejected" or "message_id" in obj
+                or obj.get("name") != "MessageRejectedError"):
+            return None
+        message = obj.get("message", "")
+        return AgentMailRejected(suppressed=isinstance(message, str) and "suppressed by agentmail" in message.casefold())
+    except (ValueError, RecursionError, OSError, http.client.HTTPException):
+        return None
+    finally:
+        exc.close()
+
+
 # Reserve room for Base64, the approved body, and metadata in a 6 MB inline request.
 MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024
 MAX_ATTACHMENTS = 5
@@ -143,6 +167,11 @@ class AgentMailSendAdapter:
         try:
             with self._opener.open(outbound, timeout=self._config.request_timeout_seconds) as response:
                 raw = response.read(_MAX_RECEIPT + 1)
+        except error.HTTPError as exc:
+            denial = _classify_denial(exc)
+            if denial is not None:
+                raise denial from None
+            raise AgentMailSubmissionUncertain("No confirmed AgentMail receipt") from None
         except (error.URLError, OSError, http.client.HTTPException):
             raise AgentMailSubmissionUncertain("No confirmed AgentMail receipt") from None
         try:

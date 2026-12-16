@@ -63,9 +63,9 @@ class Ledger:
         self.row["state"] = "submitting"
         return self.row.copy()
 
-    def finish(self, key, identifier):
+    def finish(self, key, identifier, *, rejected=False):
         assert self.row is not None and self.row["draft_id"] == key and self.row["state"] == "submitting"
-        self.row.update(state="accepted" if identifier else "uncertain", provider_message_id=identifier,
+        self.row.update(state="cancelled" if rejected else "accepted" if identifier else "uncertain", provider_message_id=identifier,
                         subject=None, recipient=None, body_text=None, review_id=None)
 
 
@@ -79,7 +79,7 @@ def mail():
 
     class Handler(BaseHTTPRequestHandler):
         def answer(self, data):
-            self.send_response(200)
+            self.send_response(getattr(peer, 'status', 200) if self.command == 'POST' else 200)
             self.end_headers()
             self.wfile.write(json.dumps(data).encode())
 
@@ -221,6 +221,20 @@ def test_no_implicit_attachment(mail, request_text):
         prepare(mail, dict(ARGS, request_quote=request_text, reply_to_read_message=False),
                 replace(TURN, text=request_text), step=0)
     assert mail.ledger.row is None
+
+
+@pytest.mark.parametrize(("detail", "expected"), [
+    ("Recipient blocked (suppressed by AgentMail: private details)", "recipient_suppressed"),
+    ("Other rejection", "rejected"),
+])
+def test_definitive_provider_denial_stops_draft_without_private_error(mail, detail, expected):
+    key = prepare(mail)
+    review = UUID(mail.review.select_recipient(key, SENDER)["review_id"])
+    mail.status = 403
+    mail.response = {"name": "MessageRejectedError", "code": "message_rejected", "message": detail}
+    assert mail.review.approve(key, review) == {"state": expected, "draft_id": str(key)}
+    assert mail.review.approve(key, review)["state"] == "cancelled"
+    assert len(mail.posts) == 1
 
 
 def test_original_draft_prefix_stays_literal_and_mixed_replay_is_rejected(mail):

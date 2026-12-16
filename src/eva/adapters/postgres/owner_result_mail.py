@@ -5,7 +5,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import sqlalchemy as sa
 
-from eva.adapters.connectors.agentmail_send import AgentMailSendAdapter
+from eva.adapters.connectors.agentmail_send import AgentMailRejected, AgentMailSendAdapter
 from eva.adapters.postgres.current_catalog import delegated_work_runs as runs
 from eva.adapters.postgres.operational_timeline import (
     insert_initial_timeline_thread, operational_checkpoints as checkpoints,
@@ -154,6 +154,8 @@ class OwnerResultMail:
                     evidence = {"receipt_sha256": canonical_sha256({"message": receipt.message_id,
                                  "thread": receipt.thread_id}), "output_sha256": fresh.result.output_sha256}
                     state = "accepted"
+        except AgentMailRejected as denial:
+            state = denial.reason
         except Exception:
             # No exception text or provider data in logs. The boundary above distinguishes
             # a local denial from a possible send with no reliable acknowledgement.
@@ -171,7 +173,13 @@ def mail_status(service, work):
             and "mail" in work.spec.task.casefold()):
         status = OwnerResultMail(service).status(work.spec.work_id)
         if status:
-            return {"owner_mail": status}
+            notes = {
+                "recipient_suppressed": "AgentMail blokkeert dit ontvangstadres. Het resultaat is hier beschikbaar. "
+                                        "De eigenaar kan de blokkade door AgentMail laten beoordelen.",
+                "rejected": "AgentMail heeft de verzending geweigerd. Het resultaat is hier beschikbaar.",
+                "uncertain": "Geen verzendbevestiging. Controleer verzonden berichten en verstuur niet opnieuw.",
+            }
+            return {"owner_mail": status, **({"owner_mail_note": notes[status]} if status in notes else {})}
     return {}
 
 

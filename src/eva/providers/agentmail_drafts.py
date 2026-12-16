@@ -7,7 +7,7 @@ from typing import Any
 from uuid import UUID
 
 from eva.adapters.connectors.agentmail import AgentMailConfig
-from eva.adapters.connectors.agentmail_send import AgentMailSendAdapter, AgentMailSubmissionUncertain
+from eva.adapters.connectors.agentmail_send import AgentMailRejected, AgentMailSendAdapter, AgentMailSubmissionUncertain
 from eva.adapters.postgres.agentmail_drafts import PostgresAgentMailDrafts
 from eva.application.conversation import (
     ConversationActionCall, ConversationActionReceipt, ConversationConflict,
@@ -181,6 +181,9 @@ class OwnerAgentMailReview:
             return self.status(draft_id)
         try:
             receipt = self.adapter.submit(message, draft_id)
+        except AgentMailRejected as denial:
+            self.ledger.finish(draft_id, None, rejected=True)
+            return {"state": denial.reason, "draft_id": str(draft_id)}
         except AgentMailSubmissionUncertain:
             self.ledger.finish(draft_id, None)
         else:

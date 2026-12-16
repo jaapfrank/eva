@@ -41,6 +41,12 @@ AGENTMAIL_REVIEW_CLIENT = r"""
       message('Nog geen bevestigde ontvangst door AgentMail. Eva verstuurt het bericht niet opnieuw.');
       button('Status opvragen', () => call('status', {draft_id: draft.draft_id})); return;
     }
+    if (draft.state === 'recipient_suppressed') {
+      message('AgentMail blokkeert dit adres. Je kunt AgentMail vragen de blokkade te beoordelen.'); return;
+    }
+    if (draft.state === 'rejected') {
+      message('AgentMail heeft dit bericht geweigerd. De verzending is gestopt.'); return;
+    }
     if (draft.state === 'source_unverified') {
       message('Het oorspronkelijke bericht kon niet opnieuw worden bevestigd. Er is niets verstuurd.');
       button('Concept bekijken', () => call('status', {draft_id: draft.draft_id})); return;
