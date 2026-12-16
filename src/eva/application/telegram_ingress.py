@@ -233,6 +233,7 @@ class TelegramCoreReply:
     ephemeral: bool = False
     # In-memory continuation only. Never serialize a callback into a prepared reply.
     on_delivered: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
+    vault_request_id: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -672,7 +673,8 @@ class TelegramIngressWorker:
                     and self._pending_vault_link_provider is not None
                 ):
                     try:
-                        v_link = self._pending_vault_link_provider(principal_id, v_before)
+                        bound = getattr(reply, "vault_request_id", None)
+                        v_link = self._pending_vault_link_provider(principal_id, f"bound:{bound}" if bound else v_before)
                         if v_link:
                             suffix = f"\n\n🔐 Vul de gegevens veilig in via deze eenmalige thuislink (10 min geldig):\n{v_link}"
                             if len(outgoing_text) + len(suffix) <= TELEGRAM_MAXIMUM_TEXT_CHARACTERS:

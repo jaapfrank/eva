@@ -17,31 +17,35 @@ import time
 from typing import Any
 
 from eva.operations.ha_headless_pairing import is_headless_ha_blocked
-from eva.operations.mcp_plugins.common import read_private_json, write_private_json
+from eva.operations.mcp_plugins.common import private_file_lock, read_private_json, write_private_json
 
 _VAULT_FILL_TOKEN_RE = re.compile(r"^vlt_[A-Za-z0-9_-]{24,64}$")
 VAULT_FILL_TOKEN_INLINE_RE = re.compile(r"vlt_[A-Za-z0-9_-]{16,80}")
 
 
-def mint_pending_vault_fill_link(runtime_root: Path, *, base_origin: str) -> str | None:
+def mint_pending_vault_fill_link(runtime_root: Path, *, base_origin: str, expected_request_id: str | None = None) -> str | None:
     """Create a 1-time 10-minute LAN URL `/kluis-invullen/vlt_...` scoped to the active pending connection."""
     rt = Path(runtime_root)
     if is_headless_ha_blocked(rt):
         return None
     pending_file = rt / "work" / "model-providers" / "pending-connection.json"
-    data = read_private_json(pending_file, {})
-    if not isinstance(data, dict) or not data.get("service_id"):
-        return None
-    exp = data.get("expires_epoch")
-    now_i = int(time.time())
-    if not isinstance(exp, int) or exp <= now_i:
-        return None
-    raw_tok = "vlt_" + secrets.token_urlsafe(24)
-    data["fill_token_sha256"] = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()
-    data["fill_attempts"] = 0
-    data["expires_epoch"] = min(max(exp, now_i + 600), now_i + 900)
-    write_private_json(pending_file, data)
-    return f"{base_origin.rstrip('/')}/kluis-invullen/{raw_tok}"
+    with private_file_lock(pending_file.with_name("connection-transaction")):
+        data = read_private_json(pending_file, {})
+        if not isinstance(data, dict) or not data.get("service_id"):
+            return None
+        if expected_request_id is not None and (not expected_request_id or data.get("request_id") != expected_request_id):
+            return None
+        exp = data.get("expires_epoch")
+        now_i = int(time.time())
+        if not isinstance(exp, int) or exp <= now_i:
+            return None
+        raw_tok = "vlt_" + secrets.token_urlsafe(24)
+        data["fill_token_sha256"] = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()
+        data["fill_attempts"] = 0
+        if not data.get("request_id"):
+            data["expires_epoch"] = min(max(exp, now_i + 600), now_i + 900)
+        write_private_json(pending_file, data)
+        return f"{base_origin.rstrip('/')}/kluis-invullen/{raw_tok}"
 
 
 def verify_pending_vault_fill_token(runtime_root: Path, token: str) -> dict[str, Any]:
@@ -53,24 +57,24 @@ def verify_pending_vault_fill_token(runtime_root: Path, token: str) -> dict[str,
     if not _VAULT_FILL_TOKEN_RE.fullmatch(clean):
         raise PermissionError("Deze eenmalige kluis-link is ongeldig of verlopen")
     pending_file = rt / "work" / "model-providers" / "pending-connection.json"
-    data = read_private_json(pending_file, {})
-    if not isinstance(data, dict) or not data.get("service_id"):
-        raise PermissionError("Er staat geen openstaand koppelverzoek meer klaar")
-    exp = data.get("expires_epoch")
-    if not isinstance(exp, int) or exp <= int(time.time()):
-        pending_file.unlink(missing_ok=True)
-        raise PermissionError("Deze eenmalige kluis-link is verlopen")
-    expected_sha = str(data.get("fill_token_sha256") or "")
-    attempts = int(data.get("fill_attempts") or 0)
-    if not expected_sha or attempts >= 5:
-        pending_file.unlink(missing_ok=True)
-        raise PermissionError("Deze eenmalige kluis-link is niet meer geldig")
-    supplied_sha = hashlib.sha256(clean.encode("utf-8")).hexdigest()
-    if not hmac.compare_digest(supplied_sha, expected_sha):
-        data["fill_attempts"] = attempts + 1
-        write_private_json(pending_file, data)
-        raise PermissionError("Deze eenmalige kluis-link is ongeldig")
-    return {k: v for k, v in data.items() if k not in {"fill_token_sha256", "fill_attempts"}}
+    with private_file_lock(pending_file.with_name("connection-transaction")):
+        data = read_private_json(pending_file, {})
+        if not isinstance(data, dict) or not data.get("service_id"):
+            raise PermissionError("Er staat geen openstaand koppelverzoek meer klaar")
+        exp = data.get("expires_epoch")
+        if not isinstance(exp, int) or exp <= int(time.time()):
+            pending_file.unlink(missing_ok=True)
+            raise PermissionError("Deze eenmalige kluis-link is verlopen")
+        expected_sha = str(data.get("fill_token_sha256") or "")
+        attempts = int(data.get("fill_attempts") or 0)
+        if not expected_sha or attempts >= 5:
+            raise PermissionError("Deze eenmalige kluis-link is niet meer geldig")
+        supplied_sha = hashlib.sha256(clean.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(supplied_sha, expected_sha):
+            data["fill_attempts"] = attempts + 1
+            write_private_json(pending_file, data)
+            raise PermissionError("Deze eenmalige kluis-link is ongeldig")
+        return {k: v for k, v in data.items() if k not in {"fill_token_sha256", "fill_attempts"}}
 
 
 VAULT_FILL_PAGE_HTML = """<!doctype html>

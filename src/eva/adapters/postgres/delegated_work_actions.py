@@ -39,7 +39,7 @@ def _model_work_overview(result):
                   "generation", "parent_work_id", "result_available", "error_code",
                   "failure_description", "stop_requested", "scope", "owner_mail")
     schedule_fields = ("schedule_id", "state", "run_at", "repeat_minutes", "work_id", "can_cancel",
-                       "after_work_id", "after_schedule_id", "resume_work_id", "dependency", "block_reason", "watch")
+                       "after_work_id", "after_schedule_id", "resume_work_id", "dependency", "block_reason", "watch", "after_login")
     jobs = [{k: row[k] for k in job_fields if k in row and row[k] is not None}
             for row in result["jobs"]]
     schedules = []
@@ -89,12 +89,18 @@ _DESCRIPTIONS = {
     "revise_digital": "Stuur een concrete digitale achtergrondopdracht bij op expliciet verzoek van de gebruiker binnen de aangeboden bevoegdheid. Geef work_id en instruction met de wijziging, maximaal 2000 tekens. Stopt de huidige poging, bewaart de correctie en plant één begrensde hervatting na het stoppen; oorspronkelijke taak, acties en voortgang blijven behouden. Gebruik bij newer_attempt_exists het teruggegeven work_id. Bij ander werk of een al afgeronde taak volg je de teruggegeven uitleg; beweer dan geen toegepaste correctie.",
     "search": "Zoek een oudere eigen opdracht op een woord of zinsdeel in bewaarde titels, opdrachten en resultaten, ook buiten de recente twintig (gebruik list_delegated_work eerst voor recente taken). Geef een korte query (1..200 tekens) en zet before_work_id op null bij de eerste pagina. Gebruik alleen next_before_work_id als before_work_id om verder te zoeken. Neem een kenmerkend onderwerpwoord, geen lange hele vraag. Open het gevonden work_id via get_delegated_work. Alleen nog bewaarde taken zijn vindbaar; geen zoekhit betekent niet dat iets nooit is besproken.",
     "schedule_digital": (
+        "Bewaar ook de resterende opdracht wanneer je in deze beurt een inlogvak hebt geopend via "
+        "request_owner_connection. Geef dan after_login met exact de service_id, task met het resterende doel, "
+        "beide voorgangers en run_at null. Eva hervat zelf na geverifieerde aanmelding. Voor bewaking na "
+        "inloggen geef je ook repeat_minutes, repeat_basis en watch met action_name=use_vault_service en "
+        "pointer naar het stabiele veld (lege string voor de standaardselectie). De eerste lezing vormt de beginstand. "
+        "Alle andere opdrachten hebben after_login=null. "
         "Plan een door de eigenaar gevraagde digitale opdracht met task en een eerste run_at in UTC "
         "(YYYY-MM-DDTHH:MM:SSZ), maximaal 30 dagen vooruit. Reken een lokale tijd om met de tijdzone "
         "op de startdatum. Vraag bij twijfel naar datum of tijdzone. Gebruik standaard repeat_minutes=null. "
         "Alleen als de eigenaar in een privégesprek via dashboard of Telegram uitdrukkelijk herhaling vraagt, "
         "gebruik je een vast interval van 1 t/m 43200 hele minuten. Bij herhaling zijn run_at en task verplicht "
-        "en beide voorgangers null. Een vast interval volgt geen klokwissels. Vraag door als dat verschil telt. "
+        "en beide voorgangers null, behalve run_at bij after_login. Een vast interval volgt geen klokwissels. "
         "Bij doorlopende bewaking zoek en test je zelf eerst de bron in deze beurt. Gebruik een directe "
         "MCP-lezing of een geverifieerde read via use_connector_tool met expliciete bron. Voor openbare JSON "
         "gebruik je use_vault_service met list_public en daarna request, of maak bij ontbreken zelf een "
@@ -165,11 +171,13 @@ def _check_repetition(turn: ConversationTurn, operation: str, schedule) -> None:
         raise ConversationConflict("repeating work requires the private owner text channel")
     task = schedule.get("task")
     at = schedule.get("run_at")
+    if at is None and schedule.get("after_login"):
+        at = turn.occurred_at
     if (type(interval) is not int or not 1 <= interval <= 43200
             or not isinstance(task, str) or not task.strip() or len(task.encode()) > 8192
             or not isinstance(at, str) or schedule.get("after_work_id") is not None
             or schedule.get("after_schedule_id") is not None
-            or schedule.keys() - {"task", "run_at", "after_work_id", "after_schedule_id", "repeat_minutes", "repeat_basis", "watch"}):
+            or schedule.keys() - {"task", "after_login", "run_at", "after_work_id", "after_schedule_id", "repeat_minutes", "repeat_basis", "watch"}):
         raise ConversationConflict("repeating work needs an independent task, UTC start and valid interval")
     try:
         parse_utc_timestamp(at)
@@ -220,7 +228,9 @@ class PostgresDelegatedWorkActions:
                             {"type": "string", "minLength": 1, "maxLength": 8192 if operation == "schedule_digital" else 240},
                             "run_at": {"type": ["string", "null"] if operation == "schedule_digital" else "string",
                                 "description": "Exact UTC start time, YYYY-MM-DDTHH:MM:SSZ. For a new dependent step, null starts when its predecessor is ready."},
-                            **({"watch": {
+                            **({"after_login": {"type": ["string", "null"], "minLength": 3, "maxLength": 63,
+                                    "description": "Use the exact service_id from the private login card opened in this turn. Set run_at to null for immediate continuation after verification. Otherwise null."},
+                                "watch": {
                                     "type": ["object", "null"], "additionalProperties": False,
                                     "description": "Only for requested ongoing change detection. Use one verified read from this turn. Never an effect, arbitrary code or an unverified source.",
                                     "required": ["action_name", "pointer"],
@@ -669,7 +679,7 @@ class PostgresDelegatedWorkActions:
             # original durable call; normalize only the scheduler's input.
             service_argument = {name: value for name, value in service_argument.items()
                                 if name != "repeat_basis" and (value is not None or name not in {
-                                    "run_at", "after_work_id", "after_schedule_id", "repeat_minutes", "watch"})}
+                                    "run_at", "after_work_id", "after_schedule_id", "repeat_minutes", "watch", "after_login"})}
         # The operation contract above selects and validates the keyword set,
         # including the channel-specific fields of a scoped handler.
         service_fields: dict[str, Any] = {} if key is None else {key: service_argument}
@@ -682,13 +692,18 @@ class PostgresDelegatedWorkActions:
             result = search_result if search_result is not None else self._service.execute(
                 "independent_digital" if slot is not None else operation, turn, request_key=thread_id, **service_fields,
             )
-        except WatchSourceUnavailable:
+        except WatchSourceUnavailable as failure:
+            from eva.adapters.postgres.scheduled_login import UnverifiedLogin
             if operation != "schedule_digital":
                 raise
             result = {"status": "unverified_source", "guidance": (
                 "Geen bewaking gestart. Controleer de exacte naam van de leesactie en het veld in de "
                 "uitkomst van deze beurt. Zoek en test eerst zelf een geschikte leesbron. Vraag alleen "
                 "naar de ontbrekende bron. Laat watch niet weg om de controle te omzeilen.")}
+            if isinstance(failure, UnverifiedLogin):
+                result = {"status": "unverified_login", "guidance": (
+                    "Geen nieuw vervolg ingepland. Controleer het koppelvak uit deze privébeurt, de exacte service_id "
+                    "en bestaande planning. Vraag nooit een sleutel in de chat. Omzeil het inloggen niet.")}
             output = {"status": "invalid_input", "action_admitted": False, "operation_result": result}
         else:
             if operation == "list":

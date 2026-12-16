@@ -1119,10 +1119,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     const modal = $('vault-modal');
     if (!pend || !pend.service_id) { activePendingVaultKey = ''; modal.classList.remove('open'); return; }
     const fNames = (pend.flow_fields || []).map((f) => f.name).join(',');
-    const pKey = `${pend.service_id}:${pend.requested_at || ''}:${pend.ha_flow_id || ''}:${pend.button_only ? '1' : '0'}:${fNames}:${pend.instructions_nl || ''}`;
+    const pKey = `${pend.service_id}:${pend.request_id || pend.requested_at || ''}:${pend.ha_flow_id || ''}:${pend.button_only ? '1' : '0'}:${fNames}:${pend.instructions_nl || ''}`;
     if (dismissedPendingVaultAt === pKey) return;
     if (activePendingVaultKey === pKey && modal.classList.contains('open')) return;
-    activePendingVaultKey = pKey;
+    activePendingVaultKey = pKey; modal.dataset.request = pend.request_id || '';
     $('vlt-modal-title').textContent = `🔐 ${pend.title || pend.service_id}`;
     $('vlt-modal-instr').textContent = pend.instructions_nl || 'Vul de gegevens veilig versleuteld in (buiten het taalmodel om).';
     $('vlt-modal-msg').textContent = '';
@@ -2859,7 +2859,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   $('vault-modal-save').onclick = async () => {
     const pend = snapshot && snapshot.pending_connection; if (!pend) return;
     const btn = $('vault-modal-save'), msg = $('vlt-modal-msg'); btn.disabled = true; msg.textContent = '⏳ Versleutelen in Kluis…';
-    const body = { service_id: pend.service_id, title: pend.title, service_kind: pend.service_kind, auth_mode: pend.auth_mode || 'api_key' };
+    const body = { request_id: $('vault-modal').dataset.request || null, service_id: pend.service_id, title: pend.title, service_kind: pend.service_kind, auth_mode: pend.auth_mode || 'api_key' };
     if (pend.service_kind === 'ha_config_flow') {
       const fi = {}; document.querySelectorAll('[data-wall-flow]').forEach((el) => { fi[el.getAttribute('data-wall-flow')] = el.type === 'checkbox' ? el.checked : el.value; });
       body.ha_flow_id = pend.ha_flow_id; body.flow_input = fi;

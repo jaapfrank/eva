@@ -5372,7 +5372,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             </div>
             <div class="uv-two-col" style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
               <div class="field"><label>Naam</label><input id="uv-title" type="text" value="${escapeHtml(stitle)}" /></div>
-              <div class="field"><label>Kluis-ID</label><input id="uv-id" type="text" value="${escapeHtml(sid)}" /></div>
+              <div class="field"><label>Kluis-ID</label><input id="uv-id" data-request="${escapeHtml(usePending ? pending.request_id || '' : '')}" type="text" value="${escapeHtml(sid)}" /></div>
             </div>
             <input id="uv-kind" type="hidden" value="${escapeHtml(usePending ? (pendEffKind || pending.service_kind) : p.service_kind)}" />
             <div class="field"><label>Serveradres / URL</label><input id="uv-url" type="text" value="${escapeHtml(surl)}" placeholder="https://..." /></div>
@@ -5580,7 +5580,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                service_id: $('uv-id').value.trim(),
+                service_id: $('uv-id').value.trim(), request_id: $('uv-id').dataset.request || null,
                 title: $('uv-title').value.trim(),
                 service_kind: $('uv-kind').value,
                 base_url: $('uv-url').value.trim(),

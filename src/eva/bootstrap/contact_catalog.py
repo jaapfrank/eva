@@ -42,7 +42,7 @@ def discoverable_contact_actions(provider_settings):
     # reads and creation. Screen administration stays one discovery call away.
     if visible.issubset(names):
         visible = visible - {"beheer_wandscherm"}
-    deferred = [name for name in names if name not in visible]
+    deferred = [name for name in names if name not in visible and name != "request_owner_connection"]
     if "home_assistant" in providers or "procedure_references" in providers:
         deferred.extend(_DEFERRED_SECONDARY_HA_AND_PROC_TOOLS)
     return tuple(deferred)

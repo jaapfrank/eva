@@ -39,6 +39,7 @@ def call(interval, **overrides):
         "after_work_id": None,
         "after_schedule_id": None,
         "watch": None,
+        "after_login": None,
         "repeat_minutes": interval,
         "repeat_basis": "iedere ochtend" if interval is not None else None,
         **overrides,

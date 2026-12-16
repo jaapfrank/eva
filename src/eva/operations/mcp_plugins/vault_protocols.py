@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import ssl
 from typing import Any
 from urllib.parse import quote, unquote, urljoin, urlsplit
 from uuid import uuid4
@@ -122,7 +123,8 @@ class VaultProtocolsMixin:
         user, secret = self._get_credentials(sid)
         p_imap = urlsplit(cfg["base_url"] if "://" in str(cfg["base_url"]) else f"imaps://{cfg['base_url']}")
         host, port = p_imap.hostname or "", p_imap.port or 993
-        with imaplib.IMAP4_SSL(host, port, timeout=9.0) as cl:
+        tls = {"ssl_context": ssl.create_default_context()} if cfg.get("verify_tls") is True else {}
+        with imaplib.IMAP4_SSL(host, port, timeout=9.0, **tls) as cl:
             cl.login(user, secret)
             status, _ = cl.select("INBOX", readonly=True)
             if status != "OK":
@@ -177,6 +179,11 @@ class VaultProtocolsMixin:
     def _exec_rest_api(self, sid: str, cfg: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
         base_url, auth_mode, vtls = str(cfg["base_url"]).rstrip("/"), str(cfg.get("auth_mode") or "api_key"), bool(cfg.get("verify_tls", False))
         method, path = str(params.get("method") or "GET").upper(), str(params.get("path") or "/")
+        # A login card names the complete protected GET, including its path.
+        # Both "/" and the documented endpoint path mean that exact reading.
+        if (method == "GET" and cfg.get("login_proof") and
+                path.rstrip("/") in {"", urlsplit(base_url).path}):
+            path = str(cfg["base_url"])
         target = path if path.startswith(("http://", "https://")) else urljoin(base_url + "/", path.lstrip("/"))
         base, requested = urlsplit(base_url), urlsplit(target)
         if (auth_mode == "public_get" or requested.scheme != base.scheme or requested.netloc != base.netloc

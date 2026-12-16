@@ -2376,6 +2376,7 @@ def create_appliance_wizard_app(
                 "service_kind": p_kind,
                 "auth_mode": str(pending.get("auth_mode") or "api_key"),
                 "base_url": raw_url,
+                "request_id": pending.get("request_id"),
                 "username": str(body.get("username") or ""),
                 "secret": str(body.get("secret") or ""),
                 "smtp_url": str(body.get("smtp_url") or ""),

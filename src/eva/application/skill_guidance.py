@@ -142,6 +142,18 @@ PUBLIC_CONNECTION_GUIDANCE = (
 )
 
 
+PRIVATE_LOGIN_GUIDANCE = (
+    "Als toegang ontbreekt voor een concrete opdracht, zoek eerst zelf hoe je de dienst kunt aansluiten. "
+    "Gebruik voor een bekend beveiligd adres request_owner_connection met vaste service_id, diensttype, "
+    "auth_mode en default_url (exact HTTPS-adres van de beveiligde GET of imaps:// voor e-mail). "
+    "Geheimen horen alleen in het beveiligde koppelvak. Open het maar één keer. Ga na het openen direct "
+    "door met schedule_digital_work, after_login gelijk aan deze service_id, om het resterende werk veilig "
+    "op te slaan. Gebruik run_at=null als de opdracht na aanmelding moet starten. Laat de eigenaar pas "
+    "daarna weten hoe die kan inloggen en of het vervolg is opgeslagen. Plan niets voor een verzoek om "
+    "alleen te koppelen, voor uitleg of bij twijfel over een eerdere externe actie."
+)
+
+
 def background_guidance(available):
     if "use_connector_tool" not in available or "use_vault_service" in available:
         return DEVELOPMENT_GUIDANCE

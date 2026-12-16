@@ -166,6 +166,7 @@ class InProcessLivingCoreTurnAdapter:
             turn.message_id,
             fitted,
             hashlib.sha256(fitted.encode("utf-8")).hexdigest(),
+            vault_request_id=_verified_card_id(self._runtime, turn),
         )
 
     def respond(
@@ -365,6 +366,26 @@ def _detect_lan_appliance_origin() -> str:
     return f"https://{host}:{https_port}"
 
 
+def _verified_card_id(runtime, turn) -> str | None:
+    # A pending file is shared by the device. Only the exact authenticated
+    # private turn that opened this card may receive the single-use link.
+    if turn.audience.kind != "private_person":
+        return None
+    service = getattr(runtime, "_delegated_work_owner_service", None)
+    source = getattr(service, "watch_source", None)
+    if source is None:
+        return None
+    try:
+        from eva.adapters.postgres.login_receipt import LoginReceipts
+
+        if not source.public.services.with_name("pending-connection.json").is_file():
+            return None
+        _, _, result, _ = LoginReceipts(source).find(turn)
+        return result["request"].get("request_id")
+    except Exception:  # noqa: BLE001 - optional link, no identifiers or secrets in diagnostics
+        return None
+
+
 def _pending_vault_callbacks() -> tuple[Callable[[], str], Callable[[str, str], str | None]]:
     from eva.data_paths import appliance_state_candidates, runtime_data_dir
     from eva.operations.mcp_plugins.common import read_private_json
@@ -391,12 +412,21 @@ def _pending_vault_callbacks() -> tuple[Callable[[], str], Callable[[str, str], 
                         break
                     except Exception:
                         pass
+        if before_marker.startswith("bound:"):
+            # This marker is constructed from a verified owner receipt in
+            # memory. A Telegram principal may be a private bridge alias.
+            return mint_pending_vault_fill_link(rt, base_origin=_detect_lan_appliance_origin(),
+                                                expected_request_id=before_marker[6:])
         if not owner_pid or principal_id != owner_pid:
+            return None
+        current = read_private_json(rt / "work" / "model-providers" / "pending-connection.json", {})
+        if current.get("request_id") and current.get("service_kind") != "ha_config_flow":
             return None
         after_marker = _read_marker()
         if not after_marker or after_marker == ":" or after_marker == before_marker:
             return None
-        return mint_pending_vault_fill_link(rt, base_origin=_detect_lan_appliance_origin())
+        return mint_pending_vault_fill_link(rt, base_origin=_detect_lan_appliance_origin(),
+                                           expected_request_id=current.get("request_id"))
 
     return _read_marker, _mint_if_owner
 

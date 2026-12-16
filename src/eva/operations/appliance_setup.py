@@ -6628,24 +6628,24 @@ class ApplianceSetupService:
         username, secret, verify_tls = str(payload.get("username") or ""), str(payload.get("secret") or ""), bool(payload.get("verify_tls", False))
         run_probe = not (self.dry_run_apply or bool(payload.get("skip_probe", False)))
         try:
+            from eva.operations.login_form import login_request
+            request_id = login_request(hub, payload)
             res = hub.save_and_verify_service(
                 service_id=str(payload.get("service_id") or ""), title=str(payload.get("title") or ""), service_kind=service_kind,
                 base_url=base_url, auth_mode=auth_mode, username=username, secret=secret,
-                smtp_url=str(payload.get("smtp_url") or ""), header_name=str(payload.get("header_name") or ""), verify_tls=verify_tls, run_probe=run_probe,
+                smtp_url=str(payload.get("smtp_url") or ""), header_name=str(payload.get("header_name") or ""), verify_tls=verify_tls or bool(request_id), run_probe=run_probe, request_id=None if self.dry_run_apply else request_id,
             )
         except (ValueError, PermissionError, RuntimeError) as exc:
             raise ApplianceSetupError(str(exc)) from exc
         detail = str(res["summary_nl"])
-        if bool(payload.get("also_connect_unifi_pair", False)) and service_kind in {"unifi_network", "unifi_protect"}:
-            sib_k = "unifi_protect" if service_kind == "unifi_network" else "unifi_network"
-            sib_t = "UniFi Protect Camera's & Deurbel" if sib_k == "unifi_protect" else "UniFi Netwerk & Wi-Fi"
+        if not request_id and bool(payload.get("also_connect_unifi_pair", False)) and service_kind in {"unifi_network", "unifi_protect"}:
+            sib_k, sib_t = ("unifi_protect", "UniFi Protect Camera's & Deurbel") if service_kind == "unifi_network" else ("unifi_network", "UniFi Netwerk & Wi-Fi")
             try:
                 sib_res = hub.save_and_verify_service(service_id=sib_k, title=sib_t, service_kind=sib_k, base_url=base_url, auth_mode=auth_mode, username=username, secret=secret, verify_tls=verify_tls, run_probe=run_probe)
                 detail = f"{detail} Ook direct geactiveerd: {sib_res['summary_nl']}"
             except Exception:
                 pass
-        resumed_goal = hub.consume_completed_connection_goal(res["service_id"])
-        hub.clear_pending_connection()
+        resumed_goal = hub.consume_completed_connection_goal(res["service_id"], request_id=request_id)
         self._sync_household_head_settings()
         resumed_reply = self._auto_resume_goal_nl(res["service_id"], resumed_goal) if (resumed_goal and payload.get("auto_resume_turn")) else ""
         return {"ok": True, "status": "connected", "service_id": res["service_id"], "detail": detail, "resumed_goal_nl": resumed_goal, "resumed_reply": resumed_reply, "stage": self.living_stage_snapshot()}

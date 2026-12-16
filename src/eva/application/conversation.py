@@ -1311,6 +1311,11 @@ class LivingConversation:
         if "use_vault_service" in available_names:
             from eva.application.skill_guidance import PUBLIC_CONNECTION_GUIDANCE
             self_context = (*self_context, PUBLIC_CONNECTION_GUIDANCE)
+            if (voice is None and "schedule_digital_work" in available_names
+                    and "request_owner_connection" in available_names and turn.audience.kind == "private_person"
+                    and turn.conversation_id.startswith(("dashboard:", "telegram:"))):
+                from eva.application.skill_guidance import PRIVATE_LOGIN_GUIDANCE
+                self_context = (*self_context, PRIVATE_LOGIN_GUIDANCE)
         from eva.application.skill_guidance import skill_instructions
         if voice is not None:
             self_context = skill_instructions(self_context, available_names, voice=True)

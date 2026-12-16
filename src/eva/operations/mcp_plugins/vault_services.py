@@ -11,6 +11,7 @@ import time
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+from eva.operations.mcp_plugins import vault_connection as connection
 from eva.operations.mcp_plugins.common import (
     SERVICE_ID_RE, detect_local_unifi_console, read_private_json, slugify_id, utc_now_iso, write_private_json,
 )
@@ -73,14 +74,12 @@ class VaultServicesMixin:
         return cleaned, changed
 
     def list_services(self) -> list[dict[str, Any]]:
-        with self._lock:
-            raw = read_private_json(self.services_file, {"services": {}})
+        with connection.registry(self) as services:
             vmeta = self.vault.list_metadata()
-            services, migrated = self._sanitize_services_unlocked(
-                dict(raw.get("services") or {}), vault_keys=vmeta.keys(),
-            )
+            cleaned, migrated = self._sanitize_services_unlocked(services, vault_keys=vmeta.keys())
             if migrated:
-                write_private_json(self.services_file, {"services": services})
+                services.clear()
+                services.update(cleaned)
         return [
             {
                 "service_id": sid, "title": str(cfg.get("title") or sid), "service_kind": str(cfg.get("service_kind") or "rest_api"),
@@ -98,24 +97,29 @@ class VaultServicesMixin:
         ]
 
     def get_pending_connection(self) -> dict[str, Any] | None:
-        data = read_private_json(self.pending_file, {})
-        if not data or not data.get("service_id"):
-            return None
-        if not isinstance(data.get("expires_epoch"), int) or data["expires_epoch"] <= int(time.time()):
-            self.clear_pending_connection()
-            return None
-        return {k: v for k, v in data.items() if k not in {"fill_token_sha256", "fill_attempts"}}
+        with connection.transaction(self):
+            data = read_private_json(self.pending_file, {})
+            if not data or not data.get("service_id"):
+                return None
+            if type(data.get("expires_epoch")) is not int or data["expires_epoch"] <= int(time.time()):
+                self.pending_file.unlink(missing_ok=True)
+                return None
+            return {k: v for k, v in data.items() if k not in {"fill_token_sha256", "fill_attempts"}}
 
-    def clear_pending_connection(self, service_id: str | None = None) -> None:
-        if self.pending_file.is_file() and (not service_id or read_private_json(self.pending_file, {}).get("service_id") == service_id):
-            self.pending_file.unlink(missing_ok=True)
+    def clear_pending_connection(self, service_id: str | None = None, *, request_id: str | None = None) -> None:
+        with connection.transaction(self):
+            card = read_private_json(self.pending_file, {})
+            if ((not service_id or card.get("service_id") == service_id)
+                    and (request_id is None or card.get("request_id") == request_id)):
+                self.pending_file.unlink(missing_ok=True)
 
-    def consume_completed_connection_goal(self, service_id: str) -> str:
+    def consume_completed_connection_goal(self, service_id: str, *, request_id: str | None = None) -> str:
         sid = slugify_id(service_id)
-        with self._lock:
+        with connection.transaction(self):
             goals_map = dict(read_private_json(self.connection_goals_file, {"goals": {}}).get("goals") or {})
             rec = goals_map.get(sid)
-            if not isinstance(rec, dict) or rec.get("status") != "waiting_credentials":
+            if (not isinstance(rec, dict) or rec.get("status") != "waiting_credentials"
+                    or request_id is not None and rec.get("request_id") != request_id):
                 return ""
             explicit = bool(rec.get("has_explicit_goal", False))
             goal_nl = str(rec.get("goal_nl") or "").strip() if explicit else ""
@@ -140,13 +144,10 @@ class VaultServicesMixin:
             kind = "ssh"
         if not default_url and kind in {"unifi_network", "unifi_protect"}:
             default_url = detect_local_unifi_console()["url"]
-        now_iso = utc_now_iso()
-        prev_pend = read_private_json(self.pending_file, {})
-        now_ep = int(time.time())
         req: dict[str, Any] = {
             "contract": "EvaPendingConnectionRequest/v1", "service_id": sid, "title": str(args.get("title") or sid)[:80],
             "service_kind": kind, "default_url": default_url[:260], "auth_mode": str(args.get("auth_mode") or "api_key"),
-            "instructions_nl": str(args.get("instructions_nl") or "")[:400], "requested_at": now_iso, "expires_epoch": now_ep + 600,
+            "instructions_nl": str(args.get("instructions_nl") or "")[:400],
         }
         if kind == "ha_config_flow":
             req.update({
@@ -154,26 +155,9 @@ class VaultServicesMixin:
                 "button_only": bool(args.get("button_only", False)), "button_label_nl": str(args.get("button_label_nl") or "")[:96],
                 "flow_fields": list(args.get("flow_fields") or [])[:14],
             })
-        if isinstance(prev_pend, dict) and prev_pend.get("service_id") == sid and int(prev_pend.get("expires_epoch") or 0) > now_ep and prev_pend.get("fill_token_sha256"):
-            req["fill_token_sha256"], req["fill_attempts"] = prev_pend["fill_token_sha256"], int(prev_pend.get("fill_attempts") or 0)
-        write_private_json(self.pending_file, req)
-        pub_req = {k: v for k, v in req.items() if k not in {"fill_token_sha256", "fill_attempts"}}
-        with self._lock:
-            goals_map = dict(read_private_json(self.connection_goals_file, {"goals": {}}).get("goals") or {})
-            raw_pg = goals_map.get(sid)
-            prev_g: dict[str, Any] = dict(raw_pg) if isinstance(raw_pg, dict) else {}
-            goal_txt = str(args.get("doel_na_koppeling") or args.get("reason_nl") or args.get("why_nl") or args.get("goal_nl") or "").strip()[:360]
-            has_exp = bool(goal_txt) or bool(prev_g.get("has_explicit_goal", False))
-            goals_map[sid] = {
-                "service_id": sid, "service_kind": kind, "title": req["title"], "default_url": req["default_url"],
-                "goal_nl": goal_txt or str(prev_g.get("goal_nl") or f"{req['title']} — {req['instructions_nl']}")[:420],
-                "has_explicit_goal": has_exp, "status": "waiting_credentials",
-                "requested_at": str(prev_g.get("requested_at") or now_iso), "updated_at": now_iso,
-            }
-            write_private_json(self.connection_goals_file, {"goals": goals_map})
-        return {"ok": True, "status": "connection_card_opened_on_stage", "note_nl": "Het beveiligde koppelvak staat nu op je actieve scherm open.", "request": pub_req}
+        return connection.publish(self, req, args)
 
-    def save_and_verify_service(self, *, service_id: str, title: str, service_kind: str, base_url: str, auth_mode: str = "api_key", username: str = "", secret: str = "", smtp_url: str = "", header_name: str = "", verify_tls: bool = False, run_probe: bool = True) -> dict[str, Any]:
+    def save_and_verify_service(self, *, service_id: str, title: str, service_kind: str, base_url: str, auth_mode: str = "api_key", username: str = "", secret: str = "", smtp_url: str = "", header_name: str = "", verify_tls: bool = False, run_probe: bool = True, request_id: str | None = None) -> dict[str, Any]:
         sid = slugify_id(service_id)
         if not SERVICE_ID_RE.fullmatch(sid):
             raise ValueError("Ongeldig dienst-ID")
@@ -189,41 +173,31 @@ class VaultServicesMixin:
             raise ValueError("Onbekend diensttype")
         if service_kind == "rest_api" and not low_url.startswith(("http://", "https://")):
             raise ValueError("Gebruik voor `rest_api` een `http://` of `https://` adres")
-        if secret.strip():
-            self.vault.store_secret(device_id=sid, secret_value=secret.strip(), credential_kind=auth_mode, username=username.strip(), require_tls=low_url.startswith(("https://", "imaps://")))
-        elif auth_mode != "ics_url" and sid not in self.vault.list_metadata():
-            raise ValueError("Vul de API-sleutel of het wachtwoord in")
-        with self._lock:
-            services = dict(read_private_json(self.services_file, {"services": {}}).get("services") or {})
-            raw_ps = services.get(sid)
-            prev: dict[str, Any] = dict(raw_ps) if isinstance(raw_ps, dict) else {}
-            services[sid] = {
-                "service_id": sid, "title": (title.strip() or prev.get("title") or sid)[:80], "service_kind": service_kind,
-                "base_url": clean_url[:260], "auth_mode": auth_mode, "smtp_url": (smtp_url.strip() or prev.get("smtp_url") or "")[:260],
-                "header_name": (header_name.strip() or prev.get("header_name") or "")[:64], "verify_tls": bool(verify_tls),
-                "verified": bool(prev.get("verified", service_kind == "vault_only")), "last_summary": str(prev.get("last_summary") or ""), "updated_at": utc_now_iso(),
-            }
-            services, _ = self._sanitize_services_unlocked(services, preferred_sid=sid)
-            write_private_json(self.services_file, {"services": services})
-        summary_nl, probe_data = f"{title or sid} opgeslagen in versleutelde kluis.", {}
-        if run_probe and service_kind not in {"openai_realtime", "gemini_live", "vault_only"}:
-            op_map = {"unifi_network": "summary", "unifi_protect": "summary", "calendar": "upcoming", "email": "inbox_summary", "smb": "list", "ssh": "exec", "rest_api": "request"}
-            p_args = {"method": "GET", "path": "/"} if service_kind == "rest_api" else ({"command": "uname -a"} if service_kind == "ssh" else {})
-            res = self.execute_service(sid, op_map[service_kind], p_args)
-            if not res.get("ok", False):
-                raise ValueError(str(res.get("message_nl") or "Verbindingstest mislukt"))
-            summary_nl, probe_data = str(res.get("summary_nl") or summary_nl), res
-        self.clear_pending_connection(sid)
-        return {"ok": True, "service_id": sid, "summary_nl": summary_nl, "probe": probe_data}
+        if request_id is not None and (service_id != sid or clean_url != base_url or len(clean_url) > 260 or verify_tls is not True):
+            raise ValueError("Controleer het adres en TLS van de aangevraagde koppeling.")
+        record = {
+            "service_id": sid, "title": title.strip()[:80], "service_kind": service_kind,
+            "base_url": clean_url[:260], "auth_mode": auth_mode, "smtp_url": smtp_url.strip()[:260],
+            "header_name": header_name.strip()[:64], "verify_tls": bool(verify_tls),
+            "verified": service_kind == "vault_only", "last_summary": "",
+        }
+        return connection.save(self, record, username=username.strip(), secret=secret.strip(),
+                               run_probe=run_probe, request_id=request_id)
+
+    def _probe_service(self, service_id: str, kind: str, operation: str) -> dict[str, Any]:
+        params = {"method": "GET", "path": "/"} if kind == "rest_api" else ({"command": "uname -a"} if kind == "ssh" else {})
+        result = self.execute_service(service_id, operation, params)
+        if not result.get("ok"):
+            raise ValueError(str(result.get("message_nl") or "Verbindingstest mislukt"))
+        return result
 
     def remove_service(self, service_id: str) -> dict[str, Any]:
         sid = slugify_id(service_id)
-        self.vault.delete_secret(sid)
-        with self._lock:
-            services = dict(read_private_json(self.services_file, {"services": {}}).get("services") or {})
+        with connection.transaction(self), connection.registry(self) as services:
+            self.vault.delete_secret(sid)
             services.pop(sid, None)
-            write_private_json(self.services_file, {"services": services})
-        self.clear_pending_connection(sid)
+            if read_private_json(self.pending_file, {}).get("service_id") == sid:
+                self.pending_file.unlink(missing_ok=True)
         return {"ok": True, "removed": sid}
 
     def _get_credentials(self, service_id: str) -> tuple[str, str]:
@@ -291,9 +265,7 @@ class VaultServicesMixin:
         except Exception as exc:
             return {"ok": False, "status": "error", "service_id": sid, "message_nl": f"Actie '{operation}' op '{sid}' mislukt: {exc}"}
         if isinstance(res, dict) and res.get("ok") is True:
-            with self._lock:
-                svcs = dict(read_private_json(self.services_file, {"services": {}}).get("services") or {})
-                if sid in svcs and isinstance(svcs[sid], dict):
+            with connection.registry(self) as svcs:
+                if svcs.get(sid) == cfg:
                     svcs[sid].update({"verified": True, "last_summary": str(res.get("summary_nl") or f"{kind} geslaagd")[:200], "updated_at": utc_now_iso()})
-                    write_private_json(self.services_file, {"services": svcs})
         return res
