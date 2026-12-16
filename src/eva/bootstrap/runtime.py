@@ -1336,7 +1336,8 @@ def create_runtime_app() -> FastAPI:
     from eva.contracts.delegated_digital_work import CODEX_SESSION
     codex = CODEX_SESSION in getattr(getattr(delegated_work_service, "digital_profile", None), "capability_ids", ())
     codex_actions = (CodexSessionActions(lambda: runtime),) if codex else ()
-    activity_tools = (RECENT_ACTIVITY,) + (CODEX_TOOLS if codex else ())
+    from eva.bootstrap.company_tools import CompanyActions, COMPANY_TOOL
+    activity_tools = (RECENT_ACTIVITY, COMPANY_TOOL) + (CODEX_TOOLS if codex else ())
     holostage_actions = HoloStageConversationActions(lambda: runtime)
     camera_photo_actions = CameraPhotoConversationActions(lambda: runtime)
     holostage_tools = (MANAGE_HOLOSTAGE, SEND_CAMERA_PHOTO)
@@ -1442,7 +1443,8 @@ def create_runtime_app() -> FastAPI:
             + (() if human_understanding_actions is None else (human_understanding_actions,))
             + (() if delegated_work_actions is None else (delegated_work_actions,))
             + (() if public_lookup is None else (public_lookup,))
-            + codex_actions + (activity_actions, holostage_actions, camera_photo_actions, heartbeat_bundle.tool_handler)
+            + codex_actions + (CompanyActions(lambda: runtime), activity_actions, holostage_actions,
+                               camera_photo_actions, heartbeat_bundle.tool_handler)
         ),
     )
     contact_model = (None if settings.conversation_contact_model is None else

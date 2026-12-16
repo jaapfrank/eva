@@ -16,6 +16,7 @@ from eva.contracts.canonical_json import canonical_sha256, canonical_json_bytes
 from eva.contracts.timestamps import parse_utc_timestamp
 from eva.bootstrap.family_board_context import board_facts, board_for as board_for, facts_proof, local_time, plan_facts
 from eva.bootstrap.personal_day import REMINDER_ROLE, add_personal_day
+from eva.bootstrap.company_pulse import business_options, company_view
 from eva.bootstrap.family_projects import (
     attach_projects, opening_id, openings_for, project_view, requested_projects, resume_project, topic_for,
 )
@@ -157,15 +158,19 @@ def _previous(runtime, member, now, turn, facts, openings):
         return None
     if "private_family_source" in payload:
         ref = payload["private_family_source"]
+        openings = [*openings, *business_options(runtime, member, now)]
         option = next((o for o in openings if ref["scope"] == canonical_sha256([member[3], member[4], o])), None)
         if not option:
             return None
         if option.get("project") is True and len(facts.get("projects", [])) + int("project" in facts) > 1:
             return None
         prefs = _preferences(member)
-        view = resume_project(facts, prefs, option, turn.text, now, project_progress)
+        view = (company_view(option) if "business_change" in option else
+                resume_project(facts, prefs, option, turn.text, now, project_progress))
         if not _delivered_facts_match(member, option, view, ref, now, at):
             return None
+        if "business_change" in option:
+            facts["business_change"] = view["business_change"]
         docs = dict(zip(_source_ids(day["sources"]), day["sources"], strict=True))
         if not set(ref["sources"]) <= docs.keys():
             related = _related(runtime, now, option, owner, through=at)
@@ -293,7 +298,8 @@ def _read(runtime, owner, now) -> tuple:
         return ()
     prefs = _preferences(member)
     local = local_time(now)
-    active = [o for o in openings_for(prefs) if o["from"] <= local.strftime("%H:%M") < o["until"]]
+    options = [*openings_for(prefs), *business_options(runtime, member, now)]
+    active = [o for o in options if o["from"] <= local.strftime("%H:%M") < o["until"]]
     if not active:
         return ()
     day = private_initiative_day_context(runtime, now=now)
@@ -331,6 +337,8 @@ def _read(runtime, owner, now) -> tuple:
         planning = option.get("needs_plan") is True
         try:
             view, selection = project_view(facts, option, prefs)
+            if "business_change" in option:
+                view = company_view(option)
             if planning:
                 view = plan_facts(view, member, now)
         except (ValueError, KeyError, TypeError, OSError):
@@ -360,7 +368,7 @@ def _read(runtime, owner, now) -> tuple:
         until = end.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         moment = {"review_until": until, "facts": {**view, "board": dict(view["board"])}, "interest": topic,
                   "previous_opening_unanswered": unanswered}
-        if planning:
+        if planning or "business_change" in option:
             moment["prepare"] = True
         if deferred:
             moment["asked_later"] = True
@@ -401,7 +409,7 @@ def _read(runtime, owner, now) -> tuple:
                 continue
         # New evidence can lead to contact again. A clock tick, a restart or
         # crossing midnight cannot on its own keep reviving an old idea.
-        trigger = refs[0] if refs and not (project or planning) else ""
+        trigger = refs[0] if refs and not (project or planning or "business_change" in option) else ""
         revision = view["project"]["recent_local_commits"][0]["revision"] if project else facts_proof(moment["facts"], False)
         if planning:
             # A new chat or date alone cannot keep reopening the same work.

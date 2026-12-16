@@ -209,6 +209,7 @@ jobs:
             development/tests/postgres/test_parallel_background_work.py \
             development/tests/postgres/test_owner_result_mail.py \
             development/tests/postgres/test_private_report_history.py \
+            development/tests/postgres/test_company_management.py \
             development/tests/postgres/test_independent_work.py \
             development/tests/postgres/test_codex_projects_work.py
 
@@ -308,6 +309,7 @@ jobs:
             development/tests/bootstrap/test_idle_capacity.py \
             development/tests/application/test_delegated_digital_runner.py \
             development/tests/application/test_research_delivery.py \
+            development/tests/application/test_company_*.py \
             development/tests/api/test_appliance_stage_tasks.py \
             development/tests/api/test_runtime_source.py \
             development/tests/operations/test_appliance_data_paths.py \
