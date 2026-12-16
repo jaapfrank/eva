@@ -46,6 +46,7 @@ def test_private_research_continuation_keeps_lookup_and_verified_source_in_reque
         assert "list_delegated_work voor de laatste opdracht" in prompt
         assert "Lees de passende taak via get_delegated_work" in prompt
         assert "start_digital_work de echte work_id" in prompt and "geldende beperkingen" in prompt
+        assert "in start_digital_work prior_work_id op null" in prompt and "privépakket" in prompt
         assert "Kies nooit alleen op recentheid" in prompt and "gericht welke bedoeld is" in prompt
         assert "Een terugblik start geen werk" in prompt and "project of sessie te koppelen" in prompt
         assert "Alleen lezen" in json.dumps(request["input"])

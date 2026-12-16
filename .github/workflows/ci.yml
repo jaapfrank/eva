@@ -208,6 +208,7 @@ jobs:
             development/tests/postgres/test_work_interleaving.py \
             development/tests/postgres/test_parallel_background_work.py \
             development/tests/postgres/test_owner_result_mail.py \
+            development/tests/postgres/test_private_report_history.py \
             development/tests/postgres/test_independent_work.py \
             development/tests/postgres/test_codex_projects_work.py
 

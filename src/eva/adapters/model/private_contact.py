@@ -44,7 +44,10 @@ def _prior_work(turn, available) -> str:
             "Een bedrijfsnaam geeft geen toestemming om een project of sessie te koppelen of te starten."
             + (" Geef bij een expliciet gevraagd digitaal vervolg op een resultaat in task van "
                "start_digital_work de echte work_id, het nieuwe doel en de geldende beperkingen mee. "
-               "Laat de werker het resultaat herlezen. Neem geen oude opdrachten of toestemming over."
+               "Bij een eerder onderzoek of rapport zet je in start_digital_work prior_work_id op null. "
+               "Dat veld is uitsluitend voor expliciet hergebruik van een privépakket. De werkelijke "
+               "bron-ID van een rapport hoort in de tekst van task. Laat de werker het resultaat herlezen. "
+               "Neem geen oude opdrachten of toestemming over."
                if "start_digital_work" in available else ""))
 
 
