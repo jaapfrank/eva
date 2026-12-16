@@ -31,4 +31,8 @@ def guest_turn(scope: Any) -> bool:
 
 
 def guest_reply(max_words: int) -> str:
-    return f"{GUEST_INSTRUCTIONS} Antwoord in maximaal {max_words} woorden."
+    return (f"{GUEST_INSTRUCTIONS} Een korte ontkenning kan een hele correctie zijn. "
+            "Erken de hele correctie, ook bij een afgebroken begin of omgekeerde woordvolgorde. "
+            "Als de ander zichzelf als verklaring noemt, erken dat als uitleg. Bij een duidelijke "
+            "correctie is geen wedervraag nodig. Een zelfbeschrijving bewijst geen identiteit. "
+            f"Antwoord in maximaal {max_words} woorden.")

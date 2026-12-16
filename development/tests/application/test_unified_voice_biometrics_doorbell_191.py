@@ -308,14 +308,16 @@ def test_doorbell_reflex_home_visitor_resident_arrival_and_away_courier_shed_loo
     tg_photos: list[tuple[str, str]] = []
     current_person_state = {"state": "home"}
     followup_states = [
-        [{"entity_id": "binary_sensor.g4_doorbell_pro_poe_motion", "state": "on"}],
-        [{"entity_id": "binary_sensor.g4_doorbell_pro_poe_motion", "state": "off"}],
+        [{"entity_id": "binary_sensor.g4_doorbell_pro_poe_package_detected", "state": "off"}],
+        [{"entity_id": "binary_sensor.g4_doorbell_pro_poe_package_detected", "state": "on"}],
     ]
 
     def _fake_states(url: str, tok: str, **kw: Any) -> list[dict[str, Any]]:
         if current_person_state["state"] == "not_home" and ha_calls and any(c[1] == "set_value" for c in ha_calls):
             if followup_states:
-                return followup_states.pop(0)
+                transition = followup_states.pop(0)
+                transition[0]["last_changed"] = datetime.now(UTC).isoformat()
+                return transition
         return [
             {"entity_id": "person.resident_one", "state": current_person_state["state"]},
             {"entity_id": "media_player.g4_doorbell_pro_poe_speaker", "state": "idle"},
@@ -376,12 +378,12 @@ def test_doorbell_reflex_home_visitor_resident_arrival_and_away_courier_shed_loo
     clip_tok = clip_url.rsplit("/", 1)[-1]
     assert read_doorbell_tts_clip(clip_tok, mp_dir=mp_dir) is not None
 
-    # 2. Someone home + doorbell ring by unknown visitor -> "er komt zo iemand aan!" + Telegram photo!
+    # 2. Unknown visitor gets a neutral acknowledgement, never a promise of someone coming.
     ctrl._last_ring_mono = 0.0
     next_face_detections[:] = []
     r2 = ctrl.handle_trigger("ring", entity_id="binary_sensor.g4_doorbell_pro_poe_doorbell")
     assert r2["status"] == "someone_home_notified"
-    assert "komt zo iemand aan" in r2["spoken"]
+    assert "geef even door" in r2["spoken"] and "komt zo iemand aan" not in r2["spoken"]
     assert len(tg_photos) == 1 and tg_photos[-1][0] == "777000111"
 
     # 3. Nobody home + courier rings doorbell -> "achter in de schuur leggen?" + follow-up "Super, dankjewel!" + Telegram confirmation!
@@ -397,7 +399,7 @@ def test_doorbell_reflex_home_visitor_resident_arrival_and_away_courier_shed_loo
     assert r3["status"] == "away_courier_instructed"
     assert "achter in de schuur leggen" in r3["spoken"]
 
-    # Wait briefly for fast follow-up thread to observe motion on->off and thank the courier
+    # Wait for the same package sensor to change from off to on before thanking the courier
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline and ctrl._courier_followup_active:
         time.sleep(0.03)

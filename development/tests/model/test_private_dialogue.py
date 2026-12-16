@@ -88,6 +88,27 @@ def test_wall_continuation_points_to_the_local_pair_even_after_a_lookup(tmp_path
     assert "b" * 64 not in prompt
 
 
+def test_disputed_observation_is_not_reused_as_current_evidence(tmp_path, monkeypatch):
+    from eva.application.preference_feedback import current_cue
+
+    monkeypatch.delenv("EVA_MODEL_PROVIDER_DIRECTORY", raising=False)
+    model, _, requests, _ = _phase_transport_adapter(
+        tmp_path, monkeypatch, [("final_answer", ("Dan trek ik die melding in.",))],
+    )
+    recent = (
+        RecentConversationMessage("Gebruiker", "Wie staat er voor de deur?", NOW, source_turn_sha256="a" * 64),
+        RecentConversationMessage("Eva", "Er is een pakket.", NOW, source_turn_sha256="a" * 64),
+    )
+    turn = replace(_turn(), conversation_id="dashboard:fixture", text="Nee, er is geen pakket.")
+    model.generate(turn, _identity(), _memory(), recent, self_context=current_cue(turn, recent))
+    request, = requests
+    prompt = request["instructions"]
+    assert "Nee, er is geen pakket." in json.dumps(request["input"])
+    assert "Herstel je eigen misser" in prompt
+    assert "betwiste aanname" in prompt and "actuele bron" in prompt and "geen toestemming" in prompt
+    assert "vorige lokale uitwisseling is beurt 1" in prompt
+
+
 def test_a_clipped_or_unconfirmed_turn_never_becomes_a_verified_local_proposal():
     from eva.adapters.model.private_contact import reference_focus
 

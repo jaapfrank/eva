@@ -7,7 +7,8 @@ import re
 from typing import Any
 
 from eva.application.guest_conversation import guest_turn
-from eva.application.outcome_learning import previous_exchange
+from eva.application.direct_contact import current_utterance
+from eva.application.outcome_learning import previous_exchange, revisit
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,8 +237,15 @@ def preference_hint(query, rows, principals):
 
 def current_cue(turn, recent) -> tuple[str, ...]:
     """Use a correction now without relying on enough history for a learned rule."""
-    change = adjustment(turn.text)
-    if change is None or not previous_exchange(turn, recent):
+    change = adjustment(current_utterance(turn.text))
+    if change is None:
+        if revisit(turn, recent) in {"dispute", "misunderstanding", "rephrase"}:
+            return ("Controleer wat de ander in jouw laatste antwoord betwist of verduidelijkt. "
+                    "Laat een betwiste aanname los. Een oud bericht of je eigen eerdere antwoord bewijst "
+                    "de huidige situatie niet. Controleer die alleen bij een actuele bron als dat nodig is. "
+                    "Een correctie geeft geen toestemming. Herhaal geen uitgevoerde of onzekere handeling.",)
+        return ()
+    if not previous_exchange(turn, recent):
         return ()
     duration = "Alleen voor het genoemde moment." if change.temporary else "Voorlopig alleen voor deze keuze."
     return (f"Mogelijke correctie van jouw vorige antwoord of keuze ({change.assumption}). "

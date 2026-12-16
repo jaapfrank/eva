@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
@@ -31,6 +32,9 @@ from eva.operations.doorbell_tts_ring import (
 )
 from eva.operations.local_face_enrollment import LocalFaceEnrollmentStore
 from eva.operations.camera_frames import PERSON_OFFSETS, capture_person
+from eva.operations.doorbell_evidence import (
+    DoorScene, RingObservation, VISION_CHECK, current, door_trigger, fresh_transition, package_readings, visual_evidence,
+)
 from eva.operations.unknown_face_ledger import (
     UnknownFaceLedger,
     clean_camera_label,
@@ -39,10 +43,6 @@ from eva.operations.unknown_face_ledger import (
     who_is_this_text,
 )
 
-_COURIER_KEYWORDS_RE = re.compile(
-    r"\b(?:pakket|pakje|doos|karton|bezorger|koerier|postbode|postnl|dhl|dpd|ups|gls|amazon|parcel|package|delivery)\b",
-    re.IGNORECASE,
-)
 _DOORBELL_RING_COOLDOWN_S = 12.0
 _PACKAGE_DETECT_COOLDOWN_S = 15.0
 _PERSON_DETECT_COOLDOWN_S = 90.0
@@ -80,6 +80,7 @@ class DoorbellReflexController:
         self._capture_snapshot = snapshot_capturer or capture_live_configured_camera
         self._capture_highres = highres_capturer
         self._vision_analyzer = vision_analyzer
+        self._ring_observation = RingObservation()
         self.wizard_port = wizard_port
 
         self._lock = threading.Lock()
@@ -94,27 +95,7 @@ class DoorbellReflexController:
     def runtime_root(self) -> Path:
         return self.mp_dir.parents[1] if (self.mp_dir.name == "model-providers" and len(self.mp_dir.parents) >= 2) else self.mp_dir
 
-    @staticmethod
-    def is_doorbell_trigger_entity(entity_id: str) -> str | None:
-        eid = (entity_id or "").strip().lower()
-        if not eid or "." not in eid:
-            return None
-        dom, obj = eid.split(".", 1)
-        if not any(k in obj for k in ("doorbell", "deurbel", "voordeur")):
-            return None
-        if dom == "binary_sensor":
-            if obj.endswith(("_doorbell", "_ring", "_ding")) or obj in {"doorbell", "deurbel", "voordeur_deurbel"}:
-                return "ring"
-            if "package" in obj or "pakket" in obj:
-                return "package"
-            if "person" in obj or "persoon" in obj:
-                return "person"
-        elif dom == "event":
-            if "package" in obj or "pakket" in obj:
-                return "package"
-            if obj.endswith(("_doorbell", "_deurbel")):
-                return "ring"
-        return None
+    is_doorbell_trigger_entity = staticmethod(door_trigger)
 
     @classmethod
     def classify_trigger_entity(cls, entity_id: str) -> str | None:
@@ -136,7 +117,6 @@ class DoorbellReflexController:
         rows = states if states is not None else ha_list_all_states(self.ha_url, self.ha_token)
         speaker_id = lcd_text_id = main_cam_id = pkg_cam_id = tts_engine = ""
         persons: list[dict[str, Any]] = []
-        package_recent = False
         for r in rows:
             eid, st_val = str(r.get("entity_id") or ""), str(r.get("state") or "")
             low = eid.lower()
@@ -148,18 +128,18 @@ class DoorbellReflexController:
             elif low.startswith("text.") and any(k in low for k in ("doorbell", "deurbel")):
                 lcd_text_id = eid
             elif low.startswith("camera.") and any(k in low for k in ("doorbell", "deurbel", "voordeur")):
-                if "package" in low:
+                if "package" in low or "pakket" in low:
                     pkg_cam_id = eid
                 elif "high" in low or not main_cam_id:
                     main_cam_id = eid
             elif low.startswith("tts.") and ("piper" in low or not tts_engine):
                 tts_engine = eid
-            elif ("package" in low or "pakket" in low) and any(k in low for k in ("doorbell", "deurbel")) and st_val == "on":
-                package_recent = True
-        someone_home = any(str(p.get("state") or "").lower() == "home" for p in persons) if persons else True
+        # A tracker that is missing or starting up cannot establish that the house is empty.
+        presence = {str(p.get("state") or "").lower() for p in persons}
+        someone_home = "home" in presence if presence else True
         return {"speaker_entity_id": speaker_id, "lcd_text_entity_id": lcd_text_id, "main_camera_id": main_cam_id,
                 "package_camera_id": pkg_cam_id, "tts_engine_id": tts_engine or "tts.piper",
-                "someone_home": someone_home, "package_recent": package_recent}
+                "someone_home": someone_home, "confirmed_away": presence == {"not_home"}}
 
     def speak_on_doorbell(self, speaker_entity_id: str, text: str, *, tts_engine_id: str = "tts.piper") -> bool:
         clean = (text or "").strip()
@@ -192,35 +172,24 @@ class DoorbellReflexController:
             {"entity_id": tts_engine_id, "media_player_entity_id": speaker_entity_id, "message": clean, "language": "nl"},
         )
 
-    def _detect_courier_or_parcel(self, image_bytes: bytes, *, package_recent: bool = False) -> tuple[bool, str]:
-        if package_recent:
-            return True, "Pakketdetectie actief bij de voordeur."
-        if self._vision_analyzer is not None:
-            try:
-                desc = str(self._vision_analyzer(image_bytes) or "").strip()
-                return bool(_COURIER_KEYWORDS_RE.search(desc)), desc
-            except Exception:
-                return False, ""
+    def _door_scene(self, snap: Any) -> DoorScene:
+        image = bytes(getattr(snap, "data", b"") or b"")
+        timestamp = getattr(snap, "retrieved_at", None)
+        if not image or not current(timestamp):
+            return "unconfirmed"
         try:
-            bridge = HoloStageVisionBridge.from_runtime_settings()
-            if bridge is not None and image_bytes:
+            if self._vision_analyzer is not None:
+                desc = self._vision_analyzer(image)
+            else:
                 from eva.operations.protect_highres_capture import fit_jpeg_within_limit
 
-                vis_bytes = (
-                    fit_jpeg_within_limit(image_bytes, max_bytes=1_100_000)
-                    if len(image_bytes) > 1_100_000
-                    else image_bytes
-                )
-                vis = bridge.analyze_frame(
-                    vis_bytes,
-                    media_type="image/jpeg",
-                    focus_hint="Beschrijf kort in het Nederlands wie er voor de deur staat en noem 'pakketbezorger' of 'pakket' bij een doos/pakje.",
-                )
-                desc = str(getattr(vis, "summary_nl", "") or "").strip()
-                return bool(_COURIER_KEYWORDS_RE.search(desc)), desc
+                bridge = HoloStageVisionBridge.from_runtime_settings()
+                if len(image) > 1_100_000:
+                    image = fit_jpeg_within_limit(image, max_bytes=1_100_000)
+                desc = bridge.analyze_frame(image, media_type="image/jpeg", focus_hint=VISION_CHECK).summary_nl
+            return visual_evidence(desc) if current(timestamp) else "unconfirmed"
         except Exception:
-            pass
-        return False, ""
+            return "unconfirmed"
 
     def _analyze_faces(self, image_bytes: bytes) -> tuple[list[dict[str, Any]], list[tuple[tuple[float, ...], dict[str, Any]]]]:
         """Match faces once; also return sharp unknown faces (with private embeddings) for the ledger."""
@@ -293,17 +262,16 @@ class DoorbellReflexController:
         wall_kind: str = "doorbell_alert",
         tg_text: str | None = None,
         snap_bytes: bytes = b"",
-    ) -> int:
-        """Write local `/wand` alert immediately, then dispatch doorbell audio & Telegram photo in parallel."""
+    ) -> tuple[int, str]:
+        """Only report the requested phrase when Home Assistant accepted playback."""
         _append_wall_proactive_alert(self.mp_dir, title=wall_title, text=wall_text, kind=wall_kind)
         if tg_text is None:
-            self.speak_on_doorbell(speaker_id, spoken, tts_engine_id=tts_id)
-            return 0
+            accepted = self.speak_on_doorbell(speaker_id, spoken, tts_engine_id=tts_id)
+            return 0, spoken if accepted else ""
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_spk = pool.submit(self.speak_on_doorbell, speaker_id, spoken, tts_engine_id=tts_id)
             f_tg = pool.submit(self._notify_household_telegram, tg_text, image_bytes=snap_bytes)
-            _ = f_spk.result()
-            return int(f_tg.result())
+            return int(f_tg.result()), spoken if f_spk.result() else ""
 
     def handle_trigger(
         self,
@@ -315,7 +283,8 @@ class DoorbellReflexController:
         followup_poll_s: float = 4.0,
         followup_max_wait_s: float = 44.0,
     ) -> dict[str, Any]:
-        _ = entity_id
+        if entity_id and door_trigger(entity_id) != trigger_kind:
+            return {"status": "ignored", "trigger": trigger_kind}
         now_m = time.monotonic()
         with self._lock:
             if trigger_kind == "ring":
@@ -351,7 +320,6 @@ class DoorbellReflexController:
 
             if snap_bytes:
                 try:
-                    from datetime import UTC, datetime
                     from eva.adapters.connectors.home_assistant_camera import CameraSnapshot
                     from eva.operations.protect_highres_capture import capture_protect_highres_frame, image_dimensions
 
@@ -424,7 +392,7 @@ class DoorbellReflexController:
                     return {"status": "resident_cooldown", "person": name}
                 self._last_welcome_by_member[mid] = now_m
             spoken = f"Welkom thuis, {name}!"
-            self._dispatch_parallel(
+            _, spoken = self._dispatch_parallel(
                 speaker_id=speaker_id, spoken=spoken, tts_id=tts_id,
                 wall_title="Welkom thuis", wall_text=spoken, wall_kind="resident_arrival",
             )
@@ -434,67 +402,68 @@ class DoorbellReflexController:
             name = str(recognized_face.get("person_label") or "Bekende")
             spoken = "Hoi! Ik geef even door dat er iemand voor de deur staat."
             alert = f"🔔 Volgens mij staat {name} bij de voordeur."
-            tg_sent = self._dispatch_parallel(
+            tg_sent, spoken = self._dispatch_parallel(
                 speaker_id=speaker_id, spoken=spoken, tts_id=tts_id,
                 wall_title="Bekende aan de deur", wall_text=alert, tg_text=alert, snap_bytes=snap_bytes,
             )
             return {"status": "known_visitor_handled", "person": name, "someone_home": someone_home, "spoken": spoken, "telegram_sent": tg_sent}
 
-        is_courier, scene_desc = (False, "")
-        if trigger_kind in {"ring", "package"} or not someone_home:
-            is_courier, scene_desc = self._detect_courier_or_parcel(
-                snap_bytes, package_recent=(trigger_kind == "package" or bool(topo["package_recent"]))
-            )
-            if not is_courier and not someone_home and topo["package_camera_id"]:
-                try:
-                    p_snap, _ = self._capture_snapshot(camera_entity_id=topo["package_camera_id"])
-                    p_bytes = bytes(getattr(p_snap, "data", b"") or b"")
-                    if p_bytes:
-                        is_courier, p_desc = self._detect_courier_or_parcel(p_bytes, package_recent=False)
-                        scene_desc = scene_desc or p_desc
-                except Exception:
-                    pass
+        # Presence trackers can lag a resident's arrival. Motion alone is never a delivery.
+        if trigger_kind not in {"ring", "package"}:
+            return {"status": "quiet_person_observed" if someone_home else "away_person_observed",
+                    "someone_home": someone_home, "is_courier": False}
 
-        if trigger_kind == "person" and someone_home and not is_courier:
-            return {"status": "quiet_person_observed", "someone_home": True}
+        # A detector can wake the camera. It cannot identify a courier, even if it is still on.
+        scene = (self._ring_observation.check(lambda: self._door_scene(snap_obj))
+                 if trigger_kind == "ring" else self._door_scene(snap_obj))
+        if trigger_kind == "package" and scene == "unconfirmed" and topo.get("package_camera_id"):
+            try:
+                package_view, _ = self._capture_snapshot(camera_entity_id=topo["package_camera_id"])
+                if self._door_scene(package_view) in {"courier", "parcel"}:
+                    scene = "parcel"  # the floor view cannot identify who is at the door
+                    snap_bytes = package_view.data
+            except Exception:
+                pass
+        is_courier = scene == "courier"
+        if trigger_kind == "package" and not is_courier:
+            if scene != "parcel":
+                return {"status": "unconfirmed_package", "is_courier": False}
+            alert = "📦 Ik zie een pakket bij de voordeur."
+            _append_wall_proactive_alert(self.mp_dir, title="Voordeur", text=alert, kind="doorbell_alert")
+            tg_sent = self._notify_household_telegram(alert, image_bytes=snap_bytes)
+            return {"status": "parcel_seen", "is_courier": False, "telegram_sent": tg_sent}
 
-        if someone_home:
-            spoken = "Hoi! Ik heb doorgegeven dat je voor de deur staat, er komt zo iemand aan!"
-            prefix = "📦 Pakketbezorger aan de voordeur!" if is_courier else "🔔 Er is aangebeld bij de voordeur!"
-            alert = f"{prefix} {scene_desc}".strip() + " Ik heb via de deurbel gezegd dat er zo iemand aankomt."
-            tg_sent = self._dispatch_parallel(
+        if not topo.get("confirmed_away") or not is_courier:
+            spoken = "Hoi! Ik geef even door dat er iemand voor de deur staat."
+            alert = "📦 Pakketbezorger aan de voordeur!" if is_courier else "🔔 Er is aangebeld bij de voordeur!"
+            tg_sent, spoken = self._dispatch_parallel(
                 speaker_id=speaker_id, spoken=spoken, tts_id=tts_id,
                 wall_title="Voordeur", wall_text=alert, tg_text=alert, snap_bytes=snap_bytes,
             )
-            return {"status": "someone_home_notified", "is_courier": is_courier, "spoken": spoken, "telegram_sent": tg_sent}
+            return {"status": "someone_home_notified" if someone_home else "visitor_notified",
+                    "is_courier": is_courier, "spoken": spoken, "telegram_sent": tg_sent}
 
-        if is_courier or trigger_kind in {"ring", "package"}:
-            spoken = (
-                "Hoi! Wil je het pakketje achter in de schuur leggen?"
-                if is_courier or trigger_kind == "package"
-                else "Hoi! Heb je een pakketje bij je? Dan mag je het achter in de schuur leggen!"
+        spoken = "Hoi! Wil je het pakketje achter in de schuur leggen?"
+        alert = "📦 Er staat een bezorger met een pakket bij de voordeur."
+        if lcd_id:
+            ha_invoke_service(self.ha_url, self.ha_token, "text", "set_value", {"entity_id": lcd_id, "value": "PAKKET -> SCHUUR"})
+        tg_sent, spoken = self._dispatch_parallel(
+            speaker_id=speaker_id, spoken=spoken, tts_id=tts_id,
+            wall_title="Voordeur", wall_text=alert, tg_text=alert,
+            snap_bytes=snap_bytes,
+        )
+        if followup_max_wait_s > 0:
+            self._start_courier_followup(
+                speaker_id=speaker_id,
+                lcd_id=lcd_id,
+                tts_id=tts_id,
+                cam_id=topo["package_camera_id"] or topo["main_camera_id"],
+                stop_event=stop_event,
+                poll_s=followup_poll_s,
+                max_wait_s=followup_max_wait_s,
             )
-            alert = f"📦 Voordeur (niemand thuis): {scene_desc + ' — ' if scene_desc else ''}Ik heb via de deurbelspeaker gevraagd om het pakketje achter in de schuur te leggen."
-            if lcd_id:
-                ha_invoke_service(self.ha_url, self.ha_token, "text", "set_value", {"entity_id": lcd_id, "value": "PAKKET -> SCHUUR"})
-            tg_sent = self._dispatch_parallel(
-                speaker_id=speaker_id, spoken=spoken, tts_id=tts_id,
-                wall_title="Pakketbezorger instructie", wall_text=alert, tg_text=alert,
-                snap_bytes=snap_bytes if trigger_kind != "person" or usable else b"",
-            )
-            if followup_max_wait_s > 0:
-                self._start_courier_followup(
-                    speaker_id=speaker_id,
-                    lcd_id=lcd_id,
-                    tts_id=tts_id,
-                    cam_id=topo["package_camera_id"] or topo["main_camera_id"],
-                    initial_pkg_on=bool(topo["package_recent"] or trigger_kind == "package"),
-                    stop_event=stop_event,
-                    poll_s=followup_poll_s,
-                    max_wait_s=followup_max_wait_s,
-                )
-            return {"status": "away_courier_instructed", "is_courier": is_courier, "spoken": spoken, "telegram_sent": tg_sent}
-        return {"status": "away_person_observed", "is_courier": False}
+        return {"status": "away_courier_instructed" if spoken else "away_courier_observed",
+                "is_courier": is_courier, "spoken": spoken, "telegram_sent": tg_sent}
 
     def _resolve_camera_for_sensor(
         self, entity_id: str, friendly_name: str, states: list[dict[str, Any]]
@@ -668,7 +637,6 @@ class DoorbellReflexController:
         lcd_id: str,
         tts_id: str,
         cam_id: str,
-        initial_pkg_on: bool,
         stop_event: threading.Event | None,
         poll_s: float,
         max_wait_s: float,
@@ -681,9 +649,10 @@ class DoorbellReflexController:
         def _worker() -> None:
             try:
                 started_m = time.monotonic()
-                speech_grace_s = min(6.0, max_wait_s * 0.25)
+                since = datetime.now(UTC)
                 deadline = started_m + max_wait_s
-                saw_motion = pkg_was_off = thanked = False
+                thanked = False
+                previous: dict[str, dict[str, Any]] = {}
                 while time.monotonic() < deadline:
                     if stop_event is not None and stop_event.wait(poll_s):
                         return
@@ -691,25 +660,12 @@ class DoorbellReflexController:
                         time.sleep(poll_s)
                     if stop_event is not None and stop_event.is_set():
                         return
-                    after_grace = (time.monotonic() - started_m) >= speech_grace_s
-                    speaking_on = motion_on = pkg_on = False
-                    for r in ha_list_all_states(self.ha_url, self.ha_token):
-                        eid = str(r.get("entity_id") or "").lower()
-                        if not any(k in eid for k in ("doorbell", "deurbel", "voordeur", "schuur", "achterdeur")):
-                            continue
-                        st_v = str(r.get("state") or "").lower()
-                        speaking_on |= ("speaking" in eid and st_v == "on")
-                        motion_on |= (("motion" in eid or "person" in eid) and st_v == "on")
-                        pkg_on |= (("package" in eid or "pakket" in eid) and st_v == "on")
-                    if not pkg_on:
-                        pkg_was_off = True
-                    if motion_on:
-                        saw_motion = True
-                    new_pkg_placed = pkg_on and (not initial_pkg_on or pkg_was_off)
-                    if new_pkg_placed or (after_grace and speaking_on) or (saw_motion and not motion_on):
-                        self.speak_on_doorbell(speaker_id, "Super, dankjewel en een fijne dag!", tts_engine_id=tts_id)
-                        thanked = True
+                    readings = package_readings(ha_list_all_states(self.ha_url, self.ha_token), cam_id)
+                    if any(fresh_transition(eid, str(previous.get(eid, {}).get("state") or ""), row, since=since)
+                           for eid, row in readings.items()):
+                        thanked = self.speak_on_doorbell(speaker_id, "Super, dankjewel en een fijne dag!", tts_engine_id=tts_id)
                         break
+                    previous = readings
                 if stop_event is not None and stop_event.is_set():
                     return
                 if lcd_id:
@@ -723,7 +679,7 @@ class DoorbellReflexController:
                         except Exception:
                             after_bytes = b""
                     self._notify_household_telegram(
-                        "✅ Vervolg voordeur: bezorger bedankt via de deurbelspeaker na reactie/beweging richting schuur.",
+                        "Vervolg voordeur. De pakketsensor bij de deur is zojuist geactiveerd.",
                         image_bytes=after_bytes or None,
                     )
             finally:
@@ -808,6 +764,8 @@ def start_doorbell_reflex_daemon_from_env(stop_event: threading.Event) -> thread
                             pass
                         kind = ctrl.classify_trigger_entity(eid)
                         if kind is None or new_s in {"unavailable", "unknown", "off"}:
+                            continue
+                        if kind != "camera_person" and not fresh_transition(eid, old_s, new_state_obj):
                             continue
                         if kind == "camera_person":
                             fname = str(attrs.get("friendly_name") or "")

@@ -409,25 +409,8 @@ class CameraPhotoConversationActions:
         # 1. Recent camera observations across Stage / Core
         try:
             recent = self._buffer_factory().list_recent(limit=6, now=now)
-            for row in recent[:3]:
-                desc = str(row.get("scene_description") or "").strip()
-                if not desc:
-                    continue
-                cap_raw = str(row.get("captured_at") or "").strip()
-                age_sec = 0
-                if cap_raw:
-                    try:
-                        cap_dt = datetime.fromisoformat(cap_raw.replace("Z", "+00:00"))
-                        age_sec = max(0, int((now - cap_dt).total_seconds()))
-                    except Exception:
-                        age_sec = 0
-                if age_sec > 7200:
-                    continue
-                ts_lbl = cap_raw[11:16] + " UTC" if len(cap_raw) >= 16 else "recent"
-                label = str(row.get("camera_label") or row.get("area_id") or row.get("camera_entity_id") or "camera")
-                lines.append(
-                    f"Eigen recente camerawaarneming van Eva op '{label}' ({row.get('camera_entity_id')}, om {ts_lbl}): {desc}"
-                )
+            from eva.bootstrap.recent_observations import recent_scenes
+            lines.extend(recent_scenes(recent, now))
         except Exception:
             pass
 
@@ -448,6 +431,11 @@ class CameraPhotoConversationActions:
             (service is not None and service.available_for(turn))
             or (owner_id and getattr(turn, "principal_id", None) == str(owner_id))
         )
+
+        if is_owner_turn:
+            from eva.bootstrap.recent_observations import recent_notice
+            lines.extend(recent_notice(getattr(turn, "text", "") or "",
+                _read_json_mtime_cached(mp_dir / "proactive-inbox.json"), now))
 
         # 1b. Always-ready compact Owner Person & Project Card (`owner-person-card.json`, strictly owner-only)
         if is_owner_turn:

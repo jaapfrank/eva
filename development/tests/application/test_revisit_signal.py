@@ -29,6 +29,27 @@ _SIGNALS = [
     ("  Dat mag een beetje minder, graag.", "adjustment"),
     ("Ik zei de andere.", "rephrase"),
     ("Dat klopt niet", "dispute"),
+    ("Nee dat is niet zo.", "dispute"),
+    ("Nee, er is geen pakket.", "dispute"),
+    (", en daarbij was er geen bezoek en was ik het", "dispute"),
+    ("Vertel iemand dat er geen bezoek is.", None),
+    ("Er ligt helemaal geen pakketje.", "dispute"),
+    ("Er staat hier echt niemand!", "dispute"),
+    ("Je verstaat me niet.", "misunderstanding"),
+    ("Je hebt mij niet goed verstaan!", "misunderstanding"),
+    ("Nee, je hebt me weer verkeerd gehoord.", "misunderstanding"),
+    ("Je hebt me misverstaan.", "misunderstanding"),
+    ("Dat zei ik niet.", "misunderstanding"),
+    ("[Stemherkenning: geverifieerde spreker is Alex (97% stemmatch)] Dat klopt niet.", "dispute"),
+    ("[Stemherkenning: geverifieerde spreker is Bo (91% stemmatch)]\nIk bedoelde de andere.", "rephrase"),
+    ("[Stemherkenning: geverifieerde spreker is Jo (85% stemmatch)] Je verstaat me niet.",
+     "misunderstanding"),
+    ("[Stemherkenning: geverifieerde spreker is Lee (95% stemmatch)] Het mag wat korter.", "adjustment"),
+    ("[Stemherkenning: geverifieerde spreker is Naam] Dat klopt niet.", None),
+    ("Prima.\n[Eerder in dit lopende spraakgesprek: Nee, er is geen pakket.]", None),
+    ("De klant zei 'je hebt me verkeerd begrepen'.", None),
+    ("Is er geen pakket?", None),
+    ("Er staat een auto.", None),
     ("Je begrijpt me niet!", "misunderstanding"),
     ("Ik wil liever wat zachter licht.", None),
     ("Vanavond liever wat muziek.", None),
@@ -61,6 +82,23 @@ def test_postgres_replay_and_python_match_on_the_same_examples():
                 assert conn.scalar(sa.select(label), {"sample": text}) == expected == revisit(user, pair(user))
     finally:
         engine.dispose()
+
+
+def test_immediate_recheck_is_bound_to_the_actual_last_exchange():
+    from eva.application.preference_feedback import current_cue
+
+    user = turn(text="[Stemherkenning: geverifieerde spreker is Alex (90% stemmatch)] Nee dat is niet zo.")
+    question, answer = pair(user)
+    cue, = current_cue(user, (question, answer))
+    assert "betwiste aanname" in cue and "geen toestemming" in cue
+    assert "Herhaal geen uitgevoerde of onzekere handeling" in cue
+    assert "Alex" not in cue
+    assert not current_cue(user, ())
+    assert not current_cue(user, (question, replace(answer, playback_status="interrupted")))
+    assert not current_cue(user, (question, replace(answer, source_turn_sha256="b" * 64)))
+    assert not current_cue(replace(user, project_id="other"), (question, answer))
+    assert not current_cue(replace(user, text="Prima.\n[Eerder in dit lopende spraakgesprek: Dat klopt niet]"),
+                           (question, answer))
 
 
 def test_real_journal_shape_ignores_only_interleaved_host_context():

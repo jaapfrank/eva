@@ -5,16 +5,29 @@ from dataclasses import dataclass
 from datetime import datetime
 import re
 
+from eva.application.direct_contact import _SPEAKER
 from eva.application.guest_conversation import guest_turn
 from eva.contracts.canonical_json import canonical_sha256
 
 # Shared, fixed patterns for PostgreSQL and the current private turn. These
 # denote a request to revisit context, never consent, facts or a proven error.
+# Match only at the start of the utterance. The optional display label
+# carries no authority and cannot select a speaker or a previous turn.
+_START = rf"^(?:{_SPEAKER.pattern})?(?:nee[, .!]+)?"
+_END = r"(?:[ ,.!?]|$)"
 REVISIT = {
-    "rephrase": r"^(nee[, .!]+)?ik (zei|bedoel|bedoelde|vroeg)( |,|[.?!]|$)",
-    "dispute": r"^(nee[, .!]+)?(dat |dit |het )?(klopt niet|is onjuist|is fout|is niet waar|werkt niet)( |,|[.?!]|$)",
-    "misunderstanding": r"^(nee[, .!]+)?(je (begrijpt|snapt|hoort) me niet|verkeerd begrepen)( |,|[.?!]|$)",
-    "adjustment": (r"^(nee[, .!]+)?((dat|dit|het) is (me|mij) (toch )?te [a-z]+|"
+    "rephrase": _START + r"ik (zei|bedoel|bedoelde|vroeg)" + _END,
+    "dispute": (_START + r"(?:(?:dat |dit |het )?(?:klopt (?:echt )?niet|is onjuist|is fout|"
+                r"is (?:helemaal )?niet (?:waar|zo)|werkt niet)|"
+                r"(?:er (?:is|was|ligt|lag|staat|stond|zit|loopt|zijn|waren|liggen|staan)|"
+                r"[, ]*(?:en )?(?:daarbij|bovendien|toch|daar|hier) (?:was|is|lag|ligt|stond|staat) er) "
+                r"(?:(?:hier|daar|nu|toch|echt|helemaal) ){0,3}(?:geen|niemand|niets|niks))" + _END),
+    "misunderstanding": (_START + r"(?:(?:je|jij) (?:begrijpt|snapt|hoort|verstaat) (?:me|mij|het) "
+                          r"(?:(?:weer|nog steeds|helemaal) )?(?:niet|verkeerd)|"
+                          r"(?:(?:je hebt|jij hebt) (?:me|mij|het|dat) (?:weer )?)?"
+                          r"(?:(?:verkeerd|niet goed) (?:begrepen|gehoord|verstaan)|misverstaan)|"
+                          r"dat (?:zei|bedoelde) ik niet)" + _END),
+    "adjustment": (_START + r"((dat|dit|het) is (me|mij) (toch )?te [a-z]+|"
                    r"((nu|vandaag|vanavond|deze keer|dit keer) (toch )?liever |"
                    r"(dat|dit|het) mag (wel )?)(wat|iets|een beetje) ([a-z]+er|anders))( |,|[.?!]|$)"),
 }
@@ -57,9 +70,14 @@ def previous_exchange(turn, recent):
     return (question, answer) if 0 <= age.total_seconds() <= 900 else None
 
 
+def clarification_signal(text: str) -> str | None:
+    """A phrasing cue alone. Linking a correction also requires an intact exchange."""
+    return next((key for key, pattern in REVISIT.items()
+                 if re.search(pattern, text.strip(" "), re.I)), None)
+
+
 def revisit(turn, recent):
-    signal = next((key for key, pattern in REVISIT.items()
-                   if re.search(pattern, turn.text.strip(" "), re.I)), None)
+    signal = clarification_signal(turn.text)
     return signal if signal and previous_exchange(turn, recent) else None
 
 

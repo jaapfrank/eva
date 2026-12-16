@@ -101,7 +101,7 @@ def test_bell_supersedes_motion_and_uses_one_shot_even_without_faces(tmp_path):
         tts_engine_id="", someone_home=True, main_camera_id="camera.test", package_recent=False))
     ctrl._analyze_faces = Mock(return_value=([], []))
     ctrl._record_snapshot_and_ask = Mock()
-    ctrl._dispatch_parallel = Mock(return_value=1)
+    ctrl._dispatch_parallel = Mock(return_value=(1, ""))
     original = ctrl._capture_snapshot
 
     def grab(**kwargs):
@@ -119,17 +119,19 @@ def test_bell_supersedes_motion_and_uses_one_shot_even_without_faces(tmp_path):
     ctrl._dispatch_parallel.assert_called_once()
 
 
-def test_motion_with_recent_package_keeps_instructions_without_unusable_photo(tmp_path):
+def test_motion_before_a_resident_arrives_never_dispatches_a_courier_instruction(tmp_path):
+    vision = Mock(return_value="BEZORGER MET PAKKET")
     ctrl = reflex.DoorbellReflexController(ha_url="unused", ha_token="unused", mp_dir=tmp_path,
         snapshot_capturer=Mock(return_value=(SimpleNamespace(data=b'abc'), "Door")),
-        highres_capturer=Mock(return_value=None))
+        highres_capturer=Mock(return_value=None), vision_analyzer=vision)
     ctrl.discover_doorbell_topology = Mock(return_value=dict(speaker_entity_id="", lcd_text_entity_id="",
         tts_engine_id="", someone_home=False, main_camera_id="camera.test", package_recent=True))
     ctrl._analyze_faces = Mock(return_value=([], []))
     ctrl._record_snapshot_and_ask = Mock()
-    ctrl._dispatch_parallel = Mock(return_value=1)
-    assert ctrl.handle_trigger("person", followup_max_wait_s=0)["status"] == "away_courier_instructed"
-    assert not ctrl._dispatch_parallel.call_args.kwargs["snap_bytes"]
+    ctrl._dispatch_parallel = Mock(return_value=(1, ""))
+    assert ctrl.handle_trigger("person", followup_max_wait_s=0)["status"] == "away_person_observed"
+    vision.assert_not_called()
+    ctrl._dispatch_parallel.assert_not_called()
     ctrl._record_snapshot_and_ask.assert_not_called()
 
 
