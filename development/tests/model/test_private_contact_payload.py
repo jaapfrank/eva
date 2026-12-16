@@ -133,3 +133,98 @@ def test_no_false_social_direction_for_ambiguous_or_negated_requests(text):
     from eva.adapters.model.private_contact import moment
 
     assert not moment(text)
+
+
+def _character(tmp_path, monkeypatch, humour="droog_gevat"):
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    (tmp_path / "eva-character-live.json").write_text(json.dumps({
+        "personality_axes": {"energy": "levendig", "brevity": "vlot_natuurlijk",
+                             "humour_style": humour, "opinion": "eigenwijs_eerlijk",
+                             "proactivity": "proactive"},
+        "persona_note": "Houd ruimte voor twijfel.",
+        "example_responses": [{"scene": "Gewoon gezellig praten", "eva": "Vaste ochtendgrap."}],
+    }))
+    (tmp_path / "household-head-state.json").write_text(json.dumps({
+        "eva_profile": {"tone_guidelines": "Antwoord extra bondig."}}))
+
+
+@pytest.mark.parametrize("channel", ["telegram:42", "dashboard:sandbox"])
+def test_character_reaches_the_actual_private_answer_after_a_lookup(tmp_path, monkeypatch, channel):
+    from tests.model.test_pydantic_conversation_model import RECEIPT
+
+    _character(tmp_path, monkeypatch)
+    model, _, requests, _ = _phase_transport_adapter(tmp_path, monkeypatch, [("final_answer", ("Kort.",))])
+    turn = replace(_turn(), conversation_id=channel, text="Zoek uit hoeveel het scheelt.")
+    for receipt in (None, RECEIPT):
+        model.generate(turn, _identity(), _partial(), (), available_actions=(TOOL.name,), completed_action=receipt)
+        prompt = requests[-1]["instructions"]
+        assert "licht sarcastisch" in prompt and "vriendelijk tegengas" in prompt
+        assert "Houd ruimte voor twijfel." in prompt and "Antwoord extra bondig." in prompt
+        assert "Vaste ochtendgrap" not in prompt
+    assert "wat de uitkomst voor diegene betekent" in prompt
+    returned, = [item for item in requests[-1]["input"] if item.get("type") == "function_call_output"]
+    assert json.loads(returned["output"]) == RECEIPT.output
+    assert len(requests) == 2
+
+
+def test_private_worker_carries_character_without_replaying_the_original_social_scene(tmp_path, monkeypatch):
+    from eva.application.background_execution import BackgroundExecutionScope, background_execution
+
+    _character(tmp_path, monkeypatch)
+    model, _, requests, _ = _phase_transport_adapter(tmp_path, monkeypatch, [("final_answer", ("Kort.",))])
+    turn = replace(_turn(), conversation_id="telegram:42", text="Eindelijk gelukt!")
+    with background_execution(BackgroundExecutionScope(turn, "test-work")):
+        model.generate(turn, _identity(), _memory(), (), self_context=("Gecontroleerde uitkomst 23.",))
+    request, = requests
+    prompt = request["instructions"]
+    assert "wat de uitkomst voor diegene betekent" in prompt and "licht sarcastisch" in prompt
+    assert "Gecontroleerde uitkomst 23." in prompt and "Vier het" not in prompt
+    assert "Vaste ochtendgrap" not in prompt
+
+
+@pytest.mark.parametrize("text,expected", [("Ik baal. Controleer het.", "Laat ruimte."),
+                                          ("Zo bedoelde ik het niet.", "Herstel je eigen misser")])
+def test_private_worker_remembers_when_to_skip_the_joke(tmp_path, monkeypatch, text, expected):
+    from eva.application.background_execution import BackgroundExecutionScope, background_execution
+
+    _character(tmp_path, monkeypatch)
+    model, _, requests, _ = _phase_transport_adapter(tmp_path, monkeypatch, [("final_answer", ("Kort.",))])
+    turn = replace(_turn(), conversation_id="telegram:42", text=text)
+    with background_execution(BackgroundExecutionScope(turn, "test-work")):
+        model.generate(turn, _identity(), _memory(), (), self_context=("Gecontroleerde uitkomst 23.",))
+    prompt = requests[0]["instructions"]
+    assert expected in prompt and "licht sarcastisch" not in prompt
+    assert "wat de uitkomst voor diegene betekent" in prompt
+
+
+def test_correcting_an_action_keeps_the_correction_instead_of_prompting_for_a_joke(tmp_path, monkeypatch):
+    from tests.model.test_pydantic_conversation_model import RECEIPT
+
+    _character(tmp_path, monkeypatch)
+    model, _, requests, _ = _phase_transport_adapter(tmp_path, monkeypatch, [("final_answer", ("Kort.",))])
+    turn = replace(_turn(), conversation_id="telegram:42", text="Zo bedoelde ik het niet.")
+    model.generate(turn, _identity(), _partial(), (), completed_action=RECEIPT, available_actions=(TOOL.name,))
+    prompt = requests[0]["instructions"]
+    assert "Herstel je eigen misser" in prompt and "licht sarcastisch" not in prompt
+    assert "Vaste ochtendgrap" not in prompt
+
+
+def test_saved_humour_is_not_forced_across_profiles_guests_or_spoken_turns(tmp_path, monkeypatch):
+    from eva.application.voice_context import VoiceContext, voice_context
+
+    _character(tmp_path, monkeypatch)
+    model, _, requests, _ = _phase_transport_adapter(tmp_path, monkeypatch, [("final_answer", ("Hoi!",))])
+    turn = replace(_turn(), text="Hoi!")
+    with voice_context(VoiceContext((), (), lambda _: None, lambda _: None)):
+        model.generate(turn, _identity(), _partial(), ())
+    assert "licht sarcastisch" not in requests[-1]["instructions"]
+    model.generate(turn, _identity(), _partial(), ())
+    assert "licht sarcastisch" in requests[-1]["instructions"]
+    _character(tmp_path, monkeypatch, "subtiel_warm")
+    model.generate(turn, _identity(), _partial(), ())
+    assert "licht sarcastisch" not in requests[-1]["instructions"]
+    assert "met een glimlach" in requests[-1]["instructions"]
+    model.generate(replace(turn, conversation_id="household:guest:1"), _identity(), _partial(), ())
+    prompt = requests[-1]["instructions"]
+    assert "gast-/visitegrens" in prompt and "met een glimlach" not in prompt
+    assert "Houd ruimte voor twijfel." not in prompt and "Antwoord extra bondig." not in prompt

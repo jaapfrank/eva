@@ -5,7 +5,7 @@ from __future__ import annotations
 from eva.adapters.model.tool_namespaces import direct_tool_hints, function_defer_loading
 from eva.adapters.model.tool_relevance import compact_catalog, direct_candidates
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
-from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, moment, response_cue, tone_examples, personal_style, reference_focus
+from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, reply_scene, response_cue, tone_examples, personal_style, reference_focus
 from eva.adapters.model.private_conversation_followup import (
     ORIENTATION_GUIDANCE, allowed_followup, prepare_followup, prepare_family_contact,
 )
@@ -2681,8 +2681,8 @@ class PydanticConversationModel:
                           max(2, len(selected_recent) - protected_start))
         omitted = False
         local_reads_deferred = False
-        personal = not guest and not receipts and turn.audience.kind == "private_person" and current_voice_context() is None
-        scene = (moment(turn.text) or ("contact" if social else "ordinary")) if personal else ""
+        personal = not guest and turn.audience.kind == "private_person" and current_voice_context() is None
+        scene = reply_scene(turn.text, social=social, after_action=bool(receipts)) if personal else ""
         while True:
             instructions = guest_reply(identity.maximum_reply_words) if guest else self._instructions(
                 identity, memory, selected_recent,
@@ -2691,7 +2691,7 @@ class PydanticConversationModel:
                 completed_action=completed_action, self_context=self_context,
             )
             if personal:
-                instructions += response_cue(scene, selected_recent, social=social)
+                instructions += response_cue(scene, selected_recent, social=social, after_action=bool(receipts))
             instructions += discovery_guidance + (reference_focus(turn, selected_recent, available_actions) if not guest and not social else "")
             if checkpoint_due:
                 instructions += (
