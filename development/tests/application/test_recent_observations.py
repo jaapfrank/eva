@@ -43,6 +43,29 @@ def test_archived_or_undated_images_do_not_set_current_context(at):
     assert len(lines) == 1 and "2025-12-31 23:59:45 UTC" in lines[0]
 
 
+def test_frames_just_before_and_after_the_current_fractional_second(tmp_path, monkeypatch):
+    from eva.bootstrap import camera_photo_runtime as camera_module
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.replace(microsecond=750_000)
+
+    monkeypatch.setattr(camera_module, "datetime", Clock)
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    user = replace(turn(text="Wat zag je?"), conversation_id="dashboard:test")
+    camera = CameraPhotoConversationActions(lambda: SimpleNamespace(_dashboard_owner_principal_id=user.principal_id),
+        buffer_factory=lambda: CameraSnapshotRingBuffer(tmp_path / "camera-snapshots"))
+    monkeypatch.setattr(camera, "_is_privacy_shield_active", lambda *args: False)
+    monkeypatch.setattr(CameraSnapshotRingBuffer, "list_recent", lambda *a, **kw: [
+        {"captured_at": NOW.replace(microsecond=749_999).isoformat(), "scene_description": "Fresh frame"},
+        {"captured_at": NOW.replace(microsecond=750_001).isoformat(), "scene_description": "Future frame"},
+    ])
+    lines = camera.active_context(user)
+    assert any("Fresh frame" in line for line in lines)
+    assert not any("Future frame" in line for line in lines)
+
+
 def test_alert_is_only_evidence_of_a_notification():
     text = "Je zei dat er een pakket was."
     note, = recent_notice(text, [NOTICE], NOW)

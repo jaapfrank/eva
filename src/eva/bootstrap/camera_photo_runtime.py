@@ -402,8 +402,8 @@ class CameraPhotoConversationActions:
         if not self.available_for(turn):
             return ()
         runtime = self._runtime_loader()
-        now = datetime.now(UTC).replace(microsecond=0)
-        if self._is_privacy_shield_active(runtime, now):
+        now = datetime.now(UTC)
+        if self._is_privacy_shield_active(runtime, now.replace(microsecond=0)):
             return ()
         lines: list[str] = []
         # 1. Recent camera observations across Stage / Core
