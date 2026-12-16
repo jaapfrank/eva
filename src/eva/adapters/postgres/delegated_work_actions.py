@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 import hashlib
+from typing import Any
 
 import sqlalchemy as sa
 
@@ -665,13 +666,17 @@ class PostgresDelegatedWorkActions:
             service_argument = {name: value for name, value in service_argument.items()
                                 if name != "repeat_basis" and (value is not None or name not in {
                                     "run_at", "after_work_id", "after_schedule_id", "repeat_minutes", "watch"})}
+        # The operation contract above selects and validates the keyword set,
+        # including the channel-specific fields of a scoped handler.
+        service_fields: dict[str, Any] = {} if key is None else {key: service_argument}
+        if operation == "initiative_feedback":
+            service_fields["feedback"] = call.arguments["feedback"]
+        if call.arguments.get("prior_work_id") is not None:
+            service_fields["prior_work_id"] = call.arguments["prior_work_id"]
+        service_fields.update({name: call.arguments[name] for name in self.optional_arguments(operation) if name in call.arguments})
         try:
             result = search_result if search_result is not None else self._service.execute(
-                "independent_digital" if slot is not None else operation, turn, request_key=thread_id,
-                **({} if key is None else {key: service_argument}),
-                **({"feedback": call.arguments["feedback"]} if operation == "initiative_feedback" else {}),
-                **({"prior_work_id": call.arguments["prior_work_id"]} if call.arguments.get("prior_work_id") is not None else {}),
-                **{name: call.arguments[name] for name in self.optional_arguments(operation) if name in call.arguments},
+                "independent_digital" if slot is not None else operation, turn, request_key=thread_id, **service_fields,
             )
         except WatchSourceUnavailable:
             if operation != "schedule_digital":

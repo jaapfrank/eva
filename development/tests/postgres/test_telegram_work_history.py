@@ -29,7 +29,9 @@ def _results(engine, label, messages, *, failed=False):
                 from tests.postgres.test_delegated_delivery_store import _release, _usage
                 claimed = store.claim_next(worker_id="worker:test", release=_release(task),
                                            now=NOW + timedelta(seconds=7))
+                assert claimed is not None
                 started = store.start_call(claimed, now=NOW + timedelta(seconds=8))
+                assert started is not None
                 store.record_failure(started, usage=_usage(), error_code="internal_error",
                                      error_fingerprint="ab"*32, ambiguous=True, now=NOW + timedelta(seconds=9))
             else:
@@ -45,7 +47,9 @@ def _results(engine, label, messages, *, failed=False):
                                                     principal_binding_id=auth["principal_binding_id"])
 
     now = NOW + timedelta(seconds=22)
-    service = DelegatedWorkOwnerService(store, **auth, clock=lambda: now, private_bridge_principal_loader=bridge)
+    service = DelegatedWorkOwnerService(
+        store, owner_principal_id=auth["owner_principal_id"], principal_binding_id=auth["principal_binding_id"],
+        clock=lambda: now, private_bridge_principal_loader=bridge)
     runtime = SimpleNamespace(_delegated_work_owner_service=service, _telegram_principal_bindings_loader=lambda: bindings[0])
     request = replace(turn, message_id="telegram:42:101", occurred_at=utc(now), text="En het eerste resultaat?")
     return runtime, service, request, journal, bindings, ids
