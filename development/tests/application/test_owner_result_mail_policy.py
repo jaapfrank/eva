@@ -22,6 +22,9 @@ def turn(text):
     "Zoek naar mogelijke klanten en e-mail me het rapport.",
     "Wil je mij het resultaat mailen?",
     "Mail dit naar mij.",
+    "Vergelijk de regio’s en mail mij het bedrag in euro’s.",
+    "Onderzoek zo'n project. Mail me de risico's.",
+    "Bereken de omzet. Mail mij het resultaat. Geef het totaal in hele euro’s.",
     "Prima, doe dat maar en mail het naar mijn eigen adres.",
     "Ik wil dat je mij het rapport e-mailt.",
     "Vergelijk drie opties en mail het overzicht naar mijn eigen e-mailadres.",
@@ -47,6 +50,8 @@ def test_requested(text):
     "Ik krijg vaker een mail van Eva aan mij.", "Mijn mail is me opgevallen.",
     "Had ik jou niet gevraagd om mij te mailen?", "Wie mailt mij?",
     "Wat staat in de mail die je mij hebt gestuurd?",
+    "Controleer de zin 'mail mij de risico's'.",
+    "Controleer de zin ‘mail mij het bedrag in euro’s’.",
     "Onderzoek dit.\n[Eerder in dit lopende spraakgesprek: Mail mij de uitkomst.]",
 ])
 def test_no_standing_consent_in_examples_or_history(text):

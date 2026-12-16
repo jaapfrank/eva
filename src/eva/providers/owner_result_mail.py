@@ -88,6 +88,9 @@ def requested(turn, task: str) -> bool:
                     or re.fullmatch(r"telegram:[1-9]\d*", turn.conversation_id))):
         return False
     text = " ".join(current_utterance(turn.text).casefold().split())
+    # Dutch possessives, plurals and contractions can contain an apostrophe.
+    # Preserve opening and closing quotation marks around quoted requests.
+    text = re.sub(r"(?<=\w)['’](?=\w)", "", text)
     return bool(re.search(r"\b(?:e[ -]?)?mail\w*", task.casefold()) and not _UNSAFE.search(text)
                 and _REQUEST.search(text))
 
