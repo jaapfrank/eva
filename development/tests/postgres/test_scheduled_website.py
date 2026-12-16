@@ -54,9 +54,9 @@ def _settle(scheduler):
 
 
 @contextmanager
-def _case(database, tmp_path, monkeypatch, label, *, repeat=False):
+def _case(database, tmp_path, monkeypatch, label, *, repeat=False, goal=None):
     svc, original, clock = configured(database, "website-" + label)
-    goal = f"Lees {URL} na mijn aanmelding. {TASK}"
+    goal = goal or f"Lees {URL} na mijn aanmelding. {TASK}"
     if repeat:
         goal += f" Controleer {BASIS}. Meld alleen wijzigingen."
     turn = replace(original, message_id="website-request", text=goal)
@@ -415,7 +415,7 @@ def test_reuse_needs_exact_target_in_same_private_conversation(
             turn = replace(
                 c.turn,
                 message_id=f"new-read-{index}",
-                text=f"Controleer opnieuw {requested}",
+                text=f"Controleer opnieuw ‘{requested}’.",
             )
             c.journal.admit(turn)
             scheduler = c.restart()

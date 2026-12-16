@@ -37,6 +37,8 @@ flowchart TD
 
 Met Eva Pocket kun je op je telefoon een privégesprek voeren. Op het [gezinsbord](src/eva/adapters/api/wall_family_board.js) deel je bijvoorbeeld een kalender of boodschappenlijst. Een privéafspraak heeft een eigen publiek. [MemoryAudience](src/eva/application/memory_audience.py) beschrijft voor wie informatie bestemd is. De [persoonskoppeling](src/eva/bootstrap/person_directory_bridge.py) verbindt iemands identiteit met de gebruikte kanalen.
 
+Je kunt ook kiezen hoe Eva met je praat. In privétekst via Telegram of het dashboard houdt ze de [ingestelde stijl](src/eva/adapters/model/private_contact.py) vast tijdens het gesprek, na een zoekopdracht en als ze op achtergrondwerk terugkomt. De instelling *droog en gevat* geeft haar ruimte voor een licht sarcastische opmerking over de situatie. Bij tegenslag of een misverstand krijgt luisteren of herstellen voorrang. De [gesprekstests](development/tests/model/test_private_contact_payload.py) controleren welke aanwijzingen het model daadwerkelijk ontvangt.
+
 Eva bewaart twee soorten informatie die elk een andere vraag beantwoorden.
 
 | Vraag | Waar Eva kijkt |
@@ -69,6 +71,14 @@ Heeft de bron een aanmelding nodig, dan kan Eva de [resterende opdracht bewaren]
 Vraag Eva in een privégesprek om de pagina te lezen of veranderingen te volgen. Geef het vaste HTTPS-adres van de doelpagina. Op de computer waar Eva draait verschijnt zo nodig **Eva · koppelen**. Controleer het adres, kies **Sta aanmelden toe** en log rechtstreeks bij de website in. Ga terug naar het eerste tabblad en kies **Geef terug aan Eva**. Het venster is maximaal tien minuten beschikbaar. [De planner](src/eva/adapters/postgres/scheduled_website.py) controleert de toegang met en zonder aanmelding en levert het resultaat in het oorspronkelijke gesprek af. Bij een volgende vraag in dat gesprek kan Eva dezelfde sessie hergebruiken als je hetzelfde volledige adres opgeeft.
 
 Deze leesroute werkt op Linux of WSLg met een lokaal scherm, Playwright voor Python en Chromium met sandbox. Stel `EVA_WEBSITE_PYTHON` zo nodig in op de geïsoleerde Python-interpreter met Playwright. Een eerste meting bij doorlopende bewaking blijft stil. De vergelijking gebruikt het eerste zichtbare tekstfragment van maximaal 6.000 UTF-8-bytes. Wisselende tekst zoals een teller kan dus ook een melding geven. Sommige websites weigeren geautomatiseerde browsers, hebben alleen dynamische adressen of vereisen een aparte API-client. Deze route geeft Eva geen eigen OAuth-tokens en voert geen wijzigingen op de site uit.
+
+### Een veld op een website wijzigen
+
+Als eigenaar kun je in een privébericht via Telegram of het dashboard vragen om een wijziging. Geef het vaste adres, het veld en de gewenste waarde samen op. Bijvoorbeeld ‘Wijzig op https://voorbeeld.example/ontwerp de projectnaam in Herfstfeest en sla op.’
+
+Eva zoekt het veld zelf in het [formulier](src/eva/operations/website_forms.py). Op de computer van Eva zie je de pagina, het opslagadres en de oude en nieuwe waarde. Kies **Eenmalig opslaan** als die kloppen. Eva haalt het formulier opnieuw op, controleert of er intussen iets is veranderd en slaat zelf op. Daarna opent ze de pagina opnieuw om de uitkomst te controleren. Stond het veld al goed, dan blijft de site ongemoeid. Een [vastgelegde verzendpoging](src/eva/operations/website_session.py) voorkomt dat een herstart dezelfde opdracht opnieuw verstuurt.
+
+Deze functie ondersteunt per opdracht één tekstveld, tekstvak, keuze of vinkje op een afgeschermde pagina met een standaard HTML-formulier. Het formulier moet via POST op dezelfde website opslaan en één herkenbare opslagknop hebben. Sites die alleen met JavaScript opslaan, herhaalde wijzigingen, accountbeheer, betalingen, publicatie, verzending en verwijderen vallen buiten deze functie. De [browserproeven](development/tests/operations/test_website_forms.py) gebruiken een lokale HTTPS-testsite.
 
 Een [`SKILL.md`-pakket](src/eva/application/skill_packages.py) beschrijft een herbruikbare werkwijze. Eva controleert het pakket en geeft het door aan de [bestaande uitvoerder](src/eva/application/skill_package_execution.py). De rechten van de opdracht blijven gelden.
 

@@ -116,7 +116,8 @@ class ScheduledOwnerWork:
         if not isinstance(request_key, str) or not 1 <= len(request_key) <= 2048:
             raise ValueError("schedule request key is invalid")
         key = "work_id" if resume else "task"
-        if (not isinstance(request, dict) or not {key} <= set(request) <= {key, "run_at", "after_work_id", "after_schedule_id", "repeat_minutes", "watch", "after_login", "website_url"}
+        if (not isinstance(request, dict) or not {key} <= set(request) <= {key, "run_at", "after_work_id", "after_schedule_id", "repeat_minutes", "watch", "after_login", "website_url", "website_action"}
+                or ("website_action" in request and "website_url" not in request)
                 or not isinstance(request[key], str) or not request[key].strip()
                 or len(request[key].encode()) > (240 if resume else 8192)):
             raise ValueError("scheduled work requires its task or work ID and exact UTC time")
@@ -165,12 +166,14 @@ class ScheduledOwnerWork:
             data["audience_context"] = self.audience_adapter.request_context(turn, request, resume)
         if site:
             data["website_url"] = request["website_url"]
+            if "website_action" in request:
+                data["website_action"] = request["website_action"]
             if repeat:
                 data["watch"] = {"action_name": "website_read", "pointer": ""}
             existing = self._save_schedule(thread_id, data, due, explicit=False)
             if existing is not None:
                 return existing
-            data["website"] = website.bind(self, turn, request["website_url"])
+            data["website"] = website.bind(self, turn, request["website_url"], request.get("website_action"))
             if repeat:
                 data["watch_pin"] = {**data["watch"], "sha256": login.UNMEASURED,
                                      "binding_sha256": canonical_sha256(data["website"])}
@@ -351,10 +354,7 @@ class ScheduledOwnerWork:
         if "login" in request:
             task += login.instructions(request)
         if "website" in request:
-            # The first measurement was handled silently by _check_watch.
-            # Only a verified change can ever reach a recurring work item here.
-            phase = ("De beginstand is al opgeslagen. Meld nu het gevraagde resultaat van de wijziging."
-                     if "watch" in request else "Beantwoord nu de eenmalige vraag.")
+            phase = website.instructions(request)
             return request["task"] + "\n" + phase + " " + website.session.MARKER
         if "watch" in request:
             task += watch.instructions(request["watch"], request["watch_pin"])
@@ -413,6 +413,8 @@ class ScheduledOwnerWork:
             dependency = login.dependency(self, request)
         if row.phase == "scheduled" and "website" in request and row.revision == 1:
             dependency = {"state": "waiting", "website_login": "pending"}
+            if "website_action" in request:
+                dependency["website_action"] = "local_confirmation_required"
         dependency.pop("result", None)
         block_reason = None
         if row.phase == "blocked":
@@ -507,8 +509,9 @@ class ScheduledOwnerWork:
             if row is None:
                 return {"status": "not_found"}
             if row.phase in {"scheduled", "launching"}:
-                website.stop(self, row, self._request(conn, row.thread_id))
-                if row.operation_id is not None and self._request(conn, row.thread_id).get("repeat_minutes"):
+                request = self._request(conn, row.thread_id)
+                website.stop(self, row, request)
+                if row.operation_id is not None and request.get("repeat_minutes"):
                     # Stop a pending iteration under the same scheduler lock.
                     # If interrupted here its stopped state blocks any successor.
                     try:
@@ -521,6 +524,7 @@ class ScheduledOwnerWork:
                     phase="cancelled", status="completed", event_type="WORK_SCHEDULE_CANCELLED",
                     occurred_at=self.service.now(), data={"reason": "owner_cancelled"})
                 return {"status": "cancelled", "schedule_id": schedule_id,
+                        **({"in_flight_effects_may_complete": True} if "website_action" in request else {}),
                         **({"work_id": row.operation_id, "in_flight_effects_may_complete": True}
                            if row.operation_id is not None else {})}
             work_id = row.operation_id if row.phase == "dispatched" else None
@@ -869,7 +873,7 @@ class ScheduledOwnerWork:
 
     def _check_watch(self, original, request, baseline):
         # The previous transaction checked authority and the previous job. No
-        # transaction or schedule lock is held during the read-only connector.
+        # transaction or schedule lock is held while a browser awaits the owner.
         site = "website" in request
         check = None
         if site:
@@ -900,10 +904,10 @@ class ScheduledOwnerWork:
             now = self.service.now()
             if site:
                 if check == "blocked" or (observed is not None and not website.confirm(self, row, request)):
-                    return self._block_dependency(conn, row, website.BLOCKED)
+                    return self._block_dependency(conn, row, website.block_reason(request))
                 if "watch" not in request:
                     if observed is None:
-                        return self._block_dependency(conn, row, website.BLOCKED)
+                        return self._block_dependency(conn, row, website.block_reason(request))
                     self._reserve(conn, row, request, dependency, now)
                     return None
             status = "unavailable" if observed is None else "unchanged" if observed == baseline else "changed"
@@ -993,7 +997,7 @@ class ScheduledOwnerWork:
             reserved = watch.current_event(conn, self.scope, row, "SCHEDULED_WORK_LAUNCH_RESERVED")
             if "website" in request and (website.status(self, request)["state"] != "none"
                     or not website.confirm(self, row, request, launching=True)):
-                return self._block_dependency(conn, row, website.BLOCKED)
+                return self._block_dependency(conn, row, website.block_reason(request))
             if "login" in request and login.dependency(self, request)["state"] != "none":
                 return self._block_dependency(conn, row, login.BLOCKED)
             if "watch" in request:
@@ -1030,8 +1034,9 @@ class ScheduledOwnerWork:
                         or not isinstance(work_view, dict)
                         or not isinstance(work_view.get("work_id"), str) or not work_view["work_id"]):
                     guidance = result.get("guidance") if isinstance(result, dict) else None
-                    reason = (guidance.strip() if isinstance(guidance, str) and guidance.strip()
-                              else "De geplande opdracht kon niet veilig worden gestart.")
+                    reason = website.report_failure(request, guidance.strip()
+                        if isinstance(guidance, str) and guidance.strip()
+                        else "De geplande opdracht kon niet veilig worden gestart.")
                     transition_timeline_thread(conn, self.scope, thread_id=thread_id,
                         expected_revision=row.revision, checkpoint_id=thread_id + ":blocked",
                         phase="blocked", status="needs_help", event_type="SCHEDULED_WORK_BLOCKED",
@@ -1055,6 +1060,7 @@ class ScheduledOwnerWork:
                           if isinstance(error, DelegatedWorkNotResumable) else
                           "Deze taak is niet meer beschikbaar voor hervatting."
                           if isinstance(error, DelegatedWorkNotFound) else None)
+                reason = website.report_failure(request, reason)
                 transition_timeline_thread(conn, self.scope, thread_id=thread_id,
                     expected_revision=row.revision, checkpoint_id=thread_id + ":blocked",
                     phase="blocked", status="needs_help", event_type="SCHEDULED_WORK_BLOCKED",

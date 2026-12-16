@@ -211,6 +211,7 @@ jobs:
             development/tests/postgres/test_login_receipt.py \
             development/tests/postgres/test_scheduled_login.py \
             development/tests/postgres/test_scheduled_website.py \
+            development/tests/postgres/test_website_action.py \
             development/tests/postgres/test_scheduled_work_watch.py \
             development/tests/postgres/test_telegram_work_history.py \
             development/tests/postgres/test_delivered_work_conversation_context.py \
@@ -256,6 +257,7 @@ jobs:
             development/tests/operations/test_login_proof.py \
             development/tests/operations/test_login_watch.py \
             development/tests/operations/test_website_browser.py \
+            development/tests/operations/test_website_forms.py \
             development/tests/operations/test_public_field_repair.py \
             development/tests/application/test_skill_package_improvements.py \
             development/tests/application/test_skill_evaluation.py \

@@ -1,7 +1,6 @@
 """Private, explicitly approved website reads for the existing work scheduler."""
 from __future__ import annotations
 
-import re
 import secrets
 import time
 
@@ -10,19 +9,48 @@ from eva.adapters.postgres.scheduled_login import UnverifiedLogin, key
 from eva.contracts.canonical_json import canonical_sha256
 from eva.data_paths import runtime_data_dir
 from eva.operations import website_session as session
+from eva.operations.website_action import mentions_url, validate_action
 from eva.operations.website_browser import validate_url
 
 BLOCKED = ("Ik kon de afgeschermde pagina niet controleren. Kijk of je op de juiste pagina bent "
            "ingelogd en de site aan Eva hebt teruggegeven. Er is geen vervolgactie uitgevoerd.")
 
 
+def block_reason(request):
+    if "website_action" in request:
+        return ("Ik heb geen bevestiging van de nieuwe waarde. Ik probeer het niet opnieuw, "
+                "zodat je geen dubbele wijziging krijgt. Controleer het veld op de website.")
+    return BLOCKED
+
+
+def report_failure(request, reason):
+    # Reached only after verification, when admission of the reporting job fails.
+    if "website_action" in request:
+        return ("Ik heb de gewenste waarde op de website teruggelezen. Het verslag kon ik "
+                "niet afmaken. Ik laat de wijziging staan.")
+    return reason
+
+
+def instructions(request):
+    if "website_action" in request:
+        return ("De websitecontrole is klaar. Meld wat er bij het opnieuw openen in het veld stond "
+                "en of je het hebt aangepast. Voer de wijziging niet opnieuw uit.")
+    if "watch" in request:
+        return "De beginstand is al opgeslagen. Meld nu het gevraagde resultaat van de wijziging."
+    return "Beantwoord nu de eenmalige vraag."
+
+
 def identity(scheduler, turn, request, resume):
     try:
         if (scheduler.audience_adapter is not None or resume or scheduler.service.digital_profile is None
-                or set(request) - {"task", "website_url", "repeat_minutes"}):
+                or set(request) - {"task", "website_url", "repeat_minutes", "website_action"}):
             raise ValueError
         url = request["website_url"]
         validate_url(url)
+        if "website_action" in request:
+            if "repeat_minutes" in request:
+                raise ValueError
+            validate_action(url, request["website_action"], turn.text)
         if len(url) > 260 or not session.available():
             raise ValueError
         return key(turn, "website:" + url)
@@ -43,15 +71,16 @@ def _site(scheduler, turn, url):
                              str(scheduler.service.principal_binding_id), mandate.configuration_sha256, url])
 
 
-def bind(scheduler, turn, url):
+def bind(scheduler, turn, url, action=None):
     try:
         site = _site(scheduler, turn, url)
         # Reuse an existing approval only when this owner supplied the same target.
-        mention = re.search(r"(?:^|[\s<(])" + re.escape(url) + r"(?=$|[\s>)])", turn.text)
+        mention = mentions_url(turn.text, url)
         previous = session.approved({"site": site})
         reuse = previous if mention else None
         return {"source": session.source_id(turn), "url": url, "site": site,
                 "mandate": scheduler.service.watch_source.authority.configuration_sha256,
+                **({"action": validate_action(url, action, turn.text)} if action is not None else {}),
                 "profile": secrets.token_hex(16), "reuse": reuse, "previous": previous, "expires": int(time.time()) + 600}
     except Exception:
         raise UnverifiedLogin("Website approval unavailable") from None
@@ -72,6 +101,11 @@ def status(scheduler, request):
                 or _site(scheduler, turn, request["website_url"]) != pin["site"]
                 or pin["url"] != request["website_url"]):
             raise ValueError
+        if "action" in pin or "website_action" in request:
+            if ("watch" in request or "repeat_minutes" in request
+                    or pin["action"] != validate_action(pin["url"], request["website_action"], turn.text)):
+                raise ValueError
+            scheduler.service.watch_source.authority.authorize_current(phase="execute", operation_kind="effect")
         journal = PostgresConversationJournal(scheduler.engine, scheduler.service.conversation_scope)
         if journal.committed_reply(turn) is None:
             if time.time() >= pin["expires"]:
@@ -79,7 +113,7 @@ def status(scheduler, request):
             return {"state": "waiting"}
         return {"state": "none"}
     except Exception:
-        return {"state": "blocked", "reason": BLOCKED}
+        return {"state": "blocked", "reason": block_reason(request)}
 
 
 def waiting(scheduler, row, request):

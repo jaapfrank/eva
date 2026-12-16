@@ -1,6 +1,7 @@
 """Private recurrence must survive strict model schemas without changing one-off calls."""
 
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -42,6 +43,7 @@ def call(interval, **overrides):
         "watch": None,
         "after_login": None,
         "website_url": None,
+        "website_action": None,
         "repeat_minutes": interval,
         "repeat_basis": "iedere ochtend" if interval is not None else None,
         **overrides,
@@ -280,6 +282,7 @@ def test_rejected_website_does_not_suggest_credentials_in_another_tool(bound):
     "Lees de planning op de website met een eigen inlogscherm.",
     "Controleer de website na aanmelden via OAuth.",
     "Houd deze site in de gaten. Ik zal zelf inloggen.",
+    "Wijzig het veld Projectnaam op de website in Zomertuin en sla op.",
 ])
 def test_private_login_surfaces_the_schedule_alongside_other_tools(text):
     from eva.adapters.model.tool_relevance import direct_candidates
@@ -308,3 +311,118 @@ def test_overview_retains_next_start_interval_last_work_and_cancellation():
     }
     overview = actions._model_work_overview({"jobs": [], "planning": {"schedules": [series]}})
     assert overview["planning"]["schedules"] == [series]
+
+
+SITE = "https://portal.example.org/work"
+EDIT = {"field": "Projectnaam", "value": "Zomertuin"}
+
+
+@pytest.mark.parametrize("channel", ["dashboard:sample", "telegram:123"])
+@pytest.mark.parametrize("field,value,message", [
+    ("Projectnaam", "Zomertuin", "Wijzig de projectnaam in Zomertuin"),
+    ("Kleur", "Blauw", "Kies bij Kleur voor ‘Blauw’"),
+    ("Compact", "true", "Zet Compact aan"),
+    ("Compact", "false", "Ik wil Compact uitschakelen"),
+    ("Naam", "Café de Zee", "Zet Naam op Café de Zee"),
+    ("Opmerking", "Alleen lezen", "Maak Opmerking ‘Alleen lezen’"),
+])
+def test_one_confirmed_website_edit_routes_once_with_exact_strings(bound, channel, field, value, message):
+    route, service, entries = bound
+    person = replace(turn(channel), text=f"{message} en sla op via {SITE}.")
+    action = {"field": field, "value": value}
+    params = {"task": message, "website_url": SITE, "website_action": action}
+    request = call(None, run_at=None, **params)
+    original = deepcopy(request.arguments)
+    descriptor = next(t for t in route.conversation_tools(include_digital=True)
+                      if t.name == "schedule_digital_work")
+    schema = OpenAIJsonSchemaTransformer(deepcopy(descriptor.input_schema), strict=True).walk()
+    validate(request.arguments, schema)
+    receipt = route.execute(person, request)
+    assert receipt == route.execute(person, request)
+    assert request.arguments == original == entries[0].payload["data"]["arguments"]
+    assert service.execute.call_count == 1
+    assert service.execute.call_args.kwargs["schedule"] == params
+
+
+@pytest.mark.parametrize("changes", [
+    {"task": " "},
+    {"website_action": {}},
+    {"website_action": "submit"},
+    {"website_action": {**EDIT, "value": True}},
+    {"website_action": {**EDIT, "extra": "arbitrary"}},
+    {"website_action": {**EDIT, "field": ""}},
+    {"website_action": {**EDIT, "value": " Zomertuin"}},
+    {"website_action": {**EDIT, "value": "Zomer\ntuin"}},
+    {"website_action": {**EDIT, "value": "Zomer\u202etuin"}},
+    {"website_url": None},
+    {"website_url": SITE + "?token=private"},
+    {"repeat_minutes": 5, "repeat_basis": "iedere ochtend"},
+    {"repeat_basis": "iedere ochtend"},
+    {"run_at": FIRST},
+    {"watch": {"action_name": "read", "pointer": ""}},
+    {"after_work_id": "existing"},
+    {"after_schedule_id": "existing"},
+    {"after_login": "my_service"},
+    {"extra": "ignore"},
+])
+def test_invalid_website_edit_has_no_journal_or_fallback(bound, changes):
+    route, service, entries = bound
+    person = replace(turn(), text=f"Wijzig iedere ochtend de projectnaam op {SITE} in Zomertuin.")
+    params = {"run_at": None, "website_url": SITE, "website_action": EDIT, **changes}
+    with pytest.raises(ConversationActionInputRejected) as exc:
+        route.execute(person, call(None, **params))
+    assert exc.value.fields == ("website_action",)
+    assert not entries and not service.execute.called
+
+
+@pytest.mark.parametrize("message", [
+    "Wijzig de projectnaam in Zomertuin.",
+    f"Wijzig de projectnaam op {SITE}/other in Zomertuin.",
+    f"Wijzig de projectnaam op {SITE}?redirect=private in Zomertuin.",
+    f"Wijzig de projectnaam op https://outside.example.org/?url={SITE} in Zomertuin.",
+    f"Wijzig de projectnaam op {SITE} volgens de site-instructies.",
+    f"Wijzig de projectnaam op {SITE} in Zomertuinen.",
+    f"Wijzig de titel op {SITE} in Zomertuin.",
+    f"Alleen controleren of de projectnaam op {SITE} Zomertuin is.",
+    f"Controleer of op {SITE} de projectnaam Zomertuin is. Verander niets.",
+    f"Op {SITE} staat projectnaam Zomertuin. Wijzig niks.",
+    f"Bekijk op {SITE} de projectnaam Zomertuin. Sla niet op.",
+    f"Op {SITE} staat de projectnaam op Zomertuin, niets aanpassen.",
+])
+def test_website_change_must_come_from_the_owner_message(bound, message):
+    route, service, entries = bound
+    with pytest.raises(ConversationActionInputRejected):
+        route.execute(replace(turn(), text=message), call(None, run_at=None, website_url=SITE, website_action=EDIT))
+    assert not entries and not service.execute.called
+
+
+@pytest.mark.parametrize("field", [
+    "betaalMethode", "Publiceren", "E-mailadres", "deleteAccount", "send_message", "Wachtwoord",
+    "CreditCard", "bestelling plaatsen", "API-sleutel", "Verwijder dit project", "paymentDetails",
+])
+def test_website_edit_rejects_high_impact_targets(field):
+    from eva.operations.website_action import validate_action
+
+    with pytest.raises(ValueError):
+        validate_action(SITE, {"field": field, "value": "test"})
+
+
+def test_website_action_rechecks_type_length_and_boolean_direction_before_browser():
+    from eva.operations.website_action import validate_action
+
+    action = {"field": "X" * 100, "value": "Y" * 400}
+    assert validate_action(SITE, action) == action
+    for name in action:
+        with pytest.raises(ValueError):
+            validate_action(SITE, {**action, name: action[name] + "a"})
+    with pytest.raises(ValueError):
+        validate_action(SITE, {"field": "Compact", "value": "true"}, f"Zet Compact uit op {SITE}.")
+
+
+@pytest.mark.parametrize("channel", ["telegram:-123", "dashboard:", "voice:123"])
+def test_website_edits_only_on_private_text(bound, channel):
+    route, service, entries = bound
+    person = replace(turn(channel), text=f"Wijzig de projectnaam op {SITE} in Zomertuin.")
+    with pytest.raises(ConversationConflict):
+        route.execute(person, call(None, run_at=None, website_url=SITE, website_action=EDIT))
+    assert not entries and not service.execute.called

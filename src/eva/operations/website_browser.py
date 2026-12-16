@@ -17,10 +17,15 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from importlib import util
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 _ERROR = "Toegang tot de gevraagde webpagina kon niet worden bevestigd."
+
+
+class SessionExpired(ValueError):
+    """Only before the first approval, when the requested page demands another sign-in."""
 
 
 def _require(ok):
@@ -244,11 +249,18 @@ def _oauth_redirect(request):
     return False
 
 
-def _read(context, url, deadline, *, anonymous):
+def _read(context, url, deadline, *, anonymous, form=False, allow_expired=False):
     page = context.new_page()
+    if form:
+        # Attach before the first navigation. Untrusted scripts, onload
+        # handlers and autosave scripts cannot act in a form-edit tab.
+        session = context.new_cdp_session(page)
+        session.send("Emulation.setScriptExecutionDisabled", {"value": True})
     page.set_default_timeout(min(16000, _remaining(deadline)))
     response = page.goto(url, wait_until="domcontentloaded")
     _require(response is not None)
+    if form and allow_expired and not anonymous and response.status in (401, 403) and response.url == url:
+        raise SessionExpired(_ERROR)
     if anonymous and response.status in (401, 403):
         _require(response.url == url)
         return
@@ -260,6 +272,8 @@ def _read(context, url, deadline, *, anonymous):
         /verify you are human|bevestig dat u een mens bent/i.test(document.body.innerText.slice(0,1200))"""))
     current = _https(page.url)
     login = page.evaluate(_LOGIN)
+    if form and allow_expired and not anonymous and login:
+        raise SessionExpired(_ERROR)
     if anonymous:
         # A redirect alone, a site-wide sign-in link or a public HTTP 200
         # are not enough to conclude that the requested page is private.
@@ -273,6 +287,8 @@ def _read(context, url, deadline, *, anonymous):
     ))
     _require(page.url == url and response.url == url and not response.request.redirected_from)
     _require(not re.search(r"(?i)(verify you are human|captcha|attention required)", page.title()))
+    if form:
+        return page
     text = _clean(page.evaluate(_TEXT))
     _require(page.url == url and not page.evaluate(_LOGIN))
     page.close()
@@ -323,7 +339,27 @@ def _clear(context):
     _require(context.pages == [blank])
 
 
-def _session(engine, profile, url, interactive, deadline):
+def _sibling(name):
+    if __package__:
+        from eva.operations import website_action, website_forms
+
+        return {"website_action": website_action, "website_forms": website_forms}[name]
+    # The worker is invoked as an isolated script. Do not put its working
+    # directory, a Chromium profile, or the rest of the application on sys.path.
+    if name not in {"website_forms", "website_action"}:
+        raise ValueError(_ERROR)
+    source = Path(__file__).with_name(name + ".py")
+    spec = util.spec_from_file_location(name, source)
+    if spec is None or spec.loader is None:
+        raise ValueError(_ERROR)
+    module = util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _session(engine, profile, url, interactive, deadline, *, action=None, authorize=None):
+    if action is not None:
+        _sibling("website_action").validate_action(url, action)
     with _guard() as proxy:
         options = _options(proxy)
         with engine.chromium.launch_persistent_context("", headless=True,
@@ -335,7 +371,7 @@ def _session(engine, profile, url, interactive, deadline):
             _start_profile(profile)
         else:
             options["args"].append("--restore-last-session")
-        with engine.chromium.launch_persistent_context(str(profile), headless=not interactive,
+        with engine.chromium.launch_persistent_context(str(profile), headless=not interactive and action is None,
                 timeout=min(16000, _remaining(deadline)), **options) as context:
             _clear(context)
             if interactive:
@@ -347,13 +383,20 @@ def _session(engine, profile, url, interactive, deadline):
                 _clear(context)
                 context.unroute("**/*", allow_login)
             context.route("**/*", _route)
-            text = _read(context, url, deadline, anonymous=False)
+            if action is None:
+                text = _read(context, url, deadline, anonymous=False)
+            else:
+                text = _sibling("website_forms").apply(
+                    context, url, action, deadline, rules=_sibling("website_action"), validate_url=validate_url,
+                    click=_await_click, remaining=_remaining, open_page=_read, authorize=authorize,
+                )
             _clear(context)
             _remaining(deadline)
             return text
 
 
-def run_browser(profile: Path, url: str, *, interactive: bool, timeout: int) -> str:
+def run_browser(profile: Path, url: str, *, interactive: bool, timeout: int,
+                action: dict | None = None, authorize=None) -> str:
     """Open one isolated site profile. The caller owns the lock and hard process deadline."""
     try:
         validate_url(url)
@@ -367,26 +410,42 @@ def run_browser(profile: Path, url: str, *, interactive: bool, timeout: int) -> 
         else:
             _require((profile / "Default").is_dir() and not (profile / "Default").is_symlink())
         _require(profile.stat().st_uid == os.getuid() and profile.stat().st_mode & 0o077 == 0)
-        if interactive and not os.getenv("DISPLAY") and Path("/mnt/wslg/.X11-unix/X0").is_socket():
+        if (interactive or action is not None) and not os.getenv("DISPLAY") and Path("/mnt/wslg/.X11-unix/X0").is_socket():
             os.environ["DISPLAY"] = ":0"
         from importlib import import_module
 
         deadline = time.monotonic() + timeout
         with import_module("playwright.sync_api").sync_playwright() as engine:
-            text = _session(engine, profile, url, interactive, deadline)
+            text = _session(engine, profile, url, interactive, deadline, action=action, authorize=authorize)
             if isinstance(text, str) and text:
                 return text
             raise ValueError
+    except SessionExpired:
+        raise
     except Exception:  # noqa: BLE001 - Chromium errors may contain private page contents
         raise ValueError(_ERROR) from None
+
+
+def _permit(fd):
+    with socket.socket(fileno=fd) as peer:
+        peer.settimeout(8)
+        peer.sendall(b"?")
+        return peer.recv(1) == b"+"
 
 
 def _main():
     os.umask(0o077)
     try:
         req = json.loads(sys.stdin.buffer.read(8192))
-        text = run_browser(Path(req["profile"]), req["url"], interactive=req["interactive"], timeout=req["timeout"])
+        action = req.get("action")
+        if action is not None:
+            _require(type(req["approval_fd"]) is int and req["approval_fd"] > 2)
+            os.set_inheritable(req["approval_fd"], False)
+        text = run_browser(Path(req["profile"]), req["url"], interactive=req["interactive"], timeout=req["timeout"],
+                           action=action, authorize=lambda: _permit(req["approval_fd"]))
         print(json.dumps({"ok": True, "text": text}))
+    except SessionExpired:
+        print('{"ok":false,"expired":true}')
     except Exception:  # noqa: BLE001 - the isolated worker emits only a boolean on failure
         print('{"ok":false}')
 

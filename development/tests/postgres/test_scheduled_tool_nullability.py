@@ -29,9 +29,9 @@ def strict_arguments(schedule):
                       if t.name == "schedule_digital_work")
     schema = OpenAIJsonSchemaTransformer(deepcopy(descriptor.input_schema), strict=True).walk()
     assert set(schema["properties"]["schedule"]["required"]) == {
-        "task", "run_at", "after_work_id", "after_schedule_id", "repeat_minutes", "repeat_basis", "watch", "after_login", "website_url"}
+        "task", "run_at", "after_work_id", "after_schedule_id", "repeat_minutes", "repeat_basis", "watch", "after_login", "website_url", "website_action"}
     arguments = {"schedule": {"repeat_minutes": None, "repeat_basis": None, "watch": None, "after_login": None,
-                              "website_url": None, **schedule}}
+                              "website_url": None, "website_action": None, **schedule}}
     validate(arguments, schema)
     return arguments
 
