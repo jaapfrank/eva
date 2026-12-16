@@ -82,6 +82,28 @@ def test_failed_source_is_not_forgotten_by_unrelated_success(reason, nested):
     assert skill_gap([failed]) == SkillGap("public_source_unverified", False)
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_one_confirmed_failed_public_setup_may_be_corrected_at_the_same_endpoint(nested):
+    params = {"url": "https://warehouse.example.org/current", "query": QUERY, "expect_keys": ["missing"]}
+    failure = {"ok": False, "status": "invalid_public_connection"}
+    first = read("init", "connect_public", failure, params=params, nested=nested)
+    params = dict(params, expect_keys=["a"])
+    second = read("next", "connect_public", FRESH, params=params, nested=nested)
+    assert skill_gap([first]) == SkillGap("public_connection_retry", True)
+    assert skill_followup_allowed([first], second.call, recovering=True)
+    assert skill_gap([first, second]) is None
+    for changes in ({"url": "https://other.example.org/current"}, {"query": {"symbol": "XYZ"}}):
+        wrong = read("changed", "connect_public", FRESH, params={**params, **changes}, nested=nested)
+        assert not skill_followup_allowed([first], wrong.call)
+        assert not completed_tool_evidence([first, wrong])
+    failed = read("again", "connect_public", failure, params=params, nested=nested)
+    assert not skill_followup_allowed([first, failed], second.call)
+    assert not skill_followup_allowed([first], read("ordinary", "request", FRESH, nested=nested).call)
+    for reason in ("needs_credentials", "service_id_in_use", "public_access_denied"):
+        denied = read("no", "connect_public", dict(failure, status=reason), params=params, nested=nested)
+        assert not skill_followup_allowed([denied], second.call)
+
+
 def test_repaired_proof_and_field_values_must_be_current():
     broken = read("lost", "request", CHANGED, nested=True)
     ok = read("fix", "repair_public", FRESH, nested=True, params=FIX)

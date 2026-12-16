@@ -88,6 +88,11 @@ DEVELOPMENT_GUIDANCE = (
 
 def recovery_guidance(reason: str) -> str:
     """Return host-owned diagnostics only. Never copy a tool response into instructions."""
+    if reason == "public_connection_retry":
+        return ("De eerste openbare koppeling gaf geen geldige meting. Controleer de gedocumenteerde velden. "
+                "Probeer connect_public één keer opnieuw met dezelfde service_id, URL en query. Corrigeer "
+                "alleen zo nodig expect_keys. Gebruik uitsluitend de nieuwe geverifieerde meting en voltooi "
+                "daarmee de oorspronkelijke opdracht, inclusief gevraagde bewaking.")
     if reason == "public_schema_changed":
         return ("De openbare bron heeft een andere veldindeling. Reken niet met eerdere of geschatte waarden. "
                 "Bij een door de gebruiker of documentatie bevestigde hernoeming met dezelfde betekenis en "

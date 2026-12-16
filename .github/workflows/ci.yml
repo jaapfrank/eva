@@ -206,6 +206,8 @@ jobs:
           EVA2_IN002_TEST_ADMIN_DSN="$EVA2_TEST_POSTGRES_DSN" .venv-ci/bin/python -m pytest -q \
             development/tests/postgres/test_scheduled_tool_nullability.py \
             development/tests/postgres/test_work_watch_source.py \
+            development/tests/postgres/test_registered_watch.py \
+            development/tests/postgres/test_connected_watch.py \
             development/tests/postgres/test_scheduled_work_watch.py \
             development/tests/postgres/test_telegram_work_history.py \
             development/tests/postgres/test_delivered_work_conversation_context.py \
@@ -247,6 +249,7 @@ jobs:
             development/tests/application/test_skill_source_recovery.py \
             development/tests/application/test_skill_repair_guard.py \
             development/tests/operations/test_vault_public.py \
+            development/tests/operations/test_public_watch.py \
             development/tests/operations/test_public_field_repair.py \
             development/tests/application/test_skill_package_improvements.py \
             development/tests/application/test_skill_evaluation.py \

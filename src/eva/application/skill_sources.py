@@ -157,6 +157,8 @@ class PublicReads:
     def __init__(self):
         self.missing = {}
         self.current = {}
+        self.retry_url = {}
+        self.attempted = set()
         self.invalid = False
 
     def observe(self, request, receipt):
@@ -170,11 +172,33 @@ class PublicReads:
             return
         result = _trusted_result(receipt, connector, spec)
         data = _verified_data(result, key[1])
+        if key in self.retry_url:
+            permitted = self.permits(request)
+            self.retry_url.pop(key)
+            if not permitted:
+                self.invalid = True
+                return
+            if data:
+                self.current[key] = data
+                self.missing.pop(key, None)
+                return
         if data and (key not in self.missing or self.permits(request)):
             self.current[key] = data
             self.missing.pop(key, None)
             return
         status = (result or {}).get("status")
+        # The host explicitly rejected an initial public GET. Allow the model
+        # one correction on this exact endpoint, never a new service or a
+        # credentialed request. Missing evidence or uncertain effects stay closed.
+        if (result and status == "invalid_public_connection" and result.get("ok") is False
+                and _operation(args) == "connect_public" and key not in self.attempted
+                and key not in self.current and not self.missing
+                and result.get("retry_safe") is not False and not result.get("interrupted")):
+            params = _json(args["params_json"])
+            url = params.get("url") if isinstance(params, dict) else None
+            if isinstance(url, str) and url.startswith("https://"):
+                self.attempted.add(key)
+                self.retry_url[key] = url
         if result and status == "public_schema_changed" and result.get("service_id") == key[1]:
             version = result.get("source_version")
             if isinstance(version, str) and re.fullmatch(r"[a-f0-9]{20}", version):
@@ -186,6 +210,8 @@ class PublicReads:
         self.current.pop(key, None)
 
     def gap(self):
+        if not self.invalid and self.retry_url and self.retry_url.keys() == self.missing.keys():
+            return SkillGap("public_connection_retry", True)
         if self.invalid or (self.missing and not all(self.missing.values())):
             return SkillGap("public_source_unverified", False)
         if self.missing:
@@ -204,6 +230,10 @@ class PublicReads:
             key = _public_key(args, connector)
             version = self.missing.get(key)
             params = _json(args.get("params_json"))
+            if key in self.retry_url:
+                return bool(_operation(args) == "connect_public" and isinstance(params, dict)
+                            and set(params) <= {"url", "query", "expect_keys"}
+                            and params.get("url") == self.retry_url[key])
             return bool(version and _operation(args) == "repair_public"
                         and isinstance(params, dict) and params.get("source_version") == version)
         if name != _BUILD or args.get("action") not in ("run", "create_or_update") or not self.current:

@@ -95,8 +95,12 @@ _DESCRIPTIONS = {
         "Alleen als de eigenaar in een privégesprek via dashboard of Telegram uitdrukkelijk herhaling vraagt, "
         "gebruik je een vast interval van 1 t/m 43200 hele minuten. Bij herhaling zijn run_at en task verplicht "
         "en beide voorgangers null. Een vast interval volgt geen klokwissels. Vraag door als dat verschil telt. "
-        "Bij een doorlopende opdracht op verandering lees je de bron nu één keer met een aangeboden "
-        "alleen-lezen MCP-actie met expliciete bron (ook service_id indien van toepassing) en geef je watch met die actienaam en het relevante stabiele veld. "
+        "Bij doorlopende bewaking zoek en test je zelf eerst de bron in deze beurt. Gebruik een directe "
+        "MCP-lezing of een geverifieerde read via use_connector_tool met expliciete bron. Voor openbare JSON "
+        "gebruik je use_vault_service met list_public en daarna request, of maak bij ontbreken zelf een "
+        "koppeling met connect_public op basis van het gedocumenteerde HTTPS-adres en de benodigde velden. "
+        "connect_public test meteen. Plan bij succes direct met watch.action_name=use_vault_service en "
+        "pointer=/data/<veld>. Gebruik bij andere lezingen de aangeroepen actienaam en het stabiele veld. "
         "Beschrijf bron, beoogde verandering en gewenste actie zelfstandig in task. Ongewijzigd blijft "
         "stil. Benoem het controle-interval. Bij ontbrekende bron meld je wat nog nodig is, claim geen "
         "bewaking en plan niet stilzwijgend een serie volledige taken. Anders is watch null. "
@@ -222,7 +226,7 @@ class PostgresDelegatedWorkActions:
                                     "required": ["action_name", "pointer"],
                                     "properties": {
                                         "action_name": {"type": "string", "minLength": 1, "maxLength": 128,
-                                            "description": "Exact name of the direct read tool just used once."},
+                                            "description": "Name of the verified read action, use_connector_tool for a registered read, or use_vault_service for a tested public connection."},
                                         "pointer": {"type": "string", "maxLength": 256,
                                             "description": "RFC 6901 path in the observed JSON to stable content. Empty string for the entire stable observation. Exclude check timestamps."}}},
                                 "repeat_basis": {"type": ["string", "null"], "maxLength": 256,
@@ -683,7 +687,7 @@ class PostgresDelegatedWorkActions:
                 raise
             result = {"status": "unverified_source", "guidance": (
                 "Geen bewaking gestart. Controleer de exacte naam van de leesactie en het veld in de "
-                "uitkomst van deze beurt. Kies een beschikbare, verifieerbare leesbron of vraag gericht "
+                "uitkomst van deze beurt. Zoek en test eerst zelf een geschikte leesbron. Vraag alleen "
                 "naar de ontbrekende bron. Laat watch niet weg om de controle te omzeilen.")}
             output = {"status": "invalid_input", "action_admitted": False, "operation_result": result}
         else:

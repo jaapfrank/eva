@@ -60,6 +60,8 @@ De [3D-browserinterface](src/eva/adapters/api/immersive_stage_html.py) gebruikt 
 
 Met het **Model Context Protocol (MCP)** kan Eva de functies van een [geregistreerde dienst](src/eva/providers/mcp_registration.py) opvragen. Je kunt toegang pauzeren of intrekken. Voor specifieke diensten bestaan ook eigen koppelingen, zoals [AgentMail](src/eva/providers/agentmail.py) en [Home Assistant](src/eva/providers/home_assistant.py). Voor aanmeldgegevens is er een [met AES-256-GCM versleutelde kluis](src/eva/application/home_proprioception.py). Gebruik de daarvoor bestemde invoer buiten het gesprek.
 
+In een privégesprek via Telegram of het dashboard kun je Eva vragen een bron te blijven volgen. Ze kan zelf een [openbare JSON-API zonder inlog](src/eva/operations/mcp_plugins/vault_public.py) aansluiten en testen of een toegestane MCP-leesactie gebruiken. Bij de afgesproken controles vergelijkt de [planner](src/eva/adapters/postgres/work_watch_source.py) het gekozen veld met de laatste geldige meting. Gelijke waarden kosten geen modelaanroep. Na een storing controleert Eva opnieuw op het volgende tijdstip. Bij een verandering start ze de opdracht en leest ze de bron opnieuw. De [integratietest](development/tests/postgres/test_connected_watch.py) laat zien hoe dit na een herstart werkt.
+
 Een [`SKILL.md`-pakket](src/eva/application/skill_packages.py) beschrijft een herbruikbare werkwijze. Eva controleert het pakket en geeft het door aan de [bestaande uitvoerder](src/eva/application/skill_package_execution.py). De rechten van de opdracht blijven gelden.
 
 ### Hoe Eva een ontbrekende vaardigheid leert
