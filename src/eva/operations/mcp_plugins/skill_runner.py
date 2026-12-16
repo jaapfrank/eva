@@ -1,6 +1,11 @@
 """Isolated interpreter shared by trials and fresh skill runs."""
 
-_ISOLATED_CAPABILITY_RUNNER = """
+
+class SkillCalculationError(RuntimeError):
+    """The offline function itself failed on the given input. Carries no values."""
+
+
+_START = """
 import builtins, importlib, json, sys
 try:
     import resource
@@ -30,7 +35,23 @@ ns = {"__builtins__": safe_b}
 exec(compile(init["source_code"], "<eva_capability>", "exec"), ns, ns)
 fn = ns.get("run_capability")
 if not callable(fn): raise ValueError("Definieer `def run_capability(ctx, params):`")
-res = fn(_Ctx(), init.get("params") or {})
+"""
+_CALL = 'res = fn(_Ctx(), init.get("params") or {})'
+_END = """
 if not isinstance(res, dict): raise ValueError("run_capability moet een dict teruggeven")
 sys.stdout.write(json.dumps({"rpc": "result", "data": res}, allow_nan=False) + "\\n"); sys.stdout.flush()
 """
+
+
+# Keep the original stateful/service runner unchanged. Only the pure runner can
+# signal that control reached the calculation and a data-dependent error occurred.
+_ISOLATED_CAPABILITY_RUNNER = _START + _CALL + _END
+_ISOLATED_CALCULATION_RUNNER = _START + """try:
+    """ + _CALL + """
+except (LookupError, ArithmeticError, ValueError, TypeError, AttributeError):
+    sys.stdout.write(json.dumps({"rpc": "calculation_error"}) + "\\n")
+    sys.stdout.flush()
+    raise SystemExit(0) from None
+except Exception:
+    raise SystemExit(1) from None
+""" + _END

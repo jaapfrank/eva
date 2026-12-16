@@ -1,26 +1,14 @@
 """Verify the existing local skill lifecycle, never infer success from a provider's prose."""
 from __future__ import annotations
 
-import hashlib
-import json
-import re
 from dataclasses import dataclass, replace
-from functools import lru_cache
 
-from eva.application.connector_receipts import parse_connector_arguments
-from eva.application.conversation import ConversationConflict
-from eva.contracts.canonical_json import canonical_sha256
+from eva.application.skill_sources import (
+    PublicReads, SkillGap as SkillGap, _BUILD, _HEX, _REPAIR, _VAULT, _fingerprint, _json,
+    _request, _sha, _specs as _specs, _trusted_result,
+)
 
-_BUILD = "build_and_run_capability"
-_REPAIR = "aide2_zelfontwikkeling_en_herstel"
 _EVOLVE = "evolueer_vaardigheid"
-_HEX = re.compile(r"[a-f0-9]{64}")
-
-
-@dataclass(frozen=True)
-class SkillGap:
-    reason: str
-    retry_safe: bool
 
 
 @dataclass(frozen=True)
@@ -29,100 +17,6 @@ class _Pending:
     inputs: str | None
     code: str | None = None
     required_checks: frozenset[str] = frozenset()
-
-
-@lru_cache(maxsize=1)
-def _specs():
-    # Build the same sealed local schemas as the appliance. No connector or account access.
-    from eva.operations.mcp_plugins.catalog import build_appliance_gateway_catalog
-    from eva.providers.mcp_gateway import parse_mcp_gateway_catalog
-
-    return {s.configuration_sha256: s for s in parse_mcp_gateway_catalog(
-        json.dumps(build_appliance_gateway_catalog())) if s.descriptor.name in (_BUILD, _REPAIR)}
-
-
-def _request(call):
-    if call.name in (_BUILD, _REPAIR):
-        return call.name, call.arguments, "", None
-    if call.name != "use_connector_tool":
-        return None
-    token = call.arguments.get("tool_id")
-    if not isinstance(token, str):
-        return None
-    connector, _, digest = token.rpartition(":")
-    if (not re.fullmatch(r"configured-catalog-[a-f0-9]{32}", connector)
-            or not _HEX.fullmatch(digest)):
-        return None
-    spec = _specs().get(digest)
-    if not spec:
-        return None
-    try:
-        _, args = parse_connector_arguments(call)
-    except ConversationConflict:
-        args = {}
-    return spec.descriptor.name, args, connector, spec
-
-
-def _trusted_result(receipt, connector, spec):
-    output = receipt.output
-    if output.get("status") != "verified" or output.get("operation_kind", "invoke") != "invoke":
-        return None
-    result = output.get("result")
-    if not isinstance(result, dict) or result.get("truncated"):
-        return None
-    if spec is not None:
-        token = f"{connector}:{spec.configuration_sha256}"
-        if (receipt.call.arguments.get("tool_id") != token or output.get("tool_id") != token
-                or output.get("connector_id") != connector):
-            return None
-    elif ("proof" in output or "transport" in output or "tool_configuration_sha256" in output
-          or "catalog_sha256" in output or output.get("durable") is True):
-        # Durable direct calls have the same invocation proof as the nested MCP route.
-        spec = _specs().get(str(output.get("tool_configuration_sha256")))
-        if spec is None or spec.descriptor.name != receipt.call.name:
-            return None
-    else:
-        return result  # A direct in-process host receipt has no MCP envelope.
-    proof = output.get("proof")
-    evidence = proof.get("evidence") if isinstance(proof, dict) else None
-    if (output.get("operation_kind") != "invoke" or output.get("external_state_verified") is not False
-            or output.get("catalog_sha256") != spec.execute_catalog_sha256
-            or output.get("tool_configuration_sha256") != spec.configuration_sha256
-            or not isinstance(evidence, dict) or evidence.get("tool_configuration_sha256") != spec.configuration_sha256
-            or evidence.get("source") != "mcp_gateway_invocation_response"
-            or evidence.get("external_state_verified") is not False or evidence.get("observation") != result):
-        return None
-    if output.get("durable") is True and (output.get("transport") != "mcp_gateway"
-            or not _HEX.fullmatch(str(evidence.get("invocation_request_sha256", "")))):
-        return None
-    try:
-        if evidence.get("observation_sha256") == canonical_sha256(result):
-            return result
-    except (TypeError, ValueError, RecursionError):
-        return None
-    return None
-
-
-def _sha(value):
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-
-def _json(raw):
-    from eva.operations.mcp_plugins.skill_evaluation import _unique
-
-    try:
-        return json.loads(raw, object_pairs_hook=_unique)
-    except (ValueError, TypeError, RecursionError):
-        return None
-
-
-def _fingerprint(value):
-    from eva.operations.mcp_plugins.skill_evaluation import _json as encode
-
-    try:
-        return _sha(encode(value))
-    except (ValueError, TypeError, RecursionError):
-        return None
 
 
 def _inputs(args):
@@ -243,6 +137,7 @@ def _evaluate(name, args, result, cid, previous):
 
 
 def _pending(receipts):
+    sources = PublicReads()
     unresolved = {}
     seen = set()
     for receipt in receipts:
@@ -251,6 +146,9 @@ def _pending(receipts):
             continue
         seen.add(receipt.call.call_id)
         name, args, connector, spec = request
+        sources.observe(request, receipt)
+        if name == _VAULT:
+            continue
         if name == _BUILD and args.get("action") in ("list", "inspect", "delete"):
             continue
         if name == _REPAIR and (args.get("actie") != _EVOLVE or args.get("pas_direct_toe") is not True):
@@ -273,15 +171,15 @@ def _pending(receipts):
             unresolved[key] = replace(pending, required_checks=required)
         else:
             unresolved.pop(key, None)
-    return unresolved
+    return unresolved, sources
 
 
 def skill_gap(receipts) -> SkillGap | None:
-    pending = _pending(receipts)
-    if not pending:
-        return None
-    # Never prompt for a retry when any external effect remains uncertain.
-    return min((p.gap for p in pending.values()), key=lambda gap: gap.retry_safe)
+    pending, sources = _pending(receipts)
+    gaps = [p.gap for p in pending.values()]
+    if source_gap := sources.gap():
+        gaps.append(source_gap)
+    return min(gaps, key=lambda gap: gap.retry_safe, default=None)
 
 
 def _duplicate_attempt(receipts, request):
@@ -301,12 +199,19 @@ def _duplicate_attempt(receipts, request):
 
 def skill_followup_allowed(receipts, call, *, recovering=False) -> bool:
     """A bounded second decision can fix only the outstanding pure calculation."""
-    pending = _pending(receipts)
+    pending, sources = _pending(receipts)
+    if any(not entry.gap.retry_safe for entry in pending.values()):
+        return False
+    request = _request(call)
+    if request is not None and not sources.permits(request):
+        return False
+    if sources.gap() is not None:
+        return (call.name in ("discover_tools", "discover_connector_tools", "save_work_progress")
+                or (request is not None and request[0] == _VAULT))
     if not pending:
         return not recovering or call.name == "save_work_progress"
-    if any(not entry.gap.retry_safe for entry in pending.values()):
-        return False  # Never switch tools, identity or delegation to repeat an uncertain effect.
-    request = _request(call)
+    if request and request[0] == _VAULT:
+        return not recovering
     if request is None:
         return (not recovering or call.name in ("discover_tools", "discover_connector_tools", "save_work_progress")
                 or (call.name == "manage_connected_services" and call.arguments == {"action": "status"}))

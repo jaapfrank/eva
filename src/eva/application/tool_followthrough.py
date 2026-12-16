@@ -97,6 +97,9 @@ class ToolReview:
     listing: bool = False
     gap: SkillGap | None = None
     reconsidered: bool = False
+    source_retry: bool = False
+    pending_calculation: tuple | None = None
+    rejected_at: int = 0
     empty_lookup: bool = False
     reconsider_lookup: bool = False
 
@@ -141,13 +144,32 @@ class ToolReview:
             return (call.name == "build_and_run_capability"
                     and call.arguments.get("action") in ("create_or_update", "run")
                     and not call.arguments.get("service_id"))
-        if self.gap is None:
+        if self.gap is None and (not self.enabled or not receipts or call.name not in (
+                "build_and_run_capability", "use_connector_tool")):
             return True
         from eva.application.skill_evidence import skill_followup_allowed
-        return skill_followup_allowed(receipts, call, recovering=self.reconsidered)
+        from eva.application.skill_sources import calculation_target
+        target = calculation_target(call)
+        if self.pending_calculation and target and self.pending_calculation != target:
+            return False
+        waiting = self.gap and self.gap.reason == "public_current_required"
+        allowed = skill_followup_allowed(receipts, call, recovering=bool(
+            self.reconsidered and self.gap and not waiting))
+        if not allowed and target and (not self.gap or self.gap.reason == "public_schema_changed"):
+            self.pending_calculation = target
+            self.rejected_at = len(receipts)
+        return allowed
+
+    def retry_source(self):
+        if self.source_retry or not self.pending_calculation or (self.gap and not self.gap.retry_safe):
+            return False
+        self.source_retry = True
+        return True
 
     def unconfirmed(self, draft):
-        if self.gap is not None and self.gap.retry_safe:
+        if self.pending_calculation or self.gap and self.gap.reason.startswith("public_"):
+            text = "Ik heb nog geen betrouwbare actuele waarde voor deze berekening."
+        elif self.gap is not None and self.gap.retry_safe:
             text = ("De berekening heeft de controle voor je opdracht nog niet doorstaan. "
                     "Ik heb geen betrouwbare uitkomst voor deze invoer.")
         else:
@@ -162,6 +184,12 @@ class ToolReview:
             from eva.application.skill_evidence import skill_gap
             from eva.application.skill_guidance import recovery_guidance
             self.gap = skill_gap(receipts)
+            if self.pending_calculation and self.gap is None:
+                from eva.application.skill_sources import SkillGap, calculation_target
+                if any(calculation_target(r.call) == self.pending_calculation for r in receipts[self.rejected_at:]):
+                    self.pending_calculation = None
+                else:
+                    self.gap = SkillGap("public_current_required", True)
             self.empty_lookup = self._after_lookup(completed, receipts)
             if self.empty_lookup:
                 self.listing = False
@@ -198,7 +226,7 @@ class ToolReview:
             if _QUESTION.fullmatch(text) and INVENTORY_MARKER not in text:
                 return draft
             if (self.gap.retry_safe and not self.reconsidered and not published
-                    and {"build_and_run_capability", "use_connector_tool"}.intersection(available)):
+                    and {"build_and_run_capability", "use_connector_tool", "use_vault_service"}.intersection(available)):
                 # One reconsideration of a premature final answer. The model
                 # must choose the correction. Never dispatch an old call here.
                 self.reconsidered = True

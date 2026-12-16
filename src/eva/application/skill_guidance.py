@@ -88,6 +88,21 @@ DEVELOPMENT_GUIDANCE = (
 
 def recovery_guidance(reason: str) -> str:
     """Return host-owned diagnostics only. Never copy a tool response into instructions."""
+    if reason == "public_schema_changed":
+        return ("De openbare bron heeft een andere veldindeling. Reken niet met eerdere of geschatte waarden. "
+                "Bij een door de gebruiker of documentatie bevestigde hernoeming met dezelfde betekenis en "
+                "eenheid gebruik je use_vault_service met dezelfde service_id en operation=repair_public. "
+                'Geef params_json als JSON-string met dezelfde query, de ontvangen source_version en '
+                'field_map van oude naar nieuwe naam, bijvoorbeeld {"oud":"nieuw"}. '
+                "Controleer de nieuwe uitlezing. De gegevens komen terug onder de oorspronkelijke namen. "
+                "Gebruik precies die waarden. Als de naam onbekend is, vraag naar de juiste veldnaam.")
+    if reason == "public_current_required":
+        return ("De berekening is niet uitgevoerd. Neem de actuele invoer exact over uit de laatste "
+                "geverifieerde bronlezing. Voer de bedoelde berekening alsnog uit met dezelfde capability_id "
+                "en de overige gevraagde parameters. Controleer het resultaat voor je antwoord.")
+    if reason == "public_source_unverified":
+        return ("Er is geen gecontroleerde actuele bronwaarde. Gebruik geen oude gegevens en meld geen "
+                "geslaagde uitvoering. Respecteer ingetrokken rechten.")
     if reason == "checks_required":
         step = ("Vul _checks aan met twee verschillende fictieve invoeren met elk een volledige "
                 "onafhankelijk berekende _expect. Alleen veldnamen zijn onvoldoende.")

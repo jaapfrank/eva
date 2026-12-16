@@ -81,6 +81,19 @@ class SkillMatches:
             self.roots = {w.partition("-")[0] for w in self.compounds}
 
     def paths(self, directory):
+        # A registered public service identifier can accompany a separate calculation.
+        if self.named:
+            from eva.operations.mcp_plugins.common import read_private_json
+            registry = directory.parent / "vault-services.json"
+            if registry.is_file() and not registry.is_symlink():
+                services = read_private_json(registry, {}).get("services", {})
+                if isinstance(services, dict):
+                    for key in self.named.intersection(services):
+                        cfg = services[key]
+                        if (isinstance(cfg, dict) and cfg.get("auth_mode") == "public_get"
+                                and cfg.get("verified") is True and cfg.get("service_id") == key):
+                            self.named.remove(key)
+                            self.compounds.add(key)
         # Note explicit references even when eligibility checks will discard the entry.
         for path in directory.glob("*.json"):
             if path.stem in self.compounds:

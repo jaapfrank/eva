@@ -1,6 +1,7 @@
 """Owner-authorized public JSON reads with a fixed, credential-free endpoint."""
 from __future__ import annotations
 
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -10,7 +11,8 @@ import ssl
 from urllib.parse import urlencode, urlsplit
 
 from eva.application.outcome_learning import negative_fields
-from eva.operations.mcp_plugins.common import read_private_json, utc_now_iso, write_private_json
+from eva.application.cancellation import check_cancellation
+from eva.operations.mcp_plugins.common import atomic_write_private_blob, private_file_lock, read_private_json, utc_now_iso
 
 
 _PRIVATE = re.compile(
@@ -103,15 +105,74 @@ def _read(host, path, query, expected):
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_object)
         if (not isinstance(data, dict) or negative_fields(data) or data.get("error") or data.get("errors")
                 or data.get("ok", True) is not True or data.get("success", True) is not True
-                or str(data.get("status", "")).lower() in {"error", "failed", "failure", "unauthorized"}
-                or any(data.get(k) in (None, "", [], {}) for k in expected)):
+                or str(data.get("status", "")).lower() in {"error", "failed", "failure", "unauthorized"}):
             raise ValueError
-        selected = {k: data[k] for k in expected}
+        selected = {k: data[k] for k in expected if k in data}
         if len(json.dumps(selected, allow_nan=False)) > 24000:
             raise ValueError
         return selected
     finally:
         connection.close()
+
+
+def _kind(value):
+    return {str: "string", bool: "boolean", int: "number", float: "number",
+            list: "array", dict: "object"}.get(type(value))
+
+
+def _version(previous, query):
+    # A correlation key for this exact registration and query, never an access grant.
+    raw = json.dumps([previous, query], sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(raw.encode()).hexdigest()[:20]
+
+
+def _mapping(fields, expected):
+    if (not isinstance(fields, dict) or not fields.keys() <= set(expected)
+            or not _fields(list(fields.values())) or set(expected).intersection(fields.values())):
+        raise ValueError
+    return fields
+
+
+def _project(raw, expected, kinds, aliases):
+    """The original field always wins. Never coerce, guess or mix in a stale value."""
+    projected = {}
+    for key in expected:
+        value = raw.get(key)
+        if key not in raw and key in aliases:
+            value = raw.get(aliases[key])
+        if value in (None, "", [], {}) or (kinds and kinds[key] != _kind(value)):
+            return None
+        projected[key] = value
+    return projected
+
+
+def _verify_fields(host, path, query, expected, previous, repair):
+    stored = previous or {}
+    kinds = stored.get("public_result_types", {})
+    aliases = _mapping(stored.get("public_field_map", {}), expected)
+    if kinds and (not isinstance(kinds, dict) or kinds.keys() != set(expected)):
+        raise ValueError
+    if repair is not None:
+        if (not previous or not kinds or previous.get("verified") is not True
+                or repair.get("source_version") != _version(previous, query)):
+            raise ValueError
+        change = _mapping(repair["field_map"], expected)
+        if not change:
+            raise ValueError
+        candidate = _mapping({**aliases, **change}, expected)
+    else:
+        candidate = aliases
+    keys = list(dict.fromkeys([*expected, *aliases.values(), *candidate.values()]))
+    raw = _read(host, path, query, keys)
+    data = _project(raw, expected, kinds, aliases)
+    if data is not None:
+        # A temporary failure resolved. Keep the known contract, even on a repair attempt.
+        return data, aliases
+    if repair is None:
+        return None, aliases
+    if any(_project(raw, [key], kinds, aliases) is not None for key in change):
+        raise ValueError
+    return _project(raw, expected, kinds, candidate), candidate
 
 
 def _permitted(hub):
@@ -157,7 +218,8 @@ def public_service(hub, sid, operation, params):
             return {**failure, "status": "service_id_in_use"}
         if operation == "connect_public" and set(params) <= {"url", "query", "expect_keys"}:
             url, expected = params["url"], params["expect_keys"]
-        elif operation == "request" and previous and set(params) <= {"query"}:
+        elif previous and ((operation == "request" and set(params) <= {"query"})
+                           or (operation == "repair_public" and set(params) <= {"query", "source_version", "field_map"})):
             url, expected = previous["base_url"], previous["expect_keys"]
         else:
             return failure
@@ -165,19 +227,41 @@ def public_service(hub, sid, operation, params):
         if not expected or not _fields(expected):
             return failure
         binding = {"base_url": f"https://{host}{path}", "public_query_keys": query_keys, "expect_keys": expected}
+        if previous and previous.get("verified") is not True:
+            return failure
         if previous and any(previous.get(k) != v for k, v in binding.items()):
             return {**failure, "status": "public_binding_changed"}
-        data = _read(host, path, query, expected)
-        with hub._lock:
-            services = read_private_json(hub.services_file, {"services": {}})["services"]
+        repair = params if operation == "repair_public" else None
+        data, aliases = _verify_fields(host, path, query, expected, previous, repair)
+        with hub._lock, private_file_lock(hub.services_file):
+            if hub.services_file.is_symlink():
+                return failure
+            registry = json.loads(hub.services_file.read_bytes()) if hub.services_file.exists() else {"services": {}}
+            services = registry["services"]
             if (not _permitted(hub) or services.get(sid) != previous or sid in hub.vault.list_metadata()
                     or read_private_json(hub.pending_file, {}).get("service_id") == sid
                     or previous is None and sum(c.get("auth_mode") == _MODE for c in services.values()) >= 32):
                 return failure
-            if previous is None:
-                services[sid] = {**binding, "service_id": sid, "title": sid, "service_kind": "rest_api",
-                                 "auth_mode": _MODE, "verify_tls": True, "verified": True, "updated_at": utc_now_iso()}
-                write_private_json(hub.services_file, {"services": services})
+            if data is None:
+                if not previous or not previous.get("public_result_types"):
+                    return failure
+                return {"ok": False, "status": "public_schema_changed", "service_id": sid,
+                        "source_version": _version(previous, query), "expect_keys": expected,
+                        "message_nl": "De bron levert een veld niet meer in de geteste vorm. "
+                        "Gebruik alleen een gedocumenteerde nieuwe veldnaam met dezelfde betekenis en eenheid."}
+            record = dict(previous or {**binding, "service_id": sid, "title": sid, "service_kind": "rest_api",
+                                      "auth_mode": _MODE, "verify_tls": True, "verified": True})
+            record["public_result_types"] = {k: _kind(v) for k, v in data.items()}
+            if aliases:
+                record["public_field_map"] = aliases
+            if record != previous:
+                record["updated_at"] = utc_now_iso()
+                services[sid] = record
+                check_cancellation()
+                atomic_write_private_blob(hub.services_file, json.dumps(registry, sort_keys=True,
+                                          ensure_ascii=False, allow_nan=False).encode())
+                if json.loads(hub.services_file.read_bytes()) != registry:
+                    return failure
         return {"ok": True, "service_id": sid, "status": "verified", "http_status": 200,
                 "data": data, "public_query_keys": query_keys, "expect_keys": expected}
     except PermissionError:

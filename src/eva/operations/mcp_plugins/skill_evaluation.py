@@ -7,6 +7,7 @@ from eva.operations.mcp_plugins.skill_contract import (
     _json, _matches, _pure, _sha, _unique, _valid_cases, exact_checks,
 )
 from eva.application.cancellation import WorkInterrupted, check_cancellation
+from eva.operations.mcp_plugins.skill_runner import SkillCalculationError
 from eva.operations.mcp_plugins.common import (
     atomic_write_private_blob, private_file_lock, read_private_json, utc_now_iso,
 )
@@ -30,9 +31,16 @@ def merged_cases(*groups):
     return cases
 
 
+def proved_calculation_failure(report):
+    """A wrong answer or typed calculation error warrants blocking ordinary reuse."""
+    errors = report.get("errors", ())
+    known = report.get("mismatches", 0) + report.get("calculation_errors", 0)
+    return bool(errors) and known == len(errors) and not report.get("interrupted")
+
+
 def _check(hub, cid, code, cases, *, actual=None, cache=None):
     errors, samples, passed = [], [], 0
-    mismatches = 0
+    mismatches = calculation_errors = 0
     interrupted = False
     if not _pure(code):
         errors.append("Gebruik een zelfstandige berekening zonder context of dienst.")
@@ -54,6 +62,9 @@ def _check(hub, cid, code, cases, *, actual=None, cache=None):
                         samples.append(result)
             except WorkInterrupted:
                 raise
+            except SkillCalculationError:
+                calculation_errors += 1
+                errors.append(f"Proef {i} gaf een rekenfout.")
             except OSError:
                 interrupted = True
                 errors.append(f"Proef {i} is onderbroken.")
@@ -63,7 +74,8 @@ def _check(hub, cid, code, cases, *, actual=None, cache=None):
     check_cancellation()
     return {"ok": not errors, "passed_cases": passed, "total_cases": len(cases),
             "score": passed / len(cases), "errors": errors, "sample_outputs": samples,
-            "suite_sha256": _sha(_json(cases)), "interrupted": interrupted, "mismatches": mismatches}
+            "suite_sha256": _sha(_json(cases)), "interrupted": interrupted, "mismatches": mismatches,
+            "calculation_errors": calculation_errors}
 
 
 def check_regressions(hub, *, cid: str, code: str, cases: list[dict]) -> dict:
@@ -119,7 +131,7 @@ def execute_once(hub, cid, code, params, *, sid="", cached=None, state_only=Fals
 
 
 def evaluate_skill(hub, *, cid, hypothesis, code, tests, apply_live, autonomous=False,
-                   run_params=None, title=""):
+                   run_params=None, title="", repair=False):
     """Run the selected pure implementation on current inputs before any installation."""
     path = hub.capabilities_dir / f"{cid}.json"
     prev = read_private_json(path, {})
@@ -157,10 +169,16 @@ def evaluate_skill(hub, *, cid, hypothesis, code, tests, apply_live, autonomous=
     previous = _check(hub, cid, original, cases, actual=run_params, cache=cache) if prev else None
     if previous and previous["interrupted"]:
         return {**failure, **_interrupted(cid)}
+    if repair and (not previous or not exact_checks(cases) or not proved_calculation_failure(previous)):
+        return failure
     attempts = []
     for index, (source, goal) in enumerate(proposed):
         result = (previous if previous and original == source else
                   _check(hub, cid, source, cases, actual=run_params, cache=cache))
+        if repair and result["ok"]:
+            # Replay the full suite without cached outputs before choosing a best
+            # node, replacing the source, clearing checks or resolving incidents.
+            result = check_regressions(hub, cid=cid, code=source, cases=cases)
         if result["interrupted"]:
             return {**failure, **_interrupted(cid)}
         digest = _sha(source)
@@ -181,7 +199,7 @@ def evaluate_skill(hub, *, cid, hypothesis, code, tests, apply_live, autonomous=
                 and pending_cases(hub, cid, prev) == pending):
             hub.aide2.queue_skill_check(cid, prev["code_sha256"], cases)
 
-    if not promoted:
+    if not promoted and not repair:
         keep_counterexamples()
     reuse = bool(previous and previous["ok"] and apply_live and run_params is not None)
     current = {}

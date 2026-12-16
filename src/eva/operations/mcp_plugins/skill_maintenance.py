@@ -15,6 +15,7 @@ from eva.operations.mcp_plugins.common import (
 from eva.operations.mcp_plugins.skill_contract import local_state_only
 from eva.operations.mcp_plugins.skill_evaluation import (
     _pure, _valid_cases, check_regressions, evaluate_skill, exact_checks, execute_once, merged_cases, pending_cases,
+    proved_calculation_failure,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -108,8 +109,7 @@ def _repair(hub, cid, rec, cases, proposer, stats):
     """Propose once per failing code + independent exact suite. Never change its oracle."""
     path = hub.capabilities_dir / f"{cid}.json"
     stamp = _sha(rec["code_sha256"] + json.dumps(cases, sort_keys=True))
-    if (not proposer or rec.get("last_repair_check") == stamp or len(cases) < 2
-            or not all("_expect" in c for c in cases) or not _valid_cases(cases)):
+    if not proposer or rec.get("last_repair_check") == stamp or not exact_checks(cases):
         return False
     # Ask for code only. No raw incident, stored source, personal request, result,
     # credentials, or tools go to the background model.
@@ -136,12 +136,13 @@ def _repair(hub, cid, rec, cases, proposer, stats):
         if read_private_json(path, {}) != rec:
             return False
         result = evaluate_skill(hub, cid=cid, hypothesis="Herstel van een eerder gecontroleerde berekening",
-                                code=candidate, tests=json.dumps(cases), apply_live=True)
-        if not result.get("installed"):
-            return False
-        current = read_private_json(path, {})
-        return bool(_valid(current, cid) and current["code_sha256"] == _sha(candidate)
-                    and check_regressions(hub, cid=cid, code=candidate, cases=cases)["ok"])
+                                code=candidate, tests=json.dumps(cases), apply_live=True, repair=True)
+        if result.get("installed"):
+            current = read_private_json(path, {})
+            return bool(_valid(current, cid) and current["code_sha256"] == _sha(candidate))
+    if result.get("interrupted"):
+        _allow_later_retry(hub, cid, stamp)
+    return False
 
 
 def check_skills(hub, *, proposer=None):
@@ -175,9 +176,7 @@ def check_skills(hub, *, proposer=None):
             if report["ok"]:
                 continue
             hub.aide2.record_incident(source=f"capability:{cid}", error_text="Regressieproef mislukt")
-            # Execution/transport failure is not evidence that the program is wrong.
-            incorrect = (bool(report["errors"]) and not report.get("interrupted")
-                         and report.get("mismatches") == len(report["errors"]))
+            incorrect = proved_calculation_failure(report)
             if incorrect:
                 with private_file_lock(hub.capabilities_dir / (cid + ".workflow")):
                     if read_private_json(path, {}) == rec and pending_cases(hub, cid, rec) == []:

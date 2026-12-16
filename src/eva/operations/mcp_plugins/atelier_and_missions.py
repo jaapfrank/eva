@@ -20,7 +20,9 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from eva.operations.mcp_plugins.skill_contract import validate_capability_python_ast
-from eva.operations.mcp_plugins.skill_runner import _ISOLATED_CAPABILITY_RUNNER
+from eva.operations.mcp_plugins.skill_runner import (
+    _ISOLATED_CALCULATION_RUNNER, _ISOLATED_CAPABILITY_RUNNER, SkillCalculationError,
+)
 from eva.operations.mcp_plugins.common import (
     CAPABILITY_ID_RE,
     atomic_write_private_blob,
@@ -67,6 +69,7 @@ class AtelierMissionsMixin:
     def _run_isolated_capability(self, *, capability_id: str, service_id: str, source_code: str, params: dict[str, Any],
                                  evaluation_only: bool = False, state_only: bool = False) -> dict[str, Any]:
         validate_capability_python_ast(source_code)
+        runner = _ISOLATED_CALCULATION_RUNNER if evaluation_only else _ISOLATED_CAPABILITY_RUNNER
         if evaluation_only:
             from eva.adapters.connectors.procedure_execution import configured_procedure_executor
             from eva.operations.mcp_plugins.skill_evaluation import _pure
@@ -76,7 +79,7 @@ class AtelierMissionsMixin:
             if client is not None:
                 from eva.application.cancellation import WorkInterrupted
                 try:
-                    report = client.execute(_ISOLATED_CAPABILITY_RUNNER, {"source_code": source_code, "params": params})
+                    report = client.execute(runner, {"source_code": source_code, "params": params})
                 except WorkInterrupted:
                     raise
                 except (RuntimeError, OSError, subprocess.SubprocessError) as error:
@@ -88,11 +91,13 @@ class AtelierMissionsMixin:
                         ("timed_out", "cancelled", "stdout_truncated", "stderr_truncated")):
                     raise RuntimeError("Offline vaardigheid niet voltooid")
                 reply = json.loads(result["stdout"])
+                if reply == {"rpc": "calculation_error"}:
+                    raise SkillCalculationError
                 if reply.get("rpc") != "result" or not isinstance(reply.get("data"), dict):
                     raise ValueError("Ongeldig testresultaat")
                 return reply["data"]
         state_path = self.capability_state_dir / f"{capability_id}.json"
-        proc = subprocess.Popen([sys.executable, "-I", "-c", _ISOLATED_CAPABILITY_RUNNER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env={})  # noqa: S603
+        proc = subprocess.Popen([sys.executable, "-I", "-c", runner], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env={})  # noqa: S603
         deadline, buf = time.monotonic() + 12.0, bytearray()
         try:
             assert proc.stdin and proc.stdout and proc.stderr
@@ -106,6 +111,8 @@ class AtelierMissionsMixin:
                         raise TimeoutError("Vaardigheid duurde langer dan 12s")
                     ch = os.read(fd, 16_384)
                     if not ch:
+                        if evaluation_only:
+                            raise RuntimeError("Offline vaardigheid niet voltooid")
                         err = (proc.stderr.read(4096) or b"").decode("utf-8", errors="replace").strip()
                         raise RuntimeError(f"Sandbox gestopt: {(err.splitlines()[-1] if err else 'fout')[:220]}")
                     buf.extend(ch)
@@ -118,6 +125,8 @@ class AtelierMissionsMixin:
                         raise ValueError("Resultaat moet een JSON-object zijn")
                     return msg["data"]
                 if evaluation_only:
+                    if msg == {"rpc": "calculation_error"}:
+                        raise SkillCalculationError
                     raise PermissionError("Test heeft geen toegang tot externe diensten of status")
                 if state_only and rpc not in ("get_state", "set_state"):
                     raise PermissionError("Deze bestaande vaardigheid heeft alleen toegang tot de eigen status")

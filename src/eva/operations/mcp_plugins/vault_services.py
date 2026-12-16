@@ -257,7 +257,7 @@ class VaultServicesMixin:
 
     def execute_service(self, service_id: str, operation: str, params: dict[str, Any]) -> dict[str, Any]:
         sid, op_low = slugify_id(service_id), str(operation or "").strip().lower()
-        if (op_low in {"connect_public", "list_public"}
+        if (op_low in {"connect_public", "list_public", "repair_public"}
                 or sid.startswith("public_") and (self._load_service_cfg(sid) or {}).get("auth_mode") == "public_get"):
             return public_service(self, service_id, op_low, params)
         if op_low in {"ha_discover", "discover_flows", "ontdek_apparaten", "ha_pair", "ha_flow_step", "koppel_apparaat", "pair_device"}:

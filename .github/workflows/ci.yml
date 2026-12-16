@@ -233,6 +233,10 @@ jobs:
             development/tests/application/test_skill_lifecycle.py \
             development/tests/application/test_skill_input_hints.py \
             development/tests/application/test_skill_evidence.py \
+            development/tests/application/test_skill_source_recovery.py \
+            development/tests/application/test_skill_repair_guard.py \
+            development/tests/operations/test_vault_public.py \
+            development/tests/operations/test_public_field_repair.py \
             development/tests/application/test_skill_package_improvements.py \
             development/tests/application/test_skill_evaluation.py \
             development/tests/application/test_skill_maintenance.py \

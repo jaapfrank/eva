@@ -1579,9 +1579,7 @@ class LivingConversation:
                     raise RuntimeError("conversation memory search is unavailable")
                 arguments = call.arguments
                 query_text = arguments.get("query_text")
-                if (
-                    set(arguments) != {"query_text"}
-                    or not isinstance(query_text, str)
+                if (set(arguments) != {"query_text"} or not isinstance(query_text, str)
                     or not query_text.strip()
                     or len(query_text.encode("utf-8")) > 1_024
                 ):
@@ -1629,6 +1627,8 @@ class LivingConversation:
             if self._actions is None or call.name not in available_names:
                 raise RuntimeError("conversation model requested an unavailable action")
             if not review.allows(receipts, call):
+                if review.retry_source():
+                    continue
                 generated = review.unconfirmed(generated)
                 break
             if not call.name.startswith((
