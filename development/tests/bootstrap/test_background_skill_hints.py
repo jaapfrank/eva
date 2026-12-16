@@ -1,4 +1,5 @@
 """Private background hints use only synthetic skills and an in-memory connector grant."""
+from dataclasses import replace
 import hashlib
 import json
 from types import SimpleNamespace
@@ -101,6 +102,70 @@ def test_denied_gateway_or_owner_and_guest_mode_hide_candidates(configured, tmp_
     catalog.specs = ()
     assert background_skill_hints(owner, [provider]) is None
     assert background_skill_hints(owner, []) is None
+
+
+@pytest.mark.parametrize("scope", ["project_id", "media_context", "media_context_sha256", "observation_binding"])
+def test_worker_omits_personal_skill_hints_outside_private_text(configured, scope):
+    owner, provider, spec = configured
+    callback = background_skill_hints(owner, [provider])
+    assert callback is not None
+    values = {"media_context": SimpleNamespace(source_ref="message"), "media_context_sha256": "f" * 64}
+    scoped = replace(turn(), **{scope: values.get(scope, "fixture")})
+    assert not callback(spec, scoped, NAMES)
+
+
+def test_later_step_requires_both_grant_and_current_catalog(configured):
+    owner, provider, spec = configured
+    callback = background_skill_hints(owner, [provider])
+    assert callback is not None and callback(spec, turn(), NAMES)
+    restricted = DelegatedDigitalWorkSpec.model_construct(task=spec.task,
+        grant=SimpleNamespace(capability_ids=NAMES[:1]))
+    assert not callback(restricted, turn(), NAMES)
+    provider.settings.configured_catalog.specs = ()
+    assert not callback(spec, turn(), NAMES)
+    provider.settings.configured_catalog = None
+    assert not callback(spec, turn(), NAMES)
+
+
+@pytest.mark.parametrize("missing", ["absent", "external", "counterexample", "unverified"])
+@pytest.mark.parametrize("asked", ["packing_cases", "packing-cases"])
+def test_unavailable_identifier_does_not_suggest_a_sibling(configured, tmp_path, missing, asked):
+    owner, provider, spec = configured
+    save(tmp_path, "packing_labels", title="Dozen etiketten", autonomous_verified=True,
+         regression_cases=[{"packsize": n, "_expect": {"out": 2 * n}} for n in (1, 2)])
+    if missing != "absent":
+        save(tmp_path, asked, service_id="fixture" if missing == "external" else "",
+             verified=missing != "unverified",
+             recheck_sha256=hashlib.sha256(CODE.encode()).hexdigest() if missing == "counterexample" else "")
+    callback = background_skill_hints(owner, [provider])
+    assert callback is not None
+    request = spec.model_copy(update={"task": f"Gebruik {asked} voor zes dozen."})
+    assert not callback(request, turn(), NAMES)
+
+
+def test_compound_title_does_not_match_an_unrelated_prefix(configured, tmp_path):
+    owner, provider, spec = configured
+    save(tmp_path, "tax", title="BTW Berekening", autonomous_verified=True,
+         regression_cases=[{"packsize": n, "_expect": {"out": 2 * n}} for n in (1, 2)])
+    save(tmp_path, "btw_refund", title="Ander onderwerp")
+    callback = background_skill_hints(owner, [provider])
+    assert callback is not None
+    task = spec.model_copy(update={"task": "Gebruik de btw-berekening."})
+    result = str(callback(task, turn(), NAMES))
+    assert "tax" in result and "action=run" in result and "btw_refund" not in result
+
+
+@pytest.mark.parametrize("request_text", ["Bereken tegels en dozen.", "Gebruik tegel_hulp en bereken ook dozen."])
+def test_two_goals_keep_description_match_visible(configured, tmp_path, request_text):
+    owner, provider, spec = configured
+    save(tmp_path, "packing", title="Inpaklijst", description="Bereken aantal dozen")
+    save(tmp_path, "tegel_hulp", title="Controle tegels", autonomous_verified=True,
+         regression_cases=[{"packsize": n, "_expect": {"out": 2 * n}} for n in (1, 2)])
+    callback = background_skill_hints(owner, [provider])
+    assert callback is not None
+    task = spec.model_copy(update={"task": request_text})
+    result = str(callback(task, turn(), NAMES))
+    assert "packing" in result and "tegel_hulp" in result and "action=run" not in result
 
 
 def test_limit_and_no_lookup_after_revocation(configured, tmp_path, monkeypatch):

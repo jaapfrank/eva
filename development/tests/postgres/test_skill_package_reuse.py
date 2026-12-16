@@ -101,3 +101,11 @@ def test_real_save_package_new_turn_resource_execution_and_durable_replay(people
         assert usage['available'] and usage['observed_later_executions'] == 2
         assert len(set(usage['evidence_refs'])) == 2
         assert second.output['semantic_success_verified'] is False
+
+        # A previous successful call does not authorize another run after revocation.
+        assert actions.available_for(newest)
+        assert authority.stop(newest)["revoked"]
+        assert not actions.available_for(newest)
+        with pytest.raises((ConversationConflict, ProcedureReferenceRejected)):
+            actions.execute(newest, replace(run, call_id="after-revocation"), step_index=2)
+        assert executor.count == 2

@@ -217,3 +217,69 @@ def test_nested_rows_show_column_types_without_examples():
 def test_incompatible_or_sensitive_evidence_is_never_an_input_template(a, b):
     cases = [{**item, "_expect": {"total": 1}} for item in (a, b)]
     assert input_pattern({"regression_cases": cases}) is None
+
+
+@pytest.fixture
+def crowded_library(library, monkeypatch):
+    from eva.operations.mcp_plugins.skill_maintenance import search_skills
+
+    directory = library.capabilities_dir
+    # A distinct shape makes borrowing the wrong entry's proof detectable.
+    checks = [{"hours": n, "_expect": {"minutes": n * 60}} for n in (1, 2)]
+    result = library.handle_capability_tool({
+        "action": "create_or_update", "capability_id": "another_0", "service_id": "",
+        "title": "Bereken totaal voor reistijd", "description": "Reistijd in minuten",
+        "python_code": "def run_capability(ctx, params): return {'minutes': params['hours'] * 60}",
+        "params_json": json.dumps({"hours": 3, "_checks": checks}),
+    }, autonomous=True)
+    assert result["verified"] and result["output"] == {"minutes": 180}
+    record = json.loads((directory / "another_0.json").read_bytes())
+    for i in range(1, 10):
+        key = f"another_{i}"
+        (directory / f"{key}.json").write_text(json.dumps({**record, "capability_id": key}))
+
+    # File system iteration order must not decide which candidate gets an input pattern.
+    original = type(directory).glob
+
+    def ordered(folder, *args, **kwargs):
+        files = original(folder, *args, **kwargs)
+        return iter(sorted(files)) if folder == directory else files
+
+    monkeypatch.setattr(type(directory), "glob", ordered)
+    source = replace(SOURCE, text="Bereken met de dozenteller het totaal voor de zending.")
+    assert next(directory.glob("*.json")).stem != CID
+    return source, directory, search_skills
+
+
+def test_private_hint_ignores_generic_competitors_before_the_real_match(camera, crowded_library):
+    source, _, _ = crowded_library
+    context = camera.active_context(source)
+    hint, = (line for line in context if isinstance(line, SkillInputHint))
+    info = json.loads(hint[hint.index("{"):])
+    assert info["capability_id"] == CID and info["input_types"] == PATTERN
+    assert "another_" not in str(context)
+    assert_no_values(hint)
+
+
+def test_second_specific_candidate_beyond_first_eight_blocks_direct_hint(camera, crowded_library):
+    source, directory, search = crowded_library
+    row = json.loads((directory / f"{CID}.json").read_bytes())
+    row.update(capability_id="zending_helper", title="Zending", description="")
+    (directory / "zending_helper.json").write_text(json.dumps(row))
+    ordinary = search(directory, source.text)
+    assert len(ordinary) == 8 and ordinary[0]["capability_id"] == CID
+    assert "zending_helper" not in repr(ordinary)
+    context = camera.active_context(source)
+    assert not any(isinstance(line, SkillInputHint) for line in context)
+    assert CID in str(context) and "zending_helper" in str(context)
+
+
+def test_generic_only_does_not_suggest_a_skill_but_ordinary_search_keeps_results(camera, crowded_library):
+    _, directory, search = crowded_library
+    source = replace(SOURCE, text="Bereken het totaal voor een onbekend onderwerp.")
+    ordinary = search(directory, source.text)
+    assert len(ordinary) == 8 and all(row["capability_id"].startswith("another_") for row in ordinary)
+    assert all("input_pattern" not in row for row in ordinary)
+    context = camera.active_context(source)
+    assert "another_" not in str(context) and CID not in str(context)
+    assert search(directory, source.text, with_inputs=False) == ordinary

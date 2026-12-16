@@ -256,13 +256,12 @@ def eligible_for_reuse(rec, cid, pending):
 
 def search_skills(directory, text, *, include_manual=False, require_proof=False, with_inputs=False):
     """Match full metadata. Offer only verified, independent calculations for reuse."""
-    from eva.operations.mcp_plugins.discovery import Search, input_fields
-
-    search = Search(text)
+    from eva.operations.mcp_plugins.discovery import input_fields
+    from eva.operations.mcp_plugins.skill_hints import SkillMatches
+    matches = SkillMatches(text, with_inputs)
     state = read_private_json(directory.parent / "aide2-state.json", {})
     pending = state.get("pending_skill_checks", {})
-    scored = []
-    for path in directory.glob("*.json"):
+    for path in matches.paths(directory):
         if path.is_symlink() or not CAPABILITY_ID_RE.fullmatch(path.stem):
             continue
         rec = read_private_json(path, {})
@@ -281,15 +280,14 @@ def search_skills(directory, text, *, include_manual=False, require_proof=False,
         code = rec["python_code"]
         if len(code) > 32_000:
             continue
-        score = search.score(path.stem, title, desc)
-        if not score and search.terms:
+        score = matches.score(path.stem, title, desc)
+        metadata = bool(score)
+        if not score and matches.query.terms and not matches.metadata_found:
             # Search literal input keys only. Never return the source, values or fixtures.
-            score = search.score(path.stem, title, input_fields(code))
+            score = matches.score(path.stem, title, input_fields(code))
         if score and _pure(code):
-            cases = rec.get("regression_cases") if with_inputs and not scored else None
-            scored.append((proven, score, str(rec.get("last_run_at") or ""), path.stem, title, desc, cases))
-    from eva.operations.mcp_plugins.skill_hints import ranked_matches
-    return ranked_matches(scored, search=search, with_inputs=with_inputs)
+            matches.add(rec, proven, score, path.stem, title, desc, metadata=metadata)
+    return matches.results()
 
 
 def relevant_skills(directory, text):

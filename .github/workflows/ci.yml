@@ -200,6 +200,7 @@ jobs:
           # The channel fixture owns its migration cycle. The first pytest
           # process must finish its session downgrade before this one starts.
           .venv-ci/bin/python -m pytest -q development/tests/postgres/test_private_channel_continuity.py
+          .venv-ci/bin/python -m pytest -q development/tests/postgres/test_preference_sources.py
           # Each module uses its own disposable database for this migration cycle.
           EVA2_IN002_TEST_ADMIN_DSN="$EVA2_TEST_POSTGRES_DSN" .venv-ci/bin/python -m pytest -q \
             development/tests/postgres/test_scheduled_tool_nullability.py \
@@ -218,6 +219,9 @@ jobs:
             development/tests/bootstrap/test_digital_home_assistant_composition.py \
             development/tests/bootstrap/test_delegated_digital_composition.py \
             development/tests/application/test_preference_policy.py \
+            development/tests/application/test_preference_feedback.py \
+            development/tests/application/test_outcome_holdout.py \
+            development/tests/application/test_outcome_learning.py \
             development/tests/operations/test_speech_playout.py \
             development/tests/operations/test_wall_light_rooms.py \
             development/tests/model/test_tool_free_contact.py \

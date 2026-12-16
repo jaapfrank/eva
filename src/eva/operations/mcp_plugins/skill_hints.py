@@ -51,30 +51,87 @@ def input_pattern(record):
     return encoded if len(encoded) <= 360 else None
 
 
-def _specific(search, cid, title, description):
-    """A lone generic word or a literal code field is not a match for the task."""
-    from eva.operations.mcp_plugins.discovery import _fold, _WORDS
-    generic = {"werk", "werken", "doe", "doen", "nieuw", "nieuwe", "lijstje", "totaal", "resultaat",
-               "bereken", "berekenen", "berekening", "geef", "maak", "maken", "gebruik", "invoer",
-               "waarden", "waarde", "aantal", "mijn", "voor", "hoeveel", "uitrekenen", "per", "lijst",
-               "calculate", "input", "value", "total", "count", "with", "using", "number", "list"}
-    if cid in search.ids and cid not in generic:
-        return True
-    words = {w for w in search.terms - generic if len(w) >= 3}
-    headline = set(_WORDS.findall(_fold(f"{cid} {title}")))
-    return bool(words & headline) or len(words.intersection(_WORDS.findall(_fold(description)))) >= 2
+_GENERIC = frozenset("""
+    werk werken doe doen nieuw nieuwe lijstje totaal resultaat bereken berekenen berekening
+    geef maak maken gebruik invoer waarden waarde aantal mijn voor hoeveel uitrekenen per lijst
+    calculate input value total count with using number list deze graag volgens ook vandaag
+    hetzelfde gewoon altijd nodig laat eens direct welke vanaf nog alle elk elke
+""".split())
 
 
-def ranked_matches(scored, *, search, with_inputs):
-    """One local read per entry, regardless of how many fields the hint contains."""
-    top = sorted(scored, key=lambda row: row[:4], reverse=True)[:8]
-    results = [{"capability_id": cid, "title": title, "description": desc, "verified": verified}
-               for verified, _, _, cid, title, desc, _ in top]
-    if with_inputs and len(top) == 1 and top[0][0] and _specific(search, *top[0][3:6]):
-        pattern = input_pattern({"regression_cases": top[0][-1]})
-        if pattern:
-            results[0]["input_pattern"] = pattern
-    return results
+class SkillMatches:
+    """Rank private hints before limiting the list. Keep explicit searches unchanged."""
+
+    def __init__(self, text, with_inputs):
+        from eva.operations.mcp_plugins.discovery import Search
+        self.query = Search(text)
+        self.with_inputs = with_inputs
+        self.rows = []
+        self.evidence = None
+        self.metadata_found = False
+        self.named = set()
+        self.compounds = set()
+        self.roots = set()
+        if with_inputs:
+            # Do not let a missing or revoked ID like foo_bar resolve to foo_baz via 'foo'.
+            self.query.ids -= _GENERIC
+            self.query.terms = {word for word in self.query.terms & self.query.ids if len(word) >= 3}
+            self.named = {w for w in self.query.ids if "_" in w}
+            self.compounds = {w for w in self.query.ids if "-" in w and w.replace("-", "").isalpha()}
+            self.roots = {w.partition("-")[0] for w in self.compounds}
+
+    def paths(self, directory):
+        # Note explicit references even when eligibility checks will discard the entry.
+        for path in directory.glob("*.json"):
+            if path.stem in self.compounds:
+                self.named.add(path.stem)
+            yield path
+
+    def score(self, cid, title, description):
+        if self.compounds and cid not in self.query.ids:
+            from eva.operations.mcp_plugins.discovery import _fold, _WORDS
+            label = "-".join(_WORDS.findall(_fold(title)))
+            if label in self.compounds:
+                return (2, 1, 1)
+            if cid.replace("_", "-").partition("-")[0] in self.roots:
+                return None
+        return self.query.score(cid, title, description)
+
+    def add(self, rec, proven, score, cid, title, description, *, metadata):
+        strong = False
+        if self.with_inputs:
+            # Only field-name matches may drop out in favor of a task match.
+            # A second goal in a description still counts towards ambiguity.
+            if metadata and not self.metadata_found:
+                self.metadata_found = True
+                self.rows.clear()
+            strong = bool(metadata and (score[0] == 3 or score[2] or score[1] >= 2))
+            self.evidence = (rec.get("regression_cases")
+                             if strong and proven and not self.rows else None)
+        self.rows.append((strong, proven, score, str(rec.get("last_run_at") or ""), cid, title, description))
+
+    def results(self):
+        # Never suggest a different tool when an explicit target is unavailable.
+        if self.named and not self.named.issubset(row[4] for row in self.rows):
+            return []
+        top = sorted(self.rows, reverse=True)[:8]
+        results = [{"capability_id": cid, "title": title, "description": desc, "verified": verified}
+                   for _, verified, _, _, cid, title, desc in top]
+        if len(self.rows) == 1 and self.evidence and len(self.named) <= 1:
+            pattern = input_pattern({"regression_cases": self.evidence})
+            if pattern:
+                results[0]["input_pattern"] = pattern
+        return results
+
+
+def private_skill_turn(turn):
+    """Only original private text from the same person is eligible."""
+    from eva.application.guest_conversation import guest_turn
+    channel = str(getattr(turn, "conversation_id", ""))
+    return (channel.startswith(("dashboard:", "telegram:")) and not channel.startswith("telegram:-")
+            and turn.audience.kind == "private_person" and turn.audience.principal_id == turn.principal_id
+            and turn.project_id is None and turn.media_context is None and turn.media_context_sha256 is None
+            and turn.observation_binding is None and not guest_turn(turn))
 
 
 def private_library_available(directory):
@@ -88,17 +145,12 @@ def private_library_available(directory):
 
 def skill_context(directory, turn):
     """Keep the original presentation on non-text channels. Caller checks owner and shield."""
-    from eva.application.guest_conversation import guest_turn
     from eva.application.voice_context import current_voice_context
     from eva.operations.mcp_plugins.skill_maintenance import relevant_skills, search_skills
 
     text = str(getattr(turn, "text", "") or "")
-    channel = str(getattr(turn, "conversation_id", ""))
     voice = current_voice_context() is not None
-    private = (channel.startswith(("dashboard:", "telegram:")) and not channel.startswith("telegram:-")
-               and turn.audience.kind == "private_person" and turn.audience.principal_id == turn.principal_id
-               and turn.project_id is None and turn.media_context is None and turn.observation_binding is None
-               and not voice and not guest_turn(turn))
+    private = not voice and private_skill_turn(turn)
     if private and private_library_available(directory):
         rows = search_skills(directory, text, include_manual=True, require_proof=True, with_inputs=True)
         if len(rows) == 1 and rows[0].get("input_pattern"):

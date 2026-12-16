@@ -1,27 +1,34 @@
 """Offer identifiers and tested argument types to admitted private work."""
 from eva.adapters.postgres.delegated_work import DelegatedWorkConflict
 from eva.application.conversation import ConversationConflict
-from eva.application.guest_conversation import guest_turn
 from eva.application.voice_context import current_voice_context
 from eva.contracts.delegated_digital_work import CODEX_SESSION, DelegatedDigitalWorkSpec
 from eva.data_paths import model_provider_dir
 
 
-def background_skill_hints(owner, providers):
-    """Reuse the configured gateway and current authority, without a second tool route."""
+def _builder_catalog(providers):
     catalog = next((getattr(p.settings, "configured_catalog", None) for p in providers
                     if p.provider_id == "mcp_autonomy"), None)
-    if catalog is None or not any(s.descriptor.name == "build_and_run_capability" and s.operation_kind == "invoke"
-                                  for s in catalog.specs):
+    if catalog is not None and any(s.descriptor.name == "build_and_run_capability" and s.operation_kind == "invoke"
+                                   for s in catalog.specs):
+        return catalog
+    return None
+
+
+def background_skill_hints(owner, providers):
+    """Reuse the configured gateway and current authority, without a second tool route."""
+    if _builder_catalog(providers) is None:
         return None
 
     def hints(spec, turn, names):
+        from eva.operations.mcp_plugins.skill_hints import private_library_available, private_skill_turn
+        required = {"discover_connector_tools", "use_connector_tool"}
         if (type(spec) is not DelegatedDigitalWorkSpec or CODEX_SESSION in spec.grant.capability_ids
-                or not {"discover_connector_tools", "use_connector_tool"}.issubset(names)
-                or turn.audience.kind != "private_person" or turn.audience.principal_id != turn.principal_id
-                or not turn.conversation_id.startswith(("dashboard:", "telegram:"))
-                or turn.conversation_id.startswith("telegram:-") or guest_turn(turn)
-                or current_voice_context() is not None):
+                or not required.issubset(names) or not required.issubset(spec.grant.capability_ids)
+                or current_voice_context() is not None or not private_skill_turn(turn)):
+            return ()
+        catalog = _builder_catalog(providers)
+        if catalog is None:
             return ()
         try:
             owner.validate_authority(turn)
@@ -29,7 +36,6 @@ def background_skill_hints(owner, providers):
         except (DelegatedWorkConflict, ConversationConflict):
             return ()
 
-        from eva.operations.mcp_plugins.skill_hints import private_library_available
         from eva.operations.mcp_plugins.skill_maintenance import search_skills
         skills = model_provider_dir() / "custom-capabilities"
         try:
