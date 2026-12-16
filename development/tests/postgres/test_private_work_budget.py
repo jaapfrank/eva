@@ -2,12 +2,13 @@
 from datetime import timedelta
 
 from tests.postgres.test_delegated_delivery_store import NOW
-from tests.postgres.test_delegated_work_store import _release, _usage, delegated_engine
+from tests.postgres.test_delegated_work_store import _release, _usage
+from tests.postgres.test_scheduled_failure_return import database as database
 from tests.postgres.test_private_work_return import setup, start
 
 
-def test_overrun_is_terminal_with_measured_usage_and_no_second_call(delegated_engine):
-    service, turn, clock = setup(delegated_engine, "overrun", voice=False)
+def test_overrun_is_terminal_with_measured_usage_and_no_second_call(database):
+    service, turn, clock = setup(database, "overrun", voice=False)
     spec = start(service, turn)
     queue = service.store
     claim = queue.claim_next(worker_id="worker:budget", release=_release(spec), now=NOW + timedelta(seconds=1))
