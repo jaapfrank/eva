@@ -437,7 +437,16 @@ def _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors, *, tap=False, co
     assert fit >= 0.9, ("Opening lost or duplicated over RTP", fit)
     assert calls == ([] if tap else ["handoff"]) and not errors, (calls, errors)
     if tap:
-        assert page.evaluate("fake.probes?.length > 0 && fake.probes.every(p => p.monitor_only && p.client_id === fake.offerClient)")
+        # Even loud microphone input and silence must not initiate identification.
+        # Have the remote peer acknowledge the actual phrase over the data channel.
+        assert page.evaluate("!fake.probes?.length")
+        page.evaluate("""() => {
+            const say=(type, transcript)=>fake.rtc.send(JSON.stringify({type,turn:{role:'user',transcript}}));
+            say('turn.created');
+            say('turn.done', 'Hé Eva, hoe laat is het?');
+        }""")
+        page.wait_for_function("() => fake.probes?.length === 1", timeout=2500)
+        assert page.evaluate("fake.probes.length === 1 && fake.probes.every(p => p.monitor_only && p.client_id === fake.offerClient)")
     else:
         assert handoffs[0]["client_id"] == page.evaluate("fake.offerClient")
     # The fixture peer answers only after receiving the complete question.
