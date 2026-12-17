@@ -2047,7 +2047,7 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
         retained = self._failure_report_clock() < work.retention_until
         return replace(work, repair_notice=failed_work_repair_notice(connection, self, work.spec),
                        failure_report=report if retained else None,
-                       execution_check=execution_check(connection, work) if retained else None)
+                       execution_check=execution_check(connection, work, self.scope) if retained else None)
 
     @staticmethod
     def validate_stored_row(row: sa.RowMapping) -> StoredDelegatedWork:

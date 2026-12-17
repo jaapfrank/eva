@@ -6,7 +6,7 @@ import re
 
 import sqlalchemy as sa
 
-from eva.adapters.postgres.operational_timeline import external_timeline_scope, operational_events
+from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline, external_timeline_scope, operational_events
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
 
@@ -53,7 +53,7 @@ def _interrupted_before_dispatch(rows, identity):
             and _digest(returned.get("report_sha256")))
 
 
-def execution_check(conn, work):
+def execution_check(conn, work, queue_scope):
     """Explain a specific failed step. This never approves a retry or the whole task."""
     spec = work.spec
     if (work.state != "ambiguous" or work.error_code != "internal_error"
@@ -65,6 +65,19 @@ def execution_check(conn, work):
     # ToolProgramActions always binds its journal to the signed source turn.
     scope = external_timeline_scope(spec.source.tenant_id, spec.source.installation_id,
                                     "program scope required")
+    if scope == queue_scope:
+        return _read(conn, work, scope)
+    # Row-level security binds the queue transaction to a different namespace.
+    # Only query the signed conversation using its ordinary timeline role.
+    # Never switch the caller's role or scope during a delivery transaction.
+    with conn.engine.begin() as source:
+        source.exec_driver_sql("SET TRANSACTION READ ONLY")
+        PostgresOperationalTimeline(conn.engine, scope).apply_scope(source)
+        return _read(source, work, scope)
+
+
+def _read(conn, work, scope):
+    spec = work.spec
     identity = {"execution_id": spec.execution_id, "source": spec.source.model_dump(mode="json"),
                 "source_ingress_sha256": spec.source_ingress_sha256}
     ids = ["tool-program:" + canonical_sha256({**identity, "step": i})
