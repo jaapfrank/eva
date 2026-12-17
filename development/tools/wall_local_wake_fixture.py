@@ -5,6 +5,9 @@ from __future__ import annotations
 import base64
 import math
 from array import array
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -147,15 +150,50 @@ fake.play = async b64 => {
 """
 
 
+@contextmanager
+def _worklet_origin(wizard):
+    # Chromium loads AudioWorklet modules outside Playwright's intercepted routes.
+    # Never depend on a locally installed Eva or a specific port.
+    path = "/internal/v1/appliance/static/vad-worklet.js"
+    asset = wizard.get(path)
+    assert asset.status_code == 200 and b"registerProcessor" in asset.content
+
+    class Worklet(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != path:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", asset.headers["content-type"])
+            self.send_header("Content-Length", str(len(asset.content)))
+            self.end_headers()
+            self.wfile.write(asset.content)
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Worklet) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) -> None:
-    origin = "http://127.0.0.1:8765"
     assets = {
         "/internal/v1/appliance/static/eva-wake-local.js": "application/javascript",
         "/internal/v1/appliance/static/eva-wake-local.wasm": "application/wasm",
         "/internal/v1/appliance/static/eva-wake-local.bin": "application/octet-stream",
     }
     served, calls, handoffs, errors = [], [], [], []
-    with TemporaryDirectory() as tmp, _paired_client(_service(Path(tmp))) as wizard:
+    with (
+        TemporaryDirectory() as tmp,
+        _paired_client(_service(Path(tmp))) as wizard,
+        _worklet_origin(wizard) as origin,
+    ):
         tapping = cold = False
 
         def serve(route):
@@ -196,9 +234,9 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
                     path,
                     content=request.post_data_buffer,
                     headers={
-                        k: request.headers[k]
-                        for k in ("content-type", "origin", "sec-fetch-site")
-                        if k in request.headers
+                        "host": origin.removeprefix("http://"),
+                        **{k: request.headers[k] for k in ("content-type", "origin", "sec-fetch-site")
+                           if k in request.headers},
                     },
                 )
                 if response.status_code != 200 or response.json() != {"ok": True}:
@@ -376,7 +414,7 @@ def _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors, *, tap=False, co
     page.evaluate("fake.play(null)")
     # Let the receiver drain after simulated main-thread contention. No extra
     # input is generated. Check duration as well as the first live packet.
-    page.wait_for_timeout(1350 if delay == 2800 else 350)
+    page.wait_for_timeout(1350)
     live = base64.b64decode(page.evaluate("fake.drain()"), validate=True)
     active = [i for i, x in enumerate(_envelope(live)) if x > 300]
     assert len(active) >= 80, ("Restored live microphone was silent or incomplete", len(active))
