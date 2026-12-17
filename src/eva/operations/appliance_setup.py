@@ -68,6 +68,7 @@ from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.contracts.runtime_budget import RuntimeResourceBudget, RuntimeResourceBudgetError
 from eva.operations.identity_pack_lifecycle import IdentityPackLifecycleError, bootstrap_identity_authority
 from eva.operations.appliance_core_reply import PROVIDER_RATE_LIMITED, read_core_reply, unconfirmed_reply_message
+from eva.application.character_style import public_axes
 from eva.operations.character_examples import GROUNDING_RULE, build_example_responses, refresh_stale_tone
 from eva.operations.appliance_family_calendar_setup import home_assistant_connection_inputs, update_family_calendar_env
 from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon
@@ -1116,10 +1117,8 @@ class ApplianceSetupService:
             persona_note=str(character.get("persona_note") or ""),
         )
         live_doc = {
-            "contract": "EvaCharacterLive/v1",
-            "updated_at": _utc_now_iso(),
-            "display_name": str(character.get("display_name") or "Eva"),
-            "preset_id": preset_id,
+            "contract": "EvaCharacterLive/v1", "updated_at": _utc_now_iso(),
+            "display_name": str(character.get("display_name") or "Eva"), "preset_id": preset_id,
             "proactivity": rich["personality_axes"]["proactivity"],
             "temperament": temperament,
             "voice_qualities": voice_qualities,
@@ -1128,6 +1127,7 @@ class ApplianceSetupService:
         }
         try:
             _write_json_private(self._model_providers_dir() / "eva-character-live.json", live_doc)
+            _write_json_private(self._model_providers_dir() / "eva-character-style.json", public_axes(live_doc))
         except Exception:
             pass
         return live_doc

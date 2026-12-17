@@ -2264,7 +2264,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             }
             const finalEva = String((ev.turn && ev.turn.transcript) || sess.evaBuf || '').trim();
             if (finalEva) showEvaReply(finalEva);
-            if (!sess.userSpeaking) window.evaReviewExchange?.(sess, wallClientId, sess.userBuf, finalEva);
+            if (!sess.userSpeaking) window.evaFinishExchange?.(sess, sess.userBuf, finalEva);
             if (sess.userBuf || finalEva) noteWallSpokenTurnActivity();
             if (!sess.userSpeaking) sess.userBuf = '';
             setTimeout(() => {
@@ -2524,7 +2524,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       return;
     }
     wakeStarting = true;
-    const generation = ++wakeGeneration;
+    let generation = ++wakeGeneration;
     try {
       const stream = await window.evaOpenWallMicrophone();
       if (generation !== wakeGeneration || !wakeEnabled || wallLiveOpening || wallLiveSession) {
@@ -2603,9 +2603,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     } catch (err) {
       if (generation !== wakeGeneration) return;
       stopWakeWordSentinel();
-      wakeEnabled = false;
-      const errName = (err && err.name) ? err.name : 'fout';
-      $('eva-voice-status').textContent = `Tik op 🎙️ om microfoon te activeren (${errName})`;
+      generation = wakeGeneration;
+      wakeEnabled = !!window.evaRetryWallInput?.(err, () => wakeEnabled && wakeGeneration === generation && !wallSuspended, startWakeWordSentinel);
+      $('eva-voice-status').textContent = wakeEnabled ? 'Microfoon bezet · ik probeer het opnieuw…' : `Tik op 🎙️ om microfoon te activeren (${err?.name || 'fout'})`;
     } finally {
       wakeStarting = false;
       if (!wallSuspended && generation !== wakeGeneration && wakeEnabled && !wakeCtx && !wallLiveSession && !wallLiveOpening) {

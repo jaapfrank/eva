@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import json
 import re
@@ -23,6 +22,11 @@ def notice_local_wake(request: Request) -> None:
         return
     if "EvaUnifiDisplay/" not in request.headers.get("user-agent", ""):
         return
+    opening = request.headers.get("x-eva-wall-input")
+    now = time.monotonic()
+    if opening in ("direct", "separate") and now >= getattr(request.app.state, "next_input_report", 0):
+        request.app.state.next_input_report = now + 5
+        print(f"Eva UniFi local wake new capture with input, available={opening}", flush=True)
     # A previous page can report legacy capture once before it reloads.
     seen = getattr(request.app.state, "local_wake_seen", set())
     if mode not in seen:
@@ -57,62 +61,7 @@ async def _read_local_wake(request: Request) -> tuple[str, str]:
     return client, pcm
 
 
-def _review_exchange(service, body: dict) -> dict:
-    """One bounded, read-only decision per completed turn of a live microphone session."""
-    from eva.adapters.model.voice_closure import judge_exchange
-
-    sid, cid, turn, user, reply, previous = (
-        body.get(k) for k in ("session_id", "client_id", "turn", "user", "reply", "previous")
-    )
-    if (len(body) != 6 or not isinstance(sid, str) or not re.fullmatch(r"rt_cdx_[0-9a-f]{32}", sid)
-            or not isinstance(cid, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", cid)
-            or type(turn) is not int or not 1 <= turn <= 1000
-            or not isinstance(user, str) or len(user) > 1600
-            or not isinstance(reply, str) or not reply.strip() or len(reply) > 2400
-            or previous not in ("unknown", "listen", "expect", "end")):
-        raise HTTPException(400, "Ongeldige gespreksbeurt.")
-    hub = service._realtime_hub
-
-    def current():
-        call = hub._codex_sessions.get(sid)
-        if (call is None or call.client_id != cid or call.proc.poll() is not None
-                or getattr(service, "_voice_call_client_bindings", {}).get(sid) != cid
-                or time.monotonic() - call.created_at >= hub._SESSION_MAX_AGE_SECONDS):
-            raise HTTPException(409, "Gesprek gesloten.")
-        return call
-
-    with hub._lock:
-        call = current()
-        now = time.monotonic()
-        if (turn <= getattr(call, "closure_turn", 0)
-                or now < getattr(call, "next_closure", 0)):
-            return {"decision": "unknown"}
-        call.closure_turn = turn
-        call.next_closure = now + 1.5
-    try:
-        # Keep model imports and network waits off the WebRTC event loop.
-        result = asyncio.run(judge_exchange(
-            service.runtime_root / "model-lease" / "auth.json", user, reply, previous, service.codex_auth_file,
-        ))
-    except Exception:
-        # No dialogue or provider errors in the log. Uncertainty cannot end a turn.
-        print("Eva voice closure unavailable", flush=True)
-        return {"decision": "unknown"}
-    with hub._lock:
-        if current() is not call or call.closure_turn != turn:
-            return {"decision": "unknown"}
-    return result
-
-
 def install_wall_wake(app: FastAPI, service, require_session, same_origin, read_json, acall) -> None:
-    @app.post("/internal/v1/appliance/living/realtime/closure")
-    async def review_live_turn(request: Request) -> JSONResponse:
-        require_session(request)
-        same_origin(request)
-        if not request.headers.get("origin") or request.headers.get("sec-fetch-site", "same-origin") != "same-origin":
-            raise HTTPException(403, "herkomst geweigerd")
-        return await acall(_review_exchange, service, await read_json(request, max_bytes=20000))
-
     @app.post("/internal/v1/appliance/living/wake-check")
     async def post_living_wake_check(request: Request) -> JSONResponse:
         require_session(request)

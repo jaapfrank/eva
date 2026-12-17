@@ -273,3 +273,32 @@ def test_saved_humour_is_not_forced_across_profiles_guests_or_spoken_turns(tmp_p
     prompt = requests[-1]["instructions"]
     assert "gast-/visitegrens" in prompt and "met een glimlach" not in prompt
     assert "Houd ruimte voor twijfel." not in prompt and "Antwoord extra bondig." not in prompt
+
+
+def test_voice_and_telegram_share_content_humour_without_private_context(tmp_path, monkeypatch):
+    import json
+    from eva.application.character_style import public_axes
+    from eva.operations import appliance_realtime_voice as voice
+
+    _character(tmp_path, monkeypatch)
+    profile = json.loads((tmp_path / 'eva-character-live.json').read_text())
+    profile["personality_axes"].update(extra="PrivateMarker", brevity="PrivateMarker")
+    profile["persona_summary"] = "PrivateMarker"
+    axes = public_axes(profile)
+    assert 'PrivateMarker' not in str(axes)
+    (tmp_path / 'eva-character-style.json').write_text(json.dumps({**axes, "energy": "PrivateMarker"}))
+    monkeypatch.setattr(voice, "model_provider_dir", lambda: tmp_path)
+    monkeypatch.setattr(voice, "_load_live_character_voice_fallback", lambda: pytest.fail("guest read"))
+    voice_prompt = voice.build_codex_v3_eva_instructions({})
+    first, = voice.build_codex_v3_dutch_initial_items({})
+    assert 'PrivateMarker' not in voice_prompt + first["text"]
+    assert 'slotzin' in first["text"] and 'inhoudelijke spot' in first["text"]
+    model, _, requests, _ = _phase_transport_adapter(tmp_path, monkeypatch, [("final_answer", ("Kort.",))])
+    model.generate(replace(_turn(), conversation_id="telegram:42", text="Mijn vijfminutenklus duurde maar drie uur."),
+                   _identity(), _partial(), ())
+    for prompt in [voice_prompt, requests[-1]["instructions"]]:
+        assert "sarcasme op de inhoud" in prompt and "vriendelijk tegengas" in prompt
+        assert "nooit op de ander" in prompt and "Bij eigen fouten" in prompt
+    (tmp_path / 'eva-character-style.json').write_text('{"humour_style":"subtiel_warm"}')
+    assert "sarcasme op de inhoud" not in voice.build_codex_v3_eva_instructions({})
+    assert "inhoudelijke spot" not in voice.build_codex_v3_dutch_initial_items({})[0]["text"]

@@ -5,7 +5,8 @@ from __future__ import annotations
 from eva.adapters.model.tool_namespaces import direct_tool_hints, function_defer_loading
 from eva.adapters.model.tool_relevance import compact_catalog, direct_candidates
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
-from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, reply_scene, response_cue, tone_examples, personal_style, reference_focus
+from eva.application.character_style import personal_style
+from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, reply_scene, response_cue, tone_examples, reference_focus
 from eva.adapters.model.private_conversation_followup import (
     ORIENTATION_GUIDANCE, allowed_followup, prepare_followup, prepare_family_contact,
 )
@@ -4805,7 +4806,6 @@ def _read_live_json_cached(path: Path) -> dict[str, Any] | None:
 
 
 def _live_eva_profile_instructions(memory: PresenceMemory | None = None, scene: str = "") -> str:
-    """Never include the private profile in a public conversation."""
     if guest_turn(getattr(memory, "recall", None)):
         return GUEST_INSTRUCTIONS
     mp_raw = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()

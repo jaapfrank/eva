@@ -41,6 +41,7 @@ import xml.etree.ElementTree as ET
 from eva.application.guest_conversation import GUEST_INSTRUCTIONS, guest_session
 from eva.data_paths import model_provider_dir
 from eva.operations.realtime_dial import Dial, remaining, retire, send
+from eva.application.character_style import opening_style, personal_style
 from eva.operations.voice_character import (
     CODEX_HANDOFF, PUBLIC_CODEX, VOICE_DIRECTION, VOICE_IDENTITY, WARM_VOICE_ROLE,
     profile_direction, profile_name, public_voice,
@@ -369,6 +370,15 @@ def _render_neural_dutch_audio(
     return audio_bytes, mime_type
 
 
+def _public_choices():
+    return _read_voice_json_mtime_cached(model_provider_dir() / "eva-character-style.json")
+
+
+def _shared_voice_direction() -> str:
+    axes = _public_choices()
+    return VOICE_DIRECTION + " " + personal_style({"personality_axes": axes}, "speech")
+
+
 def _load_live_character_voice_fallback() -> dict[str, Any]:
     mp_dir = model_provider_dir()
     raw = _read_voice_json_mtime_cached(mp_dir / "eva-character-live.json")
@@ -559,6 +569,21 @@ def _snapshot_language(stage_snapshot: Mapping[str, Any] | None) -> LanguageProf
     return resolve_language_profile(str(language or "nl-NL"))
 
 
+def realtime_direction(snapshot: Mapping[str, Any]) -> str:
+    """The first developer item steers the live model before the opening audio."""
+    base = (
+        "Jij beslist of het gesprek rond is. Neem dan zelf afscheid. "
+        "Eindig met één losse slotzin zonder naam, zoals ‘Tot later!’, ‘Fijne avond!’ of ‘Slaap lekker!’. "
+        "Die slotzin sluit de microfoon. Nooit delegeren voor afscheid. "
+        "Bij doorvragen, bevestigen, citeren en nadenken laat je die slotzin weg."
+    )
+    if public_voice(snapshot):
+        axes = _public_choices()
+    else:
+        axes = (snapshot.get("eva") or {}).get("personality_axes") or _public_choices()
+    return base + " " + opening_style(axes)
+
+
 def build_codex_v3_dutch_initial_items(stage_snapshot: Mapping[str, Any] | None = None) -> list[dict[str, str]]:
     """Anchor Codex `v3` Frameless Bidi sessions in the configured household language before live audio starts."""
     lang = _snapshot_language(stage_snapshot)
@@ -570,7 +595,7 @@ def build_codex_v3_dutch_initial_items(stage_snapshot: Mapping[str, Any] | None 
     developer = {
         "role": "developer",
         "text": (f"{lang.lock_top}\nJe bent {name}, een warme, opmerkzame digitale huisgenoot. "
-                 f"Spreek in de ik-vorm en haak in op wat de ander vertelt. {VOICE_IDENTITY}"),
+                 f"Spreek in de ik-vorm en haak in op wat de ander vertelt. {VOICE_IDENTITY} {realtime_direction(snap)}"),
     }
     if not owner_name:
         return [developer]
@@ -621,7 +646,7 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     """Build Eva's full-duplex Dutch system instructions grounded in her household & connected tools."""
     if public_voice(stage_snapshot):
         lang = _snapshot_language(stage_snapshot)
-        return f"{lang.lock_top}\n{GUEST_INSTRUCTIONS}\n{VOICE_DIRECTION}\n{lang.lock_bottom}"
+        return f"{lang.lock_top}\n{GUEST_INSTRUCTIONS}\n{_shared_voice_direction()}\n{lang.lock_bottom}"
     eva = dict(stage_snapshot.get("eva") or {})
     live_char = _load_live_character_voice_fallback()
     hh = stage_snapshot.get("household") or {}
@@ -715,7 +740,7 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     """Build concise Dutch instructions tailored to Codex `v3` WebRTC internal delegation."""
     lang_profile = _snapshot_language(stage_snapshot)
     if public_voice(stage_snapshot):
-        return f"{lang_profile.lock_top}\n{PUBLIC_CODEX}\n{VOICE_DIRECTION}\n{CODEX_HANDOFF}\n{lang_profile.lock_bottom}"
+        return f"{lang_profile.lock_top}\n{PUBLIC_CODEX}\n{_shared_voice_direction()}\n{CODEX_HANDOFF}\n{lang_profile.lock_bottom}"
     eva = dict(stage_snapshot.get("eva") or {})
     live_char = _load_live_character_voice_fallback()
     hh = stage_snapshot.get("household") or {}

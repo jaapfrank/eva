@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Controleer bij #353 op het echte wandscherm of Eva bij doorvragen, bedenktijd en een natuurlijk einde de juiste keuze maakt. Houd #72 voor de openingszin en #340 voor de actuele spreker apart.
+Volgende stap: Controleer op UniFi na #72 en #353 twee langere gesprekken met een vervolgvraag, een denkpauze, een natuurlijk afscheid en direct opnieuw wekken. Vergelijk inhoudelijke humor en serieus herstel in Telegram en op het scherm.
 
 ## Voortgang
 

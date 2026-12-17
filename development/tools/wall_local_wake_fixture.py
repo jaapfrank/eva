@@ -121,6 +121,19 @@ AudioBufferSourceNode.prototype.start = function(...args) {
     }
     return start.apply(this,args);
 };
+// Observe the 16 kHz capture before WebRTC independently of the transport.
+if (window.MediaStreamTrackGenerator && window.AudioData) {
+    const NativeData = window.AudioData;
+    window.AudioData = class extends NativeData {
+        constructor(opts) {
+            super(opts);
+            if (opts.sampleRate === 16000 && opts.format === 's16') {
+                fake.graph = [fixtureCtx.sampleRate,'isolated-generator',opts.sampleRate];
+                fake.sent.push(String.fromCharCode(...new Uint8Array(opts.data.buffer,opts.data.byteOffset,opts.data.byteLength)));
+            }
+        }
+    };
+}
 const replaceTrack = RTCRtpSender.prototype.replaceTrack;
 fake.swaps = [];
 RTCRtpSender.prototype.replaceTrack = async function(track) {
@@ -226,11 +239,8 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
                     body=response.content,
                 )
             if path.endswith("/realtime/closure"):
-                calls.append("review")
-                turn = request.post_data_json
-                assert turn["user"] == "Ik weet genoeg, ik ga koken."
-                assert turn["reply"] == "Eet smakelijk!" and turn["turn"] == 1
-                return route.fulfill(json={"decision": "end"})
+                errors.append("Unexpected second model call")
+                return route.abort()
             if path.endswith("/wake-check"):
                 errors.append("Display sent audio for server wake detection")
                 return route.abort()
@@ -261,13 +271,26 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
                 json={"config": {"wake_word_enabled": not cold}, "language": "nl-NL"}
             )
 
-        def open_wall(*, worker=True):
+        def open_wall(*, worker=True, recover=False):
             page = browser.new_page()
             page.on("pageerror", lambda error: errors.append(str(error)))
             # Worker fetches of WASM and weights belong to the context too.
             page.context.route("**/*", serve)
             encoded = base64.b64encode(reply).decode("ascii")
             setup = "" if worker else "window.Worker = undefined;"
+            if recover:
+                setup += """
+                window.MediaStreamTrackGenerator = undefined;
+                const actualGet = navigator.mediaDevices.getUserMedia;
+                fake.transientErrors=0;
+                navigator.mediaDevices.getUserMedia=async opts=>{
+                    if (fake.transientErrors<2) {
+                        fake.transientErrors++;
+                        throw new DOMException('busy','NotReadableError');
+                    }
+                    return actualGet(opts);
+                };
+                """
             page.add_init_script(
                 f"window.fixtureSpeech='{encoded}';\n" + loopback + _DISPLAY + setup
             )
@@ -290,11 +313,15 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
         pcm = pcm_path.read_bytes()
         _verify_rtp_turn(page, pcm, 2800, calls, handoffs, errors, tap=True)
         page.close()
-        page = open_wall()
+        # Recreated WebView can reach page boot before Android releases capture.
+        # Fail both acquisition attempts, then exercise the older-browser transport.
+        page = open_wall(recover=True)
         page.wait_for_function(
-            "() => document.getElementById('eva-voice-status').textContent.includes('luistert op dit scherm')",
-            timeout=7000,
+            "() => fake.mics===1 && document.getElementById('eva-voice-status').textContent.includes('luistert op dit scherm')",
+            timeout=8500,
         )
+        assert page.evaluate("fake.transientErrors===2")
+        print("Recovered microphone after renderer restart", flush=True)
         _verify_rtp_turn(page, pcm, 300, calls, handoffs, errors, tap=True)
         page.close()
         cold = True
@@ -336,6 +363,19 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
                 )
             _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors)
             if not delay:
+                # Force disposal while subsequent turns are in flight. A stale
+                # opening track must not take down the wake or live source.
+                devtools = page.context.new_cdp_session(page)
+                for _ in range(4):
+                    devtools.send("HeapProfiler.collectGarbage")
+                    page.evaluate("fake.play(null)")
+                    page.wait_for_timeout(650)
+                    assert page.evaluate("fake.rtc.readyState==='open' && fake.original.readyState==='live'")
+                    assert sum(x > 300 for x in _envelope(base64.b64decode(page.evaluate("fake.drain()")))) >= 70
+                    page.evaluate("fake.reply()")
+                    page.wait_for_timeout(1100)
+                devtools.detach()
+                print("Verified four additional turns across garbage collection", flush=True)
                 _verify_farewell(page, pcm, calls, errors)
             page.close()
             calls.clear()
@@ -359,7 +399,7 @@ def _verify_farewell(page, pcm, calls, errors):
     page.wait_for_timeout(1250)
     page.evaluate("b=>fake.play(b)", base64.b64encode(pcm).decode("ascii"))
     page.wait_for_function("fake.offers===2", timeout=5800)
-    assert page.evaluate("fake.mics===1") and calls == ["handoff", "review", "handoff"] and not errors
+    assert page.evaluate("fake.mics===1") and calls == ["handoff", "handoff"] and not errors
     print("Farewell protected playback, closed the uplink and rearmed local wake", flush=True)
 
 

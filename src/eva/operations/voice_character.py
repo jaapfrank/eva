@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from typing import Any
 
+from eva.application.character_style import personal_style
 from eva.application.guest_conversation import guest_session
 
 # Standby workers are shared. They know no speaker, household, language or private profile.
@@ -98,6 +99,9 @@ def profile_direction(eva: Mapping[str, Any], live: Mapping[str, Any], *, codex:
             lines.append(f"{label}: {text}")
     axes = chosen("personality_axes")
     if isinstance(axes, Mapping):
+        style = personal_style({"personality_axes": dict(axes)}, "speech")
+        if style:
+            lines.append(style)
         pacing = {
             "rustig": "Neem je tijd en laat de laatste woorden zacht landen.",
             "levendig": "Zet vlot in, met nadruk op het verrassende woord, zonder harder te praten.",

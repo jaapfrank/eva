@@ -302,7 +302,9 @@
     filter.connect(procNode);
     procNode.connect(zeroGain);
     zeroGain.connect(ctx.destination);
+    retryCount = 0;
     opts.startDetector?.();
+    let reportStart = true;
     function inputReady() {
       const track = stream.getAudioTracks?.()[0];
       return ctx.state === 'running' && stream.active !== false && track?.readyState !== 'ended' &&
@@ -316,9 +318,29 @@
       wakeHeaders() {
         if (!opts.detectorReady?.() || !inputReady()) return {};
         const mode = ctx.sinkId?.type === 'none' ? 'capture-silent' : 'capture-default';
-        return {'X-Eva-Wall-Wake': procNode.port ? mode + '-worklet' : mode};
+        const headers = {'X-Eva-Wall-Wake': procNode.port ? mode + '-worklet' : mode};
+        if (reportStart && window.EvaDisplayNative) {
+          reportStart = false;
+          headers['X-Eva-Wall-Input'] = window.MediaStreamTrackGenerator && window.AudioData ? 'direct' : 'separate';
+        }
+        return headers;
       }
     };
+  };
+
+  // A fresh Android renderer can race the previous microphone release.
+  // Never turn a temporary acquisition failure into a permanent user opt-out.
+  let retryCount = 0;
+  window.evaRetryWallInput = function (error, current, start) {
+    if (!window.EvaDisplayNative || !['NotReadableError','AbortError','InvalidStateError','NotFoundError'].includes(error?.name)) return false;
+    const delay = Math.min(30000, 1200 * 2 ** Math.min(retryCount++, 5));
+    const retry = () => {
+      if (!current()) return;
+      if (window.document.hidden) { setTimeout(retry, 4000); return; }
+      start();
+    };
+    setTimeout(retry, delay);
+    return true;
   };
 
   window.evaOpenWallMicrophone = async function () {
@@ -641,15 +663,22 @@
         finishing = true;
         forwarding = true;
         const stream = Boolean(direct?.stream);
-        let dest;
+        let dest, isolated;
+        const release = () => {
+          const owned = isolated;
+          isolated = null;
+          owned?.close();
+        };
         try {
           if (overflow) throw new Error('incomplete');
           if (!opening.length && !voiced && !(stream && chunks.length > low)) return false;
           if (!ctx || !sender?.replaceTrack || mic.enabled) throw new Error('no muted sender');
           if (ctx.state === 'suspended') await ctx.resume();
           if (stopped || signal.aborted) throw new Error('cancelled');
-          dest = ctx.createMediaStreamDestination();
-          await sender.replaceTrack(dest.stream.getAudioTracks()[0]);
+          isolated = displayOpening();
+          if (isolated) signal.addEventListener('abort', release, {once:true});
+          if (!isolated) dest = ctx.createMediaStreamDestination();
+          await sender.replaceTrack(isolated?.track || dest.stream.getAudioTracks()[0]);
           // One RTP path. Never play to the local speaker or also send a text command.
           // Keep capturing corrections while the buffered question catches up.
           let sent = 0, steadyLevel = 0;
@@ -684,10 +713,14 @@
             const first = !sent;
             sent += frames.length;
             if (!stream && sent > limit()) break;
-            await playOpening(ctx, dest, frames, signal, first && stream);
+            if (signal.aborted) throw new Error('cancelled');
+            if (isolated) await isolated.play(frames, signal, first && stream);
+            else await playOpening(ctx, dest, frames, signal, first && stream);
           }
           throw new Error('incomplete');
         } finally {
+          signal.removeEventListener('abort', release);
+          release();
           if (dest) dest.stream.getTracks().forEach(track => track.stop());
           abort();
         }
@@ -734,6 +767,57 @@
       }
     };
   };
+
+  // A short-lived sender must never become part of the continuous wake
+  // graph. In particular, do not attach and then stop a MediaStreamDestination
+  // on the UniFi AudioWorklet thread while that thread is still rendering.
+  function displayOpening() {
+    if (!window.EvaDisplayNative) return null;
+    if (window.MediaStreamTrackGenerator && window.AudioData) {
+      let track;
+      try {
+        track = new window.MediaStreamTrackGenerator({kind:'audio'});
+        const writer = track.writable.getWriter();
+        let due = 0, timestamp = 0;
+        return {
+          track,
+          async play(frames, signal, prime) {
+            // Timestamp and pace 10 ms chunks. A delayed main thread must
+            // not batch an entire sentence into the WebRTC sender at once.
+            for (let i=prime ? -12 : 0; i<frames.length*2; i++) {
+              const wait = due - performance.now();
+              if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+              if (signal.aborted) throw new Error('cancelled');
+              const offset = (i%2)*160;
+              const data = i<0 ? new Int16Array(160) : frames[i>>1].subarray(offset,offset+160);
+              const audio = new window.AudioData({format:'s16',sampleRate:16000,
+                numberOfFrames:160,numberOfChannels:1,timestamp,data});
+              timestamp += 10000;
+              due = Math.max(performance.now()+7, due+10);
+              try { await writer.write(audio); } finally { audio.close(); }
+            }
+          },
+          close() { writer.abort().catch(()=>{}); track.stop(); }
+        };
+      } catch (_) { track?.stop(); }
+    }
+    const Clock = window.AudioContext || window.webkitAudioContext;
+    if (!Clock) return null;
+    let clock;
+    try { clock = new Clock({sinkId:{type:'none'}}); }
+    catch (_) { clock = new Clock(); }
+    try {
+      const dest = clock.createMediaStreamDestination();
+      return {
+        track:dest.stream.getAudioTracks()[0],
+        async play(frames, signal, prime) {
+          if (clock.state === 'suspended') await clock.resume();
+          await playOpening(clock, dest, frames, signal, prime);
+        },
+        close() { clock.close().catch(()=>{}).finally(() => this.track.stop()); }
+      };
+    } catch (e) { clock.close().catch(()=>{}); throw e; }
+  }
 
   function playOpening(ctx, dest, frames, signal, prime) {
     const buffer = ctx.createBuffer(1, frames.length * 320, 16000);
@@ -1265,7 +1349,7 @@
     const closing = text => {
       if (text === 'dag eva' || !text || text.length > 120) return false;
       const rest = text.replace(/^(?:(?:he|hey|eva|nou|oke|ok|prima|top|goed|helemaal goed|perfect|super|dan|is goed) )+/, '');
-      const part = /^(?:(?:heel erg |heel |hartelijk |erg )?bedankt(?: voor (?:je |de |alle )?(?:hulp|uitleg|moeite|info))?|(?:heel )?(?:erg )?dank(?: je| u|je|u)?(?: ?wel)?|thanks|merci|doei ?doei|doei|doeg|dag|daag|houdoe|tot (?:zo|straks|ziens|later|morgen|de volgende keer)|slaap lekker|welterusten|fijne (?:dag|avond)|dat was (?:het|alles)(?: voor nu)?|meer niet|klaar voor nu|(?:we )?sluiten (?:nu )?(?:het |dit |ons |de )?(?:gesprek|sessie)(?: af)?|(?:sluit|stop|beeindig|verlaat) (?:nu |maar )?(?:het |dit |ons |de )?(?:gesprek|sessie|verbinding)(?: af)?|(?:gesprek|sessie) (?:af)?sluiten|hang (?:maar )?op|ophangen)(?= |$)/;
+      const part = /^(?:(?:heel erg |heel |hartelijk |erg )?bedankt(?: voor (?:je |de |alle )?(?:hulp|uitleg|moeite|info))?|(?:heel )?(?:erg )?dank(?: je| u|je|u)?(?: ?wel)?|thanks|merci|doei ?doei|doei|doeg|dag|daag|houdoe|tot (?:zo|straks|ziens|later|morgen|de volgende keer)|slaap lekker|welterusten|fijne (?:dag|avond)|dat was (?:het|alles)(?: voor nu)?|meer niet|klaar voor nu|(?:we )?sluiten (?:nu )?(?:het |dit |ons |de )?(?:gesprek|sessie)(?: af)?|(?:sluit|stop|beeindig|verlaat) (?:nu |maar )?(?:het |dit |ons |de )?(?:gesprek|sessie|verbinding)(?: (?:nu |maar )?af)?|(?:gesprek|sessie) (?:af)?sluiten|hang (?:maar )?op|ophangen)(?= |$)/;
       let tail = rest;
       for (let i=0; i<5; i++) {
         const match = part.exec(tail);
@@ -1280,7 +1364,7 @@
   };
 
   // A delayed finish for a reply interrupted by the next speaker must not
-  // consume the new utterance, clear its pending work, or start a fresh review.
+  // consume the new utterance, clear its pending work, or end the current session.
   window.evaStaleReply = function (sess, ev) {
     const role = ev.turn?.role, id = ev.turn?.id || ev.turn_id;
     if (role === 'user' && ev.type === 'turn.created') {
@@ -1304,61 +1388,32 @@
     return false;
   };
 
-  // A new turn wins even if a stale decision arrives after its request was cancelled.
+  // Codex v3 emits the model's spoken decision as a normal final turn.
+  // Never infer a decision from an input fragment, a quoted line or a partial reply.
+  window.evaFinishExchange = function (sess, user, reply) {
+    const text = String(reply || '').trim();
+    const last = text.split(/[.!…\n]/).map(s => s.trim()).filter(Boolean).pop() || '';
+    const signoff = /^(?:(?:nou|ja|jij ook|oke|helemaal goed|prima|dank je(?: wel)?|graag gedaan|is goed)[, ]+)*(?:tot (?:zo|straks|later|morgen|ziens|de volgende keer|gauw|snel)|doei(?: ?doei)?|doeg|houdoe|slaap lekker|welterusten|(?:een |nog een )?fijne (?:dag|avond|nacht|middag|ochtend|week|reis|vakantie)|(?:een )?fijn weekend|eet smakelijk|ik sluit (?:nu |het gesprek )?af)(?: (?:nog|hoor|alvast|verder|straks|he))?$/i;
+    const final = last.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[, ]+$/, '');
+    const goodbye = !/[?"“”‘’«»]/.test(last) && (signoff.test(final) ||
+      final.split(/, +/).every(part => signoff.test(part)));
+    const explicit = window.evaConversationPause(user) === 'close';
+    const stop = explicit && /\b(?:ophangen|hang|gesprek|sessie|verbinding|sluiten)\b/i.test(user);
+    const acknowledged = /^(?:graag gedaan|geen dank|geen probleem|is goed|prima|helemaal goed|jij ook|insgelijks|ok[eé])[\s.!]*$/i.test(text);
+    sess.pause = stop || goodbye || (explicit && (!text || acknowledged)) ? 'close' : null;
+    sess.lastDecision = sess.pause || 'open';
+  };
+
   window.evaCancelClosure = function (sess) {
-    if (!sess) return;
-    sess.closureRequest?.abort();
-    sess.closureRequest = null;
-    sess.pause = null;
-    sess.followupMs = null;
+    if (sess) sess.pause = null;
   };
 
-  window.evaReviewExchange = async function (sess, clientId, user, reply) {
-    window.evaCancelClosure(sess);
-    const fallback = () => {
-      sess.pause = window.evaConversationPause(user, reply);
-      sess.lastDecision = 'unknown';
-    };
-    // Only the active subscription session can judge its own final spoken exchange.
-    if (!/^rt_cdx_[a-f0-9]{32}$/.test(sess.sessionId) || !clientId || !reply?.trim() ||
-        (user || '').length > 1600 || reply.length > 2400) return fallback();
-    const controller = new AbortController();
-    sess.closureRequest = controller;
-    sess.closureTurn = (sess.closureTurn || 0) + 1;
-    const timeout = setTimeout(() => controller.abort(), 10000);
-    try {
-      const response = await fetch('/internal/v1/appliance/living/realtime/closure', {
-        method:'POST', credentials:'same-origin', signal:controller.signal,
-        headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({session_id:sess.sessionId,client_id:clientId,turn:sess.closureTurn,
-          user:user || '',reply,previous:sess.lastDecision || 'unknown'})
-      });
-      const result = response.ok ? await response.json() : null;
-      if (sess.closureRequest !== controller || sess.userSpeaking) return;
-      if (controller.signal.aborted) return fallback();
-      if (result?.decision === 'end') {
-        sess.pause = 'close';
-      } else if (['listen','expect'].includes(result?.decision) &&
-                 Number.isInteger(result.seconds) && result.seconds >= 5 && result.seconds <= 120) {
-        sess.pause = 'open';
-        sess.followupMs = result.seconds * 1000;
-      } else return fallback();
-      sess.lastDecision = result.decision;
-    } catch (_ignored) {
-      if (sess.closureRequest === controller) fallback();
-    } finally {
-      clearTimeout(timeout);
-      if (sess.closureRequest === controller) sess.closureRequest = null;
-    }
-  };
-
-  // With no decision, only a deliberate goodbye or the privacy ceiling can end a
-  // completed turn. The short drain protects playback and lets a speaker interrupt.
+  // Allow the other speaker to interrupt a sign-off. Otherwise keep only
+  // a privacy ceiling for silence and the separate startup and work guards.
   window.evaFollowupMs = (sess, busy, waiting, initial) => {
-    if (busy || sess.closureRequest) return 120000;
+    if (busy) return 120000;
     if (waiting) return sess.pause === 'close' ? 8000 : 65000;
-    if (sess.pause === 'close') return 2500;
-    return sess.followupMs ?? initial ?? 120000;
+    return sess.pause === 'close' ? 2500 : initial ?? 120000;
   };
 
   // Only counters and fixed status codes leave the device, on the existing stop request.
@@ -1368,7 +1423,7 @@
     let sampling = false, finished = false, last = started, metrics = {}, energy;
     return {
       async sample() {
-        if (finished || sampling || !pc.getStats || Date.now() - last < (sess.closureRequest || sess.pause === 'close' ? 400 : 4000)) return;
+        if (finished || sampling || !pc.getStats || Date.now() - last < (sess.pause === 'close' ? 400 : 4000)) return;
         last = Date.now();
         sampling = true;
         try {

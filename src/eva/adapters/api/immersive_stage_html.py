@@ -2058,7 +2058,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                   touchConversationActivity();
                   const spokenUser = (sess.lastUserTranscript || sess.partialUserTranscript || '').trim();
                   sess.waiting = false;
-                  if (!sess.userSpeaking) window.evaReviewExchange?.(sess, evaClientId, spokenUser, finishedEva);
+                  if (!sess.userSpeaking) window.evaFinishExchange?.(sess, spokenUser, finishedEva);
                   if (finishedEva) {
                     $('eva-subtitle').textContent = finishedEva;
                     sess.lastUserTranscript = '';

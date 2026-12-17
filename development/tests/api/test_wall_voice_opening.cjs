@@ -14,7 +14,7 @@ const start = source.indexOf('  async function startWallLiveCall(');
 const end = source.indexOf('  function handleWallWakeTrigger(', start);
 assert.ok(start >= 0 && end > start);
 
-async function fixture({ codex = true, review = null, status = 200, result = {}, launch = true, buffered = false,
+async function fixture({ codex = true, status = 200, result = {}, launch = true, buffered = false,
   microphone = async () => ({ getAudioTracks: () => [] }) } = {}) {
   const timers = new Map(), sent = [], actions = [], stopped = [], chimes = [];
   let timer = 0, microphoneRequests = 0, offers = 0;
@@ -56,7 +56,7 @@ async function fixture({ codex = true, review = null, status = 200, result = {},
       if (url.endsWith('/webrtc')) {
         offers++;
         return { ok: true, json: async () => ({
-          session_id:review ? 'rt_cdx_'+'a'.repeat(32) : null, answer_sdp: 'fixture', protocol: codex ? 'codex_v3' : 'openai_realtime'
+          session_id:codex ? 'rt_cdx_'+'a'.repeat(32) : null, answer_sdp: 'fixture', protocol: codex ? 'codex_v3' : 'openai_realtime'
         }) };
       }
       actions.push({ url, body: JSON.parse(opts.body) });
@@ -64,11 +64,8 @@ async function fixture({ codex = true, review = null, status = 200, result = {},
     },
   });
   const window={};
-  vm.runInNewContext(script,{window,AbortController,setTimeout,clearTimeout,fetch:(url,opts)=>{
-    assert.equal(url,'/internal/v1/appliance/living/realtime/closure');
-    return review(opts);
-  }});
-  for (const name of ['evaStaleReply','evaConversationPause','evaReviewExchange','evaFollowupMs','evaCancelClosure'])
+  vm.runInNewContext(script,{window,fetch:()=>assert.fail('an extra request was made')});
+  for (const name of ['evaStaleReply','evaConversationPause','evaFinishExchange','evaFollowupMs','evaCancelClosure'])
     sandbox.window[name]=window[name];
   vm.runInContext(source.slice(start, end), sandbox);
   const launchCall = (initialPrompt = 'hallo') => sandbox.startWallLiveCall({ wokenByVoice: true, initialPrompt });
@@ -294,22 +291,41 @@ test('both protocols close after the reply, with a chance to interrupt', async (
   }
 });
 
-test('followup waits longer for an open question, bounds silence and protects work', async () => {
-  for (const [reply,ms] of [['Dat is morgen.',23000],['Zeg maar wanneer je wilt beginnen.',71000]]) {
-    const f=await fixture({review:async()=>({ok:true,json:async()=>({decision:'listen',seconds:ms/1000})})});
+test('Realtime decides using its own complete answer without a second request', async () => {
+  for (const [user,reply,close] of [
+    ['Hang op.', 'Ik hang op.',true],
+    ['Sluit het gesprek maar af.', 'Oké, ik verbreek de verbinding.',true],
+    ['Niet ophangen.', 'Goed, ik wacht.',false],
+    ['Ik weet genoeg, ik ga koken.', 'Eet smakelijk!',true],
+    ['Bedankt!', 'Prima, welke datum zal ik invullen?',false],
+    ['Ik ga nu.', 'Helemaal goed. Tot later!',true],
+    ['Dat was het.', 'Prima, fijne avond.',true],
+    ['Ik ga slapen.', 'Tot morgen, slaap lekker alvast.',true],
+    ['Wat zeg jij als ik doei zeg?', 'Ik zeg vaak “tot later”.',false],
+    ['Hoe zeg ik dat?', 'Zeg dan tot later.',false],
+    ['Ik ben zo terug.', 'Ik wacht wel even.',false],
+    ['Bedankt, maar ik wil nog iets vragen.', 'Ja hoor.',false],
+    ['Wat is het menu?', 'Eet smakelijk! Wil je de ingrediënten?',false],
+    ['Ik bedoel morgen.', 'Wat wil je tot morgen?',false]
+  ]) {
+    const f=await fixture();
     f.open();
     await f.message({type:'session.started'});
-    await f.message({type:'turn.done',turn:{role:'user',transcript:'Bedankt, maar wat nu?'}});
+    await f.message({type:'turn.done',turn:{role:'user',transcript:user}});
     await f.message({type:'delegation.created'});
     f.idle(44000);
     assert.deepEqual(f.stopped,[]);
     await f.message({type:'turn.done',turn:{role:'assistant',transcript:reply}});
-    await new Promise(resolve=>setImmediate(resolve));
     f.elapse(1400);
-    f.idle(ms-100);
-    assert.deepEqual(f.stopped,[]);
-    f.idle(ms+100);
-    assert.deepEqual(f.stopped,[null]);
+    f.idle(2600);
+    assert.equal(f.stopped.length,close?1:0,reply);
+    if (!close) {
+      f.idle(119900);
+      assert.deepEqual(f.stopped,[]);
+      f.idle(120000);
+      assert.deepEqual(f.stopped,[null]);
+    }
+    assert.deepEqual(f.actions,[]);
   }
 });
 
@@ -337,52 +353,23 @@ test('missing final events never keep the live uplink indefinitely',async()=>{
   assert.deepEqual(f.stopped,[null]);
 });
 
-test('a late end decision cannot close a new user turn or a delegated request', async () => {
+test('a new user turn or delegation cancels the last sign-off', async () => {
   for (const event of [{type:'turn.created',turn:{role:'user'}},{type:'delegation.created'}]) {
-    let finish, posted;
-    const f=await fixture({review:opts=>new Promise(resolve=>{finish=resolve;posted=opts;})});
+    const f=await fixture();
     f.open();
     await f.message({type:'session.started'});
     await f.message({type:'turn.done',turn:{role:'user',transcript:'Ik heb genoeg gehoord.'}});
-    await f.message({type:'turn.done',turn:{role:'assistant',transcript:'Helemaal goed.'}});
-    assert.deepEqual(JSON.parse(posted.body), {
-      session_id:'rt_cdx_'+'a'.repeat(32),client_id:'fixture',turn:1,
-      user:'Ik heb genoeg gehoord.',reply:'Helemaal goed.',previous:'unknown'
-    });
+    await f.message({type:'turn.done',turn:{role:'assistant',transcript:'Tot later!'}});
     await f.message(event);
-    assert.ok(posted.signal.aborted);
-    finish({ok:true,json:async()=>({decision:'end'})});
-    await new Promise(resolve=>setImmediate(resolve));
     f.elapse(1400);
     f.idle(53000);
     assert.deepEqual(f.stopped,[]);
   }
 });
 
-test('same transcript follows the actual judgment and rejects malformed model output', async () => {
-  for (const [result,limit] of [[{decision:'end'},2500],[{decision:'expect',seconds:82},82000],
-        [{decision:'listen',seconds:3},120000],[{decision:'end now'},120000],[null,120000]]) {
-    const f=await fixture({review:async()=>({ok:true,json:async()=>result})});
-    f.open();
-    await f.message({type:'session.started'});
-    await f.message({type:'turn.done',turn:{role:'user',transcript:'Dat helpt.'}});
-    await f.message({type:'turn.done',turn:{role:'assistant',transcript:'Fijn.'}});
-    await new Promise(resolve=>setImmediate(resolve));
-    f.elapse(1400);
-    f.idle(limit-100);
-    assert.deepEqual(f.stopped,[]);
-    f.idle(limit+100);
-    assert.deepEqual(f.stopped,[null]);
-    assert.deepEqual(f.actions,[]);
-  }
-});
-
 test('an interrupted answer never consumes the new request or judges it against the old reply', async () => {
   for (const ids of [false,true]) {
-    const seen=[];
-    const f=await fixture({review:async opts=>{
-      seen.push(JSON.parse(opts.body)); return {ok:true,json:async()=>({decision:'end'})};
-    }});
+    const f=await fixture();
     f.open();
     await f.message({type:'session.started'});
     const send=(type,role,id,transcript)=>f.message({type,turn:{role,id:ids?id:undefined,transcript}});
@@ -393,12 +380,12 @@ test('an interrupted answer never consumes the new request or judges it against 
     await send('turn.done','assistant','old','Tot straks.');
     f.elapse(1400);
     f.idle(30000);
-    assert.deepEqual(seen,[]);
     assert.deepEqual(f.stopped,[]);
     if (!ids) await send('turn.created','assistant','fresh');
     await send('turn.done','assistant','fresh','Morgen pas om acht uur.');
-    assert.equal(seen.length,1);
-    assert.equal(seen[0].user,'En morgen dan?');
-    assert.equal(seen[0].reply,'Morgen pas om acht uur.');
+    f.elapse(1400);
+    f.idle(40000);
+    assert.deepEqual(f.stopped,[]);
+    assert.deepEqual(f.actions,[]);
   }
 });
