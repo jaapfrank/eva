@@ -320,10 +320,12 @@ def test_only_the_confirmed_fields_can_be_posted(post):
 @pytest.mark.parametrize("response", [b"+", b"-", b"?"])
 def test_single_parent_permission_check(response):
     caller, child = socket.socketpair()
-    with caller:
+    with caller, child:
+        caller.settimeout(1)
         caller.sendall(response)
-        assert site._permit(child.detach()) == (response == b"+")
+        assert site._permit(child.fileno()) == (response == b"+")
         assert caller.recv(1) == b"?"
+        child.close()
         assert not caller.recv(1)
 
 

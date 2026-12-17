@@ -209,6 +209,41 @@ def test_correcting_an_action_keeps_the_correction_instead_of_prompting_for_a_jo
     assert "Vaste ochtendgrap" not in prompt
 
 
+def test_telegram_keeps_personality_after_a_miss_without_repeating_an_apology(tmp_path, monkeypatch):
+    _character(tmp_path, monkeypatch)
+    model, _, requests, _ = _phase_transport_adapter(tmp_path, monkeypatch, [("final_answer", ("Kort.",))])
+    recent = (
+        RecentConversationMessage("user", "Je zou me helpen met de afspraak.", NOW),
+        RecentConversationMessage("assistant", "Sorry, ik heb je laten zitten.", NOW),
+    )
+    turn = replace(_turn(), conversation_id="telegram:42", text="Potverdikkie, nu is de afspraak voorbij.")
+    model.generate(turn, _identity(), _partial(), recent, available_actions=(TOOL.name,))
+    prompt = requests[-1]["instructions"]
+    assert "Herstel je eigen misser" in prompt and "Herhaal de excuses niet" in prompt
+    assert "zoals je aan tafel praat" in prompt and "licht sarcastisch" not in prompt
+    assert "acceptance_message je eigen toon" in prompt
+    assert "niet telkens bij naam" in prompt
+
+
+def test_private_text_banter_is_enabled_by_personal_choice(tmp_path, monkeypatch):
+    from eva.application.voice_context import VoiceContext, voice_context
+
+    _character(tmp_path, monkeypatch)
+    model, _, requests, _ = _phase_transport_adapter(tmp_path, monkeypatch, [("final_answer", ("Hoi!",))])
+    turn = replace(_turn(), conversation_id="telegram:42", text="Mijn vijfminutenklus duurde maar drie uur.")
+    model.generate(turn, _identity(), _partial(), ())
+    assert "kaats terug" in requests[-1]["instructions"]
+    assert "acceptance_message" not in requests[-1]["instructions"]
+    assert "Bij een vervolg op een foutmelding" not in requests[-1]["instructions"]
+    with voice_context(VoiceContext((), (), lambda _: None, lambda _: None)):
+        model.generate(turn, _identity(), _partial(), ())
+    assert "kaats terug" not in requests[-1]["instructions"]
+    assert "acceptance_message je eigen toon" not in requests[-1]["instructions"]
+    _character(tmp_path, monkeypatch, "subtiel_warm")
+    model.generate(turn, _identity(), _partial(), ())
+    assert "kaats terug" not in requests[-1]["instructions"]
+
+
 def test_saved_humour_is_not_forced_across_profiles_guests_or_spoken_turns(tmp_path, monkeypatch):
     from eva.application.voice_context import VoiceContext, voice_context
 

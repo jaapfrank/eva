@@ -75,6 +75,10 @@ def reference_focus(turn, recent, available=()) -> str:
             work += (" Gebruik voor breed, meerstaps onderzoek met veel broncontroles en vergelijkingen "
                      "één start_digital_work met concrete deelstappen. Beperk start_background_research "
                      "tot één afgebakende openbare vraag. Deel geen privécontext met openbare bronnen.")
+        if available:
+            work += ("\nAls je werk aanneemt, geef ook acceptance_message je eigen toon. Kies één concrete "
+                     "eerste controle. Sla de algemene aankondiging en het stappenplan over. Claim pas een "
+                     "resultaat na controle. Houd bij onderbrekingen het oorspronkelijke doel vast.")
         return _reference_anchor(turn, recent, work, telegram=True)
     if not turn.conversation_id.startswith(("dashboard:", "voice:")):
         return work
@@ -183,6 +187,9 @@ def moment(text: str) -> str:
                  r"even mopperen|overleden|zit erdoorheen|ik baal|wat een ellende)\b", words) or re.search(
             r"\bik (?:ben|voel me) (?:(?:echt|heel|zo|best|wel) )*(?:verdrietig|teleurgesteld|gesloopt|moe|ziek|bang)\b", words):
         return "listen"
+    if re.search(r"\b(?:potverdikkie|potverdorie|je zou toch|je had beloofd|je zou me helpen|"
+                 r"weer niet gedaan|door jou gemist|laat me zitten|nu ben ik te laat)\b", words):
+        return "repair"
     if clarification_signal(text) in {"dispute", "misunderstanding"}:
         return "repair"
     if re.search(r"\b(?:zo bedoel(?:de)? ik het niet|bedoelde ik niet|dat klopt niet|"
@@ -213,6 +220,24 @@ def reply_scene(text: str, *, social: bool, after_action: bool) -> str:
     return "dialogue" if social else "ordinary"
 
 
+def _conversation_rhythm(recent):
+    """Use only the last private replies already selected for this turn."""
+    replies = [m.text for m in recent if m.role.casefold() in {"assistant", "eva"}]
+    if not replies:
+        return ""
+    cue = ""
+    if re.search(r"\b(?:sorry|excuses|spijt me|laten zitten|neem ik mezelf kwalijk|mijn fout|had ik moeten)\b",
+                 replies[-1], re.I):
+        cue += (" Je hebt al verantwoordelijkheid genomen. Herhaal de excuses niet, ook niet in andere woorden. "
+                "Houd het bij wat nu nog helpt. Controleer bij een gemiste afspraak wat werkelijk liep. "
+                "Zonder controle blijft de oorzaak onbekend. Verzin geen beperking of herstel. "
+                "Een erkenning op zichzelf geeft geen toestemming om werk te starten.")
+    openings = [s.casefold().split()[:2] for s in replies[-2:]]
+    if len(openings) == 2 and len(openings[0]) == 2 and openings[0] == openings[1]:
+        cue += " Je laatste twee reacties begonnen hetzelfde. Kies nu een ander begin."
+    return cue
+
+
 def response_cue(scene: str, recent: tuple[RecentConversationMessage, ...], *, social: bool,
                  after_action: bool = False) -> str:
     """Only point to authorized history already inside the admitted request."""
@@ -222,7 +247,8 @@ def response_cue(scene: str, recent: tuple[RecentConversationMessage, ...], *, s
         "listen": "Laat ruimte. Blijf even bij het detail dat de ander zelf benoemt. "
                   "Laat grapjes, adviezen en stappenplannen achterwege tenzij de ander erom vraagt.",
         "repair": "Ga in op wat de ander verduidelijkt. Herstel je eigen misser zodra duidelijk is wat er misging. "
-                  "Sla verdediging, grapjes en een nieuwe algemene belofte over.",
+                  "Sla verdediging, grapjes en een nieuwe algemene belofte over. Eén keer erkennen is genoeg. "
+                  "Haal bij een gemiste taak de werkelijke stand op als je die kunt controleren.",
         "opinion": "Kies zelf als je genoeg weet. Begin met je keuze en wat voor jou de doorslag geeft. "
                    "Blijf bij je oordeel als de ander twijfelt, tenzij een nieuw argument het verandert.",
         "news": "Vier het met de ander. Haal één concreet detail terug als duidelijk is wat eraan voorafging. "
@@ -236,7 +262,9 @@ def response_cue(scene: str, recent: tuple[RecentConversationMessage, ...], *, s
         cue += (
             " In je antwoord aan de ander pak je de draad weer op in je eigen toon. "
             "Vertel wat de uitkomst voor diegene betekent. Houd het bij wat vaststaat, "
-            "ook als er nog iets openstaat. Respecteer de gevraagde vorm."
+            "ook als er nog iets openstaat. Begin met wat voor diegene verschil maakt. Bij een kort "
+            "resultaat volstaat vaak één zin. Laat een afvinklijst of een herhaling van de opdracht "
+            "achterwege. Respecteer de gevraagde vorm."
         )
     elif any(m.role == "Gezinscontext" for m in recent):
         cue += (
@@ -274,9 +302,7 @@ def response_cue(scene: str, recent: tuple[RecentConversationMessage, ...], *, s
         )
     if not cue and not recent:
         return ""
-    previous = [m.text.casefold().split()[:2] for m in recent if m.role.casefold() in {"assistant", "eva"}]
-    if len(previous) >= 2 and len(previous[-1]) == 2 and previous[-1] == previous[-2]:
-        cue += " Je laatste twee reacties begonnen hetzelfde. Kies nu een ander begin."
+    cue += _conversation_rhythm(recent)
     return "\n\n" + cue.strip() if cue else ""
 
 
@@ -321,7 +347,9 @@ _EXPRESSION = {
         "droog_gevat": (
             "Je humor is droog en licht sarcastisch. Zit er iets ironisch in wat er gebeurt, "
             "raak het dan spontaan in één nuchtere zin, ook als je terugkomt op werk. "
-            "Laat de grap onuitgelegd. Richt de spot op de situatie of jezelf, nooit op de ander."
+            "Laat de grap onuitgelegd. Richt de spot op de situatie of jezelf, nooit op de ander. "
+            "Als de ander je plaagt, kaats terug. Pak het grappigste concrete detail en trek het nét "
+            "te serieus door. Laat smileys, applaus en uitleg gerust weg. Geen vaste oneliner."
         ),
         "speels_plagerig": "Speel mee met een woordgrap van de ander als de sfeer ernaar is. Houd het bij de situatie.",
         "subtiel_warm": "Laat kleine herkenbare absurditeiten met een glimlach voorbijkomen.",
@@ -332,7 +360,7 @@ _EXPRESSION = {
 def personal_style(profile: dict[str, Any], scene: str) -> str:
     """Only trusted style choices guide delivery. No new facts, authority or example lines."""
     axes = profile.get("personality_axes")
-    if not scene or not isinstance(axes, dict) or scene in {"repair", "listen"}:
+    if not scene or not isinstance(axes, dict):
         return ""
     # The original contact scene is also used by spoken greetings. Only a
     # private text turn selects dialogue or result.
@@ -345,6 +373,8 @@ def personal_style(profile: dict[str, Any], scene: str) -> str:
         return ""
     cues = []
     for axis, options in _EXPRESSION.items():
+        if scene in {"repair", "listen"} and axis not in {"energy", "brevity"}:
+            continue
         if scene in {"dialogue", "personal", "news"} and axis in {"proactivity", "opinion"}:
             continue
         choice = axes.get(axis)
@@ -355,6 +385,8 @@ def personal_style(profile: dict[str, Any], scene: str) -> str:
     return (
         "Jouw gekozen stijl gaat vóór de standaardtoon en geldt voor je eigen reactie. "
         + " ".join(cues)
-        + " Laat humor bij ernst, spanning of tegenslag achterwege. "
+        + " Spreek de ander niet telkens bij naam aan. Laat de standaardaanhef en de herhaling van de "
+        "vraag weg. Begin bij wat jou opvalt of wat er werkelijk nodig is. Een korte reactie mag op zichzelf staan."
+        " Laat humor bij ernst, spanning of tegenslag achterwege. "
         "Volg een specifieke toonwens van de ander. Stijl geeft nooit toestemming om te handelen."
     )

@@ -905,10 +905,10 @@ class ScheduledOwnerWork:
             now = self.service.now()
             if site:
                 if check == "blocked" or (observed is not None and not website.confirm(self, row, request)):
-                    return self._block_dependency(conn, row, website.block_reason(request))
+                    return self._block_dependency(conn, row, website.interrupted(self, row, request))
                 if "watch" not in request:
                     if observed is None:
-                        return self._block_dependency(conn, row, website.block_reason(request))
+                        return self._block_dependency(conn, row, website.interrupted(self, row, request))
                     self._reserve(conn, row, request, dependency, now)
                     return None
             status = "unavailable" if observed is None else "unchanged" if observed == baseline else "changed"
@@ -998,7 +998,7 @@ class ScheduledOwnerWork:
             reserved = watch.current_event(conn, self.scope, row, "SCHEDULED_WORK_LAUNCH_RESERVED")
             if "website" in request and (website.status(self, request)["state"] != "none"
                     or not website.confirm(self, row, request, launching=True)):
-                return self._block_dependency(conn, row, website.block_reason(request))
+                return self._block_dependency(conn, row, website.interrupted(self, row, request))
             if "login" in request and login.dependency(self, request)["state"] != "none":
                 return self._block_dependency(conn, row, login.BLOCKED)
             if "watch" in request:

@@ -75,35 +75,46 @@ def available():
 
 @contextmanager
 def _approval(request, action):
-    """Only the isolated Python driver inherits the one-shot channel, never Chromium."""
+    """Only the isolated Python driver inherits this task's confirmation channel, never Chromium."""
     if action is None:
-        yield None, ()
+        yield None, None
         return
     import socket
 
     host, browser = socket.socketpair()
     with host, browser:
         request.update(action=action, approval_fd=browser.fileno())
-        yield host, (browser.fileno(),)
+        yield host, browser
 
 
-def _permit_once(host, authorize) -> bool:
+def _permit_once(host, authorize):
     import select
 
     if host is None or not select.select([host], [], [], 0)[0]:
-        return False
-    import socket
+        return host
 
-    host.settimeout(2)
+    def payload(size):
+        data = b""
+        end = time.monotonic() + 2
+        while len(data) < size:
+            host.settimeout(max(0, end - time.monotonic()))
+            part = host.recv(size - len(data))
+            _require(part)
+            data += part
+        return data
+
     kind = host.recv(1)
-    _require(not _stopped() and kind in (b"?", b"S", b"R"))
+    if not kind:
+        return None  # Child exit, an atomic driver or an early login challenge.
+    _require(not _stopped() and kind in (b"?", b"S", b"R", b"V"))
     if kind == b"?":
         _require(authorize() is True)
+    elif kind == b"V":
+        _require(authorize("verified", payload(1)[0]) is True)
     else:
-        digest = host.recv(64, socket.MSG_WAITALL).decode("ascii")
-        _require(authorize("remember" if kind == b"S" else "reuse", digest) is True)
+        _require(authorize("remember" if kind == b"S" else "reuse", payload(64).decode("ascii")) is True)
     host.sendall(b"+")
-    return True
+    return host
 
 
 def launch(profile: Path, url: str, *, interactive: bool, timeout: int, action=None, authorize=None, known=()) -> str:
@@ -121,15 +132,18 @@ def launch(profile: Path, url: str, *, interactive: bool, timeout: int, action=N
     if known:
         request["known"] = list(known)
     end = time.monotonic() + timeout + 4
-    with _approval(request, action) as (host, descriptors), subprocess.Popen(
-            [str(_interpreter()), "-I", "-B", website_browser.__file__], pass_fds=descriptors,
+    with _approval(request, action) as (host, browser), subprocess.Popen(
+            [str(_interpreter()), "-I", "-B", website_browser.__file__],
+            pass_fds=(browser.fileno(),) if browser is not None else (),
             cwd=home, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, start_new_session=True, umask=0o077) as child:
+        if browser is not None:
+            browser.close()  # Allow EOF on the parent socket as soon as the driver is done.
         data: bytes | None = canonical_json_bytes(request)
         try:
             while time.monotonic() < end and not _stopped():
                 try:
-                    output, _ = child.communicate(data, timeout=.2 if host is not None else 1)
+                    output, _ = child.communicate(data, timeout=.1 if host is not None else 1)
                     _require(child.returncode == 0 and len(output) < 48000)
                     doc = json.loads(output)
                     if action is not None and doc == {"ok": False, "expired": True}:
@@ -138,8 +152,7 @@ def launch(profile: Path, url: str, *, interactive: bool, timeout: int, action=N
                     return _content(doc["text"])
                 except subprocess.TimeoutExpired:
                     data = None
-                    if _permit_once(host, authorize):
-                        host = None
+                    host = _permit_once(host, authorize)
         finally:
             if child.poll() is None:
                 try:
@@ -234,56 +247,31 @@ def stop(work_id):
             _ACTIVE[work_id].set()
 
 
+def verified_count(work_id, pin):
+    from eva.operations import website_dispatch
+
+    return website_dispatch.verified_count(work_id, pin)
+
+
 def _edit(item, pin, reusable, valid):
-    # A browser crash or a lost response must never submit the same instruction twice.
-    # This file contains neither the target nor its value. It survives the reading's TTL.
-    claimed = item.with_suffix(".sent")
-    _require(not claimed.exists())
+    from eva.operations.website_dispatch import Dispatch
+
     chosen = reusable or pin["profile"]
     _require(re.fullmatch("[0-9a-f]{32}", chosen))
+    dispatch = Dispatch(item, pin, chosen, valid)
     root = _root() / chosen
     _require(root.is_dir() if reusable else not root.exists())
     remaining = min(600, pin["expires"] - int(time.time()))
     _require(remaining > 0)
-    from eva.operations import website_permission as permissions
-
-    granted = False
-    decision: dict = {}
-    known = permissions.active(pin, chosen) if reusable else []
-
-    def mark():
-        with claimed.open("xb") as file:
-            os.fchmod(file.fileno(), 0o600)
-            os.fsync(file.fileno())
-        fd = os.open(claimed.parent, os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-    def authorize(mode="once", signature=""):
-        nonlocal granted
-        _require(not granted and not _stopped() and valid() and time.time() < pin["expires"])
-        _require(approved(pin) == pin["previous"])
-        _require(mode != "reuse" or signature in known)
-        permissions.claim(pin, chosen, mode, signature, mark)
-        if mode == "remember":
-            decision.update(remember=signature, confirmed_at=int(time.time()))
-        if mode == "reuse":
-            decision["automatic"] = True
-        _require(not _stopped() and valid() and time.time() < pin["expires"])
-        _require(permissions.current(pin, chosen, mode, signature))
-        granted = True
-        return True
-
     try:
         text = launch(_directory(root) / "chromium", pin["url"], interactive=not reusable, timeout=remaining,
-                      action=pin["action"], authorize=authorize, **({"known": known} if known else {}))
+                      action=pin["action"], authorize=dispatch.authorize,
+                      **({"known": dispatch.known} if dispatch.known else {}))
     except website_browser.SessionExpired:
         # Only a login challenge on the very first page may reopen sign-in.
-        # A failed preview, save or readback must never grant a second attempt.
-        _require(reusable and not granted and not claimed.exists() and not _stopped() and valid())
+        _require(reusable and not dispatch.failed and not dispatch.sent.exists() and not _stopped() and valid())
         return _edit(item, pin, None, valid)
+    granted, decision = dispatch.finish()
     prefix = "Opgeslagen en opnieuw gecontroleerd. " if granted else "Stond al goed bij controle. "
     recovered = "Waarde teruggelezen na verbindingsverlies. "
     if granted and text.startswith(recovered):

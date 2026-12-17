@@ -301,6 +301,7 @@ class _Trial:
         self.blocked = False
         self.sealed = False
         self.armed = False
+        self.simulate: Any = None
 
     def on_page(self, page):
         self.page = page
@@ -315,10 +316,18 @@ class _Trial:
             return
         if (self.armed and self.pending is None and request.method in _ALLOWED and
                 request.resource_type in {"fetch", "xhr"}):
-            # Always cancel inside the interception callback. A pending
-            # route must never be left to Chromium's tab-close behavior.
+            # Resolve the route locally even when the editor awaits a save
+            # response before displaying the next screen. Never continue it.
             self.pending = request
-            route.abort()
+            if self.simulate is None:
+                route.abort()
+            else:
+                try:
+                    reply = self.simulate(request)
+                except Exception:  # noqa: BLE001 - malformed requests never leave Chromium
+                    self.reject(route)
+                    return
+                route.fulfill(status=200, json=reply, headers={"Cache-Control": "no-store"})
             self.cancelled = True
             return
         self.reject(route)
@@ -354,8 +363,16 @@ class _Trial:
             locator.fill(expected, timeout=timeout)
         _check(not self.blocked and locator.evaluate("e => e.checkValidity()"))
 
+    def prepare(self, button, deadline, remaining):
+        # Changing focus may trigger blur/change autosaves. Do that while
+        # writes are still forbidden, outside the button's capture window.
+        _check(not self.blocked and self.sealed and self.pending is None)
+        button.focus(timeout=min(2500, remaining(deadline)))
+        self.page.wait_for_timeout(100)
+        _check(not self.blocked and button.evaluate("e => e === document.activeElement"))
+
     def capture(self, button, deadline, remaining):
-        _check(not self.blocked)
+        self.prepare(button, deadline, remaining)
         self.armed = True
         button.click(timeout=min(3500, remaining(deadline)), no_wait_after=True)
         end = min(deadline, time.monotonic() + 3)
@@ -448,7 +465,7 @@ def apply(context, url, action, deadline, *, rules, validate_url, remaining, ope
     return _complete(visit, action, authorize, approve)
 
 
-def _complete(visit, action, authorize, approve):
+def _complete(visit, action, authorize, approve, *, execute=None):
     """Reuse the same preview, grant and fresh readback protocol for one or many controls."""
     proof = json.dumps(action, ensure_ascii=False)
     candidate = visit(initial=True)
@@ -457,8 +474,11 @@ def _complete(visit, action, authorize, approve):
     _check(callable(approve) and callable(authorize))
     invitation = json.loads(json.dumps({"shape": candidate["shape"], "old": candidate["old"]}))
     _check(approve(invitation) is True)
-    delivered = visit(confirmed=candidate)
-    visit(confirmed=candidate, verify=True)
+    if execute is None:
+        delivered = visit(confirmed=candidate)
+        visit(confirmed=candidate, verify=True)
+    else:
+        delivered = execute(candidate)
     if delivered is False:
         return "Waarde teruggelezen na verbindingsverlies. " + proof
     return "Opgeslagen en opnieuw gecontroleerd. " + proof

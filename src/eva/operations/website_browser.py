@@ -451,11 +451,20 @@ def run_browser(profile: Path, url: str, *, interactive: bool, timeout: int,
         raise ValueError(_ERROR) from None
 
 
-def _permit(fd, mode="once", digest=""):
-    with socket.socket(fileno=fd) as peer:
+def _permit(fd, mode="once", digest: str | list[int] = ""):
+    # The private parent channel survives for all independently verified stages.
+    with socket.socket(fileno=os.dup(fd)) as peer:
         peer.settimeout(8)
-        tag = {"once": b"?", "remember": b"S", "reuse": b"R"}[mode]
-        peer.sendall(tag + digest.encode("ascii"))
+        if mode == "verified":
+            if not isinstance(digest, list) or not 1 <= len(digest) <= 8:
+                raise ValueError(_ERROR)
+            _require(all(type(i) is int and 0 <= i < 8 for i in digest) and len(set(digest)) == len(digest))
+            peer.sendall(b"V" + bytes([sum(1 << i for i in digest)]))
+        else:
+            if not isinstance(digest, str):
+                raise ValueError(_ERROR)
+            tag = {"once": b"?", "remember": b"S", "reuse": b"R"}[mode]
+            peer.sendall(tag + digest.encode("ascii"))
         return peer.recv(1) == b"+"
 
 

@@ -70,6 +70,34 @@ PROGRAM="""a=eva_tools.call('first_service',value=input_data['value'])
 b=eva_tools.call('second_service',value=a['value']+1)
 print(b['value'])"""
 
+@pytest.mark.parametrize("tool", [
+    "configured-catalog-" + "a" * 32 + ":" + "f" * 64,
+    "eva-stored-result:" + "d" * 64 + ":" + "e" * 64,
+])
+def test_program_routes_opaque_catalog_and_result_ids_through_normal_authorization(fixture, tool):
+    from eva.application.connector_receipts import parse_connector_arguments
+
+    f = fixture
+    plan = call(f"print(eva_tools.call({tool!r}, query='café', options={{'count':2}})['value'])")
+    adapter = f.build()
+    with pytest.raises(ConversationConflict, match="unadmitted subcall"):
+        adapter.execute(f.source, plan, step_index=1)
+    assert not f.actions.effects
+
+    # Only the ordinary connector route can service the alias. No dynamic
+    # handler is selected by the program or by a stored reader identifier.
+    adapter.allowed = frozenset({"use_connector_tool"})
+    receipt = adapter.execute(f.source, plan, step_index=2)
+    assert receipt.output["program_result"]["output"].strip() == "7"
+    assert adapter.execute(f.source, plan, step_index=2) == receipt
+    assert len(f.actions.effects) == 1
+    name, args, _ = f.actions.effects[0]
+    assert name == "use_connector_tool"
+    assert parse_connector_arguments(ConversationActionCall("check", name, args)) == (
+        tool, {"options": {"count": 2}, "query": "café"}
+    )
+
+
 def test_two_services_and_replay_never_repeat_effects(fixture):
     f=fixture;adapter=f.build();c=call(PROGRAM)
     r=adapter.execute(f.source,c,step_index=3)

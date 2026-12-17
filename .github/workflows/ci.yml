@@ -213,6 +213,7 @@ jobs:
             development/tests/postgres/test_scheduled_website.py \
             development/tests/postgres/test_website_action.py \
             development/tests/postgres/test_website_permission.py \
+            development/tests/postgres/test_website_dispatch.py \
             development/tests/postgres/test_scheduled_work_watch.py \
             development/tests/postgres/test_telegram_work_history.py \
             development/tests/postgres/test_delivered_work_conversation_context.py \
@@ -249,6 +250,8 @@ jobs:
             development/tests/application/test_tool_followthrough.py \
             development/tests/application/test_repeating_work_schema.py \
             development/tests/application/test_website_workflow_schema.py \
+            development/tests/application/test_tool_program.py \
+            development/tests/application/test_tool_program_actions.py \
             development/tests/application/test_skill_lifecycle.py \
             development/tests/application/test_skill_input_hints.py \
             development/tests/application/test_skill_evidence.py \
@@ -262,6 +265,7 @@ jobs:
             development/tests/operations/test_website_forms.py \
             development/tests/operations/test_website_dynamic.py \
             development/tests/operations/test_website_workflow.py \
+            development/tests/operations/test_website_stages.py \
             development/tests/operations/test_public_field_repair.py \
             development/tests/application/test_skill_package_improvements.py \
             development/tests/application/test_skill_evaluation.py \

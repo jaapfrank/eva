@@ -217,6 +217,18 @@ def _approve(context, url, action, plan, deadline, click):
     previous = plan["old"] if "steps" in action else [plan["old"]]
     _require(len(previous) == len(targets) == len(steps))
     details = cell("Pagina", url) + cell("Opslaan bij", plan["shape"]["action"])
+    stages = plan["shape"].get("submissions")
+    overview = ""
+    if stages:
+        _require(2 <= len(stages) <= len(steps))
+        rows = "".join(
+            f'<li><bdi>{html.escape(", ".join(s["labels"]))}</bdi><br>'
+            f'<bdi>{html.escape(s["action"])}</bdi></li>' for s in stages
+        )
+        overview = ("<h2>Afzonderlijke opslagstappen</h2>"
+                    "<p>Je keurt alle stappen hieronder in één keer goed. Ik controleer elke stap voordat "
+                    "ik verderga. Als ik stop, kunnen eerdere wijzigingen al zijn opgeslagen.</p>"
+                    f'<ol style="overflow-wrap:anywhere">{rows}</ol>')
     changes = []
     for step, old in zip(steps, previous, strict=True):
         label = targets[step["field"].casefold()]["label"]
@@ -234,7 +246,7 @@ def _approve(context, url, action, plan, deadline, click):
       button{{font:inherit;cursor:pointer;background:#075956;color:white;padding:.6em 1em;
       border:0;border-radius:8px}}</style>
       <h1>{heading} {html.escape(urlsplit(url).hostname or '')}</h1>
-      <dl>{details}</dl>{''.join(changes)}
+      <dl>{details}</dl>{''.join(changes)}{overview}
       <p>Controleer het adres en de waarden. Sluit dit tabblad om te stoppen.</p>
       <label style="display:block;border-top:1px solid #d5e0dc;padding:1em 0 .4em;font-weight:600">
         <input type="checkbox" id="remember" style="width:1.15em;height:1.15em;accent-color:#075956"
@@ -384,9 +396,12 @@ def apply(context, url, action, deadline, *, rules, validate_url, click, remaini
             decided = ()
         return True
 
-    def permit():
+    def permit(*progress):
         if decided is None or not callable(authorize):
             raise ValueError(_UNAVAILABLE)
+        if progress:
+            _require(len(progress) == 2 and progress[0] == "verified" and "steps" in action)
+            return authorize(*progress)
         return authorize(*decided)
 
     def fresh():

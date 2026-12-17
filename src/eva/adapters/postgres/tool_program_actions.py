@@ -27,7 +27,9 @@ def program_descriptors():
         return ()
     return (ConversationToolDescriptor(NAME,
         "Voer één Pythonprogramma uit dat meerdere aangeboden connectortools combineert. "
-        "Gebruik eva_tools.call(toolnaam, **argumenten); input_data bevat input_json. "
+        "Gebruik eva_tools.call(toolnaam, **argumenten). input_data bevat input_json. "
+        "Gebruik voor een gevonden tool_id of opgeslagen lezer eva_tools.call('use_connector_tool', "
+        "tool_id=tool_id, arguments_json=json.dumps(argumenten)) met import json. "
         "Dezelfde aangeboden tools, actuele bevoegdheden en stopregels gelden per subcall. "
         "Inspecteer benodigde schema's eerst via de gewone ontdektools. "
         "Tussenresultaten blijven buiten de modelcontext; print alleen je relevante einduitkomst. "

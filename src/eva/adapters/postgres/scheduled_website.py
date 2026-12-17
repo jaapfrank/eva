@@ -31,6 +31,22 @@ def block_reason(request):
     return BLOCKED
 
 
+def interrupted(scheduler, row, request):
+    """Report only the verified portion, even when the browser crashed before its final receipt."""
+    if _grouped(request):
+        try:
+            job = work_id(scheduler, row, request, launching=row.phase == "launching")
+            total = len(request["website_action"]["steps"])
+            count = session.verified_count(job, request["website"])
+            if 0 < count <= total:
+                return (f"Ik heb {count} van de {total} velden na het opslaan gecontroleerd. "
+                        "De eindcontrole ontbreekt. Eerdere wijzigingen kunnen bewaard zijn. "
+                        "Ik stuur het formulier niet nog eens op.")
+        except (KeyError, ValueError, OSError):
+            pass
+    return block_reason(request)
+
+
 def report_failure(request, reason):
     # Reached only after verification, when admission of the reporting job fails.
     if _grouped(request):

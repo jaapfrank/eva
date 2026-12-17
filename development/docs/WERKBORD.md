@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Toets bij #342 en #184 of Eva bij werkelijk gebruik na meerdere formulierstappen alle waarden controleert en één resultaat aan de juiste persoon teruggeeft. Controleer intrekking, gewijzigde schermen en verbroken verbindingen. Voor #367 blijft de volledige herstelcyclus na een reproduceerbare fout open.
+Volgende stap: Meet bij #342 en #184 voltooiing en enkele aflevering bij echt gebruik. Toets bij #339 of Eva in gewone gesprekken herkenbaar blijft en bij een misser concreet verdergaat. Controleer bij #341 wat er gebeurt als een waarneming onzeker is of een controle uitblijft.
 
 ## Voortgang
 
