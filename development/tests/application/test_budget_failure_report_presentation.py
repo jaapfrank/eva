@@ -8,6 +8,23 @@ from eva.application.work_failure_notice import delivery_outcome, WorkFailureNot
 from eva.application.work_result_presentation import work_failure_description
 
 
+@pytest.mark.parametrize("check", [None, False, object(), " ", "s" * 201, "Mijn hulpmiddel stopte vóór verzending."])
+def test_checked_explanation_is_specific_and_bounded(check):
+    work = SimpleNamespace(state="ambiguous", error_code="internal_error", title="Taak work:private",
+        execution_check=check, stop_requested_at=None, updated_at=datetime(2026, 12, 17, tzinfo=UTC),
+        spec=SimpleNamespace(work_id="work:private", sha256="d"*64))
+    notice = delivery_outcome(work)
+    assert isinstance(notice, WorkFailureNotice)
+    assert "work:" not in notice.output
+    if isinstance(check, str) and check.startswith("Mijn"):
+        assert notice.output.endswith(check)
+        work.error_code = "timed_out"
+        timed_out = delivery_outcome(work)
+        assert isinstance(timed_out, WorkFailureNotice) and check not in timed_out.output
+    else:
+        assert "teruglezen" in notice.output
+
+
 def test_budget_description_retains_complete_report_without_marking_success():
     report = "Saved configuration.\nThe result still needs review."
     text = work_failure_description("budget_exceeded", report)

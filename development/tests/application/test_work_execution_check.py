@@ -72,7 +72,7 @@ def test_valid_hash_is_not_enough_for_mismatched_program_evidence(index, patch):
 
 def _delivery(repair=None):
     work = SimpleNamespace(
-        title="  Controleer de planning  ", repair_notice=repair, state="ambiguous",
+        title="  Controleer de planning  ", repair_notice=repair, state="ambiguous", error_code="internal_error",
         updated_at=datetime(2026, 8, 1, 12, 0, tzinfo=UTC), stop_requested_at=None,
         spec=SimpleNamespace(work_id="work:sample", sha256="d" * 64),
         execution_check="De lokale controle bereikte de koppeling niet.",

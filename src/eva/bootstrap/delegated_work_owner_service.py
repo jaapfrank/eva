@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from eva.application.delegated_work_delivery import PrivateWorkDestination
 
 from eva.application.work_result_presentation import work_failure_description
+from eva.application.work_failure_notice import checked_explanation
 
 from eva.adapters.postgres.delegated_work import (
     DelegatedWorkConflict, DelegatedWorkNotFound, DelegatedWorkNotResumable,
@@ -786,7 +787,7 @@ class DelegatedWorkOwnerService:
                 "call_id": work.call_id, "stop_requested": work.stop_requested_at is not None,
                 "usage": None if work.usage is None else work.usage.to_payload(),
                 "error_code": work.error_code, "error_fingerprint": work.error_fingerprint,
-                "failure_description": getattr(work, "execution_check", None) or work_failure_description(work.error_code,
+                "failure_description": checked_explanation(work) or work_failure_description(work.error_code,
                     getattr(work, "failure_report", None) if include_result else None),
                 "failure_report_available": getattr(work, "failure_report", None) is not None,
                 "result_available": result is not None,

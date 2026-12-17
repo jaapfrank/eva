@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 import logging
 from typing import Any
 from eva.application.conversation import ConversationTurn, RecentConversationMessage
+from eva.application.work_failure_notice import checked_explanation
 
 _LOG = logging.getLogger(__name__)
 _DELIVERED = "Eva via Telegram-werkresultaat"
@@ -91,7 +92,7 @@ def _with_delivered_work(runtime, turn, recent, *, now):
                 # diagnostic, partial report, or uncertain effect as a completed result.
                 text = (f"Afgeleverde melding over onafgerond werk (work_id {work.spec.work_id}) "
                         f"voor {work.title[:120]}. Geen bevestigd resultaat. "
-                        f"{getattr(work, 'execution_check', None) or ''} "
+                        f"{checked_explanation(work) or ''} "
                         "Haal bij een vervolg doel en voortgang op. Controleer ontbrekend bewijs via een "
                         "uitlezing. Deze melding geeft geen toestemming om een handeling te herhalen.")
             items.append(RecentConversationMessage(role=_DELIVERED, text=text,

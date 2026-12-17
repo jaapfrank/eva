@@ -46,6 +46,15 @@ class WorkFailureNotice:
                 "output_sha256": self.output_sha256}
 
 
+def checked_explanation(work) -> str | None:
+    """Only share the bounded journal explanation for the matching failure state."""
+    value = getattr(work, "execution_check", None)
+    if (work.state == "ambiguous" and getattr(work, "error_code", None) == "internal_error"
+            and isinstance(value, str) and 0 < len(value) <= 200 and value.strip()):
+        return value
+    return None
+
+
 def delivery_outcome(work):
     """Callers retain all existing audience, retention and destination checks."""
     if work.stop_requested_at is not None:
@@ -62,13 +71,14 @@ def delivery_outcome(work):
     repair_notice = getattr(work, "repair_notice", None)
     if work.state == "ambiguous":
         context = _INTERNAL_WORK_ID_RE.sub("", context).strip()
-        text = getattr(work, "execution_check", None) or {
+        explanation = checked_explanation(work)
+        text = explanation or {
             "timed_out": "De tijdslimiet verstreek voordat ik het resultaat kon controleren.",
             "cancelled": "De uitvoering werd onderbroken voordat ik het resultaat kon controleren.",
             "provider_unavailable": "De verbinding viel weg voordat ik het resultaat kon controleren.",
             "provider_transient": "Ik ontving geen definitieve terugmelding van de dienst.",
         }.get(error_code or "", "De uitvoering is afgebroken zonder bevestigd eindresultaat.")
-        if not getattr(work, "execution_check", None):
+        if not explanation:
             text += " Een mogelijke wijziging moet ik eerst teruglezen, zodat ik die niet nog eens uitvoer."
     elif isinstance(repair_notice, str) and repair_notice:
         text = repair_notice

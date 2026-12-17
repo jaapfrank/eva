@@ -123,8 +123,9 @@ def _single(scheduler, conn, request, *, joining=False):
 def _branch_failure(work):
     if work.stop_requested_at is not None or work.state == "stopped":
         return "Deze stap is gestopt. Ik heb de uitkomsten niet samengevoegd."
-    if work.state == "ambiguous" and work.execution_check:
-        return work.execution_check
+    from eva.application.work_failure_notice import checked_explanation
+    if reason := checked_explanation(work):
+        return reason
     if work.error_code == "timed_out":
         return "De uitvoeringstijd is verstreken zonder bruikbaar eindresultaat."
     if work.state == "ambiguous":

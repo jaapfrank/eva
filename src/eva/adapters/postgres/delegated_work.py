@@ -2190,7 +2190,8 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                 )
             else:
                 health = "contact_lost"
-                reason = work.execution_check or "Ik heb nog geen bevestigd eindresultaat voor deze opdracht."
+                from eva.application.work_failure_notice import checked_explanation
+                reason = checked_explanation(work) or "Ik heb nog geen bevestigd eindresultaat voor deze opdracht."
         elif state == "stopped":
             column, health, result_status = "done", "stopped", "stopped"
             reason = "De taak is gestopt voordat een resultaat is goedgekeurd."
