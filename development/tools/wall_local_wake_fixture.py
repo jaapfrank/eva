@@ -55,6 +55,7 @@ def _opening_fit(expected: bytes, received: bytes) -> float:
 
 _DISPLAY = r"""
 window.EvaDisplayNative = { getAppVersion: () => '2.3.1' };
+fake.sessionId = 'rt_cdx_' + 'a'.repeat(32);
 // Use a real-time output context as the synthetic microphone clock.
 const fixtureCtx = new AudioContext({sampleRate:48000});
 const Worklet = window.AudioWorkletNode;
@@ -224,6 +225,12 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
                     headers=dict(response.headers),
                     body=response.content,
                 )
+            if path.endswith("/realtime/closure"):
+                calls.append("review")
+                turn = request.post_data_json
+                assert turn["user"] == "Ik weet genoeg, ik ga koken."
+                assert turn["reply"] == "Eet smakelijk!" and turn["turn"] == 1
+                return route.fulfill(json={"decision": "end"})
             if path.endswith("/wake-check"):
                 errors.append("Display sent audio for server wake detection")
                 return route.abort()
@@ -339,8 +346,8 @@ def _verify_farewell(page, pcm, calls, errors):
     """The last transcript may precede the last audible WebRTC packet by seconds."""
     page.evaluate("""() => {
         const say=(type,role,transcript)=>fake.rtc.send(JSON.stringify({type,turn:{role,transcript}}));
-        say('turn.created','user'); say('turn.done','user','Bedankt Eva!');
-        say('turn.created','assistant'); say('turn.done','assistant','Graag gedaan!');
+        say('turn.created','user'); say('turn.done','user','Ik weet genoeg, ik ga koken.');
+        say('turn.created','assistant'); say('turn.done','assistant','Eet smakelijk!');
         fake.reply(); fake.replyLoop = setInterval(fake.reply,600);
     }""")
     page.wait_for_timeout(5600)
@@ -352,7 +359,7 @@ def _verify_farewell(page, pcm, calls, errors):
     page.wait_for_timeout(1250)
     page.evaluate("b=>fake.play(b)", base64.b64encode(pcm).decode("ascii"))
     page.wait_for_function("fake.offers===2", timeout=5800)
-    assert page.evaluate("fake.mics===1") and calls == ["handoff", "handoff"] and not errors
+    assert page.evaluate("fake.mics===1") and calls == ["handoff", "review", "handoff"] and not errors
     print("Farewell protected playback, closed the uplink and rearmed local wake", flush=True)
 
 

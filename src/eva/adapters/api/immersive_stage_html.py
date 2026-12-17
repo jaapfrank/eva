@@ -1894,13 +1894,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           const t = ev.type || '';
           const sess = (wire.micActive && wire.liveSess && liveCallSession === wire.liveSess) ? wire.liveSess : null;
 
+          if (sess && window.evaStaleReply?.(sess, ev)) return;
           if (t === 'input_transcript.added' && !String(ev.transcript || ev.delta || ev.text || '').trim()) return;
-          if (sess && (t === 'response.created' || (t === 'turn.created' && ev.turn?.role === 'assistant'))) sess.userSpeaking = false;
-          if (sess && (t === 'input_audio_buffer.speech_started' || t === 'input_transcript.added' ||
-              (t === 'turn.created' && ev.turn?.role === 'user'))) {
-            sess.userSpeaking = true;
-            sess.pause = null;
-          }
+          const speaking = t === 'input_audio_buffer.speech_started' || t === 'input_transcript.added' ||
+            (t === 'turn.created' && ev.turn?.role === 'user');
+          if (sess && (speaking || t === 'turn.created' || t === 'delegation.created' || t === 'response.created' ||
+              (t === 'turn.done' && ev.turn?.role === 'user'))) window.evaCancelClosure?.(sess);
+          if (sess && (speaking || t === 'turn.created' || t === 'response.created')) sess.userSpeaking = speaking;
           if (sess && (t === 'input_audio_buffer.speech_stopped' || (t === 'turn.done' && ev.turn?.role === 'user'))) {
             sess.userSpeaking = false;
             sess.waiting = true;
@@ -1921,7 +1921,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             if (t === 'turn.created') {
               const role = ev.turn?.role || '';
               if (role === 'user') {
-                wire.turnHadDelegation = false;
+                wire.inFlightAssistantTurn = wire.turnHadDelegation = false;
                 if (sess) {
                   touchConversationActivity();
                   stopSpeaking();
@@ -2058,7 +2058,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                   touchConversationActivity();
                   const spokenUser = (sess.lastUserTranscript || sess.partialUserTranscript || '').trim();
                   sess.waiting = false;
-                  if (!sess.userSpeaking) sess.pause = window.evaConversationPause?.(spokenUser, finishedEva);
+                  if (!sess.userSpeaking) window.evaReviewExchange?.(sess, evaClientId, spokenUser, finishedEva);
                   if (finishedEva) {
                     $('eva-subtitle').textContent = finishedEva;
                     sess.lastUserTranscript = '';
@@ -3060,7 +3060,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         if (!sess.connected) return;
         const busy = sess.userSpeaking || ttsSpeaking || evaThinkingNow || livingTurnInFlight || sess.sttBusy ||
           wire?.inFlightAssistantTurn || wire?.awaitingNewAssistantTurn || wire?.hadDelegation;
-        const limit = window.evaFollowupMs?.(sess.pause, busy, sess.waiting) ?? (busy ? 120000 : 15000);
+        const limit = window.evaFollowupMs?.(sess, busy, sess.waiting, sess.lastDecision ? null : 20000) ?? 120000;
         if (Date.now() - lastConversationActivityAt >= limit) {
           stopRealtimeLiveCall(wakeSentinelEnabled
             ? '💤 Gesprek afgesloten. Zeg “Hé Eva” als je verder wilt.'
@@ -3098,7 +3098,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         if (liveReconnectTimer) { clearTimeout(liveReconnectTimer); liveReconnectTimer = null; }
         if (idleSleepWatchdog) { clearInterval(idleSleepWatchdog); idleSleepWatchdog = null; }
       }
-      const sess = liveCallSession;
+      const sess = liveCallSession; window.evaCancelClosure?.(sess);
       liveCallSession = null;
       ttsSpeaking = false;
       if ($('btn-mic')) $('btn-mic').style.boxShadow = '';
@@ -4835,7 +4835,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       // If user is already in a live WebRTC/Gemini call and typed text, send straight into the live session!
       if (liveCallSession && payload.text && !payload.preset_id && !payload.text.startsWith('/')) {
-        liveCallSession.pause = window.evaConversationPause?.(payload.text);
+        window.evaCancelClosure?.(liveCallSession);
         liveCallSession.lastUserTranscript = payload.text;
         if (liveCallSession.dc && liveCallSession.dc.readyState === 'open') {
           if (liveCallSession.protocol === 'codex_v3') {

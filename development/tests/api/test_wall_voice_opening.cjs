@@ -6,14 +6,15 @@ const { test } = require('node:test');
 
 const source = fs.readFileSync(path.resolve(__dirname,
   '../../../src/eva/adapters/api/wall_dashboard_html.py'), 'utf8');
+const script = fs.readFileSync(path.resolve(__dirname,
+  '../../../src/eva/adapters/api/dashboard_static/eva-voice.js'), 'utf8');
 const policy = {};
-vm.runInNewContext(fs.readFileSync(path.resolve(__dirname,
-  '../../../src/eva/adapters/api/dashboard_static/eva-voice.js'), 'utf8'), {window:policy});
+vm.runInNewContext(script,{window:policy});
 const start = source.indexOf('  async function startWallLiveCall(');
 const end = source.indexOf('  function handleWallWakeTrigger(', start);
 assert.ok(start >= 0 && end > start);
 
-async function fixture({ codex = true, status = 200, result = {}, launch = true, buffered = false,
+async function fixture({ codex = true, review = null, status = 200, result = {}, launch = true, buffered = false,
   microphone = async () => ({ getAudioTracks: () => [] }) } = {}) {
   const timers = new Map(), sent = [], actions = [], stopped = [], chimes = [];
   let timer = 0, microphoneRequests = 0, offers = 0;
@@ -55,15 +56,20 @@ async function fixture({ codex = true, status = 200, result = {}, launch = true,
       if (url.endsWith('/webrtc')) {
         offers++;
         return { ok: true, json: async () => ({
-          answer_sdp: 'fixture', protocol: codex ? 'codex_v3' : 'openai_realtime'
+          session_id:review ? 'rt_cdx_'+'a'.repeat(32) : null, answer_sdp: 'fixture', protocol: codex ? 'codex_v3' : 'openai_realtime'
         }) };
       }
       actions.push({ url, body: JSON.parse(opts.body) });
       return { ok: status === 200, status, json: async () => result };
     },
   });
-  sandbox.window.evaConversationPause=policy.evaConversationPause;
-  sandbox.window.evaFollowupMs=policy.evaFollowupMs;
+  const window={};
+  vm.runInNewContext(script,{window,AbortController,setTimeout,clearTimeout,fetch:(url,opts)=>{
+    assert.equal(url,'/internal/v1/appliance/living/realtime/closure');
+    return review(opts);
+  }});
+  for (const name of ['evaStaleReply','evaConversationPause','evaReviewExchange','evaFollowupMs','evaCancelClosure'])
+    sandbox.window[name]=window[name];
   vm.runInContext(source.slice(start, end), sandbox);
   const launchCall = (initialPrompt = 'hallo') => sandbox.startWallLiveCall({ wokenByVoice: true, initialPrompt });
   if (launch) await launchCall();
@@ -249,7 +255,7 @@ test('a closing phrase must stand on its own', () => {
   for (const text of ['Bedankt, maar nog iets','Dag Eva', 'niet ophangen','Als ik doei zeg, stop je dan?',
       'herinner me aan “bedankt”','sluit de gordijnen in de woonkamer', 'Dat was het eerste deel',
       'Tot morgen regent het', 'Bedankt en hoe laat is het?']) assert.notEqual(pause(text),'close',text);
-  assert.equal(pause('Wacht even'),'wait');
+  assert.notEqual(pause('Wacht even'),'close');
   assert.equal(pause('', 'Doei!'),'close');
 });
 
@@ -289,8 +295,8 @@ test('both protocols close after the reply, with a chance to interrupt', async (
 });
 
 test('followup waits longer for an open question, bounds silence and protects work', async () => {
-  for (const [reply,ms] of [['Dat is morgen.',15000],['Wil je dat ik doorga?',60000]]) {
-    const f=await fixture();
+  for (const [reply,ms] of [['Dat is morgen.',23000],['Zeg maar wanneer je wilt beginnen.',71000]]) {
+    const f=await fixture({review:async()=>({ok:true,json:async()=>({decision:'listen',seconds:ms/1000})})});
     f.open();
     await f.message({type:'session.started'});
     await f.message({type:'turn.done',turn:{role:'user',transcript:'Bedankt, maar wat nu?'}});
@@ -298,6 +304,7 @@ test('followup waits longer for an open question, bounds silence and protects wo
     f.idle(44000);
     assert.deepEqual(f.stopped,[]);
     await f.message({type:'turn.done',turn:{role:'assistant',transcript:reply}});
+    await new Promise(resolve=>setImmediate(resolve));
     f.elapse(1400);
     f.idle(ms-100);
     assert.deepEqual(f.stopped,[]);
@@ -328,4 +335,70 @@ test('missing final events never keep the live uplink indefinitely',async()=>{
   assert.deepEqual(f.stopped,[]);
   f.idle(120000);
   assert.deepEqual(f.stopped,[null]);
+});
+
+test('a late end decision cannot close a new user turn or a delegated request', async () => {
+  for (const event of [{type:'turn.created',turn:{role:'user'}},{type:'delegation.created'}]) {
+    let finish, posted;
+    const f=await fixture({review:opts=>new Promise(resolve=>{finish=resolve;posted=opts;})});
+    f.open();
+    await f.message({type:'session.started'});
+    await f.message({type:'turn.done',turn:{role:'user',transcript:'Ik heb genoeg gehoord.'}});
+    await f.message({type:'turn.done',turn:{role:'assistant',transcript:'Helemaal goed.'}});
+    assert.deepEqual(JSON.parse(posted.body), {
+      session_id:'rt_cdx_'+'a'.repeat(32),client_id:'fixture',turn:1,
+      user:'Ik heb genoeg gehoord.',reply:'Helemaal goed.',previous:'unknown'
+    });
+    await f.message(event);
+    assert.ok(posted.signal.aborted);
+    finish({ok:true,json:async()=>({decision:'end'})});
+    await new Promise(resolve=>setImmediate(resolve));
+    f.elapse(1400);
+    f.idle(53000);
+    assert.deepEqual(f.stopped,[]);
+  }
+});
+
+test('same transcript follows the actual judgment and rejects malformed model output', async () => {
+  for (const [result,limit] of [[{decision:'end'},2500],[{decision:'expect',seconds:82},82000],
+        [{decision:'listen',seconds:3},120000],[{decision:'end now'},120000],[null,120000]]) {
+    const f=await fixture({review:async()=>({ok:true,json:async()=>result})});
+    f.open();
+    await f.message({type:'session.started'});
+    await f.message({type:'turn.done',turn:{role:'user',transcript:'Dat helpt.'}});
+    await f.message({type:'turn.done',turn:{role:'assistant',transcript:'Fijn.'}});
+    await new Promise(resolve=>setImmediate(resolve));
+    f.elapse(1400);
+    f.idle(limit-100);
+    assert.deepEqual(f.stopped,[]);
+    f.idle(limit+100);
+    assert.deepEqual(f.stopped,[null]);
+    assert.deepEqual(f.actions,[]);
+  }
+});
+
+test('an interrupted answer never consumes the new request or judges it against the old reply', async () => {
+  for (const ids of [false,true]) {
+    const seen=[];
+    const f=await fixture({review:async opts=>{
+      seen.push(JSON.parse(opts.body)); return {ok:true,json:async()=>({decision:'end'})};
+    }});
+    f.open();
+    await f.message({type:'session.started'});
+    const send=(type,role,id,transcript)=>f.message({type,turn:{role,id:ids?id:undefined,transcript}});
+    await send('turn.created','assistant','old');
+    await send('turn.created','user','new');
+    await send('turn.done','user','new','En morgen dan?');
+    if (ids) await send('turn.created','assistant','fresh');
+    await send('turn.done','assistant','old','Tot straks.');
+    f.elapse(1400);
+    f.idle(30000);
+    assert.deepEqual(seen,[]);
+    assert.deepEqual(f.stopped,[]);
+    if (!ids) await send('turn.created','assistant','fresh');
+    await send('turn.done','assistant','fresh','Morgen pas om acht uur.');
+    assert.equal(seen.length,1);
+    assert.equal(seen[0].user,'En morgen dan?');
+    assert.equal(seen[0].reply,'Morgen pas om acht uur.');
+  }
 });

@@ -1257,15 +1257,14 @@
     return { ok: Boolean(res.ok && data && data.answer_sdp), status: res.status, data };
   };
 
-  // Evaluate complete turns locally. Never act on a fragment such as "bedankt, maar ...".
-  // Keep only the pause category between turns, never an extra copy of a conversation.
+  // Offline escape for a standalone goodbye when no model reply is available.
   window.evaConversationPause = function (user, reply = '') {
     const clean = text => String(text || '').toLowerCase().normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
     const words = clean(user);
     const closing = text => {
       if (text === 'dag eva' || !text || text.length > 120) return false;
-      const rest = text.replace(/^(?:(?:he|hey|eva|ja|nee|nou|oke|ok|prima|top|goed|helemaal goed|perfect|super|dan|is goed) )+/, '');
+      const rest = text.replace(/^(?:(?:he|hey|eva|nou|oke|ok|prima|top|goed|helemaal goed|perfect|super|dan|is goed) )+/, '');
       const part = /^(?:(?:heel erg |heel |hartelijk |erg )?bedankt(?: voor (?:je |de |alle )?(?:hulp|uitleg|moeite|info))?|(?:heel )?(?:erg )?dank(?: je| u|je|u)?(?: ?wel)?|thanks|merci|doei ?doei|doei|doeg|dag|daag|houdoe|tot (?:zo|straks|ziens|later|morgen|de volgende keer)|slaap lekker|welterusten|fijne (?:dag|avond)|dat was (?:het|alles)(?: voor nu)?|meer niet|klaar voor nu|(?:we )?sluiten (?:nu )?(?:het |dit |ons |de )?(?:gesprek|sessie)(?: af)?|(?:sluit|stop|beeindig|verlaat) (?:nu |maar )?(?:het |dit |ons |de )?(?:gesprek|sessie|verbinding)(?: af)?|(?:gesprek|sessie) (?:af)?sluiten|hang (?:maar )?op|ophangen)(?= |$)/;
       let tail = rest;
       for (let i=0; i<5; i++) {
@@ -1277,16 +1276,89 @@
       return false;
     };
     if (closing(words) || (!words && closing(clean(reply)))) return 'close';
-    if (/\?\s*["”’]*\s*$/.test(reply) || /\b(?:wacht even|wacht ff|een momentje|even denken|ogenblikje)\b/.test(words)) return 'wait';
-    return 'normal';
+    return null;
   };
 
-  // Only actual turn progress or playback resets these deadlines. A lost
-  // terminal event must not keep the live uplink open indefinitely.
-  window.evaFollowupMs = (pause, busy, waiting, ordinary = 15000) => {
-    if (busy) return 120000;
-    if (waiting) return pause === 'close' ? 8000 : 65000;
-    return pause === 'close' ? 2500 : pause === 'wait' ? 60000 : ordinary;
+  // A delayed finish for a reply interrupted by the next speaker must not
+  // consume the new utterance, clear its pending work, or start a fresh review.
+  window.evaStaleReply = function (sess, ev) {
+    const role = ev.turn?.role, id = ev.turn?.id || ev.turn_id;
+    if (role === 'user' && ev.type === 'turn.created') {
+      if (sess.answerOpen) sess.interruptedAnswer = true;
+      sess.answerOpen = false;
+    }
+    if (role === 'assistant' && ev.type === 'turn.created') {
+      sess.interruptedAnswer = false;
+      sess.answerId = id;
+      sess.answerOpen = true;
+    }
+    if ((role === 'assistant' && ev.type === 'turn.done') || ev.type === 'output_transcript.added') {
+      if (sess.interruptedAnswer || (id && sess.answerId && id !== sess.answerId) ||
+          (id && id === sess.lastFinishedId)) return true;
+      if (ev.type === 'turn.done') {
+        sess.lastFinishedId = id;
+        sess.answerId = null;
+        sess.answerOpen = false;
+      }
+    }
+    return false;
+  };
+
+  // A new turn wins even if a stale decision arrives after its request was cancelled.
+  window.evaCancelClosure = function (sess) {
+    if (!sess) return;
+    sess.closureRequest?.abort();
+    sess.closureRequest = null;
+    sess.pause = null;
+    sess.followupMs = null;
+  };
+
+  window.evaReviewExchange = async function (sess, clientId, user, reply) {
+    window.evaCancelClosure(sess);
+    const fallback = () => {
+      sess.pause = window.evaConversationPause(user, reply);
+      sess.lastDecision = 'unknown';
+    };
+    // Only the active subscription session can judge its own final spoken exchange.
+    if (!/^rt_cdx_[a-f0-9]{32}$/.test(sess.sessionId) || !clientId || !reply?.trim() ||
+        (user || '').length > 1600 || reply.length > 2400) return fallback();
+    const controller = new AbortController();
+    sess.closureRequest = controller;
+    sess.closureTurn = (sess.closureTurn || 0) + 1;
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      const response = await fetch('/internal/v1/appliance/living/realtime/closure', {
+        method:'POST', credentials:'same-origin', signal:controller.signal,
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({session_id:sess.sessionId,client_id:clientId,turn:sess.closureTurn,
+          user:user || '',reply,previous:sess.lastDecision || 'unknown'})
+      });
+      const result = response.ok ? await response.json() : null;
+      if (sess.closureRequest !== controller || sess.userSpeaking) return;
+      if (controller.signal.aborted) return fallback();
+      if (result?.decision === 'end') {
+        sess.pause = 'close';
+      } else if (['listen','expect'].includes(result?.decision) &&
+                 Number.isInteger(result.seconds) && result.seconds >= 5 && result.seconds <= 120) {
+        sess.pause = 'open';
+        sess.followupMs = result.seconds * 1000;
+      } else return fallback();
+      sess.lastDecision = result.decision;
+    } catch (_ignored) {
+      if (sess.closureRequest === controller) fallback();
+    } finally {
+      clearTimeout(timeout);
+      if (sess.closureRequest === controller) sess.closureRequest = null;
+    }
+  };
+
+  // With no decision, only a deliberate goodbye or the privacy ceiling can end a
+  // completed turn. The short drain protects playback and lets a speaker interrupt.
+  window.evaFollowupMs = (sess, busy, waiting, initial) => {
+    if (busy || sess.closureRequest) return 120000;
+    if (waiting) return sess.pause === 'close' ? 8000 : 65000;
+    if (sess.pause === 'close') return 2500;
+    return sess.followupMs ?? initial ?? 120000;
   };
 
   // Only counters and fixed status codes leave the device, on the existing stop request.
@@ -1296,7 +1368,7 @@
     let sampling = false, finished = false, last = started, metrics = {}, energy;
     return {
       async sample() {
-        if (finished || sampling || !pc.getStats || Date.now() - last < (sess.pause === 'close' ? 400 : 4000)) return;
+        if (finished || sampling || !pc.getStats || Date.now() - last < (sess.closureRequest || sess.pause === 'close' ? 400 : 4000)) return;
         last = Date.now();
         sampling = true;
         try {

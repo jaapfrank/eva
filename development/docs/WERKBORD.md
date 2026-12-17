@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Meet op het echte wandscherm de herkenning en de tijd tot het eerste hoorbare antwoord voor knop en wekwoord. Controleer doorpraten, een vervolg na een tegenvraag, afscheid en terugkeer naar lokale herkenning (#72 en #353).
+Volgende stap: Controleer bij #353 op het echte wandscherm of Eva bij doorvragen, bedenktijd en een natuurlijk einde de juiste keuze maakt. Houd #72 voor de openingszin en #340 voor de actuele spreker apart.
 
 ## Voortgang
 

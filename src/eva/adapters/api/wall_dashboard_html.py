@@ -1873,7 +1873,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   function stopWallLiveCall(statusText, opts) {
     if (wallLiveIdleTimer) { clearInterval(wallLiveIdleTimer); wallLiveIdleTimer = null; }
     const sess = wallLiveSession;
-    wallLiveSession = null;
+    window.evaCancelClosure?.(sess); wallLiveSession = null;
     evaSpeaking = false;
     $('eva-orb-btn').classList.remove('active');
     if (sess) {
@@ -2168,11 +2168,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       let ev;
       try { ev = JSON.parse(msgEv.data); } catch (_e) { return; }
       const t = ev.type || '';
-
+      if (window.evaStaleReply?.(sess, ev)) return;
       if (t === 'input_transcript.added' && !String(ev.transcript || ev.delta || ev.text || '').trim()) return;
       if (t.startsWith('output_audio_buffer.')) { sess.playing = t === 'output_audio_buffer.started'; touchWallLiveActivity(); }
       if (t === 'input_audio_buffer.speech_started' || t === 'input_transcript.added' ||
-          (t === 'turn.created' && ev.turn?.role === 'user')) sess.pause = null;
+          t === 'turn.created' || t === 'response.created' || t === 'delegation.created' ||
+          (t === 'turn.done' && ev.turn?.role === 'user')) window.evaCancelClosure?.(sess);
       if (sess.protocol === 'codex_v3') {
         if (t === 'session.started') {
           sess.providerStarted = true;
@@ -2191,7 +2192,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           touchWallLiveActivity();
           if (role === 'user') {
             sess.sawUserTurn = sess.userSpeaking = true;
-            sess.awaitingAssistantReply = false;
+            sess.inFlightAssistantTurn = evaSpeaking = sess.awaitingAssistantReply = false;
             sess.userBuf = '';
             sess.evaBuf = '';
             $('eva-voice-status').textContent = '🟢 Eva hoort je…';
@@ -2248,8 +2249,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             if (sess.speakerMon) sess.speakerMon.flush();
             sess.userSpeaking = false; sess.awaitingAssistantReply = true;
             const userFinal = String((ev.turn && ev.turn.transcript) || '').trim();
-            if (userFinal) sess.userBuf = userFinal;
-            sess.pause = window.evaConversationPause?.(sess.userBuf);
+            sess.userBuf = userFinal || sess.userBuf; sess.pause = window.evaConversationPause?.(sess.userBuf);
             $('eva-voice-status').textContent = '🤔 Eva denkt na…';
           } else if (role === 'assistant') {
             sess.inFlightAssistantTurn = false;
@@ -2264,7 +2264,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             }
             const finalEva = String((ev.turn && ev.turn.transcript) || sess.evaBuf || '').trim();
             if (finalEva) showEvaReply(finalEva);
-            if (!sess.userSpeaking) sess.pause = window.evaConversationPause?.(sess.userBuf, finalEva);
+            if (!sess.userSpeaking) window.evaReviewExchange?.(sess, wallClientId, sess.userBuf, finalEva);
             if (sess.userBuf || finalEva) noteWallSpokenTurnActivity();
             if (!sess.userSpeaking) sess.userBuf = '';
             setTimeout(() => {
@@ -2426,8 +2426,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         if (!sess.ready) return;
         const quiet = Date.now() - Math.max(wallLiveLastActivityMs, sess.lastPlaybackMs || 0);
         const busy = evaSpeaking || sess.playing || sess.userSpeaking || sess.inFlightAssistantTurn || sess.hadDelegation || sess.delegationRunning;
-        const limit = window.evaFollowupMs?.(sess.pause, busy, sess.awaitingAssistantReply,
-          sess.hasAssistantSpoken ? 15000 : WALL_LIVE_INITIAL_LISTEN_MS) ?? (busy ? 120000 : 15000);
+        const limit = window.evaFollowupMs?.(sess, busy, sess.awaitingAssistantReply,
+          sess.hasAssistantSpoken ? null : WALL_LIVE_INITIAL_LISTEN_MS) ?? 120000;
         if (quiet >= limit) stopWallLiveCall(null, {reason:'idle'});
         else if (!busy && !sess.awaitingAssistantReply && sess.pause !== 'close' && limit - quiet <= 5000)
           $('eva-voice-status').textContent = '🟢 Eva luistert nog ' + Math.ceil((limit - quiet) / 1000) + ' s…';

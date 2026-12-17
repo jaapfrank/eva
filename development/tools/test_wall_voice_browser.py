@@ -105,7 +105,7 @@ window.fetch=async (input,params)=>{
     if(pc.iceGatheringState!=='complete'){
       await new Promise(resolve=>{pc.addEventListener('icegatheringstatechange',()=>{if(pc.iceGatheringState==='complete')resolve()});});
     }
-    return new Response(JSON.stringify({answer_sdp:pc.localDescription.sdp,backend:fake.backend || (window.EvaDisplayNative?'chatgpt_codex_webrtc':'fixture'),protocol:'codex_v3',session_id:'fixture-'+n}),{status:200});
+    return new Response(JSON.stringify({answer_sdp:pc.localDescription.sdp,backend:fake.backend || (window.EvaDisplayNative?'chatgpt_codex_webrtc':'fixture'),protocol:'codex_v3',session_id:fake.sessionId || 'fixture-'+n}),{status:200});
   }
   return originalFetch(input,params);
 };
