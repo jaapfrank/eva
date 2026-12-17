@@ -822,7 +822,49 @@
     });
   }
 
-  // Continuously verify who is speaking on the shared wall mic during a live call (paused while Eva speaks).
+  // A loud sound is not a conversation turn. Only submit the wall's local sample
+  // on speech evidence from Realtime. Never forward transcript content to the verifier.
+  window.evaWallSpeakerEvent = function (sess, ev) {
+    const mon = sess.speakerMon;
+    if (!mon) return;
+    const t = ev.type, role = ev.turn?.role;
+    const start = (t === 'turn.created' && role === 'user') || t === 'input_audio_buffer.speech_started';
+    const words = t === 'input_transcript.added' || t === 'conversation.item.input_audio_transcription.completed';
+    const end = t === 'turn.done' && role === 'user';
+    const request = t === 'delegation.created' || t === 'response.function_call_arguments.done';
+    const id = ev.item_id || ev.turn?.id;
+    if (start) {
+      sess.voiceInputId = id;
+      sess.voiceSampleSent = sess.voiceHasWords = false;
+      sess.voiceFragment = '';
+      mon.beginTurn?.();
+      return;
+    }
+    if ((words || end || t === 'input_audio_buffer.speech_stopped') &&
+        id && sess.voiceInputId && id !== sess.voiceInputId) return;
+    if (t === 'input_audio_buffer.speech_stopped' || t === 'response.created' ||
+        (t === 'turn.created' && role === 'assistant')) mon.holdTurn?.();
+    if (words || end) {
+      const text = String(ev.turn?.transcript || ev.transcript || ev.delta || ev.text || '');
+      // A stage direction can span deltas. Only count words outside annotations.
+      if (text.trim()) {
+        const input = t === 'input_transcript.added' ? (sess.voiceFragment || '') + text : text;
+        sess.voiceFragment = input.slice(-512);
+        sess.voiceHasWords = /[\p{L}\p{N}]/u.test(input.replace(/\[[^\]]*(?:\]|$)|\([^)]*(?:\)|$)|<[^>]*(?:>|$)/g, ''));
+      }
+    }
+    // A tool call, VAD marker or assistant response by itself is not speech.
+    const ready = end || request || (role === 'assistant' && t === 'turn.created') ||
+      t === 'conversation.item.input_audio_transcription.completed';
+    if (!sess.voiceSampleSent && ready && sess.voiceHasWords) {
+      sess.voiceSampleSent = true;
+      mon.flush?.();
+    } else if ((end || t === 'conversation.item.input_audio_transcription.completed') && !sess.voiceHasWords) {
+      mon.discardTurn?.();
+    }
+  };
+
+  // Collect locally on the shared wall mic, paused while Eva speaks.
   window.createEvaLiveSpeakerMonitor = function createEvaLiveSpeakerMonitor(stream, opts) {
     let ctx = null;
     let ownsCtx = false;
@@ -867,11 +909,20 @@
       const windowSamples = wall ? 64000 : 40000;
       const levels = [];
       let lowActive = Infinity;
+      let held = false, openingHeld = false, sampleExpiry = null;
       const resetWindow = () => {
         chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
+        clearTimeout(sampleExpiry);
+        sampleExpiry = null;
+        held = openingHeld = false;
         levels.length = 0;
         lowActive = Infinity;
       };
+      // Negotiation and buffered playback can delay the very first turn event.
+      // Keep at most one local window, never include the assistant's playback.
+      function expireSample() {
+        if (!sampleExpiry && totalSamples) sampleExpiry = setTimeout(resetWindow, 10000);
+      }
       let ambientSuppressUntilMs = 0;
       let burstPeakRms = 0;
       let hpPrev = 0;
@@ -981,11 +1032,16 @@
       };
 
       function observe(frame, gateRms, paused, allowCheck, roomFloor) {
+        if (held) return;
         if (!paused && allowCheck) {
           const suppress = Date.now() < ambientSuppressUntilMs ? ambientSuppressFloor : 0;
           const threshold = wall
             ? Math.max(0.003, Math.min(0.016, roomFloor || noiseFloor * 2.2))
             : Math.max(0.018, noiseFloor * 2.2, suppress);
+          if (wall && silenceFrames >= 35) {
+            if (gateRms <= threshold) return;
+            resetWindow();
+          }
           if (wall && totalSamples >= windowSamples) {
             // Slide through long sentences. Only keep levels for the frames still present.
             chunks.shift();
@@ -1015,9 +1071,17 @@
             }
           }
         } else resetWindow();
-        // Realtime also flushes immediately at turn-end. This is only the silence fallback.
-        const boundary = wall ? silenceFrames >= 35 : silenceFrames >= 12 || totalSamples >= 28800;
-        if (!paused && allowCheck && totalSamples >= 14400 && boundary) {
+        // In the room a grinder, footsteps or a closing door can all pass an RMS gate.
+        // Silence alone may discard stale audio, never publish a speaker change.
+        if (wall) {
+          if (silenceFrames >= 35) {
+            // The mic is ahead of the buffered opening. Later room sounds
+            // don't belong to the first question still travelling to Realtime.
+            if (activeFrames >= 16 && cfg.bufferingOpening?.()) held = openingHeld = true;
+            expireSample();
+          }
+        } else if (!paused && allowCheck && totalSamples >= 14400 &&
+                   (silenceFrames >= 12 || totalSamples >= 28800)) {
           flush(false);
         }
       }
@@ -1034,7 +1098,7 @@
         const paused = typeof cfg.isPaused === 'function' && cfg.isPaused();
         const allowCheck = typeof cfg.shouldCheck !== 'function' || cfg.shouldCheck();
         if ((paused || !allowCheck) && !needPcmCb) {
-          resetWindow();
+          if (!held) resetWindow();
           count = 0; sumSq = 0; hpSumSq = 0; hpPrev = 0; hpOut = 0; windowLeft = sourceRate; weighted = 0;
           return;
         }
@@ -1078,6 +1142,17 @@
         feed: shared ? (frame, rms, roomFloor) => {
           if (!stopped) observe(frame, rms, Boolean(cfg.isPaused?.()), true, roomFloor);
         } : null,
+        beginTurn() {
+          if (!wall) return;
+          if (held && !openingHeld) resetWindow();
+          openingHeld = false;
+        },
+        holdTurn() {
+          if (!wall || stopped || !totalSamples) return;
+          held = true;
+          expireSample();
+        },
+        discardTurn() { if (wall) resetWindow(); },
         flush(force) { return flush(force !== false); },
         getPendingPromise() { return pendingPromise; },
         finishTurn() {
@@ -1093,6 +1168,7 @@
         stop() {
           if (stopped) return;
           stopped = true;
+          resetWindow();
           clearTimeout(labelExpiry);
           if (activeAbort) { try { activeAbort.abort(); } catch (_e) {} activeAbort = null; }
           if (sp) sp.onaudioprocess = null;

@@ -29,7 +29,7 @@ function monitor(fetcher = async () => ({status:'no_speech'}), callbacks = {}) {
   function feed(count, rms = i => i%2 ? 0.006 : 0.011) {
     for (let i=0; i<count; i++) verifier.onFrame(frame, rms(i), 0.004);
   }
-  return {mon:session.speakerMon, feed, matches, requests, pause(on) {paused=on;}};
+  return {mon:session.speakerMon, event: ev => window.evaWallSpeakerEvent(session, ev), feed, matches, requests, pause(on) {paused=on;}};
 }
 
 test('wall forwards soft speech above its measured room floor for speaker verification', async () => {
@@ -158,4 +158,98 @@ test('an interruption retires the previous speaker once even before a delayed as
     assert.equal(event({type:'turn.done', turn:{role:'assistant', id:'old'}}), true);
     assert.equal(count, 1);
   }
+});
+
+for (const [sound, count, level] of [
+  ['coffee grinder', 220, i => 0.06 + 0.025 * Math.sin(i / 4)],
+  ['door', 36, i => 0.32 * Math.exp(-i / 7)],
+  ['footsteps', 125, i => i % 23 < 7 ? 0.08 : 0.002],
+  ['cat', 64, i => 0.08 * Math.sin(i * Math.PI / 64)]
+]) {
+  test(sound + ' between questions cannot report a guest or contaminate the next sample', async () => {
+    const changes = [];
+    let known = true;
+    const f = monitor(async () => ({status:known ? 'household_voice_candidate' : 'unknown_voice'}), {
+      onChecking: () => changes.push('checking'), onUnverified: () => changes.push('released')
+    });
+    const start = () => f.event({type:'turn.created', turn:{role:'user'}});
+    const end = transcript => f.event({type:'turn.done', turn:{role:'user', transcript}});
+    start();
+    f.feed(52);
+    end('Hoe laat is het?');
+    await f.mon.getPendingPromise();
+    assert.equal(f.matches[0].status, 'household_voice_candidate');
+    f.mon.finishTurn();
+    known = false;
+    changes.length = 0;
+    f.feed(count, level);
+    f.feed(43, () => 0);
+    assert.equal(f.requests.length, 1);
+    start();
+    for (const delta of ['[',sound,'] …']) f.event({type:'input_transcript.added', delta});
+    end('');
+    f.event({type:'turn.created',turn:{role:'assistant'}});
+    f.event({type:'delegation.created'});
+    f.event({type:'response.function_call_arguments.done'});
+    assert.deepEqual(changes, []);
+    assert.equal(f.requests.length, 1);
+    f.feed(count, level);
+    f.feed(45, () => 0);
+    f.feed(10);
+    start();
+    f.feed(40);
+    end('En morgen?');
+    f.event({type:'delegation.created'});
+    f.event({type:'turn.created',turn:{role:'assistant'}});
+    await f.mon.getPendingPromise();
+    assert.deepEqual(changes, ['checking']);
+    assert.equal(f.matches[1].status, 'unknown_voice');
+    assert.equal(f.requests.length, 2);
+    assert.equal(Buffer.from(f.requests[1].audio_pcm_b64,'base64').length, 50 * 640);
+    f.mon.stop();
+  });
+}
+
+test('late opening marker after a tap preserves immediate speech through negotiation', async () => {
+  const f = monitor(undefined, {bufferingOpening: () => true});
+  f.feed(50);
+  f.feed(320, () => 0);
+  f.feed(36, i => 0.32 * Math.exp(-i / 7));
+  f.event({type:'turn.created',turn:{role:'user'}});
+  f.event({type:'turn.done',turn:{role:'user',transcript:'Hoe laat is het?'}});
+  await f.mon.getPendingPromise();
+  assert.equal(Buffer.from(f.requests[0].audio_pcm_b64,'base64').length, 85 * 640);
+  f.mon.stop();
+});
+
+test('hold only the current phrase through playback until the transcript arrives', async () => {
+  const f = monitor();
+  f.event({type:'input_audio_buffer.speech_started'});
+  f.feed(54);
+  f.event({type:'input_audio_buffer.speech_stopped'});
+  f.event({type:'response.created'});
+  f.pause(true);
+  f.feed(120, () => 0.06);
+  assert.equal(f.requests.length, 0);
+  f.event({type:'conversation.item.input_audio_transcription.completed', transcript:'Ja.'});
+  await f.mon.getPendingPromise();
+  assert.equal(Buffer.from(f.requests[0].audio_pcm_b64,'base64').length, 54 * 640);
+  f.mon.stop();
+});
+
+test('late text from a prior item cannot verify a different current speaker', async () => {
+  const f = monitor();
+  for (const item_id of ['first', 'second']) {
+    f.event({type:'input_audio_buffer.speech_started', item_id});
+    f.feed(item_id === 'first' ? 45 : 63);
+    f.event({type:'input_audio_buffer.speech_stopped', item_id});
+  }
+  const done = item_id => f.event({type:'conversation.item.input_audio_transcription.completed',
+    item_id, transcript:'Vraag'});
+  done('first');
+  assert.equal(f.requests.length, 0);
+  done('second');
+  await f.mon.getPendingPromise();
+  assert.equal(Buffer.from(f.requests[0].audio_pcm_b64,'base64').length, 63 * 640);
+  f.mon.stop();
 });

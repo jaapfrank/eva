@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Controleer #340 en #339 op het fysieke scherm met opeenvolgende vragen, een onderbreking en wisselende sprekers. Toets of Eva de actuele bron raadpleegt en in haar eigen toon antwoordt. Bewaak ook het herstel en afscheid bij #72 en #353.
+Volgende stap: Controleer op het wandscherm een gewone vervolgvraag met omgevingsgeluid ertussen en daarna een nieuwe spreker. Toets ook humor na een taak en bij een misverstand op beide kanalen. Houd #344 open voor ontbrekende en gewijzigde bronnen.
 
 ## Voortgang
 

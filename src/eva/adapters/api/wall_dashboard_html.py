@@ -1859,6 +1859,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
   function noteWallSpokenTurnActivity() {
     const id = wallLiveSession?.sessionId;
+    if (wallLiveSession) Object.assign(wallLiveSession, {voiceSampleSent:false, voiceHasWords:false, voiceFragment:''});
     wallLiveSession?.speakerMon?.finishTurn?.();
     fetch('/internal/v1/appliance/living/memory-sync', {
       method: 'POST', headers: { 'Content-Type': 'application/json', ...(id ? {'X-Eva-End-Speaker-Turn':id} : {}) }, body: '{}'
@@ -1990,7 +1991,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     };
     if (window.createEvaLiveSpeakerMonitor) {
       sess.speakerMon = window.createEvaLiveSpeakerMonitor(sharedWake ? wakeStream : stream, {
-        sharedFrames: displayCall && sharedWake, wallMonitor: displayCall,
+        sharedFrames: displayCall && sharedWake, wallMonitor: true,
+        bufferingOpening: () => Boolean(sess.postWakeCap && !sess.sawUserTurn && !sess.userSpeaking),
         hasPcmConsumer: () => !sharedWake && Boolean(sess.postWakeCap),
         onPcm16Chunk: (frame, rms) => sess.postWakeCap?.push(frame, rms),
         ctx: sharedWake ? wakeCtx : null, clientId: wallClientId, cloneTrack: !sharedWake, isPaused: () => wallLiveSession !== sess || (evaSpeaking && !(displayCall && sess.userSpeaking)) || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
@@ -2009,7 +2011,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           }
           const key = known ? `member:${sp.member_id || safeNm}` : 'unverified';
           const note = known ? `[Lokale stemherkenning op deze uitspraak: ${safeNm}. Alleen de server controleert toegang.]`
-            : '[Spreker nu niet bevestigd. Laat eerdere namen los. Geef nieuwe verzoeken gewoon door voor controle.]';
+            : '[Stemcontrole geldt per uitspraak. Laat eerdere namen los. Geef nieuwe verzoeken gewoon door voor controle.]';
           if (key !== sess.lastSpeakerKey && (known || sess.lastSpeakerKey)
               && window.evaSendSpeakerContextNote?.(dc, sess.protocol, note)) sess.lastSpeakerKey = key;
           if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.pushState();
@@ -2169,6 +2171,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       try { ev = JSON.parse(msgEv.data); } catch (_e) { return; }
       const t = ev.type || '';
       if (window.evaStaleReply?.(sess, ev, noteWallSpokenTurnActivity)) return;
+      window.evaWallSpeakerEvent?.(sess, ev);
       if (t === 'input_transcript.added' && !String(ev.transcript || ev.delta || ev.text || '').trim()) return;
       if (t.startsWith('output_audio_buffer.')) { sess.playing = t === 'output_audio_buffer.started'; touchWallLiveActivity(); }
       if (t === 'input_audio_buffer.speech_started' || t === 'input_transcript.added' ||
@@ -2197,7 +2200,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             sess.evaBuf = '';
             $('eva-voice-status').textContent = '🟢 Eva hoort je…';
           } else if (role === 'assistant') {
-            if (displayCall) sess.speakerMon?.flush?.();
             sess.earlyReply ||= !sess.sawUserTurn; sess.userSpeaking = false;
             sess.awaitingAssistantReply = false;
             sess.inFlightAssistantTurn = true;
@@ -2228,7 +2230,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           return;
         }
         if (t === 'delegation.created') {
-          if (displayCall) sess.speakerMon?.flush?.();
           sess.hadDelegation = sess.delegationRunning = true;
           sess.awaitingAssistantReply = true;
           touchWallLiveActivity();
@@ -2246,7 +2247,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           const role = (ev.turn && ev.turn.role) || '';
           touchWallLiveActivity();
           if (role === 'user') {
-            if (sess.speakerMon) sess.speakerMon.flush();
             sess.userSpeaking = false; sess.awaitingAssistantReply = true;
             const userFinal = String((ev.turn && ev.turn.transcript) || '').trim();
             sess.userBuf = userFinal || sess.userBuf; sess.pause = window.evaConversationPause?.(sess.userBuf);
@@ -2293,7 +2293,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         sess.userBuf = String(ev.transcript || '').trim();
         sess.pause = window.evaConversationPause?.(sess.userBuf, sess.evaBuf);
       } else if (t === 'input_audio_buffer.speech_stopped') {
-        if (sess.speakerMon) sess.speakerMon.flush();
         sess.userSpeaking = false; sess.awaitingAssistantReply = true;
         touchWallLiveActivity();
         $('eva-voice-status').textContent = '🤔 Eva denkt na…';

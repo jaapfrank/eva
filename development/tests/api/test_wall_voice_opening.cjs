@@ -65,12 +65,12 @@ async function fixture({ codex = true, status = 200, result = {}, launch = true,
   });
   const window={};
   vm.runInNewContext(script,{window,fetch:()=>assert.fail('an extra request was made')});
-  for (const name of ['evaStaleReply','evaConversationPause','evaFinishExchange','evaFollowupMs','evaCancelClosure'])
+  for (const name of ['evaWallSpeakerEvent','evaStaleReply','evaConversationPause','evaFinishExchange','evaFollowupMs','evaCancelClosure'])
     sandbox.window[name]=window[name];
   vm.runInContext(source.slice(start, end), sandbox);
   const launchCall = (initialPrompt = 'hallo') => sandbox.startWallLiveCall({ wokenByVoice: true, initialPrompt });
   if (launch) await launchCall();
-  return { start: launchCall, get microphoneRequests() { return microphoneRequests; }, get offers() { return offers; }, dc, sent, actions, stopped, chimes, timers, audio, ontrack: event => peer.ontrack(event),
+  return { monitor: m => { sandbox.wallLiveSession.speakerMon = m; }, start: launchCall, get microphoneRequests() { return microphoneRequests; }, get offers() { return offers; }, dc, sent, actions, stopped, chimes, timers, audio, ontrack: event => peer.ontrack(event),
     idle(ms) {sandbox.wallLiveLastActivityMs=now-ms; tick();},
     connection(state) { peer.connectionState = state; peer.onconnectionstatechange(); },
     message: data => dc.onmessage({ data: JSON.stringify(data) }),
@@ -387,5 +387,34 @@ test('an interrupted answer never consumes the new request or judges it against 
     f.idle(40000);
     assert.deepEqual(f.stopped,[]);
     assert.deepEqual(f.actions,[]);
+  }
+});
+
+test('wall data channel requires words before verifying either protocol', async () => {
+  for (const codex of [true,false]) {
+    const f = await fixture({codex});
+    f.open();
+    let checks = 0;
+    f.monitor({flush: () => checks++});
+    if (codex) {
+      await f.message({type:'turn.created',turn:{role:'user'}});
+      await f.message({type:'turn.done',turn:{role:'user',transcript:'(gerommel)'}});
+      await f.message({type:'turn.created',turn:{role:'assistant'}});
+      assert.equal(checks, 0);
+      await f.message({type:'turn.created',turn:{role:'user'}});
+      await f.message({type:'input_transcript.added',delta:'Hoe gaat het?'});
+      await f.message({type:'delegation.created'});
+      assert.equal(checks, 1);
+      await f.message({type:'turn.done',turn:{role:'user',transcript:'Hoe gaat het?'}});
+    } else {
+      await f.message({type:'input_audio_buffer.speech_started'});
+      await f.message({type:'input_audio_buffer.speech_stopped'});
+      await f.message({type:'conversation.item.input_audio_transcription.completed',transcript:'...'});
+      assert.equal(checks, 0);
+      await f.message({type:'input_audio_buffer.speech_started'});
+      await f.message({type:'input_audio_buffer.speech_stopped'});
+      await f.message({type:'conversation.item.input_audio_transcription.completed',transcript:'Ja'});
+    }
+    assert.equal(checks, 1);
   }
 });
