@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Controleer bij #72 en #340 of de eerste volledige vraag via de knop én na het wekwoord aan de juiste persoon wordt gekoppeld. Meet bij #209 of de actuele bron volledig en snel antwoord geeft. Toets bij #342 en #184 voltooiing en aflevering na onderbreking en bij #358 de eerstvolgende herkenning na correctie.
+Volgende stap: Meet op het echte wandscherm de herkenning en de tijd tot het eerste hoorbare antwoord voor knop en wekwoord. Controleer doorpraten, een vervolg na een tegenvraag, afscheid en terugkeer naar lokale herkenning (#72 en #353).
 
 ## Voortgang
 

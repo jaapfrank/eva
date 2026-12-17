@@ -1894,6 +1894,18 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           const t = ev.type || '';
           const sess = (wire.micActive && wire.liveSess && liveCallSession === wire.liveSess) ? wire.liveSess : null;
 
+          if (t === 'input_transcript.added' && !String(ev.transcript || ev.delta || ev.text || '').trim()) return;
+          if (sess && (t === 'response.created' || (t === 'turn.created' && ev.turn?.role === 'assistant'))) sess.userSpeaking = false;
+          if (sess && (t === 'input_audio_buffer.speech_started' || t === 'input_transcript.added' ||
+              (t === 'turn.created' && ev.turn?.role === 'user'))) {
+            sess.userSpeaking = true;
+            sess.pause = null;
+          }
+          if (sess && (t === 'input_audio_buffer.speech_stopped' || (t === 'turn.done' && ev.turn?.role === 'user'))) {
+            sess.userSpeaking = false;
+            sess.waiting = true;
+            touchConversationActivity();
+          }
           // --- A. Codex v3 FramelessBidi WebRTC protocol ---
           if (isCodexV3) {
             if (t === 'session.started') {
@@ -2011,9 +2023,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                   sess.partialUserTranscript = '';
                   sess.userTranscriptAcc = '';
                   $('eva-subtitle').textContent = `🎙️ Jij: "${finalText}"`;
-                  if (GOODBYE_PHRASE_RE.test(finalText)) {
-                    scheduleGoodbyeHangup(sess);
-                  }
+                  sess.pause = window.evaConversationPause?.(finalText);
                 }
               } else if (role === 'assistant') {
                 if (wire.delegationWatchdog) {
@@ -2042,17 +2052,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                     try { pendingDoneFn(); } catch (_e) {}
                   }
                   drainLiveVoiceFollowups().catch(() => {});
-                  if (sess && sess.sleepAfterReply && liveCallSession === sess) {
-                    stopRealtimeLiveCall(
-                      wakeSentinelEnabled
-                        ? '💤 Tot zo! Ik luister op de achtergrond weer lokaal naar "Hé Eva".'
-                        : '👋 Gesprek afgesloten. Klik op 🎙️ wanneer je weer wilt praten.'
-                    );
-                  }
+                  if (sess && liveCallSession === sess) touchConversationActivity();
                 });
                 if (sess) {
                   touchConversationActivity();
                   const spokenUser = (sess.lastUserTranscript || sess.partialUserTranscript || '').trim();
+                  sess.waiting = false;
+                  if (!sess.userSpeaking) sess.pause = window.evaConversationPause?.(spokenUser, finishedEva);
                   if (finishedEva) {
                     $('eva-subtitle').textContent = finishedEva;
                     sess.lastUserTranscript = '';
@@ -2133,9 +2139,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               const cleanTr = ev.transcript.trim();
               sess.lastUserTranscript = cleanTr;
               $('eva-subtitle').textContent = `🎙️ Jij: "${cleanTr}"`;
-              if (GOODBYE_PHRASE_RE.test(cleanTr)) {
-                scheduleGoodbyeHangup(sess);
-              }
+              sess.pause = window.evaConversationPause?.(cleanTr);
             }
           } else if ((t === 'response.audio_transcript.delta' || t === 'response.output_audio_transcript.delta') && ev.delta) {
             if (!wire.mutedByStop) ttsSpeaking = true;
@@ -2153,6 +2157,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             wire.evaTranscriptBuf = '';
             if (sess) {
               touchConversationActivity();
+              sess.waiting = false;
+              if (!sess.userSpeaking) sess.pause = window.evaConversationPause?.(sess.lastUserTranscript, finishedEva);
               if (finishedEva) {
                 sess.lastUserTranscript = '';
                 noteSpokenTurnActivity();
@@ -2163,13 +2169,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               if (pendingDoneFn) {
                 try { pendingDoneFn(); } catch (_e) {}
               }
-              if (sess && sess.sleepAfterReply && liveCallSession === sess) {
-                stopRealtimeLiveCall(
-                  wakeSentinelEnabled
-                    ? '💤 Tot zo! Ik luister op de achtergrond weer lokaal naar "Hé Eva".'
-                    : '👋 Gesprek afgesloten. Klik op 🎙️ wanneer je weer wilt praten.'
-                );
-              }
+              if (sess && liveCallSession === sess) touchConversationActivity();
             });
           } else if (t === 'response.function_call_arguments.done') {
             if (sess) touchConversationActivity();
@@ -2819,25 +2819,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     let wakeTriggerLock = false;
 
     const WAKE_PHRASE_RE = /(?:^|\\b)(?:h[eé]y?|hoi|hallo|dag|lieve|luister|ok[eé])\\s+eva\\b[\\s,!.:?-]*(.*)$/i;
-    const GOODBYE_PHRASE_RE = /\\b(?:doei(?:\\s+doei)?|doeg|daag|houdoe|tot\\s+(?:zo|straks|ziens|later|morgen)(?:\\s+eva)?|slaap\\s+lekker(?:\\s+eva)?|welterusten(?:\\s+eva)?|(?:we\\s+)?sluiten\\s+(?:nu\\s+)?(?:het\\s+|dit\\s+|ons\\s+|de\\s+)?(?:gesprek|sessie)(?:\\s+af)?|(?:sluit|stop|be[eë]indig|verlaat)\\s+(?:nu\\s+)?(?:het\\s+|dit\\s+|ons\\s+|de\\s+)?(?:gesprek|sessie|verbinding)|(?:gesprek|sessie)\\s+(?:af)?sluiten|hang\\s+(?:maar\\s+)?op|ophangen|dat\\s+was\\s+het(?:\\s+eva)?|klaar\\s+voor\\s+nu)\\b/i;
     const UNBACKED_PROMISE_RE = /\\b(?:ik\\s+ga\\s+(?:even\\s+|meteen\\s+|direct\\s+|nu\\s+)?(?:kijken|zoeken|uitzoeken|controleren|checken|proberen|bouwen|maken|regelen|ophalen|halen|samenvoegen)|ik\\s+duik\\s+er(?:\\s*even)?\\s+in|ik\\s+zet\\s+het\\s+(?:voor\\s+je\\s+)?in\\s+gang|ik\\s+ben\\s+ermee\\s+bezig|ik\\s+pak\\s+het\\s+(?:meteen\\s+)?op)\\b/i;
-    const AUTO_SLEEP_IDLE_MS = 30000;
-
-    function scheduleGoodbyeHangup(sess) {
-      if (!sess || sess.sleepAfterReply) return;
-      sess.sleepAfterReply = true;
-      if (sess.hangupSafetyTimer) clearTimeout(sess.hangupSafetyTimer);
-      sess.hangupSafetyTimer = setTimeout(() => {
-        if (liveCallSession === sess) {
-          stopRealtimeLiveCall(
-            wakeSentinelEnabled
-              ? '💤 Gesprek afgesloten — ik luister op de achtergrond weer lokaal naar "Hé Eva".'
-              : '👋 Gesprek afgesloten. Klik op 🎙️ wanneer je weer wilt praten.'
-          );
-        }
-      }, 4200);
-    }
-
     function touchConversationActivity() {
       lastConversationActivityAt = Date.now();
     }
@@ -3074,27 +3056,15 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       touchConversationActivity();
       idleSleepWatchdog = setInterval(() => {
         if (!liveCallSession) return;
-        const wire = liveCallSession.wire;
-        if (
-          !liveCallSession.connected ||
-          ttsSpeaking ||
-          evaThinkingNow ||
-          livingTurnInFlight ||
-          liveCallSession.sttBusy ||
-          wire?.inFlightAssistantTurn ||
-          wire?.awaitingNewAssistantTurn ||
-          wire?.hadDelegation
-        ) {
-          touchConversationActivity();
-          return;
-        }
-        // Stop listening cleanly after 30 seconds of silence (re-arms local "Hé Eva" sentinel if enabled)
-        if (Date.now() - lastConversationActivityAt >= AUTO_SLEEP_IDLE_MS) {
-          stopRealtimeLiveCall(
-            wakeSentinelEnabled
-              ? '💤 Na 30s stilte gestopt — zeg "Hé Eva" voor een volgende opdracht.'
-              : '💤 Na 30s stilte gestopt.'
-          );
+        const sess = liveCallSession, wire = sess.wire;
+        if (!sess.connected) return;
+        const busy = sess.userSpeaking || ttsSpeaking || evaThinkingNow || livingTurnInFlight || sess.sttBusy ||
+          wire?.inFlightAssistantTurn || wire?.awaitingNewAssistantTurn || wire?.hadDelegation;
+        const limit = window.evaFollowupMs?.(sess.pause, busy, sess.waiting) ?? (busy ? 120000 : 15000);
+        if (Date.now() - lastConversationActivityAt >= limit) {
+          stopRealtimeLiveCall(wakeSentinelEnabled
+            ? '💤 Gesprek afgesloten. Zeg “Hé Eva” als je verder wilt.'
+            : '👋 Gesprek afgesloten. Tik op 🎙️ als je verder wilt.');
         }
       }, 500);
     }
@@ -3140,7 +3110,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
       if (sess) {
         sess.onPcm16Chunk = null;
-        if (sess.hangupSafetyTimer) { clearTimeout(sess.hangupSafetyTimer); sess.hangupSafetyTimer = null; }
         if (sess.connectTimer) clearTimeout(sess.connectTimer);
         if (sess.bioTimer) clearInterval(sess.bioTimer);
         if (sess.bioDiagnosticTimer) clearTimeout(sess.bioDiagnosticTimer);
@@ -3397,7 +3366,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             onRms: (rms) => {
               const micEl = $('btn-mic');
               if (!micEl) return;
-              if (!ttsSpeaking && rms > 0.008) { touchConversationActivity(); micEl.style.boxShadow = `0 0 ${Math.min(28, Math.round(rms * 240))}px rgba(16, 185, 129, 0.9)`; }
+              if (!ttsSpeaking && rms > 0.008) { micEl.style.boxShadow = `0 0 ${Math.min(28, Math.round(rms * 240))}px rgba(16, 185, 129, 0.9)`; }
               else { micEl.style.boxShadow = ''; }
             },
             onPcm16Chunk: (int16, rms) => { if (sess.onPcm16Chunk) sess.onPcm16Chunk(int16, rms); },
@@ -3490,20 +3459,6 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         turnBusy = true;
         stopSpeaking();
         $('eva-subtitle').textContent = `🎙️ Jij: "${text}"`;
-        if (GOODBYE_PHRASE_RE.test(text)) {
-          await speakDutch('Doei, tot straks!');
-          setTimeout(() => {
-            if (liveCallSession === sess) {
-              stopRealtimeLiveCall(
-                wakeSentinelEnabled
-                  ? '💤 Ik luister weer lokaal naar "Hé Eva".'
-                  : '👋 Gesprek afgesloten. Klik op 🎙️ wanneer je weer wilt praten.'
-              );
-            }
-          }, 1900);
-          turnBusy = false;
-          return;
-        }
         try {
           await sendLivingTurn({ text });
         } finally {
@@ -4880,14 +4835,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       // If user is already in a live WebRTC/Gemini call and typed text, send straight into the live session!
       if (liveCallSession && payload.text && !payload.preset_id && !payload.text.startsWith('/')) {
-        if (GOODBYE_PHRASE_RE.test(payload.text)) {
-          await stopRealtimeLiveCall(
-            wakeSentinelEnabled
-              ? '💤 Gesprek afgesloten — ik luister op de achtergrond weer lokaal naar "Hé Eva".'
-              : '👋 Gesprek afgesloten. Klik op 🎙️ wanneer je weer wilt praten.'
-          );
-          return;
-        }
+        liveCallSession.pause = window.evaConversationPause?.(payload.text);
+        liveCallSession.lastUserTranscript = payload.text;
         if (liveCallSession.dc && liveCallSession.dc.readyState === 'open') {
           if (liveCallSession.protocol === 'codex_v3') {
             liveCallSession.dc.send(JSON.stringify({

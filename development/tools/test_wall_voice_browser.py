@@ -57,7 +57,7 @@ window.fetch=async (input,params)=>{
     const bytes=Uint8Array.from(atob(window.fixtureSpeech), byte=>byte.charCodeAt(0));
     const reply=await ctx.decodeAudioData(bytes.buffer);
     if (fake.receiveOpening) fake.receiveOpening(pc,ctx,out,reply);
-    if (fake.emptyTranscript) {
+    if (fake.audioTap) {
       pc.ontrack=({track})=>{
         const src=ctx.createMediaStreamSource(new MediaStream([track]));
         const analyser=ctx.createAnalyser();
@@ -375,7 +375,7 @@ if __name__ == '__main__':
               };
               const swap=RTCRtpSender.prototype.replaceTrack;
               RTCRtpSender.prototype.replaceTrack = async function(track) {
-                if (!fake.emptyTranscript) {fake.other++;throw Error('unnecessary replay');}
+                if (!fake.audioTap) {fake.other++;throw Error('unnecessary replay');}
                 await swap.call(this,track);
                 fake.swaps++;fake.lastTrack=track;
               };
@@ -389,7 +389,7 @@ if __name__ == '__main__':
                 }
                 if (String(url).endsWith('/stt')) {
                   fake.blocks.push(atob(JSON.parse(opts.body).audio_pcm_b64).length);
-                  if(fake.emptyTranscript) return Response.json({ok:true,transcript:''});
+                  if(fake.audioTap) throw Error('unexpected transcription during Realtime tap');
                   return Response.json({ok:true,transcript:fake.blocks.length===1
                     ? 'Hé Eva, zet de lichten in de woonkamer uit' : 'hoe laat is het'});
                 }
@@ -412,15 +412,15 @@ if __name__ == '__main__':
             assert result[5]==['zet de lichten in de woonkamer uit','hoe laat is het'],result
             assert len(result[6])==2 and 72500<result[6][0]<83500 and result[6][1]>23000,result
             print('UniFi text fallback wake and tap',result,flush=True)
-            # A tap with empty STT must retain the existing single RTP fallback.
-            page.evaluate("fake.backend=null;fake.emptyTranscript=true;fake.swaps=0;fake.voicedTicks=0")
+            # A Realtime tap must send only the original audio, even while the question is ongoing.
+            page.evaluate("fake.backend=null;fake.audioTap=true;fake.delay=250;fake.swaps=0;fake.voicedTicks=0")
             page.locator('#eva-orb-btn').click()
             page.evaluate("fake.burst(2.38)")
-            page.wait_for_function("fake.swaps===2 && fake.lastTrack.enabled",timeout=9000)
+            page.wait_for_function("fake.ended && fake.swaps===2 && fake.lastTrack.enabled",timeout=9000)
             page.wait_for_timeout(250)
             result=page.evaluate("[fake.mics,fake.offers,fake.processors,fake.other,fake.prompts.length,fake.voicedTicks,fake.handoffs,fake.blocks.length]")
-            assert result[:5]==[1,3,1,0,2] and 75<result[5]<145 and result[6:]==[1,3] and not errors,(result,errors)
-            print('UniFi empty transcript, one verified audio opening and live mic',result,flush=True)
+            assert result[:5]==[1,3,1,0,2] and 75<result[5]<145 and result[6:]==[1,2] and not errors,(result,errors)
+            print('UniFi direct tap, one verified audio opening and live mic',result,flush=True)
             page.evaluate('clearInterval(fake.meter);wallFixture.stop()')
             page.close()
 

@@ -481,9 +481,9 @@ class ApplianceSetupService:
         lease_p = self.runtime_root / "model-lease" / "auth.json"
         if not dry_run_apply and lease_p.is_file():
             self._realtime_hub.warm_standby_async(lease_p)
-        self._wake_daemon = LocalDutchWakeWordDaemon(
-            self.runtime_root, auto_warm=not dry_run_apply and bool(os.environ.get("EVA_WALL_WHISPER_MODEL"))
-        )
+        # The display detects its own wake word and streams its opening via WebRTC.
+        # Start legacy recognition only on demand so the ordinary idle reaper frees the GPU.
+        self._wake_daemon = LocalDutchWakeWordDaemon(self.runtime_root)
         self._fastpath = ApplianceFastPathEngine(
             runtime_root=self.runtime_root,
             ha_config_loader=lambda: dict(self._load_state()["modules"]["smart_home"]),

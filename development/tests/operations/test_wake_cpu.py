@@ -10,6 +10,33 @@ import pytest
 from eva.operations.appliance_fastpath import LocalDutchWakeWordDaemon, _VOSK_WORKER_SCRIPT
 
 
+def test_display_loads_legacy_whisper_only_on_demand_and_releases_it(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from eva.operations.appliance_setup import ApplianceSetupService
+
+    monkeypatch.setenv("EVA_WALL_WHISPER_MODEL", "local-fixture")
+    with patch("threading.Thread.start"), patch.object(
+        ApplianceSetupService, "_ensure_runtime_contracts_synced", return_value=False
+    ):
+        service = ApplianceSetupService(
+            workspace=tmp_path / "workspace", runtime_root=tmp_path / "runtime",
+            repo_root=tmp_path, codex_auth_file=tmp_path / "auth.json",
+        )
+    daemon = service._wake_daemon
+    assert not daemon._keep_stt_ready and daemon._stt_proc is None
+    proc = Mock()
+    proc.poll.return_value = None
+    with patch.object(daemon, "_spawn_python_worker_locked", return_value=(proc, "fake")), \
+            patch("threading.Thread") as bg:
+        assert daemon._ensure_stt_worker_locked() is proc
+        reap = bg.call_args.kwargs["target"]
+    daemon._stt_last_used_mono -= daemon.STT_IDLE_REAP_SECONDS + 1
+    with patch("time.sleep", side_effect=[None]), patch.object(daemon, "_terminate_proc") as stop:
+        reap()
+    stop.assert_called_once_with(proc)
+    assert daemon._stt_proc is None
+
+
 def test_worker_limits_only_its_own_blas_pool(tmp_path, monkeypatch):
     daemon = LocalDutchWakeWordDaemon(tmp_path)
     monkeypatch.setenv("OPENBLAS_NUM_THREADS", "24")

@@ -550,7 +550,7 @@
     const chunks = [];
     let opening = [];
     let voiced = 0, quiet = 0, low = 0, stopped = false, finishing = false;
-    let minimum = Infinity, peak = 0;
+    let minimum = Infinity, peak = 0, lastFloor = 0.016;
     let resolveEnd, timer, direct, pending, overflow = false, forwarding = false;
     // The local endpoint accepts 900 kB, including base64. Cap display
     // openings at 20 seconds inclusive of the prefix (854 kB on the wire).
@@ -590,13 +590,22 @@
       prepend(frames) {
         if (!stopped && !finishing) opening = frames;
       },
-      prepare(clientId, signal, prefix) {
-        // The local wake is an audio turn. Never race it with a speculative transcript.
-        // A non-audio backend can still request text explicitly via finish().
-        direct = {clientId, signal, prefix, original:opening, localWake:this.localWake === true};
+      prepare(clientId, signal, prefix, {tap = false, monitor} = {}) {
+        if (stopped || direct || signal.aborted) return;
+        // Hold the original audio through negotiation. Only a text backend calls finish().
+        direct = {clientId, signal, prefix, original:opening, stream:tap || this.localWake === true};
+        if (tap && monitor?.feed) {
+          // A shared mic may already hold speech from pointerdown. Only these
+          // frames predate the normal per-session speaker monitor.
+          for (const pcm of chunks) {
+            let square = 0;
+            for (const sample of pcm) square += sample * sample;
+            monitor.feed(pcm, Math.sqrt(square / pcm.length) / 32768, lastFloor);
+          }
+        }
         if (!prefix) opening = []; // Full wake-check already returned the spoken request.
         if (prefix && opening.length) voiced += opening.length;
-        if (!direct.localWake && !overflow && voiced >= 5 && quiet >= 15) decode(clientId, signal);
+        if (!direct.stream && !overflow && voiced >= 5 && quiet >= 15) decode(clientId, signal);
       },
       push(frame, rms, tailFloor = 0.016) {
         if (stopped) return;
@@ -613,6 +622,7 @@
           return;
         }
         chunks.push(frame);
+        lastFloor = tailFloor;
         // The room gate decides when to listen. Once the name was heard,
         // quieter speech is still part of the question, even before prepare().
         low = rms <= Math.min(0.0025, tailFloor) ? low + 1 : 0;
@@ -621,7 +631,7 @@
         if (rms > tailFloor) { voiced++; quiet = 0; }
         else quiet++;
         if (resolveEnd && quiet >= 15) settle();
-        else if (direct && !direct.localWake && !finishing && quiet === 15 && voiced >= 5)
+        else if (direct && !direct.stream && !finishing && quiet === 15 && voiced >= 5)
           decode(direct.clientId, direct.signal);
       },
       abort,
@@ -629,11 +639,11 @@
         if (finishing || stopped || signal.aborted) throw new Error('cancelled');
         finishing = true;
         forwarding = true;
-        const localWake = Boolean(direct?.localWake);
+        const stream = Boolean(direct?.stream);
         let dest;
         try {
           if (overflow) throw new Error('incomplete');
-          if (!opening.length && !voiced) return false;
+          if (!opening.length && !voiced && !(stream && chunks.length > low)) return false;
           if (!ctx || !sender?.replaceTrack || mic.enabled) throw new Error('no muted sender');
           if (ctx.state === 'suspended') await ctx.resume();
           if (stopped || signal.aborted) throw new Error('cancelled');
@@ -645,23 +655,23 @@
           while (!stopped && !signal.aborted) {
             // Once the peer is ready, start the actual question even if the
             // speaker is still talking. Keep recording while the buffer drains.
-            if (!localWake && voiced && quiet < 15) await waitForPause();
+            if (!stream && voiced && quiet < 15) await waitForPause();
             if (stopped || signal.aborted) break;
             // A sub-100ms spike after the complete opening has crossed RTP
             // cannot be a new command. Hand the original track back once.
-            if (!localWake && voiced && voiced < 5 && (!sent || !direct)) break;
+            if (!stream && voiced && voiced < 5 && (!sent || !direct)) break;
             // Keep a short release after the last voiced frame. Dropping every
             // below-threshold frame can cut the final consonant off the question.
             // Keep a soft question across any number of replays. Yield on two
             // consecutive, nearly constant windows at the same level (e.g. fan).
             // Even fluctuating noise must return control to the live microphone.
-            const steady = localWake && sent && chunks.length >= 25 && peak <= minimum * 1.5;
+            const steady = stream && sent && chunks.length >= 25 && peak <= minimum * 1.5;
             const room = steady && steadyLevel && Math.max(peak, steadyLevel) <= Math.min(peak, steadyLevel) * 1.5;
             steadyLevel = steady ? peak : 0;
-            const softCatchup = localWake && chunks.length - low >= 2;
-            const done = localWake && (room || sent >= limit());
-            const trim = localWake ? Math.max(0, low - 8) : quiet;
-            const frames = done || (sent && !voiced && !softCatchup) || (voiced && voiced < 5 && !localWake)
+            const softCatchup = stream && chunks.length - low >= 2;
+            const done = stream && (room || sent >= limit());
+            const trim = stream ? Math.max(0, low - 8) : quiet;
+            const frames = done || (sent && !voiced && !softCatchup) || (voiced && voiced < 5 && !stream)
               ? [] : opening.concat(chunks.slice(0, chunks.length - trim));
             if (!frames.length) {
               await sender.replaceTrack(mic);
@@ -672,8 +682,8 @@
             minimum = Infinity;
             const first = !sent;
             sent += frames.length;
-            if (!localWake && sent > limit()) break;
-            await playOpening(ctx, dest, frames, signal, first && localWake);
+            if (!stream && sent > limit()) break;
+            await playOpening(ctx, dest, frames, signal, first && stream);
           }
           throw new Error('incomplete');
         } finally {
@@ -1246,14 +1256,46 @@
     return { ok: Boolean(res.ok && data && data.answer_sdp), status: res.status, data };
   };
 
+  // Evaluate complete turns locally. Never act on a fragment such as "bedankt, maar ...".
+  // Keep only the pause category between turns, never an extra copy of a conversation.
+  window.evaConversationPause = function (user, reply = '') {
+    const clean = text => String(text || '').toLowerCase().normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+    const words = clean(user);
+    const closing = text => {
+      if (text === 'dag eva' || !text || text.length > 120) return false;
+      const rest = text.replace(/^(?:(?:he|hey|eva|ja|nee|nou|oke|ok|prima|top|goed|helemaal goed|perfect|super|dan|is goed) )+/, '');
+      const part = /^(?:(?:heel erg |heel |hartelijk |erg )?bedankt(?: voor (?:je |de |alle )?(?:hulp|uitleg|moeite|info))?|(?:heel )?(?:erg )?dank(?: je| u|je|u)?(?: ?wel)?|thanks|merci|doei ?doei|doei|doeg|dag|daag|houdoe|tot (?:zo|straks|ziens|later|morgen|de volgende keer)|slaap lekker|welterusten|fijne (?:dag|avond)|dat was (?:het|alles)(?: voor nu)?|meer niet|klaar voor nu|(?:we )?sluiten (?:nu )?(?:het |dit |ons |de )?(?:gesprek|sessie)(?: af)?|(?:sluit|stop|beeindig|verlaat) (?:nu |maar )?(?:het |dit |ons |de )?(?:gesprek|sessie|verbinding)(?: af)?|(?:gesprek|sessie) (?:af)?sluiten|hang (?:maar )?op|ophangen)(?= |$)/;
+      let tail = rest;
+      for (let i=0; i<5; i++) {
+        const match = part.exec(tail);
+        if (!match) return false;
+        tail = tail.slice(match[0].length).trim().replace(/^(?:(?:eva|hoor|he|nog|en)(?: |$))+/, '');
+        if (!tail) return true;
+      }
+      return false;
+    };
+    if (closing(words) || (!words && closing(clean(reply)))) return 'close';
+    if (/\?\s*["”’]*\s*$/.test(reply) || /\b(?:wacht even|wacht ff|een momentje|even denken|ogenblikje)\b/.test(words)) return 'wait';
+    return 'normal';
+  };
+
+  // Only actual turn progress or playback resets these deadlines. A lost
+  // terminal event must not keep the live uplink open indefinitely.
+  window.evaFollowupMs = (pause, busy, waiting, ordinary = 15000) => {
+    if (busy) return 120000;
+    if (waiting) return pause === 'close' ? 8000 : 65000;
+    return pause === 'close' ? 2500 : pause === 'wait' ? 60000 : ordinary;
+  };
+
   // Only counters and fixed status codes leave the device, on the existing stop request.
   window.evaWatchWallCall = function (sess) {
     const started = Date.now(), pc = sess.pc;
     const localWake = sess.postWakeCap?.localWake === true;
-    let sampling = false, finished = false, last = started, metrics = {};
+    let sampling = false, finished = false, last = started, metrics = {}, energy;
     return {
       async sample() {
-        if (finished || sampling || !pc.getStats || Date.now() - last < 4000) return;
+        if (finished || sampling || !pc.getStats || Date.now() - last < (sess.pause === 'close' ? 400 : 4000)) return;
         last = Date.now();
         sampling = true;
         try {
@@ -1261,6 +1303,13 @@
           report.forEach(item => {
             if ((item.kind || item.mediaType) !== 'audio') return;
             if (item.type === 'inbound-rtp') {
+              // A final transcript may precede the end of audible WebRTC playback.
+              // Observe the existing counter, without opening another audio graph.
+              if (Number.isFinite(item.totalAudioEnergy)) {
+                if (energy !== undefined && item.totalAudioEnergy > energy + 0.000001)
+                  sess.lastPlaybackMs = Date.now();
+                energy = item.totalAudioEnergy;
+              }
               metrics.received = item.packetsReceived;
               metrics.lost = item.packetsLost;
               metrics.concealed = item.concealedSamples;

@@ -1185,3 +1185,53 @@ test('an unbroken variable signal cannot hold the opening past its total budget'
   assert.ok(buffers.length>3);
   assert.ok(buffers.length<25);
 });
+
+test('UniFi tap retains soft pointer-down audio once and continues over RTP without STT',async()=>{
+  const io=openingAudio(true), signal=new AbortController().signal, seen=[], requests=[];
+  const cap=wakeTail((url)=>{requests.push(url);throw Error('no speculative STT');});
+  pushFrames(cap,6,180);
+  cap.prepare('wall',signal,false,{tap:true,monitor:{feed(pcm,rms){seen.push([pcm[0],rms]);}}});
+  assert.equal(seen.length,6);
+  assert.deepEqual(seen[0],[180,180/32768]);
+  assert.ok(!cap.localWake);
+  const delivery=cap.forward(io.sender,io.mic,io.ctx,signal);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(io.buffers[0][0],180/32768);
+  pushFrames(cap,20,3100);
+  pushFrames(cap,15,0);
+  io.finish();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(io.buffers[1][0],3100/32768);
+  io.finish();
+  assert.equal(await delivery,true);
+  assert.deepEqual(io.swaps,[io.tx,io.mic]);
+  assert.equal(seen.length,6);
+  const next=wakeTail((url)=>{requests.push(url);throw Error('no speculative STT');});
+  next.prepare('wall',signal,false,{tap:true});
+  pushFrames(next,10,2900);
+  pushFrames(next,15,0);
+  next.abort();
+  await assert.rejects(next.forward(io.sender,io.mic,io.ctx,signal));
+  const idle=wakeTail(assert.fail);
+  idle.prepare('wall',signal,false,{tap:true});
+  pushFrames(idle,40,0);
+  assert.equal(await idle.forward(io.sender,io.mic,io.ctx,signal),false);
+  assert.deepEqual(io.swaps,[io.tx,io.mic]);
+  assert.deepEqual(requests,[]);
+});
+
+test('audible WebRTC tail delays farewell, silent packets do not',async()=>{
+  const window={};
+  let now=0, energy=.1;
+  vm.runInNewContext(sentinel, {window,Date:{now:()=>now}});
+  const session={pause:'close',pc:{getStats:async()=>[
+    {type:'inbound-rtp',kind:'audio',totalAudioEnergy:energy}
+  ]}};
+  const watch=window.evaWatchWallCall(session);
+  now=500;await watch.sample();
+  energy+=.2;now=1000;await watch.sample();
+  assert.equal(session.lastPlaybackMs,1000);
+  now=1500;await watch.sample();
+  assert.equal(session.lastPlaybackMs,1000);
+  assert.doesNotMatch(JSON.stringify(watch.finish('idle')),/nergy|layback/);
+});

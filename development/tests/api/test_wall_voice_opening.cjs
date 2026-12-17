@@ -6,6 +6,9 @@ const { test } = require('node:test');
 
 const source = fs.readFileSync(path.resolve(__dirname,
   '../../../src/eva/adapters/api/wall_dashboard_html.py'), 'utf8');
+const policy = {};
+vm.runInNewContext(fs.readFileSync(path.resolve(__dirname,
+  '../../../src/eva/adapters/api/dashboard_static/eva-voice.js'), 'utf8'), {window:policy});
 const start = source.indexOf('  async function startWallLiveCall(');
 const end = source.indexOf('  function handleWallWakeTrigger(', start);
 assert.ok(start >= 0 && end > start);
@@ -18,7 +21,8 @@ async function fixture({ codex = true, status = 200, result = {}, launch = true,
   const button = { classList: { add() {} } };
   const statusEl = {};
   const audio = { playCount: 0, async play() { this.playCount++; } };
-  let peer;
+  let peer, tick;
+  const now = 1000000;
   const sandbox = vm.createContext({
     $: key => key === 'eva-orb-btn' ? button : key === 'wall-rt-audio' ? audio : statusEl,
     AbortController,
@@ -39,11 +43,13 @@ async function fixture({ codex = true, status = 200, result = {}, launch = true,
     navigator: { mediaDevices: { getUserMedia: () => { microphoneRequests++; return microphone(); } } },
     wallLiveSession: null, wallLiveOpening: false, wallLiveIdleTimer: null, currentSpeechAudio: null,
     wallClientId: 'fixture', evaSpeaking: false, snapshot: { language: 'nl-NL' },
-    touchActivity() {}, touchWallLiveActivity() {}, stopWakeWordSentinel() {},
+    touchActivity() {}, touchWallLiveActivity() {sandbox.wallLiveLastActivityMs=now;},
+    Date:{now:()=>now}, WALL_LIVE_INITIAL_LISTEN_MS:20000, wallLiveLastActivityMs:now,
+    noteWallSpokenTurnActivity() {}, showEvaReply() {}, stopWakeWordSentinel() {},
     playWakeChime: kind => chimes.push(kind),
     stopWallLiveCall: reason => { stopped.push(reason); sandbox.wallLiveSession = null; },
     setTimeout: (callback, ms) => { timers.set(++timer, { callback, ms }); return timer; },
-    clearTimeout: id => timers.delete(id), setInterval() {},
+    clearTimeout: id => timers.delete(id), setInterval(fn) {tick=fn;},
     fetchSnapshot: async () => {},
     fetch: async (url, opts) => {
       if (url.endsWith('/webrtc')) {
@@ -56,10 +62,13 @@ async function fixture({ codex = true, status = 200, result = {}, launch = true,
       return { ok: status === 200, status, json: async () => result };
     },
   });
+  sandbox.window.evaConversationPause=policy.evaConversationPause;
+  sandbox.window.evaFollowupMs=policy.evaFollowupMs;
   vm.runInContext(source.slice(start, end), sandbox);
   const launchCall = (initialPrompt = 'hallo') => sandbox.startWallLiveCall({ wokenByVoice: true, initialPrompt });
   if (launch) await launchCall();
   return { start: launchCall, get microphoneRequests() { return microphoneRequests; }, get offers() { return offers; }, dc, sent, actions, stopped, chimes, timers, audio, ontrack: event => peer.ontrack(event),
+    idle(ms) {sandbox.wallLiveLastActivityMs=now-ms; tick();},
     connection(state) { peer.connectionState = state; peer.onconnectionstatechange(); },
     message: data => dc.onmessage({ data: JSON.stringify(data) }),
     open: () => { dc.readyState = 'open'; dc.onopen(); },
@@ -228,4 +237,95 @@ test('a lone user marker cannot keep an unconfirmed channel open indefinitely', 
   f.elapse(11000);
   assert.equal(f.stopped.length,1);
   assert.deepEqual(f.sent,[]);
+});
+
+test('a closing phrase must stand on its own', () => {
+  const {evaConversationPause:pause} = policy;
+  for (const text of ['Doei', 'doeg', 'we sluiten het gesprek', 'sluit het gesprek',
+      'stop het gesprek', 'tot zo Eva', 'Hé Eva, bedankt!', 'dank je wel Eva', 'Dankjewel, tot morgen.',
+      'Oké, dat was het, bedankt!', 'Hang maar op', 'Welterusten', 'Tot de volgende keer']) {
+    assert.equal(pause(text),'close',text);
+  }
+  for (const text of ['Bedankt, maar nog iets','Dag Eva', 'niet ophangen','Als ik doei zeg, stop je dan?',
+      'herinner me aan “bedankt”','sluit de gordijnen in de woonkamer', 'Dat was het eerste deel',
+      'Tot morgen regent het', 'Bedankt en hoe laat is het?']) assert.notEqual(pause(text),'close',text);
+  assert.equal(pause('Wacht even'),'wait');
+  assert.equal(pause('', 'Doei!'),'close');
+});
+
+test('both protocols close after the reply, with a chance to interrupt', async () => {
+  for (const codex of [true,false]) {
+    const f = await fixture({codex});
+    f.open();
+    if (codex) await f.message({type:'session.started'});
+    const speak = () => f.message(codex ? {type:'turn.created',turn:{role:'user'}}
+      : {type:'input_audio_buffer.speech_started'});
+    const goodbye = async () => {
+      await speak();
+      if (codex) await f.message({type:'turn.done',turn:{role:'user',transcript:'Bedankt!'}});
+      else {
+        await f.message({type:'input_audio_buffer.speech_stopped'});
+        await f.message({type:'conversation.item.input_audio_transcription.completed',transcript:'Bedankt!'});
+      }
+      f.idle(4200);
+      assert.deepEqual(f.stopped,[]);
+      await f.message(codex ? {type:'turn.created',turn:{role:'assistant'}} : {type:'response.created'});
+      f.idle(38000);
+      assert.deepEqual(f.stopped,[]);
+      await f.message(codex ? {type:'turn.done',turn:{role:'assistant',transcript:'Graag gedaan!'}}
+        : {type:'response.done'});
+      f.elapse(1400);
+      f.idle(2000);
+      assert.deepEqual(f.stopped,[]);
+    };
+    await goodbye();
+    await speak();
+    f.idle(45000);
+    assert.deepEqual(f.stopped,[]);
+    await goodbye();
+    f.idle(2600);
+    assert.deepEqual(f.stopped,[null]);
+  }
+});
+
+test('followup waits longer for an open question, bounds silence and protects work', async () => {
+  for (const [reply,ms] of [['Dat is morgen.',15000],['Wil je dat ik doorga?',60000]]) {
+    const f=await fixture();
+    f.open();
+    await f.message({type:'session.started'});
+    await f.message({type:'turn.done',turn:{role:'user',transcript:'Bedankt, maar wat nu?'}});
+    await f.message({type:'delegation.created'});
+    f.idle(44000);
+    assert.deepEqual(f.stopped,[]);
+    await f.message({type:'turn.done',turn:{role:'assistant',transcript:reply}});
+    f.elapse(1400);
+    f.idle(ms-100);
+    assert.deepEqual(f.stopped,[]);
+    f.idle(ms+100);
+    assert.deepEqual(f.stopped,[null]);
+  }
+});
+
+test('a provider response can finish before the speaker has played the audio',async()=>{
+  const f=await fixture({codex:false});
+  f.open();
+  for (const type of ['input_audio_buffer.speech_started','input_audio_buffer.speech_stopped',
+      'conversation.item.input_audio_transcription.completed','response.created',
+      'output_audio_buffer.started','response.done']) await f.message({type,transcript:'Doei!'});
+  f.idle(8000);
+  assert.deepEqual(f.stopped,[]);
+  await f.message({type:'output_audio_buffer.stopped'});
+  f.idle(2600);
+  assert.deepEqual(f.stopped,[null]);
+});
+
+test('missing final events never keep the live uplink indefinitely',async()=>{
+  const f=await fixture();
+  f.open();
+  await f.message({type:'session.started'});
+  await f.message({type:'turn.created',turn:{role:'user'}});
+  f.idle(61000);
+  assert.deepEqual(f.stopped,[]);
+  f.idle(120000);
+  assert.deepEqual(f.stopped,[null]);
 });

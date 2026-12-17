@@ -2479,19 +2479,14 @@ def test_aide2_self_healing_evolution_tree_and_atomic_self_update(tmp_path: Path
 
 def test_task_ledger_live_steps_outcomes_and_goodbye_hangup(tmp_path: Path) -> None:
     """Verify persistent Opdrachten & Uitkomsten ledger, live step tracking, clear endpoint, and 'doei'/'sluit het gesprek' hangup."""
-    import re
+    from eva.adapters.api.wall_dashboard_html import WALL_DASHBOARD_HTML
     from eva.adapters.api.immersive_stage_html import IMMERSIVE_STAGE_HTML
     from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
 
-    # 1. Verify 'doei' and 'we sluiten het gesprek' trigger scheduleGoodbyeHangup without wakeSentinelEnabled gate
-    assert "function scheduleGoodbyeHangup(sess)" in IMMERSIVE_STAGE_HTML
-    assert "wakeSentinelEnabled && GOODBYE_PHRASE_RE" not in IMMERSIVE_STAGE_HTML
-    m_re = re.search(r"const GOODBYE_PHRASE_RE = /(.*)/i;", IMMERSIVE_STAGE_HTML)
-    assert m_re is not None
-    js_pat = re.compile(m_re.group(1), re.IGNORECASE)
-    for phrase in ("doei", "doeg", "we sluiten het gesprek", "sluit het gesprek", "stop het gesprek", "tot zo eva"):
-        assert js_pat.search(phrase), f"Expected goodbye match for: {phrase}"
-    assert not js_pat.search("sluit de gordijnen in de woonkamer")
+    # Both interfaces use the same complete-turn policy, exercised in test_wall_voice_opening.cjs.
+    for dashboard in (IMMERSIVE_STAGE_HTML, WALL_DASHBOARD_HTML):
+        assert "window.evaConversationPause" in dashboard
+        assert "window.evaFollowupMs" in dashboard
 
     # 2. Verify live task ledger tracks running tasks, MCP tool steps, outcomes, guest-mode privacy & clear endpoint
     svc = _service(tmp_path)
@@ -2731,7 +2726,7 @@ def test_live_task_steps_aide2_source_search_session_close_and_long_continuation
     assert led_done["items"][0]["steps"][0]["state"] == "done"
 
     # 2. AIDE² `read_own_source` searches across ALL `src/eva/` (`adapters/api/`, `operations/`, `bootstrap/`)
-    src_search = hub.aide2.read_own_source("zoek:GOODBYE_PHRASE_RE")
+    src_search = hub.aide2.read_own_source("zoek:evaConversationPause")
     assert src_search["ok"] is True
     assert any("immersive_stage_html.py" in m["relative_path"] for m in src_search["matches"])
 

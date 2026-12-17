@@ -46,8 +46,8 @@ def test_speech_is_never_an_action_receipt_or_retry(html, end):
       noteSpokenTurnActivity = noop, setBackgroundStatusBanner = text => banner.push(text),
       fetchSnapshot = resolved, refreshStage = resolved, pollBackgroundWorkReturns = resolved,
       drainLiveVoiceFollowups = resolved, waitForWebrtcPlaybackDrain = resolved,
-      setTimeout = fn => timers.push(fn), clearTimeout = noop, $ = () => ({}), GOODBYE_PHRASE_RE = /doei/;
-    const isPocketMode = false, sess = {ready: true, protocol: 'codex_v3', claimedToolCalls: new Set()}, evaClientId = 'client', wallClientId = 'wall';
+      setTimeout = fn => timers.push(fn), clearTimeout = noop, $ = () => ({}), window = {};
+    const isPocketMode = false, displayCall = true, sess = {ready: true, protocol: 'codex_v3', claimedToolCalls: new Set()}, evaClientId = 'client', wallClientId = 'wall';
     const wire = {liveSess: sess, micActive: true, evaTranscriptBuf: '', claimedToolCalls: new Set()};
     const dc = {readyState:'open', send: msg => sent.push(JSON.parse(msg))};
     const fetch = async url => {requests.push(url); return {ok:true, json:async () => ({})}};

@@ -863,9 +863,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   let evaBusy = false, evaSpeaking = false, currentSpeechAudio = null, wallLiveSession = null, wallLiveOpening = false, wallLiveLastActivityMs = 0;
   let dismissedPendingVaultAt = '', activePendingVaultKey = '';
   let wallLiveIdleTimer = null;
-  const WALL_LIVE_IDLE_MS = 30000;
   const WALL_LIVE_INITIAL_LISTEN_MS = 20000;
-  const WALL_LIVE_THINKING_MAX_MS = 32000;
   let captureMode = 'wake'; // 'wake' | 'command'
   let cmdChunks = [];
   let cmdSamples = 0;
@@ -1983,8 +1981,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
     const sess = {
       pc, dc, stream, sessionId: null, protocol: 'codex_v3', connected: false, ready: false,
-      inFlightAssistantTurn: false, userSpeaking: false, awaitingAssistantReply: false, awaitingReplySinceMs: 0,
-      hasAssistantSpoken: false, hadDelegation: false, delegationRunning: false, delegationStartedAtMs: 0,
+      inFlightAssistantTurn: false, userSpeaking: false, awaitingAssistantReply: false,
+      hasAssistantSpoken: false, hadDelegation: false, delegationRunning: false,
       delegationPoller: null, initialSent: false, providerStarted: false, claimedToolCalls: new Set(),
       initialPrompt: String(initialPrompt || '').trim(), userBuf: String(initialPrompt || '').trim(), evaBuf: '',
       connectTimer: null, connectAbort: new AbortController(), lastSpeakerKey: '', speakerMon: null, speakerPauseUntilMs: 0,
@@ -2023,10 +2021,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (sess.speakerMon) stream.getAudioTracks()[0].enabled = false;
       else { wakeTail.abort(); sess.postWakeCap = null; }
     }
-    if (displayCall) sess.health = window.evaWatchWallCall?.(sess);
+    sess.health = window.evaWatchWallCall?.(sess);
     wallLiveSession = sess;
     if (displayCall && sess.postWakeCap) {
-      sess.postWakeCap.prepare(wallClientId, sess.connectAbort.signal, Boolean(sess.postWakeCap.prefix));
+      sess.postWakeCap.prepare(wallClientId, sess.connectAbort.signal, Boolean(sess.postWakeCap.prefix),
+        {tap: !wokenByVoice && !initialPrompt, monitor: sess.speakerMon});
     }
     if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.pushState();
     touchWallLiveActivity();
@@ -2085,7 +2084,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           if (wallLiveSession === sess) stopWallLiveCall('Ik miste een deel van je zin. Zeg je het nog eens?', {reason:'opening_timeout'});
         }, displayCall ? 45000 : 15500);
         try {
-          if (sess.audioOpening && sess.postWakeCap.forward) {
+          if (sess.audioOpening) {
             const mic = stream.getAudioTracks()[0];
             const sent = await sess.postWakeCap.forward(sess.sender, mic,
               sharedWake ? wakeCtx : sess.speakerMon?.captureContext, sess.connectAbort.signal);
@@ -2170,6 +2169,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       try { ev = JSON.parse(msgEv.data); } catch (_e) { return; }
       const t = ev.type || '';
 
+      if (t === 'input_transcript.added' && !String(ev.transcript || ev.delta || ev.text || '').trim()) return;
+      if (t.startsWith('output_audio_buffer.')) { sess.playing = t === 'output_audio_buffer.started'; touchWallLiveActivity(); }
+      if (t === 'input_audio_buffer.speech_started' || t === 'input_transcript.added' ||
+          (t === 'turn.created' && ev.turn?.role === 'user')) sess.pause = null;
       if (sess.protocol === 'codex_v3') {
         if (t === 'session.started') {
           sess.providerStarted = true;
@@ -2227,7 +2230,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           if (displayCall) sess.speakerMon?.flush?.();
           sess.hadDelegation = sess.delegationRunning = true;
           sess.awaitingAssistantReply = true;
-          sess.awaitingReplySinceMs = sess.delegationStartedAtMs = Date.now();
           touchWallLiveActivity();
           $('eva-voice-status').textContent = '⏳ Eva zoekt het uit…';
           if (sess.delegationPoller) clearTimeout(sess.delegationPoller);
@@ -2244,9 +2246,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           touchWallLiveActivity();
           if (role === 'user') {
             if (sess.speakerMon) sess.speakerMon.flush();
-            sess.userSpeaking = false; sess.awaitingAssistantReply = true; sess.awaitingReplySinceMs = Date.now();
+            sess.userSpeaking = false; sess.awaitingAssistantReply = true;
             const userFinal = String((ev.turn && ev.turn.transcript) || '').trim();
             if (userFinal) sess.userBuf = userFinal;
+            sess.pause = window.evaConversationPause?.(sess.userBuf);
             $('eva-voice-status').textContent = '🤔 Eva denkt na…';
           } else if (role === 'assistant') {
             sess.inFlightAssistantTurn = false;
@@ -2261,16 +2264,15 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             }
             const finalEva = String((ev.turn && ev.turn.transcript) || sess.evaBuf || '').trim();
             if (finalEva) showEvaReply(finalEva);
-            if (sess.userBuf || finalEva) {
-              noteWallSpokenTurnActivity();
-              sess.userBuf = '';
-            }
+            if (!sess.userSpeaking) sess.pause = window.evaConversationPause?.(sess.userBuf, finalEva);
+            if (sess.userBuf || finalEva) noteWallSpokenTurnActivity();
+            if (!sess.userSpeaking) sess.userBuf = '';
             setTimeout(() => {
               if (wallLiveSession === sess && !sess.inFlightAssistantTurn) {
                 evaSpeaking = false;
                 touchWallLiveActivity();
-                if (!sess.delegationRunning) {
-                  $('eva-voice-status').textContent = '🟢 Eva luistert · stopt na 30 seconden stilte';
+                if (!sess.delegationRunning && !sess.userSpeaking && !sess.awaitingAssistantReply) {
+                  $('eva-voice-status').textContent = '🟢 Eva luistert…';
                 }
               }
             }, 1400);
@@ -2289,9 +2291,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         $('eva-voice-status').textContent = '🟢 Eva hoort je…';
       } else if (t === 'conversation.item.input_audio_transcription.completed') {
         sess.userBuf = String(ev.transcript || '').trim();
+        sess.pause = window.evaConversationPause?.(sess.userBuf, sess.evaBuf);
       } else if (t === 'input_audio_buffer.speech_stopped') {
         if (sess.speakerMon) sess.speakerMon.flush();
-        sess.userSpeaking = false; sess.awaitingAssistantReply = true; sess.awaitingReplySinceMs = Date.now();
+        sess.userSpeaking = false; sess.awaitingAssistantReply = true;
         touchWallLiveActivity();
         $('eva-voice-status').textContent = '🤔 Eva denkt na…';
       } else if (t === 'response.created') {
@@ -2313,8 +2316,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       } else if (t === 'output_audio_buffer.stopped' || t === 'response.done') {
         sess.inFlightAssistantTurn = false; sess.awaitingAssistantReply = false; sess.hasAssistantSpoken = true;
         sess.speakerPauseUntilMs = Date.now() + 900; evaSpeaking = false;
+        if (!sess.userSpeaking) sess.pause = window.evaConversationPause?.(sess.userBuf, sess.evaBuf);
         touchWallLiveActivity();
-        $('eva-voice-status').textContent = '🟢 Eva luistert · stopt na 30 seconden stilte';
+        $('eva-voice-status').textContent = '🟢 Eva luistert…';
       } else if (t === 'response.function_call_arguments.done') {
         if (!sess.ready) return;
         const callId = ev.call_id || '';
@@ -2411,8 +2415,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         return;
       }
       sess.sessionId = data.session_id || null;
-      sess.audioOpening = data.backend === 'chatgpt_codex_webrtc' &&
-        (!displayCall || (wokenByVoice && sess.postWakeCap?.localWake === true));
+      sess.audioOpening = data.backend === 'chatgpt_codex_webrtc' && (!displayCall || !wokenByVoice || sess.postWakeCap?.localWake === true);
       sess.protocol = (data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc') ? 'codex_v3' : 'openai_realtime';
       sess.sessionUpdate = data.session_update || null;
       await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
@@ -2420,18 +2423,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       wallLiveIdleTimer = setInterval(() => {
         if (wallLiveSession !== sess) return;
         sess.health?.sample();
-        const stillWaitingReply = sess.awaitingAssistantReply &&
-          (Date.now() - (sess.awaitingReplySinceMs || 0)) < WALL_LIVE_THINKING_MAX_MS;
-        if (!sess.ready || evaSpeaking || sess.userSpeaking || sess.inFlightAssistantTurn ||
-            stillWaitingReply || sess.hadDelegation || sess.delegationRunning) {
-          wallLiveLastActivityMs = Date.now();
-          return;
-        }
-        const idleLimitMs = sess.hasAssistantSpoken ? WALL_LIVE_IDLE_MS : WALL_LIVE_INITIAL_LISTEN_MS;
-        if (Date.now() - wallLiveLastActivityMs >= idleLimitMs) {
-          const again = wakeEnabled ? 'zeg "Hé Eva" of tik op 🎙️' : 'tik op 🎙️ om weer te praten';
-          stopWallLiveCall(`💤 Na ${idleLimitMs / 1000}s stilte gestopt — ${again}`, {reason:'idle'});
-        }
+        if (!sess.ready) return;
+        const quiet = Date.now() - Math.max(wallLiveLastActivityMs, sess.lastPlaybackMs || 0);
+        const busy = evaSpeaking || sess.playing || sess.userSpeaking || sess.inFlightAssistantTurn || sess.hadDelegation || sess.delegationRunning;
+        const limit = window.evaFollowupMs?.(sess.pause, busy, sess.awaitingAssistantReply,
+          sess.hasAssistantSpoken ? 15000 : WALL_LIVE_INITIAL_LISTEN_MS) ?? (busy ? 120000 : 15000);
+        if (quiet >= limit) stopWallLiveCall(null, {reason:'idle'});
+        else if (!busy && !sess.awaitingAssistantReply && sess.pause !== 'close' && limit - quiet <= 5000)
+          $('eva-voice-status').textContent = '🟢 Eva luistert nog ' + Math.ceil((limit - quiet) / 1000) + ' s…';
       }, 500);
     } catch (err) {
       if (wallLiveSession === sess) stopWallLiveCall('Het gesprek met Eva is onderbroken. ' + ((err && err.message) || 'verbinding mislukt'), {reason:'setup'});

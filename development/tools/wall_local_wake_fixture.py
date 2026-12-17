@@ -53,6 +53,11 @@ const send = window.fetch;
 window.fetch = (url, opts) => {
     if (String(url).endsWith('/local-wake')) fake.wakeMs = Math.round(performance.now()-fake.startMs);
     if (String(url).endsWith('/webrtc')) fake.offerClient = JSON.parse(opts.body).client_id;
+    if (String(url).endsWith('/voice-check')) {
+        const {monitor_only, client_id} = JSON.parse(opts.body);
+        fake.probes ??= [];
+        fake.probes.push({monitor_only, client_id});
+    }
     return send(url, opts);
 };
 // Inspect what a second, real WebRTC peer decodes, independently of the sender.
@@ -121,7 +126,7 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
     }
     served, calls, handoffs, errors = [], [], [], []
     with TemporaryDirectory() as tmp, _paired_client(_service(Path(tmp))) as wizard:
-        tapping = False
+        tapping = cold = False
 
         def serve(route):
             request = route.request
@@ -171,20 +176,14 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
                 return route.fulfill(status=response.status_code, json=response.json())
             if path.endswith("/stt"):
                 calls.append("stt")
-                if not tapping:
-                    errors.append(
-                        "Local wake must not invoke a second speech recognizer"
-                    )
-                    return route.abort()
-                return route.fulfill(
-                    json={"ok": True, "transcript": "hoe laat is het?"}
-                )
+                errors.append("Realtime opening invoked a second speech recognizer")
+                return route.abort()
             if path.endswith("/voice-check") and (tapping or handoffs):
                 return route.fulfill(json={"ok": True, "known": False})
             if b"audio_pcm_b64" in (request.post_data_buffer or b""):
                 errors.append(("Unexpected audio upload", path))
             return route.fulfill(
-                json={"config": {"wake_word_enabled": True}, "language": "nl-NL"}
+                json={"config": {"wake_word_enabled": not cold}, "language": "nl-NL"}
             )
 
         def open_wall(*, worker=True):
@@ -213,14 +212,24 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
             errors,
         )
         tapping = True
-        page.locator("#eva-orb-btn").click()
-        page.evaluate("fake.play(null)")
-        page.wait_for_function("() => fake.prompts.length === 1", timeout=6000)
-        assert page.evaluate("fake.prompts") == ["hoe laat is het?"]
-        assert calls == ["stt"] and not errors, (calls, errors)
+        pcm = pcm_path.read_bytes()
+        _verify_rtp_turn(page, pcm, 2800, calls, handoffs, errors, tap=True)
         page.close()
-        tapping = False
-        calls.clear()
+        page = open_wall()
+        page.wait_for_function(
+            "() => document.getElementById('eva-voice-status').textContent.includes('luistert op dit scherm')",
+            timeout=7000,
+        )
+        _verify_rtp_turn(page, pcm, 300, calls, handoffs, errors, tap=True)
+        page.close()
+        cold = True
+        page = open_wall()
+        page.wait_for_timeout(500)
+        assert page.evaluate("fake.mics") == 0
+        _verify_rtp_turn(page, pcm, 2400, calls, handoffs, errors, tap=True, cold=True)
+        page.close()
+        tapping = cold = False
+        served.clear()
 
         page = open_wall()
         page.wait_for_function(
@@ -240,7 +249,6 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
             "UniFi local worker, no idle upload and manual fallback verified",
             flush=True,
         )
-        pcm = pcm_path.read_bytes()
         assert len(pcm) % 2 == 0 and 16000 <= len(pcm) <= 160000
         # Exercise both a ready peer while the question is ongoing, and a delayed
         # session.started that must not trigger speculative STT before signaling ends.
@@ -257,14 +265,26 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
             handoffs.clear()
 
 
-def _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors):
+def _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors, *, tap=False, cold=False):
     page.evaluate(
-        """async ({pcm, delay}) => {
+        """async ({pcm, delay, tap, cold}) => {
             fake.delay = delay;
             fake.receiveOpening = fake.capture;
-            await fake.play(pcm);
+            if (tap) {
+                const button = document.getElementById('eva-orb-btn');
+                button.dispatchEvent(new PointerEvent('pointerdown', {isPrimary:true, button:0}));
+                if (cold) {
+                    button.click();
+                    await fake.play(pcm);
+                } else {
+                    const playing = fake.play(pcm);
+                    await new Promise(resolve => setTimeout(resolve, 120));
+                    button.click();
+                    await playing;
+                }
+            } else await fake.play(pcm);
         }""",
-        {"pcm": base64.b64encode(pcm).decode("ascii"), "delay": delay},
+        {"pcm": base64.b64encode(pcm).decode("ascii"), "delay": delay, "tap": tap, "cold": cold},
     )
     page.wait_for_function(
         "() => fake.swaps.length === 2 && fake.original.enabled && fake.drain",
@@ -275,8 +295,11 @@ def _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors):
     opening = base64.b64decode(page.evaluate("fake.drain()"), validate=True)
     fit = _opening_fit(pcm, opening)
     assert fit >= 0.9, ("Opening lost or duplicated over RTP", fit)
-    assert calls == ["handoff"] and not errors, (calls, errors)
-    assert handoffs[0]["client_id"] == page.evaluate("fake.offerClient")
+    assert calls == ([] if tap else ["handoff"]) and not errors, (calls, errors)
+    if tap:
+        assert page.evaluate("fake.probes?.length > 0 && fake.probes.every(p => p.monitor_only && p.client_id === fake.offerClient)")
+    else:
+        assert handoffs[0]["client_id"] == page.evaluate("fake.offerClient")
     # The fixture peer answers only after receiving the complete question.
     audio = page.evaluate("""async () => {
         const heard = monitorReply();
@@ -294,16 +317,16 @@ def _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors):
         wakeMs:fake.wakeMs, firstUplinkMs:fake.firstUplinkMs, prompts:fake.prompts, swaps:fake.swaps,
         offers:fake.offers, mics:fake.mics, sameTrack:fake.original.readyState==='live'
     })""")
-    assert calls == ["handoff"] and not errors, (calls, errors)
+    assert calls == ([] if tap else ["handoff"]) and not errors, (calls, errors)
     assert result["swaps"] == [
         {"restored": False, "muted": True},
         {"restored": True, "muted": True},
     ], result
     assert result["sameTrack"] and result["prompts"] == [], result
     assert result["offers"] == result["mics"] == 1, result
-    assert (result["firstUplinkMs"] < len(pcm) / 32) == (delay == 0), result
+    assert (result["firstUplinkMs"] < len(pcm) / 32) == (delay < 1000), result
     print(
-        f"UniFi local wake and uninterrupted RTP, peer delay {delay} ms",
+        f"UniFi {'tap' if tap else 'local wake'} and uninterrupted RTP, peer delay {delay} ms",
         result,
         "envelope fit",
         round(fit, 3),
