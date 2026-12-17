@@ -17,12 +17,14 @@ _MAX_BODY = 4 * ((_MAX_PCM_BYTES + 2) // 3) + 256
 def notice_local_wake(request: Request) -> None:
     """One bounded diagnostic per app boot, after pairing. Never used for access."""
     mode = request.headers.get("x-eva-wall-wake")
-    if mode not in ("capture-default", "capture-silent"):
+    if mode not in ("capture-default", "capture-silent", "capture-default-worklet", "capture-silent-worklet"):
         return
     if "EvaUnifiDisplay/" not in request.headers.get("user-agent", ""):
         return
-    if not getattr(request.app.state, "local_wake_seen", False):
-        request.app.state.local_wake_seen = True
+    # A previous page can report legacy capture once before it reloads.
+    seen = getattr(request.app.state, "local_wake_seen", set())
+    if mode not in seen:
+        request.app.state.local_wake_seen = seen | {mode}
         print(f"Eva UniFi local wake {mode} ready with input", flush=True)
 
 

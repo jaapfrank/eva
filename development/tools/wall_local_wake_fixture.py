@@ -54,6 +54,13 @@ _DISPLAY = r"""
 window.EvaDisplayNative = { getAppVersion: () => '2.3.1' };
 // Use a real-time output context as the synthetic microphone clock.
 const fixtureCtx = new AudioContext({sampleRate:48000});
+const Worklet = window.AudioWorkletNode;
+window.AudioWorkletNode = class extends Worklet {
+    constructor(...args) {
+        super(...args);
+        if (args[1] === 'eva-vad-worklet') fake.wakeWorklet = true;
+    }
+};
 const output = fixtureCtx.createMediaStreamDestination();
 navigator.mediaDevices.getUserMedia = async () => {
     fake.mics++;
@@ -326,6 +333,12 @@ def _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors, *, tap=False, co
                     const playing = fake.play(pcm);
                     await new Promise(resolve => setTimeout(resolve, 120));
                     button.click();
+                    if (delay === 2800) {
+                        // Model a busy WebView during negotiation. The microphone
+                        // must keep its own clock even while rendering is blocked.
+                        const end = performance.now() + 550;
+                        while (performance.now() < end) {}
+                    }
                     await playing;
                 }
             } else await fake.play(pcm);
@@ -339,6 +352,8 @@ def _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors, *, tap=False, co
     # Wait until the remote side has the final consonants, including WebRTC jitter.
     page.wait_for_timeout(450)
     opening = base64.b64decode(page.evaluate("fake.drain()"), validate=True)
+    if not cold:
+        assert page.evaluate("fake.wakeWorklet"), "Display failed to load off-thread capture"
     sent = base64.b64decode(page.evaluate("btoa(fake.sent.join(''))"), validate=True)
     print("Source, capture and replay rates", page.evaluate("fake.graph"), flush=True)
     sender_fit = _opening_fit(pcm, sent)
@@ -359,11 +374,13 @@ def _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors, *, tap=False, co
     }""")
     # A different second sound must cross the original live track without another offer.
     page.evaluate("fake.play(null)")
-    page.wait_for_timeout(350)
+    # Let the receiver drain after simulated main-thread contention. No extra
+    # input is generated. Check duration as well as the first live packet.
+    page.wait_for_timeout(1350 if delay == 2800 else 350)
     live = base64.b64decode(page.evaluate("fake.drain()"), validate=True)
-    assert sum(x > 300 for x in _envelope(live)) >= 80, (
-        "Restored live microphone was silent"
-    )
+    active = [i for i, x in enumerate(_envelope(live)) if x > 300]
+    assert len(active) >= 80, ("Restored live microphone was silent or incomplete", len(active))
+    print("Live signal arrival and duration (ms)", active[0]*10, len(active)*10, flush=True)
     result = page.evaluate("""() => ({
         wakeMs:fake.wakeMs, firstUplinkMs:fake.firstUplinkMs, prompts:fake.prompts, swaps:fake.swaps,
         offers:fake.offers, mics:fake.mics, sameTrack:fake.original.readyState==='live'

@@ -368,6 +368,8 @@ if __name__ == '__main__':
                 fake.ended=false; osc.onended=()=>{fake.ended=true;};
                 osc.start(); osc.stop(ctx.currentTime+seconds);
               };
+              // Force the legacy WebView fallback here. The other display fixtures use AudioWorklet.
+              window.AudioWorkletNode=undefined;
               fake.backend='fixture';
               fake.blocks=[]; fake.processors=0; fake.other=0; fake.handoffs=0;
               const create=AudioContext.prototype.createScriptProcessor;

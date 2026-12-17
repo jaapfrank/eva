@@ -315,7 +315,8 @@
       // device identifier. A loaded worker alone does not prove a running mic.
       wakeHeaders() {
         if (!opts.detectorReady?.() || !inputReady()) return {};
-        return {'X-Eva-Wall-Wake': ctx.sinkId?.type === 'none' ? 'capture-silent' : 'capture-default'};
+        const mode = ctx.sinkId?.type === 'none' ? 'capture-silent' : 'capture-default';
+        return {'X-Eva-Wall-Wake': procNode.port ? mode + '-worklet' : mode};
       }
     };
   };

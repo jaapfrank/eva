@@ -2569,7 +2569,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
       // Engine 2: Shared AudioWorklet + adaptive noise-floor + 2.5s pre-roll ring buffer (#72)
       const graph = await window.createEvaWakeSentinel({
-        ctx, stream, legacyProcessor: display,
+        ctx, stream,
         workletUrl: '/internal/v1/appliance/static/vad-worklet.js',
         ...window.createEvaWakeVerifier({
           localDisplay: display,
