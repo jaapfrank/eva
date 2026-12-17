@@ -33,11 +33,14 @@ def _opening_fit(expected: bytes, received: bytes) -> float:
 
     # The remote peer hears a muted track while signaling completes.
     a, b = active(a), active(b)
-    assert abs(len(a) - len(b)) <= 8, "Opening trimmed or extended by over 80 ms"
-    return max(
+    fit = max(
         sum(x * y for x, y in zip(a[max(0, -d) :], b[max(0, d) :])) / norm
         for d in range(-50, 51)
     )
+    assert abs(len(a) - len(b)) <= 8, (
+        "Opening trimmed or extended by over 80 ms", len(a)*10, len(b)*10, fit
+    )
+    return fit
 
 
 _DISPLAY = r"""
@@ -86,6 +89,17 @@ fake.capture = (peer, ctx, out, reply) => {
         meter.connect(input.destination);
         await input.resume();
     };
+};
+// Inspect the synthetic sender independently to localize any lost audio.
+const start = AudioBufferSourceNode.prototype.start;
+fake.sent = [];
+AudioBufferSourceNode.prototype.start = function(...args) {
+    if (this.context !== fixtureCtx && this.buffer?.sampleRate === 16000) {
+        const samples = Int16Array.from(this.buffer.getChannelData(0), v => v * 32768);
+        for (let i=0; i<samples.length; i+=4096)
+            fake.sent.push(String.fromCharCode(...new Uint8Array(samples.slice(i,i+4096).buffer)));
+    }
+    return start.apply(this,args);
 };
 const replaceTrack = RTCRtpSender.prototype.replaceTrack;
 fake.swaps = [];
@@ -260,9 +274,32 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
                     timeout=7000,
                 )
             _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors)
+            if not delay:
+                _verify_farewell(page, pcm, calls, errors)
             page.close()
             calls.clear()
             handoffs.clear()
+
+
+def _verify_farewell(page, pcm, calls, errors):
+    """The last transcript may precede the last audible WebRTC packet by seconds."""
+    page.evaluate("""() => {
+        const say=(type,role,transcript)=>fake.rtc.send(JSON.stringify({type,turn:{role,transcript}}));
+        say('turn.created','user'); say('turn.done','user','Bedankt Eva!');
+        say('turn.created','assistant'); say('turn.done','assistant','Graag gedaan!');
+        fake.reply(); fake.replyLoop = setInterval(fake.reply,600);
+    }""")
+    page.wait_for_timeout(5600)
+    assert page.evaluate("fake.original.readyState==='live' && fake.rtc.readyState==='open'")
+    page.evaluate("clearInterval(fake.replyLoop)")
+    page.wait_for_function(
+        "() => fake.original.readyState==='ended' && fake.rtc.readyState==='closed'", timeout=9500
+    )
+    page.wait_for_timeout(1250)
+    page.evaluate("b=>fake.play(b)", base64.b64encode(pcm).decode("ascii"))
+    page.wait_for_function("fake.offers===2", timeout=5800)
+    assert page.evaluate("fake.mics===1") and calls == ["handoff", "handoff"] and not errors
+    print("Farewell protected playback, closed the uplink and rearmed local wake", flush=True)
 
 
 def _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors, *, tap=False, cold=False):
@@ -293,6 +330,10 @@ def _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors, *, tap=False, co
     # Wait until the remote side has the final consonants, including WebRTC jitter.
     page.wait_for_timeout(450)
     opening = base64.b64decode(page.evaluate("fake.drain()"), validate=True)
+    sent = base64.b64decode(page.evaluate("btoa(fake.sent.join(''))"), validate=True)
+    sender_fit = _opening_fit(pcm, sent)
+    assert sender_fit >= 0.9, ("Opening lost before RTP", sender_fit)
+    print("Sender fit", round(sender_fit, 3), "peer delay", delay, flush=True)
     fit = _opening_fit(pcm, opening)
     assert fit >= 0.9, ("Opening lost or duplicated over RTP", fit)
     assert calls == ([] if tap else ["handoff"]) and not errors, (calls, errors)

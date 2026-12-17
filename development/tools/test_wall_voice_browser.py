@@ -73,6 +73,7 @@ window.fetch=async (input,params)=>{
     const track=out.stream.getAudioTracks()[0];
     if(window.fake.streamless) pc.addTrack(track); else pc.addTrack(track,out.stream);
     pc.ondatachannel = ({channel})=>{
+      fake.rtc = channel;
       channel.onopen=()=>setTimeout(()=>{if(channel.readyState==='open') channel.send(JSON.stringify({type:'session.started'}));}, window.fake.delay||0);
       channel.onmessage=async ({data})=>{
         const msg=JSON.parse(data);
