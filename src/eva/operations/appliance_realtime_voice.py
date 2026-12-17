@@ -41,9 +41,9 @@ import xml.etree.ElementTree as ET
 from eva.application.guest_conversation import GUEST_INSTRUCTIONS, guest_session
 from eva.data_paths import model_provider_dir
 from eva.operations.realtime_dial import Dial, remaining, retire, send
-from eva.application.character_style import opening_style, personal_style
+from eva.application.character_style import PRIVATE_FILE, personal_style, resolve_character
 from eva.operations.voice_character import (
-    CODEX_HANDOFF, PUBLIC_CODEX, VOICE_DIRECTION, VOICE_IDENTITY, WARM_VOICE_ROLE,
+    CODEX_HANDOFF, PUBLIC_CODEX, SPOKEN_TURN, VOICE_DIRECTION, VOICE_IDENTITY, WARM_VOICE_ROLE,
     profile_direction, profile_name, public_voice,
 )
 
@@ -370,18 +370,22 @@ def _render_neural_dutch_audio(
     return audio_bytes, mime_type
 
 
-def _public_choices():
-    return _read_voice_json_mtime_cached(model_provider_dir() / "eva-character-style.json")
+def _voice_profile(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    shared = public_voice(snapshot)
+    return resolve_character(
+        model_provider_dir(), _read_voice_json_mtime_cached,
+        private=None if shared else _load_live_character_voice_fallback(),
+        snapshot=None if shared else snapshot.get("eva"),
+    )
 
 
 def _shared_voice_direction() -> str:
-    axes = _public_choices()
-    return VOICE_DIRECTION + " " + personal_style({"personality_axes": axes}, "speech")
+    return VOICE_DIRECTION + " " + personal_style(_voice_profile({}), "speech")
 
 
 def _load_live_character_voice_fallback() -> dict[str, Any]:
     mp_dir = model_provider_dir()
-    raw = _read_voice_json_mtime_cached(mp_dir / "eva-character-live.json")
+    raw = _read_voice_json_mtime_cached(mp_dir / PRIVATE_FILE)
     return raw if isinstance(raw, dict) else {}
 
 
@@ -577,16 +581,9 @@ def realtime_direction(snapshot: Mapping[str, Any]) -> str:
         "Die slotzin sluit de microfoon. Nooit delegeren voor afscheid. "
         "Een afgerond antwoord, grap of pauze is geen afscheid. Laat het gesprek dan open."
     )
-    if public_voice(snapshot):
-        axes = _public_choices()
-    else:
-        axes = (snapshot.get("eva") or {}).get("personality_axes") or _public_choices()
-    if not opening_style(axes):
-        return base
-    return ("Droog, zelfverzekerd, met hoorbaar plezier. Neem zelf het initiatief met inhoudelijke spot. "
-            "Bij een luchtig verhaal zeg je meteen die éne nuchtere zin die de ander laat grijnzen. "
-            "Zonder inleiding of extra grap. Bijvoorbeeld ‘De printer doet het weer.’ → ‘Heeft ie je excuses aanvaard?’ "
-            "Gebruik je eigen woorden. Bij echte zorgen ben je zacht en serieus. " + base)
+    style = personal_style(_voice_profile(snapshot), "opening")
+    delivery = f'De kern past deze stijl al toe op de tekst. Laat die horen in je intonatie. “{style}”' if style else ""
+    return " ".join(filter(None, (SPOKEN_TURN, base, delivery, "Gebruik uitsluitend de woorden van de kern.")))
 
 
 def build_codex_v3_dutch_initial_items(stage_snapshot: Mapping[str, Any] | None = None) -> list[dict[str, str]]:
@@ -595,12 +592,12 @@ def build_codex_v3_dutch_initial_items(stage_snapshot: Mapping[str, Any] | None 
     snap = stage_snapshot or {}
     name, owner_name = "Eva", ""
     if not public_voice(snap):
-        name = profile_name(snap.get("eva") or {}) or profile_name(_load_live_character_voice_fallback()) or "Eva"
+        name = profile_name(_voice_profile(snap)) or "Eva"
         owner_name = str((snap.get("household") or {}).get("owner_name") or "").strip()
     developer = {
         "role": "developer",
-        "text": (f"{lang.lock_top}\nJe bent {name}, een warme, opmerkzame digitale huisgenoot. "
-                 f"Spreek in de ik-vorm en haak in op wat de ander vertelt. {VOICE_IDENTITY} {realtime_direction(snap)}"),
+        "text": (f"{lang.lock_top}\nJe bent {name}, de digitale huisgenoot. "
+                 f"{realtime_direction(snap)} {VOICE_IDENTITY}"),
     }
     if not owner_name:
         return [developer]
@@ -652,13 +649,12 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     if public_voice(stage_snapshot):
         lang = _snapshot_language(stage_snapshot)
         return f"{lang.lock_top}\n{GUEST_INSTRUCTIONS}\n{_shared_voice_direction()}\n{lang.lock_bottom}"
-    eva = dict(stage_snapshot.get("eva") or {})
-    live_char = _load_live_character_voice_fallback()
+    eva = _voice_profile(stage_snapshot)
     hh = stage_snapshot.get("household") or {}
     sh = (stage_snapshot.get("channels") or {}).get("smart_home") or {}
     integ = stage_snapshot.get("integrations") or {}
 
-    eva_name = profile_name(eva) or profile_name(live_char) or "Eva"
+    eva_name = profile_name(eva) or "Eva"
     owner_name = str(hh.get("owner_name") or "de eigenaar")
     family = [str(x) for x in (hh.get("family_members") or []) if str(x).strip()]
     fam_str = f" en {', '.join(family)}" if family else ""
@@ -717,16 +713,16 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     lang_profile = _snapshot_language(stage_snapshot)
     lines = [
         lang_profile.lock_top,
-        f"Je bent {eva_name}, de levende, warme en slimme digitale huisgenoot van {owner_name}{fam_str}.",
-        *profile_direction(eva, live_char, codex=False),
+        f"Je bent {eva_name}, de digitale huisgenoot van {owner_name}{fam_str}.",
+        *profile_direction(eva, codex=False),
         "1. Geef een kort gesproken antwoord in de ingestelde taal, meestal één tot drie zinnen.",
-        "2. Reageer direct op begroetingen, meedenken, meningen, uitleg en algemene kennis.",
+        "2. Stuur ook begroetingen, meedenken, meningen, uitleg en algemene kennis via `raadpleeg_eva_kern_en_huis` letterlijk naar Eva Core. Spreek het antwoord woordelijk uit.",
         "3. Gebruik de passende tool voor geheugen, actuele of persoonlijke gegevens en concrete verzoeken.",
         "4. RAZENDSNELLE DIRECTE TOOLS (<0,1 sec!): Gebruik voor Home Assistant (temperatuur, weer, lampen lezen/aan/uit/dimmen, thermostaat, scènes) ALTIJD direct `snel_huis_lezen_of_bedienen`, en gebruik voor al gebouwde eigen Python-skills, gekoppelde kluis-diensten (UniFi, agenda, e-mail), de Gezins-Kennisbank (`soort='knowledge_bank'`), OF voor het aanzetten/uitzetten van jouw eigen Eva-modules en het koppelen van 'Hey Eva' in Home Assistant (`soort='vault_service'`, `naam_of_id='eva_modules'`, `operatie='connect_ha_hey_eva'` of `'enable_module'`, `parameters_json='{\"module_id\":\"voice\"}'`) ALTIJD direct `gebruik_eigen_vaardigheid_of_kluis`! Gebruik voor camera's ALTIJD `bekijk_camera_beeld` (`camera_hint='andere'` voor overige camera's, `camera_hint='alle'` voor alle camera's).",
         "5. NIET OVERLEGGEN MAAR METEEN DOEN (GEEN TEGENVRAGEN OF KEUZEMENU'S!): Zeg NOOIT 'Zal ik dat voor je doen?', 'Ik zou eerst...', 'Wil je optie A of B?' of 'Hoe wil je dat ik dit aanpak?'. Vraagt het gezin om iets te maken, aan te passen, firmware/ESPHome/Voice PE op te halen of samen te voegen, hardware/USB/geluid/services te controleren, een Home Assistant spraakpijplijn of automatisering te bouwen, een Atelier-webapp te wijzigen of een Python-skill te programmeren? Hak zelf direct de beste keuze door en roep METEEN `raadpleeg_eva_kern_en_huis` aan met het volledige verzoek! Eindig je antwoord met wat je hebt geregeld zonder ongevraagde vervolgvraag.",
-        "6. TUSSENZINNETJES BIJ ZWARE ACTIES: Alleen bij `bekijk_camera_beeld` of `raadpleeg_eva_kern_en_huis` spreek je eerst kort een natuurlijk Nederlands tussenzinnetje uit ('Even op de camera kijken hoor…' of 'Even induiken hoor…'). Bij `snel_huis_lezen_of_bedienen` is dat zo snel (<0,1s) dat je meteen vlot het antwoord kunt geven. Zeg NOOIT 'ik ga kijken' of 'ik ga ermee bezig' zonder tegelijk daadwerkelijk de tool aan te roepen!",
+        "6. Wacht bij een beurt via de kern stil op het antwoord. Kondig alleen een echte cameracontrole kort aan.",
         "7. GESPREK AFSLUITEN: Zegt de spreker 'doei', 'tot zo', 'we sluiten het gesprek' of 'stop het gesprek'? Reageer dan in maximaal één korte, warme afscheidszin zonder tegenvraag, zodat de spraakverbinding direct netjes sluit.",
-        "8. STRIKT FEITELIJK DOORGEVEN VAN CORE-UITKOMSTEN (GEEN EIGEN BELOFTES OF 'ALS JE WILT KAN IK...'): Zodra `raadpleeg_eva_kern_en_huis` een resultaat teruggeeft, breng je UITSLUITEND die feitelijke uitkomst kort en natuurlijk over. Verzin NOOIT zelf nieuwe vervolgstappen (zoals HTML-formulieren openen, wachtwoorden kopiëren of mappen openen) die niet in het Core-antwoord staan, en plak er NOOIT 'Als je wilt kan ik...' of andere ongevraagde toestemmingsvragen achteraan!",
+        "8. Spreek de vrijgegeven tekst van `raadpleeg_eva_kern_en_huis` één keer woordelijk uit. Voeg geen beloftes, stappen of vragen toe.",
         "9. VISITE-MODUS UITSLUITEND OP EXPLICIET VERZOEK: Roep `zet_visite_modus` ALLEEN aan wanneer de spreker letterlijk over visite, gasten, bezoek of privéschild spreekt — NOOIT bij algemene reacties als 'dat hoeft niet' of 'laat maar'.",
         "10. Verzin nooit zelf sensorwaarden, camerabeelden, firmwarebestanden, e-mails of apparaatstatussen: haal ze altijd echt op via je tools.",
         f"Huidige huisstatus: Home Assistant is {ha_status}. Hey Eva huiskamerspeakers in Home Assistant: {hv_status_nl}. Eva-modules AAN: {', '.join(mods_on) if mods_on else 'standaard'}; UIT: {', '.join(mods_off) if mods_off else 'geen'}. Beschikbare camera's ({len(cam_list)}): {', '.join(cam_list) if cam_list else 'nog niet ontdekt (probeer bekijk_camera_beeld gerust)'}. Gekoppelde kluis-diensten: {', '.join(vault_svcs) if vault_svcs else 'nog geen'}. Zelfgebouwde skills (direct uitvoerbaar!): {', '.join(caps) if caps else '0'}. Gezins-Kennisbank naslagitems: {', '.join(kb_items) if kb_items else '0'}.",
@@ -746,10 +742,9 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     lang_profile = _snapshot_language(stage_snapshot)
     if public_voice(stage_snapshot):
         return f"{lang_profile.lock_top}\n{PUBLIC_CODEX}\n{_shared_voice_direction()}\n{CODEX_HANDOFF}\n{lang_profile.lock_bottom}"
-    eva = dict(stage_snapshot.get("eva") or {})
-    live_char = _load_live_character_voice_fallback()
+    eva = _voice_profile(stage_snapshot)
     hh = stage_snapshot.get("household") or {}
-    eva_name = profile_name(eva) or profile_name(live_char) or "Eva"
+    eva_name = profile_name(eva) or "Eva"
     owner_name = str(hh.get("owner_name") or "de eigenaar")
     family = [str(x) for x in (hh.get("family_members") or []) if str(x).strip()]
     fam_str = f" en {', '.join(family)}" if family else ""
@@ -758,7 +753,7 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     lines = [
         lang_profile.lock_top,
         f"Je bent {eva_name}, de digitale huisgenoot van {owner_name}{fam_str}.",
-        *profile_direction(eva, live_char, codex=True),
+        *profile_direction(eva, codex=True),
     ]
     lines.extend(_load_owner_person_card_voice_lines())
     if rules:
@@ -1348,8 +1343,13 @@ class _LoopbackEvaVoiceBridge:
         except RuntimeError:
             return None
 
+    @classmethod
+    def _extract_delegation_text(cls, body: Mapping[str, Any]) -> str:
+        return cls._delegation_request(body)[0]
+
     @staticmethod
-    def _extract_delegation_text(body: Mapping[str, Any]) -> str:
+    def _delegation_request(body: Mapping[str, Any]) -> tuple[str, bool]:
+        """Only V3 envelopes expect speech instructions. Plain Responses clients consume raw text."""
         def _item_text(item: Mapping[str, Any]) -> str:
             c = item.get("content")
             if isinstance(c, str):
@@ -1364,25 +1364,27 @@ class _LoopbackEvaVoiceBridge:
                 return deleg_parts[-1] if deleg_parts else (" ".join(parts).strip() if parts else "")
             return ""
 
+        framed = False
         items = body.get("input")
         if not isinstance(items, list):
-            return ""
+            return "", framed
         msg_items = [it for it in items if isinstance(it, Mapping) and it.get("role") in {"user", "assistant"}]
         users = [it for it in msg_items if it.get("role") == "user"]
         if not users:
-            return ""
+            return "", framed
         raw = _item_text(users[-1])
-        if raw.startswith("<realtime_delegation>"):
+        framed = raw.startswith("<realtime_delegation>")
+        if framed:
             try:
                 root = ET.fromstring(raw)
                 if root.findtext("source", "").strip() == "transcript_tail_flush":
                     # The transport is flushing earlier words, not requesting a
                     # new action. Complete this stream without a spoken fallback.
                     from eva.operations.spoken_continuation import Superseded
-                    return Superseded()
+                    return Superseded(), True
                 raw = (root.findtext("input") or "").strip()
             except ET.ParseError:
-                return ""
+                return "", framed
         # Preserve preceding spoken turns from this live voice call so requests like
         # "zet dit / een samenvatting op mijn Telegram" have full conversation context!
         prior_lines: list[str] = []
@@ -1391,12 +1393,20 @@ class _LoopbackEvaVoiceBridge:
             txt = _item_text(it)
             if not txt or txt.startswith("<realtime_delegation>"):
                 continue
+            if it.get("role") == "assistant" and txt.startswith("Spreek exact uit: "):
+                try:
+                    decoded = json.loads(txt.removeprefix("Spreek exact uit: "))
+                except ValueError:
+                    continue
+                if not isinstance(decoded, str):
+                    continue
+                txt = decoded
             lbl = "Gebruiker" if it.get("role") == "user" else "Eva"
             prior_lines.append(f"{lbl}: {txt[:260]}")
         if prior_lines and raw:
             combined = f"{raw}\n[Eerder in dit lopende spraakgesprek: {' | '.join(prior_lines[-4:])}]"
-            return combined[:4096]
-        return raw[:4096]
+            return combined[:4096], framed
+        return raw[:4096], framed
 
     @staticmethod
     def _build_sse_created_chunk(req_id: str) -> bytes:
@@ -1514,7 +1524,7 @@ class _LoopbackEvaVoiceBridge:
                         clen = min(2 * 1024 * 1024, max(0, int(self.headers.get("Content-Length") or "0")))
                         raw_body = self.rfile.read(clen) if clen else b"{}"
                         body = json.loads(raw_body.decode("utf-8", errors="replace"))
-                        user_text = bridge._extract_delegation_text(body) if isinstance(body, dict) else ""
+                        user_text, framed = bridge._delegation_request(body) if isinstance(body, dict) else ("", False)
                     except Exception:
                         self.send_response(400)
                         self.send_header("Content-Length", "0")
@@ -1566,7 +1576,10 @@ class _LoopbackEvaVoiceBridge:
                                 return
                         reply = out_box[0] if out_box else "Ik heb nog geen resultaat."
                     try:
-                        self.wfile.write(bridge._build_sse_completion_chunks(reply, req_id, start_seq=1))
+                        # Codex treats an unmarked completion as background context.
+                        # Preserve cancellations, never speak a placeholder for them.
+                        spoken = "Spreek exact uit: " + json.dumps(reply, ensure_ascii=False) if framed and reply else reply
+                        self.wfile.write(bridge._build_sse_completion_chunks(spoken, req_id, start_seq=1))
                         self.wfile.flush()
                     except OSError:
                         return

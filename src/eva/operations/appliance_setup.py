@@ -68,7 +68,7 @@ from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.contracts.runtime_budget import RuntimeResourceBudget, RuntimeResourceBudgetError
 from eva.operations.identity_pack_lifecycle import IdentityPackLifecycleError, bootstrap_identity_authority
 from eva.operations.appliance_core_reply import PROVIDER_RATE_LIMITED, read_core_reply, unconfirmed_reply_message
-from eva.application.character_style import public_axes
+from eva.application.character_style import PRIVATE_FILE, STYLE_FILE, public_axes
 from eva.operations.character_examples import GROUNDING_RULE, build_example_responses, refresh_stale_tone
 from eva.operations.appliance_family_calendar_setup import home_assistant_connection_inputs, update_family_calendar_env
 from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon
@@ -1126,10 +1126,11 @@ class ApplianceSetupService:
             **rich,
         }
         try:
-            _write_json_private(self._model_providers_dir() / "eva-character-live.json", live_doc)
-            _write_json_private(self._model_providers_dir() / "eva-character-style.json", public_axes(live_doc))
-        except Exception:
-            pass
+            directory = self._model_providers_dir()
+            _write_json_private(directory / PRIVATE_FILE, live_doc)
+            _write_json_private(directory / STYLE_FILE, public_axes(live_doc))
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ApplianceSetupError("Eva’s karakter kon niet voor alle gesprekken worden bijgewerkt.") from exc
         return live_doc
 
     def _load_character(self) -> dict[str, Any]:
@@ -1418,7 +1419,6 @@ class ApplianceSetupService:
         character.pop("pack_version", None)
         character.pop("can_rollback", None)
         _write_json_private(self._character_path(), character)
-        self._write_live_character_projection(character, state)
         self._sync_household_head_settings()
         self._refresh_core_identity_async()
         return {
@@ -1472,7 +1472,6 @@ class ApplianceSetupService:
             character.pop("pack_version", None)
             character.pop("can_rollback", None)
             _write_json_private(self._character_path(), character)
-            self._write_live_character_projection(character, state)
         self._write_budget_file(state)
         self._sync_household_head_settings()
         self._refresh_core_identity_async()
@@ -1692,7 +1691,6 @@ class ApplianceSetupService:
             "custom_rules": custom_rules,
         }
         _write_json_private(self._character_path(), saved_char)
-        self._write_live_character_projection(saved_char, self._load_state())
         self._sync_household_head_settings(reset_tone_override=reset_tone_override)
         self._refresh_core_identity_async()
         return {

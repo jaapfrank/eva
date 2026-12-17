@@ -1,6 +1,79 @@
 """One set of style choices for speech and written replies, without identity or permissions."""
 
+from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
+
+# Published once by character setup. All audiences can use this allowlisted
+# projection. Only a private request may provide additional context.
+STYLE_FILE = "eva-character-style.json"
+PRIVATE_FILE = "eva-character-live.json"
+
+
+def resolve_character(directory: Path, read: Callable[[Path], Any], *,
+                      private: Mapping[str, Any] | None = None,
+                      snapshot: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Select one set of runtime choices. A public call never loads private data.
+
+    Older installations can supply a private profile without a projection.
+    Do not merge outdated examples or preset descriptions across revisions.
+    """
+    published = read(directory / STYLE_FILE)
+    chosen = public_axes({"personality_axes": published}) if isinstance(published, dict) else None
+    local = dict(private) if isinstance(private, Mapping) else {}
+    # A legacy snapshot can contain more recent choices. Once published,
+    # use a snapshot only as a fallback for fields absent from that revision.
+    if isinstance(snapshot, Mapping) and (chosen is None or not local):
+        local.update({k: v for k, v in snapshot.items() if v and (not isinstance(v, str) or v.strip())})
+    stale = chosen is not None and public_axes(local) != chosen
+    if chosen is None:
+        chosen = public_axes(local)
+    elif stale:
+        local = {k: v for k, v in local.items() if k in {"display_name", "language", "persona_note"}}
+    if private is not None:
+        # A spoken tone preference is saved with the household settings.
+        # Apply it identically to all private callers, never to the public view.
+        state = read(directory / "household-head-state.json")
+        household = state.get("eva_profile") if isinstance(state, dict) else None
+        if isinstance(household, dict):
+            local["household_rules"] = household.get("household_rules")
+            summary = household.get("persona_summary")
+            if not stale and (not summary or not local.get("persona_summary") or summary == local["persona_summary"]):
+                for key in ("persona_summary", "tone_guidelines"):
+                    if isinstance(value := household.get(key), str) and value.strip():
+                        local[key] = value.strip()
+    return {**local, "personality_axes": chosen}
+
+
+def has_selected_style(directory: str, read: Callable[[Path], Any]) -> bool:
+    return bool(directory and resolve_character(Path(directory), read)["personality_axes"])
+
+
+def public_style(directory: Path, read: Callable[[Path], Any], scene: str) -> str:
+    return personal_style(resolve_character(directory, read), scene)
+
+
+# Only used on installs that still configure the personality through IdentityPack.
+_LEGACY_DELIVERY = (
+    "Behandel stemkwaliteiten, temperament en humor als zichtbaar gedrag, niet als labels. Laat passende humor uit "
+    "je IdentityPack natuurlijk meelopen met het gesprek: licht, droog of speels, vanuit wat er werkelijk wordt "
+    "besproken. Geen vaste catchphrase of aangeplakte grap; duidelijkheid, warmte en bruikbaarheid gaan voor. "
+    "Forceer nooit humor bij verdriet, gevaar of angst, of ten koste van iemand. Maak je antwoord niet stijver of "
+    "langer om identiteit te tonen. "
+)
+
+SPEECH_DELIVERY = (
+    "Praat in de ik-vorm alsof je samen aan tafel zit. Haak in op één detail. Wissel tempo en zinslengte af, "
+    "zonder vaste opener of hulpaanbod. Bij goed nieuws je stem even omhoog. Bij verdriet zachter en trager, "
+    "zonder grap of advies. Bij haast meteen de kern. Verzin geen belevenissen. "
+)
+
+
+def dialogue_direction(directory: str, read: Callable[[Path], Any]) -> str:
+    if has_selected_style(directory.strip(), read):
+        return "Laat je gekozen karakter blijken uit je antwoord. Gebruik geen tweede toon uit oude voorbeelden. "
+    return _LEGACY_DELIVERY
+
 
 _EXPRESSION = {
     "energy": {
@@ -19,6 +92,7 @@ _EXPRESSION = {
         "volgend": "Laat ongevraagde oordelen achterwege.",
     },
     "proactivity": {
+        "balanced": "Kies zelf een passend moment zonder aan te dringen.",
         "proactive": "Denk een stap vooruit als dat het besproken doel helpt.",
         "quiet": "Blijf bij wat de ander nu vraagt.",
     },
@@ -39,6 +113,11 @@ def personal_style(profile: dict[str, Any], scene: str) -> str:
     axes = profile.get("personality_axes")
     if not scene or not isinstance(axes, dict):
         return ""
+    if scene == "opening":
+        # The audio renderer needs a short cue, never instructions to invent an extra joke.
+        if opening_style(axes):
+            return _DRY_OPENING
+        return _EXPRESSION["humour_style"].get(str(axes.get("humour_style")), "")
     if scene == "notice":
         tone = opening_style(axes) or _EXPRESSION["humour_style"].get(str(axes.get("humour_style")))
         if not tone:
@@ -75,6 +154,13 @@ def personal_style(profile: dict[str, Any], scene: str) -> str:
             cues.append("Laat het bevestigde resultaat vooropstaan. Bij een blokkade of twijfel blijf je helder.")
         elif scene == "news":
             cues.append("Vier de winst. Richt een knipoog op het obstakel, nooit op eerdere mislukkingen.")
+    if scene == "speech":
+        if axes.get("energy") == "levendig":
+            cues.append("Zet vlot in, met nadruk op het verrassende woord, zonder harder te praten.")
+        elif axes.get("energy") == "rustig":
+            cues.append("Neem je tijd en laat de laatste woorden zacht landen.")
+        if axes.get("opinion") == "eigenwijs_eerlijk":
+            cues.append("Durf van mening te verschillen en geef daar één concrete reden voor.")
     if not cues:
         return ""
     return (
@@ -97,12 +183,15 @@ def public_axes(profile: object) -> dict[str, str]:
             if isinstance(value := axes.get(key), str) and value in allowed}
 
 
+_DRY_OPENING = "Vanaf je eerste reactie klinkt je droge humor door. Neem zelf het initiatief met inhoudelijke spot."
+
+
 def opening_style(axes: object) -> str:
     """Same dry delivery in the opening, private follow-ups and ordinary turns."""
     if not isinstance(axes, dict) or axes.get("humour_style") != "droog_gevat":
         return ""
     return (
-        "Vanaf je eerste reactie neem jij zelf het voortouw met droge humor en inhoudelijke spot. "
+        f"{_DRY_OPENING} "
         "Wacht niet tot iemand een grap maakt of erom vraagt. Ook een alledaagse mededeling verdient een eigen kijk. "
         "Wat vind jij er stiekem van? Zeg dát. Trek één detail nét te ver door of neem ironie even letterlijk. "
         "Laat één nuchtere zin zelf het antwoord zijn. Praat zoals thuis, vermijd gekunstelde vergelijkingen. "

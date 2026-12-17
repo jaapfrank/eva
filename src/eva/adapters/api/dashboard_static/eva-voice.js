@@ -838,14 +838,14 @@
       sess.voiceSampleSent = sess.voiceHasWords = false;
       sess.voiceFragment = '';
       mon.beginTurn?.();
-      return;
+      if (!ev.turn?.transcript) return;
     }
     if ((words || end || t === 'input_audio_buffer.speech_stopped') &&
         id && sess.voiceInputId && id !== sess.voiceInputId) return;
     if (t === 'input_audio_buffer.speech_stopped' || t === 'response.created' ||
         (t === 'turn.created' && role === 'assistant')) mon.holdTurn?.();
-    if (words || end) {
-      const text = String(ev.turn?.transcript || ev.transcript || ev.delta || ev.text || '');
+    if (words || end || start) {
+      const text = String(ev.turn?.transcript || ev.transcript || ev.delta || ev.text || ev.item?.text || '');
       // A stage direction can span deltas. Only count words outside annotations.
       if (text.trim()) {
         const input = t === 'input_transcript.added' ? (sess.voiceFragment || '') + text : text;
@@ -1461,6 +1461,10 @@
   // A delayed finish for a reply interrupted by the next speaker must not
   // consume the new utterance, clear its pending work, or end the current session.
   window.evaStaleReply = function (sess, ev, endSpeakerTurn) {
+    // Both screens pass their parsed event here before reading transcript deltas.
+    // V3 puts the fragment on item.text. Its item.id identifies a chunk, not a turn.
+    if ((ev.type === 'input_transcript.added' || ev.type === 'output_transcript.added') &&
+        !ev.delta && !ev.transcript && !ev.text && typeof ev.item?.text === 'string') ev.delta = ev.item.text;
     const role = ev.turn?.role, id = ev.turn?.id || ev.turn_id;
     const userStart = role === 'user' && ev.type === 'turn.created';
     const words = ev.type === 'input_transcript.added' && String(ev.transcript || ev.delta || ev.text || '').trim();

@@ -253,3 +253,20 @@ test('late text from a prior item cannot verify a different current speaker', as
   assert.equal(Buffer.from(f.requests[0].audio_pcm_b64,'base64').length, 63 * 640);
   f.mon.stop();
 });
+
+test('V3 delegates before turn.done, with words on the turn or nested transcript item', async () => {
+  for (const [first, delta, expected] of [['Wat', ' nu?', 1], ['Hoi', '', 1], ['', 'Morgen?', 1],
+    ['[koffie', 'machine]', 0], ['', '', 0]]) {
+    const f = monitor();
+    f.event({type:'turn.created', turn:{role:'user', id:'user1', transcript:first}});
+    f.feed(54);
+    f.event({type:'input_transcript.added', item:{id:'chunk1', text:delta}});
+    f.event({type:'delegation.created'});
+    await f.mon.getPendingPromise();
+    assert.equal(f.requests.length, expected);
+    f.event({type:'turn.done', turn:{role:'user', id:'user1', transcript:first+delta}});
+    await f.mon.getPendingPromise();
+    assert.equal(f.requests.length, expected);
+    f.mon.stop();
+  }
+});

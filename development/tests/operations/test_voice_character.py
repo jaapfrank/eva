@@ -1,11 +1,18 @@
 """Exercise the WebRTC prompt boundary without a microphone, account or network."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from eva.operations import appliance_realtime_voice as voice
 from eva.operations.voice_speaker_routing import voice_session_snapshot
+
+
+@pytest.fixture(autouse=True)
+def isolated_character(tmp_path, monkeypatch):
+    # A developer machine may also run the household installation.
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
 
 
 def _codex_start(tmp_path, monkeypatch, snapshot):
@@ -176,3 +183,54 @@ def test_dry_style_survives_the_first_item_without_a_premature_signoff(tmp_path,
         assert instructions.count(opening_style(axes)) == 1
         assert "terloops" in instructions and "doodserieus" in instructions
         assert "Was dat lekker of knaagt het?" not in instructions
+
+
+def test_one_save_changes_every_surface_even_with_a_stale_screen(tmp_path, monkeypatch):
+    from eva.application.character_style import opening_style
+    from eva.adapters.model.pydantic_conversation import _live_eva_profile_instructions
+    from eva.operations.appliance_setup import ApplianceSetupService
+
+    wizard = ApplianceSetupService(
+        workspace=tmp_path / "wizard", runtime_root=tmp_path / "runtime",
+        repo_root=Path(__file__).resolve().parents[3], dry_run_apply=True,
+        http_get_json=lambda _url: (0, None),
+    )
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(wizard._model_providers_dir()))
+    monkeypatch.setattr(voice, "_load_owner_person_card_voice_lines", list)
+    dry = {"humour_style": "droog_gevat"}
+    old_screen = {"eva": {"personality_axes": dry, "tone_guidelines": "StaleMarker"},
+                  "household": {"guest_mode_active": False, "owner_name": "Alex"}}
+    for choice in ("droog_gevat", "subtiel_warm", "droog_gevat"):
+        wizard.save_character({"preset_id": "warm_huisgenoot", "personality_axes": {"humour_style": choice},
+                               "persona_note": "PrivateMarker"})
+        wizard._sync_household_head_settings(tone_override="PrivateToneOverride")
+        assert "PrivateToneOverride" in _live_eva_profile_instructions(scene="dialogue")
+        for snap in ({}, old_screen):
+            start = _codex_start(tmp_path, monkeypatch, snap)
+            for prompt in [start["instructions"], start["initial_items"][0]["text"],
+                           voice.build_realtime_eva_instructions(snap)]:
+                assert ("inhoudelijke spot" in prompt) == (choice == "droog_gevat")
+                assert "StaleMarker" not in prompt
+                if not snap:
+                    assert "PrivateMarker" not in prompt
+            assert ("PrivateToneOverride" in start["instructions"]) == bool(snap)
+            assert "Stuur de volledige uitspraak letterlijk" in start["initial_items"][0]["text"]
+            assert "Antwoord meteen zelf bij kletsen" not in start["instructions"]
+        for scene in ("dialogue", "contact", "shared", "initiative", "result", "news"):
+            prompt = _live_eva_profile_instructions(scene=scene)
+            assert (opening_style(dry) in prompt) == (choice == "droog_gevat")
+            if scene == "shared":
+                assert "PrivateMarker" not in prompt
+
+
+def test_realtime_envelope_carries_delivery_only_once():
+    import json
+    bridge = voice._LoopbackEvaVoiceBridge
+    reply = 'De klok zegt "nee".'
+    previous = {"role": "assistant", "content": "Spreek exact uit: " + json.dumps(reply)}
+    for framed in (False, True):
+        raw = "<realtime_delegation><input>Waarom?</input></realtime_delegation>" if framed else "Waarom?"
+        text, speak = bridge._delegation_request({"input": [previous, {"role": "user", "content": raw}]})
+        assert speak == framed
+        assert text.startswith("Waarom?") and reply in text
+        assert "Spreek exact uit" not in text

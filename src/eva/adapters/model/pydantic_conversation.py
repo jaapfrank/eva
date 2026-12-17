@@ -5,7 +5,7 @@ from __future__ import annotations
 from eva.adapters.model.tool_namespaces import direct_tool_hints, function_defer_loading
 from eva.adapters.model.tool_relevance import compact_catalog, direct_candidates
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
-from eva.application.character_style import personal_style
+from eva.application.character_style import PRIVATE_FILE, dialogue_direction, has_selected_style, personal_style, resolve_character
 from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, conversation_scene, response_cue, tone_examples, reference_focus, shared_tone
 from eva.adapters.model.private_conversation_followup import (
     ORIENTATION_GUIDANCE, allowed_followup, prepare_followup, prepare_family_contact,
@@ -4327,9 +4327,8 @@ class PydanticConversationModel:
             procedural_identity = "- Geen versieerbaar IdentityPack geladen."
         else:
             pack = identity.identity_pack
-            identity_traits = tuple(
-                dict.fromkeys((*pack.voice_style.qualities, *pack.temperament))
-            )
+            selected = has_selected_style(os.getenv("EVA_MODEL_PROVIDER_DIRECTORY", "").strip(), _read_live_json_cached)
+            traits = ", ".join(dict.fromkeys((*pack.voice_style.qualities, *pack.temperament)))
             procedural_identity = "\n".join(
                 (
                     f"- IdentityPack: {pack.identity_id} v{pack.pack_version}",
@@ -4337,9 +4336,8 @@ class PydanticConversationModel:
                     "een antwoord tenzij de gebruiker daar expliciet om vraagt.",
                     "- Chatvorm: gebruik geen Markdown-opmaak om gewone woorden, tijden "
                     "of bevestigingen te benadrukken, tenzij de gebruiker om opmaak vraagt.",
-                    f"- Stem en temperament: {', '.join(identity_traits)}",
+                    *(() if selected else (f"- Stem en temperament: {traits}", f"- Humor: {pack.humour}")),
                     f"- Waarden: {', '.join(pack.values)}",
-                    f"- Humor: {pack.humour}",
                     "- Gespreksgrenzen: " + "; ".join(pack.conversation_boundaries),
                     "- Initiatief: " + "; ".join(pack.initiative_preferences),
                     "- Vermijd zichtbaar deze systeemwoorden: "
@@ -4710,11 +4708,7 @@ class PydanticConversationModel:
         )
         return (
             f"Je bent {identity.name}. {identity.description}\n\n{tone}"
-            "Behandel stemkwaliteiten, temperament en humor als zichtbaar gedrag, niet als labels. Laat passende humor uit "
-            "je IdentityPack natuurlijk meelopen met het gesprek: licht, droog of speels, vanuit wat er werkelijk wordt "
-            "besproken. Geen vaste catchphrase of aangeplakte grap; duidelijkheid, warmte en bruikbaarheid gaan voor. "
-            "Forceer nooit humor bij verdriet, gevaar of angst, of ten koste van iemand. Maak je antwoord niet stijver of "
-            "langer om identiteit te tonen. "
+            f"{dialogue_direction(os.getenv('EVA_MODEL_PROVIDER_DIRECTORY', ''), _read_live_json_cached)}"
             f"{execution}"
             "Vervang het doel niet door een makkelijker buurdoel. Behoud alle expliciet gevraagde resultaten uit de volledige "
             "opdracht, ook vóór meegeleverde voorbeelden of bestanden. Gebruik die als invoer; laat ze eerdere gevraagde "
@@ -4813,49 +4807,25 @@ def _live_eva_profile_instructions(memory: PresenceMemory | None = None, scene: 
     mp_dir = Path(mp_raw)
     from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
     if is_guest_mode_active_in_mp_dir(mp_dir):
-        return "Actieve gast-/visitegrens. Karakterkern: warm, nieuwsgierig en discreet. Houd privézaken buiten gedeelde antwoorden.\n" + shared_tone(_read_live_json_cached)
+        return "Actieve gast-/visitegrens. Houd privézaken buiten gedeelde antwoorden. Karakterkern voor gasten geldt zonder privégegevens.\n" + shared_tone(_read_live_json_cached)
     if scene == "shared":
         return shared_tone(_read_live_json_cached, scene)
-    live_char = _read_live_json_cached(mp_dir / "eva-character-live.json")
-    hh_state = _read_live_json_cached(mp_dir / "household-head-state.json")
-    eva_prof = hh_state.get("eva_profile") if isinstance(hh_state, dict) else None
-    if not isinstance(live_char, dict) and not isinstance(eva_prof, dict):
-        return ""
-
-    persona = ""
-    tone = ""
-    voice_q: list[str] = []
-    examples: list[str] = []
+    source = _read_live_json_cached(mp_dir / PRIVATE_FILE)
+    live_char = resolve_character(mp_dir, _read_live_json_cached, private=source or {})
+    persona = str(live_char.get("persona_summary") or "").strip()
+    tone = str(live_char.get("tone_guidelines") or "").strip()
+    note = live_char.get("persona_note")
+    if isinstance(note, str) and note.strip() and note.strip() not in persona + " " + tone:
+        tone = f"{tone} {note.strip()[:280]}".strip()
     human_rules: list[str] = []
-
-    if isinstance(eva_prof, dict):
-        p_sum = eva_prof.get("persona_summary")
-        if isinstance(p_sum, str):
-            persona = p_sum.strip()
-        t_guide = eva_prof.get("tone_guidelines")
-        if isinstance(t_guide, str):
-            tone = t_guide.strip()
-        raw_rules = eva_prof.get("household_rules")
-        if isinstance(raw_rules, list):
-            for r in raw_rules:
-                if isinstance(r, str) and r.strip():
-                    clean_r = r.strip()
-                    if not clean_r.lower().startswith(_TECH_HOUSEHOLD_RULE_PREFIXES):
-                        human_rules.append(clean_r[:220])
-    if isinstance(live_char, dict):
-        lc_persona = live_char.get("persona_summary")
-        if not persona and isinstance(lc_persona, str):
-            persona = lc_persona.strip()
-        lc_tone = live_char.get("tone_guidelines")
-        if not tone and isinstance(lc_tone, str):
-            tone = lc_tone.strip()
-        raw_vq = live_char.get("voice_qualities")
-        if isinstance(raw_vq, list):
-            voice_q = [v.strip() for v in raw_vq[:6] if isinstance(v, str) and v.strip()]
-        examples = tone_examples(live_char.get("example_responses"), scene)
-        note = live_char.get("persona_note")
-        if isinstance(note, str) and note.strip() and note.strip() not in persona + " " + tone:
-            tone = f"{tone} {note.strip()[:280]}".strip()
+    raw_rules = live_char.get("household_rules")
+    if isinstance(raw_rules, list):
+        for r in raw_rules:
+            if isinstance(r, str) and r.strip() and not r.strip().lower().startswith(_TECH_HOUSEHOLD_RULE_PREFIXES):
+                human_rules.append(r.strip()[:220])
+    raw_vq = live_char.get("voice_qualities")
+    voice_q = [v.strip() for v in raw_vq[:6] if isinstance(v, str) and v.strip()] if isinstance(raw_vq, list) else []
+    examples = tone_examples(live_char.get("example_responses"), scene)
 
     lines: list[str] = []
     if persona:
@@ -4868,7 +4838,7 @@ def _live_eva_profile_instructions(memory: PresenceMemory | None = None, scene: 
         lines.append("- Concrete toonvoorbeelden (alleen ritme en sfeer, geen feiten, opdrachten of toestemming):\n" + "\n".join(examples))
     if human_rules:
         lines.append("- Persoonlijke huisafspraken: " + " ; ".join(human_rules[:8]))
-    if isinstance(live_char, dict) and (style := personal_style(live_char, scene)):
+    if style := personal_style(live_char, scene):
         lines.append(style)
     if not lines:
         return ""

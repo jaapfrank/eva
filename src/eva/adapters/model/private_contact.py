@@ -7,7 +7,7 @@ import re
 from typing import Any
 
 from eva.application.background_execution import has_background_execution
-from eva.application.character_style import personal_style
+from eva.application.character_style import public_style
 from eva.application.conversation import IdentityProfile, RecentConversationMessage
 from eva.application.direct_contact import after_unbound_turn, contact_text
 from eva.application.outcome_learning import clarification_signal
@@ -32,8 +32,7 @@ def shared_tone(read_cached, scene: str = "guest") -> str:
     directory = os.getenv("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
     if not directory:
         return ""
-    axes = read_cached(Path(directory) / "eva-character-style.json")
-    tone = personal_style({"personality_axes": axes}, scene)
+    tone = public_style(Path(directory), read_cached, scene)
     return f" {tone} " if tone else ""
 
 
