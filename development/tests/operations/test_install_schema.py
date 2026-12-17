@@ -37,12 +37,13 @@ def test_embedded_migration_preserves_diagnostics(caplog: pytest.LogCaptureFixtu
 
     root = logging.getLogger()
     handlers, level = list(root.handlers), root.level
-    cfg = Config(str(Path(__file__).resolve().parents[3] / "deploy/alembic.ini"), output_buffer=io.StringIO())
+    sql = io.StringIO()
+    cfg = Config(str(Path(__file__).resolve().parents[3] / "deploy/alembic.ini"), output_buffer=sql)
     cfg.set_main_option("sqlalchemy.url", "postgresql://localhost/offline_only")
     for installed in (False, True):
         if installed:
             command.upgrade(cfg, "4b_0000_core_namespace", sql=True)
-            assert "CREATE" in cfg.output_buffer.getvalue()
+            assert "CREATE" in sql.getvalue()
         caplog.clear()
         _log_model_failure(ConversationModelError("PRIVATE_FAILURE"), "PRIVATE_REQUEST")
         assert root.handlers == handlers and root.level == level
