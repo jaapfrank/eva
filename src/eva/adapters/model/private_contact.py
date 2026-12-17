@@ -75,7 +75,7 @@ def reference_focus(turn, recent, available=()) -> str:
             work += (" Gebruik voor breed, meerstaps onderzoek met veel broncontroles en vergelijkingen "
                      "één start_digital_work met concrete deelstappen. Beperk start_background_research "
                      "tot één afgebakende openbare vraag. Deel geen privécontext met openbare bronnen.")
-        if available:
+        if not {"start_digital_work", "start_background_research", "start_delegated_work"}.isdisjoint(available):
             work += ("\nAls je werk aanneemt, geef ook acceptance_message je eigen toon. Kies één concrete "
                      "eerste controle. Sla de algemene aankondiging en het stappenplan over. Claim pas een "
                      "resultaat na controle. Houd bij onderbrekingen het oorspronkelijke doel vast.")

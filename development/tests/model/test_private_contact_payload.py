@@ -221,8 +221,18 @@ def test_telegram_keeps_personality_after_a_miss_without_repeating_an_apology(tm
     prompt = requests[-1]["instructions"]
     assert "Herstel je eigen misser" in prompt and "Herhaal de excuses niet" in prompt
     assert "zoals je aan tafel praat" in prompt and "licht sarcastisch" not in prompt
-    assert "acceptance_message je eigen toon" in prompt
+    assert "acceptance_message" not in prompt
     assert "niet telkens bij naam" in prompt
+
+
+@pytest.mark.parametrize("start", ["start_digital_work", "start_background_research", "start_delegated_work"])
+def test_acceptance_tone_is_limited_to_work_admission(start):
+    from eva.adapters.model.private_contact import reference_focus
+
+    turn = replace(_turn(), conversation_id="telegram:42", text="Zoek dat uit.")
+    assert "acceptance_message je eigen toon" in reference_focus(turn, (), (start,))
+    assert "acceptance_message" not in reference_focus(turn, (), ("get_delegated_work", "search_delegated_work"))
+    assert "acceptance_message" not in reference_focus(turn, (), ("schedule_digital_work",))
 
 
 def test_private_text_banter_is_enabled_by_personal_choice(tmp_path, monkeypatch):
