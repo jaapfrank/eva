@@ -6,7 +6,7 @@ from typing import Any
 
 from eva.application.background_execution import has_background_execution
 from eva.application.conversation import IdentityProfile, RecentConversationMessage
-from eva.application.direct_contact import contact_text
+from eva.application.direct_contact import after_unbound_turn, contact_text
 from eva.application.outcome_learning import clarification_signal
 
 DIRECT_REPLY = (
@@ -82,6 +82,13 @@ def reference_focus(turn, recent, available=()) -> str:
         return _reference_anchor(turn, recent, work, telegram=True)
     if not turn.conversation_id.startswith(("dashboard:", "voice:")):
         return work
+    work += ("\nBij vragen over het vorige gesprek of voortgang controleer je eerst het recente gesprek "
+             "en de status van passend werk. Meld wat aantoonbaar klaarstaat. Een toezegging is geen startbewijs. "
+             "Bij een nieuwe vraag bepaalt de huidige zin de bron, ook als het vorige onderwerp nog open is.")
+    if after_unbound_turn(turn.text):
+        work += (" De vorige zin ontbreekt in dit gesprek. Een los vervolg als ‘die vraag’ hoort dus niet "
+                 "automatisch bij oudere berichten. Noem dan geen oud onderwerp, haal geen oude taak op en "
+                 "vraag alleen naar het ontbrekende deel. Beantwoord een complete nieuwe vraag wel direct.")
     if "start_digital_work" in available:
         work += ("\nBij gecombineerd onderzoek en privéwerk zoals een project beoordelen of een rapport "
                 "mailen, kies één start_digital_work. Neem in task alle gevraagde resultaten, bronnen, "

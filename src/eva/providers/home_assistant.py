@@ -117,7 +117,7 @@ class HomeAssistantProviderFactory:
         "adapters/connectors/home_assistant_completion.py",
         "adapters/connectors/home_assistant.py",
         "adapters/connectors/home_assistant_api.py", "operations/local_arcface_onnx.py",
-        "adapters/connectors/home_assistant_rooms.py",
+        "adapters/connectors/home_assistant_rooms.py", "adapters/connectors/home_assistant_family_calendar.py",
         "adapters/connectors/home_assistant_service_query.py",
         "adapters/connectors/home_assistant_admin.py",
         "adapters/connectors/home_assistant_automations.py",

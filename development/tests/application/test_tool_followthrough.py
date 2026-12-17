@@ -82,6 +82,19 @@ def speak(actions, *phases, msg=TASK, check=None):
     return result, [kwargs for _, kwargs in model.calls]
 
 
+@pytest.mark.parametrize("reply", [
+    "Ik mag dat niet zeggen.", "Dat mag ik hier niet vertellen.",
+    "Ik kan je planning hier niet inzien.", "Ik kan er nu niet bij.",
+])
+def test_unproven_private_access_claim_checked_before_publication(reply):
+    actions = Meter()
+    emitted = []
+    with stream_conversation_text(emitted.append):
+        result, turns = speak(actions, reply, LOOKUP, MEASURE, CORRECT)
+    assert len(turns) == 4 and result.text == CORRECT
+    assert reply not in "".join(emitted)
+
+
 def test_empty_static_lookup_finds_current_descriptor_and_runs_it_once(tmp_path):
     # The metric itself is not in the original text. The model must learn about
     # the current tool through its own search. No production service or model.
@@ -304,6 +317,12 @@ def test_ordinary_or_out_of_scope_prose_keeps_streaming(draft, task):
 
 
 def test_no_extra_work_after_a_real_receipt():
-    actions = Meter()
+    class Applied(Meter):
+        def execute(self, turn, call):
+            receipt = super().execute(turn, call)
+            return Receipt(call, {"status": "verified", "operation_kind": "invoke",
+                                  "result": receipt.output["result"]})
+
+    actions = Applied()
     answer, requests = speak(actions, MEASURE, CLAIM)
     assert answer.text == CLAIM and len(requests) == 2 and list(actions.jobs.values()) == [USE]

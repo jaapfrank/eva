@@ -7,10 +7,11 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 
 from eva.application.background_execution import background_execution_namespace
-from eva.application.conversation import ConversationModelResult
+from eva.application.conversation import ConversationActionReceipt, ConversationModelResult, MEMORY_SEARCH_ACTION
 from eva.application.tool_discovery import (
     DISCOVERY_GUIDANCE,
     INVENTORY_MARKER,
+    catalog_receipt,
     discovery_only,
     inventory_answer,
 )
@@ -25,7 +26,10 @@ _DENIAL = re.compile(
     r"(?:directe? |passende |geschikte )?(?:toegang|koppeling|tool|verbinding|vaardigheid|hulpmiddel)|"
     r"(?:(?:dat|dit) kan ik|ik kan (?:dit|dat)) (?:hier |nog |zelf |nu )*niet(?=[.!]|$| (?:uitvoeren|berekenen|maken)\b)|"
     r"ik kan (?:hier |nu |zelf |momenteel )*niet (?:bij|inloggen|verbinden|zien|uitlezen|ophalen)|"
-    r"ik kan [^?.!\n]{1,90} niet (?:openen|bereiken|ophalen|uitlezen|raadplegen|bekijken|uitvoeren|berekenen)|"
+    r"ik kan [^?.!\n]{1,90} niet (?:openen|bereiken|ophalen|uitlezen|raadplegen|bekijken|inzien|uitvoeren|berekenen)|"
+    r"(?:ik mag (?:[^.!?\n]{1,90} )?|(?:dit|dat) mag ik (?:hier |nu )*)niet "
+    r"(?:zeggen|vertellen|delen|tonen|voorlezen|laten zien|ophalen|inzien|bekijken|raadplegen|uitlezen)|"
+    r"ik kan (?:er|daar|hier) (?:nu |even |zelf |momenteel )*niet bij|"
     r"i (?:do not|don['’]t) have (?:direct )?access|i (?:cannot|can['’]t) access)\b", re.IGNORECASE)
 _EXPLAIN = re.compile(
     r"\b(?:alleen (?:maar )?(?:uitleg(?:gen)?|beschrijven|vertellen|een voorbeeld)|"
@@ -35,19 +39,91 @@ _EXPLAIN = re.compile(
     r"just explain|do (?:nothing|not (?:start|run|execute)))\b", re.IGNORECASE)
 _QUESTION = re.compile(r"(?:welk[e]?|waar(?:mee|voor|van|op|in)?|wie|wat|wanneer|hoeveel|"
                        r"which|what|whose|when)\s+[^!?\n.;,]{1,214}\?", re.IGNORECASE)
-_LEADS = ("ik kan ", "ik heb ", "dat kan ik ", "dit kan ik ", "sorry", "helaas", "nee", "i can", "i don", "i do ")
+_LEADS = ("ik mag ", "dat mag ik ", "dit mag ik ", "ik kan ", "ik heb ", "dat kan ik ", "dit kan ik ", "sorry", "helaas", "nee", "i can", "i don", "i do ")
 
 
-# Only whole, bare first-person drafts. No user request or domain is parsed.
-_PROMISE = re.compile(
-    r"(?:ik ga (?:nu )?(?:ermee|hiermee|daarmee|er nu mee) aan de slag|"
-    r"ik pak (?:dit|dat|het|de opdracht|de taak) (?:nu |meteen |direct )?op|"
+# Draft review only. Never infer permission, parameters or a requested action
+# from these phrases. Keep examples, proposals and conditional offers intact.
+_BARE_CLAIM = re.compile(
     r"ik heb (?:dit|dat|het|de opdracht|de taak|het werk) (?:nu |al )?"
-    r"(?:gestart|ingepland|uitgevoerd|afgerond|in gang gezet)|"
-    r"ik ben (?:ermee|hiermee|daarmee) bezig)"
-    r"(?: (?:en kom|en ik kom) (?:erop|er later op|hierop) terug)?[.!]?", re.IGNORECASE)
-_PROMISE_LEADS = ("ik ga er", "ik ga hier", "ik ga daar", "ik ga nu ", "ik pak ", "ik heb ",
-                  "ik ben er", "ik ben hier", "ik ben daar")
+    r"(?:gestart|ingepland|uitgevoerd|afgerond|in gang gezet)[.!]?", re.I)
+_OPENING = r"(?:(?:prima|goed|ok[eé]?|zeker|tuurlijk|natuurlijk|helemaal goed|ja|begrepen|komt goed|top)[,!. ]+)?"
+_COMMITMENT = re.compile(
+    _OPENING + r"ik (?:"
+    r"(?:ga|zal) (?:[^!?.]{0,192} )?(?:aan de slag|aan het werk|uitzoeken|nakijken|onderzoeken|"
+    r"uitwerken|oppakken|controleren|regelen|inplannen|plannen|monitoren|bijhouden|opvolgen|"
+    r"uitvoeren|versturen|sturen|mailen|terugkomen|laten weten|in de gaten houden|op de hoogte houden)|"
+    r"pak [^!?.]{0,160}\bop|zoek [^!?.]{0,160}\buit|kijk [^!?.]{0,160}\bna|"
+    r"plan [^!?.]{0,160}\bin|kom [^!?.]{0,160}\bterug|houd? [^!?.]{0,160}\b(?:in de gaten|op de hoogte)|"
+    r"(?:ben|blijf) [^!?.]{0,128}\b(?:bezig|aan het werk|volgen|controleren|bijhouden)|"
+    r"(?:ga|zet) [^!?.]{0,120}\bop de achtergrond|"
+    r"(?:stuur|mail) (?:het |dat |dit )?(?:je|jullie|u)\b|laat (?:je|jullie|u) [^!?.]{0,130}\bweten|"
+    r"(?:regel|onderzoek|controleer) (?:het|dit|dat)\b|"
+    r"heb (?:dit|dat|het|de taak|de opdracht) (?:zojuist |net |nu |al )?(?:gestart|ingepland|in gang gezet)|"
+    r"heb [^!?.]{0,125}\b(?:taak|opdracht|onderzoek|herinnering|controle) [^!?.]{0,80}\b(?:ingepland|gestart|klaargezet)"
+    r")\b", re.I)
+_PROMISE_LEADS = ("ik heb", "ik ga", "ik zal", "ik pak", "ik zoek", "ik kijk", "ik plan", "ik kom",
+                  "ik hou", "ik ben", "ik blijf", "ik zet", "ik stuur", "ik mail", "ik laat", "ik regel",
+                  "ik onderzoek", "ik controleer", "prima", "goed", "ok", "zeker", "tuurlijk", "natuurlijk",
+                  "helemaal goed", "ja", "begrepen", "komt goed", "top")
+_OFFER = re.compile(r"\b(?:niet|geen|niets|nooit|niks|tenzij|mits|voorbeeld|zou|"
+                    r"als (?:je|jij|u|jullie) (?:dat |dit |het )?(?:wil[t]?|wensen|akkoord|bevestig\w*))\b", re.I)
+
+
+def _commitment(text, *, after_read=False):
+    """Also check a promise following a factual summary of the verified read."""
+    text = " ".join(text.split())
+    if _BARE_CLAIM.fullmatch(text):
+        return True
+    clauses = re.split(r"(?<=[.!])\s+(?=ik\b)", text, flags=re.I) if after_read else [text]
+    for clause in clauses:
+        if _COMMITMENT.match(clause) and not _OFFER.search(clause) and "?" not in clause:
+            return True
+    return False
+
+
+_ADMIT = frozenset({"start_delegated_work", "start_background_research", "start_digital_work",
+                    "schedule_digital_work", "schedule_work_resume", "resume_delegated_work"})
+_READS = frozenset({"search_public_info", "read_recent_activity", "list_delegated_work",
+                    "list_scheduled_work", "search_delegated_work", "get_delegated_work", "get_related_work"})
+
+
+def _rejected_admission(completed):
+    if completed is None or completed.call.name not in _ADMIT:
+        return False
+    result = completed.output.get("operation_result")
+    return (completed.output.get("action_admitted") is False
+            or completed.output.get("status") == "invalid_input"
+            or isinstance(result, dict) and result.get("status") in ("not_found", "not_resumable"))
+
+
+def _only_reads(completed, receipts):
+    """Only explicit host evidence. Never re-open a decision after a possible effect."""
+    from eva.application.outcome_learning import receipt_failures
+    if completed is None:
+        return not receipts
+    if completed.call.name != MEMORY_SEARCH_ACTION and (not receipts or completed is not receipts[-1]):
+        return False
+    for row in receipts:
+        if row.call.name in _ADMIT or row.output.get("status") != "verified" or receipt_failures(row):
+            return False
+        # A current task can legitimately be described as still in progress.
+        # Do not offer a fresh admission on the basis of its live status.
+        if row.call.name == "get_delegated_work":
+            result = row.output.get("operation_result")
+            work = result.get("work") if isinstance(result, dict) else None
+            if isinstance(work, dict) and work.get("state") in ("admitted", "call_started"):
+                return False
+        proof = row.output.get("proof")
+        evidence = proof.get("evidence") if isinstance(proof, dict) else None
+        kinds = [data["operation_kind"] for data in (row.output, evidence)
+                 if isinstance(data, dict) and "operation_kind" in data]
+        if kinds:
+            if any(kind != "read" for kind in kinds):
+                return False
+        elif row.call.name not in _READS and not catalog_receipt(row):
+            return False
+    return True
 
 
 _ELSE = re.compile(r"\b(?:anders|zo niet|otherwise)[,:\s]+$", re.I)
@@ -66,7 +142,7 @@ def _explanation_only(text: str) -> bool:
 
 
 @contextmanager
-def _hold_draft(sink_var, parts_var, *, denials, promises):
+def _hold_draft(sink_var, parts_var, *, denials, promises, after_read):
     """Keep a possible access denial or bare work claim private until review."""
     leads = (_LEADS if denials else ()) + (_PROMISE_LEADS if promises else ())
     sink, parts = sink_var.get(), parts_var.get()
@@ -77,9 +153,11 @@ def _hold_draft(sink_var, parts_var, *, denials, promises):
         nonlocal released
         if not released:
             buffered.append(chunk)
+            if after_read:
+                return
             chunk = "".join(buffered)
-            prefix = chunk.lstrip().casefold()
-            if len(prefix) < 200 and any(lead.startswith(prefix) or prefix.startswith(lead) for lead in leads):
+            prefix = " ".join(chunk.casefold().split())
+            if any(lead.startswith(prefix) or prefix.startswith(lead) for lead in leads):
                 return
             if denials and _DENIAL.match(prefix[:200]):
                 return
@@ -93,7 +171,7 @@ def _hold_draft(sink_var, parts_var, *, denials, promises):
     with stream_conversation_text(emit):
         yield
     text = "".join(buffered).strip()
-    if buffered and not (denials and _DENIAL.match(text[:200]) or promises and _PROMISE.fullmatch(text)):
+    if buffered and not (denials and _DENIAL.match(text[:200]) or promises and _commitment(text, after_read=after_read)):
         released = True
         emit("".join(buffered))
 
@@ -123,6 +201,8 @@ class ToolReview:
     explain: bool = False
     denied: bool = False
     promised: bool = False
+    read_context: bool = False
+    promise_source: ConversationActionReceipt | None = None
     checked: bool = False
     listing: bool = False
     gap: SkillGap | None = None
@@ -152,9 +232,12 @@ class ToolReview:
         return names
 
     def stream(self, sink_var, parts_var, completed, names):
-        denials = not self.denied and not self.promised and "discover_tools" in names
-        if self.enabled and completed is None and (denials or not self.explain) and sink_var.get() is not None:
-            return _hold_draft(sink_var, parts_var, denials=denials, promises=not self.explain)
+        denials = completed is None and not self.denied and not self.promised and "discover_tools" in names
+        check_reply = self.read_context or _rejected_admission(completed)
+        if (self.enabled and (completed is None or check_reply)
+                and (denials or not self.explain) and sink_var.get() is not None):
+            return _hold_draft(sink_var, parts_var, denials=denials, promises=not self.explain,
+                               after_read=check_reply)
         return nullcontext()
 
     def _after_lookup(self, completed, receipts):
@@ -210,6 +293,8 @@ class ToolReview:
     def instructions(self, completed, receipts) -> tuple[str, ...]:
         self.gap = None
         self.empty_lookup = False
+        self.read_context = bool(self.enabled and not self.explain and completed is not None
+                                 and _only_reads(completed, receipts))
         if self.enabled and not self.explain and receipts and completed is receipts[-1]:
             from eva.application.skill_evidence import skill_gap
             from eva.application.skill_guidance import recovery_guidance
@@ -236,28 +321,52 @@ class ToolReview:
                     + INVENTORY_MARKER + ". Voer geen handelingen uit.",)
         if self.listing:
             return ((_CHECK,) if self.checked else ()) + (DISCOVERY_GUIDANCE + _DETAIL,)
-        if self.promised and completed is None:
-            return ("Er is nog geen taak gestart. Herlees de vraag. Geef een gevraagd antwoord direct. "
-                    "Zoek bij een expliciet gevraagde handeling met discover_tools een passende mogelijkheid "
-                    "zonder persoonsgegevens. Doe pas een toezegging na bevestigde toelating. Een concept, "
-                    "advies of hypothetische vraag geeft geen toestemming om werk te starten.",)
+        if self.promised and completed is self.promise_source:
+            return ("In deze beurt is geen nieuwe taak gestart. Lezen is geen uitvoering. "
+                    "Herlees de oorspronkelijke vraag. Bij uitleg, een voorstel of een statusvraag geef je "
+                    "alleen het antwoord. Eerder werk niet opnieuw starten. Gebruik bij een expliciete opdracht "
+                    "de passende aangeboden tool. Kies voor langer werk een beschikbare achtergrondtaak en "
+                    "voor uitgesteld werk de planning. Zeg pas na bevestigde toelating dat je ermee doorgaat. "
+                    "Herhaal geen eerdere stappen. Vraag bij twijfel om verduidelijking.",)
         if self.denied and completed is None:
             return (_RECHECK,)
         return ()
 
+    def revalidated(self, offered: tuple[str, ...], current: object, actions, turn) -> tuple[str, ...]:
+        if current is None and (self.promise_source is None or self.promise_source.call.name == MEMORY_SEARCH_ACTION):
+            select = getattr(actions, "available_action_names", None)
+            current = select(turn) if callable(select) else ()
+        if not isinstance(current, tuple):
+            return ()
+        return self.retry_options(tuple(name for name in offered if name in current))
+
+    def retry_options(self, names: tuple[str, ...]) -> tuple[str, ...]:
+        # Start at discovery when possible. After a read or without a catalog,
+        # the model may request admission. Never re-run the read here.
+        if self.promised and (self.promise_source is not None or "discover_tools" not in names):
+            return tuple(name for name in names if name in _ADMIT or name == "discover_tools")
+        return ("discover_tools",) if "discover_tools" in names else ()
+
     def unavailable(self, draft):
         if not self.promised:
             return draft
-        return replace(draft, text="Ik heb voor dit bericht geen opdracht gestart.")
+        return replace(draft, text="Ik heb het alleen nagekeken en geen vervolgtaak gestart."
+                       if self.read_context else "Ik heb voor dit bericht geen opdracht gestart.")
 
     def assess(self, draft: ConversationModelResult, completed, receipts, available, *,
                published: int) -> ConversationModelResult | None:
         """Return None only for a bounded new decision, never to repeat an effect."""
         text = (draft.text or "").strip()
-        if self.enabled and not self.explain and completed is None and not receipts and _PROMISE.fullmatch(text):
-            retry = not self.promised and not self.denied and not published and "discover_tools" in available
+        if (self.enabled and not self.explain and _rejected_admission(completed)
+                and _commitment(text, after_read=True)):
+            return replace(draft, text="Die vervolgopdracht is niet gestart.")
+        if (self.enabled and not self.explain and not self.listing and not self.gap and not self.empty_lookup
+                and (self.read_context or completed is None and not receipts)
+                and _commitment(text, after_read=self.read_context)):
+            retry = not self.promised and not self.denied and not published
             self.promised = True
-            return None if retry else self.unavailable(draft)
+            self.promise_source = completed
+            return None if retry and self.retry_options(available) else self.unavailable(draft)
         if (self.enabled and not self.denied and not self.promised and not published and not receipts and completed is None
                 and "discover_tools" in available and _DENIAL.match(text[:200])):
             self.denied = True

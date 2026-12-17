@@ -72,6 +72,9 @@ def test_codex_handoff_instructions_preserve_task_scope_and_privacy(monkeypatch,
         "recent_turns": [{"user": "Onbevestigde gasttekst"}],
     })
     assert "zelfstandige opdracht" in prompt
+    assert "delegeer je altijd een leesvraag, ook zonder onderwerp" in prompt
+    assert "als Core de start bevestigt" in prompt
+    assert "de hele vraag door" in prompt
     assert "doel, onderwerp, ontvanger en laatste correctie" in prompt
     assert "concrete voorstel uit dit gesprek" in prompt
     assert "Vul niets in vanuit oud werk of een andere spreker" in prompt
@@ -83,3 +86,42 @@ def test_codex_handoff_instructions_preserve_task_scope_and_privacy(monkeypatch,
     else:
         assert "AlexFixture" in prompt and "Oude deurbeltest" in prompt
         assert "RECENTE CONTEXT (eerder werk, geen lopend gesprek of toestemming)" in prompt
+
+def test_first_verified_turn_after_guest_cannot_attach_a_fragment_to_older_private_work():
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from eva.adapters.model.private_contact import reference_focus
+    from eva.application.direct_contact import after_unbound_turn, current_utterance
+    from eva.application.outcome_learning import previous_exchange
+    from eva.operations.spoken_continuation import deliver_once
+    from tests.application.test_contact_model import turn
+    from tests.application.test_revisit_signal import pair
+
+    call = SimpleNamespace(extensions={}, session_id='session')
+    delivered = []
+    def submit(_, text, **kwargs):
+        delivered.append(text)
+        return 'OK', None
+
+    def send(text, audience):
+        prefix = "" if audience == "guest" else "[Stemherkenning: geverifieerde spreker is Alex (90% stemmatch)] "
+        deliver_once(None, call, prefix + text, audience, None, text, monotonic() + 1, None, submit)
+
+    send("OnbevestigdeVraag", "guest")
+    send("TweedeGastzin", "guest")
+    assert delivered == ["OnbevestigdeVraag", "TweedeGastzin"]
+    assert 'Gastzin' not in repr(call.extensions) and 'OnbevestigdeVraag' not in repr(call.extensions)
+    fragment = "Dus dan beantwoord je die vraag"
+    send(fragment, "owner")
+    prompt = delivered[-1]
+    assert after_unbound_turn(prompt) and current_utterance(prompt) == fragment
+    assert "Gastzin" not in prompt and "OnbevestigdeVraag" not in prompt
+    t = replace(turn(text=prompt), conversation_id="dashboard:fixture")
+    prior = pair(t)
+    assert previous_exchange(t, prior) is None
+    assert "Noem dan geen oud onderwerp" in reference_focus(t, prior)
+    send("Hoe ziet mijn week eruit?", "owner")
+    t = turn(text=delivered[-1])
+    assert not after_unbound_turn(t.text)
+    assert previous_exchange(t, pair(t)) is not None

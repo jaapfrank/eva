@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import re
 
-from eva.application.direct_contact import _SPEAKER
+from eva.application.direct_contact import _SPEAKER, after_unbound_turn
 from eva.application.guest_conversation import guest_turn
 from eva.contracts.canonical_json import canonical_sha256
 
@@ -46,7 +46,7 @@ def previous_exchange(turn, recent):
     The journal checks tenant, person, channel and erasure. API-supplied context
     has no journal digest. Never look past a newer question or an unbound reply.
     """
-    if (not recent or guest_turn(turn) or turn.audience.kind != "private_person"
+    if (not recent or guest_turn(turn) or after_unbound_turn(turn.text) or turn.audience.kind != "private_person"
             or turn.audience.principal_id != turn.principal_id
             or turn.project_id is not None or turn.observation_binding is not None
             or turn.reply_context is not None or turn.reply_context_sha256 is not None

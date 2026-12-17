@@ -20,7 +20,7 @@ from eva.application.cancellation import WorkInterrupted
 from eva.providers.home_effects import verify_changes
 from eva.providers import house_lights, learned_controls
 from eva.adapters.connectors.home_assistant_family_calendar import (
-    configured_family_calendar_entity, read_family_calendar,
+    calendar_dates, calendar_sort_key, configured_family_calendar_entity, read_calendar_batch, read_family_calendar,
 )
 from eva.adapters.connectors.home_assistant_rooms import (
     ROOM_STOP_WORDS as _STOP_WORDS,
@@ -57,7 +57,8 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
                 "enum": ["read_local_fact", "read_climate", "set_climate", "read_status", "read_presence", "read_family_calendar", "read_calendars", "control_lights", "activate_scene", "control_media", "list_or_toggle_automation"],
             },
             "target": {"type": ["string", "null"], "maxLength": 120},
-            "calendar_date": {"type": ["string", "null"], "maxLength": 10},
+            "calendar_date": {"type": ["string", "null"], "maxLength": 21,
+                              "description": "YYYY-MM-DD. For read_calendars: YYYY-MM-DD/YYYY-MM-DD, 1–31 days inclusive."},
             "calendar_limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 15},
             "domain": {"type": ["string", "null"], "maxLength": 32},
             "state": {"type": ["string", "null"], "enum": ["on", "off", "toggle", None]},
@@ -300,8 +301,10 @@ class SmartHomeFastActions:
         cal_guidance = (
             "De privé-eigenaar voor deze sessie is al door het systeem geverifieerd en gemachtigd. "
             "Gebruik read_calendars direct om alle gekoppelde Home Assistant-agenda's (persoonlijk, gezin, afval) "
-            "te lezen zodra om de agenda of afspraken wordt gevraagd (met optioneel target voor een specifieke agenda); "
-            "weiger NOOIT om een stemherkenningslabel of profielnaam wanneer deze tool beschikbaar is. "
+            "te lezen (target voor één agenda). Geef voor een periode calendar_date=YYYY-MM-DD/YYYY-MM-DD "
+            "in lokale tijd, inclusief beide dagen. Gebruik voor een kalenderweek maandag t/m zondag. "
+            "Bij truncated=true is de lijst onvolledig. Kies zo nodig kleinere periodes zonder dubbel te tellen. "
+            "Dus weiger NOOIT om een stemherkenningslabel of profielnaam wanneer deze tool beschikbaar is. "
             if is_verified_owner
             else "Vermoed geen privéagenda bij een gedeelde kamer: "
             "kies read_family_calendar alleen voor de gedeelde gezinsagenda. "
@@ -323,7 +326,7 @@ class SmartHomeFastActions:
             "Gebruik geen actuele stand als voorspelling. Een expliciet genoemde andere "
             f"plaats hoort bij een publieke bron, niet bij het weer van thuis. {cal_guidance}"
             "Kies calendar_date als lokale YYYY-MM-DD wanneer om een kalenderdag "
-            "wordt gevraagd; laat leeg voor aankomende afspraken.",
+            "wordt gevraagd. Laat de datum alleen leeg bij aankomende afspraken zonder specifieke periode.",
         )
 
     def contact_reply_allowed(self, turn: Any, receipt: ConversationActionReceipt) -> bool:
@@ -566,34 +569,25 @@ class SmartHomeFastActions:
         if any(value is not None for key, value in args.items()
                if key not in {"operation", "calendar_date", "calendar_limit", "target"}):
             raise ConversationActionInputRejected(("operation", "calendar_date", "calendar_limit", "target"))
-        label = args.get("calendar_date")
-        limit = args.get("calendar_limit")
-        raw_target = args.get("target")
-        if (label is not None and (not isinstance(label, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", label))
-                or limit is not None and (type(limit) is not int or not 1 <= limit <= 15)
+        limit, raw_target = args.get("calendar_limit"), args.get("target")
+        if (limit is not None and (type(limit) is not int or not 1 <= limit <= 15)
                 or raw_target is not None and (not isinstance(raw_target, str) or len(raw_target) > 120)):
             raise ConversationActionInputRejected(("calendar_date", "calendar_limit", "target"))
+        zone = ZoneInfo(os.environ.get("EVA_CONVERSATION_TIMEZONE", "UTC"))
+        now = datetime.fromisoformat(turn.occurred_at.replace("Z", "+00:00")).astimezone(zone)
         try:
-            local_day = date.fromisoformat(label) if isinstance(label, str) else None
+            local_day, last_day = calendar_dates(args.get("calendar_date"), now.date())
         except ValueError:
             raise ConversationActionInputRejected(("calendar_date",)) from None
-        now = datetime.fromisoformat(turn.occurred_at.replace("Z", "+00:00")).astimezone(
-            ZoneInfo(os.environ.get("EVA_CONVERSATION_TIMEZONE", "UTC")))
-        if local_day is not None and abs((local_day - now.date()).days) > 31:
-            raise ConversationActionInputRejected(("calendar_date",))
+        period = ({"start_date": local_day.isoformat(), "end_date": last_day.isoformat(), "timezone": zone.key}
+                  if local_day and last_day else {"local_date": local_day.isoformat()} if local_day else {})
         raw_cals = self._ha_request("GET", "/api/calendars")
         if not isinstance(raw_cals, list):
-            inv_out: dict[str, Any] = {
-                "status": "unavailable",
-                "completeness": "unavailable",
-                "operation": "read_calendars",
-                "ok": False,
-                "reason": "invalid_calendar_list",
-                "sources_checked": [],
-                "sources_unavailable": [],
-                "events": [],
-            }
-            return ConversationActionReceipt(call, inv_out)
+            return ConversationActionReceipt(call, {
+                "status": "unavailable", "completeness": "unavailable", "operation": "read_calendars",
+                "ok": False, "reason": "invalid_calendar_list", "sources_checked": [],
+                "sources_unavailable": [], "events": [], **period,
+            })
         valid_cals: list[tuple[str, str]] = []
         for row in raw_cals:
             if not isinstance(row, dict):
@@ -613,12 +607,12 @@ class SmartHomeFastActions:
                     "completeness": "unavailable",
                     "operation": "read_calendars",
                     "ok": False,
-                    "reason": "ambiguous_target" if selected else "unknown_target",
+                    "reason": "ambiguous_target" if selected else "unknown_target", **period,
                     "sources_checked": [],
                     "sources_unavailable": [],
                     "events": [],
                 })
-        not_checked_count = max(0, len(selected) - 12)
+        not_checked_count = max(0, len(selected) - 12) + (0 if raw_needle else len(raw_cals) - len(valid_cals))
         assert self._ha is not None
         settings = self._ha
 
@@ -627,43 +621,34 @@ class SmartHomeFastActions:
                                              timeout=timeout, max_bytes=256 * 1024 + 1)
             return status, raw
 
-        eff_limit = (5 if local_day is None else 10) if limit is None else limit
-        per_cal_limit = min(5, eff_limit)
+        eff_limit = limit or (15 if last_day else 10 if local_day else 5)
         combined: list[dict[str, Any]] = []
         checked_names: list[str] = []
         failed_names: list[str] = []
         any_truncated = False
-        for eid, cname in selected[:12]:
-            res = read_family_calendar(request, entity_id=eid, now=now, days=14, local_day=local_day, limit=per_cal_limit)
+        def read(eid: str):
+            return read_family_calendar(request, entity_id=eid, now=now, local_day=local_day,
+                                        local_end_day=last_day, limit=eff_limit, overview=True)
+        for cname, res in read_calendar_batch(selected[:12], read):
+            any_truncated = any_truncated or bool(res.get("truncated"))
             if res.get("ok"):
                 checked_names.append(cname)
-                any_truncated = any_truncated or bool(res.get("truncated"))
                 for ev in res.get("events") or []:
                     combined.append({**ev, "calendar": cname})
             else:
                 failed_names.append(cname)
-        combined.sort(key=lambda item: (str(item.get("start_iso") or ""), str(item.get("summary") or "")))
+        combined.sort(key=lambda item: calendar_sort_key(item, zone))
         truncated = any_truncated or len(combined) > eff_limit
-        completeness = _completeness_level(len(checked_names), len(failed_names) + not_checked_count)
-        status = (
-            "verified"
-            if completeness == "complete"
-            else ("partial" if completeness == "partial" else "unavailable")
-        )
+        completeness = ("partial" if truncated else
+                        _completeness_level(len(checked_names), len(failed_names) + not_checked_count))
         output: dict[str, Any] = {
-            "status": status,
-            "completeness": completeness,
-            "operation": "read_calendars",
-            "ok": completeness == "complete",
-            "calendars_checked": checked_names,
-            "sources_checked": checked_names,
-            "sources_unavailable": failed_names,
-            "sources_not_checked_count": not_checked_count,
-            "events": combined[:eff_limit],
-            "truncated": truncated,
+            "status": "verified" if completeness == "complete" else completeness,
+            "completeness": completeness, "ok": completeness == "complete",
+            "operation": "read_calendars", "operation_kind": "read", **period,
+            "calendars_checked": checked_names, "sources_checked": checked_names,
+            "sources_unavailable": failed_names, "sources_not_checked_count": not_checked_count,
+            "events": combined[:eff_limit], "truncated": truncated,
         }
-        if local_day is not None:
-            output["local_date"] = local_day.isoformat()
         return ConversationActionReceipt(call, output)
 
     def _dispatch(self, call: Any, args: dict[str, Any], *, op: str, current=None) -> ConversationActionReceipt:

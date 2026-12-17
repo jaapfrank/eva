@@ -1555,13 +1555,12 @@ class LivingConversation:
                 if assessed is None:
                     checkpoint()
                     check_cancellation()
-                    if completed is None:
-                        select = getattr(self._actions, "available_action_names", None)
-                        current_tools = select(turn) if callable(select) else ()
-                        if not isinstance(current_tools, tuple) or "discover_tools" not in current_tools:
+                    if completed is None or (review.promised and review.promise_source is completed):
+                        current_tools = continuation_names(completed) if completed is not None and receipts else None
+                        available_names = review.revalidated(available_names, current_tools, self._actions, turn)
+                        if not available_names:
                             generated = review.unavailable(generated)
                             break
-                        available_names = ("discover_tools",)
                     else:
                         available_names = continuation_names(completed)
                     continue

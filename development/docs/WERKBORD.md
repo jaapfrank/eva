@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Meet bij #342 en #184 voltooiing en aflevering van een echte onderbroken opdracht. Toets bij #358 na een fotocorrectie de herkenning op een volgende gebeurtenis. Meet bij #72 het herstel van de lokale invoer in rust. Gebruik #339 en #340 voor heldere terugmeldingen en vervolgvragen.
+Volgende stap: Controleer bij #72 en #340 of de eerste volledige vraag via de knop én na het wekwoord aan de juiste persoon wordt gekoppeld. Meet bij #209 of de actuele bron volledig en snel antwoord geeft. Toets bij #342 en #184 voltooiing en aflevering na onderbreking en bij #358 de eerstvolgende herkenning na correctie.
 
 ## Voortgang
 

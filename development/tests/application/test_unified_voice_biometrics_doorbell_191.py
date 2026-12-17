@@ -408,7 +408,7 @@ def test_doorbell_reflex_home_visitor_resident_arrival_and_away_courier_shed_loo
     lcd_values = [c[2].get("value") for c in ha_calls if c[0] == "text" and c[1] == "set_value"]
     assert "PAKKET -> SCHUUR" in lcd_values
     assert lcd_values[-1] == "WELCOME"
-    assert any("Vervolg voordeur" in cap for _, cap in tg_photos)
+    assert any("nog een melding bij de voordeur" in cap and "niet zien of er iets ligt" in cap for _, cap in tg_photos)
 
     # 4. Verify `proactive-inbox.json` is 0o600 and exposed via ApplianceSetupService Stage poll & /wand snapshot
     from eva.operations.doorbell_tts_ring import read_wall_proactive_alerts

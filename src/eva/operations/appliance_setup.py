@@ -72,7 +72,7 @@ from eva.operations.character_examples import GROUNDING_RULE, build_example_resp
 from eva.operations.appliance_family_calendar_setup import home_assistant_connection_inputs, update_family_calendar_env
 from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon
 from eva.operations.voice_speaker_routing import (
-    bind_live_call_client, clear_live_speaker_match, prepare_shared_voice_core_turn,
+    begin_speaker_probe, bind_live_call_client, clear_live_speaker_match, finish_speaker_probe, prepare_shared_voice_core_turn,
     record_live_speaker_match, live_codex_reply, live_microphone_offer, start_async_speaker_probe,
 )
 from eva.adapters.connectors.home_assistant_family_calendar import FAMILY_CALENDAR_ENV, configured_family_calendar_entity
@@ -128,6 +128,19 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _URL_RE = re.compile(r"https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+")
 _DEVICE_CODE_RE = re.compile(r"\b[A-Z0-9]{4,5}-[A-Z0-9]{4,5}\b")
 _ALL_OPTIONAL_PROVIDER_IDS = ("telegram", "home_assistant", "agentmail")
+
+
+class _PendingVoiceMatch(dict[str, Any]):
+    """Only the live ordering gate may publish this result. Never retain the PCM."""
+    __slots__ = ("_fusion",)
+
+    def __init__(self, fusion, pcm):
+        super().__init__(fusion.speaker.match_pcm(pcm))
+        self._fusion = fusion
+        self["similarity_pct"] = max(0, min(100, round(int(self.get("similarity_ppm", 0)) / 10_000)))
+
+    def commit_presence(self) -> None:
+        self._fusion.apply_voice_match(self)
 
 
 class ApplianceSetupError(RuntimeError):
@@ -4643,29 +4656,16 @@ class ApplianceSetupService:
             return None, str(exc)
 
     def _observe_speaker_pcm_if_valid(self, audio_pcm_b64: str) -> dict[str, Any] | None:
-        raw_b64 = (audio_pcm_b64 or "").strip()
-        if not raw_b64:
-            return None
         try:
-            pcm_bytes = base64.b64decode(raw_b64, validate=True)
+            pcm = base64.b64decode((audio_pcm_b64 or "").strip(), validate=True)
+            if not 6400 <= len(pcm) <= 320_000 or len(pcm) % 2:
+                return None
+            if os.name == "nt":
+                return {"status": "unconfigured", "similarity_pct": 0}
+            from eva.application.holostage import HoloStageManager
+            return _PendingVoiceMatch(HoloStageManager(self._model_providers_dir()).biometrics, pcm)
         except Exception:
             return None
-        if len(pcm_bytes) < 6400 or len(pcm_bytes) > 320_000 or len(pcm_bytes) % 2 != 0:
-            return None
-        if os.name != "nt":
-            from eva.application.holostage import HoloStageManager
-
-            mgr = HoloStageManager(self._model_providers_dir())
-            try:
-                match = mgr.biometrics.observe_voice_pcm(pcm_bytes)
-                sim_ppm = int(match.get("similarity_ppm", 0))
-                return {
-                    **match,
-                    "similarity_pct": max(0, min(100, round(sim_ppm / 10_000))),
-                }
-            except Exception:
-                return None
-        return {"status": "unconfigured", "similarity_pct": 0}
 
     def enroll_living_voice(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Explicitly enroll 16 kHz mono s16le PCM voiceprint for an active household member."""
@@ -4693,41 +4693,39 @@ class ApplianceSetupService:
         if isinstance(inflight, threading.Event) and not inflight.wait(timeout=0.35):
             return None
         rec = getattr(self, "_latest_live_speaker_match", None)
-        if not isinstance(rec, tuple) or len(rec) != 2:
-            return None
-        ts_m, m_dict = rec
-        if (time.monotonic() - float(ts_m)) > max_age_s or not isinstance(m_dict, dict):
-            return None
-        if m_dict.get("status") not in {"household_voice_candidate", "unknown_voice"}:
+        if (not isinstance(rec, tuple) or len(rec) != 2 or time.monotonic() - float(rec[0]) > max_age_s
+                or not isinstance(rec[1], dict) or rec[1].get("status") not in {"household_voice_candidate", "unknown_voice"}):
             return None
         # A newer probe or result may have overtaken the one we waited for.
         current = getattr(self, "_voice_check_inflight", None)
         if ((current is not None and (current is not inflight or not current.is_set()))
+                or getattr(self, "_voice_latest_probe_start", 0.0) > getattr(self, "_latest_live_speaker_started_at", 0.0)
                 or rec is not getattr(self, "_latest_live_speaker_match", None)):
             return None
-        return dict(m_dict)
+        return dict(rec[1])
 
     def check_living_voice(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Test live speaker recognition against enrolled household voiceprints without mutating profiles."""
-        audio_pcm_b64 = str(payload.get("audio_pcm_b64") or "").strip()
-        if not audio_pcm_b64:
+        if not (audio_pcm_b64 := str(payload.get("audio_pcm_b64") or "").strip()):
             raise ApplianceSetupError("geen spraakopname ontvangen")
-        inflight_ev, started_at = threading.Event(), time.monotonic()
-        self._voice_check_inflight = inflight_ev
+        event, started_at = begin_speaker_probe(self)
         try:
             match = self._observe_speaker_pcm_if_valid(audio_pcm_b64)
             if match is None:
                 raise ApplianceSetupError("stemopname was te kort voor herkenning (spreek ~0,5–2 sec)")
-            record_live_speaker_match(self, match, started_at=started_at, client_id=payload.get("client_id"))
+            accepted = record_live_speaker_match(self, match, started_at=started_at, client_id=payload.get("client_id"))
         finally:
-            inflight_ev.set()
-            if getattr(self, "_voice_check_inflight", None) is inflight_ev:
-                self._voice_check_inflight = None
-        return {
-            "ok": True,
-            "match": match,
-            "stage": self.living_stage_snapshot(),
-        }
+            finish_speaker_probe(self, event)
+        monitor = payload.get("monitor_only") is True
+        if not accepted and match.get("status") in {"household_voice_candidate", "unknown_voice"}:
+            match = {"status": "superseded" if monitor else "unknown_voice"}
+        if monitor:
+            if match.get("status") == "household_voice_candidate" and self._stage_guest(
+                    {"channel": "Wandscherm", "speaker_match": match}):
+                match = {"status": "unknown_voice"}
+            keys = ("status", "member_id", "display_name", "similarity_pct")
+            return {"ok": True, "match": {k: match[k] for k in keys if k in match}}
+        return {"ok": True, "match": dict(match), "stage": self.living_stage_snapshot()}
 
     def set_onboarding_wizard_state(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         completed = bool(payload.get("completed", True))
@@ -6890,9 +6888,11 @@ class ApplianceSetupService:
                     audio_pcm_b64=audio_pcm_b64,
                 )
             else:
+                started = time.monotonic()
                 obs_sp = self._observe_speaker_pcm_if_valid(audio_pcm_b64)
                 if isinstance(obs_sp, dict) and obs_sp.get("status") in {"household_voice_candidate", "unknown_voice"}:
-                    speaker_match = obs_sp; self._latest_live_speaker_match = (time.monotonic(), dict(obs_sp))
+                    accepted = record_live_speaker_match(self, obs_sp, started_at=started)
+                    speaker_match = dict(obs_sp) if accepted else {"status": "unknown_voice"}
         if speaker_match is None:
             hint_sp = payload.get("speaker_match")
             active_members_by_id = {

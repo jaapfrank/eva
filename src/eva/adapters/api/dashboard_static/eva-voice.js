@@ -520,7 +520,7 @@
         const session = opts.session();
         if (session) {
           session.postWakeCap?.push(frame, rms, tailFloor);
-          session.speakerMon?.feed?.(frame, rms);
+          session.speakerMon?.feed?.(frame, rms, tailFloor);
           return true;
         }
         if (tap) { tap.push(frame, rms, tailFloor); return true; }
@@ -792,6 +792,14 @@
       let silenceFrames = 0;
       let noiseFloor = 0.006;
       let ambientSuppressFloor = 0;
+      // Only the wall shares the wake detector's room estimate. Keep this
+      // separate from the provider's stream and server-side identity check.
+      const wall = shared || cfg.wallMonitor === true;
+      let lowActive = Infinity;
+      const resetWindow = () => {
+        chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
+        lowActive = Infinity;
+      };
       let ambientSuppressUntilMs = 0;
       let burstPeakRms = 0;
       let hpPrev = 0;
@@ -819,26 +827,30 @@
           if (force && !paused && Date.now() - lastSentAt > 2200 && typeof cfg.onNoSample === 'function') {
             cfg.onNoSample();
           }
-          if (!force && silenceFrames >= 16) {
-            chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
-          }
+          if (!force && silenceFrames >= 16) resetWindow();
           return pendingPromise;
         }
         if (!force && Date.now() - lastSentAt < minIntervalMs) return pendingPromise;
+        // Don't submit a steady fan as speech when the room is quiet.
+        if (wall && burstPeakRms < 0.018 && burstPeakRms < lowActive * 1.35) {
+          if (silenceFrames >= 12 || totalSamples >= 28800) resetWindow();
+          return null;
+        }
         const b64 = pcm16ChunksToBase64(chunks, totalSamples);
         const sentPeakRms = burstPeakRms;
         const prevLastSentAt = lastSentAt;
-        chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
+        resetWindow();
         inFlight = true;
         lastSentAt = Date.now();
         const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
         activeAbort = ctrl;
+        const timer = wall && ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
         const reqPromise = fetch('/internal/v1/appliance/living/voice-check', {
           method: 'POST',
           credentials: 'same-origin',
           signal: ctrl ? ctrl.signal : undefined,
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ audio_pcm_b64: b64, client_id: cfg.clientId || '' })
+          body: JSON.stringify({ audio_pcm_b64: b64, client_id: cfg.clientId || '', ...(wall ? {monitor_only:true} : {}) })
         }).then(async (r) => {
           if (stopped) return;
           if (!r.ok) {
@@ -856,7 +868,7 @@
             // at this level (capped at 0.055 and auto-expiring after 4.5s — never latches onto speech!)
             // and restore lastSentAt so Pocket utterance-end diagnostics remain accurate.
             lastSentAt = prevLastSentAt;
-            if (sentPeakRms > 0) {
+            if (!wall && sentPeakRms > 0) {
               ambientSuppressFloor = Math.min(0.055, sentPeakRms * 1.15);
               ambientSuppressUntilMs = Date.now() + 4500;
             }
@@ -868,6 +880,7 @@
         }).catch(() => {
           if (!stopped && typeof cfg.onCheckError === 'function') cfg.onCheckError('check_failed', 0);
         }).finally(() => {
+          if (timer) clearTimeout(timer);
           if (activeAbort === ctrl) activeAbort = null;
           inFlight = false;
           if (pendingPromise === reqPromise) pendingPromise = null;
@@ -876,12 +889,16 @@
         return reqPromise;
       };
 
-      function observe(frame, gateRms, paused, allowCheck) {
+      function observe(frame, gateRms, paused, allowCheck, roomFloor) {
         if (!paused && allowCheck) {
           const suppress = Date.now() < ambientSuppressUntilMs ? ambientSuppressFloor : 0;
-          const threshold = Math.max(0.018, noiseFloor * 2.2, suppress);
+          const threshold = wall
+            ? Math.max(0.003, Math.min(0.016, roomFloor || noiseFloor * 2.2))
+            : Math.max(0.018, noiseFloor * 2.2, suppress);
+          if (wall && totalSamples >= 40000) resetWindow();
           if (gateRms > threshold) {
             activeFrames++;
+            lowActive = Math.min(lowActive, gateRms);
             silenceFrames = 0;
             if (gateRms > burstPeakRms) burstPeakRms = gateRms;
             if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
@@ -895,9 +912,7 @@
               if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
             }
           }
-        } else {
-          chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
-        }
+        } else resetWindow();
         if (!paused && allowCheck && totalSamples >= 14400 && (silenceFrames >= 12 || totalSamples >= 28800)) {
           flush(false);
         }
@@ -915,7 +930,7 @@
         const paused = typeof cfg.isPaused === 'function' && cfg.isPaused();
         const allowCheck = typeof cfg.shouldCheck !== 'function' || cfg.shouldCheck();
         if ((paused || !allowCheck) && !needPcmCb) {
-          chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
+          resetWindow();
           count = 0; sumSq = 0; hpSumSq = 0; hpPrev = 0; hpOut = 0; windowLeft = sourceRate; weighted = 0;
           return;
         }
@@ -956,8 +971,8 @@
         zeroGain.connect(ctx.destination);
       }
       return {
-        feed: shared ? (frame, rms) => {
-          if (!stopped) observe(frame, rms, Boolean(cfg.isPaused?.()), true);
+        feed: shared ? (frame, rms, roomFloor) => {
+          if (!stopped) observe(frame, rms, Boolean(cfg.isPaused?.()), true, roomFloor);
         } : null,
         flush(force) { return flush(force !== false); },
         getPendingPromise() { return pendingPromise; },

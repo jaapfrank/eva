@@ -7,11 +7,17 @@ if TYPE_CHECKING:
 
 
 # This prefix is presentation metadata, never a source of authority.
+UNBOUND_TURN = "[Vorige zin niet gekoppeld aan deze spreker] "
 _SPEAKER = re.compile(r"^\[Stemherkenning: geverifieerde spreker is [^\[\]\n]{1,120} \(\d{1,3}% stemmatch\)\]\s*")
 
 
 def current_utterance(text: str) -> str:
-    return _SPEAKER.sub("", text.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0].strip())
+    return _SPEAKER.sub("", text.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0].strip()).removeprefix(UNBOUND_TURN)
+
+
+def after_unbound_turn(text: str) -> bool:
+    """A negative hint about continuity only. Never an identity or permission."""
+    return _SPEAKER.sub("", text.strip()).startswith(UNBOUND_TURN)
 
 
 # A full utterance only. Assent, corrections, status and references to prior

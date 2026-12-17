@@ -231,6 +231,120 @@ def test_unresolved_speaker_check_on_second_turn_never_reuses_owner(service):
     service._try_core_conversation_turn.assert_called_with("Tweede vraag", audience_mode="guest")
 
 
+def test_second_turn_waits_for_current_verification_without_reusing_previous_identity(service, monkeypatch):
+    speaker(service)
+    call = start(service)
+    assert delegate(service, call, "Eerste vraag") == "Bevestigd."
+    event, stamp = routing.begin_speaker_probe(service)
+    worker, replies = first_wait(service, call, monkeypatch)
+    assert service._try_core_conversation_turn.call_count == 1
+    assert routing.record_live_speaker_match(service, {
+        "status": "household_voice_candidate", "member_id": "owner-test", "display_name": "Nieuw",
+    }, started_at=stamp, client_id="wall")
+    routing.finish_speaker_probe(service, event)
+    worker.join(2)
+    assert replies == ["Bevestigd."]
+    assert service._try_core_conversation_turn.call_count == 2
+    latest = service._try_core_conversation_turn.call_args
+    assert latest.kwargs == {"audience_mode": "owner"} and "Nieuw" in latest.args[0]
+
+
+def test_followup_after_missing_sample_gets_a_new_chance_without_replaying_guest_work(
+    service, monkeypatch, capsys,
+):
+    call = start(service, client="displayfixture")
+    with monkeypatch.context() as local:
+        local.setattr(routing, "_FIRST_SAMPLE_GRACE_S", 0)
+        assert delegate(service, call, "Synthetische eerste opdracht") == "Bevestigd."
+    logs = capsys.readouterr().out
+    assert "reason=no_sample" in logs
+    assert "Synthetische" not in logs and "displayfixture" not in logs
+    service._try_core_conversation_turn.assert_called_once_with("Synthetische eerste opdracht", audience_mode="guest")
+    worker, replies = first_wait(service, call, monkeypatch)
+    speaker(service, client="displayfixture")
+    worker.join(2)
+    assert replies == ["Bevestigd."]
+    calls = service._try_core_conversation_turn.call_args_list
+    assert len(calls) == 2 and calls[1].kwargs == {"audience_mode": "owner"}
+    assert "Synthetische" not in calls[1].args[0]
+
+
+def test_late_check_gets_its_own_budget_but_replacements_cannot_extend_it(service, monkeypatch):
+    from types import SimpleNamespace
+    call = start(service)
+    now = [1.0]
+    waits = []
+    def advance(timeout):
+        assert len(waits) < 7
+        waits.append(timeout)
+        now[0] += 0.3
+        service._voice_check_inflight = routing._SpeakerProbe()
+    monkeypatch.setattr(routing, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(routing._SPEAKER_CHANGED, "wait", advance)
+    assert routing._sample_unavailable(service, call.session_id) == "probe_timeout"
+    assert waits[:2] == pytest.approx([routing._FIRST_SAMPLE_GRACE_S, routing._FIRST_PROBE_WAIT_S])
+    assert len(waits) < 8
+
+
+def test_timed_out_verification_never_restores_the_prior_identity(service, monkeypatch, capsys):
+    speaker(service)
+    call = start(service)
+    event, _ = routing.begin_speaker_probe(service)
+    monkeypatch.setattr(routing, "_FIRST_PROBE_WAIT_S", 0)
+    monkeypatch.setattr(routing, "_FIRST_SAMPLE_GRACE_S", 0)
+    delegate(service, call, "Eerste")
+    assert "reason=probe_timeout" in capsys.readouterr().out
+    routing.finish_speaker_probe(service, event)
+    delegate(service, call, "Tweede")
+    assert [c.kwargs for c in service._try_core_conversation_turn.call_args_list] == [
+        {"audience_mode": "guest"}, {"audience_mode": "guest"}]
+    speaker(service)
+    delegate(service, call, "Derde")
+    assert service._try_core_conversation_turn.call_args.kwargs == {"audience_mode": "owner"}
+
+
+def test_inconclusive_check_finished_before_dispatch_blocks_old_speaker_and_snapshot(
+    service, monkeypatch, capsys,
+):
+    speaker(service)
+    call = start(service)
+    old, older = routing.begin_speaker_probe(service)
+    latest, _ = routing.begin_speaker_probe(service)
+    routing.finish_speaker_probe(service, latest)  # No speech, not a match.
+    assert not routing.record_live_speaker_match(
+        service, {"status": "unknown_voice"}, client_id="wall", started_at=older,
+    )
+    routing.finish_speaker_probe(service, old)
+    assert routing.voice_session_snapshot(service, {}, "wall")["household"]["guest_mode_active"]
+    monkeypatch.setattr(routing, "_FIRST_SAMPLE_GRACE_S", 0)
+    delegate(service, call)
+    assert service._try_core_conversation_turn.call_args.kwargs == {"audience_mode": "guest"}
+    assert "reason=probe_no_result" in capsys.readouterr().out
+
+
+def test_only_current_probe_can_commit_presence_and_failure_clears_previous_access(service, monkeypatch):
+    class Presence(dict):
+        commit_presence = Mock()
+    speaker(service)
+    call = start(service)
+    old, older = routing.begin_speaker_probe(service)
+    new, newer = routing.begin_speaker_probe(service)
+    sample = Presence(status="household_voice_candidate", member_id="owner-test")
+    assert not routing.record_live_speaker_match(service, sample, client_id="wall", started_at=older)
+    sample.commit_presence.assert_not_called()
+    routing.finish_speaker_probe(service, old)
+    assert service._voice_check_inflight is new
+    sample.commit_presence.side_effect = RuntimeError("private detail")
+    assert not routing.record_live_speaker_match(service, sample, client_id="wall", started_at=newer)
+    sample.commit_presence.assert_called_once_with()
+    routing.finish_speaker_probe(service, new)
+    assert not routing.record_live_speaker_match(service, sample, client_id="wall", started_at=older)
+    sample.commit_presence.assert_called_once()
+    monkeypatch.setattr(routing, "_FIRST_SAMPLE_GRACE_S", 0)
+    delegate(service, call)
+    assert service._try_core_conversation_turn.call_args.kwargs == {"audience_mode": "guest"}
+
+
 def test_speaker_check_pending_when_private_answer_arrives_blocks_playback(service):
     speaker(service)
     call = start(service)

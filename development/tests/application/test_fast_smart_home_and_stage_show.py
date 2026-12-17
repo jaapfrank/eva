@@ -977,6 +977,9 @@ def test_foreground_timing_distinguishes_slow_source_from_model_without_content(
 
     records = []
     requests = []
+    # This fixture measures two model phases. The deployment's learned-control
+    # shortcut deliberately returns the first verified reading without phase two.
+    monkeypatch.delenv("EVA_MODEL_PROVIDER_DIRECTORY", raising=False)
     question = _private_turn("Wat is de temperatuur in de proefruimte?")
     model_receipts = []
     secret = "sensitive-fixture-not-for-journal"

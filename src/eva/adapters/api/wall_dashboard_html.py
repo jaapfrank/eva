@@ -1992,10 +1992,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     };
     if (window.createEvaLiveSpeakerMonitor) {
       sess.speakerMon = window.createEvaLiveSpeakerMonitor(sharedWake ? wakeStream : stream, {
-        sharedFrames: displayCall && sharedWake,
+        sharedFrames: displayCall && sharedWake, wallMonitor: displayCall,
         hasPcmConsumer: () => !sharedWake && Boolean(sess.postWakeCap),
         onPcm16Chunk: (frame, rms) => sess.postWakeCap?.push(frame, rms),
-        ctx: sharedWake ? wakeCtx : null, clientId: wallClientId, cloneTrack: !sharedWake, isPaused: () => wallLiveSession !== sess || sess.postWakeCap?.localWake || evaSpeaking || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
+        ctx: sharedWake ? wakeCtx : null, clientId: wallClientId, cloneTrack: !sharedWake, isPaused: () => wallLiveSession !== sess || (evaSpeaking && !(displayCall && sess.userSpeaking)) || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
         onMatch: (sp) => {
           if (wallLiveSession !== sess || !sp) return;
           const safeNm = String(sp.display_name || '').replace(/[^\\p{L}\\p{N}\\s_-]/gu, '').replace(/\\s+/g, ' ').trim().slice(0, 40);
@@ -2193,6 +2193,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             sess.evaBuf = '';
             $('eva-voice-status').textContent = '🟢 Eva hoort je…';
           } else if (role === 'assistant') {
+            if (displayCall) sess.speakerMon?.flush?.();
             sess.earlyReply ||= !sess.sawUserTurn; sess.userSpeaking = false;
             sess.awaitingAssistantReply = false;
             sess.inFlightAssistantTurn = true;
@@ -2223,11 +2224,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           return;
         }
         if (t === 'delegation.created') {
-          sess.hadDelegation = true;
-          sess.delegationRunning = true;
+          if (displayCall) sess.speakerMon?.flush?.();
+          sess.hadDelegation = sess.delegationRunning = true;
           sess.awaitingAssistantReply = true;
-          sess.awaitingReplySinceMs = Date.now();
-          sess.delegationStartedAtMs = Date.now();
+          sess.awaitingReplySinceMs = sess.delegationStartedAtMs = Date.now();
           touchWallLiveActivity();
           $('eva-voice-status').textContent = '⏳ Eva zoekt het uit…';
           if (sess.delegationPoller) clearTimeout(sess.delegationPoller);

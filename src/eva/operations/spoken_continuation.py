@@ -21,6 +21,7 @@ class _Chain:
 
 
 _CHANGED = threading.Condition()
+_UNBOUND = object()
 DISCONNECTED = ContextVar[threading.Event | None]("spoken_request_closed", default=None)
 
 
@@ -46,6 +47,22 @@ def deliver_once(service, call, prompt, audience, member, heard, deadline, verif
             return None, "timeout"
         return submit(service, text, audience_mode=audience, member_id=member,
                       session_id=call.session_id, utterance=heard, wait_seconds=remaining)
+
+    # Keep one bit on this call only. Never copy a guest utterance into
+    # someone's private journal or treat a later match as retrospective consent.
+    extensions = getattr(call, "extensions", None)
+    if isinstance(extensions, dict):
+        with _CHANGED:
+            if audience == "guest":
+                extensions[_UNBOUND] = True
+            elif audience in {"owner", "household_member"} and extensions.pop(_UNBOUND, False):
+                from eva.application.direct_contact import UNBOUND_TURN
+                if heard and prompt.startswith("[Stemherkenning:") and prompt.endswith(heard):
+                    prompt = prompt[:-len(heard)] + UNBOUND_TURN + heard
+                    if len(prompt.encode("utf-8")) > 4096:
+                        prompt = UNBOUND_TURN + heard
+                        if len(prompt.encode("utf-8")) > 4096:
+                            return None, "message_too_long"
 
     if (audience not in {"owner", "household_member"} or (audience != "owner" and not member)
             or not heard or not prompt.endswith(heard) or len(heard) < 48 or len(heard.split()) < 7):
