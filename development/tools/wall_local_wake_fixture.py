@@ -45,7 +45,9 @@ def _opening_fit(expected: bytes, received: bytes) -> float:
 
 _DISPLAY = r"""
 window.EvaDisplayNative = { getAppVersion: () => '2.3.1' };
-const fixtureCtx = new AudioContext({sampleRate:48000});
+// The generated microphone must run independently of a headless host's
+// hardware-output clock. Keep its 48 kHz rate distinct from the capture graph.
+const fixtureCtx = new AudioContext({sampleRate:48000, sinkId:{type:'none'}});
 const output = fixtureCtx.createMediaStreamDestination();
 navigator.mediaDevices.getUserMedia = async () => {
     fake.mics++;
@@ -95,6 +97,7 @@ const start = AudioBufferSourceNode.prototype.start;
 fake.sent = [];
 AudioBufferSourceNode.prototype.start = function(...args) {
     if (this.context !== fixtureCtx && this.buffer?.sampleRate === 16000) {
+        fake.graph = [fixtureCtx.sampleRate, this.context.sampleRate, this.buffer.sampleRate];
         const samples = Int16Array.from(this.buffer.getChannelData(0), v => v * 32768);
         for (let i=0; i<samples.length; i+=4096)
             fake.sent.push(String.fromCharCode(...new Uint8Array(samples.slice(i,i+4096).buffer)));
@@ -331,6 +334,7 @@ def _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors, *, tap=False, co
     page.wait_for_timeout(450)
     opening = base64.b64decode(page.evaluate("fake.drain()"), validate=True)
     sent = base64.b64decode(page.evaluate("btoa(fake.sent.join(''))"), validate=True)
+    print("Source, capture and replay rates", page.evaluate("fake.graph"), flush=True)
     sender_fit = _opening_fit(pcm, sent)
     assert sender_fit >= 0.9, ("Opening lost before RTP", sender_fit)
     print("Sender fit", round(sender_fit, 3), "peer delay", delay, flush=True)
