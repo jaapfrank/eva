@@ -1858,10 +1858,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   function noteWallSpokenTurnActivity() {
+    const id = wallLiveSession?.sessionId;
+    wallLiveSession?.speakerMon?.finishTurn?.();
     fetch('/internal/v1/appliance/living/memory-sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: '{}'
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...(id ? {'X-Eva-End-Speaker-Turn':id} : {}) }, body: '{}'
     }).catch(() => {});
   }
 
@@ -1994,24 +1994,24 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         hasPcmConsumer: () => !sharedWake && Boolean(sess.postWakeCap),
         onPcm16Chunk: (frame, rms) => sess.postWakeCap?.push(frame, rms),
         ctx: sharedWake ? wakeCtx : null, clientId: wallClientId, cloneTrack: !sharedWake, isPaused: () => wallLiveSession !== sess || (evaSpeaking && !(displayCall && sess.userSpeaking)) || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
+        onChecking() { this.onMatch({status:'checking'}); },
+        onUnverified() { this.onMatch({status:'unverified'}); },
+        onCheckError() { this.onUnverified(); },
         onMatch: (sp) => {
           if (wallLiveSession !== sess || !sp) return;
           const safeNm = String(sp.display_name || '').replace(/[^\\p{L}\\p{N}\\s_-]/gu, '').replace(/\\s+/g, ' ').trim().slice(0, 40);
-          const spKey = `${sp.status || ''}:${sp.member_id || safeNm}`;
           const spPill = $('eva-speaker-pill');
-          if (sp.status === 'household_voice_candidate' && safeNm) {
-            if (spPill) { spPill.hidden = false; spPill.textContent = `🎙️ ${safeNm} (${sp.similarity_pct || 0}%)`; }
-            if (sess.lastSpeakerKey !== spKey && window.evaSendSpeakerContextNote) {
-              sess.lastSpeakerKey = spKey;
-              window.evaSendSpeakerContextNote(dc, sess.protocol, `[Lokale stemherkenning op deze uitspraak: de huidige spreker is ${safeNm} (${sp.similarity_pct || 0}% match). Spreek ${safeNm} persoonlijk aan.]`);
-            }
-          } else if (sp.status === 'unknown_voice') {
-            if (spPill) { spPill.hidden = false; spPill.textContent = '🛡️ Onbekende stem'; }
-            if (sess.lastSpeakerKey !== spKey && window.evaSendSpeakerContextNote) {
-              sess.lastSpeakerKey = spKey;
-              window.evaSendSpeakerContextNote(dc, sess.protocol, '[Lokale stemherkenning: huidige spreker is niet herkend als gezinslid — behandel deze uitspraak als gast zonder privégegevens.]');
-            }
+          const known = sp.status === 'household_voice_candidate' && safeNm;
+          if (spPill) {
+            spPill.hidden = !known && sp.status !== 'unknown_voice';
+            spPill.textContent = spPill.hidden ? '' : '🛡️ Onbekende stem';
+            if (known) spPill.textContent = `🎙️ ${safeNm} (${sp.similarity_pct || 0}%)`;
           }
+          const key = known ? `member:${sp.member_id || safeNm}` : 'unverified';
+          const note = known ? `[Lokale stemherkenning op deze uitspraak: ${safeNm}. Alleen de server controleert toegang.]`
+            : '[Spreker nu niet bevestigd. Laat eerdere namen los. Geef nieuwe verzoeken gewoon door voor controle.]';
+          if (key !== sess.lastSpeakerKey && (known || sess.lastSpeakerKey)
+              && window.evaSendSpeakerContextNote?.(dc, sess.protocol, note)) sess.lastSpeakerKey = key;
           if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.pushState();
         }
       });
@@ -2168,7 +2168,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       let ev;
       try { ev = JSON.parse(msgEv.data); } catch (_e) { return; }
       const t = ev.type || '';
-      if (window.evaStaleReply?.(sess, ev)) return;
+      if (window.evaStaleReply?.(sess, ev, noteWallSpokenTurnActivity)) return;
       if (t === 'input_transcript.added' && !String(ev.transcript || ev.delta || ev.text || '').trim()) return;
       if (t.startsWith('output_audio_buffer.')) { sess.playing = t === 'output_audio_buffer.started'; touchWallLiveActivity(); }
       if (t === 'input_audio_buffer.speech_started' || t === 'input_transcript.added' ||
@@ -2265,7 +2265,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             const finalEva = String((ev.turn && ev.turn.transcript) || sess.evaBuf || '').trim();
             if (finalEva) showEvaReply(finalEva);
             if (!sess.userSpeaking) window.evaFinishExchange?.(sess, sess.userBuf, finalEva);
-            if (sess.userBuf || finalEva) noteWallSpokenTurnActivity();
+            if (!sess.userSpeaking) noteWallSpokenTurnActivity();
             if (!sess.userSpeaking) sess.userBuf = '';
             setTimeout(() => {
               if (wallLiveSession === sess && !sess.inFlightAssistantTurn) {

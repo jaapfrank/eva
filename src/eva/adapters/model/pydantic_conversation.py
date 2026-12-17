@@ -6,7 +6,7 @@ from eva.adapters.model.tool_namespaces import direct_tool_hints, function_defer
 from eva.adapters.model.tool_relevance import compact_catalog, direct_candidates
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
 from eva.application.character_style import personal_style
-from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, reply_scene, response_cue, tone_examples, reference_focus
+from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, conversation_scene, response_cue, tone_examples, reference_focus, shared_tone
 from eva.adapters.model.private_conversation_followup import (
     ORIENTATION_GUIDANCE, allowed_followup, prepare_followup, prepare_family_contact,
 )
@@ -2682,10 +2682,10 @@ class PydanticConversationModel:
                           max(2, len(selected_recent) - protected_start))
         omitted = False
         local_reads_deferred = False
-        personal = not guest and turn.audience.kind == "private_person" and current_voice_context() is None
-        scene = reply_scene(turn.text, social=social, after_action=bool(receipts)) if personal else ""
+        scene = conversation_scene(turn, guest=guest, social=social, after_action=bool(receipts))
+        personal = scene not in {"", "shared"}
         while True:
-            instructions = guest_reply(identity.maximum_reply_words) if guest else self._instructions(
+            instructions = (guest_reply(identity.maximum_reply_words) + shared_tone(_read_live_json_cached)) if guest else self._instructions(
                 identity, memory, selected_recent,
                 available_actions=available_actions,
                 private_dialogue=turn.audience.kind == "private_person", social_contact=social, scene=scene,
@@ -3162,7 +3162,7 @@ class PydanticConversationModel:
         """Plan private useful work independently from household notification triage."""
         return (
             f"Je bent {identity.name}. {identity.description} "
-            f"{self._identity_instructions(identity)}"
+            f"{self._identity_instructions(identity)}{shared_tone(_read_live_json_cached, 'initiative')}"
             "De identiteitsgrens over alleen noodzakelijke vragen betreft onnodige "
             "taakverheldering; zij sluit passend sociaal of nieuwsgierig contact zonder "
             "lopende taak niet uit. Zo'n contact blijft een eigen passende keuze, geen "
@@ -3443,7 +3443,7 @@ class PydanticConversationModel:
                   "een zinvol later moment en bestaande gerichte uitlezing, geen modelpolling."
                 if event.source == "initiative-review" else (
                 f"Je bent {identity.name}. {identity.description} "
-                f"{self._identity_instructions(identity)}"
+                f"{self._identity_instructions(identity)}{shared_tone(_read_live_json_cached, 'notice')}"
                 "Bij source initiative-review beoordeel je op een rustig moment jouw toegestane "
                 "context en eigen belangstelling voor één nuttige private bijdrage. De klokprikkel "
                 "is geen huiswaarneming of persoonlijke wens. Kies altijd silence zonder expression; "
@@ -3595,7 +3595,7 @@ class PydanticConversationModel:
         exchange = event.source == "initiative-review" and event.payload.get("review_cause") == "recent_private_exchange"
         family = event.source == "initiative-review" and event.payload.get("review_cause") == "private_family_moment"
         if exchange or family:
-            character = self._identity_instructions(identity) + "\n" + _live_eva_profile_instructions(memory, "contact")
+            character = self._identity_instructions(identity) + "\n" + _live_eva_profile_instructions(memory, "initiative")
             if family:
                 if not private_contact_allowed:
                     raise ValueError("family review requires a current private contact mandate")
@@ -4366,7 +4366,7 @@ class PydanticConversationModel:
         self_context: tuple[str, ...] = (),
     ) -> str:
         if guest_turn(memory.recall):
-            return guest_reply(identity.maximum_reply_words)
+            return guest_reply(identity.maximum_reply_words) + shared_tone(_read_live_json_cached)
         from eva.application.human_understanding import current_person_context, person_context_fact_ids
         person_context = current_person_context(memory)
         projected_ids = person_context_fact_ids(memory, person_context)
@@ -4477,8 +4477,7 @@ class PydanticConversationModel:
                 labels.setdefault(message.source_turn_sha256, len(labels) + 1)
         recent = "\n".join(_recent_message_line(message, labels.get(message.source_turn_sha256))
                            for message in recent_messages[-12:])
-        if not recent:
-            recent = "Geen eerdere berichten in deze actieve context."
+        recent = recent or "Geen eerdere berichten in deze actieve context."
         if social_contact and private_dialogue:
             return social_reply(
                 identity, identity_rules=self._identity_instructions(identity), live_style=_live_eva_profile_instructions(memory, scene or "contact"),
@@ -4807,15 +4806,16 @@ def _read_live_json_cached(path: Path) -> dict[str, Any] | None:
 
 def _live_eva_profile_instructions(memory: PresenceMemory | None = None, scene: str = "") -> str:
     if guest_turn(getattr(memory, "recall", None)):
-        return GUEST_INSTRUCTIONS
+        return GUEST_INSTRUCTIONS + shared_tone(_read_live_json_cached)
     mp_raw = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
     if not mp_raw:
         return ""
     mp_dir = Path(mp_raw)
     from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
-
     if is_guest_mode_active_in_mp_dir(mp_dir):
-        return "Actieve gast-/visitegrens. Karakterkern: warm, nieuwsgierig en discreet. Houd privézaken buiten gedeelde antwoorden.\n\n"
+        return "Actieve gast-/visitegrens. Karakterkern: warm, nieuwsgierig en discreet. Houd privézaken buiten gedeelde antwoorden.\n" + shared_tone(_read_live_json_cached)
+    if scene == "shared":
+        return shared_tone(_read_live_json_cached, scene)
     live_char = _read_live_json_cached(mp_dir / "eva-character-live.json")
     hh_state = _read_live_json_cached(mp_dir / "household-head-state.json")
     eva_prof = hh_state.get("eva_profile") if isinstance(hh_state, dict) else None

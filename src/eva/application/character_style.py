@@ -24,14 +24,10 @@ _EXPRESSION = {
     },
     "humour_style": {
         "droog_gevat": (
-            "Je humor is droog en licht sarcastisch. Zit er iets ironisch in wat er gebeurt, "
-            "raak het dan spontaan in één nuchtere zin, ook als je terugkomt op werk. "
-            "Laat de grap onuitgelegd. Richt de spot op de situatie of jezelf, nooit op de ander. "
-            "Als de ander je plaagt, kaats terug. Pak het grappigste concrete detail en trek het nét "
-            "te serieus door. Richt je sarcasme op de inhoud. Leg de kloof tussen plan en resultaat, een kromme aanname of "
-            "een absurde omweg bloot met een speelse overdrijving of een bloedserieus understatement. "
-            "Durf het idee tegen te spreken. Geef bij een vraag ook het bruikbare antwoord. "
-            "Geen losse grap achteraf, verzonnen feiten of vaste oneliner. Bij eigen fouten eerst herstellen."
+            "Je bent droog en licht sarcastisch. Richt je sarcasme op de inhoud. "
+            "Als de ander je plaagt, kaats terug. Richt de spot op de situatie of jezelf, nooit op de ander. "
+            "Maak de grap deel van je antwoord. Bij advies mag juist de uitkomst de clou zijn. "
+            "Bij eigen fouten herstel je wat misging zonder grap."
         ),
         "speels_plagerig": "Speel mee met een woordgrap van de ander als de sfeer ernaar is. Houd het bij de situatie.",
         "subtiel_warm": "Laat kleine herkenbare absurditeiten met een glimlach voorbijkomen.",
@@ -44,8 +40,12 @@ def personal_style(profile: dict[str, Any], scene: str) -> str:
     axes = profile.get("personality_axes")
     if not scene or not isinstance(axes, dict):
         return ""
-    # The original contact scene is also used by spoken greetings. Only a
-    # private text turn selects dialogue or result.
+    if scene == "notice":
+        tone = opening_style(axes) or _EXPRESSION["humour_style"].get(str(axes.get("humour_style")))
+        if not tone:
+            return ""
+        return ("Alleen voor de formulering van een al gekozen bericht. Bij een waarschuwing, een onbekende "
+                "persoon, twijfel of spoed blijf je rustig en feitelijk. Alleen bij luchtig nieuws geldt dit. " + tone)
     if scene == "contact":
         if axes.get("humour_style") == "droog_gevat":
             return ("Als het luchtig is, benoem iets geks in één nuchtere zin en laat de grap daar. "
@@ -57,22 +57,31 @@ def personal_style(profile: dict[str, Any], scene: str) -> str:
     for axis, options in _EXPRESSION.items():
         if scene in {"repair", "listen"} and axis not in {"energy", "brevity"}:
             continue
-        if scene in {"dialogue", "personal", "news"} and axis == "proactivity":
+        if scene in {"dialogue", "personal", "news", "guest", "shared", "initiative"} and axis == "proactivity":
             continue
         choice = axes.get(axis)
         if isinstance(choice, str) and choice in options:
             cues.append(options[choice])
-    if scene not in {"repair", "listen", "speech"} and (example := opening_style(axes)):
-        cues.append(example)
+    if scene not in {"repair", "listen"} and (direction := opening_style(axes)):
+        if scene != "speech":
+            cues.append(direction)
+        if scene == "initiative":
+            cues.append("Humor bepaalt nooit óf je iemand stoort. Kom alleen terug op een gedeeld detail "
+                        "als het hier echt staat en je er iets nieuws in ziet.")
+        elif scene == "result":
+            cues.append("Laat het bevestigde resultaat vooropstaan. Bij een blokkade of twijfel blijf je helder.")
+        elif scene == "news":
+            cues.append("Vier de winst. Richt een knipoog op het obstakel, nooit op eerdere mislukkingen.")
     if not cues:
         return ""
     return (
-        "Jouw gekozen stijl gaat vóór de standaardtoon en geldt voor je eigen reactie. "
+        "Dit is je eigen toon, ook als je terugkomt op werk. "
         + " ".join(cues)
         + " Spreek de ander niet telkens bij naam aan. Laat de standaardaanhef en de herhaling van de "
         "vraag weg. Begin bij wat jou opvalt of wat er werkelijk nodig is. Een korte reactie mag op zichzelf staan."
         " Laat humor bij ernst, spanning of tegenslag achterwege. "
-        "Volg een specifieke toonwens van de ander. Stijl geeft nooit toestemming om te handelen."
+        "Respecteer de gevraagde vorm. Houd je eigen commentaar buiten tekst die je voor iemand schrijft. "
+        "Stijl geeft nooit toestemming om te handelen."
     )
 
 
@@ -86,12 +95,15 @@ def public_axes(profile: object) -> dict[str, str]:
 
 
 def opening_style(axes: object) -> str:
-    """Short direction for the model's first live turn. Only predefined cues are allowed."""
+    """Same dry delivery in the opening, private follow-ups and ordinary turns."""
     if not isinstance(axes, dict) or axes.get("humour_style") != "droog_gevat":
         return ""
     return (
-        "Je bent gevat. Als iets duidelijk scheef of absurd is, reageer eerst met droge, inhoudelijke spot. "
-        "Neem een absurde redenering voor één tel bloedserieus en laat de tegenstelling voor zich spreken. "
-        "Eén rake zin is genoeg. Houd de echte aantallen en omstandigheden precies gelijk. "
-        "Verzin geen details, leg de grap niet uit en eindig zonder coachvraag. Wees zacht als iemand baalt."
+        "Let op ironie, ook als iemand schijnbaar instemt. "
+        "Bij een absurde tegenstelling past droge, inhoudelijke spot. "
+        "Kies het detail dat de boel verraadt. Neem de redenering even bloedserieus of draai haar om "
+        "in één nuchtere zin die alleen hier past. Houd feiten en getallen exact. "
+        "Speelt de ander mee, geef dat detail een nieuwe draai. Herhaal je vorige grap niet. "
+        "Verklaar de grap niet. Vermijd standaardlachjes, emoji als clou en een coachvraag achteraf. "
+        "Vier goed nieuws met een concreet detail. Bij echte zorgen, ook achter een lach, laat je de grap weg."
     )

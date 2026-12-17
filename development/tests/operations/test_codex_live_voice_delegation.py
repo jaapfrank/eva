@@ -384,3 +384,46 @@ def test_new_check_during_audience_lookup_closes_owner_route(service, monkeypatc
     monkeypatch.setattr(service, "_resolve_living_turn_audience", resolve)
     assert delegate(service, call, "Vraag") == "Bevestigd."
     service._try_core_conversation_turn.assert_called_with("Vraag", audience_mode="guest")
+
+
+def test_new_question_waits_for_monitor_even_before_its_request_arrives(service, monkeypatch):
+    speaker(service)
+    call = start(service)
+    assert delegate(service, call, "Eerste vraag") == "Bevestigd."
+    worker, replies = first_wait(service, call, monkeypatch)
+    assert service._try_core_conversation_turn.call_count == 1
+    speaker(service, display_name="Nieuw")
+    worker.join(2)
+    assert replies == ["Bevestigd."]
+    latest = service._try_core_conversation_turn.call_args
+    assert latest.kwargs == {"audience_mode": "owner"} and "Nieuw" in latest.args[0]
+    monkeypatch.setattr(routing, "_FIRST_SAMPLE_GRACE_S", 0)
+    delegate(service, call, "Volgende vraag zonder meting")
+    service._try_core_conversation_turn.assert_called_with("Volgende vraag zonder meting", audience_mode="guest")
+
+
+def test_answer_without_delegation_expires_even_an_unused_or_pending_match(service, monkeypatch):
+    speaker(service)
+    call = start(service)
+    stamp = monotonic()
+    routing.finish_speaker_turn(service, call.session_id)
+    routing.record_live_speaker_match(service, {
+        "status": "household_voice_candidate", "member_id": "owner-test", "display_name": "Test",
+    }, started_at=stamp, client_id="wall")
+    monkeypatch.setattr(routing, "_FIRST_SAMPLE_GRACE_S", 0)
+    delegate(service, call, "Nieuwe vraag")
+    service._try_core_conversation_turn.assert_called_once_with("Nieuwe vraag", audience_mode="guest")
+    speaker(service)
+    delegate(service, call, "Verse meting")
+    assert service._try_core_conversation_turn.call_args.kwargs == {"audience_mode": "owner"}
+
+
+def test_match_replaced_during_shield_lookup_does_not_change_request_owner(service, monkeypatch):
+    speaker(service)
+    call = start(service)
+    def replace_match():
+        speaker(service, display_name="Ander", member_id="owner-other")
+        return {}
+    monkeypatch.setattr(service, "_load_state", replace_match)
+    delegate(service, call, "Nieuwe vraag")
+    service._try_core_conversation_turn.assert_called_once_with("Nieuwe vraag", audience_mode="guest")

@@ -7,7 +7,7 @@ const { test } = require('node:test');
 const source = fs.readFileSync(path.resolve(__dirname,
   '../../../src/eva/adapters/api/dashboard_static/eva-voice.js'), 'utf8');
 
-function monitor(fetcher = async () => ({status:'no_speech'})) {
+function monitor(fetcher = async () => ({status:'no_speech'}), callbacks = {}) {
   const window = { AudioContext: function() {} }, requests = [], matches = [];
   let paused = false;
   vm.runInNewContext(source, {
@@ -22,7 +22,7 @@ function monitor(fetcher = async () => ({status:'no_speech'})) {
   });
   const session = { speakerMon: window.createEvaLiveSpeakerMonitor({}, {
     ctx: {sampleRate:16000}, clientId:'wall', sharedFrames:true,
-    isPaused: () => paused, onMatch: m => matches.push(m)
+    isPaused: () => paused, onMatch: m => matches.push(m), ...callbacks
   }) };
   const verifier = window.createEvaWakeVerifier({session: () => session});
   const frame = new Int16Array(320).fill(127);
@@ -76,4 +76,86 @@ test('playback clears old input and revoked probes cannot update a new session',
   release({status:'household_voice_candidate'});
   await a;
   assert.deepEqual(f.matches, []);
+});
+
+test('wall checks the phrase once, without an isolated final word after 1.8 seconds', async () => {
+  const f = monitor();
+  f.feed(135);
+  await f.mon.flush();
+  assert.deepEqual(f.requests.map(r => Buffer.from(r.audio_pcm_b64, 'base64').length), [135 * 640]);
+});
+
+test('long speech retains a bounded recent window and clears on playback', async () => {
+  const f = monitor();
+  f.feed(415);
+  await f.mon.flush();
+  assert.deepEqual(f.requests.map(r => Buffer.from(r.audio_pcm_b64, 'base64').length), [200 * 640]);
+  f.feed(110);
+  f.pause(true);
+  f.feed(1);
+  await f.mon.flush();
+  assert.equal(f.requests.length, 1);
+});
+
+test('discard an old label while verifying and after speech detection yields nothing', async () => {
+  let label = '', next = {status:'household_voice_candidate', display_name:'Test'};
+  const f = monitor(async () => next, {
+    onChecking: () => { label = ''; },
+    onMatch: match => { label = match.display_name; },
+    onUnverified: () => { label = 'unverified'; }
+  });
+  f.feed(60);
+  await f.mon.flush();
+  assert.equal(label, 'Test');
+  next = {status:'no_speech'};
+  f.feed(48);
+  const pending = f.mon.flush();
+  assert.equal(label, '');
+  await pending;
+  assert.equal(label, 'unverified');
+  f.mon.stop();
+});
+
+test('a follow-up supersedes an unfinished check and only its reply can label the wall', async () => {
+  const calls = [];
+  const f = monitor(signal => new Promise(resolve => calls.push({signal, resolve})));
+  f.feed(65);
+  const old = f.mon.flush();
+  assert.equal(f.mon.flush(), old);
+  f.feed(79);
+  const current = f.mon.flush();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].signal.aborted, true);
+  calls[1].resolve({status:'unknown_voice'});
+  await current;
+  calls[0].resolve({status:'household_voice_candidate'});
+  await old;
+  assert.deepEqual(f.matches, [{status:'unknown_voice'}]);
+});
+
+test('local reply retires an unused sample even when it finishes late', async () => {
+  let release;
+  const f = monitor(() => new Promise(resolve => { release = resolve; }));
+  f.feed(62);
+  const old = f.mon.flush();
+  f.mon.finishTurn();
+  release({status:'household_voice_candidate'});
+  await old;
+  assert.deepEqual(f.matches, []);
+});
+
+test('an interruption retires the previous speaker once even before a delayed assistant finish', () => {
+  const window = {};
+  vm.runInNewContext(source, {window});
+  for (const transcriptFirst of [true, false]) {
+    const sess = {};
+    let count = 0;
+    const event = ev => window.evaStaleReply(sess, ev, () => count++);
+    event({type:'turn.created', turn:{role:'assistant', id:'old'}});
+    if (transcriptFirst) event({type:'input_transcript.added', text:'Een vraag'});
+    assert.equal(count, transcriptFirst ? 1 : 0);
+    event({type:'turn.created', turn:{role:'user'}});
+    assert.equal(event({type:'turn.done', turn:{role:'assistant', id:'old'}}), true);
+    assert.equal(count, 1);
+  }
 });

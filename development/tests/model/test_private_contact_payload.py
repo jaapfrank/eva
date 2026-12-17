@@ -302,3 +302,34 @@ def test_voice_and_telegram_share_content_humour_without_private_context(tmp_pat
     (tmp_path / 'eva-character-style.json').write_text('{"humour_style":"subtiel_warm"}')
     assert "sarcasme op de inhoud" not in voice.build_codex_v3_eva_instructions({})
     assert "inhoudelijke spot" not in voice.build_codex_v3_dutch_initial_items({})[0]["text"]
+
+
+@pytest.mark.parametrize("channel", ["telegram:42", "dashboard:sandbox", "household:guest:1"])
+def test_irony_uses_the_same_detail_without_sharing_private_prose(tmp_path, monkeypatch, channel):
+    from eva.application.character_style import opening_style
+
+    _character(tmp_path, monkeypatch)
+    axes = {"humour_style": "droog_gevat", "energy": "Forbidden", "extra": "Forbidden"}
+    (tmp_path / "eva-character-style.json").write_text(json.dumps(axes))
+    model, _, requests, _ = _phase_transport_adapter(tmp_path, monkeypatch, [("final_answer", ("Kort.",))])
+    model.generate(replace(_turn(), conversation_id=channel, text="Moet ik dan een negende bord ophangen?"),
+                   _identity(), _partial(), ())
+    prompt = requests[0]["instructions"]
+    assert prompt.count(opening_style(axes)) == 1
+    assert "Houd feiten en getallen exact" in prompt and "Herhaal je vorige grap niet" in prompt
+    assert "buiten tekst die je voor iemand schrijft" in prompt
+    assert "Forbidden" not in prompt and "Vaste ochtendgrap" not in prompt
+    assert ("Houd ruimte voor twijfel" in prompt) == (channel != "household:guest:1")
+
+
+def test_shared_profile_never_reads_private_prose(tmp_path, monkeypatch):
+    from eva.adapters.model import pydantic_conversation as adapter
+
+    _character(tmp_path, monkeypatch)
+    def read(path):
+        assert path.name == "eva-character-style.json"
+        return {"humour_style": "droog_gevat", "energy": "UnsafeText"}
+
+    monkeypatch.setattr(adapter, "_read_live_json_cached", read)
+    prompt = adapter._live_eva_profile_instructions(_memory(), "shared")
+    assert "inhoudelijke spot" in prompt and "UnsafeText" not in prompt

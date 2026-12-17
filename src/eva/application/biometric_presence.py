@@ -68,20 +68,15 @@ MIN_DSP_PITCHED_FRAMES = 5
 MIN_DSP_VOICING_RATIO = 0.20
 
 
-def _has_enrolled_household_profiles_in_state(
+def _enrolled_household_spaces(
     state: dict[str, Any], allowed: dict[str, dict[str, Any]]
-) -> bool:
-    profiles = state.get("profiles") or {}
-    for mid, entry in profiles.items():
-        if mid not in allowed or not isinstance(entry, dict):
-            continue
-        spaces = entry.get("spaces") or {}
-        if any(
-            isinstance(sp, dict) and isinstance(sp.get("vector"), list) and len(sp["vector"]) > 0
-            for sp in spaces.values()
-        ):
-            return True
-    return False
+) -> set[str]:
+    return {
+        name for mid, entry in (state.get("profiles") or {}).items()
+        if mid in allowed and isinstance(entry, dict)
+        for name, sp in (entry.get("spaces") or {}).items()
+        if isinstance(sp, dict) and isinstance(sp.get("vector"), list) and sp["vector"]
+    }
 
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -734,8 +729,8 @@ class LocalSpeakerBiometrics:
         if not self.state_file.is_file():
             return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
         with self._locked():
-            enrolled_ready = _has_enrolled_household_profiles_in_state(self._read_unlocked(), allowed)
-        if not enrolled_ready:
+            spaces = _enrolled_household_spaces(self._read_unlocked(), allowed)
+        if not spaces:
             return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
 
         eval_pcm = bytes(pcm_bytes)
@@ -810,7 +805,9 @@ class LocalSpeakerBiometrics:
         try:
             from eva.operations.sherpa_speaker_bridge import extract_sherpa_speaker_embedding
 
-            sherpa_hit = extract_sherpa_speaker_embedding(eval_pcm, biometric_dir=self.directory)
+            # Only compute representations for which an active reference exists.
+            sherpa_hit = (extract_sherpa_speaker_embedding(eval_pcm, biometric_dir=self.directory)
+                          if any(name.startswith("sherpa") for name in spaces) else None)
         except Exception:
             sherpa_hit = None
         if sherpa_hit is not None:
@@ -821,7 +818,7 @@ class LocalSpeakerBiometrics:
                 if obs_f0 is not None:
                     s_res["f0_median_hz"] = round(obs_f0, 1)
                 return s_res
-        ecapa_vec = extract_ecapa192_onnx_if_available(eval_pcm)
+        ecapa_vec = extract_ecapa192_onnx_if_available(eval_pcm) if "ecapa192" in spaces else None
         if ecapa_vec is not None:
             ecapa_res = self._match_vector(ecapa_vec, space="ecapa192", now=ts, observed_f0_hz=obs_f0, require_f0=True)
             if ecapa_res.get("status") != "unconfigured":

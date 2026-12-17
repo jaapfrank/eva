@@ -862,9 +862,14 @@
       // Only the wall shares the wake detector's room estimate. Keep this
       // separate from the provider's stream and server-side identity check.
       const wall = shared || cfg.wallMonitor === true;
+      // Keep the latest continuous phrase intact until a speech boundary.
+      // Cutting every 1.8s left a word or just silence for the final identity check.
+      const windowSamples = wall ? 64000 : 40000;
+      const levels = [];
       let lowActive = Infinity;
       const resetWindow = () => {
         chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
+        levels.length = 0;
         lowActive = Infinity;
       };
       let ambientSuppressUntilMs = 0;
@@ -876,6 +881,7 @@
       let pendingPromise = null;
       let activeAbort = null;
       let lastSentAt = 0;
+      let labelExpiry = null;
       let windowLeft = sourceRate;
       let weighted = 0;
       let frame = new Int16Array(320);
@@ -887,22 +893,30 @@
         const paused = typeof cfg.isPaused === 'function' && cfg.isPaused();
         const allowCheck = typeof cfg.shouldCheck !== 'function' || cfg.shouldCheck();
         if (stopped || !allowCheck) return null;
-        if (inFlight) return pendingPromise;
+        if (inFlight && (!wall || !activeFrames)) return pendingPromise;
         const minSamples = force ? 6800 : 14400;
         const minActiveFrames = force ? 5 : 16;
         if (totalSamples < minSamples || activeFrames < minActiveFrames) {
+          if (wall && force && activeFrames >= minActiveFrames) {
+            activeAbort?.abort();
+            pendingPromise = null;
+            inFlight = false;
+            clearTimeout(labelExpiry);
+            cfg.onUnverified?.();
+          }
           if (force && !paused && Date.now() - lastSentAt > 2200 && typeof cfg.onNoSample === 'function') {
             cfg.onNoSample();
           }
           if (!force && silenceFrames >= 16) resetWindow();
           return pendingPromise;
         }
-        if (!force && Date.now() - lastSentAt < minIntervalMs) return pendingPromise;
+        if (!wall && !force && Date.now() - lastSentAt < minIntervalMs) return pendingPromise;
         // Don't submit a steady fan as speech when the room is quiet.
         if (wall && burstPeakRms < 0.018 && burstPeakRms < lowActive * 1.35) {
           if (silenceFrames >= 12 || totalSamples >= 28800) resetWindow();
           return null;
         }
+        if (wall) activeAbort?.abort();
         const b64 = pcm16ChunksToBase64(chunks, totalSamples);
         const sentPeakRms = burstPeakRms;
         const prevLastSentAt = lastSentAt;
@@ -912,6 +926,10 @@
         const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
         activeAbort = ctrl;
         const timer = wall && ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+        if (wall) {
+          clearTimeout(labelExpiry);
+          cfg.onChecking?.();
+        }
         const reqPromise = fetch('/internal/v1/appliance/living/voice-check', {
           method: 'POST',
           credentials: 'same-origin',
@@ -919,13 +937,13 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ audio_pcm_b64: b64, client_id: cfg.clientId || '', ...(wall ? {monitor_only:true} : {}) })
         }).then(async (r) => {
-          if (stopped) return;
+          if (stopped || pendingPromise !== reqPromise) return;
           if (!r.ok) {
             if (typeof cfg.onCheckError === 'function') cfg.onCheckError('check_failed', r.status);
             return;
           }
           const d = await r.json().catch(() => null);
-          if (stopped) return;
+          if (stopped || pendingPromise !== reqPromise) return;
           if (!d || !d.match) {
             if (typeof cfg.onCheckError === 'function') cfg.onCheckError('check_failed', 0);
             return;
@@ -934,6 +952,7 @@
             // Ambient household sound (cough, footsteps, coffee machine): briefly suppress steady hum
             // at this level (capped at 0.055 and auto-expiring after 4.5s — never latches onto speech!)
             // and restore lastSentAt so Pocket utterance-end diagnostics remain accurate.
+            if (wall) cfg.onUnverified?.();
             lastSentAt = prevLastSentAt;
             if (!wall && sentPeakRms > 0) {
               ambientSuppressFloor = Math.min(0.055, sentPeakRms * 1.15);
@@ -943,14 +962,19 @@
           }
           ambientSuppressFloor = 0;
           ambientSuppressUntilMs = 0;
+          if (wall && cfg.onUnverified && d.match.status === 'household_voice_candidate') {
+            labelExpiry = setTimeout(() => { if (!stopped) cfg.onUnverified(); }, 35000);
+          }
           if (typeof cfg.onMatch === 'function') cfg.onMatch(d.match);
         }).catch(() => {
-          if (!stopped && typeof cfg.onCheckError === 'function') cfg.onCheckError('check_failed', 0);
+          if (!stopped && pendingPromise === reqPromise && typeof cfg.onCheckError === 'function') cfg.onCheckError('check_failed', 0);
         }).finally(() => {
           if (timer) clearTimeout(timer);
           if (activeAbort === ctrl) activeAbort = null;
-          inFlight = false;
-          if (pendingPromise === reqPromise) pendingPromise = null;
+          if (pendingPromise === reqPromise) {
+            pendingPromise = null;
+            inFlight = false;
+          }
         });
         pendingPromise = reqPromise;
         return reqPromise;
@@ -962,13 +986,24 @@
           const threshold = wall
             ? Math.max(0.003, Math.min(0.016, roomFloor || noiseFloor * 2.2))
             : Math.max(0.018, noiseFloor * 2.2, suppress);
-          if (wall && totalSamples >= 40000) resetWindow();
+          if (wall && totalSamples >= windowSamples) {
+            // Slide through long sentences. Only keep levels for the frames still present.
+            chunks.shift();
+            totalSamples -= 320;
+            const dropped = levels.shift();
+            if (dropped) {
+              activeFrames--;
+              if (dropped === burstPeakRms) burstPeakRms = Math.max(...levels);
+              if (dropped === lowActive) lowActive = Math.min(...levels.filter(Boolean));
+            }
+          }
+          if (wall && (totalSamples || gateRms > threshold)) levels.push(gateRms > threshold ? gateRms : 0);
           if (gateRms > threshold) {
             activeFrames++;
             lowActive = Math.min(lowActive, gateRms);
             silenceFrames = 0;
             if (gateRms > burstPeakRms) burstPeakRms = gateRms;
-            if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
+            if (totalSamples < windowSamples) { chunks.push(frame); totalSamples += 320; }
           } else {
             // Only track quiet room floor below 0.025 so sustained speech can never latch noiseFloor upward.
             if (gateRms <= 0.025) {
@@ -976,11 +1011,13 @@
             }
             if (totalSamples > 0) {
               silenceFrames++;
-              if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
+              if (totalSamples < windowSamples) { chunks.push(frame); totalSamples += 320; }
             }
           }
         } else resetWindow();
-        if (!paused && allowCheck && totalSamples >= 14400 && (silenceFrames >= 12 || totalSamples >= 28800)) {
+        // Realtime also flushes immediately at turn-end. This is only the silence fallback.
+        const boundary = wall ? silenceFrames >= 35 : silenceFrames >= 12 || totalSamples >= 28800;
+        if (!paused && allowCheck && totalSamples >= 14400 && boundary) {
           flush(false);
         }
       }
@@ -1043,10 +1080,20 @@
         } : null,
         flush(force) { return flush(force !== false); },
         getPendingPromise() { return pendingPromise; },
+        finishTurn() {
+          if (stopped || !wall) return;
+          resetWindow();
+          clearTimeout(labelExpiry);
+          activeAbort?.abort();
+          pendingPromise = null;
+          inFlight = false;
+          cfg.onUnverified?.();
+        },
         captureContext: ctx,
         stop() {
           if (stopped) return;
           stopped = true;
+          clearTimeout(labelExpiry);
           if (activeAbort) { try { activeAbort.abort(); } catch (_e) {} activeAbort = null; }
           if (sp) sp.onaudioprocess = null;
           try { sp?.disconnect(); } catch (_e) {}
@@ -1337,14 +1384,21 @@
 
   // A delayed finish for a reply interrupted by the next speaker must not
   // consume the new utterance, clear its pending work, or end the current session.
-  window.evaStaleReply = function (sess, ev) {
+  window.evaStaleReply = function (sess, ev, endSpeakerTurn) {
     const role = ev.turn?.role, id = ev.turn?.id || ev.turn_id;
-    if (role === 'user' && ev.type === 'turn.created') {
+    const userStart = role === 'user' && ev.type === 'turn.created';
+    const words = ev.type === 'input_transcript.added' && String(ev.transcript || ev.delta || ev.text || '').trim();
+    if (endSpeakerTurn && sess.answerOpen && !sess.speakerReleased && (userStart || words)) {
+      sess.speakerReleased = true;
+      endSpeakerTurn();
+    }
+    if (userStart) {
       if (sess.answerOpen) sess.interruptedAnswer = true;
       sess.answerOpen = false;
     }
     if (role === 'assistant' && ev.type === 'turn.created') {
       sess.interruptedAnswer = false;
+      sess.speakerReleased = false;
       sess.answerId = id;
       sess.answerOpen = true;
     }

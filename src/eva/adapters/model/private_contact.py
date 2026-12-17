@@ -1,10 +1,13 @@
 """Instructions for the existing private contact path. Never select tools here."""
 
 import json
+import os
+from pathlib import Path
 import re
 from typing import Any
 
 from eva.application.background_execution import has_background_execution
+from eva.application.character_style import personal_style
 from eva.application.conversation import IdentityProfile, RecentConversationMessage
 from eva.application.direct_contact import after_unbound_turn, contact_text
 from eva.application.outcome_learning import clarification_signal
@@ -22,6 +25,16 @@ FIRST_CHOICE = (
     "zoekterm. Doe dit ook als iemand vraagt wat die eerder zei of koos en dat ontbreekt. Verzin niets. "
     "Controleer achterhaalde informatie en voer een nog gevraagde stap uit met de passende tool."
 )
+
+
+def shared_tone(read_cached, scene: str = "guest") -> str:
+    """A shared audience gets only predefined direction. Never read a private profile here."""
+    directory = os.getenv("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
+    if not directory:
+        return ""
+    axes = read_cached(Path(directory) / "eva-character-style.json")
+    tone = personal_style({"personality_axes": axes}, scene)
+    return f" {tone} " if tone else ""
 
 
 def _prior_work(turn, available) -> str:
@@ -215,6 +228,16 @@ def moment(text: str) -> str:
     return ""
 
 
+def conversation_scene(turn, *, guest: bool, social: bool, after_action: bool) -> str:
+    from eva.application.voice_context import current_voice_context
+
+    if guest or current_voice_context() is not None:
+        return ""
+    if turn.audience.kind != "private_person":
+        return "shared"
+    return reply_scene(turn.text, social=social, after_action=after_action)
+
+
 def reply_scene(text: str, *, social: bool, after_action: bool) -> str:
     """A worker delivers a result. Its stored source text is not a fresh social turn."""
     scene = moment(text)
@@ -314,7 +337,7 @@ def response_cue(scene: str, recent: tuple[RecentConversationMessage, ...], *, s
 
 
 def tone_examples(examples: object, scene: str) -> list[str]:
-    if not isinstance(examples, list) or scene in {"repair", "news", "personal", "contact", "ordinary", "result", "dialogue"}:
+    if not isinstance(examples, list) or scene in {"repair", "news", "personal", "contact", "initiative", "ordinary", "result", "dialogue"}:
         return []
     chosen = {"listen": "Even serieus luisteren", "opinion": "Eigen mening geven"}
     lines = []

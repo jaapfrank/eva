@@ -355,3 +355,16 @@ def test_family_model_can_choose_only_inside_current_slot(monkeypatch, tmp_path,
     else:
         with pytest.raises(ConversationModelError, match="exceeds its scope"):
             run()
+
+
+def test_public_style_changes_expression_only_for_existing_review_paths(monkeypatch, tmp_path):
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    (tmp_path / "eva-character-style.json").write_text(json.dumps({"humour_style": "droog_gevat"}))
+    model = PydanticConversationModel(auth_file=tmp_path / "unused")
+    seen = []
+    monkeypatch.setattr(model, "_request_using", lambda body, *args, **kwargs:
+                        (seen.append(body["instructions"]) or final(), USAGE))
+    for source in ("initiative-review", "household-initiative"):
+        assert model.evaluate_sensory_event(event(source), IDENTITY, _memory()).disposition == "silence"
+    assert "Humor bepaalt nooit" in seen[0] and "al gekozen bericht" in seen[1]
+    assert all("inhoudelijke spot" in prompt for prompt in seen)

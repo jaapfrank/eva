@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Controleer op UniFi na #72 en #353 twee langere gesprekken met een vervolgvraag, een denkpauze, een natuurlijk afscheid en direct opnieuw wekken. Vergelijk inhoudelijke humor en serieus herstel in Telegram en op het scherm.
+Volgende stap: Controleer #340 en #339 op het fysieke scherm met opeenvolgende vragen, een onderbreking en wisselende sprekers. Toets of Eva de actuele bron raadpleegt en in haar eigen toon antwoordt. Bewaak ook het herstel en afscheid bij #72 en #353.
 
 ## Voortgang
 

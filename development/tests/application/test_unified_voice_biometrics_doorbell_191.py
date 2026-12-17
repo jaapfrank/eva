@@ -595,3 +595,22 @@ def test_live_silero_vad_gate_if_installed() -> None:
         assert gate.extract_speech_pcm16(coffee_pcm) == b""
     finally:
         gate.close()
+
+
+def test_live_speaker_only_computes_enrolled_spaces(tmp_path, monkeypatch):
+    from eva.operations import sherpa_speaker_bridge as bridge
+
+    speaker = BiometricPresenceFusion(tmp_path, HouseholdHeadSettings(tmp_path)).speaker
+    pcm = _synth_voice_pcm16(f0_hz=218.0, formants_hz=(580.0, 1750.0, 2750.0))
+    monkeypatch.setattr(bridge, "extract_sherpa_speaker_embedding", lambda *a, **k: None)
+    speaker.enroll_pcm(member_id="family-lola", pcm_bytes=pcm)
+    calls = []
+    def extract(*args, **kwargs):
+        calls.append(True)
+        return _unit_vec512(1), "sherpa512"
+    monkeypatch.setattr(bridge, "extract_sherpa_speaker_embedding", extract)
+    assert speaker.match_pcm(pcm)["space"] == "dsp64"
+    assert not calls
+    speaker.enroll_embedding(member_id="family-lola", embedding=_unit_vec512(1))
+    assert speaker.match_pcm(pcm)["space"] == "sherpa512"
+    assert calls == [True]

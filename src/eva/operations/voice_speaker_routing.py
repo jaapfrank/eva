@@ -33,6 +33,7 @@ class _SampleGate:
     # audio or conversation content survives in the per-call admission gate.
     observed: threading.Event | None = None
     required_since: float = -1.0
+    claimed_at: float = -1.0
 
 
 class _SpeakerProbe(threading.Event):
@@ -222,7 +223,18 @@ def bind_live_call_client(service: Any, *, session_id: str | None, client_id: An
             service._latest_live_speaker_client_id = ""
 
 
-def _sample_unavailable(service: Any, session_id: str | None) -> str | None:
+def finish_speaker_turn(service: Any, session_id: str | None) -> None:
+    """Retire even an unused sample after a locally answered or public question."""
+    if not session_id:
+        return
+    with _SPEAKER_CHANGED:
+        gate = getattr(service, "_voice_sample_gates", {}).get(session_id)
+        if gate is not None:
+            gate.required_since = time.monotonic()
+            _SPEAKER_CHANGED.notify_all()
+
+
+def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = False) -> str | float | None:
     """Bound each delegation's wait for input and for verification independently."""
     with _SPEAKER_CHANGED:
         gates = getattr(service, "_voice_sample_gates", {})
@@ -247,7 +259,12 @@ def _sample_unavailable(service: Any, session_id: str | None) -> str | None:
                     deadline = time.monotonic() + _FIRST_PROBE_WAIT_S
                     waiting = True
             elif source == cid and latest >= gate.required_since and not _unresolved_probe(service):
-                return None
+                if not claim or latest > gate.claimed_at:
+                    if claim:
+                        gate.claimed_at = latest
+                    return latest
+                # A second request can race ahead of the browser's final probe.
+                # Wait for the new sample. Rechecking an admitted reply never consumes it.
             elif waiting:
                 return "other_client" if source and source != cid else "probe_no_result"
             remaining = deadline - time.monotonic()
@@ -256,6 +273,8 @@ def _sample_unavailable(service: Any, session_id: str | None) -> str | None:
                     return "probe_timeout"
                 if _unresolved_probe(service) or latest < gate.required_since:
                     return "probe_no_result"
+                if claim and source == cid and latest <= gate.claimed_at:
+                    return "sample_already_used"
                 return "other_client" if source and source != cid else "no_sample"
             # Legacy probes may set their events outside our condition.
             legacy = probe is not None and not hasattr(probe, "probe_started_at")
@@ -320,6 +339,7 @@ def prepare_shared_voice_core_turn(
     clean_text: str,
     *,
     session_id: str | None = None,
+    claim: bool = False,
 ) -> tuple[str, str, str | None]:
     """Resolve `(prompt_text, audience_mode, member_id)` for a shared live voice call.
 
@@ -336,9 +356,10 @@ def prepare_shared_voice_core_turn(
             print(f"Eva voice-routing guest reason={reason}", flush=True)
         return fresh, "guest", None
 
-    unavailable = _sample_unavailable(service, session_id)
-    if unavailable:
-        return guest(unavailable)
+    sample = _sample_unavailable(service, session_id, claim=claim)
+    if isinstance(sample, str):
+        return guest(sample)
+    recorded = getattr(service, "_latest_live_speaker_match", None)
     state = service._load_state()
     if not isinstance(state, Mapping):
         return fresh, "guest", None
@@ -359,7 +380,6 @@ def prepare_shared_voice_core_turn(
     if _is_biometric_shield_active(service):
         return guest("privacy_shield")
 
-    recorded = getattr(service, "_latest_live_speaker_match", None)
     speaker_match = service._recent_live_speaker_match(max_age_s=_DEFAULT_SHARED_VOICE_TTL_S)
     if (not isinstance(speaker_match, Mapping) or speaker_match.get("status") != "household_voice_candidate"
             or speaker_match.get("matched") is False):
@@ -379,7 +399,12 @@ def prepare_shared_voice_core_turn(
         shared_wall=True,
     )
     speaker_id = str(speaker_match.get("member_id") or "")
-    if _unresolved_probe(service) or recorded is not getattr(service, "_latest_live_speaker_match", None):
+    with _SPEAKER_STATE_LOCK:
+        gate = getattr(service, "_voice_sample_gates", {}).get(session_id)
+        changed = sample is not None and (
+            gate is None or sample < gate.required_since or sample != service._latest_live_speaker_started_at
+        )
+    if changed or _unresolved_probe(service) or recorded is not getattr(service, "_latest_live_speaker_match", None):
         return guest("changed_during_lookup")
     if (aud_mode not in {"owner", "household_member"} or not speaker_id
             or (aud_mode == "owner" and speaker_id != "owner" and not speaker_id.startswith("owner-"))
@@ -486,6 +511,18 @@ def local_clock_reply(service: Any, text: str, *, instant: datetime | None = Non
     return public_fact_reply(service, None, text, instant=instant, clock_only=True)
 
 
+def _private_replay(service, sid, heard):
+    """Suppress duplicate handoffs without replaying a previous speaker's private result."""
+    norm = re.sub(r"\s+", " ", heard.strip()).casefold()
+    with _VOICE_DEDUP_LOCK:
+        for index in ("_voice_core_inflight", "_voice_core_recent"):
+            for key, entry in getattr(service, index, {}).items():
+                if key[1] == sid and key[2] != "guest" and key[4] == norm:
+                    if index == "_voice_core_inflight" or time.monotonic() - entry[0] <= _VOICE_DEDUP_WINDOW_S:
+                        return True
+    return False
+
+
 def live_codex_reply(service, call, clean, prepare, *, timeout):
     """Keep live responses on their original lease. No retries or broadcasts."""
     from eva.operations.appliance_core_reply import unconfirmed_reply_message
@@ -505,6 +542,7 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
     if answer is not None:
         # Even public data must not be delivered to a terminated or replaced call.
         require_live_microphone(service, call)
+        finish_speaker_turn(service, call.session_id)
         return answer
     if service.private_pocket_handoff is not None:
         try:
@@ -535,7 +573,9 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
         handle = service._foreground_work.begin()
         try:
             sid = call.session_id
-            prompt, audience, member = prepare(service, clean, session_id=sid)
+            # Only negotiated shared calls have a server-side sample gate.
+            gated = sid in getattr(service, "_voice_sample_gates", {})
+            prompt, audience, member = prepare(service, clean, session_id=sid, **({"claim": True} if gated else {}))
             if not prompt or len(prompt.encode("utf-8")) > 4096:
                 result = too_long if prompt else "Ik verstond je vraag niet. Kun je die herhalen?"
                 return
@@ -548,6 +588,9 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                 if closed is not None and closed.is_set():
                     raise RuntimeError("Continuation was disconnected")
             heard = clean.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0].strip()
+            if gated and audience == "guest" and _private_replay(service, sid, heard):
+                result = Superseded()
+                return
             reply, error = deliver_once(service, call, prompt, audience, member, heard, deadline,
                                         verify, run_deduped_voice_core_turn)
             if isinstance(reply, Superseded):
