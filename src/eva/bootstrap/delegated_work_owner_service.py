@@ -772,13 +772,11 @@ class DelegatedWorkOwnerService:
         if work.result is not None and work.state in {"succeeded", "verified"}:
             result = {"output": work.result.output, "output_sha256": work.result.output_sha256,
                       "completed_at": work.result.completed_at, "verified": work.state == "verified"}
-        corrections = None
+        corrections = progress = None
         if include_result and isinstance(work.spec, DelegatedDigitalWorkSpec):
             from eva.adapters.postgres.work_corrections import work_corrections
-            corrections = work_corrections(self.store._engine, work.spec)
-        progress = None
-        if include_result and isinstance(work.spec, DelegatedDigitalWorkSpec):
             from eva.adapters.postgres.background_work_progress import load_work_progress
+            corrections = work_corrections(self.store._engine, work.spec)
             progress = load_work_progress(self.store._engine, work.spec)
         return {"work_id": work.spec.work_id, "generation": work.spec.generation,
                 "parent_work_id": work.spec.parent_task_id if work.spec.parent_task_id.startswith("work:") else None,
@@ -788,7 +786,7 @@ class DelegatedWorkOwnerService:
                 "call_id": work.call_id, "stop_requested": work.stop_requested_at is not None,
                 "usage": None if work.usage is None else work.usage.to_payload(),
                 "error_code": work.error_code, "error_fingerprint": work.error_fingerprint,
-                "failure_description": work_failure_description(work.error_code,
+                "failure_description": getattr(work, "execution_check", None) or work_failure_description(work.error_code,
                     getattr(work, "failure_report", None) if include_result else None),
                 "failure_report_available": getattr(work, "failure_report", None) is not None,
                 "result_available": result is not None,

@@ -217,6 +217,11 @@ def _approve(context, url, action, plan, deadline, click):
     previous = plan["old"] if "steps" in action else [plan["old"]]
     _require(len(previous) == len(targets) == len(steps))
     details = cell("Pagina", url) + cell("Opslaan bij", plan["shape"]["action"])
+    route = plan["shape"].get("route")
+    if route:
+        details += cell("Startpagina voor deze toestemming", route[0][1])
+        for label, destination in route[1:]:
+            details += cell("Via " + label, destination)
     stages = plan["shape"].get("submissions")
     overview = ""
     if stages:
@@ -304,10 +309,11 @@ def _change(page, url, action, plan, rules, validate_url):
 
 
 def _submit(page, url, action, plan, deadline, authorize, remaining):
-    attempted, finished, success = False, False, False
+    attempted = finished = False
+    delivered = None
 
     def send(route):
-        nonlocal attempted, finished, success
+        nonlocal attempted, finished, delivered
         try:
             request = route.request
             _require(not attempted and page.url == url and request.url == plan["shape"]["action"])
@@ -319,11 +325,18 @@ def _submit(page, url, action, plan, deadline, authorize, remaining):
             _require(remaining(deadline) > 3000 and authorize() is True)
             # Do not let Chromium follow a 307/308 and replay the edit, even
             # to the same origin. The next navigation is an independent GET.
-            response = route.fetch(max_redirects=0, max_retries=0, timeout=min(12000, remaining(deadline)))
-            success = 200 <= response.status < 300 or response.status in {302, 303}
+            try:
+                response = route.fetch(max_redirects=0, max_retries=0, timeout=min(12000, remaining(deadline)))
+            except Exception:  # noqa: BLE001 - no retry or network details on lost response
+                delivered = False
+                return
+            if 500 <= response.status < 600:
+                delivered = False
+            elif 200 <= response.status < 300 or response.status in {302, 303}:
+                delivered = True
             response.dispose()
-        except Exception:  # noqa: BLE001 - any ambiguity after dispatch is terminal
-            success = False
+        except Exception:  # noqa: BLE001 - invalid requests and refused authorization are terminal
+            delivered = None
         finally:
             route.fulfill(status=204, body="")
             finished = True
@@ -338,7 +351,8 @@ def _submit(page, url, action, plan, deadline, authorize, remaining):
     while not finished:
         _require(remaining(limit) > 1)
         page.wait_for_timeout(50)
-    _require(success)
+    _require(delivered is not None)
+    return delivered
 
 
 def _fingerprint(url, plan):
@@ -371,13 +385,15 @@ def _scripted(page, action):
 
 
 def apply(context, url, action, deadline, *, rules, validate_url, click, remaining, open_page,
-          authorize, known=(), preview=ValueError, dynamic=None, forms=None, wizard=None):
+          authorize, known=(), preview=ValueError, dynamic=None, forms=None, wizard=None, route=None, recheck=None):
     rules.validate_action(url, action)
     decided: tuple[str, ...] | None = None
 
     def approve(plan):
         nonlocal decided
         _require(decided is None)
+        if route:
+            plan = {**plan, "shape": {**plan["shape"], "route": route}}
         signature = _fingerprint(url, plan)
         # A spoken "ja" may become "true" for a checkbox. Never apply
         # that translation to free text without showing the literal result.
@@ -394,6 +410,7 @@ def apply(context, url, action, deadline, *, rules, validate_url, click, remaini
             decided = ("remember", signature)
         else:
             decided = ()
+        _require(not route or (callable(recheck) and recheck() is True))
         return True
 
     def permit(*progress):
@@ -429,9 +446,11 @@ def apply(context, url, action, deadline, *, rules, validate_url, click, remaini
     editor, current = fresh()
     _require(plan == current and editor.url == url and not _scripted(editor, action))
     _change(editor, url, action, plan, rules, validate_url)
-    _submit(editor, url, action, plan, deadline, permit, remaining)
+    delivered = _submit(editor, url, action, plan, deadline, permit, remaining)
     editor.close()
     check, result = fresh()
     _require(result == {**plan, "old": _desired(action)} and not _scripted(check, action))
     check.close()
+    if delivered is False:
+        return "Waarde teruggelezen na verbindingsverlies. " + proof
     return "Opgeslagen en opnieuw gecontroleerd. " + proof

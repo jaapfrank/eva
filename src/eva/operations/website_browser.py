@@ -343,13 +343,13 @@ def _clear(context):
 
 def _sibling(name):
     if __package__:
-        from eva.operations import website_action, website_dynamic, website_forms, website_wizard
+        from eva.operations import website_action, website_dynamic, website_forms, website_visual, website_wizard
 
         return {"website_action": website_action, "website_forms": website_forms, "website_dynamic": website_dynamic,
-                "website_wizard": website_wizard}[name]
+                "website_wizard": website_wizard, "website_visual": website_visual}[name]
     # The worker is invoked as an isolated script. Do not put its working
     # directory, a Chromium profile, or the rest of the application on sys.path.
-    if name not in {"website_forms", "website_action", "website_dynamic", "website_wizard"}:
+    if name not in {"website_forms", "website_action", "website_dynamic", "website_wizard", "website_visual"}:
         raise ValueError(_ERROR)
     source = Path(__file__).with_name(name + ".py")
     spec = util.spec_from_file_location(name, source)
@@ -368,11 +368,13 @@ def _session(engine, profile, url, interactive, deadline, *, action=None, author
     if action is not None:
         _sibling("website_action").validate_action(url, action)
     with _guard() as proxy:
-        options = _options(proxy)
-        with engine.chromium.launch_persistent_context("", headless=True,
-                timeout=min(16000, _remaining(deadline)), **options) as probe:
-            probe.route("**/*", _route)
-            _read(probe, url, deadline, anonymous=True)
+        def probe(destination):
+            with engine.chromium.launch_persistent_context("", headless=True,
+                    timeout=min(16000, _remaining(deadline)), **_options(proxy)) as fresh:
+                fresh.route("**/*", _route)
+                _read(fresh, destination, deadline, anonymous=True)
+
+        probe(url)
         options = _options(proxy)
         if interactive:
             _start_profile(profile)
@@ -393,7 +395,6 @@ def _session(engine, profile, url, interactive, deadline, *, action=None, author
             if action is None:
                 text = _read(context, url, deadline, anonymous=False)
             else:
-                forms = _sibling("website_forms")
                 context.route_web_socket("**/*", lambda ws: ws.close())
                 context.on("page", lambda p: p.close() if p.opener() is not None else None)
 
@@ -405,11 +406,8 @@ def _session(engine, profile, url, interactive, deadline, *, action=None, author
                         _route(route)
 
                 context.route("**/*", restricted)
-                text = forms.apply(context, url, action, deadline, rules=_sibling("website_action"),
-                                   validate_url=validate_url, click=_await_click, remaining=_remaining,
-                                   open_page=_read, authorize=authorize, known=known, preview=_PreviewRequired,
-                                   dynamic=_sibling("website_dynamic"), forms=forms,
-                                   wizard=_sibling("website_wizard") if "steps" in action else None)
+                text = _sibling("website_visual").apply(context, url, action, deadline, browser=sys.modules[__name__],
+                                                        probe=probe, authorize=authorize, known=known)
             _clear(context)
             _remaining(deadline)
             return text

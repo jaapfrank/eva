@@ -30,6 +30,8 @@ def setup(engine, label):
     turn = ConversationTurn.private("tenant:"+label, "installation:"+label,
         str(service.owner_principal_id), "dashboard:"+str(binding), "message", "Prepare report",
         NOW.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+    PostgresConversationJournal(engine, service.conversation_scope).admit(turn)
     work_id = service.execute("digital", turn, task=turn.text, request_key="start")["work"]["work_id"]
     return store, profile, service, work_id, clock
 

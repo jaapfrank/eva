@@ -66,6 +66,14 @@ In een privégesprek via Telegram of het dashboard kun je Eva vragen een bron te
 
 Heeft de bron een aanmelding nodig, dan kan Eva de [resterende opdracht bewaren](src/eva/adapters/postgres/scheduled_login.py) terwijl je zelf inlogt via het koppelvak. Het vak is tien minuten geldig. De kluis test de verbinding en bindt de uitkomst aan die ene aanvraag. Pas dan gaat Eva verder in het oorspronkelijke privégesprek. Bij bewaking vormt de eerste geldige lezing de beginstand. Deze route ondersteunt onder meer beveiligde JSON-API’s met een API-sleutel of token, IMAPS en CalDAV. Voor een website met een eigen inlogscherm of een OAuth-doorverwijzing van de website kan Eva ook een [apart Chromium-profiel](src/eva/operations/website_browser.py) gebruiken.
 
+### Meerdere opdrachten combineren en gemist werk inhalen
+
+Vraag bijvoorbeeld ‘Zoek de levertermijn en de retourvoorwaarden apart uit en maak daarna één advies.’ In een privégesprek kan Eva [twee tot zes opdrachten combineren](src/eva/adapters/postgres/scheduled_join.py). De laatste stap wacht op alle gecontroleerde uitkomsten. De volgorde van je vraag blijft behouden, ook wanneer het tweede onderzoek als eerste klaar is. Als een deelopdracht stopt, zie je bij de vervolgtaak welke informatie ontbreekt.
+
+Bij [terugkerend werk](src/eva/adapters/postgres/scheduled_catchup.py) kan Eva na een onderbreking de gemiste rondes in één actuele controle inhalen. Zeg bijvoorbeeld ‘Controleer dit elk uur, sla een controle over als die meer dan tien minuten te laat is.’ De volgende controle blijft op het oorspronkelijke ritme staan. Een bron die alleen de huidige stand levert kan veranderingen tijdens de uitval missen.
+
+Eva houdt bij welke handeling ze heeft aangevraagd en welk resultaat ze terugkreeg. Als een [lokaal programma](src/eva/adapters/postgres/tool_program_actions.py) onbruikbare uitvoer geeft vóór de eerste aanroep, kan ze binnen dezelfde opdracht direct een ander hulpmiddel gebruiken. Een eerder gestarte wijziging vraagt eerst om bewijs van het resultaat. De [controle van eerdere stappen](src/eva/adapters/postgres/work_execution_check.py) werkt ook bij een vervolgvraag in Telegram.
+
 ### Een afgeschermde webpagina lezen
 
 Vraag Eva in een privégesprek om de pagina te lezen of veranderingen te volgen. Geef het vaste HTTPS-adres van de doelpagina. Op de computer waar Eva draait verschijnt zo nodig **Eva · koppelen**. Controleer het adres, kies **Sta aanmelden toe** en log rechtstreeks bij de website in. Ga terug naar het eerste tabblad en kies **Geef terug aan Eva**. Het venster is maximaal tien minuten beschikbaar. [De planner](src/eva/adapters/postgres/scheduled_website.py) controleert de toegang met en zonder aanmelding en levert het resultaat in het oorspronkelijke gesprek af. Bij een volgende vraag in dat gesprek kan Eva dezelfde sessie hergebruiken als je hetzelfde volledige adres opgeeft.
@@ -76,6 +84,8 @@ Deze leesroute werkt op Linux of WSLg met een lokaal scherm, Playwright voor Pyt
 
 Vraag Eva in je privégesprek via Telegram of het dashboard om bijvoorbeeld ‘Zet op https://voorbeeld.example/ontwerp de projectnaam op Winterfeest, de kleur op Groen en de opmerking op December en sla op.’ Gebruik het vaste HTTPS-adres van de pagina en de veldnamen zoals je ze op het formulier ziet.
 
+Begin je op een overzichtspagina, dan kan Eva [zichtbare links verkennen](src/eva/operations/website_visual.py) naar het formulier. Je kunt ook een route meegeven, zoals ‘Ga via Projecten naar Ontwerp’. Eva controleert in Chromium of de tekst of het pictogram zichtbaar en aanklikbaar is, test de klik offline en verifieert het doel. Ze volgt maximaal vijf links op dezelfde website. Bij meerdere gelijkwaardige routes stopt ze. De schermafbeeldingen van de links blijven lokaal in het werkgeheugen.
+
 Eva vindt de velden en doorloopt zelf de [invulschermen en de overzichtsstap](src/eva/operations/website_wizard.py). Bij een eerste aanmelding log je zelf in op Eva’s computer. Daarna zie je in één overzicht de pagina, alle opslagadressen in volgorde en per veld de huidige en de nieuwe waarde. Kies **Eenmalig opslaan** of vink **Deze combinatie van velden 30 dagen zonder nieuwe bevestiging laten aanpassen** aan. Ook een enkel veld blijft mogelijk.
 
 Een volgende duidelijke opdracht in hetzelfde privégesprek kan die [toestemming](src/eva/operations/website_permission.py) hergebruiken. Noem opnieuw de pagina, de velden en de gewenste waarden. Ook als je ze in een andere volgorde noemt, controleert Eva of de combinatie, aanmelding, schermen en opslagroute gelijk zijn. Met ‘Trek de toestemming voor automatisch wijzigen op https://voorbeeld.example/ontwerp in’ trek je de toestemming voor die pagina in en blijf je ingelogd.
@@ -84,7 +94,7 @@ Eva ondersteunt één tot acht tekstvelden, tekstvakken, keuzelijsten en vinkjes
 
 Voor elke verzending controleert Eva de toestemming, de waarden en de opslagroute opnieuw. Ze slaat een stap over als alle velden ervan al goed staan. Na elke wijziging opent ze de pagina opnieuw om de waarden terug te lezen. Bij een onverwacht verschil stopt ze. Een [vastgelegde verzendpoging](src/eva/operations/website_dispatch.py) voorkomt dat ze hetzelfde werk blind herhaalt. Eerdere stappen kunnen dan al zijn opgeslagen. De [proeven met meerdere opslagstappen](development/tests/operations/test_website_stages.py) gebruiken een lokale HTTPS-testsite.
 
-De website moet de stappen op hetzelfde pagina-adres tonen en de opgeslagen waarden onafhankelijk laten teruglezen. Automatisch opslaan tijdens het typen of verlaten van een veld, betalingen, publiceren, berichten versturen, accountbeheer en verwijderen vallen buiten deze functie.
+Na het navigeren moeten de invulstappen op hetzelfde formulieradres blijven en moeten de opgeslagen waarden onafhankelijk terug te lezen zijn. Als de bevestiging van een gewoon HTML-formulier uitblijft, probeert Eva de waarde terug te lezen zonder het formulier opnieuw te verzenden. Automatisch opslaan tijdens het typen of verlaten van een veld, betalingen, publiceren, berichten versturen, accountbeheer en verwijderen vallen buiten deze functie.
 
 Een [`SKILL.md`-pakket](src/eva/application/skill_packages.py) beschrijft een herbruikbare werkwijze. Eva controleert het pakket en geeft het door aan de [bestaande uitvoerder](src/eva/application/skill_package_execution.py). De rechten van de opdracht blijven gelden.
 

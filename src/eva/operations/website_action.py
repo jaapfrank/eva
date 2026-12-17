@@ -154,6 +154,22 @@ def _field(step):
     _require(not risky_target(step["field"]))
 
 
+def _without_waypoints(text, url, labels):
+    # A model may name a destination the owner mentioned. It cannot source a
+    # waypoint from the URL, or spend the same literal again as a field/value.
+    _require(mentions_url(text, url) and len(re.findall(r"https?://", text, re.I)) == 1)
+    _writable(text)
+    masked = text.replace(url, " " * len(url))
+    offset = 0
+    for label in labels:
+        match = re.compile(r"(?<!\w)" + re.escape(label) + r"(?!\w)", re.I).search(masked, offset)
+        if match is None:
+            raise ValueError(_ERROR)
+        offset = match.end()
+        text = text[:match.start()] + " " * len(match[0]) + text[offset:]
+    return text
+
+
 def direct_edit(text: str, url: str, action: dict) -> bool:
     """Only reuse consent for a fresh, plainly affirmative edit in this private message.
 
@@ -170,6 +186,8 @@ def direct_edit(text: str, url: str, action: dict) -> bool:
                  r"once|after|when|approv\w*|permission|consent)\b",
                  body, re.I):
         return False
+    if "via" in action:
+        body = _without_waypoints(text, url, action["via"]).replace(url, " ")
     if "steps" in action:
         if not _unambiguous_group(body, action["steps"]):
             return False
@@ -202,13 +220,24 @@ def validate_action(url: str, action: dict, text: str | None = None) -> dict:
     parsed = urlsplit(url)
     _require(parsed.hostname and not risky_target(parsed.path))
     _require(isinstance(action, dict))
+    edit = action
+    if "via" in action:
+        labels = action["via"]
+        _require(isinstance(labels, list) and 1 <= len(labels) <= 5)
+        for label in labels:
+            _require(isinstance(label, str) and 1 <= len(label) <= 80 and label.isprintable()
+                     and label == " ".join(label.split()) and not risky_target(label))
+        _require(len(json.dumps(action, ensure_ascii=False).encode()) <= 5800)
+        if text is not None:
+            text = _without_waypoints(text, url, labels)
+        edit = {k: v for k, v in action.items() if k != "via"}
     if "steps" not in action:
-        _field(action)
+        _field(edit)
         if text is not None:
             _owner_request(text, url, action["field"], action["value"])
         return action
     steps = action["steps"]
-    _require(set(action) == {"steps"} and isinstance(steps, list) and 2 <= len(steps) <= 8)
+    _require(set(edit) == {"steps"} and isinstance(steps, list) and 2 <= len(steps) <= 8)
     for step in steps:
         _field(step)
     labels = {" ".join(unicodedata.normalize("NFKC", step["field"]).casefold().split()) for step in steps}

@@ -123,6 +123,7 @@ class StoredDelegatedWork:
     retention_until: datetime
     failure_report: str | None = None
     repair_notice: str | None = None
+    execution_check: str | None = None
 
     @property
     def effect_state(self) -> dict | None:
@@ -2034,21 +2035,19 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
             raise DelegatedWorkStoreError("stored failure report binding differs")
         return report
 
-    def _validated(
-        self,
-        connection: sa.Connection,
-        row: sa.RowMapping,
-    ) -> StoredDelegatedWork:
+    def _validated(self, connection: sa.Connection, row: sa.RowMapping) -> StoredDelegatedWork:
+        from dataclasses import replace
+        from eva.adapters.postgres.work_execution_check import execution_check
+
         work = self.validate_stored_row(row)
+        if work.state not in {"failed", "needs_help", "ambiguous"}:
+            return work
+        from eva.adapters.postgres.self_repair import failed_work_repair_notice
         report = self._read_failure_report(connection, work)
-        if report is not None and self._failure_report_clock() < work.retention_until:
-            from dataclasses import replace
-            work = replace(work, failure_report=report)
-        if work.state in {'failed','needs_help','ambiguous'}:
-            from dataclasses import replace
-            from eva.adapters.postgres.self_repair import failed_work_repair_notice
-            work=replace(work,repair_notice=failed_work_repair_notice(connection,self,work.spec))
-        return work
+        retained = self._failure_report_clock() < work.retention_until
+        return replace(work, repair_notice=failed_work_repair_notice(connection, self, work.spec),
+                       failure_report=report if retained else None,
+                       execution_check=execution_check(connection, work) if retained else None)
 
     @staticmethod
     def validate_stored_row(row: sa.RowMapping) -> StoredDelegatedWork:
@@ -2191,9 +2190,7 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                 )
             else:
                 health = "contact_lost"
-                reason = (
-                    "De uitkomst is onzeker; Eva voert de modelcall niet opnieuw uit."
-                )
+                reason = work.execution_check or "Ik heb nog geen bevestigd eindresultaat voor deze opdracht."
         elif state == "stopped":
             column, health, result_status = "done", "stopped", "stopped"
             reason = "De taak is gestopt voordat een resultaat is goedgekeurd."

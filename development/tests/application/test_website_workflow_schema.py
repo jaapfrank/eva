@@ -3,7 +3,7 @@ from copy import deepcopy
 from dataclasses import replace
 
 import pytest
-from jsonschema import validate
+from jsonschema import ValidationError, validate
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer
 
 from eva.application.conversation import ConversationActionInputRejected
@@ -17,21 +17,72 @@ STEPS = {"steps": [LABEL, COLOUR, NOTE]}
 TEXT = f"Zet op {SITE} de projectnaam op Avondmarkt, de kleur op Blauw en de opmerking op Verplaatst en sla op."
 
 
-@pytest.mark.parametrize("channel", ["dashboard:sample", "telegram:123"])
-def test_group_is_one_typed_operation_and_one_receipt(bound, channel):
-    route, service, entries = bound
-    person = replace(turn(channel), text=TEXT)
-    args = {"task": TEXT, "website_url": SITE, "website_action": STEPS}
-    request = call(None, run_at=None, **args)
+def _schema(route, *, strict=True):
     tool = next(t for t in route.conversation_tools(include_digital=True)
                 if t.name == "schedule_digital_work")
-    schema = OpenAIJsonSchemaTransformer(deepcopy(tool.input_schema), strict=True).walk()
-    validate(request.arguments, schema)
+    if not strict:
+        return tool.input_schema
+    return OpenAIJsonSchemaTransformer(deepcopy(tool.input_schema), strict=True).walk()
+
+
+@pytest.mark.parametrize("channel", ["dashboard:sample", "telegram:123"])
+@pytest.mark.parametrize("message,action", [
+    (TEXT, STEPS),
+    (f"Zet op {SITE} via Ontwerp de projectnaam op Avondmarkt.", dict(LABEL, via=["Ontwerp"])),
+    (TEXT.replace(SITE, SITE + " via Projecten en Ontwerp"), dict(STEPS, via=["Projecten", "Ontwerp"])),
+])
+def test_group_is_one_typed_operation_and_one_receipt(bound, channel, message, action):
+    route, service, entries = bound
+    person = replace(turn(channel), text=message)
+    args = {"task": message, "website_url": SITE, "website_action": action}
+    request = call(None, run_at=None, **args)
+    validate(request.arguments, _schema(route))
     original = deepcopy(request.arguments)
     assert route.execute(person, request) == route.execute(person, request)
     assert request.arguments == original == entries[0].payload["data"]["arguments"]
     assert service.execute.call_count == 1
     assert service.execute.call_args.kwargs["schedule"] == args
+
+
+@pytest.mark.parametrize("action", [
+    dict(LABEL, via="Ontwerp"), dict(LABEL, via=[]), dict(STEPS, via=["A"] * 6),
+    {"steps": [dict(LABEL, via=["Ontwerp"]), COLOUR]},
+])
+def test_malformed_or_nested_route_fails_strict_schema_and_admission(bound, action):
+    route, service, entries = bound
+    request = call(None, task=TEXT, run_at=None, website_url=SITE, website_action=action)
+    with pytest.raises(ValidationError):
+        validate(request.arguments, _schema(route))
+    with pytest.raises(ConversationActionInputRejected):
+        route.execute(replace(turn(), text=TEXT), request)
+    assert not entries and not service.execute.called
+
+
+@pytest.mark.parametrize("label", ["", "A" * 81])
+def test_route_label_limits_survive_at_admission_even_when_sdk_only_describes_them(bound, label):
+    route, service, entries = bound
+    text = TEXT.replace(SITE, SITE + " via " + label)
+    request = call(None, task=text, run_at=None, website_url=SITE, website_action=dict(STEPS, via=[label]))
+    with pytest.raises(ValidationError):
+        validate(request.arguments, _schema(route, strict=False))
+    with pytest.raises(ConversationActionInputRejected):
+        route.execute(replace(turn(), text=text), request)
+    assert not entries and not service.execute.called
+
+
+@pytest.mark.parametrize("via", [
+    ["Onbekend"], ["Ontwerp", "Projecten"], ["work"], ["Projectnaam"], ["Blauw"], ["Verwijderen"],
+])
+def test_route_must_come_from_current_owner_text_in_order_and_independently_of_field_values(bound, via):
+    route, service, entries = bound
+    message = TEXT.replace(SITE, SITE + " via Projecten en Ontwerp")
+    # A model's own task description cannot supply missing owner instructions.
+    request = call(None, task="Volg " + " en ".join(via), run_at=None, website_url=SITE,
+                   website_action=dict(STEPS, via=via))
+    validate(request.arguments, _schema(route))
+    with pytest.raises(ConversationActionInputRejected):
+        route.execute(replace(turn("telegram:123"), text=message), request)
+    assert not entries and not service.execute.called
 
 
 @pytest.mark.parametrize("action", [

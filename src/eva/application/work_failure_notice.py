@@ -61,8 +61,15 @@ def delivery_outcome(work):
     context = work.title[:160].strip()
     repair_notice = getattr(work, "repair_notice", None)
     if work.state == "ambiguous":
-        text = ("Ik weet niet of de laatste handeling is gelukt. "
-                "Ik voer die niet nog eens uit zolang dat onduidelijk is.")
+        context = _INTERNAL_WORK_ID_RE.sub("", context).strip()
+        text = getattr(work, "execution_check", None) or {
+            "timed_out": "De tijdslimiet verstreek voordat ik het resultaat kon controleren.",
+            "cancelled": "De uitvoering werd onderbroken voordat ik het resultaat kon controleren.",
+            "provider_unavailable": "De verbinding viel weg voordat ik het resultaat kon controleren.",
+            "provider_transient": "Ik ontving geen definitieve terugmelding van de dienst.",
+        }.get(error_code or "", "De uitvoering is afgebroken zonder bevestigd eindresultaat.")
+        if not getattr(work, "execution_check", None):
+            text += " Een mogelijke wijziging moet ik eerst teruglezen, zodat ik die niet nog eens uitvoer."
     elif isinstance(repair_notice, str) and repair_notice:
         text = repair_notice
     elif (work.state == "failed" and error_code in {"budget_exceeded", "incomplete_work"}
@@ -88,7 +95,7 @@ def delivery_outcome(work):
         text = "Ik kreeg deze opdracht niet af binnen mijn limiet voor deze poging."
     else:
         text = "Ik liep vast bij het uitvoeren en heb dit niet afgemaakt."
-    if context and not repair_notice:
+    if context and (not repair_notice or work.state == "ambiguous"):
         text = "Over " + context + ": " + text
     return WorkFailureNotice(work.spec.work_id, work.spec.sha256, work.state,
                              work.updated_at.isoformat(), text)

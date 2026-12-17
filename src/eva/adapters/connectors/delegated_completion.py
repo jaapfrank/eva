@@ -221,6 +221,7 @@ def completed_tool_evidence(receipts):
             return False
     from eva.application.outcome_learning import only_discovery, receipt_failures
     failed_service = False
+    missing_program = False
     completed = False
     last_home_assistant_success = None
     last_procedure_success = None
@@ -276,6 +277,9 @@ def completed_tool_evidence(receipts):
                     or result.get("contract") != "EvaTaskToolProgram/v1"):
                 return False
             if result.get("state") in {"input_not_transferable", "execution_failed"}:
+                # A catalog or retained reader after a failed program cannot
+                # stand in for the missing operation.
+                missing_program = True
                 completed = False
             elif result.get("state") != "completed":
                 return False
@@ -337,12 +341,28 @@ def completed_tool_evidence(receipts):
             if receipt_failures(receipt):
                 failed_service = True
                 completed = False
-            elif not (failed_service and (only_discovery(receipt) or archive_receipt(receipt)
-                                           or catalog_receipt(receipt, receipts[:index]))):
+            elif not ((failed_service or missing_program) and (
+                    only_discovery(receipt) or archive_receipt(receipt)
+                    or catalog_receipt(receipt, receipts[:index]))):
                 completed = True
                 failed_service = False
         else:
             return False
     return (completed and not failed_service and last_home_assistant_success is not False
             and last_procedure_success is not False and not pending_automation_readbacks)
+
+
+def interrupted_program_notice(receipts):
+    """Report only what the host proved about this step, never a global absence of effects."""
+    for receipt in reversed(receipts):
+        if receipt.call.name != "run_tool_program":
+            continue
+        result = receipt.output.get("program_result", {})
+        if (result.get("state") == "execution_failed" and result.get("subcalls") == 0
+                and result.get("error", {}).get("code") == "unusable_local_report"
+                and not completed_tool_evidence(receipts)):
+            return ("Mijn lokale hulpmiddel viel uit vóór het een dienst aanriep. "
+                    "Ik heb nog geen gecontroleerd eindresultaat voor je.")
+        break
+    return None
 

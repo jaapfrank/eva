@@ -11,6 +11,7 @@ import threading
 import sqlalchemy as sa
 from eva.application.work_failure_notice import DELIVERY_STATES, delivery_outcome, WorkFailureNotice
 from eva.adapters.postgres.work_failure_notice import failure_notice_cutoff, deliverable_states
+from eva.adapters.postgres.work_execution_check import acknowledged_id
 
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope, insert_initial_timeline_thread, operational_events,
@@ -336,12 +337,11 @@ class PostgresDelegatedWorkDeliveryStore:
                         'DELEGATED_DELIVERY_CLAIMED', 'DELEGATED_DELIVERY_ACKNOWLEDGED']
                         or any(canonical_sha256(e['payload']) != bytes(e['payload_sha256']).hex() for e in events)
                         or result.destination != destination or result.output != outcome.output
-                        or events[0]['payload']['data'].get('operation_id') != result.operation_id
+                        or not acknowledged_id(work, result, events[0]['payload']['data'].get('operation_id'))
                         or events[1]['occurred_at'] != delivered_at
                         or events[1]['payload']['data'].get('receipt') != reference_id
                         or not self._destination_authority.receipt_matches(reference_id, destination)):
                     continue
-                # Revalidate authority and retention after the source/proof reads.
                 if self.authorize_delivery(work_id, owner_principal_id=owner_principal_id,
                         principal_binding_id=principal_binding_id) != result:
                     continue

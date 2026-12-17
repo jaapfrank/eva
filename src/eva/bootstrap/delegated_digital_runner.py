@@ -20,7 +20,7 @@ from typing import Any
 
 from eva.data_paths import runtime_data_dir
 from eva.adapters.connectors.delegated_completion import (
-    catalog_after_failed_read, completed_tool_evidence, recoverable_completion_context, recoverable_read_error,
+    catalog_after_failed_read, completed_tool_evidence, interrupted_program_notice, recoverable_completion_context, recoverable_read_error,
     unresolved_state_read,
 )
 from eva.adapters.connectors.mcp_gateway import McpGatewayToolUnreachable, McpGatewayUnavailable
@@ -1344,9 +1344,7 @@ class DelegatedDigitalRunner:
                       and len(reply.text.encode("utf-8")) <= 65_536 else None)
             if (report is None and status == "incomplete_work" and reply is not None
                     and actions is not None and not _has_completed_tool_evidence(actions.receipts)):
-                # Keep the completed worker explanation as failure data, never as
-                # a result or verified progress. Missing evidence must not erase
-                # the reason and invite an undiagnosed model retry.
+                # A worker explanation without evidence stays failure data.
                 report = ("Niet afgerond; geen gecontroleerd taakresultaat. "
                           "Onbevestigde verklaring van de uitvoerder: " + reply.text)[:4_096]
             if (status == "incomplete_work" and actions is not None
@@ -1362,6 +1360,8 @@ class DelegatedDigitalRunner:
                 report = "Ik heb nog geen betrouwbare bevestiging van het gevraagde resultaat."
             if status in {"incomplete_work", "budget_exceeded"} and actions is not None and skill_gap(actions.receipts):
                 report = "Ik heb nog geen gecontroleerd resultaat van de berekening met de gevraagde invoer."
+            if status in {"incomplete_work", "budget_exceeded"} and actions is not None:
+                report = interrupted_program_notice(actions.receipts) or report
             if status == "budget_exceeded" and isinstance(error, ConversationModelInputBudgetExceeded):
                 report = ("input_budget_exceeded: De behouden taakcontext past niet binnen "
                           "de invoergrens. De opdracht is niet afgerond.")

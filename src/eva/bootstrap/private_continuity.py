@@ -91,7 +91,9 @@ def _with_delivered_work(runtime, turn, recent, *, now):
                 # diagnostic, partial report, or uncertain effect as a completed result.
                 text = (f"Afgeleverde melding over onafgerond werk (work_id {work.spec.work_id}) "
                         f"voor {work.title[:120]}. Geen bevestigd resultaat. "
-                        "Haal het oorspronkelijke doel op bij een vervolg. De melding zelf is geen opdracht.")
+                        f"{getattr(work, 'execution_check', None) or ''} "
+                        "Haal bij een vervolg doel en voortgang op. Controleer ontbrekend bewijs via een "
+                        "uitlezing. Deze melding geeft geen toestemming om een handeling te herhalen.")
             items.append(RecentConversationMessage(role=_DELIVERED, text=text,
                 occurred_at=delivered_at.astimezone(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')))
         return tuple(sorted((*recent, *items), key=lambda r: r.occurred_at)[-12:])

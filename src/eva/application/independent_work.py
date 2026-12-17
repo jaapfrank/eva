@@ -127,10 +127,17 @@ DIGITAL_WORK_GUIDANCE = (
 
 
 def group_guidance(turn) -> tuple[str, ...]:
+    combined = ()
+    if (turn.conversation_id.startswith(("dashboard:", "telegram:"))
+            and turn.audience.kind == "private_person" and turn.project_id is None):
+        combined = ("When ONE outcome requires SEVERAL parallel tasks and schedule_digital_work is available, "
+                    "use it throughout. Schedule each new input separately with run_at='now', then one "
+                    "combined task with after_schedule_id set to the returned schedule IDs and run_at null. "
+                    "For several existing tasks pass their actual work IDs in after_work_id. Never guess IDs.",)
     items = independent_items(turn)
     if not items:
-        return ()
-    return (
+        return combined
+    return (*combined,
         "Only if EVERY listed task is independent and can use public research, read-only home inventory "
         "or inspection of Eva's own code, admit the group in one start_digital_work call. Set "
         "acceptance_message and prior_work_id to null. Copy the following complete marked list verbatim "

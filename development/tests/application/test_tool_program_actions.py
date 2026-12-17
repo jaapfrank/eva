@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
+from tests.application.test_delegated_digital_runner import controlled_persistence
 
 import pytest
 from eva.adapters.postgres.tool_program_actions import ToolProgramActions, NAME
@@ -109,6 +110,129 @@ def test_two_services_and_replay_never_repeat_effects(fixture):
     assert f.build().pending(f.source,step_index=3)==r
     assert f.build().execute(f.source,c,step_index=3)==r
     assert len(f.actions.effects)==2 and f.client.rounds==3
+
+
+@pytest.mark.parametrize("broken", ["exit", "null"])
+def test_failed_first_local_round_allows_fresh_evidence_and_no_program_retry(fixture, broken):
+    from eva.adapters.connectors.delegated_completion import completed_tool_evidence, interrupted_program_notice
+
+    f = fixture
+    run = f.client.execute
+
+    def invalid(*args):
+        report = run(*args)
+        if broken == "null":
+            report["result"] = None
+        else:
+            report["result"].update(exit_code=1, stderr="private diagnostic")
+        return report
+
+    f.client.execute = invalid
+    adapter = f.build()
+    assert adapter.available_action_names(f.source) == (NAME,)
+    result = adapter.execute(f.source, call(PROGRAM))
+    f.actions.receipts.append(result)
+    assert not adapter.available_action_names(f.source)
+    assert result.output["program_result"]["subcalls"] == 0
+    assert "private diagnostic" not in repr(result)
+    assert adapter.pending(f.source) == adapter.execute(f.source, call(PROGRAM)) == result
+    assert f.client.rounds == 1 and not f.actions.effects
+
+    def receipt(name, **extra):
+        return ConversationActionReceipt(ConversationActionCall(name, name, {}), {"status": "verified", **extra})
+
+    catalog = receipt("discover_connector_tools")
+    assert not completed_tool_evidence([catalog, result, catalog])
+    notice = interrupted_program_notice([result, catalog])
+    assert notice is not None and "vóór" in notice
+    for next_step in (receipt("read_home_assistant_inventory"), receipt("use_connector_tool"),
+                      receipt("run_reusable_procedure", operation_result={
+                          "contract": "ProcedureReferenceAction/v1", "status": "execution_completed"})):
+        assert completed_tool_evidence([result, catalog, next_step])
+        assert interrupted_program_notice([result, catalog, next_step]) is None
+
+
+@pytest.mark.parametrize("pending", [True, False])
+def test_bad_frame_never_frees_a_program_after_a_dispatched_write(fixture, pending):
+    from eva.application.tool_program import ToolProgramRejected
+
+    f = fixture
+    run = f.client.execute
+    execute = f.actions.execute_step
+
+    def interrupted(*args, **kwargs):
+        execute(*args, **kwargs)
+        raise RuntimeError("after dispatch")
+
+    def invalid(*args):
+        report = run(*args)
+        if f.client.rounds > 1:
+            report["result"].update(stdout="not a frame")
+        return report
+
+    f.client.execute = invalid
+    if pending:
+        f.actions.execute_step = interrupted
+        with pytest.raises(RuntimeError, match="after dispatch"):
+            f.build().execute(f.source, call(PROGRAM))
+    with pytest.raises(ToolProgramRejected):
+        f.build().execute(f.source, call(PROGRAM))
+    assert f.build().pending(f.source) is None
+    assert len(f.actions.effects) == 1
+
+
+@pytest.mark.usefixtures("controlled_persistence")
+@pytest.mark.parametrize("recover", [True, False])
+def test_worker_switches_to_a_direct_tool_in_the_original_run(tmp_path, monkeypatch, recover):
+    import asyncio
+
+    import eva.bootstrap.delegated_digital_runner as runner_module
+    from eva.application.conversation import ConversationModelResult, ConversationModelUsage
+    from tests.application.test_delegated_digital_runner import Tools, fixture as worker_fixture
+
+    original = Tools.action_names
+    monkeypatch.setattr(Tools, "action_names", (*original, NAME))
+    _, spec, _, tools, _, runner, _ = worker_fixture()
+    tools.action_names = original
+    tools.release.set()
+    local = Client(tmp_path)
+    run = local.execute
+
+    def invalid(*args):
+        report = run(*args)
+        report["result"].update(stdout="invalid", stderr="private diagnostic")
+        return report
+
+    monkeypatch.setattr(local, "execute", invalid)
+    timeline = Timeline()
+    monkeypatch.setattr(runner_module, "ToolProgramActions", lambda *a, **kw:
+                        ToolProgramActions(*a, **kw, client=local, timeline=timeline))
+
+    class Model:
+        turns = 0
+
+        def generate(self, *args, **kwargs):
+            self.turns += 1
+            step = None
+            if self.turns == 1:
+                step = call("print('local')")
+            if self.turns == 2:
+                proof = kwargs["completed_action"].output["program_result"]
+                assert proof["state"] == "execution_failed" and not proof["subcalls"]
+                if recover:
+                    step = ConversationActionCall("read", "use_connector_tool", {"tool_id": "direct"})
+            return ConversationModelResult(None if step else "Result checked", "controlled", step,
+                usage=ConversationModelUsage.measured(tool_calls=int(step is not None), input_tokens=20, output_tokens=10))
+
+    monkeypatch.setattr(runner, "model", Model())
+    outcome = asyncio.run(runner.run(spec, call_id="call:direct"))
+    assert local.rounds == 1, outcome
+    if recover:
+        assert outcome.status == "succeeded", outcome
+        assert [x[1] for x in tools.calls] == ["use_connector_tool"]
+    else:
+        assert outcome.status == "incomplete_work" and outcome.result is None, outcome
+        assert "vóór" in outcome.failure_report and "private diagnostic" not in outcome.failure_report
 
 @pytest.mark.parametrize("mutation",["source","input_json","call_id"])
 def test_program_binding_cannot_drift(fixture,mutation):
