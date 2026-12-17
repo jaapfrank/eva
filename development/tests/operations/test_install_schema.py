@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import io
 import json
+import logging
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from alembic.util import CommandError
@@ -24,6 +29,37 @@ SCRIPTS = ScriptDirectory.from_config(Config(str(Path(__file__).resolve().parent
 INITIAL = SCRIPTS.get_revision("4b_0000_core_namespace")
 assert INITIAL is not None
 ROLE_SQL = INITIAL.module.ROLE_SQL
+
+
+def test_embedded_migration_preserves_diagnostics(caplog: pytest.LogCaptureFixture) -> None:
+    from eva.adapters.model.contracts import ConversationModelError
+    from eva.adapters.model.pydantic_conversation import _log_model_failure
+
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    cfg = Config(str(Path(__file__).resolve().parents[3] / "deploy/alembic.ini"), output_buffer=io.StringIO())
+    cfg.set_main_option("sqlalchemy.url", "postgresql://localhost/offline_only")
+    for installed in (False, True):
+        if installed:
+            command.upgrade(cfg, "4b_0000_core_namespace", sql=True)
+            assert "CREATE" in cfg.output_buffer.getvalue()
+        caplog.clear()
+        _log_model_failure(ConversationModelError("PRIVATE_FAILURE"), "PRIVATE_REQUEST")
+        assert root.handlers == handlers and root.level == level
+        assert sum(r.message.startswith("conversation_model_failure ") for r in caplog.records) == 1
+        assert "PRIVATE" not in caplog.text
+
+
+def test_alembic_cli_keeps_its_own_logging(tmp_path: Path) -> None:
+    ini = Path(__file__).resolve().parents[3] / "deploy/alembic.ini"
+    local = tmp_path / "alembic.ini"
+    local.write_text(ini.read_text().replace("%(here)s", ini.parent.as_posix())
+                     .replace("sqlalchemy.url =", "sqlalchemy.url = postgresql://localhost/offline_only"))
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "-c", str(local), "upgrade", "4b_0000_core_namespace", "--sql"],
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    assert "Running upgrade" in result.stderr and "CREATE" in result.stdout
 
 
 def test_installer_requires_the_single_current_alembic_head() -> None:

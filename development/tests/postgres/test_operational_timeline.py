@@ -3,7 +3,6 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 import hashlib
-import logging
 import os
 from pathlib import Path
 from threading import Event
@@ -194,10 +193,6 @@ def timeline_engine() -> Iterator[Engine]:
     ):
         pytest.fail("timeline gate requires an explicit disposable PostgreSQL DB")
     engine = sa.create_engine(url, pool_pre_ping=False)
-    # Alembic's fileConfig disables existing loggers. Restore their original
-    # state so later API privacy-diagnostic tests still observe real records.
-    logger_states = {name: logger.disabled for name, logger in logging.Logger.manager.loggerDict.items()
-                     if isinstance(logger, logging.Logger)}
     config = Config(str(EVA2_ROOT / "deploy/alembic.ini"))
     config.set_main_option("sqlalchemy.url", dsn.replace("%", "%%"))
     try:
@@ -228,8 +223,6 @@ def timeline_engine() -> Iterator[Engine]:
             command.downgrade(config, "base")
         finally:
             engine.dispose()
-            for name, disabled in logger_states.items():
-                logging.getLogger(name).disabled = disabled
 
 
 def test_research_budget_failure_usage_survives_database_reconnect(timeline_engine: Engine) -> None:
