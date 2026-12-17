@@ -62,7 +62,7 @@ const Worklet = window.AudioWorkletNode;
 window.AudioWorkletNode = class extends Worklet {
     constructor(...args) {
         super(...args);
-        if (args[1] === 'eva-vad-worklet') fake.wakeWorklet = true;
+        if (args[1] === 'eva-vad-worklet') fake.wakeClock = this.context;
     }
 };
 const output = fixtureCtx.createMediaStreamDestination();
@@ -115,25 +115,13 @@ fake.sent = [];
 AudioBufferSourceNode.prototype.start = function(...args) {
     if (this.context !== fixtureCtx && this.buffer?.sampleRate === 16000) {
         fake.graph = [fixtureCtx.sampleRate, this.context.sampleRate, this.buffer.sampleRate];
+        fake.openingClock = this.context;
         const samples = Int16Array.from(this.buffer.getChannelData(0), v => v * 32768);
         for (let i=0; i<samples.length; i+=4096)
             fake.sent.push(String.fromCharCode(...new Uint8Array(samples.slice(i,i+4096).buffer)));
     }
     return start.apply(this,args);
 };
-// Observe the 16 kHz capture before WebRTC independently of the transport.
-if (window.MediaStreamTrackGenerator && window.AudioData) {
-    const NativeData = window.AudioData;
-    window.AudioData = class extends NativeData {
-        constructor(opts) {
-            super(opts);
-            if (opts.sampleRate === 16000 && opts.format === 's16') {
-                fake.graph = [fixtureCtx.sampleRate,'isolated-generator',opts.sampleRate];
-                fake.sent.push(String.fromCharCode(...new Uint8Array(opts.data.buffer,opts.data.byteOffset,opts.data.byteLength)));
-            }
-        }
-    };
-}
 const replaceTrack = RTCRtpSender.prototype.replaceTrack;
 fake.swaps = [];
 RTCRtpSender.prototype.replaceTrack = async function(track) {
@@ -280,7 +268,6 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
             setup = "" if worker else "window.Worker = undefined;"
             if recover:
                 setup += """
-                window.MediaStreamTrackGenerator = undefined;
                 const actualGet = navigator.mediaDevices.getUserMedia;
                 fake.transientErrors=0;
                 navigator.mediaDevices.getUserMedia=async opts=>{
@@ -314,7 +301,7 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
         _verify_rtp_turn(page, pcm, 2800, calls, handoffs, errors, tap=True)
         page.close()
         # Recreated WebView can reach page boot before Android releases capture.
-        # Fail both acquisition attempts, then exercise the older-browser transport.
+        # Fail both acquisition attempts, then exercise the isolated audio clock.
         page = open_wall(recover=True)
         page.wait_for_function(
             "() => fake.mics===1 && document.getElementById('eva-voice-status').textContent.includes('luistert op dit scherm')",
@@ -438,7 +425,9 @@ def _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors, *, tap=False, co
     page.wait_for_timeout(450)
     opening = base64.b64decode(page.evaluate("fake.drain()"), validate=True)
     if not cold:
-        assert page.evaluate("fake.wakeWorklet"), "Display failed to load off-thread capture"
+        assert page.evaluate("!!fake.wakeClock && fake.wakeClock.state==='running'"), "Wake clock stopped"
+        assert page.evaluate("fake.openingClock!==fake.wakeClock"), "Shared opening caused WebView crashes"
+    assert page.evaluate("fake.openingClock.state==='closed'"), "Opening clock still active"
     sent = base64.b64decode(page.evaluate("btoa(fake.sent.join(''))"), validate=True)
     print("Source, capture and replay rates", page.evaluate("fake.graph"), flush=True)
     sender_fit = _opening_fit(pcm, sent)

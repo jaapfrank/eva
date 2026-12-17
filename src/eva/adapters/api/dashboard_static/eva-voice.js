@@ -321,7 +321,7 @@
         const headers = {'X-Eva-Wall-Wake': procNode.port ? mode + '-worklet' : mode};
         if (reportStart && window.EvaDisplayNative) {
           reportStart = false;
-          headers['X-Eva-Wall-Input'] = window.MediaStreamTrackGenerator && window.AudioData ? 'direct' : 'separate';
+          headers['X-Eva-Wall-Input'] = 'separate';
         }
         return headers;
       }
@@ -773,38 +773,10 @@
   // on the UniFi AudioWorklet thread while that thread is still rendering.
   function displayOpening() {
     if (!window.EvaDisplayNative) return null;
-    if (window.MediaStreamTrackGenerator && window.AudioData) {
-      let track;
-      try {
-        track = new window.MediaStreamTrackGenerator({kind:'audio'});
-        const writer = track.writable.getWriter();
-        let due = 0, timestamp = 0;
-        return {
-          track,
-          async play(frames, signal, prime) {
-            // Timestamp and pace 10 ms chunks. A delayed main thread must
-            // not batch an entire sentence into the WebRTC sender at once.
-            for (let i=prime ? -12 : 0; i<frames.length*2; i++) {
-              const wait = due - performance.now();
-              if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
-              if (signal.aborted) throw new Error('cancelled');
-              const offset = (i%2)*160;
-              const data = i<0 ? new Int16Array(160) : frames[i>>1].subarray(offset,offset+160);
-              const audio = new window.AudioData({format:'s16',sampleRate:16000,
-                numberOfFrames:160,numberOfChannels:1,timestamp,data});
-              timestamp += 10000;
-              due = Math.max(performance.now()+7, due+10);
-              try { await writer.write(audio); } finally { audio.close(); }
-            }
-          },
-          close() { writer.abort().catch(()=>{}); track.stop(); }
-        };
-      } catch (_) { track?.stop(); }
-    }
     const Clock = window.AudioContext || window.webkitAudioContext;
     if (!Clock) return null;
     let clock;
-    try { clock = new Clock({sinkId:{type:'none'}}); }
+    try { clock = new Clock({sinkId:{type:'none'},latencyHint:0.01}); }
     catch (_) { clock = new Clock(); }
     try {
       const dest = clock.createMediaStreamDestination();
