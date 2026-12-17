@@ -789,13 +789,23 @@ test('a late stop during display overflow never releases the microphone', async 
 
 // Wall firmware runs one WebView microphone. Exercise real PCM transfers (including
 // detachment) with a controllable recognizer so scheduling is deterministic in CI.
-async function wallDetector(sampleRate = 16000) {
+async function wallDetector(sampleRate = 16000, clock = null) {
   const window = {EvaDisplayNative:{}};
+  const track = {readyState:'live', enabled:true, muted:false};
+  const stream = {active:true, getAudioTracks:()=>[track]};
+  if (clock) {
+    window.document = {hidden:false};
+    window.pauseEvaWallAudio = () => { clock.events.push('pause'); graph.closeDetector(); };
+    window.resumeEvaWallAudio = () => clock.events.push('resume');
+    window.setInterval = fn => { clock.poll = fn; return 42; };
+    window.clearInterval = id => { assert.equal(id, 42); clock.poll = null; };
+  }
   const calls = [], queue = [], status = [], openings = [];
   let worker, session, generation = 1, accept = true, stopped = false;
   const signal = new AbortController();
   vm.runInNewContext(sentinel, {
     window, AbortController, setTimeout, clearTimeout, Int16Array,
+    Date: clock ? {now:()=>clock.now} : Date,
     btoa: binary => Buffer.from(binary,'binary').toString('base64'),
     Worker: class {
       constructor(url) {
@@ -813,7 +823,7 @@ async function wallDetector(sampleRate = 16000) {
   });
   const verifier = window.createEvaWakeVerifier({
     current:()=>true, localDisplay:true, clientId:'display_fixture', generation:()=>generation,
-    session:()=>session, blocked:()=>false, idle(){}, localStatus:s=>status.push(s),
+    session:()=>session, blocked:()=>Boolean(clock?.busy), idle(){}, localStatus:s=>status.push(s),
     trigger(text, cap) {
       assert.equal(text, '');
       if (!accept) return;
@@ -824,10 +834,10 @@ async function wallDetector(sampleRate = 16000) {
   });
   const ctx = {sampleRate,state:"running",createGain:graphNode,createMediaStreamSource:graphNode,
     createBiquadFilter:graphNode,createScriptProcessor:graphNode};
-  const graph = await window.createEvaWakeSentinel({ctx, stream:{},legacyProcessor:true,...verifier});
+  const graph = await window.createEvaWakeSentinel({ctx, stream,legacyProcessor:true,...verifier});
   const block = pcm => graph.proc.onaudioprocess({inputBuffer:{getChannelData:()=>pcm}});
   return {
-    calls,queue,status,openings,signal,block,ctx,headers:graph.wakeHeaders,
+    calls,queue,status,openings,signal,block,ctx,headers:graph.wakeHeaders,track,window,
     ready() { worker.onmessage({data:{ready:true}}); },
     feed(count, level) {
       block(new Float32Array(count*320).fill(level));
@@ -858,6 +868,105 @@ test('local readiness needs a working detector, running clock and fresh micropho
   f.close();
   assert.equal(header(), undefined);
   assert.equal(f.calls.length, 0);
+});
+
+async function watchedWall() {
+  const clock = {now:1000, events:[]};
+  const wall = await wallDetector(16000, clock);
+  wall.ready();
+  const tick = (count, frames = false) => {
+    for (let i=0; i<count; i++) {
+      clock.now += 2000;
+      if (frames) wall.feed(1, 0);
+      clock.poll?.();
+    }
+  };
+  return {...wall, clock, tick};
+}
+
+test('wall rearms a stalled local graph once, never for quiet frames or a momentary delay', async () => {
+  const f = await watchedWall();
+  f.tick(20, true);
+  f.tick(2);
+  f.tick(1, true);
+  assert.deepEqual(f.clock.events, []);
+  f.tick(5);
+  assert.deepEqual(f.clock.events, ['pause', 'resume']);
+  assert.equal(f.clock.poll, null);
+  assert.equal(f.calls.length, 0);
+});
+
+test('ended track invalidates readiness even when Web Audio still delivers zeros', async () => {
+  const f = await watchedWall();
+  f.tick(1, true);
+  f.track.readyState = 'ended';
+  assert.equal(f.headers()['X-Eva-Wall-Wake'], undefined);
+  f.tick(4, true);
+  assert.deepEqual(f.clock.events, ['pause', 'resume']);
+  assert.equal(f.calls.length, 0);
+});
+
+test('wake recovery lets a previously running AudioContext resume before replacing it', async () => {
+  const f = await watchedWall();
+  f.ctx.resume = async () => { f.ctx.state = 'running'; };
+  f.ctx.state = 'suspended';
+  f.tick(8);
+  assert.equal(f.ctx.state, 'suspended', 'first gesture is still required');
+  f.ctx.state = 'running';
+  f.tick(1, true);
+  f.ctx.state = 'suspended';
+  f.tick(1);
+  assert.equal(f.ctx.state, 'running');
+  f.tick(5, true);
+  assert.deepEqual(f.clock.events, []);
+  f.close();
+  assert.equal(f.clock.poll, null);
+});
+
+test('a microphone tap and a pending local check both own capture through a stall', async () => {
+  const f = await watchedWall();
+  const handlers = {};
+  f.window.addEventListener = () => {};
+  f.window.bindEvaTap({addEventListener(key, fn) { handlers[key] = fn; }}, () => true);
+  handlers.pointerdown({isPrimary:true, button:0});
+  f.tick(8);
+  handlers.pointercancel();
+  assert.deepEqual(f.clock.events, []);
+  f.feed(50, .1);
+  f.tick(8);
+  assert.deepEqual(f.clock.events, []);
+  await f.answer(false);
+  f.tick(5);
+  assert.deepEqual(f.clock.events, ['pause', 'resume']);
+  assert.equal(f.calls.length, 0);
+});
+
+test('wall never renews capture through mute, user pause, hidden page or an active call', async () => {
+  const f = await watchedWall();
+  f.tick(1, true);
+  f.track.muted = true;
+  assert.equal(f.headers()['X-Eva-Wall-Wake'], undefined);
+  f.tick(10);
+  f.track.muted = false;
+  f.track.enabled = false;
+  f.tick(10);
+  f.track.enabled = true;
+  f.clock.busy = true;
+  f.tick(10);
+  f.clock.busy = false;
+  f.window.document.hidden = true;
+  f.tick(10);
+  f.window.document.hidden = false;
+  f.tick(1, true);
+  f.feed(50, .1);
+  f.tick(10);
+  await f.answer(true);
+  assert.equal(f.openings.length, 1);
+  f.track.readyState = 'ended';
+  f.tick(10);
+  assert.deepEqual(f.clock.events, []);
+  f.signal.abort();
+  f.close();
 });
 
 for (const rate of [16000, 44100, 48000]) {

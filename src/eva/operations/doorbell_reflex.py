@@ -31,14 +31,14 @@ from eva.operations.doorbell_tts_ring import (
     stage_doorbell_tts_clip,
 )
 from eva.operations.local_face_enrollment import LocalFaceEnrollmentStore
-from eva.operations.camera_frames import PERSON_OFFSETS, capture_person
+from eva.operations.camera_frames import PERSON_OFFSETS, LocalObservation
+from eva.operations.protect_person import select_person
 from eva.operations.doorbell_evidence import (
     DoorScene, RingObservation, VISION_CHECK, current, door_trigger, fresh_transition, package_readings, visual_evidence,
 )
 from eva.operations.unknown_face_ledger import (
     UnknownFaceLedger,
-    clean_camera_label,
-    split_unknown_embeddings,
+    camera_place,
     unknown_scene_marker,
     who_is_this_text,
 )
@@ -191,16 +191,12 @@ class DoorbellReflexController:
         except Exception:
             return "unconfirmed"
 
-    def _analyze_faces(self, image_bytes: bytes) -> tuple[list[dict[str, Any]], list[tuple[tuple[float, ...], dict[str, Any]]]]:
-        """Match faces once; also return sharp unknown faces (with private embeddings) for the ledger."""
-        fn: Any = getattr(self.face_store, "analyze_image_bytes_with_embeddings", None)
-        if fn is not None:
-            res: dict[str, Any] = fn(image_bytes)
-            faces = list(res.get("faces") or [])
-            cands = split_unknown_embeddings(faces)
-            # Without a readable profile DB every resident would look "unknown": never ask in that case.
-            return faces, (cands if res.get("profiles_ready", True) else [])
-        return list(self.face_store.analyze_image_bytes(image_bytes).get("faces") or []), []
+    def _analyze_faces(self, image_bytes: bytes) -> LocalObservation:
+        """Local evidence for a single burst. No private vector goes to presence or notifications."""
+        fn = getattr(self.face_store, "analyze_image_bytes_with_embeddings", None)
+        if fn is None:
+            fn = self.face_store.analyze_image_bytes
+        return LocalObservation(fn(image_bytes))
 
     def _record_snapshot_and_ask(
         self,
@@ -350,8 +346,8 @@ class DoorbellReflexController:
 
             return snap_bytes, snap_obj, cam_label
 
-        frame, recognized_face = capture_person(
-            door_frame, self._analyze_faces, burst_offsets if trigger_kind == "person" else (), stop_event)
+        frame, recognized_face = select_person(self, door_frame, burst_offsets if trigger_kind == "person" else (),
+                                                stop_event, topo["main_camera_id"], "Voordeur")
         if stop_event is not None and stop_event.is_set():
             return {"status": "cancelled"}
         if trigger_kind == "person":
@@ -401,7 +397,7 @@ class DoorbellReflexController:
         if recognized_face is not None:
             name = str(recognized_face.get("person_label") or "Bekende")
             spoken = "Hoi! Ik geef even door dat er iemand voor de deur staat."
-            alert = f"🔔 Volgens mij staat {name} bij de voordeur."
+            alert = f"Volgens mij staat {name} voor de deur."
             tg_sent, spoken = self._dispatch_parallel(
                 speaker_id=speaker_id, spoken=spoken, tts_id=tts_id,
                 wall_title="Bekende aan de deur", wall_text=alert, tg_text=alert, snap_bytes=snap_bytes,
@@ -435,7 +431,7 @@ class DoorbellReflexController:
 
         if not topo.get("confirmed_away") or not is_courier:
             spoken = "Hoi! Ik geef even door dat er iemand voor de deur staat."
-            alert = "📦 Pakketbezorger aan de voordeur!" if is_courier else "🔔 Er is aangebeld bij de voordeur!"
+            alert = "Er staat een bezorger voor de deur." if is_courier else "Er is net aangebeld."
             tg_sent, spoken = self._dispatch_parallel(
                 speaker_id=speaker_id, spoken=spoken, tts_id=tts_id,
                 wall_title="Voordeur", wall_text=alert, tg_text=alert, snap_bytes=snap_bytes,
@@ -494,6 +490,8 @@ class DoorbellReflexController:
             for tok in re.split(r"[^a-z0-9]+", hint_low):
                 if len(tok) >= 2 and tok in hay:
                     score += 10
+            if not score:
+                continue
             if want_suffix:
                 score += 20 if low.endswith(want_suffix) else -15
             elif re.search(r"_\d+$", low):
@@ -504,7 +502,8 @@ class DoorbellReflexController:
                 cams.append((score, eid, re.sub(r"\s+High resolution channel$", "", fname, flags=re.IGNORECASE).strip() or fname))
         if cams:
             cams.sort(key=lambda x: x[0], reverse=True)
-            return cams[0][1], cams[0][2]
+            if len(cams) == 1 or cams[0][0] > cams[1][0]:
+                return cams[0][1], cams[0][2]
         return "", hint or entity_id
 
     def handle_camera_person_trigger(
@@ -568,7 +567,7 @@ class DoorbellReflexController:
             return raw_b, s_obj, lbl
 
         offsets = burst_offsets or ((followup_retry_delay_s,) if followup_retry_delay_s > 0 else ())
-        frame, recognized_face = capture_person(_grab_once, self._analyze_faces, offsets, stop_event)
+        frame, recognized_face = select_person(self, _grab_once, offsets, stop_event, cam_eid, cam_label)
         if frame is None:
             return {"status": "no_snapshot", "trigger": "camera_person", "camera": cam_label}
         snap_bytes, snap_obj, cam_label = frame.data, frame.snapshot, frame.label
@@ -605,8 +604,8 @@ class DoorbellReflexController:
                 if last_w > 0.0 and (now_m - last_w) < _RESIDENT_WELCOME_COOLDOWN_S:
                     return {"status": "resident_cooldown", "person": name, "camera": cam_label}
                 self._last_welcome_by_member[mid] = now_m
-            msg = f"Hoi {name}! Ik zie je bij {clean_camera_label(cam_label)}."
-            _append_wall_proactive_alert(self.mp_dir, title=f"Gezien bij {clean_camera_label(cam_label)}", text=msg, kind="camera_resident_arrival")
+            msg = f"Hoi {name}! Ik zie je{camera_place(cam_label)}."
+            _append_wall_proactive_alert(self.mp_dir, title="Hé, daar ben je!", text=msg, kind="camera_resident_arrival")
             return {"status": "camera_resident_recognized", "person": name, "camera": cam_label, "width_px": w_px, "height_px": h_px}
 
         if recognized_face is not None:
@@ -617,14 +616,14 @@ class DoorbellReflexController:
                 if last_w > 0.0 and (now_m - last_w) < _RESIDENT_WELCOME_COOLDOWN_S:
                     return {"status": "visitor_cooldown", "person": name, "camera": cam_label}
                 self._last_welcome_by_member[mid] = now_m
-            alert = f"👋 Ik denk dat ik {name} zag bij {clean_camera_label(cam_label)}. Het gezinshoofd kan de naam corrigeren via ‘Beantwoorden’ op deze foto."
-            _append_wall_proactive_alert(self.mp_dir, title=f"Bekende bij {cam_label}", text=alert, kind="camera_known_visitor")
+            alert = f"Volgens mij zag ik {name}{camera_place(cam_label)}."
+            _append_wall_proactive_alert(self.mp_dir, title="Een bekend gezicht", text=alert, kind="camera_known_visitor")
             tg_sent = self._notify_household_telegram(alert, image_bytes=snap_bytes)
             return {"status": "camera_known_visitor_recognized", "person": name, "camera": cam_label, "telegram_sent": tg_sent}
 
         if not someone_home:
-            alert = f"👀 De camera bij {clean_camera_label(cam_label)} meldde een persoon. Ik kon niet goed zien wie."
-            _append_wall_proactive_alert(self.mp_dir, title=f"Melding {cam_label}", text=alert, kind="camera_away_person")
+            alert = f"Er lijkt iemand{camera_place(cam_label)} te zijn. Ik kan niet goed zien wie."
+            _append_wall_proactive_alert(self.mp_dir, title="Even opletten", text=alert, kind="camera_away_person")
             tg_sent = self._notify_household_telegram(alert, image_bytes=snap_bytes if usable else None)
             return {"status": "camera_away_person_notified", "camera": cam_label, "telegram_sent": tg_sent}
 
@@ -679,7 +678,7 @@ class DoorbellReflexController:
                         except Exception:
                             after_bytes = b""
                     self._notify_household_telegram(
-                        "Vervolg voordeur. De pakketsensor bij de deur is zojuist geactiveerd.",
+                        "Ik kreeg nog een melding bij de voordeur. Ik kan niet zien of er iets ligt.",
                         image_bytes=after_bytes or None,
                     )
             finally:
@@ -765,7 +764,7 @@ def start_doorbell_reflex_daemon_from_env(stop_event: threading.Event) -> thread
                         kind = ctrl.classify_trigger_entity(eid)
                         if kind is None or new_s in {"unavailable", "unknown", "off"}:
                             continue
-                        if kind != "camera_person" and not fresh_transition(eid, old_s, new_state_obj):
+                        if not fresh_transition(eid, old_s, new_state_obj):
                             continue
                         if kind == "camera_person":
                             fname = str(attrs.get("friendly_name") or "")

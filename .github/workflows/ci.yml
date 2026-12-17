@@ -360,6 +360,9 @@ jobs:
             development/tests/application/test_unified_voice_biometrics_doorbell_191.py \
             development/tests/operations/test_doorbell_evidence.py \
             development/tests/operations/test_camera_frames.py \
+            development/tests/operations/test_protect_person.py \
+            development/tests/operations/test_camera_frame_selection.py \
+            development/tests/operations/test_camera_notices.py \
             development/tests/application/test_recent_observations.py \
             development/tests/application/test_proactive_routes_music_aide2_192_193.py \
             development/tests/application/test_headless_ha_vault_import_lang_195.py \

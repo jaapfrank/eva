@@ -100,12 +100,38 @@ def unknown_scene_marker(camera_label: str) -> str:
     )
 
 
+_PLACES = {
+    "tuin": "in de tuin", "achtertuin": "in de achtertuin", "voortuin": "in de voortuin",
+    "yard": "in de tuin", "garden": "in de tuin", "oprit": "op de oprit", "driveway": "op de oprit",
+    "schuur": "bij de schuur", "garage": "bij de garage", "terras": "op het terras",
+    "achterdeur": "bij de achterdeur", "voordeur": "bij de voordeur", "poort": "bij de poort",
+    "deurbel": "bij de deur", "doorbell": "bij de deur", "carport": "bij de carport",
+}
+
+
+def camera_place(label: str) -> str:
+    """A place in a sentence. Keep the original label and snapshot ID in local records only."""
+    label = (label or "").strip()
+    words = re.sub(r"^(?:binary_sensor|camera)\.", "", label, flags=re.I).replace("_", " ")
+    words = re.sub(r"\b(?:person detected|persoon gedetecteerd|person|persoon)(?: \d+)?$", "", words, flags=re.I)
+    words = re.sub(r"\s+(?:high|medium|low)(?: \d+)?$", "", clean_camera_label(words), flags=re.I)
+    words = re.sub(r"\b(?:unifi|protect|g\d+|pro|poe|bullet|turret|dome|flex|instant|ultra|camera|cam|ai)\b",
+                   "", words, flags=re.I)
+    place = " ".join(words.split()).strip(" -")
+    area = re.sub(r"^(?:de|het) ", "", place.casefold()).removesuffix("camera").strip()
+    if area in _PLACES:
+        return " " + _PLACES[area]
+    if (re.match(r"(?:binary_sensor|camera)\.", label, re.I) or not area or area in {"de", "unknown", "onbekend"}
+            or not re.fullmatch(r"[^\W\d_][\w ’'-]{1,39}", place)):
+        return ""
+    if re.match(r"(?:bij|in|op|aan|naast|onder) ", place, re.I):
+        return " " + place[0].lower() + place[1:]
+    return f" bij {place}"
+
+
 def who_is_this_text(camera_label: str, snapshot_id: str) -> str:
-    return (
-        f"👀 Ik herken het gezicht bij {clean_camera_label(camera_label)} niet goed. Wie is dit? "
-        "Kies ‘Beantwoorden’ op deze foto en geef de naam of zeg ‘dat ben ik’. "
-        f"Dan kan ik het juiste profiel lokaal bijwerken. (foto {snapshot_id})"
-    )
+    """A Telegram photo is bound by its verified receipt, never by its visible caption."""
+    return f"Wie is dat{camera_place(camera_label)}?"
 
 
 class UnknownFaceLedger:

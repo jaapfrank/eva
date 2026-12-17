@@ -258,9 +258,18 @@ def notify_household_telegram(
             cid = str(raw_uid)
             if cid not in chat_ids:
                 chat_ids.append(cid)
-    fallback_cid = os.environ.get("EVA_TELEGRAM_PROACTIVE_CHAT_ID", "").strip()
-    if fallback_cid.isdigit() and int(fallback_cid) > 0 and fallback_cid not in chat_ids:
-        chat_ids.append(fallback_cid)
+    if roles == {"gezinshoofd"}:
+        # A configured fallback is not permission to receive an identification question.
+        if len(chat_ids) != 1 or sum(
+            1 for m in household_status.get("members") or []
+            if isinstance(m, dict) and m.get("status") == "active"
+            and str(m.get("telegram_user_id")) == chat_ids[0]
+        ) != 1:
+            return 0
+    elif roles == {"gezinshoofd", "gezin"}:
+        fallback_cid = os.environ.get("EVA_TELEGRAM_PROACTIVE_CHAT_ID", "").strip()
+        if fallback_cid.isdigit() and int(fallback_cid) > 0 and fallback_cid not in chat_ids:
+            chat_ids.append(fallback_cid)
     if not chat_ids:
         return 0
     adapter = TelegramBotApiAdapter(bot_token=bot_token, timeout_seconds=8)

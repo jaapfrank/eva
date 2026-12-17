@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Meet bij #342 en #184 voltooiing met één gecontroleerd resultaat na herstel in echt privégebruik. Beproef bij #341 gecombineerde opdrachten onder uitval en teruglezing van gemiste bronwijzigingen. Toets bij #340 en #339 hoe herkenbaar Eva blijft bij onderbrekingen.
+Volgende stap: Meet bij #342 en #184 voltooiing en aflevering van een echte onderbroken opdracht. Toets bij #358 na een fotocorrectie de herkenning op een volgende gebeurtenis. Meet bij #72 het herstel van de lokale invoer in rust. Gebruik #339 en #340 voor heldere terugmeldingen en vervolgvragen.
 
 ## Voortgang
 

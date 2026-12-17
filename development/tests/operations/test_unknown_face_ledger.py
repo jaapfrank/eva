@@ -112,7 +112,7 @@ def test_ledger_expires_old_clusters(tmp_path: Path) -> None:
 def test_labels_and_question_text_are_clean() -> None:
     assert clean_camera_label("G5 tuin High resolution channel") == "G5 tuin"
     assert clean_camera_label("G4 Doorbell Pro PoE High resolution channel 2") == "G4 Doorbell Pro PoE"
-    assert "G5 tuin" in who_is_this_text("G5 tuin High resolution channel", "snap_1") and "snap_1" in who_is_this_text("x", "snap_1")
+    assert who_is_this_text("G5 tuin High resolution channel", "snap_1") == "Wie is dat in de tuin?"
     assert "enroll_face" in unknown_scene_marker("G5 tuin")
 
 
@@ -150,7 +150,7 @@ def test_camera_reflex_asks_who_is_this_once_and_marks_snapshot(tmp_path: Path, 
 
     res = ctrl.handle_camera_person_trigger(entity_id="binary_sensor.yard_person_detected", friendly_name="Yard Cam Person detected")
     assert res["status"] == "camera_quiet_person_observed"
-    assert len(sent) == 1 and "Wie is dit?" in sent[0][0] and "Yard Cam" in sent[0][0] and "High resolution" not in sent[0][0]
+    assert sent == [("Wie is dat in de tuin?", len(high_jpg))]
 
     inbox = json.loads((tmp_path / "mp" / "proactive-inbox.json").read_text(encoding="utf-8"))
     card = [i for i in inbox if i["kind"] == "escalation_card"]
@@ -159,7 +159,7 @@ def test_camera_reflex_asks_who_is_this_once_and_marks_snapshot(tmp_path: Path, 
     index = json.loads((tmp_path / "mp" / "camera-snapshots" / "index.json").read_text(encoding="utf-8"))
     item = index["items"][-1] if index["items"][-1]["source_kind"] == "camera_person_reflex" else index["items"][0]
     assert "enroll_face" in str(item["scene_description"])
-    assert item["snapshot_id"] in sent[0][0]
+    assert item["snapshot_id"] and item["snapshot_id"] not in sent[0][0] and card[0]["text"] == sent[0][0]
 
     # Same person again after the per-sensor debounce: remembered, never re-asked within 24h
     ctrl._last_camera_person_mono.clear()
@@ -245,7 +245,8 @@ def test_root_rewrite_keeps_service_owner_on_private_json(tmp_path: Path, monkey
     assert json.loads(target.read_text(encoding="utf-8")) == {"services": {}}
 
 
-def test_who_is_this_goes_only_to_the_owner_on_telegram(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("fallback", ["", "7001", "7002", "9999"])
+def test_who_is_this_goes_only_to_the_owner_on_telegram(monkeypatch: pytest.MonkeyPatch, fallback: str) -> None:
     from eva.operations import doorbell_tts_ring
 
     sent_to: list[str] = []
@@ -262,7 +263,7 @@ def test_who_is_this_goes_only_to_the_owner_on_telegram(monkeypatch: pytest.Monk
             sent_to.append(str(payload["chat_id"]))
 
     monkeypatch.setattr(doorbell_tts_ring, "TelegramBotApiAdapter", _FakeTelegram)
-    monkeypatch.delenv("EVA_TELEGRAM_PROACTIVE_CHAT_ID", raising=False)
+    monkeypatch.setenv("EVA_TELEGRAM_PROACTIVE_CHAT_ID", fallback)
     status = {
         "members": [
             {"status": "active", "role": "gezinshoofd", "telegram_user_id": 7001},
@@ -275,4 +276,4 @@ def test_who_is_this_goes_only_to_the_owner_on_telegram(monkeypatch: pytest.Monk
     assert sent_to == ["7001"]
     sent_to.clear()
     doorbell_tts_ring.notify_household_telegram(bot_token="t", household_status=status, text="Hoi", image_bytes=image)
-    assert sent_to == ["7001", "7002"]
+    assert sent_to == ["7001", "7002"] + (["9999"] if fallback == "9999" else [])

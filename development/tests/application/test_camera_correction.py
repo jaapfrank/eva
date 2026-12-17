@@ -89,20 +89,20 @@ def test_replied_correction_reassigns_exact_local_profile_and_rechecks_after_reo
     send, _, engine, face, raw, _ = photo
     LocalFaceEnrollmentStore(tmp_path).enroll_embedding(person_or_member_id="p1", embedding=face["embedding"])
     for text in ("Nee, dat is Robin!", "Niet Sam maar Robin", "Dat is Sam niet, dat is Robin", "Robin"):
-        assert "Robin" in send(text)
+        assert send(text) == "Dank je! Ik herken Robin nu op deze foto."
         assert engine.extract_faces.call_args.args[0] == raw
         assert LocalFaceEnrollmentStore(tmp_path).match_detections([face])[0]["member_id"] == "p2"
     rows = CameraSnapshotRingBuffer().list_recent()
     assert "Robin" in rows[1]["scene_description"] and not rows[0].get("scene_description")
     assert LocalFaceEnrollmentStore(tmp_path).status_summary()["total_profiles"] == 1
-    assert "Sam" in send("Dat ben ik, niet Robin", stream=False)
+    assert send("Dat ben ik, niet Robin", stream=False) == "Dank je, Sam! Ik herken je nu op deze foto."
     assert LocalFaceEnrollmentStore(tmp_path).match_detections([face])[0]["member_id"] == "p1"
 
 
 def test_replies_never_guess_or_bind_an_invalid_photo(photo, tmp_path):
     send, receipt, engine, face, _, sender = photo
     assert "Beantwoorden" in send("Dat is Robin", reply=False)
-    assert "Wie" in send("Dat is niet Robin")
+    assert send("Dat is niet Robin") == "Ik heb de naam nog niet aangepast. Wie staat er op de foto?"
     sender["role"] = "gezin"
     assert "gezinshoofd" in send("Robin")
     sender["role"] = "gezinshoofd"
@@ -120,7 +120,7 @@ def test_new_visitor_reply_labels_only_the_exact_photo_until_explicit_opt_in(pho
     ring = CameraSnapshotRingBuffer()
     for words in ("Dat is Mika de buurman.", "Mika buurman", "Dat is Mika, onze buurman"):
         answer = send(words)
-        assert "Mika de buurman" in answer and "als bekende" in answer
+        assert answer == "Ik heb Mika de buurman bij de foto gezet. Zal ik dit gezicht ook onthouden?"
         rows = ring.list_recent()
         assert "Mika de buurman" in rows[1]["scene_description"] and not rows[0].get("scene_description")
     engine.extract_faces.assert_not_called()
@@ -136,7 +136,7 @@ def test_new_visitor_reply_labels_only_the_exact_photo_until_explicit_opt_in(pho
     assert "scherpe foto" in send("Onthoud Mika de buurman als bekende")
     assert len(status["members"]) == 2 and not (tmp_path / "faces.db").exists()
     engine.extract_faces.return_value = [face]
-    assert "gecontroleerd" in send("Onthoud Mika de buurman als bekende", stream=False)
+    assert "Ik heb Mika de buurman onthouden." in send("Onthoud Mika de buurman als bekende", stream=False)
     assert "Mika de buurman" in send("Mika buurman")
     assert engine.extract_faces.call_args.args[0] == raw
     assert len(status["members"]) == 3
@@ -164,7 +164,7 @@ def test_explicit_new_name_cannot_reassign_existing_known_face(photo, tmp_path):
     send, _, engine, face, _, _ = photo
     store = LocalFaceEnrollmentStore(tmp_path)
     store.enroll_embedding(person_or_member_id="p1", embedding=face["embedding"])
-    assert "gecontroleerd" not in send("Onthoud Mika de buurman als bekende")
+    assert "alleen bij deze foto" in send("Onthoud Mika de buurman als bekende")
     assert store.match_detections([face])[0]["member_id"] == "p1"
     assert len(store.household_settings.status()["members"]) == 2
 
@@ -211,8 +211,8 @@ def test_adjacent_answer_and_yes_handle_exact_question_only_after_delivery(photo
     worker = TelegramIngressWorker(provider, send.adapter, store,
         TelegramPrincipalBindings((TelegramPrincipalBinding(777, "owner", ("777",)),)))
     assert worker.run_once() == "processed"
-    assert "als bekende" in provider.send_reply.call_args_list[0].args[1]
-    assert "gecontroleerd" in provider.send_reply.call_args_list[1].args[1]
+    assert "Zal ik dit gezicht ook onthouden?" in provider.send_reply.call_args_list[0].args[1]
+    assert "Ik heb Mika de buurman onthouden." in provider.send_reply.call_args_list[1].args[1]
     assert all(call.args[1].on_delivered is None and "Mika" not in call.args[1].text
                for call in store.prepare_reply.call_args_list)
     assert store.acknowledge_delivery.call_count == 2
@@ -229,7 +229,7 @@ def test_short_confirmation_never_uses_an_unproven_or_stale_predecessor(photo, m
     send.runtime.respond.return_value.text = "Welke taak bedoel je?"
     options = dict(principal_id="owner", audience=MemoryAudience.private_person(principal_id="owner"))
     response = adapter.respond(_private_message(receipt, 22, "Mika buurman", quote=True), **options)
-    assert "als bekende" in response.text
+    assert "Zal ik dit gezicht ook onthouden?" in response.text
     if condition != "not_delivered":
         response.on_delivered("telegram:778:23" if condition == "different_chat" else "telegram:777:23")
     if condition == "expired":
@@ -267,3 +267,19 @@ def test_ambiguous_face_creates_no_empty_visitor(photo, tmp_path):
         store.enroll_embedding(person_or_member_id=member, embedding=[(1 - offset**2)**.5, offset] + [0.] * 510)
     assert "te veel" in send("Onthoud Mika de buurman als bekende")
     assert len(store.household_settings.status()["members"]) == 2
+
+
+@pytest.mark.parametrize("caption", [
+    "Wie is dit? (foto snap_000000000000000000000000)",
+    "Wie is dat in de tuin?",
+    "Volgens mij zag ik Sam bij de schuur.",
+    "",
+])
+def test_old_and_new_captions_keep_the_same_verified_photo(photo, caption):
+    send, receipt, engine, _, raw, _ = photo
+    receipt["caption"] = caption
+    assert send("Dat is Robin") == "Dank je! Ik herken Robin nu op deze foto."
+    assert engine.extract_faces.call_args.args[0] == raw
+    receipt["photo"][0]["file_unique_id"] = "other"
+    assert "niets aangepast" in send("Dat is Sam")
+    engine.extract_faces.assert_called_once()

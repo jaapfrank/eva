@@ -1,0 +1,193 @@
+"""Synthetic local detections only. No camera, model, enrolment or messaging client."""
+from __future__ import annotations
+
+import json
+from threading import Event
+from types import SimpleNamespace
+from typing import cast
+from unittest.mock import Mock
+
+import pytest
+
+from eva.operations.camera_frames import Frame, LocalObservation, capture_person
+from eva.operations.camera_identity import confirmed
+from eva.operations.doorbell_reflex import DoorbellReflexController
+
+
+def _face(angle=.0, *, profile: str | None = "a", role: str | None = "bekende", similarity=540000, **metrics):
+    return {
+        "bbox": [40, 20, 150, 140],
+        "det_score": .89,
+        "frontal_pose": .87,
+        "sharpness": .8,
+        "_embedding": [1., angle] + [0.] * 510,
+        **({"member_id": profile, "person_label": profile, "status": "known_candidate",
+            "similarity_ppm": similarity, "margin_ppm": 160000, "role": role}
+           if profile else {"status": "unknown"}),
+        **metrics,
+    }
+
+
+def _trial(*detections):
+    frames = iter(range(len(detections)))
+
+    def camera():
+        index = next(frames)
+        raw = bytes([index])
+        return raw, SimpleNamespace(entity_id="camera.x", data=raw, index=index), "Test"
+
+    def observe(raw):
+        row = detections[raw[0]]
+        if isinstance(row, Exception):
+            raise row
+        return {"faces": row}
+
+    ctrl = cast(DoorbellReflexController, SimpleNamespace(
+        face_store=SimpleNamespace(analyze_image_bytes_with_embeddings=observe)))
+
+    def analyze(raw):
+        return DoorbellReflexController._analyze_faces(ctrl, raw)
+
+    frame, match = capture_person(camera, analyze, (0,) * (len(detections) - 1), None)
+    assert frame is not None
+    # Public notification and presence inputs must not include comparison material.
+    assert "embedding" not in json.dumps(frame.faces)
+    assert "embedding" not in repr(frame)
+    assert not hasattr(frame, "vector")
+    return frame, match
+
+
+def test_six_shots_return_the_sharpest_supported_profile_with_its_own_exact_photo():
+    selected, name = _trial([], [_face(.1, sharpness=.1)], [_face(.3, similarity=660000, sharpness=.6)],
+                            RuntimeError(), [_face(.6, sharpness=.98)], [_face(.4, frontal_pose=.3)])
+    assert name is not None and name is selected.faces[0] and name["member_id"] == "a"
+    assert selected.snapshot.index == 4 and selected.snapshot.data == selected.data == bytes([4])
+    assert not selected.unknown
+    assert "_embedding" not in name
+
+
+def test_known_match_cannot_be_attached_to_a_sharper_unmatched_photo():
+    selected, name = _trial([_face(.4, profile=None, sharpness=1)], [_face(.2)], [_face(.65, sharpness=.97)])
+    assert selected.snapshot.index == 2 and name is selected.faces[0] and not selected.unknown
+
+
+@pytest.mark.parametrize("other", [
+    _face(.12, profile="b"),
+    _face(.33, role="gezin"),
+    _face(8., profile=None),
+    _face(8.),
+])
+def test_even_two_good_votes_cannot_override_a_conflicting_subject_or_role(other):
+    selected, name = _trial([_face(-.3)], [_face(.1)], [other])
+    assert name is None and not selected.unknown
+
+
+def test_same_profile_but_different_faces_never_produces_a_name():
+    selected, name = _trial([_face(-1., similarity=810000)], [_face(1., similarity=810000)])
+    assert name is None and not selected.unknown
+
+
+@pytest.mark.parametrize("angle", [0, .01, .05])
+def test_reencoded_or_near_identical_faces_do_not_vote_twice(angle):
+    selected, name = _trial([_face(0, sharpness=.6)], [_face(angle, sharpness=.95)])
+    assert selected.snapshot.index == 1 and name is None
+
+
+def test_two_weak_resident_matches_are_not_a_strong_match():
+    _, name = _trial([_face(.1, role="gezin", similarity=355000)],
+                     [_face(.35, role="gezin", similarity=350000)])
+    assert name is None
+    _, good = _trial([_face(.1, role="gezin", similarity=355000)],
+                     [_face(.35, role="gezin", similarity=550000)])
+    assert good and good["role"] == "gezin"
+
+
+def test_an_actual_single_doorbell_still_keeps_its_strong_match():
+    _, name = _trial([_face(similarity=810000)])
+    assert name and name["member_id"] == "a"
+    _, unsupported = _trial([_face(similarity=810000)], [], TimeoutError())
+    assert unsupported is None
+
+
+def test_only_the_best_clear_unknown_can_reach_the_existing_private_ledger():
+    selected, name = _trial([_face(.15, profile=None)], [_face(.38, profile=None, sharpness=.95)])
+    assert selected.snapshot.index == 1 and name is None
+    assert len(selected.unknown) == 1 and selected.unknown[0][1] is selected.faces[0]
+    assert "_embedding" not in selected.unknown[0][1]
+    result = LocalObservation({"profiles_ready": False, "faces": [_face(.2, profile=None)]})
+    assert not result.unknown and "_embedding" not in result.faces[0]
+
+
+@pytest.mark.parametrize("changes", [
+    {"bbox": [0, 0, 12, 12]}, {"bbox": [0, "x", 30, 30]}, {"det_score": float("nan")},
+    {"sharpness": None}, {"frontal_pose": 1.1}, {"det_score": True},
+])
+def test_invalid_or_unusable_measurements_cannot_confirm_a_person(changes):
+    face = _face(similarity=720000, **changes)
+    assert Frame(b"test", None, "A", [face], []).quality() == 0
+    assert not confirmed([face])
+
+
+def test_broken_embedding_cannot_support_a_match_or_leak_into_a_result():
+    selected, name = _trial([_face(_embedding=[0] * 512)], [_face(.5, similarity=720000)])
+    assert name is None and not selected.unknown
+
+
+def test_repeated_shutter_camera_switch_and_mismatched_bytes_are_not_evidence():
+    snapshots = iter([
+        (b"real", SimpleNamespace(entity_id="camera.a", data=b"real"), "Yard"),
+        (b"real", SimpleNamespace(entity_id="camera.a", data=b"real"), "Yard"),
+        (b"other", SimpleNamespace(entity_id="camera.b", data=b"other"), "Yard"),
+        (b"new", SimpleNamespace(entity_id="camera.a", data=b"old"), "Yard"),
+    ])
+    analyze = Mock(return_value=LocalObservation({"faces": [_face(similarity=720000)]}))
+    selected, name = capture_person(lambda: next(snapshots), analyze, (0,) * 5, None)
+    assert selected is not None and selected.data == b"real" and name is None
+    analyze.assert_called_once_with(b"real")
+
+
+def test_stop_while_running_inference_discards_the_series_and_skips_queued_inferences():
+    stop, captured = Event(), Event()
+    frames = iter(range(6))
+
+    def capture():
+        index = next(frames)
+        if index == 5:
+            captured.set()
+        return bytes([index]), index, "Camera"
+
+    calls = []
+
+    def analyze(raw):
+        calls.append(raw)
+        assert captured.wait(1)
+        stop.set()
+        return LocalObservation({"faces": [_face(similarity=720000)]})
+
+    assert capture_person(capture, analyze, (0,) * 5, stop) == (None, None)
+    assert calls == [bytes([0])]
+
+
+def test_small_sharp_edge_does_not_replace_a_detailed_frontal_face():
+    selected, name = _trial([_face(.1, bbox=[1, 1, 41, 41], sharpness=1., frontal_pose=1., det_score=1.)],
+                            [_face(.55, sharpness=.8)])
+    assert selected.snapshot.index == 1 and name is selected.faces[0]
+
+
+def test_guest_or_unassigned_face_is_not_an_enrolled_profile():
+    for role in ("guest", "", None):
+        selected, name = _trial([_face(.1, role=role)], [_face(.55, role=role)])
+        assert selected is not None and name is None
+
+
+def test_a_weaker_resident_match_can_support_but_not_replace_the_clear_photo():
+    selected, name = _trial([_face(.1, role="gezin", similarity=355000, sharpness=.99)],
+                            [_face(.35, role="gezin", similarity=580000, sharpness=.78)])
+    assert selected.snapshot.index == 1 and name is selected.faces[0]
+
+
+def test_an_event_series_never_accepts_one_candidate_without_any_quality_measurements():
+    candidate = {"status": "known_candidate", "member_id": "a", "person_label": "a",
+                 "role": "gezin", "similarity_ppm": 800000}
+    _, name = _trial([], [candidate], [])
+    assert name is None

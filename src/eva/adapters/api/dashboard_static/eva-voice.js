@@ -27,6 +27,38 @@
     return btoa(bin);
   }
 
+  // A loaded detector can outlive its WebView input. The device may even
+  // keep delivering silent callbacks after the microphone track has ended.
+  let nextWakeRestart = 0;
+  function watchWallInput(opts, inputReady, hasRun) {
+    if (!opts.localDisplay || !opts.canRearm || !window.pauseEvaWallAudio ||
+        !window.resumeEvaWallAudio) return opts.closeDetector;
+    const {ctx, stream} = opts;
+    let missingSince = 0;
+    const timer = window.setInterval(() => {
+      const track = stream.getAudioTracks()[0];
+      if (!opts.canRearm() || window.document.hidden || track?.muted || track?.enabled === false ||
+          inputReady() || (ctx.state === 'suspended' && !hasRun())) {
+        missingSince = 0;
+        return;
+      }
+      const now = Date.now();
+      if (!missingSince) {
+        missingSince = now;
+        // Never await a browser gesture or reopen the mic on a brief interruption.
+        if (ctx.state === 'suspended' || ctx.state === 'interrupted') ctx.resume().catch(() => {});
+        return;
+      }
+      if (now - missingSince < 4000 || now < nextWakeRestart) return;
+      nextWakeRestart = now + 60000;
+      // The display owns the microphone. Reuse its synchronous lifecycle pair
+      // while idle so it disposes the graph and worker before opening a new one.
+      window.pauseEvaWallAudio();
+      window.resumeEvaWallAudio();
+    }, 2000);
+    return () => { window.clearInterval(timer); opts.closeDetector?.(); };
+  }
+
   window.createEvaWakeSentinel = async function createEvaWakeSentinel(opts) {
     const ctx = opts.ctx;
     const stream = opts.stream;
@@ -271,13 +303,18 @@
     procNode.connect(zeroGain);
     zeroGain.connect(ctx.destination);
     opts.startDetector?.();
+    function inputReady() {
+      const track = stream.getAudioTracks?.()[0];
+      return ctx.state === 'running' && stream.active !== false && track?.readyState !== 'ended' &&
+        !track?.muted && track?.enabled !== false && lastFrame && Date.now() - lastFrame <= 2500;
+    }
     return {
-      src, filter, proc: procNode, zeroGain, closeDetector: opts.closeDetector,
+      src, filter, proc: procNode, zeroGain,
+      closeDetector: watchWallInput(opts, inputReady, () => Boolean(lastFrame)),
       // Piggyback on the paired dashboard refresh. No audio, levels or
       // device identifier. A loaded worker alone does not prove a running mic.
       wakeHeaders() {
-        if (!opts.detectorReady?.() || ctx.state !== 'running' ||
-            !lastFrame || Date.now() - lastFrame > 2500) return {};
+        if (!opts.detectorReady?.() || !inputReady()) return {};
         return {'X-Eva-Wall-Wake': ctx.sinkId?.type === 'none' ? 'capture-silent' : 'capture-default'};
       }
     };
@@ -468,6 +505,7 @@
       localDisplay: Boolean(local),
       startDetector: local?.start,
       detectorReady: local?.ready,
+      canRearm: () => !tap && !checking && !pending && !following && !blocked(),
       closeDetector: () => local?.close(),
       isPaused() {
         if (opts.current() && (opts.session()?.postWakeCap || opts.session()?.speakerMon?.feed)) return false;

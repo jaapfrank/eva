@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from eva.data_paths import runtime_data_dir
@@ -289,6 +289,7 @@ def capture_protect_highres_frame(
     required_source: tuple[str, str] | None = None,
     min_width: int = 1280,
     ffmpeg_timeout_s: float = 6.0,
+    stream_reader: Callable[..., bytes | None] | None = None,
 ) -> tuple[bytes, str, str] | None:
     """Fetch a high-resolution JPEG frame for a camera via a configured `unifi_protect` integration.
 
@@ -348,7 +349,7 @@ def capture_protect_highres_frame(
         supports_fhd = bool(flags.get("supportFullHdSnapshot", True))
 
         # 1. Fast HTTP Full-HD snapshot when supported by the camera
-        if supports_fhd:
+        if supports_fhd and stream_reader is None:
             try:
                 st, r_hdrs, raw = hub._http_request(
                     base_url,
@@ -391,7 +392,8 @@ def capture_protect_highres_frame(
                     clean_url = _strip_rtsp_query_and_validate(cand_url, expected_host)
                     if not clean_url:
                         continue
-                    frame = _capture_rtsp_frame_ffmpeg(clean_url, timeout_s=ffmpeg_timeout_s)
+                    read = stream_reader or _capture_rtsp_frame_ffmpeg
+                    frame = read(clean_url, timeout_s=ffmpeg_timeout_s)
                     if frame is not None:
                         return frame, "image/jpeg", cam_name
     return None
