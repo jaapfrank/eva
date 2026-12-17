@@ -37,6 +37,13 @@ def _opening_fit(expected: bytes, received: bytes) -> float:
         sum(x * y for x, y in zip(a[max(0, -d) :], b[max(0, d) :])) / norm
         for d in range(-50, 51)
     )
+    if fit < 0.9 or abs(len(a) - len(b)) > 8:
+        # Keep the location of any stalls visible, even if an endpoint drifts.
+        for envelope in (a, b):
+            peak = max(envelope)
+            print("Synthetic envelope (10 ms)", "".join(
+                " .-+#"[min(4, int(12*v/peak))] for v in envelope
+            ), flush=True)
     assert abs(len(a) - len(b)) <= 8, (
         "Opening trimmed or extended by over 80 ms", len(a)*10, len(b)*10, fit
     )
@@ -45,9 +52,8 @@ def _opening_fit(expected: bytes, received: bytes) -> float:
 
 _DISPLAY = r"""
 window.EvaDisplayNative = { getAppVersion: () => '2.3.1' };
-// The generated microphone must run independently of a headless host's
-// hardware-output clock. Keep its 48 kHz rate distinct from the capture graph.
-const fixtureCtx = new AudioContext({sampleRate:48000, sinkId:{type:'none'}});
+// Use a real-time output context as the synthetic microphone clock.
+const fixtureCtx = new AudioContext({sampleRate:48000});
 const output = fixtureCtx.createMediaStreamDestination();
 navigator.mediaDevices.getUserMedia = async () => {
     fake.mics++;
