@@ -324,6 +324,8 @@ def test_family_moment_has_no_private_history_or_work_access(monkeypatch, tmp_pa
         assert run().disposition == "respond"
     assert len(calls) == 1 and len(calls[0]["tools"]) == 1
     assert "unrelated" not in repr(calls[0]) and "Proefwerk" in repr(calls[0]["input"])
+    assert "Een wijziging in code op zich is geen aanleiding" in calls[0]["instructions"]
+    assert "waarom het juist nu iets uitmaakt" in calls[0]["instructions"]
 
 
 @pytest.mark.parametrize("at,revisit,allowed", [

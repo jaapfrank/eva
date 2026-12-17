@@ -333,3 +333,38 @@ def test_shared_profile_never_reads_private_prose(tmp_path, monkeypatch):
     monkeypatch.setattr(adapter, "_read_live_json_cached", read)
     prompt = adapter._live_eva_profile_instructions(_memory(), "shared")
     assert "inhoudelijke spot" in prompt and "UnsafeText" not in prompt
+
+
+@pytest.mark.parametrize("channel", ["telegram:42", "dashboard:sandbox", "voice:local"])
+def test_saved_dry_style_is_active_before_any_hint_and_after_speaker_handoff(tmp_path, monkeypatch, channel):
+    from contextlib import nullcontext
+    from eva.application.character_style import opening_style
+    from eva.application.voice_context import VoiceContext, voice_context
+    from tests.model.test_pydantic_conversation_model import RECEIPT
+
+    _character(tmp_path, monkeypatch)
+    axes = {"humour_style": "droog_gevat", "extra": "never pass this through"}
+    (tmp_path / "eva-character-style.json").write_text(json.dumps(axes))
+    model, _, requests, _ = _phase_transport_adapter(tmp_path, monkeypatch, [("final_answer", ("Kort.",))])
+    turn = replace(_turn(), conversation_id=channel, text="Zo, de ochtend zit erop.")
+    spoken = channel.startswith("voice:")
+    for receipt in (None, RECEIPT):
+        with (voice_context(VoiceContext((), (), lambda _: None, lambda _: None)) if spoken else nullcontext()):
+            model.generate(turn, _identity(), _partial(), (), available_actions=(TOOL.name,), completed_action=receipt)
+        prompt = requests[-1]["instructions"]
+        assert prompt.count(opening_style(axes)) == 1
+        assert "Vanaf je eerste reactie" in prompt and "Wacht niet tot iemand" in prompt
+        assert "never pass this through" not in prompt
+        if spoken:
+            assert "Houd ruimte voor twijfel" not in prompt and "Antwoord extra bondig" not in prompt
+
+
+def test_reconciliation_can_leave_repair_mode_without_being_asked_for_a_joke(tmp_path, monkeypatch):
+    _character(tmp_path, monkeypatch)
+    model, _, requests, _ = _phase_transport_adapter(tmp_path, monkeypatch, [("final_answer", ("Kort.",))])
+    turn = replace(_turn(), conversation_id="telegram:42", text="Ach, kan gebeuren.")
+    old = (RecentConversationMessage("assistant", "Ik had de tijden verwisseld. Mijn fout.", NOW),)
+    model.generate(turn, _identity(), _partial(), old)
+    prompt = requests[-1]["instructions"]
+    assert "Herhaal de excuses niet" in prompt and "kies zelfspot" in prompt
+    assert "Herstel je eigen misser" not in prompt

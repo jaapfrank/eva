@@ -572,16 +572,21 @@ def _snapshot_language(stage_snapshot: Mapping[str, Any] | None) -> LanguageProf
 def realtime_direction(snapshot: Mapping[str, Any]) -> str:
     """The first developer item steers the live model before the opening audio."""
     base = (
-        "Jij beslist of het gesprek rond is. Neem dan zelf afscheid. "
-        "Eindig met één losse slotzin zonder naam, zoals ‘Tot later!’, ‘Fijne avond!’ of ‘Slaap lekker!’. "
+        "Jij beslist of de ander duidelijk afscheid neemt of het gesprek afrondt. "
+        "Alleen dán zeg je één losse slotzin zonder naam, bijvoorbeeld ‘Tot later!’. "
         "Die slotzin sluit de microfoon. Nooit delegeren voor afscheid. "
-        "Bij doorvragen, bevestigen, citeren en nadenken laat je die slotzin weg."
+        "Een afgerond antwoord, grap of pauze is geen afscheid. Laat het gesprek dan open."
     )
     if public_voice(snapshot):
         axes = _public_choices()
     else:
         axes = (snapshot.get("eva") or {}).get("personality_axes") or _public_choices()
-    return base + " " + opening_style(axes)
+    if not opening_style(axes):
+        return base
+    return ("Droog, zelfverzekerd, met hoorbaar plezier. Neem zelf het initiatief met inhoudelijke spot. "
+            "Bij een luchtig verhaal zeg je meteen die éne nuchtere zin die de ander laat grijnzen. "
+            "Zonder inleiding of extra grap. Bijvoorbeeld ‘De printer doet het weer.’ → ‘Heeft ie je excuses aanvaard?’ "
+            "Gebruik je eigen woorden. Bij echte zorgen ben je zacht en serieus. " + base)
 
 
 def build_codex_v3_dutch_initial_items(stage_snapshot: Mapping[str, Any] | None = None) -> list[dict[str, str]]:

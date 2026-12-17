@@ -158,3 +158,21 @@ def test_live_clock_requires_active_call_but_no_model_or_private_data() -> None:
     assert live_codex_reply(service, call, "Hoe laat is het?", pytest.fail, timeout=1).startswith("Het is nu ")
     service._voice_call_client_bindings.clear()
     assert "niet actief" in live_codex_reply(service, call, "Hoe laat is het?", pytest.fail, timeout=1)
+
+
+def test_dry_style_survives_the_first_item_without_a_premature_signoff(tmp_path, monkeypatch):
+    import json
+    from eva.application.character_style import opening_style
+
+    monkeypatch.setattr(voice, "model_provider_dir", lambda: tmp_path)
+    axes = {"humour_style": "droog_gevat"}
+    (tmp_path / "eva-character-style.json").write_text(json.dumps(axes))
+    start = _codex_start(tmp_path, monkeypatch, {})
+    first, = start["initial_items"]
+    assert first["role"] == "developer"
+    assert "Neem zelf het initiatief" in first["text"]
+    assert "grap of pauze is geen afscheid" in first["text"]
+    for instructions in (start["instructions"], voice.build_realtime_eva_instructions({})):
+        assert instructions.count(opening_style(axes)) == 1
+        assert "terloops" in instructions and "doodserieus" in instructions
+        assert "Was dat lekker of knaagt het?" not in instructions

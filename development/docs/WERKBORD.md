@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Controleer op het wandscherm een gewone vervolgvraag met omgevingsgeluid ertussen en daarna een nieuwe spreker. Toets ook humor na een taak en bij een misverstand op beide kanalen. Houd #344 open voor ontbrekende en gewijzigde bronnen.
+Volgende stap: Beoordeel spontane humor zonder aanwijzing, samenhang en timing in dagelijks gebruik bij #339. Behoud apart de praktijkproef met huisgeluiden en een wisseling van spreker onder #340.
 
 ## Voortgang
 

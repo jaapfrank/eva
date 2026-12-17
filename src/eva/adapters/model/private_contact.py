@@ -231,8 +231,11 @@ def moment(text: str) -> str:
 def conversation_scene(turn, *, guest: bool, social: bool, after_action: bool) -> str:
     from eva.application.voice_context import current_voice_context
 
-    if guest or current_voice_context() is not None:
+    if guest:
         return ""
+    if current_voice_context() is not None:
+        # Spoken handoffs use only the public style axes, never private profile prose.
+        return "shared"
     if turn.audience.kind != "private_person":
         return "shared"
     return reply_scene(turn.text, social=social, after_action=after_action)
@@ -259,7 +262,8 @@ def _conversation_rhythm(recent):
     if re.search(r"\b(?:sorry|excuses|spijt me|laten zitten|neem ik mezelf kwalijk|mijn fout|had ik moeten)\b",
                  replies[-1], re.I):
         cue += (" Je hebt al verantwoordelijkheid genomen. Herhaal de excuses niet, ook niet in andere woorden. "
-                "Houd het bij wat nu nog helpt. Controleer bij een gemiste afspraak wat werkelijk liep. "
+                "Als de ander de spanning wegneemt, laat de formele dank en lof voor diens begrip achterwege. "
+                "Pak de draad op in je gewone toon. Controleer bij een gemiste afspraak wat werkelijk liep. "
                 "Zonder controle blijft de oorzaak onbekend. Verzin geen beperking of herstel. "
                 "Een erkenning op zichzelf geeft geen toestemming om werk te starten.")
     openings = [s.casefold().split()[:2] for s in replies[-2:]]
