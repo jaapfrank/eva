@@ -97,6 +97,29 @@ test('the last word can replace a calculation even after a pause',async()=>{
   f.pc.evaCloseCore();
 });
 
+test('two longer matching calculations overlap the question without a provider handoff',async()=>{
+  const text='Vandaag is het vrijdag.';
+  const f=fixture(text,false,{preview:()=>text});
+  const turn={id:'u',role:'user',transcript:'Welke dag is het'};
+  f.send({type:'turn.created',turn});
+  await tick();
+  f.send({type:'turn.delta',turn_id:'u',delta:' '});
+  await tick();
+  assert.equal(f.scripts.length,0);
+  f.send({type:'turn.delta',turn_id:'u',delta:'vandaag'});
+  await tick();
+  assert.deepEqual(f.scripts,[text]);
+  f.reader(text,text,true);
+  await tick();
+  assert.equal(f.players.length,0);
+  assert.equal(f.jobs.length,0);
+  f.send({type:'turn.done',turn:{...turn,transcript:'Welke dag is het vandaag eigenlijk?'}});
+  await tick();
+  assert.equal(f.players.length,1);
+  assert.equal(f.jobs.length,1);
+  f.pc.evaCloseCore();
+});
+
 function partial(f) {
   const turn={id:'u',role:'user',transcript:'Welke dag'};
   f.send({type:'turn.created',turn});

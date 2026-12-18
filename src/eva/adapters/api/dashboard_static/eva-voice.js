@@ -1941,9 +1941,15 @@
         });
         if (!res.ok || !current()) return;
         const result=await res.json();
+        const prior=d.last;
+        d.last=null;
         if (!current() || result.turn_id!==d.id || typeof result.text!=='string') return;
         const text=clean(result.text);
         if (!text || text.length>240) return;
+        // A second, longer prefix can independently confirm the same
+        // calculation while the user is still speaking. Ignore punctuation.
+        const size=words.match(/[\p{L}\p{N}]+/gu)?.length || 0;
+        d.last={text,size};
         if (d.words!==words) return;
         // A trailing qualifier can still change the answer. A handoff is
         // only a timing hint, never a source of words or action authority.
@@ -1957,7 +1963,7 @@
           d.audio=r.render(text).catch(()=>null);
         };
         d.begin=begin;
-        if (acknowledged===d.id) await begin();
+        if (acknowledged===d.id || (prior?.text===text && size>prior.size)) await begin();
       } catch (_) { /* Optional preparation must never delay final submission. */ }
       finally {
         d.pending=false;

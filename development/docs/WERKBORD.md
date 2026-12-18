@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Laat de definitieve invoer en exact gecontroleerde eerste audio binnen één seconde beschikbaar komen zonder acties op voorlopige woorden. Bevestig daarna de echte schermtijd en onderbrekingen. #339 en #340 blijven open.
+Volgende stap: Meet in #353 de definitieve invoer en volledige controle van de eerste hoorbare zin apart op het wandscherm. De eis van één seconde blijft open. Behoud sprekercontrole, één kernuitkomst en beëindiging bij onderbreking.
 
 ## Voortgang
 
