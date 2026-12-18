@@ -10,6 +10,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
+from eva.operations.mcp_plugins import vault_recovery
 from eva.operations.mcp_plugins.common import (
     atomic_write_private_blob,
     private_file_lock,
@@ -44,10 +45,12 @@ def registry(hub):
         if not isinstance(services, dict):
             raise TypeError("Het dienstenregister is onleesbaar.")
         previous = deepcopy(services)
+        vault_recovery.recover(hub.services_file, services)
         yield services
         if previous != services:
             raw = json.dumps(data, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
             atomic_write_private_blob(hub.services_file, raw)
+        vault_recovery.checkpoint(hub.services_file, previous, services)
 
 
 def publish(hub, req, args):

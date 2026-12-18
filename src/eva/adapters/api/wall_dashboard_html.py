@@ -1991,7 +1991,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     };
     if (window.createEvaLiveSpeakerMonitor) {
       sess.speakerMon = window.createEvaLiveSpeakerMonitor(sharedWake ? wakeStream : stream, {
-        sharedFrames: displayCall && sharedWake, wallMonitor: true,
+        sharedFrames: displayCall && sharedWake, wallMonitor: true, onPreviewReady: () => sess.pc?.evaPreviewReady?.(),
         bufferingOpening: () => Boolean(sess.postWakeCap && !sess.sawUserTurn && !sess.userSpeaking),
         hasPcmConsumer: () => !sharedWake && Boolean(sess.postWakeCap),
         onPcm16Chunk: (frame, rms) => sess.postWakeCap?.push(frame, rms),
@@ -2381,7 +2381,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       const neg = window.evaNegotiateWebrtcOffer
         ? await window.evaNegotiateWebrtcOffer(pc, {
             endpoint: '/internal/v1/appliance/living/realtime/core/webrtc',
-            clientId: wallClientId, forLiveCall: true,
+            clientId: wallClientId, forLiveCall: true, localPreview: displayCall && location.protocol==='https:',
             model: rtCfg.selected_model || rtCfg.model || '', voice: rtCfg.selected_voice || rtCfg.voice || '',
             signal: sess.connectAbort.signal, srflxDelayMs: 0, hostDelayMs: 180, maxWaitMs: 350
           })
@@ -2408,7 +2408,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       sess.audioOpening = data.backend === 'chatgpt_codex_webrtc' && (!displayCall || !wokenByVoice || sess.postWakeCap?.localWake === true);
       sess.protocol = (data.media || data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc') ? 'codex_v3' : 'openai_realtime';
       sess.sessionUpdate = data.session_update || null;
-      if (data.media) window.evaBindCoreVoice(pc,dc,data,msg => { $('eva-voice-status').textContent=msg; });
+      if (data.media) window.evaBindCoreVoice(pc,dc,data,msg => { $('eva-voice-status').textContent=msg; },()=>sess.speakerMon?.previewPcm?.());
       await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
       if (wallLiveSession !== sess) return;
       wallLiveIdleTimer = setInterval(() => {

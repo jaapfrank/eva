@@ -1074,6 +1074,9 @@
         // In the room a grinder, footsteps or a closing door can all pass an RMS gate.
         // Silence alone may discard stale audio, never publish a speaker change.
         if (wall) {
+          if (activeFrames >= 16 && (totalSamples===16000 || totalSamples===35200 || silenceFrames===9)) {
+            cfg.onPreviewReady?.();
+          }
           if (silenceFrames >= 35) {
             // The mic is ahead of the buffered opening. Later room sounds
             // don't belong to the first question still travelling to Realtime.
@@ -1163,6 +1166,10 @@
           pendingPromise = null;
           inFlight = false;
           cfg.onUnverified?.();
+        },
+        previewPcm() {
+          if (!wall || stopped || totalSamples<8000 || activeFrames<12 || totalSamples>=windowSamples) return null;
+          return {pcm:pcm16ChunksToBase64(chunks,totalSamples), quiet:silenceFrames>=9, samples:totalSamples};
         },
         captureContext: ctx,
         stop() {
@@ -1412,6 +1419,7 @@
       client_id: cfg.clientId || '',
       core_voice: 1, for_live_call: cfg.forLiveCall !== false
     };
+    if (cfg.localPreview && payload.for_live_call && !cfg.readFor) payload.local_preview=true;
     if (cfg.readFor) {
       payload.media = 'render';
       if (cfg.tail) payload.tail=true;
@@ -1880,7 +1888,7 @@
     } catch (e) { close(); throw e; }
   }
 
-  window.evaBindCoreVoice = function (pc,dc,data,onFailure) {
+  window.evaBindCoreVoice = function (pc,dc,data,onFailure,pcmSource) {
     const sink = pc.ontrack, handle = dc.onmessage;
     pc.ontrack = () => {};
     const passive = data.media === 'script';
@@ -1911,6 +1919,7 @@
     let draft;
     function dropDraft() {
       if (!draft) return;
+      clearTimeout(draft.hintTimer);
       draft.abort.abort();
       if (draft.audio) {
         reader?.then(r=>r?.close());
@@ -1926,6 +1935,45 @@
       d.begin=null;
       d.words+=delta.slice(0,241);
       if (!d.pending) preview(d);
+    }
+    async function prepareMuted(d,text,current) {
+      if (!current() || d.audio) return;
+      const key=clip && await audioKey(text);
+      if (!current() || (key && key===clip?.key && Date.now()<clip.until)) return;
+      const r=await warm();
+      if (!r || !current() || d.audio) return;
+      d.text=text;
+      d.audio=r.render(text).catch(()=>null);
+    }
+    // Read only already-buffered PCM during an active call. A late or
+    // missing local hint never holds up transcript processing or submission.
+    async function audioHint(d) {
+      const current=()=>draft===d && (d.early || inputId===d.id) && !closed && !seen.has(d.id);
+      const requestId=d.id;
+      if (!current() || d.audio || d.localBusy || d.samples>=2 || !data.prepare_audio || !pcmSource) return;
+      try {
+        const frame=pcmSource();
+        const sample=frame?.pcm;
+        if (!sample || sample.length===d.sampleSize || (d.samples && !frame.quiet && frame.samples<35200)) return;
+        d.samples=(d.samples||0)+1;
+        d.sampleSize=sample.length;
+        d.localBusy=true;
+        const res=await fetch('/internal/v1/appliance/living/realtime/prepare-audio',{
+          method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
+          signal:d.abort.signal, body:JSON.stringify({session_id:data.session_id,
+            turn_token:data.turn_token, turn_id:d.id, pcm:sample})
+        });
+        if (!res.ok || !current()) return;
+        const result=await res.json();
+        if (result.turn_id!==requestId || typeof result.text!=='string') return;
+        const text=clean(result.text);
+        // A trailing word can change the answer. Wait for a pause or the
+        // same calculation on a longer sample before occupying the reader.
+        if (text && text.length<=240 && (frame.quiet || d.localText===text))
+          await prepareMuted(d,text,current);
+        d.localText=text;
+      } catch (_) { /* Optional local hint. */ }
+      finally { d.localBusy=false; }
     }
     async function preview(d) {
       const words=d.words;
@@ -1953,15 +2001,7 @@
         if (d.words!==words) return;
         // A trailing qualifier can still change the answer. A handoff is
         // only a timing hint, never a source of words or action authority.
-        const begin=async()=>{
-          if (!current() || d.words!==words || d.audio) return;
-          const key=clip && await audioKey(text);
-          if (!current() || (key && key===clip?.key && Date.now()<clip.until)) return;
-          const r=await warm();
-          if (!r || !current() || d.words!==words || d.audio) return;
-          d.text=text;
-          d.audio=r.render(text).catch(()=>null);
-        };
+        const begin=()=>prepareMuted(d,text,()=>current() && d.words===words);
         d.begin=begin;
         if (acknowledged===d.id || (prior?.text===text && size>prior.size)) await begin();
       } catch (_) { /* Optional preparation must never delay final submission. */ }
@@ -2110,6 +2150,7 @@
     // The local stage may announce an existing result through the checked
     // reader. An incoming provider event can never request a reading.
     dc.evaRead = words => {
+      if (draft?.early) dropDraft();
       if (busy || rendering || playing || closed || inputId || draft) return;
       return submit('script_'+(++typed),words,true);
     };
@@ -2125,6 +2166,23 @@
     warm();
     dc.evaInitial = words => submit('opening',words);
     dc.evaTyped = words => { cancel(); return submit('typed_'+(++typed),words); };
+    // The local buffer can fill before Realtime emits even the first word.
+    // No UI event, speaker change, transcript submission or audible output.
+    let hints=0;
+    if (data.prepare_audio && data.prepare_voice && data.protocol==='codex_v3' && pcmSource) {
+      pc.evaPreviewReady=()=>{
+        if (closed || !started || busy || playing || rendering) return;
+        if (inputId) {
+          const pending=draft;
+          if (pending) Promise.resolve().then(()=>audioHint(pending));
+          return;
+        }
+        if (draft && !draft.early) return;
+        const d=draft ||= {id:'local_'+(++hints),early:true,words:'',count:0,abort:new AbortController()};
+        d.hintTimer ||= setTimeout(()=>{if (draft===d && d.early) dropDraft();},6500);
+        Promise.resolve().then(()=>audioHint(d));
+      };
+    }
     const meaningful = words => /[\p{L}\p{N}]/u.test(clean(words).replace(/\[[^\]]*(?:\]|$)|\([^)]*(?:\)|$)|<[^>]*(?:>|$)/g,''));
     dc.onmessage = message => {
       if (closed) return;
@@ -2162,6 +2220,11 @@
         if (inputId && !candidate) event(m);
         return;
       }
+      if (m.type==='turn.delta' && candidate && m.turn_id===candidate.start.turn.id && typeof m.delta==='string') {
+        candidate.words+=m.delta;
+        if (meaningful(candidate.words)) confirm();
+        return;
+      }
       if (m.type==='turn.delta' && m.turn_id===inputId) {
         anticipate(m.turn_id,m.delta);
         return;
@@ -2181,16 +2244,25 @@
       if (m.turn.id!==inputId) return;
       inputId='';
       if (!meaningful(words)) { dropDraft(); return; }
-      if (draft) { draft.abort.abort(); draft.words=''; draft.begin=null; }
+      if (draft) { clearTimeout(draft.hintTimer); draft.abort.abort(); draft.words=''; draft.begin=null; }
       event(m);
       submit(m.turn.id,words);
     };
     function confirm() {
       if (!candidate) return;
-      cancel();
+      if (draft?.early) {
+        clearTimeout(draft.hintTimer);
+        draft.early=false;
+        draft.id=candidate.start.turn.id;
+      } else cancel();
       inputId=candidate.start.turn.id;
       event(candidate.start);
       anticipate(inputId,candidate.words);
+      if (draft && data.prepare_audio && pcmSource) {
+        const d=draft;
+        audioHint(d);
+        d.hintTimer=setTimeout(()=>audioHint(d),540);
+      }
       candidate=null;
     }
   };

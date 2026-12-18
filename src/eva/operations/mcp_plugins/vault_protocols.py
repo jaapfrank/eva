@@ -29,6 +29,26 @@ from eva.operations.mcp_plugins.vault_imap import (
     _mail_uid,
 )
 
+def _sent_mailbox(client: imaplib.IMAP4_SSL) -> str:
+    """Use only the server's unique SPECIAL-USE flag, never a translated guess."""
+    status, rows = client.list()
+    matches = []
+    for row in rows or ():
+        if not isinstance(row, bytes):
+            continue
+        parts = re.fullmatch(
+            rb'\(([^()]*)\) (?:NIL|"(?:[^"\\\r\n]|\\.)*") ("(?:[^"\\\r\n]|\\["\\])*"|[^\s(){}"\\]+)',
+            row, re.IGNORECASE,
+        )
+        if parts and b"\\sent" in parts[1].lower().split() and b"\\noselect" not in parts[1].lower().split():
+            if not all(32 <= c < 127 for c in parts[2]):
+                raise ValueError("Ongeldige map voor verzonden e-mail.")
+            matches.append(parts[2].decode("ascii"))
+    if status != "OK" or len(matches) != 1:
+        raise ValueError("Geen unieke map met verzonden e-mail gevonden.")
+    return matches[0]
+
+
 class VaultProtocolsMixin:
     runtime_root: Path
     vault: Any
@@ -108,7 +128,12 @@ class VaultProtocolsMixin:
         if op == "send_email":
             return {"ok": False, "status": "approval_required",
                     "message_nl": "Gebruik prepare_eva_email en bevestig het concept in de Eva-cockpit. Persoonlijke SMTP verzendt hier nooit."}
-        if op not in {"inbox_summary", "search", "read_message"}:
+        latest = op == "read_latest"
+        if latest and (set(params) != {"folder"} or params["folder"] not in ("sent", "inbox")):
+            raise ValueError("Kies expliciet de map sent of inbox.")
+        if not latest and "folder" in params:
+            raise ValueError("Gebruik read_latest om een map te kiezen.")
+        if op not in {"inbox_summary", "search", "read_message", "read_latest"}:
             raise ValueError("Onbekende e-mailactie; gebruik inbox_summary, search of read_message.")
         criteria = _imap_search_terms(params.get("query")) if op == "search" else ()
         limit = params.get("limit", _IMAP_MAX_MATCHES) if op in {"inbox_summary", "search"} else _IMAP_MAX_MATCHES
@@ -126,13 +151,20 @@ class VaultProtocolsMixin:
         tls = {"ssl_context": ssl.create_default_context()} if cfg.get("verify_tls") is True else {}
         with imaplib.IMAP4_SSL(host, port, timeout=9.0, **tls) as cl:
             cl.login(user, secret)
-            status, _ = cl.select("INBOX", readonly=True)
+            folder = _sent_mailbox(cl) if latest and params["folder"] == "sent" else "INBOX"
+            status, _ = cl.select(folder, readonly=True)
             if status != "OK":
-                raise ValueError("Postvak INBOX kan niet worden geopend.")
+                raise ValueError("Het gekozen postvak kan niet worden geopend.")
             _, validity_rows = cl.response("UIDVALIDITY")
             validity = _mail_uid(validity_rows[0] if validity_rows else None)
-            if op == "read_message":
-                if validity != expected_validity:
+            if latest:
+                # Bind the newest UID and its body to this one read-only selection.
+                ids = _imap_search(cl, "ALL")
+                if not ids:
+                    return {"ok": True, "folder": params["folder"], "empty": True}
+                uid = max(ids, key=int)
+            if latest or op == "read_message":
+                if not latest and validity != expected_validity:
                     raise ValueError("Het postvak is gewijzigd; zoek dit bericht eerst opnieuw op.")
                 status, rows = cl.uid("fetch", uid, f"(UID RFC822.SIZE BODY.PEEK[]<0.{_IMAP_MAX_MESSAGE_BYTES}>)")
                 if status != "OK":
@@ -142,14 +174,16 @@ class VaultProtocolsMixin:
                 if size is None or not raw or len(raw) > _IMAP_MAX_MESSAGE_BYTES or len(raw) > int(size[1]):
                     raise ValueError("De mailbox gaf geen geldige berichttekst terug.")
                 message, body = _mail_body_from_prefix(raw)
+                body_limit = 12_000 if latest else _IMAP_MAX_BODY_CHARACTERS
                 return {
                     "ok": True,
-                    "uid": uid,
-                    "uidvalidity": validity,
+                    **({} if latest else {"uid": uid, "uidvalidity": validity}),
+                    **({"folder": params["folder"], "to": _mail_header(message.get("To"), 160),
+                        "date": _mail_header(message.get("Date"), 80)} if latest else {}),
                     "from": _mail_header(message.get("From"), 120),
                     "subject": _mail_header(message.get("Subject"), 160),
-                    "body_text": body[:_IMAP_MAX_BODY_CHARACTERS],
-                    "body_truncated": len(raw) < int(size[1]) or len(body) > _IMAP_MAX_BODY_CHARACTERS,
+                    "body_text": body[:body_limit],
+                    "body_truncated": len(raw) < int(size[1]) or len(body) > body_limit,
                     "summary_nl": "Berichttekst opgehaald.",
                 }
 

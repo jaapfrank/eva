@@ -42,7 +42,11 @@ def discoverable_contact_actions(provider_settings):
     # reads and creation. Screen administration stays one discovery call away.
     if visible.issubset(names):
         visible = visible - {"beheer_wandscherm"}
-    deferred = [name for name in names if name not in visible and name != "request_owner_connection"]
+    # Keep the new login flow direct. Older catalogs still expose the screen
+    # tools and can discover the connection form when required.
+    if "read_personal_source" in names or "discover_tools" not in names:
+        visible = visible | {"request_owner_connection"}
+    deferred = [name for name in names if name not in visible]
     if "home_assistant" in providers or "procedure_references" in providers:
         deferred.extend(_DEFERRED_SECONDARY_HA_AND_PROC_TOOLS)
     return tuple(deferred)

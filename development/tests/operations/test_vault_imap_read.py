@@ -63,6 +63,49 @@ def _read(vault: _Vault, operation: str, args: dict[str, object] | None = None) 
     return vault._exec_email("personal", {"base_url": "imaps://mail.example.test"}, operation, args or {})
 
 
+class _FolderImap(_Imap):
+    folders = [rb'(\HasNoChildren \Sent) "/" "[Gmail]/Verzonden items"']
+
+    def list(self) -> tuple[str, list[bytes]]:
+        return "OK", self.folders
+
+
+@pytest.mark.parametrize("folder", ["sent", "inbox"])
+def test_full_latest_message_in_correct_folder(monkeypatch, folder):
+    msg = EmailMessage()
+    msg["From"] = "Example <sender@example.test>"
+    msg["To"] = "Reader <reader@example.test>"
+    msg.set_content("a" * 9950 + " end")
+    imap = _FolderImap(msg.as_bytes())
+    monkeypatch.setattr(vault_protocols.imaplib, "IMAP4_SSL", lambda *_, **__: imap)
+    out = _read(_Vault(), "read_latest", {"folder": folder})
+    expected = '"[Gmail]/Verzonden items"' if folder == "sent" else "INBOX"
+    assert imap.calls[1:3] == [("select", expected, True), ("search", "ALL")]
+    assert out["folder"] == folder and isinstance(out["body_text"], str) and out["body_text"].endswith(" end")
+    assert "uid" not in out and "uidvalidity" not in out
+    assert out["body_truncated"] is False
+    assert "BODY.PEEK" in str(imap.calls[-1])
+
+
+@pytest.mark.parametrize("folders", [
+    [], [rb'(\Noselect \Sent) "/" "Bad"'], [b'(\\Sent) "/" "bad"\r\nEXPUNGE'],
+    [rb'(\Sent) "/" "One"', rb'(\Sent) "/" "Two"'],
+])
+def test_sent_never_guesses_or_falls_back_to_inbox(monkeypatch, folders):
+    imap = _FolderImap(b"wrong")
+    imap.folders = folders
+    monkeypatch.setattr(vault_protocols.imaplib, "IMAP4_SSL", lambda *_, **__: imap)
+    with pytest.raises(ValueError):
+        _read(_Vault(), "read_latest", {"folder": "sent"})
+    assert imap.calls == [("login",)]
+
+
+def test_sent_rejects_unscoped_or_invalid_folder():
+    for params in ({}, {"folder": "unknown"}, {"folder": "sent", "uid": "10"}):
+        with pytest.raises(ValueError):
+            _read(_Vault(), "read_latest", dict(params))
+
+
 def test_mail_summary_returns_reference_and_fetch_returns_exact_body(monkeypatch: pytest.MonkeyPatch) -> None:
     msg = EmailMessage()
     msg["From"] = "Example user <user@example.test>"

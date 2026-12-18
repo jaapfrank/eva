@@ -9,7 +9,7 @@ const src = fs.readFileSync(path.resolve(__dirname,
 function fixture(answer='Gelukt.',hold=false,opts={}) {
   const acks=[], scripts=[];
   const ui=[], jobs=[], players=[], streams=[], peers=[];
-  const captures=[], fragments=[], preview=opts.preview;
+  const captures=[], fragments=[], preview=opts.preview, hint=opts.hint;
   const stream=()=>({getAudioTracks:()=>[{kind:'audio'}]});
   const node=()=>({connect(){},disconnect(){},stop(){},start(){}});
   class AudioContext {
@@ -40,6 +40,11 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
     RTCPeerConnection:Peer, MediaStream:class {},
     Audio:class {async play(){assert.equal(this.muted,true);} pause(){}},
     fetch:async (path,opts)=>{
+      if(path.endsWith('/prepare-audio')){
+        const msg=JSON.parse(opts.body);
+        assert.equal(msg.pcm,'synthetic-pcm');
+        return {ok:true,json:async()=>({turn_id:msg.turn_id,text:await hint()})};
+      }
       if(path.endsWith('/prepare')){
         const msg=JSON.parse(opts.body);
         fragments.push(msg.transcript);
@@ -53,7 +58,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   window.evaStopRealtimeSession=()=>{};
   const pc={ontrack:e=>streams.push(e.streams[0]),addEventListener(){}};
   const dc={readyState:'open',send:raw=>acks.push(JSON.parse(raw)),addEventListener(){},onmessage:m=>ui.push(JSON.parse(m.data))};
-  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',prepare_voice:!!preview});
+  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',prepare_voice:!!preview,prepare_audio:!!hint},null,()=> ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
   const send=m=>dc.onmessage({data:JSON.stringify(m)});
   const raw={};
   pc.ontrack({streams:[raw]});
@@ -117,6 +122,76 @@ test('two longer matching calculations overlap the question without a provider h
   await tick();
   assert.equal(f.players.length,1);
   assert.equal(f.jobs.length,1);
+  f.pc.evaCloseCore();
+});
+
+test('a trailing qualifier cannot occupy the reader after one unfinished sample',async()=>{
+  const f=fixture('Morgen is het zaterdag.',false,{quiet:false,preview:()=>null,hint:()=> 'Vandaag is het vrijdag.'});
+  f.pc.evaPreviewReady();
+  await tick();
+  assert.equal(f.scripts.length,0);
+  assert.equal(f.jobs.length,0);
+  f.pc.evaCloseCore();
+});
+
+test('the buffered question can prepare before the first remote token with no independent turn',async()=>{
+  const text='Vandaag is het vrijdag.';
+  const f=fixture(text,false,{preview:()=>null,hint:()=>text});
+  f.pc.evaPreviewReady();
+  await tick();
+  assert.deepEqual(f.scripts,[text]);
+  f.reader(text,text,true);
+  await tick();
+  assert.equal(f.players.length,0);
+  assert.equal(f.jobs.length,0);
+  assert.equal(f.ui.length,1);
+  const turn={id:'remote',role:'user',transcript:'Welke dag is het?'};
+  f.send({type:'turn.created',turn});
+  f.send({type:'turn.done',turn});
+  await tick();
+  assert.equal(f.jobs[0].turn_id,'remote');
+  assert.equal(f.players.length,1);
+  assert.equal(f.scripts.length,1);
+  f.pc.evaCloseCore();
+});
+
+test('local audio hint only prepares and still needs verified Core and final words',async()=>{
+  for (const result of ['Vandaag is het vrijdag.', 'Zaterdag.',null]) {
+    const text='Vandaag is het vrijdag.';
+    const f=fixture(result,false,{preview:()=>null,hint:()=>text});
+    const turn={id:'hint',role:'user',transcript:'Welke dag'};
+    f.send({type:'turn.created',turn});
+    await tick();
+    assert.deepEqual(f.scripts,[text]);
+    assert.equal(f.jobs.length,0);
+    f.reader(text,text,true);
+    await tick();
+    assert.equal(f.players.length,0);
+    f.send({type:'turn.done',turn:{...turn,transcript:'Welke dag is het?'}});
+    await tick();
+    assert.equal(f.jobs.length,1);
+    assert.equal(f.players.length,result===text?1:0);
+    assert.ok(!JSON.stringify(f.ui).includes('synthetic-pcm'));
+    f.pc.evaCloseCore();
+  }
+});
+
+test('a late local result cannot reopen an interrupted or finished turn',async()=>{
+  let finish;
+  const f=fixture('Definitief.',false,{preview:()=>null,hint:()=>new Promise(r=>finish=r)});
+  const turn={id:'hint',role:'user',transcript:''};
+  f.send({type:'turn.created',turn});
+  f.send({type:'turn.delta',turn_id:'hint',delta:'Welke dag'});
+  await tick();
+  assert.equal(typeof finish,'function');
+  f.send({type:'turn.done',turn:{...turn,transcript:'Welke dag is het?'}});
+  await tick();
+  finish('Verouderd.');
+  await tick();
+  assert.deepEqual(f.scripts,['Definitief.']);
+  f.reader('Definitief.','Definitief.',true);
+  await tick();
+  assert.equal(f.players.length,1);
   f.pc.evaCloseCore();
 });
 

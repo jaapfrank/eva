@@ -25,6 +25,8 @@ class CoreTurns:
         self.token = secrets.token_urlsafe(32)
         self.previews = 0
         self.zone: str | None = None
+        self.local = False
+        self.audio_count = 0
 
     def preview(self, turn_id: str) -> None:
         with self.lock:
@@ -37,6 +39,7 @@ class CoreTurns:
             if turn_id in self.seen or len(self.seen) >= 512:
                 raise InactiveTurn()
             self.seen.add(turn_id)
+            self.audio_count = 0
             self.previews = 0
 
 
@@ -71,6 +74,30 @@ def _validated_input(service, payload: Mapping[str, Any]):
         raise InactiveTurn()
     require_live_microphone(service, call)
     return call, turns, turn_id, words
+
+
+def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """A local microphone hint can return only the same public computation."""
+    from eva.operations.local_voice_preview import recognize
+    from eva.operations.public_computation import compute_public
+    from eva.operations.voice_speaker_routing import require_live_microphone
+
+    call, turns = microphone(service._realtime_hub, payload)
+    turn_id, sample = payload.get("turn_id"), payload.get("pcm")
+    if (not isinstance(turn_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", turn_id)
+            or not isinstance(sample, str) or len(sample) > 171000):
+        raise InactiveTurn()
+    require_live_microphone(service, call)
+    with turns.lock:
+        if not turns.local or turns.audio_count >= 2 or turn_id in turns.seen or len(turns.seen) >= 512:
+            raise InactiveTurn()
+        turns.audio_count += 1
+    words = recognize(sample)
+    require_live_microphone(service, call)
+    with turns.lock:
+        if turn_id in turns.seen:
+            raise InactiveTurn()
+    return {"turn_id": turn_id, "text": compute_public(words, zone=turns.zone) if words else None}
 
 
 def prepare_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -117,6 +144,10 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
     reader_prefix = "tail_" if payload.get("tail") is True else "read_"
     if payload.get("core_voice") == 1 and payload.get("for_live_call") and not live:
         raise ApplianceSetupError("Deze microfoonverbinding is niet actief.", status_code=409)
+    local = False
+    if live and payload.get("local_preview") is True:
+        from eva.operations.local_voice_preview import warm
+        local = warm()
     if live:
         service._record_active_voice_client(payload.get("client_id"))
     offer_sdp = str(payload.get("offer_sdp") or "")
@@ -144,4 +175,7 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
         zone = (state.get("profile") or {}).get("time_zone")
         turns.zone = zone if isinstance(zone, str) else None
         response["prepare_voice"] = True
+        if local:
+            turns.local = True
+            response["prepare_audio"] = True
     return live, response

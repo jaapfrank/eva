@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Meet in #353 de definitieve invoer en volledige controle van de eerste hoorbare zin apart op het wandscherm. De eis van één seconde blijft open. Behoud sprekercontrole, één kernuitkomst en beëindiging bij onderbreking.
+Volgende stap: Controleer #209 op de actieve privéroute en houd herstel bij verwijderde of gewijzigde aanmeldingen geblokkeerd. Meet bij #353 afzonderlijk de definitieve invoer en vrijgave van gecontroleerd geluid. Behoud één kern, de stem en de bestaande rechten.
 
 ## Voortgang
 

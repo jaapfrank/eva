@@ -205,6 +205,9 @@ class VaultServicesMixin:
 
     def _load_service_cfg(self, service_id: str) -> dict[str, Any] | None:
         cfg = (read_private_json(self.services_file, {"services": {}}).get("services") or {}).get(service_id)
+        if cfg is None:
+            with connection.registry(self) as services:
+                cfg = services.get(service_id)
         return dict(cfg) if isinstance(cfg, dict) else None
 
     @staticmethod

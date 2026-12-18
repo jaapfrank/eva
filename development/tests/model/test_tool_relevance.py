@@ -161,6 +161,7 @@ def test_revoked_tool_does_not_return_via_verified_prior_receipt(tmp_path, monke
     ("Bekijk het netwerk", {"discover_network_and_vault"}),
     ("Welke afspraken staan er in mijn agenda?", {"read_personal_source"}),
     ("Wat staat er op mijn boodschappenlijst?", {"beheer_gezinsbord"}),
+    ("Wil je mijn laatst verstuurde e-mail helemaal lezen en beoordelen?", {"read_personal_source"}),
     ("Welke mailtjes zijn binnengekomen?", {"read_personal_source"}),
     ("Zoek de handleiding in de kennisbank en kijk in mijn agenda",
      {"beheer_gezins_kennisbank", "read_personal_source"}),
