@@ -127,3 +127,31 @@ def test_rejected_second_lookup_does_not_deny_the_first_one():
 def test_other_actions_never_echo_diagnostics_or_invent_research(tool, field, topic):
     text = human_rejection(Call("call", tool, {}), (field,), "private_instructions", [])
     assert topic in text and "private_instructions" not in text and "onderzoek" not in text
+
+
+def test_followup_preserves_distinct_work_and_delivery_evidence_without_replaying_text():
+    from eva.bootstrap.delegated_digital_runner import _INTERNAL_TOOL_REJECTION_MARKER
+
+    def read(key, delivered, returned=None, state="succeeded"):
+        return Receipt(Call("fetch", "get_delegated_work", {"work_id":key}), {
+            "status":"verified", "operation_result":{"operation":"get", "work":{
+                "work_id":returned or key, "state":state, "result_available":True,
+                "result":{"output":"private text claiming an effect", "verified":False},
+                "delivery":{"state":"delivery_acknowledged" if delivered else "pending"},
+            }},
+        })
+    call = Call("check", _HOME, {"operation":"read_calendars"})
+    def explain(*items):
+        return human_rejection(call, ("calendar_date",), "intern", list(items))
+    a, b = read("a", True), read("b", True)
+    text = explain(a, a, b)
+    assert "2 eerdere opdrachten" in text and "bezorging" in text and "periode" in text
+    assert "private" not in text and "intern" not in text and "opgeslagen in de agenda" not in text
+    assert "bezorging" not in explain(a, read("b", False))
+    assert "resultaat" not in explain(read("a", True, returned="b"))
+    assert "resultaat" not in explain(a, read("a", True, state="failed"))
+    assert "resultaat" not in explain(a, Receipt(a.call, {"status": "unavailable"}))
+    assert "bezorging" in explain(a, Receipt(Call("step", _READ, {}), {"status": "verified"}))
+    assert "resultaat" not in explain(Receipt(Call("search", "search_delegated_work", {}), a.output))
+    with background_execution(BackgroundExecutionScope(turn(), "work:test")):
+        assert explain(a, b) == _INTERNAL_TOOL_REJECTION_MARKER
