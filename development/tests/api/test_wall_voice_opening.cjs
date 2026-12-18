@@ -6,6 +6,7 @@ const { test } = require('node:test');
 
 // The same wall entry point covers both opening and verified playback.
 require('./wall_core_voice.cjs');
+require('./wall_view.cjs');
 
 const source = fs.readFileSync(path.resolve(__dirname,
   '../../../src/eva/adapters/api/wall_dashboard_html.py'), 'utf8');

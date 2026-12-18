@@ -59,11 +59,9 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
             },
             "target": {"type": ["string", "null"], "maxLength": 120},
             "calendar_date": {"type": ["string", "null"], "maxLength": 21,
-                              "description": "YYYY-MM-DD or inclusive YYYY-MM-DD/YYYY-MM-DD for read_calendars. "
-                                             "One named calendar: up to 731 days within 31 days back and 5 years ahead. "
-                                             "All calendars: 1–31 days within 31 days of today."},
+                              "description": "YYYY-MM-DD or inclusive date/date for read_calendars."},
             "calendar_query": {"type": ["string", "null"], "maxLength": 80,
-                               "description": "Optional literal title substring for read_calendars with one target."},
+                               "description": "Title substring; one calendar."},
             "calendar_limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 15},
             "domain": {"type": ["string", "null"], "maxLength": 32},
             "state": {"type": ["string", "null"], "enum": ["on", "off", "toggle", None]},

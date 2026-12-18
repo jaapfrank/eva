@@ -40,7 +40,7 @@ _WELCOME_COOKIE = "eva_welcome_stage"
 _CORTEX_STATIC_DIR = Path(__file__).resolve().parent / "cortex_static"
 _DASHBOARD_STATIC_DIR = Path(__file__).resolve().parent / "dashboard_static"
 _ALLOWED_DASHBOARD_STATIC = {
-    "eva-voice.js", "vad-worklet.js", "eva-wall-overlay.js",
+    "eva-voice.js", "vad-worklet.js", "eva-wall-overlay.js", "eva-wall-view.js",
     "eva-wake-local.js", "eva-wake-local.wasm", "eva-wake-local.bin",
 }
 _STAGE_ASSETS: dict[str, str] = {

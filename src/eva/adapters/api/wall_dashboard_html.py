@@ -18,7 +18,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>Eva · Gezins-Hoofdscherm</title>
-<script src="/internal/v1/appliance/static/eva-voice.js"></script><script src="/internal/v1/appliance/static/eva-wall-overlay.js" defer></script>
+<script src="/internal/v1/appliance/static/eva-voice.js"></script><script src="/internal/v1/appliance/static/eva-wall-view.js"></script><script src="/internal/v1/appliance/static/eva-wall-overlay.js" defer></script>
 <style>
   :root {
     --bg: #070c18;
@@ -1063,12 +1063,13 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       && !$('eva-quick-input').value.trim();
   }
 
-  let passiveSnapshotPending = false;
+  let passiveSnapshotPending = false, snapshotRequest = 0, lastApplied = 0;
   async function fetchSnapshot(silent = false, passive = false) {
     if (passive && passiveSnapshotPending) return;
     if (passive) passiveSnapshotPending = true;
     try {
-      const from = calendarFrom, query = new URLSearchParams();
+      const request = ++snapshotRequest;
+      const from = calendarFrom, query = new URLSearchParams(), revision = window.evaWallViews?.revision();
       if (activeBoardQuery) query.set('bord', activeBoardQuery);
       if (from) query.set('from', from);
       const snapQs = query.toString() ? '?' + query : '';
@@ -1079,7 +1080,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       }
       if (!res.ok) return;
       const data = await res.json();
-      if (from !== calendarFrom) return;
+      if (from !== calendarFrom || request < lastApplied) return;
+      lastApplied = request;
       if (data.server_boot_id) {
         if (!initialServerBootId) initialServerBootId = data.server_boot_id;
         else if (data.server_boot_id !== initialServerBootId && !autoReloadScheduled && wallCanReload()) {
@@ -1102,6 +1104,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         if (!evaBusy && !evaSpeaking && !wallLiveSession && !a.wait_until_greeted && (a.tier == null || a.tier >= 3)) speakShortReply(a.text).catch(() => {});
       }
       window.evaWallPrivate = !!data.guest_mode; if (window.evaWallPrivate) window.evaCloseDocument?.();
+      window.evaWallViews?.observe(activeBoardQuery || data.active_board || 'gezin', data.guest_mode, revision);
       snapshot = data;
       renderAll();
       renderLiveWorkPanel(); if (typeof renderCalmProactiveCards === 'function') renderCalmProactiveCards();
@@ -1226,28 +1229,27 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     return `${y}-${m}-${d}`;
   }
 
+  function refreshCalendar() {
+    const item = snapshot.config.widgets.find(w => w.type === 'calendar' && w.enabled);
+    if (item) document.querySelector('[data-widget-type="calendar"]')?.replaceWith(renderWidget(item));
+  }
   function renderCalendarWidget(card, wItem, icon) {
     const cfg = snapshot.config || {};
-    const view = cfg.calendar_view || 'week';
-    const members = cfg.members || [];
-    const allEvents = snapshot.events || [];
-    const filteredEvents = selectedMemberFilter === 'all'
-      ? allEvents
-      : allEvents.filter((e) => e.member_id === selectedMemberFilter);
-
-    const head = document.createElement('div');
-    head.className = 'widget-head';
+    const board = activeBoardQuery || snapshot.active_board || 'gezin', views = window.evaWallViews;
+    const local = views?.current(board), view = local?.view || cfg.calendar_view || 'week';
+    const members = cfg.members || [], allEvents = snapshot.events || [];
+    const filteredEvents = selectedMemberFilter === 'all' ? allEvents : allEvents.filter(e => e.member_id === selectedMemberFilter);
+    const head = document.createElement('div'), controls = document.createElement('div');
+    head.className = 'widget-head'; controls.className = 'pill-row';
     head.innerHTML = `<div class="widget-title">${icon} ${escapeHtml(wItem.title)}</div>`;
-
-    const controls = document.createElement('div');
-    controls.className = 'pill-row';
     for (const [id,label] of Object.entries({day:'Dag','3day':'3 Dagen',week:'Week',agenda:'Lijst'})) {
       const b = document.createElement('button');
       b.type = 'button'; b.className = 'chip' + (view === id ? ' active' : '');
-      b.textContent = label; b.onclick = () => savePartialConfig({ calendar_view: id });
+      b.textContent = label;
+      b.onclick = () => views ? views.choose(board, id, refreshCalendar) : savePartialConfig({calendar_view:id});
       controls.appendChild(b);
     }
-
+    if (local?.unsaved) views.hint(controls);
     const addBtn = document.createElement('button');
     addBtn.type = 'button'; addBtn.className = 'btn btn-primary btn-sm';
     addBtn.textContent = '+ Afspraak'; addBtn.onclick = openEventModal;
@@ -1257,18 +1259,15 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     const memberRow = document.createElement('div');
     memberRow.className = 'pill-row';
     const allChip = document.createElement('button');
-    allChip.type = 'button';
+    allChip.type = 'button'; allChip.textContent = 'Alle';
     allChip.className = 'chip' + (selectedMemberFilter === 'all' ? ' active' : '');
-    allChip.textContent = 'Alle';
-    allChip.onclick = () => { selectedMemberFilter = 'all'; renderAll(); };
+    allChip.onclick = () => { selectedMemberFilter = 'all'; refreshCalendar(); };
     memberRow.appendChild(allChip);
-
     members.forEach((m) => {
       const c = document.createElement('button');
-      c.type = 'button';
-      c.className = 'chip' + (selectedMemberFilter === m.id ? ' active' : '');
+      c.type = 'button'; c.className = 'chip' + (selectedMemberFilter === m.id ? ' active' : '');
       c.innerHTML = `<span class="dot" style="background:${escapeHtml(m.color)}"></span>${escapeHtml(m.name)}`;
-      c.onclick = () => { selectedMemberFilter = m.id; renderAll(); };
+      c.onclick = () => { selectedMemberFilter = m.id; refreshCalendar(); };
       memberRow.appendChild(c);
     });
     const choose = document.createElement('input'), reset = document.createElement('button');
@@ -1511,7 +1510,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       const eq = playing ? `<span class="eq-bars"><i></i><i></i><i></i><i></i></span>` : '';
       const sub = [mp.artist, mp.album, mp.label].filter(Boolean).join(' · ');
       row.innerHTML = `${art}<div style="flex:1;min-width:0;"><div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${eq}${escapeHtml(mp.title)}</div><div class="check-meta" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(sub)}</div></div><div class="pill-row"><button type="button" class="btn btn-sm" data-act="previous">⏮</button><button type="button" class="btn btn-primary btn-sm" data-act="play_pause">${playing ? '⏸' : '▶'}</button><button type="button" class="btn btn-sm" data-act="next">⏭</button></div>`;
-      row.querySelectorAll('button[data-act]').forEach((b) => { b.onclick = async () => { b.disabled = true; try { const r = await fetch('/internal/v1/appliance/wall-dashboard/media-control', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ entity_id: mp.entity_id, action: b.dataset.act, board: activeBoardQuery || snapshot?.active_board || 'gezin' }) }); if (r.ok) { const d = await r.json(); if (d.snapshot) { snapshot = d.snapshot; renderAll(); } } } finally { b.disabled = false; } }; });
+      row.querySelectorAll('button[data-act]').forEach((b) => { b.onclick = async () => { b.disabled = true; try { const r = await fetch('/internal/v1/appliance/wall-dashboard/media-control', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ entity_id: mp.entity_id, action: b.dataset.act, board: activeBoardQuery || snapshot?.active_board || 'gezin' }) }); if (r.ok) await fetchSnapshot(); } finally { b.disabled = false; } }; });
       card.appendChild(row);
     });
   }
@@ -1519,19 +1518,20 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   async function savePartialConfig(patch) {
     const board = activeBoardQuery || (snapshot && snapshot.active_board) || 'gezin';
     const res = await fetch('/internal/v1/appliance/wall-dashboard/config', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ board }, patch)) });
-    if (res.ok) { if (calendarFrom) return fetchSnapshot(); const d = await res.json(); if (d.snapshot) { snapshot = d.snapshot; renderAll(); } }
+    if (res.ok) return fetchSnapshot();
   }
 
   async function mutateEvent(payload) {
     const board = activeBoardQuery || (snapshot && snapshot.active_board) || 'gezin';
     const res = await fetch('/internal/v1/appliance/wall-dashboard/events', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ board }, payload)) });
-    if (res.ok) { if (calendarFrom) return fetchSnapshot(); const d = await res.json(); if (d.snapshot) { snapshot = d.snapshot; renderAll(); } }
+    if (res.ok) return fetchSnapshot();
   }
 
   /* Customizer Drawer */
   function openDrawer() {
     if (!snapshot) return;
     draftConfig = JSON.parse(JSON.stringify(snapshot.config));
+    delete draftConfig.calendar_view;
     $('cfg-title').value = draftConfig.title || 'Gezinsbord';
     $('cfg-default-kiosk').checked = !!draftConfig.wall_as_default_kiosk;
     $('cfg-screensaver').value = String(draftConfig.screensaver_after_minutes || 0);
