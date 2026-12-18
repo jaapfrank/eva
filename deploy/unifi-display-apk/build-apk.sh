@@ -10,7 +10,7 @@ GRADLE_VERSION="8.5"
 echo "[1/2] Eva UniFi Connect Display APK v2 testen en bouwen in Docker (Android API 28/33, arm64-v8a, 0 GMS)..."
 docker run --rm \
   -v "$SCRIPT_DIR:/project/deploy/unifi-display-apk" \
-  -v "$REPO_ROOT/src/eva/adapters/api/dashboard_static/eva-wake-local.bin:/project/src/eva/adapters/api/dashboard_static/eva-wake-local.bin:ro" \
+  -v "$REPO_ROOT/src/eva/adapters/api:/project/src/eva/adapters/api:ro" \
   -v "$REPO_ROOT/native/eva-wake-wall/synthetic-hey-eva.pcm:/project/native/eva-wake-wall/synthetic-hey-eva.pcm:ro" \
   -v "eva-unifi-gradle-cache:/root/.gradle" \
   -w /project/deploy/unifi-display-apk \
@@ -18,6 +18,7 @@ docker run --rm \
   ghcr.io/cirruslabs/android-sdk:33 \
   bash -lc '
     set -euo pipefail
+    if ! command -v python3 >/dev/null; then apt-get update && apt-get install -y --no-install-recommends python3; fi
     GRADLE_BIN="$(command -v gradle || true)"
     if [ -z "$GRADLE_BIN" ]; then
       GRADLE_DIR="/root/.gradle/tools/gradle-${GRADLE_VERSION}"

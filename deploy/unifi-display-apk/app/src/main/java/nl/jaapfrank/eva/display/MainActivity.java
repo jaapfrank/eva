@@ -62,7 +62,7 @@ import java.util.List;
  */
 public final class MainActivity extends Activity {
 
-    private static final String APP_VERSION = "2.4.0";
+    private static final String APP_VERSION = "2.5.0";
     private static final String PREFS_NAME = "eva_unifi_display_prefs";
     private static final String KEY_STAGE_URL = "stage_https_url";
     private static final int REQ_RECORD_AUDIO = 1001;
@@ -391,7 +391,8 @@ public final class MainActivity extends Activity {
         s.setUseWideViewPort(true);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
-        s.setUserAgentString(s.getUserAgentString() + " EvaUnifiDisplay/" + APP_VERSION);
+        WallAssets wall = WallAssets.load(getAssets());
+        s.setUserAgentString(s.getUserAgentString() + " EvaUnifiDisplay/" + APP_VERSION + wall.agentSuffix());
 
         wv.addJavascriptInterface(new EvaNativeBridge(), "EvaDisplayNative");
 
@@ -417,6 +418,12 @@ public final class MainActivity extends Activity {
         });
 
         wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public android.webkit.WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if (destroying || view != webView || !request.getUrl().toString().contains("/wall-assets/")) return null;
+                return wall.intercept(getAssets(), getSavedStageUrl(), request);
+            }
+
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
                 // Accept Eva's local CA ONLY on private RFC1918 / Tailscale / `.local` hosts
@@ -450,7 +457,8 @@ public final class MainActivity extends Activity {
                     mainHandler.removeCallbacks(reconnectRetryRunnable);
                     reconnectOverlay.setVisibility(View.GONE);
                     // Once paired on /pair?kiosk=1#EVA-DISP-..., persist clean /?kiosk=1 URL without one-time hash
-                    if (trustedPage && url.contains("?kiosk=1") && !url.contains("/pair") && !url.contains("#")) {
+                    if (trustedPage && url.contains("?kiosk=1") && !url.contains("/pair") && !url.contains("#")
+                            && !"1".equals(android.net.Uri.parse(url).getQueryParameter("web"))) {
                         saveStageUrl(url);
                     }
                 }

@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 18 december · #73, #209 en #366. Controleer het lokale wisselen van weergave na installatie. De programmeerwerkruimte voor gedelegeerd werk ontbreekt nog op de installatie. De APK-update en proef op het fysieke bord blijven open.
+Volgende stap: 18 december · #366, #131 en #353. Controleer het gekoppelde fysieke scherm op lokale assets, directe videoframes en behoud van koppeling. Meet de vertraging van de aparte voorleesroute los van de weergave.
 
 ## Voortgang
 
