@@ -263,6 +263,28 @@ def test_paired_dialogue_has_one_character_and_only_final_handoff_authority(tmp_
         assert client.post(path+"turn", json=request).json()["text"] == "Testantwoord"
         assert client.post(path+"turn", json=request).status_code == 409
         handler.assert_called_once_with(request["transcript"])
+        # The wall requests a file only for a newly negotiated, bound live turn.
+        from eva.operations import display_speech
+        monkeypatch.setattr(display_speech, "configured", lambda: True)
+        render = Mock(return_value="UklG")
+        monkeypatch.setattr(display_speech, "_render", render)
+        read = dict(body, speech_for="u1", text="Testantwoord")
+        assert client.post(path+"turn", json=read).status_code == 409
+        cfg = dict(offer, bind_speaker_turn=True, display_audio=True)
+        data = client.post(path+"core/webrtc", json=cfg).json()
+        assert data["display_audio"]
+        auth = dict(session_id=data["session_id"], turn_token=data["turn_token"])
+        read.update(auth)
+        assert client.post(path+"turn", json=read).status_code == 409
+        assert client.post(path+"turn", json={**request, **auth}).json()["text"] == "Testantwoord"
+        for change in (dict(text="Andere tekst"), dict(speech_for="u2"), dict(turn_token="wrong")):
+            assert client.post(path+"turn", json={**read, **change}).status_code == 409
+        render.assert_not_called()
+        response = client.post(path+"turn", json=read)
+        assert response.json() == {"turn_id": "u1", "wav": "UklG"}
+        assert "no-store" in response.headers["cache-control"]
+        assert client.post(path+"turn", json=read).status_code == 409
+        assert handler.call_count == 2 and render.call_count == 1
     finally:
         hub.close_all()
         client.close()

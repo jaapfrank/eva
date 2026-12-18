@@ -28,6 +28,9 @@ class CoreTurns:
         self.local = False
         self.bind_speaker_turn = False
         self.audio_count = 0
+        self.server_audio = False
+        self.current: str | None = None
+        self.expected: tuple[bytes, float] | None = None
 
     def preview(self, turn_id: str) -> None:
         with self.lock:
@@ -40,6 +43,8 @@ class CoreTurns:
             if turn_id in self.seen or len(self.seen) >= 512:
                 raise InactiveTurn()
             self.seen.add(turn_id)
+            self.current = turn_id
+            self.expected = None
             self.audio_count = 0
             self.previews = 0
 
@@ -114,6 +119,9 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     from eva.operations.appliance_realtime_voice import _CURRENT_CODEX_VOICE_CALL
     from eva.operations.voice_speaker_routing import require_live_microphone
 
+    if "speech_for" in payload:
+        from eva.operations.display_speech import speak
+        return speak(service, payload)
     call, turns, turn_id, words = _validated_input(service, payload)
     turns.admit(turn_id)
     if turns.bind_speaker_turn:
@@ -123,6 +131,9 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     try:
         reply = service._execute_codex_voice_delegation(words.strip())
         require_live_microphone(service, call)
+        if turns.server_audio:
+            from eva.operations.display_speech import authorize
+            authorize(turns, turn_id, reply)
         return {"turn_id": turn_id, "text": reply}
     finally:
         _CURRENT_CODEX_VOICE_CALL.reset(context)
@@ -184,6 +195,11 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
         if dialogue:
             turns.bind_speaker_turn = payload.get("bind_speaker_turn") is True
             response["direct_dialogue"] = True
+            if turns.bind_speaker_turn and payload.get("display_audio") is True:
+                from eva.operations.display_speech import configured
+                if configured():
+                    turns.server_audio = True
+                    response["display_audio"] = True
             return live, response
         response["prepare_voice"] = True
         if local:

@@ -858,7 +858,8 @@
       t === 'conversation.item.input_audio_transcription.completed';
     if (!sess.voiceSampleSent && ready && sess.voiceHasWords) {
       sess.voiceSampleSent = true;
-      mon.flush?.();
+      const check=mon.flush?.();
+      if (sess.pc && sess.voiceInputId) sess.pc.evaProbe={id:sess.voiceInputId,check};
     } else if ((end || t === 'conversation.item.input_audio_transcription.completed') && !sess.voiceHasWords) {
       mon.discardTurn?.();
     }
@@ -1421,6 +1422,7 @@
     };
     if (cfg.forLiveCall===true && !cfg.readFor) payload.direct_dialogue=true;
     if (payload.direct_dialogue && cfg.bindSpeakerTurn) payload.bind_speaker_turn=true;
+    if (payload.bind_speaker_turn && window.EvaDisplayNative) payload.display_audio=true;
     if (cfg.localPreview && payload.for_live_call && !cfg.readFor) payload.local_preview=true;
     if (cfg.readFor) {
       payload.media = 'render';
@@ -1953,7 +1955,8 @@
     if (!data.session_id || (!passive && (data.media !== 'input' || !data.turn_token))) throw Error('Core voice unavailable');
     const shared = window.prepareEvaSpeechAudio?.();
     const nativeDialogue=direct && window.EvaDisplayNative;
-    let ctx=shared, output;
+    const offload=nativeDialogue && data.display_audio===true;
+    let ctx=shared, output, fileStop;
     function prepareOutput() {
       ctx ||= new AudioContext();
       ctx.resume().catch(()=>{});
@@ -2118,6 +2121,7 @@
       generation++;
       dropDraft();
       extra?.abort(); extra=null;
+      fileStop?.();
       if (playing) { playing.stop(); playing.disconnect(); playing=null; }
       if (rendering) { reader?.then(r=>r?.close()); reader=null; rendering=false; }
     }
@@ -2137,6 +2141,39 @@
       prepareOutput();
       return openReader(data,ctx,stop.signal, passive ? {pc,dc} : null);
     })().catch(()=>null);
+    // The verified file plays independently of the live microphone track.
+    // Never switch its source, capture output or open a second peer on UniFi.
+    async function playDisplay(id,text,active,timing,elapsed) {
+      const res=await fetch('/internal/v1/appliance/living/realtime/turn',{
+        method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+        signal:stop.signal,body:JSON.stringify({session_id:data.session_id,turn_token:data.turn_token,speech_for:id,text})
+      });
+      if (!res.ok || !active()) return false;
+      const result=await res.json();
+      if (!active() || result.turn_id!==id || !result.wav?.startsWith('UklG') || result.wav.length>4300000) return false;
+      const audio=new Audio();
+      return new Promise(resolve=>{
+        let finished=false;
+        const finish=ok=>{
+          if (finished) return;
+          finished=true;
+          clearTimeout(timeout);
+          audio.onended=audio.onerror=audio.onplaying=null;
+          audio.pause();
+          audio.removeAttribute('src');
+          audio.load();
+          if (fileStop===cancelFile) fileStop=null;
+          resolve(ok);
+        };
+        const timeout=setTimeout(()=>finish(false),70000);
+        const cancelFile=fileStop=()=>finish(false);
+        audio.onended=()=>finish(true);
+        audio.onerror=cancelFile;
+        audio.onplaying=()=>{if (timing) timing.play_ms=elapsed();};
+        audio.src='data:audio/wav;base64,'+result.wav;
+        audio.play().catch(cancelFile);
+      });
+    }
     let busy=0;
     async function submit(id, transcript, script=false) {
       if (closed || !id || seen.has(id) || !clean(transcript)) return;
@@ -2149,10 +2186,18 @@
       const timing = script ? null : (pc.evaTiming={});
       busy++;
       if (!script) event({type:'delegation.created'});
-      let text='', played=false;
+      let text='', played=false, approved=transcript;
       try {
         if (script) text=clean(transcript);
         else {
+          // A delayed Android upload must not race the request it authorizes.
+          // Only the server can decide speaker identity. The monitor has a
+          // bounded abort and a new turn invalidates the waiting submission.
+          const probe=pc.evaProbe;
+          if (offload && probe?.id===id && probe.check) {
+            await probe.check;
+            if (!active()) return;
+          }
           counts.submitted++;
           const res = await fetch('/internal/v1/appliance/living/realtime/turn', {
             method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
@@ -2162,15 +2207,22 @@
           if (!res.ok || !active()) return;
           const result = await res.json();
           if (!active() || result.turn_id !== id || typeof result.text !== 'string') return;
-          text=clean(result.text);
+          approved=result.text;
+          text=clean(approved);
           timing.core_ms=elapsed();
           if (text) counts.core_replies++;
         }
         if (!text) return;
-        speak?.reader?.(prepareOutput());
+        if (offload) speak(false);
+        else speak?.reader?.(prepareOutput());
         if (draft && (draft.id!==id || draft.text!==text)) dropDraft();
         event({type:'turn.created',turn:{role:'assistant',id:'core_'+id}});
         event({type:'output_transcript.added',delta:text});
+        if (offload) {
+          played=await playDisplay(id,approved,active,timing,elapsed);
+          if (played && !script) counts.played_replies++;
+          return;
+        }
         let failedPreview=false;
         async function verified(part) {
           for (let attempt=0;attempt<(passive||failedPreview?1:2) && active();attempt++) {
@@ -2328,7 +2380,7 @@
           if (!question && !busy && candidate?.start.turn.id===pendingId) confirm();
           if (question?.id===pendingId) waitForFinal(question);
           speak(false);
-          warm();
+          if (!offload) warm();
         }
         if (draft?.id===pendingId) draft.begin?.();
         dc.send(JSON.stringify({type:'session.context.append',channel:'speakable',

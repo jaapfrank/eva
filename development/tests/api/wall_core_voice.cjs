@@ -41,7 +41,18 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   if (opts.hash) window.crypto={subtle:{digest:async(_,bytes)=>require('node:crypto').createHash('sha256').update(bytes).digest()}};
   vm.runInNewContext(src,{window, AudioContext, AbortController, setTimeout:opts.schedule||setTimeout, clearTimeout, TextEncoder,
     RTCPeerConnection:Peer, MediaStream:class {},
-    Audio:class {async play(){assert.equal(this.muted,true);} pause(){}},
+    Audio:class {
+      async play(){
+        if (!opts.offload) return assert.equal(this.muted,true);
+        assert.match(this.src,/^data:audio\/wav;base64,UklG/);
+        players.push(this);
+        this.onplaying();
+        if (!hold) this.onended();
+      }
+      pause(){}
+      removeAttribute(){this.src='';}
+      load(){this.released=true;}
+    },
     fetch:async (path,opts)=>{
       if(path.endsWith('/prepare-audio')){
         const msg=JSON.parse(opts.body);
@@ -53,7 +64,13 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
         fragments.push(msg.transcript);
         return {ok:true,json:async()=>({turn_id:msg.turn_id,text:preview(msg.transcript)})};
       }
-      jobs.push(JSON.parse(opts.body));
+      const req=JSON.parse(opts.body);
+      if (req.speech_for) {
+        assert.equal(req.transcript,undefined);
+        scripts.push(req.text);
+        return {ok:true,json:async()=>({turn_id:req.speech_for,wav:'UklG'})};
+      }
+      jobs.push(req);
       const text=Array.isArray(answer)?answer[jobs.length-1]:answer;
       return {ok:text!==null,json:async()=>({turn_id:jobs.at(-1).turn_id,text})};
     }});
@@ -61,7 +78,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   window.evaStopRealtimeSession=()=>{};
   const pc={ontrack:e=>streams.push(e.streams[0]),addEventListener(){}};
   const dc={readyState:'open',send:raw=>acks.push(JSON.parse(raw)),addEventListener(){},onmessage:m=>ui.push(JSON.parse(m.data))};
-  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',direct_dialogue:!!opts.direct,prepare_voice:!!preview,prepare_audio:!!hint},null,()=> ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
+  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',direct_dialogue:!!opts.direct,display_audio:!!opts.offload,prepare_voice:!!preview,prepare_audio:!!hint},null,()=> ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
   const send=m=>dc.onmessage({data:JSON.stringify(m)});
   const raw={}, track={kind:'audio',enabled:true};
   pc.ontrack({streams:[raw],track});
@@ -167,6 +184,50 @@ test('handoff before any words and stalled speech without a handoff recover with
     assert.equal(f.jobs.length,0);
     assert.equal(f.scripts.length,1);
     assert.equal(f.pc.evaDelivery.no_final,1);
+    f.pc.evaCloseCore();
+  }
+});
+
+test('UniFi plays only the returned file without creating another audio graph or peer',async()=>{
+  for (const interrupt of [false,true]) {
+    const f=fixture('De proef is gelukt.',interrupt,{direct:true,native:true,offload:true});
+    const turn={id:'u',role:'user',transcript:'Lees mijn bericht.'};
+    f.send({type:'turn.created',turn});
+    f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}});
+    f.send({type:'turn.done',turn});
+    await tick();
+    assert.equal(f.jobs.length,1);
+    assert.deepEqual(f.scripts,['De proef is gelukt.']);
+    assert.equal(f.peers.length,0);
+    assert.equal(f.contexts(),0);
+    assert.equal(f.streams.length,1);
+    assert.equal(f.track.enabled,false);
+    assert.equal(f.players.length,1);
+    if (interrupt) {
+      f.send({type:'turn.created',turn:{...turn,id:'new'}});
+      await tick();
+    }
+    assert.equal(f.players[0].released,true);
+    assert.equal(f.pc.evaDelivery.played_replies,interrupt?0:1);
+    f.pc.evaCloseCore();
+  }
+});
+
+test('display cannot race its own speaker upload or submit it after interruption',async()=>{
+  for (const interrupted of [false,true]) {
+    const f=fixture('Dit is de test.',false,{direct:true,native:true,offload:true});
+    const turn={id:'u',role:'user',transcript:'Lees mijn bericht.'};
+    let done;
+    f.pc.evaProbe={id:'u',check:new Promise(resolve=>{done=resolve;})};
+    f.send({type:'turn.created',turn});
+    f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}});
+    f.send({type:'turn.done',turn});
+    await tick();
+    assert.equal(f.jobs.length,0);
+    if (interrupted) f.send({type:'turn.created',turn:{...turn,id:'next'}});
+    done();
+    await tick();
+    assert.equal(f.jobs.length,interrupted?0:1);
     f.pc.evaCloseCore();
   }
 });

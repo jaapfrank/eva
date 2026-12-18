@@ -1,5 +1,15 @@
 # Eva Hoofdscherm APK v2 voor Ubiquiti UniFi Connect Display (`UC-Display21`)
 
+## Uitspraak van opdrachtresultaten op de schermserver
+
+Bij een live gesprek met Eva Spraak blijft de microfoon verbonden met Realtime. Op een Linux-schermserver kan de gecontroleerde uitspraak van een kernantwoord buiten de Android WebView draaien. Zo hoeft het scherm tijdens het gesprek geen tweede WebRTC-verbinding te openen. De APK en de koppeling blijven ongewijzigd.
+
+Maak hiervoor een aparte Python 3.12-omgeving met de versies in [requirements-codex.lock](../voice-session/requirements-codex.lock). Stel `EVA_DISPLAY_READER_PYTHON` voor de schermdienst in op het absolute pad van de Python-interpreter in die omgeving. De schermdienst moet de bijbehorende `src/eva/voice_service/display_reader.py` kunnen lezen. Zonder deze configuratie blijft de bestaande voorlezer in de browser beschikbaar.
+
+De nieuwe versie van het gezinsbord en de server bevestigen beide `display_audio` tijdens het verbinden. De server accepteert de exacte tekst één keer voor de actieve, gekoppelde beurt. Het afgeschermde hulpproces heeft geen microfoon of eigen aanmelding. Na controle van de uitspraak speelt het scherm een tijdelijk WAV-fragment af. Een mislukte uitspraak laat de tekst staan en herhaalt geen opdracht.
+
+Test met meerdere vervolgvragen, een onderbreking en een nieuw gesprek. Vergelijk bij normale afsluiting de tellers `submitted`, `core_replies` en `played_replies`. Een geslaagde browsertest bewijst nog geen stabiliteit op het fysieke scherm.
+
 ## Eva Spraak 2.3.1 voor UniFi Connect
 
 Werk **Eva Spraak** bij met dezelfde pakketnaam `nl.jaapfrank.eva.display.voice` en dezelfde ondertekeningssleutel. De versiecode gaat van 5 naar 6. Verwijder de bestaande app niet. Eva Hoofdscherm heeft een andere pakketnaam.

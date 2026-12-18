@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Controleer #353 in het dagelijks gebruik. Vergelijk bij een vervolgvraag de aantallen overdrachten, ontbrekende eindteksten, ingediende vragen, kernantwoorden en afgespeelde antwoorden. Behoud de sprekersgrens. Onderzoek de lange wachttijd bij het voorlezen afzonderlijk.
+Volgende stap: Controleer #353 fysiek met een vervolgopdracht en onderbreking. Verifieer dat het scherm gedurende de hele sessie één spraakverbinding behoudt en dat Android WebView blijft draaien. Meet de tijd tot het eerste geluid van een kernantwoord apart.
 
 ## Voortgang
 
