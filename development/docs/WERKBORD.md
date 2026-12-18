@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Controleer bij #339 en #340 de eerste beurt na een herstart, dagelijkse antwoordtijd en kanaalwissels op het fysieke scherm. Houd de kosten van wachten op een complete voorlezing en fouten in de invoerherkenning zichtbaar.
+Volgende stap: Doel onder één seconde blijft open. Meet bij #339 en #340 het einde van de vraag, het definitieve transcript en het eerste geluid afzonderlijk. Houd één kern, de bestaande stem en beide controles op de uitgesproken tekst intact.
 
 ## Voortgang
 

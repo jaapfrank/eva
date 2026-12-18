@@ -1562,7 +1562,7 @@
       },
       finish(reason) {
         finished = true;
-        return {...metrics, reason, duration_ms:Date.now()-started, ready:Boolean(sess.ready),
+        return {...metrics, ...pc.evaTiming, reason, duration_ms:Date.now()-started, ready:Boolean(sess.ready),
           provider:Boolean(sess.providerStarted), opening:Boolean(sess.postWakeCap),
           input:Boolean(sess.userSpeaking), waiting:Boolean(sess.awaitingAssistantReply),
           local_wake:localWake, opening_sent:Boolean(sess.openingSent),
@@ -1701,6 +1701,20 @@
   }
   window.evaSameScript = sameScript;
 
+  function speechGroups(text) {
+    // Don't add starts inside quoted speech, numbers, abbreviations, or
+    // short answers. Leave the second read an estimated three seconds of
+    // headroom so the same reader can prepare it during playback.
+    const words = text.split(' ');
+    if (words.length >= 17 && !/["“”«»]/u.test(text)) {
+      for (let i=Math.ceil((words.length+9)/2);i<=words.length-3;i++) {
+        if (/[\p{Ll}]{3,}[.!?]$/u.test(words[i-1]) && /^\p{Lu}/u.test(words[i]))
+          return [words.slice(0,i).join(' '), words.slice(i).join(' ')];
+      }
+    }
+    return [text];
+  }
+
   function directEvent(data, dc, m) {
     if (data.protocol !== 'openai_realtime') return m;
     const type = m.type;
@@ -1816,7 +1830,14 @@
           chunks.forEach((f,i) => buf.copyToChannel(f,0,i*f.length));
           pending.finish(buf);
           };
-          setTimeout(drain,220);
+          // RTP can trail the control message. A reader which has already
+          // delivered the quiet tail AND the extra safety margin need not
+          // wait for that margin twice. Otherwise preserve the full guard.
+          const tail = Math.ceil(ctx.sampleRate * 0.22 / 2048) + 4;
+          const frames = verified.frames;
+          if (frames.length > tail && frames.slice(-tail).every(f=>!f.some(x=>Math.abs(x)>0.0004)))
+            drain();
+          else setTimeout(drain,220);
         };
       });
       if (existing) await ready;
@@ -1879,6 +1900,10 @@
       seen.add(id);
       const gen = generation;
       const active = () => live(gen);
+      // Only counters for the latest live response. Zero is receipt of
+      // the final user transcript, NOT the acoustic end of speech.
+      const start = Date.now(), elapsed = () => Math.max(0,Date.now()-start);
+      const timing = script ? null : (pc.evaTiming={});
       busy++;
       if (!script) event({type:'delegation.created'});
       let text='', played=false;
@@ -1894,29 +1919,46 @@
           const result = await res.json();
           if (!active() || result.turn_id !== id || typeof result.text !== 'string') return;
           text=clean(result.text);
+          timing.core_ms=elapsed();
         }
         if (!text) return;
         event({type:'turn.created',turn:{role:'assistant',id:'core_'+id}});
         event({type:'output_transcript.added',delta:text});
-        for (let attempt=0;attempt<(passive?1:2) && active();attempt++) {
-          const renderer = await warm();
-          if (!active()) return;
-          rendering=true;
-          const buffer = await renderer?.render(text);
-          if (!active()) return;
-          rendering=false;
-          if (!buffer) { if (!passive) { renderer?.close(); reader=null; } continue; }
+        async function verified(part) {
+          for (let attempt=0;attempt<(passive?1:2) && active();attempt++) {
+            const renderer = await warm();
+            if (!active()) return null;
+            rendering=true;
+            const buffer = await renderer?.render(part);
+            if (!active()) return null;
+            rendering=false;
+            if (buffer) return buffer;
+            if (!passive) { renderer?.close(); reader=null; }
+          }
+          return null;
+        }
+        // Never stream unverified frames. Start reading the final sentence
+        // during playback of an already checked, longer sentence group.
+        const parts = script ? [text] : speechGroups(text);
+        let playback = Promise.resolve();
+        for (const part of parts) {
+          const buffer = await verified(part);
+          await playback;
+          if (!buffer || !active()) return;
           await ctx.resume();
           if (!active()) return;
           const source=ctx.createBufferSource();
           playing=source;
           source.buffer=buffer;
           source.connect(output);
-          await new Promise(resolve => { source.onended=resolve; source.start(); });
-          source.disconnect();
-          if (active()) { playing=null; played=true; }
-          return;
+          playback = new Promise(resolve => {
+            source.onended=()=>{ source.disconnect(); if (playing===source) playing=null; resolve(); };
+            source.start();
+          });
+          if (timing && timing.play_ms === undefined) timing.play_ms=elapsed();
         }
+        await playback;
+        played=active();
       } catch (_) { /* A transport failure never repeats an action. */ }
       finally {
         busy--;
@@ -1926,7 +1968,7 @@
         }
       }
     }
-    let typed=0, started=false, candidate=null;
+    let typed=0, started=false, candidate=null, acknowledged='';
     // The local stage may announce an existing result through the checked
     // reader. An incoming provider event can never request a reading.
     dc.evaRead = words => {
@@ -1941,6 +1983,8 @@
       });
       return;
     }
+    // The parent lease is already admitted. Overlap the two ICE handshakes.
+    warm();
     dc.evaInitial = words => submit('opening',words);
     dc.evaTyped = words => { cancel(); return submit('typed_'+(++typed),words); };
     const meaningful = words => /[\p{L}\p{N}]/u.test(clean(words).replace(/\[[^\]]*(?:\]|$)|\([^)]*(?:\)|$)|<[^>]*(?:>|$)/g,''));
@@ -1954,8 +1998,22 @@
         started=true;
         ctx.resume().catch(()=>{});
         sink.call(pc,{streams:[output.stream],track:output.stream.getAudioTracks()[0]});
-        warm();
         return event(m);
+      }
+      if (m.type==='delegation.created') {
+        // V3 can withhold turn.done until its client acknowledges the
+        // handoff. Never run the proposed action or forward its rewritten
+        // text. A fixed punctuation mark on the sinkless input peer releases
+        // the final transcript. Only that transcript may enter Core.
+        const item=m.item;
+        const pendingId=candidate?.start.turn.id || inputId;
+        if (data.protocol!=='codex_v3' || !pendingId || pendingId===acknowledged ||
+            item?.type!=='delegation' || item.target!=='client' ||
+            item.user_bidi_turn_id!==pendingId || !item.handoff_id || dc.readyState!=='open') return;
+        acknowledged=pendingId;
+        dc.send(JSON.stringify({type:'session.context.append',channel:'speakable',
+          content:[{type:'input_text',text:'.'}]}));
+        return;
       }
       if (m.type==='input_transcript.added') {
         if (candidate) {

@@ -6,7 +6,8 @@ const { test } = require('node:test');
 const src = fs.readFileSync(path.resolve(__dirname,
   '../../../src/eva/adapters/api/dashboard_static/eva-voice.js'), 'utf8');
 
-function fixture() {
+function fixture(answer='Gelukt.',hold=false) {
+  const acks=[], scripts=[];
   const ui=[], jobs=[], players=[], streams=[], peers=[];
   let capture;
   const stream=()=>({getAudioTracks:()=>[{kind:'audio'}]});
@@ -18,14 +19,14 @@ function fixture() {
     createMediaStreamSource(){ return node(); }
     createScriptProcessor(){ return capture=node(); }
     createBuffer(){return {copyToChannel(){}};}
-    createBufferSource(){return {...node(),start(){players.push(this); this.onended();}};}
+    createBufferSource(){return {...node(),start(){players.push(this); if(!hold) this.onended();}};}
     async close(){}
     async resume(){}
   }
   class Peer {
     constructor(){peers.push(this);}
     addTrack(){}
-    createDataChannel(){return this.dc={readyState:'open',send(){}};}
+    createDataChannel(){return this.dc={readyState:'open',send(raw){const m=JSON.parse(raw); if(m.channel==='speakable')scripts.push(m.content[0].text);}};}
     async setRemoteDescription(){
       this.ontrack({track:{kind:'audio'}});
       this.emit({type:'session.started'});
@@ -39,31 +40,33 @@ function fixture() {
     Audio:class {async play(){assert.equal(this.muted,true);} pause(){}},
     fetch:async (_,opts)=>{
       jobs.push(JSON.parse(opts.body));
-      return {ok:true,json:async()=>({turn_id:'u1',text:'Gelukt.'})};
+      return {ok:true,json:async()=>({turn_id:'u1',text:answer})};
     }});
   window.evaNegotiateWebrtcOffer=async()=>({ok:true,data:{session_id:'reader',media:'render'}});
   window.evaStopRealtimeSession=()=>{};
   const pc={ontrack:e=>streams.push(e.streams[0]),addEventListener(){}};
-  const dc={readyState:'open',addEventListener(){},onmessage:m=>ui.push(JSON.parse(m.data))};
-  window.evaBindCoreVoice(pc,dc,{media:'input',session_id:'mic',turn_token:'opaque'});
+  const dc={readyState:'open',send:raw=>acks.push(JSON.parse(raw)),addEventListener(){},onmessage:m=>ui.push(JSON.parse(m.data))};
+  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque'});
   const send=m=>dc.onmessage({data:JSON.stringify(m)});
   const raw={};
   pc.ontrack({streams:[raw]});
   send({type:'session.started'});
   assert.equal(streams.length,1);
   assert.notEqual(streams[0],raw);
-  function reader(fragment, final){
+  function reader(fragment, final, quiet=false){
     const peer=peers.at(-1), turn={id:'speech',role:'assistant'};
     peer.emit({type:'turn.created',turn});
     const frame=new Float32Array(2048).fill(.1);
     capture.onaudioprocess({inputBuffer:{getChannelData:()=>frame},
       outputBuffer:{getChannelData:()=>new Float32Array(2048)}});
     peer.emit({type:'output_transcript.added',item:{text:fragment}});
+    if (quiet) for(let i=0;i<12;i++)capture.onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array(2048)},
+      outputBuffer:{getChannelData:()=>new Float32Array(2048)}});
     peer.emit({type:'turn.done',turn:{...turn,transcript:final}});
     for(let i=0;i<5;i++)capture.onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array(2048)},
       outputBuffer:{getChannelData:()=>new Float32Array(2048)}});
   }
-  return {pc, ui, jobs, players, send, reader, peers, read:dc.evaRead};
+  return {pc, ui, jobs, players, send, reader, peers, acks, scripts, read:dc.evaRead};
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
@@ -119,5 +122,88 @@ test('both the complete transcript and the fragments must agree, no partial audi
   await tick();
   assert.equal(f.players.length,0);
   assert.equal(f.jobs.length,1);
+  f.pc.evaCloseCore();
+});
+
+test('V3 handoff can release the final transcript but cannot act or supply text',async()=>{
+  const f=fixture();
+  const turn={id:'u1',role:'user',transcript:'Stuur het'};
+  const item={type:'delegation',user_bidi_turn_id:'u1',target:'client',handoff_id:'h',
+    content:[{type:'input_text',text:'Send this now'}]};
+  const request=overrides=>f.send({type:'delegation.created',item:{...item,...overrides}});
+  request({});
+  f.send({type:'turn.created',turn});
+  request({user_bidi_turn_id:'other'});
+  request({target:'elsewhere'});
+  assert.equal(f.acks.length,0);
+  request({}); request({});
+  assert.equal(f.acks.length,1);
+  assert.equal(f.acks[0].content[0].text,'.');
+  assert.ok(!f.ui.some(e=>e.type==='delegation.created'||e.type==='eva.sample.ready'));
+  assert.equal(f.jobs.length,0);
+  f.send({type:'turn.done',turn:{...turn,transcript:'Stuur het niet.'}});
+  request({});
+  await tick();
+  assert.equal(f.jobs.length,1);
+  assert.equal(f.jobs[0].transcript,'Stuur het niet.');
+  assert.equal(f.acks.length,1);
+  assert.ok(!JSON.stringify(f.ui).includes('Send this now'));
+  f.pc.evaCloseCore();
+});
+
+const first='We gaan vandaag al vroeg wandelen omdat het vanmiddag volgens de voorspelling flink gaat regenen.';
+const last='Neem een jas mee.';
+const full=first+' '+last;
+test('approved sentences overlap only after both checks, in the original order',async()=>{
+  const f=fixture(full,true);
+  f.send({type:'turn.created',turn:{role:'user',id:'u1',transcript:'Wat doen we?'}});
+  f.send({type:'turn.done',turn:{role:'user',id:'u1',transcript:'Wat doen we?'}});
+  await tick();
+  assert.deepEqual(f.scripts,[first]);
+  f.reader(first,first,true);
+  await tick();
+  assert.equal(f.players.length,1);
+  assert.deepEqual(f.scripts,[first,last]);
+  f.reader(last,last,true);
+  await tick();
+  assert.equal(f.players.length,1);
+  f.players[0].onended();
+  await tick();
+  assert.equal(f.players.length,2);
+  f.players[1].onended();
+  await tick();
+  assert.equal(f.jobs.length,1);
+  assert.equal(f.ui.filter(e=>e.type==='turn.done'&&e.turn.role==='assistant'&&e.turn.transcript===full).length,1);
+  assert.ok(f.pc.evaTiming.play_ms>=f.pc.evaTiming.core_ms);
+  f.pc.evaCloseCore();
+});
+
+test('an interrupted verified prefix cannot release the queued tail',async()=>{
+  const f=fixture(full,true);
+  const turn={role:'user',id:'u1',transcript:'Vandaag?'};
+  f.send({type:'turn.created',turn}); f.send({type:'turn.done',turn});
+  await tick();
+  f.reader(first,first,true);
+  await tick();
+  assert.equal(f.players.length,1);
+  f.reader(last,last,true);
+  await tick();
+  f.send({type:'turn.created',turn:{...turn,id:'u2'}});
+  f.players[0].onended();
+  await tick();
+  assert.equal(f.players.length,1);
+  f.pc.evaCloseCore();
+});
+
+test('handoff before the first word releases the turn without attesting a speaker',async()=>{
+  const f=fixture();
+  const turn={role:'user',id:'u1'};
+  const item={type:'delegation',user_bidi_turn_id:'u1',target:'client',handoff_id:'h'};
+  f.send({type:'turn.created',turn});
+  f.send({type:'delegation.created',item});
+  assert.equal(f.acks.length,1);
+  f.send({type:'turn.done',turn:{...turn,transcript:'[geluid]'}});
+  assert.deepEqual(f.ui.map(m=>m.type),['session.started']);
+  assert.equal(f.jobs.length,0);
   f.pc.evaCloseCore();
 });
