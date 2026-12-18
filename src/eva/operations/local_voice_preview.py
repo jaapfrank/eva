@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from importlib import import_module, util
 import os
 from pathlib import Path
 import select
@@ -20,9 +21,9 @@ def _serve(model_path: str) -> None:
     # Separate process so an unavailable driver cannot take down the display.
     # No microphone files, network downloads or transcript logging.
     import numpy as np
-    from faster_whisper import WhisperModel
-
-    model = WhisperModel(model_path, device="cuda", compute_type="float16", local_files_only=True)
+    # CUDA preview is an optional installation, independent of the normal voice path.
+    whisper = import_module("faster_whisper")
+    model = whisper.WhisperModel(model_path, device="cuda", compute_type="float16", local_files_only=True)
     list(model.transcribe(np.zeros(16000, dtype=np.float32), language="nl", beam_size=1,
                           temperature=0, max_new_tokens=5)[0])
     print("ready", flush=True)
@@ -94,6 +95,8 @@ def _start(model_path: str) -> None:
 def warm() -> bool:
     path = os.environ.get("EVA_LOCAL_VOICE_PREVIEW", "")
     if not path or sys.platform != "linux" or not (Path(path) / "model.bin").is_file():
+        return False
+    if util.find_spec("faster_whisper") is None:
         return False
     try:
         threading.Thread(target=_start, args=(path,), daemon=True, name="eva-preview").start()

@@ -216,6 +216,16 @@ def test_audio_hint_never_submits_a_turn_or_returns_transcript(call, monkeypatch
     assert recognize.call_count == 2
 
 
+def test_missing_optional_preview_dependency_keeps_existing_voice_path(monkeypatch, tmp_path):
+    from eva.operations import local_voice_preview as local
+
+    (tmp_path / "model.bin").touch()
+    monkeypatch.setenv("EVA_LOCAL_VOICE_PREVIEW", str(tmp_path))
+    monkeypatch.setattr(local.util, "find_spec", lambda name: None)
+    assert local.warm() is False
+    assert local._PROCESS is None
+
+
 def test_gpu_busy_or_missing_means_no_queue(monkeypatch, tmp_path):
     from eva.operations import local_voice_preview as local
 
