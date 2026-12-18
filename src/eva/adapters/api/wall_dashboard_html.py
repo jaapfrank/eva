@@ -1886,7 +1886,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (sess.postWakeCap) { try { sess.postWakeCap.abort(); } catch (_e) {} sess.postWakeCap = null; }
       if (sess.speakerMon) { try { sess.speakerMon.stop(); } catch (_e) {} sess.speakerMon = null; }
       try { if (sess.dc) sess.dc.close(); } catch (_e) {}
-      try { if (sess.pc) sess.pc.close(); } catch (_e) {}
+      try { sess.pc?.evaCloseCore?.(); sess.pc?.close(); } catch (_e) {}
       try { if (sess.stream) sess.stream.getTracks().forEach((t) => t.stop()); } catch (_e) {}
       if (sess.sharedWake && (!wakeEnabled || opts?.useKeepalive || !wakeStream?.active)) stopWakeWordSentinel();
       else if (sess.sharedWake && !window.EvaDisplayNative) startWallWebSpeechEngine();
@@ -2129,21 +2129,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }
       }, 9500);
       $('eva-voice-status').textContent = `🎙️ "${sess.initialPrompt}"`;
-      if (sess.protocol === 'codex_v3') {
-        const activeLang = (snapshot && snapshot.language) || 'nl-NL';
-        const commentaryText = activeLang.toLowerCase().startsWith('nl')
-          ? `De spreker zei net in het Nederlands direct na het wakeword: "${sess.initialPrompt}". Antwoord natuurlijk in het Nederlands. Geef een gevraagde actie meteen één keer door aan je eigen kern.`
-          : `The speaker just said right after the wake word: "${sess.initialPrompt}". Respond aloud immediately and exclusively in ${activeLang}.`;
-        dc.send(JSON.stringify({
-          type: 'session.context.append',
-          channel: 'commentary',
-          content: [{ type: 'input_text', text: commentaryText }]
-        }));
-        dc.send(JSON.stringify({
-          type: 'session.context.append',
-          channel: 'speakable',
-          content: [{ type: 'input_text', text: sess.initialPrompt }]
-        }));
+      if (dc.evaInitial) dc.evaInitial(sess.initialPrompt);
+      else if (sess.protocol === 'codex_v3') {
+        dc.send(JSON.stringify({type:'session.context.append',channel:'commentary',
+          content:[{type:'input_text',text:'Stuur de volledige uitspraak door aan Eva Core.'}]}));
+        dc.send(JSON.stringify({type:'session.context.append',channel:'speakable',
+          content:[{type:'input_text',text:sess.initialPrompt}]}));
       } else {
         dc.send(JSON.stringify({
           type: 'conversation.item.create',
@@ -2389,7 +2380,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       const rtCfg = (snapshot && snapshot.realtime_voice) || {};
       const neg = window.evaNegotiateWebrtcOffer
         ? await window.evaNegotiateWebrtcOffer(pc, {
-            endpoint: '/internal/v1/appliance/living/realtime/webrtc',
+            endpoint: '/internal/v1/appliance/living/realtime/core/webrtc',
             clientId: wallClientId, forLiveCall: true,
             model: rtCfg.selected_model || rtCfg.model || '', voice: rtCfg.selected_voice || rtCfg.voice || '',
             signal: sess.connectAbort.signal, srflxDelayMs: 0, hostDelayMs: 180, maxWaitMs: 350
@@ -2399,7 +2390,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             await pc.setLocalDescription(offer);
             const r = await fetch('/internal/v1/appliance/living/realtime/webrtc', {
               method: 'POST', credentials: 'same-origin', signal: sess.connectAbort.signal, headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ offer_sdp: pc.localDescription?.sdp || offer.sdp, client_id: wallClientId, for_live_call: true })
+              body: JSON.stringify({ offer_sdp: pc.localDescription?.sdp || offer.sdp, client_id: wallClientId, core_voice: 1, for_live_call: true })
             });
             const d = await r.json().catch(() => ({}));
             return { ok: Boolean(r.ok && d.answer_sdp), status: r.status, data: d };
@@ -2415,8 +2406,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       }
       sess.sessionId = data.session_id || null;
       sess.audioOpening = data.backend === 'chatgpt_codex_webrtc' && (!displayCall || !wokenByVoice || sess.postWakeCap?.localWake === true);
-      sess.protocol = (data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc') ? 'codex_v3' : 'openai_realtime';
+      sess.protocol = (data.media || data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc') ? 'codex_v3' : 'openai_realtime';
       sess.sessionUpdate = data.session_update || null;
+      if (data.media) window.evaBindCoreVoice(pc,dc,data,msg => { $('eva-voice-status').textContent=msg; });
       await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
       if (wallLiveSession !== sess) return;
       wallLiveIdleTimer = setInterval(() => {

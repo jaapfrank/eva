@@ -41,12 +41,16 @@ def deliver_once(service, call, prompt, audience, member, heard, deadline, verif
     Core has its result in this person's conversation. Pass only new words,
     never the accepted request a second time. Reuse the full deduplication key.
     """
+    # A final browser turn has already been claimed by ID. Do not retain or
+    # replay its content in the legacy speculative handoff cache.
+    completed = "core_turns" in getattr(call, "extensions", {})
+
     def send(text):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None, "timeout"
         return submit(service, text, audience_mode=audience, member_id=member,
-                      session_id=call.session_id, utterance=heard, wait_seconds=remaining)
+                      session_id=None if completed else call.session_id, utterance=heard, wait_seconds=remaining)
 
     # Keep one bit on this call only. Never copy a guest utterance into
     # someone's private journal or treat a later match as retrospective consent.
@@ -64,7 +68,7 @@ def deliver_once(service, call, prompt, audience, member, heard, deadline, verif
                         if len(prompt.encode("utf-8")) > 4096:
                             return None, "message_too_long"
 
-    if (audience not in {"owner", "household_member"} or (audience != "owner" and not member)
+    if (completed or audience not in {"owner", "household_member"} or (audience != "owner" and not member)
             or not heard or not prompt.endswith(heard) or len(heard) < 48 or len(heard.split()) < 7):
         return send(prompt)
 

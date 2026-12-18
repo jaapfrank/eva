@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Controleer bij #339 en #340 de eerste beurt na wisselen tussen scherm en chat, de tijd tot het antwoord en elke afwijking tussen de kern en wat de stem zegt. Controleer daarnaast de gastgrens bij een nieuwe spreker. Stem en transport blijven gelijk.
+Volgende stap: Controleer bij #339 en #340 de eerste beurt na een herstart, dagelijkse antwoordtijd en kanaalwissels op het fysieke scherm. Houd de kosten van wachten op een complete voorlezing en fouten in de invoerherkenning zichtbaar.
 
 ## Voortgang
 

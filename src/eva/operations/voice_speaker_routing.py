@@ -538,7 +538,7 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
         if len(clean) > 1800 or len(clean.encode("utf-8")) > 4096:
             return too_long
     from eva.operations.spoken_facts import public_fact_reply
-    answer = public_fact_reply(service, call, clean)
+    answer = None if "core_turns" in getattr(call, "extensions", {}) else public_fact_reply(service, call, clean)
     if answer is not None:
         # Even public data must not be delivered to a terminated or replaced call.
         require_live_microphone(service, call)

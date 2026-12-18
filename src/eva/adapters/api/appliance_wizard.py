@@ -2696,6 +2696,7 @@ def create_appliance_wizard_app(
     async def post_pocket_private(request: Request) -> JSONResponse:
         return await _pocket_question(request, begin=True)
 
+    @app.post("/internal/v1/appliance/living/realtime/core/webrtc")
     @app.post("/internal/v1/appliance/living/realtime/webrtc")
     async def post_living_realtime_webrtc(request: Request) -> JSONResponse:
         _require_session(request)
@@ -2706,12 +2707,29 @@ def create_appliance_wizard_app(
             if pocket_approval is not None and request.url.scheme == "https"
             and request.headers.get("origin") and request.headers.get("host") else None
         )
-        return await _acall(
+        if request.url.path.endswith("/core/webrtc"):
+            body["core_voice"] = 1
+        result = await _acall(
             service.start_realtime_webrtc_session,
             body,
             base_origin=_request_origin(request),
             **({"private_pocket_cookie": pocket_cookie} if pocket_cookie else {}),
         )
+
+        if request.url.path.endswith("/core/webrtc"):
+            media = json.loads(bytes(result.body))
+            expected = "input" if body.get("for_live_call") else "render" if body.get("media") == "render" else "script"
+            if (media.get("media") != expected or not media.get("session_id")
+                    or (expected == "input" and not media.get("turn_token"))):
+                raise HTTPException(status_code=409, detail="Deze spraaksessie heeft geen verbinding met Eva.")
+        return result
+
+    @app.post("/internal/v1/appliance/living/realtime/turn")
+    async def post_living_realtime_turn(request: Request) -> JSONResponse:
+        from eva.operations.voice_core_session import submit_voice_turn
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(submit_voice_turn, service, await _read_json(request))
 
     @app.post("/internal/v1/appliance/living/realtime/stop")
     async def post_living_realtime_stop(request: Request) -> JSONResponse:

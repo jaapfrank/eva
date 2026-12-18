@@ -1410,8 +1410,13 @@
     const payload = {
       offer_sdp: (pc.localDescription && pc.localDescription.sdp) || offer.sdp,
       client_id: cfg.clientId || '',
-      for_live_call: cfg.forLiveCall !== false
+      core_voice: 1, for_live_call: cfg.forLiveCall !== false
     };
+    if (cfg.readFor) {
+      payload.media = 'render';
+      payload.session_id = cfg.readFor.session_id;
+      payload.turn_token = cfg.readFor.turn_token;
+    }
     if (cfg.model) payload.model = cfg.model;
     if (cfg.voice) payload.voice = cfg.voice;
     const endpoint = cfg.endpoint || '/internal/v1/appliance/living/realtime/webrtc';
@@ -1681,5 +1686,303 @@
       query() { return isEmbedded && postSafe(window.parent, { type: 'query' }); },
       destroy() { window.removeEventListener('message', onMessage); }
     };
+  };
+})();
+
+// Realtime may speak without delegating, even when expressly told to stay silent.
+// The microphone peer has NO audio sink. Only a separate, microphone-free reader
+// can reach the existing playback path, after a complete transcript check.
+(function () {
+  const clean = s => String(s || '').normalize('NFC').trim().replace(/\s+/gu, ' ');
+  function sameScript(wanted, actual) {
+    // Do not discard numbers, negation, signs, separators, or words.
+    const normalize = s => clean(s).toLowerCase().replace(/[.!?…]+$/u, '').trim();
+    return !!normalize(wanted) && normalize(wanted) === normalize(actual);
+  }
+  window.evaSameScript = sameScript;
+
+  function directEvent(data, dc, m) {
+    if (data.protocol !== 'openai_realtime') return m;
+    const type = m.type;
+    if (type === 'session.created') {
+      dc.send(JSON.stringify(m.session?.audio ? data.session_update_ga : data.session_update_beta));
+    }
+    if (type === 'session.updated') return {type:'session.started'};
+    if (type === 'input_audio_buffer.speech_started') return {type:'turn.created',turn:{role:'user',id:m.item_id}};
+    if (type === 'conversation.item.input_audio_transcription.completed')
+      return {type:'turn.done',turn:{role:'user',id:m.item_id,transcript:m.transcript}};
+    if (type === 'response.created') return {type:'turn.created',turn:{role:'assistant',id:m.response?.id}};
+    if (['response.output_audio_transcript.delta','response.audio_transcript.delta'].includes(type))
+      return {type:'output_transcript.added',delta:m.delta};
+    if (type === 'response.done') {
+      const out = m.response?.output;
+      const transcript = m.response?.status === 'completed' && out?.length === 1 &&
+        out[0].content?.length === 1 ? out[0].content[0].transcript : '';
+      return {type:'turn.done',turn:{role:'assistant',id:m.response?.id,transcript}};
+    }
+    return m;
+  }
+
+  async function openReader(data, ctx, signal, existing) {
+    const peer = existing?.pc || new RTCPeerConnection({iceServers: []});
+    const dc = existing?.dc || peer.createDataChannel('oai-events');
+    const silent = ctx.createMediaStreamDestination();
+    // Chromium only pulls the remote track reliably with an attached media
+    // element. This detached element stays muted, even during verification.
+    const muted = new Audio();
+    muted.muted = true;
+    const clock = ctx.createConstantSource();
+    clock.offset.value = 0;
+    clock.connect(silent);
+    if (!existing) clock.start();
+    if (!existing) peer.addTrack(silent.stream.getAudioTracks()[0], silent.stream);
+    let id, capture, input, pending, disposed = false;
+    function close() {
+      if (disposed) return;
+      disposed = true;
+      signal.removeEventListener('abort',close);
+      if (id) window.evaStopRealtimeSession(id, false);
+      if (pending) pending.finish(null);
+      if (capture) { capture.onaudioprocess = null; capture.disconnect(); }
+      muted.pause(); muted.srcObject=null;
+      input?.disconnect();
+      if (!existing) { clock.stop(); peer.close(); }
+    }
+    signal.addEventListener('abort', close, {once:true});
+    try {
+      const offer = existing ? {ok:true, data} : await window.evaNegotiateWebrtcOffer(peer, {
+        endpoint:"/internal/v1/appliance/living/realtime/core/webrtc", signal, forLiveCall:false, readFor:data, model:data.model, voice:data.voice
+      });
+      id = existing ? null : offer.data?.session_id;
+      if (disposed && id) window.evaStopRealtimeSession(id, false);
+      if (disposed || !offer.ok || (!existing && (offer.data.media !== 'render' || !id))) throw Error('reader');
+      peer.ontrack = ev => {
+        if (input || disposed || ev.track.kind !== 'audio') return;
+        // A sink is needed for remote WebRTC playout on Chromium. Only zeros
+        // flow to the destination while a candidate is being assembled.
+        muted.srcObject = new MediaStream([ev.track]);
+        muted.play().catch(()=>{});
+        input = ctx.createMediaStreamSource(muted.srcObject);
+        capture = ctx.createScriptProcessor(2048, 1, 1);
+        capture.onaudioprocess = e => {
+          e.outputBuffer.getChannelData(0).fill(0);
+          if (!pending) return;
+          const frame = e.inputBuffer.getChannelData(0);
+          if ((pending.frames.length + 1) * frame.length > ctx.sampleRate * 65) return pending.finish(null);
+          pending.frames.push(frame.slice());
+        };
+        input.connect(capture); capture.connect(ctx.destination);
+      };
+      const ready = new Promise((resolve,reject) => {
+        const timer = setTimeout(() => reject(Error('reader timeout')), 9000);
+        dc.onmessage = event => {
+          let m;
+          try { m = directEvent(offer.data, dc, JSON.parse(event.data)); } catch (_) { return; }
+          if (m.type === 'session.started') { clearTimeout(timer); resolve(); return; }
+          if (!pending) return;
+          if (m.type === 'error' || m.type === 'delegation.created') return pending.finish(null);
+          if (m.type === 'output_transcript.added') {
+            if (pending.draining) return pending.finish(null);
+            pending.fragments += m.item?.text || m.delta || m.transcript || m.text || '';
+            if (pending.fragments.length > 16000) pending.finish(null);
+            return;
+          }
+          if (m.type === 'turn.created') {
+            if (pending.id || m.turn?.role !== 'assistant' || !m.turn.id) return pending.finish(null);
+            pending.id = m.turn.id;
+          }
+          if (m.type !== 'turn.done') return;
+          if (m.turn?.role !== 'assistant' || !pending.id || m.turn.id !== pending.id ||
+              !sameScript(pending.text, pending.fragments) || !sameScript(pending.text, m.turn.transcript)) return pending.finish(null);
+          // Control messages and RTP are independent. Require a drained tail
+          // after the matching final event, including media that arrives late.
+          const verified = pending;
+          if (verified.draining) return verified.finish(null);
+          verified.draining=true;
+          const drain = () => {
+          if (verified !== pending) return;
+          const frames = pending.frames;
+          let first = 0, last = frames.length;
+          const quiet = f => !f.some(x => Math.abs(x) > 0.0004);
+          while (first < last && quiet(frames[first])) first++;
+          while (last > first && quiet(frames[last-1])) last--;
+          if (last <= first || frames.length-last < 4) {
+            if (++verified.waits > 40) return verified.finish(null);
+            setTimeout(drain,50);
+            return;
+          }
+          const chunks = frames.slice(Math.max(first-3,0), last+4);
+          const buf = ctx.createBuffer(1, chunks.length * chunks[0].length, ctx.sampleRate);
+          chunks.forEach((f,i) => buf.copyToChannel(f,0,i*f.length));
+          pending.finish(buf);
+          };
+          setTimeout(drain,220);
+        };
+      });
+      if (existing) await ready;
+      else await Promise.all([peer.setRemoteDescription({type:'answer',sdp:offer.data.answer_sdp}),ready]);
+      return {
+        close,
+        render(text) {
+          if (disposed || pending || dc.readyState !== 'open') return Promise.resolve(null);
+          return new Promise(resolve => {
+            const timer = setTimeout(() => pending?.finish(null), Math.min(70000, 8000+text.length*135));
+            pending = {text, fragments:'', frames:[], waits:0, finish(buf) { clearTimeout(timer); pending=null; resolve(buf); }};
+            if (offer.data.protocol === 'openai_realtime') {
+              dc.send(JSON.stringify({type:'response.create',response:{instructions:
+                'Read only this script once, verbatim: ' + JSON.stringify(text)}}));
+              return;
+            }
+            const send = (channel,words) => dc.send(JSON.stringify({type:'session.context.append',
+              channel, content:[{type:'input_text',text:words}]}));
+            send('commentary', 'Spreek exact uit: ' + JSON.stringify(text));
+            send('speakable', text);
+          });
+        }
+      };
+    } catch (e) { close(); throw e; }
+  }
+
+  window.evaBindCoreVoice = function (pc,dc,data,onFailure) {
+    const sink = pc.ontrack, handle = dc.onmessage;
+    pc.ontrack = () => {};
+    const passive = data.media === 'script';
+    if (!data.session_id || (!passive && (data.media !== 'input' || !data.turn_token))) throw Error('Core voice unavailable');
+    const shared = window.prepareEvaSpeechAudio?.();
+    const ctx = shared || new AudioContext();
+    ctx.resume().catch(()=>{});
+    const output = ctx.createMediaStreamDestination();
+    const stop = new AbortController();
+    const seen = new Set();
+    let reader, playing, generation=0, inputId='', closed=false, rendering=false;
+    const event = obj => handle.call(dc, {data: JSON.stringify(obj)});
+    function cancel() {
+      generation++;
+      if (playing) { playing.stop(); playing.disconnect(); playing=null; }
+      if (rendering) { reader?.then(r=>r?.close()); reader=null; rendering=false; }
+    }
+    function dispose() {
+      if (closed) return;
+      closed=true; cancel(); stop.abort();
+      if (!shared) ctx.close().catch(()=>{});
+    }
+    dc.addEventListener('close', dispose, {once:true});
+    pc.addEventListener('connectionstatechange', () => {
+      if (['closed','failed'].includes(pc.connectionState)) dispose();
+    });
+    pc.evaCloseCore = dispose;
+    const live = gen => !closed && generation===gen && dc.readyState==='open' && pc.signalingState!=='closed';
+    const warm = () => reader ||= openReader(data,ctx,stop.signal, passive ? {pc,dc} : null).catch(()=>null);
+    async function submit(id, transcript, script=false) {
+      if (closed || !id || seen.has(id) || !clean(transcript)) return;
+      seen.add(id);
+      const gen = generation;
+      const active = () => live(gen);
+      if (!script) event({type:'delegation.created'});
+      let text='', played=false;
+      try {
+        if (script) text=clean(transcript);
+        else {
+          const res = await fetch('/internal/v1/appliance/living/realtime/turn', {
+            method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
+            signal:stop.signal,body:JSON.stringify({session_id:data.session_id, turn_token:data.turn_token,
+              turn_id:id,transcript})
+          });
+          if (!res.ok || !active()) return;
+          const result = await res.json();
+          if (!active() || result.turn_id !== id || typeof result.text !== 'string') return;
+          text=clean(result.text);
+        }
+        if (!text) return;
+        event({type:'turn.created',turn:{role:'assistant',id:'core_'+id}});
+        event({type:'output_transcript.added',delta:text});
+        for (let attempt=0;attempt<(passive?1:2) && active();attempt++) {
+          const renderer = await warm();
+          if (!active()) return;
+          rendering=true;
+          const buffer = await renderer?.render(text);
+          if (!active()) return;
+          rendering=false;
+          if (!buffer) { if (!passive) { renderer?.close(); reader=null; } continue; }
+          await ctx.resume();
+          if (!active()) return;
+          const source=ctx.createBufferSource();
+          playing=source;
+          source.buffer=buffer;
+          source.connect(output);
+          await new Promise(resolve => { source.onended=resolve; source.start(); });
+          source.disconnect();
+          if (active()) { playing=null; played=true; }
+          return;
+        }
+      } catch (_) { /* A transport failure never repeats an action. */ }
+      finally {
+        if (active()) {
+          event({type:'turn.done',turn:{role:'assistant',id:'core_'+id,transcript:text}});
+          if (!played) onFailure?.(text ? 'Het antwoord staat op het scherm.' : 'Geen antwoord ontvangen van Eva.');
+        }
+      }
+    }
+    let typed=0, started=false, candidate=null;
+    dc.evaRead = words => {
+      if (rendering || playing || closed) return;
+      return submit('script_'+(++typed),words,true);
+    };
+    if (passive) {
+      warm().then(r=>{
+        if (!r || closed) return;
+        sink.call(pc,{streams:[output.stream],track:output.stream.getAudioTracks()[0]});
+        event({type:'session.started'});
+      });
+      return;
+    }
+    dc.evaInitial = words => submit('opening',words);
+    dc.evaTyped = words => { cancel(); return submit('typed_'+(++typed),words); };
+    const meaningful = words => /[\p{L}\p{N}]/u.test(clean(words).replace(/\[[^\]]*(?:\]|$)|\([^)]*(?:\)|$)|<[^>]*(?:>|$)/g,''));
+    dc.onmessage = message => {
+      if (closed) return;
+      let m;
+      try { m=directEvent(data,dc,JSON.parse(message.data)); } catch (_) { return; }
+      if (m.type==='error' || m.type==='session.closed') return event(m);
+      if (m.type==='session.started') {
+        if (started) return;
+        started=true;
+        ctx.resume().catch(()=>{});
+        sink.call(pc,{streams:[output.stream],track:output.stream.getAudioTracks()[0]});
+        warm();
+        return event(m);
+      }
+      if (m.type==='input_transcript.added') {
+        if (candidate) {
+          candidate.words+=m.item?.text || m.transcript || m.delta || m.text || '';
+          if (meaningful(candidate.words)) confirm();
+        }
+        if (inputId && !candidate) event(m);
+        return;
+      }
+      if (m.turn?.role!=='user' || !m.turn.id || seen.has(m.turn.id)) return;
+      if (m.type==='turn.created') {
+        candidate={start:m,words:m.turn.transcript || ''};
+        if (meaningful(candidate.words)) confirm();
+        return;
+      }
+      if (m.type!=='turn.done') return;
+      const words=clean(m.turn.transcript);
+      if (candidate?.start.turn.id===m.turn.id) {
+        if (!meaningful(words)) { candidate=null; return; }
+        confirm();
+      }
+      if (m.turn.id!==inputId || !meaningful(words)) return;
+      inputId='';
+      event(m);
+      submit(m.turn.id,words);
+    };
+    function confirm() {
+      if (!candidate) return;
+      cancel();
+      inputId=candidate.start.turn.id;
+      event(candidate.start);
+      candidate=null;
+    }
   };
 })();

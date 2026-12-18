@@ -40,6 +40,7 @@ import xml.etree.ElementTree as ET
 
 from eva.application.guest_conversation import GUEST_INSTRUCTIONS, guest_session
 from eva.data_paths import model_provider_dir
+from eva.operations.voice_core_session import CoreTurns, media_instructions
 from eva.operations.realtime_dial import Dial, remaining, retire, send
 from eva.application.character_style import PRIVATE_FILE, personal_style, resolve_character
 from eva.operations.voice_character import (
@@ -1099,7 +1100,7 @@ class _VoiceBridgeLease:
         self._revoked = False
 
     def activate(
-        self, session_id: str, *, is_worker_alive: Callable[[], bool], lifetime_seconds: float,
+        self, session_id: str, *, is_worker_alive: Callable[[], bool], lifetime_seconds: float, media_only: bool = False,
     ) -> None:
         if not session_id or lifetime_seconds <= 0:
             raise ValueError("Invalid Codex voice lease")
@@ -1114,7 +1115,10 @@ class _VoiceBridgeLease:
             if self._revoked or self._live is not None or not is_worker_alive():
                 raise RuntimeError("Codex voice worker cannot acquire another call")
             self._live = CodexVoiceCall(session_id, check_live)
-            self._bridge._activate_worker(self)
+            # Media workers never receive authority to invoke the bridge. Only
+            # the paired screen can submit a final user transcript to the host.
+            if not media_only:
+                self._bridge._activate_worker(self)
 
     def current(self) -> CodexVoiceCall:
         with self._lock:
@@ -1134,8 +1138,8 @@ class _CodexWebrtcProcessSession:
     """Manages an active `codex app-server` WebRTC realtime session bridged to browser SDP."""
 
     def __init__(
-        self, *, session_id: str, proc: subprocess.Popen[str],
-        temp_dir: tempfile.TemporaryDirectory[str], bridge_lease: _VoiceBridgeLease | None = None,
+        self, *, session_id: str, proc: subprocess.Popen[str] | None,
+        temp_dir: tempfile.TemporaryDirectory[str] | None, bridge_lease: _VoiceBridgeLease | None = None,
         client_id: str = "",
     ) -> None:
         self.bridge_lease = bridge_lease
@@ -1143,6 +1147,7 @@ class _CodexWebrtcProcessSession:
         self.proc = proc
         self.temp_dir = temp_dir
         self.client_id = client_id
+        self.reader_for = ""
         self.created_at = time.monotonic()
 
     def revoke_delegation(self) -> None:
@@ -1151,6 +1156,8 @@ class _CodexWebrtcProcessSession:
 
     def close(self) -> None:
         self.revoke_delegation()
+        if self.proc is None or self.temp_dir is None:
+            return
         _terminate_process_tree(self.proc, timeout_s=1.8)
         try:
             self.temp_dir.cleanup()
@@ -1693,9 +1700,10 @@ class RealtimeVoiceHub:
         expired = [
             sid
             for sid, sess in self._codex_sessions.items()
-            if (now - sess.created_at) > self._SESSION_MAX_AGE_SECONDS or sess.proc.poll() is not None
+            if (now - sess.created_at) > self._SESSION_MAX_AGE_SECONDS or (sess.proc is not None and sess.proc.poll() is not None)
         ]
         retired = [self._codex_sessions.pop(sid) for sid in expired]
+        retired.extend(self._orphan_readers())
         for session in retired:
             session.revoke_delegation()
         return retired
@@ -1704,8 +1712,13 @@ class RealtimeVoiceHub:
     def _clean_client_id(raw: Any) -> str:
         return re.sub(r"[^a-zA-Z0-9_.-]+", "", str(raw or "").strip())[:64]
 
+    def _orphan_readers(self) -> list[_CodexWebrtcProcessSession]:
+        return [self._codex_sessions.pop(sid) for sid, session in list(self._codex_sessions.items())
+                if session.reader_for and session.reader_for not in self._codex_sessions]
+
     def _register_codex_session(
-        self, session_id: str, worker: _WarmCodexWorker, *, client_id: str | None = None, defer_close: bool = False
+        self, session_id: str, worker: _WarmCodexWorker | None, *, client_id: str | None = None, defer_close: bool = False,
+        media: str = "",
     ) -> None:
         clean_cid = self._clean_client_id(client_id)
         retired: list[_CodexWebrtcProcessSession] = []
@@ -1724,21 +1737,38 @@ class RealtimeVoiceHub:
                         old.revoke_delegation()
                         retired.append(old)
                 # Revoke under the lock before admitting the next session.
-                while len(self._codex_sessions) >= 2:
-                    oldest_sid = min(self._codex_sessions, key=lambda k: self._codex_sessions[k].created_at)
-                    old = self._codex_sessions.pop(oldest_sid)
-                    old.revoke_delegation()
-                    retired.append(old)
+                retired.extend(self._orphan_readers())
+                # Limit calls, not peers. Each live input can own one isolated reader.
+                if media == "render":
+                    parent = self._codex_sessions.get(clean_cid.removeprefix("read_"))
+                    if parent is None or parent.bridge_lease is None or "core_turns" not in parent.bridge_lease.current().extensions:
+                        raise RuntimeError("De microfoonverbinding is verlopen.")
+                else:
+                    calls = [s for s in self._codex_sessions.values() if not s.reader_for]
+                    if len(calls) >= 2:
+                        old = min(calls, key=lambda s: s.created_at)
+                        self._codex_sessions.pop(old.session_id)
+                        old.revoke_delegation()
+                        retired.append(old)
+                        retired.extend(self._orphan_readers())
+                process = worker.proc if worker else None
+                if worker:
+                    lease = worker.bridge_lease
+                elif self._delegation_bridge and media:
+                    lease = self._delegation_bridge.new_worker()
+                else:
+                    raise RuntimeError("Geen verbinding met Eva Core.")
                 self._codex_sessions[session_id] = _CodexWebrtcProcessSession(
-                    session_id=session_id, proc=worker.proc, temp_dir=worker.temp_dir,
-                    bridge_lease=worker.bridge_lease, client_id=clean_cid,
+                    session_id=session_id, proc=process, temp_dir=worker.temp_dir if worker else None,
+                    bridge_lease=lease, client_id=clean_cid,
                 )
-                if worker.bridge_lease is not None:
+                if media == "render":
+                    self._codex_sessions[session_id].reader_for = clean_cid.removeprefix("read_")
+                if lease is not None:
                     try:
-                        process = worker.proc
-                        worker.bridge_lease.activate(
-                            session_id, is_worker_alive=lambda: process.poll() is None,
-                            lifetime_seconds=self._SESSION_MAX_AGE_SECONDS,
+                        lease.activate(
+                            session_id, is_worker_alive=lambda: process is None or process.poll() is None,
+                            lifetime_seconds=self._SESSION_MAX_AGE_SECONDS, **({"media_only": True} if media else {}),
                         )
                     except Exception:
                         self._codex_sessions.pop(session_id, None)
@@ -1751,6 +1781,19 @@ class RealtimeVoiceHub:
                     retire(session)
                 else:
                     session.close()
+
+    def _register_media(self, sid: str, worker: _WarmCodexWorker | None,
+                        client_id: str | None, media: str) -> dict[str, str]:
+        self._register_codex_session(sid, worker, client_id=client_id, defer_close=True, media=media)
+        if media != "input":
+            return {"media": media} if media else {}
+        with self._lock:
+            session = self._codex_sessions.get(sid)
+            if session is None or session.bridge_lease is None:
+                raise RuntimeError("Geen verbinding met Eva Core.")
+            turns = CoreTurns()
+            session.bridge_lease.current().extensions["core_turns"] = turns
+            return {"media": media, "turn_token": turns.token}
 
     def close_all(self) -> None:
         sessions_to_close: list[_CodexWebrtcProcessSession] = []
@@ -1774,6 +1817,7 @@ class RealtimeVoiceHub:
                 sess = self._codex_sessions.pop(session_id, None)
                 if sess is not None:
                     sessions_to_close.append(sess)
+                    sessions_to_close.extend(self._orphan_readers())
             else:
                 sessions_to_close.extend(self._codex_sessions.values())
                 self._codex_sessions.clear()
@@ -2019,6 +2063,7 @@ class RealtimeVoiceHub:
         codex_fallback_auth_path: Path | None = None,
         noise_reduction: str | None = None,
         client_id: str | None = None,
+        media: str = "",
     ) -> dict[str, Any]:
         """Exchange browser WebRTC SDP offer for remote SDP answer using OpenAI Realtime API or ChatGPT/Codex OAuth."""
         if not offer_sdp or not offer_sdp.lstrip().startswith("v=0") or len(offer_sdp) > 131_072:
@@ -2027,8 +2072,8 @@ class RealtimeVoiceHub:
         target_model = model if model in {"gpt-realtime-2.1", "gpt-realtime-2.1-mini"} else "gpt-realtime-2.1"
         allowed_all_voices = CODEX_V3_SUPPORTED_VOICES | {"marin", "cedar", "coral", "sage", "alloy", "shimmer"}
         safe_voice = voice if voice in allowed_all_voices else "juniper"
-        instructions = build_realtime_eva_instructions(stage_snapshot)
-        tools = [] if guest_session(stage_snapshot) else build_openai_realtime_tools()
+        instructions = media_instructions(media != "input", _snapshot_language(stage_snapshot).native_name) if media else build_realtime_eva_instructions(stage_snapshot)
+        tools = [] if media or guest_session(stage_snapshot) else build_openai_realtime_tools()
         # Browser getUserMedia already applies WebRTC hardware AEC + NS + AGC; stacking server-side
         # far_field NR on top clips soft laptop speech so utterances get dropped!
         nr_cfg = (
@@ -2041,8 +2086,8 @@ class RealtimeVoiceHub:
             "threshold": 0.46,
             "prefix_padding_ms": 450,
             "silence_duration_ms": 620,
-            "create_response": True,
-            "interrupt_response": True,
+            "create_response": not media,
+            "interrupt_response": not media,
         }
 
         lang_short = _snapshot_language(stage_snapshot).short_code
@@ -2096,9 +2141,11 @@ class RealtimeVoiceHub:
                 voice=safe_voice,
                 instructions=instructions,
             )
+            sid = ("rt_read_" if media == "render" else "rt_oai_") + uuid4().hex
+            fields = self._register_media(sid, None, client_id, media) if media else {}
             return {
                 "ok": True,
-                "session_id": f"rt_oai_{uuid4().hex[:16]}",
+                "session_id": sid, **fields,
                 "transport": "webrtc",
                 "protocol": "openai_realtime",
                 "backend": "openai_realtime_api",
@@ -2114,9 +2161,13 @@ class RealtimeVoiceHub:
         # 2. Zero-extra-key ChatGPT / Codex OAuth WebRTC (`codex app-server` `thread/realtime/start` v3)
         acc_tok, acc_id = self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)
         if acc_tok and acc_id:
-            v3_instructions = build_codex_v3_eva_instructions(stage_snapshot)
+            v3_instructions = instructions if media else build_codex_v3_eva_instructions(stage_snapshot)
             v3_voice = normalize_codex_v3_voice(safe_voice)
-            v3_initial_items = build_codex_v3_dutch_initial_items(stage_snapshot)
+            v3_initial_items = [] if media else build_codex_v3_dutch_initial_items(stage_snapshot)
+            if media == "input":
+                lang = _snapshot_language(stage_snapshot)
+                v3_initial_items = [{"role": "developer", "text": lang.lock_top +
+                    " Je bent Eva. Schrijf alles wat je hoort letterlijk uit in de gekozen taal."}]
             dial = Dial()
             dial.start_lookup()
             try:
@@ -2125,7 +2176,7 @@ class RealtimeVoiceHub:
                     requested_model=target_model,
                     voice=v3_voice,
                     instructions=v3_instructions,
-                    initial_items=v3_initial_items,
+                    initial_items=v3_initial_items, media=media,
                     session_update_payload=None,
                     codex_lease_path=codex_lease_path,
                     codex_fallback_auth_path=codex_fallback_auth_path,
@@ -2195,6 +2246,7 @@ class RealtimeVoiceHub:
         codex_lease_path: Path,
         codex_fallback_auth_path: Path | None = None,
         client_id: str | None = None,
+        media: str = "",
     ) -> dict[str, Any]:
         access_token, account_id = self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)
         if not access_token or not account_id:
@@ -2238,7 +2290,7 @@ class RealtimeVoiceHub:
         worker.set_capturing(True)
         v3_voice = normalize_codex_v3_voice(voice)
         use_loopback_delegation = worker.bridge_lease is not None
-        session_id = f"rt_cdx_{secrets.token_hex(16)}"
+        session_id = ("rt_read_" if media == "render" else "rt_cdx_") + secrets.token_hex(16)
 
         try:
             dial.ready()
@@ -2255,7 +2307,7 @@ class RealtimeVoiceHub:
                     "outputModality": "audio",
                     "version": "v3",
                     "transport": {"type": "webrtc", "sdp": offer_sdp},
-                    "clientManagedHandoffs": not use_loopback_delegation,
+                    "clientManagedHandoffs": bool(media) or not use_loopback_delegation,
                     "delegationAckFiller": False,
                     "codexResponseHandoffMode": "commentary",
                     "model": cand_model,
@@ -2279,7 +2331,7 @@ class RealtimeVoiceHub:
             remaining(dial.deadline)
             worker.set_capturing(False)
 
-            self._register_codex_session(session_id, worker, client_id=client_id, defer_close=True)
+            media_fields = self._register_media(session_id, worker, client_id, media)
 
             # Replenish at most 1 warm standby worker AFTER SDP answer is ready (avoids CPU contention during handshake)
             self.warm_standby_async(
@@ -2298,7 +2350,7 @@ class RealtimeVoiceHub:
             )
             return {
                 "ok": True,
-                "session_id": session_id,
+                "session_id": session_id, **media_fields,
                 "transport": "webrtc",
                 "protocol": "codex_v3",
                 "backend": "chatgpt_codex_webrtc",

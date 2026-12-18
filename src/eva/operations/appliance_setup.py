@@ -74,7 +74,7 @@ from eva.operations.appliance_family_calendar_setup import home_assistant_connec
 from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon
 from eva.operations.voice_speaker_routing import (
     begin_speaker_probe, bind_live_call_client, clear_live_speaker_match, finish_speaker_probe, prepare_shared_voice_core_turn,
-    record_live_speaker_match, live_codex_reply, live_microphone_offer, start_async_speaker_probe,
+    record_live_speaker_match, live_codex_reply, start_async_speaker_probe,
 )
 from eva.adapters.connectors.home_assistant_family_calendar import FAMILY_CALENDAR_ENV, configured_family_calendar_entity
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request, ha_ws_url
@@ -7943,25 +7943,9 @@ class ApplianceSetupService:
         self, payload: Mapping[str, Any], *, base_origin: str | None = None,
         private_pocket_cookie: str | None = None,
     ) -> dict[str, Any]:
-        live = live_microphone_offer(self, payload)
-        if live:
-            self._record_active_voice_client(payload.get("client_id"))
-        offer_sdp = str(payload.get("offer_sdp") or "")
-        state = self._load_state()
-        rt_cfg = state.get("realtime_voice") if isinstance(state.get("realtime_voice"), Mapping) else {}
-        req_model = str(payload.get("model") or rt_cfg.get("model") or "gpt-realtime-2.1")
-        if req_model not in {"gpt-realtime-2.1", "gpt-realtime-2.1-mini"}:
-            req_model = "gpt-realtime-2.1"
-        req_voice = str(payload.get("voice") or rt_cfg.get("voice") or "marin")
-        from eva.operations.voice_speaker_routing import voice_session_snapshot
-        snap = voice_session_snapshot(self, state, payload.get("client_id") if live else None)
-        lease_path = self.runtime_root / "model-lease" / "auth.json"
+        from eva.operations.voice_core_session import negotiate_voice
         try:
-            response = self._realtime_hub.negotiate_openai_or_codex_webrtc(
-                offer_sdp=offer_sdp, model=req_model, voice=req_voice, stage_snapshot=snap,
-                openai_api_key=self._find_realtime_api_key("openai"), codex_lease_path=lease_path,
-                codex_fallback_auth_path=self.codex_auth_file, client_id=str(payload.get("client_id") or "").strip() or None,
-            )
+            live, response = negotiate_voice(self, payload)
             if (live and self.private_pocket_handoff is not None and private_pocket_cookie
                     and response.get("backend") == "chatgpt_codex_webrtc"
                     and self.private_pocket_handoff.bind(str(response.get("session_id") or ""), private_pocket_cookie)):
@@ -7969,12 +7953,15 @@ class ApplianceSetupService:
             if live:
                 bind_live_call_client(self, session_id=str(response.get("session_id") or "") or None, client_id=payload.get("client_id"))
             return response
+        except ApplianceSetupError:
+            raise
         except (ValueError, RuntimeError, TimeoutError) as exc:
             raise ApplianceSetupError(str(exc), status_code=502) from exc
 
     def stop_realtime_voice_session(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         sid = str(payload.get("session_id") or "").strip() or None
-        clear_live_speaker_match(self, session_id=sid)
+        if not sid or not sid.startswith("rt_read_"):
+            clear_live_speaker_match(self, session_id=sid)
         if sid and self.private_pocket_handoff is not None:
             self.private_pocket_handoff.revoke(sid)
         return self._realtime_hub.stop_session(sid)

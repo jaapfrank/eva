@@ -1653,7 +1653,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       wire.micActive = false;
       wire.liveSess = null;
       try { wire.dc?.close(); } catch (_e) {}
-      try { wire.pc?.close(); } catch (_e) {}
+      try { wire.pc?.evaCloseCore?.(); wire.pc?.close(); } catch (_e) {}
       try { wire.remoteSrc?.disconnect(); } catch (_e) {}
       try { wire.silent?.stop(); } catch (_e) {}
       const audioEl = $('rt-remote-audio');
@@ -1832,7 +1832,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         };
 
         const neg = await window.evaNegotiateWebrtcOffer(pc, {
-          endpoint: '/internal/v1/appliance/living/realtime/webrtc',
+          endpoint: '/internal/v1/appliance/living/realtime/core/webrtc',
           clientId: evaClientId,
           model: wantModel,
           voice: wantVoice,
@@ -1858,7 +1858,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         wire.data = data;
         wire.model = data.model || wantModel;
         wire.voice = data.voice || wantVoice;
-        const isCodexV3 = data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc';
+        const isCodexV3 = data.media || data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc';
         wire.protocol = isCodexV3 ? 'codex_v3' : 'openai_realtime';
 
         // Watchdog: give home routers/NAT & mobile Wi-Fi up to 10.5s after SDP answer for ICE+DTLS DataChannel open!
@@ -2257,6 +2257,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           }
         };
 
+        if (wire.data?.media) window.evaBindCoreVoice(pc,dc,data,msg=>setBackgroundStatusBanner(msg));
         await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
         await readyPromise;
         if (!wire.micActive) touchSharedWireIdleTimer(wire);
@@ -2373,6 +2374,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
       for (const piece of chunks) {
         if (myGen !== speechGen || !audioEnabled || !wire.dc || wire.dc.readyState !== 'open' || wire.mutedByStop) break;
+        if (wire.dc.evaRead) { await wire.dc.evaRead(piece); continue; }
         const proto = wire.protocol || 'codex_v3';
         await new Promise(resolve => {
           let settled = false;
@@ -2444,6 +2446,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       }
       if (gen !== speechGen || wire.dc.readyState !== 'open') return;
 
+      if (wire.dc.evaRead) return wire.dc.evaRead(clean);
       wire.awaitingNewAssistantTurn = true;
       await new Promise((resolve, reject) => {
         let finished = false;
@@ -3717,16 +3720,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             wire.inFlightAssistantTurn = true;
             wire.awaitingNewAssistantTurn = true;
             touchConversationActivity();
-            wire.dc.send(JSON.stringify({
-              type: 'session.context.append',
-              channel: 'commentary',
-              content: [{ type: 'input_text', text: `De spreker zei net direct na het wakeword: "${sess.initialUserPrompt}". Antwoord natuurlijk in het Nederlands. Geef een gevraagde actie meteen één keer door aan je eigen kern.` }]
-            }));
-            wire.dc.send(JSON.stringify({
-              type: 'session.context.append',
-              channel: 'speakable',
-              content: [{ type: 'input_text', text: sess.initialUserPrompt }]
-            }));
+            if (wire.dc.evaInitial) wire.dc.evaInitial(sess.initialUserPrompt);
             return;
           }
           wire.inFlightAssistantTurn = true;
@@ -4838,17 +4832,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         window.evaCancelClosure?.(liveCallSession);
         liveCallSession.lastUserTranscript = payload.text;
         if (liveCallSession.dc && liveCallSession.dc.readyState === 'open') {
-          if (liveCallSession.protocol === 'codex_v3') {
-            liveCallSession.dc.send(JSON.stringify({
-              type: 'session.context.append',
-              channel: 'commentary',
-              content: [{ type: 'input_text', text: `De gebruiker typte zojuist tijdens ons live gesprek: ${payload.text}. Antwoord natuurlijk in het Nederlands. Geef een gevraagde actie meteen één keer door aan je eigen kern.` }]
-            }));
-            liveCallSession.dc.send(JSON.stringify({
-              type: 'session.context.append',
-              channel: 'speakable',
-              content: [{ type: 'input_text', text: payload.text }]
-            }));
+          if (liveCallSession.dc.evaTyped) {
+            liveCallSession.dc.evaTyped(payload.text);
           } else {
             liveCallSession.dc.send(JSON.stringify({
               type: 'conversation.item.create',

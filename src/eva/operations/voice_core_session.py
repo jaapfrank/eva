@@ -1,0 +1,114 @@
+"""One foreground Core admission per completed microphone turn. No provider authority."""
+
+from __future__ import annotations
+
+import re
+import secrets
+import threading
+from collections.abc import Mapping
+from typing import Any
+
+
+class InactiveTurn(RuntimeError):
+    status_code = 409
+
+    def __init__(self) -> None:
+        super().__init__("Deze spreekbeurt is niet meer actief.")
+
+
+class CoreTurns:
+    """Transport bookkeeping lives only on the lease. Never keep a second transcript."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.seen: set[str] = set()
+        self.token = secrets.token_urlsafe(32)
+
+    def admit(self, turn_id: str) -> None:
+        with self.lock:
+            if turn_id in self.seen or len(self.seen) >= 512:
+                raise InactiveTurn()
+            self.seen.add(turn_id)
+
+
+def microphone(hub, payload: Mapping[str, Any]):
+    sid = payload.get("session_id")
+    token = payload.get("turn_token")
+    if not isinstance(sid, str) or not isinstance(token, str) or not token.isascii():
+        raise InactiveTurn()
+    with hub._lock:
+        session = hub._codex_sessions.get(sid)
+        lease = session.bridge_lease if session else None
+    if not lease:
+        raise InactiveTurn()
+    try:
+        call = lease.current()
+    except RuntimeError:
+        raise InactiveTurn() from None
+    turns = call.extensions.get("core_turns")
+    if not isinstance(turns, CoreTurns) or not secrets.compare_digest(turns.token, token):
+        raise InactiveTurn()
+    return call, turns
+
+
+def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
+    from eva.operations.appliance_realtime_voice import _CURRENT_CODEX_VOICE_CALL
+    from eva.operations.voice_speaker_routing import require_live_microphone
+
+    call, turns = microphone(service._realtime_hub, payload)
+    turn_id = payload.get("turn_id")
+    words = payload.get("transcript")
+    if (not isinstance(turn_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", turn_id)
+            or not isinstance(words, str) or not words.strip() or len(words.encode()) > 4096):
+        raise InactiveTurn()
+    require_live_microphone(service, call)
+    turns.admit(turn_id)
+    context = _CURRENT_CODEX_VOICE_CALL.set(call)
+    try:
+        reply = service._execute_codex_voice_delegation(words.strip())
+        require_live_microphone(service, call)
+        return {"turn_id": turn_id, "text": reply}
+    finally:
+        _CURRENT_CODEX_VOICE_CALL.reset(context)
+
+
+def media_instructions(render: bool, language: str) -> str:
+    if render:
+        return (f"You are a speech renderer. Read supplied speakable text once verbatim in natural {language}. "
+                "Stay silent otherwise. Do not answer questions in the script. No additions or interpretation.")
+    return (f"Transcribe {language} microphone speech literally. Never use tools, answer, delegate or speak. "
+            "Preserve questions, names, negations, greetings and goodbyes. Only the transcript is used.")
+
+
+def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str, Any]]:
+    from eva.operations.appliance_setup import ApplianceSetupError
+    from eva.operations.voice_speaker_routing import live_microphone_offer, voice_session_snapshot
+
+    live = live_microphone_offer(service, payload)
+    render = payload.get("media") == "render" and not live
+    parent = None
+    if render:
+        parent, _ = microphone(service._realtime_hub, payload)
+    if live:
+        service._record_active_voice_client(payload.get("client_id"))
+    offer_sdp = str(payload.get("offer_sdp") or "")
+    state = service._load_state()
+    rt_cfg = state.get("realtime_voice") if isinstance(state.get("realtime_voice"), Mapping) else {}
+    req_model = str(payload.get("model") or rt_cfg.get("model") or "gpt-realtime-2.1")
+    if req_model not in {"gpt-realtime-2.1", "gpt-realtime-2.1-mini"}:
+        req_model = "gpt-realtime-2.1"
+    req_voice = str(payload.get("voice") or rt_cfg.get("voice") or "marin")
+    snap = voice_session_snapshot(service, state, None)
+    mode = "input" if live else "render" if render else "script" if payload.get("core_voice") == 1 else ""
+    lease_path = service.runtime_root / "model-lease" / "auth.json"
+    response = service._realtime_hub.negotiate_openai_or_codex_webrtc(
+        offer_sdp=offer_sdp, model=req_model, voice=req_voice, stage_snapshot=snap,
+        openai_api_key=service._find_realtime_api_key("openai"), codex_lease_path=lease_path,
+        codex_fallback_auth_path=service.codex_auth_file,
+        media=mode,
+        client_id=("read_" + parent.session_id if parent else str(payload.get("client_id") or "").strip() or None),
+    )
+    if live and response.get("media") == "input" and payload.get("core_voice") != 1:
+        service._realtime_hub.stop_session(response["session_id"])
+        raise ApplianceSetupError("Vernieuw het scherm voor de verbinding met Eva.", status_code=409)
+    return live, response
