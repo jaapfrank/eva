@@ -84,6 +84,13 @@ def test_shared_clients_and_unverified_speakers_cannot_search_private_windows(ow
     assert not owner.calls
 
 
+def test_end_date_without_start_fails_before_request():
+    with pytest.raises(ValueError, match="Invalid calendar dates"):
+        read_family_calendar(lambda *_: pytest.fail("No network request without a start date"),
+                             entity_id="calendar.red", now=datetime(2026, 12, 18, tzinfo=ZoneInfo("Europe/Amsterdam")),
+                             local_end_day=date(2026, 12, 22), overview=True, targeted_owner=True)
+
+
 def test_no_fallback_to_an_unrelated_alias_or_ambiguous_source(owner, monkeypatch):
     owner.inventory.append({"entity_id": "calendar.decoy", "name": "family_calendar"})
     monkeypatch.delenv(FAMILY_CALENDAR_ENV)

@@ -74,7 +74,7 @@ class CalendarScopeRequired(ValueError):
     """The dates are valid for one selected calendar, but not a broad read."""
 
 
-def _check_window(first: date, last: date, today: date, *, targeted_owner: bool) -> None:
+def _check_window(first: date | None, last: date | None, today: date, *, targeted_owner: bool) -> None:
     if type(first) is not date or type(last) is not date:
         raise ValueError("Invalid calendar dates")
     span = (last - first).days
