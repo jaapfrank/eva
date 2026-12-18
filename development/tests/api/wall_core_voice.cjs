@@ -39,7 +39,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   let contexts=0;
   const window=opts.native?{EvaDisplayNative:{}}:{};
   if (opts.hash) window.crypto={subtle:{digest:async(_,bytes)=>require('node:crypto').createHash('sha256').update(bytes).digest()}};
-  vm.runInNewContext(src,{window, AudioContext, AbortController, setTimeout, clearTimeout, TextEncoder,
+  vm.runInNewContext(src,{window, AudioContext, AbortController, setTimeout:opts.schedule||setTimeout, clearTimeout, TextEncoder,
     RTCPeerConnection:Peer, MediaStream:class {},
     Audio:class {async play(){assert.equal(this.muted,true);} pause(){}},
     fetch:async (path,opts)=>{
@@ -66,8 +66,9 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   const raw={}, track={kind:'audio',enabled:true};
   pc.ontrack({streams:[raw],track});
   send({type:'session.started'});
-  assert.equal(streams.length,opts.direct&&opts.native?0:1);
-  assert.notEqual(streams[0],raw);
+  assert.equal(streams.length,1);
+  if (opts.direct && opts.native) assert.equal(streams[0],raw);
+  else assert.notEqual(streams[0],raw);
   function reader(fragment, final, quiet=false,index=-1){
     const capture=captures.at(index);
     const peer=peers.at(index), turn={id:'speech',role:'assistant'};
@@ -115,6 +116,59 @@ test('display uses the native receiver for dialogue and switches only for verifi
   assert.equal(f.streams[2],f.raw);
   f.pc.evaCloseCore();
   assert.equal(f.track.enabled,false);
+});
+
+test('a missing final releases the microphone, never executes fragments and accepts a fresh request',async()=>{
+  for (const empty of [false,true]) {
+    let overdue;
+    const schedule=(fn,ms)=>ms===8000 ? (overdue=fn,undefined) : setTimeout(fn,ms);
+    const f=fixture('Gevonden.',false,{direct:true,native:true,schedule});
+    const turn={id:'u',role:'user',transcript:'Verstuur dit'};
+    f.send({type:'turn.created',turn});
+    f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}});
+    if (empty) f.send({type:'turn.done',turn:{...turn,transcript:''}});
+    overdue();
+    f.send({type:'turn.done',turn});
+    await tick();
+    assert.equal(f.jobs.length,0);
+    assert.equal(f.pc.evaDelivery.no_final,1);
+    assert.equal(f.scripts.length,1);
+    assert.doesNotMatch(f.scripts[0],/Verstuur/);
+    f.reader(f.scripts[0],f.scripts[0],true);
+    await tick();
+    const next={id:'v',role:'user',transcript:'Zoek die mail op.'};
+    f.send({type:'turn.created',turn:next});
+    f.send({type:'turn.done',turn:next});
+    f.send({type:'turn.created',turn:{id:'noise',role:'user'}});
+    f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'other',user_bidi_turn_id:'v'}});
+    await tick();
+    assert.deepEqual(f.jobs.map(j=>j.transcript),[next.transcript]);
+    f.reader('Gevonden.','Gevonden.',true);
+    await tick();
+    assert.deepEqual({...f.pc.evaDelivery},{handoffs:2,no_final:1,submitted:1,core_replies:1,played_replies:1});
+    f.pc.evaCloseCore();
+  }
+});
+
+test('handoff before any words and stalled speech without a handoff recover without running an action',async()=>{
+  for (const early of [false,true]) {
+    const timers=new Map();
+    const schedule=(fn,ms)=>{timers.set(ms,fn); return undefined;};
+    const f=fixture('unused',false,{direct:true,native:true,schedule});
+    const turn={id:'u',role:'user',transcript:early?'':'Lees even'};
+    f.send({type:'turn.created',turn});
+    if (early) {
+      assert.equal(timers.size,0);
+      f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}});
+      f.send({type:'turn.done',turn});
+      timers.get(8000)();
+    } else timers.get(25000)();
+    await tick();
+    assert.equal(f.jobs.length,0);
+    assert.equal(f.scripts.length,1);
+    assert.equal(f.pc.evaDelivery.no_final,1);
+    f.pc.evaCloseCore();
+  }
 });
 
 test('ordinary speech streams with no reader or second request and no speaker name injection',async()=>{

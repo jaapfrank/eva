@@ -1573,7 +1573,7 @@
       },
       finish(reason) {
         finished = true;
-        return {...metrics, ...pc.evaTiming, reason, duration_ms:Date.now()-started, ready:Boolean(sess.ready),
+        return {...metrics, ...pc.evaTiming, ...pc.evaDelivery, reason, duration_ms:Date.now()-started, ready:Boolean(sess.ready),
           provider:Boolean(sess.providerStarted), opening:Boolean(sess.postWakeCap),
           input:Boolean(sess.userSpeaking), waiting:Boolean(sess.awaitingAssistantReply),
           local_wake:localWake, opening_sent:Boolean(sess.openingSent),
@@ -1912,6 +1912,8 @@
       if (signal.aborted || remote || ev.track.kind!=='audio') return;
       remote=ev;
       gate(enabled);
+      // Start the Android playout clock during negotiation, still disabled.
+      if (!attached) attach(remote);
     };
     signal.addEventListener('abort',()=>gate(false),{once:true});
     gate.reader=output=>{
@@ -1965,6 +1967,27 @@
     let question, reader, playing, generation=0, inputId='', closed=false, rendering=false;
     let tailTimer, interrupted=false;
     const pastAnswers=new Set();
+    const counts=pc.evaDelivery={handoffs:0, no_final:0, submitted:0, core_replies:0, played_replies:0};
+    function incomplete(q) {
+      if (!q || q!==question || q.words || closed) return;
+      // Retire this ID before asking again. Never use draft words or the
+      // provider's proposed action in lieu of a final transcript.
+      counts.no_final++;
+      seen.add(q.id);
+      inputId='';
+      silence();
+      event({type:'turn.done',turn:{role:'user',id:q.id,transcript:''}});
+      const notice='Ik miste het einde van je vraag. Wil je die nog eens stellen?';
+      onFailure?.(notice);
+      submit('notice_'+(++typed),notice,true);
+    }
+    function waitForFinal(q) {
+      if (!q || q.words) return;
+      clearTimeout(q.timer);
+      // Reset on every fragment. This watches a stalled input, not the
+      // length of the conversation or the time taken to finish a sentence.
+      q.timer=setTimeout(()=>incomplete(q),q.id===acknowledged ? 8000 : 25000);
+    }
     function silence() {
       if (direct && question) {
         interrupted=true;
@@ -2130,6 +2153,7 @@
       try {
         if (script) text=clean(transcript);
         else {
+          counts.submitted++;
           const res = await fetch('/internal/v1/appliance/living/realtime/turn', {
             method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
             signal:stop.signal,body:JSON.stringify({session_id:data.session_id, turn_token:data.turn_token,
@@ -2140,6 +2164,7 @@
           if (!active() || result.turn_id !== id || typeof result.text !== 'string') return;
           text=clean(result.text);
           timing.core_ms=elapsed();
+          if (text) counts.core_replies++;
         }
         if (!text) return;
         speak?.reader?.(prepareOutput());
@@ -2217,6 +2242,7 @@
         }
         await playback;
         played=active();
+        if (played && !script) counts.played_replies++;
         if (played && reusable) {
           clip={key,buffer:reusable,until:Date.now()+45000};
           timer=setTimeout(clearClip,45000);
@@ -2288,12 +2314,19 @@
         // text. A fixed punctuation mark on the muted input peer releases
         // the final transcript. Only that transcript may enter Core.
         const item=m.item;
-        const pendingId=candidate?.start.turn.id || inputId || question?.id;
+        // A noise-only start must not hide a preceding completed question.
+        const pendingId=direct && question && item?.user_bidi_turn_id===question.id
+          ? question.id : candidate?.start.turn.id || inputId || question?.id;
         if (data.protocol!=='codex_v3' || !pendingId || pendingId===acknowledged ||
             item?.type!=='delegation' || item.target!=='client' ||
             item.user_bidi_turn_id!==pendingId || !item.handoff_id || dc.readyState!=='open') return;
         acknowledged=pendingId;
         if (direct) {
+          counts.handoffs++;
+          // An acknowledged handoff can precede even the first word.
+          // A bare VAD start without a handoff still does nothing.
+          if (!question && !busy && candidate?.start.turn.id===pendingId) confirm();
+          if (question?.id===pendingId) waitForFinal(question);
           speak(false);
           warm();
         }
@@ -2341,7 +2374,10 @@
           candidate.words+=m.item?.text || m.transcript || m.delta || m.text || '';
           if (meaningful(candidate.words)) confirm();
         }
-        if (inputId && !candidate) event(m);
+        if (inputId && !candidate) {
+          waitForFinal(question);
+          event(m);
+        }
         return;
       }
       if (m.type==='turn.delta' && candidate && m.turn_id===candidate.start.turn.id && typeof m.delta==='string') {
@@ -2350,6 +2386,7 @@
         return;
       }
       if (m.type==='turn.delta' && m.turn_id===inputId) {
+        waitForFinal(question);
         anticipate(m.turn_id,m.delta);
         return;
       }
@@ -2368,12 +2405,18 @@
       }
       if (m.turn.id!==inputId) return;
       inputId='';
-      if (!meaningful(words)) { silence(); dropDraft(); return; }
+      if (!meaningful(words)) {
+        if (direct) incomplete(question);
+        else silence();
+        dropDraft();
+        return;
+      }
       if (draft) { clearTimeout(draft.hintTimer); draft.abort.abort(); draft.words=''; draft.begin=null; }
       event(m);
       if (direct) {
         const q=question;
         if (!q || q.id!==m.turn.id || q.words) return;
+        clearTimeout(q.timer);
         q.words=words;
         if (acknowledged===q.id) handoff(q);
         else q.timer=setTimeout(()=>handoff(q),4500);
@@ -2391,6 +2434,7 @@
       inputId=candidate.start.turn.id;
       if (direct) {
         question={id:inputId};
+        waitForFinal(question);
         // For a fresh exchange RTP can lead the first transcript event.
         // On interruption wait for a new answer ID before reopening.
         speak(!interrupted && inputId!==acknowledged);

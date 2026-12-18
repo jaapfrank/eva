@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Controleer #353 op het fysieke scherm op geluid, stabiel wisselen na een opdracht en tijd vanaf de laatste klank. Sluit uitval en de secondegrens pas met apparaatbewijs. Bewaak ook de gedeelde stijl en de overdracht van vervolgvragen in #339 en #340.
+Volgende stap: Controleer #353 in het dagelijks gebruik. Vergelijk bij een vervolgvraag de aantallen overdrachten, ontbrekende eindteksten, ingediende vragen, kernantwoorden en afgespeelde antwoorden. Behoud de sprekersgrens. Onderzoek de lange wachttijd bij het voorlezen afzonderlijk.
 
 ## Voortgang
 
