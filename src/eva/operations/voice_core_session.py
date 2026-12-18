@@ -26,6 +26,7 @@ class CoreTurns:
         self.previews = 0
         self.zone: str | None = None
         self.local = False
+        self.bind_speaker_turn = False
         self.audio_count = 0
 
     def preview(self, turn_id: str) -> None:
@@ -115,6 +116,9 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
 
     call, turns, turn_id, words = _validated_input(service, payload)
     turns.admit(turn_id)
+    if turns.bind_speaker_turn:
+        from dataclasses import replace
+        call = replace(call, speaker_turn=f"{call.session_id}:{turn_id}")
     context = _CURRENT_CODEX_VOICE_CALL.set(call)
     try:
         reply = service._execute_codex_voice_delegation(words.strip())
@@ -144,8 +148,9 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
     reader_prefix = "tail_" if payload.get("tail") is True else "read_"
     if payload.get("core_voice") == 1 and payload.get("for_live_call") and not live:
         raise ApplianceSetupError("Deze microfoonverbinding is niet actief.", status_code=409)
+    dialogue = live and payload.get("direct_dialogue") is True and payload.get("core_voice") == 1
     local = False
-    if live and payload.get("local_preview") is True:
+    if live and not dialogue and payload.get("local_preview") is True:
         from eva.operations.local_voice_preview import warm
         local = warm()
     if live:
@@ -158,6 +163,8 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
         req_model = "gpt-realtime-2.1"
     req_voice = str(payload.get("voice") or rt_cfg.get("voice") or "marin")
     snap = voice_session_snapshot(service, state, None)
+    if dialogue:
+        snap = {**snap, "direct_dialogue": True}
     mode = "input" if live else "render" if render else "script"
     lease_path = service.runtime_root / "model-lease" / "auth.json"
     response = service._realtime_hub.negotiate_openai_or_codex_webrtc(
@@ -174,6 +181,10 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
         _, turns = microphone(service._realtime_hub, response)
         zone = (state.get("profile") or {}).get("time_zone")
         turns.zone = zone if isinstance(zone, str) else None
+        if dialogue:
+            turns.bind_speaker_turn = payload.get("bind_speaker_turn") is True
+            response["direct_dialogue"] = True
+            return live, response
         response["prepare_voice"] = True
         if local:
             turns.local = True

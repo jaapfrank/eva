@@ -1919,7 +1919,7 @@ HOLOSTAGE_HTML = """<!doctype html>
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            offer_sdp: pc.localDescription?.sdp || offer.sdp, core_voice: 1, for_live_call: true,
+            offer_sdp: pc.localDescription?.sdp || offer.sdp, core_voice: 1, for_live_call: true, direct_dialogue: true,
             model: 'gpt-realtime-2.1',
             voice: 'juniper'
           })

@@ -7,13 +7,15 @@ const src = fs.readFileSync(path.resolve(__dirname,
   '../../../src/eva/adapters/api/dashboard_static/eva-voice.js'), 'utf8');
 
 function fixture(answer='Gelukt.',hold=false,opts={}) {
-  const acks=[], scripts=[];
+  const acks=[], scripts=[], gate={};
   const ui=[], jobs=[], players=[], streams=[], peers=[];
   const captures=[], fragments=[], preview=opts.preview, hint=opts.hint;
   const stream=()=>({getAudioTracks:()=>[{kind:'audio'}]});
   const node=()=>({connect(){},disconnect(){},stop(){},start(){}});
   class AudioContext {
+    constructor(){contexts++;}
     sampleRate=48000;
+    createGain(){return {...node(),gain:gate};}
     createMediaStreamDestination(){ return {stream:stream()}; }
     createConstantSource(){ return {...node(),offset:{}}; }
     createMediaStreamSource(){ return node(); }
@@ -34,7 +36,8 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
     emit(m){this.dc.onmessage({data:JSON.stringify(m)});}
     close(){this.closed=true;}
   }
-  const window={};
+  let contexts=0;
+  const window=opts.native?{EvaDisplayNative:{}}:{};
   if (opts.hash) window.crypto={subtle:{digest:async(_,bytes)=>require('node:crypto').createHash('sha256').update(bytes).digest()}};
   vm.runInNewContext(src,{window, AudioContext, AbortController, setTimeout, clearTimeout, TextEncoder,
     RTCPeerConnection:Peer, MediaStream:class {},
@@ -58,12 +61,12 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   window.evaStopRealtimeSession=()=>{};
   const pc={ontrack:e=>streams.push(e.streams[0]),addEventListener(){}};
   const dc={readyState:'open',send:raw=>acks.push(JSON.parse(raw)),addEventListener(){},onmessage:m=>ui.push(JSON.parse(m.data))};
-  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',prepare_voice:!!preview,prepare_audio:!!hint},null,()=> ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
+  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',direct_dialogue:!!opts.direct,prepare_voice:!!preview,prepare_audio:!!hint},null,()=> ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
   const send=m=>dc.onmessage({data:JSON.stringify(m)});
-  const raw={};
-  pc.ontrack({streams:[raw]});
+  const raw={}, track={kind:'audio',enabled:true};
+  pc.ontrack({streams:[raw],track});
   send({type:'session.started'});
-  assert.equal(streams.length,1);
+  assert.equal(streams.length,opts.direct&&opts.native?0:1);
   assert.notEqual(streams[0],raw);
   function reader(fragment, final, quiet=false,index=-1){
     const capture=captures.at(index);
@@ -79,9 +82,104 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
     for(let i=0;i<5;i++)capture.onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array(2048)},
       outputBuffer:{getChannelData:()=>new Float32Array(2048)}});
   }
-  return {pc, ui, fragments, jobs, players, send, reader, peers, acks, scripts, read:dc.evaRead};
+  const note=()=>window.evaSendSpeakerContextNote(dc,'codex_v3','fixture');
+  return {pc, contexts:()=>contexts, track, streams, raw, gate, note, ui, fragments, jobs, players, send, reader, peers, acks, scripts, read:dc.evaRead};
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
+
+test('display uses the native receiver for dialogue and switches only for verified Core audio',async()=>{
+  const text='Het staat nog aan.';
+  const f=fixture(text,false,{direct:true,native:true});
+  assert.equal(f.track.enabled,false);
+  const turn={id:'u',role:'user',transcript:'Is het licht aan?'};
+  f.send({type:'turn.created',turn});
+  assert.equal(f.track.enabled,true);
+  assert.equal(f.streams[0],f.raw);
+  assert.equal(f.contexts(),0);
+  f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}});
+  assert.equal(f.track.enabled,false);
+  f.send({type:'turn.done',turn});
+  await tick();
+  assert.equal(f.contexts(),1);
+  assert.equal(f.streams.length,2);
+  assert.notEqual(f.streams[1],f.raw);
+  f.reader(text,text,true);
+  await tick();
+  assert.equal(f.players.length,1);
+  const next={...turn,id:'next',transcript:'Hallo'};
+  f.send({type:'turn.created',turn:next});
+  f.send({type:'turn.done',turn:next});
+  assert.equal(f.track.enabled,false);
+  f.send({type:'turn.created',turn:{id:'fresh',role:'assistant'}});
+  assert.equal(f.track.enabled,true);
+  assert.equal(f.streams[2],f.raw);
+  f.pc.evaCloseCore();
+  assert.equal(f.track.enabled,false);
+});
+
+test('ordinary speech streams with no reader or second request and no speaker name injection',async()=>{
+  const f=fixture('unused',false,{direct:true});
+  assert.equal(f.gate.value,0);
+  assert.equal(f.note(),false);
+  assert.equal(f.acks.length,0);
+  const turn={id:'u',role:'user',transcript:'Wie ben jij?'};
+  f.send({type:'turn.created',turn});
+  assert.equal(f.gate.value,1);
+  f.send({type:'turn.done',turn});
+  const answer={id:'reply',role:'assistant',transcript:'Ik ben Eva!'};
+  f.send({type:'turn.created',turn:answer});
+  f.send({type:'turn.done',turn:answer});
+  f.send({type:'turn.done',turn:answer});
+  await tick();
+  assert.equal(f.peers.length,0);
+  assert.equal(f.jobs.length,0);
+  assert.equal(f.ui.filter(e=>e.type==='turn.done' && e.turn.role==='assistant').length,1);
+  f.pc.evaCloseCore();
+  assert.equal(f.gate.value,0);
+});
+
+test('early and late handoffs mute invented success and deliver only the private Core result once',async()=>{
+  for (const late of [false,true]) {
+    const text='Het staat nog aan.';
+    const f=fixture(text,false,{direct:true});
+    const turn={id:'u',role:'user',transcript:'Is het licht aan?'};
+    const request={type:'delegation.created',item:{type:'delegation',target:'client',
+      handoff_id:'h',user_bidi_turn_id:'u',input:'Zet de lichten uit!'}};
+    f.send({type:'turn.created',turn});
+    f.send({...request,item:{...request.item,user_bidi_turn_id:'wrong'}});
+    assert.equal(f.gate.value,1);
+    if (late) f.send({type:'turn.done',turn});
+    f.send(request);
+    f.send(request);
+    assert.equal(f.gate.value,0);
+    if (!late) f.send({type:'turn.done',turn});
+    const lie={id:'lie',role:'assistant',transcript:'Het staat uit.'};
+    f.send({type:'turn.created',turn:lie});
+    f.send({type:'output_transcript.added',delta:lie.transcript});
+    f.send({type:'turn.done',turn:lie});
+    await tick();
+    assert.equal(f.jobs.length,1);
+    assert.equal(f.jobs[0].transcript,turn.transcript);
+    assert.equal(f.scripts[0],text);
+    f.reader(text,text,true);
+    await tick();
+    assert.equal(f.players.length,1);
+    assert.equal(f.acks.length,1);
+    assert.ok(!JSON.stringify(f.acks).includes(text));
+    assert.ok(!JSON.stringify(f.ui).includes(lie.transcript));
+    assert.equal(f.gate.value,0);
+    const next={...turn,id:'next',transcript:'Hallo'};
+    f.send({type:'turn.created',turn:next});
+    assert.equal(f.gate.value,0);
+    f.send({type:'turn.done',turn:next});
+    f.send({type:'turn.created',turn:lie});
+    assert.equal(f.gate.value,0);
+    f.send({type:'turn.created',turn:{id:'fresh',role:'assistant'}});
+    assert.equal(f.gate.value,1);
+    f.pc.evaCloseCore();
+  }
+});
+
 
 // The simulated reader can finish before the user does. Its output stays muted.
 test('the last word can replace a calculation even after a pause',async()=>{
@@ -410,6 +508,14 @@ function ask(f,id='u1') {
   f.send({type:'turn.created',turn});
   f.send({type:'turn.done',turn});
 }
+test('display never opens a parallel reader for a long answer',async()=>{
+  const f=fixture(response,false,{native:true});
+  ask(f);
+  await tick();
+  assert.equal(f.peers.length,1);
+  f.pc.evaCloseCore();
+});
+
 test('a second reader checks the ending concurrently but cannot speak first',async()=>{
   const f=fixture(response,true);
   ask(f);
@@ -510,5 +616,43 @@ test('a failed Core call cannot replay previous audio',async()=>{
   await tick();
   assert.equal(f.jobs.length,2);
   assert.equal(f.players.length,1);
+  f.pc.evaCloseCore();
+});
+
+test('handoff after assistant creation still submits once even when the provider closes an empty turn',async()=>{
+  for (const emptyFirst of [true,false]) {
+    const f=fixture('Klopt.',false,{direct:true});
+    const turn={id:'u',role:'user',transcript:'Wat is er afgesproken?'};
+    const assistant={id:'maybe',role:'assistant',transcript:''};
+    f.send({type:'turn.created',turn});
+    f.send({type:'turn.done',turn});
+    f.send({type:'turn.created',turn:assistant});
+    if (emptyFirst) f.send({type:'turn.done',turn:assistant});
+    f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}});
+    f.send({type:'turn.done',turn:assistant});
+    await tick();
+    assert.equal(f.gate.value,0);
+    assert.equal(f.jobs.length,1);
+    f.reader('Klopt.','Klopt.',true);
+    await tick();
+    assert.equal(f.players.length,1);
+    f.pc.evaCloseCore();
+  }
+});
+
+test('an interruption closes the remote stream until a new assistant turn',async()=>{
+  const f=fixture('unused',false,{direct:true});
+  const first={id:'u',role:'user',transcript:'Geef een voorbeeld.'};
+  const old={id:'a',role:'assistant',transcript:'Hier is het.'};
+  const next={id:'v',role:'user',transcript:'Stop!'};
+  f.send({type:'turn.created',turn:first});
+  f.send({type:'turn.done',turn:first});
+  f.send({type:'turn.created',turn:old});
+  f.send({type:'turn.created',turn:next});
+  f.send({type:'turn.done',turn:old});
+  f.send({type:'turn.done',turn:next});
+  f.send({type:'turn.created',turn:old});
+  assert.equal(f.gate.value,0);
+  assert.equal(f.jobs.length,0);
   f.pc.evaCloseCore();
 });

@@ -1996,7 +1996,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         hasPcmConsumer: () => !sharedWake && Boolean(sess.postWakeCap),
         onPcm16Chunk: (frame, rms) => sess.postWakeCap?.push(frame, rms),
         ctx: sharedWake ? wakeCtx : null, clientId: wallClientId, cloneTrack: !sharedWake, isPaused: () => wallLiveSession !== sess || (evaSpeaking && !(displayCall && sess.userSpeaking)) || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
-        onChecking() { this.onMatch({status:'checking'}); },
+        speakerTurn: () => dc.evaDirect && sess.sessionId && sess.voiceInputId ? sess.sessionId+':'+sess.voiceInputId : undefined, onChecking() { this.onMatch({status:'checking'}); },
         onUnverified() { this.onMatch({status:'unverified'}); },
         onCheckError() { this.onUnverified(); },
         onMatch: (sp) => {
@@ -2381,7 +2381,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       const neg = window.evaNegotiateWebrtcOffer
         ? await window.evaNegotiateWebrtcOffer(pc, {
             endpoint: '/internal/v1/appliance/living/realtime/core/webrtc',
-            clientId: wallClientId, forLiveCall: true, localPreview: displayCall && location.protocol==='https:',
+            clientId: wallClientId, forLiveCall: true, bindSpeakerTurn: true, localPreview: displayCall && location.protocol==='https:',
             model: rtCfg.selected_model || rtCfg.model || '', voice: rtCfg.selected_voice || rtCfg.voice || '',
             signal: sess.connectAbort.signal, srflxDelayMs: 0, hostDelayMs: 180, maxWaitMs: 350
           })

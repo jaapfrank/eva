@@ -219,3 +219,79 @@ def test_gpu_busy_or_missing_means_no_queue(monkeypatch, tmp_path):
     assert local._PROCESS is None
     with local._GATE:
         assert local.recognize("a" * 24000) is None
+
+
+def test_paired_dialogue_has_one_character_and_only_final_handoff_authority(tmp_path, monkeypatch):
+    from tests.api.test_appliance_wizard import _paired_client, _service
+
+    svc = _service(tmp_path)
+    hub = svc._realtime_hub
+    monkeypatch.setattr(svc, "_find_realtime_api_key", lambda name: None)
+    monkeypatch.setattr(hub, "_read_codex_tokens", lambda *_args: ("fixture", "fixture"))
+    monkeypatch.setattr(hub, "_ensure_reaper_unlocked", lambda: None)
+    monkeypatch.setattr(voice, "_load_live_character_voice_fallback", lambda: pytest.fail("private prompt"))
+    monkeypatch.setattr(voice, "_read_voice_json_mtime_cached", lambda path: {"humour_style": "droog_gevat"})
+    monkeypatch.setattr("eva.operations.local_voice_preview.warm", lambda: pytest.fail("unnecessary GPU"))
+    handler = Mock(return_value="Testantwoord")
+    monkeypatch.setattr(svc, "_execute_codex_voice_delegation", handler)
+    calls = []
+
+    def negotiate(**kw):
+        calls.append(kw)
+        media = kw["media"]
+        sid = "rt_cdx_test" + str(len(calls))
+        return {"session_id": sid, "backend": "chatgpt_codex_webrtc", "protocol": "codex_v3",
+                **hub._register_media(sid, None, kw["client_id"], media)}
+
+    monkeypatch.setattr(hub, "_negotiate_codex_oauth_webrtc", negotiate)
+    client = _paired_client(svc)
+    path = "/internal/v1/appliance/living/realtime/"
+    offer = dict(offer_sdp="v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n",
+                 for_live_call=True, direct_dialogue=True, client_id="screen", local_preview=True)
+    try:
+        data = client.post(path+"core/webrtc", json=offer).json()
+        assert data["direct_dialogue"] and not data.get("prepare_audio")
+        assert "droge humor" in calls[0]["initial_items"][0]["text"]
+        assert "geheugen" in calls[0]["instructions"] and "Je bent Eva" in calls[0]["instructions"]
+        assert "ELKE" not in calls[0]["instructions"]
+        body = dict(session_id=data["session_id"], turn_token=data["turn_token"])
+        passive = client.post(path+"core/webrtc", json={**offer, **body, "for_live_call": False,
+                                                       "media": "render"}).json()
+        assert not passive.get("direct_dialogue") and not passive.get("turn_token")
+        assert "verbatim" in calls[1]["instructions"]
+        request = dict(body, turn_id="u1", transcript="Lees mijn laatste mail.")
+        assert client.post(path+"turn", json=request).json()["text"] == "Testantwoord"
+        assert client.post(path+"turn", json=request).status_code == 409
+        handler.assert_called_once_with(request["transcript"])
+    finally:
+        hub.close_all()
+        client.close()
+
+
+def test_unused_previous_speaker_cannot_authorize_guest_handoff(voice_call, monkeypatch):
+    from eva.operations import voice_speaker_routing as routing
+    from eva.operations.voice_core_session import microphone
+    import time
+
+    service, request, _ = voice_call
+    service._record_active_voice_client = lambda _: None
+    original, turns = microphone(service._realtime_hub, request)
+    turns.bind_speaker_turn = True
+    monkeypatch.setattr(routing, "_FIRST_SAMPLE_GRACE_S", .01)
+    match = {"status": "household_voice_candidate", "member_id": "owner"}
+    assert routing.record_live_speaker_match(service, match, started_at=time.monotonic(),
+                                             client_id="screen", speaker_turn="input:previous")
+
+    def check(text):
+        call = voice.current_codex_voice_call()
+        assert call and call.speaker_turn == "input:turn_1" and call.extensions is original.extensions
+        sample = routing._sample_unavailable(service, "input", claim=True, speaker_turn=call.speaker_turn)
+        assert isinstance(sample, str)
+        stamp = time.monotonic()
+        assert routing.record_live_speaker_match(service, match, started_at=stamp, client_id="screen",
+                                                 speaker_turn=call.speaker_turn)
+        assert routing._sample_unavailable(service, "input", claim=True, speaker_turn=call.speaker_turn) == stamp
+        return "ok"
+
+    service._execute_codex_voice_delegation = check
+    assert submit_voice_turn(service, request)["text"] == "ok"

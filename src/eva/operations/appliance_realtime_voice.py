@@ -45,7 +45,7 @@ from eva.operations.realtime_dial import Dial, remaining, retire, send
 from eva.application.character_style import PRIVATE_FILE, personal_style, resolve_character
 from eva.operations.voice_character import (
     CODEX_HANDOFF, PUBLIC_CODEX, SPOKEN_TURN, VOICE_DIRECTION, VOICE_IDENTITY, WARM_VOICE_ROLE,
-    profile_direction, profile_name, public_voice,
+    dialogue_cue, profile_direction, profile_name, public_voice,
 )
 
 
@@ -1075,6 +1075,7 @@ class CodexVoiceCall:
     session_id: str
     _check_live: Callable[[], None] = field(repr=False)
     extensions: dict = field(default_factory=dict, repr=False, compare=False)
+    speaker_turn: str | None = field(default=None, repr=False, compare=False)
     def check_live(self) -> None:
         self._check_live()
 
@@ -2167,20 +2168,19 @@ class RealtimeVoiceHub:
             v3_initial_items = [] if media else build_codex_v3_dutch_initial_items(stage_snapshot)
             if media == "input":
                 lang = _snapshot_language(stage_snapshot)
-                v3_initial_items = [{"role": "developer", "text": lang.lock_top +
-                    " Je bent Eva. Schrijf alles wat je hoort letterlijk uit in de gekozen taal."}]
+                cue = lang.lock_top + " Je bent Eva. Schrijf alles wat je hoort letterlijk uit in de gekozen taal."
+                if stage_snapshot.get("direct_dialogue") is True:
+                    cue = dialogue_cue(lang.native_name, _voice_profile({}))
+                    v3_instructions = cue + " " + _shared_voice_direction()
+                v3_initial_items = [{"role": "developer", "text": cue}]
             dial = Dial()
             dial.start_lookup()
             try:
                 return self._negotiate_codex_oauth_webrtc(
                     dial=dial, offer_sdp=offer_sdp,
-                    requested_model=target_model,
-                    voice=v3_voice,
-                    instructions=v3_instructions,
-                    initial_items=v3_initial_items, media=media,
-                    session_update_payload=None,
-                    codex_lease_path=codex_lease_path,
-                    codex_fallback_auth_path=codex_fallback_auth_path,
+                    requested_model=target_model, voice=v3_voice, instructions=v3_instructions,
+                    initial_items=v3_initial_items, media=media, session_update_payload=None,
+                    codex_lease_path=codex_lease_path, codex_fallback_auth_path=codex_fallback_auth_path,
                     client_id=client_id,
                 )
             except Exception:

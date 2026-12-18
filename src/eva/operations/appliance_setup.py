@@ -4711,7 +4711,7 @@ class ApplianceSetupService:
             match = self._observe_speaker_pcm_if_valid(audio_pcm_b64)
             if match is None:
                 raise ApplianceSetupError("stemopname was te kort voor herkenning (spreek ~0,5–2 sec)")
-            accepted = record_live_speaker_match(self, match, started_at=started_at, client_id=payload.get("client_id"))
+            accepted = record_live_speaker_match(self, match, started_at=started_at, client_id=payload.get("client_id"), speaker_turn=payload.get("speaker_turn"))
         finally:
             finish_speaker_probe(self, event)
         monitor = payload.get("monitor_only") is True

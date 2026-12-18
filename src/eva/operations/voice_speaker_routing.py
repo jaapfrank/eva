@@ -105,6 +105,7 @@ def record_live_speaker_match(
     *,
     started_at: float,
     client_id: Any = None,
+    speaker_turn: Any = None,
 ) -> bool:
     """Thread-safe, start-time-ordered speaker match update (prevents older probes clobbering newer)."""
     if match.get("status") not in {"household_voice_candidate", "unknown_voice"}:
@@ -132,6 +133,7 @@ def record_live_speaker_match(
             return False
         service._latest_live_speaker_match = (time.monotonic(), stored)
         service._latest_live_speaker_client_id = cid
+        service._latest_live_speaker_turn = speaker_turn if isinstance(speaker_turn, str) and len(speaker_turn) <= 256 else None
         _SPEAKER_CHANGED.notify_all()
     if cid:
         service._record_active_voice_client(cid)
@@ -234,7 +236,7 @@ def finish_speaker_turn(service: Any, session_id: str | None) -> None:
             _SPEAKER_CHANGED.notify_all()
 
 
-def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = False) -> str | float | None:
+def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = False, speaker_turn=None) -> str | float | None:
     """Bound each delegation's wait for input and for verification independently."""
     with _SPEAKER_CHANGED:
         gates = getattr(service, "_voice_sample_gates", {})
@@ -258,7 +260,8 @@ def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = F
                 if not waiting:
                     deadline = time.monotonic() + _FIRST_PROBE_WAIT_S
                     waiting = True
-            elif source == cid and latest >= gate.required_since and not _unresolved_probe(service):
+            elif (source == cid and latest >= gate.required_since and not _unresolved_probe(service)
+                  and (speaker_turn is None or speaker_turn == getattr(service, "_latest_live_speaker_turn", None))):
                 if not claim or latest > gate.claimed_at:
                     if claim:
                         gate.claimed_at = latest
@@ -340,6 +343,7 @@ def prepare_shared_voice_core_turn(
     *,
     session_id: str | None = None,
     claim: bool = False,
+    speaker_turn: str | None = None,
 ) -> tuple[str, str, str | None]:
     """Resolve `(prompt_text, audience_mode, member_id)` for a shared live voice call.
 
@@ -356,7 +360,7 @@ def prepare_shared_voice_core_turn(
             print(f"Eva voice-routing guest reason={reason}", flush=True)
         return fresh, "guest", None
 
-    sample = _sample_unavailable(service, session_id, claim=claim)
+    sample = _sample_unavailable(service, session_id, claim=claim, speaker_turn=speaker_turn)
     if isinstance(sample, str):
         return guest(sample)
     recorded = getattr(service, "_latest_live_speaker_match", None)
@@ -561,6 +565,9 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
 
     # The outer SSE transport sends keepalives while Core is working. Its
     # caller may disconnect, so never enqueue or broadcast a late result.
+    if speaker_turn := getattr(call, "speaker_turn", None):
+        from functools import partial
+        prepare = partial(prepare, speaker_turn=speaker_turn)
     done = threading.Event()
     from eva.operations.spoken_continuation import DISCONNECTED, Superseded, deliver_once
     closed = DISCONNECTED.get()

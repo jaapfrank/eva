@@ -986,7 +986,7 @@
           credentials: 'same-origin',
           signal: ctrl ? ctrl.signal : undefined,
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ audio_pcm_b64: b64, client_id: cfg.clientId || '', ...(wall ? {monitor_only:true} : {}) })
+          body: JSON.stringify({ audio_pcm_b64: b64, client_id: cfg.clientId || '', ...(wall ? {monitor_only:true, speaker_turn:cfg.speakerTurn?.()} : {}) })
         }).then(async (r) => {
           if (stopped || pendingPromise !== reqPromise) return;
           if (!r.ok) {
@@ -1419,6 +1419,8 @@
       client_id: cfg.clientId || '',
       core_voice: 1, for_live_call: cfg.forLiveCall !== false
     };
+    if (cfg.forLiveCall===true && !cfg.readFor) payload.direct_dialogue=true;
+    if (payload.direct_dialogue && cfg.bindSpeakerTurn) payload.bind_speaker_turn=true;
     if (cfg.localPreview && payload.for_live_call && !cfg.readFor) payload.local_preview=true;
     if (cfg.readFor) {
       payload.media = 'render';
@@ -1605,7 +1607,7 @@
   };
 
   window.evaSendSpeakerContextNote = function evaSendSpeakerContextNote(dc, protocol, noteText, ws) {
-    if (!noteText) return false;
+    if (!noteText || dc?.evaDirect) return false;
     if (dc && dc.readyState === 'open') {
       if (protocol === 'codex_v3') {
         dc.send(JSON.stringify({
@@ -1698,9 +1700,8 @@
   };
 })();
 
-// Realtime may speak without delegating, even when expressly told to stay silent.
-// The microphone peer has NO audio sink. Only a separate, microphone-free reader
-// can reach the existing playback path, after a complete transcript check.
+// Only negotiated public dialogue may play the microphone peer. A separate
+// microphone-free reader plays Core results after checking the transcript.
 (function () {
   const clean = s => String(s || '').normalize('NFC').trim().replace(/\s+/gu, ' ');
   function sameScript(wanted, actual) {
@@ -1785,6 +1786,8 @@
       muted.pause(); muted.srcObject=null;
       input?.disconnect();
       if (!existing) { clock.stop(); peer.close(); }
+      clock.disconnect();
+      silent.stream.getAudioTracks().forEach(t=>t.stop?.());
     }
     signal.addEventListener('abort', close, {once:true});
     try {
@@ -1888,18 +1891,95 @@
     } catch (e) { close(); throw e; }
   }
 
+  // Only public conversation can be heard from this peer. The Core reader
+  // has its own output and its script never enters the shared conversation.
+  function displayAudio(pc,sink,signal) {
+    // Keep the receiver on Android's native call path. The same audio
+    // element switches to the verified buffer only for a Core answer.
+    let remote, attached, enabled=false;
+    function attach(ev) {
+      if (!ev || signal.aborted || attached===ev.track) return;
+      attached=ev.track;
+      sink.call(pc,ev);
+    }
+    function gate(open) {
+      enabled=open;
+      if (!remote) return;
+      remote.track.enabled=open;
+      if (open) attach(remote);
+    }
+    pc.ontrack=ev=>{
+      if (signal.aborted || remote || ev.track.kind!=='audio') return;
+      remote=ev;
+      gate(enabled);
+    };
+    signal.addEventListener('abort',()=>gate(false),{once:true});
+    gate.reader=output=>{
+      gate(false);
+      attach({streams:[output.stream],track:output.stream.getAudioTracks()[0]});
+    };
+    return gate;
+  }
+
+  function dialogueAudio(pc,ctx,output,signal) {
+    const gate=ctx.createGain(), muted=new Audio();
+    gate.gain.value=0;
+    gate.connect(output);
+    muted.muted=true;
+    let input;
+    pc.ontrack=({track,streams})=>{
+      if (signal.aborted || input || track.kind!=='audio') return;
+      const stream=streams[0] || new MediaStream([track]);
+      muted.srcObject=stream;
+      muted.play().catch(()=>{});
+      input=ctx.createMediaStreamSource(stream);
+      input.connect(gate);
+    };
+    signal.addEventListener('abort',()=>{
+      gate.gain.value=0;
+      input?.disconnect(); gate.disconnect();
+      muted.pause(); muted.srcObject=null;
+    },{once:true});
+    return enabled=>{gate.gain.value=enabled?1:0;};
+  }
+
   window.evaBindCoreVoice = function (pc,dc,data,onFailure,pcmSource) {
     const sink = pc.ontrack, handle = dc.onmessage;
     pc.ontrack = () => {};
     const passive = data.media === 'script';
+    const direct = dc.evaDirect = data.media==='input' && data.protocol==='codex_v3' && data.direct_dialogue===true;
     if (!data.session_id || (!passive && (data.media !== 'input' || !data.turn_token))) throw Error('Core voice unavailable');
     const shared = window.prepareEvaSpeechAudio?.();
-    const ctx = shared || new AudioContext();
-    ctx.resume().catch(()=>{});
-    const output = ctx.createMediaStreamDestination();
+    const nativeDialogue=direct && window.EvaDisplayNative;
+    let ctx=shared, output;
+    function prepareOutput() {
+      ctx ||= new AudioContext();
+      ctx.resume().catch(()=>{});
+      return output ||= ctx.createMediaStreamDestination();
+    }
+    if (!nativeDialogue) prepareOutput();
     const stop = new AbortController();
     const seen = new Set();
-    let reader, playing, generation=0, inputId='', closed=false, rendering=false;
+    const speak=!direct ? null : nativeDialogue
+      ? displayAudio(pc,sink,stop.signal) : dialogueAudio(pc,ctx,output,stop.signal);
+    let question, reader, playing, generation=0, inputId='', closed=false, rendering=false;
+    let tailTimer, interrupted=false;
+    const pastAnswers=new Set();
+    function silence() {
+      if (direct && question) {
+        interrupted=true;
+        if (question.answer) pastAnswers.add(question.answer);
+      }
+      clearTimeout(tailTimer);
+      speak?.(false);
+      clearTimeout(question?.timer);
+      question=null;
+    }
+    function handoff(q) {
+      if (!q || q!==question || !q.words || seen.has(q.id) || closed) return;
+      silence();
+      submit(q.id,q.words);
+    }
     // One short synthesized output can be played again in this call.
     // No microphone samples, transcript, storage or cross-call lookup.
     let clip, timer, extra;
@@ -2011,6 +2091,7 @@
       }
     }
     function cancel() {
+      silence();
       generation++;
       dropDraft();
       extra?.abort(); extra=null;
@@ -2020,7 +2101,8 @@
     function dispose() {
       if (closed) return;
       closed=true; cancel(); clearClip(); stop.abort();
-      if (!shared) ctx.close().catch(()=>{});
+      output?.stream.getAudioTracks().forEach(t=>t.stop?.());
+      if (!shared) ctx?.close().catch(()=>{});
     }
     dc.addEventListener('close', dispose, {once:true});
     pc.addEventListener('connectionstatechange', () => {
@@ -2028,7 +2110,10 @@
     });
     pc.evaCloseCore = dispose;
     const live = gen => !closed && generation===gen && dc.readyState==='open' && pc.signalingState!=='closed';
-    const warm = () => reader ||= openReader(data,ctx,stop.signal, passive ? {pc,dc} : null).catch(()=>null);
+    const warm = () => reader ||= (async()=>{
+      prepareOutput();
+      return openReader(data,ctx,stop.signal, passive ? {pc,dc} : null);
+    })().catch(()=>null);
     let busy=0;
     async function submit(id, transcript, script=false) {
       if (closed || !id || seen.has(id) || !clean(transcript)) return;
@@ -2057,6 +2142,7 @@
           timing.core_ms=elapsed();
         }
         if (!text) return;
+        speak?.reader?.(prepareOutput());
         if (draft && (draft.id!==id || draft.text!==text)) dropDraft();
         event({type:'turn.created',turn:{role:'assistant',id:'core_'+id}});
         event({type:'output_transcript.added',delta:text});
@@ -2089,7 +2175,7 @@
           } else { failedPreview=true; dropDraft(); }
         }
         clearClip();
-        const pair=script||replay||data.protocol!=='codex_v3' ? null : concurrentParts(text);
+        const pair=script||replay||window.EvaDisplayNative||data.protocol!=='codex_v3' ? null : concurrentParts(text);
         const parts=pair || (script||replay ? [text] : speechGroups(text));
         let next, deadline;
         if (pair) {
@@ -2151,7 +2237,7 @@
     // reader. An incoming provider event can never request a reading.
     dc.evaRead = words => {
       if (draft?.early) dropDraft();
-      if (busy || rendering || playing || closed || inputId || draft) return;
+      if (busy || rendering || playing || closed || inputId || draft || question) return;
       return submit('script_'+(++typed),words,true);
     };
     if (passive) {
@@ -2162,8 +2248,8 @@
       });
       return;
     }
-    // The parent lease is already admitted. Overlap the two ICE handshakes.
-    warm();
+    // A direct chat needs a single connection until a request needs Core.
+    if (!direct) warm();
     dc.evaInitial = words => submit('opening',words);
     dc.evaTyped = words => { cancel(); return submit('typed_'+(++typed),words); };
     // The local buffer can fill before Realtime emits even the first word.
@@ -2188,28 +2274,66 @@
       if (closed) return;
       let m;
       try { m=directEvent(data,dc,JSON.parse(message.data)); } catch (_) { return; }
-      if (m.type==='error' || m.type==='session.closed') return event(m);
+      if (m.type==='error' || m.type==='session.closed') { silence(); return event(m); }
       if (m.type==='session.started') {
         if (started) return;
         started=true;
-        ctx.resume().catch(()=>{});
-        sink.call(pc,{streams:[output.stream],track:output.stream.getAudioTracks()[0]});
+        ctx?.resume().catch(()=>{});
+        if (!nativeDialogue) sink.call(pc,{streams:[output.stream],track:output.stream.getAudioTracks()[0]});
         return event(m);
       }
       if (m.type==='delegation.created') {
         // V3 can withhold turn.done until its client acknowledges the
         // handoff. Never run the proposed action or forward its rewritten
-        // text. A fixed punctuation mark on the sinkless input peer releases
+        // text. A fixed punctuation mark on the muted input peer releases
         // the final transcript. Only that transcript may enter Core.
         const item=m.item;
-        const pendingId=candidate?.start.turn.id || inputId;
+        const pendingId=candidate?.start.turn.id || inputId || question?.id;
         if (data.protocol!=='codex_v3' || !pendingId || pendingId===acknowledged ||
             item?.type!=='delegation' || item.target!=='client' ||
             item.user_bidi_turn_id!==pendingId || !item.handoff_id || dc.readyState!=='open') return;
         acknowledged=pendingId;
+        if (direct) {
+          speak(false);
+          warm();
+        }
         if (draft?.id===pendingId) draft.begin?.();
         dc.send(JSON.stringify({type:'session.context.append',channel:'speakable',
           content:[{type:'input_text',text:'.'}]}));
+        if (direct && question?.id===pendingId) handoff(question);
+        return;
+      }
+      if (direct && (m.turn?.role==='assistant' || m.type==='output_transcript.added')) {
+        const q=question;
+        const rid=m.turn?.id || m.turn_id;
+        if (!q?.words || q.id===acknowledged || (rid && pastAnswers.has(rid))) {
+          if (rid && m.turn?.role==='assistant') pastAnswers.add(rid);
+          return;
+        }
+        if (m.type==='turn.created' && m.turn.id && !q.answer) {
+          q.answer=m.turn.id;
+          clearTimeout(q.timer);
+          speak(true);
+          return event(m);
+        }
+        if (!q.answer || (m.turn_id && m.turn_id!==q.answer)) return;
+        if (m.type==='output_transcript.added') {
+          if (clean(m.item?.text || m.delta || m.transcript || m.text)) q.output=true;
+          return event(m);
+        }
+        if (m.type==='turn.done' && m.turn.id===q.answer) {
+          pastAnswers.add(q.answer);
+          if (!clean(m.turn.transcript) && !q.output) {
+            handoff(q);
+            return;
+          }
+          seen.add(q.id);
+          question=null;
+          // Audio may trail the data channel. Never reopen on old events.
+          interrupted=false;
+          tailTimer=setTimeout(()=>speak(false),400);
+          return event(m);
+        }
         return;
       }
       if (m.type==='input_transcript.added') {
@@ -2231,6 +2355,7 @@
       }
       if (m.turn?.role!=='user' || !m.turn.id || seen.has(m.turn.id)) return;
       if (m.type==='turn.created') {
+        if (direct && (question?.id===m.turn.id || inputId===m.turn.id)) return;
         candidate={start:m,words:m.turn.transcript || ''};
         if (meaningful(candidate.words)) confirm();
         return;
@@ -2243,9 +2368,17 @@
       }
       if (m.turn.id!==inputId) return;
       inputId='';
-      if (!meaningful(words)) { dropDraft(); return; }
+      if (!meaningful(words)) { silence(); dropDraft(); return; }
       if (draft) { clearTimeout(draft.hintTimer); draft.abort.abort(); draft.words=''; draft.begin=null; }
       event(m);
+      if (direct) {
+        const q=question;
+        if (!q || q.id!==m.turn.id || q.words) return;
+        q.words=words;
+        if (acknowledged===q.id) handoff(q);
+        else q.timer=setTimeout(()=>handoff(q),4500);
+        return;
+      }
       submit(m.turn.id,words);
     };
     function confirm() {
@@ -2256,6 +2389,12 @@
         draft.id=candidate.start.turn.id;
       } else cancel();
       inputId=candidate.start.turn.id;
+      if (direct) {
+        question={id:inputId};
+        // For a fresh exchange RTP can lead the first transcript event.
+        // On interruption wait for a new answer ID before reopening.
+        speak(!interrupted && inputId!==acknowledged);
+      }
       event(candidate.start);
       anticipate(inputId,candidate.words);
       if (draft && data.prepare_audio && pcmSource) {

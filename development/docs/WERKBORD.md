@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Meet #353 vanaf de laatste klank tot het eerste hoorbare antwoord. Behoud de controle van de kern en het stemgeluid. Blijf #209 toetsen bij werkelijk gebruik met verschillende bronnen.
+Volgende stap: Controleer #353 op het fysieke scherm op geluid, stabiel wisselen na een opdracht en tijd vanaf de laatste klank. Sluit uitval en de secondegrens pas met apparaatbewijs. Bewaak ook de gedeelde stijl en de overdracht van vervolgvragen in #339 en #340.
 
 ## Voortgang
 
