@@ -1920,15 +1920,17 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             }
             if (t === 'turn.created') {
               const role = ev.turn?.role || '';
+              if (role === 'user' || (role === 'assistant' && ev.turn.id?.startsWith('core_'))) {
+                clearTimeout(wire.delegationWatchdog); wire.delegationWatchdog = null;
+                if (wire.hadDelegation) { evaThinkingNow = false; setBackgroundStatusBanner(''); }
+              }
               if (role === 'user') {
-                wire.inFlightAssistantTurn = wire.turnHadDelegation = false;
+                wire.inFlightAssistantTurn = wire.hadDelegation = wire.turnHadDelegation = false;
                 if (sess) {
                   touchConversationActivity();
                   stopSpeaking();
                   wire.evaTranscriptBuf = '';
-                  sess.userTranscriptAcc = '';
-                  sess.partialUserTranscript = '';
-                  sess.lastUserTranscript = '';
+                  sess.userTranscriptAcc = sess.partialUserTranscript = sess.lastUserTranscript = '';
                   $('eva-subtitle').textContent = '🟢 Eva hoort je…';
                 }
               } else if (role === 'assistant') {
@@ -2026,10 +2028,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                   sess.pause = window.evaConversationPause?.(finalText);
                 }
               } else if (role === 'assistant') {
-                if (wire.delegationWatchdog) {
-                  clearTimeout(wire.delegationWatchdog);
-                  wire.delegationWatchdog = null;
-                }
+                clearTimeout(wire.delegationWatchdog); wire.delegationWatchdog = null;
                 wire.inFlightAssistantTurn = false;
                 evaThinkingNow = false;
                 const finishedEva = rawFinal || wire.evaTranscriptBuf.trim();

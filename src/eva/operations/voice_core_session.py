@@ -89,6 +89,7 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
     parent = None
     if render:
         parent, _ = microphone(service._realtime_hub, payload)
+    reader_prefix = "tail_" if payload.get("tail") is True else "read_"
     if payload.get("core_voice") == 1 and payload.get("for_live_call") and not live:
         raise ApplianceSetupError("Deze microfoonverbinding is niet actief.", status_code=409)
     if live:
@@ -108,7 +109,7 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
         openai_api_key=service._find_realtime_api_key("openai"), codex_lease_path=lease_path,
         codex_fallback_auth_path=service.codex_auth_file,
         media=mode,
-        client_id=("read_" + parent.session_id if parent else str(payload.get("client_id") or "").strip() or None),
+        client_id=(reader_prefix + parent.session_id if parent else str(payload.get("client_id") or "").strip() or None),
     )
     if live and response.get("media") == "input" and payload.get("core_voice") != 1:
         service._realtime_hub.stop_session(response["session_id"])

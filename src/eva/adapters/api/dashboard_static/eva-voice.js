@@ -1414,6 +1414,7 @@
     };
     if (cfg.readFor) {
       payload.media = 'render';
+      if (cfg.tail) payload.tail=true;
       payload.session_id = cfg.readFor.session_id;
       payload.turn_token = cfg.readFor.turn_token;
     }
@@ -1715,6 +1716,21 @@
     return [text];
   }
 
+  // A second, short-lived reader is only useful for balanced sentences
+  // where serial preparation would otherwise leave a long silence.
+  function concurrentParts(text) {
+    const words=text.split(' ');
+    if (words.length<14 || /["“”«»]/u.test(text)) return null;
+    const floor=Math.max(7,Math.ceil(words.length*0.46));
+    const ceiling=Math.min(words.length-5,Math.ceil((words.length+9)/2)-1);
+    for (let i=floor;i<=ceiling;i++) {
+      if (!/[\p{Ll}]{3,}[.!?]$/u.test(words[i-1]) || !/^\p{Lu}/u.test(words[i])) continue;
+      const head=words.slice(0,i).join(' '), tail=words.slice(i).join(' ');
+      if (head.length>=0.83*tail.length && tail.length>=24) return [head,tail];
+    }
+    return null;
+  }
+
   function directEvent(data, dc, m) {
     if (data.protocol !== 'openai_realtime') return m;
     const type = m.type;
@@ -1737,7 +1753,7 @@
     return m;
   }
 
-  async function openReader(data, ctx, signal, existing) {
+  async function openReader(data, ctx, signal, existing, tail=false) {
     const peer = existing?.pc || new RTCPeerConnection({iceServers: []});
     const dc = existing?.dc || peer.createDataChannel('oai-events');
     const silent = ctx.createMediaStreamDestination();
@@ -1765,7 +1781,7 @@
     signal.addEventListener('abort', close, {once:true});
     try {
       const offer = existing ? {ok:true, data} : await window.evaNegotiateWebrtcOffer(peer, {
-        endpoint:"/internal/v1/appliance/living/realtime/core/webrtc", signal, forLiveCall:false, readFor:data, model:data.model, voice:data.voice
+        endpoint:"/internal/v1/appliance/living/realtime/core/webrtc", signal, forLiveCall:false, readFor:data, tail, model:data.model, voice:data.voice
       });
       id = existing ? null : offer.data?.session_id;
       if (disposed && id) window.evaStopRealtimeSession(id, false);
@@ -1876,15 +1892,28 @@
     const stop = new AbortController();
     const seen = new Set();
     let reader, playing, generation=0, inputId='', closed=false, rendering=false;
+    // One short synthesized output can be played again in this call.
+    // No microphone samples, transcript, storage or cross-call lookup.
+    let clip, timer, extra;
+    function clearClip() { clearTimeout(timer); clip=null; }
+    async function audioKey(text) {
+      if (!window.crypto?.subtle) return null;
+      try {
+        const bytes=new TextEncoder().encode(text);
+        const digest=await window.crypto.subtle.digest('SHA-256',bytes);
+        return new Uint8Array(digest).join('.');
+      } catch (_) { return null; }
+    }
     const event = obj => handle.call(dc, {data: JSON.stringify(obj)});
     function cancel() {
       generation++;
+      extra?.abort(); extra=null;
       if (playing) { playing.stop(); playing.disconnect(); playing=null; }
       if (rendering) { reader?.then(r=>r?.close()); reader=null; rendering=false; }
     }
     function dispose() {
       if (closed) return;
-      closed=true; cancel(); stop.abort();
+      closed=true; cancel(); clearClip(); stop.abort();
       if (!shared) ctx.close().catch(()=>{});
     }
     dc.addEventListener('close', dispose, {once:true});
@@ -1937,12 +1966,37 @@
           }
           return null;
         }
-        // Never stream unverified frames. Start reading the final sentence
-        // during playback of an already checked, longer sentence group.
-        const parts = script ? [text] : speechGroups(text);
-        let playback = Promise.resolve();
-        for (const part of parts) {
-          const buffer = await verified(part);
+        // Only rendered sound is reusable, never a turn or its authority.
+        // Match the exact script AFTER Core has authorized this new turn.
+        const key = !script && text.length<=240 ? await audioKey(text) : null;
+        if (!active()) return;
+        const replay = key && clip?.key===key && Date.now()<clip.until ? clip.buffer : null;
+        clearClip();
+        const pair=script||replay||data.protocol!=='codex_v3' ? null : concurrentParts(text);
+        const parts=pair || (script||replay ? [text] : speechGroups(text));
+        let next, deadline;
+        if (pair) {
+          extra=new AbortController();
+          const own=extra;
+          const stopped=new Promise(resolve=>own.signal.addEventListener('abort',()=>resolve(null),{once:true}));
+          const prepare=openReader(data,ctx,own.signal,null,true).then(async r=>{
+            try { return active() ? await r.render(pair[1]) : null; }
+            finally { r.close(); }
+          }).catch(()=>null);
+          next=Promise.race([prepare,stopped]);
+          // A slow secondary connection must never block the primary
+          // beyond the first sentence plus a short natural pause.
+          deadline=()=>own.abort();
+        }
+        let playback=Promise.resolve(), reusable;
+        for (const [index,part] of parts.entries()) {
+          let early;
+          if (index===1 && next) {
+            const timeout=setTimeout(deadline,Math.min(65000,Math.ceil(playing?.buffer.duration*1000||0)+850));
+            try { early=await next; } finally { clearTimeout(timeout); }
+          }
+          if (!active()) return;
+          const buffer = replay || early || await verified(part);
           await playback;
           if (!buffer || !active()) return;
           await ctx.resume();
@@ -1950,6 +2004,7 @@
           const source=ctx.createBufferSource();
           playing=source;
           source.buffer=buffer;
+          if (parts.length===1 && key && !replay && buffer.duration<=10) reusable=buffer;
           source.connect(output);
           playback = new Promise(resolve => {
             source.onended=()=>{ source.disconnect(); if (playing===source) playing=null; resolve(); };
@@ -1959,10 +2014,15 @@
         }
         await playback;
         played=active();
+        if (played && reusable) {
+          clip={key,buffer:reusable,until:Date.now()+45000};
+          timer=setTimeout(clearClip,45000);
+        }
       } catch (_) { /* A transport failure never repeats an action. */ }
       finally {
         busy--;
         if (active()) {
+          extra?.abort(); extra=null;
           event({type:'turn.done',turn:{role:'assistant',id:'core_'+id,transcript:text}});
           if (!played) onFailure?.(text ? 'Het antwoord staat op het scherm.' : 'Geen antwoord ontvangen van Eva.');
         }

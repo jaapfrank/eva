@@ -1738,9 +1738,10 @@ class RealtimeVoiceHub:
                         retired.append(old)
                 # Revoke under the lock before admitting the next session.
                 retired.extend(self._orphan_readers())
-                # Limit calls, not peers. Each live input can own one isolated reader.
+                # Each live input owns at most one primary and one temporary tail reader.
+                parent_id = clean_cid[5:] if clean_cid.startswith(("read_", "tail_")) else ""
                 if media == "render":
-                    parent = self._codex_sessions.get(clean_cid.removeprefix("read_"))
+                    parent = self._codex_sessions.get(parent_id)
                     if parent is None or parent.bridge_lease is None or "core_turns" not in parent.bridge_lease.current().extensions:
                         raise RuntimeError("De microfoonverbinding is verlopen.")
                 else:
@@ -1763,7 +1764,7 @@ class RealtimeVoiceHub:
                     bridge_lease=lease, client_id=clean_cid,
                 )
                 if media == "render":
-                    self._codex_sessions[session_id].reader_for = clean_cid.removeprefix("read_")
+                    self._codex_sessions[session_id].reader_for = parent_id
                 if lease is not None:
                     try:
                         lease.activate(

@@ -2182,19 +2182,21 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           sess.providerStarted = sess.initialSent = sess.ready = true;
         }
         if (t === 'turn.created') {
-          const role = (ev.turn && ev.turn.role) || '';
+          const role = ev.turn?.role;
           touchWallLiveActivity();
+          if (role === 'user' || (role === 'assistant' && ev.turn.id?.startsWith('core_'))) {
+            clearTimeout(sess.delegationPoller); sess.delegationPoller = null; sess.delegationRunning = false;
+          }
           if (role === 'user') {
+            sess.hadDelegation = false;
             sess.sawUserTurn = sess.userSpeaking = true;
             sess.inFlightAssistantTurn = evaSpeaking = sess.awaitingAssistantReply = false;
-            sess.userBuf = '';
-            sess.evaBuf = '';
+            sess.userBuf = sess.evaBuf = '';
             $('eva-voice-status').textContent = '🟢 Eva hoort je…';
           } else if (role === 'assistant') {
             sess.earlyReply ||= !sess.sawUserTurn; sess.userSpeaking = false;
             sess.awaitingAssistantReply = false;
-            sess.inFlightAssistantTurn = true;
-            evaSpeaking = true;
+            sess.inFlightAssistantTurn = evaSpeaking = true;
             sess.evaBuf = '';
           }
           return;
@@ -2247,10 +2249,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             sess.awaitingAssistantReply = false;
             sess.hasAssistantSpoken = true;
             if (sess.hadDelegation) {
-              if (sess.delegationPoller) clearTimeout(sess.delegationPoller);
-              sess.delegationPoller = null;
-              sess.delegationRunning = false;
-              sess.hadDelegation = false;
+              clearTimeout(sess.delegationPoller); sess.delegationPoller = null;
+              sess.delegationRunning = sess.hadDelegation = false;
               fetchSnapshot(true).catch(() => {});
             }
             const finalEva = String((ev.turn && ev.turn.transcript) || sess.evaBuf || '').trim();

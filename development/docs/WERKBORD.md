@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Doel onder één seconde blijft open. Meet bij #339 en #340 het einde van de vraag, het definitieve transcript en het eerste geluid afzonderlijk. Houd één kern, de bestaande stem en beide controles op de uitgesproken tekst intact.
+Volgende stap: De secondegrens blijft open bij #339 en #340. Controleer de invoertijd, kern en voorlezer afzonderlijk op de fysieke route. Accepteer geen losse providertekst, schijnantwoord of andere stem als tijdwinst.
 
 ## Voortgang
 

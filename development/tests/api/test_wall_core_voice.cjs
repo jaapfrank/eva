@@ -6,10 +6,10 @@ const { test } = require('node:test');
 const src = fs.readFileSync(path.resolve(__dirname,
   '../../../src/eva/adapters/api/dashboard_static/eva-voice.js'), 'utf8');
 
-function fixture(answer='Gelukt.',hold=false) {
+function fixture(answer='Gelukt.',hold=false,opts={}) {
   const acks=[], scripts=[];
   const ui=[], jobs=[], players=[], streams=[], peers=[];
-  let capture;
+  const captures=[];
   const stream=()=>({getAudioTracks:()=>[{kind:'audio'}]});
   const node=()=>({connect(){},disconnect(){},stop(){},start(){}});
   class AudioContext {
@@ -17,8 +17,8 @@ function fixture(answer='Gelukt.',hold=false) {
     createMediaStreamDestination(){ return {stream:stream()}; }
     createConstantSource(){ return {...node(),offset:{}}; }
     createMediaStreamSource(){ return node(); }
-    createScriptProcessor(){ return capture=node(); }
-    createBuffer(){return {copyToChannel(){}};}
+    createScriptProcessor(){ const n=node(); captures.push(n); return n; }
+    createBuffer(){return {duration:.01,copyToChannel(){}};}
     createBufferSource(){return {...node(),start(){players.push(this); if(!hold) this.onended();}};}
     async close(){}
     async resume(){}
@@ -32,17 +32,19 @@ function fixture(answer='Gelukt.',hold=false) {
       this.emit({type:'session.started'});
     }
     emit(m){this.dc.onmessage({data:JSON.stringify(m)});}
-    close(){}
+    close(){this.closed=true;}
   }
   const window={};
-  vm.runInNewContext(src,{window, AudioContext, AbortController, setTimeout, clearTimeout,
+  if (opts.hash) window.crypto={subtle:{digest:async(_,bytes)=>require('node:crypto').createHash('sha256').update(bytes).digest()}};
+  vm.runInNewContext(src,{window, AudioContext, AbortController, setTimeout, clearTimeout, TextEncoder,
     RTCPeerConnection:Peer, MediaStream:class {},
     Audio:class {async play(){assert.equal(this.muted,true);} pause(){}},
     fetch:async (_,opts)=>{
       jobs.push(JSON.parse(opts.body));
-      return {ok:true,json:async()=>({turn_id:'u1',text:answer})};
+      const text=Array.isArray(answer)?answer[jobs.length-1]:answer;
+      return {ok:text!==null,json:async()=>({turn_id:jobs.at(-1).turn_id,text})};
     }});
-  window.evaNegotiateWebrtcOffer=async()=>({ok:true,data:{session_id:'reader',media:'render'}});
+  window.evaNegotiateWebrtcOffer=async(_,cfg)=>opts.stall&&cfg.tail?new Promise(()=>{}):{ok:true,data:{session_id:'reader',media:'render'}};
   window.evaStopRealtimeSession=()=>{};
   const pc={ontrack:e=>streams.push(e.streams[0]),addEventListener(){}};
   const dc={readyState:'open',send:raw=>acks.push(JSON.parse(raw)),addEventListener(){},onmessage:m=>ui.push(JSON.parse(m.data))};
@@ -53,8 +55,9 @@ function fixture(answer='Gelukt.',hold=false) {
   send({type:'session.started'});
   assert.equal(streams.length,1);
   assert.notEqual(streams[0],raw);
-  function reader(fragment, final, quiet=false){
-    const peer=peers.at(-1), turn={id:'speech',role:'assistant'};
+  function reader(fragment, final, quiet=false,index=-1){
+    const capture=captures.at(index);
+    const peer=peers.at(index), turn={id:'speech',role:'assistant'};
     peer.emit({type:'turn.created',turn});
     const frame=new Float32Array(2048).fill(.1);
     capture.onaudioprocess({inputBuffer:{getChannelData:()=>frame},
@@ -205,5 +208,116 @@ test('handoff before the first word releases the turn without attesting a speake
   f.send({type:'turn.done',turn:{...turn,transcript:'[geluid]'}});
   assert.deepEqual(f.ui.map(m=>m.type),['session.started']);
   assert.equal(f.jobs.length,0);
+  f.pc.evaCloseCore();
+});
+
+const a='We gaan vandaag vroeg wandelen omdat het vanmiddag regent.';
+const b='Neem voor de zekerheid een warme jas mee.';
+const response=a+' '+b;
+function ask(f,id='u1') {
+  const turn={role:'user',id,transcript:'Vandaag?'};
+  f.send({type:'turn.created',turn});
+  f.send({type:'turn.done',turn});
+}
+test('a second reader checks the ending concurrently but cannot speak first',async()=>{
+  const f=fixture(response,true);
+  ask(f);
+  await tick();
+  assert.equal(f.peers.length,2);
+  assert.deepEqual(f.scripts.slice().sort(),[a,b].sort());
+  f.reader(b,b,true,1);
+  await tick();
+  assert.equal(f.players.length,0);
+  f.reader(a,a,true,0);
+  await tick();
+  assert.equal(f.players.length,1);
+  f.players[0].onended();
+  await tick();
+  assert.equal(f.players.length,2);
+  f.players[1].onended();
+  await tick();
+  assert.equal(f.jobs.length,1);
+  f.pc.evaCloseCore();
+});
+
+test('invented words in the ending never play and only the reading is retried',async()=>{
+  const f=fixture(response);
+  ask(f);
+  await tick();
+  f.reader(b,b+' Toch?',true,1);
+  f.reader(a,a,true,0);
+  await tick();
+  assert.equal(f.players.length,1);
+  assert.equal(f.scripts.at(-1),b);
+  f.reader(b,b,true,0);
+  await tick();
+  assert.equal(f.players.length,2);
+  assert.equal(f.jobs.length,1);
+  f.pc.evaCloseCore();
+});
+
+test('a stalled tail connection falls back to the main reader',async()=>{
+  const f=fixture(response,false,{stall:true});
+  ask(f);
+  await tick();
+  f.reader(a,a,true,0);
+  await new Promise(resolve=>setTimeout(resolve,940));
+  assert.deepEqual(f.scripts,[a,b]);
+  f.reader(b,b,true,0);
+  await tick();
+  assert.equal(f.players.length,2);
+  assert.equal(f.jobs.length,1);
+  f.pc.evaCloseCore();
+});
+
+test('a new speaker interrupts both readers before either is audible',async()=>{
+  const f=fixture(response);
+  ask(f);
+  await tick();
+  f.reader(b,b,true,1);
+  f.send({type:'turn.created',turn:{role:'user',id:'u2',transcript:'Stop'}});
+  await tick();
+  assert.equal(f.players.length,0);
+  assert.ok(f.peers.every(p=>p.closed));
+  assert.equal(f.jobs.length,1);
+  f.pc.evaCloseCore();
+});
+
+test('only identical newly authorized text may reuse one completed clip within a call',async()=>{
+  const f=fixture(['Het is droog.','Het is droog.','Het is niet droog.'],false,{hash:true});
+  ask(f);
+  await tick();
+  f.reader('Het is droog.','Het is droog.',true);
+  await tick();
+  const result=f.players[0].buffer;
+  ask(f,'u2');
+  await tick();
+  assert.equal(f.jobs.length,2);
+  assert.equal(f.scripts.length,1);
+  assert.equal(f.players[1].buffer,result);
+  ask(f,'u3');
+  await tick();
+  assert.equal(f.jobs.length,3);
+  assert.equal(f.players.length,2);
+  assert.equal(f.scripts.at(-1),'Het is niet droog.');
+  f.pc.evaCloseCore();
+  const fresh=fixture('Het is droog.',false,{hash:true});
+  ask(fresh);
+  await tick();
+  assert.equal(fresh.players.length,0);
+  assert.equal(fresh.scripts.length,1);
+  fresh.pc.evaCloseCore();
+});
+
+test('a failed Core call cannot replay previous audio',async()=>{
+  const f=fixture(['Gelukt.',null],false,{hash:true});
+  ask(f);
+  await tick();
+  f.reader('Gelukt.','Gelukt.',true);
+  await tick();
+  ask(f,'u2');
+  await tick();
+  assert.equal(f.jobs.length,2);
+  assert.equal(f.players.length,1);
   f.pc.evaCloseCore();
 });

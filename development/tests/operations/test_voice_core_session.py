@@ -133,7 +133,14 @@ def test_paired_screen_requires_a_current_microphone_and_one_use_turn(tmp_path, 
         body = dict(session_id=data["session_id"], turn_token=data["turn_token"])
         reader = client.post(path+"core/webrtc", json={**offer, **body, "for_live_call": False, "media":"render"}).json()
         assert reader["media"] == "render" and "turn_token" not in reader
+        tail_offer = {**offer, **body, "for_live_call": False, "media":"render", "tail":True}
+        tail = client.post(path+"core/webrtc", json=tail_offer).json()
+        assert tail["media"] == "render" and "turn_token" not in tail
+        assert set(hub._codex_sessions) == {x["session_id"] for x in (data, reader, tail)}
+        replacement = client.post(path+"core/webrtc", json=tail_offer).json()
+        assert set(hub._codex_sessions) == {x["session_id"] for x in (data, reader, replacement)}
         request = dict(body, turn_id="u1", transcript="Waarom?")
+        assert client.post(path+"turn", json={**request, "session_id":replacement["session_id"]}).status_code == 409
         assert client.post(path+"turn", json=request, headers={"origin":"https://other.invalid"}).status_code == 403
         assert client.post(path+"turn", json=request).json() == {"turn_id":"u1", "text":"De nulmeting."}
         assert client.post(path+"turn", json=request).status_code == 409

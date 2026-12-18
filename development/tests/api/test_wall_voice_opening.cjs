@@ -418,3 +418,19 @@ test('wall data channel requires words before verifying either protocol', async 
     assert.equal(checks, 1);
   }
 });
+
+test('the previous Core deadline cannot hang up during an interruption or verified playback', async () => {
+  for (const [role,id] of [['user','next'],['assistant','core_current']]) {
+    const f=await fixture();
+    f.open();
+    await f.message({type:'session.started'});
+    await f.message({type:'delegation.created'});
+    assert.ok([...f.timers.values()].some(t=>t.ms===65000));
+    await f.message({type:'turn.created',turn:{role,id}});
+    f.elapse(65000);
+    assert.deepEqual(f.stopped,[]);
+    await f.message({type:'delegation.created'});
+    f.elapse(65000);
+    assert.equal(f.stopped.length,1);
+  }
+});
