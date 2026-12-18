@@ -274,12 +274,14 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
     monkeypatch.setattr(service, "_fast_realtime_stage_snapshot", lambda _state: {})
 
     def negotiate(**kwargs):
-        return {"backend": "chatgpt_codex_webrtc", "session_id": kwargs["client_id"]}
+        media = kwargs["media"]
+        return {"backend": "chatgpt_codex_webrtc", "session_id": kwargs["client_id"],
+                "media": media, **({"turn_token": "fixture"} if media == "input" else {})}
     monkeypatch.setattr(service._realtime_hub, "negotiate_openai_or_codex_webrtc", negotiate)
     path = "/internal/v1/appliance/living/realtime/webrtc"
     try:
         microphone = {"offer_sdp": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n",
-                      "for_live_call": True}
+                      "for_live_call": True, "core_voice": 1}
         desk = laptop.post(path, json={**microphone, "client_id": "desk",
                                       "private_pocket_cookie": phone.cookies[COOKIE]})
         assert desk.status_code == 200 and "private_pocket" not in desk.json()
@@ -290,8 +292,8 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
         assert warm.status_code == 200 and "private_pocket" not in warm.json()
         for sid, invalid in (("opaque", {"offer_sdp": "phone"}), ("missing", {"for_live_call": True}),
                              ("implicit", {"offer_sdp": microphone["offer_sdp"]})):
-            blocked = phone.post(path, json={**invalid, "client_id": sid})
-            assert blocked.status_code == 200 and "private_pocket" not in blocked.json()
+            blocked = phone.post(path, json={**invalid, "client_id": sid, "core_voice": 1})
+            assert blocked.status_code == (409 if sid == "missing" else 200) and "private_pocket" not in blocked.json()
             with bridge.issue(CodexVoiceCall(sid, lambda: None), transcript) as rejected:
                 assert rejected is None
         start = phone.post(path, json={**microphone, "client_id": "phone"})

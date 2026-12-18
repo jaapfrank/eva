@@ -89,6 +89,8 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
     parent = None
     if render:
         parent, _ = microphone(service._realtime_hub, payload)
+    if payload.get("core_voice") == 1 and payload.get("for_live_call") and not live:
+        raise ApplianceSetupError("Deze microfoonverbinding is niet actief.", status_code=409)
     if live:
         service._record_active_voice_client(payload.get("client_id"))
     offer_sdp = str(payload.get("offer_sdp") or "")
@@ -99,7 +101,7 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
         req_model = "gpt-realtime-2.1"
     req_voice = str(payload.get("voice") or rt_cfg.get("voice") or "marin")
     snap = voice_session_snapshot(service, state, None)
-    mode = "input" if live else "render" if render else "script" if payload.get("core_voice") == 1 else ""
+    mode = "input" if live else "render" if render else "script"
     lease_path = service.runtime_root / "model-lease" / "auth.json"
     response = service._realtime_hub.negotiate_openai_or_codex_webrtc(
         offer_sdp=offer_sdp, model=req_model, voice=req_voice, stage_snapshot=snap,

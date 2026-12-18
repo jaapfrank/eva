@@ -120,6 +120,14 @@ def test_paired_screen_requires_a_current_microphone_and_one_use_turn(tmp_path, 
     offer = dict(offer_sdp="v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n",
                  for_live_call=True, client_id="screen")
     try:
+        with monkeypatch.context() as legacy:
+            legacy.setattr(hub, "negotiate_openai_or_codex_webrtc", lambda **kw: pytest.fail("uncontrolled session"))
+            for live in (False, True):
+                assert client.post(path+"webrtc", json={**offer, "for_live_call": live}).status_code == 409
+        passive = client.post(path+"webrtc", json={**offer, "core_voice": 1, "for_live_call": False}).json()
+        assert passive["media"] == "script" and "turn_token" not in passive
+        assert not passive["session_update_ga"]["session"]["tools"]
+        assert client.post(path+"stop", json={"session_id": passive["session_id"]}).status_code == 200
         data = client.post(path+"core/webrtc", json=offer).json()
         assert data["media"] == "input"
         body = dict(session_id=data["session_id"], turn_token=data["turn_token"])

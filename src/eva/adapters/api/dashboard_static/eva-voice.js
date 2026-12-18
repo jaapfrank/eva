@@ -1873,11 +1873,13 @@
     pc.evaCloseCore = dispose;
     const live = gen => !closed && generation===gen && dc.readyState==='open' && pc.signalingState!=='closed';
     const warm = () => reader ||= openReader(data,ctx,stop.signal, passive ? {pc,dc} : null).catch(()=>null);
+    let busy=0;
     async function submit(id, transcript, script=false) {
       if (closed || !id || seen.has(id) || !clean(transcript)) return;
       seen.add(id);
       const gen = generation;
       const active = () => live(gen);
+      busy++;
       if (!script) event({type:'delegation.created'});
       let text='', played=false;
       try {
@@ -1917,6 +1919,7 @@
         }
       } catch (_) { /* A transport failure never repeats an action. */ }
       finally {
+        busy--;
         if (active()) {
           event({type:'turn.done',turn:{role:'assistant',id:'core_'+id,transcript:text}});
           if (!played) onFailure?.(text ? 'Het antwoord staat op het scherm.' : 'Geen antwoord ontvangen van Eva.');
@@ -1924,8 +1927,10 @@
       }
     }
     let typed=0, started=false, candidate=null;
+    // The local stage may announce an existing result through the checked
+    // reader. An incoming provider event can never request a reading.
     dc.evaRead = words => {
-      if (rendering || playing || closed) return;
+      if (busy || rendering || playing || closed) return;
       return submit('script_'+(++typed),words,true);
     };
     if (passive) {

@@ -2707,8 +2707,9 @@ def create_appliance_wizard_app(
             if pocket_approval is not None and request.url.scheme == "https"
             and request.headers.get("origin") and request.headers.get("host") else None
         )
-        if request.url.path.endswith("/core/webrtc"):
-            body["core_voice"] = 1
+        if not request.url.path.endswith("/core/webrtc") and body.get("core_voice") != 1:
+            raise HTTPException(status_code=409, detail="Vernieuw het scherm voor de verbinding met Eva.")
+        body["core_voice"] = 1
         result = await _acall(
             service.start_realtime_webrtc_session,
             body,
@@ -2716,12 +2717,11 @@ def create_appliance_wizard_app(
             **({"private_pocket_cookie": pocket_cookie} if pocket_cookie else {}),
         )
 
-        if request.url.path.endswith("/core/webrtc"):
-            media = json.loads(bytes(result.body))
-            expected = "input" if body.get("for_live_call") else "render" if body.get("media") == "render" else "script"
-            if (media.get("media") != expected or not media.get("session_id")
-                    or (expected == "input" and not media.get("turn_token"))):
-                raise HTTPException(status_code=409, detail="Deze spraaksessie heeft geen verbinding met Eva.")
+        media = json.loads(bytes(result.body))
+        expected = "input" if body.get("for_live_call") else "render" if body.get("media") == "render" else "script"
+        if (media.get("media") != expected or not media.get("session_id")
+                or (expected == "input" and not media.get("turn_token"))):
+            raise HTTPException(status_code=409, detail="Deze spraaksessie heeft geen verbinding met Eva.")
         return result
 
     @app.post("/internal/v1/appliance/living/realtime/turn")

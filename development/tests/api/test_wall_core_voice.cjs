@@ -63,9 +63,23 @@ function fixture() {
     for(let i=0;i<5;i++)capture.onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array(2048)},
       outputBuffer:{getChannelData:()=>new Float32Array(2048)}});
   }
-  return {pc, ui, jobs, players, send, reader, peers};
+  return {pc, ui, jobs, players, send, reader, peers, read:dc.evaRead};
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
+
+test('stage announcements during a call also use the isolated reader',async()=>{
+  const f=fixture();
+  const reading=f.read('Je rapport staat klaar.');
+  await tick();
+  f.reader('Je rapport staat klaar. Toch?', 'Je rapport staat klaar. Toch?');
+  await tick();
+  assert.equal(f.players.length,0);
+  f.reader('Je rapport staat klaar.', 'Je rapport staat klaar.');
+  await reading;
+  assert.equal(f.players.length,1);
+  assert.equal(f.jobs.length,0);
+  f.pc.evaCloseCore();
+});
 
 test('no provider answers, no replay of a task when speech has extra words',async()=>{
   const f=fixture();
@@ -79,6 +93,7 @@ test('no provider answers, no replay of a task when speech has extra words',asyn
   for(let i=0;i<2;i++)f.send({type:'turn.done',turn});
   await tick();
   assert.equal(f.jobs.length,1);
+  assert.equal(f.read('Ander bericht.'),undefined);
   f.reader('Gelukt. Nog iets?', 'Gelukt. Nog iets?');
   await tick();
   assert.equal(f.players.length,0);
