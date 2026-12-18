@@ -31,6 +31,12 @@ core and worker and restart them only when their existing work has drained.
 EVA_PROGRAMMING_WORKSPACE_CLIENT_FILE=/etc/eva2/programming/client.json
 ```
 
+In each configured runtime environment run `python -m tools.check_programming_workspace`.
+It lists the model descriptors and the tools offered by a fresh empty sandbox,
+then closes it. It reports configuration, reachability and closure separately.
+A successful probe does not authorize a task, test an installation or grant
+access to projects.
+
 Removing that setting from both clients disables the programming tools at next
 start. After sessions finish, `systemctl disable --now eva-programming` stops the
 service and leaves task state intact. During upgrades keep the same image until
