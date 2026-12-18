@@ -75,8 +75,8 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
         return {ok:true,json:async()=>({turn_id:req.speech_for,wav:'UklG'})};
       }
       jobs.push(req);
-      const text=Array.isArray(answer)?answer[jobs.length-1]:answer;
-      return {ok:text!==null,json:async()=>({turn_id:jobs.at(-1).turn_id,text,screen_text:card})};
+      const text=await (Array.isArray(answer)?answer[jobs.length-1]:answer);
+      return {ok:text!==null,json:async()=>({turn_id:req.turn_id,text,screen_text:card})};
     }});
   window.evaNegotiateWebrtcOffer=async(_,cfg)=>opts.stall&&cfg.tail?new Promise(()=>{}):{ok:true,data:{session_id:'reader',media:'render'}};
   window.evaStopRealtimeSession=()=>{};
@@ -804,4 +804,49 @@ test('explicit display uses the actual text before the matching caption and voic
     }
     f.pc.evaCloseCore();
   }
+});
+
+test('ten consecutive display handoffs stay on one peer, including a late probe, delayed answer, empty reply and repeated events',async()=>{
+  const answers=Array.from({length:10},(_,i)=>i===4?'':'Bevestigd '+i+'.');
+  let release;
+  const responses=answers.slice();
+  responses[7]=new Promise(r=>{release=r;});
+  const f=fixture(responses,false,{direct:true,native:true,offload:true});
+  for (let i=0;i<10;i++) {
+    const id='input_'+i;
+    const turn={id,role:'user',transcript:'Controleer stap '+i+'.'};
+    const handoff={type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h'+i,user_bidi_turn_id:id}};
+    let resume;
+    f.pc.evaProbe={id,check:i===2?new Promise(r=>{resume=r;}):Promise.resolve()};
+    f.send({type:'turn.created',turn});
+    f.send(handoff);
+    f.send(handoff);
+    f.send({type:'turn.done',turn});
+    if (resume) {
+      await tick();
+      assert.equal(f.jobs.length,i);
+      resume();
+    }
+    await tick();
+    f.send({type:'turn.done',turn});
+    f.send(handoff);
+    await tick();
+    assert.equal(f.jobs.length,i+1);
+    assert.equal(f.jobs[i].turn_id,id);
+    assert.equal(f.jobs[i].transcript,turn.transcript);
+    if (i===7) {
+      assert.deepEqual(f.scripts,answers.slice(0,i).filter(Boolean));
+      release(answers[i]);
+      await tick();
+    }
+    assert.deepEqual(f.scripts,answers.slice(0,i+1).filter(Boolean));
+  }
+  assert.equal(f.peers.length,0);
+  assert.equal(f.streams.length,1);
+  assert.deepEqual(f.scripts,answers.filter(Boolean));
+  assert.equal(f.players.length,9);
+  assert.equal(f.pc.evaDelivery.played_replies,9);
+  assert.equal(f.pc.evaDelivery.submitted,10);
+  assert.deepEqual(f.ui.filter(e=>e.type==='turn.done' && e.turn.role==='assistant').map(e=>e.turn.transcript),answers);
+  f.pc.evaCloseCore();
 });

@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 18 december · #72, #131, #209, #340 en #353. WSL is bijgewerkt. Geef bij een mislukte vervolgcontrole het bekende taakresultaat en de bezorgstatus mee. De fysieke UniFi-update en beoordeling van gesprekken, koppeling en echte schermweergave staan open.
+Volgende stap: 18 december · #72, #73, #131, #184, #209, #340 en #353. WSL is bijgewerkt. Controleer na de fysieke UniFi-update de koppeling, spreker, gesprekken en schermweergave en meet de wachttijd per beurt.
 
 ## Voortgang
 
