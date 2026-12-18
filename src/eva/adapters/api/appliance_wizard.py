@@ -2724,6 +2724,13 @@ def create_appliance_wizard_app(
             raise HTTPException(status_code=409, detail="Deze spraaksessie heeft geen verbinding met Eva.")
         return result
 
+    @app.post("/internal/v1/appliance/living/realtime/prepare")
+    async def post_living_realtime_prepare(request: Request) -> JSONResponse:
+        from eva.operations.voice_core_session import prepare_voice_turn
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(prepare_voice_turn, service, await _read_json(request))
+
     @app.post("/internal/v1/appliance/living/realtime/turn")
     async def post_living_realtime_turn(request: Request) -> JSONResponse:
         from eva.operations.voice_core_session import submit_voice_turn

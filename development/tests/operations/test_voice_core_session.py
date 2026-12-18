@@ -151,3 +151,38 @@ def test_paired_screen_requires_a_current_microphone_and_one_use_turn(tmp_path, 
     finally:
         hub.close_all()
         client.close()
+
+
+def test_public_preview_is_inert_bounded_and_never_admits_a_turn(call):
+    from eva.operations.voice_core_session import prepare_voice_turn
+
+    service, request, handler = call
+    with pytest.raises(InactiveTurn):
+        prepare_voice_turn(service, dict(request, turn_token="wrong"))
+    for words in ("Wat staat in mijn agenda?", "Zet het licht uit.", "Hoe laat is het in Tokyo?",
+                  "Wat voor weer is het?", "Hoe laat is het? Nee, bel me.", "En morgen?"):
+        assert prepare_voice_turn(service, dict(request, transcript=words))["text"] is None
+    for _ in range(6):
+        assert prepare_voice_turn(service, dict(request, transcript="Hoeveel is 18 plus 6?"))["text"] == "Dat is 24."
+    with pytest.raises(InactiveTurn):
+        prepare_voice_turn(service, request)
+    handler.assert_not_called()
+    submit_voice_turn(service, request)
+    handler.assert_called_once_with(request["transcript"])
+    with pytest.raises(InactiveTurn):
+        prepare_voice_turn(service, request)
+    assert prepare_voice_turn(service, dict(request, turn_id="next", transcript="Hoe laat is het?"))["text"]
+
+
+def test_clock_words_recomputed_for_current_minute(monkeypatch):
+    from datetime import datetime
+    from eva.operations import public_computation as local
+
+    clock = Mock()
+    monkeypatch.setattr(local, "datetime", clock)
+    clock.now.side_effect = [datetime(2026, 12, 18, 11, 33), datetime(2026, 12, 18, 11, 34),
+                             datetime(2026, 12, 18, 12, 0), datetime(2026, 12, 18, 12, 2)]
+    assert local.compute_public("Hoe laat is het?") == "Het is elf uur drieëndertig."
+    assert local.compute_public("Hoe laat is het?") == "Het is elf uur vierendertig."
+    assert local.compute_public("Hoe laat is het?") == "Het is twaalf uur."
+    assert local.compute_public("Welke dag is het morgen?") == "Morgen is het zaterdag."

@@ -867,20 +867,6 @@ class PostgresHindsightMemoryRuntime:
                 stopped = stop_command(self, journal, turn)
                 if stopped is not None:
                     return stopped
-            durable_recent = journal.recent(turn, exclude_message_id=turn.message_id)
-            recent = (voice.recent if voice is not None
-                      else tuple((*recent_messages, *durable_recent)[-12:]))
-            from eva.bootstrap.private_continuity import with_private_continuity
-            if (voice is None and recent_messages and turn.conversation_id.startswith("telegram:")
-                    and turn.audience.kind == "private_person"):
-                # The in-process Telegram adapter may supply a confirmed local
-                # answer that deliberately bypassed the ordinary journal.
-                recent = tuple(sorted((*durable_recent, *recent_messages), key=lambda m: m.occurred_at)[-12:])
-            recent = with_private_continuity(self, turn, recent)
-            from eva.bootstrap.family_life import with_family_context
-            recent = with_family_context(self, turn, recent)
-            from eva.bootstrap.household_continuity import with_household_continuity
-            recent = with_household_continuity(self, turn, recent)
             latest_usage = ConversationModelUsage.unmeasured()
 
             def checkpoint(current, usage):
@@ -893,6 +879,34 @@ class PostgresHindsightMemoryRuntime:
                 journal.ensure_running(current)
 
             try:
+                if (voice is None and turn.conversation_id.startswith(("dashboard:", "voice:room:", "household:member:", "household:guest:"))
+                        and turn.audience.kind == "private_person" and "\n" not in turn.text
+                        and all(x is None for x in (turn.media_context, turn.reply_context,
+                                                   turn.project_id, turn.observation_binding))):
+                    from eva.application.direct_contact import current_utterance
+                    from eva.operations.public_computation import compute_public
+                    # Recompute after admission, including local time. No client draft is trusted.
+                    answer = compute_public(current_utterance(turn.text))
+                    if answer:
+                        checkpoint(turn, latest_usage)
+                        return journal.commit_reply(turn, GroundedReply(
+                            turn.conversation_id, turn.message_id, answer, (), turn.occurred_at,
+                            "core:public-computation",
+                        ))
+                durable_recent = journal.recent(turn, exclude_message_id=turn.message_id)
+                recent = (voice.recent if voice is not None
+                          else tuple((*recent_messages, *durable_recent)[-12:]))
+                from eva.bootstrap.private_continuity import with_private_continuity
+                if (voice is None and recent_messages and turn.conversation_id.startswith("telegram:")
+                        and turn.audience.kind == "private_person"):
+                    # The in-process Telegram adapter may supply a confirmed local
+                    # answer that deliberately bypassed the ordinary journal.
+                    recent = tuple(sorted((*durable_recent, *recent_messages), key=lambda m: m.occurred_at)[-12:])
+                recent = with_private_continuity(self, turn, recent)
+                from eva.bootstrap.family_life import with_family_context
+                recent = with_family_context(self, turn, recent)
+                from eva.bootstrap.household_continuity import with_household_continuity
+                recent = with_household_continuity(self, turn, recent)
                 from eva.bootstrap.codex_work import codex_scope
                 with codex_scope(turn):
                     candidate = self._conversation.respond(turn, recent, before_step=checkpoint, model_journal=journal)

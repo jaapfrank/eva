@@ -9,7 +9,7 @@ const src = fs.readFileSync(path.resolve(__dirname,
 function fixture(answer='Gelukt.',hold=false,opts={}) {
   const acks=[], scripts=[];
   const ui=[], jobs=[], players=[], streams=[], peers=[];
-  const captures=[];
+  const captures=[], fragments=[], preview=opts.preview;
   const stream=()=>({getAudioTracks:()=>[{kind:'audio'}]});
   const node=()=>({connect(){},disconnect(){},stop(){},start(){}});
   class AudioContext {
@@ -39,7 +39,12 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   vm.runInNewContext(src,{window, AudioContext, AbortController, setTimeout, clearTimeout, TextEncoder,
     RTCPeerConnection:Peer, MediaStream:class {},
     Audio:class {async play(){assert.equal(this.muted,true);} pause(){}},
-    fetch:async (_,opts)=>{
+    fetch:async (path,opts)=>{
+      if(path.endsWith('/prepare')){
+        const msg=JSON.parse(opts.body);
+        fragments.push(msg.transcript);
+        return {ok:true,json:async()=>({turn_id:msg.turn_id,text:preview(msg.transcript)})};
+      }
       jobs.push(JSON.parse(opts.body));
       const text=Array.isArray(answer)?answer[jobs.length-1]:answer;
       return {ok:text!==null,json:async()=>({turn_id:jobs.at(-1).turn_id,text})};
@@ -48,7 +53,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   window.evaStopRealtimeSession=()=>{};
   const pc={ontrack:e=>streams.push(e.streams[0]),addEventListener(){}};
   const dc={readyState:'open',send:raw=>acks.push(JSON.parse(raw)),addEventListener(){},onmessage:m=>ui.push(JSON.parse(m.data))};
-  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque'});
+  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',prepare_voice:!!preview});
   const send=m=>dc.onmessage({data:JSON.stringify(m)});
   const raw={};
   pc.ontrack({streams:[raw]});
@@ -69,9 +74,97 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
     for(let i=0;i<5;i++)capture.onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array(2048)},
       outputBuffer:{getChannelData:()=>new Float32Array(2048)}});
   }
-  return {pc, ui, jobs, players, send, reader, peers, acks, scripts, read:dc.evaRead};
+  return {pc, ui, fragments, jobs, players, send, reader, peers, acks, scripts, read:dc.evaRead};
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
+
+// The simulated reader can finish before the user does. Its output stays muted.
+test('the last word can replace a calculation even after a pause',async()=>{
+  const text='Morgen is het zaterdag.';
+  const f=fixture(text,false,{preview:s=>s.endsWith('morgen')?text:'Vandaag is het vrijdag.'});
+  const turn={id:'u',role:'user',transcript:'Welke dag is het'};
+  f.send({type:'turn.created',turn});
+  await new Promise(resolve=>setTimeout(resolve,510));
+  assert.equal(f.scripts.length,0);
+  f.send({type:'turn.delta',turn_id:'u',delta:' morgen'});
+  f.send({type:'delegation.created',item:{type:'delegation',target:'client',user_bidi_turn_id:'u',handoff_id:'h'}});
+  await tick();
+  assert.deepEqual(f.scripts,[text]);
+  f.reader(text,text,true);
+  f.send({type:'turn.done',turn:{...turn,transcript:'Welke dag is het morgen?'}});
+  await tick();
+  assert.equal(f.players.length,1);
+  f.pc.evaCloseCore();
+});
+
+function partial(f) {
+  const turn={id:'u',role:'user',transcript:'Welke dag'};
+  f.send({type:'turn.created',turn});
+  f.send({type:'input_transcript.added',item:{text:' is het'}});
+  f.send({type:'turn.delta',turn_id:'rogue',delta:' verkeerd'});
+  f.send({type:'turn.delta',turn_id:'u',delta:' is het'});
+  f.send({type:'delegation.created',item:{type:'delegation',target:'client',user_bidi_turn_id:'u',handoff_id:'h'}});
+  return (transcript='Welke dag is het?')=>f.send({type:'turn.done',turn:{...turn,transcript}});
+}
+
+test('partials can prepare verified audio but only final Core releases it once',async()=>{
+  const text='Vandaag is het vrijdag.';
+  const f=fixture(text,false,{preview:s=>s.endsWith('het')?text:null});
+  const finish=partial(f);
+  await tick();
+  assert.deepEqual(f.fragments,['Welke dag','Welke dag is het']);
+  assert.deepEqual(f.scripts,[text]);
+  f.reader(text,text,true);
+  await tick();
+  assert.equal(f.players.length,0);
+  assert.equal(f.jobs.length,0);
+  assert.ok(!JSON.stringify(f.ui).includes(text));
+  finish(); finish();
+  await tick();
+  assert.equal(f.jobs.length,1);
+  assert.equal(f.jobs[0].transcript,'Welke dag is het?');
+  assert.equal(f.players.length,1);
+  assert.equal(f.scripts.length,1);
+  f.pc.evaCloseCore();
+});
+
+test('corrected question, declined Core and barge-in discard the preview',async()=>{
+  for (const mode of ['correct','decline','interrupt','noise']) {
+    const f=fixture(mode==='decline'?null:'Morgen is het zaterdag.',false,{preview:()=> 'Vrijdag.'});
+    const finish=partial(f);
+    await tick();
+    if (mode==='interrupt') f.send({type:'turn.created',turn:{role:'user',id:'u2',transcript:'Wacht'}});
+    finish(mode==='noise'?'[noise]':'Welke dag is het morgen?');
+    await tick();
+    assert.equal(f.peers[0].closed,true);
+    assert.equal(f.players.length,0);
+    if (mode==='correct') {
+      assert.equal(f.jobs.length,1);
+      assert.equal(f.peers.length,2);
+      f.reader('Morgen is het zaterdag.','Morgen is het zaterdag.',true);
+      await tick();
+      assert.equal(f.players.length,1);
+    }
+    f.pc.evaCloseCore();
+  }
+});
+
+test('unverified preview never plays even on exact Core text match',async()=>{
+  const f=fixture('Vrijdag.',false,{preview:()=> 'Vrijdag.'});
+  const finish=partial(f);
+  await tick();
+  f.reader('Vrijdag. En nog wat.','Vrijdag.',true);
+  finish();
+  await tick();
+  assert.equal(f.players.length,0);
+  assert.equal(f.peers[0].closed,true);
+  f.reader('Vrijdag.','Vrijdag.',true);
+  await tick();
+  assert.equal(f.players.length,1);
+  assert.equal(f.jobs.length,1);
+  f.pc.evaCloseCore();
+});
+
 
 test('stage announcements during a call also use the isolated reader',async()=>{
   const f=fixture();

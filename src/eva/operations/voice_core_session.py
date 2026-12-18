@@ -23,12 +23,21 @@ class CoreTurns:
         self.lock = threading.Lock()
         self.seen: set[str] = set()
         self.token = secrets.token_urlsafe(32)
+        self.previews = 0
+        self.zone: str | None = None
+
+    def preview(self, turn_id: str) -> None:
+        with self.lock:
+            if turn_id in self.seen or len(self.seen) >= 512 or self.previews >= 12:
+                raise InactiveTurn()
+            self.previews += 1
 
     def admit(self, turn_id: str) -> None:
         with self.lock:
             if turn_id in self.seen or len(self.seen) >= 512:
                 raise InactiveTurn()
             self.seen.add(turn_id)
+            self.previews = 0
 
 
 def microphone(hub, payload: Mapping[str, Any]):
@@ -51,8 +60,7 @@ def microphone(hub, payload: Mapping[str, Any]):
     return call, turns
 
 
-def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
-    from eva.operations.appliance_realtime_voice import _CURRENT_CODEX_VOICE_CALL
+def _validated_input(service, payload: Mapping[str, Any]):
     from eva.operations.voice_speaker_routing import require_live_microphone
 
     call, turns = microphone(service._realtime_hub, payload)
@@ -62,6 +70,23 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
             or not isinstance(words, str) or not words.strip() or len(words.encode()) > 4096):
         raise InactiveTurn()
     require_live_microphone(service, call)
+    return call, turns, turn_id, words
+
+
+def prepare_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Tentative words can only request a transient public calculation."""
+    from eva.operations.public_computation import compute_public
+
+    _, turns, turn_id, words = _validated_input(service, payload)
+    turns.preview(turn_id)
+    return {"turn_id": turn_id, "text": compute_public(words, zone=turns.zone)}
+
+
+def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
+    from eva.operations.appliance_realtime_voice import _CURRENT_CODEX_VOICE_CALL
+    from eva.operations.voice_speaker_routing import require_live_microphone
+
+    call, turns, turn_id, words = _validated_input(service, payload)
     turns.admit(turn_id)
     context = _CURRENT_CODEX_VOICE_CALL.set(call)
     try:
@@ -114,4 +139,9 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
     if live and response.get("media") == "input" and payload.get("core_voice") != 1:
         service._realtime_hub.stop_session(response["session_id"])
         raise ApplianceSetupError("Vernieuw het scherm voor de verbinding met Eva.", status_code=409)
+    if live and response.get("media") == "input" and response.get("protocol") == "codex_v3":
+        _, turns = microphone(service._realtime_hub, response)
+        zone = (state.get("profile") or {}).get("time_zone")
+        turns.zone = zone if isinstance(zone, str) else None
+        response["prepare_voice"] = True
     return live, response

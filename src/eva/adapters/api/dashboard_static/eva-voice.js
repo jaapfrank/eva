@@ -1905,8 +1905,68 @@
       } catch (_) { return null; }
     }
     const event = obj => handle.call(dc, {data: JSON.stringify(obj)});
+    // Only a public Core calculation may start the muted reader early.
+    // Keep at most one candidate and one outstanding local request. Never
+    // submit partial speech as a turn, play it, or put it on the dashboard.
+    let draft;
+    function dropDraft() {
+      if (!draft) return;
+      draft.abort.abort();
+      if (draft.audio) {
+        reader?.then(r=>r?.close());
+        reader=null;
+      }
+      draft=null;
+    }
+    function anticipate(id, delta) {
+      if (!data.prepare_voice || data.protocol!=='codex_v3' || !id || id!==inputId ||
+          typeof delta!=='string' || seen.has(id) || closed) return;
+      const d=draft ||= {id, words:'', count:0, abort:new AbortController()};
+      if (d.id!==id || d.audio || d.count>=12 || d.words.length>240) return;
+      d.begin=null;
+      d.words+=delta.slice(0,241);
+      if (!d.pending) preview(d);
+    }
+    async function preview(d) {
+      const words=d.words;
+      if (words.length>240 || !/\S\s+\S/u.test(words)) return;
+      const current=()=>draft===d && inputId===d.id && !closed && !seen.has(d.id);
+      d.pending=true;
+      d.count++;
+      try {
+        const res=await fetch('/internal/v1/appliance/living/realtime/prepare',{
+          method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
+          signal:d.abort.signal, body:JSON.stringify({session_id:data.session_id,
+            turn_token:data.turn_token, turn_id:d.id, transcript:words})
+        });
+        if (!res.ok || !current()) return;
+        const result=await res.json();
+        if (!current() || result.turn_id!==d.id || typeof result.text!=='string') return;
+        const text=clean(result.text);
+        if (!text || text.length>240) return;
+        if (d.words!==words) return;
+        // A trailing qualifier can still change the answer. A handoff is
+        // only a timing hint, never a source of words or action authority.
+        const begin=async()=>{
+          if (!current() || d.words!==words || d.audio) return;
+          const key=clip && await audioKey(text);
+          if (!current() || (key && key===clip?.key && Date.now()<clip.until)) return;
+          const r=await warm();
+          if (!r || !current() || d.words!==words || d.audio) return;
+          d.text=text;
+          d.audio=r.render(text).catch(()=>null);
+        };
+        d.begin=begin;
+        if (acknowledged===d.id) await begin();
+      } catch (_) { /* Optional preparation must never delay final submission. */ }
+      finally {
+        d.pending=false;
+        if (current() && !d.audio && d.words!==words && d.count<12) preview(d);
+      }
+    }
     function cancel() {
       generation++;
+      dropDraft();
       extra?.abort(); extra=null;
       if (playing) { playing.stop(); playing.disconnect(); playing=null; }
       if (rendering) { reader?.then(r=>r?.close()); reader=null; rendering=false; }
@@ -1951,10 +2011,12 @@
           timing.core_ms=elapsed();
         }
         if (!text) return;
+        if (draft && (draft.id!==id || draft.text!==text)) dropDraft();
         event({type:'turn.created',turn:{role:'assistant',id:'core_'+id}});
         event({type:'output_transcript.added',delta:text});
+        let failedPreview=false;
         async function verified(part) {
-          for (let attempt=0;attempt<(passive?1:2) && active();attempt++) {
+          for (let attempt=0;attempt<(passive||failedPreview?1:2) && active();attempt++) {
             const renderer = await warm();
             if (!active()) return null;
             rendering=true;
@@ -1970,7 +2032,16 @@
         // Match the exact script AFTER Core has authorized this new turn.
         const key = !script && text.length<=240 ? await audioKey(text) : null;
         if (!active()) return;
-        const replay = key && clip?.key===key && Date.now()<clip.until ? clip.buffer : null;
+        let replay = key && clip?.key===key && Date.now()<clip.until ? clip.buffer : null;
+        const clipHit=!!replay;
+        if (!replay && draft?.audio && draft.id===id && draft.text===text) {
+          const prepared=await draft.audio;
+          if (!active()) return;
+          if (prepared) {
+            replay=prepared;
+            draft=null;
+          } else { failedPreview=true; dropDraft(); }
+        }
         clearClip();
         const pair=script||replay||data.protocol!=='codex_v3' ? null : concurrentParts(text);
         const parts=pair || (script||replay ? [text] : speechGroups(text));
@@ -2004,7 +2075,7 @@
           const source=ctx.createBufferSource();
           playing=source;
           source.buffer=buffer;
-          if (parts.length===1 && key && !replay && buffer.duration<=10) reusable=buffer;
+          if (parts.length===1 && key && !clipHit && buffer.duration<=10) reusable=buffer;
           source.connect(output);
           playback = new Promise(resolve => {
             source.onended=()=>{ source.disconnect(); if (playing===source) playing=null; resolve(); };
@@ -2022,6 +2093,7 @@
       finally {
         busy--;
         if (active()) {
+          dropDraft();
           extra?.abort(); extra=null;
           event({type:'turn.done',turn:{role:'assistant',id:'core_'+id,transcript:text}});
           if (!played) onFailure?.(text ? 'Het antwoord staat op het scherm.' : 'Geen antwoord ontvangen van Eva.');
@@ -2032,7 +2104,7 @@
     // The local stage may announce an existing result through the checked
     // reader. An incoming provider event can never request a reading.
     dc.evaRead = words => {
-      if (busy || rendering || playing || closed) return;
+      if (busy || rendering || playing || closed || inputId || draft) return;
       return submit('script_'+(++typed),words,true);
     };
     if (passive) {
@@ -2071,6 +2143,7 @@
             item?.type!=='delegation' || item.target!=='client' ||
             item.user_bidi_turn_id!==pendingId || !item.handoff_id || dc.readyState!=='open') return;
         acknowledged=pendingId;
+        if (draft?.id===pendingId) draft.begin?.();
         dc.send(JSON.stringify({type:'session.context.append',channel:'speakable',
           content:[{type:'input_text',text:'.'}]}));
         return;
@@ -2081,6 +2154,10 @@
           if (meaningful(candidate.words)) confirm();
         }
         if (inputId && !candidate) event(m);
+        return;
+      }
+      if (m.type==='turn.delta' && m.turn_id===inputId) {
+        anticipate(m.turn_id,m.delta);
         return;
       }
       if (m.turn?.role!=='user' || !m.turn.id || seen.has(m.turn.id)) return;
@@ -2095,8 +2172,10 @@
         if (!meaningful(words)) { candidate=null; return; }
         confirm();
       }
-      if (m.turn.id!==inputId || !meaningful(words)) return;
+      if (m.turn.id!==inputId) return;
       inputId='';
+      if (!meaningful(words)) { dropDraft(); return; }
+      if (draft) { draft.abort.abort(); draft.words=''; draft.begin=null; }
       event(m);
       submit(m.turn.id,words);
     };
@@ -2105,6 +2184,7 @@
       cancel();
       inputId=candidate.start.turn.id;
       event(candidate.start);
+      anticipate(inputId,candidate.words);
       candidate=null;
     }
   };

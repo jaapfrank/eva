@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: De secondegrens blijft open bij #339 en #340. Controleer de invoertijd, kern en voorlezer afzonderlijk op de fysieke route. Accepteer geen losse providertekst, schijnantwoord of andere stem als tijdwinst.
+Volgende stap: Laat de definitieve invoer en exact gecontroleerde eerste audio binnen één seconde beschikbaar komen zonder acties op voorlopige woorden. Bevestig daarna de echte schermtijd en onderbrekingen. #339 en #340 blijven open.
 
 ## Voortgang
 
