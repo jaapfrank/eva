@@ -2,7 +2,7 @@
 
 ## Uitspraak van opdrachtresultaten op de schermserver
 
-Bij een live gesprek met Eva Spraak blijft de microfoon verbonden met Realtime. Op een Linux-schermserver kan de gecontroleerde uitspraak van een kernantwoord buiten de Android WebView draaien. Zo hoeft het scherm tijdens het gesprek geen tweede WebRTC-verbinding te openen. De APK en de koppeling blijven ongewijzigd.
+Bij een live gesprek met Eva Spraak blijft de microfoon verbonden met Realtime. Op een Linux-schermserver kan de gecontroleerde uitspraak van een kernantwoord buiten de Android WebView draaien. Zo hoeft het scherm tijdens het gesprek geen tweede WebRTC-verbinding te openen. Dezelfde Realtime-stem blijft beschikbaar.
 
 Maak hiervoor een aparte Python 3.12-omgeving met de versies in [requirements-codex.lock](../voice-session/requirements-codex.lock). Stel `EVA_DISPLAY_READER_PYTHON` voor de schermdienst in op het absolute pad van de Python-interpreter in die omgeving. De schermdienst moet de bijbehorende `src/eva/voice_service/display_reader.py` kunnen lezen. Zonder deze configuratie blijft de bestaande voorlezer in de browser beschikbaar.
 
@@ -10,11 +10,13 @@ De nieuwe versie van het gezinsbord en de server bevestigen beide `display_audio
 
 Test met meerdere vervolgvragen, een onderbreking en een nieuw gesprek. Vergelijk bij normale afsluiting de tellers `submitted`, `core_replies` en `played_replies`. Een geslaagde browsertest bewijst nog geen stabiliteit op het fysieke scherm.
 
-## Eva Spraak 2.3.1 voor UniFi Connect
+## Eva Spraak 2.4.0 voor UniFi Connect
 
-Werk **Eva Spraak** bij met dezelfde pakketnaam `nl.jaapfrank.eva.display.voice` en dezelfde ondertekeningssleutel. De versiecode gaat van 5 naar 6. Verwijder de bestaande app niet. Eva Hoofdscherm heeft een andere pakketnaam.
+Werk **Eva Spraak** bij met dezelfde pakketnaam `nl.jaapfrank.eva.display.voice` en dezelfde ondertekeningssleutel. De versiecode gaat van 6 naar 7. Laat de app en de appgegevens staan om de bestaande koppeling te behouden. Eva Hoofdscherm heeft een andere pakketnaam.
 
-Op de UC-Display viel versie 2.3.0 tijdens de lokale herkenning uit. De nieuwe versie bevat geen Vosk of JNA meer. Het gezinsbord buffert de eerste woorden en filtert stilte op het scherm. De gekoppelde Eva-server controleert het wekwoord en de spreker. Controleer ook dat de server de nieuwste versie van `eva-voice.js` aanbiedt.
+Op de gekoppelde pagina `/wand` gebruikt versie 2.4.0 Android AudioRecord en een lokale Java-implementatie van de Rust-herkenner met dezelfde modelgewichten. Na de eerste ontvangen audio verschijnt **“Hé Eva” luistert via Android**. In rust verlaat geen audio de microfoondraad. Na activering levert Android de aanloop en de rest van de zin via één berichtpoort aan de gekoppelde pagina. Daar krijgt het gesprek één uitgaande audiotrack. De bestaande stemcontrole beoordeelt iedere uitspraak apart. Bij pauze, instellingen of navigatie sluit de app de microfoon.
+
+Werk eerst de schermserver bij. Eerdere APK's blijven de browserroute gebruiken. Controleer bij een upgrade het certificaat van de vorige installatie en test op het echte scherm ook een vervolgvraag, een andere spreker en terugkeer uit de achtergrond.
 
 Bouw de aparte variant met JDK 17, Android SDK 33 en Gradle 8.5 vanuit deze map.
 

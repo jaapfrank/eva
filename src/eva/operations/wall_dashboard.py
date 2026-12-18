@@ -695,6 +695,7 @@ def build_wall_dashboard_snapshot(
     ha_requester: Callable[[str, str, float], tuple[int, bytes]] | None = None,
     installation_name: str = "Eva thuis",
     now_local: datetime | None = None,
+    calendar_from: str | None = None,
     family_calendar_entity: str | None = None,
     loaded_config: dict[str, Any] | None = None,
     lighting_registry: Callable[[], dict[str, Any] | None] | None = None,
@@ -704,8 +705,9 @@ def build_wall_dashboard_snapshot(
     cfg = store.load() if loaded_config is None else loaded_config
     now_dt = now_local or datetime.now()
     today_str = now_dt.strftime("%Y-%m-%d")
-    window_start = (now_dt - timedelta(days=1)).strftime("%Y-%m-%dT00:00:00")
-    window_end = (now_dt + timedelta(days=14)).strftime("%Y-%m-%dT23:59:59")
+    anchor = datetime.strptime(calendar_from, "%Y-%m-%d") if calendar_from else now_dt
+    window_start = (anchor - timedelta(days=1)).strftime("%Y-%m-%dT00:00:00")
+    window_end = (anchor + timedelta(days=14)).strftime("%Y-%m-%dT23:59:59")
 
     members = list(cfg.get("members") or [])
     member_by_id = {str(m["id"]): m for m in members}
@@ -717,8 +719,8 @@ def build_wall_dashboard_snapshot(
     default_member = members[0] if members else {"id": "gezin", "name": "Gezin", "color": "#38BDF8"}
 
     # Start with local custom events inside the 15-day window
-    min_date = (now_dt - timedelta(days=1)).strftime("%Y-%m-%d")
-    max_date = (now_dt + timedelta(days=14)).strftime("%Y-%m-%d")
+    min_date = (anchor - timedelta(days=1)).strftime("%Y-%m-%d")
+    max_date = (anchor + timedelta(days=14)).strftime("%Y-%m-%d")
     events: list[dict[str, Any]] = []
     for ev in cfg.get("custom_events") or []:
         if not isinstance(ev, Mapping):
@@ -867,7 +869,7 @@ def build_wall_dashboard_snapshot(
                                 if not isinstance(c_ev, Mapping):
                                     continue
                                 ev_date, start_t, all_day = _parse_ha_calendar_time(c_ev.get("start"))
-                                _, end_t, _ = _parse_ha_calendar_time(c_ev.get("end"))
+                                end_date, end_t, _ = _parse_ha_calendar_time(c_ev.get("end"))
                                 summary = str(c_ev.get("summary") or "").strip()
                                 if not ev_date or not summary:
                                     continue
@@ -877,6 +879,7 @@ def build_wall_dashboard_snapshot(
                                         "title": summary[:120],
                                         "date": ev_date,
                                         "start_time": start_t,
+                                        "end_exclusive": end_date if all_day and end_date > ev_date else "",
                                         "end_time": end_t,
                                         "all_day": all_day,
                                         "member_id": m_id,
@@ -897,6 +900,7 @@ def build_wall_dashboard_snapshot(
         "contract": "EvaWallDashboardSnapshot/v1",
         "installation_name": installation_name,
         "today": today_str,
+        "calendar_from": calendar_from or today_str,
         "server_time": now_dt.strftime("%H:%M"),
         "config": cfg,
         "events": events,

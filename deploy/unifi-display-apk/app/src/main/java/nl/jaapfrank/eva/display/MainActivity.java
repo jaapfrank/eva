@@ -62,7 +62,7 @@ import java.util.List;
  */
 public final class MainActivity extends Activity {
 
-    private static final String APP_VERSION = "2.3.1";
+    private static final String APP_VERSION = "2.4.0";
     private static final String PREFS_NAME = "eva_unifi_display_prefs";
     private static final String KEY_STAGE_URL = "stage_https_url";
     private static final int REQ_RECORD_AUDIO = 1001;
@@ -76,6 +76,14 @@ public final class MainActivity extends Activity {
     private volatile boolean trustedPage;
     private boolean microphoneGranted;
     private boolean reloadAfterPause;
+    private final WallMicrophone wallMic = new WallMicrophone(this::canUseWallMic);
+
+    private boolean canUseWallMic() {
+        return !destroying && foreground && trustedPage && webView != null && hasMicrophonePermission()
+                && setupOverlay != null && setupOverlay.getVisibility() != View.VISIBLE
+                && DisplayOrigin.matches(getSavedStageUrl(), webView.getUrl())
+                && "/wand".equals(android.net.Uri.parse(webView.getUrl()).getPath());
+    }
     private final RendererRecoveryBudget rendererRecovery = new RendererRecoveryBudget();
     private EvaLanDiscovery discovery;
 
@@ -187,6 +195,7 @@ public final class MainActivity extends Activity {
     private void disposeStageWebView(WebView view) {
         if (view == null) return;
         if (view == webView) {
+            wallMic.close();
             trustedPage = false;
             microphoneGranted = false;
             webView = null;
@@ -244,14 +253,17 @@ public final class MainActivity extends Activity {
             String saved = getSavedStageUrl();
             if (!saved.isEmpty() && webView != null) webView.loadUrl(saved);
         } else if (webView != null && DisplayOrigin.matches(getSavedStageUrl(), webView.getUrl())) {
+            wallMic.connect(webView);
             webView.evaluateJavascript("window.resumeEvaWallAudio && window.resumeEvaWallAudio()", null);
         }
     }
 
     @Override
     protected void onPause() {
+        boolean nativeWall = canUseWallMic();
         foreground = false;
-        if (webView != null && microphoneGranted) {
+        wallMic.close();
+        if (webView != null && (nativeWall || microphoneGranted)) {
             if (trustedPage && DisplayOrigin.matches(getSavedStageUrl(), webView.getUrl())
                     && "/wand".equals(android.net.Uri.parse(webView.getUrl()).getPath())) {
                 webView.evaluateJavascript("window.pauseEvaWallAudio && window.pauseEvaWallAudio()", null);
@@ -420,6 +432,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
                 if (view == webView) {
+                    wallMic.close();
                     trustedPage = false;
                 }
             }
@@ -429,6 +442,7 @@ public final class MainActivity extends Activity {
                 super.onPageFinished(view, url);
                 if (destroying || view != webView) return;
                 trustedPage = DisplayOrigin.matches(getSavedStageUrl(), url);
+                wallMic.connect(view);
                 CookieManager.getInstance().flush();
                 if (url != null && (url.startsWith("https://") || url.startsWith("http://"))) {
                     consecutiveLoadErrors = 0;
@@ -629,6 +643,8 @@ public final class MainActivity extends Activity {
         closeSetupButton.setVisibility(hasSaved ? View.VISIBLE : View.GONE);
         reloadSetupButton.setVisibility(hasSaved ? View.VISIBLE : View.GONE);
 
+        if (canUseWallMic()) webView.evaluateJavascript("window.pauseEvaWallAudio?.()", null);
+        wallMic.close();
         setupOverlay.setVisibility(View.VISIBLE);
         runInteractiveDiscovery();
     }
@@ -638,6 +654,10 @@ public final class MainActivity extends Activity {
             discovery.cancel();
         }
         setupOverlay.setVisibility(View.GONE);
+        if (canUseWallMic()) {
+            wallMic.connect(webView);
+            webView.evaluateJavascript("window.resumeEvaWallAudio?.()", null);
+        }
         enterImmersiveFullscreen();
     }
 
@@ -816,6 +836,9 @@ public final class MainActivity extends Activity {
         public String getAppVersion() {
             return APP_VERSION;
         }
+
+        @JavascriptInterface
+        public boolean hasWallMicrophone() { return true; }
 
         @JavascriptInterface
         public boolean hasMicPermission() {

@@ -862,15 +862,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   let wallSuspended = false, wakeCtx = null, wakeStream = null, wakeNodes = null, wakeSr = null, wallWebSpeechHealthy = false, wakeStarting = false, wakeGeneration = 0, wakeTriggerLock = false;
   let evaBusy = false, evaSpeaking = false, currentSpeechAudio = null, wallLiveSession = null, wallLiveOpening = false, wallLiveLastActivityMs = 0;
   let dismissedPendingVaultAt = '', activePendingVaultKey = '';
-  let wallLiveIdleTimer = null;
+  let wallLiveIdleTimer = null, calendarFrom = '';
   const WALL_LIVE_INITIAL_LISTEN_MS = 20000;
   let captureMode = 'wake'; // 'wake' | 'command'
-  let cmdChunks = [];
-  let cmdSamples = 0;
-  let cmdHeardSpeech = false;
-  let cmdSilenceFrames = 0;
-  let cmdOpenedAtMs = 0;
-  let cmdDeadlineMs = 0;
   let replyHideTimer = null;
   let initialServerBootId = null, autoReloadScheduled = false, proactivePrimed = false;
   const seenProactiveIds = new Set();
@@ -895,7 +889,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (ss && ss.classList.contains('open')) {
       ss.classList.remove('open');
     }
-    if (wallLiveSession || isEmbeddedWall) return;
+    if (wallLiveSession || isEmbeddedWall || window.evaNativeMic) return;
     if (wakeCtx && wakeCtx.state === 'suspended') {
       wakeCtx.resume().catch(() => {});
     } else if (wakeEnabled && !wakeCtx && !wakeStarting) {
@@ -1074,14 +1068,18 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (passive && passiveSnapshotPending) return;
     if (passive) passiveSnapshotPending = true;
     try {
-      const snapQs = activeBoardQuery ? `?bord=${encodeURIComponent(activeBoardQuery)}` : '';
-      const res = await fetch('/internal/v1/appliance/wall-dashboard/snapshot' + snapQs, { credentials: 'same-origin', headers: wakeNodes?.wakeHeaders?.() });
+      const from = calendarFrom, query = new URLSearchParams();
+      if (activeBoardQuery) query.set('bord', activeBoardQuery);
+      if (from) query.set('from', from);
+      const snapQs = query.toString() ? '?' + query : '';
+      const res = await fetch('/internal/v1/appliance/wall-dashboard/snapshot' + snapQs, { credentials: 'same-origin', headers: window.evaNativeMic?.wakeHeaders() || wakeNodes?.wakeHeaders?.() });
       if (res.status === 401) {
         location.replace('/pair?kiosk=1');
         return;
       }
       if (!res.ok) return;
       const data = await res.json();
+      if (from !== calendarFrom) return;
       if (data.server_boot_id) {
         if (!initialServerBootId) initialServerBootId = data.server_boot_id;
         else if (data.server_boot_id !== initialServerBootId && !autoReloadScheduled && wallCanReload()) {
@@ -1103,6 +1101,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         seenProactiveIds.add(a.id); if (a.tier == null || a.tier >= 3 || a.kind === 'doorbell_alert') { showEvaReply(a.text); touchActivity(); }
         if (!evaBusy && !evaSpeaking && !wallLiveSession && !a.wait_until_greeted && (a.tier == null || a.tier >= 3)) speakShortReply(a.text).catch(() => {});
       }
+      window.evaWallPrivate = !!data.guest_mode; if (window.evaWallPrivate) window.evaCloseDocument?.();
       snapshot = data;
       renderAll();
       renderLiveWorkPanel(); if (typeof renderCalmProactiveCards === 'function') renderCalmProactiveCards();
@@ -1242,28 +1241,17 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
     const controls = document.createElement('div');
     controls.className = 'pill-row';
-    [
-      { id: 'day', label: 'Dag' },
-      { id: '3day', label: '3 Dagen' },
-      { id: 'week', label: 'Week' },
-      { id: 'agenda', label: 'Lijst' }
-    ].forEach((v) => {
+    for (const [id,label] of Object.entries({day:'Dag','3day':'3 Dagen',week:'Week',agenda:'Lijst'})) {
       const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'chip' + (view === v.id ? ' active' : '');
-      b.textContent = v.label;
-      b.onclick = () => savePartialConfig({ calendar_view: v.id });
+      b.type = 'button'; b.className = 'chip' + (view === id ? ' active' : '');
+      b.textContent = label; b.onclick = () => savePartialConfig({ calendar_view: id });
       controls.appendChild(b);
-    });
+    }
 
     const addBtn = document.createElement('button');
-    addBtn.type = 'button';
-    addBtn.className = 'btn btn-primary btn-sm';
-    addBtn.textContent = '+ Afspraak';
-    addBtn.onclick = openEventModal;
-    controls.appendChild(addBtn);
-    head.appendChild(controls);
-    card.appendChild(head);
+    addBtn.type = 'button'; addBtn.className = 'btn btn-primary btn-sm';
+    addBtn.textContent = '+ Afspraak'; addBtn.onclick = openEventModal;
+    controls.appendChild(addBtn); head.appendChild(controls); card.appendChild(head);
 
     // Member color filter row (Skylight style)
     const memberRow = document.createElement('div');
@@ -1283,12 +1271,17 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       c.onclick = () => { selectedMemberFilter = m.id; renderAll(); };
       memberRow.appendChild(c);
     });
-    card.appendChild(memberRow);
+    const choose = document.createElement('input'), reset = document.createElement('button');
+    choose.type = 'date'; choose.className = reset.className = 'chip'; choose.setAttribute('aria-label','Ga naar datum');
+    choose.value = snapshot.calendar_from || snapshot.today;
+    choose.onchange = () => { calendarFrom = choose.value; fetchSnapshot(); };
+    reset.textContent = 'Vandaag'; reset.onclick = () => { calendarFrom = ''; fetchSnapshot(); };
+    memberRow.append(choose,reset); card.appendChild(memberRow);
 
     if (view === 'agenda') {
       const list = document.createElement('div');
       list.className = 'check-list';
-      const upcoming = filteredEvents.slice(0, 14);
+      const upcoming = filteredEvents.filter(e => e.date >= choose.value || e.end_exclusive > choose.value);
       if (!upcoming.length) {
         list.innerHTML = '<div class="cal-empty">Nog geen afspraken voor de komende dagen. Tik op "+ Afspraak" of vraag het aan Eva!</div>';
       } else {
@@ -1301,9 +1294,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     const numDays = view === 'day' ? 1 : (view === '3day' ? 3 : 7);
     const grid = document.createElement('div');
     grid.className = `cal-grid days-${numDays}`;
-    const todayDt = new Date();
-    todayDt.setHours(12, 0, 0, 0);
-    const todayIso = formatIsoDate(todayDt);
+    const todayDt = new Date(choose.value + 'T12:00:00'), todayIso = snapshot.today;
 
     for (let i = 0; i < numDays; i++) {
       const d = new Date(todayDt.getTime() + i * 86400000);
@@ -1312,7 +1303,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       col.className = 'cal-day' + (iso === todayIso ? ' today' : '');
       const dow = d.toLocaleDateString('nl-NL', { weekday: 'short' });
       col.innerHTML = `<div class="cal-day-head"><span class="cal-dow">${escapeHtml(dow)}</span><span class="cal-num">${d.getDate()}</span></div>`;
-      const dayEvents = filteredEvents.filter((e) => e.date === iso);
+      const dayEvents = filteredEvents.filter((e) => e.date === iso || (e.date < iso && iso < e.end_exclusive));
       if (!dayEvents.length) {
         const empty = document.createElement('div');
         empty.className = 'cal-empty';
@@ -1330,9 +1321,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     const el = document.createElement('div');
     el.className = 'cal-event';
     el.style.borderLeftColor = ev.color || '#38BDF8';
-    const timeStr = ev.all_day ? 'Hele dag' : [ev.start_time, ev.end_time].filter(Boolean).join('–');
-    const metaParts = [];
-    if (showDate) metaParts.push(ev.date);
+    const timeStr = ev.all_day ? 'Hele dag' : [ev.start_time, ev.end_time].filter(Boolean).join('–'), metaParts = [];
+    if (showDate) metaParts.push(window.evaCalendarSpan(ev));
     if (timeStr) metaParts.push(timeStr);
     if (ev.member_name) metaParts.push(ev.member_name);
     el.innerHTML = `<div class="cal-event-title">${escapeHtml(ev.title)}</div><div class="cal-event-meta">${escapeHtml(metaParts.join(' · '))}</div>`;
@@ -1529,13 +1519,13 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   async function savePartialConfig(patch) {
     const board = activeBoardQuery || (snapshot && snapshot.active_board) || 'gezin';
     const res = await fetch('/internal/v1/appliance/wall-dashboard/config', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ board }, patch)) });
-    if (res.ok) { const d = await res.json(); if (d.snapshot) { snapshot = d.snapshot; renderAll(); } }
+    if (res.ok) { if (calendarFrom) return fetchSnapshot(); const d = await res.json(); if (d.snapshot) { snapshot = d.snapshot; renderAll(); } }
   }
 
   async function mutateEvent(payload) {
     const board = activeBoardQuery || (snapshot && snapshot.active_board) || 'gezin';
     const res = await fetch('/internal/v1/appliance/wall-dashboard/events', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ board }, payload)) });
-    if (res.ok) { const d = await res.json(); if (d.snapshot) { snapshot = d.snapshot; renderAll(); } }
+    if (res.ok) { if (calendarFrom) return fetchSnapshot(); const d = await res.json(); if (d.snapshot) { snapshot = d.snapshot; renderAll(); } }
   }
 
   /* Customizer Drawer */
@@ -1665,10 +1655,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     });
   }
 
-  /* Event Modal */
   function openEventModal() {
     $('evt-title').value = '';
-    $('evt-date').value = snapshot?.today || formatIsoDate(new Date());
+    $('evt-date').value = snapshot?.calendar_from || snapshot?.today || formatIsoDate(new Date());
     $('evt-start').value = '';
     $('evt-end').value = '';
     $('evt-note').value = '';
@@ -1683,7 +1672,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     $('event-modal').classList.add('open');
   }
 
-  /* Always-on "Hey Eva" Wake-Word & Voice Turn */
   function showEvaReply(text) {
     const banner = $('eva-reply-banner');
     $('eva-reply-text').textContent = text;
@@ -1874,7 +1862,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   function stopWallLiveCall(statusText, opts) {
     if (wallLiveIdleTimer) { clearInterval(wallLiveIdleTimer); wallLiveIdleTimer = null; }
     const sess = wallLiveSession;
-    window.evaCancelClosure?.(sess); wallLiveSession = null;
+    window.evaNativeMic?.finish(); window.evaCancelClosure?.(sess); wallLiveSession = null;
     evaSpeaking = false;
     $('eva-orb-btn').classList.remove('active');
     if (sess) {
@@ -1914,7 +1902,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (typeof isEmbeddedWall !== 'undefined' && isEmbeddedWall) { if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.requestToggle(); return; }
     if (wallLiveOpening || (typeof wallSuspended !== 'undefined' && wallSuspended)) return;
     if (wallLiveSession) { stopWallLiveCall(); return; }
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (!window.evaNativeMic && (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)) {
       showEvaReply('Microfoon is alleen beschikbaar via HTTPS (:8766) of de UniFi Display APK.'); return;
     }
     if (typeof RTCPeerConnection !== 'function') {
@@ -1924,7 +1912,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (currentSpeechAudio) { try { currentSpeechAudio.pause(); } catch (_e) {} currentSpeechAudio = null; }
     const sourceTrack = typeof wakeStream !== 'undefined' && wakeStream?.getAudioTracks()[0];
     const sharedWake = Boolean(sourceTrack && sourceTrack.readyState === 'live' && wakeNodes);
-    if (!wakeTail && !initialPrompt && window.createEvaWakeTail) {
+    if (!window.evaNativeMic && !wakeTail && !initialPrompt && window.createEvaWakeTail) {
       wakeTail = (!wokenByVoice && sharedWake && window.takeEvaTap?.()) || window.createEvaWakeTail();
     }
     const displayCall = Boolean(window.EvaDisplayNative) || /EvaUnifiDisplay/i.test(navigator.userAgent || '');
@@ -1933,19 +1921,22 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       wakeSr = null;
       wallWebSpeechHealthy = false;
     }
-    if (sharedWake) wakeGeneration++;
+    if (sharedWake || window.evaNativeMic) wakeGeneration++;
     else stopWakeWordSentinel();
     $('eva-orb-btn').classList.add('active');
     $('eva-voice-status').textContent = '🟢 Verbinden met Eva…';
-    if (wakeTail) $('eva-voice-status').textContent = '🎙️ Ik luister…';
+    if (wakeTail || window.evaNativeMic) $('eva-voice-status').textContent = '🎙️ Ik luister…';
     else if (wokenByVoice) playWakeChime('wake');
 
     // A second wake or tap must not take over while the first microphone request is pending.
     wallLiveOpening = true;
     const openingGeneration = typeof wakeGeneration === 'number' ? wakeGeneration : null;
-    let stream;
+    let stream, nativeInput;
     try {
-      if (sharedWake) {
+      if (window.evaNativeMic) {
+        nativeInput = window.evaNativeMic.open(() => stopWallLiveCall('De microfoon reageert niet. Ik verbind opnieuw.'), wokenByVoice ? wallClientId : null);
+        stream = nativeInput.stream;
+      } else if (sharedWake) {
         const uplink = sourceTrack.clone();
         uplink.enabled = !wakeTail;
         stream = new MediaStream([uplink]);
@@ -1991,11 +1982,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     };
     if (window.createEvaLiveSpeakerMonitor) {
       sess.speakerMon = window.createEvaLiveSpeakerMonitor(sharedWake ? wakeStream : stream, {
-        sharedFrames: displayCall && sharedWake, wallMonitor: true, onPreviewReady: () => sess.pc?.evaPreviewReady?.(),
+        sharedFrames: displayCall && sharedWake || !!nativeInput, wallMonitor: true, onPreviewReady: () => sess.pc?.evaPreviewReady?.(),
         bufferingOpening: () => Boolean(sess.postWakeCap && !sess.sawUserTurn && !sess.userSpeaking),
         hasPcmConsumer: () => !sharedWake && Boolean(sess.postWakeCap),
         onPcm16Chunk: (frame, rms) => sess.postWakeCap?.push(frame, rms),
-        ctx: sharedWake ? wakeCtx : null, clientId: wallClientId, cloneTrack: !sharedWake, isPaused: () => wallLiveSession !== sess || (evaSpeaking && !(displayCall && sess.userSpeaking)) || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
+        ctx: sharedWake ? wakeCtx : nativeInput?.ctx, clientId: wallClientId, cloneTrack: !sharedWake && !nativeInput, isPaused: () => wallLiveSession !== sess || (evaSpeaking && !(displayCall && sess.userSpeaking)) || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
         speakerTurn: () => dc.evaDirect && sess.sessionId && sess.voiceInputId ? sess.sessionId+':'+sess.voiceInputId : undefined, onChecking() { this.onMatch({status:'checking'}); },
         onUnverified() { this.onMatch({status:'unverified'}); },
         onCheckError() { this.onUnverified(); },
@@ -2079,6 +2070,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       sess.initialSent = true;
       clearTimeout(sess.connectTimer);
       sess.connected = true;
+      nativeInput?.start(sess.speakerMon);
       touchWallLiveActivity();
       if (sess.postWakeCap) {
         $('eva-voice-status').textContent = '🎙️ Ik luister…';
@@ -2510,7 +2502,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
   async function startWakeWordSentinel() {
     if (wallSuspended || wakeCtx || wakeStarting || wallLiveOpening || wallLiveSession || !wakeEnabled) return;
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (window.evaNativeMic) return window.evaNativeMic.arm(() => handleWallWakeTrigger(''), ok => {
+      $('eva-orb-btn').classList.toggle('listening', ok);
+      $('wake-toggle-btn').classList.toggle('on', ok);
+      $('eva-voice-status').textContent = ok ? '👂 “Hé Eva” luistert via Android' : 'Microfoon niet beschikbaar. Ik probeer opnieuw.';
+    });
+    if (!window.evaNativeMic && (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)) {
       $('eva-voice-status').textContent = 'Microfoon vereist HTTPS (:8766) of de UniFi Display APK';
       return;
     }
@@ -2606,6 +2603,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   function stopWakeWordSentinel() {
+    window.evaNativeMic?.stop();
     if (wakeSr) {
       try { wakeSr.onend = null; wakeSr.stop(); } catch (_e) {}
       wakeSr = null;
@@ -2654,6 +2652,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     });
   }
   window.pauseEvaWallAudio = () => {
+    window.evaCloseDocument?.();
     wallSuspended = true;
     window.takeEvaTap?.()?.abort();
     if (wallLiveSession) stopWallLiveCall(null, { useKeepalive: true });

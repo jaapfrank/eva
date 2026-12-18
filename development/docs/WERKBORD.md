@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Controleer #353 fysiek met een vervolgopdracht en onderbreking. Verifieer dat het scherm gedurende de hele sessie één spraakverbinding behoudt en dat Android WebView blijft draaien. Meet de tijd tot het eerste geluid van een kernantwoord apart.
+Volgende stap: 18 december · #72, #131, #209, #340 en #353. Controleer de nieuwe scherm- en agendaversie in WSL. De getekende APK wacht op de fysieke UniFi-update. Controleer daarna hoorbare vervolgvragen, persoonswisseling, behoud van de koppeling en echte schermweergave.
 
 ## Voortgang
 

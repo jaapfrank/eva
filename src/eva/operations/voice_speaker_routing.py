@@ -140,6 +140,19 @@ def record_live_speaker_match(
     return True
 
 
+def wall_monitor_result(service, match, bound):
+    """Report only a fixed status and disclose the speaker only after the guest check."""
+    if match.get("status") == "household_voice_candidate" and service._stage_guest(
+            {"channel": "Wandscherm", "speaker_match": match}):
+        match = {"status": "unknown_voice"}
+    if bound:
+        status = match.get("status")
+        code = status if status in ("household_voice_candidate", "unknown_voice", "no_speech", "superseded") else "unavailable"
+        print(f"Eva wall speaker check result={code}", flush=True)
+    keys = ("status", "member_id", "display_name", "similarity_pct")
+    return {"ok": True, "match": {k: match[k] for k in keys if k in match}}
+
+
 def clear_live_speaker_match(service: Any, *, session_id: str | None = None) -> None:
     """Clear live speaker identity on call end so the next speaker never inherits previous rights."""
     with _SPEAKER_STATE_LOCK:
@@ -598,6 +611,18 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
             if gated and audience == "guest" and _private_replay(service, sid, heard):
                 result = Superseded()
                 return
+            visual = bool(getattr(call, "speaker_turn", None) and
+                          getattr(call.extensions.get("core_turns"), "server_audio", False) and
+                          getattr(call, "show_on_wall", False))
+            if visual:
+                from eva.operations.display_speech import screen_prompt, wall_reply
+                if audience == "guest":
+                    result = "Ik herkende je stem bij deze vraag niet. Wil je de vraag nog eens stellen?"
+                    return
+                prompt = screen_prompt(prompt, heard)
+                if len(prompt.encode()) > 4096:
+                    result = too_long
+                    return
             reply, error = deliver_once(service, call, prompt, audience, member, heard, deadline,
                                         verify, run_deduped_voice_core_turn)
             if isinstance(reply, Superseded):
@@ -609,6 +634,8 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                 result = "Ik kan het antwoord hier niet meer veilig delen. Controleer de uitkomst privé."
             else:
                 result = str(reply or "").strip() or unconfirmed_reply_message(error)
+                if visual and reply and not error:
+                    result = wall_reply(result)
         except Exception:
             result = "Ik kan de uitkomst niet bevestigen. Controleer eerst of het gelukt is."
         finally:

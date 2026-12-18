@@ -18,7 +18,7 @@ _MAX_BODY = 4 * ((_MAX_PCM_BYTES + 2) // 3) + 256
 def notice_local_wake(request: Request) -> None:
     """One bounded diagnostic per app boot, after pairing. Never used for access."""
     mode = request.headers.get("x-eva-wall-wake")
-    if mode not in ("capture-default", "capture-silent", "capture-default-worklet", "capture-silent-worklet"):
+    if mode not in ("android-audiorecord", "capture-default", "capture-silent", "capture-default-worklet", "capture-silent-worklet"):
         return
     if "EvaUnifiDisplay/" not in request.headers.get("user-agent", ""):
         return

@@ -162,8 +162,9 @@ def test_paired_snapshot_reports_local_detector_once_without_client_data(display
     report = capsys.readouterr().out
     assert report.count(marker) == 1
     assert "example-private" not in report
-    for mode in ("example-private", "capture-silent-worklet", "capture-silent-worklet"):
+    for mode in ("example-private", "capture-silent-worklet", "capture-silent-worklet", "android-audiorecord"):
         assert client.get(path, headers={**agent, "X-Eva-Wall-Wake": mode}).status_code == 200
     report = capsys.readouterr().out
+    assert report.count("Eva UniFi local wake android-audiorecord ready with input") == 1
     assert report.count("Eva UniFi local wake capture-silent-worklet ready with input") == 1
     assert "example-private" not in report

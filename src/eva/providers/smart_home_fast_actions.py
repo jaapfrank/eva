@@ -20,7 +20,8 @@ from eva.application.cancellation import WorkInterrupted
 from eva.providers.home_effects import verify_changes
 from eva.providers import house_lights, learned_controls
 from eva.adapters.connectors.home_assistant_family_calendar import (
-    calendar_dates, calendar_sort_key, configured_family_calendar_entity, read_calendar_batch, read_family_calendar,
+    CalendarScopeRequired, calendar_dates, calendar_sort_key, configured_family_calendar_entity,
+    read_calendar_batch, read_family_calendar,
 )
 from eva.adapters.connectors.home_assistant_rooms import (
     ROOM_STOP_WORDS as _STOP_WORDS,
@@ -58,7 +59,11 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
             },
             "target": {"type": ["string", "null"], "maxLength": 120},
             "calendar_date": {"type": ["string", "null"], "maxLength": 21,
-                              "description": "YYYY-MM-DD. For read_calendars: YYYY-MM-DD/YYYY-MM-DD, 1–31 days inclusive."},
+                              "description": "YYYY-MM-DD or inclusive YYYY-MM-DD/YYYY-MM-DD for read_calendars. "
+                                             "One named calendar: up to 731 days within 31 days back and 5 years ahead. "
+                                             "All calendars: 1–31 days within 31 days of today."},
+            "calendar_query": {"type": ["string", "null"], "maxLength": 80,
+                               "description": "Optional literal title substring for read_calendars with one target."},
             "calendar_limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 15},
             "domain": {"type": ["string", "null"], "maxLength": 32},
             "state": {"type": ["string", "null"], "enum": ["on", "off", "toggle", None]},
@@ -228,6 +233,11 @@ class SmartHomeFastActions:
             return False
         return hashlib.sha256(principal_id.encode("utf-8")).hexdigest() in self._ha.effect_principal_sha256_allowlist
 
+    def _private_calendar_owner(self, turn: Any) -> bool:
+        return (getattr(turn.audience, "kind", None) == "private_person"
+                and not str(getattr(turn, "conversation_id", "")).startswith("household:guest:")
+                and self._principal_in_allowlist(turn))
+
     def _is_authorized(self, turn: Any, *, write_effect: bool = False) -> bool:
         if self._ha is None or not self._ha.endpoint_url or not self._ha.credential:
             return False
@@ -294,15 +304,16 @@ class SmartHomeFastActions:
     def conversation_instructions(self, turn: Any, available_names: tuple[str, ...]) -> tuple[str, ...]:
         if SMART_HOME_LIVE.name not in available_names or not self.available_for(turn):
             return ()
-        is_verified_owner = (
-            getattr(turn.audience, "kind", None) == "private_person"
-            and self._principal_in_allowlist(turn)
-        )
+        is_verified_owner = self._private_calendar_owner(turn)
         cal_guidance = (
             "De privé-eigenaar voor deze sessie is al door het systeem geverifieerd en gemachtigd. "
             "Gebruik read_calendars direct om alle gekoppelde Home Assistant-agenda's (persoonlijk, gezin, afval) "
             "te lezen (target voor één agenda). Geef voor een periode calendar_date=YYYY-MM-DD/YYYY-MM-DD "
             "in lokale tijd, inclusief beide dagen. Gebruik voor een kalenderweek maandag t/m zondag. "
+            "Voor een ver vooruitliggende datum of meer dan 31 dagen kies je één target, tot 731 dagen "
+            "per keer en vijf jaar vooruit. Gebruik target=family_calendar voor de ingestelde gezinsagenda. "
+            "Kies bij een gericht onderwerp eventueel calendar_query als letterlijk deel van een titel. "
+            "Een lege zoekuitkomst sluit anders genoemde afspraken niet uit. "
             "Bij truncated=true is de lijst onvolledig. Kies zo nodig kleinere periodes zonder dubbel te tellen. "
             "Dus weiger NOOIT om een stemherkenningslabel of profielnaam wanneer deze tool beschikbaar is. "
             if is_verified_owner
@@ -422,6 +433,8 @@ class SmartHomeFastActions:
         if op not in {"read_local_fact", "read_climate", "set_climate", "read_status", "read_presence", "read_family_calendar",
                       "read_calendars", "control_lights", "activate_scene", "control_media", "list_or_toggle_automation"}:
             raise ConversationActionInputRejected(("operation",))
+        if args.get("calendar_query") is not None and op != "read_calendars":
+            raise ConversationActionInputRejected(("calendar_query",))
         if op == "control_media" and (
             args.get("media_action") not in {"play", "pause", "stop", "turn_on", "turn_off", "volume_set"}
             or (args.get("volume_pct") is not None) != (args.get("media_action") == "volume_set")
@@ -432,9 +445,7 @@ class SmartHomeFastActions:
             getattr(turn.audience, "kind", None) != "private_person" or not self._principal_in_allowlist(turn)
         ):
             raise ConversationConflict("Presence requires private household authority")
-        if op == "read_calendars" and (
-            getattr(turn.audience, "kind", None) != "private_person" or not self._principal_in_allowlist(turn)
-        ):
+        if op == "read_calendars" and not self._private_calendar_owner(turn):
             raise ConversationConflict("Reading all Home Assistant calendars requires verified owner/private household authority")
         if op == "read_presence" and any(value is not None for key, value in args.items() if key != "operation"):
             raise ConversationActionInputRejected(("operation",), prompt="Presence only supports aggregate household status.")
@@ -564,10 +575,10 @@ class SmartHomeFastActions:
         return ConversationActionReceipt(call, fam_out)
 
     def _read_owner_calendars(self, turn: Any, call: Any, args: dict[str, Any]) -> ConversationActionReceipt:
-        if getattr(turn.audience, "kind", None) != "private_person" or not self._principal_in_allowlist(turn):
+        if not self._private_calendar_owner(turn):
             raise ConversationConflict("Reading all Home Assistant calendars requires verified owner/private household authority")
         if any(value is not None for key, value in args.items()
-               if key not in {"operation", "calendar_date", "calendar_limit", "target"}):
+               if key not in {"operation", "calendar_date", "calendar_limit", "calendar_query", "target"}):
             raise ConversationActionInputRejected(("operation", "calendar_date", "calendar_limit", "target"))
         limit, raw_target = args.get("calendar_limit"), args.get("target")
         if (limit is not None and (type(limit) is not int or not 1 <= limit <= 15)
@@ -575,10 +586,25 @@ class SmartHomeFastActions:
             raise ConversationActionInputRejected(("calendar_date", "calendar_limit", "target"))
         zone = ZoneInfo(os.environ.get("EVA_CONVERSATION_TIMEZONE", "UTC"))
         now = datetime.fromisoformat(turn.occurred_at.replace("Z", "+00:00")).astimezone(zone)
+        raw_needle, _ = _normalize_tokens(raw_target)
+        query = args.get("calendar_query")
+        if query is not None and (not isinstance(query, str) or not query.strip() or len(query) > 80):
+            raise ConversationActionInputRejected(("calendar_query",))
         try:
-            local_day, last_day = calendar_dates(args.get("calendar_date"), now.date())
+            local_day, last_day = calendar_dates(args.get("calendar_date"), now.date(),
+                                                 targeted_owner=bool(raw_needle))
+            if query and not raw_needle:
+                raise CalendarScopeRequired()
+        except CalendarScopeRequired:
+            raise ConversationActionInputRejected(("target",), prompt=(
+                "Behoud de gevraagde periode. Kies één agenda als target en probeer opnieuw. "
+                "Gebruik family_calendar voor de ingestelde gezinsagenda. Vraag alleen bij twijfel welke agenda."
+            )) from None
         except ValueError:
-            raise ConversationActionInputRejected(("calendar_date",)) from None
+            raise ConversationActionInputRejected(("calendar_date",), prompt=(
+                "Controleer de datums en de volgorde. Splits lange periodes in maximaal 731 dagen per agenda. "
+                "Zoeken kan tot 31 dagen terug en vijf jaar vooruit."
+            )) from None
         period = ({"start_date": local_day.isoformat(), "end_date": last_day.isoformat(), "timezone": zone.key}
                   if local_day and last_day else {"local_date": local_day.isoformat()} if local_day else {})
         raw_cals = self._ha_request("GET", "/api/calendars")
@@ -597,10 +623,13 @@ class SmartHomeFastActions:
                 continue
             cname = _sanitize_source_label(str(row.get("name") or ""), eid)
             valid_cals.append((eid, cname))
-        raw_needle, _ = _normalize_tokens(raw_target)
         selected = valid_cals
         if raw_needle:
-            selected = _match_calendar_scope(valid_cals, raw_needle)
+            if raw_needle == "family_calendar":
+                family = configured_family_calendar_entity()
+                selected = [entry for entry in valid_cals if entry[0] == family]
+            else:
+                selected = _match_calendar_scope(valid_cals, raw_needle)
             if len(selected) != 1:
                 return ConversationActionReceipt(call, {
                     "status": "target_not_found",
@@ -628,7 +657,8 @@ class SmartHomeFastActions:
         any_truncated = False
         def read(eid: str):
             return read_family_calendar(request, entity_id=eid, now=now, local_day=local_day,
-                                        local_end_day=last_day, limit=eff_limit, overview=True)
+                                        local_end_day=last_day, limit=eff_limit, overview=True,
+                                        targeted_owner=bool(raw_needle), query=query or "")
         for cname, res in read_calendar_batch(selected[:12], read):
             any_truncated = any_truncated or bool(res.get("truncated"))
             if res.get("ok"):

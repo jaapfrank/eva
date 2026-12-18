@@ -1076,6 +1076,7 @@ class CodexVoiceCall:
     _check_live: Callable[[], None] = field(repr=False)
     extensions: dict = field(default_factory=dict, repr=False, compare=False)
     speaker_turn: str | None = field(default=None, repr=False, compare=False)
+    show_on_wall: bool = field(default=False, repr=False, compare=False)
     def check_live(self) -> None:
         self._check_live()
 

@@ -2446,7 +2446,17 @@ def create_appliance_wizard_app(
         _require_session(request)
         notice_local_wake(request)
         bord = request.query_params.get("bord")
-        return await _acall(service.wall_dashboard_snapshot, **({"board_slug": bord} if bord else {}))
+        args = {"board_slug": bord} if bord else {}
+        if day := request.query_params.get("from"):
+            from datetime import date
+            try:
+                anchor = date.fromisoformat(day)
+                if anchor.isoformat() != day or abs((anchor - date.today()).days) > 1830:
+                    raise ValueError
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Ongeldige agendadatum") from None
+            args["calendar_from"] = day
+        return await _acall(service.wall_dashboard_snapshot, **args)
 
     @app.get("/internal/v1/appliance/wall-dashboard/live-data")
     async def get_wall_dashboard_live_data(request: Request) -> JSONResponse:

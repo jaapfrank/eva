@@ -47,6 +47,13 @@ def human_rejection(
             return "Ik kreeg de volgende zoekopdracht niet goed verwerkt. Welke eerdere taak zoek je?"
         return "De zoekopdracht is nog niet gestart. Welke eerdere taak zoek je?"
     if call.name in {_HOME, "read_home_assistant_inventory", "home_assistant_request"}:
+        if call.name == _HOME and call.arguments.get("operation") == "read_calendars":
+            if invalid == {"target"}:
+                return "Ik kan dit per agenda nakijken. Welke agenda bedoel je?"
+            if invalid == {"calendar_query"}:
+                return "Op welke woorden uit de titel van de afspraak kan ik zoeken?"
+            if invalid == {"calendar_date"}:
+                return "Ik kon die periode niet uitlezen. Ik kan tot 31 dagen terug en vijf jaar vooruit kijken."
         if prior is not None and prior.call.name == _HOME:
             status = prior.output.get("status")
             if status == "effect_unconfirmed":

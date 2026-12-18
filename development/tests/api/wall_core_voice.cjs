@@ -7,7 +7,7 @@ const src = fs.readFileSync(path.resolve(__dirname,
   '../../../src/eva/adapters/api/dashboard_static/eva-voice.js'), 'utf8');
 
 function fixture(answer='Gelukt.',hold=false,opts={}) {
-  const acks=[], scripts=[], gate={};
+  const acks=[], scripts=[], gate={}, card=opts.card;
   const ui=[], jobs=[], players=[], streams=[], peers=[];
   const captures=[], fragments=[], preview=opts.preview, hint=opts.hint;
   const stream=()=>({getAudioTracks:()=>[{kind:'audio'}]});
@@ -38,8 +38,12 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   }
   let contexts=0;
   const window=opts.native?{EvaDisplayNative:{}}:{};
+  if (opts.document) {
+    window.addEventListener=window.removeEventListener=()=>{};
+    window.evaWallPrivate=opts.shield;
+  }
   if (opts.hash) window.crypto={subtle:{digest:async(_,bytes)=>require('node:crypto').createHash('sha256').update(bytes).digest()}};
-  vm.runInNewContext(src,{window, AudioContext, AbortController, setTimeout:opts.schedule||setTimeout, clearTimeout, TextEncoder,
+  vm.runInNewContext(src,{window, document:opts.document, AudioContext, AbortController, setTimeout:opts.schedule||setTimeout, clearTimeout, TextEncoder,
     RTCPeerConnection:Peer, MediaStream:class {},
     Audio:class {
       async play(){
@@ -72,7 +76,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
       }
       jobs.push(req);
       const text=Array.isArray(answer)?answer[jobs.length-1]:answer;
-      return {ok:text!==null,json:async()=>({turn_id:jobs.at(-1).turn_id,text})};
+      return {ok:text!==null,json:async()=>({turn_id:jobs.at(-1).turn_id,text,screen_text:card})};
     }});
   window.evaNegotiateWebrtcOffer=async(_,cfg)=>opts.stall&&cfg.tail?new Promise(()=>{}):{ok:true,data:{session_id:'reader',media:'render'}};
   window.evaStopRealtimeSession=()=>{};
@@ -770,4 +774,34 @@ test('an interruption closes the remote stream until a new assistant turn',async
   assert.equal(f.gate.value,0);
   assert.equal(f.jobs.length,0);
   f.pc.evaCloseCore();
+});
+
+test('explicit display uses the actual text before the matching caption and voice, even without provider delegation',async()=>{
+  for (const mode of ['show','deny','guest','hidden']) {
+    const sheets=[];
+    const document={hidden:mode==='hidden',body:{appendChild:s=>sheets.push(s)},
+      addEventListener(){},removeEventListener(){},createElement:()=>({
+        style:{},clientHeight:100,getClientRects:()=>[1],setAttribute(){},appendChild(){},
+        append(h,b){this.header=h;this.content=b;},remove(){sheets.pop();}
+      })};
+    const card='One\n<img src=x>', text='Dit is je overzicht.';
+    const f=fixture(text,false,{direct:true,native:true,offload:true,document,card,shield:mode==='guest'});
+    const transcript=mode==='deny'?'Laat dat niet op het scherm zien.':'Wil je dat op het wands cherm laten zien?';
+    const turn={id:'u',role:'user',transcript};
+    f.send({type:'turn.created',turn});
+    f.send({type:'turn.done',turn});
+    await tick();
+    if(mode==='show'){
+      assert.equal(f.jobs[0].show_on_wall,true);
+      assert.equal(sheets[0].header.textContent,text);
+      assert.equal(sheets[0].content.textContent,card);
+      assert.deepEqual(f.scripts,[text]);
+      f.send({type:'turn.created',turn:{...turn,id:'next'}});
+      assert.equal(sheets.length,0);
+    } else {
+      assert.equal(sheets.length,0);
+      assert.equal(f.scripts.length,0);
+    }
+    f.pc.evaCloseCore();
+  }
 });

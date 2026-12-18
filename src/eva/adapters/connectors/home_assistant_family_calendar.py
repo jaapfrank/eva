@@ -70,7 +70,22 @@ def _eligible_calendar_events(
             yield start, end, all_day, row
 
 
-def calendar_dates(label: object, today: date) -> tuple[date | None, date | None]:
+class CalendarScopeRequired(ValueError):
+    """The dates are valid for one selected calendar, but not a broad read."""
+
+
+def _check_window(first: date, last: date, today: date, *, targeted_owner: bool) -> None:
+    if type(first) is not date or type(last) is not date:
+        raise ValueError("Invalid calendar dates")
+    span = (last - first).days
+    if (not 0 <= span < 731 or (first - today).days < -31 or last == date.max
+            or (last.year, last.month, last.day) > (today.year + 5, today.month, today.day)):
+        raise ValueError("Calendar interval outside the bounded selection")
+    if not targeted_owner and (span >= 31 or (last - today).days > 31):
+        raise CalendarScopeRequired("Select one calendar for an extended window")
+
+
+def calendar_dates(label: object, today: date, *, targeted_owner: bool = False) -> tuple[date | None, date | None]:
     """Parse an optional day or inclusive local interval before any provider I/O."""
     if label is None:
         return None, None
@@ -80,9 +95,7 @@ def calendar_dates(label: object, today: date) -> tuple[date | None, date | None
     start, _, end = label.partition("/")
     first = date.fromisoformat(start)
     last = date.fromisoformat(end) if end else first
-    if (not 0 <= (last - first).days < 31 or abs((first - today).days) > 31
-            or abs((last - today).days) > 31 or last == date.max):
-        raise ValueError("Calendar interval outside the bounded selection")
+    _check_window(first, last, today, targeted_owner=targeted_owner)
     return first, last if end else None
 
 
@@ -109,6 +122,49 @@ def calendar_sort_key(event: dict[str, Any], zone: tzinfo) -> tuple[datetime, st
     return start.astimezone(UTC), event["summary"]
 
 
+class _PageOverflow(Exception):
+    """The provider exceeded a single response bound."""
+
+
+def _window_events(request, entity_id, zone, lower, cutoff, *, day_window, targeted_owner, query):
+    """Split only dense, long single-source reads. Never count an overlapping event twice."""
+    from eva.application.cancellation import check_cancellation
+
+    pending = [(lower, cutoff)]
+    requests = 0
+    while pending:
+        check_cancellation()
+        start, end = pending.pop()
+        requests += 1
+        params = urlencode({"start": start.isoformat(), "end": end.isoformat()})
+        status, raw = request("GET", f"/api/calendars/{entity_id}?{params}", _TIMEOUT_SECONDS)
+        if status != 200:
+            raise OSError("Calendar unavailable")
+        if not isinstance(raw, bytes):
+            raise ValueError("Invalid calendar payload")
+        overflow = len(raw) > _MAX_CALENDAR_RESPONSE_BYTES
+        rows = [] if overflow else json.loads(raw)
+        if not isinstance(rows, list):
+            raise ValueError("Invalid calendar response")
+        if overflow or len(rows) > _MAX_RESULTS_FOR_SORTING:
+            days = (end.date() - start.date()).days
+            # Reserve one read for every pending page. Split at local midnight,
+            # even on a clock-change weekend. The whole operation is one source.
+            if not targeted_owner or days <= 31 or requests + len(pending) + 2 > 12:
+                raise _PageOverflow("calendar_response_limit" if overflow else "calendar_event_limit")
+            midpoint = start + timedelta(days=days // 2)
+            pending.extend(((midpoint, end), (start, midpoint)))
+            continue
+        for item in _eligible_calendar_events(rows, zone, start, end, day_window=day_window):
+            if start != lower and item[0].astimezone(UTC) < start.astimezone(UTC):
+                continue
+            if query:
+                summary = item[3].get("summary")
+                if not isinstance(summary, str) or query not in " ".join(summary.split())[:120].casefold():
+                    continue
+            yield item
+
+
 def read_family_calendar(
     request: Callable[[str, str, float], tuple[int, bytes]],
     *,
@@ -120,6 +176,8 @@ def read_family_calendar(
     include_location: bool = False,
     local_end_day: date | None = None,
     overview: bool = False,
+    targeted_owner: bool = False,
+    query: str = "",
 ) -> dict[str, Any]:
     '''Fetch upcoming events or an inclusive local date window from one authorized source.
 
@@ -134,43 +192,31 @@ def read_family_calendar(
     if (zone is None or now.utcoffset() is None or type(days) is not int or not 1 <= days <= 31
             or type(limit) is not int or not 1 <= limit <= max_limit):
         raise ValueError("Invalid calendar timezone, duration or result limit")
-    if local_end_day is not None and (type(local_day) is not date or type(local_end_day) is not date
-            or not 0 <= (local_end_day - local_day).days < 31
-            or abs((local_end_day - now.date()).days) > 31 or local_end_day == date.max):
-        raise ValueError("Calendar end outside the bounded selection")
+    if (targeted_owner and (not overview or include_location)) or (query and not targeted_owner):
+        raise ValueError("Extended searches require a targeted owner overview")
+    if local_day is not None or local_end_day is not None:
+        _check_window(local_day, local_day if local_end_day is None else local_end_day, now.date(),
+                      targeted_owner=targeted_owner)
     if local_day is None:
         lower, cutoff = now, now + timedelta(days=days)
     else:
-        if type(local_day) is not date or abs((local_day - now.date()).days) > 31:
-            raise ValueError("Calendar day is outside the bounded selection")
         lower = datetime.combine(local_day, time.min, tzinfo=zone)
         cutoff = datetime.combine((local_end_day or local_day) + timedelta(days=1), time.min, tzinfo=zone)
-    params = urlencode({"start": lower.isoformat(), "end": cutoff.isoformat()})
     try:
-        status, raw = request("GET", f"/api/calendars/{entity_id}?{params}", _TIMEOUT_SECONDS)
-    except OSError:
-        return _failure("family_calendar_unavailable")
-    if status != 200:
-        return _failure("family_calendar_unavailable")
-    if not isinstance(raw, bytes):
-        return _failure("family_calendar_invalid_response")
-    if len(raw) > _MAX_CALENDAR_RESPONSE_BYTES:
-        if overview:
-            return {**_failure("calendar_response_limit"), "truncated": True}
-        return _failure("family_calendar_invalid_response")
-    try:
-        rows = json.loads(raw)
-        if overview and isinstance(rows, list) and len(rows) > _MAX_RESULTS_FOR_SORTING:
-            return {**_failure("calendar_event_limit"), "truncated": True}
-        if not isinstance(rows, list) or len(rows) > _MAX_RESULTS_FOR_SORTING:
-            raise ValueError("Invalid calendar response")
         # Keep one extra entry only when we need to report truncation. nsmallest
         # consumes the whole iterator, so a malformed late row still fails the read.
         candidates = nsmallest(
             limit + int(overview or local_day is not None),
-            _eligible_calendar_events(rows, zone, lower, cutoff, day_window=local_day is not None),
+            _window_events(request, entity_id, zone, lower, cutoff, day_window=local_day is not None,
+                           targeted_owner=targeted_owner, query=" ".join(query.split()).casefold()),
             key=lambda candidate: candidate[0].astimezone(UTC),
         )
+    except OSError:
+        return _failure("family_calendar_unavailable")
+    except _PageOverflow as exc:
+        if overview:
+            return {**_failure(str(exc)), "truncated": True}
+        return _failure("family_calendar_invalid_response")
     except (ValueError, OverflowError, RecursionError):
         return _failure("family_calendar_invalid_response")
     events: list[dict[str, Any]] = []

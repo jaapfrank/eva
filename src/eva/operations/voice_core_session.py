@@ -126,14 +126,17 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     turns.admit(turn_id)
     if turns.bind_speaker_turn:
         from dataclasses import replace
-        call = replace(call, speaker_turn=f"{call.session_id}:{turn_id}")
+        call = replace(call, speaker_turn=f"{call.session_id}:{turn_id}",
+                       show_on_wall=turns.server_audio and payload.get("show_on_wall") is True)
     context = _CURRENT_CODEX_VOICE_CALL.set(call)
     try:
         reply = service._execute_codex_voice_delegation(words.strip())
         require_live_microphone(service, call)
         if turns.server_audio:
-            from eva.operations.display_speech import authorize
+            from eva.operations.display_speech import WallReply, authorize
             authorize(turns, turn_id, reply)
+            if isinstance(reply, WallReply) and call.show_on_wall:
+                return {"turn_id": turn_id, "text": str(reply), "screen_text": reply.body}
         return {"turn_id": turn_id, "text": reply}
     finally:
         _CURRENT_CODEX_VOICE_CALL.reset(context)

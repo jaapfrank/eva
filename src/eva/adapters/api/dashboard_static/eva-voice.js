@@ -1,5 +1,133 @@
 // Shared browser wake-word AudioWorklet + adaptive noise-floor + 2.5s pre-roll ring buffer (#72).
 (function () {
+  // Only the Android app transfers this private MessagePort to the paired top-level page.
+  // The WebView never opens the mic, processes idle PCM or starts a second recorder.
+  if (window.EvaDisplayNative?.hasWallMicrophone?.() && window.top===window && location.pathname==='/wand') {
+    let port, mode='stop', call, armed, retry, timeout, failures=0, inputReady=false;
+    function send(cmd) { port?.postMessage(cmd); }
+    function change(next) {
+      if (mode===next) return;
+      clearTimeout(retry);
+      inputReady=false; mode=next;
+      send(mode);
+    }
+    function fail() {
+      const current=call;
+      change('stop');
+      if (current) { current.fail(); return; }
+      if (!armed) return;
+      armed.status(false);
+      retry=setTimeout(()=>{ if (armed && !call) change('arm'); },Math.min(15000,1000*2**Math.min(4,failures++)));
+    }
+    window.addEventListener('message',e=>{
+      if (e.data!=='eva-wall-mic-v1' || e.source || e.ports?.length!==1) return;
+      port?.close();
+      port=e.ports[0];
+      port.onmessage=({data})=>{
+        if (typeof data!=='string') return;
+        if (data.startsWith(':')) {
+          send('ack');
+          if (call) {
+            try {
+              const buf=atob(data.slice(1));
+              if (!buf.length || buf.length%640 || buf.length>64000) throw Error();
+              call.push(new Int16Array(Uint8Array.from(buf,x=>x.charCodeAt(0)).buffer));
+            } catch (_) { fail(); }
+          }
+        } else if (data==='ready' && mode==='arm') {
+          failures=0; inputReady=true; armed?.status(true);
+        } else if (data==='wake') {
+          if (mode==='arm' && armed && !call) armed.wake();
+          if (!call) send(mode);
+        } else if (data==='failed') fail();
+      };
+      send(mode);
+    });
+    window.evaNativeMic={
+      wakeHeaders() { return inputReady && mode==='arm' ? {'X-Eva-Wall-Wake':'android-audiorecord'} : {}; },
+      arm(wake,status) {
+        if (call || mode==='arm' || retry && armed) return;
+        armed={wake,status}; change('arm');
+      },
+      stop() {
+        armed=null; clearTimeout(retry); retry=null;
+        if (!call) change('stop');
+      },
+      finish() {
+        clearTimeout(timeout);
+        call?.close(); call=null;
+        this.stop();
+      },
+      open(onError, wakeClient) {
+        const identification=new AbortController();
+        const ctx=new AudioContext({sampleRate:16000});
+        const dest=ctx.createMediaStreamDestination();
+        const queue=[];
+        let live=false, monitor, timer, samples=0, next=0, ended=false, prev=0, hp=0;
+        // A single, continuous RTP sender. Queue only while negotiating, then
+        // run down the pre-roll without replacing tracks or skipping syllables.
+        function pump() {
+          if (!live || ended || !queue.length || timer) return;
+          const delay=next-ctx.currentTime;
+          if (delay>0.10) {
+            timer=setTimeout(()=>{timer=null;pump();},Math.ceil((delay-0.07)*1000));
+            return;
+          }
+          const frame=queue.shift();
+          samples-=frame.length;
+          const buf=ctx.createBuffer(1,frame.length,16000);
+          const chan=buf.getChannelData(0);
+          for (let i=0;i<frame.length;i+=320) {
+            let square=0;
+            for (let j=i;j<i+320;j++) {
+              const s=chan[j]=frame[j]/32768;
+              hp=0.957*(hp+s-prev); prev=s; square+=hp*hp;
+            }
+            monitor?.feed(frame.subarray(i,i+320),Math.sqrt(square/320),0.004);
+          }
+          const node=ctx.createBufferSource();
+          node.buffer=buf;
+          node.connect(dest);
+          node.onended=()=>node.disconnect();
+          const rate=samples>6400 ? 1.18 : samples>2400 ? 1.06 : 1;
+          node.playbackRate.value=rate;
+          next=Math.max(next,ctx.currentTime+0.012);
+          node.start(next);
+          next+=buf.duration/rate;
+          pump();
+        }
+        function deadline() {
+          clearTimeout(timeout);
+          timeout=setTimeout(fail,4000);
+        }
+        call={
+          fail:onError,
+          push(pcm) {
+            deadline();
+            if (wakeClient) {
+              const first=[];
+              for (let i=0;i<pcm.length;i+=320) first.push(pcm.subarray(i,i+320));
+              identifyAfterWake(wakeClient,first,identification.signal);
+              wakeClient=null;
+            }
+            samples+=pcm.length;
+            if (samples>16000*16) return fail();
+            for (let i=0;i<pcm.length;i+=960) queue.push(pcm.subarray(i,i+960));
+            pump();
+          },
+          close() {
+            identification.abort(); ended=true; queue.length=0; clearTimeout(timer);
+            dest.stream.getTracks().forEach(track=>track.stop());
+            ctx.close().catch(()=>{});
+          }
+        };
+        armed=null; change('talk'); deadline();
+        ctx.resume().catch(()=>{if (!ended) fail();});
+        return {stream:dest.stream,ctx,start(mon) {monitor=mon; live=true; pump();}};
+      }
+    };
+  }
+
   // Browser SpeechRecognition can otherwise use a remote service, even before a wake.
   window.createEvaLocalSpeechRecognition = function () {
     const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -1706,6 +1834,52 @@
 // microphone-free reader plays Core results after checking the transcript.
 (function () {
   const clean = s => String(s || '').normalize('NFC').trim().replace(/\s+/gu, ' ');
+  // A requested document is separate from captions. Only a response to this
+  // admitted turn can publish plain text. Never interpret retrieved HTML or links.
+  function showDocument(title, text) {
+    if (window.evaWallPrivate || typeof document==='undefined' || document.hidden || !document.body ||
+        !text?.trim() || text.length>12000) return false;
+    window.evaCloseDocument?.();
+    const sheet=document.createElement('section');
+    sheet.id='eva-wall-document';
+    sheet.setAttribute('aria-label','Opgevraagd bij Eva');
+    sheet.style.cssText='position:fixed;inset:5% 8% 23%;top:5%;left:8%;right:8%;bottom:23%;z-index:9999;display:flex;flex-direction:column;background:var(--card,#132833);background-color:var(--bg,#132833);color:var(--text);border:1px solid var(--accent);border-radius:18px;padding:24px;box-shadow:0 12px 64px #0008;';
+    const heading=document.createElement('header'), close=document.createElement('button');
+    heading.style.cssText='display:flex;align-items:center;justify-content:space-between;font-size:1.3rem;font-weight:bold;gap:12px;padding-bottom:14px';
+    heading.textContent=title;
+    close.className='btn'; close.textContent='Sluit'; heading.appendChild(close);
+    const body=document.createElement('div');
+    body.style.cssText='overflow-y:auto;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;font-size:1.16rem';
+    body.textContent=text;
+    sheet.append(heading,body);
+    document.body.appendChild(sheet);
+    const timer=setTimeout(clear,120000);
+    function clear() {
+      clearTimeout(timer);
+      sheet.remove();
+      window.removeEventListener('pagehide',clear);
+      window.removeEventListener('school:locked',clear);
+      document.removeEventListener('visibilitychange',clear);
+      if (window.evaCloseDocument===clear) window.evaCloseDocument=null;
+    }
+    close.onclick=window.evaCloseDocument=clear;
+    window.addEventListener('pagehide',clear);
+    window.addEventListener('school:locked',clear);
+    document.addEventListener('visibilitychange',clear);
+    if (!body.getClientRects().length || !body.clientHeight) {clear();return false;}
+    return true;
+  }
+  window.evaCalendarSpan = function(ev) {
+    const end=Date.parse(ev.end_exclusive);
+    return end-Date.parse(ev.date)>86400000 ? ev.date+' t/m '+new Date(end-86400000).toISOString().slice(0,10) : ev.date;
+  };
+  function wantsDocument(words) {
+    if (/\b(?:niet|geen|nooit|zonder|stop|verberg|sluit|verwijder|verkeerd|nergens|waarom)\b/i.test(words)) return false;
+    const s=words.toLowerCase().replace(/\s+/g,'');
+    return /(?:laat|laten).{0,180}zien|(?:kunje|wilje).{0,180}tonen|^toon(?:me|mij|de|het)|(?:zet|plaats|open|toon).{0,160}op(?:het|mijn|dit|je|m'n)?(?:wand)?scherm/.test(s)
+      && !/(?:scherm.{0,15}(?:crash|uitval|kapot)|(?:helderheid|volume|uitzetten|donkerder|nietstonen))/.test(s);
+  }
+
   function sameScript(wanted, actual) {
     // Do not discard numbers, negation, signs, separators, or words.
     const normalize = s => clean(s).toLowerCase().replace(/[.!?…]+$/u, '').trim();
@@ -2198,15 +2372,19 @@
             await probe.check;
             if (!active()) return;
           }
+          const visual=offload && !window.evaWallPrivate && wantsDocument(transcript);
           counts.submitted++;
           const res = await fetch('/internal/v1/appliance/living/realtime/turn', {
             method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
             signal:stop.signal,body:JSON.stringify({session_id:data.session_id, turn_token:data.turn_token,
-              turn_id:id,transcript})
+              turn_id:id,transcript,...(visual ? {show_on_wall:true} : {})})
           });
           if (!res.ok || !active()) return;
           const result = await res.json();
           if (!active() || result.turn_id !== id || typeof result.text !== 'string') return;
+          if (result.screen_text && (!visual || !showDocument(result.text,result.screen_text))) {
+            onFailure?.('Het document kon niet worden getoond.'); return;
+          }
           approved=result.text;
           text=clean(approved);
           timing.core_ms=elapsed();
@@ -2470,7 +2648,7 @@
         if (!q || q.id!==m.turn.id || q.words) return;
         clearTimeout(q.timer);
         q.words=words;
-        if (acknowledged===q.id) handoff(q);
+        if (acknowledged===q.id || (offload && wantsDocument(words))) handoff(q);
         else q.timer=setTimeout(()=>handoff(q),4500);
         return;
       }
@@ -2483,13 +2661,14 @@
         draft.early=false;
         draft.id=candidate.start.turn.id;
       } else cancel();
+      window.evaCloseDocument?.();
       inputId=candidate.start.turn.id;
       if (direct) {
         question={id:inputId};
         waitForFinal(question);
         // For a fresh exchange RTP can lead the first transcript event.
         // On interruption wait for a new answer ID before reopening.
-        speak(!interrupted && inputId!==acknowledged);
+        speak(!interrupted && inputId!==acknowledged && !(offload && wantsDocument(candidate.words)));
       }
       event(candidate.start);
       anticipate(inputId,candidate.words);

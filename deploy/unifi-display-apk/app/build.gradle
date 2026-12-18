@@ -1,7 +1,26 @@
 apply plugin: "com.android.application"
 
 def companion = project.hasProperty('evaSideBySide')
+// Source the weights directly from the web detector. Never package the test recording.
+def wakeModel = file('../../../src/eva/adapters/api/dashboard_static/eva-wake-local.bin')
+def wakeFixture = file('../../../native/eva-wake-wall/synthetic-hey-eva.pcm')
+def copyWakeModel = tasks.register('copyWakeModel', Sync) {
+    inputs.file(wakeModel)
+    from wakeModel
+    into layout.buildDirectory.dir('generated/wakeAssets')
+}
+def copyWakeTestData = tasks.register('copyWakeTestData', Sync) {
+    inputs.files(wakeModel, wakeFixture)
+    from wakeModel, wakeFixture
+    into layout.buildDirectory.dir('generated/wakeTests')
+}
+
 android {
+    sourceSets {
+        main.assets.srcDir("$buildDir/generated/wakeAssets")
+        test.resources.srcDir("$buildDir/generated/wakeTests")
+    }
+
     namespace "nl.jaapfrank.eva.display"
     compileSdk 33
 
@@ -11,8 +30,8 @@ android {
         // UC-Display / UC-Display21 runs Android 9.0 (API 28) on arm64-v8a
         minSdk 28
         targetSdk 33
-        versionCode 6
-        versionName "2.3.1"
+        versionCode 7
+        versionName "2.4.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -32,6 +51,9 @@ android {
         unitTests.returnDefaultValues = true
     }
 }
+
+tasks.named("preBuild").configure { dependsOn(copyWakeModel) }
+tasks.matching { it.name.endsWith('UnitTestJavaRes') }.configureEach { dependsOn(copyWakeTestData) }
 
 dependencies {
     testImplementation "junit:junit:4.13.2"

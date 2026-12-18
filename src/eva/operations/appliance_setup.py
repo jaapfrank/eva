@@ -4718,11 +4718,8 @@ class ApplianceSetupService:
         if not accepted and match.get("status") in {"household_voice_candidate", "unknown_voice"}:
             match = {"status": "superseded" if monitor else "unknown_voice"}
         if monitor:
-            if match.get("status") == "household_voice_candidate" and self._stage_guest(
-                    {"channel": "Wandscherm", "speaker_match": match}):
-                match = {"status": "unknown_voice"}
-            keys = ("status", "member_id", "display_name", "similarity_pct")
-            return {"ok": True, "match": {k: match[k] for k in keys if k in match}}
+            from eva.operations.voice_speaker_routing import wall_monitor_result
+            return wall_monitor_result(self, match, bool(payload.get("speaker_turn")))
         return {"ok": True, "match": dict(match), "stage": self.living_stage_snapshot()}
 
     def set_onboarding_wizard_state(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -9124,7 +9121,7 @@ class ApplianceSetupService:
     def wall_as_default_kiosk(self) -> bool:
         return bool(self._wall_dashboard_store().load().get("wall_as_default_kiosk", False))
 
-    def wall_dashboard_snapshot(self, *, board_slug: str | None = None) -> dict[str, Any]:
+    def wall_dashboard_snapshot(self, *, board_slug: str | None = None, calendar_from: str | None = None) -> dict[str, Any]:
         from eva.operations.wall_dashboard import build_wall_dashboard_snapshot, wall_guest
         from eva.operations.wall_light_rooms import room_registry
         from eva.operations.wall_dashboard_boards import WallBoardsRegistry
@@ -9149,8 +9146,8 @@ class ApplianceSetupService:
                     lighting = lambda: room_registry(ha_url, token)
 
         installation_name = str(state["profile"].get("installation_name") or "Eva thuis")
-        snap = build_wall_dashboard_snapshot(lighting_registry=lighting, allow_effects=ha_cfg.get("allow_effects") is True, store=store, loaded_config=loaded_config, family_board=self._integration_hub().get_family_board(), ha_requester=ha_requester, installation_name=installation_name, family_calendar_entity=state["modules"]["smart_home"].get("family_calendar_entity") or "")
-        snap["active_board"] = eff_slug
+        snap = build_wall_dashboard_snapshot(calendar_from=calendar_from, lighting_registry=lighting, allow_effects=ha_cfg.get("allow_effects") is True, store=store, loaded_config=loaded_config, family_board=self._integration_hub().get_family_board(), ha_requester=ha_requester, installation_name=installation_name, family_calendar_entity=state["modules"]["smart_home"].get("family_calendar_entity") or "")
+        snap["guest_mode"], snap["active_board"] = guest_on, eff_slug
         snap["boards"] = boards_list
         snap["server_boot_id"] = self._server_boot_id
         snap["language"] = resolve_language_profile(str(state["profile"].get("language") or "nl-NL")).code

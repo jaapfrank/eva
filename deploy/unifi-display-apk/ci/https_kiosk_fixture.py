@@ -29,7 +29,7 @@ class Fixture(BaseHTTPRequestHandler):
             self.wfile.write(b"<title>Eva fixture paired</title>")
         else:
             self.wfile.write(b"<title>Pairing needed</title>")
-        self.wfile.write(b"<script>fetch('/seen')</script>")
+        self.wfile.write(b"<script>fetch('/seen',{credentials:'same-origin'})</script>")
 
     def log_message(self, _format, *_args):
         pass

@@ -317,3 +317,53 @@ def test_unused_previous_speaker_cannot_authorize_guest_handoff(voice_call, monk
 
     service._execute_codex_voice_delegation = check
     assert submit_voice_turn(service, request)["text"] == "ok"
+
+
+def test_requested_wall_document_requires_current_speaker_and_only_reads_heading(voice_call, monkeypatch):
+    from eva.operations import voice_speaker_routing as routing
+    from eva.operations.voice_core_session import microphone
+
+    service, request, _ = voice_call
+    original, turns = microphone(service._realtime_hub, request)
+    turns.bind_speaker_turn = turns.server_audio = True
+    service.private_pocket_handoff = None
+    service._foreground_work = Mock()
+    service._try_core_conversation_turn = Mock(return_value=("Dit is het plan.\n\n1. Eerst dit\n2. Dan dat", None))
+    who = ["owner"]
+    def execute(text):
+        call = voice.current_codex_voice_call()
+        assert call and call.show_on_wall
+        def prepare(*args, **kwargs):
+            assert kwargs["speaker_turn"] == call.speaker_turn
+            return text, who[0], None
+        return routing.live_codex_reply(service, call, text, prepare, timeout=1)
+    service._execute_codex_voice_delegation = execute
+    first = dict(request, show_on_wall=True, transcript="Laat het plan op het scherm zien")
+    result = submit_voice_turn(service, first)
+    assert result == {"turn_id":"turn_1","text":"Dit is het plan.","screen_text":"1. Eerst dit\n2. Dan dat"}
+    assert "Wandscherm" in service._try_core_conversation_turn.call_args.args[0]
+    who[0] = "guest"
+    assert "screen_text" not in submit_voice_turn(service, dict(first, turn_id="second"))
+    service._try_core_conversation_turn.assert_called_once()
+    who[0] = "owner"
+    service._try_core_conversation_turn.return_value = ("Het staat op het scherm.", None)
+    refusal = submit_voice_turn(service, dict(first, turn_id="third"))
+    assert "screen_text" not in refusal and "staat op" not in refusal["text"]
+
+
+def test_wall_calendar_can_select_a_future_week_and_keeps_real_today(tmp_path):
+    import json
+    from datetime import datetime
+    from eva.operations.wall_dashboard import WallDashboardStore, build_wall_dashboard_snapshot
+    store = WallDashboardStore(tmp_path / "calendar.json")
+    def fetch(method, path, timeout):
+        assert method == "GET"
+        if path == "/api/states":
+            return 200, json.dumps([{"entity_id":"calendar.shared","attributes":{"friendly_name":"Shared"}}]).encode()
+        assert path.startswith("/api/calendars/calendar.shared?") and "2028-04-06" in path
+        return 200, json.dumps([{"summary":"Week away","start":{"date":"2028-04-05"},
+                                "end":{"date":"2028-04-12"}}]).encode()
+    result = build_wall_dashboard_snapshot(store=store, family_board={}, ha_requester=fetch,
+        now_local=datetime(2026,1,1), calendar_from="2028-04-07", family_calendar_entity="calendar.shared")
+    assert result["calendar_from"] == "2028-04-07" and result["today"] == "2026-01-01"
+    assert result["events"][0]["end_exclusive"] == "2028-04-12"
