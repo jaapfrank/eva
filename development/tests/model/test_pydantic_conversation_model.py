@@ -2069,3 +2069,30 @@ def test_wire_reuses_instruction_prefix_after_tool_without_dropping_the_receipt(
     assert inputs[0]["name"] == CALL.name
     assert json.loads(inputs[1]["output"]) == RECEIPT.output
     assert "Herhaal geen voltooide actie." in after["instructions"]
+
+
+@pytest.mark.parametrize("principal,conversation", [
+    ("guest-room-visitor", "other"),
+    ("other", "household:guest:temporary"),
+])
+def test_guest_request_has_only_public_context_and_no_tools(tmp_path, monkeypatch, principal, conversation):
+    from dataclasses import replace
+    from eva.application.conversation import RecentConversationMessage
+
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    (tmp_path / "eva-character-live.json").write_text(json.dumps({
+        "persona_summary": "PrivateMarker", "example_responses": [{"eva": "PrivateMarker"}],
+    }))
+    scripted = ScriptedPydanticConversation((ScriptedPhase.text("Hoi!"),))
+    turn = ConversationTurn.private("tenant", "installation", principal, conversation, "msg", "Dag Eva", NOW)
+    result = _adapter(tmp_path, scripted).generate(
+        turn, replace(_identity(), description="PrivateMarker"), _memory(),
+        (RecentConversationMessage("user", "PrivateMarker", NOW),),
+        self_context=("PrivateMarker",), available_actions=(TOOL.name,),
+    )
+    assert result.text == "Hoi!"
+    request, = scripted.captures
+    assert request.instructions and "gast-/visitegrens" in request.instructions
+    assert "Dag Eva" in str(request.messages)
+    assert "PrivateMarker" not in repr(request)
+    assert not request.offered_tool_names

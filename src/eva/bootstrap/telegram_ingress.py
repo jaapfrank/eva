@@ -50,6 +50,7 @@ from eva.application.telegram_pairing import TelegramPairingResponder
 from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands
 from eva.bootstrap.person_directory_bridge import PersonDirectoryTelegramBridge
 from eva.bootstrap.pocket_device_approval import PocketDeviceApproval
+from eva.bootstrap.telegram_local_context import LocalTelegramContext, PhotoOffer, recent_local
 
 
 def _fit_text(text: str) -> str:
@@ -74,6 +75,7 @@ class InProcessLivingCoreTurnAdapter:
         self._tenant_id = tenant_id
         self._installation_id = installation_id
         self._photo_sender = photo_sender
+        self._local_context = LocalTelegramContext()
 
     def _build_turn(
         self,
@@ -99,7 +101,34 @@ class InProcessLivingCoreTurnAdapter:
             text=message.text or "",
             occurred_at=message.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
             audience=audience,
+            reply_context=message.reply_context,
         )
+
+    def _local_report(self, turn: ConversationTurn, last=None) -> TelegramCoreReply | None:
+        from eva.bootstrap.school_day import private_report
+        from eva.bootstrap.camera_correction import correction
+        report = private_report(self._runtime, turn)
+        topic = "Ik gaf een privéoverzicht over school. De gegevens zijn hier afgeschermd."
+        offers = []
+        if report is None:
+            topic = "Ik reageerde op een naam of correctie bij een camerafoto."
+            pending = last.offer if last is not None else None
+            answer = " ".join(turn.text.casefold().split()).strip(" .!,")
+            if pending and answer in {"nee", "nee bedankt", "liever niet"}:
+                report = "Prima, ik laat het bij de naam op die foto."
+            else:
+                approved = pending if answer in {"ja", "ja graag", "ja doe maar", "ja, doe maar"} else None
+                report = correction(self._runtime, turn, confirmation=approved,
+                                    offer=lambda *args: offers.append(PhotoOffer(*args)))
+            if offers:
+                topic = "Ik vroeg of ik iemand op een camerafoto lokaal als bekende mag leren herkennen."
+        if report is not None:
+            fitted = _fit_text(report)
+            return TelegramCoreReply(turn.conversation_id, turn.message_id, fitted,
+                                     hashlib.sha256(fitted.encode()).hexdigest(), ephemeral=True,
+                                     on_delivered=self._local_context.after_delivery(
+                                         turn, topic, offers[0] if offers else None))
+        return None
 
     def _finish_reply(
         self,
@@ -117,12 +146,11 @@ class InProcessLivingCoreTurnAdapter:
                 claimed = claim_telegram_outbound_photo(turn.message_id)
                 if claimed is not None and claimed.get("image_base64"):
                     raw_img = base64.b64decode(str(claimed["image_base64"]))
-                    self._photo_sender.send_photo_bytes(
-                        message.chat_id,
-                        filename=str(claimed.get("filename") or "camera.jpg"),
-                        raw_bytes=raw_img,
-                        reply_to_message_id=message.message_id,
-                    )
+                    from eva.operations.camera_photo_receipts import outbound_callback
+                    callback = outbound_callback(message.chat_id, raw_img, getattr(self._photo_sender, "bot_id", None))
+                    self._photo_sender.send_photo_bytes(message.chat_id, filename=str(claimed.get("filename") or "camera.jpg"),
+                        raw_bytes=raw_img, reply_to_message_id=message.message_id,
+                        **({"on_receipt": callback} if callback else {}))
             except Exception:
                 pass
         if run_after:
@@ -138,6 +166,7 @@ class InProcessLivingCoreTurnAdapter:
             turn.message_id,
             fitted,
             hashlib.sha256(fitted.encode("utf-8")).hexdigest(),
+            vault_request_id=_verified_card_id(self._runtime, turn),
         )
 
     def respond(
@@ -149,6 +178,10 @@ class InProcessLivingCoreTurnAdapter:
     ) -> TelegramCoreReply:
         turn = self._build_turn(message, principal_id=principal_id, audience=audience)
         self._runtime.admit_turn_audience(turn)
+        last = self._local_context.take(turn)
+        report = self._local_report(turn, last)
+        if report is not None:
+            return report
         if message.chat_id.isdigit() and int(message.chat_id) > 0:
             delegated = getattr(self._runtime, "respond_telegram_delegated_work", None)
             if callable(delegated):
@@ -159,7 +192,7 @@ class InProcessLivingCoreTurnAdapter:
                 )
                 if d_reply is not None:
                     return self._finish_reply(turn, d_reply, run_after=False)
-        reply = self._runtime.respond(turn, ())
+        reply = self._runtime.respond(turn, recent_local(last))
         return self._finish_reply(turn, reply, run_after=True, message=message)
 
     def respond_stream(
@@ -172,6 +205,10 @@ class InProcessLivingCoreTurnAdapter:
     ) -> TelegramCoreReply:
         turn = self._build_turn(message, principal_id=principal_id, audience=audience)
         self._runtime.admit_turn_audience(turn)
+        last = self._local_context.take(turn)
+        report = self._local_report(turn, last)
+        if report is not None:
+            return report
         if message.chat_id.isdigit() and int(message.chat_id) > 0:
             delegated = getattr(self._runtime, "respond_telegram_delegated_work", None)
             if callable(delegated):
@@ -182,8 +219,7 @@ class InProcessLivingCoreTurnAdapter:
                 )
                 if d_reply is not None:
                     return self._finish_reply(turn, d_reply, run_after=False)
-        raw_visible = ""
-        visible = ""
+        raw_visible = visible = ""
 
         def _emit(chunk: str) -> None:
             nonlocal raw_visible, visible
@@ -203,7 +239,7 @@ class InProcessLivingCoreTurnAdapter:
                     visible = tg_text
 
         with stream_conversation_text(_emit):
-            reply = self._runtime.respond(turn, ())
+            reply = self._runtime.respond(turn, recent_local(last))
         final_reply = self._finish_reply(turn, reply, run_after=True, message=message)
         if raw_visible and final_reply.text.startswith(visible):
             tail = final_reply.text[len(visible) :]
@@ -330,6 +366,26 @@ def _detect_lan_appliance_origin() -> str:
     return f"https://{host}:{https_port}"
 
 
+def _verified_card_id(runtime, turn) -> str | None:
+    # A pending file is shared by the device. Only the exact authenticated
+    # private turn that opened this card may receive the single-use link.
+    if turn.audience.kind != "private_person":
+        return None
+    service = getattr(runtime, "_delegated_work_owner_service", None)
+    source = getattr(service, "watch_source", None)
+    if source is None:
+        return None
+    try:
+        from eva.adapters.postgres.login_receipt import LoginReceipts
+
+        if not source.public.services.with_name("pending-connection.json").is_file():
+            return None
+        _, _, result, _ = LoginReceipts(source).find(turn)
+        return result["request"].get("request_id")
+    except Exception:  # noqa: BLE001 - optional link, no identifiers or secrets in diagnostics
+        return None
+
+
 def _pending_vault_callbacks() -> tuple[Callable[[], str], Callable[[str, str], str | None]]:
     from eva.data_paths import appliance_state_candidates, runtime_data_dir
     from eva.operations.mcp_plugins.common import read_private_json
@@ -356,12 +412,21 @@ def _pending_vault_callbacks() -> tuple[Callable[[], str], Callable[[str, str], 
                         break
                     except Exception:
                         pass
+        if before_marker.startswith("bound:"):
+            # This marker is constructed from a verified owner receipt in
+            # memory. A Telegram principal may be a private bridge alias.
+            return mint_pending_vault_fill_link(rt, base_origin=_detect_lan_appliance_origin(),
+                                                expected_request_id=before_marker[6:])
         if not owner_pid or principal_id != owner_pid:
+            return None
+        current = read_private_json(rt / "work" / "model-providers" / "pending-connection.json", {})
+        if current.get("request_id") and current.get("service_kind") != "ha_config_flow":
             return None
         after_marker = _read_marker()
         if not after_marker or after_marker == ":" or after_marker == before_marker:
             return None
-        return mint_pending_vault_fill_link(rt, base_origin=_detect_lan_appliance_origin())
+        return mint_pending_vault_fill_link(rt, base_origin=_detect_lan_appliance_origin(),
+                                           expected_request_id=current.get("request_id"))
 
     return _read_marker, _mint_if_owner
 
@@ -439,6 +504,11 @@ def _proactive_callback_handler(
     from eva.bootstrap.calm_escalation_runtime import get_active_escalation_dispatcher
 
     def _handle(principal_id: str, message: Any) -> str:
+        parsed = parse_callback_data(getattr(message, "callback_data", None))
+        if parsed and parsed[0] == "snooze" and parsed[1].startswith("pft_"):
+            from eva.bootstrap.personal_day import postpone_telegram
+            return postpone_telegram(engine, FeedbackScope(tenant_id=tenant_id, installation_id=installation_id),
+                                     principal_id, message, parsed[1])
         active = get_active_escalation_dispatcher()
         if active is not None:
             return active.make_telegram_callback_handler()(principal_id, message)

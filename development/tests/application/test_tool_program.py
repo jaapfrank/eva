@@ -102,6 +102,9 @@ def test_caught_suspend_still_emits_only_first_new_call(tmp_path):
 @pytest.mark.parametrize("user", [
     "raise SystemExit(0)", "import os; os.write(1,b'not a protocol frame\\n')",
     "eva_tools.call('invalid-name')",
+    "eva_tools.call('configured-catalog-' + 'a'*32 + ':' + 'c'*63)",
+    "eva_tools.call('eva-stored-result:' + 'b'*64 + ':' + 'c'*64 + ':other')",
+    "eva_tools.call('other:' + 'b'*64 + ':' + 'c'*64)",
 ])
 def test_crash_oversize_direct_stdout_and_invalid_calls_never_become_results(tmp_path, user):
     report, args = run(tmp_path, user)

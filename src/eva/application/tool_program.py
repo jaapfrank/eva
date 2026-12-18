@@ -135,6 +135,13 @@ def _call(tool_name,args):
     with _call_lock:
         if _pending is not None:raise _Suspend()
         try:
+            # Catalog entries and retained readers are IDs, not extra capabilities.
+            # Normalize before comparing the replay prefix. The host still checks
+            # the ordinary connector action, current scope and exact tool schema.
+            if isinstance(tool_name,str) and type(args) is dict and _re.fullmatch(
+                r"(?:configured-catalog-[a-f0-9]{32}|eva-stored-result:[a-f0-9]{64}):[a-f0-9]{64}", tool_name):
+                args={"tool_id":tool_name,"arguments_json":_encoded(args).decode("utf-8")}
+                tool_name="use_connector_tool"
             if not isinstance(tool_name,str) or _re.fullmatch(r"[a-z][a-z0-9_]{0,119}",tool_name) is None or type(args) is not dict:
                 raise ValueError("invalid program call")
             request={"name":tool_name,"arguments":args}

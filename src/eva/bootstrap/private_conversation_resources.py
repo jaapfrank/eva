@@ -1,6 +1,7 @@
 """Shared identity and authorized memory composition for private conversation work."""
 from datetime import UTC, datetime, timedelta
 import os
+import logging
 from pathlib import Path
 import re
 from uuid import UUID
@@ -95,8 +96,17 @@ def build_private_conversation_resources(settings, engine, *, group_consent,
                                           UUID(settings.dashboard_installation_id)),
             telegram_bindings=bindings,
         )
-        return reader.selected_private_sources(
-            query, selected_refs, now=datetime.now(UTC).replace(microsecond=0))
+        now = datetime.now(UTC).replace(microsecond=0)
+        documents = reader.selected_private_sources(query, selected_refs, now=now)
+        from eva.application.preference_feedback import PrivateSources, eligible_query
+        if not eligible_query(query):
+            return documents
+        from eva.adapters.postgres.preference_sources import preference_sources
+        try:
+            return PrivateSources(documents, preference_sources(reader, query, now=now, for_reuse=True))
+        except Exception as error:
+            logging.getLogger(__name__).warning("Private feedback unavailable type=%s", type(error).__name__)
+            return documents
 
     def exchange_context(document: ConversationMemoryDocument) -> str | None:
         if engine is None or not hasattr(engine, "begin") or document.trust != "direct_user":
@@ -249,7 +259,9 @@ def build_private_conversation_resources(settings, engine, *, group_consent,
             "Reageer als één persoon, niet als een verzameling scripts.",
             "Beweer een handeling pas na onafhankelijk bewijs.",
             "Gebruik herinneringen om de persoon te begrijpen, niet om hem na te doen.",
-            "Krijg je concrete feedback op je manier van helpen of antwoorden, leg de relevante "
+            "Pas indirecte correcties toe op wat er zojuist misging. Erken een betere uitkomst pas "
+            "bij een duidelijke reactie van die persoon. Een tijdelijke wens blijft bij dat moment. "
+            "Krijg je expliciete blijvende feedback op je manier van helpen of antwoorden, leg de relevante "
             "bijstelling vast als personality_delta met record_human_understanding wanneer die tool beschikbaar is; "
             "alleen instemmen bewaart niets voor later. Behoud context, onzekerheid en wie de "
             "feedback gaf. Herzie een bestaande bijstelling met haar nieuwste bronverwijzingen. "

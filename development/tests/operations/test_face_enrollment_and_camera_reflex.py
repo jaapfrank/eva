@@ -254,6 +254,10 @@ def test_capture_protect_highres_uses_rtsp_when_fhd_snapshot_unsupported(
     )
     protect_highres_capture._CAMERAS_CACHE.clear()
 
+    for source in [("unifi_protect_test", "cid-other"), ("other_controller", "cid-yard")]:
+        assert capture_protect_highres_frame(camera_hint="Back Garden", runtime_root=tmp_path,
+                                             required_source=source) is None
+    assert captured_urls == []
     res = capture_protect_highres_frame(camera_hint="Back Garden", runtime_root=tmp_path)
     assert res is not None
     raw, ct, name = res

@@ -129,7 +129,7 @@ def test_concurrent_explicit_artifact_claim_and_restart_never_replay(delegated_e
     assert restarted.claim_next(now=NOW + timedelta(seconds=180), saved_document_work_id=spec.work_id) is None
 
 
-def test_document_destination_cannot_substitute_another_owner(delegated_engine):
+def test_document_destination_cannot_substitute_another_owner(delegated_engine, monkeypatch):
     from types import SimpleNamespace
     from uuid import UUID
     store, spec, destination, _, current, authority = setup(delegated_engine, 'shared-document-owner')
@@ -144,6 +144,6 @@ def test_document_destination_cannot_substitute_another_owner(delegated_engine):
         def validate(self, route, *, now):
             pytest.fail('a mismatched document owner must be rejected before channel authority')
     delivery = PostgresDelegatedWorkDeliveryStore(store, destination_authority=DestinationAuthority())
-    delivery._documents = SimpleNamespace(load=lambda work_id: result)
+    monkeypatch.setattr(delivery, "_documents", SimpleNamespace(load=lambda work_id, *, connection: result))
     with pytest.raises(ValueError, match='destination owner differs'):
         delivery.authorize_delivery('document-task:wrong-owner', **authority)

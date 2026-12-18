@@ -1,5 +1,133 @@
 // Shared browser wake-word AudioWorklet + adaptive noise-floor + 2.5s pre-roll ring buffer (#72).
 (function () {
+  // Only the Android app transfers this private MessagePort to the paired top-level page.
+  // The WebView never opens the mic, processes idle PCM or starts a second recorder.
+  if (window.EvaDisplayNative?.hasWallMicrophone?.() && window.top===window && location.pathname==='/wand') {
+    let port, mode='stop', call, armed, retry, timeout, failures=0, inputReady=false;
+    function send(cmd) { port?.postMessage(cmd); }
+    function change(next) {
+      if (mode===next) return;
+      clearTimeout(retry);
+      inputReady=false; mode=next;
+      send(mode);
+    }
+    function fail() {
+      const current=call;
+      change('stop');
+      if (current) { current.fail(); return; }
+      if (!armed) return;
+      armed.status(false);
+      retry=setTimeout(()=>{ if (armed && !call) change('arm'); },Math.min(15000,1000*2**Math.min(4,failures++)));
+    }
+    window.addEventListener('message',e=>{
+      if (e.data!=='eva-wall-mic-v1' || e.source || e.ports?.length!==1) return;
+      port?.close();
+      port=e.ports[0];
+      port.onmessage=({data})=>{
+        if (typeof data!=='string') return;
+        if (data.startsWith(':')) {
+          send('ack');
+          if (call) {
+            try {
+              const buf=atob(data.slice(1));
+              if (!buf.length || buf.length%640 || buf.length>64000) throw Error();
+              call.push(new Int16Array(Uint8Array.from(buf,x=>x.charCodeAt(0)).buffer));
+            } catch (_) { fail(); }
+          }
+        } else if (data==='ready' && mode==='arm') {
+          failures=0; inputReady=true; armed?.status(true);
+        } else if (data==='wake') {
+          if (mode==='arm' && armed && !call) armed.wake();
+          if (!call) send(mode);
+        } else if (data==='failed') fail();
+      };
+      send(mode);
+    });
+    window.evaNativeMic={
+      wakeHeaders() { return inputReady && mode==='arm' ? {'X-Eva-Wall-Wake':'android-audiorecord'} : {}; },
+      arm(wake,status) {
+        if (call || mode==='arm' || retry && armed) return;
+        armed={wake,status}; change('arm');
+      },
+      stop() {
+        armed=null; clearTimeout(retry); retry=null;
+        if (!call) change('stop');
+      },
+      finish() {
+        clearTimeout(timeout);
+        call?.close(); call=null;
+        this.stop();
+      },
+      open(onError, wakeClient) {
+        const identification=new AbortController();
+        const ctx=new AudioContext({sampleRate:16000});
+        const dest=ctx.createMediaStreamDestination();
+        const queue=[];
+        let live=false, monitor, timer, samples=0, next=0, ended=false, prev=0, hp=0;
+        // A single, continuous RTP sender. Queue only while negotiating, then
+        // run down the pre-roll without replacing tracks or skipping syllables.
+        function pump() {
+          if (!live || ended || !queue.length || timer) return;
+          const delay=next-ctx.currentTime;
+          if (delay>0.10) {
+            timer=setTimeout(()=>{timer=null;pump();},Math.ceil((delay-0.07)*1000));
+            return;
+          }
+          const frame=queue.shift();
+          samples-=frame.length;
+          const buf=ctx.createBuffer(1,frame.length,16000);
+          const chan=buf.getChannelData(0);
+          for (let i=0;i<frame.length;i+=320) {
+            let square=0;
+            for (let j=i;j<i+320;j++) {
+              const s=chan[j]=frame[j]/32768;
+              hp=0.957*(hp+s-prev); prev=s; square+=hp*hp;
+            }
+            monitor?.feed(frame.subarray(i,i+320),Math.sqrt(square/320),0.004);
+          }
+          const node=ctx.createBufferSource();
+          node.buffer=buf;
+          node.connect(dest);
+          node.onended=()=>node.disconnect();
+          const rate=samples>6400 ? 1.18 : samples>2400 ? 1.06 : 1;
+          node.playbackRate.value=rate;
+          next=Math.max(next,ctx.currentTime+0.012);
+          node.start(next);
+          next+=buf.duration/rate;
+          pump();
+        }
+        function deadline() {
+          clearTimeout(timeout);
+          timeout=setTimeout(fail,4000);
+        }
+        call={
+          fail:onError,
+          push(pcm) {
+            deadline();
+            if (wakeClient) {
+              const first=[];
+              for (let i=0;i<pcm.length;i+=320) first.push(pcm.subarray(i,i+320));
+              identifyAfterWake(wakeClient,first,identification.signal);
+              wakeClient=null;
+            }
+            samples+=pcm.length;
+            if (samples>16000*16) return fail();
+            for (let i=0;i<pcm.length;i+=960) queue.push(pcm.subarray(i,i+960));
+            pump();
+          },
+          close() {
+            identification.abort(); ended=true; queue.length=0; clearTimeout(timer);
+            dest.stream.getTracks().forEach(track=>track.stop());
+            ctx.close().catch(()=>{});
+          }
+        };
+        armed=null; change('talk'); deadline();
+        ctx.resume().catch(()=>{if (!ended) fail();});
+        return {stream:dest.stream,ctx,start(mon) {monitor=mon; live=true; pump();}};
+      }
+    };
+  }
+
   // Browser SpeechRecognition can otherwise use a remote service, even before a wake.
   window.createEvaLocalSpeechRecognition = function () {
     const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -27,6 +155,38 @@
     return btoa(bin);
   }
 
+  // A loaded detector can outlive its WebView input. The device may even
+  // keep delivering silent callbacks after the microphone track has ended.
+  let nextWakeRestart = 0;
+  function watchWallInput(opts, inputReady, hasRun) {
+    if (!opts.localDisplay || !opts.canRearm || !window.pauseEvaWallAudio ||
+        !window.resumeEvaWallAudio) return opts.closeDetector;
+    const {ctx, stream} = opts;
+    let missingSince = 0;
+    const timer = window.setInterval(() => {
+      const track = stream.getAudioTracks()[0];
+      if (!opts.canRearm() || window.document.hidden || track?.muted || track?.enabled === false ||
+          inputReady() || (ctx.state === 'suspended' && !hasRun())) {
+        missingSince = 0;
+        return;
+      }
+      const now = Date.now();
+      if (!missingSince) {
+        missingSince = now;
+        // Never await a browser gesture or reopen the mic on a brief interruption.
+        if (ctx.state === 'suspended' || ctx.state === 'interrupted') ctx.resume().catch(() => {});
+        return;
+      }
+      if (now - missingSince < 4000 || now < nextWakeRestart) return;
+      nextWakeRestart = now + 60000;
+      // The display owns the microphone. Reuse its synchronous lifecycle pair
+      // while idle so it disposes the graph and worker before opening a new one.
+      window.pauseEvaWallAudio();
+      window.resumeEvaWallAudio();
+    }, 2000);
+    return () => { window.clearInterval(timer); opts.closeDetector?.(); };
+  }
+
   window.createEvaWakeSentinel = async function createEvaWakeSentinel(opts) {
     const ctx = opts.ctx;
     const stream = opts.stream;
@@ -42,22 +202,20 @@
     const zeroGain = ctx.createGain();
     zeroGain.gain.value = 0;
 
-    // 20 ms frames @ 16 kHz (320 samples/frame):
-    // - 300 ms end-of-speech cutoff (~15 silent frames; fast wake without splitting "Hey Eva")
-    // - 2.5s max pre-roll ring buffer (keep last 400 ms pre-speech on utterance start, max 5s utterance)
+    // 20 ms frames. Keep 400 ms before onset and at most 5 s per local check.
     const PCM_RATE = 16000;
     const FRAME_MS = 20;
+    const display = opts.localDisplay || Boolean(window.EvaDisplayNative);
     const SILENCE_CUTOFF_MS = 300;
     const MAX_UTTERANCE_SAMPLES = 80000; // 5.0 s @ 16 kHz
     const MIN_UTTERANCE_SAMPLES = 4800;  // 0.30 s @ 16 kHz
     const PRE_ROLL_MAX_SAMPLES = 40000;  // 2.5 s circular ring buffer
 
-    let inSpeech = false;
-    let speechChunks = [];
-    let speechSamples = 0;
-    let speechActiveMs = 0;
-    let silenceMs = 0;
-    let noiseFloor = 0.008;
+    let inSpeech = false, localComplete = false;
+    let speechChunks = [], leadFrames = 0, prefixChecked = false;
+    let quiet, lastFrame = 0;
+    let speechSamples = 0, speechActiveMs = 0, silenceMs = 0;
+    let noiseFloor = 0.008, softStart = false, firstPeak = 0, trough = 0, varied = false;
     const ring = [];
     let ringSamples = 0;
 
@@ -86,60 +244,127 @@
       ringSamples = 0;
     }
 
-    function discardPausedAudio() {
-      inSpeech = false;
+    function resetCandidate() {
+      inSpeech = softStart = varied = false;
       speechChunks = [];
-      speechSamples = 0;
-      speechActiveMs = 0;
-      silenceMs = 0;
+      quiet = undefined;
+      speechSamples = speechActiveMs = silenceMs = 0;
       clearRing();
     }
 
+    // A soft "hé" may precede the louder syllable that opens the gate.
+    // Keep an earlier onset only for a local retry, never for the sender.
+    function quietLead() {
+      const first = leadFrames - 4;
+      if (first < 2) return;
+      const floor = Math.max(0.0015, noiseFloor * 1.5) * 32768;
+      let start = leadFrames, gap = 0, voiced = 0;
+      for (let i = leadFrames - 1; i >= Math.max(0, leadFrames - 12); i--) {
+        let sum = 0;
+        for (const sample of speechChunks[i]) sum += sample * sample;
+        if (sum > floor * floor * speechChunks[i].length) {
+          gap = 0;
+          voiced++;
+          start = i;
+        } else if (++gap > 3) break;
+      }
+      if (voiced >= 3 && start < first)
+        return speechChunks.slice(Math.max(0, start - 2), first);
+    }
+
     function handleFrame(pcm16, rms, frameMs) {
-      if (isPaused()) {
-        discardPausedAudio();
+      // Use the same room estimate through handover. Never let a quiet
+      // correction disappear behind the original fixed 0.016 RMS gate.
+      const tailFloor = display ? Math.min(0.016, Math.max(0.003, noiseFloor * 2.2)) : 0.016;
+      if (isPaused() || opts.onFrame?.(pcm16, rms, tailFloor)) {
+        resetCandidate();
         return;
       }
-      if (!inSpeech) {
-        // Track steady room hum slowly so fan/AC never false-triggers
-        noiseFloor = noiseFloor * 0.985 + Math.min(rms, 0.06) * 0.015;
+      if (opts.localDisplay) lastFrame = Date.now();
+      if (!inSpeech) noiseFloor = noiseFloor * 0.985 + Math.min(rms, 0.06) * 0.015;
+      // In a quiet room the display can hear a soft opening. Require a second
+      // rise after a dip before sending it to the local keyword detector.
+      const normal = Math.max(0.015, noiseFloor * 2.8);
+      const start = display ? Math.min(normal, Math.max(0.0045, noiseFloor * 3)) : normal;
+      const threshold = display && inSpeech
+        ? Math.max(softStart ? 0.003 : 0.009, noiseFloor * 1.65) : start;
+      if (inSpeech && softStart && !varied) {
+        firstPeak = Math.max(firstPeak, rms);
+        if (rms < firstPeak * 0.65) trough = Math.min(trough, rms);
+        varied = rms > normal || (rms > start && rms > trough * 1.4);
+        if (!varied && speechActiveMs >= 480 && !silenceMs && rms > threshold) {
+          noiseFloor = Math.max(noiseFloor, rms);
+          resetCandidate();
+          onSpeechState('idle');
+          return;
+        }
       }
-      const threshold = Math.max(0.015, noiseFloor * 2.8);
       if (rms > threshold) {
         if (!inSpeech) {
           inSpeech = true;
+          softStart = display && rms <= normal;
+          firstPeak = rms;
+          trough = Infinity;
+          varied = !softStart;
           const pre = takeRecentPreRoll(6400); // 400 ms lead-in so first syllable never clips
           clearRing(); // A lead-in belongs to exactly one contiguous utterance.
+          prefixChecked = localComplete = false;
+          leadFrames = pre.chunks.length;
           speechChunks = pre.chunks;
+          if (opts.localDisplay) quiet = quietLead();
           speechSamples = pre.total;
-          speechActiveMs = 0;
-          silenceMs = 0;
           onSpeechState('speech');
         }
         silenceMs = 0;
         speechActiveMs += frameMs;
-        speechChunks.push(pcm16);
-        speechSamples += pcm16.length;
       } else if (inSpeech) {
         silenceMs += frameMs;
-        speechChunks.push(pcm16);
-        speechSamples += pcm16.length;
       } else {
-        pushRing(pcm16);
+        return pushRing(pcm16);
+      }
+      speechChunks.push(pcm16);
+      speechSamples += pcm16.length;
+
+      // Verify a prefix while the speaker continues. Keep the whole utterance
+      // for a normal second pass if the prefix was ambiguous or too short.
+      if (opts.localDisplay) {
+        // Preserve 80 ms before the rise. The detector sees at most 1.285 s.
+        // Try early, then once with the complete window, even in a long sentence.
+        const count = speechChunks.length - leadFrames;
+        if (varied && speechActiveMs >= 160 && !localComplete &&
+            ((!prefixChecked && count >= 46) || count >= 65)) {
+          prefixChecked = true;
+          localComplete = count >= 65;
+          const speech = speechChunks.slice(Math.max(0, leadFrames - 4));
+          if (localComplete) opts.onUtterance('', PCM_RATE, speech, quiet);
+          else opts.onPrefix('', PCM_RATE, speech, quiet);
+        }
+      } else if (display && opts.onPrefix && !prefixChecked && varied && !silenceMs &&
+          speechChunks.length - leadFrames >= 52 && speechActiveMs >= 380) {
+        prefixChecked = true;
+        opts.onPrefix(pcm16ChunksToBase64(speechChunks, speechSamples), PCM_RATE,
+                      speechChunks.slice(leadFrames));
       }
 
-      if (inSpeech && (silenceMs >= SILENCE_CUTOFF_MS || speechSamples >= MAX_UTTERANCE_SAMPLES)) {
-        const captured = speechChunks;
+      // A brief hesitation between the name and the question should not
+      // send two independently decoded clips. Keep the normal cutoff for long phrases.
+      // A knock or a chair moving before the greeting must not own the
+      // next wake window. An accepted tail keeps collecting across this gap.
+      const endSilence = opts.localDisplay ? (speechActiveMs < 160 ? 160 : 240)
+        : display && speechSamples - leadFrames * 320 - silenceMs * 16 <= 20800 ? 480 : SILENCE_CUTOFF_MS;
+      if (silenceMs >= endSilence || speechSamples >= MAX_UTTERANCE_SAMPLES) {
+        const captured = speechChunks, quietLeadIn = quiet, lastSpeech = captured.length - silenceMs / FRAME_MS;
         const total = speechSamples;
-        const activeMs = speechActiveMs;
-        inSpeech = false;
-        speechChunks = [];
-        speechSamples = 0;
-        speechActiveMs = 0;
-        silenceMs = 0;
-        if (total >= MIN_UTTERANCE_SAMPLES && activeMs >= 160) {
+        const check = varied && total >= MIN_UTTERANCE_SAMPLES && speechActiveMs >= 160;
+        resetCandidate();
+        if (opts.localDisplay) {
+          if (check && !localComplete) {
+            onSpeechState('checking');
+            onUtterance('', PCM_RATE, captured.slice(Math.max(0, leadFrames - 4)), quietLeadIn);
+          } else onSpeechState('idle');
+        } else if (check) {
           onSpeechState('checking');
-          onUtterance(pcm16ChunksToBase64(captured, total), PCM_RATE);
+          onUtterance(pcm16ChunksToBase64(captured, total), PCM_RATE, captured.slice(leadFrames, lastSpeech));
         } else {
           onSpeechState('idle');
         }
@@ -147,7 +372,7 @@
     }
 
     let procNode = null;
-    if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+    if (!opts.legacyProcessor && ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
         await ctx.audioWorklet.addModule(workletUrl);
         procNode = new AudioWorkletNode(ctx, 'eva-vad-worklet');
@@ -169,7 +394,7 @@
       let windowLeft = sourceRate, weighted = 0;
       sp.onaudioprocess = (ev) => {
         if (isPaused()) {
-          discardPausedAudio();
+          resetCandidate();
           count = 0;
           sumSq = 0;
           windowLeft = sourceRate;
@@ -205,106 +430,570 @@
     filter.connect(procNode);
     procNode.connect(zeroGain);
     zeroGain.connect(ctx.destination);
-    return { src, filter, proc: procNode, zeroGain };
-  };
-
-  // Capture user speech seamlessly while WebRTC connects after "Hey Eva" (~1.7s) so the user never has to pause.
-  window.createEvaPostWakeCapture = function createEvaPostWakeCapture(stream) {
-    try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC || !stream) return null;
-      const ctx = new AC();
-      const src = ctx.createMediaStreamSource(stream);
-      const sp = ctx.createScriptProcessor(2048, 1, 1);
-      const zeroGain = ctx.createGain();
-      zeroGain.gain.value = 0;
-      const PCM_RATE = 16000;
-      const sourceRate = ctx.sampleRate || PCM_RATE;
-      const chunks = [];
-      let totalSamples = 0;
-      let activeFrames = 0;
-      let stopped = false;
-      let windowLeft = sourceRate;
-      let weighted = 0;
-      let frame = new Int16Array(320);
-      let count = 0;
-      let sumSq = 0;
-
-      sp.onaudioprocess = (ev) => {
-        if (stopped || totalSamples >= 96000) return;
-        for (const value of ev.inputBuffer.getChannelData(0)) {
-          let remaining = PCM_RATE;
-          while (remaining > 0) {
-            const weight = Math.min(remaining, windowLeft);
-            weighted += value * weight;
-            windowLeft -= weight;
-            remaining -= weight;
-            if (windowLeft > 0) continue;
-            const s = Math.max(-1, Math.min(1, weighted / sourceRate));
-            weighted = 0;
-            windowLeft = sourceRate;
-            frame[count++] = s < 0 ? s * 32768 : s * 32767;
-            sumSq += s * s;
-            if (count === 320) {
-              if (Math.sqrt(sumSq / 320) > 0.016) activeFrames++;
-              chunks.push(frame);
-              totalSamples += 320;
-              frame = new Int16Array(320);
-              count = 0;
-              sumSq = 0;
-            }
-          }
-        }
-      };
-
-      src.connect(sp);
-      sp.connect(zeroGain);
-      zeroGain.connect(ctx.destination);
-
-      return {
-        finish() {
-          if (stopped) return null;
-          stopped = true;
-          try { sp.onaudioprocess = null; } catch (_e) {}
-          try { sp.disconnect(); } catch (_e) {}
-          try { src.disconnect(); } catch (_e) {}
-          try { zeroGain.disconnect(); } catch (_e) {}
-          try { ctx.close(); } catch (_e) {}
-          if (activeFrames < 9 || totalSamples < 4800) return null;
-          return { pcmB64: pcm16ChunksToBase64(chunks, totalSamples), sampleRate: PCM_RATE };
-        },
-        abort() {
-          if (stopped) return;
-          stopped = true;
-          try { sp.onaudioprocess = null; } catch (_e) {}
-          try { sp.disconnect(); } catch (_e) {}
-          try { src.disconnect(); } catch (_e) {}
-          try { zeroGain.disconnect(); } catch (_e) {}
-          try { ctx.close(); } catch (_e) {}
-        }
-      };
-    } catch (_e) {
-      return null;
+    retryCount = 0;
+    opts.startDetector?.();
+    let reportStart = true;
+    function inputReady() {
+      const track = stream.getAudioTracks?.()[0];
+      return ctx.state === 'running' && stream.active !== false && track?.readyState !== 'ended' &&
+        !track?.muted && track?.enabled !== false && lastFrame && Date.now() - lastFrame <= 2500;
     }
+    return {
+      src, filter, proc: procNode, zeroGain,
+      closeDetector: watchWallInput(opts, inputReady, () => Boolean(lastFrame)),
+      // Piggyback on the paired dashboard refresh. No audio, levels or
+      // device identifier. A loaded worker alone does not prove a running mic.
+      wakeHeaders() {
+        if (!opts.detectorReady?.() || !inputReady()) return {};
+        const mode = ctx.sinkId?.type === 'none' ? 'capture-silent' : 'capture-default';
+        const headers = {'X-Eva-Wall-Wake': procNode.port ? mode + '-worklet' : mode};
+        if (reportStart && window.EvaDisplayNative) {
+          reportStart = false;
+          headers['X-Eva-Wall-Input'] = 'separate';
+        }
+        return headers;
+      }
+    };
   };
 
-  window.flushEvaPostWakeCapture = function flushEvaPostWakeCapture(cap, onText, clientId) {
-    if (!cap) return false;
-    const rec = cap.finish();
-    if (!rec || !rec.pcmB64) return false;
-    fetch('/internal/v1/appliance/living/transcribe', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ audio_pcm_b64: rec.pcmB64, client_id: clientId || '' })
-    }).then((r) => r.json()).then((d) => {
-      const txt = String((d && (d.transcript || d.text)) || '').trim();
-      if (txt.length >= 2) onText(txt);
-    }).catch(() => {});
+  // A fresh Android renderer can race the previous microphone release.
+  // Never turn a temporary acquisition failure into a permanent user opt-out.
+  let retryCount = 0;
+  window.evaRetryWallInput = function (error, current, start) {
+    if (!window.EvaDisplayNative || !['NotReadableError','AbortError','InvalidStateError','NotFoundError'].includes(error?.name)) return false;
+    const delay = Math.min(30000, 1200 * 2 ** Math.min(retryCount++, 5));
+    const retry = () => {
+      if (!current()) return;
+      if (window.document.hidden) { setTimeout(retry, 4000); return; }
+      start();
+    };
+    setTimeout(retry, delay);
     return true;
   };
 
-  // Continuously verify who is speaking on the shared wall mic during a live call (paused while Eva speaks).
+  window.evaOpenWallMicrophone = async function () {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        video: false
+      });
+    } catch (error) {
+      if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError') throw error;
+      return navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    }
+  };
+
+  let tap = null, tapTimeout;
+  window.takeEvaTap = function () {
+    const current = tap;
+    tap = null;
+    if (tapTimeout) clearTimeout(tapTimeout);
+    return current;
+  };
+  window.bindEvaTap = function (button, eligible) {
+    const cancel = () => window.takeEvaTap()?.abort();
+    button.addEventListener('pointerdown', event => {
+      if (!event.isPrimary || event.button !== 0 || !eligible()) return;
+      cancel();
+      tap = window.createEvaWakeTail();
+      tapTimeout = setTimeout(cancel, 1800);
+    });
+    button.addEventListener('pointercancel', cancel);
+    window.addEventListener('pagehide', cancel);
+  };
+
+  // One worker per microphone graph. A failed worker must never silently upload
+  // room audio. A tap remains available and retries load only the static assets.
+  function createWallDetector(opts) {
+    let worker, request, timeout, retry, serial = 0, ready = false, closed = false;
+    function finish(detected) {
+      const current = request;
+      request = null;
+      if (current) { clearTimeout(current.deadline); current.resolve(detected); }
+    }
+    function stop() {
+      clearTimeout(timeout);
+      clearTimeout(retry);
+      worker?.terminate();
+      worker = null;
+      ready = false;
+      finish(false);
+    }
+    function offline() {
+      stop();
+      if (closed || !opts.current()) return;
+      opts.localStatus?.('offline');
+      retry = setTimeout(start, 15000);
+    }
+    function send() {
+      if (!ready || !request) return;
+      const {id, pcm, offset} = request;
+      try { worker.postMessage({id, pcm, offset}, [pcm.buffer]); }
+      catch (_) { offline(); }
+    }
+    function start() {
+      if (closed || !opts.current()) return;
+      try {
+        const owner = worker = new Worker('/internal/v1/appliance/static/eva-wake-local.js');
+        timeout = setTimeout(offline, 5000);
+        worker.onerror = worker.onmessageerror = () => { if (worker === owner) offline(); };
+        worker.onmessage = ({data}) => {
+          if (worker !== owner) return;
+          if (!ready) {
+            if (data?.ready !== true) return offline();
+            clearTimeout(timeout);
+            ready = true;
+            opts.localStatus?.('ready');
+            send();
+          } else if (request && data?.id === request.id) finish(data.detected === true);
+        };
+      } catch (_) { offline(); }
+    }
+    return {
+      start,
+      close() { closed = true; stop(); },
+      ready: () => ready && !closed,
+      check(frames, quiet) {
+        if (!worker || request) return Promise.resolve(false);
+        // Transfer a private copy. The original, including every sample following
+        // the name, belongs to the opening buffer until the connection is ready.
+        const offset = (quiet?.length || 0) * 320;
+        const pcm = new Int16Array(offset + Math.min(20560, frames.length * 320));
+        if (offset) frames = quiet.concat(frames);
+        for (let i = 0; i * 320 < pcm.length; i++) {
+          pcm.set(frames[i].subarray(0, pcm.length - i * 320), i * 320);
+        }
+        return new Promise(resolve => {
+          request = {id: ++serial, pcm, offset, resolve, deadline:setTimeout(offline, ready ? 1500 : 5000)};
+          send();
+        });
+      }
+    };
+  }
+
+  function identifyAfterWake(clientId, speech, signal) {
+    if (signal?.aborted) return;
+    const frames = speech.slice(0, 100);
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    signal?.addEventListener('abort', cancel, {once:true});
+    const timeout = setTimeout(cancel, 3500);
+    fetch('/internal/v1/appliance/living/local-wake', {
+      method:'POST', credentials:'same-origin', signal:controller.signal,
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({client_id:clientId, audio_pcm_b64:pcm16ChunksToBase64(frames, frames.length * 320)})
+    }).catch(() => {}).finally(() => {
+      clearTimeout(timeout);
+      signal?.removeEventListener('abort', cancel);
+    });
+  }
+
+  // Check one clip at a time. Audio following each candidate stays private
+  // until its own verified wake transfers the buffer to the live session.
+  window.createEvaWakeVerifier = function (opts) {
+    const local = opts.localDisplay ? createWallDetector(opts) : null;
+    let checking = null, pending = null, following = null, prefixEnabled = true;
+    const blocked = () => !opts.current() || opts.blocked() || Boolean(opts.session());
+    const valid = clip => !tap && !blocked() && !clip.cancelled && clip.generation === opts.generation();
+    async function runCheck(clip) {
+      checking = clip;
+      const controller = new AbortController();
+      const deadline = setTimeout(() => controller.abort(), 6500);
+      try {
+        if (local) {
+          if (await local.check(clip.speech, clip.quiet) && !controller.signal.aborted && valid(clip)) {
+            clip.tail.localWake = true;
+            clip.tail.prefix = true;
+            clip.tail.prepend(clip.speech);
+            opts.trigger('', clip.tail);
+            const accepted = opts.session();
+            if (accepted?.postWakeCap === clip.tail)
+              identifyAfterWake(opts.clientId, clip.speech, accepted.connectAbort?.signal);
+          }
+          return;
+        }
+        const res = await fetch('/internal/v1/appliance/living/wake-check', {
+          method: 'POST', credentials: 'same-origin', signal: controller.signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ audio_pcm_b64: clip.b64, prefix: Boolean(clip.prefix), client_id: opts.clientId, src_sample_rate: clip.sr })
+        });
+        const d = res.ok && await res.json();
+        // Older CPU-only installations should pay for at most one speculative check.
+        if (clip.prefix && d?.engine?.startsWith('nl-local-')) prefixEnabled = false;
+        const complete = !clip.prefix || d?.engine === 'nl-gpu-confirmed' ||
+          d?.engine === 'nl-gpu-corroborated' || d?.engine === 'rust-prefix';
+        if (complete && d?.detected && !controller.signal.aborted && valid(clip)) {
+          // A separate wake without a question must never elicit an invented reply.
+          if (clip.prefix || d.buffer_opening) {
+            // A partial decode may be wrong. Use it solely to open the peer.
+            clip.tail.prefix = true;
+            clip.tail.prepend(clip.speech);
+            opts.trigger('', clip.tail);
+          } else {
+            if (d.remainder_nl && Array.isArray(clip.speech)) clip.tail.prepend(clip.speech);
+            opts.trigger(d.remainder_nl || '', clip.tail);
+          }
+        }
+      } catch (_err) {
+        // A timeout or rejected check cannot open the microphone to the provider.
+      } finally {
+        clearTimeout(deadline);
+        if (opts.session()?.postWakeCap !== clip.tail) clip.tail.abort();
+        const next = pending;
+        checking = null;
+        pending = following;
+        following = null;
+        if (next && valid(next)) runCheck(next);
+        else {
+          next?.tail.abort();
+          pending?.tail.abort();
+          pending = null;
+          if (opts.current()) opts.idle();
+        }
+      }
+    }
+    return {
+      localDisplay: Boolean(local),
+      startDetector: local?.start,
+      detectorReady: local?.ready,
+      canRearm: () => !tap && !checking && !pending && !following && !blocked(),
+      closeDetector: () => local?.close(),
+      isPaused() {
+        if (opts.current() && (opts.session()?.postWakeCap || opts.session()?.speakerMon?.feed)) return false;
+        if (!blocked()) return false;
+        if (checking) { checking.cancelled = true; checking.tail.abort(); }
+        pending?.tail.abort();
+        following?.tail.abort();
+        pending = following = null;
+        return true;
+      },
+      onFrame(frame, rms, tailFloor) {
+        const session = opts.session();
+        if (session) {
+          session.postWakeCap?.push(frame, rms, tailFloor);
+          session.speakerMon?.feed?.(frame, rms, tailFloor);
+          return true;
+        }
+        if (tap) { tap.push(frame, rms, tailFloor); return true; }
+        checking?.tail.push(frame, rms, tailFloor);
+        pending?.tail.push(frame, rms, tailFloor);
+        following?.tail.push(frame, rms, tailFloor);
+        return false;
+      },
+      onPrefix(b64, sr, speech, quiet) {
+        if (!prefixEnabled || checking || pending || blocked() || tap) return;
+        runCheck({ b64, sr, speech, quiet, prefix:true, generation:opts.generation(), tail:window.createEvaWakeTail() });
+      },
+      onUtterance(b64, sr, speech, quiet) {
+        const clip = { b64, sr, speech, quiet, generation: opts.generation(), tail: window.createEvaWakeTail() };
+        // A slow speculative check must still be followed by its full clip.
+        // Keep only one more candidate in case the next phrase is a new wake.
+        if (!checking) runCheck(clip);
+        else if (checking.prefix && pending) { following?.tail.abort(); following = clip; }
+        else { pending?.tail.abort(); pending = clip; }
+      }
+    };
+  };
+
+  // Frames start immediately after the submitted wake clip, before the verifier replies.
+  // Keep them local until the wake is confirmed and the provider is ready.
+  window.createEvaWakeTail = function () {
+    const chunks = [];
+    let opening = [];
+    let voiced = 0, quiet = 0, low = 0, stopped = false, finishing = false;
+    let minimum = Infinity, peak = 0, lastFloor = 0.016;
+    let resolveEnd, timer, direct, pending, overflow = false, forwarding = false;
+    // The local endpoint accepts 900 kB, including base64. Cap display
+    // openings at 20 seconds inclusive of the prefix (854 kB on the wire).
+    const limit = () => direct ? 1000 : 600;
+    function waitForPause() {
+      return new Promise(resolve => {
+        resolveEnd = resolve;
+        // A live display has its own setup watchdog. A long utterance must
+        // reach a pause before we can release the mic without sending a suffix.
+        if (!direct || forwarding) timer = setTimeout(abort, (limit() - chunks.length) * 20);
+      });
+    }
+    function decode(clientId, signal) {
+      if (pending?.version === voiced) return pending.result;
+      const clip = opening.concat(chunks.slice(0, chunks.length - Math.max(0, quiet - 15)));
+      const result = fetch('/internal/v1/appliance/living/stt', {
+        method: 'POST', credentials: 'same-origin', signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ audio_pcm_b64: pcm16ChunksToBase64(clip, clip.length * 320), client_id: clientId || '' })
+      }).then(r => r.ok ? r.json() : null).catch(() => null);
+      pending = {version:voiced, result};
+      return result;
+    }
+    function settle() {
+      if (timer) clearTimeout(timer);
+      if (resolveEnd) resolveEnd();
+      resolveEnd = null;
+    }
+    function abort() {
+      stopped = true;
+      direct = pending = null;
+      opening = [];
+      chunks.length = 0;
+      settle();
+    }
+    return {
+      prepend(frames) {
+        if (!stopped && !finishing) opening = frames;
+      },
+      prepare(clientId, signal, prefix, {tap = false, monitor} = {}) {
+        if (stopped || direct || signal.aborted) return;
+        // Hold the original audio through negotiation. Only a text backend calls finish().
+        direct = {clientId, signal, prefix, original:opening, stream:tap || this.localWake === true};
+        if (tap && monitor?.feed) {
+          // A shared mic may already hold speech from pointerdown. Only these
+          // frames predate the normal per-session speaker monitor.
+          for (const pcm of chunks) {
+            let square = 0;
+            for (const sample of pcm) square += sample * sample;
+            monitor.feed(pcm, Math.sqrt(square / pcm.length) / 32768, lastFloor);
+          }
+        }
+        if (!prefix) opening = []; // Full wake-check already returned the spoken request.
+        if (prefix && opening.length) voiced += opening.length;
+        if (!direct.stream && !overflow && voiced >= 5 && quiet >= 15) decode(clientId, signal);
+      },
+      push(frame, rms, tailFloor = 0.016) {
+        if (stopped) return;
+        if (overflow || chunks.length + (direct ? opening.length : 0) >= limit()) {
+          if (!direct || forwarding) return abort();
+          // Silence while waiting for a decode need not grow the buffer.
+          if (!overflow && quiet >= 15 && rms <= tailFloor) return;
+          overflow = true;
+          chunks.length = 0;
+          opening = [];
+          pending = null;
+          quiet = rms > tailFloor ? 0 : quiet + 1;
+          if (quiet >= 15) settle();
+          return;
+        }
+        chunks.push(frame);
+        lastFloor = tailFloor;
+        // The room gate decides when to listen. Once the name was heard,
+        // quieter speech is still part of the question, even before prepare().
+        low = rms <= Math.min(0.0025, tailFloor) ? low + 1 : 0;
+        minimum = Math.min(minimum, rms);
+        peak = Math.max(peak, rms);
+        if (rms > tailFloor) { voiced++; quiet = 0; }
+        else quiet++;
+        if (resolveEnd && quiet >= 15) settle();
+        else if (direct && !direct.stream && !finishing && quiet === 15 && voiced >= 5)
+          decode(direct.clientId, direct.signal);
+      },
+      abort,
+      async forward(sender, mic, ctx, signal) {
+        if (finishing || stopped || signal.aborted) throw new Error('cancelled');
+        finishing = true;
+        forwarding = true;
+        const stream = Boolean(direct?.stream);
+        let dest, isolated;
+        const release = () => {
+          const owned = isolated;
+          isolated = null;
+          owned?.close();
+        };
+        try {
+          if (overflow) throw new Error('incomplete');
+          if (!opening.length && !voiced && !(stream && chunks.length > low)) return false;
+          if (!ctx || !sender?.replaceTrack || mic.enabled) throw new Error('no muted sender');
+          if (ctx.state === 'suspended') await ctx.resume();
+          if (stopped || signal.aborted) throw new Error('cancelled');
+          isolated = displayOpening();
+          if (isolated) signal.addEventListener('abort', release, {once:true});
+          if (!isolated) dest = ctx.createMediaStreamDestination();
+          await sender.replaceTrack(isolated?.track || dest.stream.getAudioTracks()[0]);
+          // One RTP path. Never play to the local speaker or also send a text command.
+          // Keep capturing corrections while the buffered question catches up.
+          let sent = 0, steadyLevel = 0;
+          while (!stopped && !signal.aborted) {
+            // Once the peer is ready, start the actual question even if the
+            // speaker is still talking. Keep recording while the buffer drains.
+            if (!stream && voiced && quiet < 15) await waitForPause();
+            if (stopped || signal.aborted) break;
+            // A sub-100ms spike after the complete opening has crossed RTP
+            // cannot be a new command. Hand the original track back once.
+            if (!stream && voiced && voiced < 5 && (!sent || !direct)) break;
+            // Keep a short release after the last voiced frame. Dropping every
+            // below-threshold frame can cut the final consonant off the question.
+            // Keep a soft question across any number of replays. Yield on two
+            // consecutive, nearly constant windows at the same level (e.g. fan).
+            // Even fluctuating noise must return control to the live microphone.
+            const steady = stream && sent && chunks.length >= 25 && peak <= minimum * 1.5;
+            const room = steady && steadyLevel && Math.max(peak, steadyLevel) <= Math.min(peak, steadyLevel) * 1.5;
+            steadyLevel = steady ? peak : 0;
+            const softCatchup = stream && chunks.length - low >= 2;
+            const done = stream && (room || sent >= limit());
+            const trim = stream ? Math.max(0, low - 8) : quiet;
+            const frames = done || (sent && !voiced && !softCatchup) || (voiced && voiced < 5 && !stream)
+              ? [] : opening.concat(chunks.slice(0, chunks.length - trim));
+            if (!frames.length) {
+              await sender.replaceTrack(mic);
+              return sent > 0;
+            }
+            opening = [];
+            chunks.length = voiced = quiet = low = peak = 0;
+            minimum = Infinity;
+            const first = !sent;
+            sent += frames.length;
+            if (!stream && sent > limit()) break;
+            if (signal.aborted) throw new Error('cancelled');
+            if (isolated) await isolated.play(frames, signal, first && stream);
+            else await playOpening(ctx, dest, frames, signal, first && stream);
+          }
+          throw new Error('incomplete');
+        } finally {
+          signal.removeEventListener('abort', release);
+          release();
+          if (dest) dest.stream.getTracks().forEach(track => track.stop());
+          abort();
+        }
+      },
+      async finish(clientId, signal, backup) {
+        if (finishing || stopped || signal.aborted) throw new Error('cancelled');
+        finishing = true;
+        try {
+          while (!stopped && !signal.aborted) {
+            if ((voiced || overflow) && quiet < 15) await waitForPause();
+            if (stopped || signal.aborted) break;
+            if (overflow) return {discarded:true};
+            if (!voiced) return '';
+            // A short correction must not silently turn into permission for the prefix.
+            if (voiced < 5) {
+              if (direct) return {discarded:true};
+              break;
+            }
+            const submitted = voiced;
+            const result = await decode(clientId, signal);
+            if (stopped || signal.aborted) break;
+            // Keep the uplink muted during recognition. A correction invalidates
+            // the older transcript and is decoded together with the original.
+            if (overflow || voiced !== submitted) continue;
+            const text = String(result?.transcript || result?.text || '').trim();
+            if (!result || result.ok === false) break;
+            if (!text) {
+              // No command has crossed the peer yet. Only this confirmed display
+              // opening may use the existing sender, never a partial transcript.
+              if (!direct || !backup || stopped || signal.aborted) break;
+              opening = direct.original;
+              finishing = false;
+              await this.forward(backup.sender, backup.mic, backup.ctx, signal);
+              return null;
+            }
+            if (direct?.prefix) {
+              // Preserve the entire question, never speak an incomplete wake transcript.
+              return text.replace(/^(?:h[eéè]+y?|hei|hoi|hallo|hai|hij|hi|ey)[\s,.:;!?-]*(?:eva|ewa|éva|e[ -]va)\b[\s,!.:?-]*/i, '').trim();
+            }
+            return text;
+          }
+          throw new Error('incomplete');
+        } finally { abort(); }
+      }
+    };
+  };
+
+  // A short-lived sender must never become part of the continuous wake
+  // graph. In particular, do not attach and then stop a MediaStreamDestination
+  // on the UniFi AudioWorklet thread while that thread is still rendering.
+  function displayOpening() {
+    if (!window.EvaDisplayNative) return null;
+    const Clock = window.AudioContext || window.webkitAudioContext;
+    if (!Clock) return null;
+    let clock;
+    try { clock = new Clock({sinkId:{type:'none'},latencyHint:0.01}); }
+    catch (_) { clock = new Clock(); }
+    try {
+      const dest = clock.createMediaStreamDestination();
+      return {
+        track:dest.stream.getAudioTracks()[0],
+        async play(frames, signal, prime) {
+          if (clock.state === 'suspended') await clock.resume();
+          await playOpening(clock, dest, frames, signal, prime);
+        },
+        close() { clock.close().catch(()=>{}).finally(() => this.track.stop()); }
+      };
+    } catch (e) { clock.close().catch(()=>{}); throw e; }
+  }
+
+  function playOpening(ctx, dest, frames, signal, prime) {
+    const buffer = ctx.createBuffer(1, frames.length * 320, 16000);
+    const samples = buffer.getChannelData(0);
+    let offset = 0;
+    for (const frame of frames) {
+      for (const value of frame) samples[offset++] = value / 32768;
+    }
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(dest);
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        source.onended = null;
+        source.disconnect();
+        signal.removeEventListener('abort', cancel);
+      };
+      function cancel() {
+        cleanup();
+        try { source.stop(); } catch (_ignored) {}
+        reject(new Error('cancelled'));
+      }
+      source.onended = () => { cleanup(); resolve(); };
+      signal.addEventListener('abort', cancel, {once:true});
+      if (signal.aborted) return cancel();
+      // Give a newly replaced track a few silent packets before the first
+      // syllable. The ongoing microphone and later chunks have no such delay.
+      try { source.start(prime && Number.isFinite(ctx.currentTime) ? ctx.currentTime + 0.12 : 0); }
+      catch (error) { cleanup(); reject(error); }
+    });
+  }
+
+  // A loud sound is not a conversation turn. Only submit the wall's local sample
+  // on speech evidence from Realtime. Never forward transcript content to the verifier.
+  window.evaWallSpeakerEvent = function (sess, ev) {
+    const mon = sess.speakerMon;
+    if (!mon) return;
+    const t = ev.type, role = ev.turn?.role;
+    const start = (t === 'turn.created' && role === 'user') || t === 'input_audio_buffer.speech_started';
+    const words = t === 'input_transcript.added' || t === 'conversation.item.input_audio_transcription.completed';
+    const end = t === 'turn.done' && role === 'user';
+    const request = t === 'delegation.created' || t === 'response.function_call_arguments.done';
+    const id = ev.item_id || ev.turn?.id;
+    if (start) {
+      sess.voiceInputId = id;
+      sess.voiceSampleSent = sess.voiceHasWords = false;
+      sess.voiceFragment = '';
+      mon.beginTurn?.();
+      if (!ev.turn?.transcript) return;
+    }
+    if ((words || end || t === 'input_audio_buffer.speech_stopped') &&
+        id && sess.voiceInputId && id !== sess.voiceInputId) return;
+    if (t === 'input_audio_buffer.speech_stopped' || t === 'response.created' ||
+        (t === 'turn.created' && role === 'assistant')) mon.holdTurn?.();
+    if (words || end || start) {
+      const text = String(ev.turn?.transcript || ev.transcript || ev.delta || ev.text || ev.item?.text || '');
+      // A stage direction can span deltas. Only count words outside annotations.
+      if (text.trim()) {
+        const input = t === 'input_transcript.added' ? (sess.voiceFragment || '') + text : text;
+        sess.voiceFragment = input.slice(-512);
+        sess.voiceHasWords = /[\p{L}\p{N}]/u.test(input.replace(/\[[^\]]*(?:\]|$)|\([^)]*(?:\)|$)|<[^>]*(?:>|$)/g, ''));
+      }
+    }
+    // A tool call, VAD marker or assistant response by itself is not speech.
+    const ready = end || request || (role === 'assistant' && t === 'turn.created') ||
+      t === 'conversation.item.input_audio_transcription.completed';
+    if (!sess.voiceSampleSent && ready && sess.voiceHasWords) {
+      sess.voiceSampleSent = true;
+      const check=mon.flush?.();
+      if (sess.pc && sess.voiceInputId) sess.pc.evaProbe={id:sess.voiceInputId,check};
+    } else if ((end || t === 'conversation.item.input_audio_transcription.completed') && !sess.voiceHasWords) {
+      mon.discardTurn?.();
+    }
+  };
+
+  // Collect locally on the shared wall mic, paused while Eva speaks.
   window.createEvaLiveSpeakerMonitor = function createEvaLiveSpeakerMonitor(stream, opts) {
     let ctx = null;
     let ownsCtx = false;
@@ -327,10 +1016,11 @@
           captureStream = clonedStream;
         }
       }
-      const src = ctx.createMediaStreamSource(captureStream);
-      const sp = ctx.createScriptProcessor(2048, 1, 1);
-      const zeroGain = ctx.createGain();
-      zeroGain.gain.value = 0;
+      const shared = cfg.sharedFrames === true;
+      const src = shared ? null : ctx.createMediaStreamSource(captureStream);
+      const sp = shared ? null : ctx.createScriptProcessor(2048, 1, 1);
+      const zeroGain = shared ? null : ctx.createGain();
+      if (zeroGain) zeroGain.gain.value = 0;
       const PCM_RATE = 16000;
       const sourceRate = ctx.sampleRate || PCM_RATE;
       const minIntervalMs = typeof cfg.minIntervalMs === 'number' ? cfg.minIntervalMs : 2500;
@@ -340,6 +1030,28 @@
       let silenceFrames = 0;
       let noiseFloor = 0.006;
       let ambientSuppressFloor = 0;
+      // Only the wall shares the wake detector's room estimate. Keep this
+      // separate from the provider's stream and server-side identity check.
+      const wall = shared || cfg.wallMonitor === true;
+      // Keep the latest continuous phrase intact until a speech boundary.
+      // Cutting every 1.8s left a word or just silence for the final identity check.
+      const windowSamples = wall ? 64000 : 40000;
+      const levels = [];
+      let lowActive = Infinity;
+      let held = false, openingHeld = false, sampleExpiry = null;
+      const resetWindow = () => {
+        chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
+        clearTimeout(sampleExpiry);
+        sampleExpiry = null;
+        held = openingHeld = false;
+        levels.length = 0;
+        lowActive = Infinity;
+      };
+      // Negotiation and buffered playback can delay the very first turn event.
+      // Keep at most one local window, never include the assistant's playback.
+      function expireSample() {
+        if (!sampleExpiry && totalSamples) sampleExpiry = setTimeout(resetWindow, 10000);
+      }
       let ambientSuppressUntilMs = 0;
       let burstPeakRms = 0;
       let hpPrev = 0;
@@ -349,6 +1061,7 @@
       let pendingPromise = null;
       let activeAbort = null;
       let lastSentAt = 0;
+      let labelExpiry = null;
       let windowLeft = sourceRate;
       let weighted = 0;
       let frame = new Int16Array(320);
@@ -360,41 +1073,57 @@
         const paused = typeof cfg.isPaused === 'function' && cfg.isPaused();
         const allowCheck = typeof cfg.shouldCheck !== 'function' || cfg.shouldCheck();
         if (stopped || !allowCheck) return null;
-        if (inFlight) return pendingPromise;
+        if (inFlight && (!wall || !activeFrames)) return pendingPromise;
         const minSamples = force ? 6800 : 14400;
         const minActiveFrames = force ? 5 : 16;
         if (totalSamples < minSamples || activeFrames < minActiveFrames) {
+          if (wall && force && activeFrames >= minActiveFrames) {
+            activeAbort?.abort();
+            pendingPromise = null;
+            inFlight = false;
+            clearTimeout(labelExpiry);
+            cfg.onUnverified?.();
+          }
           if (force && !paused && Date.now() - lastSentAt > 2200 && typeof cfg.onNoSample === 'function') {
             cfg.onNoSample();
           }
-          if (!force && silenceFrames >= 16) {
-            chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
-          }
+          if (!force && silenceFrames >= 16) resetWindow();
           return pendingPromise;
         }
-        if (!force && Date.now() - lastSentAt < minIntervalMs) return pendingPromise;
+        if (!wall && !force && Date.now() - lastSentAt < minIntervalMs) return pendingPromise;
+        // Don't submit a steady fan as speech when the room is quiet.
+        if (wall && burstPeakRms < 0.018 && burstPeakRms < lowActive * 1.35) {
+          if (silenceFrames >= 12 || totalSamples >= 28800) resetWindow();
+          return null;
+        }
+        if (wall) activeAbort?.abort();
         const b64 = pcm16ChunksToBase64(chunks, totalSamples);
         const sentPeakRms = burstPeakRms;
         const prevLastSentAt = lastSentAt;
-        chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
+        resetWindow();
         inFlight = true;
         lastSentAt = Date.now();
         const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
         activeAbort = ctrl;
+        const timer = wall && ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+        if (wall) {
+          clearTimeout(labelExpiry);
+          cfg.onChecking?.();
+        }
         const reqPromise = fetch('/internal/v1/appliance/living/voice-check', {
           method: 'POST',
           credentials: 'same-origin',
           signal: ctrl ? ctrl.signal : undefined,
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ audio_pcm_b64: b64, client_id: cfg.clientId || '' })
+          body: JSON.stringify({ audio_pcm_b64: b64, client_id: cfg.clientId || '', ...(wall ? {monitor_only:true, speaker_turn:cfg.speakerTurn?.()} : {}) })
         }).then(async (r) => {
-          if (stopped) return;
+          if (stopped || pendingPromise !== reqPromise) return;
           if (!r.ok) {
             if (typeof cfg.onCheckError === 'function') cfg.onCheckError('check_failed', r.status);
             return;
           }
           const d = await r.json().catch(() => null);
-          if (stopped) return;
+          if (stopped || pendingPromise !== reqPromise) return;
           if (!d || !d.match) {
             if (typeof cfg.onCheckError === 'function') cfg.onCheckError('check_failed', 0);
             return;
@@ -403,8 +1132,9 @@
             // Ambient household sound (cough, footsteps, coffee machine): briefly suppress steady hum
             // at this level (capped at 0.055 and auto-expiring after 4.5s — never latches onto speech!)
             // and restore lastSentAt so Pocket utterance-end diagnostics remain accurate.
+            if (wall) cfg.onUnverified?.();
             lastSentAt = prevLastSentAt;
-            if (sentPeakRms > 0) {
+            if (!wall && sentPeakRms > 0) {
               ambientSuppressFloor = Math.min(0.055, sentPeakRms * 1.15);
               ambientSuppressUntilMs = Date.now() + 4500;
             }
@@ -412,19 +1142,82 @@
           }
           ambientSuppressFloor = 0;
           ambientSuppressUntilMs = 0;
+          if (wall && cfg.onUnverified && d.match.status === 'household_voice_candidate') {
+            labelExpiry = setTimeout(() => { if (!stopped) cfg.onUnverified(); }, 35000);
+          }
           if (typeof cfg.onMatch === 'function') cfg.onMatch(d.match);
         }).catch(() => {
-          if (!stopped && typeof cfg.onCheckError === 'function') cfg.onCheckError('check_failed', 0);
+          if (!stopped && pendingPromise === reqPromise && typeof cfg.onCheckError === 'function') cfg.onCheckError('check_failed', 0);
         }).finally(() => {
+          if (timer) clearTimeout(timer);
           if (activeAbort === ctrl) activeAbort = null;
-          inFlight = false;
-          if (pendingPromise === reqPromise) pendingPromise = null;
+          if (pendingPromise === reqPromise) {
+            pendingPromise = null;
+            inFlight = false;
+          }
         });
         pendingPromise = reqPromise;
         return reqPromise;
       };
 
-      sp.onaudioprocess = (ev) => {
+      function observe(frame, gateRms, paused, allowCheck, roomFloor) {
+        if (held) return;
+        if (!paused && allowCheck) {
+          const suppress = Date.now() < ambientSuppressUntilMs ? ambientSuppressFloor : 0;
+          const threshold = wall
+            ? Math.max(0.003, Math.min(0.016, roomFloor || noiseFloor * 2.2))
+            : Math.max(0.018, noiseFloor * 2.2, suppress);
+          if (wall && silenceFrames >= 35) {
+            if (gateRms <= threshold) return;
+            resetWindow();
+          }
+          if (wall && totalSamples >= windowSamples) {
+            // Slide through long sentences. Only keep levels for the frames still present.
+            chunks.shift();
+            totalSamples -= 320;
+            const dropped = levels.shift();
+            if (dropped) {
+              activeFrames--;
+              if (dropped === burstPeakRms) burstPeakRms = Math.max(...levels);
+              if (dropped === lowActive) lowActive = Math.min(...levels.filter(Boolean));
+            }
+          }
+          if (wall && (totalSamples || gateRms > threshold)) levels.push(gateRms > threshold ? gateRms : 0);
+          if (gateRms > threshold) {
+            activeFrames++;
+            lowActive = Math.min(lowActive, gateRms);
+            silenceFrames = 0;
+            if (gateRms > burstPeakRms) burstPeakRms = gateRms;
+            if (totalSamples < windowSamples) { chunks.push(frame); totalSamples += 320; }
+          } else {
+            // Only track quiet room floor below 0.025 so sustained speech can never latch noiseFloor upward.
+            if (gateRms <= 0.025) {
+              noiseFloor = noiseFloor * 0.985 + gateRms * 0.015;
+            }
+            if (totalSamples > 0) {
+              silenceFrames++;
+              if (totalSamples < windowSamples) { chunks.push(frame); totalSamples += 320; }
+            }
+          }
+        } else resetWindow();
+        // In the room a grinder, footsteps or a closing door can all pass an RMS gate.
+        // Silence alone may discard stale audio, never publish a speaker change.
+        if (wall) {
+          if (activeFrames >= 16 && (totalSamples===16000 || totalSamples===35200 || silenceFrames===9)) {
+            cfg.onPreviewReady?.();
+          }
+          if (silenceFrames >= 35) {
+            // The mic is ahead of the buffered opening. Later room sounds
+            // don't belong to the first question still travelling to Realtime.
+            if (activeFrames >= 16 && cfg.bufferingOpening?.()) held = openingHeld = true;
+            expireSample();
+          }
+        } else if (!paused && allowCheck && totalSamples >= 14400 &&
+                   (silenceFrames >= 12 || totalSamples >= 28800)) {
+          flush(false);
+        }
+      }
+      if (sp) sp.onaudioprocess = (ev) => {
         if (stopped) return;
         if (typeof cfg.onAudioFrame === 'function') cfg.onAudioFrame();
         const inp = ev.inputBuffer.getChannelData(0);
@@ -437,7 +1230,7 @@
         const paused = typeof cfg.isPaused === 'function' && cfg.isPaused();
         const allowCheck = typeof cfg.shouldCheck !== 'function' || cfg.shouldCheck();
         if ((paused || !allowCheck) && !needPcmCb) {
-          chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
+          if (!held) resetWindow();
           count = 0; sumSq = 0; hpSumSq = 0; hpPrev = 0; hpOut = 0; windowLeft = sourceRate; weighted = 0;
           return;
         }
@@ -462,53 +1255,62 @@
               const rms = Math.sqrt(sumSq / 320);
               const gateRms = Math.sqrt(hpSumSq / 320);
               if (needPcmCb) cfg.onPcm16Chunk(frame, rms);
-              if (!paused && allowCheck) {
-                const suppress = Date.now() < ambientSuppressUntilMs ? ambientSuppressFloor : 0;
-                const threshold = Math.max(0.018, noiseFloor * 2.2, suppress);
-                if (gateRms > threshold) {
-                  activeFrames++;
-                  silenceFrames = 0;
-                  if (gateRms > burstPeakRms) burstPeakRms = gateRms;
-                  if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
-                } else {
-                  // Only track quiet room floor below 0.025 so sustained speech can never latch noiseFloor upward.
-                  if (gateRms <= 0.025) {
-                    noiseFloor = noiseFloor * 0.985 + gateRms * 0.015;
-                  }
-                  if (totalSamples > 0) {
-                    silenceFrames++;
-                    if (totalSamples < 40000) { chunks.push(frame); totalSamples += 320; }
-                  }
-                }
-              } else {
-                chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
-              }
+              observe(frame, gateRms, paused, allowCheck);
               frame = new Int16Array(320);
               count = 0;
               sumSq = 0;
               hpSumSq = 0;
-              if (!paused && allowCheck && totalSamples >= 14400 && (silenceFrames >= 12 || totalSamples >= 28800)) {
-                flush(false);
-              }
             }
           }
         }
       };
 
-      src.connect(sp);
-      sp.connect(zeroGain);
-      zeroGain.connect(ctx.destination);
+      if (sp) {
+        src.connect(sp);
+        sp.connect(zeroGain);
+        zeroGain.connect(ctx.destination);
+      }
       return {
+        feed: shared ? (frame, rms, roomFloor) => {
+          if (!stopped) observe(frame, rms, Boolean(cfg.isPaused?.()), true, roomFloor);
+        } : null,
+        beginTurn() {
+          if (!wall) return;
+          if (held && !openingHeld) resetWindow();
+          openingHeld = false;
+        },
+        holdTurn() {
+          if (!wall || stopped || !totalSamples) return;
+          held = true;
+          expireSample();
+        },
+        discardTurn() { if (wall) resetWindow(); },
         flush(force) { return flush(force !== false); },
         getPendingPromise() { return pendingPromise; },
+        finishTurn() {
+          if (stopped || !wall) return;
+          resetWindow();
+          clearTimeout(labelExpiry);
+          activeAbort?.abort();
+          pendingPromise = null;
+          inFlight = false;
+          cfg.onUnverified?.();
+        },
+        previewPcm() {
+          if (!wall || stopped || totalSamples<8000 || activeFrames<12 || totalSamples>=windowSamples) return null;
+          return {pcm:pcm16ChunksToBase64(chunks,totalSamples), quiet:silenceFrames>=9, samples:totalSamples};
+        },
+        captureContext: ctx,
         stop() {
           if (stopped) return;
           stopped = true;
+          resetWindow();
+          clearTimeout(labelExpiry);
           if (activeAbort) { try { activeAbort.abort(); } catch (_e) {} activeAbort = null; }
-          try { sp.onaudioprocess = null; } catch (_e) {}
-          try { sp.disconnect(); } catch (_e) {}
-          try { src.disconnect(); } catch (_e) {}
-          try { zeroGain.disconnect(); } catch (_e) {}
+          if (sp) sp.onaudioprocess = null;
+          try { sp?.disconnect(); } catch (_e) {}
+          try { src?.disconnect(); } catch (_e) {}
+          try { zeroGain?.disconnect(); } catch (_e) {}
           if (clonedStream) {
             try { clonedStream.getTracks().forEach((t) => t.stop()); } catch (_e) {}
             clonedStream = null;
@@ -523,12 +1325,40 @@
     }
   };
 
-  // Keep speech loudness uniform and clear across /wand, 3D Stage, TTS and WebRTC.
-  // OpenAI Realtime WebRTC PCM is mastered ~6-8 dB quieter than neural TTS; route the incoming
-  // WebRTC stream through a soft-limited Web Audio chain into a MediaStreamDestination assigned
-  // back to audioEl.srcObject so native audioEl.muted / audioEl.volume / play() stay 100% authoritative.
-  const WEBRTC_VOCAL_BOOST_GAIN = 2.35; // +7.4 dB clean vocal presence boost matching neural TTS loudness
+  // Keep native playback and mute authoritative. Prepare the wall's audio clock
+  // during negotiation, or reuse the Stage clock already driving its analyser.
+  const WEBRTC_VOCAL_BOOST_GAIN = 2.35;
   let sharedWebRtcBoostCtx = null;
+  let peakCurve = null;
+
+  window.prepareEvaSpeechAudio = function prepareEvaSpeechAudio() {
+    // UniFi uses Android call volume. Keep the receiver on the native WebRTC
+    // clock instead of running a second stream through a WebAudio destination.
+    if (window.EvaDisplayNative) return null;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!sharedWebRtcBoostCtx || sharedWebRtcBoostCtx.state === 'closed') {
+        if (typeof AC !== 'function') return null;
+        sharedWebRtcBoostCtx = new AC({ latencyHint: 'interactive' });
+      }
+      const ctx = sharedWebRtcBoostCtx;
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      return ctx;
+    } catch (_e) { return null; }
+  };
+
+  function speechPeakCurve() {
+    if (!peakCurve) {
+      // The compressor can pass short transients above full scale. Keep speech
+      // below the knee linear, with a smooth slope to zero at +/- 0.95.
+      peakCurve = Float32Array.from({ length: 2049 }, (_, i) => {
+        const sample = i / 1024 - 1;
+        const excess = Math.max(0, Math.abs(sample) - 0.85);
+        return sample - Math.sign(sample) * excess ** 3 / (3 * 0.15 ** 2);
+      });
+    }
+    return peakCurve;
+  }
 
   function cleanupEvaBoostGraph(audioEl) {
     const g = audioEl && audioEl._evaBoostGraph;
@@ -543,6 +1373,7 @@
     try { if (g.src) g.src.disconnect(); } catch (_e) {}
     try { if (g.gain) g.gain.disconnect(); } catch (_e) {}
     try { if (g.comp) g.comp.disconnect(); } catch (_e) {}
+    try { if (g.limiter) g.limiter.disconnect(); } catch (_e) {}
     try { if (g.dest && g.dest.stream && g.dest.stream.getTracks) g.dest.stream.getTracks().forEach((t) => t.stop()); } catch (_e) {}
     try {
       if (g.sinkEl) {
@@ -557,109 +1388,83 @@
     try { audioEl.muted = Boolean(muted); } catch (_e) {}
   };
 
-  window.applyEvaSpeechVolume = function applyEvaSpeechVolume(audioEl, mode) {
+  window.applyEvaSpeechVolume = function applyEvaSpeechVolume(audioEl, mode, stream, stageCtx) {
     if (!audioEl) return;
-    try {
-      audioEl.volume = 1.0;
-    } catch (_e) {}
+    try { audioEl.volume = 1.0; } catch (_e) {}
     if (mode !== 'webrtc') {
       cleanupEvaBoostGraph(audioEl);
       return;
     }
-    const rawStream = audioEl.srcObject;
-    const tracks = rawStream && typeof rawStream.getAudioTracks === 'function' ? rawStream.getAudioTracks() : [];
-    if (!rawStream || !tracks.length) {
-      cleanupEvaBoostGraph(audioEl);
-      return;
-    }
+    const rawStream = stream || audioEl.srcObject;
     const existing = audioEl._evaBoostGraph;
-    if (existing && (existing.rawStream === rawStream || existing.outStream === rawStream)) {
-      if (sharedWebRtcBoostCtx && sharedWebRtcBoostCtx.state === 'suspended' && typeof sharedWebRtcBoostCtx.resume === 'function') {
-        sharedWebRtcBoostCtx.resume().catch(() => {});
-      }
+    if (existing && (existing.rawStream === rawStream || existing.outStream === rawStream)
+        && audioEl.srcObject === existing.outStream) return;
+    cleanupEvaBoostGraph(audioEl);
+
+    function useRaw() {
+      if (audioEl.srcObject !== rawStream) audioEl.srcObject = rawStream;
+    }
+    const track = rawStream?.getAudioTracks?.()[0];
+    const ctx = track && (stageCtx || window.prepareEvaSpeechAudio());
+    if (!ctx || !ctx.createMediaStreamSource || !ctx.createMediaStreamDestination
+        || !ctx.createGain || (!ctx.createDynamicsCompressor && !ctx.createWaveShaper)) {
+      useRaw();
       return;
     }
-    cleanupEvaBoostGraph(audioEl);
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (typeof AC !== 'function') return;
+
+    // One attachment and one play() by the caller. Never switch sinks in
+    // mid-sentence after an autoplay restriction or delayed context resume.
+    const graph = { rawStream, outStream: rawStream, track };
+    audioEl._evaBoostGraph = graph;
+    graph.onEnded = () => {
+      if (audioEl._evaBoostGraph === graph) cleanupEvaBoostGraph(audioEl);
+    };
     try {
-      if (!sharedWebRtcBoostCtx || sharedWebRtcBoostCtx.state === 'closed') {
-        sharedWebRtcBoostCtx = new AC();
-      }
-      const ctx = sharedWebRtcBoostCtx;
-      if (
-        typeof ctx.createMediaStreamSource !== 'function'
-        || typeof ctx.createGain !== 'function'
-        || typeof ctx.createMediaStreamDestination !== 'function'
-      ) {
+      track.addEventListener?.('ended', graph.onEnded, { once: true });
+      if (ctx.state !== 'running') {
+        useRaw();
+        graph.unlock = () => {
+          graph.unlock = null;
+          if (audioEl._evaBoostGraph === graph && ctx.state === 'suspended') ctx.resume().catch(() => {});
+        };
+        document.addEventListener('pointerdown', graph.unlock, { once: true });
         return;
       }
-      const src = ctx.createMediaStreamSource(rawStream);
-      const gain = ctx.createGain();
-      gain.gain.value = WEBRTC_VOCAL_BOOST_GAIN;
-      const dest = ctx.createMediaStreamDestination();
-      let lastNode = gain;
-      src.connect(gain);
-      let comp = null;
-      if (typeof ctx.createDynamicsCompressor === 'function') {
-        comp = ctx.createDynamicsCompressor();
+      graph.src = ctx.createMediaStreamSource(rawStream);
+      graph.dest = ctx.createMediaStreamDestination();
+      graph.gain = ctx.createGain();
+      graph.gain.gain.value = WEBRTC_VOCAL_BOOST_GAIN;
+      graph.src.connect(graph.gain);
+      let tail = graph.gain;
+      if (ctx.createDynamicsCompressor) {
+        const comp = graph.comp = ctx.createDynamicsCompressor();
         comp.threshold.value = -8;
         comp.knee.value = 8;
         comp.ratio.value = 12;
         comp.attack.value = 0.003;
         comp.release.value = 0.1;
-        gain.connect(comp);
-        lastNode = comp;
+        tail.connect(comp);
+        tail = comp;
       }
-      lastNode.connect(dest);
-      const outStream = dest.stream;
-      const track = tracks[0];
-      const onEnded = () => {
-        if (audioEl._evaBoostGraph && audioEl._evaBoostGraph.rawStream === rawStream) cleanupEvaBoostGraph(audioEl);
-      };
-      try { if (track && typeof track.addEventListener === 'function') track.addEventListener('ended', onEnded, { once: true }); } catch (_e) {}
-      const graph = { rawStream, outStream, src, gain, comp, dest, sinkEl: null, track, onEnded, unlock: null };
-      audioEl._evaBoostGraph = graph;
-
-      const swapToBoosted = () => {
-        if (audioEl._evaBoostGraph !== graph || ctx.state !== 'running') return;
-        if (audioEl.srcObject !== rawStream && audioEl.srcObject !== outStream) return;
-        // Hidden muted sink forces Chromium to keep pumping remote WebRTC packets into MediaStreamAudioSourceNode (crbug/933677).
-        if (!graph.sinkEl && typeof document !== 'undefined' && typeof document.createElement === 'function') {
-          try {
-            const sink = document.createElement('audio');
-            sink.muted = true;
-            sink.autoplay = true;
-            sink.playsInline = true;
-            sink.srcObject = rawStream;
-            if (typeof sink.play === 'function') sink.play().catch(() => {});
-            graph.sinkEl = sink;
-          } catch (_s) {}
-        }
-        if (audioEl.srcObject !== outStream) {
-          audioEl.srcObject = outStream;
-          if (typeof audioEl.play === 'function') audioEl.play().catch(() => {});
-        }
-      };
-
-      if (ctx.state === 'running') {
-        swapToBoosted();
-      } else if (typeof ctx.resume === 'function') {
-        ctx.resume().then(swapToBoosted).catch(() => {});
-        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-          const unlock = () => {
-            graph.unlock = null;
-            if (audioEl._evaBoostGraph !== graph) return;
-            if (ctx.state !== 'running') ctx.resume().then(swapToBoosted).catch(() => {});
-            else swapToBoosted();
-          };
-          graph.unlock = unlock;
-          document.addEventListener('pointerdown', unlock, { once: true });
-        }
+      if (ctx.createWaveShaper) {
+        graph.limiter = ctx.createWaveShaper();
+        graph.limiter.curve = speechPeakCurve();
+        tail.connect(graph.limiter);
+        tail = graph.limiter;
       }
+      tail.connect(graph.dest);
+      // A muted input element keeps Chromium pumping the remote track.
+      const sink = graph.sinkEl = document.createElement('audio');
+      sink.muted = true;
+      sink.autoplay = true;
+      sink.playsInline = true;
+      sink.srcObject = rawStream;
+      sink.play().catch(() => {});
+      graph.outStream = graph.dest.stream;
+      audioEl.srcObject = graph.outStream;
     } catch (_e) {
       cleanupEvaBoostGraph(audioEl);
-      try { audioEl.volume = 1.0; } catch (_v) {}
+      useRaw();
     }
   };
 
@@ -741,8 +1546,18 @@
     const payload = {
       offer_sdp: (pc.localDescription && pc.localDescription.sdp) || offer.sdp,
       client_id: cfg.clientId || '',
-      for_live_call: cfg.forLiveCall !== false
+      core_voice: 1, for_live_call: cfg.forLiveCall !== false
     };
+    if (cfg.forLiveCall===true && !cfg.readFor) payload.direct_dialogue=true;
+    if (payload.direct_dialogue && cfg.bindSpeakerTurn) payload.bind_speaker_turn=true;
+    if (payload.bind_speaker_turn && window.EvaDisplayNative) payload.display_audio=true;
+    if (cfg.localPreview && payload.for_live_call && !cfg.readFor) payload.local_preview=true;
+    if (cfg.readFor) {
+      payload.media = 'render';
+      if (cfg.tail) payload.tail=true;
+      payload.session_id = cfg.readFor.session_id;
+      payload.turn_token = cfg.readFor.turn_token;
+    }
     if (cfg.model) payload.model = cfg.model;
     if (cfg.voice) payload.voice = cfg.voice;
     const endpoint = cfg.endpoint || '/internal/v1/appliance/living/realtime/webrtc';
@@ -767,9 +1582,140 @@
     return { ok: Boolean(res.ok && data && data.answer_sdp), status: res.status, data };
   };
 
-  window.evaStopRealtimeSession = function evaStopRealtimeSession(sessionId, useBeacon, fetchImpl) {
+  // Offline escape for a standalone goodbye when no model reply is available.
+  window.evaConversationPause = function (user, reply = '') {
+    const clean = text => String(text || '').toLowerCase().normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+    const words = clean(user);
+    const closing = text => {
+      if (text === 'dag eva' || !text || text.length > 120) return false;
+      const rest = text.replace(/^(?:(?:he|hey|eva|nou|oke|ok|prima|top|goed|helemaal goed|perfect|super|dan|is goed) )+/, '');
+      const part = /^(?:(?:heel erg |heel |hartelijk |erg )?bedankt(?: voor (?:je |de |alle )?(?:hulp|uitleg|moeite|info))?|(?:heel )?(?:erg )?dank(?: je| u|je|u)?(?: ?wel)?|thanks|merci|doei ?doei|doei|doeg|dag|daag|houdoe|tot (?:zo|straks|ziens|later|morgen|de volgende keer)|slaap lekker|welterusten|fijne (?:dag|avond)|dat was (?:het|alles)(?: voor nu)?|meer niet|klaar voor nu|(?:we )?sluiten (?:nu )?(?:het |dit |ons |de )?(?:gesprek|sessie)(?: af)?|(?:sluit|stop|beeindig|verlaat) (?:nu |maar )?(?:het |dit |ons |de )?(?:gesprek|sessie|verbinding)(?: (?:nu |maar )?af)?|(?:gesprek|sessie) (?:af)?sluiten|hang (?:maar )?op|ophangen)(?= |$)/;
+      let tail = rest;
+      for (let i=0; i<5; i++) {
+        const match = part.exec(tail);
+        if (!match) return false;
+        tail = tail.slice(match[0].length).trim().replace(/^(?:(?:eva|hoor|he|nog|en)(?: |$))+/, '');
+        if (!tail) return true;
+      }
+      return false;
+    };
+    if (closing(words) || (!words && closing(clean(reply)))) return 'close';
+    return null;
+  };
+
+  // A delayed finish for a reply interrupted by the next speaker must not
+  // consume the new utterance, clear its pending work, or end the current session.
+  window.evaStaleReply = function (sess, ev, endSpeakerTurn) {
+    // Both screens pass their parsed event here before reading transcript deltas.
+    // V3 puts the fragment on item.text. Its item.id identifies a chunk, not a turn.
+    if ((ev.type === 'input_transcript.added' || ev.type === 'output_transcript.added') &&
+        !ev.delta && !ev.transcript && !ev.text && typeof ev.item?.text === 'string') ev.delta = ev.item.text;
+    const role = ev.turn?.role, id = ev.turn?.id || ev.turn_id;
+    const userStart = role === 'user' && ev.type === 'turn.created';
+    const words = ev.type === 'input_transcript.added' && String(ev.transcript || ev.delta || ev.text || '').trim();
+    if (endSpeakerTurn && sess.answerOpen && !sess.speakerReleased && (userStart || words)) {
+      sess.speakerReleased = true;
+      endSpeakerTurn();
+    }
+    if (userStart) {
+      if (sess.answerOpen) sess.interruptedAnswer = true;
+      sess.answerOpen = false;
+    }
+    if (role === 'assistant' && ev.type === 'turn.created') {
+      sess.interruptedAnswer = false;
+      sess.speakerReleased = false;
+      sess.answerId = id;
+      sess.answerOpen = true;
+    }
+    if ((role === 'assistant' && ev.type === 'turn.done') || ev.type === 'output_transcript.added') {
+      if (sess.interruptedAnswer || (id && sess.answerId && id !== sess.answerId) ||
+          (id && id === sess.lastFinishedId)) return true;
+      if (ev.type === 'turn.done') {
+        sess.lastFinishedId = id;
+        sess.answerId = null;
+        sess.answerOpen = false;
+      }
+    }
+    return false;
+  };
+
+  // Codex v3 emits the model's spoken decision as a normal final turn.
+  // Never infer a decision from an input fragment, a quoted line or a partial reply.
+  window.evaFinishExchange = function (sess, user, reply) {
+    const text = String(reply || '').trim();
+    const last = text.split(/[.!…\n]/).map(s => s.trim()).filter(Boolean).pop() || '';
+    const signoff = /^(?:(?:nou|ja|jij ook|oke|helemaal goed|prima|dank je(?: wel)?|graag gedaan|is goed)[, ]+)*(?:tot (?:zo|straks|later|morgen|ziens|de volgende keer|gauw|snel)|doei(?: ?doei)?|doeg|houdoe|slaap lekker|welterusten|(?:een |nog een )?fijne (?:dag|avond|nacht|middag|ochtend|week|reis|vakantie)|(?:een )?fijn weekend|eet smakelijk|ik sluit (?:nu |het gesprek )?af)(?: (?:nog|hoor|alvast|verder|straks|he))?$/i;
+    const final = last.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[, ]+$/, '');
+    const goodbye = !/[?"“”‘’«»]/.test(last) && (signoff.test(final) ||
+      final.split(/, +/).every(part => signoff.test(part)));
+    const explicit = window.evaConversationPause(user) === 'close';
+    const stop = explicit && /\b(?:ophangen|hang|gesprek|sessie|verbinding|sluiten)\b/i.test(user);
+    const acknowledged = /^(?:graag gedaan|geen dank|geen probleem|is goed|prima|helemaal goed|jij ook|insgelijks|ok[eé])[\s.!]*$/i.test(text);
+    sess.pause = stop || goodbye || (explicit && (!text || acknowledged)) ? 'close' : null;
+    sess.lastDecision = sess.pause || 'open';
+  };
+
+  window.evaCancelClosure = function (sess) {
+    if (sess) sess.pause = null;
+  };
+
+  // Allow the other speaker to interrupt a sign-off. Otherwise keep only
+  // a privacy ceiling for silence and the separate startup and work guards.
+  window.evaFollowupMs = (sess, busy, waiting, initial) => {
+    if (busy) return 120000;
+    if (waiting) return sess.pause === 'close' ? 8000 : 65000;
+    return sess.pause === 'close' ? 2500 : initial ?? 120000;
+  };
+
+  // Only counters and fixed status codes leave the device, on the existing stop request.
+  window.evaWatchWallCall = function (sess) {
+    const started = Date.now(), pc = sess.pc;
+    const localWake = sess.postWakeCap?.localWake === true;
+    let sampling = false, finished = false, last = started, metrics = {}, energy;
+    return {
+      async sample() {
+        if (finished || sampling || !pc.getStats || Date.now() - last < (sess.pause === 'close' ? 400 : 4000)) return;
+        last = Date.now();
+        sampling = true;
+        try {
+          const report = await pc.getStats();
+          report.forEach(item => {
+            if ((item.kind || item.mediaType) !== 'audio') return;
+            if (item.type === 'inbound-rtp') {
+              // A final transcript may precede the end of audible WebRTC playback.
+              // Observe the existing counter, without opening another audio graph.
+              if (Number.isFinite(item.totalAudioEnergy)) {
+                if (energy !== undefined && item.totalAudioEnergy > energy + 0.000001)
+                  sess.lastPlaybackMs = Date.now();
+                energy = item.totalAudioEnergy;
+              }
+              metrics.received = item.packetsReceived;
+              metrics.lost = item.packetsLost;
+              metrics.concealed = item.concealedSamples;
+              if (Number.isFinite(item.jitter)) metrics.jitter_ms = Math.round(item.jitter * 1000);
+            } else if (item.type === 'remote-inbound-rtp') metrics.up_lost = item.packetsLost;
+            else if (item.type === 'outbound-rtp') metrics.sent = item.packetsSent;
+          });
+        } catch (_ignored) {
+          // A WebView without RTC stats still has a close reason.
+        } finally { sampling = false; }
+      },
+      finish(reason) {
+        finished = true;
+        return {...metrics, ...pc.evaTiming, ...pc.evaDelivery, reason, duration_ms:Date.now()-started, ready:Boolean(sess.ready),
+          provider:Boolean(sess.providerStarted), opening:Boolean(sess.postWakeCap),
+          input:Boolean(sess.userSpeaking), waiting:Boolean(sess.awaitingAssistantReply),
+          local_wake:localWake, opening_sent:Boolean(sess.openingSent),
+          user_turn:Boolean(sess.sawUserTurn), early_reply:Boolean(sess.earlyReply),
+          answer:Boolean(sess.hasAssistantSpoken), peer:pc.connectionState};
+      }
+    };
+  };
+
+  window.evaStopRealtimeSession = function evaStopRealtimeSession(sessionId, useBeacon, fetchImpl, health) {
     if (!sessionId) return;
-    const body = JSON.stringify({ session_id: sessionId });
+    const body = JSON.stringify({ session_id: sessionId, wall_health: health });
     if (useBeacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
       try {
         if (navigator.sendBeacon(
@@ -791,7 +1737,7 @@
   };
 
   window.evaSendSpeakerContextNote = function evaSendSpeakerContextNote(dc, protocol, noteText, ws) {
-    if (!noteText) return false;
+    if (!noteText || dc?.evaDirect) return false;
     if (dc && dc.readyState === 'open') {
       if (protocol === 'codex_v3') {
         dc.send(JSON.stringify({
@@ -881,5 +1827,857 @@
       query() { return isEmbedded && postSafe(window.parent, { type: 'query' }); },
       destroy() { window.removeEventListener('message', onMessage); }
     };
+  };
+})();
+
+// Only negotiated public dialogue may play the microphone peer. A separate
+// microphone-free reader plays Core results after checking the transcript.
+(function () {
+  const clean = s => String(s || '').normalize('NFC').trim().replace(/\s+/gu, ' ');
+  // A requested document is separate from captions. Only a response to this
+  // admitted turn can publish plain text. Never interpret retrieved HTML or links.
+  function showDocument(title, text) {
+    if (window.evaWallPrivate || typeof document==='undefined' || document.hidden || !document.body ||
+        !text?.trim() || text.length>12000) return false;
+    window.evaCloseDocument?.();
+    const sheet=document.createElement('section');
+    sheet.id='eva-wall-document';
+    sheet.setAttribute('aria-label','Opgevraagd bij Eva');
+    sheet.style.cssText='position:fixed;inset:5% 8% 23%;top:5%;left:8%;right:8%;bottom:23%;z-index:9999;display:flex;flex-direction:column;background:var(--card,#132833);background-color:var(--bg,#132833);color:var(--text);border:1px solid var(--accent);border-radius:18px;padding:24px;box-shadow:0 12px 64px #0008;';
+    const heading=document.createElement('header'), close=document.createElement('button');
+    heading.style.cssText='display:flex;align-items:center;justify-content:space-between;font-size:1.3rem;font-weight:bold;gap:12px;padding-bottom:14px';
+    heading.textContent=title;
+    close.className='btn'; close.textContent='Sluit'; heading.appendChild(close);
+    const body=document.createElement('div');
+    body.style.cssText='overflow-y:auto;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;font-size:1.16rem';
+    body.textContent=text;
+    sheet.append(heading,body);
+    document.body.appendChild(sheet);
+    const timer=setTimeout(clear,120000);
+    function clear() {
+      clearTimeout(timer);
+      sheet.remove();
+      window.removeEventListener('pagehide',clear);
+      window.removeEventListener('school:locked',clear);
+      document.removeEventListener('visibilitychange',clear);
+      if (window.evaCloseDocument===clear) window.evaCloseDocument=null;
+    }
+    close.onclick=window.evaCloseDocument=clear;
+    window.addEventListener('pagehide',clear);
+    window.addEventListener('school:locked',clear);
+    document.addEventListener('visibilitychange',clear);
+    if (!body.getClientRects().length || !body.clientHeight) {clear();return false;}
+    return true;
+  }
+  window.evaCalendarSpan = function(ev) {
+    const end=Date.parse(ev.end_exclusive);
+    return end-Date.parse(ev.date)>86400000 ? ev.date+' t/m '+new Date(end-86400000).toISOString().slice(0,10) : ev.date;
+  };
+  function wantsDocument(words) {
+    if (/\b(?:niet|geen|nooit|zonder|stop|verberg|sluit|verwijder|verkeerd|nergens|waarom)\b/i.test(words)) return false;
+    const s=words.toLowerCase().replace(/\s+/g,'');
+    return /(?:laat|laten).{0,180}zien|(?:kunje|wilje).{0,180}tonen|^toon(?:me|mij|de|het)|(?:zet|plaats|open|toon).{0,160}op(?:het|mijn|dit|je|m'n)?(?:wand)?scherm/.test(s)
+      && !/(?:scherm.{0,15}(?:crash|uitval|kapot)|(?:helderheid|volume|uitzetten|donkerder|nietstonen))/.test(s);
+  }
+
+  function sameScript(wanted, actual) {
+    // Do not discard numbers, negation, signs, separators, or words.
+    const normalize = s => clean(s).toLowerCase().replace(/[.!?…]+$/u, '').trim();
+    return !!normalize(wanted) && normalize(wanted) === normalize(actual);
+  }
+  window.evaSameScript = sameScript;
+
+  function speechGroups(text) {
+    // Don't add starts inside quoted speech, numbers, abbreviations, or
+    // short answers. Leave the second read an estimated three seconds of
+    // headroom so the same reader can prepare it during playback.
+    const words = text.split(' ');
+    if (words.length >= 17 && !/["“”«»]/u.test(text)) {
+      for (let i=Math.ceil((words.length+9)/2);i<=words.length-3;i++) {
+        if (/[\p{Ll}]{3,}[.!?]$/u.test(words[i-1]) && /^\p{Lu}/u.test(words[i]))
+          return [words.slice(0,i).join(' '), words.slice(i).join(' ')];
+      }
+    }
+    return [text];
+  }
+
+  // A second, short-lived reader is only useful for balanced sentences
+  // where serial preparation would otherwise leave a long silence.
+  function concurrentParts(text) {
+    const words=text.split(' ');
+    if (words.length<14 || /["“”«»]/u.test(text)) return null;
+    const floor=Math.max(7,Math.ceil(words.length*0.46));
+    const ceiling=Math.min(words.length-5,Math.ceil((words.length+9)/2)-1);
+    for (let i=floor;i<=ceiling;i++) {
+      if (!/[\p{Ll}]{3,}[.!?]$/u.test(words[i-1]) || !/^\p{Lu}/u.test(words[i])) continue;
+      const head=words.slice(0,i).join(' '), tail=words.slice(i).join(' ');
+      if (head.length>=0.83*tail.length && tail.length>=24) return [head,tail];
+    }
+    return null;
+  }
+
+  function directEvent(data, dc, m) {
+    if (data.protocol !== 'openai_realtime') return m;
+    const type = m.type;
+    if (type === 'session.created') {
+      dc.send(JSON.stringify(m.session?.audio ? data.session_update_ga : data.session_update_beta));
+    }
+    if (type === 'session.updated') return {type:'session.started'};
+    if (type === 'input_audio_buffer.speech_started') return {type:'turn.created',turn:{role:'user',id:m.item_id}};
+    if (type === 'conversation.item.input_audio_transcription.completed')
+      return {type:'turn.done',turn:{role:'user',id:m.item_id,transcript:m.transcript}};
+    if (type === 'response.created') return {type:'turn.created',turn:{role:'assistant',id:m.response?.id}};
+    if (['response.output_audio_transcript.delta','response.audio_transcript.delta'].includes(type))
+      return {type:'output_transcript.added',delta:m.delta};
+    if (type === 'response.done') {
+      const out = m.response?.output;
+      const transcript = m.response?.status === 'completed' && out?.length === 1 &&
+        out[0].content?.length === 1 ? out[0].content[0].transcript : '';
+      return {type:'turn.done',turn:{role:'assistant',id:m.response?.id,transcript}};
+    }
+    return m;
+  }
+
+  async function openReader(data, ctx, signal, existing, tail=false) {
+    const peer = existing?.pc || new RTCPeerConnection({iceServers: []});
+    const dc = existing?.dc || peer.createDataChannel('oai-events');
+    const silent = ctx.createMediaStreamDestination();
+    // Chromium only pulls the remote track reliably with an attached media
+    // element. This detached element stays muted, even during verification.
+    const muted = new Audio();
+    muted.muted = true;
+    const clock = ctx.createConstantSource();
+    clock.offset.value = 0;
+    clock.connect(silent);
+    if (!existing) clock.start();
+    if (!existing) peer.addTrack(silent.stream.getAudioTracks()[0], silent.stream);
+    let id, capture, input, pending, disposed = false;
+    function close() {
+      if (disposed) return;
+      disposed = true;
+      signal.removeEventListener('abort',close);
+      if (id) window.evaStopRealtimeSession(id, false);
+      if (pending) pending.finish(null);
+      if (capture) { capture.onaudioprocess = null; capture.disconnect(); }
+      muted.pause(); muted.srcObject=null;
+      input?.disconnect();
+      if (!existing) { clock.stop(); peer.close(); }
+      clock.disconnect();
+      silent.stream.getAudioTracks().forEach(t=>t.stop?.());
+    }
+    signal.addEventListener('abort', close, {once:true});
+    try {
+      const offer = existing ? {ok:true, data} : await window.evaNegotiateWebrtcOffer(peer, {
+        endpoint:"/internal/v1/appliance/living/realtime/core/webrtc", signal, forLiveCall:false, readFor:data, tail, model:data.model, voice:data.voice
+      });
+      id = existing ? null : offer.data?.session_id;
+      if (disposed && id) window.evaStopRealtimeSession(id, false);
+      if (disposed || !offer.ok || (!existing && (offer.data.media !== 'render' || !id))) throw Error('reader');
+      peer.ontrack = ev => {
+        if (input || disposed || ev.track.kind !== 'audio') return;
+        // A sink is needed for remote WebRTC playout on Chromium. Only zeros
+        // flow to the destination while a candidate is being assembled.
+        muted.srcObject = new MediaStream([ev.track]);
+        muted.play().catch(()=>{});
+        input = ctx.createMediaStreamSource(muted.srcObject);
+        capture = ctx.createScriptProcessor(2048, 1, 1);
+        capture.onaudioprocess = e => {
+          e.outputBuffer.getChannelData(0).fill(0);
+          if (!pending) return;
+          const frame = e.inputBuffer.getChannelData(0);
+          if ((pending.frames.length + 1) * frame.length > ctx.sampleRate * 65) return pending.finish(null);
+          pending.frames.push(frame.slice());
+        };
+        input.connect(capture); capture.connect(ctx.destination);
+      };
+      const ready = new Promise((resolve,reject) => {
+        const timer = setTimeout(() => reject(Error('reader timeout')), 9000);
+        dc.onmessage = event => {
+          let m;
+          try { m = directEvent(offer.data, dc, JSON.parse(event.data)); } catch (_) { return; }
+          if (m.type === 'session.started') { clearTimeout(timer); resolve(); return; }
+          if (!pending) return;
+          if (m.type === 'error' || m.type === 'delegation.created') return pending.finish(null);
+          if (m.type === 'output_transcript.added') {
+            if (pending.draining) return pending.finish(null);
+            pending.fragments += m.item?.text || m.delta || m.transcript || m.text || '';
+            if (pending.fragments.length > 16000) pending.finish(null);
+            return;
+          }
+          if (m.type === 'turn.created') {
+            if (pending.id || m.turn?.role !== 'assistant' || !m.turn.id) return pending.finish(null);
+            pending.id = m.turn.id;
+          }
+          if (m.type !== 'turn.done') return;
+          if (m.turn?.role !== 'assistant' || !pending.id || m.turn.id !== pending.id ||
+              !sameScript(pending.text, pending.fragments) || !sameScript(pending.text, m.turn.transcript)) return pending.finish(null);
+          // Control messages and RTP are independent. Require a drained tail
+          // after the matching final event, including media that arrives late.
+          const verified = pending;
+          if (verified.draining) return verified.finish(null);
+          verified.draining=true;
+          const drain = () => {
+          if (verified !== pending) return;
+          const frames = pending.frames;
+          let first = 0, last = frames.length;
+          const quiet = f => !f.some(x => Math.abs(x) > 0.0004);
+          while (first < last && quiet(frames[first])) first++;
+          while (last > first && quiet(frames[last-1])) last--;
+          if (last <= first || frames.length-last < 4) {
+            if (++verified.waits > 40) return verified.finish(null);
+            setTimeout(drain,50);
+            return;
+          }
+          const chunks = frames.slice(Math.max(first-3,0), last+4);
+          const buf = ctx.createBuffer(1, chunks.length * chunks[0].length, ctx.sampleRate);
+          chunks.forEach((f,i) => buf.copyToChannel(f,0,i*f.length));
+          pending.finish(buf);
+          };
+          // RTP can trail the control message. A reader which has already
+          // delivered the quiet tail AND the extra safety margin need not
+          // wait for that margin twice. Otherwise preserve the full guard.
+          const tail = Math.ceil(ctx.sampleRate * 0.22 / 2048) + 4;
+          const frames = verified.frames;
+          if (frames.length > tail && frames.slice(-tail).every(f=>!f.some(x=>Math.abs(x)>0.0004)))
+            drain();
+          else setTimeout(drain,220);
+        };
+      });
+      if (existing) await ready;
+      else await Promise.all([peer.setRemoteDescription({type:'answer',sdp:offer.data.answer_sdp}),ready]);
+      return {
+        close,
+        render(text) {
+          if (disposed || pending || dc.readyState !== 'open') return Promise.resolve(null);
+          return new Promise(resolve => {
+            const timer = setTimeout(() => pending?.finish(null), Math.min(70000, 8000+text.length*135));
+            pending = {text, fragments:'', frames:[], waits:0, finish(buf) { clearTimeout(timer); pending=null; resolve(buf); }};
+            if (offer.data.protocol === 'openai_realtime') {
+              dc.send(JSON.stringify({type:'response.create',response:{instructions:
+                'Read only this script once, verbatim: ' + JSON.stringify(text)}}));
+              return;
+            }
+            const send = (channel,words) => dc.send(JSON.stringify({type:'session.context.append',
+              channel, content:[{type:'input_text',text:words}]}));
+            send('commentary', 'Spreek exact uit: ' + JSON.stringify(text));
+            send('speakable', text);
+          });
+        }
+      };
+    } catch (e) { close(); throw e; }
+  }
+
+  // Only public conversation can be heard from this peer. The Core reader
+  // has its own output and its script never enters the shared conversation.
+  function displayAudio(pc,sink,signal) {
+    // Keep the receiver on Android's native call path. The same audio
+    // element switches to the verified buffer only for a Core answer.
+    let remote, attached, enabled=false;
+    function attach(ev) {
+      if (!ev || signal.aborted || attached===ev.track) return;
+      attached=ev.track;
+      sink.call(pc,ev);
+    }
+    function gate(open) {
+      enabled=open;
+      if (!remote) return;
+      remote.track.enabled=open;
+      if (open) attach(remote);
+    }
+    pc.ontrack=ev=>{
+      if (signal.aborted || remote || ev.track.kind!=='audio') return;
+      remote=ev;
+      gate(enabled);
+      // Start the Android playout clock during negotiation, still disabled.
+      if (!attached) attach(remote);
+    };
+    signal.addEventListener('abort',()=>gate(false),{once:true});
+    gate.reader=output=>{
+      gate(false);
+      attach({streams:[output.stream],track:output.stream.getAudioTracks()[0]});
+    };
+    return gate;
+  }
+
+  function dialogueAudio(pc,ctx,output,signal) {
+    const gate=ctx.createGain(), muted=new Audio();
+    gate.gain.value=0;
+    gate.connect(output);
+    muted.muted=true;
+    let input;
+    pc.ontrack=({track,streams})=>{
+      if (signal.aborted || input || track.kind!=='audio') return;
+      const stream=streams[0] || new MediaStream([track]);
+      muted.srcObject=stream;
+      muted.play().catch(()=>{});
+      input=ctx.createMediaStreamSource(stream);
+      input.connect(gate);
+    };
+    signal.addEventListener('abort',()=>{
+      gate.gain.value=0;
+      input?.disconnect(); gate.disconnect();
+      muted.pause(); muted.srcObject=null;
+    },{once:true});
+    return enabled=>{gate.gain.value=enabled?1:0;};
+  }
+
+  window.evaBindCoreVoice = function (pc,dc,data,onFailure,pcmSource) {
+    const sink = pc.ontrack, handle = dc.onmessage;
+    pc.ontrack = () => {};
+    const passive = data.media === 'script';
+    const direct = dc.evaDirect = data.media==='input' && data.protocol==='codex_v3' && data.direct_dialogue===true;
+    if (!data.session_id || (!passive && (data.media !== 'input' || !data.turn_token))) throw Error('Core voice unavailable');
+    const shared = window.prepareEvaSpeechAudio?.();
+    const nativeDialogue=direct && window.EvaDisplayNative;
+    const offload=nativeDialogue && data.display_audio===true;
+    let ctx=shared, output, fileStop;
+    function prepareOutput() {
+      ctx ||= new AudioContext();
+      ctx.resume().catch(()=>{});
+      return output ||= ctx.createMediaStreamDestination();
+    }
+    if (!nativeDialogue) prepareOutput();
+    const stop = new AbortController();
+    const seen = new Set();
+    const speak=!direct ? null : nativeDialogue
+      ? displayAudio(pc,sink,stop.signal) : dialogueAudio(pc,ctx,output,stop.signal);
+    let question, reader, playing, generation=0, inputId='', closed=false, rendering=false;
+    let tailTimer, interrupted=false;
+    const pastAnswers=new Set();
+    const counts=pc.evaDelivery={handoffs:0, no_final:0, submitted:0, core_replies:0, played_replies:0};
+    function incomplete(q) {
+      if (!q || q!==question || q.words || closed) return;
+      // Retire this ID before asking again. Never use draft words or the
+      // provider's proposed action in lieu of a final transcript.
+      counts.no_final++;
+      seen.add(q.id);
+      inputId='';
+      silence();
+      event({type:'turn.done',turn:{role:'user',id:q.id,transcript:''}});
+      const notice='Ik miste het einde van je vraag. Wil je die nog eens stellen?';
+      onFailure?.(notice);
+      submit('notice_'+(++typed),notice,true);
+    }
+    function waitForFinal(q) {
+      if (!q || q.words) return;
+      clearTimeout(q.timer);
+      // Reset on every fragment. This watches a stalled input, not the
+      // length of the conversation or the time taken to finish a sentence.
+      q.timer=setTimeout(()=>incomplete(q),q.id===acknowledged ? 8000 : 25000);
+    }
+    function silence() {
+      if (direct && question) {
+        interrupted=true;
+        if (question.answer) pastAnswers.add(question.answer);
+      }
+      clearTimeout(tailTimer);
+      speak?.(false);
+      clearTimeout(question?.timer);
+      question=null;
+    }
+    function handoff(q) {
+      if (!q || q!==question || !q.words || seen.has(q.id) || closed) return;
+      silence();
+      submit(q.id,q.words);
+    }
+    // One short synthesized output can be played again in this call.
+    // No microphone samples, transcript, storage or cross-call lookup.
+    let clip, timer, extra;
+    function clearClip() { clearTimeout(timer); clip=null; }
+    async function audioKey(text) {
+      if (!window.crypto?.subtle) return null;
+      try {
+        const bytes=new TextEncoder().encode(text);
+        const digest=await window.crypto.subtle.digest('SHA-256',bytes);
+        return new Uint8Array(digest).join('.');
+      } catch (_) { return null; }
+    }
+    const event = obj => handle.call(dc, {data: JSON.stringify(obj)});
+    // Only a public Core calculation may start the muted reader early.
+    // Keep at most one candidate and one outstanding local request. Never
+    // submit partial speech as a turn, play it, or put it on the dashboard.
+    let draft;
+    function dropDraft() {
+      if (!draft) return;
+      clearTimeout(draft.hintTimer);
+      draft.abort.abort();
+      if (draft.audio) {
+        reader?.then(r=>r?.close());
+        reader=null;
+      }
+      draft=null;
+    }
+    function anticipate(id, delta) {
+      if (!data.prepare_voice || data.protocol!=='codex_v3' || !id || id!==inputId ||
+          typeof delta!=='string' || seen.has(id) || closed) return;
+      const d=draft ||= {id, words:'', count:0, abort:new AbortController()};
+      if (d.id!==id || d.audio || d.count>=12 || d.words.length>240) return;
+      d.begin=null;
+      d.words+=delta.slice(0,241);
+      if (!d.pending) preview(d);
+    }
+    async function prepareMuted(d,text,current) {
+      if (!current() || d.audio) return;
+      const key=clip && await audioKey(text);
+      if (!current() || (key && key===clip?.key && Date.now()<clip.until)) return;
+      const r=await warm();
+      if (!r || !current() || d.audio) return;
+      d.text=text;
+      d.audio=r.render(text).catch(()=>null);
+    }
+    // Read only already-buffered PCM during an active call. A late or
+    // missing local hint never holds up transcript processing or submission.
+    async function audioHint(d) {
+      const current=()=>draft===d && (d.early || inputId===d.id) && !closed && !seen.has(d.id);
+      const requestId=d.id;
+      if (!current() || d.audio || d.localBusy || d.samples>=2 || !data.prepare_audio || !pcmSource) return;
+      try {
+        const frame=pcmSource();
+        const sample=frame?.pcm;
+        if (!sample || sample.length===d.sampleSize || (d.samples && !frame.quiet && frame.samples<35200)) return;
+        d.samples=(d.samples||0)+1;
+        d.sampleSize=sample.length;
+        d.localBusy=true;
+        const res=await fetch('/internal/v1/appliance/living/realtime/prepare-audio',{
+          method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
+          signal:d.abort.signal, body:JSON.stringify({session_id:data.session_id,
+            turn_token:data.turn_token, turn_id:d.id, pcm:sample})
+        });
+        if (!res.ok || !current()) return;
+        const result=await res.json();
+        if (result.turn_id!==requestId || typeof result.text!=='string') return;
+        const text=clean(result.text);
+        // A trailing word can change the answer. Wait for a pause or the
+        // same calculation on a longer sample before occupying the reader.
+        if (text && text.length<=240 && (frame.quiet || d.localText===text))
+          await prepareMuted(d,text,current);
+        d.localText=text;
+      } catch (_) { /* Optional local hint. */ }
+      finally { d.localBusy=false; }
+    }
+    async function preview(d) {
+      const words=d.words;
+      if (words.length>240 || !/\S\s+\S/u.test(words)) return;
+      const current=()=>draft===d && inputId===d.id && !closed && !seen.has(d.id);
+      d.pending=true;
+      d.count++;
+      try {
+        const res=await fetch('/internal/v1/appliance/living/realtime/prepare',{
+          method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
+          signal:d.abort.signal, body:JSON.stringify({session_id:data.session_id,
+            turn_token:data.turn_token, turn_id:d.id, transcript:words})
+        });
+        if (!res.ok || !current()) return;
+        const result=await res.json();
+        const prior=d.last;
+        d.last=null;
+        if (!current() || result.turn_id!==d.id || typeof result.text!=='string') return;
+        const text=clean(result.text);
+        if (!text || text.length>240) return;
+        // A second, longer prefix can independently confirm the same
+        // calculation while the user is still speaking. Ignore punctuation.
+        const size=words.match(/[\p{L}\p{N}]+/gu)?.length || 0;
+        d.last={text,size};
+        if (d.words!==words) return;
+        // A trailing qualifier can still change the answer. A handoff is
+        // only a timing hint, never a source of words or action authority.
+        const begin=()=>prepareMuted(d,text,()=>current() && d.words===words);
+        d.begin=begin;
+        if (acknowledged===d.id || (prior?.text===text && size>prior.size)) await begin();
+      } catch (_) { /* Optional preparation must never delay final submission. */ }
+      finally {
+        d.pending=false;
+        if (current() && !d.audio && d.words!==words && d.count<12) preview(d);
+      }
+    }
+    function cancel() {
+      silence();
+      generation++;
+      dropDraft();
+      extra?.abort(); extra=null;
+      fileStop?.();
+      if (playing) { playing.stop(); playing.disconnect(); playing=null; }
+      if (rendering) { reader?.then(r=>r?.close()); reader=null; rendering=false; }
+    }
+    function dispose() {
+      if (closed) return;
+      closed=true; cancel(); clearClip(); stop.abort();
+      output?.stream.getAudioTracks().forEach(t=>t.stop?.());
+      if (!shared) ctx?.close().catch(()=>{});
+    }
+    dc.addEventListener('close', dispose, {once:true});
+    pc.addEventListener('connectionstatechange', () => {
+      if (['closed','failed'].includes(pc.connectionState)) dispose();
+    });
+    pc.evaCloseCore = dispose;
+    const live = gen => !closed && generation===gen && dc.readyState==='open' && pc.signalingState!=='closed';
+    const warm = () => reader ||= (async()=>{
+      prepareOutput();
+      return openReader(data,ctx,stop.signal, passive ? {pc,dc} : null);
+    })().catch(()=>null);
+    // The verified file plays independently of the live microphone track.
+    // Never switch its source, capture output or open a second peer on UniFi.
+    async function playDisplay(id,text,active,timing,elapsed) {
+      const res=await fetch('/internal/v1/appliance/living/realtime/turn',{
+        method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+        signal:stop.signal,body:JSON.stringify({session_id:data.session_id,turn_token:data.turn_token,speech_for:id,text})
+      });
+      if (!res.ok || !active()) return false;
+      const result=await res.json();
+      if (!active() || result.turn_id!==id || !result.wav?.startsWith('UklG') || result.wav.length>4300000) return false;
+      const audio=new Audio();
+      return new Promise(resolve=>{
+        let finished=false;
+        const finish=ok=>{
+          if (finished) return;
+          finished=true;
+          clearTimeout(timeout);
+          audio.onended=audio.onerror=audio.onplaying=null;
+          audio.pause();
+          audio.removeAttribute('src');
+          audio.load();
+          if (fileStop===cancelFile) fileStop=null;
+          resolve(ok);
+        };
+        const timeout=setTimeout(()=>finish(false),70000);
+        const cancelFile=fileStop=()=>finish(false);
+        audio.onended=()=>finish(true);
+        audio.onerror=cancelFile;
+        audio.onplaying=()=>{if (timing) timing.play_ms=elapsed();};
+        audio.src='data:audio/wav;base64,'+result.wav;
+        audio.play().catch(cancelFile);
+      });
+    }
+    let busy=0;
+    async function submit(id, transcript, script=false) {
+      if (closed || !id || seen.has(id) || !clean(transcript)) return;
+      seen.add(id);
+      const gen = generation;
+      const active = () => live(gen);
+      // Only counters for the latest live response. Zero is receipt of
+      // the final user transcript, NOT the acoustic end of speech.
+      const start = Date.now(), elapsed = () => Math.max(0,Date.now()-start);
+      const timing = script ? null : (pc.evaTiming={});
+      busy++;
+      if (!script) event({type:'delegation.created'});
+      let text='', played=false, approved=transcript;
+      try {
+        if (script) text=clean(transcript);
+        else {
+          // A delayed Android upload must not race the request it authorizes.
+          // Only the server can decide speaker identity. The monitor has a
+          // bounded abort and a new turn invalidates the waiting submission.
+          const probe=pc.evaProbe;
+          if (offload && probe?.id===id && probe.check) {
+            await probe.check;
+            if (!active()) return;
+          }
+          const visual=offload && !window.evaWallPrivate && wantsDocument(transcript);
+          counts.submitted++;
+          const res = await fetch('/internal/v1/appliance/living/realtime/turn', {
+            method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
+            signal:stop.signal,body:JSON.stringify({session_id:data.session_id, turn_token:data.turn_token,
+              turn_id:id,transcript,...(visual ? {show_on_wall:true} : {})})
+          });
+          if (!res.ok || !active()) return;
+          const result = await res.json();
+          if (!active() || result.turn_id !== id || typeof result.text !== 'string') return;
+          if (result.screen_text && (!visual || !showDocument(result.text,result.screen_text))) {
+            onFailure?.('Het document kon niet worden getoond.'); return;
+          }
+          approved=result.text;
+          text=clean(approved);
+          timing.core_ms=elapsed();
+          if (text) counts.core_replies++;
+        }
+        if (!text) return;
+        if (offload) speak(false);
+        else speak?.reader?.(prepareOutput());
+        if (draft && (draft.id!==id || draft.text!==text)) dropDraft();
+        event({type:'turn.created',turn:{role:'assistant',id:'core_'+id}});
+        event({type:'output_transcript.added',delta:text});
+        if (offload) {
+          played=await playDisplay(id,approved,active,timing,elapsed);
+          if (played && !script) counts.played_replies++;
+          return;
+        }
+        let failedPreview=false;
+        async function verified(part) {
+          for (let attempt=0;attempt<(passive||failedPreview?1:2) && active();attempt++) {
+            const renderer = await warm();
+            if (!active()) return null;
+            rendering=true;
+            const buffer = await renderer?.render(part);
+            if (!active()) return null;
+            rendering=false;
+            if (buffer) return buffer;
+            if (!passive) { renderer?.close(); reader=null; }
+          }
+          return null;
+        }
+        // Only rendered sound is reusable, never a turn or its authority.
+        // Match the exact script AFTER Core has authorized this new turn.
+        const key = !script && text.length<=240 ? await audioKey(text) : null;
+        if (!active()) return;
+        let replay = key && clip?.key===key && Date.now()<clip.until ? clip.buffer : null;
+        const clipHit=!!replay;
+        if (!replay && draft?.audio && draft.id===id && draft.text===text) {
+          const prepared=await draft.audio;
+          if (!active()) return;
+          if (prepared) {
+            replay=prepared;
+            draft=null;
+          } else { failedPreview=true; dropDraft(); }
+        }
+        clearClip();
+        const pair=script||replay||window.EvaDisplayNative||data.protocol!=='codex_v3' ? null : concurrentParts(text);
+        const parts=pair || (script||replay ? [text] : speechGroups(text));
+        let next, deadline;
+        if (pair) {
+          extra=new AbortController();
+          const own=extra;
+          const stopped=new Promise(resolve=>own.signal.addEventListener('abort',()=>resolve(null),{once:true}));
+          const prepare=openReader(data,ctx,own.signal,null,true).then(async r=>{
+            try { return active() ? await r.render(pair[1]) : null; }
+            finally { r.close(); }
+          }).catch(()=>null);
+          next=Promise.race([prepare,stopped]);
+          // A slow secondary connection must never block the primary
+          // beyond the first sentence plus a short natural pause.
+          deadline=()=>own.abort();
+        }
+        let playback=Promise.resolve(), reusable;
+        for (const [index,part] of parts.entries()) {
+          let early;
+          if (index===1 && next) {
+            const timeout=setTimeout(deadline,Math.min(65000,Math.ceil(playing?.buffer.duration*1000||0)+850));
+            try { early=await next; } finally { clearTimeout(timeout); }
+          }
+          if (!active()) return;
+          const buffer = replay || early || await verified(part);
+          await playback;
+          if (!buffer || !active()) return;
+          await ctx.resume();
+          if (!active()) return;
+          const source=ctx.createBufferSource();
+          playing=source;
+          source.buffer=buffer;
+          if (parts.length===1 && key && !clipHit && buffer.duration<=10) reusable=buffer;
+          source.connect(output);
+          playback = new Promise(resolve => {
+            source.onended=()=>{ source.disconnect(); if (playing===source) playing=null; resolve(); };
+            source.start();
+          });
+          if (timing && timing.play_ms === undefined) timing.play_ms=elapsed();
+        }
+        await playback;
+        played=active();
+        if (played && !script) counts.played_replies++;
+        if (played && reusable) {
+          clip={key,buffer:reusable,until:Date.now()+45000};
+          timer=setTimeout(clearClip,45000);
+        }
+      } catch (_) { /* A transport failure never repeats an action. */ }
+      finally {
+        busy--;
+        if (active()) {
+          dropDraft();
+          extra?.abort(); extra=null;
+          event({type:'turn.done',turn:{role:'assistant',id:'core_'+id,transcript:text}});
+          if (!played) onFailure?.(text ? 'Het antwoord staat op het scherm.' : 'Geen antwoord ontvangen van Eva.');
+        }
+      }
+    }
+    let typed=0, started=false, candidate=null, acknowledged='';
+    // The local stage may announce an existing result through the checked
+    // reader. An incoming provider event can never request a reading.
+    dc.evaRead = words => {
+      if (draft?.early) dropDraft();
+      if (busy || rendering || playing || closed || inputId || draft || question) return;
+      return submit('script_'+(++typed),words,true);
+    };
+    if (passive) {
+      warm().then(r=>{
+        if (!r || closed) return;
+        sink.call(pc,{streams:[output.stream],track:output.stream.getAudioTracks()[0]});
+        event({type:'session.started'});
+      });
+      return;
+    }
+    // A direct chat needs a single connection until a request needs Core.
+    if (!direct) warm();
+    dc.evaInitial = words => submit('opening',words);
+    dc.evaTyped = words => { cancel(); return submit('typed_'+(++typed),words); };
+    // The local buffer can fill before Realtime emits even the first word.
+    // No UI event, speaker change, transcript submission or audible output.
+    let hints=0;
+    if (data.prepare_audio && data.prepare_voice && data.protocol==='codex_v3' && pcmSource) {
+      pc.evaPreviewReady=()=>{
+        if (closed || !started || busy || playing || rendering) return;
+        if (inputId) {
+          const pending=draft;
+          if (pending) Promise.resolve().then(()=>audioHint(pending));
+          return;
+        }
+        if (draft && !draft.early) return;
+        const d=draft ||= {id:'local_'+(++hints),early:true,words:'',count:0,abort:new AbortController()};
+        d.hintTimer ||= setTimeout(()=>{if (draft===d && d.early) dropDraft();},6500);
+        Promise.resolve().then(()=>audioHint(d));
+      };
+    }
+    const meaningful = words => /[\p{L}\p{N}]/u.test(clean(words).replace(/\[[^\]]*(?:\]|$)|\([^)]*(?:\)|$)|<[^>]*(?:>|$)/g,''));
+    dc.onmessage = message => {
+      if (closed) return;
+      let m;
+      try { m=directEvent(data,dc,JSON.parse(message.data)); } catch (_) { return; }
+      if (m.type==='error' || m.type==='session.closed') { silence(); return event(m); }
+      if (m.type==='session.started') {
+        if (started) return;
+        started=true;
+        ctx?.resume().catch(()=>{});
+        if (!nativeDialogue) sink.call(pc,{streams:[output.stream],track:output.stream.getAudioTracks()[0]});
+        return event(m);
+      }
+      if (m.type==='delegation.created') {
+        // V3 can withhold turn.done until its client acknowledges the
+        // handoff. Never run the proposed action or forward its rewritten
+        // text. A fixed punctuation mark on the muted input peer releases
+        // the final transcript. Only that transcript may enter Core.
+        const item=m.item;
+        // A noise-only start must not hide a preceding completed question.
+        const pendingId=direct && question && item?.user_bidi_turn_id===question.id
+          ? question.id : candidate?.start.turn.id || inputId || question?.id;
+        if (data.protocol!=='codex_v3' || !pendingId || pendingId===acknowledged ||
+            item?.type!=='delegation' || item.target!=='client' ||
+            item.user_bidi_turn_id!==pendingId || !item.handoff_id || dc.readyState!=='open') return;
+        acknowledged=pendingId;
+        if (direct) {
+          counts.handoffs++;
+          // An acknowledged handoff can precede even the first word.
+          // A bare VAD start without a handoff still does nothing.
+          if (!question && !busy && candidate?.start.turn.id===pendingId) confirm();
+          if (question?.id===pendingId) waitForFinal(question);
+          speak(false);
+          if (!offload) warm();
+        }
+        if (draft?.id===pendingId) draft.begin?.();
+        dc.send(JSON.stringify({type:'session.context.append',channel:'speakable',
+          content:[{type:'input_text',text:'.'}]}));
+        if (direct && question?.id===pendingId) handoff(question);
+        return;
+      }
+      if (direct && (m.turn?.role==='assistant' || m.type==='output_transcript.added')) {
+        const q=question;
+        const rid=m.turn?.id || m.turn_id;
+        if (!q?.words || q.id===acknowledged || (rid && pastAnswers.has(rid))) {
+          if (rid && m.turn?.role==='assistant') pastAnswers.add(rid);
+          return;
+        }
+        if (m.type==='turn.created' && m.turn.id && !q.answer) {
+          q.answer=m.turn.id;
+          clearTimeout(q.timer);
+          speak(true);
+          return event(m);
+        }
+        if (!q.answer || (m.turn_id && m.turn_id!==q.answer)) return;
+        if (m.type==='output_transcript.added') {
+          if (clean(m.item?.text || m.delta || m.transcript || m.text)) q.output=true;
+          return event(m);
+        }
+        if (m.type==='turn.done' && m.turn.id===q.answer) {
+          pastAnswers.add(q.answer);
+          if (!clean(m.turn.transcript) && !q.output) {
+            handoff(q);
+            return;
+          }
+          seen.add(q.id);
+          question=null;
+          // Audio may trail the data channel. Never reopen on old events.
+          interrupted=false;
+          tailTimer=setTimeout(()=>speak(false),400);
+          return event(m);
+        }
+        return;
+      }
+      if (m.type==='input_transcript.added') {
+        if (candidate) {
+          candidate.words+=m.item?.text || m.transcript || m.delta || m.text || '';
+          if (meaningful(candidate.words)) confirm();
+        }
+        if (inputId && !candidate) {
+          waitForFinal(question);
+          event(m);
+        }
+        return;
+      }
+      if (m.type==='turn.delta' && candidate && m.turn_id===candidate.start.turn.id && typeof m.delta==='string') {
+        candidate.words+=m.delta;
+        if (meaningful(candidate.words)) confirm();
+        return;
+      }
+      if (m.type==='turn.delta' && m.turn_id===inputId) {
+        waitForFinal(question);
+        anticipate(m.turn_id,m.delta);
+        return;
+      }
+      if (m.turn?.role!=='user' || !m.turn.id || seen.has(m.turn.id)) return;
+      if (m.type==='turn.created') {
+        if (direct && (question?.id===m.turn.id || inputId===m.turn.id)) return;
+        candidate={start:m,words:m.turn.transcript || ''};
+        if (meaningful(candidate.words)) confirm();
+        return;
+      }
+      if (m.type!=='turn.done') return;
+      const words=clean(m.turn.transcript);
+      if (candidate?.start.turn.id===m.turn.id) {
+        if (!meaningful(words)) { candidate=null; return; }
+        confirm();
+      }
+      if (m.turn.id!==inputId) return;
+      inputId='';
+      if (!meaningful(words)) {
+        if (direct) incomplete(question);
+        else silence();
+        dropDraft();
+        return;
+      }
+      if (draft) { clearTimeout(draft.hintTimer); draft.abort.abort(); draft.words=''; draft.begin=null; }
+      event(m);
+      if (direct) {
+        const q=question;
+        if (!q || q.id!==m.turn.id || q.words) return;
+        clearTimeout(q.timer);
+        q.words=words;
+        if (acknowledged===q.id || (offload && wantsDocument(words))) handoff(q);
+        else q.timer=setTimeout(()=>handoff(q),4500);
+        return;
+      }
+      submit(m.turn.id,words);
+    };
+    function confirm() {
+      if (!candidate) return;
+      if (draft?.early) {
+        clearTimeout(draft.hintTimer);
+        draft.early=false;
+        draft.id=candidate.start.turn.id;
+      } else cancel();
+      window.evaCloseDocument?.();
+      inputId=candidate.start.turn.id;
+      if (direct) {
+        question={id:inputId};
+        waitForFinal(question);
+        // For a fresh exchange RTP can lead the first transcript event.
+        // On interruption wait for a new answer ID before reopening.
+        speak(!interrupted && inputId!==acknowledged && !(offload && wantsDocument(candidate.words)));
+      }
+      event(candidate.start);
+      anticipate(inputId,candidate.words);
+      if (draft && data.prepare_audio && pcmSource) {
+        const d=draft;
+        audioHint(d);
+        d.hintTimer=setTimeout(()=>audioHint(d),540);
+      }
+      candidate=null;
+    }
   };
 })();

@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from eva.application.conversation import GroundedReply
 from eva.application.free_will import PersonalInitiativeProposal, FreeWillDecision
 from tests.postgres.test_subscription_initiative_reviews import review_setup
-from tests.postgres.test_owner_initiatives import costless_native, NOW
+from tests.support.native_initiative import costless_native, NOW
 from tests.postgres.test_next_attention import finish, worker
 from tests.postgres.test_initiative_source_feedback import SOURCE
 import pytest

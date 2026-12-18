@@ -58,7 +58,10 @@ class WorkSourceRetention:
                 c.tenant_id == self.store.scope.tenant_id, c.installation_id == self.store.scope.installation_id,
                 c.thread_id.startswith("scheduled-work:"), c.phase.in_(("scheduled", "launching")),
                 c.status == "active", c.deadline > now - timedelta(days=7),
-                e.occurred_at > now - timedelta(days=37), e.sequence == 1,
+                # The original owner request remains the authority for an active
+                # series only. Cancellation releases the hold. Erasure still wins.
+                sa.or_(e.occurred_at > now - timedelta(days=37),
+                       e.payload["data"]["repeat_minutes"].astext.is_not(None)), e.sequence == 1,
                 e.event_type == "WORK_START_SCHEDULED",
                 e.payload["data"]["source"]["tenant_id"].astext == tenant_id,
                 e.payload["data"]["source"]["installation_id"].astext == installation_id,

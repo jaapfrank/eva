@@ -117,3 +117,25 @@ def test_direct_answer_option_does_not_leak_into_public_query():
     assert 'answer_directly' not in args
     with pytest.raises(ConversationActionInputRejected):
         public_arguments({'question':'Public question', 'public_review':'public_unlinked','answer_directly':'yes'})
+
+
+@pytest.mark.parametrize("literal", [True, False])
+def test_literal_speech_omits_urls_while_transcript_retains_verified_link(literal):
+    from hashlib import sha256
+    from eva.application.conversation import ConversationActionCall, ConversationActionReceipt
+    from eva.application.voice_context import VoiceContext, voice_context
+
+    url = "https://example.org/source"
+    text = f"Het is droog. {url} https://example.org/unverified"
+    receipt = ConversationActionReceipt(
+        ConversationActionCall("lookup", "search_public_info", {"answer_directly": True}),
+        {"status": "verified", "result": {
+            "content": text, "content_sha256": sha256(text.encode()).hexdigest(),
+            "sources": [{"url": url}], "verification_scope": "research_artifact_only",
+        }},
+    )
+    auth = SimpleNamespace(available_action_names=lambda _: ("start_background_research",))
+    provider = PublicLookupActions(None, None, auth)
+    with voice_context(VoiceContext((), (), lambda _: None, lambda _: None, literal_speech=literal)):
+        reply = provider.direct_voice_reply(turn(), (receipt,))
+    assert reply == ("Het is droog." if literal else f"Het is droog. {url}")

@@ -62,7 +62,7 @@ def _invoke_raw(hub: UniversalIntegrationHub, tool_name: str, args: dict[str, An
             extra = {}
         return hub.execute_service(str(args.get("service_id") or ""), str(args.get("operation") or "summary"), extra)
     routes = {
-        "build_and_run_capability": hub.handle_capability_tool,
+        "build_and_run_capability": lambda item: hub.handle_capability_tool(item, autonomous=True),
         "beheer_gezins_kennisbank": hub.handle_knowledge_bank_tool,
         "toon_interactieve_kaart": hub.handle_spatial_card_tool,
         "beheer_gezinsbord": hub.handle_family_board_tool,
@@ -71,7 +71,7 @@ def _invoke_raw(hub: UniversalIntegrationHub, tool_name: str, args: dict[str, An
         "maak_en_publiceer_creatie": hub.handle_creation_tool,
         "beheer_autonome_missies": hub.handle_missions_tool,
         "beheer_dagelijkse_automatiseringen": hub.handle_scheduled_automations_tool,
-        "aide2_zelfontwikkeling_en_herstel": hub.handle_aide2_tool,
+        "aide2_zelfontwikkeling_en_herstel": lambda item: hub.handle_aide2_tool(item, autonomous=True),
         "voer_systeem_en_engineering_uit": hub.handle_engineering_tool,
         "beheer_github_issues": hub.handle_github_issues_tool,
         "beheer_wandscherm": hub.handle_wall_dashboard_tool,

@@ -1,0 +1,176 @@
+"""Model-selected read codes have neither an address nor an answer of their own."""
+from datetime import datetime
+import hashlib
+from types import SimpleNamespace
+
+import pytest
+
+from eva.application.cancellation import CancellationSignal, WorkInterrupted, cancellation_scope
+from eva.application.conversation import ConversationActionCall
+from eva.operations import spoken_facts
+from eva.operations.spoken_fact_request import parse_fact
+from eva.providers import local_fact_route as route
+from eva.providers.home_assistant import HomeAssistantProviderSettings
+from eva.providers.smart_home_fast_actions import SMART_HOME_LIVE, SmartHomeFastActions
+from tests.application.test_contact_model import turn
+
+
+@pytest.fixture
+def local(monkeypatch):
+    settings = HomeAssistantProviderSettings(
+        endpoint_url="https://station.invalid", credential="fixture", effects_enabled=False,
+        effect_allowlist=(), effect_principal_sha256_allowlist=(hashlib.sha256(b"tester").hexdigest(),),
+        event_domains=("weather",))
+    provider = SmartHomeFastActions(settings)
+    station = {"entity_id": "weather.home", "state": "sunny", "attributes": {
+        "friendly_name": "private", "temperature_unit": "°C", "temperature": 8,
+        "precipitation_unit": "mm", "wind_speed_unit": "km/h", "wind_speed": 5}}
+    rows = [{"datetime": "2027-01-02T23:15:00Z", "condition": "sunny", "temperature": 11},
+            {"datetime": "2027-01-01T23:15:00Z", "condition": "cloudy", "temperature": 10,
+             "wind_speed": 12, "precipitation": 3, "precipitation_probability": 70}]
+    f = SimpleNamespace(provider=provider, station=station, rows=rows, reads=[],
+                        now=datetime.fromisoformat("2026-12-31T23:05:00+00:00"))
+
+    def fetch():
+        f.reads.append("states")
+        return [station]
+
+    def forecast(url, token, entity):
+        assert (url, token, entity) == (settings.endpoint_url, settings.credential, "weather.home")
+        f.reads.append("daily")
+        return {"service_response": {entity: {"forecast": rows}}}
+
+    def ask(text, target, **extra):
+        call = ConversationActionCall("chosen", SMART_HOME_LIVE.name,
+            {"operation": "read_local_fact", "target": target, **extra})
+        return route.read_fact(provider, turn(text=text, principal="tester"), call).output
+
+    monkeypatch.setenv("EVA_CONVERSATION_TIMEZONE", "Europe/Amsterdam")
+    monkeypatch.setattr(route, "datetime", SimpleNamespace(now=lambda zone: f.now.astimezone(zone)))
+    monkeypatch.setattr(provider, "_fetch_states", fetch)
+    monkeypatch.setattr(spoken_facts, "ha_daily_forecast", forecast)
+    f.ask = ask
+    return f
+
+
+@pytest.mark.parametrize(("question", "target", "answer"), [
+    ("Wat geeft de klok aan?", "clock", "Het is nu 00:05."),
+    ("Welke datum staat er op de kalender?", "date", "Vandaag is het vrijdag 1 januari 2027."),
+    ("Welke dag is het morgen?", "weekday", "Morgen is het zaterdag."),
+    ("Welk weeknummer is het?", "week", "Vandaag is het week 53."),
+])
+def test_local_calendar_and_clock_never_call_the_weather_station(local, question, target, answer):
+    assert local.ask(question, target) == {
+        "status": "verified", "completeness": "complete", "operation": "read_local_fact", "answer": answer}
+    assert not local.reads
+
+
+def test_new_wording_keeps_only_the_day_slot_and_always_reads_live(local):
+    first = "Wat voorspellen de weergoden voor morgen?"
+    second = first.replace("morgen", "overmorgen")
+    assert parse_fact(first, local.now.date()) is None
+    assert route.question_key(first) is not None
+    assert route.question_key(first) == route.question_key(second)
+    assert route.question_key(first) != route.question_key("Wat voorspellen de weergoden?")
+    assert local.ask(first, "weather")["answer"] == "Morgen wordt het bewolkt, met een maximum van 10 graden."
+    assert local.ask(second, "weather")["answer"].startswith("Overmorgen wordt het zonnig")
+    local.now = datetime.fromisoformat("2027-01-01T23:05:00+00:00")
+    assert local.ask(first, "weather")["answer"].startswith("Morgen wordt het zonnig")
+    assert local.reads == ["states", "daily"] * 3
+
+
+@pytest.mark.parametrize(("text", "target", "part"), [
+    ("Wat doet het weer buiten?", "weather", "nu zonnig"),
+    ("Wat geeft de buitentemperatuur aan?", "temperature", "8 graden"),
+    ("Hoe hard waait het zaterdag?", "wind", "12 kilometer per uur"),
+    ("Hoe groot is de kans op regen morgen?", "chance", "70 procent"),
+    ("Hoeveel neerslag valt er morgen?", "amount", "3 millimeter"),
+    ("Regent het op dit moment?", "rain", "nu droog"),
+])
+def test_projection_has_no_station_metadata(local, text, target, part):
+    output = local.ask(text, target)
+    assert set(output) == {"status", "operation", "completeness", "answer"}
+    assert output["status"] == "verified" and part in output["answer"]
+    assert "private" not in repr(output) and "weather.home" not in repr(output)
+
+
+@pytest.mark.parametrize("question", [
+    "Hoe warm is het binnen?", "Hoe warm is het?", "Wat is de temperatuur?",
+    "Hoe warm is het morgen binnen?", "Wat is de temperatuur in huis morgen?",
+    "Wat doet het weer daar morgen?", "Hoeveel graden is het morgen in de schuur?",
+    "Hoe is het weer overmorgen bij het strand?", "Wat wordt het weer thuis of in het park?",
+    "Wat is de kans?", "Hoe was het weer?", "Is het weer aan?",
+    "Wat is het weer in Amsterdam?", "Wat doet het weer daar?", "Hoe laat is het in London?",
+    "Hoe wordt het weer voor Parijs?", "Wat is de temperatuur morgen Rotterdam?",
+    "Wat wordt het weer vandaag en morgen?", "Wat is het weer? Doe de lamp aan.",
+    "En overmorgen?", "Regent het dan?", "Wat doet het weer gisteren?", "Hoe laat is het morgen?",
+    "Hoe laat gaat het morgen regenen?", "Wat is morgen om acht uur de temperatuur?",
+    "Wat wordt het weer en zet de lamp aan", "Hoe warm wordt het morgen wat is de regenkans?",
+    "Moet ik morgen een jas mee?", "Is het goed weer om te fietsen?", "Is het morgen niet koud?",
+    "Vertel me het weer", "Zet een wekker", "Wat staat er op de agenda?", "Wat is de luchtvochtigheid?",
+])
+def test_other_turns_are_not_learnable_or_readable(local, question):
+    assert route.question_key(question) is None
+    assert local.ask(question, "weather")["action_admitted"] is False
+    assert not local.reads
+
+
+def test_model_cannot_redirect_the_source_or_override_the_date(local):
+    for target, extra in (("weather.home", {}), ("temperature", {}), ("clock", {}),
+                          ("weather", {"calendar_date": "2027-01-03"}),
+                          ("weather", {"state": "on"}), ("weather", {"domain": "light"})):
+        result = local.ask("Wat wordt het weer morgen?", target, **extra)
+        assert result == {"status": "unavailable", "action_admitted": False, "operation": "read_local_fact"}
+    assert not local.reads
+
+
+def test_no_approximate_answer_for_missing_forecast_or_broken_source(local, monkeypatch):
+    local.rows.clear()
+    text = "Wat voorspellen de weergoden voor morgen?"
+    assert local.ask(text, "weather")["status"] == "unavailable"
+    def fail():
+        raise TimeoutError("sensitive detail")
+    monkeypatch.setattr(local.provider, "_fetch_states", fail)
+    assert local.ask(text, "weather") == {
+        "status": "unavailable", "action_admitted": False, "operation": "read_local_fact"}
+
+
+def test_cancellation_between_reads_is_not_a_source_failure(local, monkeypatch):
+    signal = CancellationSignal()
+    def interrupted():
+        signal.cancel()
+        return [local.station]
+    monkeypatch.setattr(local.provider, "_fetch_states", interrupted)
+    with cancellation_scope(signal), pytest.raises(WorkInterrupted):
+        local.ask("Wat wordt het weer morgen?", "weather")
+    assert not local.reads
+
+
+def test_unfamiliar_wording_is_bound_to_the_requested_quantity(local):
+    for wrong in ("rain", "wind"):
+        assert local.ask("Wat geeft de buitentemperatuur aan?", wrong)["status"] == "unavailable"
+    assert local.ask("Wat doet de wind morgen?", "temperature")["status"] == "unavailable"
+    assert local.ask("Wat voorspellen de weergoden voor morgen?", "rain")["status"] == "unavailable"
+    assert not local.reads
+    assert "12 kilometer" in local.ask("Wat doet de wind morgen?", "wind")["answer"]
+
+
+def test_forecast_words_without_day_cannot_substitute_current_state(local):
+    assert local.ask("Wat voorspellen de weergoden?", "weather")["status"] == "unavailable"
+    assert local.reads == ["states", "daily"]
+
+
+def test_provider_permission_checked_before_even_a_public_read(local, monkeypatch):
+    monkeypatch.setattr(local.provider, "available_for", lambda _: False)
+    assert local.ask("Wat doet het weer morgen?", "weather")["action_admitted"] is False
+    assert not local.reads
+
+
+def test_known_paraphrases_share_kind_focus_and_day_type():
+    key = route.question_key("Hoe wordt het weer morgen?")
+    assert key and key == route.question_key("Wat wordt het weer morgen?")
+    assert key == route.question_key("Wat voor weer krijgen we zaterdag?")
+    assert key != route.question_key("Hoe is het weer nu?")
+    assert key != route.question_key("Gaat het morgen regenen?")
+    assert key != route.question_key("Welke datum is het morgen?")
+    assert route.question_key("Hoe laat is het?") == route.question_key("Wat is de tijd?")

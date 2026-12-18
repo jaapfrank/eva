@@ -73,10 +73,11 @@ class ComponentObserver:
                 body = response.read(1025)
                 if len(body) > 1024:
                     raise ValueError("worker observation exceeds bound")
+            from eva.bootstrap.worker_liveness import MAX_WORKER_LANES
             value = json.loads(body)
             if (not isinstance(value, dict) or value.get("contract") != "EvaWorkerLiveness/v1"
                     or value.get("state") != "ready" or type(value.get("active_lanes")) is not int
-                    or not 1 <= value["active_lanes"] <= 2):
+                    or not 1 <= value["active_lanes"] <= MAX_WORKER_LANES):
                 raise ValueError("worker observation is not ready")
             state = "ready"
         except Exception:

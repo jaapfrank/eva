@@ -411,6 +411,7 @@ class PostgresConversationJournal(PostgresScopedRole):
 
     def request_conversation_stop(
         self, *, principal_id: str, conversation_id: str, request_message_id: str | None = None,
+        target_message_id: str | None = None,
     ) -> int:
         """Snapshot unfinished turns owned by this principal in this conversation.
 
@@ -425,14 +426,16 @@ class PostgresConversationJournal(PostgresScopedRole):
         snapshot = [] if snapshot_id is None else self._timeline.events(snapshot_id)
         if snapshot:
             data = snapshot[0].payload.get("data")
+            targets = data.get("targets") if isinstance(data, dict) else None
             if (len(snapshot) != 1 or snapshot[0].event_type != "CONVERSATION_STOP_TARGETS"
                     or not isinstance(data, dict) or data.get("principal_id") != principal_id
                     or data.get("conversation_id") != conversation_id
                     or data.get("request_message_id") != request_message_id
-                    or not isinstance(data.get("targets"), list)
-                    or any(not isinstance(item, str) or not item for item in data["targets"])):
+                    or not isinstance(targets, list)
+                    or any(not isinstance(item, str) or not item for item in targets)):
                 raise ConversationConflict("conversation stop snapshot differs")
-            targets = data["targets"]
+            if target_message_id is not None and any(item != target_message_id for item in targets):
+                raise ConversationConflict("conversation stop target differs from the quoted message")
         else:
             with self._engine.begin() as connection:
                 self._scope(connection)
@@ -451,6 +454,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                     data["principal_id"].astext == principal_id,
                     data["conversation_id"].astext == conversation_id,
                     operational_checkpoints.c.status == "active",
+                    *(() if target_message_id is None else (data["message_id"].astext == target_message_id,)),
                     *( () if request_message_id is None else
                        (data["message_id"].astext != request_message_id,) ),
                 )).all()

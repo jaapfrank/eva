@@ -2479,19 +2479,14 @@ def test_aide2_self_healing_evolution_tree_and_atomic_self_update(tmp_path: Path
 
 def test_task_ledger_live_steps_outcomes_and_goodbye_hangup(tmp_path: Path) -> None:
     """Verify persistent Opdrachten & Uitkomsten ledger, live step tracking, clear endpoint, and 'doei'/'sluit het gesprek' hangup."""
-    import re
+    from eva.adapters.api.wall_dashboard_html import WALL_DASHBOARD_HTML
     from eva.adapters.api.immersive_stage_html import IMMERSIVE_STAGE_HTML
     from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
 
-    # 1. Verify 'doei' and 'we sluiten het gesprek' trigger scheduleGoodbyeHangup without wakeSentinelEnabled gate
-    assert "function scheduleGoodbyeHangup(sess)" in IMMERSIVE_STAGE_HTML
-    assert "wakeSentinelEnabled && GOODBYE_PHRASE_RE" not in IMMERSIVE_STAGE_HTML
-    m_re = re.search(r"const GOODBYE_PHRASE_RE = /(.*)/i;", IMMERSIVE_STAGE_HTML)
-    assert m_re is not None
-    js_pat = re.compile(m_re.group(1), re.IGNORECASE)
-    for phrase in ("doei", "doeg", "we sluiten het gesprek", "sluit het gesprek", "stop het gesprek", "tot zo eva"):
-        assert js_pat.search(phrase), f"Expected goodbye match for: {phrase}"
-    assert not js_pat.search("sluit de gordijnen in de woonkamer")
+    # Both interfaces use the same complete-turn policy, exercised in test_wall_voice_opening.cjs.
+    for dashboard in (IMMERSIVE_STAGE_HTML, WALL_DASHBOARD_HTML):
+        assert "window.evaConversationPause" in dashboard
+        assert "window.evaFollowupMs" in dashboard
 
     # 2. Verify live task ledger tracks running tasks, MCP tool steps, outcomes, guest-mode privacy & clear endpoint
     svc = _service(tmp_path)
@@ -2661,9 +2656,9 @@ def test_worker_digital_tools_and_deferred_contact_speedup(tmp_path: Path) -> No
     _paired_client(svc)
     svc.apply_installation()
     env_txt = (tmp_path / "runtime" / "runtime.env").read_text(encoding="utf-8")
-    assert "EVA_CONVERSATION_CONTACT_MODEL=gpt-6.2-sol" in env_txt
+    assert "EVA_CONVERSATION_CONTACT_MODEL=gpt-6.3-astra" in env_txt
     assert "EVA_CONVERSATION_CONTACT_REASONING_EFFORT=low" in env_txt
-    assert "EVA_CONVERSATION_REASONING_EFFORT=medium" in env_txt
+    assert "EVA_CONVERSATION_REASONING_EFFORT=high" in env_txt
 
     # 2b. Fastpath handles 'laat alle opdrachten zien' and 'er staat niks in mijn scherm' in <80ms with open_spatial_tab='opdrachten'
     fp_tasks = svc._fastpath.try_fast_conversational_turn("Laat alle opdrachten zien", owner_name="Jaap")
@@ -2731,7 +2726,7 @@ def test_live_task_steps_aide2_source_search_session_close_and_long_continuation
     assert led_done["items"][0]["steps"][0]["state"] == "done"
 
     # 2. AIDE² `read_own_source` searches across ALL `src/eva/` (`adapters/api/`, `operations/`, `bootstrap/`)
-    src_search = hub.aide2.read_own_source("zoek:GOODBYE_PHRASE_RE")
+    src_search = hub.aide2.read_own_source("zoek:evaConversationPause")
     assert src_search["ok"] is True
     assert any("immersive_stage_html.py" in m["relative_path"] for m in src_search["matches"])
 
@@ -3026,17 +3021,24 @@ def test_geheugen_stem_en_runtime_20261201_end_to_end(tmp_path: Path, monkeypatc
         "_try_core_conversation_turn",
         lambda text: (captured_core_prompts.append(text) or ("Hoi Jaap, ik hoor dat jij het bent!", None)),
     )
+    # A browser hint is not a voiceprint. Forward the current server observation
+    # for the same device, even when the browser still has an older score.
+    monkeypatch.setattr(svc, "_recent_live_speaker_match", lambda **kw: {
+        "client_id": "test-stage", "status": "household_voice_candidate",
+        "member_id": "owner-jaap", "display_name": "Jaap", "similarity_pct": 99,
+        "matched": True,
+    })
     turn_resp = client.post(
         "/internal/v1/appliance/living/turn",
         json={
             "text": "Wie praat er nu tegen jou?",
-            "channel": "🎙️ Live Spraak",
+            "channel": "🎙️ Live Spraak", "client_id": "test-stage",
             "_voice_recent_context": "SYNTHETIC_UNBOUND_CONTEXT",
             "speaker_match": {
                 "status": "household_voice_candidate",
                 "member_id": "owner-jaap",
                 "display_name": "Jaap",
-                "similarity_pct": 99,
+                "similarity_pct": 76,
             },
         },
         headers={"Origin": "http://127.0.0.1:8765"},
@@ -3278,7 +3280,6 @@ def test_update_and_restart_keep_overlapping_turns_private_and_active(
     svc = _service(tmp_path)
     svc.dry_run_apply = False
     monkeypatch.setattr(svc._foreground_work, "wait", lambda _timeout: None)
-    monkeypatch.setattr(svc, "_should_log_as_task", lambda _prompt: False)
     monkeypatch.setattr(svc, "_detect_module_or_hey_eva_intent", lambda _prompt: "fixture")
     entered_voice, release_voice, entered_stream, release_stream = (Event() for _ in range(4))
     voice_text = "privéproef eerste invoer"
@@ -4359,3 +4360,28 @@ def test_wizard_voice_assets_revalidate_without_reusing_changed_bytes(tmp_path, 
     assert changed.headers["etag"] != previous.headers["etag"]
     asset.unlink()
     assert lan.get(url, headers={"If-None-Match": "*"}).status_code == 404
+
+
+def test_display_discovery_reuses_only_an_existing_kiosk_session(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    with _paired_client(service) as client:
+        assert client.get("/pair", follow_redirects=False).status_code == 200
+        resume = client.get("/pair?kiosk=1", follow_redirects=False)
+        assert resume.status_code == 303
+        assert resume.headers["location"] == "/?kiosk=1#"
+        client.cookies.clear()
+        assert client.get("/pair?kiosk=1", follow_redirects=False).status_code == 200
+        assert client.get("/?kiosk=1").status_code == 401
+
+
+def test_wall_health_allows_only_fixed_codes_and_bounded_counters() -> None:
+    from eva.adapters.api.appliance_wizard import _wall_call_health
+
+    for value in (None, "manual", {}, {"reason": "manual\nforged"}, {"reason": ["idle"]}):
+        assert not _wall_call_health(value)
+    health = {"reason": "channel", "peer": "failed", "provider": True, "ready": False,
+              "lost": 3, "jitter_ms": 41, "concealed": -1, "input": "text", "received": True,
+              "duration_ms": 11111, "sent": 10**12, "session_id": "private", "transcript": "private"}
+    assert _wall_call_health(health) == (
+        "reason=channel peer=failed ready=0 provider=1 duration_ms=11111 lost=3 jitter_ms=41"
+    )

@@ -1,0 +1,182 @@
+"""A second request must not hijack the result or a targeted stop."""
+from dataclasses import replace
+from datetime import timedelta
+import hashlib
+from pathlib import Path
+
+import pytest
+
+from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+from eva.adapters.postgres.delegated_work import PostgresDelegatedWorkStore
+from eva.adapters.postgres.delegated_work_actions import PostgresDelegatedWorkActions
+from eva.adapters.postgres.telegram_ingress import PostgresTelegramIngressStore
+from eva.application.telegram_ingress import TelegramCoreReply, TelegramInboundMessage
+from eva.application.conversation import (
+    ConversationReplyContext, ConversationStopped, ConversationTurn, GroundedReply, LivingConversation,
+)
+from eva.bootstrap.delegated_digital_profile import DelegatedDigitalProfile
+from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands
+from eva.bootstrap.delegated_work_owner_service import DelegatedWorkOwnerService
+from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime
+from eva.contracts.delegated_work import DelegatedWorkResult
+from tests.application.test_contact_model import IDENTITY, Model
+from tests.application.test_conversation import _Memory
+from tests.postgres.test_scheduled_failure_return import database as delegated_engine
+from tests.postgres.test_delegated_delivery_store import NOW
+from tests.postgres.test_delegated_work_store import _id, _release, _seed_authority, _usage
+
+
+def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
+    label = "private-interleaving"
+    scope, _, binding = _seed_authority(delegated_engine, label)
+    owner = _id(label, "principal")
+    store = PostgresDelegatedWorkStore(delegated_engine, scope)
+    journal = PostgresConversationJournal(delegated_engine, scope)
+    source = "bootstrap/delegated_digital_runner.py"
+    root = Path(__file__).resolve().parents[3] / "src/eva"
+    profile = DelegatedDigitalProfile("model:controlled", "a" * 64, "b" * 64,
+        ("discover_connector_tools", "use_connector_tool"),
+        ((source, hashlib.sha256((root / source).read_bytes()).hexdigest()),))
+    clock = [NOW]
+    service = DelegatedWorkOwnerService(store, owner_principal_id=owner,
+        principal_binding_id=binding, clock=lambda: clock[0], digital_profile=profile)
+    commands = DelegatedWorkConversationCommands(service=service)
+    runtime = object.__new__(PostgresHindsightMemoryRuntime)
+    runtime._runtime_tenant_id = "tenant:" + label
+    runtime._runtime_installation_id = "installation:" + label
+    runtime._journal = lambda turn: journal
+    runtime._delegated_work_owner_service = service
+    runtime._conversation = LivingConversation(_Memory(), Model(lambda *a: "Vier."), IDENTITY)
+
+    def message(number, text, quote=None):
+        clock[0] = NOW + timedelta(seconds=number)
+        return ConversationTurn.private("tenant:" + label, "installation:" + label,
+            str(owner), "telegram:101", f"telegram:101:{number}", text,
+            clock[0].strftime("%Y-%m-%dT%H:%M:%SZ"),
+            reply_context=(None if quote is None else ConversationReplyContext(
+                quote.message_id, quote.text, quote.occurred_at)))
+
+    def command(turn):
+        answer = commands.handle(turn, principal_binding_id=binding)
+        assert answer is not None
+        return answer.text
+
+    def start_digital(turn):
+        journal.admit(turn)
+        journal.commit_reply(turn, GroundedReply(turn.conversation_id, turn.message_id,
+            "Ik ga ermee aan de slag.", (), turn.occurred_at, "controlled-contact"))
+        return service.execute("digital", turn, task=turn.text, request_key=turn.message_id)["work"]["work_id"]
+
+    def delivered(source, acknowledgement, update_id):
+        telegram = PostgresTelegramIngressStore(delegated_engine, tenant_id=source.tenant_id,
+            installation_id=source.installation_id)
+        chat = source.conversation_id.split(":")[-1]
+        number = int(source.message_id.split(":")[-1])
+        incoming = TelegramInboundMessage(update_id, chat, number, int(chat), NOW + timedelta(seconds=number),
+                                          source.text)
+        job = telegram.admit(incoming, principal_id=source.principal_id)
+        assert job is not None
+        reply = TelegramCoreReply(source.conversation_id, source.message_id, acknowledgement.text,
+                                  hashlib.sha256(acknowledgement.text.encode()).hexdigest())
+        prepared = telegram.prepare_reply(job, reply, now=clock[0])
+        claimed = telegram.claim_delivery(prepared, now=clock[0])
+        assert claimed is not None
+        telegram.acknowledge_delivery(claimed, acknowledgement.message_id, now=clock[0])
+
+    first = message(1, "Laat een onderzoeker de tuinkalender vergelijken")
+    command(first)
+    research = store.list_owned(**service._owner)[0].spec
+    claim = store.claim_next(worker_id="worker:isolated", release=_release(research), now=NOW + timedelta(seconds=2))
+    assert claim is not None
+    call = store.start_call(claim, now=NOW + timedelta(seconds=3))
+    assert call is not None
+    assert runtime.respond(message(4, "Hoeveel is twee plus twee?")).text == "Vier."
+    document = message(5, "Vergelijk de documenten")
+    task = start_digital(document)
+    running = store.load(research.work_id, **service._owner)
+    assert running.state == "call_started" and not running.stop_requested_at
+    output = "De tuinkalender is bijgewerkt."
+    finished = NOW + timedelta(seconds=6)
+    result = DelegatedWorkResult.model_validate(dict(contract="DelegatedWorkResult/v1", schema_version=1,
+        work_id=research.work_id, call_id=call.call_id, output=output,
+        output_sha256=hashlib.sha256(output.encode()).hexdigest(), spec_sha256=research.sha256,
+        usage=_usage().to_payload(), completed_at=finished.strftime("%Y-%m-%dT%H:%M:%SZ")))
+    store.record_success(call, result, now=finished)
+    assert output in command(message(7, "Toon het resultaat van mijn onderzoek"))
+    assert research.work_id in command(message(8, "Hoe staat mijn onderzoek ervoor?"))
+    assert "documenten" not in command(message(9, "Toon mijn onderzoeken"))
+
+    budget = message(10, "Vergelijk de begrotingen")
+    other = start_digital(budget)
+    foreground = message(11, "En wat gaan we eten?")
+    journal.admit(foreground)
+    stop = message(12, "Stop deze opdracht", document)
+    reply = runtime.respond(stop)
+    journal.ensure_running(foreground)
+    assert store.load(task, **service._owner).state == "stopped"
+    assert store.load(other, **service._owner).state == "admitted"
+    assert runtime.respond(stop) == reply
+    assert "documenten" in reply.text
+    assert output in command(message(13, "Toon het resultaat van mijn onderzoek", first))
+    unrelated = message(13, "Onbekend bericht")
+    runtime.respond(message(14, "/stop", unrelated))
+    journal.ensure_running(foreground)
+    assert store.load(other, **service._owner).state == "admitted"
+
+    newer = message(15, "Andere vraag")
+    journal.admit(newer)
+    runtime.respond(message(16, "/stop", foreground))
+    journal.ensure_running(newer)
+    with pytest.raises(ConversationStopped):
+        journal.ensure_running(foreground)
+
+
+    # A Telegram reply to Eva’s acknowledgement has a different provider id.
+    # A second chat can reuse the same numeric message ids.
+    ack = message(17, "Ik ga ermee aan de slag.")
+    delivered(budget, ack, 701)
+    neighbour = replace(budget, conversation_id="telegram:202", message_id="telegram:202:10",
+                        text="Bekijk de andere map")
+    sibling = start_digital(neighbour)
+    delivered(neighbour, replace(ack, conversation_id="telegram:202", message_id="telegram:202:17"), 702)
+    followup = message(18, "Is het al gelukt?", ack)
+    assert service.active_work_metadata(followup)["reply_work_id"] == other
+    context = PostgresDelegatedWorkActions(delegated_engine, service).active_context(followup)
+    assert other in context[0] and sibling not in context[0]
+    assert "reply_work_id" not in service.active_work_metadata(message(19, "Wat is het weer?"))
+    assert followup.reply_context is not None
+    reverse = replace(followup, conversation_id="telegram:202", message_id="telegram:202:18",
+                      reply_context=replace(followup.reply_context, source_ref="telegram:202:17"))
+    assert service.active_work_metadata(reverse)["reply_work_id"] == sibling
+    by_reply = message(20, "/stop", ack)
+    first_stop = runtime.respond(by_reply)
+    assert "begrotingen" in first_stop.text
+    assert store.load(other, **service._owner).state == "stopped"
+    assert store.load(sibling, **service._owner).state == "admitted"
+    journal.ensure_running(newer)
+
+    # A retried Telegram update cannot cancel a later explicit resume.
+    resumed = service.execute("resume", message(21, "Hervat de begrotingen"), work_id=other,
+                              request_key="explicit-resume")["work"]["work_id"]
+    assert runtime.respond(by_reply) == first_stop
+    assert store.load(resumed, **service._owner).state == "admitted"
+    assert store.load(sibling, **service._owner).state == "admitted"
+    assert "reply_work_id" not in service.active_work_metadata(followup)  # two generations
+
+    # Lookahead can stop the foreground after admission but before committing
+    # its acknowledgement. The accepted task still exists when the stop arrives.
+    admitting = message(22, "Vergelijk de offertes")
+    journal.admit(admitting)
+    admitted = service.execute("digital", admitting, task=admitting.text, request_key="handoff")["work"]
+    targeted = message(23, "/stop", admitting)
+    journal.request_turn_stop(admitting, request_message_id=targeted.message_id)
+    runtime.respond(targeted)
+    assert store.load(admitted["work_id"], **service._owner).state == "stopped"
+    assert store.load(resumed, **service._owner).state == "admitted"
+    journal.ensure_running(newer)
+
+    clock[0] += timedelta(days=8)
+    assert service.replied_work(reverse) == ()
+    assert service.active_work_metadata(followup) == {"jobs": [], "truncated": False}
+    assert service.list_research(first) == ()
+    assert service.research_id(first) is None

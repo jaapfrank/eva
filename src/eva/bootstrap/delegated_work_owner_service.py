@@ -6,12 +6,13 @@ from eva.adapters.postgres.work_source_retention import WorkSourceUnavailable
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import NAMESPACE_URL, UUID, uuid5
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
     from eva.application.delegated_work_delivery import PrivateWorkDestination
 
 from eva.application.work_result_presentation import work_failure_description
+from eva.application.work_failure_notice import checked_explanation
 
 from eva.adapters.postgres.delegated_work import (
     DelegatedWorkConflict, DelegatedWorkNotFound, DelegatedWorkNotResumable,
@@ -25,7 +26,13 @@ from eva.bootstrap.delegated_work_provider import build_unadmitted_delegated_wor
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.delegated_work import DelegatedResearchSpec, PublicResearchRequest
 from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec, DelegatedInitiativeDigitalWorkSpec
+from eva.adapters.postgres.owner_result_mail import mail_options, mail_status
 from eva.contracts.timestamps import parse_utc_timestamp
+
+
+class _OwnerBinding(TypedDict):
+    owner_principal_id: UUID
+    principal_binding_id: UUID
 
 
 class DelegatedWorkOwnerService:
@@ -39,6 +46,7 @@ class DelegatedWorkOwnerService:
         self.store = store
         self.research_profile = research_profile
         self.digital_profile = digital_profile
+        self.watch_source: object | None = None
         # Runtime binds the conversation namespace separately from storage authority.
         self.conversation_scope = conversation_scope or store.scope
         self.owner_principal_id = owner_principal_id
@@ -75,6 +83,17 @@ class DelegatedWorkOwnerService:
             raise DelegatedWorkConflict("delegated work requires its private owner scope")
         self.store.validate_admission_authority(**self._owner)
 
+    def admission_identity(self, turn: ConversationTurn, request_key: str) -> UUID:
+        # Legacy chat keys already contain exact scope/owner/ingress identity.
+        # General action keys gain those same boundaries before deriving an ID.
+        legacy_key = self.command_key(turn)
+        key = legacy_key if request_key == legacy_key else canonical_sha256({
+            "tenant": turn.tenant_id, "installation": turn.installation_id,
+            "owner": turn.principal_id, "conversation": turn.conversation_id,
+            "message": turn.message_id, "request": request_key,
+        })
+        return uuid5(NAMESPACE_URL, key)
+
     def now(self) -> datetime:
         value = self._clock()
         if value.tzinfo is None or value.utcoffset() is None or value.microsecond:
@@ -82,7 +101,7 @@ class DelegatedWorkOwnerService:
         return value.astimezone(UTC)
 
     @property
-    def _owner(self):
+    def _owner(self) -> _OwnerBinding:
         return {"owner_principal_id": self.owner_principal_id,
                 "principal_binding_id": self.principal_binding_id}
 
@@ -114,7 +133,11 @@ class DelegatedWorkOwnerService:
                  schedule: dict | None = None, schedule_id: str | None = None,
                  admission_time: datetime | None = None, search: dict | None = None,
                  revision: dict | None = None, prior_work_id: str | None = None,
-                 corrected_stop_resume: bool = False) -> dict:
+                 corrected_stop_resume: bool = False, recurring: bool = False) -> dict:
+        isolated_digital = operation == "independent_digital"
+        codex = operation == "bound_codex"
+        if isolated_digital or codex:
+            operation = "digital"
         if not self.available_for(turn):
             raise DelegatedWorkConflict("delegated work requires its private owner scope")
         prior_research = None
@@ -138,6 +161,15 @@ class DelegatedWorkOwnerService:
                            for key in ("tenant_id", "installation_id", "principal_id", "conversation_id"))):
                 raise ValueError("package follow-up requires retained work in the same private conversation")
         from eva.adapters.postgres.scheduled_work import ScheduledOwnerWork
+        from eva.contracts.delegated_digital_work import CODEX_SESSION
+        if operation in {"revise_digital", "schedule_resume"}:
+            payload = revision if operation == "revise_digital" else schedule
+            if isinstance(payload, dict) and isinstance(payload.get("work_id"), str):
+                self.validate_authority(turn)
+                target = self.store.load(payload["work_id"], **self._owner)
+                if CODEX_SESSION in target.spec.grant.capability_ids:
+                    return {"status": "not_resumable", "work": self._view(target, turn=turn),
+                            "guidance": "Vraag me privé in welk Codex-gesprek ik verder moet werken."}
         if operation == "revise_digital":
             if (any(value is not None for value in (task, work_id, research, intent_id, feedback, schedule, schedule_id, search))
                     or not isinstance(revision, dict) or set(revision) != {"work_id", "instruction"}
@@ -326,15 +358,7 @@ class DelegatedWorkOwnerService:
             task = task.strip()
             if len(task.encode("utf-8")) > 16384:
                 raise ValueError("delegated task exceeds its existing contract bound")
-            # Legacy chat keys already contain exact scope/owner/ingress identity.
-            # General action keys gain those same boundaries before deriving an ID.
-            legacy_key = self.command_key(turn)
-            key = legacy_key if request_key == legacy_key else canonical_sha256({
-                "tenant": turn.tenant_id, "installation": turn.installation_id,
-                "owner": turn.principal_id, "conversation": turn.conversation_id,
-                "message": turn.message_id, "request": request_key,
-            })
-            identity = uuid5(NAMESPACE_URL, key)
+            identity = self.admission_identity(turn, request_key)
             from eva.bootstrap.scheduled_admission import scheduled_creation_time
             created = scheduled_creation_time(admission_time, turn.occurred_at, self.now,
                 lambda: self.store.load("work:eva-chat:" + str(identity), **self._owner))
@@ -348,6 +372,19 @@ class DelegatedWorkOwnerService:
                 "audience": {"kind": "private_person", "principal_id": turn.principal_id}},
                 "source_ingress_sha256": canonical_sha256(PostgresConversationJournal._ingress_data(turn))}
                 if operation == "digital" else {})
+            if codex:
+                if (self.digital_profile is None or prior_work_id is not None
+                        or CODEX_SESSION not in self.digital_profile.capability_ids):
+                    raise ValueError("Codex handoff is not configured")
+                digital_source["grant"] = self.digital_profile.grant().model_copy(
+                    update={"capability_ids": [CODEX_SESSION]})
+            if isolated_digital:
+                from eva.application.independent_work import ISOLATED
+                if self.digital_profile is None or prior_work_id is not None:
+                    raise ValueError("independent work requires an active profile and no predecessor")
+                grant = self.digital_profile.grant()
+                digital_source["grant"] = grant.model_copy(update={
+                    "capability_ids": [name for name in grant.capability_ids if name in ISOLATED]})
             spec = builder(
                 **({"research": public.to_payload()} if operation == "research" else {}),
                 **digital_source,
@@ -362,6 +399,8 @@ class DelegatedWorkOwnerService:
                     seconds=self.digital_profile.timeout_seconds if operation == "digital" else 300),
             )
             title = " ".join((public.title if operation == "research" else task).split())[:120]
+            if codex:
+                title = task.splitlines()[0][:120]
             try:
                 previous = self.store.load(spec.work_id, **self._owner)
             except DelegatedWorkNotFound:
@@ -380,7 +419,7 @@ class DelegatedWorkOwnerService:
                     worker_role="Digitale taak" if operation == "digital" else "Onderzoek",
                     retention_policy_id="retention:delegated-work:v1",
                     retention_until=created + timedelta(days=7), occurred_at=created,
-                    **self._delivery_arguments(turn),
+                    **self._delivery_arguments(turn), **({} if recurring else mail_options(self, spec, turn)),
                 )
             return {**response, "created": admission.disposition == "inserted", "work": self._view(admission.work, turn=turn)}
         if task is not None or not isinstance(work_id, str) or not work_id:
@@ -391,6 +430,9 @@ class DelegatedWorkOwnerService:
         previous = self.store.load(work_id, **self._owner)
         if operation in {"get", "result"}:
             return {**response, "work": self._view(previous, turn=turn)}
+        if CODEX_SESSION in previous.spec.grant.capability_ids:
+            return {**response, "status": "not_resumable", "work": self._view(previous, turn=turn),
+                    "guidance": "Vraag me privé in welk Codex-gesprek ik verder moet werken."}
         next_id = "work:eva-resume:" + str(uuid5(
             self.store.scope.installation_id,
             f"{previous.spec.work_id}:{previous.spec.generation + 1}",
@@ -443,14 +485,20 @@ class DelegatedWorkOwnerService:
                     self.validate_authority(turn)
                     if self.store.load(work_id, **self._owner) != previous:
                         raise DelegatedWorkConflict('work changed during host rejection reconciliation')
+            if (operation == "resume" and previous.state == "stopped"
+                    and admission_time is None and not corrected_stop_resume):
+                from eva.bootstrap.verified_read_resume import reconcile_stopped_reads
+                reconciliation = reconcile_stopped_reads(self, previous)
+                if reconciliation is not None:
+                    self.validate_authority(turn)
+                    if self.store.load(work_id, **self._owner) != previous:
+                        raise DelegatedWorkConflict("work changed during read verification")
             if reconciliation is None:
                 return {**response, "status": "not_resumable", "created": False,
                         "prior_outcome_unknown": True, "previous": self._view(previous, turn=turn),
                         "work": None if existing is None else self._view(existing, turn=turn),
-                        "guidance": ("De eerdere uitvoering heeft een onzekere uitkomst. "
-                            "Controleer eerst wat werkelijk is gebeurd; dit verzoek start "
-                            "geen nieuwe poging. Een eerdere hervatting is beschikbaar in "
-                            "het werkoverzicht." if existing is not None else
+                        "guidance": ("Er is al een hervatting. Bekijk de voortgang van die opdracht. "
+                            "De eerdere uitvoering heeft een onzekere uitkomst. Er is geen extra poging gestart." if existing is not None else
                             "De eerdere uitvoering heeft een onzekere uitkomst. Controleer "
                             "eerst wat werkelijk is gebeurd; dit verzoek start geen nieuwe poging.")}
         from eva.bootstrap.scheduled_admission import scheduled_creation_time
@@ -508,7 +556,11 @@ class DelegatedWorkOwnerService:
                     or (previous.state == "stopped" and previous.call_id is not None
                         and (corrected_stop or previous.usage is None or previous.usage.measurement != "measured"
                              or previous.usage.completed_model_responses != 1)))),
-                "guidance": "Een nieuwe begrensde poging; de eerdere call en het eerdere verbruik blijven bewaard."}
+                "guidance": ("Gebruik de voortgang van de bestaande hervatting. Er is geen extra poging gestart."
+                             if admission.disposition == "already_present" else
+                             "Ga verder met de gecontroleerde leesresultaten van vóór de stop. Controleer of ze nog actueel zijn."
+                             if reconciliation and reconciliation.get("kind") == "verified_reads_before_stop" else
+                             "Een nieuwe begrensde poging. De eerdere uitvoering en het verbruik blijven bewaard.")}
 
     def _initiative_store(self, turn: ConversationTurn):
         from eva.adapters.postgres.owner_initiatives import PostgresOwnerInitiatives
@@ -561,26 +613,30 @@ class DelegatedWorkOwnerService:
                 continue
             if not ((source.principal_id == owner and (source.conversation_id == dashboard
                     or source.conversation_id.startswith("voice:"))) or
-                    (alias is not None and source.principal_id == alias and source.conversation_id == alias)):
+                    (alias is not None and source.principal_id in {owner, alias} and source.conversation_id == alias)):
                 continue
             if (parse_utc_timestamp(work.spec.created_at) <= now and work.updated_at <= now
                     and work.retention_until > now):
                 selected.append(work)
-        # Several resumes can describe the same original request. Prefer its latest
-        # generation while keeping older uncertain attempts visible as uncertainty.
+        # Sibling tasks share an ingress. Only resumes share an execution.
+        # Older work without an execution id keeps its original ingress grouping.
+        def lineage(work):
+            return work.spec.source_ingress_sha256, getattr(work.spec, "execution_id", None)
+
         grouped = {}
         for work in selected:
-            grouped.setdefault(work.spec.source_ingress_sha256, []).append(work)
-        selected = [max(group, key=lambda w: (w.spec.created_at, w.updated_at, w.spec.work_id))
+            grouped.setdefault(lineage(work), []).append(work)
+        selected = [max(group, key=lambda w: (getattr(w.spec, "generation", 1),
+                                             w.spec.created_at, w.updated_at, w.spec.work_id))
                     for group in grouped.values()]
         # Keep old unresolved/uncertain work, but do not turn an old completed
         # request into a standing demand at every hourly initiative review.
         selected = [w for w in selected if w.state not in {"succeeded", "verified", "stopped"}
                     or w.updated_at >= now - timedelta(hours=24)
                     or any(previous is not w and previous.state in {"call_started", "ambiguous"}
-                           for previous in grouped[w.spec.source_ingress_sha256])]
+                           for previous in grouped[lineage(w)])]
         selected.sort(key=lambda w: (w.state in {"admitted", "call_started"} and w.stop_requested_at is None,
-                                    alias is not None and w.spec.source.principal_id == alias,
+                                    alias is not None and w.spec.source.conversation_id == alias,
                                     w.spec.created_at, w.updated_at), reverse=True)
         from eva.application.work_context import work_context_metadata
         context = work_context_metadata(selected[:3], now)
@@ -588,8 +644,8 @@ class DelegatedWorkOwnerService:
             item.update(title=item["title"][:160], spec_sha256=work.spec.sha256,
                 source_ingress_sha256=work.spec.source_ingress_sha256,
                 source_conversation_kind=work.spec.source.conversation_id.split(":", 1)[0],
-                earlier_attempts=len(grouped[work.spec.source_ingress_sha256]) - 1,
-                earlier_uncertain_attempts=sum(1 for previous in grouped[work.spec.source_ingress_sha256]
+                earlier_attempts=len(grouped[lineage(work)]) - 1,
+                earlier_uncertain_attempts=sum(1 for previous in grouped[lineage(work)]
                     if previous is not work and previous.state in {"call_started", "ambiguous"}))
         self.store.validate_admission_authority(**self._owner)
         if self._private_bridge_principal_loader is not None and self._private_bridge_principal_loader() != alias:
@@ -607,7 +663,15 @@ class DelegatedWorkOwnerService:
         # owner binding and restricts results to private work in this scope.
         rows = self.store.list_owned(**self._owner, limit=21, active_first=True)
         from eva.application.work_context import work_context_metadata
-        return work_context_metadata(rows, self.now())
+        now = self.now()
+        retained = tuple(row for row in rows if row.retention_until > now)
+        context = work_context_metadata(retained, now)
+        context["truncated"] = len(rows) > 20
+        if turn.reply_context is not None:
+            referenced = self.replied_work(turn)
+            if len(referenced) == 1:
+                context["reply_work_id"] = referenced[0].spec.work_id
+        return context
 
     def private_return(self, turn, operation, **kwargs):
         from eva.adapters.postgres.private_work_return import PrivateWorkReturnStore
@@ -620,6 +684,26 @@ class DelegatedWorkOwnerService:
         # authority lookup must not silently admit work without its return route.
         self.validate_authority(turn)
         return {"delivery_destination": self._delivery_destination_loader(turn)}
+
+    def replied_work(self, turn: ConversationTurn) -> tuple:
+        from eva.adapters.postgres.work_reply import replied_work
+        return replied_work(self, turn)
+
+    def list_research(self, turn: ConversationTurn) -> tuple[dict, ...]:
+        self.validate_authority(turn)
+        rows = self.store.list_owned(**self._owner, research_only=True, retained_at=self.now(), limit=20)
+        return tuple(self._view(row, include_result=False, turn=turn) for row in rows)
+
+    def research_id(self, turn: ConversationTurn) -> str | None:
+        """Filter before limiting so an intervening digital task cannot hide research."""
+        self.validate_authority(turn)
+        if turn.reply_context is not None:
+            rows = self.replied_work(turn)
+            if len(rows) != 1 or rows[0].spec.contract not in {"DelegatedWork/v1", "DelegatedResearchWork/v2"}:
+                return None
+        else:
+            rows = self.store.list_owned(**self._owner, research_only=True, retained_at=self.now(), limit=1)
+        return rows[0].spec.work_id if rows else None
 
     def latest_work_id(self, turn: ConversationTurn, *, stoppable=False) -> str | None:
         if not self.available_for(turn):
@@ -689,13 +773,11 @@ class DelegatedWorkOwnerService:
         if work.result is not None and work.state in {"succeeded", "verified"}:
             result = {"output": work.result.output, "output_sha256": work.result.output_sha256,
                       "completed_at": work.result.completed_at, "verified": work.state == "verified"}
-        corrections = None
+        corrections = progress = None
         if include_result and isinstance(work.spec, DelegatedDigitalWorkSpec):
             from eva.adapters.postgres.work_corrections import work_corrections
-            corrections = work_corrections(self.store._engine, work.spec)
-        progress = None
-        if include_result and isinstance(work.spec, DelegatedDigitalWorkSpec):
             from eva.adapters.postgres.background_work_progress import load_work_progress
+            corrections = work_corrections(self.store._engine, work.spec)
             progress = load_work_progress(self.store._engine, work.spec)
         return {"work_id": work.spec.work_id, "generation": work.spec.generation,
                 "parent_work_id": work.spec.parent_task_id if work.spec.parent_task_id.startswith("work:") else None,
@@ -705,11 +787,11 @@ class DelegatedWorkOwnerService:
                 "call_id": work.call_id, "stop_requested": work.stop_requested_at is not None,
                 "usage": None if work.usage is None else work.usage.to_payload(),
                 "error_code": work.error_code, "error_fingerprint": work.error_fingerprint,
-                "failure_description": work_failure_description(work.error_code,
+                "failure_description": checked_explanation(work) or work_failure_description(work.error_code,
                     getattr(work, "failure_report", None) if include_result else None),
                 "failure_report_available": getattr(work, "failure_report", None) is not None,
                 "result_available": result is not None,
-                "delivery": self._private_delivery_view(work, turn),
+                "delivery": self._private_delivery_view(work, turn), **mail_status(self, work),
                 **({"result": result, "progress": progress, "corrections": corrections} if include_result else {}),
                 "scope": ("private_digital_worker" if isinstance(work.spec, DelegatedDigitalWorkSpec) else
                           "private_public_research_worker" if isinstance(work.spec, DelegatedResearchSpec)

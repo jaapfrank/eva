@@ -38,7 +38,11 @@ from eva.application.memory_audience import (
     MemoryAudience,
     memory_audience_to_wire,
 )
+from eva.application.conversation_reply import ConversationReplyContext
+from eva.adapters.connectors.printed_photo import MAX_BYTES, RETRY, printed_text, private_print
 from eva.application.telegram_ingress import (
+    safe_quotation,
+    STOP_COMMANDS,
     TELEGRAM_MAXIMUM_TEXT_CHARACTERS,
     TelegramCoreReply,
     TelegramInboundMessage,
@@ -195,11 +199,13 @@ class _EvaAiogramSession(AiohttpSession):
         session = await self.create_session()
         url = self.api.file_url(token=bot.token, path=file_path)
         try:
-            async with session.get(url, timeout=ClientTimeout(total=timeout_seconds)) as resp:
+            async with session.get(url, timeout=ClientTimeout(total=timeout_seconds), allow_redirects=False) as resp:
                 if resp.status != 200:
                     raise RuntimeError("Telegram document readback failed")
-                raw = await resp.content.read(maximum_bytes + 1)
-        except (TimeoutError, ClientError) as exc:
+                raw = await resp.content.readexactly(maximum_bytes)
+                if await resp.content.read(1):
+                    raise RuntimeError("Telegram stored document size differs")
+        except (TimeoutError, ClientError, asyncio.IncompleteReadError) as exc:
             raise RuntimeError("Telegram document readback failed") from exc
         if len(raw) != maximum_bytes:
             raise RuntimeError("Telegram stored document size differs")
@@ -525,8 +531,73 @@ class TelegramProactiveDelivery:
         return f"telegram:{chat_id}:{message_id}:sha256:{hashlib.sha256(stored).hexdigest()}"
 
 
+def _direct_codex_source(message: dict) -> bool:
+    """Check the raw Telegram envelope before forwarding and quotation details are discarded."""
+    sender, chat = message["from"], message["chat"]
+    if (chat.get("type") != "private" or sender.get("is_bot") is not False
+            or sender["id"] <= 0 or chat["id"] != sender["id"]):
+        return False
+    # Only ordinary text metadata. Even a malformed or deliberately redacted
+    # reply, a forwarded message, a bot, or media must never confer authority.
+    if message.keys() - {"message_id", "date", "from", "chat", "text", "entities",
+                         "message_thread_id", "is_topic_message", "has_protected_content",
+                         "link_preview_options"}:
+        return False
+    entities = message.get("entities", [])
+    return entities == [] or entities == [{"type": "bot_command", "offset": 0, "length": 6}]
+
+
+def _private_quotation(message: dict, bot_id: str | None) -> ConversationReplyContext | None:
+    """Read plain, same-dialogue replies only. A quote never provides an identity."""
+    source = message.get("reply_to_message")
+    if not isinstance(source, dict) or not isinstance(message.get("text"), str):
+        return None
+    chat, sender = message["chat"], message["from"]["id"]
+    original, author = source.get("chat"), source.get("from")
+    number, date, text = source.get("message_id"), source.get("date"), source.get("text")
+    if (chat.get("type") != "private" or chat["id"] != sender or sender <= 0
+            or not isinstance(original, dict) or original.get("type") != "private"
+            or type(original.get("id")) is not int or original["id"] != sender
+            or not isinstance(author, dict) or type(author.get("id")) is not int
+            or not ((author.get("is_bot") is True and str(author["id"]) == bot_id)
+                    or (author.get("is_bot") is False and author["id"] == sender))
+            or type(number) is not int or not 0 < number < message["message_id"]
+            or type(date) is not int or not 0 < date <= message["date"]
+            or any(m.get(k) for m in (source, message) for k in (
+                "forward_origin", "forward_from", "forward_date", "sender_chat", "via_bot", "external_reply"))):
+        return None
+    if source.get("photo"):
+        if not author["is_bot"] or not bot_id or not isinstance(source["photo"], list) or message.get("quote"):
+            return None
+        from eva.operations.camera_photo_receipts import photo_reference
+        text = photo_reference(source, bot_id)
+    if not isinstance(text, str) or not text.strip() or len(text) > 4096 or not safe_quotation(text):
+        return None
+    quote = message.get("quote")
+    if quote is not None and (not isinstance(quote, dict) or not isinstance(quote.get("text"), str)
+                              or not quote["text"].strip() or quote["text"] not in text):
+        return None
+    try:
+        # A manually selected passage is the only content requested.
+        selected = quote["text"] if quote else None
+        if author["is_bot"] and text.startswith("Somtoday  ·  "):
+            # A normal reply never forwards a full school report. Only a
+            # deliberate quotation from the non-results section is eligible.
+            if not selected or selected not in text.partition("RESULTATEN PER VAK")[0]:
+                return None
+        if selected and not safe_quotation(selected):
+            return None
+        return ConversationReplyContext(f"telegram:{sender}:{number}", selected or text,
+            datetime.fromtimestamp(date, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            selection=selected)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 class TelegramBotApiAdapter:
     """``aiogram`` v3 Bot/Dispatcher adapter with bounded receipts and polling."""
+
+    concurrent_reply_drafts = True
 
     def __init__(
         self,
@@ -547,8 +618,11 @@ class TelegramBotApiAdapter:
         self._base_url = f"{self._api_base_url}/bot{bot_token}"
         self._timeout = timeout_seconds
         self._allow_callbacks = bool(allow_callbacks)
-        # Validate token eagerly via aiogram.Bot so invalid tokens fail fast
         self._dispatcher = Dispatcher()
+
+    @property
+    def bot_id(self) -> str:
+        return self._bot_token.partition(":")[0]
 
     @property
     def dispatcher(self) -> Dispatcher:
@@ -632,6 +706,7 @@ class TelegramBotApiAdapter:
         raw_bytes: bytes,
         caption: str | None = None,
         reply_to_message_id: int | None = None,
+        on_receipt: Callable[[dict[str, Any]], None] | None = None,
     ) -> str:
         clean_chat = str(chat_id or "").strip()
         if not clean_chat or clean_chat.startswith("-") or not clean_chat.isdigit():
@@ -640,10 +715,7 @@ class TelegramBotApiAdapter:
         if caption and caption.strip():
             payload["caption"] = caption.strip()[:1024]
         if isinstance(reply_to_message_id, int) and reply_to_message_id >= 1:
-            payload["reply_parameters"] = {
-                "message_id": reply_to_message_id,
-                "allow_sending_without_reply": True,
-            }
+            payload["reply_parameters"] = {"message_id": reply_to_message_id, "allow_sending_without_reply": True}
         result = self._call(
             "sendPhoto",
             payload,
@@ -653,15 +725,11 @@ class TelegramBotApiAdapter:
         )
         if not isinstance(result, dict):
             raise RuntimeError("Telegram sendPhoto receipt is invalid")
-        msg_id = result.get("message_id")
-        chat = result.get("chat")
-        if (
-            type(msg_id) is not int
-            or msg_id < 1
-            or not isinstance(chat, dict)
-            or str(chat.get("id")) != clean_chat
-        ):
+        msg_id, chat = result.get("message_id"), result.get("chat")
+        if type(msg_id) is not int or msg_id < 1 or not isinstance(chat, dict) or str(chat.get("id")) != clean_chat:
             raise RuntimeError("Telegram sendPhoto receipt does not match recipient")
+        if on_receipt:
+            on_receipt(result)
         return f"telegram:{clean_chat}:{msg_id}"
 
     def call_envelope(
@@ -686,6 +754,18 @@ class TelegramBotApiAdapter:
     def download_document(self, file_id: str, *, maximum_bytes: int) -> bytes:
         if not 1 <= maximum_bytes <= 65_536:
             raise ValueError("Telegram document readback bound is invalid")
+        return self._download_exact(file_id, maximum_bytes)
+
+    def read_print(self, message: TelegramInboundMessage) -> str:
+        ref = message.print_photo
+        if not ref or not ref[0] or not 1 <= ref[1] <= MAX_BYTES or message.chat_id != str(message.sender_id):
+            return RETRY
+        try:
+            return printed_text(self._download_exact(*ref))
+        except Exception:
+            return RETRY
+
+    def _download_exact(self, file_id: str, maximum_bytes: int) -> bytes:
         metadata = self._call("getFile", {"file_id": file_id}, maximum_response_bytes=8192)
         path = metadata.get("file_path") if isinstance(metadata, dict) else None
         if (
@@ -801,10 +881,10 @@ class TelegramBotApiAdapter:
             },
             timeout_seconds=wait_seconds + 2,
         )
-        return self._parse_updates(result)
+        return self._parse_updates(result, bot_id=self.bot_id)
 
     @staticmethod
-    def _parse_updates(result: object) -> tuple[TelegramInboundMessage, ...]:
+    def _parse_updates(result: object, *, bot_id: str | None = None) -> tuple[TelegramInboundMessage, ...]:
         if not isinstance(result, list) or len(result) > 32:
             raise RuntimeError("Telegram getUpdates result is invalid")
         updates: list[TelegramInboundMessage] = []
@@ -865,7 +945,21 @@ class TelegramBotApiAdapter:
                 or occurred_at < 0
             ):
                 raise RuntimeError("Telegram message envelope is invalid")
-            text = message.get("text")
+            ref = private_print(message)
+            text = message["caption"].strip() if ref else message.get("text")
+            quote = _private_quotation(message, bot_id)
+            if (isinstance(text, str) and not _direct_codex_source(message)
+                    and (re.match(r"^\s*/codex(?:\s|@|$)", text, re.I) or
+                         (quote is None and re.search(
+                             r"\bcodex(?:sessies?|gesprek(?:ken)?|chats?|project(?:en)?)?\b", text, re.I)))):
+                # Metadata lost on a forward must never turn it into a new owner instruction.
+                # A retained quotation disqualifies a conversational turn at the tool boundary.
+                text, quote = "/codex", None
+            # If privacy checks removed the quote, remember only that this
+            # control had a target. It must not turn into a general stop.
+            unresolved_stop = (quote is None and isinstance(text, str)
+                and text.strip().casefold() in STOP_COMMANDS
+                and any(message.get(key) is not None for key in ("reply_to_message", "external_reply", "quote")))
             updates.append(
                 TelegramInboundMessage(
                     update_id,
@@ -874,6 +968,7 @@ class TelegramBotApiAdapter:
                     sender["id"],
                     datetime.fromtimestamp(occurred_at, tz=UTC),
                     text if isinstance(text, str) else None,
+                    reply_context=quote, print_photo=ref, unresolved_stop_target=unresolved_stop,
                 )
             )
         return tuple(updates)
@@ -890,6 +985,7 @@ class TelegramBotApiAdapter:
                     "allow_sending_without_reply": False,
                 },
                 "text": text,
+                **({"link_preview_options": {"is_disabled": True}} if message.print_photo else {}),
             },
         )
         if not isinstance(result, dict):
@@ -1138,6 +1234,7 @@ class LivingCoreTurnHttpAdapter:
                 "principal_id": principal_id,
                 "tenant_id": self._tenant_id,
                 "text": message.text,
+                **({"reply_context": message.reply_context.to_wire()} if message.reply_context else {}),
             },
             ensure_ascii=False,
             allow_nan=False,

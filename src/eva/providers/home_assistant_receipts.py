@@ -151,6 +151,10 @@ def historical_read_error_proof(admission, terminal_event_type):
         proof = {"evidence": {"source": "home_assistant_inventory_read_error",
             "operation_kind": "read", "classification": "historical_host_admission",
             "error": {"messages": ["The earlier household read failed; its recorded cause is unknown. Obtain a fresh observation before completing this assignment."]}}}
+    api_read = admission.get("request_tool_name") == "home_assistant.api.request"
+    if admission.get("request_tool_name") == "home_assistant.api.protect_thumbnail":
+        from eva.adapters.connectors.home_assistant_api import _thumbnail_request
+        api_read = isinstance(arguments, dict) and _thumbnail_request(arguments)
     # A failed REST GET remains a failed read, not an uncertain mutation.
     # Preserve its terminal event and let the currently authorized worker
     # choose a fresh indexed read. Never infer a result from its old dispatch.
@@ -160,7 +164,7 @@ def historical_read_error_proof(admission, terminal_event_type):
             and arguments.get("transport") == "rest"
             and arguments.get("method") == "GET"
             and arguments.get("body_json") == ""
-            and admission.get("request_tool_name") == "home_assistant.api.request"
+            and api_read
             and admission.get("request_arguments") == arguments
             and admission.get("request_expected_proof") == {}
             and admission.get("observation_output_key") == "result"
@@ -194,6 +198,23 @@ def retained_source_observation(action_name, arguments):
     return None, "only_retained_rest_get_or_inventory"
 
 
+def state_read_arguments(target: str):
+    """Build the exact inverse of a state read, without resolving names or sending a request."""
+    if not re.fullmatch(r"(light|switch|climate)\.[a-z0-9_]{1,140}", target):
+        raise ValueError("Invalid inventory state target")
+    return {"transport": "rest", "method": "GET", "path": "/api/states/" + target,
+            "target_query": "", "body_json": "", "response_pointer": "/state", "offset": 0, "limit": 1}
+
+
+def state_read_target(arguments) -> str | None:
+    """Extract only the exact entity of a single REST state GET, never a service or list."""
+    if arguments.get("transport") != "rest" or arguments.get("method") != "GET":
+        return None
+    path = arguments.get("path")
+    match = re.fullmatch(r"/api/states/([a-z][a-z0-9_]*\.[a-zA-Z0-9_]+)", path) if isinstance(path, str) else None
+    return match.group(1) if match else None
+
+
 def retained_source_attention_selectors(action_name, arguments, observation):
     """Only IDs from an actual read target/page, never query prose or a write."""
     import json
@@ -205,9 +226,9 @@ def retained_source_attention_selectors(action_name, arguments, observation):
             and arguments.get("method") == "GET" and observation.get("success") is True
             and observation.get("http_status") == 200 and not observation.get("selection_error")):
         path = arguments.get("path", "")
-        exact = re.fullmatch(r"/api/states/([a-z][a-z0-9_]*\.[a-zA-Z0-9_]+)", path)
+        exact = state_read_target(arguments)
         if exact:
-            entities = [exact.group(1)]
+            entities = [exact]
         elif path == "/api/states" and observation.get("truncated") is False:
             try:
                 page = json.loads(observation.get("response_json", ""))

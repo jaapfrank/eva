@@ -1,0 +1,32 @@
+[Unit]
+Description=Eva isolated programming workspaces
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=exec
+DynamicUser=yes
+SupplementaryGroups=docker
+StateDirectory=eva-programming
+StateDirectoryMode=0700
+WorkingDirectory=/opt/eva-programming
+LoadCredential=image:/etc/eva2/programming/image
+LoadCredential=token:/etc/eva2/programming/token
+ExecStart=/usr/bin/python3 -EsB -m eva.operations.programming_service --config-dir %d
+Restart=on-failure
+TimeoutStopSec=90
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=512M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

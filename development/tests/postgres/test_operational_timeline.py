@@ -3,7 +3,6 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 import hashlib
-import logging
 import os
 from pathlib import Path
 from threading import Event
@@ -194,10 +193,6 @@ def timeline_engine() -> Iterator[Engine]:
     ):
         pytest.fail("timeline gate requires an explicit disposable PostgreSQL DB")
     engine = sa.create_engine(url, pool_pre_ping=False)
-    # Alembic's fileConfig disables existing loggers. Restore their original
-    # state so later API privacy-diagnostic tests still observe real records.
-    logger_states = {name: logger.disabled for name, logger in logging.Logger.manager.loggerDict.items()
-                     if isinstance(logger, logging.Logger)}
     config = Config(str(EVA2_ROOT / "deploy/alembic.ini"))
     config.set_main_option("sqlalchemy.url", dsn.replace("%", "%%"))
     try:
@@ -228,8 +223,6 @@ def timeline_engine() -> Iterator[Engine]:
             command.downgrade(config, "base")
         finally:
             engine.dispose()
-            for name, disabled in logger_states.items():
-                logging.getLogger(name).disabled = disabled
 
 
 def test_research_budget_failure_usage_survives_database_reconnect(timeline_engine: Engine) -> None:
@@ -384,6 +377,40 @@ def test_row_scope_hides_another_installation(timeline_engine: Engine) -> None:
     )
     hidden = PostgresOperationalTimeline(timeline_engine, hidden_scope)
     assert hidden.events("telegram:thread:scoped") == ()
+
+
+def test_telegram_quoted_message_digest_survives_restart_without_copying_quote(timeline_engine):
+    from dataclasses import replace
+    from eva.application.conversation_reply import ConversationReplyContext
+
+    quoted = ConversationReplyContext("telegram:101:499", "Private marker", "2026-08-22T11:00:00Z")
+    message = TelegramInboundMessage(70999, "101", 501, 101, NOW, "Yes", reply_context=quoted)
+    tenant, home = "quote-tenant", "quote-home"
+    store = PostgresTelegramIngressStore(timeline_engine, tenant_id=tenant, installation_id=home)
+    assert store.admit(message, principal_id="person:test") is not None
+    data = store._timeline.events("telegram-inbound:70999")[0].payload["data"]
+    assert isinstance(data, dict) and data["reply_context_sha256"] == quoted.context_sha256
+    assert "Private marker" not in repr(data) and data["text"] == "Yes"
+    restarted = PostgresTelegramIngressStore(timeline_engine, tenant_id=tenant, installation_id=home)
+    assert restarted.admit(message, principal_id="person:test") is not None
+    for other in (None, replace(quoted, text="Different")):
+        with pytest.raises(RuntimeError, match="identity collision"):
+            restarted.admit(replace(message, reply_context=other), principal_id="person:test")
+
+
+def test_admitted_telegram_reply_survives_addition_of_feedback_classification(timeline_engine, monkeypatch):
+    from dataclasses import replace
+    from eva.application.conversation_reply import ConversationReplyContext
+
+    quoted = ConversationReplyContext("telegram:101:499", "Private marker", "2026-08-22T11:00:00Z")
+    message = TelegramInboundMessage(70998, "101", 501, 101, NOW, "Later", reply_context=quoted)
+    store = PostgresTelegramIngressStore(timeline_engine, tenant_id="old-quote", installation_id="old-home")
+    with monkeypatch.context() as old:
+        old.setattr("eva.adapters.postgres.telegram_ingress.private_response_kind", lambda text: None)
+        assert store.admit(message, principal_id="person:test") is not None
+    assert store.admit(message, principal_id="person:test") is not None
+    with pytest.raises(RuntimeError, match="identity collision"):
+        store.admit(replace(message, text="Nu niet"), principal_id="person:test")
 
 
 def test_telegram_ingress_is_person_bound_delivered_and_restart_idempotent(

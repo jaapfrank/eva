@@ -229,6 +229,10 @@ class PostgresInitiativeAuthority:
                            for name in digital["capability_ids"])
                     or len(set(digital["capability_ids"])) != len(digital["capability_ids"])):
                 raise InitiativeMandateDenied("digital initiative requires an explicit local host profile")
+            if "save_private_draft" in digital["capability_ids"] and (
+                    set(digital["capability_ids"]) - {"save_work_progress", "save_private_draft"}
+                    or data["capabilities"] or data.get("self_repair") or data.get("component_maintenance")):
+                raise InitiativeMandateDenied("private draft work must remain isolated")
         for cap in data["capabilities"]:
             required = {"action_name", "configuration_sha256", "new_cost_eur_cents",
                         "new_obligation", "data_scope", "communication_scope",
@@ -708,6 +712,9 @@ class PostgresInitiativeAuthority:
             try:
                 # Includes current owner, stop/revision and admitted mandate lock.
                 guard.check_locked(conn)
+                if result is not None and "save_private_draft" in spec.grant.capability_ids:
+                    from eva.adapters.postgres.private_work_draft import matches_saved_draft
+                    complete = matches_saved_draft(guard, spec, result.output)
             except (InitiativeMandateDenied, RuntimeError):
                 complete = False
         data = {"intent_id": spec.origin.intent_id, "origin": "eva_initiative",
@@ -808,6 +815,10 @@ class NativeInitiativeGuard:
         # uses mandate -> original intent -> source -> current intent order.
         adopted = conn.execute(owner._query().where(c.thread_id == self.claim.thread_id)).one_or_none()
         repair = {} if adopted is None else adopted.adoption["data"]
+        draft_policy = "save_private_draft" in policy.get("digital_work", {}).get("capability_ids", ())
+        if draft_policy or "draft_mandate_sha256" in repair:
+            if not draft_policy or repair.get("draft_mandate_sha256") != self.mandate_sha:
+                raise InitiativeMandateDenied("draft requires an initiative chosen under this private mandate")
         self._repair_incident_id = repair.get("repair_incident_id")
         self.repair_role = repair.get("repair_role")
         self.maintenance_origin=repair.get('maintenance_origin')
@@ -996,6 +1007,12 @@ class NativeInitiativeGuard:
                   "dit verruimt geen mandaat, budget, gegevensdeling of toestemming voor derden. "
                   if resume is not None else
                   "Dit is Eva's eigen initiatief, geen verzoek of toestemming van de eigenaar. ")
+        if self.work_spec is not None and "save_private_draft" in self.work_spec.grant.capability_ids:
+            return (origin + "Maak één concreet bruikbaar privéconcept voor de eigenaar. "
+                "Sla het volledige resultaat op met save_private_draft en controleer de teruglezing. "
+                "De opgeslagen tekst is het eindproduct. Geef daarna kort aan wat klaarstaat. "
+                "Gebruik save_work_progress alleen voor tussenstappen en rond die ook af. "
+                "Doe geen externe acties. Verzin geen feiten. Schrijf voorstellen als voorstel.")
         return (origin +
                 "Kies en voltooi de nuttige uitkomst met de beschikbare toegelaten tools. "
                 "Geen verplichte documentvorm. Claim alleen wat resultaat en toolbewijs dragen. "

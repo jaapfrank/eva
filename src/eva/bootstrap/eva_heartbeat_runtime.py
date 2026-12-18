@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+from threading import Event
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
@@ -23,15 +24,18 @@ from eva.application.calm_escalation import EscalationRequest
 from eva.application.conversation import ConversationToolDescriptor
 from eva.application.eva_heartbeat import (
     EvaHeartbeatEngine,
+    TriggerSuppressed,
     register_active_heartbeat,
 )
 from eva.bootstrap.calm_escalation_runtime import (
     CalmEscalationDispatcher,
     build_calm_escalation_dispatcher,
+    resolve_active_member_telegram_chat_id,
+    send_private_telegram,
 )
 from eva.data_paths import core_model_provider_dir
 from eva.providers.cronjob_manage import (
-    CRONJOB_MANAGE_DESCRIPTOR,
+    cronjob_descriptor,
     CronjobManageConversation,
 )
 
@@ -43,6 +47,7 @@ class EvaHeartbeatBundle:
     tool_descriptor: ConversationToolDescriptor
     tool_handler: CronjobManageConversation
     service_task: Callable[[], str]
+    private_followup_tick: Event
     escalation_dispatcher: CalmEscalationDispatcher | None = None
 
 
@@ -103,6 +108,8 @@ def _build_calendar_reader(
         return None
     tz_name = os.environ.get("EVA_TIMEZONE", "Europe/Amsterdam").strip() or "Europe/Amsterdam"
 
+    last_poll: dict[str, datetime] = {}
+
     def _read_events(principal_id: str, now: datetime) -> list[dict[str, Any]]:
         try:
             from eva.application.household_head_settings import HouseholdHeadSettings
@@ -125,25 +132,35 @@ def _build_calendar_reader(
             )
             if member is None:
                 return []
+            # The service loop may tick multiple times per second. Never replay
+            # a cached appointment after a change, removal or loss of access.
+            last = last_poll.get(principal_id)
+            if last is not None and 0 <= (now - last).total_seconds() < 30:
+                return []
+            last_poll[principal_id] = now
             hub = UniversalIntegrationHub(runtime_root)
             svc = PersonalBriefingService(runtime_root, hub=hub)
             try:
                 now_local = now.astimezone(ZoneInfo(tz_name))
             except Exception:
                 now_local = now.astimezone(timezone.utc)
-            raw_events = svc.collect_member_events(member, now_local=now_local, days=2) or []
+            from eva.bootstrap.personal_day import event_start
+            names = [str(m.get("display_name", "")).strip().casefold() for m in members if isinstance(m, dict)]
+            display = str(member.get("display_name", "")).strip().casefold()
+            raw_events = svc.collect_member_events(member, now_local=now_local, days=2,
+                personal_only=True, unique_display=bool(display and names.count(display) == 1)) or []
             out: list[dict[str, Any]] = []
             for ev in raw_events:
                 if not isinstance(ev, dict):
                     continue
-                start = ev.get("start") or ev.get("start_utc") or ev.get("dtstart")
-                if not start:
+                start = event_start(ev, now_local.tzinfo)
+                if start is None:
                     continue
                 out.append(
                     {
                         "uid": str(ev.get("uid") or ev.get("id") or ev.get("summary") or ""),
                         "summary": str(ev.get("summary") or ev.get("title") or ""),
-                        "start": start,
+                        "start": start.isoformat(),
                     }
                 )
             return out
@@ -159,89 +176,16 @@ def _build_deliver_fn(
     telegram_bindings_file: str | None,
     settings_dir: Path,
 ) -> Callable[[HouseholdTrigger, str, dict[str, Any]], bool]:
-    def _is_private_chat_id(raw: Any) -> str | None:
-        s = str(raw or "").strip()
-        if s.isascii() and s.isdigit() and int(s) > 0 and str(int(s)) == s and len(s) <= 16:
-            return s
-        return None
-
-    def _resolve_chat_id(principal_id: str) -> str | None:
-        active_member: dict[str, Any] | None = None
-        try:
-            from eva.application.household_head_settings import HouseholdHeadSettings
-
-            hh = HouseholdHeadSettings(settings_dir)
-            if hh.state_file.is_file():
-                active_member = next(
-                    (
-                        m
-                        for m in ((hh.status() or {}).get("members") or [])
-                        if isinstance(m, dict)
-                        and str(m.get("principal_id") or "") == str(principal_id)
-                        and str(m.get("status") or "") == "active"
-                        and str(m.get("role") or "") in ("gezinshoofd", "gezin", "familie_extern")
-                    ),
-                    None,
-                )
-                if active_member is None:
-                    return None
-        except Exception:
-            return None
-
-        if telegram_bindings_file and Path(telegram_bindings_file).is_file():
-            try:
-                from eva.adapters.credentials.telegram_bindings import load_principal_bindings
-
-                loaded = load_principal_bindings(telegram_bindings_file)
-                for b in getattr(loaded, "bindings", ()) or ():
-                    if str(getattr(b, "principal_id", "")) == str(principal_id):
-                        for raw_cid in getattr(b, "allowed_chat_ids", ()) or ():
-                            cid = _is_private_chat_id(raw_cid)
-                            if cid is not None:
-                                return cid
-            except Exception:
-                pass
-        if active_member is not None:
-            tg_id = active_member.get("telegram_user_id")
-            if isinstance(tg_id, int) and not isinstance(tg_id, bool) and tg_id > 0:
-                return _is_private_chat_id(tg_id)
-        return None
-
     def _deliver(trigger: HouseholdTrigger, text: str, context: dict[str, Any]) -> bool:
         del context
         if proactive_delivery is None or not text.strip():
             return False
-        chat_id = _resolve_chat_id(trigger.principal_id)
-        if not chat_id:
+        active, chat_id = resolve_active_member_telegram_chat_id(
+            trigger.principal_id, settings_dir=settings_dir, telegram_bindings_file=telegram_bindings_file
+        )
+        if not active or not chat_id:
             return False
-        try:
-            deliver_text = getattr(proactive_delivery, "deliver_text", None)
-            if callable(deliver_text):
-                try:
-                    deliver_text(text, expected_chat_id=chat_id)
-                    return True
-                except RuntimeError as err:
-                    # Only route non-owner active members via verified private sendMessage (never double-send on receipt/network errors!)
-                    if "saved Telegram destination differs from verified owner" not in str(err):
-                        return False
-                    api = getattr(proactive_delivery, "_api", None)
-                    call_api = getattr(api, "_call", None)
-                    if callable(call_api):
-                        res = call_api(
-                            "sendMessage",
-                            {"chat_id": chat_id, "disable_notification": True, "text": text[:4096]},
-                            timeout_seconds=10,
-                            maximum_response_bytes=65_536,
-                        )
-                        chat = res.get("chat") if isinstance(res, dict) else None
-                        return (
-                            isinstance(chat, dict)
-                            and str(chat.get("id")) == chat_id
-                            and chat.get("type") == "private"
-                        )
-        except Exception:
-            return False
-        return False
+        return send_private_telegram(proactive_delivery, chat_id, text, silent=True)
 
     return _deliver
 
@@ -299,6 +243,8 @@ def build_eva_heartbeat_bundle(
     telegram_bindings_file: str | None = None,
     settings_dir: Path | None = None,
     runtime_root: Path | None = None,
+    maintenance_model: Callable[[], Any] | None = None,
+    runtime_loader: Callable[[], Any] | None = None,
     agent_fn: Callable[[HouseholdTrigger, str, int, dict[str, Any]], str] | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> EvaHeartbeatBundle:
@@ -351,7 +297,14 @@ def build_eva_heartbeat_bundle(
             req_tier = 2
         topic_key = str(payload.get("topic_key") or f"trigger:{trigger.trigger_kind}:{trigger.name}").strip()[:120]
         device_class = str(context.get("device_class") or payload.get("device_class") or "").strip() or None
+        private = trigger.trigger_kind in ("one_shot", "cron", "calendar")
+        fires = trigger.match_config.get("_fires", [])
         req = EscalationRequest(
+            requested_by_recipient=(trigger.trigger_kind == "one_shot" and trigger.execution_mode == "deterministic"
+                and trigger.match_config.get("_requested_by_recipient") == trigger.principal_id),
+            requested_timer_return=(len(fires) >= 2 and trigger.trigger_kind == "one_shot"
+                and fires[-2]["state"] == "delivered"
+                and fires[-2]["token"] == trigger.match_config.get("_postponed_after")),
             principal_id=trigger.principal_id,
             topic_key=topic_key,
             title=trigger.name,
@@ -361,10 +314,43 @@ def build_eva_heartbeat_bundle(
             device_class=device_class,
             time_sensitive=bool(payload.get("time_sensitive") or trigger.trigger_kind in ("arrival", "calendar")),
             wait_until_greeted=bool(payload.get("wait_until_greeted")),
-            action_payload=dict(payload),
+            action_payload={**payload, "private_reminder": private,
+                            "personal_timer": trigger.trigger_kind == "one_shot" and trigger.execution_mode == "deterministic",
+                            "private_fire": fires[-1]["token"] if private and fires else None},
         )
-        _decision, sent = dispatcher.dispatch(req)
+        decision, sent = dispatcher.dispatch(req)
+        if decision.suppressed or decision.effective_tier == 0:
+            raise TriggerSuppressed
         return sent
+
+    # Coalesce wakeups only. The idle worker owns the durable source selection,
+    # credentials and model work, never the serial transport/service thread.
+    private_followup_tick = Event()
+    from eva.bootstrap.scene_confirmation import scene_hook
+    from eva.bootstrap.school_day import school_hook
+    school_check = school_hook(s_dir)
+    scene_check = scene_hook()
+    house_hooks = _build_house_hooks(rt_root)
+
+    def _on_house_tick(now: datetime) -> None:
+        private_followup_tick.set()
+        if maintenance_model is not None and rt_root is not None:
+            try:
+                from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
+                from eva.operations.mcp_plugins.skill_maintenance import schedule_check, proposal_for
+                if runtime_loader is not None:
+                    from eva.bootstrap.outcome_replay import schedule
+                    schedule(runtime_loader, rt_root)
+                schedule_check(UniversalIntegrationHub(rt_root), now, proposer=proposal_for(
+                    maintenance_model(), tenant_id, installation_id))
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning("AIDE2 scheduling failed type=%s", type(exc).__name__)
+        school_check(now)
+        if scene_check is not None:
+            scene_check(now)
+        if house_hooks is not None:
+            house_hooks(now)
 
     hb = EvaHeartbeatEngine(
         store,
@@ -374,12 +360,15 @@ def build_eva_heartbeat_bundle(
         agentmail_reader=mail_reader,
         agentmail_owner_principal_id=mail_owner_pid,
         calendar_reader=_build_calendar_reader(rt_root, s_dir),
-        house_hooks=_build_house_hooks(rt_root),
+        house_hooks=_on_house_tick,
     )
+    hb.private_feedback = getattr(getattr(dispatcher, "router", None), "store", None)
     register_active_heartbeat(hb)
     tool_handler = CronjobManageConversation(
         store,
+        attention_policy=getattr(getattr(dispatcher, "router", None), "policy", None),
         settings_dir=s_dir,
+        agent_available=agent_fn is not None,
         agentmail_owner_principal_id=mail_owner_pid,
         clock=clock,
     )
@@ -403,9 +392,10 @@ def build_eva_heartbeat_bundle(
     return EvaHeartbeatBundle(
         store=store,
         engine=hb,
-        tool_descriptor=CRONJOB_MANAGE_DESCRIPTOR,
+        tool_descriptor=cronjob_descriptor(agent_fn is not None),
         tool_handler=tool_handler,
         service_task=_service_task,
+        private_followup_tick=private_followup_tick,
         escalation_dispatcher=dispatcher,
     )
 

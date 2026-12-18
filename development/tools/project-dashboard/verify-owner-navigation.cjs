@@ -57,7 +57,7 @@ const fixtures = {
     if (server) assert.ok(!seen.some(url => /memory-sources|initiatives|components/.test(url)), 'overview does not fetch unseen private panels');
     for (const label of sections) {
       await nav.getByRole('link', { name: label, exact: true }).click();
-      await page.getByRole('heading', { name: label, exact: true }).waitFor();
+      await page.getByRole('heading', { name: label, exact: true, level: 1 }).waitFor();
       assert.equal(await nav.getByRole('link', { name: label, exact: true }).getAttribute('aria-current'), 'page');
       if (label === 'Gesprek') assert.equal(await page.getByRole('link', { name: 'Open gesprek →' }).getAttribute('href'), base + '/conversation');
       if (label === 'Personen & geheugen') {

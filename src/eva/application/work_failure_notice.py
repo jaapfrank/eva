@@ -46,6 +46,15 @@ class WorkFailureNotice:
                 "output_sha256": self.output_sha256}
 
 
+def checked_explanation(work) -> str | None:
+    """Only share the bounded journal explanation for the matching failure state."""
+    value = getattr(work, "execution_check", None)
+    if (work.state == "ambiguous" and getattr(work, "error_code", None) == "internal_error"
+            and isinstance(value, str) and 0 < len(value) <= 200 and value.strip()):
+        return value
+    return None
+
+
 def delivery_outcome(work):
     """Callers retain all existing audience, retention and destination checks."""
     if work.stop_requested_at is not None:
@@ -61,42 +70,42 @@ def delivery_outcome(work):
     context = work.title[:160].strip()
     repair_notice = getattr(work, "repair_notice", None)
     if work.state == "ambiguous":
-        text = ("Ik weet niet of de laatste handeling is gelukt. "
-                "Ik voer die niet nog eens uit zolang dat onduidelijk is.")
+        context = _INTERNAL_WORK_ID_RE.sub("", context).strip()
+        explanation = checked_explanation(work)
+        text = explanation or {
+            "timed_out": "De tijdslimiet verstreek voordat ik het resultaat kon controleren.",
+            "cancelled": "De uitvoering werd onderbroken voordat ik het resultaat kon controleren.",
+            "provider_unavailable": "De verbinding viel weg voordat ik het resultaat kon controleren.",
+            "provider_transient": "Ik ontving geen definitieve terugmelding van de dienst.",
+        }.get(error_code or "", "De uitvoering is afgebroken zonder bevestigd eindresultaat.")
+        if not explanation:
+            text += " Een mogelijke wijziging moet ik eerst teruglezen, zodat ik die niet nog eens uitvoer."
     elif isinstance(repair_notice, str) and repair_notice:
         text = repair_notice
     elif (work.state == "failed" and error_code in {"budget_exceeded", "incomplete_work"}
           and isinstance(report, str) and report.strip()
           and not report.startswith("input_budget_exceeded:")):
-        cleaned_report = report.strip()
-        if len(cleaned_report) <= 600:
-            text = "Het lukte me niet om dit af te maken. " + cleaned_report
-        else:
-            prefix = "Het is nog niet af: "
-            context_overhead = len("Over " + context + ": ") if (context and not repair_notice) else 0
-            excerpt = _compact_failure_excerpt(
-                cleaned_report,
-                max_len=390 - context_overhead - len(prefix),
-            )
-            if excerpt:
-                text = prefix + excerpt
-            elif error_code == "budget_exceeded":
-                text = "Ik kreeg deze opdracht niet af binnen mijn limiet voor deze poging."
-            else:
-                text = "Ik liep vast bij het uitvoeren en heb dit niet afgemaakt."
+        # Put the concrete obstacle first and keep internal identifiers out of
+        # short messages as well. Never present an unfinished task as a result.
+        context = _INTERNAL_WORK_ID_RE.sub("", context).strip()
+        prefix = ("De limiet voor deze poging is bereikt. " if error_code == "budget_exceeded"
+                  else "Nog open. ")
+        context_overhead = len("Over " + context + ": ") if context else 0
+        excerpt = _compact_failure_excerpt(report.strip(), max_len=390 - context_overhead - len(prefix))
+        text = prefix + (excerpt or "Er ontbreekt een controleerbaar resultaat.")
     elif error_code == "provider_transient":
         text = ("De modeldienst kon de volgende stap tijdelijk niet aannemen. "
                 "De eerdere stappen zijn bewaard; de opdracht is nog niet af.")
     elif error_code == "provider_unavailable":
         text = "De dienst die ik nodig had was niet bereikbaar."
-    elif error_code == "timed_out":
+    elif error_code in {"timed_out", "deadline_expired"}:
         text = ("Het duurde te lang en de uitvoering is gestopt. "
                 "Een begonnen handeling kan al uitgevoerd zijn.")
     elif error_code == "budget_exceeded":
         text = "Ik kreeg deze opdracht niet af binnen mijn limiet voor deze poging."
     else:
         text = "Ik liep vast bij het uitvoeren en heb dit niet afgemaakt."
-    if context and not repair_notice:
+    if context and (not repair_notice or work.state == "ambiguous"):
         text = "Over " + context + ": " + text
     return WorkFailureNotice(work.spec.work_id, work.spec.sha256, work.state,
                              work.updated_at.isoformat(), text)

@@ -19,19 +19,70 @@ from tests.postgres.test_delegated_work_store import _seed_authority, _id
 from tests.postgres.test_delegated_delivery_store import NOW, _usage
 
 
-def setup(engine, label):
+def setup(engine, label, *, separate=False, include_program=False):
     scope, _, binding = _seed_authority(engine, label)
+    chat = label + "-conversation" if separate else label
+    conversation = _seed_authority(engine, chat)[0] if separate else scope
     clock = [NOW]
     store = PostgresDelegatedWorkStore(engine, scope, failure_report_clock=lambda: clock[0])
     profile = DelegatedDigitalProfile("model:controlled", "a"*64, "b"*64,
-        ("use_connector_tool",), (("bootstrap/delegated_digital_runner.py", hashlib.sha256((Path(__file__).resolve().parents[3] / "src/eva/bootstrap/delegated_digital_runner.py").read_bytes()).hexdigest()),))
+        (("use_connector_tool", "run_tool_program") if include_program else ("use_connector_tool",)), (("bootstrap/delegated_digital_runner.py", hashlib.sha256((Path(__file__).resolve().parents[3] / "src/eva/bootstrap/delegated_digital_runner.py").read_bytes()).hexdigest()),))
     service = DelegatedWorkOwnerService(store, owner_principal_id=_id(label, "principal"),
-        principal_binding_id=binding, digital_profile=profile, clock=lambda: clock[0])
-    turn = ConversationTurn.private("tenant:"+label, "installation:"+label,
+        principal_binding_id=binding, digital_profile=profile, conversation_scope=conversation, clock=lambda: clock[0])
+    turn = ConversationTurn.private("tenant:"+chat, "installation:"+chat,
         str(service.owner_principal_id), "dashboard:"+str(binding), "message", "Prepare report",
         NOW.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+    PostgresConversationJournal(engine, service.conversation_scope).admit(turn)
     work_id = service.execute("digital", turn, task=turn.text, request_key="start")["work"]["work_id"]
     return store, profile, service, work_id, clock
+
+
+@pytest.mark.parametrize("separate", [True, False])
+def test_private_program_check_uses_original_conversation_scope(database, separate):
+    from typing import Any
+    from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline
+    from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
+    from eva.contracts.canonical_json import canonical_sha256
+    from eva.application.work_failure_notice import delivery_outcome
+
+    store, profile, service, identifier, clock = setup(
+        database, "proof-scope-" + str(separate), separate=separate, include_program=True)
+    assert (service.conversation_scope != store.scope) == separate
+    claim = store.claim_next(worker_id="worker:proof", release=profile.release, now=NOW+timedelta(seconds=1))
+    assert claim is not None
+    call = store.start_call(claim, now=NOW+timedelta(seconds=2))
+    assert call is not None
+    spec = store.load(identifier, **service._owner).spec
+    assert isinstance(spec, DelegatedDigitalWorkSpec)
+    identity: dict[str, Any] = {"execution_id": spec.execution_id, "source": spec.source.model_dump(mode="json"),
+                "source_ingress_sha256": spec.source_ingress_sha256}
+    thread = "tool-program:" + canonical_sha256({**identity, "step": 0})
+    timeline = PostgresOperationalTimeline(database, service.conversation_scope)
+    events = [
+        ("PROGRAM_STARTED", dict(identity, name="run_tool_program")),
+        ("PROGRAM_SANDBOX_STARTED", dict(round=0, source_sha256="b"*64, input_sha256="c"*64)),
+        ("PROGRAM_SANDBOX_RECORDED", dict(round=0, report_sha256="d"*64)),
+    ]
+    for i, (name, data) in enumerate(events):
+        values: dict[str, Any] = dict(thread_id=thread, checkpoint_id=thread+":"+str(i+1), phase="tool_program",
+                      status="active", occurred_at=NOW+timedelta(seconds=3), event_type=name, data=data)
+        if i:
+            timeline.transition(expected_revision=i, **values)
+        else:
+            timeline.create_thread(**values)
+    clock[0] = NOW+timedelta(seconds=4)
+    store.record_failure(call, usage=_usage(), error_code="internal_error",
+                         error_fingerprint="e"*64, ambiguous=True, now=clock[0])
+    with store.delivery_transaction() as conn:
+        work = store.load_delivery_work(conn, identifier)
+        store.validate_delivery_authority(conn, **service._owner)
+    result = delivery_outcome(work)
+    assert result is not None and work.execution_check and work.execution_check in result.output
+    assert service._view(work)["failure_description"] == work.execution_check
+    assert not work.result and work.state == "ambiguous"
+    clock[0] = work.retention_until
+    assert store.load(identifier, **service._owner).execution_check is None
 
 
 @pytest.mark.parametrize("error_code", ["budget_exceeded", "incomplete_work"])

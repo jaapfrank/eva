@@ -239,9 +239,8 @@ class LocalArcFaceEngine:
                 self.busy -= 1
                 self.last_used = time.monotonic()
 
-    def _extract_faces_impl(
-        self, image_bytes: bytes, *, det_thresh: float = 0.50, max_faces: int = 8
-    ) -> list[dict[str, Any]]:
+    @staticmethod
+    def _decode(image_bytes: bytes, *, still_format: str | None = None):
         if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
             raise ValueError("Afbeelding ontbreekt of is groter dan 6 MB")
         import numpy as _np  # type: ignore[import-not-found]
@@ -250,18 +249,26 @@ class LocalArcFaceEngine:
         np: Any = _np
 
         try:
-            opened_ctx = Image.open(io.BytesIO(image_bytes))
+            opened_ctx = Image.open(io.BytesIO(image_bytes), formats=[still_format] if still_format else None)
         except Exception as exc:
             raise ValueError("Ongeldig of onleesbaar afbeeldingsbestand") from exc
         with opened_ctx as opened:
+            if still_format and getattr(opened, "is_animated", False):
+                raise ValueError("A single frame is required")
             if opened.width * opened.height > MAX_PIXELS:
                 raise ValueError("Afbeeldingsresolutie overschrijdt limiet")
             try:
                 pil_rgb = ImageOps.exif_transpose(opened).convert("RGB")
             except Exception as exc:
                 raise ValueError("Afbeelding kon niet worden gedecodeerd") from exc
-            orig_w, orig_h = pil_rgb.size
-            full_arr = np.asarray(pil_rgb)  # uint8: a 4K float32 copy would cost ~100 MB
+            return pil_rgb, np, Image
+
+    def _extract_faces_impl(
+        self, image_bytes: bytes, *, det_thresh: float = 0.50, max_faces: int = 8
+    ) -> list[dict[str, Any]]:
+        pil_rgb, np, Image = self._decode(image_bytes)
+        orig_w, orig_h = pil_rgb.size
+        full_arr = np.asarray(pil_rgb)  # uint8: a 4K float32 copy would cost ~100 MB
 
         highres = max(orig_w, orig_h) >= 1600
         detections = self._detect_on_pil(pil_rgb, det_thresh=det_thresh, max_faces=max_faces, np=np, image_cls=Image)
@@ -422,8 +429,31 @@ def get_shared_arcface_engine(model_root: Path | str | None = None) -> LocalArcF
         return _SHARED_ENGINE
 
 
+def count_visible_faces(image_bytes: bytes, media_type: str) -> int | None:
+    """Count up to eight local detections. No recognition, vectors or profiles."""
+    formats = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}
+    if media_type not in formats:
+        raise ValueError("Unsupported still image")
+    frame, np, image_cls = LocalArcFaceEngine._decode(image_bytes, still_format=formats[media_type])
+    engine = get_shared_arcface_engine()
+    if engine is None:
+        return None
+    with _ENGINE_LOCK:
+        engine.busy += 1
+    try:
+        candidates = engine._detect_on_pil(frame, det_thresh=0.60, max_faces=8, np=np, image_cls=image_cls)
+        return sum(1 for score, box, _ in candidates if math.isfinite(score) and 0.60 <= score <= 1
+                   and all(math.isfinite(float(v)) for v in box)
+                   and 0 <= box[0] < box[2] <= frame.width and 0 <= box[1] < box[3] <= frame.height)
+    finally:
+        with _ENGINE_LOCK:
+            engine.busy -= 1
+            engine.last_used = time.monotonic()
+
+
 __all__ = [
     "LocalArcFaceEngine",
+    "count_visible_faces",
     "PINNED_MODEL_HASHES",
     "get_shared_arcface_engine",
     "resolve_pinned_buffalo_models",

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from threading import Event, Lock
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 import hashlib
 import re
@@ -14,6 +15,7 @@ from typing import Any, Callable, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
 from eva.application.conversation import ConversationTurn, GroundedReply
+from eva.application.conversation_reply import ConversationReplyContext
 from eva.application.telegram_group_consent import TelegramGroupConsentResponder
 from eva.application.telegram_pairing import (
     TelegramDynamicBindingResolverPort,
@@ -43,6 +45,7 @@ _LINK_CONFIRM = re.compile(r"^/link\s+(EVA-[A-Z2-9]{12})$")
 _DRAFT_CHUNK_CHARACTERS = 256
 _DRAFT_MINIMUM_INTERVAL_SECONDS = 1.0
 TELEGRAM_MAXIMUM_TEXT_CHARACTERS = 4096
+STOP_COMMANDS = frozenset({"/stop", "stop deze opdracht", "stop deze opdracht."})
 
 
 class TelegramProviderRateLimited(RuntimeError):
@@ -65,6 +68,9 @@ class TelegramInboundMessage:
     text: str | None
     callback_query_id: str | None = None
     callback_data: str | None = None
+    reply_context: ConversationReplyContext | None = field(default=None, repr=False)
+    print_photo: tuple[str, int] | None = field(default=None, repr=False)
+    unresolved_stop_target: bool = False
 
     def __post_init__(self) -> None:
         if self.update_id < 0 or self.message_id < 1 or self.sender_id < 1:
@@ -86,6 +92,52 @@ class TelegramInboundMessage:
             raise ValueError("Telegram ingress text is invalid")
         if self.callback_data is not None and len(self.callback_data) > 256:
             raise ValueError("Telegram callback data is invalid")
+        if self.print_photo is not None and (
+            self.chat_id != str(self.sender_id) or self.callback_query_id is not None
+            or self.reply_context is not None or not self.text or self.text.startswith("/")
+        ):
+            raise ValueError("Photo reading requires an independent private request")
+        quote = self.reply_context
+        if quote is not None and (
+            self.chat_id != str(self.sender_id) or self.callback_query_id is not None
+            or self.callback_data is not None or not self.text
+            or not isinstance(quote, ConversationReplyContext)
+            or not re.fullmatch(rf"telegram:{self.chat_id}:[1-9][0-9]*", quote.source_ref)
+            or int(quote.source_ref.rsplit(":", 1)[1]) >= self.message_id
+            or quote.occurred_at > self.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+            or not safe_quotation(quote.text)
+        ):
+            raise ValueError("Telegram reply context is invalid")
+
+
+_SENSITIVE_QUOTE = re.compile(
+    r"(?im)^\s*/(?:kluis|wachtwoord|link|start|pocket)\b|\b(?:stem|pocket)\s+(?:ja|nee)\b"
+    r"|\bEVA-[A-Z2-9]{12}\b|-----BEGIN [^\n]*PRIVATE KEY-----"
+    r"|\b(?:wachtwoord|password|passphrase|api[ _-]?key|token|secret|pincode|inlogcode|koppelcode)\b"
+    r"|\b(?:Bearer|Basic)\s+\S+|\b(?:gh[pousr]_|github_pat_|sk-|AIza)[a-z0-9_-]{16,}"
+    r"|\b[0-9]{5,}:[a-z0-9_-]{24,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+"
+)
+
+
+def safe_quotation(text: str) -> bool:
+    """Never reintroduce a pairing, confirmation or vault command from another turn."""
+    return not (text.lstrip().startswith("/") or _SENSITIVE_QUOTE.search(text)
+                or _INVITE_TOKEN_INLINE.search(text) or _VAULT_FILL_TOKEN_INLINE.search(text))
+
+
+def private_response_kind(text: str) -> str | None:
+    """Only unambiguous standalone responses. Never interpret new work or a bare yes."""
+    words = " ".join(text.casefold().split()).strip(" .!,…")
+    if words in {"begin hier niet meer over", "kom hier niet meer op terug", "dit wil ik niet meer horen"}:
+        return "mute"
+    if words in {"je mag hier weer over beginnen", "je mag hier weer op terugkomen"}:
+        return "resume"
+    if words in {"hoeft niet meer", "dat hoeft niet meer", "is al geregeld", "al geregeld", "is al klaar",
+                 "is al gelukt", "al gedaan", "laat maar", "laat maar zitten"}:
+        return "dismiss"
+    if words in {"nu niet", "later", "liever later", "vraag het later nog eens", "straks", "nu even niet"}:
+        return "later"
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +230,10 @@ class TelegramCoreReply:
     message_id: str
     text: str
     text_sha256: str
+    ephemeral: bool = False
+    # In-memory continuation only. Never serialize a callback into a prepared reply.
+    on_delivered: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
+    vault_request_id: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,8 +416,10 @@ class TelegramIngressWorker:
         for message in sorted(updates, key=lambda item: item.update_id):
             if (message.update_id <= current.update_id
                     or message.sender_id != current.sender_id or message.chat_id != current.chat_id
-                    or message.text is None or message.text.strip().casefold() not in
-                    {"/stop", "stop deze opdracht", "stop deze opdracht."}):
+                    or (message.reply_context is not None and message.reply_context.source_ref
+                        != f"telegram:{current.chat_id}:{current.message_id}")
+                    or message.unresolved_stop_target
+                    or message.text is None or message.text.strip().casefold() not in STOP_COMMANDS):
                 continue
             resolved, conflict = self._resolve_principal(message)
             if conflict or resolved != principal_id:
@@ -537,9 +595,15 @@ class TelegramIngressWorker:
             if job is None:
                 continue
             outgoing_text: str | None = None
+            on_delivered = None
             if job.reply is None:
                 try:
-                    if confirmation is not None:
+                    if message.print_photo is not None:
+                        # Keep OCR out of commands, tools and memory until the person replies.
+                        read = getattr(self._provider, "read_print", None)
+                        reply = self._local_reply(message, str(read(message)) if callable(read) else
+                                                  "Plak de tekst van de foto hier, dan kijk ik mee.")
+                    elif confirmation is not None:
                         reply = self._pocket_confirmation_reply(confirmation, principal_id)
                     if reply is None and message.chat_id.startswith("-"):
                         consent_ref = (
@@ -563,6 +627,9 @@ class TelegramIngressWorker:
                             group_chat_id=message.chat_id,
                             consent_ref=consent_ref,
                         )
+                    if reply is None and message.unresolved_stop_target:
+                        reply = self._local_reply(message,
+                            "Welke opdracht wil je stoppen? Ik kan dit bericht niet aan één taak koppelen.")
                     reply = (
                         reply
                         if reply is not None
@@ -606,7 +673,8 @@ class TelegramIngressWorker:
                     and self._pending_vault_link_provider is not None
                 ):
                     try:
-                        v_link = self._pending_vault_link_provider(principal_id, v_before)
+                        bound = getattr(reply, "vault_request_id", None)
+                        v_link = self._pending_vault_link_provider(principal_id, f"bound:{bound}" if bound else v_before)
                         if v_link:
                             suffix = f"\n\n🔐 Vul de gegevens veilig in via deze eenmalige thuislink (10 min geldig):\n{v_link}"
                             if len(outgoing_text) + len(suffix) <= TELEGRAM_MAXIMUM_TEXT_CHARACTERS:
@@ -617,9 +685,15 @@ class TelegramIngressWorker:
                     "vlt_[REDACTED]",
                     _INVITE_TOKEN_INLINE.sub("inv_[REDACTED]", reply.text),
                 )
+                if message.print_photo is not None:
+                    # Only the current live delivery gets the unconfirmed text.
+                    stored_text = "De tekst van je foto is na de herstart weg. Stuur de uitsnede nog eens."
+                elif reply.ephemeral:
+                    on_delivered = reply.on_delivered
+                    stored_text = "Vraag je privéoverzicht na de herstart nog eens op."
                 stored_reply = (
                     reply
-                    if stored_text == reply.text
+                    if stored_text == reply.text and reply.on_delivered is None
                     else TelegramCoreReply(
                         reply.conversation_id,
                         reply.message_id,
@@ -646,6 +720,12 @@ class TelegramIngressWorker:
             self._store.acknowledge_delivery(
                 claimed, provider_message_id, now=self._now()
             )
+            if on_delivered is not None:
+                try:
+                    on_delivered(provider_message_id)
+                except Exception:
+                    # Delivery is final. A missing local context must never resend a reply.
+                    pass
             with self._active_lock:
                 self._observed_stops.discard(message.update_id)
         return "processed"
@@ -702,68 +782,73 @@ class TelegramIngressWorker:
             return self._core.respond(
                 message, principal_id=principal_id, audience=audience
             )
-        try:
-            self._reply_drafts.send_reply_draft(message, "")
-        except TelegramProviderRateLimited as error:
-            self._next_draft_at = max(
-                draft_now + _DRAFT_MINIMUM_INTERVAL_SECONDS,
-                self._draft_clock() + error.retry_after_seconds,
-            )
-            return self._core.respond(
-                message, principal_id=principal_id, audience=audience
-            )
-        except Exception:
-            self._next_draft_at = draft_now + _DRAFT_MINIMUM_INTERVAL_SECONDS
-            return self._core.respond(
-                message, principal_id=principal_id, audience=audience
-            )
-        self._next_draft_at = draft_now + _DRAFT_MINIMUM_INTERVAL_SECONDS
+        drafts = self._reply_drafts
+        concurrent = getattr(drafts, "concurrent_reply_drafts", False) is True
+        lane = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="eva-telegram-draft")
+                if concurrent else nullcontext())
+        # Only the ephemeral draft runs off-thread. The core stays on its
+        # original thread with its identity, cancellation and streaming scopes.
+        with lane as worker:
+            pending: Future[None] | None = None
+            disabled = False
+            accumulated = ""
+            last_draft_length = 0
 
-        accumulated = ""
-        last_draft_length = 0
-        drafts_available = True
+            def settle(*, wait=False) -> bool:
+                nonlocal pending, disabled
+                if pending is None:
+                    return not disabled
+                if not wait and not pending.done():
+                    return False
+                try:
+                    pending.result()
+                except TelegramProviderRateLimited as error:
+                    self._next_draft_at = max(self._next_draft_at, self._draft_clock() + error.retry_after_seconds)
+                    disabled = True
+                except Exception:
+                    disabled = True
+                pending = None
+                return not disabled
 
-        def publish(delta: str) -> None:
-            nonlocal accumulated, drafts_available, last_draft_length
-            accumulated += delta
-            if (
-                not drafts_available
-                or len(accumulated) > TELEGRAM_MAXIMUM_TEXT_CHARACTERS
-                or not accumulated.strip()
-                or (
-                    last_draft_length
-                    and len(accumulated) - last_draft_length
-                    < _DRAFT_CHUNK_CHARACTERS
-                )
-            ):
-                return
-            draft_now = self._draft_clock()
-            if draft_now < self._next_draft_at:
-                return
+            def submit(text: str, now: float) -> bool:
+                nonlocal pending
+                self._next_draft_at = now + _DRAFT_MINIMUM_INTERVAL_SECONDS
+                try:
+                    if worker is not None:
+                        pending = worker.submit(drafts.send_reply_draft, message, text)
+                    else:
+                        drafts.send_reply_draft(message, text)
+                    return True
+                except TelegramProviderRateLimited as error:
+                    self._next_draft_at = max(self._next_draft_at, self._draft_clock() + error.retry_after_seconds)
+                except Exception:
+                    pass
+                return False
+
+            def publish(delta: str) -> None:
+                nonlocal accumulated, disabled, last_draft_length
+                accumulated += delta
+                if (disabled or len(accumulated) > TELEGRAM_MAXIMUM_TEXT_CHARACTERS
+                        or not accumulated.strip() or (last_draft_length
+                        and len(accumulated) - last_draft_length < _DRAFT_CHUNK_CHARACTERS)):
+                    return
+                current = self._draft_clock()
+                if current < self._next_draft_at or not settle():
+                    return
+                if submit(accumulated, current):
+                    last_draft_length = len(accumulated)
+                else:
+                    disabled = True
+
+            if not submit("", draft_now):
+                return self._core.respond(message, principal_id=principal_id, audience=audience)
             try:
-                self._reply_drafts.send_reply_draft(message, accumulated)
-            except TelegramProviderRateLimited as error:
-                drafts_available = False
-                self._next_draft_at = max(
-                    self._next_draft_at,
-                    self._draft_clock() + error.retry_after_seconds,
-                )
-            except Exception:
-                drafts_available = False
+                return self._streaming_core.respond_stream(
+                    message, principal_id=principal_id, audience=audience, on_delta=publish)
             finally:
-                self._next_draft_at = max(
-                    self._next_draft_at,
-                    draft_now + _DRAFT_MINIMUM_INTERVAL_SECONDS,
-                )
-            if drafts_available:
-                last_draft_length = len(accumulated)
-
-        return self._streaming_core.respond_stream(
-            message,
-            principal_id=principal_id,
-            audience=audience,
-            on_delta=publish,
-        )
+                # A slow draft must never arrive after the final answer. A
+                # late rate limit applies to the next turn, never a core retry.
+                settle(wait=True)
 
     def _delegated_work_reply(
         self,
@@ -788,6 +873,7 @@ class TelegramIngressWorker:
                 conversation_id=f"telegram:{message.chat_id}",
                 message_id=f"telegram:{message.chat_id}:{message.message_id}",
                 text=message.text,
+                reply_context=message.reply_context,
                 occurred_at=message.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
             ),
             principal_binding_id=self._bindings.resolve_binding_id(

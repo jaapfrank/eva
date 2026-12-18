@@ -68,20 +68,15 @@ MIN_DSP_PITCHED_FRAMES = 5
 MIN_DSP_VOICING_RATIO = 0.20
 
 
-def _has_enrolled_household_profiles_in_state(
+def _enrolled_household_spaces(
     state: dict[str, Any], allowed: dict[str, dict[str, Any]]
-) -> bool:
-    profiles = state.get("profiles") or {}
-    for mid, entry in profiles.items():
-        if mid not in allowed or not isinstance(entry, dict):
-            continue
-        spaces = entry.get("spaces") or {}
-        if any(
-            isinstance(sp, dict) and isinstance(sp.get("vector"), list) and len(sp["vector"]) > 0
-            for sp in spaces.values()
-        ):
-            return True
-    return False
+) -> set[str]:
+    return {
+        name for mid, entry in (state.get("profiles") or {}).items()
+        if mid in allowed and isinstance(entry, dict)
+        for name, sp in (entry.get("spaces") or {}).items()
+        if isinstance(sp, dict) and isinstance(sp.get("vector"), list) and sp["vector"]
+    }
 
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -298,19 +293,34 @@ def extract_ecapa192_onnx_if_available(pcm_bytes: bytes) -> tuple[float, ...] | 
     return None
 
 
-def extract_pcm16_voiceprint(pcm_bytes: bytes) -> tuple[tuple[float, ...], dict[str, Any]]:
+def _pitch_correlations_python(seg: tuple[int, ...]) -> list[float]:
+    """Normalized autocorrelation for lags 44 through 222 at 16 kHz."""
+    corr_win = 256
+    norm0 = sum(float(s) * float(s) for s in seg[:corr_win])
+    if norm0 <= 1.0:
+        return [0.0] * (222 - 44 + 1)
+    corrs = []
+    for lag in range(44, 223):
+        norm_lag = sum(float(seg[i + lag]) * float(seg[i + lag]) for i in range(corr_win))
+        denom = math.sqrt(norm0 * max(norm_lag, 1.0))
+        corrs.append(sum(float(seg[i]) * float(seg[i + lag]) for i in range(corr_win)) / denom)
+    return corrs
+
+
+def extract_pcm16_voiceprint(pcm_bytes: bytes | bytearray) -> tuple[tuple[float, ...], dict[str, Any]]:
     """Extract a gain-invariant 64-D Mel-cepstral + prosodic voiceprint from 16 kHz mono s16le PCM."""
     if not isinstance(pcm_bytes, (bytes, bytearray)) or len(pcm_bytes) < 6400:
         raise ValueError("Spraakfragment is te kort (minimaal 0,2s 16 kHz PCM vereist)")
     if len(pcm_bytes) > MAX_PCM_BYTES or len(pcm_bytes) % 2 != 0:
         raise ValueError("Ongeldige PCM-framegrootte voor lokale stemanalyse")
 
+    pcm_bytes = bytes(pcm_bytes)
     sample_count = len(pcm_bytes) // 2
     samples = struct.unpack(f"<{sample_count}h", pcm_bytes)
 
     # Frame-level voiced speech selection (reject silence / clicks)
     mfcc_frames: list[tuple[float, ...]] = []
-    pitch_lags: list[float] = []
+    voiced_offsets: list[int] = []
     spectral_tilts: list[float] = []
     rms_values: list[float] = []
 
@@ -353,40 +363,40 @@ def extract_pcm16_voiceprint(pcm_bytes: bytes) -> tuple[tuple[float, ...], dict[
         high_band = sum(centered_mel[16:]) / 8.0
         spectral_tilts.append(low_band - high_band)
 
-        # Normalized autocorrelation in human F0 range (72 Hz .. 360 Hz -> lag 44 .. 222 at 16 kHz)
-        # with parabolic sub-sample peak interpolation for accurate gender/pitch separation.
-        corr_win = 256
-        norm0 = sum(float(s) * float(s) for s in seg[:corr_win])
-        if norm0 > 1.0:
-            corrs: list[float] = [0.0] * 225
-            best_corr = 0.0
-            best_lag = 100
-            for lag in range(44, 223):
-                norm_lag = sum(float(seg[i + lag]) * float(seg[i + lag]) for i in range(corr_win))
-                denom = math.sqrt(norm0 * max(norm_lag, 1.0))
-                corr = sum(float(seg[i]) * float(seg[i + lag]) for i in range(corr_win)) / denom
-                corrs[lag] = corr
-                if corr > best_corr:
-                    best_corr = corr
-                    best_lag = lag
-            # Sub-harmonic octave check: if 2*best_lag has nearly equal correlation, true F0 is the lower pitch
-            double_lag = best_lag * 2
-            if double_lag <= 222 and corrs[double_lag] >= best_corr * 0.88:
-                best_lag = double_lag
-                best_corr = corrs[double_lag]
-            if best_corr >= 0.45:
-                interp_lag = float(best_lag)
-                if 45 <= best_lag <= 221:
-                    c_l, c_0, c_r = corrs[best_lag - 1], corrs[best_lag], corrs[best_lag + 1]
-                    denom_p = c_l - 2.0 * c_0 + c_r
-                    if abs(denom_p) > 1e-6:
-                        delta_p = max(-0.5, min(0.5, 0.5 * (c_l - c_r) / denom_p))
-                        interp_lag = best_lag + delta_p
-                pitch_lags.append(PCM_SAMPLE_RATE / interp_lag)
+        voiced_offsets.append(offset)
 
     voiced_count = len(mfcc_frames)
     if voiced_count < 8:
         raise ValueError("Onvoldoende stemgeluid gedetecteerd in audiofragment")
+
+    # Send the selected windows in their original order in one call per clip.
+    from eva.operations.native_rust_bridge import native_pitch_correlations_512
+
+    frames = b"".join(pcm_bytes[2 * i : 2 * (i + FFT_SIZE)] for i in voiced_offsets)
+    batch = native_pitch_correlations_512(frames)
+    pitch_lags: list[float] = []
+    for frame, offset in enumerate(voiced_offsets):
+        row = (
+            batch[frame] if batch is not None
+            else _pitch_correlations_python(samples[offset : offset + FFT_SIZE])
+        )
+        corrs = [0.0] * 44 + row
+        best_lag = max(range(44, 223), key=corrs.__getitem__)
+        best_corr = corrs[best_lag]
+        # Sub-harmonic octave check: if 2*best_lag has nearly equal correlation, true F0 is the lower pitch
+        double_lag = best_lag * 2
+        if double_lag <= 222 and corrs[double_lag] >= best_corr * 0.88:
+            best_lag = double_lag
+            best_corr = corrs[double_lag]
+        if best_corr >= 0.45:
+            interp_lag = float(best_lag)
+            if 45 <= best_lag <= 221:
+                c_l, c_0, c_r = corrs[best_lag - 1], corrs[best_lag], corrs[best_lag + 1]
+                denom_p = c_l - 2.0 * c_0 + c_r
+                if abs(denom_p) > 1e-6:
+                    delta_p = max(-0.5, min(0.5, 0.5 * (c_l - c_r) / denom_p))
+                    interp_lag = best_lag + delta_p
+            pitch_lags.append(PCM_SAMPLE_RATE / interp_lag)
 
     # Build 64-D feature vector:
     # [0..15]: mean MFCC c1..c16
@@ -719,8 +729,8 @@ class LocalSpeakerBiometrics:
         if not self.state_file.is_file():
             return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
         with self._locked():
-            enrolled_ready = _has_enrolled_household_profiles_in_state(self._read_unlocked(), allowed)
-        if not enrolled_ready:
+            spaces = _enrolled_household_spaces(self._read_unlocked(), allowed)
+        if not spaces:
             return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
 
         eval_pcm = bytes(pcm_bytes)
@@ -795,7 +805,9 @@ class LocalSpeakerBiometrics:
         try:
             from eva.operations.sherpa_speaker_bridge import extract_sherpa_speaker_embedding
 
-            sherpa_hit = extract_sherpa_speaker_embedding(eval_pcm, biometric_dir=self.directory)
+            # Only compute representations for which an active reference exists.
+            sherpa_hit = (extract_sherpa_speaker_embedding(eval_pcm, biometric_dir=self.directory)
+                          if any(name.startswith("sherpa") for name in spaces) else None)
         except Exception:
             sherpa_hit = None
         if sherpa_hit is not None:
@@ -806,7 +818,7 @@ class LocalSpeakerBiometrics:
                 if obs_f0 is not None:
                     s_res["f0_median_hz"] = round(obs_f0, 1)
                 return s_res
-        ecapa_vec = extract_ecapa192_onnx_if_available(eval_pcm)
+        ecapa_vec = extract_ecapa192_onnx_if_available(eval_pcm) if "ecapa192" in spaces else None
         if ecapa_vec is not None:
             ecapa_res = self._match_vector(ecapa_vec, space="ecapa192", now=ts, observed_f0_hz=obs_f0, require_f0=True)
             if ecapa_res.get("status") != "unconfigured":
@@ -1190,24 +1202,23 @@ class BiometricPresenceFusion:
 
     def observe_voice_pcm(self, pcm_bytes: bytes, *, now: datetime | None = None) -> dict[str, Any]:
         ts = _utc_now(now)
-        match = self.speaker.match_pcm(pcm_bytes, now=ts)
+        return self.apply_voice_match(self.speaker.match_pcm(pcm_bytes, now=ts), now=ts)
+
+    def apply_voice_match(self, match: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
+        """Apply one locally verified observation without re-running inference under the live lock."""
+        ts = _utc_now(now)
         with self._mem_lock:
             if match.get("status") == "unknown_voice":
                 voice_until = ts + timedelta(seconds=SHIELD_HOLD_SECONDS)
-                visual_active = (
-                    self._shield_until is not None
-                    and ts < self._shield_until
-                    and self._shield_reason not in ("", "unknown_voice_present")
-                )
+                visual_active = (self._shield_until is not None and ts < self._shield_until
+                                 and self._shield_reason not in ("", "unknown_voice_present"))
                 self._shield_until = max(self._shield_until, voice_until) if self._shield_until is not None else voice_until
                 if not visual_active:
                     self._shield_reason = "unknown_voice_present"
             elif match.get("status") == "household_voice_candidate":
                 self._last_household_candidate = {
-                    "member_id": match["member_id"],
-                    "display_name": match["display_name"],
-                    "similarity_ppm": match["similarity_ppm"],
-                    "margin_ppm": match["margin_ppm"],
+                    "member_id": match["member_id"], "display_name": match["display_name"],
+                    "similarity_ppm": match["similarity_ppm"], "margin_ppm": match["margin_ppm"],
                     "evidence_kind": VOICE_EVIDENCE_KIND,
                 }
                 self._last_household_seen_at = ts

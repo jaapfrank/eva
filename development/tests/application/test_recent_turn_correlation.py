@@ -33,8 +33,12 @@ def test_out_of_order_answers_keep_their_original_question_in_model_context(tmp_
     from eva.adapters.model.pydantic_conversation import _recent_message_line
     labels={recent[0].source_turn_sha256:1,recent[1].source_turn_sha256:2}
     lines=[_recent_message_line(r,labels[r.source_turn_sha256]) for r in recent]
-    assert lines == ["Jaap [beurt 1]: Research A", "Jaap [beurt 2]: Quick question B",
-                     "Eva [beurt 2]: Quick answer B", "Eva [beurt 1]: Research answer A"]
+    assert lines == [
+        "Gebruiker [beurt 1] [berichttijd UTC: 2026-09-23T12:00:00Z]: Research A",
+        "Gebruiker [beurt 2] [berichttijd UTC: 2026-09-23T12:01:00Z]: Quick question B",
+        "Eva [beurt 2] [berichttijd UTC: 2026-09-23T12:02:00Z]: Quick answer B",
+        "Eva [beurt 1] [berichttijd UTC: 2026-09-23T12:03:00Z]: Research answer A",
+    ]
     model=PydanticConversationModel(auth_file=tmp_path/"unused",model="fixture")
     instructions=model._instructions(IdentityProfile("Eva","Huisgenoot",("Wees eerlijk",),160),_memory(),recent)
     for line in lines: assert line in instructions
@@ -45,7 +49,7 @@ def test_out_of_order_answers_keep_their_original_question_in_model_context(tmp_
 def test_legacy_and_interrupted_messages_keep_existing_playback_limits():
     from eva.adapters.model.pydantic_conversation import _recent_message_line
     legacy=RecentConversationMessage("Eva","Answer","2026-09-23T12:00:00Z")
-    assert _recent_message_line(legacy)=="Eva: Answer"
+    assert _recent_message_line(legacy) == "Eva [berichttijd UTC: 2026-09-23T12:00:00Z]: Answer"
     interrupted=RecentConversationMessage("Eva","Answer","2026-09-23T12:00:00Z","interrupted","a"*64)
     line=_recent_message_line(interrupted,1)
     assert "[beurt 1]" in line and "afspelen onderbroken" in line

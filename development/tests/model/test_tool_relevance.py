@@ -1,0 +1,176 @@
+"""Model and native provider presentation of fictional, already authorized tools."""
+from dataclasses import replace
+import json
+
+import httpx2
+import pytest
+
+from eva.adapters.model.openai_codex_provider import _codex_compatible_request
+from eva.adapters.model.pydantic_conversation import PydanticConversationModel
+from eva.adapters.model.tool_namespaces import function_defer_loading
+from eva.application.conversation import (
+    ConversationActionCall, ConversationActionReceipt, ConversationToolDescriptor,
+)
+from tests.model.test_pydantic_conversation_model import _identity, _memory, _turn
+from tests.support.scripted_pydantic_conversation import (
+    ScriptedCall, ScriptedPhase, ScriptedPydanticConversation,
+)
+
+
+def descriptor(name, description):
+    return ConversationToolDescriptor(name, description, {
+        "type": "object", "properties": {}, "required": [], "additionalProperties": False,
+    })
+
+
+DISCOVERY = descriptor("discover_tools", "Zoek beschikbare tools.")
+METER = descriptor("zeta_measure", "Meet het debiet van de filtratiepomp.")
+REVOKED = descriptor("private_measure", "Lees het geheime debiet van de filtratiepomp.")
+GITHUB = descriptor("beheer_github_issues", "Bekijk of meld privacy-veilige GitHub issues.")
+ENGINEERING = descriptor("voer_systeem_en_engineering_uit", "Toegang tot de lokale ontwikkelomgeving.")
+OTHER = tuple(descriptor(f"other_{n}", "Lees de carnavalskalender.") for n in range(25))
+CATALOG = (DISCOVERY, GITHUB, ENGINEERING, *OTHER, METER, REVOKED)
+ALLOWED = tuple(d.name for d in CATALOG if d is not REVOKED)
+
+
+def discovery(query, rows):
+    return ConversationActionReceipt(ConversationActionCall("find", DISCOVERY.name, {"query": query}),
+        {"status": "verified", "result": {"ok": True, "tools": rows}})
+
+
+def phase(tmp_path, monkeypatch, text, *, completed=None, prior=(), expected=None, retained=(), allowed=ALLOWED):
+    response = (ScriptedPhase.deferred(ScriptedCall("measure", expected, {}))
+                if expected else ScriptedPhase.text("Een fictief antwoord."))
+    script = ScriptedPydanticConversation((response,))
+    model = PydanticConversationModel(auth_file=tmp_path / "absent.json", model_backend=script.model,
+        conversation_tools=CATALOG, discoverable_action_names=tuple(d.name for d in CATALOG[1:]))
+    projected = []
+    original = model._run_pydantic_phase
+
+    def capture(**kwargs):
+        # Exercise the provider's actual request projection, without opening a connection.
+        body = {"model": "fixture", "stream": True, "store": False,
+                "instructions": "Test", "input": [{"role": "user", "content": text}],
+                "tools": list(kwargs["tools"])}
+        req = httpx2.Request("POST", "https://example.invalid/responses", json=body)
+        wire = _codex_compatible_request(req, namespace_functions=True)
+        projected.append(json.loads(wire.content)["tools"])
+        return original(**kwargs)
+
+    monkeypatch.setattr(model, "_run_pydantic_phase", capture)
+    result = model.generate(replace(_turn(), text=text), _identity(), _memory(), (),
+                            available_actions=allowed, completed_action=completed, prior_actions=prior)
+    capture_record, = script.captures
+    tools, = projected
+    selected = tuple(n for n in allowed if n in (DISCOVERY.name, expected, *retained))
+    assert capture_record.offered_tool_names == selected
+    assert tuple(t["name"] for t in tools if t["type"] == "function") == selected
+    assert REVOKED.name not in repr(tools) and REVOKED.name not in (capture_record.instructions or "")
+    assert function_defer_loading(METER.name)
+    if expected:
+        assert result.action_call is not None and result.action_call.name == expected
+        direct, = [t for t in tools if t.get("name") == expected]
+        assert direct["defer_loading"] is False
+        assert direct["parameters"] == METER.input_schema
+    else:
+        assert result.action_call is None
+    return tools
+
+
+def test_unknown_extension_after_24_unrelated_names_is_direct_on_the_first_request(tmp_path, monkeypatch):
+    tools = phase(tmp_path, monkeypatch, "Wat is het debiet van de filtratiepomp?", expected=METER.name)
+    assert OTHER[0].name not in repr(tools)
+
+
+@pytest.mark.parametrize("query,rows", (
+    ("zeta_measure", []),
+    ("filtratiepomp", [{"name": GITHUB.name}]),
+    ("pompdruk", [{"name": METER.name, "guide_nl": "Toont de pompdruk.", "parameters": {"unsafe": True}}]),
+))
+def test_local_match_uses_only_registered_schema_and_keeps_native_fallback(tmp_path, monkeypatch, query, rows):
+    tools = phase(tmp_path, monkeypatch, "En nu de meting.", completed=discovery(query, rows),
+                  expected=METER.name)
+    assert {"type": "tool_search"} in tools
+    assert any(item["name"] == OTHER[0].name and item["defer_loading"] is True
+               for group in tools for item in group.get("tools", ()))
+
+
+@pytest.mark.parametrize("text,unrelated", (
+    ("Bekijk het netwerk", GITHUB.name),
+    ("Tot hoe laat moet ik morgen werken?", ENGINEERING.name),
+    ("Welk weer wordt het?", None),
+))
+def test_weak_hits_and_empty_discovery_do_not_guess_a_tool(tmp_path, monkeypatch, text, unrelated):
+    phase(tmp_path, monkeypatch, text)
+    rows = [{"name": unrelated}] if unrelated else []
+    tools = phase(tmp_path, monkeypatch, text, completed=discovery(text, rows))
+    assert {"type": "tool_search"} in tools
+    assert any(item["name"] == METER.name for group in tools for item in group.get("tools", ()))
+
+
+def test_matched_but_revoked_or_invented_names_never_become_available(tmp_path, monkeypatch):
+    receipt = discovery("filtratiepomp", [{"name": REVOKED.name}, {"name": "unknown_injected_tool"}])
+    tools = phase(tmp_path, monkeypatch, "Lees het debiet.", completed=receipt,
+                  allowed=tuple(name for name in ALLOWED if name != METER.name))
+    assert "unknown_injected_tool" not in repr(tools) and METER.name not in repr(tools)
+
+
+def measured(name=METER.name):
+    return ConversationActionReceipt(ConversationActionCall("done_" + name, name, {}),
+                                     {"status": "verified", "result": {"ok": True}})
+
+
+def test_second_goal_leaves_the_first_verified_tool_visible_without_replaying_it(tmp_path, monkeypatch):
+    text = "Meet het debiet van de filtratiepomp en controleer ook de GitHub issues."
+    phase(tmp_path, monkeypatch, text, completed=measured(), expected=GITHUB.name, retained=(METER.name,))
+    phase(tmp_path, monkeypatch, text, prior=(measured(),), completed=measured(GITHUB.name),
+          retained=(GITHUB.name, METER.name))
+    # No receipt from another turn is necessary or consulted.
+    phase(tmp_path, monkeypatch, "Kun je iets voor me doen?")
+
+
+def test_after_discovery_both_verified_tools_and_native_fallback_remain(tmp_path, monkeypatch):
+    prior = (discovery("filtratiepomp", []), measured())
+    tools = phase(tmp_path, monkeypatch, "Ga door.", prior=prior, completed=measured(GITHUB.name),
+                  retained=(GITHUB.name, METER.name))
+    assert {"type": "tool_search"} in tools
+    assert OTHER[0].name in repr(tools)
+
+
+@pytest.mark.parametrize("output", (
+    {"status": "failed"},
+    {"status": "verified", "result": {"ok": False}},
+    {"status": "verified", "operation_result": {"success": False}},
+    {"status": "verified", "recoverable_read_error": True},
+))
+def test_later_failure_supersedes_verified_history_and_text(tmp_path, monkeypatch, output):
+    failure = ConversationActionReceipt(ConversationActionCall("failed", METER.name, {}), output)
+    tools = phase(tmp_path, monkeypatch, "Meet het debiet van de filtratiepomp.", prior=(measured(),),
+                  completed=failure)
+    assert METER.name not in repr(tools)
+
+
+def test_revoked_tool_does_not_return_via_verified_prior_receipt(tmp_path, monkeypatch):
+    allowed = tuple(name for name in ALLOWED if name != METER.name)
+    tools = phase(tmp_path, monkeypatch, "Meet het debiet van de filtratiepomp.", prior=(measured(),),
+                  completed=measured(GITHUB.name), retained=(GITHUB.name,), allowed=allowed)
+    assert METER.name not in repr(tools)
+
+
+@pytest.mark.parametrize("text,expected", (
+    ("Bekijk het netwerk", {"discover_network_and_vault"}),
+    ("Welke afspraken staan er in mijn agenda?", {"read_personal_source"}),
+    ("Wat staat er op mijn boodschappenlijst?", {"beheer_gezinsbord"}),
+    ("Wil je mijn laatst verstuurde e-mail helemaal lezen en beoordelen?", {"read_personal_source"}),
+    ("Welke mailtjes zijn binnengekomen?", {"read_personal_source"}),
+    ("Zoek de handleiding in de kennisbank en kijk in mijn agenda",
+     {"beheer_gezins_kennisbank", "read_personal_source"}),
+    ("Tot hoe laat moet ik morgen werken?", set()),
+))
+def test_offered_gateway_uses_same_documented_purposes_as_search(text, expected):
+    from eva.adapters.model.tool_relevance import direct_candidates
+    from eva.operations.mcp_plugins.catalog import BUILTIN_TOOL_DEFINITIONS
+
+    descriptors = {row["name"]: descriptor(row["name"], row["description"]) for row in BUILTIN_TOOL_DEFINITIONS}
+    assert direct_candidates(text, descriptors, tuple(descriptors), None) == expected
+    assert not direct_candidates(text, descriptors, (), None)

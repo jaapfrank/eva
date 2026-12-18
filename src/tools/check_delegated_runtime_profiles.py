@@ -50,6 +50,14 @@ if sys.argv[1] == 'worker':
         raise RuntimeError('The installed worker has digital work disabled')
     if TimelineScope(UUID(runtime.dashboard_tenant_id), UUID(runtime.dashboard_installation_id)) != settings.service.scope:
         raise RuntimeError('The installed digital worker scope differs')
+if runtime.household_work_config_file is not None:
+    from uuid import UUID
+    from eva.adapters.postgres.operational_timeline import TimelineScope
+    from eva.bootstrap.household_work_composition import load_household_work_authority
+    load_household_work_authority(
+        runtime.household_work_config_file,
+        scope=TimelineScope(UUID(runtime.dashboard_tenant_id), UUID(runtime.dashboard_installation_id)),
+        profile=profile, model_lease_file=Path(runtime.conversation_auth_file))
 if not runtime.delegated_digital_enabled:
     raise RuntimeError('The installed runtime has digital work disabled')
 engine = sa.create_engine(sqlalchemy_postgres_dsn(runtime.database_dsn))

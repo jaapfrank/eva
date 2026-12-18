@@ -1,21 +1,20 @@
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
+from hashlib import sha256
 from dataclasses import replace
 import pytest
 import sqlalchemy as sa
 from eva.adapters.postgres.owner_initiatives import PostgresOwnerInitiatives
 from eva.adapters.postgres.sensory_events import PostgresSensoryEventStore
-from eva.adapters.postgres.conversation_actions import (
-    PostgresPersonalInterestStore, PostgresPersonalPrototypeStore,
-)
+from eva.adapters.postgres.conversation_actions import PostgresPersonalInterestStore
 from eva.adapters.postgres.operational_timeline import CheckpointConflict
 from eva.adapters.postgres.current_catalog import metadata
 from eva.application.free_will import FreeWillDecision, PersonalInitiativeProposal
 from eva.application.sensory import SensoryEvent
-from eva.application.personal_interests import PersonalInterestExploration, PersonalPrototype
+from eva.application.personal_interests import PersonalInterestExploration
 from tests.postgres.test_delegated_work_store import _seed_authority, _id
 from tests.postgres.test_sensory_admission import _event
 
-NOW = datetime(2026, 8, 26, 12, 0, tzinfo=UTC)
+from tests.support.native_initiative import NOW, costless_native
 
 
 def test_owner_can_read_result_and_stop_claimed_work_without_resurrection(postgres_engine):
@@ -49,16 +48,35 @@ def test_owner_can_read_result_and_stop_claimed_work_without_resurrection(postgr
     assert control().page(now=NOW)["cards"][0]["status"] == "stopped"
     at = NOW + timedelta(seconds=1)
     next_intent = adopt("second", at)
-    assert next_intent != intent
+    assert isinstance(next_intent, str) and next_intent != intent
     claim = interest.claim_next(tenant_id=tenant, installation_id=installation, now=at)
+    assert claim is not None
     completed = interest.complete(claim, PersonalInterestExploration("Planinhoud", "fixture"), now=at)
     interest.mark_projected(completed, now=at)
-    prototypes = PostgresPersonalPrototypeStore(postgres_engine)
-    prototype_claim = prototypes.claim_next(tenant_id=tenant, installation_id=installation, now=at)
-    artifact = PersonalPrototype("Gezinsplan", "gezinsplan.md", "text/markdown", "# Plan\nSamen iets doen.", "fixture")
-    prototypes.complete(prototype_claim, artifact, now=at)
+    # Replay the persisted pre-#328 event contract. The writer was retired,
+    # but the current owner reader must still return these exact artifacts.
+    timeline = source._timeline
+    state = timeline.load(claim.thread_id)
+    assert state.phase == "exploration_projected" and state.status == "completed"
+    claimed = timeline.transition(
+        thread_id=claim.thread_id, expected_revision=state.revision, operation_id=next_intent,
+        checkpoint_id=f"{claim.thread_id}:prototype:{state.revision + 1}",
+        phase="prototype_claimed", status="waiting_for_proof", event_type="PERSONAL_PROTOTYPE_CLAIMED",
+        occurred_at=at, deadline=at + timedelta(seconds=90),
+        data={"intent_id": next_intent, "exploration_sha256": completed.exploration.text_sha256},
+    )
+    content = "# Plan\nSamen iets doen."
+    digest = sha256(content.encode()).hexdigest()
+    timeline.transition(
+        thread_id=claim.thread_id, expected_revision=claimed.revision, operation_id=next_intent,
+        checkpoint_id=f"{claim.thread_id}:prototype-completed", phase="prototype_completed",
+        status="active", event_type="PERSONAL_PROTOTYPE_COMPLETED", occurred_at=at,
+        data={"title": "Gezinsplan", "filename": "gezinsplan.md", "intent_id": next_intent,
+              "media_type": "text/markdown", "content": content, "content_sha256": digest,
+              "provider": "fixture", "utf8_byte_length": len(content.encode())},
+    )
     assert control().artifact(next_intent, now=at) == {
-        "filename": artifact.filename, "content": artifact.content, "sha256": artifact.content_sha256}
+        "filename": "gezinsplan.md", "content": content, "sha256": digest}
     assert any(card["has_artifact"] for card in control().page(now=at)["cards"])
     # The optimized adoption-first query must return the same rows, including
     # completed/stopped work and exact adoption payloads, as the original join.
@@ -127,51 +145,6 @@ def test_stopped_initiative_context_is_owner_scoped_and_same_title_cannot_restar
     assert len(cards) == 1 and cards[0]["status"] == "stopped"
 
 
-@pytest.fixture
-def costless_native(postgres_engine, tmp_path, monkeypatch):
-    import json
-    from eva.adapters.postgres import initiative_execution as native
-    label = "costless-" + tmp_path.name
-    authority, _, binding = _seed_authority(postgres_engine, label)
-    owner = _id(label, "principal")
-    tenant, installation = "native-" + label, "home"
-    source = PostgresSensoryEventStore(postgres_engine, tenant_id=tenant,
-        installation_id=installation, initiative_principal_id=str(owner))
-    source.retain(replace(_event(label), occurred_at=NOW))
-    sensory_claim = source.claim_next(now=NOW)
-    source.complete(sensory_claim, FreeWillDecision("silence", "Relevant idea", 0, "fixture",
-        initiative=PersonalInitiativeProposal("Useful contribution", "Known owner context", "Prepare useful material")), now=NOW)
-    store = PostgresPersonalInterestStore(postgres_engine)
-    claim = store.claim_next(tenant_id=tenant, installation_id=installation, now=NOW)
-    control = PostgresOwnerInitiatives(postgres_engine, tenant_id=tenant,
-        installation_id=installation, owner=owner, binding=binding, authority_scope=authority)
-    class FixedTime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return NOW
-    monkeypatch.setattr(native, "datetime", FixedTime)
-    args = {"type": "object", "properties": {"path": {"type": "string", "const": str(tmp_path / "result.txt")},
-        "content": {"type": "string", "maxLength": 1000}}, "required": ["path", "content"], "additionalProperties": False}
-    policy = {"contract": "EvaCostlessInitiativeMandate/v1", "mandate_id": "owner-costless-v1",
-        "owner_principal_id": str(owner), "tenant_scope": str(control._scope.tenant_id),
-        "installation_scope": str(control._scope.installation_id), "enabled": True,
-        "authorization_source": "explicit owner test mandate", "capabilities": [{
-            "action_name": "save_private_result", "configuration_sha256": "a" * 64,
-            "tool_name": "private.write", "observation_tool_name": "private.read",
-            "new_cost_eur_cents": 0, "new_obligation": False,
-            "data_scope": "owner_private_local", "communication_scope": "none",
-            "cost_evidence": "local filesystem, no metered provider or external recipient",
-            "execute_schema": args, "observe_schema": args}]}
-    path = tmp_path / "mandate.json"
-    path.write_text(json.dumps(policy)); path.chmod(0o600)
-    from types import SimpleNamespace
-    from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime
-    monkeypatch.setenv("EVA_INITIATIVE_MANDATE_FILE", str(path))
-    auth = PostgresHindsightMemoryRuntime._initiative_authority(
-        SimpleNamespace(_owner_initiatives=lambda: control))
-    return auth, claim, store, control, source, path, policy
-
-
 @pytest.mark.parametrize("content", [
     "Boodschappen voorbereiden: vergelijk voorraad voordat je iets koopt.",
     "Creatief gezinsidee: laat ieder een eigen spelregel toevoegen.",
@@ -222,9 +195,17 @@ def test_native_executes_profiled_tool_and_recovery_reads_same_result(costless_n
     reply = GroundedReply(turn.conversation_id, turn.message_id, content, (), turn.occurred_at, "fixture")
     store.complete_native(claim, reply, now=NOW)
     assert control.page(now=NOW)["cards"][0]["status"] == "done"
-    assert control.artifact(claim.intent_id, now=NOW)["content"] == content
-    assert PostgresPersonalPrototypeStore(auth.owner._engine).claim_next(
-        tenant_id=claim.tenant_id, installation_id=claim.installation_id, now=NOW) is None
+    assert control.artifact(claim.intent_id, now=NOW) == {
+        "filename": "initiatief-resultaat.md", "content": content, "sha256": sha256(content.encode()).hexdigest(),
+    }
+    # Reconstruct the active store after a restart. No further work or
+    # projection may be claimed, even after the initial lease has expired.
+    restarted = PostgresPersonalInterestStore(auth.owner._engine)
+    for check in (NOW, NOW + timedelta(minutes=5)):
+        assert restarted.claim_next(
+            tenant_id=claim.tenant_id, installation_id=claim.installation_id, now=check) is None
+        assert restarted.completed_unprojected(
+            tenant_id=claim.tenant_id, installation_id=claim.installation_id, now=check) is None
 
 
 def test_native_mandate_denies_unknown_cost_destination_and_rebinding(costless_native):
@@ -600,7 +581,11 @@ def test_native_public_research_uses_indexed_journal_and_never_repeats_uncertain
     research = Research()
     adapter = NativeResearchTool(research, PostgresConversationActions._validated_research_arguments)
     tools = PostgresExternalConversationTools(auth.owner._engine, adapter, adapter)
-    actions = PostgresConversationActions(auth.owner._engine, research=research, native_research=tools)
+    from eva.bootstrap.background_research import owner_research_tools
+    actions = PostgresConversationActions(
+        auth.owner._engine, research=research, native_research=tools,
+        owner_research=owner_research_tools(auth.owner._engine, research),
+    )
     guard, turn = auth.bind(claim)
     PostgresConversationJournal(auth.owner._engine, auth.owner._scope).admit(turn)
     assert actions.action_names.count("research_current_options") == 1
@@ -725,9 +710,9 @@ def test_periodic_private_review_reuses_native_claim_budget_and_owner_context(co
         context_review_authorizer=auth.policy, clock=lambda: clock[0])
     failures = []
     original_fail = restarted.fail
-    def capture_failure(claim, error, *, now):
+    def capture_failure(claim, error, *, now, _local_model_returned=False):
         failures.append(repr(error))
-        return original_fail(claim, error, now=now)
+        return original_fail(claim, error, now=now, _local_model_returned=_local_model_returned)
     restarted.fail = capture_failure
     result = worker.run_once(now=NOW + timedelta(minutes=20))
     if outcome in {"idea", "silence"}:

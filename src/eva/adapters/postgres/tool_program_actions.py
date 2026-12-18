@@ -27,7 +27,9 @@ def program_descriptors():
         return ()
     return (ConversationToolDescriptor(NAME,
         "Voer één Pythonprogramma uit dat meerdere aangeboden connectortools combineert. "
-        "Gebruik eva_tools.call(toolnaam, **argumenten); input_data bevat input_json. "
+        "Gebruik eva_tools.call(toolnaam, **argumenten). input_data bevat input_json. "
+        "Gebruik voor een gevonden tool_id of opgeslagen lezer eva_tools.call('use_connector_tool', "
+        "tool_id=tool_id, arguments_json=json.dumps(argumenten)) met import json. "
         "Dezelfde aangeboden tools, actuele bevoegdheden en stopregels gelden per subcall. "
         "Inspecteer benodigde schema's eerst via de gewone ontdektools. "
         "Tussenresultaten blijven buiten de modelcontext; print alleen je relevante einduitkomst. "
@@ -84,6 +86,16 @@ class ToolProgramActions:
     def available_for(self, turn):
         self.authorize(turn)
         return self.client is not None and turn == self.source
+
+    def available_action_names(self, turn):
+        """A refused local frame switches the remaining task to the direct tools."""
+        if not self.available_for(turn):
+            return ()
+        for receipt in reversed(self.actions().receipts):
+            if receipt.call.name == NAME and receipt.output.get("program_result", {}).get(
+                    "error", {}).get("code") == "unusable_local_report":
+                return ()
+        return self.action_names
 
     def active_context(self, turn):
         self.authorize(turn)
@@ -161,7 +173,7 @@ class ToolProgramActions:
     def execute(self, turn, call, *, step_index=0):
         from eva.application.tool_program import ToolProgramRejected, build_program_source, build_program_input, parse_program_report
         from eva.adapters.connectors.delegated_completion import recoverable_completion_context
-        if not self.available_for(turn) or call.name != NAME:
+        if not self.available_for(turn) or self.client is None or call.name != NAME:
             raise ConversationConflict("program task differs")
         validate_schema_value(call.arguments, _SCHEMA, "tool_program")
         try:
@@ -229,12 +241,26 @@ class ToolProgramActions:
                 "input_sha256": hashlib.sha256(encoded_input(payload)).hexdigest()})
             report = self.client.execute(source, payload)
             self.authorize(turn)
+            result = report.get("result") if isinstance(report, dict) else None
+            elapsed = result.get("elapsed_ms") if isinstance(result, dict) else None
             self._append(thread, "PROGRAM_SANDBOX_RECORDED", {
                 "round": len(starts), "report_sha256": hashlib.sha256(encoded_input(report)).hexdigest(),
-                "elapsed_ms": report.get("result", {}).get("elapsed_ms")})
+                "elapsed_ms": elapsed if type(elapsed) is int and elapsed >= 0 else None})
             rounds += 1
-            frame = parse_program_report(report, source=source, input_data=payload,
-                                         image_id=self.client.image_id)
+            try:
+                frame = parse_program_report(report, source=source, input_data=payload,
+                                             image_id=self.client.image_id)
+            except ToolProgramRejected:
+                # The isolated child has no network. Only this host can dispatch
+                # a subcall, and only after journalling PROGRAM_SUBCALL_REQUESTED.
+                # A missing receipt on replay must never become a retry permit.
+                if requested is not None or history:
+                    raise
+                frame = {"kind": "error", "code": "unusable_local_report",
+                         "hint": "Het lokale programma gaf geen bruikbare uitkomst. In deze ronde "
+                                 "is geen nieuwe externe actie gestart. Gebruik nu de directe "
+                                 "gereedschappen voor het ontbrekende werk. Controleer eerdere "
+                                 "uitkomsten en herhaal geen uitgevoerde handeling."}
             if frame["kind"] == "error":
                 if requested is not None:
                     raise ConversationConflict("program omitted an admitted subcall")
@@ -251,8 +277,7 @@ class ToolProgramActions:
                     "guidance": "Het programma is niet afgerond. Dit is een lokale code-/uitvoerfout, "
                         "geen bewijs dat eerdere handelingen zijn teruggedraaid. Bekijk de bewaarde "
                         "ontvangsten en resultaatlezers en herstel de lokale berekening of selectie. "
-                        "Print alleen een korte relevante uitkomst. Herhaal geen schrijfactie; "
-                        "een nieuw programma gebruikt een nieuwe modelsleuf onder dezelfde taakgrenzen."}}
+                        "Print alleen een korte relevante uitkomst. Herhaal geen schrijfactie."}}
                 self._append(thread, "PROGRAM_COMPLETED", {"output": output}, terminal=True)
                 return ConversationActionReceipt(call, output)
             if frame["kind"] == "result":

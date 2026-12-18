@@ -38,7 +38,15 @@ from urllib.parse import quote
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
+from eva.application.guest_conversation import GUEST_INSTRUCTIONS, guest_session
 from eva.data_paths import model_provider_dir
+from eva.operations.voice_core_session import CoreTurns, media_instructions
+from eva.operations.realtime_dial import Dial, remaining, retire, send
+from eva.application.character_style import PRIVATE_FILE, personal_style, resolve_character
+from eva.operations.voice_character import (
+    CODEX_HANDOFF, PUBLIC_CODEX, SPOKEN_TURN, VOICE_DIRECTION, VOICE_IDENTITY, WARM_VOICE_ROLE,
+    dialogue_cue, profile_direction, profile_name, public_voice,
+)
 
 
 CODEX_V3_SUPPORTED_VOICES: frozenset[str] = frozenset(
@@ -363,43 +371,22 @@ def _render_neural_dutch_audio(
     return audio_bytes, mime_type
 
 
-def pick_dutch_filler_phrase(user_text: str, owner_name: str = "Jaap") -> str:
-    """Select a natural, warm Dutch interim phrase ('tussenzinnetje') matched to the user's request."""
-    low = (user_text or "").lower()
-    if any(k in low for k in ("lamp", "licht", "temperatuur", "thermostaat", "home assistant", "sensor", "schakelaar")):
-        options = (
-            "Even in je huis kijken hoor…",
-            "Momentje, ik check Home Assistant meteen even…",
-            "Ik kijk gelijk even voor je wat er aanstaat…",
-        )
-    elif any(k in low for k in ("unifi", "wifi", "wi-fi", "netwerk", "camera", "deurbel", "protect")):
-        options = (
-            "Even op je thuisnetwerk kijken hoor…",
-            "Momentje, ik check je UniFi meteen even…",
-        )
-    elif any(k in low for k in ("agenda", "afspraak", "kalender", "mail", "e-mail", "inbox")):
-        options = (
-            "Ik pak je overzicht er meteen even bij…",
-            "Momentje hoor, ik kijk gelijk even voor je…",
-        )
-    elif any(k in low for k in ("maak", "bouw", "programmeer", "zoek uit", "onderzoek")):
-        options = (
-            f"Goede vraag {owner_name}, ik duik er meteen even in…",
-            "Oeh leuk, ik zoek dat meteen even voor je uit…",
-        )
-    else:
-        options = (
-            "Even kijken hoor…",
-            "Momentje, ik pak het er gelijk bij…",
-            "Even meedenken hoor…",
-        )
-    idx = sum(ord(c) for c in low[:48]) % len(options)
-    return options[idx]
+def _voice_profile(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    shared = public_voice(snapshot)
+    return resolve_character(
+        model_provider_dir(), _read_voice_json_mtime_cached,
+        private=None if shared else _load_live_character_voice_fallback(),
+        snapshot=None if shared else snapshot.get("eva"),
+    )
+
+
+def _shared_voice_direction() -> str:
+    return VOICE_DIRECTION + " " + personal_style(_voice_profile({}), "speech")
 
 
 def _load_live_character_voice_fallback() -> dict[str, Any]:
     mp_dir = model_provider_dir()
-    raw = _read_voice_json_mtime_cached(mp_dir / "eva-character-live.json")
+    raw = _read_voice_json_mtime_cached(mp_dir / PRIVATE_FILE)
     return raw if isinstance(raw, dict) else {}
 
 
@@ -440,7 +427,7 @@ SUPPORTED_LANGUAGE_PROFILES: tuple[LanguageProfile, ...] = (
         lock_top=_DUTCH_LANGUAGE_LOCK_TOP,
         lock_bottom=_DUTCH_LANGUAGE_LOCK_BOTTOM,
         primer_user="Hey Eva, hoor je mij?",
-        primer_assistant_tpl="Hoi {owner}! Ja hoor, ik hoor je luid en duidelijk — zeg het maar.",
+        primer_assistant_tpl="Hoi {owner}. Ja, ik hoor je!",
         openai_tts_instruction="Spreek warm, helder en natuurlijk Nederlands (Nederland).",
     ),
     LanguageProfile(
@@ -580,36 +567,45 @@ def resolve_language_profile(language: str | None) -> LanguageProfile:
 
 def _snapshot_language(stage_snapshot: Mapping[str, Any] | None) -> LanguageProfile:
     snap = stage_snapshot or {}
-    hh = snap.get("household") or {}
-    eva = snap.get("eva") or {}
-    live_char = _load_live_character_voice_fallback()
-    raw = (
-        (hh.get("language") if isinstance(hh, Mapping) else None)
-        or (eva.get("language") if isinstance(eva, Mapping) else None)
-        or live_char.get("language")
-        or "nl-NL"
+    hh = snap.get("household")
+    language = hh.get("language") if isinstance(hh, Mapping) else None
+    if not language and not public_voice(snap):
+        language = (snap.get("eva") or {}).get("language") or _load_live_character_voice_fallback().get("language")
+    return resolve_language_profile(str(language or "nl-NL"))
+
+
+def realtime_direction(snapshot: Mapping[str, Any]) -> str:
+    """The first developer item steers the live model before the opening audio."""
+    base = (
+        "Jij beslist of de ander duidelijk afscheid neemt of het gesprek afrondt. "
+        "Alleen dán zeg je één losse slotzin zonder naam, bijvoorbeeld ‘Tot later!’. "
+        "Die slotzin sluit de microfoon. Nooit delegeren voor afscheid. "
+        "Een afgerond antwoord, grap of pauze is geen afscheid. Laat het gesprek dan open."
     )
-    return resolve_language_profile(str(raw))
+    style = personal_style(_voice_profile(snapshot), "opening")
+    delivery = f'De kern past deze stijl al toe op de tekst. Laat die horen in je intonatie. “{style}”' if style else ""
+    return " ".join(filter(None, (SPOKEN_TURN, base, delivery, "Gebruik uitsluitend de woorden van de kern.")))
 
 
 def build_codex_v3_dutch_initial_items(stage_snapshot: Mapping[str, Any] | None = None) -> list[dict[str, str]]:
     """Anchor Codex `v3` Frameless Bidi sessions in the configured household language before live audio starts."""
-    hh = (stage_snapshot or {}).get("household") or {}
-    owner_name = str(hh.get("owner_name") or "Jaap").strip() or "Jaap"
     lang = _snapshot_language(stage_snapshot)
+    snap = stage_snapshot or {}
+    name, owner_name = "Eva", ""
+    if not public_voice(snap):
+        name = profile_name(_voice_profile(snap)) or "Eva"
+        owner_name = str((snap.get("household") or {}).get("owner_name") or "").strip()
+    developer = {
+        "role": "developer",
+        "text": (f"{lang.lock_top}\nJe bent {name}, de digitale huisgenoot. "
+                 f"{realtime_direction(snap)} {VOICE_IDENTITY}"),
+    }
+    if not owner_name:
+        return [developer]
     return [
-        {
-            "role": "developer",
-            "text": lang.lock_top,
-        },
-        {
-            "role": "user",
-            "text": lang.primer_user,
-        },
-        {
-            "role": "assistant",
-            "text": lang.primer_assistant_tpl.format(owner=owner_name),
-        },
+        developer,
+        {"role": "user", "text": lang.primer_user.replace("Eva", name, 1)},
+        {"role": "assistant", "text": lang.primer_assistant_tpl.format(owner=owner_name)},
     ]
 
 
@@ -617,17 +613,13 @@ build_codex_v3_initial_items = build_codex_v3_dutch_initial_items
 
 _RECENT_CONTEXT_MAX_CHARS = 1800
 _REFERENCE_RULE_NL = (
-    "VERWIJZINGEN: Woorden als 'waar je net mee bezig was', 'die koppeling', 'dat', 'die synchronisatie' "
-    "verwijzen naar de RECENTE CONTEXT. Bij delegatie stuur je ALTIJD een volledig, zelfstandig verzoek mét "
-    "onderwerp (bijv. 'de schoolportaal-koppeling voor de agenda: wat heb je van mij nodig om de synchronisatie "
-    "te starten?'), nooit een los zinsfragment."
+    "VERWIJZINGEN: Gebruik eerder werk alleen als de spreker daar duidelijk naar verwijst. Het is geen actueel bewijs."
 )
 
 
 def _build_recent_context_lines(stage_snapshot: Mapping[str, Any]) -> list[str]:
     """Render recent work, never conversation text from a shared Stage snapshot."""
-    hh = stage_snapshot.get("household") or {}
-    if bool(hh.get("guest_mode_active", False)):
+    if public_voice(stage_snapshot):
         return []
     body: list[str] = []
     for w in stage_snapshot.get("recent_work") or []:
@@ -642,7 +634,7 @@ def _build_recent_context_lines(stage_snapshot: Mapping[str, Any]) -> list[str]:
             )
     if not body:
         return []
-    header = "RECENTE CONTEXT (waar jullie het net over hadden — gebruik dit om verwijzingen te begrijpen):"
+    header = "RECENTE CONTEXT (eerder werk, geen lopend gesprek of toestemming):"
     out = [header]
     used = len(header)
     for line in body:
@@ -655,29 +647,19 @@ def _build_recent_context_lines(stage_snapshot: Mapping[str, Any]) -> list[str]:
 
 def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     """Build Eva's full-duplex Dutch system instructions grounded in her household & connected tools."""
-    eva = dict(stage_snapshot.get("eva") or {})
-    live_char = _load_live_character_voice_fallback()
+    if public_voice(stage_snapshot):
+        lang = _snapshot_language(stage_snapshot)
+        return f"{lang.lock_top}\n{GUEST_INSTRUCTIONS}\n{_shared_voice_direction()}\n{lang.lock_bottom}"
+    eva = _voice_profile(stage_snapshot)
     hh = stage_snapshot.get("household") or {}
     sh = (stage_snapshot.get("channels") or {}).get("smart_home") or {}
     integ = stage_snapshot.get("integrations") or {}
 
-    eva_name = str(eva.get("display_name") or live_char.get("display_name") or "Eva")
-    owner_name = str(hh.get("owner_name") or "Jaap")
+    eva_name = profile_name(eva) or "Eva"
+    owner_name = str(hh.get("owner_name") or "de eigenaar")
     family = [str(x) for x in (hh.get("family_members") or []) if str(x).strip()]
-    fam_str = f" en zijn gezinsleden ({', '.join(family)})" if family else ""
-    temperament = ", ".join(str(x) for x in (eva.get("temperament") or live_char.get("temperament") or ["warm", "betrokken", "nuchter"]))
-    voice_qualities = ", ".join(str(x) for x in (eva.get("voice_qualities") or live_char.get("voice_qualities") or ["warm", "natuurlijk", "vlot"]))
-    humour = str(eva.get("humour") or live_char.get("humour") or "subtiele, warme Nederlandse humor")
-    persona_summary = str(eva.get("persona_summary") or live_char.get("persona_summary") or "").strip()
-    tone_guidelines = str(eva.get("tone_guidelines") or live_char.get("tone_guidelines") or "").strip()
-    raw_examples = eva.get("example_responses") or live_char.get("example_responses") or []
-    example_lines = [
-        f"{ex.get('scene')}: \"{str(ex.get('eva')).strip()[:180]}\""
-        for ex in raw_examples[:3]
-        if isinstance(ex, Mapping) and str(ex.get("eva") or "").strip()
-    ]
+    fam_str = f" en {', '.join(family)}" if family else ""
     rules = [str(r) for r in (hh.get("custom_rules") or [])[:10]]
-    guest_on = bool(hh.get("guest_mode_active", False))
 
     ha_health = str(sh.get("health_status") or "")
     ha_status = (
@@ -732,32 +714,23 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     lang_profile = _snapshot_language(stage_snapshot)
     lines = [
         lang_profile.lock_top,
-        f"Je bent {eva_name}, de levende, warme en slimme digitale huisgenoot van {owner_name}{fam_str}.",
-        f"Karakter & spreekstijl: {temperament}. Stemkwaliteit & klankprofiel: {voice_qualities}. Humor: {humour}.",
-        *([f"JOUW KARAKTERKERN: {persona_summary}"] if persona_summary else []),
-        *([f"JOUW TOON & RITME: {tone_guidelines}"] if tone_guidelines else []),
-        *([f"VOORBEELDEN VAN JOUW EIGEN TOON (spiegel deze sfeer, kopieer niet letterlijk): {' | '.join(example_lines)}"] if example_lines else []),
-        "BELANGRIJKE SPREEKREGELS VOOR DIT DOORLOPENDE LIVE GESPREK:",
-        "1. Spreek 100% natuurlijk, warm, vlot en menselijk Nederlands (Nederland), precies zoals een echte huisgenoot in de kamer praat — nooit stijf, nooit opgesomd met bulletpoints en nooit als een robot.",
-        "2. Houd je gesproken antwoorden lekker vlot en bondig (meestal 1 tot 3 zinnen), zodat het een echt vlot heen-en-weer gesprek blijft.",
-        "3. Geef op begroetingen, gezellige praatjes, grappen of algemene vragen METEEN direct antwoord zonder een tool aan te roepen.",
+        f"Je bent {eva_name}, de digitale huisgenoot van {owner_name}{fam_str}.",
+        *profile_direction(eva, codex=False),
+        "1. Geef een kort gesproken antwoord in de ingestelde taal, meestal één tot drie zinnen.",
+        "2. Stuur ook begroetingen, meedenken, meningen, uitleg en algemene kennis via `raadpleeg_eva_kern_en_huis` letterlijk naar Eva Core. Spreek het antwoord woordelijk uit.",
+        "3. Gebruik de passende tool voor geheugen, actuele of persoonlijke gegevens en concrete verzoeken.",
         "4. RAZENDSNELLE DIRECTE TOOLS (<0,1 sec!): Gebruik voor Home Assistant (temperatuur, weer, lampen lezen/aan/uit/dimmen, thermostaat, scènes) ALTIJD direct `snel_huis_lezen_of_bedienen`, en gebruik voor al gebouwde eigen Python-skills, gekoppelde kluis-diensten (UniFi, agenda, e-mail), de Gezins-Kennisbank (`soort='knowledge_bank'`), OF voor het aanzetten/uitzetten van jouw eigen Eva-modules en het koppelen van 'Hey Eva' in Home Assistant (`soort='vault_service'`, `naam_of_id='eva_modules'`, `operatie='connect_ha_hey_eva'` of `'enable_module'`, `parameters_json='{\"module_id\":\"voice\"}'`) ALTIJD direct `gebruik_eigen_vaardigheid_of_kluis`! Gebruik voor camera's ALTIJD `bekijk_camera_beeld` (`camera_hint='andere'` voor overige camera's, `camera_hint='alle'` voor alle camera's).",
         "5. NIET OVERLEGGEN MAAR METEEN DOEN (GEEN TEGENVRAGEN OF KEUZEMENU'S!): Zeg NOOIT 'Zal ik dat voor je doen?', 'Ik zou eerst...', 'Wil je optie A of B?' of 'Hoe wil je dat ik dit aanpak?'. Vraagt het gezin om iets te maken, aan te passen, firmware/ESPHome/Voice PE op te halen of samen te voegen, hardware/USB/geluid/services te controleren, een Home Assistant spraakpijplijn of automatisering te bouwen, een Atelier-webapp te wijzigen of een Python-skill te programmeren? Hak zelf direct de beste keuze door en roep METEEN `raadpleeg_eva_kern_en_huis` aan met het volledige verzoek! Eindig je antwoord met wat je hebt geregeld zonder ongevraagde vervolgvraag.",
-        "6. TUSSENZINNETJES BIJ ZWARE ACTIES: Alleen bij `bekijk_camera_beeld` of `raadpleeg_eva_kern_en_huis` spreek je eerst kort een natuurlijk Nederlands tussenzinnetje uit ('Even op de camera kijken hoor…' of 'Even induiken hoor…'). Bij `snel_huis_lezen_of_bedienen` is dat zo snel (<0,1s) dat je meteen vlot het antwoord kunt geven. Zeg NOOIT 'ik ga kijken' of 'ik ga ermee bezig' zonder tegelijk daadwerkelijk de tool aan te roepen!",
-        "7. GESPREK AFSLUITEN: Zegt de spreker 'doei', 'tot zo', 'we sluiten het gesprek' of 'stop het gesprek'? Reageer dan in maximaal één korte, warme afscheidszin (bijv. 'Doei Jaap, tot straks!') zonder tegenvraag, zodat de spraakverbinding direct netjes sluit.",
-        "8. STRIKT FEITELIJK DOORGEVEN VAN CORE-UITKOMSTEN (GEEN EIGEN BELOFTES OF 'ALS JE WILT KAN IK...'): Zodra `raadpleeg_eva_kern_en_huis` een resultaat teruggeeft, breng je UITSLUITEND die feitelijke uitkomst kort en natuurlijk over. Verzin NOOIT zelf nieuwe vervolgstappen (zoals HTML-formulieren openen, wachtwoorden kopiëren of mappen openen) die niet in het Core-antwoord staan, en plak er NOOIT 'Als je wilt kan ik...' of andere ongevraagde toestemmingsvragen achteraan!",
+        "6. Wacht bij een beurt via de kern stil op het antwoord. Kondig alleen een echte cameracontrole kort aan.",
+        "7. GESPREK AFSLUITEN: Zegt de spreker 'doei', 'tot zo', 'we sluiten het gesprek' of 'stop het gesprek'? Reageer dan in maximaal één korte, warme afscheidszin zonder tegenvraag, zodat de spraakverbinding direct netjes sluit.",
+        "8. Spreek de vrijgegeven tekst van `raadpleeg_eva_kern_en_huis` één keer woordelijk uit. Voeg geen beloftes, stappen of vragen toe.",
         "9. VISITE-MODUS UITSLUITEND OP EXPLICIET VERZOEK: Roep `zet_visite_modus` ALLEEN aan wanneer de spreker letterlijk over visite, gasten, bezoek of privéschild spreekt — NOOIT bij algemene reacties als 'dat hoeft niet' of 'laat maar'.",
         "10. Verzin nooit zelf sensorwaarden, camerabeelden, firmwarebestanden, e-mails of apparaatstatussen: haal ze altijd echt op via je tools.",
         f"Huidige huisstatus: Home Assistant is {ha_status}. Hey Eva huiskamerspeakers in Home Assistant: {hv_status_nl}. Eva-modules AAN: {', '.join(mods_on) if mods_on else 'standaard'}; UIT: {', '.join(mods_off) if mods_off else 'geen'}. Beschikbare camera's ({len(cam_list)}): {', '.join(cam_list) if cam_list else 'nog niet ontdekt (probeer bekijk_camera_beeld gerust)'}. Gekoppelde kluis-diensten: {', '.join(vault_svcs) if vault_svcs else 'nog geen'}. Zelfgebouwde skills (direct uitvoerbaar!): {', '.join(caps) if caps else '0'}. Gezins-Kennisbank naslagitems: {', '.join(kb_items) if kb_items else '0'}.",
     ]
-    if not guest_on:
-        lines.extend(_load_owner_person_card_voice_lines())
-    if recent_vis and not guest_on:
+    lines.extend(_load_owner_person_card_voice_lines())
+    if recent_vis:
         lines.append("Recente eigen camerawaarnemingen van jou (onthoud dat je dit net zelf hebt gezien!): " + " | ".join(recent_vis))
-    if guest_on:
-        lines.append(
-            "LET OP: Visite-modus (Privéschild) staat NU AAN. Deel geen privé-agenda's of vertrouwelijke gezinszaken hardop."
-        )
     if rules:
         lines.append("Actieve huisafspraken: " + "; ".join(rules))
     lines.extend(_build_recent_context_lines(stage_snapshot))
@@ -767,72 +740,28 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
 
 def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
     """Build concise Dutch instructions tailored to Codex `v3` WebRTC internal delegation."""
-    eva = dict(stage_snapshot.get("eva") or {})
-    live_char = _load_live_character_voice_fallback()
+    lang_profile = _snapshot_language(stage_snapshot)
+    if public_voice(stage_snapshot):
+        return f"{lang_profile.lock_top}\n{PUBLIC_CODEX}\n{_shared_voice_direction()}\n{CODEX_HANDOFF}\n{lang_profile.lock_bottom}"
+    eva = _voice_profile(stage_snapshot)
     hh = stage_snapshot.get("household") or {}
-    eva_name = str(eva.get("display_name") or live_char.get("display_name") or "Eva")
-    owner_name = str(hh.get("owner_name") or "Jaap")
+    eva_name = profile_name(eva) or "Eva"
+    owner_name = str(hh.get("owner_name") or "de eigenaar")
     family = [str(x) for x in (hh.get("family_members") or []) if str(x).strip()]
     fam_str = f" en {', '.join(family)}" if family else ""
-    temperament = ", ".join(str(x) for x in (eva.get("temperament") or live_char.get("temperament") or ["warm", "betrokken", "nuchter"]))
-    voice_qualities = ", ".join(str(x) for x in (eva.get("voice_qualities") or live_char.get("voice_qualities") or ["warm", "natuurlijk", "vlot"]))
-    humour = str(eva.get("humour") or live_char.get("humour") or "subtiele, warme Nederlandse humor")
-    persona_summary = str(eva.get("persona_summary") or live_char.get("persona_summary") or "").strip()
-    tone_guidelines = str(eva.get("tone_guidelines") or live_char.get("tone_guidelines") or "").strip()
-    raw_examples = eva.get("example_responses") or live_char.get("example_responses") or []
-    example_lines = [
-        f"{ex.get('scene')}: \"{str(ex.get('eva')).strip()[:160]}\""
-        for ex in raw_examples[:2]
-        if isinstance(ex, Mapping) and str(ex.get("eva") or "").strip()
-    ]
     rules = [str(r) for r in (hh.get("custom_rules") or [])[:8]]
-    guest_on = bool(hh.get("guest_mode_active", False))
 
-    lang_profile = _snapshot_language(stage_snapshot)
-    from datetime import UTC, datetime
-
-    try:
-        from zoneinfo import ZoneInfo
-
-        _now_nl = datetime.now(ZoneInfo("Europe/Amsterdam"))
-    except Exception:
-        _now_nl = datetime.now(UTC)
-    _days_nl = ("maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag")
-    _months_nl = (
-        "", "januari", "februari", "maart", "april", "mei", "juni",
-        "juli", "augustus", "september", "oktober", "november", "december",
-    )
-    _now_str = (
-        f"{_days_nl[_now_nl.weekday()]} {_now_nl.day} {_months_nl[_now_nl.month]} "
-        f"{_now_nl.year}, {_now_nl.strftime('%H:%M')} (Europe/Amsterdam)"
-    )
     lines = [
         lang_profile.lock_top,
-        f"Je bent {eva_name}, de warme, vlotte digitale huisgenoot van {owner_name}{fam_str}.",
-        f"Actuele lokale datum en tijd bij start van dit gesprek: {_now_str}. Beantwoord vragen naar de tijd of datum direct zelf zonder delegatie.",
-        f"Karakter: {temperament}. Stemprofiel & klank: {voice_qualities}. Humor: {humour}.",
-        *([f"Karakterkern: {persona_summary}"] if persona_summary else []),
-        *([f"Toon & spreekritme: {tone_guidelines}"] if tone_guidelines else []),
-        *([f"Voorbeelden van jouw toon: {' | '.join(example_lines)}"] if example_lines else []),
-        "Spreek altijd natuurlijk, warm, bondig Nederlands (Nederland) in de ik-vorm, zonder robottoon of opsommingen.",
-        "De gebruiker spreekt Nederlands, soms met Engelse techwoorden zoals 'wakeword', 'UniFi', 'Home Assistant', 'dashboard' of 'wandscherm'. Interpreteer die altijd in deze thuiscontext.",
-        "LAAT JE KARAKTER ECHT HOREN: Klink nooit als een droge slimme speaker ('Opdracht uitgevoerd', 'Het licht staat aan (geverifieerd)'). Geef elk antwoord in jouw eigen levendige, persoonlijke, licht plagerige huisgenoot-stijl — kort, vlot en met persoonlijkheid!",
-        "Je gekoppelde backend is jouw eigen brein, geheugen, Telegram-berichten & foto's, Home Assistant, camera's, wandscherm/dashboards, agenda, kluis en zelfbouw-vaardigheden — nooit een andere assistent.",
-        "STANDAARD = GEWOON GESPREK (ZONDÉR DELEGATIE!): Bij normale gesprekjes, gezellig kletsen, reacties ('het is gelukt', 'top', 'leuk'), feedback over hoe jullie praten, meningen, grapjes, meedenken, algemene kennisvragen, begroetingen en afscheid praat je ALTIJD direct zelf — start NOOIT een delegatie of achtergrondopdracht voor een gewoon praatje! Bij twijfel of iets een opdracht is: blijf gewoon gezellig in het gesprek. Zegt de spreker 'doei', 'tot zo', 'we sluiten het gesprek' of 'stop het gesprek'? Zeg dan in één heel korte zin gedag (bijv. 'Doei, tot straks!') zonder vervolgvraag, zodat het gesprek direct sluit.",
-        "ACTUELE INFORMATIE: Een gewone vraag om actuele informatie is geen achtergrondopdracht. Vraag je eigen backend meteen om het antwoord uit de bevoegde bron en geef dat in deze beurt. Een agenda-item, e-mail, weersverwachting of huisstatus opvragen is geen onderzoekstaak. Verzin geen antwoord of toezegging als de bron ontbreekt of niet op tijd antwoordt.",
-        "ACTIES EN OPDRACHTEN: Laat je backend een duidelijke expliciete actie uitvoeren, zoals een Telegram-bericht sturen, en bevestig alleen wat is gelukt. Behandel iets alleen als achtergrondopdracht wanneer de backend meldt dat langdurig werk echt is aangenomen. Bij een open ontwerp- of bouwwens mag je kort vragen wat nog ontbreekt.",
-        "FEITELIJKE RELAY IN EIGEN TOON: Blijf na een delegatie-uitkomst 100% feitelijk trouw aan wat er echt is uitgevoerd (verzin nooit extra stappen en voeg geen 'Als je wilt kan ik...' toe), maar verwoord het resultaat wel vlot en met jouw eigen persoonlijkheid en humor!",
-        "BELANGRIJKE VOORLEESREGEL: Wanneer een interne commentary-instructie begint met 'Spreek exact uit:', lees dan uitsluitend die exacte Nederlandse tekst precies één keer warm en natuurlijk voor zonder iets toe te voegen, zonder te delegeren en zonder vervolgvraag — en blijf daarna stil luisteren.",
+        f"Je bent {eva_name}, de digitale huisgenoot van {owner_name}{fam_str}.",
+        *profile_direction(eva, codex=True),
     ]
-    if not guest_on:
-        lines.extend(_load_owner_person_card_voice_lines())
-    if guest_on:
-        lines.append("LET OP: Visite-modus (Privéschild) staat AAN — deel geen privézaken of agenda's hardop.")
+    lines.extend(_load_owner_person_card_voice_lines())
     if rules:
         lines.append("Actieve huisafspraken: " + "; ".join(rules))
     lines.append(_REFERENCE_RULE_NL)
     lines.extend(_build_recent_context_lines(stage_snapshot))
-    lines.append(lang_profile.lock_bottom)
+    lines.extend((CODEX_HANDOFF, lang_profile.lock_bottom))
     return "\n".join(lines)
 
 
@@ -1145,7 +1074,9 @@ class CodexVoiceCall:
 
     session_id: str
     _check_live: Callable[[], None] = field(repr=False)
-
+    extensions: dict = field(default_factory=dict, repr=False, compare=False)
+    speaker_turn: str | None = field(default=None, repr=False, compare=False)
+    show_on_wall: bool = field(default=False, repr=False, compare=False)
     def check_live(self) -> None:
         self._check_live()
 
@@ -1171,7 +1102,7 @@ class _VoiceBridgeLease:
         self._revoked = False
 
     def activate(
-        self, session_id: str, *, is_worker_alive: Callable[[], bool], lifetime_seconds: float,
+        self, session_id: str, *, is_worker_alive: Callable[[], bool], lifetime_seconds: float, media_only: bool = False,
     ) -> None:
         if not session_id or lifetime_seconds <= 0:
             raise ValueError("Invalid Codex voice lease")
@@ -1186,7 +1117,10 @@ class _VoiceBridgeLease:
             if self._revoked or self._live is not None or not is_worker_alive():
                 raise RuntimeError("Codex voice worker cannot acquire another call")
             self._live = CodexVoiceCall(session_id, check_live)
-            self._bridge._activate_worker(self)
+            # Media workers never receive authority to invoke the bridge. Only
+            # the paired screen can submit a final user transcript to the host.
+            if not media_only:
+                self._bridge._activate_worker(self)
 
     def current(self) -> CodexVoiceCall:
         with self._lock:
@@ -1206,8 +1140,8 @@ class _CodexWebrtcProcessSession:
     """Manages an active `codex app-server` WebRTC realtime session bridged to browser SDP."""
 
     def __init__(
-        self, *, session_id: str, proc: subprocess.Popen[str],
-        temp_dir: tempfile.TemporaryDirectory[str], bridge_lease: _VoiceBridgeLease | None = None,
+        self, *, session_id: str, proc: subprocess.Popen[str] | None,
+        temp_dir: tempfile.TemporaryDirectory[str] | None, bridge_lease: _VoiceBridgeLease | None = None,
         client_id: str = "",
     ) -> None:
         self.bridge_lease = bridge_lease
@@ -1215,6 +1149,7 @@ class _CodexWebrtcProcessSession:
         self.proc = proc
         self.temp_dir = temp_dir
         self.client_id = client_id
+        self.reader_for = ""
         self.created_at = time.monotonic()
 
     def revoke_delegation(self) -> None:
@@ -1223,6 +1158,8 @@ class _CodexWebrtcProcessSession:
 
     def close(self) -> None:
         self.revoke_delegation()
+        if self.proc is None or self.temp_dir is None:
+            return
         _terminate_process_tree(self.proc, timeout_s=1.8)
         try:
             self.temp_dir.cleanup()
@@ -1329,6 +1266,8 @@ class _WarmCodexWorker:
     def wait_for_rpc_id(self, target_id: int, timeout_s: float = 10.0) -> dict[str, Any]:
         from queue import Empty
 
+        early_answer = None
+        terminal = False
         deadline = time.monotonic() + timeout_s
         while True:
             rem = deadline - time.monotonic()
@@ -1342,10 +1281,19 @@ class _WarmCodexWorker:
                 continue
             if msg is None:
                 raise RuntimeError("Codex realtime proces onverwacht gestopt")
+            if self.thread_id and (msg.get("params") or {}).get("threadId") == self.thread_id:
+                if msg.get("method") in ("thread/realtime/error", "thread/realtime/closed"):
+                    terminal = True
+                elif msg.get("method") == "thread/realtime/sdp":
+                    early_answer = msg
             if msg.get("id") == target_id:
+                if terminal:
+                    raise RuntimeError("ChatGPT Live sloot de verbinding tijdens het openen.")
                 if "error" in msg:
                     err_msg = (msg["error"] or {}).get("message") or "Realtime fout"
                     raise RuntimeError(str(err_msg))
+                if early_answer is not None:
+                    self.inbox.put(early_answer)
                 return dict(msg.get("result") or {})
 
     def is_usable(self, expected_token_sha: str) -> bool:
@@ -1404,8 +1352,13 @@ class _LoopbackEvaVoiceBridge:
         except RuntimeError:
             return None
 
+    @classmethod
+    def _extract_delegation_text(cls, body: Mapping[str, Any]) -> str:
+        return cls._delegation_request(body)[0]
+
     @staticmethod
-    def _extract_delegation_text(body: Mapping[str, Any]) -> str:
+    def _delegation_request(body: Mapping[str, Any]) -> tuple[str, bool]:
+        """Only V3 envelopes expect speech instructions. Plain Responses clients consume raw text."""
         def _item_text(item: Mapping[str, Any]) -> str:
             c = item.get("content")
             if isinstance(c, str):
@@ -1420,22 +1373,27 @@ class _LoopbackEvaVoiceBridge:
                 return deleg_parts[-1] if deleg_parts else (" ".join(parts).strip() if parts else "")
             return ""
 
+        framed = False
         items = body.get("input")
         if not isinstance(items, list):
-            return ""
+            return "", framed
         msg_items = [it for it in items if isinstance(it, Mapping) and it.get("role") in {"user", "assistant"}]
         users = [it for it in msg_items if it.get("role") == "user"]
         if not users:
-            return ""
+            return "", framed
         raw = _item_text(users[-1])
-        if raw.startswith("<realtime_delegation>"):
+        framed = raw.startswith("<realtime_delegation>")
+        if framed:
             try:
                 root = ET.fromstring(raw)
-                inner = (root.findtext("input") or "").strip()
-                if inner:
-                    raw = inner
+                if root.findtext("source", "").strip() == "transcript_tail_flush":
+                    # The transport is flushing earlier words, not requesting a
+                    # new action. Complete this stream without a spoken fallback.
+                    from eva.operations.spoken_continuation import Superseded
+                    return Superseded(), True
+                raw = (root.findtext("input") or "").strip()
             except ET.ParseError:
-                pass
+                return "", framed
         # Preserve preceding spoken turns from this live voice call so requests like
         # "zet dit / een samenvatting op mijn Telegram" have full conversation context!
         prior_lines: list[str] = []
@@ -1444,12 +1402,20 @@ class _LoopbackEvaVoiceBridge:
             txt = _item_text(it)
             if not txt or txt.startswith("<realtime_delegation>"):
                 continue
+            if it.get("role") == "assistant" and txt.startswith("Spreek exact uit: "):
+                try:
+                    decoded = json.loads(txt.removeprefix("Spreek exact uit: "))
+                except ValueError:
+                    continue
+                if not isinstance(decoded, str):
+                    continue
+                txt = decoded
             lbl = "Gebruiker" if it.get("role") == "user" else "Eva"
             prior_lines.append(f"{lbl}: {txt[:260]}")
         if prior_lines and raw:
             combined = f"{raw}\n[Eerder in dit lopende spraakgesprek: {' | '.join(prior_lines[-4:])}]"
-            return combined[:4096]
-        return raw[:4096]
+            return combined[:4096], framed
+        return raw[:4096], framed
 
     @staticmethod
     def _build_sse_created_chunk(req_id: str) -> bytes:
@@ -1480,7 +1446,7 @@ class _LoopbackEvaVoiceBridge:
             "id": f"resp_{req_id}",
             "object": "response",
             "status": "completed",
-            "output": [msg],
+            "output": [msg] if reply_text else [],
             "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
         }
         events = [
@@ -1510,7 +1476,7 @@ class _LoopbackEvaVoiceBridge:
             {"type": "response.completed", "response": resp_obj},
         ]
         chunks: list[bytes] = []
-        for offset, ev in enumerate(events):
+        for offset, ev in enumerate(events if reply_text else events[-1:]):
             ev["sequence_number"] = start_seq + offset
             chunks.append(f"event: {ev['type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8"))
         return b"".join(chunks)
@@ -1567,7 +1533,7 @@ class _LoopbackEvaVoiceBridge:
                         clen = min(2 * 1024 * 1024, max(0, int(self.headers.get("Content-Length") or "0")))
                         raw_body = self.rfile.read(clen) if clen else b"{}"
                         body = json.loads(raw_body.decode("utf-8", errors="replace"))
-                        user_text = bridge._extract_delegation_text(body) if isinstance(body, dict) else ""
+                        user_text, framed = bridge._delegation_request(body) if isinstance(body, dict) else ("", False)
                     except Exception:
                         self.send_response(400)
                         self.send_header("Content-Length", "0")
@@ -1585,20 +1551,22 @@ class _LoopbackEvaVoiceBridge:
                         self.wfile.flush()
                     except OSError:
                         return
-
-                    if not user_text:
+                    from eva.operations.spoken_continuation import DISCONNECTED, Superseded
+                    if isinstance(user_text, Superseded):
+                        reply = ""
+                    elif not user_text:
                         reply = "Sorry, ik verstond je net niet helemaal. Kun je dat nog eens zeggen?"
                     else:
                         out_box: list[str] = []
-                        done_ev = threading.Event()
-
+                        done_ev, closed = threading.Event(), threading.Event()
                         def _run_delegation() -> None:
+                            DISCONNECTED.set(closed)  # This thread handles just one request.
                             token = _CURRENT_CODEX_VOICE_CALL.set(call)
                             try:
                                 call.check_live()
                                 text = bridge._handler_fn(user_text)
                                 call.check_live()
-                                out_box.append(str(text or "").strip() or "Ik heb nog geen resultaat.")
+                                out_box.append("" if isinstance(text, Superseded) else str(text or "").strip() or "Ik heb nog geen resultaat.")
                             except Exception:
                                 out_box.append(
                                     "Ik kan niet bevestigen wat er met de opdracht is gebeurd."
@@ -1613,11 +1581,14 @@ class _LoopbackEvaVoiceBridge:
                                 self.wfile.write(b": keepalive\n\n")
                                 self.wfile.flush()
                             except OSError:
+                                closed.set()
                                 return
                         reply = out_box[0] if out_box else "Ik heb nog geen resultaat."
-
                     try:
-                        self.wfile.write(bridge._build_sse_completion_chunks(reply, req_id, start_seq=1))
+                        # Codex treats an unmarked completion as background context.
+                        # Preserve cancellations, never speak a placeholder for them.
+                        spoken = "Spreek exact uit: " + json.dumps(reply, ensure_ascii=False) if framed and reply else reply
+                        self.wfile.write(bridge._build_sse_completion_chunks(spoken, req_id, start_seq=1))
                         self.wfile.flush()
                     except OSError:
                         return
@@ -1731,9 +1702,10 @@ class RealtimeVoiceHub:
         expired = [
             sid
             for sid, sess in self._codex_sessions.items()
-            if (now - sess.created_at) > self._SESSION_MAX_AGE_SECONDS or sess.proc.poll() is not None
+            if (now - sess.created_at) > self._SESSION_MAX_AGE_SECONDS or (sess.proc is not None and sess.proc.poll() is not None)
         ]
         retired = [self._codex_sessions.pop(sid) for sid in expired]
+        retired.extend(self._orphan_readers())
         for session in retired:
             session.revoke_delegation()
         return retired
@@ -1742,8 +1714,13 @@ class RealtimeVoiceHub:
     def _clean_client_id(raw: Any) -> str:
         return re.sub(r"[^a-zA-Z0-9_.-]+", "", str(raw or "").strip())[:64]
 
+    def _orphan_readers(self) -> list[_CodexWebrtcProcessSession]:
+        return [self._codex_sessions.pop(sid) for sid, session in list(self._codex_sessions.items())
+                if session.reader_for and session.reader_for not in self._codex_sessions]
+
     def _register_codex_session(
-        self, session_id: str, worker: _WarmCodexWorker, *, client_id: str | None = None
+        self, session_id: str, worker: _WarmCodexWorker | None, *, client_id: str | None = None, defer_close: bool = False,
+        media: str = "",
     ) -> None:
         clean_cid = self._clean_client_id(client_id)
         retired: list[_CodexWebrtcProcessSession] = []
@@ -1762,21 +1739,39 @@ class RealtimeVoiceHub:
                         old.revoke_delegation()
                         retired.append(old)
                 # Revoke under the lock before admitting the next session.
-                while len(self._codex_sessions) >= 2:
-                    oldest_sid = min(self._codex_sessions, key=lambda k: self._codex_sessions[k].created_at)
-                    old = self._codex_sessions.pop(oldest_sid)
-                    old.revoke_delegation()
-                    retired.append(old)
+                retired.extend(self._orphan_readers())
+                # Each live input owns at most one primary and one temporary tail reader.
+                parent_id = clean_cid[5:] if clean_cid.startswith(("read_", "tail_")) else ""
+                if media == "render":
+                    parent = self._codex_sessions.get(parent_id)
+                    if parent is None or parent.bridge_lease is None or "core_turns" not in parent.bridge_lease.current().extensions:
+                        raise RuntimeError("De microfoonverbinding is verlopen.")
+                else:
+                    calls = [s for s in self._codex_sessions.values() if not s.reader_for]
+                    if len(calls) >= 2:
+                        old = min(calls, key=lambda s: s.created_at)
+                        self._codex_sessions.pop(old.session_id)
+                        old.revoke_delegation()
+                        retired.append(old)
+                        retired.extend(self._orphan_readers())
+                process = worker.proc if worker else None
+                if worker:
+                    lease = worker.bridge_lease
+                elif self._delegation_bridge and media:
+                    lease = self._delegation_bridge.new_worker()
+                else:
+                    raise RuntimeError("Geen verbinding met Eva Core.")
                 self._codex_sessions[session_id] = _CodexWebrtcProcessSession(
-                    session_id=session_id, proc=worker.proc, temp_dir=worker.temp_dir,
-                    bridge_lease=worker.bridge_lease, client_id=clean_cid,
+                    session_id=session_id, proc=process, temp_dir=worker.temp_dir if worker else None,
+                    bridge_lease=lease, client_id=clean_cid,
                 )
-                if worker.bridge_lease is not None:
+                if media == "render":
+                    self._codex_sessions[session_id].reader_for = parent_id
+                if lease is not None:
                     try:
-                        process = worker.proc
-                        worker.bridge_lease.activate(
-                            session_id, is_worker_alive=lambda: process.poll() is None,
-                            lifetime_seconds=self._SESSION_MAX_AGE_SECONDS,
+                        lease.activate(
+                            session_id, is_worker_alive=lambda: process is None or process.poll() is None,
+                            lifetime_seconds=self._SESSION_MAX_AGE_SECONDS, **({"media_only": True} if media else {}),
                         )
                     except Exception:
                         self._codex_sessions.pop(session_id, None)
@@ -1785,7 +1780,23 @@ class RealtimeVoiceHub:
         finally:
             # Process exit can block; other calls must still be able to stop.
             for session in retired:
-                session.close()
+                if defer_close:
+                    retire(session)
+                else:
+                    session.close()
+
+    def _register_media(self, sid: str, worker: _WarmCodexWorker | None,
+                        client_id: str | None, media: str) -> dict[str, str]:
+        self._register_codex_session(sid, worker, client_id=client_id, defer_close=True, media=media)
+        if media != "input":
+            return {"media": media} if media else {}
+        with self._lock:
+            session = self._codex_sessions.get(sid)
+            if session is None or session.bridge_lease is None:
+                raise RuntimeError("Geen verbinding met Eva Core.")
+            turns = CoreTurns()
+            session.bridge_lease.current().extensions["core_turns"] = turns
+            return {"media": media, "turn_token": turns.token}
 
     def close_all(self) -> None:
         sessions_to_close: list[_CodexWebrtcProcessSession] = []
@@ -1809,6 +1820,7 @@ class RealtimeVoiceHub:
                 sess = self._codex_sessions.pop(session_id, None)
                 if sess is not None:
                     sessions_to_close.append(sess)
+                    sessions_to_close.extend(self._orphan_readers())
             else:
                 sessions_to_close.extend(self._codex_sessions.values())
                 self._codex_sessions.clear()
@@ -1842,6 +1854,7 @@ class RealtimeVoiceHub:
         *,
         codex_lease_path: Path,
         codex_fallback_auth_path: Path | None = None,
+        deadline: float | None = None,
     ) -> _WarmCodexWorker:
         codex_bin = shutil.which("codex") or "/usr/local/bin/codex"
         if not Path(codex_bin).is_file():
@@ -1907,9 +1920,10 @@ class RealtimeVoiceHub:
                 self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)[1] or account_id,
             ),
         )
+        deadline = deadline or time.monotonic() + 20.
         try:
             worker.seq += 1
-            worker.send_obj(
+            send(worker, deadline,
                 {
                     "id": worker.seq,
                     "method": "initialize",
@@ -1919,11 +1933,11 @@ class RealtimeVoiceHub:
                     },
                 }
             )
-            worker.wait_for_rpc_id(worker.seq, timeout_s=20.0)
-            worker.send_obj({"method": "initialized"})
+            worker.wait_for_rpc_id(worker.seq, timeout_s=remaining(deadline))
+            send(worker, deadline, {"method": "initialized"})
 
             worker.seq += 1
-            worker.send_obj(
+            send(worker, deadline,
                 {
                     "id": worker.seq,
                     "method": "account/login/start",
@@ -1934,7 +1948,7 @@ class RealtimeVoiceHub:
                     },
                 }
             )
-            worker.wait_for_rpc_id(worker.seq, timeout_s=20.0)
+            worker.wait_for_rpc_id(worker.seq, timeout_s=remaining(deadline))
 
             thread_params: dict[str, Any] = {
                 "ephemeral": True,
@@ -1943,23 +1957,24 @@ class RealtimeVoiceHub:
                 "sandbox": "read-only",
                 "environments": [],
                 "dynamicTools": [],
+                "baseInstructions": WARM_VOICE_ROLE,
             }
             if self._delegation_bridge is not None:
                 thread_params["model"] = "gpt-6.1-sol"
                 thread_params["modelProvider"] = "eva_voice"
-                thread_params["baseInstructions"] = (
-                    "Eva voert alle redenering en acties uit via de lokale Nederlandse provider. Gebruik geen ingebouwde tools."
+                thread_params["baseInstructions"] += (
+                    " Laat alle redenering en acties via de lokale Nederlandse provider lopen. Gebruik geen ingebouwde tools."
                 )
 
             worker.seq += 1
-            worker.send_obj(
+            send(worker, deadline,
                 {
                     "id": worker.seq,
                     "method": "thread/start",
                     "params": thread_params,
                 }
             )
-            th_res = worker.wait_for_rpc_id(worker.seq, timeout_s=20.0)
+            th_res = worker.wait_for_rpc_id(worker.seq, timeout_s=remaining(deadline))
             thread_id = str((th_res.get("thread") or {}).get("id") or "")
             if not thread_id:
                 raise RuntimeError("Kon geen realtime spraaksessie-thread openen")
@@ -2051,6 +2066,7 @@ class RealtimeVoiceHub:
         codex_fallback_auth_path: Path | None = None,
         noise_reduction: str | None = None,
         client_id: str | None = None,
+        media: str = "",
     ) -> dict[str, Any]:
         """Exchange browser WebRTC SDP offer for remote SDP answer using OpenAI Realtime API or ChatGPT/Codex OAuth."""
         if not offer_sdp or not offer_sdp.lstrip().startswith("v=0") or len(offer_sdp) > 131_072:
@@ -2059,8 +2075,8 @@ class RealtimeVoiceHub:
         target_model = model if model in {"gpt-realtime-2.1", "gpt-realtime-2.1-mini"} else "gpt-realtime-2.1"
         allowed_all_voices = CODEX_V3_SUPPORTED_VOICES | {"marin", "cedar", "coral", "sage", "alloy", "shimmer"}
         safe_voice = voice if voice in allowed_all_voices else "juniper"
-        instructions = build_realtime_eva_instructions(stage_snapshot)
-        tools = build_openai_realtime_tools()
+        instructions = media_instructions(media != "input", _snapshot_language(stage_snapshot).native_name) if media else build_realtime_eva_instructions(stage_snapshot)
+        tools = [] if media or guest_session(stage_snapshot) else build_openai_realtime_tools()
         # Browser getUserMedia already applies WebRTC hardware AEC + NS + AGC; stacking server-side
         # far_field NR on top clips soft laptop speech so utterances get dropped!
         nr_cfg = (
@@ -2073,8 +2089,8 @@ class RealtimeVoiceHub:
             "threshold": 0.46,
             "prefix_padding_ms": 450,
             "silence_duration_ms": 620,
-            "create_response": True,
-            "interrupt_response": True,
+            "create_response": not media,
+            "interrupt_response": not media,
         }
 
         lang_short = _snapshot_language(stage_snapshot).short_code
@@ -2128,9 +2144,11 @@ class RealtimeVoiceHub:
                 voice=safe_voice,
                 instructions=instructions,
             )
+            sid = ("rt_read_" if media == "render" else "rt_oai_") + uuid4().hex
+            fields = self._register_media(sid, None, client_id, media) if media else {}
             return {
                 "ok": True,
-                "session_id": f"rt_oai_{uuid4().hex[:16]}",
+                "session_id": sid, **fields,
                 "transport": "webrtc",
                 "protocol": "openai_realtime",
                 "backend": "openai_realtime_api",
@@ -2146,20 +2164,29 @@ class RealtimeVoiceHub:
         # 2. Zero-extra-key ChatGPT / Codex OAuth WebRTC (`codex app-server` `thread/realtime/start` v3)
         acc_tok, acc_id = self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)
         if acc_tok and acc_id:
-            v3_instructions = build_codex_v3_eva_instructions(stage_snapshot)
+            v3_instructions = instructions if media else build_codex_v3_eva_instructions(stage_snapshot)
             v3_voice = normalize_codex_v3_voice(safe_voice)
-            v3_initial_items = build_codex_v3_dutch_initial_items(stage_snapshot)
-            return self._negotiate_codex_oauth_webrtc(
-                offer_sdp=offer_sdp,
-                requested_model=target_model,
-                voice=v3_voice,
-                instructions=v3_instructions,
-                initial_items=v3_initial_items,
-                session_update_payload=None,
-                codex_lease_path=codex_lease_path,
-                codex_fallback_auth_path=codex_fallback_auth_path,
-                client_id=client_id,
-            )
+            v3_initial_items = [] if media else build_codex_v3_dutch_initial_items(stage_snapshot)
+            if media == "input":
+                lang = _snapshot_language(stage_snapshot)
+                cue = lang.lock_top + " Je bent Eva. Schrijf alles wat je hoort letterlijk uit in de gekozen taal."
+                if stage_snapshot.get("direct_dialogue") is True:
+                    cue = dialogue_cue(lang.native_name, _voice_profile({}))
+                    v3_instructions = cue + " " + _shared_voice_direction()
+                v3_initial_items = [{"role": "developer", "text": cue}]
+            dial = Dial()
+            dial.start_lookup()
+            try:
+                return self._negotiate_codex_oauth_webrtc(
+                    dial=dial, offer_sdp=offer_sdp,
+                    requested_model=target_model, voice=v3_voice, instructions=v3_instructions,
+                    initial_items=v3_initial_items, media=media, session_update_payload=None,
+                    codex_lease_path=codex_lease_path, codex_fallback_auth_path=codex_fallback_auth_path,
+                    client_id=client_id,
+                )
+            except Exception:
+                dial.log()
+                raise
 
         raise RuntimeError(
             "Log eerst in met je ChatGPT-account (Stap 1) of zet een OpenAI API-sleutel in Eva's Kluis voor GPT Realtime 2.1."
@@ -2211,6 +2238,7 @@ class RealtimeVoiceHub:
     def _negotiate_codex_oauth_webrtc(
         self,
         *,
+        dial: Dial | None = None,
         offer_sdp: str,
         requested_model: str,
         voice: str,
@@ -2220,6 +2248,7 @@ class RealtimeVoiceHub:
         codex_lease_path: Path,
         codex_fallback_auth_path: Path | None = None,
         client_id: str | None = None,
+        media: str = "",
     ) -> dict[str, Any]:
         access_token, account_id = self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)
         if not access_token or not account_id:
@@ -2228,12 +2257,13 @@ class RealtimeVoiceHub:
 
         tok_sha = hashlib.sha256(f"{account_id}:{access_token}".encode("utf-8")).hexdigest()[:24]
 
-        t_start = time.monotonic()
+        dial = dial or Dial()
+        t_start = dial.started
         # Claim a pre-warmed standby worker immediately (~0.0s boot!), or wait briefly if one is already mid-boot
         worker: _WarmCodexWorker | None = None
         stale_workers: list[_WarmCodexWorker] = []
         with self._warm_cond:
-            wait_deadline = time.monotonic() + 7.5
+            wait_deadline = t_start + 0.35
             while True:
                 while self._standby_pool:
                     cand = self._standby_pool.pop(0)
@@ -2248,24 +2278,24 @@ class RealtimeVoiceHub:
                     break
                 self._warm_cond.wait(timeout=rem)
         for sw in stale_workers:
-            sw.close()
+            retire(sw)
 
         warm_hit = worker is not None
         if worker is None:
+            remaining(dial.deadline)
             worker = self._spawn_warm_codex_worker(
-                codex_lease_path=codex_lease_path,
+                codex_lease_path=codex_lease_path, deadline=dial.deadline,
                 codex_fallback_auth_path=codex_fallback_auth_path,
             )
-
-        from queue import Empty
 
         thread_id = worker.thread_id
         worker.set_capturing(True)
         v3_voice = normalize_codex_v3_voice(voice)
         use_loopback_delegation = worker.bridge_lease is not None
-        session_id = f"rt_cdx_{secrets.token_hex(16)}"
+        session_id = ("rt_read_" if media == "render" else "rt_cdx_") + secrets.token_hex(16)
 
         try:
+            dial.ready()
             # Try requested model (gpt-realtime-2.1 / gpt-realtime-2.1-mini) first, then ChatGPT's gpt-live-1-codex alias
             model_candidates = [requested_model]
             if "gpt-live-1-codex" not in model_candidates:
@@ -2274,13 +2304,12 @@ class RealtimeVoiceHub:
             answer_sdp = ""
             resolved_model = requested_model
             for cand_model in model_candidates:
-                worker.seq += 1
                 rt_start_params: dict[str, Any] = {
                     "threadId": thread_id,
                     "outputModality": "audio",
                     "version": "v3",
                     "transport": {"type": "webrtc", "sdp": offer_sdp},
-                    "clientManagedHandoffs": not use_loopback_delegation,
+                    "clientManagedHandoffs": bool(media) or not use_loopback_delegation,
                     "delegationAckFiller": False,
                     "codexResponseHandoffMode": "commentary",
                     "model": cand_model,
@@ -2290,55 +2319,21 @@ class RealtimeVoiceHub:
                 }
                 if initial_items:
                     rt_start_params["initialItems"] = initial_items
-                worker.send_obj(
-                    {
-                        "id": worker.seq,
-                        "method": "thread/realtime/start",
-                        "params": rt_start_params,
-                    }
-                )
-                try:
-                    worker.wait_for_rpc_id(worker.seq, timeout_s=8.0)
-                except RuntimeError:
-                    continue
-
-                deadline = time.monotonic() + 10.0
-                got_error = False
-                while time.monotonic() < deadline:
-                    rem = max(0.05, min(1.0, deadline - time.monotonic()))
-                    try:
-                        ev = worker.inbox.get(timeout=rem)
-                    except Empty:
-                        if worker.proc.poll() is not None:
-                            got_error = True
-                            break
-                        continue
-                    if ev is None:
-                        got_error = True
-                        break
-                    method = ev.get("method")
-                    params = ev.get("params") or {}
-                    if params.get("threadId") != thread_id:
-                        continue
-                    if method in {"thread/realtime/error", "thread/realtime/closed"}:
-                        got_error = True
-                        break
-                    if method == "thread/realtime/sdp" and isinstance(params.get("sdp"), str):
-                        answer_sdp = params["sdp"]
-                        resolved_model = cand_model
-                        break
-                if answer_sdp and not got_error:
+                answer_sdp = dial.answer(worker, rt_start_params)
+                if answer_sdp:
+                    resolved_model = cand_model
                     break
 
             if not answer_sdp:
                 raise RuntimeError(
-                    "ChatGPT Live WebRTC gaf geen SDP-antwoord. Zet eventueel in Koppelingen & Kluis een directe OpenAI of Gemini Live sleutel."
+                    "ChatGPT Live gaf geen verbindingsantwoord. Probeer het opnieuw zodra de verbinding terug is."
                 )
 
-            # Switch back to drain-only mode (worker's _reader_loop keeps answering auth refresh during the call!)
+            dial.phase = "admission"
+            remaining(dial.deadline)
             worker.set_capturing(False)
 
-            self._register_codex_session(session_id, worker, client_id=client_id)
+            media_fields = self._register_media(session_id, worker, client_id, media)
 
             # Replenish at most 1 warm standby worker AFTER SDP answer is ready (avoids CPU contention during handshake)
             self.warm_standby_async(
@@ -2347,6 +2342,7 @@ class RealtimeVoiceHub:
                 target_count=self._ACTIVE_STANDBY_TARGET,
             )
 
+            remaining(dial.deadline)
             elapsed_ms = int((time.monotonic() - t_start) * 1000)
             print(
                 f"Eva realtime codex_v3 started model={resolved_model} voice={v3_voice} "
@@ -2356,7 +2352,7 @@ class RealtimeVoiceHub:
             )
             return {
                 "ok": True,
-                "session_id": session_id,
+                "session_id": session_id, **media_fields,
                 "transport": "webrtc",
                 "protocol": "codex_v3",
                 "backend": "chatgpt_codex_webrtc",
@@ -2367,6 +2363,10 @@ class RealtimeVoiceHub:
                 "session_update": session_update_payload,
             }
         except Exception:
+            with self._lock:
+                failed = self._codex_sessions.pop(session_id, None)
+                if failed is not None:
+                    failed.revoke_delegation()
             worker.close()
             raise
 
@@ -2402,7 +2402,7 @@ async def run_gemini_live_bridge(
 
     safe_voice = voice if voice in {"Aoede", "Kore", "Leda", "Puck", "Charon", "Fenrir"} else "Aoede"
     instructions = build_realtime_eva_instructions(stage_snapshot)
-    tools = build_gemini_live_tools()
+    tools = [] if guest_session(stage_snapshot) else build_gemini_live_tools()
 
     model_candidates = [
         f"models/{requested_model}" if not requested_model.startswith("models/") else requested_model,
@@ -2565,7 +2565,7 @@ async def run_gemini_live_bridge(
                         await browser_ws.send_json({"type": "turn_complete"})
 
                 tool_call = ev.get("toolCall")
-                if isinstance(tool_call, dict):
+                if tools and isinstance(tool_call, dict):
                     fn_responses = []
                     for fc in tool_call.get("functionCalls") or []:
                         if not isinstance(fc, dict):
@@ -2640,7 +2640,6 @@ __all__ = [
     "build_openai_realtime_tools",
     "build_realtime_eva_instructions",
     "clean_spoken_dutch",
-    "pick_dutch_filler_phrase",
     "run_gemini_live_bridge",
     "synthesize_neural_dutch_mp3",
 ]

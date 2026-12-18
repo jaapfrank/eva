@@ -89,6 +89,29 @@ def _read_overlay_doc(path: Path) -> dict[str, Any] | None:
     return doc
 
 
+def note_rendered(runtime_root: Path, key: str, event: str) -> None:
+    path = _overlay_state_path(runtime_root).with_name("wall-frame.json")
+    _atomic_write_private_json(path, {"overlay_id": key, "event": event})
+
+
+def wait_for_frame(runtime_root: Path, key: str, seconds: float = 2.0) -> str | None:
+    path = _overlay_state_path(runtime_root).with_name("wall-frame.json")
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        reply = _read_overlay_doc(path) or {}
+        if reply.get("overlay_id") == key and reply.get("event") in ("direct-video", "relay-image"):
+            return str(reply["event"])
+        time.sleep(0.08)
+    return None
+
+
+def camera_result(root: Path, ov: dict[str, Any]) -> dict[str, Any]:
+    frame = wait_for_frame(root, ov["overlay_id"])
+    return {"ok": True, "overlay": ov, "frame_confirmed": bool(frame),
+            "message_nl": ("Het scherm heeft camerabeeld ontvangen." if frame else
+                           "De camera is aangevraagd. Het scherm heeft nog geen beeld bevestigd.")}
+
+
 def show_wall_overlay(
     runtime_root: Path,
     *,

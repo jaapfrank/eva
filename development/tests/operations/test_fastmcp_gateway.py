@@ -90,6 +90,16 @@ def test_personal_source_is_direct_and_never_touches_other_sources(tmp_path, mon
     assert calls == [("private_mail", "inbox_summary", {"limit": 1})]
     assert not hub.task_ledger_file.exists()
 
+    def latest(sid, cfg, op, params):
+        assert sid == "private_mail" and op == "read_latest"
+        return {"ok": True, "folder": params["folder"], "body_text": "private fixture"}
+
+    monkeypatch.setattr(hub, "_exec_email", latest)
+    for folder, kind in (("sent", "latest_sent_email"), ("inbox", "latest_received_email")):
+        result = read(kind)
+        assert result["folder"] == folder and result["body_text"] == "private fixture"
+        assert not hub.task_ledger_file.exists()
+    monkeypatch.setattr(hub, "_exec_email", fixture_mail)
     assert read("calendar")["events"] == [{"summary": "First"}]
     assert calls[-1] == ("work_calendar", "upcoming", {"days": 14})
     _source(hub, "other_mail", "email")
@@ -98,6 +108,7 @@ def test_personal_source_is_direct_and_never_touches_other_sources(tmp_path, mon
         {"service_id": "other_mail", "title": "other_mail"},
         {"service_id": "private_mail", "title": "private_mail"},
     ]}
+    assert read("latest_sent_email")["status"] == "choose_source"
     assert read("email", "work_calendar")["status"] == "source_not_configured"
     assert read("email", "personal_mail", operation="send_email")["status"] == "invalid_source_request"
     assert not calls

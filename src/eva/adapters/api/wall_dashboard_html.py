@@ -10,13 +10,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from eva.adapters.api.wall_light_rooms import WALL_LIGHT_ROOMS_JS
+
 WALL_DASHBOARD_HTML = """<!doctype html>
 <html lang="nl">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>Eva · Gezins-Hoofdscherm</title>
-<script src="/internal/v1/appliance/static/eva-voice.js"></script><script src="/internal/v1/appliance/static/eva-wall-overlay.js" defer></script>
+<script src="/internal/v1/appliance/static/eva-voice.js"></script><script src="/internal/v1/appliance/static/eva-wall-view.js"></script><script src="/internal/v1/appliance/static/eva-wall-overlay.js" defer></script>
 <style>
   :root {
     --bg: #070c18;
@@ -857,20 +859,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   const activeBoardQuery = new URLSearchParams(window.location.search).get('bord') || '';
   let snapshot = null, draftConfig = null, selectedMemberFilter = 'all', localTimers = [], lastActivityMs = Date.now(), wakeEnabled = true;
   const isEmbeddedWall = new URLSearchParams(window.location.search).get('embedded') === '1';
-  let wakeCtx = null, wakeStream = null, wakeNodes = null, wakeSr = null, wallWebSpeechHealthy = false, wakeStarting = false, wakeChecking = false, wakePending = null, wakeTriggerLock = false;
+  let wallSuspended = false, wakeCtx = null, wakeStream = null, wakeNodes = null, wakeSr = null, wallWebSpeechHealthy = false, wakeStarting = false, wakeGeneration = 0, wakeTriggerLock = false;
   let evaBusy = false, evaSpeaking = false, currentSpeechAudio = null, wallLiveSession = null, wallLiveOpening = false, wallLiveLastActivityMs = 0;
   let dismissedPendingVaultAt = '', activePendingVaultKey = '';
-  let wallLiveIdleTimer = null;
-  const WALL_LIVE_IDLE_MS = 30000;
+  let wallLiveIdleTimer = null, calendarFrom = '';
   const WALL_LIVE_INITIAL_LISTEN_MS = 20000;
-  const WALL_LIVE_THINKING_MAX_MS = 32000;
   let captureMode = 'wake'; // 'wake' | 'command'
-  let cmdChunks = [];
-  let cmdSamples = 0;
-  let cmdHeardSpeech = false;
-  let cmdSilenceFrames = 0;
-  let cmdOpenedAtMs = 0;
-  let cmdDeadlineMs = 0;
   let replyHideTimer = null;
   let initialServerBootId = null, autoReloadScheduled = false, proactivePrimed = false;
   const seenProactiveIds = new Set();
@@ -895,7 +889,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (ss && ss.classList.contains('open')) {
       ss.classList.remove('open');
     }
-    if (wallLiveSession || isEmbeddedWall) return;
+    if (wallLiveSession || isEmbeddedWall || window.evaNativeMic) return;
     if (wakeCtx && wakeCtx.state === 'suspended') {
       wakeCtx.resume().catch(() => {});
     } else if (wakeEnabled && !wakeCtx && !wakeStarting) {
@@ -912,7 +906,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     $('ss-clock').textContent = hhmm;
     $('ss-date').textContent = dateLong;
     const mins = snapshot?.config?.screensaver_after_minutes || 0;
-    if (mins > 0 && !evaBusy && captureMode !== 'command' && !$('drawer-backdrop').classList.contains('open')) {
+    if (mins > 0 && !wallLiveOpening && !wallLiveSession && !evaSpeaking && !evaBusy && captureMode !== 'command' && !$('drawer-backdrop').classList.contains('open')) {
       if (Date.now() - lastActivityMs > mins * 60000) {
         $('screensaver').classList.add('open');
       }
@@ -1063,23 +1057,40 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       await waitForEvaOnlineAndReload(line);
     }
   }
-  let passiveSnapshotPending = false;
+  function wallCanReload() {
+    return !evaBusy && !evaSpeaking && !wallLiveOpening && !wallLiveSession && !wakeTriggerLock
+      && captureMode !== 'command' && !$('drawer-backdrop').classList.contains('open')
+      && !$('eva-quick-input').value.trim();
+  }
+
+  let passiveSnapshotPending = false, snapshotRequest = 0, lastApplied = 0;
   async function fetchSnapshot(silent = false, passive = false) {
     if (passive && passiveSnapshotPending) return;
     if (passive) passiveSnapshotPending = true;
     try {
-      const snapQs = activeBoardQuery ? `?bord=${encodeURIComponent(activeBoardQuery)}` : '';
-      const res = await fetch('/internal/v1/appliance/wall-dashboard/snapshot' + snapQs, { credentials: 'same-origin' });
+      const request = ++snapshotRequest;
+      const from = calendarFrom, query = new URLSearchParams(), revision = window.evaWallViews?.revision();
+      if (activeBoardQuery) query.set('bord', activeBoardQuery);
+      if (from) query.set('from', from);
+      const snapQs = query.toString() ? '?' + query : '';
+      const res = await fetch('/internal/v1/appliance/wall-dashboard/snapshot' + snapQs, { credentials: 'same-origin', headers: window.evaNativeMic?.wakeHeaders() || wakeNodes?.wakeHeaders?.() });
       if (res.status === 401) {
         location.replace('/pair?kiosk=1');
         return;
       }
       if (!res.ok) return;
       const data = await res.json();
+      if (from !== calendarFrom || request < lastApplied) return;
+      lastApplied = request;
       if (data.server_boot_id) {
         if (!initialServerBootId) initialServerBootId = data.server_boot_id;
-        else if (data.server_boot_id !== initialServerBootId && !autoReloadScheduled && !evaBusy && !wallLiveSession && captureMode !== 'command' && !$('drawer-backdrop').classList.contains('open')) {
-          autoReloadScheduled = true; showEvaReply('Eva is bijgewerkt — wandscherm ververst automatisch…'); setTimeout(reloadWallScreen, 2000);
+        else if (data.server_boot_id !== initialServerBootId && !autoReloadScheduled && wallCanReload()) {
+          autoReloadScheduled = true;
+          showEvaReply('Eva is bijgewerkt — wandscherm ververst automatisch…');
+          setTimeout(() => {
+            if (wallCanReload()) reloadWallScreen();
+            else autoReloadScheduled = false;
+          }, 2000);
         }
       }
       const pAlerts = Array.isArray(data.proactive_alerts) ? data.proactive_alerts : [];
@@ -1092,6 +1103,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         seenProactiveIds.add(a.id); if (a.tier == null || a.tier >= 3 || a.kind === 'doorbell_alert') { showEvaReply(a.text); touchActivity(); }
         if (!evaBusy && !evaSpeaking && !wallLiveSession && !a.wait_until_greeted && (a.tier == null || a.tier >= 3)) speakShortReply(a.text).catch(() => {});
       }
+      window.evaWallPrivate = !!data.guest_mode; if (window.evaWallPrivate) window.evaCloseDocument?.();
+      window.evaWallViews?.observe(activeBoardQuery || data.active_board || 'gezin', data.guest_mode, revision);
       snapshot = data;
       renderAll();
       renderLiveWorkPanel(); if (typeof renderCalmProactiveCards === 'function') renderCalmProactiveCards();
@@ -1106,10 +1119,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     const modal = $('vault-modal');
     if (!pend || !pend.service_id) { activePendingVaultKey = ''; modal.classList.remove('open'); return; }
     const fNames = (pend.flow_fields || []).map((f) => f.name).join(',');
-    const pKey = `${pend.service_id}:${pend.requested_at || ''}:${pend.ha_flow_id || ''}:${pend.button_only ? '1' : '0'}:${fNames}:${pend.instructions_nl || ''}`;
+    const pKey = `${pend.service_id}:${pend.request_id || pend.requested_at || ''}:${pend.ha_flow_id || ''}:${pend.button_only ? '1' : '0'}:${fNames}:${pend.instructions_nl || ''}`;
     if (dismissedPendingVaultAt === pKey) return;
     if (activePendingVaultKey === pKey && modal.classList.contains('open')) return;
-    activePendingVaultKey = pKey;
+    activePendingVaultKey = pKey; modal.dataset.request = pend.request_id || '';
     $('vlt-modal-title').textContent = `🔐 ${pend.title || pend.service_id}`;
     $('vlt-modal-instr').textContent = pend.instructions_nl || 'Vul de gegevens veilig versleuteld in (buiten het taalmodel om).';
     $('vlt-modal-msg').textContent = '';
@@ -1216,68 +1229,58 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     return `${y}-${m}-${d}`;
   }
 
+  function refreshCalendar() {
+    const item = snapshot.config.widgets.find(w => w.type === 'calendar' && w.enabled);
+    if (item) document.querySelector('[data-widget-type="calendar"]')?.replaceWith(renderWidget(item));
+  }
   function renderCalendarWidget(card, wItem, icon) {
     const cfg = snapshot.config || {};
-    const view = cfg.calendar_view || 'week';
-    const members = cfg.members || [];
-    const allEvents = snapshot.events || [];
-    const filteredEvents = selectedMemberFilter === 'all'
-      ? allEvents
-      : allEvents.filter((e) => e.member_id === selectedMemberFilter);
-
-    const head = document.createElement('div');
-    head.className = 'widget-head';
+    const board = activeBoardQuery || snapshot.active_board || 'gezin', views = window.evaWallViews;
+    const local = views?.current(board), view = local?.view || cfg.calendar_view || 'week';
+    const members = cfg.members || [], allEvents = snapshot.events || [];
+    const filteredEvents = selectedMemberFilter === 'all' ? allEvents : allEvents.filter(e => e.member_id === selectedMemberFilter);
+    const head = document.createElement('div'), controls = document.createElement('div');
+    head.className = 'widget-head'; controls.className = 'pill-row';
     head.innerHTML = `<div class="widget-title">${icon} ${escapeHtml(wItem.title)}</div>`;
-
-    const controls = document.createElement('div');
-    controls.className = 'pill-row';
-    [
-      { id: 'day', label: 'Dag' },
-      { id: '3day', label: '3 Dagen' },
-      { id: 'week', label: 'Week' },
-      { id: 'agenda', label: 'Lijst' }
-    ].forEach((v) => {
+    for (const [id,label] of Object.entries({day:'Dag','3day':'3 Dagen',week:'Week',agenda:'Lijst'})) {
       const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'chip' + (view === v.id ? ' active' : '');
-      b.textContent = v.label;
-      b.onclick = () => savePartialConfig({ calendar_view: v.id });
+      b.type = 'button'; b.className = 'chip' + (view === id ? ' active' : '');
+      b.textContent = label;
+      b.onclick = () => views ? views.choose(board, id, refreshCalendar) : savePartialConfig({calendar_view:id});
       controls.appendChild(b);
-    });
-
+    }
+    if (local?.unsaved) views.hint(controls);
     const addBtn = document.createElement('button');
-    addBtn.type = 'button';
-    addBtn.className = 'btn btn-primary btn-sm';
-    addBtn.textContent = '+ Afspraak';
-    addBtn.onclick = openEventModal;
-    controls.appendChild(addBtn);
-    head.appendChild(controls);
-    card.appendChild(head);
+    addBtn.type = 'button'; addBtn.className = 'btn btn-primary btn-sm';
+    addBtn.textContent = '+ Afspraak'; addBtn.onclick = openEventModal;
+    controls.appendChild(addBtn); head.appendChild(controls); card.appendChild(head);
 
     // Member color filter row (Skylight style)
     const memberRow = document.createElement('div');
     memberRow.className = 'pill-row';
     const allChip = document.createElement('button');
-    allChip.type = 'button';
+    allChip.type = 'button'; allChip.textContent = 'Alle';
     allChip.className = 'chip' + (selectedMemberFilter === 'all' ? ' active' : '');
-    allChip.textContent = 'Alle';
-    allChip.onclick = () => { selectedMemberFilter = 'all'; renderAll(); };
+    allChip.onclick = () => { selectedMemberFilter = 'all'; refreshCalendar(); };
     memberRow.appendChild(allChip);
-
     members.forEach((m) => {
       const c = document.createElement('button');
-      c.type = 'button';
-      c.className = 'chip' + (selectedMemberFilter === m.id ? ' active' : '');
+      c.type = 'button'; c.className = 'chip' + (selectedMemberFilter === m.id ? ' active' : '');
       c.innerHTML = `<span class="dot" style="background:${escapeHtml(m.color)}"></span>${escapeHtml(m.name)}`;
-      c.onclick = () => { selectedMemberFilter = m.id; renderAll(); };
+      c.onclick = () => { selectedMemberFilter = m.id; refreshCalendar(); };
       memberRow.appendChild(c);
     });
-    card.appendChild(memberRow);
+    const choose = document.createElement('input'), reset = document.createElement('button');
+    choose.type = 'date'; choose.className = reset.className = 'chip'; choose.setAttribute('aria-label','Ga naar datum');
+    choose.value = snapshot.calendar_from || snapshot.today;
+    choose.onchange = () => { calendarFrom = choose.value; fetchSnapshot(); };
+    reset.textContent = 'Vandaag'; reset.onclick = () => { calendarFrom = ''; fetchSnapshot(); };
+    memberRow.append(choose,reset); card.appendChild(memberRow);
 
     if (view === 'agenda') {
       const list = document.createElement('div');
       list.className = 'check-list';
-      const upcoming = filteredEvents.slice(0, 14);
+      const upcoming = filteredEvents.filter(e => e.date >= choose.value || e.end_exclusive > choose.value);
       if (!upcoming.length) {
         list.innerHTML = '<div class="cal-empty">Nog geen afspraken voor de komende dagen. Tik op "+ Afspraak" of vraag het aan Eva!</div>';
       } else {
@@ -1290,9 +1293,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     const numDays = view === 'day' ? 1 : (view === '3day' ? 3 : 7);
     const grid = document.createElement('div');
     grid.className = `cal-grid days-${numDays}`;
-    const todayDt = new Date();
-    todayDt.setHours(12, 0, 0, 0);
-    const todayIso = formatIsoDate(todayDt);
+    const todayDt = new Date(choose.value + 'T12:00:00'), todayIso = snapshot.today;
 
     for (let i = 0; i < numDays; i++) {
       const d = new Date(todayDt.getTime() + i * 86400000);
@@ -1301,7 +1302,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       col.className = 'cal-day' + (iso === todayIso ? ' today' : '');
       const dow = d.toLocaleDateString('nl-NL', { weekday: 'short' });
       col.innerHTML = `<div class="cal-day-head"><span class="cal-dow">${escapeHtml(dow)}</span><span class="cal-num">${d.getDate()}</span></div>`;
-      const dayEvents = filteredEvents.filter((e) => e.date === iso);
+      const dayEvents = filteredEvents.filter((e) => e.date === iso || (e.date < iso && iso < e.end_exclusive));
       if (!dayEvents.length) {
         const empty = document.createElement('div');
         empty.className = 'cal-empty';
@@ -1319,9 +1320,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     const el = document.createElement('div');
     el.className = 'cal-event';
     el.style.borderLeftColor = ev.color || '#38BDF8';
-    const timeStr = ev.all_day ? 'Hele dag' : [ev.start_time, ev.end_time].filter(Boolean).join('–');
-    const metaParts = [];
-    if (showDate) metaParts.push(ev.date);
+    const timeStr = ev.all_day ? 'Hele dag' : [ev.start_time, ev.end_time].filter(Boolean).join('–'), metaParts = [];
+    if (showDate) metaParts.push(window.evaCalendarSpan(ev));
     if (timeStr) metaParts.push(timeStr);
     if (ev.member_name) metaParts.push(ev.member_name);
     el.innerHTML = `<div class="cal-event-title">${escapeHtml(ev.title)}</div><div class="cal-event-meta">${escapeHtml(metaParts.join(' · '))}</div>`;
@@ -1369,30 +1369,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
-  function renderNotesWidget(card, wItem, icon) {
-    const pinned = snapshot.family_board?.pinned_note || {};
-    const text = pinned.text || 'Tik om een gezinsnotitie neer te zetten of vraag het aan Eva.';
-    card.innerHTML = `<div class="widget-head"><div class="widget-title">${icon} ${escapeHtml(wItem.title)}</div></div>`;
-    const box = document.createElement('div');
-    box.className = 'note-box';
-    box.textContent = text;
-    card.appendChild(box);
-
-    const form = document.createElement('form');
-    form.className = 'inline-form';
-    form.innerHTML = `<input class="input" placeholder="Nieuwe notitie…" /><button class="btn btn-sm" type="submit">Bewaar</button>`;
-    form.onsubmit = async (e) => {
-      e.preventDefault();
-      const inp = form.querySelector('input');
-      const val = (inp.value || '').trim();
-      if (!val) return;
-      inp.value = '';
-      await mutateFamilyBoard({ kind: 'note', text: val, for_whom: 'Gezin' });
-    };
-    card.appendChild(form);
-  }
-
-  /* EVA_WALL_FAMILY_BOARD */
+/* EVA_WALL_FAMILY_BOARD */
 
   function renderTasksWidget(card, wItem, icon) {
     const items = snapshot.family_board?.focus_items || [];
@@ -1520,46 +1497,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (list) renderTimersListInto(list);
   }
 
-  function renderHomeStatusWidget(card, wItem, icon) {
-    const ha = snapshot.home_assistant || {};
-    const controls = ha.controls || [];
-    card.innerHTML = `<div class="widget-head"><div class="widget-title">${icon} ${escapeHtml(wItem.title)}</div></div>`;
-    if (!ha.connected) {
-      const empty = document.createElement('div');
-      empty.className = 'cal-empty';
-      empty.textContent = 'Home Assistant is nog niet gekoppeld — zodra gekoppeld verschijnen je lampen en schakelaars hier.';
-      card.appendChild(empty);
-      return;
-    }
-    const grid = document.createElement('div');
-    grid.className = 'ha-grid';
-    controls.forEach((c) => {
-      const isOn = String(c.state || '').toLowerCase() === 'on';
-      const tile = document.createElement('button');
-      tile.type = 'button';
-      tile.className = 'ha-tile' + (isOn ? ' is-on' : '');
-      tile.innerHTML = `<span class="ha-tile-name">${isOn ? '💡' : '○'} ${escapeHtml(c.label)}</span><span class="ha-tile-state">${isOn ? 'Aan' : (c.domain === 'scene' ? 'Scène' : 'Uit')}</span>`;
-      tile.onclick = async () => {
-        tile.disabled = true;
-        try {
-          const res = await fetch('/internal/v1/appliance/wall-dashboard/ha-toggle', {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ entity_id: c.entity_id, board: activeBoardQuery || (snapshot && snapshot.active_board) || 'gezin' })
-          });
-          if (res.ok) {
-            const d = await res.json();
-            if (d.snapshot) { snapshot = d.snapshot; renderAll(); }
-          }
-        } finally {
-          tile.disabled = false;
-        }
-      };
-      grid.appendChild(tile);
-    });
-    card.appendChild(grid);
-  }
+  /* EVA_WALL_LIGHT_ROOMS */
 
   function renderMusicWidget(card, wItem, icon) {
     const mps = snapshot.home_assistant?.media_players || [];
@@ -1572,7 +1510,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       const eq = playing ? `<span class="eq-bars"><i></i><i></i><i></i><i></i></span>` : '';
       const sub = [mp.artist, mp.album, mp.label].filter(Boolean).join(' · ');
       row.innerHTML = `${art}<div style="flex:1;min-width:0;"><div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${eq}${escapeHtml(mp.title)}</div><div class="check-meta" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(sub)}</div></div><div class="pill-row"><button type="button" class="btn btn-sm" data-act="previous">⏮</button><button type="button" class="btn btn-primary btn-sm" data-act="play_pause">${playing ? '⏸' : '▶'}</button><button type="button" class="btn btn-sm" data-act="next">⏭</button></div>`;
-      row.querySelectorAll('button[data-act]').forEach((b) => { b.onclick = async () => { b.disabled = true; try { const r = await fetch('/internal/v1/appliance/wall-dashboard/media-control', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ entity_id: mp.entity_id, action: b.dataset.act, board: activeBoardQuery || snapshot?.active_board || 'gezin' }) }); if (r.ok) { const d = await r.json(); if (d.snapshot) { snapshot = d.snapshot; renderAll(); } } } finally { b.disabled = false; } }; });
+      row.querySelectorAll('button[data-act]').forEach((b) => { b.onclick = async () => { b.disabled = true; try { const r = await fetch('/internal/v1/appliance/wall-dashboard/media-control', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ entity_id: mp.entity_id, action: b.dataset.act, board: activeBoardQuery || snapshot?.active_board || 'gezin' }) }); if (r.ok) await fetchSnapshot(); } finally { b.disabled = false; } }; });
       card.appendChild(row);
     });
   }
@@ -1580,19 +1518,20 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   async function savePartialConfig(patch) {
     const board = activeBoardQuery || (snapshot && snapshot.active_board) || 'gezin';
     const res = await fetch('/internal/v1/appliance/wall-dashboard/config', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ board }, patch)) });
-    if (res.ok) { const d = await res.json(); if (d.snapshot) { snapshot = d.snapshot; renderAll(); } }
+    if (res.ok) return fetchSnapshot();
   }
 
   async function mutateEvent(payload) {
     const board = activeBoardQuery || (snapshot && snapshot.active_board) || 'gezin';
     const res = await fetch('/internal/v1/appliance/wall-dashboard/events', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ board }, payload)) });
-    if (res.ok) { const d = await res.json(); if (d.snapshot) { snapshot = d.snapshot; renderAll(); } }
+    if (res.ok) return fetchSnapshot();
   }
 
   /* Customizer Drawer */
   function openDrawer() {
     if (!snapshot) return;
     draftConfig = JSON.parse(JSON.stringify(snapshot.config));
+    delete draftConfig.calendar_view;
     $('cfg-title').value = draftConfig.title || 'Gezinsbord';
     $('cfg-default-kiosk').checked = !!draftConfig.wall_as_default_kiosk;
     $('cfg-screensaver').value = String(draftConfig.screensaver_after_minutes || 0);
@@ -1716,10 +1655,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     });
   }
 
-  /* Event Modal */
   function openEventModal() {
     $('evt-title').value = '';
-    $('evt-date').value = snapshot?.today || formatIsoDate(new Date());
+    $('evt-date').value = snapshot?.calendar_from || snapshot?.today || formatIsoDate(new Date());
     $('evt-start').value = '';
     $('evt-end').value = '';
     $('evt-note').value = '';
@@ -1734,7 +1672,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     $('event-modal').classList.add('open');
   }
 
-  /* Always-on "Hey Eva" Wake-Word & Voice Turn */
   function showEvaReply(text) {
     const banner = $('eva-reply-banner');
     $('eva-reply-text').textContent = text;
@@ -1773,8 +1710,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     return String(text || '')
       .replace(/[*_`#]+/g, '')
       .replace(/\\s+/g, ' ')
-      .trim()
-      .slice(0, 700);
+      .trim();
   }
 
   function fetchSpeechBlob(cleanText) {
@@ -1798,7 +1734,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           if (currentSpeechAudio === audio) currentSpeechAudio = null;
           resolve();
         };
-        audio.onended = done;
+        audio.onpause = audio.onended = done;
         audio.onerror = done;
         audio.play().catch(done);
       });
@@ -1819,7 +1755,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   async function speakShortReply(text) {
-    const clean = sanitizeSpeechClause(text);
+    const clean = sanitizeSpeechClause(text).slice(0, 700);
     if (!clean) return;
     if (currentSpeechAudio) { try { currentSpeechAudio.pause(); } catch (_e) {} currentSpeechAudio = null; }
     evaSpeaking = true;
@@ -1831,80 +1767,76 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
+  async function enqueueClauseSpeech(reply) {
+    let speech = sanitizeSpeechClause(reply);
+    if (speech) {
+      evaSpeaking = true;
+      while (speech && evaSpeaking) {
+        let cut = speech.length;
+        if (cut > 1300) {
+          cut = speech.lastIndexOf(' ', 1300);
+          if (cut < 1) cut = /[\\uD800-\\uDBFF]/.test(speech[1299]) ? 1299 : 1300;
+        }
+        const part = speech.slice(0, cut);
+        speech = speech.slice(cut).trimStart();
+        try {
+          const audio = await fetchSpeechBlob(part);
+          if (evaSpeaking) await playSpeechBlob(audio, part);
+        } catch (_audio) { break; }
+      }
+    }
+  }
+
   async function sendEvaTextTurn(messageText) {
     const clean = String(messageText || '').trim();
-    if (!clean || evaBusy) return;
+    if (!clean) return;
+    if (evaBusy) {
+      const field = $('eva-quick-input');
+      if (!field.value.trim()) field.value = clean;
+      showEvaReply('Je bericht staat nog in het invoervak. Verstuur het zodra ik klaar ben.');
+      return;
+    }
     touchActivity();
     evaBusy = true;
     $('eva-orb-btn').classList.add('active');
-    $('eva-voice-status').textContent = 'Eva luistert & werkt bij…';
+    $('eva-voice-status').textContent = 'Eva denkt even na…';
     if (currentSpeechAudio) { try { currentSpeechAudio.pause(); } catch (_e) {} currentSpeechAudio = null; }
-    let spokenClauses = 0;
-    let playbackChain = Promise.resolve();
-    const enqueueClauseSpeech = (clauseText) => {
-      const cleanClause = sanitizeSpeechClause(clauseText);
-      if (!cleanClause) return;
-      spokenClauses += 1;
-      // Prefetch neural MP3 immediately while previous sentence or LLM stream is still running!
-      const blobPromise = fetchSpeechBlob(cleanClause);
-      playbackChain = playbackChain.then(async () => {
-        evaSpeaking = true;
-        try {
-          const blob = await blobPromise;
-          await playSpeechBlob(blob, cleanClause);
-        } catch (_e) {}
-      });
-    };
+    let final = null;
     try {
       const res = await fetch('/internal/v1/appliance/living/turn-stream', {
-        method: 'POST',
-        credentials: 'same-origin',
+        method: 'POST', credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: clean, channel: '🖥️ Wandscherm', client_id: wallClientId })
       });
-      if (!res.ok) {
-        showEvaReply('Eva kon dit nu niet verwerken (' + res.status + ').');
-        return;
-      }
-      const reader = res.body && res.body.getReader ? res.body.getReader() : null;
-      let fullReply = '';
-      if (reader) {
-        const dec = new TextDecoder();
-        let buf = '';
-        while (true) {
+      if (!res.ok || !res.body) throw new Error('No response');
+      const reader = res.body.getReader(), dec = new TextDecoder();
+      let buf = '';
+      try {
+        while (!final) {
           const { value, done } = await reader.read();
-          if (done) break;
-          buf += dec.decode(value, { stream: true });
+          buf += dec.decode(value, {stream: !done});
           const lines = buf.split('\\n');
-          buf = lines.pop() || '';
+          buf = done ? '' : lines.pop() || '';
           for (const line of lines) {
             if (!line.trim()) continue;
-            try {
-              const ev = JSON.parse(line);
-              if (ev.type === 'delta' && ev.text) {
-                fullReply += ev.text;
-                showEvaReply(fullReply);
-              } else if (ev.type === 'speech_clause' && ev.text) {
-                enqueueClauseSpeech(ev.text);
-              } else if (ev.type === 'final' && (ev.reply || ev.reply_text)) {
-                fullReply = ev.reply || ev.reply_text;
-                showEvaReply(fullReply);
-                if (ev.navigate_url && String(ev.navigate_url).startsWith('/') && !String(ev.navigate_url).startsWith('//')) {
-                  setTimeout(() => { location.assign(String(ev.navigate_url)); }, 1100);
-                }
-              }
-            } catch (_e) {}
+            const ev = JSON.parse(line);
+            if (ev.type === 'speech_clause') continue; // Only the terminal reply authorises playback.
+            if (ev.type === 'error') throw new Error('Unconfirmed');
+            if (ev.type === 'final') { final = ev; break; }
           }
+          if (done) break;
         }
+      } finally { reader.cancel?.().catch(() => {}); }
+      const reply = String(final?.reply_text || final?.reply || '').trim();
+      if (!reply || final.ok === false) throw new Error('Unconfirmed');
+      showEvaReply(reply);
+      if (final.navigate_url && String(final.navigate_url).startsWith('/') && !String(final.navigate_url).startsWith('//')) {
+        setTimeout(() => { location.assign(String(final.navigate_url)); }, 1100);
       }
-      if (fullReply && spokenClauses === 0) {
-        enqueueClauseSpeech(fullReply);
-      }
-      await playbackChain;
-      evaSpeaking = false;
-      await fetchSnapshot(true);
+      fetchSnapshot(true).catch(() => {});
+      await enqueueClauseSpeech(reply);
     } catch (_err) {
-      showEvaReply('Verbinding met Eva viel even weg.');
+      showEvaReply('Ik heb geen bevestigd antwoord. Ik heb je bericht niet opnieuw verstuurd.');
     } finally {
       evaSpeaking = false;
       evaBusy = false;
@@ -1914,10 +1846,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   function noteWallSpokenTurnActivity() {
+    const id = wallLiveSession?.sessionId;
+    if (wallLiveSession) Object.assign(wallLiveSession, {voiceSampleSent:false, voiceHasWords:false, voiceFragment:''});
+    wallLiveSession?.speakerMon?.finishTurn?.();
     fetch('/internal/v1/appliance/living/memory-sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: '{}'
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...(id ? {'X-Eva-End-Speaker-Turn':id} : {}) }, body: '{}'
     }).catch(() => {});
   }
 
@@ -1929,29 +1862,31 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   function stopWallLiveCall(statusText, opts) {
     if (wallLiveIdleTimer) { clearInterval(wallLiveIdleTimer); wallLiveIdleTimer = null; }
     const sess = wallLiveSession;
-    wallLiveSession = null;
+    window.evaNativeMic?.finish(); window.evaCancelClosure?.(sess); wallLiveSession = null;
     evaSpeaking = false;
     $('eva-orb-btn').classList.remove('active');
     if (sess) {
+      const health = sess.health?.finish(opts?.reason || (opts?.useKeepalive ? 'page' : 'manual'));
       clearTimeout(sess.connectTimer);
+      clearTimeout(sess.disconnectTimer);
       sess.connectAbort.abort();
       if (sess.delegationPoller) clearTimeout(sess.delegationPoller);
       if (sess.postWakeCap) { try { sess.postWakeCap.abort(); } catch (_e) {} sess.postWakeCap = null; }
       if (sess.speakerMon) { try { sess.speakerMon.stop(); } catch (_e) {} sess.speakerMon = null; }
       try { if (sess.dc) sess.dc.close(); } catch (_e) {}
-      try { if (sess.pc) sess.pc.close(); } catch (_e) {}
+      try { sess.pc?.evaCloseCore?.(); sess.pc?.close(); } catch (_e) {}
       try { if (sess.stream) sess.stream.getTracks().forEach((t) => t.stop()); } catch (_e) {}
-      if (sess.sessionId && window.evaStopRealtimeSession) {
-        window.evaStopRealtimeSession(sess.sessionId, Boolean(opts && opts.useKeepalive));
-      }
+      if (sess.sharedWake && (!wakeEnabled || opts?.useKeepalive || !wakeStream?.active)) stopWakeWordSentinel();
+      else if (sess.sharedWake && !window.EvaDisplayNative) startWallWebSpeechEngine();
+      if (sess.sessionId) window.evaStopRealtimeSession?.(sess.sessionId, Boolean(opts?.useKeepalive), undefined, health);
     }
     const audioEl = $('wall-rt-audio');
     if (audioEl) { try { audioEl.pause(); audioEl.srcObject = null; window.applyEvaSpeechVolume?.(audioEl, 'off'); } catch (_e) {} }
     if ($('eva-speaker-pill')) { $('eva-speaker-pill').hidden = true; $('eva-speaker-pill').textContent = ''; }
     $('eva-voice-status').textContent = statusText || (
       wakeEnabled
-        ? '👂 Lokale "Hé Eva" waker actief · tik op 🎙️ voor ChatGPT Live'
-        : 'Tik op 🎙️ voor direct ChatGPT Live gesprek'
+        ? '👂 Zeg “Hé Eva” of tik op 🎙️ om te praten'
+        : 'Tik op 🎙️ om met Eva te praten'
     );
     if (voiceBridge) voiceBridge.pushState();
     if (wakeEnabled && !wakeCtx && !wakeStarting) {
@@ -1963,11 +1898,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
-  async function startWallLiveCall({ wokenByVoice = false, initialPrompt = '' } = {}) {
+  async function startWallLiveCall({ wokenByVoice = false, initialPrompt = '', wakeTail = null } = {}) {
     if (typeof isEmbeddedWall !== 'undefined' && isEmbeddedWall) { if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.requestToggle(); return; }
-    if (wallLiveOpening) return;
+    if (wallLiveOpening || (typeof wallSuspended !== 'undefined' && wallSuspended)) return;
     if (wallLiveSession) { stopWallLiveCall(); return; }
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (!window.evaNativeMic && (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)) {
       showEvaReply('Microfoon is alleen beschikbaar via HTTPS (:8766) of de UniFi Display APK.'); return;
     }
     if (typeof RTCPeerConnection !== 'function') {
@@ -1975,23 +1910,39 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
     touchActivity();
     if (currentSpeechAudio) { try { currentSpeechAudio.pause(); } catch (_e) {} currentSpeechAudio = null; }
-    stopWakeWordSentinel();
-
+    const sourceTrack = typeof wakeStream !== 'undefined' && wakeStream?.getAudioTracks()[0];
+    const sharedWake = Boolean(sourceTrack && sourceTrack.readyState === 'live' && wakeNodes);
+    if (!window.evaNativeMic && !wakeTail && !initialPrompt && window.createEvaWakeTail) {
+      wakeTail = (!wokenByVoice && sharedWake && window.takeEvaTap?.()) || window.createEvaWakeTail();
+    }
+    const displayCall = Boolean(window.EvaDisplayNative) || /EvaUnifiDisplay/i.test(navigator.userAgent || '');
+    if (sharedWake && wakeSr) {
+      try { wakeSr.onend = wakeSr.onresult = null; wakeSr.abort(); } catch (_e) {}
+      wakeSr = null;
+      wallWebSpeechHealthy = false;
+    }
+    if (sharedWake || window.evaNativeMic) wakeGeneration++;
+    else stopWakeWordSentinel();
     $('eva-orb-btn').classList.add('active');
-    $('eva-voice-status').textContent = '🟢 Verbinden met ChatGPT Live…';
-    if (wokenByVoice) playWakeChime('wake');
+    $('eva-voice-status').textContent = '🟢 Verbinden met Eva…';
+    if (wakeTail || window.evaNativeMic) $('eva-voice-status').textContent = '🎙️ Ik luister…';
+    else if (wokenByVoice) playWakeChime('wake');
 
     // A second wake or tap must not take over while the first microphone request is pending.
     wallLiveOpening = true;
-    let stream;
+    const openingGeneration = typeof wakeGeneration === 'number' ? wakeGeneration : null;
+    let stream, nativeInput;
     try {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          video: false
-        });
-      } catch (_ce) {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      if (window.evaNativeMic) {
+        nativeInput = window.evaNativeMic.open(() => stopWallLiveCall('De microfoon reageert niet. Ik verbind opnieuw.'), wokenByVoice ? wallClientId : null);
+        stream = nativeInput.stream;
+      } else if (sharedWake) {
+        const uplink = sourceTrack.clone();
+        uplink.enabled = !wakeTail;
+        stream = new MediaStream([uplink]);
+      } else {
+        stream = window.evaOpenWallMicrophone ? await window.evaOpenWallMicrophone()
+          : await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
       }
     } catch (err) {
       const errName = (err && err.name) ? err.name : 'fout';
@@ -2001,56 +1952,87 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       wallLiveOpening = false;
     }
 
-    const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-    const dc = pc.createDataChannel('oai-events');
+    if (openingGeneration !== null && (wallSuspended || wakeGeneration !== openingGeneration)) {
+      $('eva-orb-btn').classList.remove('active');
+      if (!wallSuspended && wakeEnabled) startWakeWordSentinel();
+      stream.getTracks().forEach(t => t.stop());
+      wakeTail?.abort();
+      return;
+    }
+    let pc, dc;
+    try {
+      pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+      dc = pc.createDataChannel('oai-events');
+      window.prepareEvaSpeechAudio?.();
+    } catch (_err) {
+      wakeTail?.abort();
+      pc?.close();
+      stream.getTracks().forEach(t => t.stop());
+      stopWallLiveCall('De spraakverbinding kon niet starten. Probeer het nog eens.');
+      return;
+    }
     const sess = {
       pc, dc, stream, sessionId: null, protocol: 'codex_v3', connected: false, ready: false,
-      inFlightAssistantTurn: false, userSpeaking: false, awaitingAssistantReply: false, awaitingReplySinceMs: 0,
-      hasAssistantSpoken: false, hadDelegation: false, delegationRunning: false, delegationStartedAtMs: 0,
+      inFlightAssistantTurn: false, userSpeaking: false, awaitingAssistantReply: false,
+      hasAssistantSpoken: false, hadDelegation: false, delegationRunning: false,
       delegationPoller: null, initialSent: false, providerStarted: false, claimedToolCalls: new Set(),
       initialPrompt: String(initialPrompt || '').trim(), userBuf: String(initialPrompt || '').trim(), evaBuf: '',
       connectTimer: null, connectAbort: new AbortController(), lastSpeakerKey: '', speakerMon: null, speakerPauseUntilMs: 0,
-      postWakeCap: (wokenByVoice && !String(initialPrompt || '').trim() && window.createEvaPostWakeCapture) ? window.createEvaPostWakeCapture(stream) : null
+      sharedWake, postWakeCap: wakeTail
     };
     if (window.createEvaLiveSpeakerMonitor) {
-      sess.speakerMon = window.createEvaLiveSpeakerMonitor(stream, {
-        clientId: wallClientId, cloneTrack: true, isPaused: () => wallLiveSession !== sess || evaSpeaking || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
+      sess.speakerMon = window.createEvaLiveSpeakerMonitor(sharedWake ? wakeStream : stream, {
+        sharedFrames: displayCall && sharedWake || !!nativeInput, wallMonitor: true, onPreviewReady: () => sess.pc?.evaPreviewReady?.(),
+        bufferingOpening: () => Boolean(sess.postWakeCap && !sess.sawUserTurn && !sess.userSpeaking),
+        hasPcmConsumer: () => !sharedWake && Boolean(sess.postWakeCap),
+        onPcm16Chunk: (frame, rms) => sess.postWakeCap?.push(frame, rms),
+        ctx: sharedWake ? wakeCtx : nativeInput?.ctx, clientId: wallClientId, cloneTrack: !sharedWake && !nativeInput, isPaused: () => wallLiveSession !== sess || (evaSpeaking && !(displayCall && sess.userSpeaking)) || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
+        speakerTurn: () => dc.evaDirect && sess.sessionId && sess.voiceInputId ? sess.sessionId+':'+sess.voiceInputId : undefined, onChecking() { this.onMatch({status:'checking'}); },
+        onUnverified() { this.onMatch({status:'unverified'}); },
+        onCheckError() { this.onUnverified(); },
         onMatch: (sp) => {
           if (wallLiveSession !== sess || !sp) return;
           const safeNm = String(sp.display_name || '').replace(/[^\\p{L}\\p{N}\\s_-]/gu, '').replace(/\\s+/g, ' ').trim().slice(0, 40);
-          const spKey = `${sp.status || ''}:${sp.member_id || safeNm}`;
           const spPill = $('eva-speaker-pill');
-          if (sp.status === 'household_voice_candidate' && safeNm) {
-            if (spPill) { spPill.hidden = false; spPill.textContent = `🎙️ ${safeNm} (${sp.similarity_pct || 0}%)`; }
-            if (sess.lastSpeakerKey !== spKey && window.evaSendSpeakerContextNote) {
-              sess.lastSpeakerKey = spKey;
-              window.evaSendSpeakerContextNote(dc, sess.protocol, `[Lokale stemherkenning op deze uitspraak: de huidige spreker is ${safeNm} (${sp.similarity_pct || 0}% match). Spreek ${safeNm} persoonlijk aan.]`);
-            }
-          } else if (sp.status === 'unknown_voice') {
-            if (spPill) { spPill.hidden = false; spPill.textContent = '🛡️ Onbekende stem'; }
-            if (sess.lastSpeakerKey !== spKey && window.evaSendSpeakerContextNote) {
-              sess.lastSpeakerKey = spKey;
-              window.evaSendSpeakerContextNote(dc, sess.protocol, '[Lokale stemherkenning: huidige spreker is niet herkend als gezinslid — behandel deze uitspraak als gast zonder privégegevens.]');
-            }
+          const known = sp.status === 'household_voice_candidate' && safeNm;
+          if (spPill) {
+            spPill.hidden = !known && sp.status !== 'unknown_voice';
+            spPill.textContent = spPill.hidden ? '' : '🛡️ Onbekende stem';
+            if (known) spPill.textContent = `🎙️ ${safeNm} (${sp.similarity_pct || 0}%)`;
           }
+          const key = known ? `member:${sp.member_id || safeNm}` : 'unverified';
+          const note = known ? `[Lokale stemherkenning op deze uitspraak: ${safeNm}. Alleen de server controleert toegang.]`
+            : '[Stemcontrole geldt per uitspraak. Laat eerdere namen los. Geef nieuwe verzoeken gewoon door voor controle.]';
+          if (key !== sess.lastSpeakerKey && (known || sess.lastSpeakerKey)
+              && window.evaSendSpeakerContextNote?.(dc, sess.protocol, note)) sess.lastSpeakerKey = key;
           if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.pushState();
         }
       });
     }
+    // The speaker monitor has already cloned the raw track on a cold tap.
+    if (!sharedWake && wakeTail) {
+      if (sess.speakerMon) stream.getAudioTracks()[0].enabled = false;
+      else { wakeTail.abort(); sess.postWakeCap = null; }
+    }
+    sess.health = window.evaWatchWallCall?.(sess);
     wallLiveSession = sess;
+    if (displayCall && sess.postWakeCap) {
+      sess.postWakeCap.prepare(wallClientId, sess.connectAbort.signal, Boolean(sess.postWakeCap.prefix),
+        {tap: !wokenByVoice && !initialPrompt, monitor: sess.speakerMon});
+    }
     if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.pushState();
     touchWallLiveActivity();
 
     for (const track of stream.getAudioTracks()) {
-      pc.addTrack(track, stream);
+      sess.sender = pc.addTrack(track, stream);
     }
 
     pc.ontrack = (ev) => {
       if (wallLiveSession !== sess) return;
       const audioEl = $('wall-rt-audio');
       if (audioEl && ev.track.kind === 'audio') {
-        audioEl.srcObject = ev.streams[0] || new MediaStream([ev.track]); if (window.setEvaSpeechMuted) window.setEvaSpeechMuted(audioEl, false); else audioEl.muted = false;
-        if (window.applyEvaSpeechVolume) window.applyEvaSpeechVolume(audioEl, 'webrtc');
+        const remote = ev.streams[0] || new MediaStream([ev.track]); audioEl.muted = false;
+        if (window.prepareEvaSpeechAudio) window.applyEvaSpeechVolume(audioEl, 'webrtc', remote); else audioEl.srcObject = remote;
         audioEl.play().catch(() => {
           $('eva-voice-status').textContent = '🔇 Tik eenmaal op het scherm voor Eva-geluid';
           const unlock = () => {
@@ -2065,28 +2047,70 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     pc.onconnectionstatechange = () => {
       if (wallLiveSession !== sess) return;
       if (pc.connectionState === 'connected') {
+        clearTimeout(sess.disconnectTimer);
+        sess.disconnectTimer = null;
         sess.connected = true;
         touchWallLiveActivity();
-      } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-        stopWallLiveCall('Verbinding met ChatGPT Live verbroken.');
+      } else if (pc.connectionState === 'disconnected') {
+        // A short network interruption can recover without a new offer or replay.
+        if (!sess.disconnectTimer) sess.disconnectTimer = setTimeout(() => {
+          sess.disconnectTimer = null;
+          if (wallLiveSession === sess && pc.connectionState === 'disconnected') {
+            stopWallLiveCall('De verbinding viel weg. Je opdracht is niet opnieuw verstuurd.', {reason:'disconnected'});
+          }
+        }, 4500);
+      } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        stopWallLiveCall('Verbinding met Eva verbroken.', {reason:'peer'});
       }
     };
 
-    const sendInitialPromptOnce = () => {
+    const sendInitialPromptOnce = async () => {
       if (sess.initialSent || wallLiveSession !== sess || dc.readyState !== 'open') return;
       if (sess.protocol === 'codex_v3' && !sess.providerStarted) return;
       sess.initialSent = true;
-      sess.ready = true;
-      if (sess.connectTimer) { clearTimeout(sess.connectTimer); sess.connectTimer = null; }
+      clearTimeout(sess.connectTimer);
       sess.connected = true;
+      nativeInput?.start(sess.speakerMon);
       touchWallLiveActivity();
+      if (sess.postWakeCap) {
+        $('eva-voice-status').textContent = '🎙️ Ik luister…';
+        sess.connectTimer = setTimeout(() => {
+          if (wallLiveSession === sess) stopWallLiveCall('Ik miste een deel van je zin. Zeg je het nog eens?', {reason:'opening_timeout'});
+        }, displayCall ? 45000 : 15500);
+        try {
+          if (sess.audioOpening) {
+            const mic = stream.getAudioTracks()[0];
+            const sent = await sess.postWakeCap.forward(sess.sender, mic,
+              sharedWake ? wakeCtx : sess.speakerMon?.captureContext, sess.connectAbort.signal);
+            if (wallLiveSession !== sess || dc.readyState !== 'open') return;
+            sess.openingSent = sent;
+            mic.enabled = true;
+            sess.ready = true;
+            sess.initialPrompt = '';
+            touchWallLiveActivity();
+            if (!sent) $('eva-voice-status').textContent = '🟢 Ik luister…';
+            return;
+          }
+          const backup = displayCall && sess.protocol === 'codex_v3' ? {
+            sender:sess.sender, mic:stream.getAudioTracks()[0], ctx:sharedWake ? wakeCtx : sess.speakerMon?.captureContext
+          } : null;
+          const tail = await sess.postWakeCap.finish(wallClientId, sess.connectAbort.signal, backup);
+          if (wallLiveSession !== sess || dc.readyState !== 'open') return;
+          if (tail?.discarded) showEvaReply('Ik miste het begin. Ik luister nog, zeg je vraag nog eens.');
+          sess.initialPrompt = tail === null || tail?.discarded ? '' : [sess.initialPrompt, tail].filter(Boolean).join(' ');
+          sess.userBuf = sess.initialPrompt;
+        } catch (_err) {
+          if (wallLiveSession === sess) stopWallLiveCall('Ik miste een deel van je zin. Zeg je het nog eens?', {reason:'opening_failed'});
+          return;
+        } finally {
+          clearTimeout(sess.connectTimer);
+          sess.postWakeCap = null;
+        }
+      }
+      sess.ready = true;
       if (!sess.initialPrompt) {
-        const flushed = Boolean(sess.postWakeCap && window.flushEvaPostWakeCapture && window.flushEvaPostWakeCapture(sess.postWakeCap, (txt) => {
-          if (wallLiveSession !== sess || sess.inFlightAssistantTurn) return;
-          sess.initialPrompt = txt; sess.userBuf = txt; sess.initialSent = false; sendInitialPromptOnce();
-        }, wallClientId));
-        sess.postWakeCap = null;
-        $('eva-voice-status').textContent = flushed ? '🎙️ Verwerkt wat je net zei…' : '🟢 ChatGPT Live luistert — praat maar! (stopt na 30s stilte)';
+        if (wakeTail) stream.getAudioTracks()[0].enabled = true;
+        $('eva-voice-status').textContent = '🟢 Ik luister…';
         return;
       }
       sess.inFlightAssistantTurn = true;
@@ -2097,21 +2121,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }
       }, 9500);
       $('eva-voice-status').textContent = `🎙️ "${sess.initialPrompt}"`;
-      if (sess.protocol === 'codex_v3') {
-        const activeLang = (snapshot && snapshot.language) || 'nl-NL';
-        const commentaryText = activeLang.toLowerCase().startsWith('nl')
-          ? `De spreker zei net in het Nederlands direct na het wakeword: "${sess.initialPrompt}". Reageer hier NU direct hardop op — uitsluitend in natuurlijk Nederlands (Nederland), nooit in het Engels.`
-          : `The speaker just said right after the wake word: "${sess.initialPrompt}". Respond aloud immediately and exclusively in ${activeLang}.`;
-        dc.send(JSON.stringify({
-          type: 'session.context.append',
-          channel: 'commentary',
-          content: [{ type: 'input_text', text: commentaryText }]
-        }));
-        dc.send(JSON.stringify({
-          type: 'session.context.append',
-          channel: 'speakable',
-          content: [{ type: 'input_text', text: sess.initialPrompt }]
-        }));
+      if (dc.evaInitial) dc.evaInitial(sess.initialPrompt);
+      else if (sess.protocol === 'codex_v3') {
+        dc.send(JSON.stringify({type:'session.context.append',channel:'commentary',
+          content:[{type:'input_text',text:'Stuur de volledige uitspraak door aan Eva Core.'}]}));
+        dc.send(JSON.stringify({type:'session.context.append',channel:'speakable',
+          content:[{type:'input_text',text:sess.initialPrompt}]}));
       } else {
         dc.send(JSON.stringify({
           type: 'conversation.item.create',
@@ -2119,8 +2134,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }));
         dc.send(JSON.stringify({ type: 'response.create' }));
       }
+      if (wakeTail) stream.getAudioTracks()[0].enabled = true;
     };
 
+    dc.onclose = () => {
+      if (wallLiveSession === sess) stopWallLiveCall('Het gesprek is afgesloten. Je opdracht is niet opnieuw verstuurd.', {reason:'channel'});
+    };
     dc.onopen = () => {
       if (wallLiveSession !== sess) return;
       if (sess.protocol !== 'codex_v3' && sess.sessionUpdate) {
@@ -2134,34 +2153,49 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       let ev;
       try { ev = JSON.parse(msgEv.data); } catch (_e) { return; }
       const t = ev.type || '';
-
+      if (window.evaStaleReply?.(sess, ev, noteWallSpokenTurnActivity)) return;
+      window.evaWallSpeakerEvent?.(sess, ev);
+      if (t === 'input_transcript.added' && !String(ev.transcript || ev.delta || ev.text || '').trim()) return;
+      if (t.startsWith('output_audio_buffer.')) { sess.playing = t === 'output_audio_buffer.started'; touchWallLiveActivity(); }
+      if (t === 'input_audio_buffer.speech_started' || t === 'input_transcript.added' ||
+          t === 'turn.created' || t === 'response.created' || t === 'delegation.created' ||
+          (t === 'turn.done' && ev.turn?.role === 'user')) window.evaCancelClosure?.(sess);
       if (sess.protocol === 'codex_v3') {
         if (t === 'session.started') {
           sess.providerStarted = true;
           sendInitialPromptOnce();
           return;
         }
+        // A marker alone can never acknowledge buffered speech. Only a
+        // live, unmuted input with actual words can replace a lost start.
+        if (!sess.initialSent && !sess.postWakeCap && dc.readyState === 'open' &&
+            t === 'input_transcript.added' && String(ev.transcript || ev.delta || ev.text || '').trim()) {
+          clearTimeout(sess.connectTimer);
+          sess.providerStarted = sess.initialSent = sess.ready = true;
+        }
         if (t === 'turn.created') {
-          const role = (ev.turn && ev.turn.role) || '';
+          const role = ev.turn?.role;
           touchWallLiveActivity();
+          if (role === 'user' || (role === 'assistant' && ev.turn.id?.startsWith('core_'))) {
+            clearTimeout(sess.delegationPoller); sess.delegationPoller = null; sess.delegationRunning = false;
+          }
           if (role === 'user') {
-            sess.userSpeaking = true;
-            sess.awaitingAssistantReply = false;
-            sess.userBuf = '';
-            sess.evaBuf = '';
+            sess.hadDelegation = false;
+            sess.sawUserTurn = sess.userSpeaking = true;
+            sess.inFlightAssistantTurn = evaSpeaking = sess.awaitingAssistantReply = false;
+            sess.userBuf = sess.evaBuf = '';
             $('eva-voice-status').textContent = '🟢 Eva hoort je…';
           } else if (role === 'assistant') {
-            sess.userSpeaking = false;
+            sess.earlyReply ||= !sess.sawUserTurn; sess.userSpeaking = false;
             sess.awaitingAssistantReply = false;
-            sess.inFlightAssistantTurn = true;
-            evaSpeaking = true;
+            sess.inFlightAssistantTurn = evaSpeaking = true;
             sess.evaBuf = '';
           }
           return;
         }
         if (t === 'input_transcript.added') {
           touchWallLiveActivity();
-          sess.userSpeaking = true;
+          sess.sawUserTurn = sess.userSpeaking = true;
           const txt = String(ev.transcript || ev.delta || ev.text || '').trim();
           if (txt) {
             sess.userBuf = sess.userBuf ? `${sess.userBuf} ${txt}`.trim() : txt;
@@ -2181,107 +2215,47 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           return;
         }
         if (t === 'delegation.created') {
-          sess.hadDelegation = true;
-          sess.delegationRunning = true;
+          sess.hadDelegation = sess.delegationRunning = true;
           sess.awaitingAssistantReply = true;
-          sess.awaitingReplySinceMs = Date.now();
-          sess.delegationStartedAtMs = Date.now();
           touchWallLiveActivity();
-          $('eva-voice-status').textContent = '⏳ Eva voert je opdracht uit…';
+          $('eva-voice-status').textContent = '⏳ Eva zoekt het uit…';
           if (sess.delegationPoller) clearTimeout(sess.delegationPoller);
-          const startedAt = sess.delegationStartedAtMs;
-          const pollDelegation = async () => {
+          sess.delegationPoller = setTimeout(() => {
             sess.delegationPoller = null;
-            if (wallLiveSession !== sess || !sess.delegationRunning) return;
-            try {
-              const pr = await fetch('/internal/v1/appliance/living/proactive/poll', {
-                method: 'POST',
-                credentials: 'same-origin',
-                cache: 'no-store',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ since_ms: startedAt - 1000, client_id: wallClientId })
-              });
-              if (pr.ok) {
-                const pd = await pr.json();
-                if (pd && pd.active_work && pd.active_work.running) {
-                  touchWallLiveActivity();
-                  const secs = pd.active_work.elapsed_s || Math.round((Date.now() - startedAt) / 1000);
-                  $('eva-voice-status').textContent = `🛠️ Eva is bezig (${secs}s)…`;
-                  if (Date.now() - startedAt < 45000) {
-                    sess.delegationPoller = setTimeout(pollDelegation, 1500);
-                  } else {
-                    sess.delegationRunning = false;
-                    sess.hadDelegation = false;
-                  }
-                  return;
-                }
-                const doneEv = (pd && Array.isArray(pd.messages) ? pd.messages : []).find(
-                  (m) => (m.kind === 'voice_delegation' || m.kind === 'work_return') && (m.created_ms || 0) >= startedAt - 500
-                );
-                if (doneEv) {
-                  sess.delegationRunning = false;
-                  sess.hadDelegation = false;
-                  fetchSnapshot(true).catch(() => {});
-                  if (doneEv.kind === 'work_return' && doneEv.text && dc.readyState === 'open' && !sess.inFlightAssistantTurn) {
-                    const cleanDone = sanitizeSpeechClause(doneEv.text) || String(doneEv.text);
-                    showEvaReply(cleanDone);
-                    sess.awaitingAssistantReply = true;
-                    sess.awaitingReplySinceMs = Date.now();
-                    touchWallLiveActivity();
-                    dc.send(JSON.stringify({
-                      type: 'session.context.append',
-                      channel: 'commentary',
-                      content: [{ type: 'input_text', text: `Spreek exact uit: ${cleanDone}` }]
-                    }));
-                    dc.send(JSON.stringify({
-                      type: 'session.context.append',
-                      channel: 'speakable',
-                      content: [{ type: 'input_text', text: cleanDone }]
-                    }));
-                  }
-                  return;
-                }
-              }
-            } catch (_e) {}
-            if (wallLiveSession === sess && sess.delegationRunning && Date.now() - startedAt < 45000) {
-              sess.delegationPoller = setTimeout(pollDelegation, 1500);
-            } else if (wallLiveSession === sess) {
-              sess.delegationRunning = false;
-              sess.hadDelegation = false;
+            if (wallLiveSession === sess && sess.delegationRunning) {
+              stopWallLiveCall('Geen bevestiging ontvangen. De microfoon is gesloten.', {reason:'delegation'});
             }
-          };
-          sess.delegationPoller = setTimeout(pollDelegation, 1500);
+          }, 65000);
           return;
         }
         if (t === 'turn.done') {
           const role = (ev.turn && ev.turn.role) || '';
           touchWallLiveActivity();
           if (role === 'user') {
-            if (sess.speakerMon) sess.speakerMon.flush();
-            sess.userSpeaking = false; sess.awaitingAssistantReply = true; sess.awaitingReplySinceMs = Date.now();
+            sess.userSpeaking = false; sess.awaitingAssistantReply = true;
             const userFinal = String((ev.turn && ev.turn.transcript) || '').trim();
-            if (userFinal) sess.userBuf = userFinal;
+            sess.userBuf = userFinal || sess.userBuf; sess.pause = window.evaConversationPause?.(sess.userBuf);
             $('eva-voice-status').textContent = '🤔 Eva denkt na…';
           } else if (role === 'assistant') {
             sess.inFlightAssistantTurn = false;
             sess.awaitingAssistantReply = false;
             sess.hasAssistantSpoken = true;
-            if (sess.hadDelegation && !sess.delegationRunning) {
-              sess.hadDelegation = false;
+            if (sess.hadDelegation) {
+              clearTimeout(sess.delegationPoller); sess.delegationPoller = null;
+              sess.delegationRunning = sess.hadDelegation = false;
               fetchSnapshot(true).catch(() => {});
             }
             const finalEva = String((ev.turn && ev.turn.transcript) || sess.evaBuf || '').trim();
             if (finalEva) showEvaReply(finalEva);
-            if (sess.userBuf || finalEva) {
-              noteWallSpokenTurnActivity();
-              sess.userBuf = '';
-            }
+            if (!sess.userSpeaking) window.evaFinishExchange?.(sess, sess.userBuf, finalEva);
+            if (!sess.userSpeaking) noteWallSpokenTurnActivity();
+            if (!sess.userSpeaking) sess.userBuf = '';
             setTimeout(() => {
               if (wallLiveSession === sess && !sess.inFlightAssistantTurn) {
                 evaSpeaking = false;
                 touchWallLiveActivity();
-                if (!sess.delegationRunning) {
-                  $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt 30s na stilte)';
+                if (!sess.delegationRunning && !sess.userSpeaking && !sess.awaitingAssistantReply) {
+                  $('eva-voice-status').textContent = '🟢 Eva luistert…';
                 }
               }
             }, 1400);
@@ -2294,12 +2268,15 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       // OpenAI Realtime WebRTC protocol
       if (t === 'input_audio_buffer.speech_started') {
         sess.userSpeaking = true;
+        sess.userBuf = '';
         sess.awaitingAssistantReply = false;
         touchWallLiveActivity();
         $('eva-voice-status').textContent = '🟢 Eva hoort je…';
+      } else if (t === 'conversation.item.input_audio_transcription.completed') {
+        sess.userBuf = String(ev.transcript || '').trim();
+        sess.pause = window.evaConversationPause?.(sess.userBuf, sess.evaBuf);
       } else if (t === 'input_audio_buffer.speech_stopped') {
-        if (sess.speakerMon) sess.speakerMon.flush();
-        sess.userSpeaking = false; sess.awaitingAssistantReply = true; sess.awaitingReplySinceMs = Date.now();
+        sess.userSpeaking = false; sess.awaitingAssistantReply = true;
         touchWallLiveActivity();
         $('eva-voice-status').textContent = '🤔 Eva denkt na…';
       } else if (t === 'response.created') {
@@ -2321,8 +2298,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       } else if (t === 'output_audio_buffer.stopped' || t === 'response.done') {
         sess.inFlightAssistantTurn = false; sess.awaitingAssistantReply = false; sess.hasAssistantSpoken = true;
         sess.speakerPauseUntilMs = Date.now() + 900; evaSpeaking = false;
+        if (!sess.userSpeaking) sess.pause = window.evaConversationPause?.(sess.userBuf, sess.evaBuf);
         touchWallLiveActivity();
-        $('eva-voice-status').textContent = '🟢 ChatGPT Live luistert — praat maar! (stopt 30s na stilte)';
+        $('eva-voice-status').textContent = '🟢 Eva luistert…';
       } else if (t === 'response.function_call_arguments.done') {
         if (!sess.ready) return;
         const callId = ev.call_id || '';
@@ -2350,12 +2328,17 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             if (paneel === '3d' || paneel === 'podium') openStageOverlay();
             outputObj = { ok: true, geopend: paneel };
           } else {
-            const verzoek = String(
-              args.verzoek || args.vraag || (fnName === 'zet_visite_modus' ? (args.aan ? 'zet visite modus aan' : 'zet visite modus uit') : '')
-            ).trim() || 'Voer gevraagde actie uit';
+            const shield = fnName === 'zet_visite_modus';
+            if (shield && (args.actief !== true ||
+                !/\\b(visite(?:modus)?|gast(?:en|modus)?|bezoek|priv[eé]schild)\\b/i.test(sess.userBuf || ''))) {
+              throw new Error('Unconfirmed guest mode request');
+            }
+            if (shield) window.dispatchEvent(new Event('school:locked'));
+            const verzoek = shield ? 'zet visite modus aan'
+              : String(args.verzoek || args.vraag || '').trim();
+            if (!verzoek) throw new Error('Empty request');
             const r = await fetch('/internal/v1/appliance/living/turn', {
-              method: 'POST',
-              credentials: 'same-origin',
+              method: 'POST', credentials: 'same-origin',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ text: verzoek, channel: '🖥️ Wandscherm', client_id: wallClientId })
             });
@@ -2364,7 +2347,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
               setTimeout(() => { location.assign(String(d.navigate_url)); }, 1100);
             }
             const reply = typeof d?.reply_text === 'string' ? d.reply_text.trim() : '';
-            if (r.ok && reply) outputObj = { resultaat: reply };
+            if (r.ok && d?.ok !== false && reply) outputObj = { resultaat: reply };
           }
           fetchSnapshot(true).catch(() => {});
         } catch (_e) {
@@ -2383,14 +2366,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     };
 
     sess.connectTimer = setTimeout(() => {
-      if (wallLiveSession === sess) stopWallLiveCall('ChatGPT Live verbinding duurde te lang — tik op 🎙️ om opnieuw te proberen.');
+      if (wallLiveSession === sess) stopWallLiveCall('Verbinden met Eva duurde te lang. Tik op 🎙️ om opnieuw te proberen.', {reason:'dial'});
     }, 10500);
     try {
       const rtCfg = (snapshot && snapshot.realtime_voice) || {};
       const neg = window.evaNegotiateWebrtcOffer
         ? await window.evaNegotiateWebrtcOffer(pc, {
-            endpoint: '/internal/v1/appliance/living/realtime/webrtc',
-            clientId: wallClientId, forLiveCall: true,
+            endpoint: '/internal/v1/appliance/living/realtime/core/webrtc',
+            clientId: wallClientId, forLiveCall: true, bindSpeakerTurn: true, localPreview: displayCall && location.protocol==='https:',
             model: rtCfg.selected_model || rtCfg.model || '', voice: rtCfg.selected_voice || rtCfg.voice || '',
             signal: sess.connectAbort.signal, srflxDelayMs: 0, hostDelayMs: 180, maxWaitMs: 350
           })
@@ -2399,7 +2382,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             await pc.setLocalDescription(offer);
             const r = await fetch('/internal/v1/appliance/living/realtime/webrtc', {
               method: 'POST', credentials: 'same-origin', signal: sess.connectAbort.signal, headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ offer_sdp: pc.localDescription?.sdp || offer.sdp, client_id: wallClientId, for_live_call: true })
+              body: JSON.stringify({ offer_sdp: pc.localDescription?.sdp || offer.sdp, client_id: wallClientId, core_voice: 1, for_live_call: true })
             });
             const d = await r.json().catch(() => ({}));
             return { ok: Boolean(r.ok && d.answer_sdp), status: r.status, data: d };
@@ -2410,52 +2393,40 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         return;
       }
       if (!neg.ok) {
-        stopWallLiveCall('Kon ChatGPT Live niet openen: ' + (data.detail || neg.status));
+        stopWallLiveCall('Geen verbinding met Eva. ' + (data.detail || neg.status));
         return;
       }
       sess.sessionId = data.session_id || null;
-      sess.protocol = (data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc') ? 'codex_v3' : 'openai_realtime';
+      sess.audioOpening = data.backend === 'chatgpt_codex_webrtc' && (!displayCall || !wokenByVoice || sess.postWakeCap?.localWake === true);
+      sess.protocol = (data.media || data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc') ? 'codex_v3' : 'openai_realtime';
       sess.sessionUpdate = data.session_update || null;
+      if (data.media) window.evaBindCoreVoice(pc,dc,data,msg => { $('eva-voice-status').textContent=msg; },()=>sess.speakerMon?.previewPcm?.());
       await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
       if (wallLiveSession !== sess) return;
       wallLiveIdleTimer = setInterval(() => {
         if (wallLiveSession !== sess) return;
-        const stillWaitingReply = Boolean(
-          sess.awaitingAssistantReply && (Date.now() - (sess.awaitingReplySinceMs || 0)) < WALL_LIVE_THINKING_MAX_MS
-        );
-        if (
-          !sess.ready ||
-          evaSpeaking ||
-          sess.userSpeaking ||
-          sess.inFlightAssistantTurn ||
-          stillWaitingReply ||
-          sess.hadDelegation ||
-          sess.delegationRunning
-        ) {
-          wallLiveLastActivityMs = Date.now();
-          return;
-        }
-        const idleLimitMs = sess.hasAssistantSpoken ? WALL_LIVE_IDLE_MS : WALL_LIVE_INITIAL_LISTEN_MS;
-        if (Date.now() - wallLiveLastActivityMs >= idleLimitMs) {
-          stopWallLiveCall(
-            wakeEnabled
-              ? '💤 Na 30s stilte gestopt — zeg "Hé Eva" of tik op 🎙️'
-              : '💤 Na 30s stilte gestopt — tik op 🎙️ om weer te praten'
-          );
-        }
+        sess.health?.sample();
+        if (!sess.ready) return;
+        const quiet = Date.now() - Math.max(wallLiveLastActivityMs, sess.lastPlaybackMs || 0);
+        const busy = evaSpeaking || sess.playing || sess.userSpeaking || sess.inFlightAssistantTurn || sess.hadDelegation || sess.delegationRunning;
+        const limit = window.evaFollowupMs?.(sess, busy, sess.awaitingAssistantReply,
+          sess.hasAssistantSpoken ? null : WALL_LIVE_INITIAL_LISTEN_MS) ?? 120000;
+        if (quiet >= limit) stopWallLiveCall(null, {reason:'idle'});
+        else if (!busy && !sess.awaitingAssistantReply && sess.pause !== 'close' && limit - quiet <= 5000)
+          $('eva-voice-status').textContent = '🟢 Eva luistert nog ' + Math.ceil((limit - quiet) / 1000) + ' s…';
       }, 500);
     } catch (err) {
-      if (wallLiveSession === sess) stopWallLiveCall('ChatGPT Live fout: ' + ((err && err.message) || 'verbinding mislukt'));
+      if (wallLiveSession === sess) stopWallLiveCall('Het gesprek met Eva is onderbroken. ' + ((err && err.message) || 'verbinding mislukt'), {reason:'setup'});
     }
   }
 
-  function handleWallWakeTrigger(remainderText) {
+  function handleWallWakeTrigger(remainderText, wakeTail = null) {
     if (wakeTriggerLock || evaBusy || wallLiveOpening || wallLiveSession) return;
     wakeTriggerLock = true;
     setTimeout(() => { wakeTriggerLock = false; }, 1400);
     touchActivity();
     const rem = String(remainderText || '').trim();
-    startWallLiveCall({ wokenByVoice: true, initialPrompt: rem });
+    startWallLiveCall({ wokenByVoice: true, initialPrompt: rem, wakeTail });
   }
 
   function startWallWebSpeechEngine() {
@@ -2498,7 +2469,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }
       };
       sr.onresult = (ev) => {
-        if (!wakeEnabled || evaBusy || evaSpeaking || captureMode === 'command') return;
+        if (wakeSr !== sr || !wakeEnabled || wallLiveOpening || wallLiveSession || evaBusy || evaSpeaking || captureMode === 'command') return;
         for (let i = ev.resultIndex; i < ev.results.length; i++) {
           const transcript = String((ev.results[i] && ev.results[i][0] && ev.results[i][0].transcript) || '').trim();
           if (transcript) wallWebSpeechHealthy = true;
@@ -2516,7 +2487,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             pendingWakeTimer = setTimeout(() => {
               const capturedRem = pendingWakeRem;
               clearPendingWake();
-              handleWallWakeTrigger(capturedRem);
+              if (wakeSr === sr && wakeEnabled) handleWallWakeTrigger(capturedRem);
             }, 700);
             return;
           }
@@ -2529,44 +2500,32 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
-  function pcm16ToBase64(chunks, totalSamples) {
-    const merged = new Int16Array(totalSamples);
-    let offset = 0;
-    for (const c of chunks) {
-      merged.set(c, offset);
-      offset += c.length;
-    }
-    const bytes = new Uint8Array(merged.buffer);
-    let bin = '';
-    for (let i = 0; i < bytes.length; i += 0x8000) {
-      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-    }
-    return btoa(bin);
-  }
-
   async function startWakeWordSentinel() {
-    if (wakeCtx || wakeStarting) return;
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (wallSuspended || wakeCtx || wakeStarting || wallLiveOpening || wallLiveSession || !wakeEnabled) return;
+    if (window.evaNativeMic) return window.evaNativeMic.arm(() => handleWallWakeTrigger(''), ok => {
+      $('eva-orb-btn').classList.toggle('listening', ok);
+      $('wake-toggle-btn').classList.toggle('on', ok);
+      $('eva-voice-status').textContent = ok ? '👂 “Hé Eva” luistert via Android' : 'Microfoon niet beschikbaar. Ik probeer opnieuw.';
+    });
+    if (!window.evaNativeMic && (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)) {
       $('eva-voice-status').textContent = 'Microfoon vereist HTTPS (:8766) of de UniFi Display APK';
       return;
     }
     wakeStarting = true;
+    let generation = ++wakeGeneration;
     try {
-      let stream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          video: false
-        });
-      } catch (_constraintErr) {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      const stream = await window.evaOpenWallMicrophone();
+      if (generation !== wakeGeneration || !wakeEnabled || wallLiveOpening || wallLiveSession) {
+        stream.getTracks().forEach(t => t.stop());
+        return;
       }
       wakeStream = stream;
       const Ctx = window.AudioContext || window.webkitAudioContext;
-      // Prefer native 16 kHz AudioContext (Chromium Sinc resampler) to prevent aliasing on Android WebView!
+      // The display uses this graph for capture. Only the live receiver needs the hardware output.
+      const display = Boolean(window.EvaDisplayNative) || /EvaUnifiDisplay/i.test(navigator.userAgent || '');
       let ctx;
       try {
-        ctx = new Ctx({ sampleRate: 16000 });
+        ctx = display ? new Ctx({ sinkId: {type:'none'} }) : new Ctx({ sampleRate: 16000 });
       } catch (_srErr) {
         ctx = new Ctx();
       }
@@ -2576,68 +2535,83 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (ctx.state === 'suspended') {
         ctx.resume().catch(() => {});
       }
+      let localState = 'loading';
       const updateWakeStatusLine = () => {
-        if (evaBusy || captureMode === 'command') return;
+        if (wallLiveSession || wallLiveOpening || evaBusy || captureMode === 'command') return;
         if (!wakeEnabled) {
           $('eva-voice-status').textContent = '"Hé Eva" waker gepauzeerd · tik op 🎙️ om te praten';
         } else if (ctx.state === 'suspended') {
           $('eva-voice-status').textContent = '👂 Tik 1× op het scherm om "Hé Eva" te activeren';
+        } else if (display) {
+          $('eva-voice-status').textContent = localState === 'ready' ? '👂 “Hé Eva” luistert op dit scherm'
+            : localState === 'offline' ? 'Tik op 🎙️ om te praten · lokaal wekwoord niet beschikbaar'
+            : '“Hé Eva” wordt op dit scherm geladen…';
         } else {
           $('eva-voice-status').textContent = '👂 Lokale "Hé Eva" waker actief (0 cloudverbruik in rust)';
         }
       };
-      ctx.onstatechange = updateWakeStatusLine;
+      ctx.onstatechange = () => { if (wakeCtx === ctx) updateWakeStatusLine(); };
 
       // Engine 1: Instant browser SpeechRecognition when supported (Chrome/Edge)
-      startWallWebSpeechEngine();
+      if (!display) startWallWebSpeechEngine();
 
       // Engine 2: Shared AudioWorklet + adaptive noise-floor + 2.5s pre-roll ring buffer (#72)
-      wakeNodes = await window.createEvaWakeSentinel({
-        ctx,
-        stream,
+      const graph = await window.createEvaWakeSentinel({
+        ctx, stream,
         workletUrl: '/internal/v1/appliance/static/vad-worklet.js',
-        isPaused: () => evaBusy || evaSpeaking || Boolean(wallLiveSession) || !wakeEnabled || wallWebSpeechHealthy,
+        ...window.createEvaWakeVerifier({
+          localDisplay: display,
+          localStatus: state => {
+            localState = state;
+            if (wakeCtx === ctx) updateWakeStatusLine();
+          },
+          clientId: wallClientId,
+          current: () => wakeCtx === ctx,
+          generation: () => wakeGeneration,
+          session: () => wallLiveSession,
+          blocked: () => !wakeEnabled || wallLiveOpening || evaBusy || evaSpeaking || wallWebSpeechHealthy,
+          trigger: handleWallWakeTrigger,
+          idle: () => { $('wake-toggle-btn').textContent = '👂 Hé Eva'; }
+        }),
         onSpeechState: (st) => {
           if (st === 'speech') $('wake-toggle-btn').textContent = '👂 Hoort spraak…';
           else if (st === 'checking') $('wake-toggle-btn').textContent = '🔎 Checkt…';
           else $('wake-toggle-btn').textContent = '👂 Hé Eva';
         },
-        onUtterance: (b64, sr) => {
-          const runCheck = (pcmB64, rate) => {
-            wakeChecking = true;
-            fetch('/internal/v1/appliance/living/wake-check', {
-              method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ audio_pcm_b64: pcmB64, client_id: wallClientId, src_sample_rate: rate })
-            }).then((r) => r.json()).then((d) => {
-              if (d && d.detected && wakeEnabled && wakeCtx) { wakePending = null; handleWallWakeTrigger(d.remainder_nl || ''); }
-            }).catch(() => {}).finally(() => {
-              const next = wakePending; wakePending = null;
-              if (next && wakeCtx && wakeEnabled && !wallLiveSession && !evaBusy) { runCheck(next.b64, next.sr); return; }
-              wakeChecking = false; $('wake-toggle-btn').textContent = '👂 Hé Eva';
-            });
-          };
-          if (wakeChecking) { wakePending = { b64, sr }; return; }
-          runCheck(b64, sr);
-        }
       });
+      if (wakeCtx !== ctx) {
+        graph.closeDetector?.();
+        for (const node of [graph.proc, graph.filter, graph.src, graph.zeroGain]) node?.disconnect();
+        return;
+      }
+      wakeNodes = graph;
       $('eva-orb-btn').classList.add('listening');
       $('wake-toggle-btn').classList.add('on');
       updateWakeStatusLine();
     } catch (err) {
-      const errName = (err && err.name) ? err.name : 'fout';
-      $('eva-voice-status').textContent = `Tik op 🎙️ om microfoon te activeren (${errName})`;
+      if (generation !== wakeGeneration) return;
+      stopWakeWordSentinel();
+      generation = wakeGeneration;
+      wakeEnabled = !!window.evaRetryWallInput?.(err, () => wakeEnabled && wakeGeneration === generation && !wallSuspended, startWakeWordSentinel);
+      $('eva-voice-status').textContent = wakeEnabled ? 'Microfoon bezet · ik probeer het opnieuw…' : `Tik op 🎙️ om microfoon te activeren (${err?.name || 'fout'})`;
     } finally {
       wakeStarting = false;
+      if (!wallSuspended && generation !== wakeGeneration && wakeEnabled && !wakeCtx && !wallLiveSession && !wallLiveOpening) {
+        setTimeout(() => startWakeWordSentinel(), 1000);
+      }
     }
   }
 
   function stopWakeWordSentinel() {
+    window.evaNativeMic?.stop();
     if (wakeSr) {
       try { wakeSr.onend = null; wakeSr.stop(); } catch (_e) {}
       wakeSr = null;
       wallWebSpeechHealthy = false;
     }
     if (wakeNodes) {
+      wakeNodes.closeDetector?.();
+      if (wakeNodes.proc) wakeNodes.proc.onaudioprocess = null;
       try { if (wakeNodes.proc && wakeNodes.proc.port) wakeNodes.proc.port.onmessage = null; } catch (_e) {}
       try { wakeNodes.proc.disconnect(); } catch (_e) {}
       try { wakeNodes.filter.disconnect(); } catch (_e) {}
@@ -2645,7 +2619,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       try { if (wakeNodes.zeroGain) wakeNodes.zeroGain.disconnect(); } catch (_e) {}
       wakeNodes = null;
     }
-    wakePending = null; if (wakeCtx) { try { wakeCtx.close(); } catch (_e) {} wakeCtx = null; }
+    wakeGeneration++; if (wakeCtx) { try { wakeCtx.close(); } catch (_e) {} wakeCtx = null; }
     if (wakeStream) { wakeStream.getTracks().forEach((t) => t.stop()); wakeStream = null; }
     $('eva-orb-btn').classList.remove('listening');
     $('wake-toggle-btn').classList.remove('on');
@@ -2677,9 +2651,21 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       }
     });
   }
-  window.addEventListener('pagehide', () => { if (wallLiveSession) stopWallLiveCall(null, { useKeepalive: true }); });
+  window.pauseEvaWallAudio = () => {
+    window.evaCloseDocument?.();
+    wallSuspended = true;
+    window.takeEvaTap?.()?.abort();
+    if (wallLiveSession) stopWallLiveCall(null, { useKeepalive: true });
+    stopWakeWordSentinel();
+  };
+  window.resumeEvaWallAudio = () => {
+    wallSuspended = false;
+    if (wakeEnabled && !isEmbeddedWall && !wallLiveSession) startWakeWordSentinel();
+  };
+  window.addEventListener('pagehide', window.pauseEvaWallAudio);
+  window.addEventListener('pageshow', event => { if (event.persisted) window.resumeEvaWallAudio(); });
   $('btn-open-3d-stage').onclick = (ev) => {
-    if (wallLiveSession) {
+    if (wallLiveSession || window.EvaDisplayNative || /EvaUnifiDisplay/i.test(navigator.userAgent || '')) {
       ev.preventDefault();
       const ov = $('stage-live-overlay');
       const ifr = $('stage-live-iframe');
@@ -2699,6 +2685,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     $('btn-open-3d-stage').style.display = 'none';
   }
 
+  window.bindEvaTap?.($('eva-orb-btn'), () => !isEmbeddedWall && !wallLiveSession && !wallLiveOpening && wakeEnabled && Boolean(wakeNodes));
   $('eva-orb-btn').onclick = () => {
     if (isEmbeddedWall) { if (voiceBridge) voiceBridge.requestToggle(); return; }
     if (wallLiveSession) {
@@ -2711,8 +2698,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   $('wake-toggle-btn').onclick = () => {
     wakeEnabled = !wakeEnabled;
     if (wakeEnabled) {
+      if (wallLiveSession?.sharedWake) { $('wake-toggle-btn').classList.add('on'); return; }
       startWakeWordSentinel();
     } else {
+      if (wallLiveSession?.sharedWake) { $('wake-toggle-btn').classList.remove('on'); return; }
       stopWakeWordSentinel();
       $('eva-voice-status').textContent = '"Hé Eva" waker gepauzeerd · tik op 🎙️ om te praten';
     }
@@ -2721,7 +2710,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   $('eva-quick-input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       const val = e.target.value;
-      e.target.value = '';
+      if (!evaBusy) e.target.value = '';
       sendEvaTextTurn(val);
     }
   });
@@ -2859,7 +2848,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   $('vault-modal-save').onclick = async () => {
     const pend = snapshot && snapshot.pending_connection; if (!pend) return;
     const btn = $('vault-modal-save'), msg = $('vlt-modal-msg'); btn.disabled = true; msg.textContent = '⏳ Versleutelen in Kluis…';
-    const body = { service_id: pend.service_id, title: pend.title, service_kind: pend.service_kind, auth_mode: pend.auth_mode || 'api_key' };
+    const body = { request_id: $('vault-modal').dataset.request || null, service_id: pend.service_id, title: pend.title, service_kind: pend.service_kind, auth_mode: pend.auth_mode || 'api_key' };
     if (pend.service_kind === 'ha_config_flow') {
       const fi = {}; document.querySelectorAll('[data-wall-flow]').forEach((el) => { fi[el.getAttribute('data-wall-flow')] = el.type === 'checkbox' ? el.checked : el.value; });
       body.ha_flow_id = pend.ha_flow_id; body.flow_input = fi;
@@ -2922,4 +2911,4 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 </script>
 </body>
 </html>
-""".replace("/* EVA_WALL_FAMILY_BOARD */", Path(__file__).with_name("wall_family_board.js").read_text(encoding="utf-8"))
+""".replace("/* EVA_WALL_LIGHT_ROOMS */", WALL_LIGHT_ROOMS_JS).replace("/* EVA_WALL_FAMILY_BOARD */", Path(__file__).with_name("wall_family_board.js").read_text(encoding="utf-8"))

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
+
 from eva.application.conversation import (
     DEFERRED_MEMORY_PROJECTION,
     ConversationActionCall,
@@ -133,12 +135,13 @@ def test_multiphase_instructions_keep_shared_prefix_through_recent_timeline(tmp_
     assert "De actieve afspraak is duurzaam geannuleerd." in instr_p2
 
 
-def test_static_prefix_before_style_mirror_is_identical_across_deferred_and_retrieved_memory(tmp_path):
+@pytest.mark.parametrize("mirror", [None, "Houd het kort."])
+def test_static_prefix_before_style_mirror_is_identical_across_deferred_and_retrieved_memory(tmp_path, mirror):
     """Static rules, identity, and person-context instructions must precede deferred-dependent blocks."""
     scripted = ScriptedPydanticConversation((ScriptedPhase.text("unused"),))
     model = _adapter(tmp_path, scripted)
     identity = _identity()
-    retrieved = _memory()
+    retrieved = replace(_memory(), style_mirror=mirror)
     deferred = replace(
         retrieved,
         recall=retrieved.recall.model_copy(
@@ -149,9 +152,15 @@ def test_static_prefix_before_style_mirror_is_identical_across_deferred_and_retr
     instr_deferred = model._instructions(identity, deferred, ())
     instr_retrieved = model._instructions(identity, retrieved, ())
 
-    split_marker = "Duurzame stijlspiegel (afgeleid; verse correcties gaan voor):\n"
+    split_marker = ("Duurzame stijlspiegel (afgeleid; verse correcties gaan voor):\n"
+                    if mirror else "Relevante herinneringen:\n")
+    for prompt in (instr_deferred, instr_retrieved):
+        assert prompt.count(split_marker) == 1
+        assert ("Duurzame stijlspiegel (" in prompt) == bool(mirror)
     assert instr_deferred.split(split_marker, 1)[0] == instr_retrieved.split(split_marker, 1)[0]
     assert "Interpretaties blijven voorlopig." in instr_deferred.split(split_marker, 1)[0]
+    assert "Historisch geheugen is nog niet opgehaald" in instr_deferred
+    assert "Historisch geheugen is nog niet opgehaald" not in instr_retrieved
 
 
 def test_empty_unexpected_model_behavior_after_verified_action_recovers_as_plain_text(tmp_path):

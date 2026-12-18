@@ -125,8 +125,12 @@ class PrivateWorkReturnStore:
                     checkpoints.c.tenant_id == runs.c.tenant_id,
                     checkpoints.c.installation_id == runs.c.installation_id,
                     checkpoints.c.thread_id == delivery_prefix + runs.c.work_id,
-                    # Text can retry an unacknowledged transfer without replaying work.
-                    sa.true() if voice else checkpoints.c.phase != 'claimed'))
+                    # A second poll waits for the route lock, then sees the first
+                    # poll's claim. Only expired text transfers may be reclaimed.
+                    sa.true() if voice else sa.or_(
+                        checkpoints.c.phase != 'claimed',
+                        checkpoints.c.deadline.is_(None),
+                        checkpoints.c.deadline > now)))
                 cutoff = failure_notice_cutoff(connection, self.work, now)
                 query = sa.select(runs).where(
                     runs.c.tenant_id == self.work.scope.tenant_id,

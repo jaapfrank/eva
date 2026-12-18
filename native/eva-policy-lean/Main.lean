@@ -37,6 +37,14 @@ private def domainClassStr : HaDomainClass → String
 
 private def boolStr (b : Bool) : String := if b then "true" else "false"
 
+-- Compact truth table. Each bit selects one field of PreferenceEvidence,
+-- starting with privateTurn in bit 0. Every mask outside allowed_masks is false.
+private def preferenceVector (count : Nat) : String :=
+  let allowed := (List.range 128).filter fun mask =>
+    reuseAllowed ⟨mask.testBit 0, mask.testBit 1, mask.testBit 2, mask.testBit 3,
+                  mask.testBit 4, mask.testBit 5, mask.testBit 6, count⟩
+  s!"    \{\"accepted_count\":{count},\"allowed_masks\":{allowed}}"
+
 def main : IO Unit := do
   let accessCases : List (String × AccessContext × ResourceKind) := [
     ("guest_public_stage", ⟨.guest, 99, false, false⟩, .publicStage),
@@ -171,6 +179,8 @@ def main : IO Unit := do
     "  \"budget_vectors\": [\n" ++ String.intercalate ",\n" budgetJson ++ "\n  ],\n" ++
     "  \"edge_vectors\": [\n" ++ String.intercalate ",\n" edgeJson ++ "\n  ],\n" ++
     "  \"smart_home_vectors\": [\n" ++ String.intercalate ",\n" smartHomeJson ++ "\n  ],\n" ++
-    "  \"cloud_failover_vectors\": [\n" ++ String.intercalate ",\n" failoverJson ++ "\n  ]\n" ++
+    "  \"cloud_failover_vectors\": [\n" ++ String.intercalate ",\n" failoverJson ++ "\n  ],\n" ++
+    "  \"preference_vectors\": [\n" ++
+    String.intercalate ",\n" ([0, 1, 2, 3, 64].map preferenceVector) ++ "\n  ]\n" ++
     "}"
   IO.println doc

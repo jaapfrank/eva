@@ -30,6 +30,7 @@ from eva.adapters.api.immersive_stage_html import (
     MEMBER_WELCOME_HTML,
 )
 from eva.adapters.api.wall_dashboard_html import WALL_DASHBOARD_HTML
+from eva.adapters.api.wall_wake import install_wall_wake, notice_local_wake
 from eva.application.appliance_setup import DASHBOARD_DOCUMENT_PATHS, ApplianceSetupPort
 from eva.application.pocket_browser import PocketBrowserPort, PocketBrowserRejected
 
@@ -38,7 +39,10 @@ _SESSION_COOKIE = "eva_appliance_session"
 _WELCOME_COOKIE = "eva_welcome_stage"
 _CORTEX_STATIC_DIR = Path(__file__).resolve().parent / "cortex_static"
 _DASHBOARD_STATIC_DIR = Path(__file__).resolve().parent / "dashboard_static"
-_ALLOWED_DASHBOARD_STATIC = {"eva-voice.js", "vad-worklet.js", "eva-wall-overlay.js"}
+_ALLOWED_DASHBOARD_STATIC = {
+    "eva-voice.js", "vad-worklet.js", "eva-wall-overlay.js", "eva-wall-view.js",
+    "eva-wake-local.js", "eva-wake-local.wasm", "eva-wake-local.bin",
+}
 _STAGE_ASSETS: dict[str, str] = {
     "eva.glb": "model/gltf-binary",
     "three.module.min.js": "application/javascript",
@@ -1415,6 +1419,25 @@ _APP_HTML = """<!doctype html>
 </html>"""
 
 
+def _wall_call_health(value: object) -> str:
+    """Only allow bounded counters and protocol states. Never log client strings."""
+    reasons = ("manual", "page", "disconnected", "peer", "channel", "opening_timeout",
+               "opening_failed", "delegation", "dial", "setup", "idle")
+    if not isinstance(value, dict) or value.get("reason") not in reasons:
+        return ""
+    fields = [f"reason={value['reason']}"]
+    if value.get("peer") in ("new", "connecting", "connected", "disconnected", "failed", "closed"):
+        fields.append(f"peer={value['peer']}")
+    for key in ("ready", "provider", "opening", "input", "waiting", "answer", "local_wake", "opening_sent", "user_turn", "early_reply"):
+        if type(value.get(key)) is bool:
+            fields.append(f"{key}={int(value[key])}")
+    for key in ("duration_ms", "received", "sent", "lost", "up_lost", "concealed", "jitter_ms", "core_ms", "play_ms", "handoffs", "no_final", "submitted", "core_replies", "played_replies"):
+        number = value.get(key)
+        if type(number) is int and 0 <= number <= 120_000_000:
+            fields.append(f"{key}={number}")
+    return " ".join(fields)
+
+
 def _asset_not_modified(request: Request, etag: str) -> bool:
     return any(value.strip() == "*" or etag in {
         tag.strip().removeprefix("W/") for tag in value.split(",")
@@ -1427,7 +1450,6 @@ def create_appliance_wizard_app(
     """Create the FastAPI application for the 1-click Eva appliance & character wizard."""
     app = FastAPI(title="Eva Appliance Wizard", docs_url=None, redoc_url=None, openapi_url=None)
     install_runtime_source_route(app, __file__)
-
     def _client_host(request: Request) -> str | None:
         return request.client.host if request.client else None
 
@@ -1439,7 +1461,6 @@ def create_appliance_wizard_app(
                 detail="alleen toegankelijk vanaf dit apparaat of je eigen thuisnetwerk",
             )
         return host or "unknown"
-
     def _require_same_origin(request: Request) -> None:
         origin = request.headers.get("origin")
         host_header = request.headers.get("host")
@@ -1451,6 +1472,8 @@ def create_appliance_wizard_app(
         if not service.is_paired_session(request.cookies.get(_SESSION_COOKIE)):
             raise HTTPException(status_code=401, detail="koppeling vereist")
 
+    from eva.adapters.api.wall_school import install_wall_school
+    school_page = install_wall_school(app, service, _require_session, _require_same_origin, _SESSION_COOKIE, _DASHBOARD_STATIC_DIR)
     async def _read_json(request: Request, *, max_bytes: int = 32_768) -> dict[str, Any]:
         raw = await request.body()
         if len(raw) > max_bytes:
@@ -1520,29 +1543,33 @@ def create_appliance_wizard_app(
         )
 
     @app.get("/pair", response_class=HTMLResponse)
-    def pair_page(request: Request) -> HTMLResponse:
+    def pair_page(request: Request) -> Response:
         _require_lan(request)
+        if request.query_params.get("kiosk") == "1" and service.is_paired_session(request.cookies.get(_SESSION_COOKIE)):
+            return RedirectResponse(url="/?kiosk=1#", status_code=303, headers=_SECURITY_HEADERS)
         return HTMLResponse(_PAIR_HTML, headers=_SECURITY_HEADERS)
 
     @app.get("/", response_class=HTMLResponse)
-    def root_page(request: Request) -> HTMLResponse:
+    def root_page(request: Request) -> Response:
         _require_lan(request)
         if not service.is_paired_session(request.cookies.get(_SESSION_COOKIE)):
             return HTMLResponse(_PAIR_HTML, status_code=401, headers=_SECURITY_HEADERS)
-        if (
-            request.query_params.get("kiosk") == "1"
-            and request.query_params.get("stage") != "1"
-            and service.wall_as_default_kiosk()
-        ):
-            return HTMLResponse(WALL_DASHBOARD_HTML, headers=_STAGE_SECURITY_HEADERS)
-        return HTMLResponse(IMMERSIVE_STAGE_HTML, headers=_STAGE_SECURITY_HEADERS)
+        q = request.query_params
+        wall = q.get("kiosk") == "1" and q.get("pocket") != "1" and service.wall_as_default_kiosk()
+        if wall and q.get("embedded") != "1" and "EvaUnifiDisplay/" in request.headers.get("user-agent", ""):
+            from urllib.parse import urlencode
+            return RedirectResponse("/wand?" + urlencode({k: q[k] for k in ("kiosk", "bord") if k in q}), 303, _SECURITY_HEADERS)
+        page = WALL_DASHBOARD_HTML if wall and q.get("stage") != "1" else IMMERSIVE_STAGE_HTML
+        return HTMLResponse(school_page(request, page), headers=_STAGE_SECURITY_HEADERS)
 
     @app.get("/wand", response_class=HTMLResponse)
     def wall_dashboard_page(request: Request) -> HTMLResponse:
         _require_lan(request)
         if not service.is_paired_session(request.cookies.get(_SESSION_COOKIE)):
             return HTMLResponse(_PAIR_HTML, status_code=401, headers=_SECURITY_HEADERS)
-        return HTMLResponse(WALL_DASHBOARD_HTML, headers=_STAGE_SECURITY_HEADERS)
+        from eva.adapters.api.wall_media import android_page
+        html = android_page(request, WALL_DASHBOARD_HTML, school_page(request, WALL_DASHBOARD_HTML), _DASHBOARD_STATIC_DIR)
+        return HTMLResponse(html, headers=_STAGE_SECURITY_HEADERS)
 
     @app.get("/herstel", response_class=HTMLResponse)
     def recovery_page(request: Request) -> Response:
@@ -2143,7 +2170,11 @@ def create_appliance_wizard_app(
         headers = {"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", "ETag": etag}
         if _asset_not_modified(request, etag):
             return Response(status_code=304, headers=headers)
-        return Response(content, media_type="application/javascript; charset=utf-8", headers=headers)
+        media_type = {
+            ".wasm": "application/wasm",
+            ".bin": "application/octet-stream",
+        }.get(asset_path.suffix, "application/javascript; charset=utf-8")
+        return Response(content, media_type=media_type, headers=headers)
 
     @app.get("/internal/v1/appliance/reality-check")
     def get_appliance_reality_check(request: Request) -> JSONResponse:
@@ -2347,6 +2378,7 @@ def create_appliance_wizard_app(
                 "service_kind": p_kind,
                 "auth_mode": str(pending.get("auth_mode") or "api_key"),
                 "base_url": raw_url,
+                "request_id": pending.get("request_id"),
                 "username": str(body.get("username") or ""),
                 "secret": str(body.get("secret") or ""),
                 "smtp_url": str(body.get("smtp_url") or ""),
@@ -2414,8 +2446,19 @@ def create_appliance_wizard_app(
     @app.get("/internal/v1/appliance/wall-dashboard/snapshot")
     async def get_wall_dashboard_snapshot(request: Request) -> JSONResponse:
         _require_session(request)
+        notice_local_wake(request)
         bord = request.query_params.get("bord")
-        return await _acall(service.wall_dashboard_snapshot, **({"board_slug": bord} if bord else {}))
+        args = {"board_slug": bord} if bord else {}
+        if day := request.query_params.get("from"):
+            from datetime import date
+            try:
+                anchor = date.fromisoformat(day)
+                if anchor.isoformat() != day or abs((anchor - date.today()).days) > 1830:
+                    raise ValueError
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Ongeldige agendadatum") from None
+            args["calendar_from"] = day
+        return await _acall(service.wall_dashboard_snapshot, **args)
 
     @app.get("/internal/v1/appliance/wall-dashboard/live-data")
     async def get_wall_dashboard_live_data(request: Request) -> JSONResponse:
@@ -2500,13 +2543,12 @@ def create_appliance_wizard_app(
         _require_same_origin(request)
         return await _acall(service.toggle_wall_ha_entity, await _read_json(request))
 
+    from eva.adapters.api.wall_media import checked_stream, install_wall_media, visible_overlay
     @app.get("/internal/v1/appliance/wall-dashboard/overlay")
     async def get_wall_dashboard_overlay(request: Request) -> JSONResponse:
         _require_session(request)
-        from eva.operations.wall_overlay import get_active_wall_overlay
-
         rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
-        ov = await asyncio.to_thread(get_active_wall_overlay, rt_root)
+        ov = await asyncio.to_thread(visible_overlay, rt_root, service, _require_session, request)
         return JSONResponse({"ok": True, "overlay": ov}, headers={**_SECURITY_HEADERS, "Cache-Control": "no-store"})
 
     overlay_sse_active = 0
@@ -2519,8 +2561,6 @@ def create_appliance_wizard_app(
         if overlay_sse_active >= overlay_sse_max:
             raise HTTPException(status_code=503, detail="Maximaal aantal gelijktijdige overlay-streams bereikt")
         overlay_sse_active += 1
-        from eva.operations.wall_overlay import get_active_wall_overlay
-
         rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
 
         async def _sse():
@@ -2533,7 +2573,7 @@ def create_appliance_wizard_app(
                 for _ in range(max_ticks):
                     if await request.is_disconnected():
                         break
-                    ov = await asyncio.to_thread(get_active_wall_overlay, rt_root)
+                    ov = await asyncio.to_thread(visible_overlay, rt_root, service, _require_session, request)
                     sig = f"{ov.get('overlay_id')}:{ov.get('kind')}" if isinstance(ov, dict) else "none"
                     if sig != last_sig:
                         last_sig = sig
@@ -2593,25 +2633,23 @@ def create_appliance_wizard_app(
         )
         return JSONResponse(res, status_code=200 if res.get("ok") else 400, headers=_SECURITY_HEADERS)
 
+    camera = install_wall_media(app, service, _require_session, _require_same_origin, _read_json, runtime_data_dir)
+
     @app.get("/internal/v1/appliance/wall-dashboard/camera-stream")
     async def get_wall_dashboard_camera_stream(request: Request) -> StreamingResponse:
         _require_session(request)
         from eva.operations.wall_overlay import open_ha_camera_mjpeg_stream
-
-        rt_root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
-        entity_id = request.query_params.get("entity_id") or ""
+        root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
+        key = request.query_params.get("ovl")
+        entity = await asyncio.to_thread(camera, root, service, key)
+        if entity != request.query_params.get("entity_id"):
+            raise HTTPException(403)
         try:
-            content_type, chunk_iter = await open_ha_camera_mjpeg_stream(rt_root, entity_id=entity_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        stream_hdrs = {
-            **_SECURITY_HEADERS,
-            "Cache-Control": "no-store, no-cache",
-            "X-Accel-Buffering": "no",
-        }
-        return StreamingResponse(chunk_iter, media_type=content_type, headers=stream_hdrs)
+            mime, chunks = await open_ha_camera_mjpeg_stream(root, entity_id=entity)
+        except (RuntimeError, ValueError, OSError):
+            raise HTTPException(503, detail="Camera niet beschikbaar") from None
+        return StreamingResponse(checked_stream(chunks, root, service, key, _require_session, request), media_type=mime,
+                                 headers={**_SECURITY_HEADERS, "X-Accel-Buffering": "no"})
 
     @app.post("/internal/v1/appliance/living/vision-look")
     async def post_living_vision_look(request: Request) -> JSONResponse:
@@ -2625,6 +2663,9 @@ def create_appliance_wizard_app(
         _require_session(request)
         _require_same_origin(request)
         await _read_json(request, max_bytes=16_384)
+        if session_id := request.headers.get("X-Eva-End-Speaker-Turn"):
+            from eva.operations.voice_speaker_routing import finish_speaker_turn
+            finish_speaker_turn(service, session_id)
         return await _acall(service.record_stage_activity)
 
     @app.post("/internal/v1/appliance/living/realtime/config")
@@ -2662,6 +2703,7 @@ def create_appliance_wizard_app(
     async def post_pocket_private(request: Request) -> JSONResponse:
         return await _pocket_question(request, begin=True)
 
+    @app.post("/internal/v1/appliance/living/realtime/core/webrtc")
     @app.post("/internal/v1/appliance/living/realtime/webrtc")
     async def post_living_realtime_webrtc(request: Request) -> JSONResponse:
         _require_session(request)
@@ -2672,25 +2714,56 @@ def create_appliance_wizard_app(
             if pocket_approval is not None and request.url.scheme == "https"
             and request.headers.get("origin") and request.headers.get("host") else None
         )
-        return await _acall(
+        if not request.url.path.endswith("/core/webrtc") and body.get("core_voice") != 1:
+            raise HTTPException(status_code=409, detail="Vernieuw het scherm voor de verbinding met Eva.")
+        body["core_voice"] = 1
+        result = await _acall(
             service.start_realtime_webrtc_session,
             body,
             base_origin=_request_origin(request),
             **({"private_pocket_cookie": pocket_cookie} if pocket_cookie else {}),
         )
 
+        media = json.loads(bytes(result.body))
+        expected = "input" if body.get("for_live_call") else "render" if body.get("media") == "render" else "script"
+        if (media.get("media") != expected or not media.get("session_id")
+                or (expected == "input" and not media.get("turn_token"))):
+            raise HTTPException(status_code=409, detail="Deze spraaksessie heeft geen verbinding met Eva.")
+        return result
+
+    @app.post("/internal/v1/appliance/living/realtime/prepare-audio")
+    async def post_living_realtime_preview_audio(request: Request) -> JSONResponse:
+        from eva.operations.voice_core_session import prepare_voice_audio
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(prepare_voice_audio, service, await _read_json(request, max_bytes=174_080))
+
+    @app.post("/internal/v1/appliance/living/realtime/prepare")
+    async def post_living_realtime_prepare(request: Request) -> JSONResponse:
+        from eva.operations.voice_core_session import prepare_voice_turn
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(prepare_voice_turn, service, await _read_json(request))
+
+    @app.post("/internal/v1/appliance/living/realtime/turn")
+    async def post_living_realtime_turn(request: Request) -> JSONResponse:
+        from eva.operations.voice_core_session import submit_voice_turn
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(submit_voice_turn, service, await _read_json(request))
+
     @app.post("/internal/v1/appliance/living/realtime/stop")
     async def post_living_realtime_stop(request: Request) -> JSONResponse:
         _require_session(request)
         _require_same_origin(request)
-        return await _acall(service.stop_realtime_voice_session, await _read_json(request))
+        body = await _read_json(request)
+        health = _wall_call_health(body.pop("wall_health", None))
+        result = await _acall(service.stop_realtime_voice_session, body)
+        if health:
+            print(f"Eva wall call closed {health}", flush=True)
+        return result
 
-    @app.post("/internal/v1/appliance/living/wake-check")
-    async def post_living_wake_check(request: Request) -> JSONResponse:
-        _require_session(request)
-        _require_same_origin(request)
-        body = await _read_json(request, max_bytes=360_000)
-        return await _acall(service.check_wake_audio, body)
+    install_wall_wake(app, service, _require_session, _require_same_origin, _read_json, _acall)
 
     @app.post("/internal/v1/appliance/living/stt")
     async def post_living_stt(request: Request) -> JSONResponse:

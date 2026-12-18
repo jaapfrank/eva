@@ -37,6 +37,8 @@ flowchart TD
 
 Met Eva Pocket kun je op je telefoon een privégesprek voeren. Op het [gezinsbord](src/eva/adapters/api/wall_family_board.js) deel je bijvoorbeeld een kalender of boodschappenlijst. Een privéafspraak heeft een eigen publiek. [MemoryAudience](src/eva/application/memory_audience.py) beschrijft voor wie informatie bestemd is. De [persoonskoppeling](src/eva/bootstrap/person_directory_bridge.py) verbindt iemands identiteit met de gebruikte kanalen.
 
+Je kunt ook kiezen hoe Eva met je praat. In privétekst via Telegram of het dashboard houdt ze de [ingestelde stijl](src/eva/adapters/model/private_contact.py) vast tijdens het gesprek, na een zoekopdracht en als ze op achtergrondwerk terugkomt. De instelling *droog en gevat* geeft haar ruimte voor een licht sarcastische opmerking over de situatie. Bij tegenslag of een misverstand krijgt luisteren of herstellen voorrang. De [gesprekstests](development/tests/model/test_private_contact_payload.py) controleren welke aanwijzingen het model daadwerkelijk ontvangt.
+
 Eva bewaart twee soorten informatie die elk een andere vraag beantwoorden.
 
 | Vraag | Waar Eva kijkt |
@@ -53,14 +55,56 @@ Een aanleiding kan een eerder gesprek, een openstaand doel of een verandering in
 De [3D-browserinterface](src/eva/adapters/api/immersive_stage_html.py) gebruikt WebRTC voor live audio. Op een ander apparaat heb je een geschikte browser, microfoontoegang en een beveiligde verbinding nodig. De gekozen spraakdienst bepaalt waar de audio verder wordt verwerkt.
 
 - **Rust** verzorgt onder andere [wekwoordverwerking en Wyoming-audio voor satellieten](native/eva-edge-rs/src) en [signaalbewerking](native/eva-native-rs/src/lib.rs). De bibliotheek normaliseert 16 kHz mono-audio, berekent een spectrum en vergelijkt kenmerken van stemmen.
-- **ONNX** maakt [lokale gezichtsvergelijking op de CPU](src/eva/operations/local_arcface_onnx.py) mogelijk bij een ingestelde camera en passende modellen. Herkenning blijft afhankelijk van onder meer beeldkwaliteit en beschikbare profielen.
+- **ONNX** maakt [lokale gezichtsvergelijking op de CPU](src/eva/operations/local_arcface_onnx.py) mogelijk bij een ingestelde camera en passende modellen. Bij een persoonsmelding kan Eva uit [één korte UniFi Protect-stream](src/eva/operations/protect_person.py) maximaal zes beelden vergelijken. Voor een naam bij zo’n reeks zijn twee verschillende, bruikbare opnamen nodig. De [lokale selectie](src/eva/operations/camera_frames.py) weegt onder meer gezichtshoek, scherpte en overeenkomst met een bestaand profiel. Een correctie geldt voor de getoonde foto. De rest van de reeks blijft buiten het profiel.
 - **Lean 4** bevat [formele bewijzen voor afzonderlijke beleidsregels](native/eva-policy-lean/EvaPolicy.lean), bijvoorbeeld over gasttoegang, gescheiden privégeheugen, achtergrondbudget en de overstap naar een betaalde aanbieder. Voor de aansluiting van die regels op de draaiende software zijn ook integratietests nodig.
 
 ### Een nieuwe dienst of vaardigheid aansluiten
 
 Met het **Model Context Protocol (MCP)** kan Eva de functies van een [geregistreerde dienst](src/eva/providers/mcp_registration.py) opvragen. Je kunt toegang pauzeren of intrekken. Voor specifieke diensten bestaan ook eigen koppelingen, zoals [AgentMail](src/eva/providers/agentmail.py) en [Home Assistant](src/eva/providers/home_assistant.py). Voor aanmeldgegevens is er een [met AES-256-GCM versleutelde kluis](src/eva/application/home_proprioception.py). Gebruik de daarvoor bestemde invoer buiten het gesprek.
 
+In een privégesprek via Telegram of het dashboard kun je Eva vragen een bron te blijven volgen. Ze kan zelf een [openbare JSON-API zonder inlog](src/eva/operations/mcp_plugins/vault_public.py) aansluiten en testen of een toegestane MCP-leesactie gebruiken. Bij de afgesproken controles vergelijkt de [planner](src/eva/adapters/postgres/work_watch_source.py) het gekozen veld met de laatste geldige meting. Gelijke waarden kosten geen modelaanroep. Na een storing controleert Eva opnieuw op het volgende tijdstip. Bij een verandering start ze de opdracht en leest ze de bron opnieuw. De [integratietest](development/tests/postgres/test_connected_watch.py) laat zien hoe dit na een herstart werkt.
+
+Heeft de bron een aanmelding nodig, dan kan Eva de [resterende opdracht bewaren](src/eva/adapters/postgres/scheduled_login.py) terwijl je zelf inlogt via het koppelvak. Het vak is tien minuten geldig. De kluis test de verbinding en bindt de uitkomst aan die ene aanvraag. Pas dan gaat Eva verder in het oorspronkelijke privégesprek. Bij bewaking vormt de eerste geldige lezing de beginstand. Deze route ondersteunt onder meer beveiligde JSON-API’s met een API-sleutel of token, IMAPS en CalDAV. Voor een website met een eigen inlogscherm of een OAuth-doorverwijzing van de website kan Eva ook een [apart Chromium-profiel](src/eva/operations/website_browser.py) gebruiken.
+
+### Meerdere opdrachten combineren en gemist werk inhalen
+
+Vraag bijvoorbeeld ‘Zoek de levertermijn en de retourvoorwaarden apart uit en maak daarna één advies.’ In een privégesprek kan Eva [twee tot zes opdrachten combineren](src/eva/adapters/postgres/scheduled_join.py). De laatste stap wacht op alle gecontroleerde uitkomsten. De volgorde van je vraag blijft behouden, ook wanneer het tweede onderzoek als eerste klaar is. Als een deelopdracht stopt, zie je bij de vervolgtaak welke informatie ontbreekt.
+
+Bij [terugkerend werk](src/eva/adapters/postgres/scheduled_catchup.py) kan Eva na een onderbreking de gemiste rondes in één actuele controle inhalen. Zeg bijvoorbeeld ‘Controleer dit elk uur, sla een controle over als die meer dan tien minuten te laat is.’ De volgende controle blijft op het oorspronkelijke ritme staan. Een bron die alleen de huidige stand levert kan veranderingen tijdens de uitval missen.
+
+Eva houdt bij welke handeling ze heeft aangevraagd en welk resultaat ze terugkreeg. Als een [lokaal programma](src/eva/adapters/postgres/tool_program_actions.py) onbruikbare uitvoer geeft vóór de eerste aanroep, kan ze binnen dezelfde opdracht direct een ander hulpmiddel gebruiken. Een eerder gestarte wijziging vraagt eerst om bewijs van het resultaat. De [controle van eerdere stappen](src/eva/adapters/postgres/work_execution_check.py) werkt ook bij een vervolgvraag in Telegram.
+
+### Een afgeschermde webpagina lezen
+
+Vraag Eva in een privégesprek om de pagina te lezen of veranderingen te volgen. Geef het vaste HTTPS-adres van de doelpagina. Op de computer waar Eva draait verschijnt zo nodig **Eva · koppelen**. Controleer het adres, kies **Sta aanmelden toe** en log rechtstreeks bij de website in. Ga terug naar het eerste tabblad en kies **Geef terug aan Eva**. Het venster is maximaal tien minuten beschikbaar. [De planner](src/eva/adapters/postgres/scheduled_website.py) controleert de toegang met en zonder aanmelding en levert het resultaat in het oorspronkelijke gesprek af. Bij een volgende vraag in dat gesprek kan Eva dezelfde sessie hergebruiken als je hetzelfde volledige adres opgeeft.
+
+Deze leesroute werkt op Linux of WSLg met een lokaal scherm, Playwright voor Python en Chromium met sandbox. Stel `EVA_WEBSITE_PYTHON` zo nodig in op de geïsoleerde Python-interpreter met Playwright. Een eerste meting bij doorlopende bewaking blijft stil. De vergelijking gebruikt het eerste zichtbare tekstfragment van maximaal 6.000 UTF-8-bytes. Wisselende tekst zoals een teller kan dus ook een melding geven. Sommige websites weigeren geautomatiseerde browsers, hebben alleen dynamische adressen of vereisen een aparte API-client. Deze route geeft Eva geen eigen OAuth-tokens en voert geen wijzigingen op de site uit.
+
+### Een websiteformulier in één keer aanpassen
+
+Vraag Eva in je privégesprek via Telegram of het dashboard om bijvoorbeeld ‘Zet op https://voorbeeld.example/ontwerp de projectnaam op Winterfeest, de kleur op Groen en de opmerking op December en sla op.’ Gebruik het vaste HTTPS-adres van de pagina en de veldnamen zoals je ze op het formulier ziet.
+
+Begin je op een overzichtspagina, dan kan Eva [zichtbare links verkennen](src/eva/operations/website_visual.py) naar het formulier. Je kunt ook een route meegeven, zoals ‘Ga via Projecten naar Ontwerp’. Eva controleert in Chromium of de tekst of het pictogram zichtbaar en aanklikbaar is, test de klik offline en verifieert het doel. Ze volgt maximaal vijf links op dezelfde website. Bij meerdere gelijkwaardige routes stopt ze. De schermafbeeldingen van de links blijven lokaal in het werkgeheugen.
+
+Eva vindt de velden en doorloopt zelf de [invulschermen en de overzichtsstap](src/eva/operations/website_wizard.py). Bij een eerste aanmelding log je zelf in op Eva’s computer. Daarna zie je in één overzicht de pagina, alle opslagadressen in volgorde en per veld de huidige en de nieuwe waarde. Kies **Eenmalig opslaan** of vink **Deze combinatie van velden 30 dagen zonder nieuwe bevestiging laten aanpassen** aan. Ook een enkel veld blijft mogelijk.
+
+Een volgende duidelijke opdracht in hetzelfde privégesprek kan die [toestemming](src/eva/operations/website_permission.py) hergebruiken. Noem opnieuw de pagina, de velden en de gewenste waarden. Ook als je ze in een andere volgorde noemt, controleert Eva of de combinatie, aanmelding, schermen en opslagroute gelijk zijn. Met ‘Trek de toestemming voor automatisch wijzigen op https://voorbeeld.example/ontwerp in’ trek je de toestemming voor die pagina in en blijf je ingelogd.
+
+Eva ondersteunt één tot acht tekstvelden, tekstvakken, keuzelijsten en vinkjes binnen één formulier. Naast [gewone HTML-formulieren](src/eva/operations/website_forms.py) met POST kan ze [JavaScript-formulieren](src/eva/operations/website_dynamic.py) bedienen die de stappen op hetzelfde adres doorlopen. Ze probeert invullen en klikken eerst zonder netwerk uit. Een website mag alles tegelijk opslaan of bij afzonderlijke knoppen als **Volgende** of **Opslaan**. Per opslagstap ondersteunt Eva één POST-, PUT- of PATCH-verzoek naar dezelfde website, als formuliergegevens of een vlak JSON-object.
+
+Voor elke verzending controleert Eva de toestemming, de waarden en de opslagroute opnieuw. Ze slaat een stap over als alle velden ervan al goed staan. Na elke wijziging opent ze de pagina opnieuw om de waarden terug te lezen. Bij een onverwacht verschil stopt ze. Een [vastgelegde verzendpoging](src/eva/operations/website_dispatch.py) voorkomt dat ze hetzelfde werk blind herhaalt. Eerdere stappen kunnen dan al zijn opgeslagen. De [proeven met meerdere opslagstappen](development/tests/operations/test_website_stages.py) gebruiken een lokale HTTPS-testsite.
+
+Na het navigeren moeten de invulstappen op hetzelfde formulieradres blijven en moeten de opgeslagen waarden onafhankelijk terug te lezen zijn. Als de bevestiging van een gewoon HTML-formulier uitblijft, probeert Eva de waarde terug te lezen zonder het formulier opnieuw te verzenden. Automatisch opslaan tijdens het typen of verlaten van een veld, betalingen, publiceren, berichten versturen, accountbeheer en verwijderen vallen buiten deze functie.
+
 Een [`SKILL.md`-pakket](src/eva/application/skill_packages.py) beschrijft een herbruikbare werkwijze. Eva controleert het pakket en geeft het door aan de [bestaande uitvoerder](src/eva/application/skill_package_execution.py). De rechten van de opdracht blijven gelden.
+
+### Hoe Eva een ontbrekende vaardigheid leert
+
+In een privégesprek en tijdens toegestaan achtergrondwerk kan Eva een terugkerende berekening of gegevensbewerking zelf als tool maken. Ze zoekt eerst op doel en invoervelden. Als een passende tool ontbreekt, schrijft het model een kleine functie. De lokale uitvoerder draait die zonder netwerk, bestanden of toegang tot accounts.
+
+AIDE² vergelijkt een voorstel met de bestaande versie. Voor een nieuwe autonome vaardigheid zijn minstens twee verschillende fictieve invoeren met een exact verwacht antwoord nodig. Eva controleert vervolgens de uitvoering op de actuele invoer en leest de opgeslagen versie terug. Een bekende tegenproef blijft meetellen bij een reparatie. De volgende opdracht gebruikt nieuwe gegevens. Voor toegang tot diensten blijven de bestaande connectoren en hun rechten gelden.
+
+De [praktijkproeven met fictieve gegevens](development/tests/application/test_skill_lifecycle.py) laten zien hoe een verkeerde berekening wordt gecorrigeerd en hoe Eva dezelfde tool na een herstart combineert met een bijgewerkte openbare bron. De proeven sturen de modelkeuzes aan. Ze testen de uitvoering en de controles, en geven geen slaagpercentage voor vrije gesprekken.
 
 ## Hoe Eva verbeteringen test
 

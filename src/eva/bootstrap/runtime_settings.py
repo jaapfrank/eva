@@ -123,6 +123,11 @@ class RuntimeSettings:
             raise ValueError("conversation contact model must be nonempty")
         if self.conversation_contact_reasoning_effort not in {"none", "low", "medium", "high"}:
             raise ValueError("conversation contact reasoning effort is invalid")
+        if self.conversation_contact_model == "gpt-6.3-astra" and (
+                self.conversation_contact_reasoning_effort != "low"
+                or self.conversation_model != self.conversation_contact_model
+                or self.conversation_reasoning_effort not in {"high", "xhigh", "max"}):
+            raise ValueError("Astra 6.3 requires low contact and high or higher work")
         if self.conversation_contact_model == "gpt-6-sol":
             if self.conversation_contact_reasoning_effort != "none":
                 raise ValueError("Sol contact requires reasoning none")
@@ -375,7 +380,7 @@ class RuntimeSettings:
             identity_pack_file,
             identity_pack_trust_file,
         )
-        if conversation_reasoning_effort not in {"low", "medium", "high"}:
+        if conversation_reasoning_effort not in ({"low", "medium", "high", "xhigh", "max"} if conversation_model == "gpt-6.3-astra" else {"low", "medium", "high"}):
             raise RuntimeError("EVA_CONVERSATION_REASONING_EFFORT is invalid")
         if background_tenant_id is None or background_installation_id is None:
             raise RuntimeError("Eva runtime tenant and installation scope are required")
