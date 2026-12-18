@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Controleer #209 op de actieve privéroute en houd herstel bij verwijderde of gewijzigde aanmeldingen geblokkeerd. Meet bij #353 afzonderlijk de definitieve invoer en vrijgave van gecontroleerd geluid. Behoud één kern, de stem en de bestaande rechten.
+Volgende stap: Meet #353 vanaf de laatste klank tot het eerste hoorbare antwoord. Behoud de controle van de kern en het stemgeluid. Blijf #209 toetsen bij werkelijk gebruik met verschillende bronnen.
 
 ## Voortgang
 

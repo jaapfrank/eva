@@ -5,10 +5,13 @@ import json
 from queue import SimpleQueue
 from threading import Event, Thread
 from urllib.parse import urlsplit
+from unittest.mock import Mock
 
 import pytest
 
 from eva.operations import appliance_realtime_voice as voice
+from eva.operations.voice_core_session import InactiveTurn, submit_voice_turn
+from tests.operations.test_voice_core_session import call as voice_call
 
 
 def _post(bridge, secret):
@@ -165,3 +168,54 @@ def test_negotiation_activates_only_on_sdp_and_hub_stop_revokes(monkeypatch, tmp
             active.check_live()
     finally:
         hub.close_all()
+
+
+def test_audio_hint_never_submits_a_turn_or_returns_transcript(voice_call, monkeypatch):
+    from eva.operations import local_voice_preview
+    from eva.operations.voice_core_session import microphone, prepare_voice_audio
+
+    service, request, handler = voice_call
+    payload = {**request, "pcm": "synthetic"}
+    recognize = Mock(side_effect=["Lees mijn mail", "Hoeveel is 12 plus 5?"])
+    monkeypatch.setattr(local_voice_preview, "recognize", recognize)
+    with pytest.raises(InactiveTurn):
+        prepare_voice_audio(service, payload)
+    _, turns = microphone(service._realtime_hub, payload)
+    turns.local = True
+    for change in ({"turn_token": "wrong"}, {"pcm": "a" * 171001}, {"turn_id": "!!!"}):
+        with pytest.raises(InactiveTurn):
+            prepare_voice_audio(service, {**payload, **change})
+    recognize.assert_not_called()
+    assert prepare_voice_audio(service, payload) == {"turn_id": "turn_1", "text": None}
+    assert prepare_voice_audio(service, payload)["text"] == "Dat is 17."
+    with pytest.raises(InactiveTurn):
+        prepare_voice_audio(service, payload)
+    handler.assert_not_called()
+    submit_voice_turn(service, request)
+    handler.assert_called_once_with(request["transcript"])
+    with pytest.raises(InactiveTurn):
+        prepare_voice_audio(service, payload)
+    assert recognize.call_count == 2
+
+
+def test_missing_optional_preview_dependency_keeps_existing_voice_path(monkeypatch, tmp_path):
+    from eva.operations import local_voice_preview as local
+
+    (tmp_path / "model.bin").touch()
+    monkeypatch.setenv("EVA_LOCAL_VOICE_PREVIEW", str(tmp_path))
+    monkeypatch.setattr(local.util, "find_spec", lambda name: None)
+    assert local.warm() is False
+    assert local._PROCESS is None
+
+
+def test_gpu_busy_or_missing_means_no_queue(monkeypatch, tmp_path):
+    from eva.operations import local_voice_preview as local
+
+    monkeypatch.setenv("EVA_LOCAL_VOICE_PREVIEW", str(tmp_path))
+    assert local.warm() is False
+    monkeypatch.setattr(local, "_free_gpu", lambda: False)
+    monkeypatch.setattr(local, "_RETRY", 0)
+    local._start(str(tmp_path))
+    assert local._PROCESS is None
+    with local._GATE:
+        assert local.recognize("a" * 24000) is None
