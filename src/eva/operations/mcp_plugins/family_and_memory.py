@@ -200,7 +200,7 @@ class FamilyAndMemoryMixin:
         mapped = dict(args)
         actie = str(mapped.get("actie") or "").strip().lower()
         if actie == "toon_live_camera":
-            from eva.operations.wall_overlay import show_wall_overlay, wait_for_frame
+            from eva.operations.wall_overlay import camera_result, show_wall_overlay
 
             try:
                 ov = show_wall_overlay(
@@ -212,10 +212,7 @@ class FamilyAndMemoryMixin:
                     duration_seconds=int(mapped.get("duur_seconden") or 45),
                     source="beheer_wandscherm",
                 )
-                frame = wait_for_frame(self.runtime_root, ov["overlay_id"])
-                return {"ok": True, "overlay": ov, "frame_confirmed": bool(frame),
-                        "message_nl": ("Het scherm heeft camerabeeld ontvangen." if frame else
-                                       "De camera is aangevraagd. Het scherm heeft nog geen beeld bevestigd.")}
+                return camera_result(self.runtime_root, ov)
             except (ValueError, TypeError) as exc:
                 return {"ok": False, "message_nl": str(exc)}
         if actie == "sluit_overlay":

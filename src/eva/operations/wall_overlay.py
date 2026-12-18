@@ -105,6 +105,13 @@ def wait_for_frame(runtime_root: Path, key: str, seconds: float = 2.0) -> str | 
     return None
 
 
+def camera_result(root: Path, ov: dict[str, Any]) -> dict[str, Any]:
+    frame = wait_for_frame(root, ov["overlay_id"])
+    return {"ok": True, "overlay": ov, "frame_confirmed": bool(frame),
+            "message_nl": ("Het scherm heeft camerabeeld ontvangen." if frame else
+                           "De camera is aangevraagd. Het scherm heeft nog geen beeld bevestigd.")}
+
+
 def show_wall_overlay(
     runtime_root: Path,
     *,

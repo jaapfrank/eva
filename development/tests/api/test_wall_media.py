@@ -40,7 +40,7 @@ def test_offer_has_one_receiving_video_and_no_destinations():
     for extra in ("m=audio 9", "a=sendrecv", "a=candidate:1", "m=application 9"):
         assert not media._video_only(video + extra)
     exc = ValueError()
-    assert media._DirectConnect.process_redirect(None, exc) is exc
+    assert media._DirectConnect("ws://localhost").process_redirect(exc) is exc
 
 
 def test_signalling_only_returns_lan_candidates():

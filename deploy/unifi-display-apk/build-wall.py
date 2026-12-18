@@ -20,6 +20,8 @@ def template():
         return Path(override).read_bytes().decode("utf-8")
     # Keep the Android build independent of FastAPI, service state and credentials.
     spec = importlib.util.spec_from_file_location("eva.adapters.api.wall_light_rooms", API / "wall_light_rooms.py")
+    if spec is None or spec.loader is None:
+        raise ImportError("Cannot load wall_light_rooms")
     rooms = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = rooms
     spec.loader.exec_module(rooms)
