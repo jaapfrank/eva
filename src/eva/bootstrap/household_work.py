@@ -224,7 +224,7 @@ class HouseholdWorkService:
 
     def origin(self, turn):
         p = self.server.authority.policy
-        return HouseholdWorkOrigin(
+        return HouseholdWorkOrigin.model_validate(dict(
             contract="HouseholdWorkOrigin/v1",
             schema_version=1,
             **self.binding,
@@ -232,7 +232,7 @@ class HouseholdWorkService:
             research_policy_id=p.policy_id,
             message_id=turn.message_id,
             received_at=turn.occurred_at,
-        )
+        ))
 
     def _request_access(self, work, turn):
         origin = self.origin(turn)
@@ -457,7 +457,7 @@ class HouseholdWorkService:
                 raise ValueError("household admission cannot choose a work destination")
             public = PublicResearchRequest.model_validate(research)
             key = canonical_sha256(
-                dict(origin=origin.to_payload(), request_key=request_key)
+                {"origin": origin.model_dump(mode="json"), "request_key": request_key}
             )
             work_id = "work:household:" + str(uuid5(NAMESPACE_URL, key))
             generation, parent = 1, prior_work_id or "household:" + key
@@ -688,6 +688,8 @@ class HouseholdWorkService:
 
 
 class HouseholdWorkActions(PostgresDelegatedWorkActions):
+    _service: HouseholdWorkService
+
     @property
     def action_names(self):
         return (() if self._service.digital_profile is None else ("start_digital_work", "revise_digital_work")) + (
@@ -701,8 +703,9 @@ class HouseholdWorkActions(PostgresDelegatedWorkActions):
             "resume_delegated_work",
         )
 
-    @staticmethod
-    def conversation_tools(**kwargs):
+    def conversation_tools(self: "HouseholdWorkActions | None" = None, *, include_digital: bool = False, **kwargs):
+        if self is not None:
+            include_digital = self._service.digital_profile is not None
         allowed = {
             "start_digital_work",
             "revise_digital_work",
@@ -729,16 +732,19 @@ class HouseholdWorkActions(PostgresDelegatedWorkActions):
             for tool in PostgresDelegatedWorkActions.conversation_tools(
                 include_research=True, include_digital=True
             )
-            if tool.name in allowed
+            if tool.name in allowed and (include_digital or tool.name not in {"start_digital_work", "revise_digital_work"})
         )
         from eva.application.conversation import ConversationToolDescriptor
         routed = []
         for tool in tools:
             if tool.name in {"start_background_research", "start_digital_work"}:
                 schema = dict(tool.input_schema)
-                schema["properties"] = dict(schema["properties"], destination_satellite_id={
-                    "type": ["string", "null"], "description": "Alleen bij expliciet gevraagde andere afleverplek: toegelaten assist_satellite entity uit de HA-inventaris; anders null. Aflevering gebruikt HA announce en diens ingestelde stem, niet gegarandeerd de Codexstem."})
-                schema["required"] = [*schema["required"], "destination_satellite_id"]
+                properties, required = schema["properties"], schema["required"]
+                if not isinstance(properties, dict) or not isinstance(required, list):
+                    raise ValueError("invalid household work descriptor")
+                schema["properties"] = {**properties, "destination_satellite_id": {
+                    "type": ["string", "null"], "description": "Alleen bij expliciet gevraagde andere afleverplek: toegelaten assist_satellite entity uit de HA-inventaris; anders null. Aflevering gebruikt HA announce en diens ingestelde stem, niet gegarandeerd de Codexstem."}}
+                schema["required"] = [*required, "destination_satellite_id"]
                 tool = replace(tool, input_schema=schema)
             routed.append(tool)
         routed.append(ConversationToolDescriptor("set_household_work_destination",

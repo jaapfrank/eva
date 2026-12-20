@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import hashlib
 import re
-from typing import Any
+from typing import Any, Literal, TypeGuard
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
@@ -23,6 +23,7 @@ from eva.adapters.postgres.operational_timeline import (
     insert_initial_timeline_thread,
 )
 from eva.adapters.postgres.scope import PostgresScopedRole, try_execution_lock
+from eva.application import action_timing
 from eva.application.conversation import (
     ConversationConflict,
     ConversationExecutionLimitReached,
@@ -34,10 +35,15 @@ from eva.application.conversation import (
     RecentConversationMessage,
 )
 from eva.application.memory_source_lifecycle import compaction_proof_from_data
-from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
+from eva.contracts.canonical_json import JsonValue, canonical_json_bytes, canonical_sha256
 
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _string_list(value: object, *, nonempty_items: bool = False) -> TypeGuard[list[str]]:
+    return isinstance(value, list) and all(isinstance(item, str) and (not nonempty_items or bool(item))
+                                           for item in value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +62,7 @@ class PostgresConversationJournal(PostgresScopedRole):
     """Commit raw chat events before semantic projection or model generation."""
 
     _role = "eva_runtime"
+    _scope_value: TimelineScope
 
     def __init__(self, engine: sa.Engine, scope: TimelineScope, *, maximum_model_requests: int = 32) -> None:
         if type(maximum_model_requests) is not int or maximum_model_requests < 1:
@@ -97,7 +104,8 @@ class PostgresConversationJournal(PostgresScopedRole):
         with try_execution_lock(self._engine, f"eva:conversation:{key}") as acquired:
             if not acquired:
                 raise ConversationConflict("conversation message is already running")
-            yield
+            with action_timing.capture(turn):
+                yield
 
     def admit(self, turn: ConversationTurn) -> CheckpointState:
         thread_id = self._thread_id(turn)
@@ -201,12 +209,12 @@ class PostgresConversationJournal(PostgresScopedRole):
 
     @staticmethod
     def _stop_thread_id(identity: dict[str, str]) -> str:
-        return f"conversation-stop:{canonical_sha256(identity)}"
+        return "conversation-stop:" + canonical_sha256({**identity})
 
     def _stop_fence(self, connection: sa.Connection, identity: dict[str, str]) -> None:
         key = canonical_sha256({
             "scope": [str(self._scope_value.tenant_id), str(self._scope_value.installation_id)],
-            "turn": identity,
+            "turn": {**identity},
         })
         connection.execute(sa.text(
             "SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"
@@ -243,11 +251,11 @@ class PostgresConversationJournal(PostgresScopedRole):
                                    "CONVERSATION_STOP_REQUESTED", identity):
                 raise ConversationStopped("conversation has a durable stop request")
             data = {**identity, "operation_id": operation_id}
-            thread_id = f"conversation-dispatch:{canonical_sha256(data)}"
+            thread_id = "conversation-dispatch:" + canonical_sha256({**data})
             if not self._marker_exists(connection, thread_id, "CONVERSATION_DISPATCH_ADMITTED", data):
                 insert_initial_timeline_thread(
                     connection, self._scope_value, thread_id=thread_id,
-                    checkpoint_id=f"{thread_id}:admitted", data=data,
+                    checkpoint_id=f"{thread_id}:admitted", data={**data},
                     occurred_at=datetime.now(tz=UTC).replace(microsecond=0),
                     event_type="CONVERSATION_DISPATCH_ADMITTED",
                     phase="dispatch_admitted", status="completed",
@@ -292,7 +300,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                 connection, self._scope_value, thread_id=thread_id,
                 checkpoint_id=f"{thread_id}:admitted",
                 data={**identity, "request_id": request_id, "maximum_requests": maximum},
-                occurred_at=datetime.now(tz=UTC).replace(microsecond=0),
+                occurred_at=action_timing.model_time(turn, request_id, 1),
                 event_type="CONVERSATION_MODEL_ADMITTED", phase="model_admitted",
                 status="active",
             )
@@ -333,7 +341,7 @@ class PostgresConversationJournal(PostgresScopedRole):
             thread_id=thread_id, expected_revision=state.revision,
             checkpoint_id=f"{thread_id}:recorded", phase="model_recorded",
             status="completed", event_type="CONVERSATION_MODEL_RECORDED",
-            occurred_at=datetime.now(tz=UTC).replace(microsecond=0), data=data,
+            occurred_at=action_timing.model_time(turn, request_id, 2), data=data,
         )
 
     def record_model_memory_context(self, turn: ConversationTurn, request_id: str,
@@ -347,9 +355,10 @@ class PostgresConversationJournal(PostgresScopedRole):
             raise ValueError('model style mirror digest is invalid')
         identity = self._stop_identity(turn.principal_id, turn.conversation_id, turn.message_id)
         admission = self._timeline.events(f'conversation-model:{request_id}')
+        admitted = admission[0].payload.get("data") if admission else None
         if (not admission or admission[0].event_type != 'CONVERSATION_MODEL_ADMITTED'
-                or any(admission[0].payload.get('data', {}).get(k) != v for k, v in identity.items())
-                or admission[0].payload['data'].get('request_id') != request_id):
+                or not isinstance(admitted, dict) or admitted.get("request_id") != request_id
+                or any(admitted.get(k) != v for k, v in identity.items())):
             raise ConversationConflict('model memory context has no matching admission')
         data = {**identity, 'request_id': request_id, 'style_mirror_sha256': style_mirror_sha256}
         thread = f'conversation-model-memory:{request_id}'
@@ -360,7 +369,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                 raise ConversationConflict('model memory context differs')
             return
         self._timeline.create_thread(thread_id=thread, checkpoint_id=thread + ':context',
-            occurred_at=datetime.now(tz=UTC).replace(microsecond=0), data=data,
+            occurred_at=datetime.now(tz=UTC).replace(microsecond=0), data={**data},
             event_type='CONVERSATION_MODEL_MEMORY_CONTEXT', phase='model_memory_bound', status='completed')
 
     def model_usage(self, turn: ConversationTurn) -> ConversationModelUsage:
@@ -419,9 +428,9 @@ class PostgresConversationJournal(PostgresScopedRole):
         principal or cross-conversation task identity is used by the runtime.
         """
         snapshot_id = None if request_message_id is None else (
-            "conversation-stop-targets:" + canonical_sha256(self._stop_identity(
+            "conversation-stop-targets:" + canonical_sha256({**self._stop_identity(
                 principal_id, conversation_id, request_message_id,
-            ))
+            )})
         )
         snapshot = [] if snapshot_id is None else self._timeline.events(snapshot_id)
         if snapshot:
@@ -431,8 +440,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                     or not isinstance(data, dict) or data.get("principal_id") != principal_id
                     or data.get("conversation_id") != conversation_id
                     or data.get("request_message_id") != request_message_id
-                    or not isinstance(targets, list)
-                    or any(not isinstance(item, str) or not item for item in targets)):
+                    or not _string_list(targets, nonempty_items=True)):
                 raise ConversationConflict("conversation stop snapshot differs")
             if target_message_id is not None and any(item != target_message_id for item in targets):
                 raise ConversationConflict("conversation stop target differs from the quoted message")
@@ -459,7 +467,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                        (data["message_id"].astext != request_message_id,) ),
                 )).all()
             targets = [row.data.get("message_id") for row in rows]
-            if any(not isinstance(item, str) or not item for item in targets):
+            if not _string_list(targets, nonempty_items=True):
                 raise ConversationConflict("conversation stop target is malformed")
             if snapshot_id is not None:
                 with self._engine.begin() as connection:
@@ -469,7 +477,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                         checkpoint_id=f"{snapshot_id}:targets",
                         occurred_at=datetime.now(tz=UTC).replace(microsecond=0),
                         data={"principal_id": principal_id, "conversation_id": conversation_id,
-                              "request_message_id": request_message_id, "targets": sorted(targets)},
+                              "request_message_id": request_message_id, "targets": [*sorted(targets)]},
                         event_type="CONVERSATION_STOP_TARGETS", phase="targets_snapshotted",
                         status="completed",
                     )
@@ -484,7 +492,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                     insert_initial_timeline_thread(
                         connection, self._scope_value,
                         thread_id=thread_id, checkpoint_id=f"{thread_id}:requested",
-                        occurred_at=datetime.now(tz=UTC).replace(microsecond=0), data=identity,
+                        occurred_at=datetime.now(tz=UTC).replace(microsecond=0), data={**identity},
                         event_type="CONVERSATION_STOP_REQUESTED",
                         phase="stop_requested", status="completed",
                     )
@@ -496,7 +504,7 @@ class PostgresConversationJournal(PostgresScopedRole):
         target_message_id = turn.message_id
         if request_message_id is not None:
             command_identity = self._stop_identity(turn.principal_id, turn.conversation_id, request_message_id)
-            snapshot_id = "conversation-stop-targets:" + canonical_sha256(command_identity)
+            snapshot_id = "conversation-stop-targets:" + canonical_sha256({**command_identity})
             with self._engine.begin() as connection:
                 self._scope(connection)
                 self._stop_fence(connection, command_identity)
@@ -532,7 +540,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                 insert_initial_timeline_thread(
                     connection, self._scope_value, thread_id=thread_id,
                     checkpoint_id=f"{thread_id}:requested",
-                    occurred_at=datetime.now(tz=UTC).replace(microsecond=0), data=identity,
+                    occurred_at=datetime.now(tz=UTC).replace(microsecond=0), data={**identity},
                     event_type="CONVERSATION_STOP_REQUESTED", phase="stop_requested", status="completed",
                 )
         return target_message_id
@@ -564,7 +572,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                 status="completed",
                 event_type="REPLY_COMMITTED",
                 occurred_at=self._timestamp(reply.generated_at),
-                data=self._reply_data(turn, reply),
+                data={**self._reply_data(turn, reply), **action_timing.reply_metadata(turn)},
             )
             return reply
         except CheckpointConflict:
@@ -599,14 +607,14 @@ class PostgresConversationJournal(PostgresScopedRole):
             if "content_compaction" in data:
                 self._require_compacted_content(data)
                 raise ConversationConflict("conversation reply day text has expired; replay is unavailable")
+            mode = data.get("response_mode", "reply")
             if (
-                not isinstance(evidence, list)
-                or not all(isinstance(item, str) for item in evidence)
+                not _string_list(evidence)
                 or not isinstance(text, str)
                 or not text
                 or not isinstance(provider, str)
                 or not provider
-                or data.get("response_mode", "reply") not in ("reply", "silent")
+                or mode not in ("reply", "silent")
             ):
                 raise ConversationConflict(
                     "durable conversation reply fields are invalid"
@@ -635,7 +643,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                 provider=provider,
                 model_usage=usage,
                 model_timing=timing,
-                response_mode=data.get("response_mode", "reply"),
+                response_mode=mode,
             )
             if data.get("text_sha256") != reply.text_sha256:
                 raise ConversationConflict("durable conversation reply hash differs")
@@ -652,7 +660,7 @@ class PostgresConversationJournal(PostgresScopedRole):
         *,
         operation_document_id: str,
     ) -> CheckpointState:
-        data = {
+        data: dict[str, JsonValue] = {
             "conversation_id": turn.conversation_id,
             "document_id": operation_document_id,
             "kind": "memory_retain_queued",
@@ -708,7 +716,7 @@ class PostgresConversationJournal(PostgresScopedRole):
             "person_byte_limit_reached",
         }:
             raise ConversationConflict("memory retention refusal reason is invalid")
-        data = {
+        data: dict[str, JsonValue] = {
             "conversation_id": turn.conversation_id,
             "document_id": operation_document_id,
             "kind": "memory_retain_skipped",
@@ -756,7 +764,7 @@ class PostgresConversationJournal(PostgresScopedRole):
 
     @staticmethod
     def _ingress_data(turn: ConversationTurn) -> dict[str, Any]:
-        data = {
+        data: dict[str, JsonValue] = {
             "conversation_id": turn.conversation_id,
             "kind": "conversation_ingress",
             "message_id": turn.message_id,
@@ -886,7 +894,7 @@ class PostgresConversationJournal(PostgresScopedRole):
             text = value.get("text")
             if not isinstance(text, str) or not text:
                 continue
-            playback_status = None
+            playback_status: Literal["completed", "interrupted", "unconfirmed"] | None = None
             if household and row.event_type == "REPLY_COMMITTED":
                 playback_status = "unconfirmed"
                 message_id = value.get("message_id")
@@ -896,8 +904,11 @@ class PostgresConversationJournal(PostgresScopedRole):
                         and message_id.startswith(prefix)
                         and re.fullmatch(r"[0-9a-f]{32}", message_id[len(prefix):])
                         and value.get("text_sha256") == digest):
-                    playback_status = voice_requests.playback_status(device_id=device_id,
+                    status = voice_requests.playback_status(device_id=device_id,
                         request_id=message_id[len(prefix):], reply_sha256=digest)
+                    if status not in ("completed", "interrupted", "unconfirmed"):
+                        raise ValueError("recent conversation playback status is invalid")
+                    playback_status = status
             messages.append(
                 RecentConversationMessage(
                     role=("Onbekende spreker" if household else "Gebruiker")

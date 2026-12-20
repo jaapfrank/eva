@@ -7,7 +7,7 @@ from hashlib import sha256
 from itertools import groupby
 import re
 from types import SimpleNamespace
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 import unicodedata
 
 import sqlalchemy as sa
@@ -30,6 +30,7 @@ class Step(TypedDict):
     status: str
     index: int
     action: str
+    elapsed_ms: NotRequired[int]
 
 
 class Trace(TypedDict):
@@ -49,6 +50,8 @@ _TOOL = {"TOOL_PREPARED": "prepared", "TOOL_EXECUTED": "dispatched", "STATE_VERI
          "TOOL_REJECTED": "rejected", "RECOVERY_FAILED": "failed", "RECOVERY_NEEDS_HELP": "needs_help"}
 _FAILED = {"conflict", "timed_out", "rejected", "failed", "needs_help"}
 _ACTIONS = CATALOG | _ALWAYS_VISIBLE_APPLIANCE_TOOLS | frozenset(_DEFERRED_SECONDARY_HA_AND_PROC_TOOLS)
+_ACTIONS |= {"control_or_read_smart_home", "search_public_info"}
+_ACTION_BY_HASH = {sha256(name.encode()).hexdigest(): name for name in _ACTIONS}
 _SECRET = re.compile(
     r"wachtwoord|paswoord|password|passphrase|geheim|secret|kluis|api[\s_-]*(?:key|sleutel)|access[\s_-]*key|"
     r"token|authorization|bearer|cookie|private[\s_-]*key|inlog|(?:pin|toegangs|verificatie|bevestigings)code|"
@@ -79,7 +82,7 @@ def _tool_name(name: str) -> str:
 
 
 def _markers(conn: sa.Connection, owner: PostgresOwnerInitiatives, now: datetime,
-             turns: dict[_Key, PreferenceExchange]) -> dict[_Key, list[Step]]:
+             turns: dict[_Key, PreferenceExchange], fractions: dict[_Key, dict[str, int]]) -> dict[_Key, list[Step]]:
     """Query only host fields. Dispatch admission is distinct from an executed step."""
     e = operational_events.c
     d = e.payload["data"]
@@ -99,16 +102,25 @@ def _markers(conn: sa.Connection, owner: PostgresOwnerInitiatives, now: datetime
         markers[key].append(Step(at=_stamp(at), kind=kind, status=status, index=index, action=action))
 
     events = conn.execute(sa.select(*identity, e.thread_id, e.event_type, e.occurred_at, e.sequence,
-        e.operation_id, d["request_id"].astext, d["outcome"].astext, d["action_name"].astext,
+        e.operation_id, d["request_id"].astext.label("request_id"), d["outcome"].astext, d["action_name"].astext,
         d["step_index"], d["operation_id"].astext).where(
             scoped, sa.tuple_(*identity).in_(tuple(turns)), d["execution_namespace"].astext.is_(None),
             e.event_type.in_(("TOOL_REQUEST_ADMITTED", "CONVERSATION_MODEL_ADMITTED",
                 "CONVERSATION_MODEL_RECORDED", "CONVERSATION_DISPATCH_ADMITTED", "CONVERSATION_STOP_REQUESTED"))
         ).order_by(e.occurred_at, e.thread_id, e.sequence).limit(7681))
-    for n, row in enumerate(events):
+    def timestamp(row: sa.Row) -> datetime:
+        at = row.occurred_at
+        if row.event_type in ("CONVERSATION_MODEL_ADMITTED", "CONVERSATION_MODEL_RECORDED"):
+            us = fractions.get((row[0], row[1], row[2]), {}).get(f"{row.request_id}:{row.sequence}")
+            if type(us) is int and 0 <= us < 1_000_000 and at.replace(microsecond=us) <= now:
+                return at.replace(microsecond=us)
+        return at
+
+    for n, row in enumerate(sorted(events, key=timestamp) if fractions else events):
         if n == 7680:
             raise ValueError("private trace exceeds event window")
-        actor, channel, message, thread, event, at, seq, op, request, outcome, name, index, dispatched = row
+        actor, channel, message, thread, event, _, seq, op, request, outcome, name, index, dispatched = row
+        at = timestamp(row)
         key = (actor, channel, message)
         if at < turns[key].at:
             continue
@@ -197,7 +209,7 @@ def _telegram(conn: sa.Connection, owner: PostgresOwnerInitiatives, now: datetim
                 or any(r.operation_id != f"telegram-update:{update}" for r in history)
                 or any(a.occurred_at > b.occurred_at for a, b in zip(history, history[1:]))
                 or history[0].occurred_at != turns[key].at or history[0].sequence != 1
-                or _stamp(history[1].occurred_at) < markers[key][-1]["at"]):
+                or history[1].occurred_at < datetime.fromisoformat(markers[key][-1]["at"]).replace(microsecond=0)):
             continue
         claimed, result = _data(history[2]), _data(history[-1])
         digest = sha256(replies[key].encode()).hexdigest()
@@ -271,6 +283,37 @@ def _unanswered(conn: sa.Connection, owner: PostgresOwnerInitiatives,
             if k not in unavailable and retain[k] not in unavailable for t in (candidates[k],)}
 
 
+def _completions(value: object, start: datetime, now: datetime) -> tuple[list[Step], dict[str, int], datetime] | None:
+    """Only show a host observation, never synthesize admission, dispatch or proof events."""
+    if not isinstance(value, dict):
+        return None
+    rows, fractions = value.get("completions"), value.get("fractions")
+    if (not isinstance(rows, list) or not 1 <= len(rows) <= 256
+            or not isinstance(fractions, dict) or len(fractions) > 512):
+        return None
+    steps: list[Step] = []
+    try:
+        finished = datetime.fromisoformat(value["completed_at"])
+        if finished.tzinfo != UTC or not start <= finished <= now:
+            return None
+        for item in rows:
+            if not isinstance(item, dict):
+                return None
+            at = datetime.fromisoformat(item["at"])
+            slot, ms, status = item["index"], item["elapsed_ms"], item["status"]
+            if (at.tzinfo != UTC or not start <= at <= finished
+                    or type(slot) is not int or not 1 <= slot <= 256 or (steps and slot <= steps[-1]["index"])
+                    or type(ms) is not int or not 0 <= ms < 2**53
+                    or status not in _FAILED | {"proof_recorded"}):
+                return None
+            name = _ACTION_BY_HASH.get(item["action_sha256"], "")
+            steps.append(Step(at=_stamp(at), kind="tool", status=status, index=slot, action=_tool_name(name),
+                              elapsed_ms=ms))
+    except (ValueError, KeyError, TypeError):
+        return None
+    return steps, fractions, finished
+
+
 def traces(conn: sa.Connection, owner: PostgresOwnerInitiatives, principals: set[str], now: datetime,
            private: set[_Key], *, before: datetime | None = None) -> list[Trace]:
     """Caller holds owner._authorize in this transaction and supplies its current _private_sources."""
@@ -295,7 +338,9 @@ def traces(conn: sa.Connection, owner: PostgresOwnerInitiatives, principals: set
                 break
     if not turns:
         return []
-    markers = _markers(conn, owner, now, turns)
+    direct: dict[_Key, list[Step]] = {}
+    fractions: dict[_Key, dict[str, int]] = {}
+    final: dict[_Key, Step] = {}
     e = operational_events.c
     replies: dict[_Key, str] = {}
     for row in conn.execute(sa.select(e.thread_id, e.occurred_at, e.payload, e.payload_sha256).where(
@@ -315,13 +360,31 @@ def traces(conn: sa.Connection, owner: PostgresOwnerInitiatives, principals: set
                 or data.get("text_sha256") != sha256(text.encode()).hexdigest()):
             continue
         replies[key] = text if mode == "reply" else ""
-        markers[key].append(Step(at=_stamp(row.occurred_at), kind="reply", index=0, action="",
-                                 status="reply_committed" if mode == "reply" else "silent"))
+        at = row.occurred_at
+        if timing := _completions(data.get("action_timing"), turns[key].at, now):
+            direct[key], fractions[key], at = timing
+        final[key] = Step(at=_stamp(at), kind="reply", index=0, action="",
+                          status="reply_committed" if mode == "reply" else "silent")
+    markers = _markers(conn, owner, now, turns, fractions)
+    for key, step in final.items():
+        durable = {s["index"] for s in markers[key] if s["kind"] == "tool"}
+        markers[key].extend(s for s in direct.get(key, []) if s["index"] not in durable)
+        markers[key].append(step)
     _telegram(conn, owner, now, turns, replies, markers)
     traces_out: list[Trace] = []
     order = {"admitted": 0, "prepared": 1, "dispatch_admitted": 2, "dispatched": 3}
     for key, turn in turns.items():
-        steps = sorted(markers[key], key=lambda s: (s["at"], s["kind"] in {"reply", "telegram"}, s["index"], order.get(s["status"], 4)))
+        # Durable tool admission can carry the original ingress time. A later
+        # slot cannot precede an earlier completion. Never rewrite its stamp.
+        after: dict[int, datetime] = {}
+        if key in direct:
+            floor = turn.at
+            for event in sorted((s for s in markers[key] if s["kind"] == "tool"), key=lambda s: s["index"]):
+                after.setdefault(event["index"], floor)
+                floor = max(floor, datetime.fromisoformat(event["at"]))
+        steps = sorted(markers[key], key=lambda s: (s["kind"] == "telegram", s["kind"] == "reply",
+            max(datetime.fromisoformat(s["at"]), after.get(s["index"], turn.at) if s["kind"] == "tool" else turn.at),
+            s["index"], order.get(s["status"], 4)))
         status, hint = _finish(steps)
         if len(steps) > 256:
             hint = "Alleen de laatste 256 stappen zijn zichtbaar. " + hint

@@ -12,17 +12,22 @@ class ScopedDelegatedWorkActions:
     def __init__(self, private_actions, household_server):
         self.private, self.household = private_actions, household_server
 
+    def _household_tools(self):
+        authority = getattr(self.household, "authority", None)
+        return HouseholdWorkActions.conversation_tools(
+            include_digital=getattr(authority, "digital_profile", None) is not None)
+
     @property
     def action_names(self):
         private_names = () if self.private is None else self.private.action_names
         return tuple(dict.fromkeys((*private_names,
-            *(tool.name for tool in HouseholdWorkActions.conversation_tools()))))
+            *(tool.name for tool in self._household_tools()))))
 
     def conversation_tools(self, *, include_research=False, include_digital=False):
         tools = (() if self.private is None else
                  self.private.conversation_tools(include_research=include_research, include_digital=include_digital))
         return tuple({tool.name: tool for tool in
-                      (*tools, *HouseholdWorkActions.conversation_tools())}.values())
+                      (*tools, *self._household_tools())}.values())
 
     def _select(self, turn):
         if turn.audience.kind != "household":
@@ -81,7 +86,10 @@ class ScopedDelegatedWorkActions:
         return actions.pending(turn, step_index=step_index)
 
     def execute(self, turn, call, *, step_index=0):
-        return self._select(turn).execute(turn, call, step_index=step_index)
+        receipt = self._select(turn).execute(turn, call, step_index=step_index)
+        if receipt is None:
+            raise ConversationConflict("delegated action returned no receipt")
+        return receipt
 
     def reply_guard(self, turn, receipts):
         if not any(receipt.call.name in self.action_names for receipt in receipts):

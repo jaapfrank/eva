@@ -7,9 +7,7 @@ import json
 from eva.application.tool_discovery import archive_receipt, catalog_receipt
 from eva.application.skill_evidence import skill_gap
 from eva.application.read_alternative import failed_inventory_target, failed_state_target, state_read_target
-from eva.adapters.connectors.home_assistant_completion import (
-    _automation_config_target, _full_automation_readback, _automation_batch_readbacks,
-)
+from eva.adapters.connectors.home_assistant_completion import rest_change_verified
 from eva.adapters.postgres.component_improvement_actions import DRAFT, EVALUATE, PREPARE, COMPARE, REPAIR
 from eva.adapters.postgres.programming_actions import (
     programming_tool_name, LIST as PROGRAMMING_LIST, CALL as PROGRAMMING_CALL,
@@ -185,7 +183,8 @@ def _state_known(value):
 
 def completed_tool_evidence(receipts):
     """Discovery after a read failure is context, not a recovered task result."""
-    if catalog_after_failed_read(receipts) or unresolved_state_read(receipts) or skill_gap(receipts) is not None:
+    if (catalog_after_failed_read(receipts) or unresolved_state_read(receipts)
+            or rest_change_verified(receipts) is False or skill_gap(receipts) is not None):
         return False
     component_positions = [index for index, receipt in enumerate(receipts)
                            if receipt.call.name in {DRAFT, EVALUATE, PREPARE, COMPARE}]
@@ -225,7 +224,6 @@ def completed_tool_evidence(receipts):
     completed = False
     last_home_assistant_success = None
     last_procedure_success = None
-    pending_automation_readbacks = set()
     for index, receipt in enumerate(receipts):
         if undispatched_native_status_refusal(receipt):
             # Preserve earlier verified work; this refused lookup proves nothing new.
@@ -287,7 +285,6 @@ def completed_tool_evidence(receipts):
         if receipt.call.name == "read_home_assistant_inventory":
             if output.get("status") != "verified":
                 return False
-            pending_automation_readbacks.difference_update(_automation_batch_readbacks(receipt))
             completed = True
         elif receipt.call.name == "home_assistant_request":
             if output.get("status") != "verified":
@@ -299,12 +296,6 @@ def completed_tool_evidence(receipts):
             if last_home_assistant_success:
                 failed_service = False
             completed = completed or last_home_assistant_success
-            target = _automation_config_target(receipt.call.arguments)
-            if target is not None and last_home_assistant_success:
-                if receipt.call.arguments.get("method") in {"POST", "PUT", "PATCH"}:
-                    pending_automation_readbacks.add(target)
-                elif _full_automation_readback(receipt.call.arguments, result):
-                    pending_automation_readbacks.discard(target)
         elif receipt.call.name in {"list_reusable_procedures", "resolve_reusable_procedure", "designate_reusable_procedure", "run_reusable_procedure"}:
             if output.get("status") != "verified":
                 return False
@@ -352,7 +343,7 @@ def completed_tool_evidence(receipts):
         else:
             return False
     return (completed and not failed_service and last_home_assistant_success is not False
-            and last_procedure_success is not False and not pending_automation_readbacks)
+            and last_procedure_success is not False)
 
 
 def interrupted_program_notice(receipts):

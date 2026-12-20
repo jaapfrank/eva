@@ -1,6 +1,8 @@
 """Household lifecycle with real PostgreSQL and a deterministic public provider."""
 
 import asyncio
+from dataclasses import replace
+from hashlib import sha256
 import json
 from datetime import timedelta
 from types import SimpleNamespace
@@ -18,8 +20,7 @@ from eva.bootstrap.delegated_research import (
 )
 from eva.bootstrap.delegated_work_provider import MODEL_PROFILE_ID
 from eva.contracts.canonical_json import canonical_sha256
-from eva.contracts.runtime_budget import RuntimeResourceBudget
-from eva.contracts.delegated_work import load_delegated_work_spec
+from eva.contracts.delegated_work import PublicResearchRequest, load_delegated_work_spec
 from eva.adapters.postgres.delegated_work import (
     DelegatedWorkNotFound,
     DelegatedWorkStoreError,
@@ -31,29 +32,7 @@ from tests.postgres.test_delegated_work_store import (
     _id,
 )
 from tests.postgres.test_delegated_research import Research, PUBLIC, NOW
-
-
-def _values() -> dict[str, int]:
-    return {
-        "background_reflections_per_installation_day": 40,
-        "background_reflections_per_person_day": 4,
-        "external_monthly_spend_cap_eur_cents": 0,
-        "max_input_tokens": 12_000,
-        "max_output_tokens": 1_200,
-        "memory_bytes_per_person": 20_971_520,
-        "memory_bytes_per_group": 20_971_520,
-        "memory_bytes_per_installation": 209_715_200,
-        "memory_bytes_per_project": 20_971_520,
-        "memory_records_per_person": 2_000,
-        "memory_records_per_group": 2_000,
-        "memory_records_per_installation": 20_000,
-        "memory_records_per_project": 2_000,
-        "profile_context_tokens": 800,
-        "recall_context_tokens": 3_000,
-        "retention_days": 365,
-        "retrieval_nodes": 50,
-    }
-
+from tests.model.test_pydantic_conversation_model import _runtime_budget
 from tests.postgres import test_delegated_work_store as store_fixtures
 
 delegated_engine = store_fixtures.delegated_engine
@@ -87,21 +66,11 @@ def setup(engine, label, *, conversation_label=None):
             )
         )
     )
-    budget = RuntimeResourceBudget(
-        tenant_id=voice.tenant_id,
-        installation_id=voice.installation_id,
-        source_budget_sha256=canonical_sha256(
-            _values()
-            | {
-                "max_input_tokens": 65536,
-                "contract": "EvaInstallerBudget/v2",
-                "unknown_cost_policy": "block_autonomous_spend",
-            }
-        ),
-        **(_values() | {"max_input_tokens": 65536}),
-    )
+    budget = replace(_runtime_budget(max_input_tokens=65_536), tenant_id=voice.tenant_id,
+                     installation_id=voice.installation_id)
     research = Research()
-    profile = HouseholdResearchProfile(MODEL_PROFILE_ID, "a" * 64)
+    # Same 65,536 / 1,200-token allocation as test_delegated_research_composition.
+    profile = HouseholdResearchProfile(MODEL_PROFILE_ID, "a" * 64, maximum_cost_usd_micros=572_288)
     policy = HouseholdResearchPolicy.model_validate_json(
         json.dumps(
             dict(
@@ -121,7 +90,7 @@ def setup(engine, label, *, conversation_label=None):
                 capability="research.public_sources",
                 result_scope="originating_household_session",
                 provider_configuration_sha256="a" * 64,
-                resource_budget_sha256=canonical_sha256(budget.to_payload()),
+                resource_budget_sha256=sha256(budget.to_bytes()).hexdigest(),
                 effective_at=voice.effective_at,
                 expires_at=voice.expires_at,
             )
@@ -458,14 +427,16 @@ def test_private_task_id_cannot_be_read_or_resumed(delegated_engine):
     assert x.research.calls == 0
 
 
-def test_expired_session_and_receipt_replay_never_expose_results(delegated_engine):
+def _research_call(call_id: str, request: object):
     from eva.application.conversation import ConversationActionCall
+    payload = PublicResearchRequest.model_validate(request).model_dump(mode="json")
+    return ConversationActionCall(call_id, "start_background_research", {"research": payload})
 
+
+def test_expired_session_and_receipt_replay_never_expose_results(delegated_engine):
     x = setup(delegated_engine, "hh-cache")
     actions = HouseholdWorkActions(x.server.store._engine, x.service)
-    call = ConversationActionCall(
-        "call:start", "start_background_research", {"research": PUBLIC}
-    )
+    call = _research_call("call:start", PUBLIC)
     receipt = actions.execute(x.turn, call)
     assert actions.execute(x.turn, call) == receipt
     x.clock[0] += timedelta(seconds=16)
@@ -639,20 +610,24 @@ def test_http_rejects_scope_spoofing_and_revoked_result(delegated_engine):
 
 
 def test_distinct_household_task_titles_survive_actions_replay_and_resume(delegated_engine):
-    from eva.application.conversation import ConversationActionCall
     x = setup(delegated_engine, "hh-distinct-titles")
     actions = HouseholdWorkActions(delegated_engine, x.service)
     first_request = PUBLIC | {"title": "First public topic", "question": "Explain HTTP status codes"}
     second_request = PUBLIC | {"title": "Second public topic", "question": "Explain HTTP cache headers"}
-    first_call = ConversationActionCall("first", "start_background_research", {"research": first_request})
-    first = actions.execute(x.turn, first_call).output["operation_result"]["work"]
+    first_call = _research_call("first", first_request)
+    first_receipt = actions.execute(x.turn, first_call)
+    assert first_receipt is not None
+    first = first_receipt.output["operation_result"]["work"]
     second_turn = x.service.turn(str(uuid4()), second_request["question"])
-    second_call = ConversationActionCall("second", "start_background_research", {"research": second_request})
-    second = actions.execute(second_turn, second_call).output["operation_result"]["work"]
+    second_call = _research_call("second", second_request)
+    second_receipt = actions.execute(second_turn, second_call)
+    assert second_receipt is not None
+    second = second_receipt.output["operation_result"]["work"]
     assert (first["title"], first["question"]) == (first_request["title"], first_request["question"])
     assert (second["title"], second["question"]) == (second_request["title"], second_request["question"])
     assert first["work_id"] != second["work_id"]
-    assert actions.execute(x.turn, first_call).output["operation_result"]["work"] == first
+    replay = actions.execute(x.turn, first_call)
+    assert replay is not None and replay.output["operation_result"]["work"] == first
     for turn, work in ((x.turn, first), (second_turn, second)):
         saved = x.server.store.load(work["work_id"], **x.service._owner,
                                     household_origin=x.service.origin(turn))
@@ -693,6 +668,7 @@ def test_household_list_selects_and_stops_only_the_named_task(delegated_engine):
     control = x.service.turn(str(uuid4()), "Stop the solar panel research")
     actions = HouseholdWorkActions(delegated_engine, x.service)
     receipt = actions.execute(control, ConversationActionCall("list", "list_delegated_work", {}))
+    assert receipt is not None
     jobs = receipt.output["operation_result"]["jobs"]
     assert {j["title"] for j in jobs} == {"Solar panels", "Heat pumps"}
     assert all("result" not in j for j in jobs)
@@ -714,7 +690,9 @@ def test_household_list_reads_same_device_session_and_replay_expires(delegated_e
     turn = other.turn(str(uuid4()), "What tasks are running?")
     actions = HouseholdWorkActions(delegated_engine, other)
     call = ConversationActionCall("list", "list_delegated_work", {})
-    assert {row["work_id"] for row in actions.execute(turn, call).output["operation_result"]["jobs"]} == {prior_work_id}
+    receipt = actions.execute(turn, call)
+    assert receipt is not None
+    assert {row["work_id"] for row in receipt.output["operation_result"]["jobs"]} == {prior_work_id}
     x.server.sessions.read(other_binding["session_id"], SAT, DEVICE, operation="close")
     with pytest.raises((ValueError, RuntimeError)):
         actions.execute(turn, call)

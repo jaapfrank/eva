@@ -25,8 +25,10 @@ def receipt_presentation(receipt, view):
     metadata = view.get("model_projection")
     proof = output.get("proof")
     key = metadata.get("observation_key") if isinstance(metadata, dict) else None
-    observation = output.get(key) if key in {"result", "inventory"} else None
-    manifest = view.get(key) if key in {"result", "inventory"} else None
+    if not isinstance(key, str) or key not in {"result", "inventory"}:
+        raise ValueError("retained action model projection is invalid")
+    observation = output.get(key)
+    manifest = view.get(key)
     if (output.get("contract") != "EvaConversationActionReceipt/v1"
             or output.get("durable") is not True or output.get("status") != "verified"
             or receipt.call.name not in {"home_assistant_request", "read_home_assistant_inventory"}
@@ -251,3 +253,30 @@ def retained_source_attention_selectors(action_name, arguments, observation):
         if len(selected) == 4:
             break
     return tuple(selected)
+
+
+def rest_change_verified(receipts) -> bool | None:
+    """Use the same pure readback check in the foreground and the worker."""
+    from eva.adapters.connectors.home_assistant_completion import rest_change_verified as check
+    return check(receipts)
+
+
+def write_readback_arguments(receipt):
+    """Only a successful durable dispatch with the matching host observation."""
+    from eva.adapters.connectors.home_assistant_completion import exact_readback_path
+    data = receipt.output
+    proof, result = data.get("proof"), data.get("result")
+    evidence = proof.get("evidence") if isinstance(proof, dict) else None
+    if (receipt.call.name != "home_assistant_request" or data.get("contract") != "EvaConversationActionReceipt/v1"
+            or data.get("durable") is not True or data.get("status") != "verified"
+            or data.get("operation_kind") != "invoke" or data.get("external_state_verified") is not False
+            or not isinstance(result, dict) or result.get("success") is not True
+            or result.get("request_sent") is False or type(result.get("http_status")) is not int
+            or not 200 <= result["http_status"] < 300 or not isinstance(evidence, dict)
+            or evidence.get("source") != "home_assistant_api_response" or evidence.get("observation") != result):
+        return None
+    path = exact_readback_path(receipt.call.arguments)
+    if path:
+        return {"transport": "rest", "method": "GET", "path": path, "target_query": "",
+                "body_json": "", "response_pointer": "", "offset": 0, "limit": 50}
+    return None

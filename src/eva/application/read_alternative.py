@@ -136,10 +136,33 @@ def alternative_read(receipts: Sequence[ConversationActionReceipt],
     return ConversationActionCall(call_id, name, arguments)
 
 
+def verification_read(turn, receipts: Sequence[ConversationActionReceipt],
+                      available: Collection[str]) -> ConversationActionCall | None:
+    """Read the exact effect once under the original turn's current grant."""
+    from eva.application.guest_conversation import guest_turn
+    from eva.application.direct_contact import after_unbound_turn
+    if (not receipts or turn.audience.kind != "private_person" or guest_turn(turn)
+            or turn.audience.principal_id != turn.principal_id or turn.project_id is not None
+            or turn.conversation_id.startswith("telegram:-") or after_unbound_turn(turn.text)):
+        return None
+    last = receipts[-1]
+    name = last.call.name
+    if name not in available:
+        return None
+    select = getattr(receipt_policy(name), "write_readback_arguments", None)
+    args = select(last) if callable(select) else None
+    if not isinstance(args, dict) or not args:
+        return None
+    call_id = "eva_check_" + canonical_sha256([last.call.call_id, name, args])[:32]
+    if any(row.call.call_id == call_id for row in receipts):
+        return None
+    return ConversationActionCall(call_id, name, args)
+
+
 def recheck_alternative(actions, turn, receipts, call) -> None:
     """Check both grants after callbacks and just before dispatching the next step."""
     from eva.application.conversation import ConversationConflict
     available = actions.continuation_action_names(turn)
     if (receipts[-1].call.name not in available
-            or alternative_read(receipts, available) != call):
+            or (alternative_read(receipts, available) or verification_read(turn, receipts, available)) != call):
         raise ConversationConflict("read alternative is no longer authorized")

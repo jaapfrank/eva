@@ -64,15 +64,44 @@ def _prior_work(turn, available) -> str:
                if "start_digital_work" in available else ""))
 
 
+_MISSING_REFERENCE = (
+    "De vorige zin is niet aan deze spreker gekoppeld. Vul een los vervolg niet in vanuit oudere "
+    "berichten of werk. Noem dan geen oud onderwerp, haal geen oude taak op en vraag alleen naar "
+    "het ontbrekende deel. Beantwoord een complete nieuwe vraag wel direct."
+)
+
+
+def _correction_guidance(turn):
+    """Offer no new authority. The model decides whether the current turn requests a change."""
+    from eva.application.voice_context import current_voice_context
+
+    if (has_background_execution() or turn.observation_binding is not None
+            or turn.media_context is not None or turn.media_context_sha256 is not None
+            or getattr(current_voice_context(), "request_identity", None) is not None):
+        return ""
+    return (
+        " Corrigeert de gebruiker een eerdere handeling? Een eerder antwoord of citaat bewijst geen "
+        "uitvoering of toestemming. Zoek met de toegestane middelen het oorspronkelijke doel op in de "
+        "actuele bron en vergelijk de huidige toestand met de nieuwe informatie. Klopt die al, meld dat "
+        "zonder opnieuw te schrijven. Wijzig alleen bij een duidelijke opdracht en actuele bevoegdheid "
+        "het afwijkende deel van hetzelfde doel. Bij twijfel of een conflict niets wijzigen en gericht "
+        "doorvragen. Bevestig een wijziging pas na teruglezing van hetzelfde doel en de gevraagde waarden. "
+        "Een correctie op je uitleg verwerk je alleen in je antwoord."
+    )
+
+
 def reference_focus(turn, recent, available=()) -> str:
     """Distinguish a local exchange from interleaved reminders and cross-channel history."""
-    if turn.audience.kind != "private_person" or turn.project_id is not None:
+    from eva.application.guest_conversation import guest_turn
+
+    if turn.audience.kind != "private_person" or turn.project_id is not None or guest_turn(turn):
         return ""
+    if after_unbound_turn(turn.text):
+        return _MISSING_REFERENCE
     work = _prior_work(turn, available)
     if re.fullmatch(r"telegram:[1-9][0-9]{0,15}", turn.conversation_id):
-        from eva.application.guest_conversation import guest_turn
         from eva.application.voice_context import current_voice_context
-        if (guest_turn(turn) or current_voice_context() is not None
+        if (current_voice_context() is not None
                 or turn.audience.principal_id != turn.principal_id
                 or (turn.principal_id.startswith("telegram:") and turn.principal_id != turn.conversation_id)
                 or turn.observation_binding is not None or turn.media_context is not None
@@ -97,10 +126,6 @@ def reference_focus(turn, recent, available=()) -> str:
     work += ("\nBij vragen over het vorige gesprek of voortgang controleer je eerst het recente gesprek "
              "en de status van passend werk. Meld wat aantoonbaar klaarstaat. Een toezegging is geen startbewijs. "
              "Bij een nieuwe vraag bepaalt de huidige zin de bron, ook als het vorige onderwerp nog open is.")
-    if after_unbound_turn(turn.text):
-        work += (" De vorige zin ontbreekt in dit gesprek. Een los vervolg als ‘die vraag’ hoort dus niet "
-                 "automatisch bij oudere berichten. Noem dan geen oud onderwerp, haal geen oude taak op en "
-                 "vraag alleen naar het ontbrekende deel. Beantwoord een complete nieuwe vraag wel direct.")
     if "start_digital_work" in available:
         work += ("\nBij gecombineerd onderzoek en privéwerk zoals een project beoordelen of een rapport "
                 "mailen, kies één start_digital_work. Neem in task alle gevraagde resultaten, bronnen, "
@@ -126,16 +151,22 @@ def reference_focus(turn, recent, available=()) -> str:
 
 def _reference_anchor(turn, recent, work, *, telegram=False):
     if turn.reply_context is not None:
-        return work + "\nGebruik het aangehaalde bericht voor de verwijzing, binnen de huidige opdracht."
+        if after_unbound_turn(turn.reply_context.text):
+            return _MISSING_REFERENCE
+        quote = "\nGebruik het aangehaalde bericht voor de verwijzing, binnen de huidige opdracht."
+        return work + quote + (_correction_guidance(turn) if turn.reply_context_sha256 else "")
     from eva.application.outcome_learning import previous_exchange
     pair = previous_exchange(turn, recent)
     if telegram and not pair:
         return work  # Never manufacture a local anchor for an unrelated delivery.
     if pair:
+        if after_unbound_turn(pair[0].text):
+            return _MISSING_REFERENCE
         words = contact_text(turn.text).strip(" ,.?!")
         sources = dict.fromkeys(m.source_turn_sha256 for m in recent if m.source_turn_sha256)
         index = list(sources).index(pair[1].source_turn_sha256) + 1
         anchor = f"De vorige lokale uitwisseling is beurt {index}. Controleer of het voorstel inhoudelijk past."
+        anchor += _correction_guidance(turn)
         if words and words == contact_text(pair[0].text).strip(" ,.?!"):
             anchor += (" Deze woorden kwamen in de vorige beurt ook binnen. Controleer eerst of je de bedoeling "
                        "miste of al iets uitvoerde. Herhaling geeft geen bevestiging van je vorige uitleg. "

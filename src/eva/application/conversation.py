@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import datetime
 import hashlib
 import json
 import logging
@@ -14,6 +14,7 @@ import re
 from time import monotonic
 from typing import Callable, Iterator, Literal, Protocol
 
+from eva.application import action_timing
 from eva.application.memory import PresenceMemory, RecallCurrentFacts
 from eva.application.memory_audience import MemoryAudience
 from eva.application.conversation_media import ConversationMediaContext
@@ -1180,12 +1181,7 @@ class LivingConversation:
                 if cached_voice is not None:
                     cached_voice.event({"type": "action_finished", "name": reused.call.name,
                                         "status": reused.output.get("status", "unknown")})
-                _INITIAL_MEMORY_TIMING_LOG.info("conversation_action_completion %s", json.dumps({
-                    "message_id_sha256": hashlib.sha256(turn.message_id.encode()).hexdigest(),
-                    "action": reused.call.name, "status": reused.output.get("status", "unknown"),
-                    "interpretation_reused": True, "elapsed_ms": reuse_elapsed_ms,
-                    "received_at": datetime.now(UTC).isoformat(),
-                }, separators=(",", ":")))
+                action_timing.completed(_INITIAL_MEMORY_TIMING_LOG, turn, reused, 1, reuse_elapsed_ms)
                 eligible = getattr(self._actions, "silent_completion_allowed", None)
                 if (reused.output.get("status") == "verified" and callable(eligible)
                         and eligible(turn, tuple(receipts)) is True):
@@ -1389,7 +1385,7 @@ class LivingConversation:
         input_rejection_prompt = ""
         from eva.application.background_execution import background_execution_namespace
         from eva.application.tool_followthrough import ToolReview
-        review = ToolReview.for_turn(turn, private=voice is None and initiative is None and not is_ephemeral_guest)
+        review = ToolReview.for_turn(turn, private=initiative is None and not is_ephemeral_guest, voice=voice)
         seen_call_ids = {item.call.call_id for item in receipts}
         voice_bridge_offered = any(item.call.name == SPEAK_AND_CONTINUE for item in receipts)
 
@@ -1660,14 +1656,15 @@ class LivingConversation:
                 voice.event({"type": "action_started", "name": call.name})
             action_started_at = monotonic()
             try:
-                if any(item.call.name not in {STOP_VOICE_WORK, SPEAK_AND_CONTINUE, VERIFY_VOICE} for item in receipts):
+                slot = sum(item.call.name not in {STOP_VOICE_WORK, SPEAK_AND_CONTINUE, VERIFY_VOICE} for item in receipts)
+                if slot:
                     execute_step = getattr(self._actions, "execute_step", None)
                     if not callable(execute_step):
                         raise ConversationConflict("conversation continuation is unavailable")
                     if alternative is not None and completed is not None and completed is receipts[-1] and not rejected_timer(completed):
                         from eva.application.read_alternative import recheck_alternative
                         recheck_alternative(self._actions, turn, receipts, call)
-                    completed = execute_step(turn, call, step_index=sum(item.call.name not in {STOP_VOICE_WORK, SPEAK_AND_CONTINUE, VERIFY_VOICE} for item in receipts))
+                    completed = execute_step(turn, call, step_index=slot)
                     if not isinstance(completed, ConversationActionReceipt) or completed.call != call:
                         raise ConversationConflict("conversation step returned another call")
                 else:
@@ -1713,13 +1710,8 @@ class LivingConversation:
                     and completed.output.get("status") == "verified"
                     and background_execution_namespace(turn) is not None):
                 action_input_repaired = False
-            _INITIAL_MEMORY_TIMING_LOG.info("conversation_action_completion %s", json.dumps({
-                "message_id_sha256": hashlib.sha256(turn.message_id.encode()).hexdigest(),
-                "action": call.name, "status": completed.output.get("status", "unknown"),
-                "phase_index": max(0, len(timings) - 1),
-                "elapsed_ms": max(0, round((monotonic() - action_started_at) * 1000)),
-                "received_at": datetime.now(UTC).isoformat(),
-            }, separators=(",", ":")))
+            action_timing.completed(_INITIAL_MEMORY_TIMING_LOG, turn, completed, slot + 1,
+                max(0, round((monotonic() - action_started_at) * 1000)), phase_index=max(0, len(timings) - 1))
             if voice is not None:
                 voice.event({"type": "action_finished", "name": call.name,
                              "status": completed.output.get("status", "unknown")})

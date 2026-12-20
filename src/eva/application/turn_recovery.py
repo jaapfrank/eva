@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from eva.application.conversation import (
     ConversationActionCall, ConversationActionReceipt, ConversationTurn,
 )
-from eva.application.read_alternative import alternative_read
+from eva.application.read_alternative import alternative_read, verification_read
 from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_sha256
 
@@ -61,7 +61,7 @@ def next_action(turn, completed, receipts, available):
         return work_schedule(turn, completed, available)
     if not receipts or completed is not receipts[-1]:
         return None
-    return alternative_read(receipts, available)
+    return alternative_read(receipts, available) or verification_read(turn, receipts, available)
 
 
 def timer_question(receipt: ConversationActionReceipt, available: tuple[str, ...]) -> str:

@@ -206,3 +206,146 @@ def test_interrupted_request_without_memory_has_status_only_and_no_wall_fallback
     journal.commit_reply(source, GroundedReply(source.conversation_id, source.message_id,
                          "Buiten geheugen", (), _stamp(30), "test"))
     assert not _read(c)
+
+
+def test_direct_tool_between_two_model_requests_in_one_second(selected_private_case, monkeypatch):
+    from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+    from eva.application import action_timing
+    from eva.application.conversation import ConversationActionCall, ConversationTurn, LivingConversation
+    from eva.providers.smart_home_fast_actions import SMART_HOME_LIVE
+    from tests.application.test_reusable_bindings import FIRST
+
+    c = selected_private_case
+    doc = _seed(c, "direct", 10, FIRST, conversation=f"voice:room:{c.owner}")
+    turn = ConversationTurn.private(doc.tenant_id, doc.installation_id, doc.principal_id,
+        doc.conversation_id, doc.source_ref, FIRST, doc.occurred_at)
+    ticks = iter(range(1, 7))
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return NOW - timedelta(seconds=2) + timedelta(milliseconds=next(ticks) * 100)
+
+    monkeypatch.setattr(action_timing, "datetime", Clock)
+    journal = PostgresConversationJournal(c.engine, c.reader._scope)
+    from tests.application.test_contact_model import IDENTITY, Model, Actions
+    from tests.application.test_conversation import _Memory
+
+    class DirectActions(Actions):
+        def memory_query_hints(self, turn):
+            return ()
+
+    actions = DirectActions()
+    monkeypatch.setattr(actions, "action_names", (SMART_HOME_LIVE.name,))
+    call = ConversationActionCall("sensitive-call", SMART_HOME_LIVE.name,
+                                  {"operation": "read_status", "target": "sensor.private_marker"})
+    choices = iter((call, "Bron geraadpleegd."))
+    flow = LivingConversation(_Memory(), Model(lambda *_: next(choices)), IDENTITY, actions)
+    with journal.execution(turn):
+        reply = flow.respond(turn, model_journal=journal)
+        journal.commit_reply(turn, reply)
+        assert journal.committed_reply(turn) == reply
+    row, = _read(c)
+    assert [(s["kind"], s["status"], s["index"]) for s in row["steps"]] == [
+        ("model", "admitted", 1), ("model", "recorded", 1), ("tool", "proof_recorded", 1),
+        ("model", "admitted", 2), ("model", "recorded", 2), ("reply", "reply_committed", 0)]
+    assert [datetime.fromisoformat(s["at"]).microsecond for s in row["steps"]] == list(range(100000, 700000, 100000))
+    step = row["steps"][2]
+    assert step["action"] == call.name and "elapsed_ms" in step and step["elapsed_ms"] >= 0
+    data = c.timeline.events("conversation:" + doc.source_ref)[-1].payload["data"]["action_timing"]
+    assert all(value not in repr(data) + repr(row["steps"]) for value in (
+        doc.principal_id, doc.source_ref, call.call_id, "sensor.private_marker", "read_status", FIRST, reply.text))
+    assert _read(c) == [row]
+
+
+def test_local_completion_never_duplicates_a_durable_step(selected_private_case, monkeypatch):
+    import logging
+    from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+    from eva.application import action_timing
+    from eva.application.conversation import ConversationActionCall, ConversationActionReceipt, ConversationTurn, GroundedReply
+
+    c = selected_private_case
+    doc = _seed(c, "mixed", 30, "Controleer de bron.")
+    turn = ConversationTurn.private(doc.tenant_id, doc.installation_id, doc.principal_id, doc.conversation_id,
+                                    doc.source_ref, "Controleer de bron.", doc.occurred_at)
+    _step(c, doc)
+    _step(c, doc, index=4, start=29)
+    journal = PostgresConversationJournal(c.engine, c.reader._scope)
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return NOW - timedelta(seconds=1)
+    monkeypatch.setattr(action_timing, "datetime", Clock)
+    from eva.contracts.base import JsonValue
+    outcomes: list[dict[str, JsonValue]] = [{"status": "verified"}, {"status": "verified", "result": {"ok": False}},
+                                            {"status": "effect_unconfirmed"}, {"action_admitted": False}]
+    with journal.execution(turn):
+        for slot, data in enumerate(outcomes, start=1):
+            call = ConversationActionCall("id", "custom_sensitive_name", {})
+            action_timing.completed(logging.getLogger(), turn, ConversationActionReceipt(call, data), slot, 13)
+        journal.commit_reply(turn, GroundedReply(turn.conversation_id, turn.message_id, "Gereed.", (),
+                                                 turn.occurred_at, "test"))
+    assert not action_timing.reply_metadata(turn)
+    row, = _read(c)
+    assert [(s["index"], s["status"], s["action"]) for s in row["steps"] if "elapsed_ms" in s] == [
+        (2, "failed", ""), (3, "needs_help", ""), (4, "rejected", "")]
+    assert "custom_sensitive_name" not in repr(row)
+    slots = [s["index"] for s in row["steps"] if s["kind"] == "tool"]
+    assert slots == sorted(slots) and set(slots) == {1, 2, 3, 4, 5}
+
+
+def test_direct_read_without_model_emits_one_fresh_step(selected_private_case, monkeypatch, tmp_path):
+    from dataclasses import replace
+    from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+    from eva.application import action_timing
+    from eva.application.conversation import ConversationTurn
+    from tests.application.test_reusable_bindings import FIRST, AGAIN, sensor
+
+    c = selected_private_case
+    flow, provider, model, posts, rows = sensor(monkeypatch, tmp_path)
+    assert provider._ha is not None
+    provider._ha = replace(provider._ha, effects_enabled=False,
+        effect_principal_sha256_allowlist=(sha256(str(c.owner).encode()).hexdigest(),))
+
+    def source(name, text, delay):
+        doc = _seed(c, name, delay, text)
+        return ConversationTurn.private(doc.tenant_id, doc.installation_id, doc.principal_id,
+            doc.conversation_id, doc.source_ref, text, doc.occurred_at)
+
+    first = source("first", FIRST, 60)
+    assert "1,25 kPa" in flow.respond(first).text
+    model.calls.clear()
+    rows[0]["state"] = "0.96"
+    turn = source("again", AGAIN, 10)
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return NOW - timedelta(seconds=1)
+
+    monkeypatch.setattr(action_timing, "datetime", Clock)
+    journal = PostgresConversationJournal(c.engine, c.reader._scope)
+    with journal.execution(turn):
+        reply = flow.respond(turn, model_journal=journal)
+        journal.commit_reply(turn, reply)
+    assert "0,96 kPa" in reply.text and not model.calls and not posts
+    row = _read(c)[0]
+    assert [(s["action"], s["status"]) for s in row["steps"]] == [
+        ("control_or_read_smart_home", "proof_recorded"), ("", "reply_committed")]
+    assert "elapsed_ms" in row["steps"][0] and not any(s["kind"] == "model" for s in row["steps"])
+
+
+@pytest.mark.parametrize("channel,principal", [
+    ("telegram:-101", "owner"), ("voice:room:other", "owner"), ("voice:private", "guest-room-visitor"),
+    ("household:guest:example", "guest-room-visitor"), ("unbound", "owner"),
+])
+def test_unbound_or_shared_action_never_adds_metadata(channel, principal):
+    import logging
+    from eva.application import action_timing
+    from eva.application.conversation import ConversationActionCall, ConversationActionReceipt, ConversationTurn
+
+    turn = ConversationTurn.private("tenant", "installation", principal, channel, "id", "Vraag", _stamp(10))
+    receipt = ConversationActionReceipt(ConversationActionCall("id", "search_public_info", {}), {"status": "verified"})
+    with action_timing.capture(turn):
+        action_timing.completed(logging.getLogger(), turn, receipt, 1, 5)
+        assert not action_timing.reply_metadata(turn)
