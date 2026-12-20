@@ -148,7 +148,12 @@ def wall_monitor_result(service, match, bound):
     if bound:
         status = match.get("status")
         code = status if status in ("household_voice_candidate", "unknown_voice", "no_speech", "superseded") else "unavailable"
-        print(f"Eva wall speaker check result={code}", flush=True)
+        detail = ""
+        if code == "no_speech":
+            reason = match.get("reason")
+            if reason in ("silero_vad_no_speech", "non_speech_ambient_audio", "insufficient_voiced_audio"):
+                detail = f" reason={reason}"
+        print(f"Eva wall speaker check result={code}{detail}", flush=True)
     keys = ("status", "member_id", "display_name", "similarity_pct")
     return {"ok": True, "match": {k: match[k] for k in keys if k in match}}
 

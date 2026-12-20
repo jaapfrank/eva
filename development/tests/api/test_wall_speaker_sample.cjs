@@ -286,3 +286,20 @@ test('a late final after another start cannot borrow the newer voice sample',asy
   assert.equal(f.requests.length,1);
   f.mon.stop();
 });
+
+test('short wall follow-up gets its own check only after actual transcript words', async () => {
+  let key = 'session:one';
+  const f = monitor(undefined, {speakerTurn: () => key});
+  for (const [id, frames, transcript] of [['one', 14, 'Ja hoor'], ['two', 18, 'En nu?'],
+                                          ['three', 14, '[geluid]'], ['four', 11, 'Ja']]) {
+    key = 'session:' + id;
+    f.event({type:'turn.created', turn:{role:'user', id}});
+    f.feed(frames);
+    f.event({type:'turn.done', turn:{role:'user', id, transcript}});
+    await f.mon.getPendingPromise();
+    f.mon.finishTurn();
+  }
+  assert.deepEqual(f.requests.map(r => [r.speaker_turn, Buffer.from(r.audio_pcm_b64, 'base64').length]),
+    [['session:one', 14 * 640], ['session:two', 18 * 640]]);
+  f.mon.stop();
+});

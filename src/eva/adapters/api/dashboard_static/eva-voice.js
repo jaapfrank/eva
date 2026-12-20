@@ -1084,7 +1084,10 @@
         const allowCheck = typeof cfg.shouldCheck !== 'function' || cfg.shouldCheck();
         if (stopped || !allowCheck) return null;
         if (inFlight && (!wall || !activeFrames)) return pendingPromise;
-        const minSamples = force ? 6800 : 14400;
+        // A short final utterance can contain enough speech to score. Require
+        // actual words, a current turn binding and the full server minimum.
+        const boundTurn = wall && force && cfg.speakerTurn?.();
+        const minSamples = force ? (boundTurn ? 4000 : 6800) : 14400;
         const minActiveFrames = force ? 5 : 16;
         if (totalSamples < minSamples || activeFrames < minActiveFrames) {
           if (wall && force && activeFrames >= minActiveFrames) {
@@ -1125,7 +1128,7 @@
           credentials: 'same-origin',
           signal: ctrl ? ctrl.signal : undefined,
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ audio_pcm_b64: b64, client_id: cfg.clientId || '', ...(wall ? {monitor_only:true, speaker_turn:cfg.speakerTurn?.()} : {}) })
+          body: JSON.stringify({ audio_pcm_b64: b64, client_id: cfg.clientId || '', ...(wall ? {monitor_only:true, speaker_turn:boundTurn || cfg.speakerTurn?.()} : {}) })
         }).then(async (r) => {
           if (stopped || pendingPromise !== reqPromise) return;
           if (!r.ok) {

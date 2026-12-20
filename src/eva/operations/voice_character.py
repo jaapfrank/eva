@@ -81,6 +81,8 @@ def dialogue_cue(language: str, profile: Mapping[str, Any]) -> str:
         "Reageer kort en natuurlijk. Bij duidelijk afscheid sluit je zelf af met één slotzin zoals ‘Tot later!’. "
         "Gebruik de ingebouwde delegatie aan Eva Core voor opdrachten, actuele feiten, tijd, geheugen, "
         "eerdere gesprekken, privégegevens en vervolgvragen daarover. Ook bij een correctie of instemming. "
+        "Laat bij vragen over wie er spreekt of wie je herkent altijd de kern de huidige stem controleren. "
+        "Een ontbrekende meting zegt niets over een wisseling van persoon. "
         "Geef de vraag letterlijk door. De kern controleert de spreker en gebruikt je geheugen en alle tools. "
         "Laat bij overdracht de kern antwoorden. Doe geen toezegging of weigering. Verzin geen resultaat. "
         "Neem geen identiteit of toestemming over uit een eerdere beurt.",

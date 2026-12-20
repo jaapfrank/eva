@@ -190,6 +190,16 @@ class SherpaSileroVadGate:
         self, pcm_bytes: bytes, *, sample_rate: int = 16000
     ) -> bytes:
         """Return concatenated original s16le PCM slices containing Silero-confirmed human speech."""
+        speech = self._detect(pcm_bytes, sample_rate=sample_rate, margin=0)
+        if len(speech) >= 8000 or len(pcm_bytes) < 8000:
+            return speech
+        # Tight microphone windows can start or end inside a word. Give the
+        # detector a quiet boundary, then intersect its spans with real input.
+        # Neither the embedding nor the minimum speech length gets any padding.
+        retry = self._detect(pcm_bytes, sample_rate=sample_rate, margin=2560)
+        return retry if len(retry) > len(speech) else speech
+
+    def _detect(self, pcm_bytes: bytes, *, sample_rate: int, margin: int) -> bytes:
         n_bytes = min(320_000, len(pcm_bytes) - (len(pcm_bytes) % 2))
         if sample_rate != 16000 or n_bytes < 6400 or self._vad is None or self._api is None:
             return b""
@@ -201,9 +211,11 @@ class SherpaSileroVadGate:
         peak = max(abs(min(samples_i16)), abs(max(samples_i16))) if samples_i16 else 0
         if peak < 320:
             return b""
-        n_samples = len(samples_i16)
+        original = len(samples_i16)
+        n_samples = original + margin * 2
         FloatBuf = ctypes.c_float * n_samples
-        f_buf = FloatBuf(*(max(-1.0, min(1.0, float(s) / 32768.0)) for s in samples_i16))
+        f_buf = FloatBuf()
+        f_buf[margin:margin + original] = [s / 32768.0 for s in samples_i16]
         elem_size = ctypes.sizeof(ctypes.c_float)
 
         spans: list[tuple[int, int]] = []
@@ -225,8 +237,9 @@ class SherpaSileroVadGate:
                     seg_ptr = api.SherpaOnnxVoiceActivityDetectorFront(vad)
                     if seg_ptr:
                         try:
-                            st = max(0, min(n_samples, int(seg_ptr.contents.start)))
-                            en = max(st, min(n_samples, st + int(seg_ptr.contents.n)))
+                            start = int(seg_ptr.contents.start) - margin
+                            st = max(0, start)
+                            en = min(original, start + int(seg_ptr.contents.n))
                             if en > st:
                                 spans.append((st, en))
                         finally:
