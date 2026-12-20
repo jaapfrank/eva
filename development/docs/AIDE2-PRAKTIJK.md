@@ -69,7 +69,8 @@ Op het **lokale eigenaarsdashboard** toont **Gesprekken en uitvoering** de laats
 De inhoud wordt pas opgevraagd na openklappen via `POST /internal/v1/dashboard/work/traces`.
 De lokale eigenaarstoets bindt methode, pad en afzender. De gedeelde schermkoppeling geeft geen toegang.
 De gedeelde tijdlijn van PostgreSQL blijft de bron. Van maximaal 64 recente kandidaten uit 14 dagen
-verschijnen alleen beurten met een geldige, bewaarde privébron. Verwijderde, gedeelde en
+verschijnt alleen tekst met een geldige, bewaarde privébron. Bij uitval vóór het vastleggen van
+een antwoord en geheugenbron toont Eva alleen de processtappen van de eigen dashboard- of Telegram-beurt. Verwijderde, gedeelde en
 projectgebonden inhoud, geciteerde berichten en media blijven buiten deze weergave.
 Een beurt die uitsluitend op het toestel bestaat is niet terug te halen uit de kern.
 De weergave kort beide teksten af op 500 tekens en schermt bij een vermoeden van een geheim

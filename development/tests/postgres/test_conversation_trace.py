@@ -177,3 +177,32 @@ def test_replay_excludes_erased_ingress_even_if_original_retained(selected_priva
     PostgresConversationJournal(c.engine, c.reader._scope).erase_message_content(
         principal_id=doc.principal_id, message_id=doc.source_ref, operation_sha256="b4"*32, erased_at=NOW)
     assert not _read(c)
+
+
+def test_interrupted_request_without_memory_has_status_only_and_no_wall_fallback(selected_private_case):
+    from eva.application.conversation import ConversationTurn, GroundedReply
+    from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+    c = selected_private_case
+    journal = PostgresConversationJournal(c.engine, c.reader._scope)
+    def admit(channel, key, seconds):
+        source = ConversationTurn.private(c.query.tenant_id, c.query.installation_id,
+            str(c.owner), channel, key, "Bewaar dit nergens", _stamp(seconds))
+        journal.admit(source)
+        return source
+
+    admit("voice:unknown", "wall", 80)
+    source = admit(f"dashboard:{c.binding}", "aborted", 40)
+    identity = dict(principal_id=source.principal_id, conversation_id=source.conversation_id,
+                    message_id=source.message_id, request_id="example")
+    thread = "conversation-model:example"
+    c.timeline.create_thread(thread_id=thread, checkpoint_id=thread+":admitted", occurred_at=NOW-timedelta(seconds=35),
+                            data=identity, event_type="CONVERSATION_MODEL_ADMITTED", phase="model_admitted")
+    c.timeline.transition(thread_id=thread, expected_revision=1, checkpoint_id=thread+":recorded",
+        occurred_at=NOW-timedelta(seconds=32), phase="model_recorded", status="completed",
+        data=dict(identity, outcome="failed"), event_type="CONVERSATION_MODEL_RECORDED")
+    row, = _read(c)
+    assert row["status"] == "failed" and row["channel"] == "dashboard"
+    assert row["question"] == row["answer"] == "" and source.text not in repr(row)
+    journal.commit_reply(source, GroundedReply(source.conversation_id, source.message_id,
+                         "Buiten geheugen", (), _stamp(30), "test"))
+    assert not _read(c)

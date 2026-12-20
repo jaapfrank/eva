@@ -242,10 +242,39 @@ def _finish(steps: list[Step]) -> tuple[str, str]:
     return "open", "Er is nog geen antwoord vastgelegd."
 
 
+def _unanswered(conn: sa.Connection, owner: PostgresOwnerInitiatives,
+                history: tuple[PreferenceExchange, ...], channels: tuple[str, ...]) -> set[_Key]:
+    """An interrupted private request may never reach retention. Expose status only.
+
+    The original owner's bound dashboard or exact private Telegram chat is required.
+    Never reconstruct erased text from another source or infer who spoke on a wall device.
+    """
+    from eva.adapters.postgres.memory_outbox import PostgresMemoryOutbox
+
+    candidates = {"conversation:" + t.message_id: t for t in history
+                  if not t.text and t.channel in channels and
+                  (t.principal_id == str(owner._owner) or t.principal_id == t.channel)}
+    if not candidates:
+        return set()
+    retain = {k: PostgresMemoryOutbox._thread_id(f"{t.channel}:exchange:{t.message_id}")
+              for k, t in candidates.items()}
+    e = operational_events.c
+    scoped = sa.and_(e.tenant_id == owner._scope.tenant_id, e.installation_id == owner._scope.installation_id)
+    unavailable = set(conn.scalars(sa.select(e.thread_id).where(scoped, sa.or_(
+        e.thread_id.in_(tuple(retain.values())), sa.and_(e.thread_id.in_(tuple(candidates)), e.sequence > 1)))))
+    data = e.payload["data"]
+    rows = conn.scalars(sa.select(e.thread_id).where(scoped, e.thread_id.in_(tuple(candidates)),
+        e.sequence == 1, e.event_type == "INGRESS_COMMITTED", e.checkpoint_id == e.thread_id + ":ingress",
+        *(sa.not_(data.has_key(field)) for field in ("origin", "project_id", "observation_binding",
+            "content_erasure", "content_compaction", "reply_context_sha256", "media_context_sha256"))))
+    return {(t.principal_id, t.channel, t.message_id) for k in rows
+            if k not in unavailable and retain[k] not in unavailable for t in (candidates[k],)}
+
+
 def traces(conn: sa.Connection, owner: PostgresOwnerInitiatives, principals: set[str], now: datetime,
            private: set[_Key], *, before: datetime | None = None) -> list[Trace]:
     """Caller holds owner._authorize in this transaction and supplies its current _private_sources."""
-    if not private or str(owner._owner) not in principals:
+    if str(owner._owner) not in principals:
         return []
     aliases = principals - {str(owner._owner)}
     if len(aliases) > 1 or any(not re.fullmatch("telegram:[1-9][0-9]*", p) for p in aliases):
@@ -256,10 +285,11 @@ def traces(conn: sa.Connection, owner: PostgresOwnerInitiatives, principals: set
     channels = (f"dashboard:{owner._binding}", *aliases)
     history = _read(conn, reader, channels, "", now, min(before, cutoff) if before else cutoff,
                     for_reuse=False, query_text="")
+    incomplete = _unanswered(conn, owner, history, channels)
     turns: dict[_Key, PreferenceExchange] = {}
     for turn in reversed(history):
         key = (turn.principal_id, turn.channel, turn.message_id)
-        if key in private and turn.text:
+        if (key in private and turn.text) or key in incomplete:
             turns[key] = turn
             if len(turns) == 30:
                 break
@@ -280,7 +310,7 @@ def traces(conn: sa.Connection, owner: PostgresOwnerInitiatives, principals: set
             continue
         key = actor, channel, message
         text, mode = data.get("text"), data.get("response_mode", "reply")
-        if (key not in turns or row.thread_id != "conversation:" + key[2] or row.occurred_at < turns[key].at
+        if (key not in turns or key in incomplete or row.thread_id != "conversation:" + key[2] or row.occurred_at < turns[key].at
                 or mode not in ("reply", "silent") or not isinstance(text, str)
                 or data.get("text_sha256") != sha256(text.encode()).hexdigest()):
             continue
@@ -296,6 +326,9 @@ def traces(conn: sa.Connection, owner: PostgresOwnerInitiatives, principals: set
         if len(steps) > 256:
             hint = "Alleen de laatste 256 stappen zijn zichtbaar. " + hint
         question, answer = _display(turn.text or "", replies.get(key, ""))
+        if key in incomplete:
+            question, answer = "", ""
+            hint = "Alleen procesgegevens beschikbaar. " + hint
         traces_out.append(Trace(id=canonical_sha256([owner._tenant_id, owner._installation_id, *key]),
             at=_stamp(turn.at), channel=turn.channel.split(":", 1)[0], question=question, answer=answer,
             steps=steps[-256:], status=status, next_step=hint))
