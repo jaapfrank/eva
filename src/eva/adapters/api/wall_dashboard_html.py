@@ -2244,8 +2244,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             sess.userBuf = userFinal || sess.userBuf; sess.pause = window.evaConversationPause?.(sess.userBuf);
             $('eva-voice-status').textContent = '🤔 Eva denkt na…';
           } else if (role === 'assistant') {
-            sess.inFlightAssistantTurn = false;
-            sess.awaitingAssistantReply = false;
+            sess.inFlightAssistantTurn = sess.awaitingAssistantReply = false;
             sess.hasAssistantSpoken = true;
             if (sess.hadDelegation) {
               clearTimeout(sess.delegationPoller); sess.delegationPoller = null;
@@ -2256,9 +2255,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             if (finalEva) showEvaReply(finalEva);
             if (!sess.userSpeaking) window.evaFinishExchange?.(sess, sess.userBuf, finalEva);
             if (!sess.userSpeaking) noteWallSpokenTurnActivity();
-            // The authorized file has already ended or been released. Only
-            // live peer audio may trail its transcript by another 1.4 s.
-            if (ev.turn.id?.startsWith('core_')) evaSpeaking = false;
+            if (ev.turn.id?.startsWith('core_')) evaSpeaking = false; // File playback has already ended.
             if (!sess.userSpeaking) sess.userBuf = '';
             setTimeout(() => {
               if (wallLiveSession === sess && !sess.inFlightAssistantTurn) {
