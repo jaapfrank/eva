@@ -12,7 +12,11 @@ function wall(mode, schedule=setTimeout) {
   const calls=[], signals=[], errors=[], chunks=[], urls=[], audio=[];
   const now={ms:0};
   let output, opened, controller, releaseHeaders;
-  const pc={ontrack(){},addEventListener(){}};
+  const element={muted:false};
+  const pc={ontrack({track}){
+    element.muted=false;
+    element._evaBoostGraph={track,gain:{gain:{value:1}}};
+  },addEventListener(){}};
   const dc={readyState:'open', onmessage(){}, addEventListener(){}, send(){}};
   const track={kind:'audio'};
   const deliver=event=>dc.onmessage({data:JSON.stringify(event)});
@@ -55,7 +59,9 @@ function wall(mode, schedule=setTimeout) {
     return new Response(new ReadableStream({start(c){controller=c;}}),
       {headers:{'content-type':'application/x-ndjson; charset=UTF-8'}});
   }
-  const window={EvaDisplayNative:{},MediaSource};
+  const window={EvaDisplayNative:{},MediaSource,document:{
+    getElementById:id=>id==='wall-rt-audio' ? element : null
+  }};
   vm.runInNewContext(src,{window, MediaSource, ReadableStream, URL, fetch,
     atob, TextDecoder, TextEncoder, AbortController, setTimeout:schedule, clearTimeout,
     Audio:Player, Date:{now:()=>now.ms}});
@@ -65,14 +71,40 @@ function wall(mode, schedule=setTimeout) {
   deliver({type:'session.started'});
   const turn={id:'u',role:'user',transcript:'Lees mijn bericht.'};
   deliver({type:'turn.created',turn});
+  assert.equal(element.muted,true);
+  assert.equal(track.enabled,false);
+  if (mode==='late') {
+    deliver({type:'turn.created',turn:{role:'assistant',id:'direct'}});
+    assert.equal(element.muted,false);
+    assert.equal(track.enabled,true);
+  }
   deliver({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}});
   deliver({type:'turn.done',turn});
-  return {pc, track, calls, signals, errors, chunks, urls, audio, now,
+  return {pc, track, element, deliver, calls, signals, errors, chunks, urls, audio, now,
     interrupt:()=>deliver({type:'turn.created',turn:{...turn,id:'new'}}),
     headers:()=>releaseHeaders(), close:()=>controller.close(),
     send:s=>controller.enqueue(new TextEncoder().encode(s))};
 }
 const record=part=>JSON.stringify({turn_id:'u',...part})+'\n';
+
+test('a late handoff mutes the boosted WebRTC element before playback and stale events cannot reopen it',async()=>{
+  const w=wall('late');
+  await tick();
+  w.send(record({mp3:'AQI='}));
+  await tick();
+  w.deliver({type:'turn.created',turn:{role:'assistant',id:'direct'}});
+  w.deliver({type:'output_transcript.added',turn_id:'direct',item:{text:'Ik zoek het op.'}});
+  w.deliver({type:'turn.done',turn:{role:'assistant',id:'direct',transcript:'Ik zoek het op.'}});
+  assert.equal(w.element.muted,true);
+  assert.equal(w.track.enabled,false);
+  assert.equal(w.element._evaBoostGraph.gain.gain.value,0);
+  assert.equal(w.audio.length,1);
+  w.send(record({done:true}));
+  await tick();
+  assert.equal(w.pc.evaDelivery.played_replies,1);
+  assert.equal(w.element.muted,true);
+  w.pc.evaCloseCore();
+});
 
 test('the first packet plays before EOF, split/coalesced lines preserve order, timing is first play',async t=>{
   const w=wall();

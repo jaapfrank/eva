@@ -2069,10 +2069,11 @@
 
   // Only public conversation can be heard from this peer. The Core reader
   // has its own output and its script never enters the shared conversation.
-  function displayAudio(pc,sink,signal) {
-    // Keep the receiver on Android's native call path. The same audio
-    // element switches to the verified buffer only for a Core answer.
-    let remote, attached, enabled=false;
+  function displayAudio(pc,sink,signal,offload) {
+    // Android may still have decoded samples queued after disabling RTP.
+    // Close the actual output too, including a boosted MediaStream sink.
+    const element=offload && window.document?.getElementById?.('wall-rt-audio');
+    let remote, attached, enabled=false, outputGain;
     function attach(ev) {
       if (!ev || signal.aborted || attached===ev.track) return;
       attached=ev.track;
@@ -2081,15 +2082,26 @@
     function gate(open) {
       enabled=open;
       if (!remote) return;
-      remote.track.enabled=open;
       if (open) attach(remote);
+      if (element && element._evaVoiceTrack===remote.track) {
+        element.muted=!open;
+        const graph=element._evaBoostGraph;
+        if (graph?.track===remote.track && graph.gain) {
+          outputGain ??= graph.gain.gain.value;
+          graph.gain.gain.value=open ? outputGain : 0;
+        }
+      }
+      remote.track.enabled=open;
     }
     pc.ontrack=ev=>{
       if (signal.aborted || remote || ev.track.kind!=='audio') return;
       remote=ev;
+      // Attach once, with the input already silent. The host ontrack
+      // callback unmutes its element, so gate the sink AFTER that callback.
+      ev.track.enabled=false;
+      attach(remote);
+      if (element) element._evaVoiceTrack=ev.track;
       gate(enabled);
-      // Start the Android playout clock during negotiation, still disabled.
-      if (!attached) attach(remote);
     };
     signal.addEventListener('abort',()=>gate(false),{once:true});
     gate.reader=output=>{
@@ -2142,7 +2154,7 @@
     const stop = new AbortController();
     const seen = new Set();
     const speak=!direct ? null : nativeDialogue
-      ? displayAudio(pc,sink,stop.signal) : dialogueAudio(pc,ctx,output,stop.signal);
+      ? displayAudio(pc,sink,stop.signal,offload) : dialogueAudio(pc,ctx,output,stop.signal);
     let question, reader, playing, generation=0, inputId='', closed=false, rendering=false;
     let tailTimer, interrupted=false;
     const pastAnswers=new Set();
@@ -2321,6 +2333,8 @@
     // A single HTML audio element keeps the native receiver on its original
     // track. MediaSource consumes this turn's response as the packets arrive.
     function playDisplay(id,text,active,timing,elapsed) {
+      fileStop?.();
+      speak(false);
       const transfer=new AbortController(), audio=new Audio();
       return new Promise(resolve=>{
         let finished=false, url, stream, idle, started=false, complete=false;
@@ -2636,6 +2650,14 @@
         if (q && !q.words && q.id!==acknowledged && !candidate &&
             !(rid && pastAnswers.has(rid)) && q.id===inputId) {
           const pending=q.pending ||= [];
+          // A fresh assistant turn can start before user.done. Only that
+          // ID can open the speaker. Never open it on user audio or on a
+          // late turn from an interrupted or already delegated response.
+          if (offload && !interrupted && !fileStop && !q.visual &&
+              m.type==='turn.created' && rid && !q.earlyAnswer) {
+            q.earlyAnswer=rid;
+            speak(true);
+          }
           if (pending.length<64) pending.push(m);
           return;
         }
@@ -2646,7 +2668,7 @@
         if (m.type==='turn.created' && m.turn.id && !q.answer) {
           q.answer=m.turn.id;
           clearTimeout(q.timer);
-          speak(true);
+          if (!fileStop) speak(true);
           return event(m);
         }
         if (!q.answer || (m.turn_id && m.turn_id!==q.answer)) return;
@@ -2764,11 +2786,11 @@
       window.evaCloseDocument?.();
       inputId=candidate.start.turn.id;
       if (direct) {
-        question={id:inputId};
+        question={id:inputId,visual:offload && wantsDocument(candidate.words)};
         waitForFinal(question);
         // For a fresh exchange RTP can lead the first transcript event.
         // On interruption wait for a new answer ID before reopening.
-        speak(!interrupted && inputId!==acknowledged && !(offload && wantsDocument(candidate.words)));
+        speak(!offload && !interrupted && inputId!==acknowledged);
       }
       event(candidate.start);
       anticipate(inputId,candidate.words);
