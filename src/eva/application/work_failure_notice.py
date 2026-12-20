@@ -70,7 +70,7 @@ def checked_explanation(work) -> str | None:
     return None
 
 
-def delivery_outcome(work):
+def delivery_outcome(work, *, include_execution_check: bool = True):
     """Callers retain all existing audience, retention and destination checks."""
     if work.stop_requested_at is not None:
         return None
@@ -86,7 +86,7 @@ def delivery_outcome(work):
     repair_notice = getattr(work, "repair_notice", None)
     if work.state == "ambiguous":
         context = _INTERNAL_WORK_ID_RE.sub("", context).strip()
-        explanation = checked_explanation(work)
+        explanation = checked_explanation(work) if include_execution_check else None
         text = explanation or {
             "timed_out": "De tijdslimiet verstreek voordat ik het resultaat kon controleren.",
             "cancelled": "De uitvoering werd onderbroken voordat ik het resultaat kon controleren.",

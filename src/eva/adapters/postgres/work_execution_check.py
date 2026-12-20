@@ -25,7 +25,7 @@ def acknowledged_id(work, authorized, original):
     # Old acknowledgements are bound to exact bytes. Never use a previous
     # shape to admit work, authorize a new delivery or mark anything complete.
     if getattr(work, "execution_check", None):
-        old = delivery_outcome(replace(work, execution_check=None))
+        old = delivery_outcome(work, include_execution_check=False)
         if old and replace(authorized, result_sha256=canonical_sha256(dict(old.to_payload()))).operation_id == original:
             return True
     prefix = "Over " + work.title[:160].strip() + ": " if work.title[:160].strip() and not work.repair_notice else ""
