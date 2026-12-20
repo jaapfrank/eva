@@ -2676,7 +2676,7 @@ def create_appliance_wizard_app(
         await _read_json(request, max_bytes=16_384)
         if session_id := request.headers.get("X-Eva-End-Speaker-Turn"):
             from eva.operations.voice_speaker_routing import finish_speaker_turn
-            finish_speaker_turn(service, session_id)
+            finish_speaker_turn(service, session_id, input_id=request.headers.get("X-Eva-End-Speaker-Input"))
         return await _acall(service.record_stage_activity)
 
     @app.post("/internal/v1/appliance/living/realtime/config")

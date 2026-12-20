@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import math
 import os
@@ -34,6 +34,8 @@ class _SampleGate:
     observed: threading.Event | None = None
     required_since: float = -1.0
     claimed_at: float = -1.0
+    untagged_since: float = -1.0
+    retired: set[str] = field(default_factory=set)
 
 
 class _SpeakerProbe(threading.Event):
@@ -243,14 +245,21 @@ def bind_live_call_client(service: Any, *, session_id: str | None, client_id: An
             service._latest_live_speaker_client_id = ""
 
 
-def finish_speaker_turn(service: Any, session_id: str | None) -> None:
+def finish_speaker_turn(service: Any, session_id: str | None, *, input_id: str | None = None) -> None:
     """Retire even an unused sample after a locally answered or public question."""
     if not session_id:
         return
     with _SPEAKER_CHANGED:
         gate = getattr(service, "_voice_sample_gates", {}).get(session_id)
         if gate is not None:
-            gate.required_since = time.monotonic()
+            # A late end for A must never retire B's fresh measurement.
+            # Only exact-bound requests consult this set. Untagged callers
+            # still have to clear the original time barrier.
+            if input_id and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", input_id) and len(gate.retired) < 512:
+                gate.retired.add(f"{session_id}:{input_id}")
+                gate.untagged_since = time.monotonic()
+            else:
+                gate.required_since = time.monotonic()
             _SPEAKER_CHANGED.notify_all()
 
 
@@ -265,6 +274,10 @@ def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = F
         deadline = time.monotonic() + _FIRST_SAMPLE_GRACE_S
         waiting = False
         while cid and bindings.get(session_id) == cid and gates.get(session_id) is gate:
+            if speaker_turn is not None and speaker_turn in gate.retired:
+                return "turn_retired"
+            if speaker_turn is None:
+                gate.required_since = max(gate.required_since, gate.untagged_since)
             probe = _pending_probe(service)
             latest = getattr(service, "_latest_live_speaker_started_at", 0.0)
             source = getattr(service, "_latest_live_speaker_client_id", "")
@@ -292,8 +305,12 @@ def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = F
             if remaining <= 0:
                 if waiting:
                     return "probe_timeout"
-                if _unresolved_probe(service) or latest < gate.required_since:
+                if _unresolved_probe(service):
                     return "probe_no_result"
+                if latest < gate.required_since:
+                    return "sample_expired"
+                if speaker_turn and getattr(service, "_latest_live_speaker_turn", None) != speaker_turn:
+                    return "different_turn"
                 if claim and source == cid and latest <= gate.claimed_at:
                     return "sample_already_used"
                 return "other_client" if source and source != cid else "no_sample"
@@ -425,6 +442,7 @@ def prepare_shared_voice_core_turn(
         gate = getattr(service, "_voice_sample_gates", {}).get(session_id)
         changed = sample is not None and (
             gate is None or sample < gate.required_since or sample != service._latest_live_speaker_started_at
+            or (speaker_turn in gate.retired if speaker_turn is not None else sample < gate.untagged_since)
         )
     if changed or _unresolved_probe(service) or recorded is not getattr(service, "_latest_live_speaker_match", None):
         return guest("changed_during_lookup")

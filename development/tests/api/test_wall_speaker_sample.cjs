@@ -8,7 +8,7 @@ const source = fs.readFileSync(path.resolve(__dirname,
   '../../../src/eva/adapters/api/dashboard_static/eva-voice.js'), 'utf8');
 
 function monitor(fetcher = async () => ({status:'no_speech'}), callbacks = {}) {
-  const window = { AudioContext: function() {} }, requests = [], matches = [];
+  const window = { AudioContext: function() {}, EvaDisplayNative:callbacks.native }, requests = [], matches = [];
   let paused = false;
   vm.runInNewContext(source, {
     window, AbortController, setTimeout, clearTimeout, btoa,
@@ -301,5 +301,26 @@ test('short wall follow-up gets its own check only after actual transcript words
   }
   assert.deepEqual(f.requests.map(r => [r.speaker_turn, Buffer.from(r.audio_pcm_b64, 'base64').length]),
     [['session:one', 14 * 640], ['session:two', 18 * 640]]);
+  f.mon.stop();
+});
+
+test('native microphone keeps quiet onsets across three turns and excludes playback', async () => {
+  let key;
+  const f = monitor(undefined, {native:true, speakerTurn: () => key});
+  for (const id of ['one', 'two', 'three']) {
+    key = 'session:' + id;
+    f.pause(true);
+    f.feed(75, () => .05);
+    f.pause(false);
+    f.feed(20, () => 0.0004);
+    f.feed(26, i => i%2 ? 0.0015 : 0.003);
+    f.event({type:'turn.created', turn:{role:'user', id}});
+    f.event({type:'turn.done', turn:{role:'user', id, transcript:'Herken je mij?'}});
+    await f.mon.getPendingPromise();
+    assert.equal(f.mon.sampleStatus(), 'submitted');
+    f.mon.finishTurn();
+  }
+  assert.deepEqual(f.requests.map(r => r.speaker_turn), ['session:one', 'session:two', 'session:three']);
+  assert.ok(f.requests.every(r => Buffer.from(r.audio_pcm_b64, 'base64').length === 36 * 640));
   f.mon.stop();
 });

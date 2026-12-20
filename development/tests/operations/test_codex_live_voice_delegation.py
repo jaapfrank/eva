@@ -427,3 +427,24 @@ def test_match_replaced_during_shield_lookup_does_not_change_request_owner(servi
     monkeypatch.setattr(service, "_load_state", replace_match)
     delegate(service, call, "Nieuwe vraag")
     service._try_core_conversation_turn.assert_called_once_with("Nieuwe vraag", audience_mode="guest")
+
+
+def test_delayed_end_cannot_expire_another_turn_or_reuse_retired_speech(service, monkeypatch):
+    from dataclasses import replace
+
+    monkeypatch.setattr(routing, "_FIRST_SAMPLE_GRACE_S", 0)
+    call = start(service)
+    sid = call.session_id
+    for index in range(1, 4):
+        turn = f"{sid}:input_{index}"
+        assert routing.record_live_speaker_match(service, {
+            "status": "household_voice_candidate", "member_id": "owner-test", "display_name": "Test",
+        }, started_at=monotonic(), client_id="wall", speaker_turn=turn)
+        routing.finish_speaker_turn(service, sid, input_id=f"input_{index-1}")
+        delegate(service, replace(call, speaker_turn=turn), f"Vraag {index}")
+        assert service._try_core_conversation_turn.call_args.kwargs == {"audience_mode": "owner"}
+    routing.finish_speaker_turn(service, sid, input_id="input_3")
+    delegate(service, replace(call, speaker_turn=f"{sid}:input_3"), "Vier")
+    assert service._try_core_conversation_turn.call_args.kwargs == {"audience_mode": "guest"}
+    delegate(service, call, "Zonder identificatie")
+    assert service._try_core_conversation_turn.call_args.kwargs == {"audience_mode": "guest"}

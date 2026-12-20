@@ -148,6 +148,10 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
         prepare(service, call, turns, turn_id)
     if turns.bind_speaker_turn:
         from dataclasses import replace
+        status = payload.get("speaker_check")
+        # Fixed client diagnostics only. Never use a client claim for authorization.
+        if isinstance(status, str) and status in ("displaced", "empty", "short", "quiet", "steady", "submitted"):
+            print(f"Eva wall speaker input={status}", flush=True)
         call = replace(call, speaker_turn=f"{call.session_id}:{turn_id}",
                        show_on_wall=turns.server_audio and payload.get("show_on_wall") is True)
     context = _CURRENT_CODEX_VOICE_CALL.set(call)

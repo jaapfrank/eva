@@ -969,7 +969,10 @@
       // A displaced start has no isolated sample. The live window may
       // already contain the next speaker. Never submit it for this ID.
       sess.voiceSampleSent = ev.withoutSample === true;
-      if (sess.voiceSampleSent) mon.discardTurn?.();
+      if (sess.voiceSampleSent) {
+        mon.discardTurn?.();
+        if (sess.pc) sess.pc.evaProbe={id,reason:'displaced'};
+      }
       sess.voiceHasWords = false;
       sess.voiceFragment = '';
       mon.beginTurn?.();
@@ -994,7 +997,7 @@
     if (!sess.voiceSampleSent && ready && sess.voiceHasWords) {
       sess.voiceSampleSent = true;
       const check=mon.flush?.();
-      if (sess.pc && sess.voiceInputId) sess.pc.evaProbe={id:sess.voiceInputId,check};
+      if (sess.pc && sess.voiceInputId) sess.pc.evaProbe={id:sess.voiceInputId,check,reason:mon.sampleStatus?.()};
     } else if ((end || t === 'conversation.item.input_audio_transcription.completed') && !sess.voiceHasWords) {
       mon.discardTurn?.();
     }
@@ -1045,11 +1048,18 @@
       const wall = shared || cfg.wallMonitor === true;
       // Keep the latest continuous phrase intact until a speech boundary.
       // Cutting every 1.8s left a word or just silence for the final identity check.
+      // AudioRecord sends unprocessed PCM. Realtime can hear quiet words
+      // well below the browser gate. Preserve their onset for Silero on the
+      // same turn, never assistant playback or audio from an earlier reply.
+      const nativeMic = shared && !!window.EvaDisplayNative;
+      const lead = [];
+      let sampleStatus = 'empty';
       const windowSamples = wall ? 64000 : 40000;
       const levels = [];
       let lowActive = Infinity;
       let held = false, openingHeld = false, sampleExpiry = null;
       const resetWindow = () => {
+        lead.length = 0;
         chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
         clearTimeout(sampleExpiry);
         sampleExpiry = null;
@@ -1090,6 +1100,7 @@
         const minSamples = force ? (boundTurn ? 4000 : 6800) : 14400;
         const minActiveFrames = force ? 5 : 16;
         if (totalSamples < minSamples || activeFrames < minActiveFrames) {
+          sampleStatus = !totalSamples ? 'empty' : totalSamples < minSamples ? 'short' : 'quiet';
           if (wall && force && activeFrames >= minActiveFrames) {
             activeAbort?.abort();
             pendingPromise = null;
@@ -1106,10 +1117,12 @@
         if (!wall && !force && Date.now() - lastSentAt < minIntervalMs) return pendingPromise;
         // Don't submit a steady fan as speech when the room is quiet.
         if (wall && burstPeakRms < 0.018 && burstPeakRms < lowActive * 1.35) {
+          sampleStatus = 'steady';
           if (silenceFrames >= 12 || totalSamples >= 28800) resetWindow();
           return null;
         }
         if (wall) activeAbort?.abort();
+        sampleStatus = 'submitted';
         const b64 = pcm16ChunksToBase64(chunks, totalSamples);
         const sentPeakRms = burstPeakRms;
         const prevLastSentAt = lastSentAt;
@@ -1177,12 +1190,25 @@
         if (held) return;
         if (!paused && allowCheck) {
           const suppress = Date.now() < ambientSuppressUntilMs ? ambientSuppressFloor : 0;
-          const threshold = wall
+          const threshold = nativeMic ? 0.001 : wall
             ? Math.max(0.003, Math.min(0.016, roomFloor || noiseFloor * 2.2))
             : Math.max(0.018, noiseFloor * 2.2, suppress);
           if (wall && silenceFrames >= 35) {
             if (gateRms <= threshold) return;
             resetWindow();
+          }
+          if (nativeMic && !totalSamples) {
+            if (gateRms <= threshold) {
+              if (lead.length === 10) lead.shift();
+              lead.push(frame);
+              return;
+            }
+            for (const piece of lead) {
+              chunks.push(piece);
+              levels.push(0);
+              totalSamples += 320;
+            }
+            lead.length = 0;
           }
           if (wall && totalSamples >= windowSamples) {
             // Slide through long sentences. Only keep levels for the frames still present.
@@ -1297,6 +1323,7 @@
           held = true;
           expireSample();
         },
+        sampleStatus: () => sampleStatus,
         discardTurn() { if (wall) resetWindow(); },
         flush(force) { return flush(force !== false); },
         getPendingPromise() { return pendingPromise; },
@@ -2547,6 +2574,7 @@
           const res = await fetch('/internal/v1/appliance/living/realtime/turn', {
             method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
             signal:stop.signal,body:JSON.stringify({session_id:data.session_id, turn_token:data.turn_token,
+              ...(offload && probe?.id===id && probe.reason ? {speaker_check:probe.reason} : {}),
               turn_id:id,transcript,...(visual ? {show_on_wall:true} : {}),...(streamAudio ? {stream_audio:true} : {})})
           });
           if (!res.ok || !active()) return;

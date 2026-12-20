@@ -1851,10 +1851,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
   function noteWallSpokenTurnActivity() {
     const id = wallLiveSession?.sessionId;
+    const input = wallLiveSession?.dc?.evaDirect && wallLiveSession.voiceInputId;
     if (wallLiveSession) Object.assign(wallLiveSession, {voiceSampleSent:false, voiceHasWords:false, voiceFragment:''});
     wallLiveSession?.speakerMon?.finishTurn?.();
     fetch('/internal/v1/appliance/living/memory-sync', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', ...(id ? {'X-Eva-End-Speaker-Turn':id} : {}) }, body: '{}'
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...(id ? {'X-Eva-End-Speaker-Turn':id} : {}),
+        ...(input ? {'X-Eva-End-Speaker-Input':input} : {}) }, body: '{}'
     }).catch(() => {});
   }
 
