@@ -36,3 +36,16 @@ def test_old_voice_is_never_used_for_new_short_clip(monkeypatch):
     assert gate.extract_speech_pcm16(first) == first
     assert gate.extract_speech_pcm16(second) == second
     assert attempted == [(first, 0), (second, 0), (second, 2560)]
+
+
+def test_speaker_embedding_trims_quiet_edges_but_not_internal_pauses():
+    from eva.operations.sherpa_speaker_bridge import _trim_speaker_edges
+
+    for level in (90, 3000):
+        quiet = array("h", [1, -1] * 1600).tobytes()
+        words = array("h", [level, -level] * 1600).tobytes()
+        phrase = words + quiet + words
+        assert _trim_speaker_edges(quiet + phrase + quiet, 16000) == phrase
+        assert _trim_speaker_edges(quiet + words + quiet, 16000) == quiet + words + quiet
+        assert _trim_speaker_edges(words, 16000) == words
+    assert _trim_speaker_edges(bytes(12000), 16000) == bytes(12000)

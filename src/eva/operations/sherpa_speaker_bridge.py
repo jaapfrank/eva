@@ -486,7 +486,28 @@ def extract_sherpa_vad_speech_pcm(
         gate = _VAD_CACHE.get(cache_key)
     if gate is None:
         return None
-    return gate.extract_speech_pcm16(pcm_bytes, sample_rate=sample_rate)
+    speech = gate.extract_speech_pcm16(pcm_bytes, sample_rate=sample_rate)
+    return _trim_speaker_edges(speech, sample_rate)
+
+
+def _trim_speaker_edges(speech: bytes, sample_rate: int) -> bytes:
+    """Keep internal pauses. Detector margins can dominate short speaker embeddings."""
+    minimum = sample_rate // 4 * 2  # 250 ms of original PCM16
+    if sample_rate != 16000 or len(speech) <= minimum or len(speech) % 2:
+        return speech
+    samples = array("h", speech)
+    if array("h", [1]).tobytes() != b"\x01\x00":
+        samples.byteswap()
+    frame = sample_rate // 50  # 20 ms
+    power: list[float] = []
+    for offset in range(0, len(samples), frame):
+        chunk = samples[offset:offset + frame]
+        power.append(sum(x * x for x in chunk) / len(chunk))
+    threshold = max(power) * 0.04**2  # 4% of peak frame RMS, independent of mic gain
+    start = next(i for i, p in enumerate(power) if p >= threshold)
+    tail = next(i for i, p in enumerate(reversed(power)) if p >= threshold)
+    clipped = speech[start * frame * 2:(len(power) - tail) * frame * 2]
+    return clipped if len(clipped) >= minimum else speech
 
 
 def extract_sherpa_speaker_embedding(
