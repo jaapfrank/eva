@@ -1496,7 +1496,7 @@ def create_appliance_wizard_app(
             raise
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
-    async def _acall(fn, *args, **kwargs) -> JSONResponse:
+    async def _acall(fn, *args, **kwargs):
         try:
             payload = await asyncio.to_thread(fn, *args, **kwargs)
         except Exception as exc:
@@ -1504,6 +1504,8 @@ def create_appliance_wizard_app(
             if isinstance(status_code, int) and 400 <= status_code < 600:
                 raise HTTPException(status_code=status_code, detail=str(exc)) from exc
             raise
+        if isinstance(payload, StreamingResponse):
+            return payload
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
     @app.exception_handler(HTTPException)
@@ -2750,7 +2752,10 @@ def create_appliance_wizard_app(
         from eva.operations.voice_core_session import submit_voice_turn
         _require_session(request)
         _require_same_origin(request)
-        return await _acall(submit_voice_turn, service, await _read_json(request))
+        body = await _read_json(request)
+        def permitted():
+            return service.is_paired_session(request.cookies.get(_SESSION_COOKIE))
+        return await _acall(submit_voice_turn, service, body, permitted=permitted)
 
     @app.post("/internal/v1/appliance/living/realtime/stop")
     async def post_living_realtime_stop(request: Request) -> JSONResponse:

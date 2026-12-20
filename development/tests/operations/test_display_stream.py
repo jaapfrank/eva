@@ -1,0 +1,109 @@
+"""No provider, microphone or network. A clip never carries action authority."""
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from eva.operations import display_stream as ds
+from eva.operations.voice_core_session import CoreTurns, InactiveTurn, microphone, submit_voice_turn
+from tests.operations.test_voice_core_session import call as voice_call
+
+
+def fake_output(monkeypatch, turns):
+    output = turns.reader = ds._Output()
+    output.packets.put("bXAz")
+    output.packets.put(None)
+    monkeypatch.setattr(ds._Output, "run", lambda *_: ds._CAPACITY.release())
+    return output
+
+
+def test_stream_requires_exact_core_text_and_new_authority_for_every_replay(voice_call, monkeypatch):
+    service, request, handler = voice_call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = True
+    output = fake_output(monkeypatch, turns)
+    body = dict(request, stream_audio=True)
+    words = submit_voice_turn(service, body)["text"]
+    read = dict(body, speech_for=request["turn_id"], text=words)
+    with pytest.raises(InactiveTurn):
+        submit_voice_turn(service, dict(read, text=words + "!"))
+    response = submit_voice_turn(service, read)
+    assert response.media_type == "application/x-ndjson"
+    assert "no-store" in response.headers["cache-control"]
+    assert output.claimed
+
+    async def consume(resp):
+        return [json.loads(chunk) async for chunk in resp.body_iterator]
+
+    assert asyncio.run(consume(response)) == [
+        {"turn_id": "turn_1", "mp3": "bXAz"}, {"turn_id": "turn_1", "done": True}]
+    with pytest.raises(InactiveTurn):
+        submit_voice_turn(service, read)
+    assert turns.last_clip
+    submit_voice_turn(service, dict(body, turn_id="next"))
+    replay = submit_voice_turn(service, dict(read, speech_for="next"))
+    assert asyncio.run(consume(replay))[0] == {"turn_id": "next", "mp3": "bXAz"}
+    assert turns.last_clip is None
+    assert handler.call_count == 2
+
+
+def test_delayed_preview_cannot_cancel_active_player(monkeypatch):
+    turns = CoreTurns()
+    turns.server_audio = True
+    turns.admit("now")
+    out = fake_output(monkeypatch, turns)
+    out.claimed = True
+    for tid in ("now", "later"):
+        ds.prepare(None, None, turns, tid, speculative=True, preview="Andere tekst")
+    assert turns.reader is out and not out.stop.is_set() and not out.key
+
+
+def test_changed_public_result_discards_tentative_audio(monkeypatch):
+    turns = CoreTurns()
+    turns.server_audio = True
+    out = fake_output(monkeypatch, turns)
+    ds.prepare(None, None, turns, "now", speculative=True, preview="Elf uur")
+    turns.admit("now")
+    ds.response(None, None, turns, "now", "Twaalf uur", lambda: None, None)
+    assert out.stop.is_set() and turns.reader is not out
+    assert turns.reader.text == "Twaalf uur"
+
+
+@pytest.mark.parametrize("reason", ["pairing", "guest", "new_turn"])
+def test_access_change_terminates_response(voice_call, monkeypatch, reason):
+    from eva.operations import wall_dashboard
+    service, request, _ = voice_call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = True
+    output = fake_output(monkeypatch, turns)
+    rights = SimpleNamespace(guest=False, paired=True)
+    service._load_state = lambda: {}
+    monkeypatch.setattr(wall_dashboard, "wall_guest", lambda *_: rights.guest)
+    words = submit_voice_turn(service, request)["text"]
+    read = dict(request, stream_audio=True, speech_for=request["turn_id"], text=words)
+    response = submit_voice_turn(service, read, permitted=lambda: rights.paired)
+    if reason == "new_turn":
+        turns.admit("next")
+    elif reason == "guest":
+        rights.guest = True
+    else:
+        rights.paired = False
+
+    async def consume():
+        return [chunk async for chunk in response.body_iterator]
+
+    assert not asyncio.run(consume())
+    assert output.stop.is_set() and not turns.last_clip
+
+
+def test_preview_budget_survives_direct_dialogue_but_is_bounded():
+    turns = CoreTurns()
+    turns.server_audio = True
+    for index in range(5):
+        for _ in range(12):
+            turns.preview(str(index))
+        with pytest.raises(InactiveTurn):
+            turns.preview(str(index))
+    with pytest.raises(InactiveTurn):
+        turns.preview("another")

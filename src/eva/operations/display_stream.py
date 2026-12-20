@@ -1,0 +1,243 @@
+"""Short-lived, single-use output on a live display lease. Never handles microphone data."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import queue
+import select
+import subprocess
+import threading
+import time
+
+from eva.operations.display_speech import _CAPACITY, _READER, _line
+from eva.operations.voice_core_session import InactiveTurn, negotiate_voice
+from eva.operations.voice_speaker_routing import require_live_microphone
+
+
+def _digest(text):
+    return hashlib.sha256(text.encode()).digest()
+
+
+class _Output:
+    """A bounded queue separates the private RTP reader from HTTP backpressure."""
+
+    def __init__(self):
+        self.packets = queue.Queue(maxsize=180)
+        self.submitted = threading.Event()
+        self.stop = threading.Event()
+        self.text = ""
+        self.key = None
+        self.tid = None
+        self.claimed = False
+        self.started = time.monotonic()
+
+    def send(self, text):
+        self.text = text
+        self.key = _digest(text)
+        self.submitted.set()
+
+    def check(self, service, call):
+        if self.stop.is_set():
+            raise InactiveTurn()
+        require_live_microphone(service, call)
+
+    def run(self, service, call, turns):
+        reader = None
+        try:
+            with subprocess.Popen(
+                [os.environ["EVA_DISPLAY_READER_PYTHON"], "-I", "-B", str(_READER)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                cwd="/", env={"LANG": "C.UTF-8"}, bufsize=0,
+            ) as proc:
+                try:
+                    def check():
+                        self.check(service, call)
+
+                    offer = json.loads(_line(proc, 65536, 5, check))
+                    with turns.reader_setup:
+                        check()
+                        _, reader = negotiate_voice(service, dict(
+                            session_id=call.session_id, turn_token=turns.token, offer_sdp=offer,
+                            core_voice=1, for_live_call=False, media="render",
+                        ))
+                    check()
+                    if reader.get("media") != "render" or reader.get("protocol") != "codex_v3":
+                        raise InactiveTurn()
+                    _send(proc.stdin, {"sdp": reader["answer_sdp"], "stream": True})
+                    if _line(proc, 32, 8, check) != "ready":
+                        raise InactiveTurn()
+                    while not self.submitted.wait(.2):
+                        check()
+                        if time.monotonic() - self.started > 22:
+                            raise TimeoutError()
+                    check()
+                    _send(proc.stdin, self.text)
+                    self.text = ""
+                    self._read(proc, check)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        except Exception:
+            self.stop.set()
+        finally:
+            self.text = ""
+            try:
+                if reader and reader.get("session_id"):
+                    service._realtime_hub.stop_session(reader["session_id"])
+            finally:
+                _CAPACITY.release()
+
+    def _read(self, proc, check):
+        # Multiple NDJSON records may arrive in one OS read.
+        t0 = time.monotonic()
+        data = bytearray()
+        first = True
+        while time.monotonic() - t0 < 61:
+            check()
+            if not select.select([proc.stdout], [], [], .2)[0]:
+                continue
+            block = os.read(proc.stdout.fileno(), 32768)
+            if not block:
+                raise EOFError()
+            data.extend(block)
+            while b"\n" in data:
+                packet, _, data = data.partition(b"\n")
+                if packet == b"done":
+                    if first:
+                        raise ValueError("silent reader")
+                    self.packets.put(None, timeout=1)
+                    return
+                if not packet or len(packet) > 32768:
+                    raise ValueError("invalid packet")
+                base64.b64decode(packet, validate=True)
+                self.packets.put(packet.decode("ascii"), timeout=1)
+                if first:
+                    print("Eva wall first voice packet ms=%d" % ((time.monotonic()-t0)*1000), flush=True)
+                    first = False
+            if len(data) > 32768:
+                raise ValueError("oversized packet")
+        raise TimeoutError()
+
+
+def _send(pipe, value):
+    data = (json.dumps(value, ensure_ascii=False) + "\n").encode()
+    if not pipe or len(data) > 131072:
+        raise ValueError("invalid reader input")
+    while data:
+        count = pipe.write(data)
+        if not count:
+            raise EOFError()
+        data = data[count:]
+
+
+def _reserve(service, call, turns, wait=0.0):
+    # Caller holds the turns lock. An output never crosses microphones.
+    output = turns.reader
+    if output and not output.stop.is_set() and not output.claimed and time.monotonic() - output.started < 21:
+        return output
+    if output:
+        output.stop.set()
+    if not _CAPACITY.acquire(timeout=wait):
+        return None
+    output = turns.reader = _Output()
+    try:
+        threading.Thread(target=output.run, args=(service, call, turns),
+                         daemon=True, name="eva-display-render").start()
+    except RuntimeError:
+        output.stop.set()
+        _CAPACITY.release()
+        return None
+    return output
+
+
+def prepare(service, call, turns, tid, *, speculative=False, preview=None):
+    """Warm the transport. Only the existing public computation may run ahead."""
+    with turns.lock:
+        if not turns.server_audio:
+            return
+        if speculative:
+            if tid in turns.seen or (turns.reader and turns.reader.claimed and not turns.reader.stop.is_set()):
+                return
+        elif tid != turns.current:
+            return
+        output = _reserve(service, call, turns)
+        if output and preview and len(preview) <= 240 and not output.key:
+            output.tid = tid
+            output.send(preview)
+
+
+def response(service, call, turns, tid, text, check, permitted):
+    from starlette.responses import StreamingResponse
+    from eva.operations.wall_dashboard import wall_guest
+
+    def guest():
+        return wall_guest(service, service._load_state())
+
+    audience = guest() if permitted else None
+
+    key = _digest(text)
+    with turns.lock:
+        if turns.current != tid:
+            raise InactiveTurn()
+        current = turns.reader
+        clip, turns.last_clip = turns.last_clip, None
+        replay = clip and clip[0] == key and time.monotonic() < clip[1]
+        if current and (replay or (current.key and (current.tid != tid or current.key != key))):
+            current.stop.set()
+        if replay and clip:
+            output = turns.reader = _Output()
+            for block in clip[2]:
+                output.packets.put_nowait(block)
+            output.packets.put_nowait(None)
+            output.key = key
+        else:
+            output = _reserve(service, call, turns, wait=.75)
+        if not output:
+            raise InactiveTurn()
+        output.claimed = True
+        if not output.key:
+            output.send(text)
+
+    async def packets():
+        completed = False
+        deadline = 0.0
+        saved = []
+        try:
+            while not output.stop.is_set():
+                check()
+                try:
+                    packet = await asyncio.to_thread(output.packets.get, True, .15)
+                except queue.Empty:
+                    continue
+                check()
+                if permitted and time.monotonic() >= deadline:
+                    if not await asyncio.to_thread(lambda: permitted() and guest() == audience):
+                        break
+                    deadline = time.monotonic() + .5
+                check()
+                if output.stop.is_set():
+                    break
+                completed = packet is None
+                if not completed and not replay and len(saved) < 121:
+                    saved.append(packet)
+                if completed and 0 < len(saved) <= 120 and len(text) <= 240:
+                    with turns.lock:
+                        if turns.current == tid:
+                            turns.last_clip = (key, time.monotonic() + 30, tuple(saved))
+                body = {"done": True} if completed else {"mp3": packet}
+                yield json.dumps({"turn_id": tid, **body}, separators=(",", ":")) + "\n"
+                if completed:
+                    return
+        except RuntimeError:
+            pass
+        finally:
+            output.stop.set()
+            if not completed:
+                print("Eva wall playback interrupted", flush=True)
+
+    return StreamingResponse(packets(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "private, no-store", "X-Accel-Buffering": "no",
+                                      "X-Content-Type-Options": "nosniff"})

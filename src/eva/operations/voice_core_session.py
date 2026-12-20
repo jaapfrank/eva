@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import secrets
 import threading
+import time
 from collections.abc import Mapping
 from typing import Any
 
@@ -24,19 +25,32 @@ class CoreTurns:
         self.seen: set[str] = set()
         self.token = secrets.token_urlsafe(32)
         self.previews = 0
+        self.preview_id = ""
+        self.preview_times: list[float] = []
         self.zone: str | None = None
         self.local = False
         self.bind_speaker_turn = False
         self.audio_count = 0
         self.server_audio = False
+        self.last_clip: tuple[bytes, float, tuple[str, ...]] | None = None
+        self.reader: Any = None
+        self.reader_setup = threading.Lock()
         self.current: str | None = None
         self.expected: tuple[bytes, float] | None = None
 
     def preview(self, turn_id: str) -> None:
         with self.lock:
-            if turn_id in self.seen or len(self.seen) >= 512 or self.previews >= 12:
+            now = time.monotonic()
+            if self.server_audio:
+                self.preview_times = [t for t in self.preview_times if t > now-30]
+                if turn_id != self.preview_id:
+                    self.preview_id, self.previews = turn_id, 0
+            if (turn_id in self.seen or len(self.seen) >= 512 or self.previews >= 12
+                    or len(self.preview_times) >= 60):
                 raise InactiveTurn()
             self.previews += 1
+            if self.server_audio:
+                self.preview_times.append(now)
 
     def admit(self, turn_id: str) -> None:
         with self.lock:
@@ -110,20 +124,28 @@ def prepare_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     """Tentative words can only request a transient public calculation."""
     from eva.operations.public_computation import compute_public
 
-    _, turns, turn_id, words = _validated_input(service, payload)
+    call, turns, turn_id, words = _validated_input(service, payload)
     turns.preview(turn_id)
-    return {"turn_id": turn_id, "text": compute_public(words, zone=turns.zone)}
+    text = compute_public(words, zone=turns.zone)
+    if turns.server_audio and payload.get("stream_audio") is True:
+        from eva.operations.display_stream import prepare
+        prepare(service, call, turns, turn_id, speculative=True, preview=text)
+        text = None  # The display must never start a second reader.
+    return {"turn_id": turn_id, "text": text}
 
 
-def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
+def submit_voice_turn(service, payload: Mapping[str, Any], *, permitted=None):
     from eva.operations.appliance_realtime_voice import _CURRENT_CODEX_VOICE_CALL
     from eva.operations.voice_speaker_routing import require_live_microphone
 
     if "speech_for" in payload:
         from eva.operations.display_speech import speak
-        return speak(service, payload)
+        return speak(service, payload, permitted=permitted)
     call, turns, turn_id, words = _validated_input(service, payload)
     turns.admit(turn_id)
+    if turns.server_audio and payload.get("stream_audio") is True:
+        from eva.operations.display_stream import prepare
+        prepare(service, call, turns, turn_id)
     if turns.bind_speaker_turn:
         from dataclasses import replace
         call = replace(call, speaker_turn=f"{call.session_id}:{turn_id}",
@@ -203,6 +225,7 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
                 if configured():
                     turns.server_audio = True
                     response["display_audio"] = True
+                    response["stream_preview"] = True
             return live, response
         response["prepare_voice"] = True
         if local:

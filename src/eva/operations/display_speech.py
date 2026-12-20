@@ -60,7 +60,7 @@ def authorize(turns, tid, text):
             turns.expected = (hashlib.sha256(text.encode()).digest(), time.monotonic() + 15)
 
 
-def speak(service, payload):
+def speak(service, payload, *, permitted=None):
     from eva.operations.voice_core_session import InactiveTurn, microphone
     from eva.operations.voice_speaker_routing import require_live_microphone
 
@@ -83,6 +83,10 @@ def speak(service, payload):
         with turns.lock:
             if turns.current != tid:
                 raise InactiveTurn()
+
+    if payload.get("stream_audio") is True:
+        from eva.operations.display_stream import response
+        return response(service, call, turns, tid, text, check, permitted)
 
     audio = ""
     if _CAPACITY.acquire(blocking=False):
@@ -130,7 +134,7 @@ def _render(service, payload, text, check):
             if reader.get("media") != "render" or reader.get("protocol") != "codex_v3":
                 raise ValueError("wrong reader")
             job = (json.dumps({"sdp": reader["answer_sdp"], "text": text}) + "\n").encode()
-            if len(job) > 131072 or proc.stdin.write(job) != len(job):
+            if proc.stdin is None or len(job) > 131072 or proc.stdin.write(job) != len(job):
                 raise ValueError("reader input")
             proc.stdin.close()
             return _line(proc, 4_300_000, min(55, 10 + len(text)*0.14), check)

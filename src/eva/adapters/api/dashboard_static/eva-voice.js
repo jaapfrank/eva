@@ -2130,6 +2130,8 @@
     const shared = window.prepareEvaSpeechAudio?.();
     const nativeDialogue=direct && window.EvaDisplayNative;
     const offload=nativeDialogue && data.display_audio===true;
+    const streamAudio=offload && window.MediaSource?.isTypeSupported?.('audio/mpeg') &&
+      typeof ReadableStream==='function' && typeof TextDecoder==='function';
     let ctx=shared, output, fileStop;
     function prepareOutput() {
       ctx ||= new AudioContext();
@@ -2169,6 +2171,7 @@
       if (direct && question) {
         interrupted=true;
         if (question.answer) pastAnswers.add(question.answer);
+        for (const m of question.pending || []) if (m.turn?.id) pastAnswers.add(m.turn.id);
       }
       clearTimeout(tailTimer);
       speak?.(false);
@@ -2208,7 +2211,7 @@
       draft=null;
     }
     function anticipate(id, delta) {
-      if (!data.prepare_voice || data.protocol!=='codex_v3' || !id || id!==inputId ||
+      if (!(data.prepare_voice || (streamAudio && data.stream_preview)) || data.protocol!=='codex_v3' || !id || id!==inputId ||
           typeof delta!=='string' || seen.has(id) || closed) return;
       const d=draft ||= {id, words:'', count:0, abort:new AbortController()};
       if (d.id!==id || d.audio || d.count>=12 || d.words.length>240) return;
@@ -2257,7 +2260,7 @@
     }
     async function preview(d) {
       const words=d.words;
-      if (words.length>240 || !/\S\s+\S/u.test(words)) return;
+      if (words.length>240 || !(earlyWall ? meaningful(words) : /\S\s+\S/u.test(words))) return;
       const current=()=>draft===d && inputId===d.id && !closed && !seen.has(d.id);
       d.pending=true;
       d.count++;
@@ -2265,7 +2268,7 @@
         const res=await fetch('/internal/v1/appliance/living/realtime/prepare',{
           method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
           signal:d.abort.signal, body:JSON.stringify({session_id:data.session_id,
-            turn_token:data.turn_token, turn_id:d.id, transcript:words})
+            turn_token:data.turn_token, turn_id:d.id, transcript:words,...(streamAudio ? {stream_audio:true} : {})})
         });
         if (!res.ok || !current()) return;
         const result=await res.json();
@@ -2315,37 +2318,94 @@
       prepareOutput();
       return openReader(data,ctx,stop.signal, passive ? {pc,dc} : null);
     })().catch(()=>null);
-    // The verified file plays independently of the live microphone track.
-    // Never switch its source, capture output or open a second peer on UniFi.
-    async function playDisplay(id,text,active,timing,elapsed) {
-      const res=await fetch('/internal/v1/appliance/living/realtime/turn',{
-        method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
-        signal:stop.signal,body:JSON.stringify({session_id:data.session_id,turn_token:data.turn_token,speech_for:id,text})
-      });
-      if (!res.ok || !active()) return false;
-      const result=await res.json();
-      if (!active() || result.turn_id!==id || !result.wav?.startsWith('UklG') || result.wav.length>4300000) return false;
-      const audio=new Audio();
+    // A single HTML audio element keeps the native receiver on its original
+    // track. MediaSource consumes this turn's response as the packets arrive.
+    function playDisplay(id,text,active,timing,elapsed) {
+      const transfer=new AbortController(), audio=new Audio();
       return new Promise(resolve=>{
-        let finished=false;
+        let finished=false, url, stream, idle, started=false, complete=false;
+        const guestAtStart=!!window.evaWallPrivate;
         const finish=ok=>{
           if (finished) return;
           finished=true;
           clearTimeout(timeout);
+          clearTimeout(idle);
+          transfer.abort();
+          if (stream) stream.cancel().catch(()=>{});
           audio.onended=audio.onerror=audio.onplaying=null;
           audio.pause();
           audio.removeAttribute('src');
           audio.load();
+          if (url) URL.revokeObjectURL(url);
           if (fileStop===cancelFile) fileStop=null;
           resolve(ok);
         };
         const timeout=setTimeout(()=>finish(false),70000);
         const cancelFile=fileStop=()=>finish(false);
-        audio.onended=()=>finish(true);
+        audio.onended=()=>finish(active() && complete && started);
         audio.onerror=cancelFile;
-        audio.onplaying=()=>{if (timing) timing.play_ms=elapsed();};
-        audio.src='data:audio/wav;base64,'+result.wav;
-        audio.play().catch(cancelFile);
+        audio.onplaying=()=>{
+          if (!active()) return cancelFile();
+          if (!started && timing) timing.play_ms=elapsed();
+          started=true;
+        };
+        async function load() {
+          const res=await fetch('/internal/v1/appliance/living/realtime/turn',{
+            method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+            signal:transfer.signal,body:JSON.stringify({session_id:data.session_id,turn_token:data.turn_token,
+              speech_for:id,text,...(streamAudio ? {stream_audio:true} : {})})
+          });
+          if (finished || !res.ok || !active()) return cancelFile();
+          if (!streamAudio || !res.headers || (res.headers.get('content-type')||'').split(';')[0]!=='application/x-ndjson') {
+            const result=await res.json();
+            if (finished || !active() || result.turn_id!==id || typeof result.wav!=='string' || !result.wav.startsWith('UklG') ||
+                result.wav.length>4300000) return cancelFile();
+            complete=true;
+            audio.src='data:audio/wav;base64,'+result.wav;
+            return audio.play();
+          }
+          idle=setTimeout(cancelFile,12000);
+          stream=res.body.getReader();
+          const media=new MediaSource(), decoder=new TextDecoder();
+          const opened=new Promise(resolve=>media.addEventListener('sourceopen',resolve,{once:true}));
+          audio.preload='auto';
+          audio.src=url=URL.createObjectURL(media);
+          audio.play().catch(cancelFile);
+          await opened;
+          if (finished || !active()) return cancelFile();
+          const buffer=media.addSourceBuffer('audio/mpeg');
+          buffer.onerror=cancelFile;
+          let rest='', size=0, count=0;
+          while (!finished && active()) {
+            const chunk=await stream.read();
+            if (finished || chunk.done || !active() || (size+=chunk.value.length)>2300000) return cancelFile();
+            const lines=(rest+decoder.decode(chunk.value,{stream:true})).split('\n');
+            rest=lines.pop();
+            if (rest.length>131072) return cancelFile();
+            for (const line of lines) {
+              if (finished || !active() || guestAtStart!==!!window.evaWallPrivate) return cancelFile();
+              const part=JSON.parse(line);
+              if (part.turn_id!==id) return cancelFile();
+              if (part.done===true && count && !part.mp3) {
+                clearTimeout(idle);
+                complete=true;
+                media.endOfStream();
+                return;
+              }
+              if (part.done || typeof part.mp3!=='string' || !part.mp3 || part.mp3.length>131072)
+                return cancelFile();
+              const bytes=Uint8Array.from(atob(part.mp3),ch=>ch.charCodeAt(0));
+              await new Promise(resolve=>{
+                buffer.onupdateend=resolve;
+                buffer.appendBuffer(bytes);
+              });
+              clearTimeout(idle);
+              idle=setTimeout(cancelFile,8000);
+              count++;
+            }
+          }
+        }
+        load().catch(cancelFile);
       });
     }
     let busy=0;
@@ -2377,7 +2437,7 @@
           const res = await fetch('/internal/v1/appliance/living/realtime/turn', {
             method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
             signal:stop.signal,body:JSON.stringify({session_id:data.session_id, turn_token:data.turn_token,
-              turn_id:id,transcript,...(visual ? {show_on_wall:true} : {})})
+              turn_id:id,transcript,...(visual ? {show_on_wall:true} : {}),...(streamAudio ? {stream_audio:true} : {})})
           });
           if (!res.ok || !active()) return;
           const result = await res.json();
@@ -2489,6 +2549,8 @@
       }
     }
     let typed=0, started=false, candidate=null, acknowledged='';
+    let leadWord, mirrored;
+    const earlyWall=streamAudio && data.stream_preview;
     // The local stage may announce an existing result through the checked
     // reader. An incoming provider event can never request a reading.
     dc.evaRead = words => {
@@ -2569,6 +2631,14 @@
       if (direct && (m.turn?.role==='assistant' || m.type==='output_transcript.added')) {
         const q=question;
         const rid=m.turn?.id || m.turn_id;
+        // V3 sometimes reports the first assistant words and turn before
+        // finalizing the user's words. Keep them on that question only.
+        if (q && !q.words && q.id!==acknowledged && !candidate &&
+            !(rid && pastAnswers.has(rid)) && q.id===inputId) {
+          const pending=q.pending ||= [];
+          if (pending.length<64) pending.push(m);
+          return;
+        }
         if (!q?.words || q.id===acknowledged || (rid && pastAnswers.has(rid))) {
           if (rid && m.turn?.role==='assistant') pastAnswers.add(rid);
           return;
@@ -2591,6 +2661,7 @@
             return;
           }
           seen.add(q.id);
+          dropDraft();
           question=null;
           // Audio may trail the data channel. Never reopen on old events.
           interrupted=false;
@@ -2600,9 +2671,17 @@
         return;
       }
       if (m.type==='input_transcript.added') {
+        const fragment=m.item?.text || m.transcript || m.delta || m.text || '';
+        if (earlyWall && typeof fragment==='string' && !candidate && !inputId && meaningful(fragment)) {
+          leadWord={id:m.turn_id || m.item?.turn_id, text:fragment.slice(0,240), time:Date.now()};
+          return;
+        }
+        if (earlyWall && (candidate || inputId)) mirrored={id:candidate?.start.turn.id || inputId, fragment};
         if (candidate) {
-          candidate.words+=m.item?.text || m.transcript || m.delta || m.text || '';
+          candidate.words+=fragment;
           if (meaningful(candidate.words)) confirm();
+        } else if (inputId && streamAudio && data.stream_preview) {
+          anticipate(inputId, m.item?.text || m.transcript || m.delta || m.text || '');
         }
         if (inputId && !candidate) {
           waitForFinal(question);
@@ -2617,14 +2696,24 @@
       }
       if (m.type==='turn.delta' && m.turn_id===inputId) {
         waitForFinal(question);
-        anticipate(m.turn_id,m.delta);
+        const duplicate=earlyWall && mirrored?.id===m.turn_id && mirrored.fragment===m.delta;
+        mirrored=null;
+        if (!duplicate) anticipate(m.turn_id,m.delta);
         return;
       }
       if (m.turn?.role!=='user' || !m.turn.id || seen.has(m.turn.id)) return;
       if (m.type==='turn.created') {
         if (direct && (question?.id===m.turn.id || inputId===m.turn.id)) return;
+        const lead=leadWord;
+        leadWord=mirrored=null;
         candidate={start:m,words:m.turn.transcript || ''};
-        if (meaningful(candidate.words)) confirm();
+        if (earlyWall && lead && !candidate.words && (!lead.id || lead.id===m.turn.id) &&
+            Date.now()-lead.time<150) {
+          candidate.words=lead.text;
+          mirrored={id:m.turn.id,fragment:lead.text};
+          confirm();
+          event({type:'input_transcript.added',item:{text:lead.text}});
+        } else if (meaningful(candidate.words)) confirm();
         return;
       }
       if (m.type!=='turn.done') return;
@@ -2649,7 +2738,18 @@
         clearTimeout(q.timer);
         q.words=words;
         if (acknowledged===q.id || (offload && wantsDocument(words))) handoff(q);
-        else q.timer=setTimeout(()=>handoff(q),4500);
+        else {
+          q.timer=setTimeout(()=>handoff(q),4500);
+          const pending=q.pending || [];
+          q.pending=null;
+          const created=pending.find(e=>e.type==='turn.created');
+          if (created) {
+            for (const e of [created,...pending.filter(v=>v!==created)]) {
+              if (question!==q) break;
+              dc.onmessage({data:JSON.stringify(e)});
+            }
+          }
+        }
         return;
       }
       submit(m.turn.id,words);

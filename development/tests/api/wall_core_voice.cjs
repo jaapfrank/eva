@@ -38,13 +38,14 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   }
   let contexts=0;
   const window=opts.native?{EvaDisplayNative:{}}:{};
+  if (opts.early) window.MediaSource={isTypeSupported:()=>true};
   if (opts.document) {
     window.addEventListener=window.removeEventListener=()=>{};
     window.evaWallPrivate=opts.shield;
   }
   if (opts.hash) window.crypto={subtle:{digest:async(_,bytes)=>require('node:crypto').createHash('sha256').update(bytes).digest()}};
   vm.runInNewContext(src,{window, document:opts.document, AudioContext, AbortController, setTimeout:opts.schedule||setTimeout, clearTimeout, TextEncoder,
-    RTCPeerConnection:Peer, MediaStream:class {},
+    RTCPeerConnection:Peer, MediaStream:class {}, ReadableStream, TextDecoder,
     Audio:class {
       async play(){
         if (!opts.offload) return assert.equal(this.muted,true);
@@ -82,7 +83,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   window.evaStopRealtimeSession=()=>{};
   const pc={ontrack:e=>streams.push(e.streams[0]),addEventListener(){}};
   const dc={readyState:'open',send:raw=>acks.push(JSON.parse(raw)),addEventListener(){},onmessage:m=>ui.push(JSON.parse(m.data))};
-  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',direct_dialogue:!!opts.direct,display_audio:!!opts.offload,prepare_voice:!!preview,prepare_audio:!!hint},null,()=> ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
+  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',direct_dialogue:!!opts.direct,display_audio:!!opts.offload,stream_preview:!!opts.early,prepare_voice:!!preview,prepare_audio:!!hint},null,()=> ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
   const send=m=>dc.onmessage({data:JSON.stringify(m)});
   const raw={}, track={kind:'audio',enabled:true};
   pc.ontrack({streams:[raw],track});
@@ -848,5 +849,43 @@ test('ten consecutive display handoffs stay on one peer, including a late probe,
   assert.equal(f.pc.evaDelivery.played_replies,9);
   assert.equal(f.pc.evaDelivery.submitted,10);
   assert.deepEqual(f.ui.filter(e=>e.type==='turn.done' && e.turn.role==='assistant').map(e=>e.turn.transcript),answers);
+  f.pc.evaCloseCore();
+});
+
+test('early first word precedes the user turn and mirrored fragments are counted only once',async()=>{
+  const f=fixture('Klopt.',false,{direct:true,native:true,offload:true,early:true,preview:()=>null});
+  const turn={id:'u',role:'user'};
+  f.send({type:'input_transcript.added',item:{text:'Hoe'}});
+  assert.equal(f.fragments.length,0);
+  f.send({type:'turn.created',turn});
+  await tick();
+  for (const word of [' laat',' is',' het?']) {
+    f.send({type:'input_transcript.added',item:{text:word}});
+    f.send({type:'turn.delta',turn_id:'u',delta:word});
+    await tick();
+  }
+  assert.equal(f.fragments.at(-1),'Hoe laat is het?');
+  assert.equal(f.jobs.length,0);
+  f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}});
+  f.send({type:'turn.done',turn:{...turn,transcript:'Hoe laat is het nu?'}});
+  await tick();
+  assert.equal(f.jobs.length,1);
+  assert.equal(f.jobs[0].transcript,'Hoe laat is het nu?');
+  f.pc.evaCloseCore();
+});
+
+test('direct speech announced before final user text does not submit a second request',async()=>{
+  const f=fixture('Onnodig',false,{direct:true,native:true,offload:true});
+  const turn={id:'u',role:'user',transcript:'Hoi Eva'};
+  const answer={id:'a',role:'assistant'};
+  f.send({type:'turn.created',turn});
+  f.send({type:'output_transcript.added',item:{text:'Hoi!'}});
+  f.send({type:'turn.created',turn:answer});
+  f.send({type:'turn.done',turn});
+  f.send({type:'turn.done',turn:{...answer,transcript:'Hoi!'}});
+  await tick();
+  assert.equal(f.ui.filter(e=>e.type==='output_transcript.added').length,1);
+  assert.equal(f.ui.filter(e=>e.type==='turn.done'&&e.turn.role==='assistant').length,1);
+  assert.equal(f.jobs.length,0);
   f.pc.evaCloseCore();
 });

@@ -11,8 +11,13 @@ import unicodedata
 import wave
 from array import array
 
-from aiortc import AudioStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
-from av import AudioResampler
+from collections import deque
+
+try:
+    from aiortc import AudioStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
+    from av import AudioResampler, CodecContext
+except ImportError as exc:
+    raise RuntimeError("Install the isolated voice-session requirements-codex.lock") from exc
 
 
 def normalized(text):
@@ -40,12 +45,102 @@ async def receive(track, frames, ended):
                     return
 
 
-async def verified(channel, messages, text):
+class Encoder:
+    """Emit complete MPEG frames. One codec instance retains timing and priming."""
+
+    def __init__(self):
+        self.codec = CodecContext.create("libmp3lame", "w")
+        self.codec.sample_rate = 24000
+        self.codec.layout = "mono"
+        self.codec.format = "s16p"
+        self.codec.bit_rate = 96000
+        self.packets = []
+        self.started = False
+
+    def send(self, frame):
+        for packet in self.codec.encode(frame):
+            self.packets.append(bytes(packet))
+        if self.packets and (frame is None or len(self.packets) >= (4 if self.started else 6)):
+            print(base64.b64encode(b"".join(self.packets)).decode("ascii"), flush=True)
+            self.started = True
+            self.packets.clear()
+
+
+async def stream_audio(track, submitted, matched, ended):
+    # Drain RTP during negotiation. Keep a little lead-in for soft consonants.
+    codec = Encoder()
+    resample = AudioResampler(format="s16p", layout="mono", rate=24000)
+    lead = deque(maxlen=5)
+    heard = False
+    tail = 0
+    pending = []
+    while True:
+        for chunk in resample.resample(await track.recv()):
+            if not submitted.is_set():
+                continue
+            samples = array("h", bytes(chunk.planes[0])[:2 * chunk.samples])
+            chunk.pts = None
+            if max(samples) > 14 or min(samples) < -14:
+                heard = True
+                tail = 0
+            elif not heard:
+                lead.append(chunk)
+                continue
+            elif ended.is_set():
+                tail += len(samples)
+            if lead:
+                pending.extend(lead)
+                lead.clear()
+            pending.append(chunk)
+            if len(pending) > 125:
+                raise ValueError("unconfirmed speech")
+            if matched.is_set():
+                for frame in pending:
+                    codec.send(frame)
+                pending.clear()
+            if tail >= 7680:
+                codec.send(None)
+                return
+
+
+async def stream_script(channel, messages, track):
+    submitted, matched, ended = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    capture = asyncio.create_task(stream_audio(track, submitted, matched, ended))
+    try:
+        while True:
+            kind = json.loads(await messages.get())["type"]
+            if kind == "session.started":
+                break
+            if kind != "session.usage.updated":
+                raise ValueError("unexpected startup event")
+        print("ready", flush=True)
+        text = json.loads(await asyncio.to_thread(sys.stdin.readline, 131072))
+        if not normalized(text):
+            raise ValueError("invalid input")
+        while not messages.empty():
+            if json.loads(messages.get_nowait())["type"] != "session.usage.updated":
+                raise ValueError("unsolicited output")
+        submitted.set()
+        await verified(channel, messages, text, matched)
+        ended.set()
+        await capture
+        while not messages.empty():
+            if json.loads(messages.get_nowait())["type"] not in {"session.usage.updated", "session.context.appended"}:
+                raise ValueError("extra speech")
+        return "done"
+    finally:
+        capture.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await capture
+
+
+async def verified(channel, messages, text, matched=None):
     fragments = []
     turn = None
     requested = False
     while True:
-        event = json.loads(await messages.get())
+        event = ({"type": "session.started"} if matched is not None and not requested
+                 else json.loads(await messages.get()))
         kind = event["type"]
         if kind == "session.started" and not requested:
             requested = True
@@ -54,6 +149,11 @@ async def verified(channel, messages, text):
                                              content=[dict(type="input_text", text=words)])))
         elif kind == "output_transcript.added" and requested:
             fragments.append((event.get("item") or {}).get("text") or event.get("delta") or "")
+            current = normalized("".join(fragments))
+            if matched is not None and current:
+                if not normalized(text).startswith(current):
+                    raise ValueError("mismatch")
+                matched.set()
         elif kind == "turn.created" and requested and not turn and event["turn"]["role"] == "assistant":
             turn = event["turn"]["id"]
         elif kind == "turn.done" and turn and event["turn"]["role"] == "assistant" and event["turn"]["id"] == turn:
@@ -76,6 +176,8 @@ async def render(peer):
     print(json.dumps(peer.localDescription.sdp), flush=True)
     job = json.loads(sys.stdin.readline(131072))
     await peer.setRemoteDescription(RTCSessionDescription(sdp=job["sdp"], type="answer"))
+    if job.get("stream") is True:
+        return await stream_script(channel, messages, await track)
     frames, ended = [], asyncio.Event()
     capture = asyncio.create_task(receive(await track, frames, ended))
     try:
@@ -103,7 +205,7 @@ async def render(peer):
 async def main():
     peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
     try:
-        print(await asyncio.wait_for(render(peer), 62), flush=True)
+        print(await asyncio.wait_for(render(peer), 90), flush=True)
     finally:
         await peer.close()
 

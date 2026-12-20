@@ -1,0 +1,165 @@
+// Wall audio handoff without a new WebRTC peer, WebAudio context or microphone.
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
+const src = fs.readFileSync(path.resolve(__dirname,
+  '../../../src/eva/adapters/api/dashboard_static/eva-voice.js'), 'utf8');
+const tick = () => new Promise(resolve=>setImmediate(resolve));
+
+function wall(mode, schedule=setTimeout) {
+  const calls=[], signals=[], errors=[], chunks=[], urls=[], audio=[];
+  const now={ms:0};
+  let output, opened, controller, releaseHeaders;
+  const pc={ontrack(){},addEventListener(){}};
+  const dc={readyState:'open', onmessage(){}, addEventListener(){}, send(){}};
+  const track={kind:'audio'};
+  const deliver=event=>dc.onmessage({data:JSON.stringify(event)});
+  class Player {
+    constructor() { audio.push(this); }
+    async play() {
+      if (this.src==='blob:wall') {
+        output=this;
+        queueMicrotask(opened);
+      } else {
+        this.onplaying();
+        this.onended();
+      }
+    }
+    pause() { this.paused=true; }
+    removeAttribute(){ this.released=this.src; this.src=''; }
+    load() {}
+  }
+  class MediaSource {
+    static isTypeSupported(mime) {return mode!=='unsupported' && mime==='audio/mpeg';}
+    addEventListener(type, cb) {if (type==='sourceopen') opened=cb;}
+    addSourceBuffer(mime) {
+      assert.equal(mime,'audio/mpeg');
+      return {appendBuffer(bytes) {
+        chunks.push([...bytes]);
+        output.onplaying();
+        queueMicrotask(this.onupdateend);
+      }};
+    }
+    endOfStream() {output.onended();}
+  }
+  const URL={createObjectURL:()=>'blob:wall', revokeObjectURL:url=>urls.push(url)};
+  async function fetch(url, opts) {
+    const body=JSON.parse(opts.body);
+    calls.push(body);
+    signals.push(opts.signal);
+    if (!body.speech_for) return Response.json({turn_id:body.turn_id,text:'Voorbeeld.'});
+    if (mode==='old' || mode==='unsupported') return Response.json({turn_id:body.speech_for,wav:'UklG'});
+    if (mode==='delayed') await new Promise(resolve=>releaseHeaders=resolve);
+    return new Response(new ReadableStream({start(c){controller=c;}}),
+      {headers:{'content-type':'application/x-ndjson; charset=UTF-8'}});
+  }
+  const window={EvaDisplayNative:{},MediaSource};
+  vm.runInNewContext(src,{window, MediaSource, ReadableStream, URL, fetch,
+    atob, TextDecoder, TextEncoder, AbortController, setTimeout:schedule, clearTimeout,
+    Audio:Player, Date:{now:()=>now.ms}});
+  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',direct_dialogue:true,
+    session_id:'mic',turn_token:'opaque',display_audio:true}, msg=>errors.push(msg));
+  pc.ontrack({track,streams:[{}]});
+  deliver({type:'session.started'});
+  const turn={id:'u',role:'user',transcript:'Lees mijn bericht.'};
+  deliver({type:'turn.created',turn});
+  deliver({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}});
+  deliver({type:'turn.done',turn});
+  return {pc, track, calls, signals, errors, chunks, urls, audio, now,
+    interrupt:()=>deliver({type:'turn.created',turn:{...turn,id:'new'}}),
+    headers:()=>releaseHeaders(), close:()=>controller.close(),
+    send:s=>controller.enqueue(new TextEncoder().encode(s))};
+}
+const record=part=>JSON.stringify({turn_id:'u',...part})+'\n';
+
+test('the first packet plays before EOF, split/coalesced lines preserve order, timing is first play',async t=>{
+  const w=wall();
+  t.after(()=>w.pc.evaCloseCore());
+  await tick();
+  assert.deepEqual(w.calls.map(c=>c.stream_audio),[true,true]);
+  const first=record({mp3:'AQI='});
+  w.send(first.slice(0,-2));
+  await tick();
+  assert.deepEqual(w.chunks,[]);
+  w.now.ms=112;
+  w.send(first.slice(-2));
+  await tick();
+  assert.deepEqual(w.chunks,[[1,2]]);
+  assert.equal(w.track.enabled,false);
+  assert.equal(w.pc.evaDelivery.played_replies,0);
+  assert.equal(w.pc.evaTiming.play_ms,112);
+  w.now.ms=402;
+  w.send(record({mp3:'AwQ='})+record({mp3:'BQY='})+record({done:true}));
+  w.close();
+  await tick();
+  assert.deepEqual(w.chunks,[[1,2],[3,4],[5,6]]);
+  assert.equal(w.pc.evaDelivery.played_replies,1);
+  assert.equal(w.pc.evaTiming.play_ms,112);
+  assert.equal(w.audio.length,1);
+  assert.deepEqual(w.urls,['blob:wall']);
+  assert.deepEqual(w.errors,[]);
+});
+
+test('interruption cancels the reading before headers or during playout without repeating the action',async()=>{
+  for (const mode of ['delayed','playing']) {
+    const w=wall(mode);
+    await tick();
+    if (mode==='playing') { w.send(record({mp3:'AQI='})); await tick(); }
+    w.interrupt();
+    if (mode==='delayed') w.headers();
+    await tick();
+    assert.equal(w.signals[1].aborted,true);
+    assert.equal(w.audio[0].paused,true);
+    assert.equal(w.urls.length, mode==='delayed'?0:1);
+    assert.equal(w.pc.evaDelivery.played_replies,0);
+    assert.equal(w.calls.length,2);
+    assert.deepEqual(w.errors,[]);
+    w.pc.evaCloseCore();
+  }
+});
+
+test('wrong turn, malformed data, empty or truncated speech fail closed and remain single-use',async()=>{
+  for (const bad of [record({turn_id:'old',mp3:'AQI='}),record({mp3:'---'}),'invalid\n',
+    record({done:true}),record({mp3:'AQI='}),record({mp3:'AQI='})+record({error:'failed'})]) {
+    const w=wall();
+    await tick();
+    w.send(bad);
+    w.close();
+    await tick();
+    assert.equal(w.calls.length,2);
+    assert.equal(w.errors.length,1);
+    assert.equal(w.pc.evaDelivery.played_replies,0);
+    assert.deepEqual(w.urls,['blob:wall']);
+    w.pc.evaCloseCore();
+  }
+});
+
+test('older servers and displays without MPEG support keep single-file playback',async()=>{
+  for (const mode of ['old','unsupported']) {
+    const w=wall(mode);
+    await tick();
+    assert.deepEqual(w.calls.map(c=>!!c.stream_audio),[mode==='old',mode==='old']);
+    assert.equal(w.audio[0].released,'data:audio/wav;base64,UklG');
+    assert.equal(w.pc.evaDelivery.played_replies,1);
+    assert.deepEqual(w.urls,[]);
+    w.pc.evaCloseCore();
+  }
+});
+
+test('a stalled packet stream releases the player and its fetch',async()=>{
+  for (const delay of [12000,8000]) {
+    const timers=new Map();
+    const w=wall('stalled',(fn,ms)=>{timers.set(ms,fn);});
+    await tick();
+    if (delay===8000) { w.send(record({mp3:'AQI='})); await tick(); }
+    timers.get(delay)();
+    await tick();
+    assert.equal(w.signals[1].aborted,true);
+    assert.equal(w.pc.evaDelivery.played_replies,0);
+    assert.deepEqual(w.urls,['blob:wall']);
+    assert.equal(w.errors.length,1);
+    w.pc.evaCloseCore();
+  }
+});
